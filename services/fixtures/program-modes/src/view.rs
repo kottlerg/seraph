@@ -37,7 +37,8 @@
 //! - `spawn:<outcome>:<cwd>:<path>`, followed by the child's arguments up to
 //!   a lone `;` or the last argument: `std::process::Command` spawns
 //!   `<path>` with them, in the working directory `<cwd>` (`-` for none
-//!   named), and the spawn is `<outcome>`: `ok`, the child exits 0, or the
+//!   named), and the spawn is `<outcome>`: `ok`, the child exits 0, `both`,
+//!   two children spawned at once from two threads each exit 0, or the
 //!   spawn's error kind, `notfound`, `denied`, `unsupported` or `invalid`,
 //!   with no child started.
 //! - `descriptor:<path>:<file>`: this process has a number, and it spawns
@@ -112,31 +113,82 @@ fn spawn(operand: &str, child_args: &[String]) -> Result<(), (u8, String)>
     {
         return Err((EXIT_USAGE, "spawn: no outcome, cwd and path".to_string()));
     };
-    let refused = match want
+    let expected = match want
     {
-        "ok" => None,
-        "notfound" => Some(std::io::ErrorKind::NotFound),
-        "denied" => Some(std::io::ErrorKind::PermissionDenied),
-        "unsupported" => Some(std::io::ErrorKind::Unsupported),
-        "invalid" => Some(std::io::ErrorKind::InvalidInput),
+        "ok" => Spawned::Exits,
+        "both" => Spawned::Twice,
+        "notfound" => Spawned::Refused(std::io::ErrorKind::NotFound),
+        "denied" => Spawned::Refused(std::io::ErrorKind::PermissionDenied),
+        "unsupported" => Spawned::Refused(std::io::ErrorKind::Unsupported),
+        "invalid" => Spawned::Refused(std::io::ErrorKind::InvalidInput),
         _ => return Err((EXIT_USAGE, format!("spawn: no outcome {want}"))),
     };
-    let mut command = std::process::Command::new(path);
-    command.args(child_args);
-    if cwd != "-"
+    let run = || {
+        let mut command = std::process::Command::new(path);
+        command.args(child_args);
+        if cwd != "-"
+        {
+            command.current_dir(cwd);
+        }
+        command.status()
+    };
+    let held = match expected
     {
-        command.current_dir(cwd);
-    }
-    let held = match (refused, command.status())
-    {
-        (None, Ok(status)) if status.success() => Ok(()),
-        (None, Ok(status)) => Err(format!("{path} exited {status}")),
-        (None, Err(e)) => Err(format!("{path} not spawned: {e}")),
-        (Some(kind), Err(e)) if e.kind() == kind => Ok(()),
-        (Some(_), Err(e)) => Err(format!("{path} refused {e}, not {want}")),
-        (Some(_), Ok(status)) => Err(format!("{path} ran ({status}), not refused {want}")),
+        Spawned::Exits => exited(path, run()),
+        Spawned::Twice => twice(path, &run),
+        Spawned::Refused(kind) => match run()
+        {
+            Err(e) if e.kind() == kind => Ok(()),
+            Err(e) => Err(format!("{path} refused {e}, not {want}")),
+            Ok(status) => Err(format!("{path} ran ({status}), not refused {want}")),
+        },
     };
     held.map_err(|reason| (EXIT_CHECK, reason))
+}
+
+/// What a `spawn` check expects of its spawn.
+#[derive(Clone, Copy)]
+enum Spawned
+{
+    /// The child is spawned and exits 0.
+    Exits,
+    /// Two children, spawned at once from two threads, each exit 0.
+    Twice,
+    /// The spawn fails with the kind, and no child starts.
+    Refused(std::io::ErrorKind),
+}
+
+/// Whether the spawn of `path` that ended `status` ran a child that exited 0.
+fn exited(path: &str, status: std::io::Result<std::process::ExitStatus>) -> Result<(), String>
+{
+    match status
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{path} exited {status}")),
+        Err(e) => Err(format!("{path} not spawned: {e}")),
+    }
+}
+
+/// Run `run`, a spawn of `path` to its exit, on two threads released at
+/// once, so that their requests to the view service race: whether both
+/// children exited 0.
+fn twice(
+    path: &str,
+    run: &(impl Fn() -> std::io::Result<std::process::ExitStatus> + Sync),
+) -> Result<(), String>
+{
+    let barrier = std::sync::Barrier::new(2);
+    let (first, second) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            barrier.wait();
+            run()
+        });
+        barrier.wait();
+        let first = run();
+        (first, other.join())
+    });
+    let second = second.map_err(|_| "the second spawning thread panicked".to_string())?;
+    exited(path, first).and(exited(path, second))
 }
 
 /// Run the check `arg` names: its exit code and the reason it failed.

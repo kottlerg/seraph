@@ -2439,19 +2439,63 @@ fn app_request(
 /// a program of the spawner's own app, else `LAUNCH_VIEW` naming no path and
 /// granting the entry's own asks (`LAUNCH_ASKS`) from the spawner's view;
 /// each naming the working directory `cwd` when given. A launch referred to
-/// the job's leader waits for the referral's end ([`await_referral`]).
+/// the job's leader waits for the referral's end ([`await_referral`]). A
+/// request refused `CWD_BUSY`, its walk to the working directory not
+/// admitted while other walks wait on servers, is sent again after
+/// `viewd_labels::cwd_busy_pause` for `viewd_labels::CWD_BUSY_WAIT_MS` at
+/// most, and not once its next pause would reach the thread's call
+/// deadline, so the refusal, not the deadline, ends the spawn.
 ///
 /// # Errors
 ///
 /// The view service's refusal, mapped ([`map_viewd_error`]): `NotFound`
 /// for a working directory the child's view does not hold, `PermissionDenied`
-/// for a launch it does not admit or a referral that ends unanswered; the
+/// for a launch it does not admit or a referral that ends unanswered,
+/// `ResourceBusy` for a walk still not admitted at the wait's end; the
 /// call's error.
 fn install_view(view: AppView, handle: u64, cwd: Option<&str>, ipc_ptr: *mut u64) -> io::Result<()> {
+    let cwd = cwd.map(str::as_bytes);
+    let started = crate::time::Instant::now();
+    let mut pause = 0;
+    loop {
+        let (code, ticket) = view_request(view, handle, cwd, ipc_ptr)?;
+        match (code, ticket) {
+            (viewd_errors::SUCCESS, _) => return Ok(()),
+            (_, Some(ticket)) if !view.inherit => {
+                return await_referral(view.job, ticket, ipc_ptr);
+            }
+            (viewd_errors::CWD_BUSY, _) => {
+                let ms = |d: crate::time::Duration| {
+                    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+                };
+                let left = crate::os::seraph::call_time_left().map(ms);
+                pause = viewd_labels::cwd_busy_pause(pause, ms(started.elapsed()), left)
+                    .ok_or_else(|| map_viewd_error(code))?;
+                crate::thread::sleep(crate::time::Duration::from_millis(pause));
+            }
+            (code, _) => return Err(map_viewd_error(code)),
+        }
+    }
+}
+
+/// Send `view`'s request to install a view on the child whose launcher handle
+/// is `handle`, naming the working directory `cwd` ([`install_view`]), once:
+/// the view service's code and, for a launch referred to the leader, its
+/// ticket.
+///
+/// # Errors
+///
+/// `OutOfMemory` when the launcher cannot be copied, `InvalidFilename` for a
+/// working directory past the request's bound, and the call's error.
+fn view_request(
+    view: AppView,
+    handle: u64,
+    cwd: Option<&[u8]>,
+    ipc_ptr: *mut u64,
+) -> io::Result<(u64, Option<u64>)> {
     let launcher = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT).map_err(|_| {
         io::Error::new(io::ErrorKind::OutOfMemory, "Command::spawn: copying the launcher failed")
     })?;
-    let cwd = cwd.map(str::as_bytes);
     let request = if view.inherit {
         viewd_labels::inherit_view_message(cwd, launcher)
     } else {
@@ -2475,11 +2519,7 @@ fn install_view(view: AppView, handle: u64, cwd: Option<&str>, ipc_ptr: *mut u64
     for &cap in reply.caps() {
         let _ = syscall::cap_delete(cap);
     }
-    match (reply.label, viewd_labels::pending_ticket(&reply)) {
-        (viewd_errors::SUCCESS, _) => Ok(()),
-        (_, Some(ticket)) if !view.inherit => await_referral(view.job, ticket, ipc_ptr),
-        (code, _) => Err(map_viewd_error(code)),
-    }
+    Ok((reply.label, viewd_labels::pending_ticket(&reply)))
 }
 
 /// Wait on the job badge `job` for the end of the launch referred to the
@@ -2553,6 +2593,7 @@ fn map_viewd_error(code: u64) -> io::Error {
         viewd_errors::REFERRAL_TIMED_OUT => (K::PermissionDenied, "REFERRAL_TIMED_OUT"),
         viewd_errors::LIMIT => (K::QuotaExceeded, "LIMIT"),
         viewd_errors::REFERRALS_FULL => (K::QuotaExceeded, "REFERRALS_FULL"),
+        viewd_errors::CWD_BUSY => (K::ResourceBusy, "CWD_BUSY"),
         viewd_errors::INVALID_ARGUMENT => (K::InvalidInput, "INVALID_ARGUMENT"),
         viewd_errors::CWD_REFUSED => (K::InvalidInput, "CWD_REFUSED"),
         viewd_errors::EXEC_AMBIGUOUS => (K::InvalidInput, "EXEC_AMBIGUOUS"),

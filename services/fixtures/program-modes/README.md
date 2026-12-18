@@ -24,6 +24,7 @@ first argument.
 | [`pipefault`](#pipefault) | `program-modes pipefault` | `pipe_fault_eof` |
 | [`pipestress`](#pipestress) | `program-modes pipestress <token>`; `program-modes pipestress sink` | `pipestress` |
 | [`relrofault`](#relrofault) | `program-modes relrofault` | `relro_write`, `console_whole_lines` |
+| [`senderpanic`](#senderpanic) | `program-modes senderpanic` | `log_sender` |
 | [`stackoverflow`](#stackoverflow) | `program-modes stackoverflow` | `stack_overflow` |
 | [`threadchurn`](#threadchurn) | `program-modes threadchurn` | `threadchurn` |
 | [`threadstack`](#threadstack) | `program-modes threadstack <mode>` | `threadstack` |
@@ -64,7 +65,7 @@ The second argument names the operation:
 | `host` | Relays its creator's procmgr requests as a member of its job, launching each child its creates make into the job through its `viewd.job` (§ job leader): it passes its creator a SEND with GRANT on an endpoint of its own in a call (label 10), and relays what arrives there until ordered to exit |
 | `first <path> <pin> <seal hash> <identifier> <entry>` | The first process of a job the session's leader created: calls its creator for two store directories (label 9), of its own app and of the app the rest names, creates the program at `path` of its own app and the entry the rest names, each running `spin`, has the view service install a view on each through its `viewd.job`, its own on the program of its own app (`INHERIT_VIEW`) and a new one, granting no path, on the other entry (`LAUNCH_VIEW`), and starts it, passes both launcher handles to its creator in a call (label 7), and exits once its creator answers its next call (label 8) |
 | `scratch <pin> <seal hash> <identifier> <entry>` | The first process of a job usertest starts: calls its creator for one store directory (label 9), writes `/scratch/shared` and `/scratch/d/keep` in its job's own `/scratch` and binds the socket `sock` there (`FS_BIND`), creates the entry with `scratch-member` as its operation, launches it on its `viewd.job` with the working directory `/scratch/d` (`LAUNCH_VIEW`, answered `SUCCESS`), passes its creator a cap on `/scratch/d` in a call (label 12), which the creator answers `SUCCESS`, starts it, answers its one call on the socket with the word it sent plus one (waiting up to 30 s), and waits for its exit 0 |
-| `wedged <pin> <seal hash> <identifier> <entry>` | The first process of a job usertest starts, whose launch granted `/volumes/wedged`, a volume whose server holds the forwards it receives unanswered: calls its creator for two store directories (label 9), walks to `/volumes/wedged/a` on one thread, and on another creates the entry and sends `LAUNCH_VIEW` of it on its `viewd.job` naming `/volumes/wedged` with the working directory `/volumes/wedged/b`, then destroys the child unstarted; once its creator answers a call (label 13) that the server holds both forwards, checks a walk to `/volumes/wedged/c` fails `OutOfResources` and a second such `LAUNCH_VIEW` is answered `LIMIT`, each within 5 s, and calls its creator again (label 14), which answers once its own checks ran and the server answered the held forwards, with `NotFound`; checks the first walk fails not found and the first `LAUNCH_VIEW` is answered `CWD_ABSENT` |
+| `wedged <pin> <seal hash> <identifier> <entry>` | The first process of a job usertest starts, whose launch granted `/volumes/wedged`, a volume whose server holds the forwards it receives unanswered: calls its creator for two store directories (label 9), walks to `/volumes/wedged/a` on one thread, and on another creates the entry and sends `LAUNCH_VIEW` of it on its `viewd.job` naming `/volumes/wedged` with the working directory `/volumes/wedged/b`, then destroys the child unstarted; once its creator answers a call (label 13) that the server holds both forwards, checks a walk to `/volumes/wedged/c` fails `OutOfResources` and a second such `LAUNCH_VIEW` is answered `CWD_BUSY`, each within 5 s, spawns itself on another thread with `std::process::Command` running `view pwd:/apps/<identifier>` in that working directory, whose walk the held one keeps from being admitted, and calls its creator again (label 14), which answers once its own checks ran and the server answered the held forwards, with `NotFound`; checks the first walk fails not found, the first `LAUNCH_VIEW` is answered `CWD_ABSENT`, and the spawned child exits 0, std having sent its refused `INHERIT_VIEW` again until the held walk ended |
 | `scratch-member` | The child of `scratch`: reads `/scratch/shared` back, writes `here` in its working directory `/scratch/d` and reads it back at `/scratch/d/here`, removes it, finds `viewd.job` in its granted table, which its creator never held for it, and connects to `scratch/sock` (`FS_CONNECT`) and calls it with the word 41, expecting 42 |
 | `text shared \| private` | Writes a page of its own text back to itself through its own `Thread` cap (`THREAD_MEM_TEXT`): the write must be refused `InvalidState` with `shared`, its text being the shared image's, and made with `private`; otherwise it exits with code 8 |
 
@@ -693,6 +694,26 @@ the fault range `EXIT_FAULT_BASE..EXIT_KILLED` (`0x1000..0x2000`), as defined in
 
 ---
 
+## senderpanic
+
+A panic in a process whose log sender sends its lines
+([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Held log lines). The mode
+starts the sender with `std::os::seraph::log::send_from_thread()`, logs `senderpanic: line 0` to
+`senderpanic: line 23`, which the sender's queue takes, takes `std::os::seraph::log::hold()`, logs
+`senderpanic: line 24` to `senderpanic: line 26` under it, and panics with `senderpanic: panic
+after the sender's lines`. The panic path moves the held lines to the sender's queue, gives the
+sender a log call's bound to send it, and sends what is left itself before the panic's message, so
+the 27 lines reach logd once each, in order, and before the panic line. Source:
+`src/senderpanic.rs`.
+
+### Driven By
+
+svctest's `log_sender` phase (`services/svctest/src/phases/log_client.rs`) spawns the mode and
+waits for it to exit. The exit must not be clean. The phase then reads logd's history and checks
+that the 27 lines are there once each, in order, and that the panic line comes after them.
+
+---
+
 ## stackoverflow
 
 Test of the main-thread stack guard. [`svctest`](../../svctest/README.md)'s `stack_overflow`
@@ -998,7 +1019,7 @@ Each argument after `program-modes view` is one check:
 | `late:<key>=<value>` | `std::env::var(<key>)` under a call deadline that has passed (`std::os::seraph::with_call_deadline`) is not set, and after it is `<value>`: the compatibility values an access cannot learn, a later one sets; the first check to read the environment |
 | `exe:<path>` | `std::env::current_exe()` is `<path>` |
 | `pwd:<path>` | `std::env::current_dir()` is `<path>` |
-| `spawn:<outcome>:<cwd>:<path>` | `std::process::Command::new(<path>)` with the arguments that follow up to a lone `;` or the last argument, in the working directory `<cwd>` (`-` names none, so the spawner's own passes), run to its exit: `ok` when the child exits 0, or `notfound`, `denied`, `unsupported` or `invalid` when the spawn fails with `NotFound`, `PermissionDenied`, `Unsupported` or `InvalidInput`. The child's arguments are not checks of this run; a `program-modes view` child runs its own |
+| `spawn:<outcome>:<cwd>:<path>` | `std::process::Command::new(<path>)` with the arguments that follow up to a lone `;` or the last argument, in the working directory `<cwd>` (`-` names none, so the spawner's own passes), run to its exit: `ok` when the child exits 0, `both` when two such spawns, started at once from two threads, each exit 0, or `notfound`, `denied`, `unsupported` or `invalid` when the spawn fails with `NotFound`, `PermissionDenied`, `Unsupported` or `InvalidInput`. The child's arguments are not checks of this run; a `program-modes view` child runs its own |
 | `descriptor:<path>:<file>` | `std::process::id()` is not 0, and two children of `<path>`, spawned with the arguments `view report:3`, a node cap of `<file>` as descriptor 3 (`CommandExt::descriptor`) and a piped standard output, each exit 0 having written the line `report:3` writes, with the number `Child::id` returns, this process's number as its parent's, and `<file>`'s length and hash; the two numbers differ ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Process numbers, § Descriptors) |
 | `report:<n>` | `read("/dev/fd/<n>")` succeeds, and one line is written on `/dev/stdout`, opened as a file: `std::process::id()`, `std::os::seraph::process::parent_id()`, the byte count, and the bytes' FNV-1a hash in 16 hex digits, separated by spaces |
 

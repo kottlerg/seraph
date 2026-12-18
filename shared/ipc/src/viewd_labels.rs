@@ -220,6 +220,11 @@ pub const JOB_BADGE: u64 = 4;
 /// storage that is not the child's own or that its entry does not declare,
 /// `CWD_REFUSED` for a working directory under `/self`, or under `/scratch` on
 /// the leader's job badge, `CWD_ABSENT` for one the child's view does not hold,
+/// `CWD_BUSY` for one outside the tmpfs trees whose walk the view service
+/// does not admit while other walks wait on servers, checked once the
+/// request decodes and its badge resolves, before any refusal or referral
+/// that needs procmgr or the composition, which may be sent again for
+/// [`CWD_BUSY_WAIT_MS`],
 /// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one procmgr
 /// does not confirm as an unstarted child of the leader's tree whose view no
 /// install holds or an identity no set row of the session maps, `LEADER_ONLY`
@@ -347,8 +352,9 @@ pub const ADD_VOLUME: u64 = 10;
 /// badge's view's own app, `STALE_JOB` for a badge whose job or view has
 /// ended, `NOT_ADMITTED` for a launcher handle procmgr does not confirm as
 /// for [`LAUNCH_VIEW`], `CWD_REFUSED` for a working directory under `/self`
-/// and `CWD_ABSENT` as for [`LAUNCH_VIEW`], `LIMIT` past the processes the view
-/// service observes or the observers of ends it awaits, `INSTALL_REFUSED`,
+/// and `CWD_ABSENT` and `CWD_BUSY` as for [`LAUNCH_VIEW`], `LIMIT` past the
+/// processes the view service observes or the observers of ends it awaits,
+/// `INSTALL_REFUSED`,
 /// `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `INHERIT_VIEW`.
 pub const INHERIT_VIEW: u64 = 11;
@@ -402,6 +408,47 @@ pub const REFERRALS_PER_JOB: usize = 4;
 /// launcher waits on its signal ([`TICKET`]) at most this long after
 /// `PENDING`, then reads the end (`docs/limits.md`).
 pub const REFERRAL_TIMEOUT_MS: u64 = 5000;
+
+/// Milliseconds from its first attempt that a client sends again a
+/// [`LAUNCH_VIEW`] or an [`INHERIT_VIEW`] refused `CWD_BUSY`, pausing
+/// [`cwd_busy_pause`] between attempts: twice the view service's bound on
+/// one call of a walk to a working directory, a walk ending at the first call
+/// its server does not answer, so that a walk a stalled server holds frees
+/// its place within it (`docs/limits.md`). A freed place goes to whichever
+/// request asks first, so the bound is not a promise of admission.
+pub const CWD_BUSY_WAIT_MS: u64 = 20_000;
+/// The pause before a request refused `CWD_BUSY` is sent the first time
+/// again: a walk the view service serves from its own trees ends in
+/// milliseconds.
+pub const CWD_BUSY_PAUSE_FIRST_MS: u64 = 2;
+/// The longest pause between two attempts of a request refused
+/// `CWD_BUSY`: each pause doubles the one before up to this, so a request
+/// waiting out a stalled server asks about 16 times a second.
+pub const CWD_BUSY_PAUSE_MAX_MS: u64 = 64;
+
+/// The pause before a request refused `CWD_BUSY` is sent again, after a
+/// pause of `last_ms` (0 before the first) and `waited_ms` since its first
+/// attempt, for a caller with `deadline_ms` left to its own deadline, `None`
+/// for one with none: [`CWD_BUSY_PAUSE_FIRST_MS`], then twice the pause
+/// before up to [`CWD_BUSY_PAUSE_MAX_MS`], cut to what remains of
+/// [`CWD_BUSY_WAIT_MS`]. `None` once the bound has passed, or when the
+/// deadline would pass before the pause ends: the request is not sent
+/// again, and the refusal stands, rather than a resend the deadline ends.
+#[must_use]
+pub fn cwd_busy_pause(last_ms: u64, waited_ms: u64, deadline_ms: Option<u64>) -> Option<u64>
+{
+    let next = if last_ms == 0
+    {
+        CWD_BUSY_PAUSE_FIRST_MS
+    }
+    else
+    {
+        last_ms.saturating_mul(2).min(CWD_BUSY_PAUSE_MAX_MS)
+    };
+    let left = CWD_BUSY_WAIT_MS.saturating_sub(waited_ms);
+    let pause = next.min(left);
+    (left > 0 && deadline_ms.is_none_or(|deadline| pause < deadline)).then_some(pause)
+}
 
 /// The bit the view service sends a launcher's signal ([`TICKET`]) when its
 /// ticket ends, and the leader's ([`REFERRAL_WATCH`]) when a referral is
@@ -3414,5 +3461,30 @@ mod tests
             .word(0, 7)
             .build();
         assert_eq!(pending_ticket(&refused), None);
+    }
+
+    // Defect caught: a client that sends a refused request again without a
+    // pause, with a pause that grows without bound, past the bound, or into
+    // its own deadline, so a spawn spins on the jobs thread, answers long
+    // after the walk that held it back ended, or ends `TimedOut` at the
+    // deadline rather than with the refusal.
+    #[test]
+    fn a_cwd_busy_wait_doubles_its_pause_and_ends_at_its_bound_or_deadline()
+    {
+        let mut last = 0;
+        let mut pauses = [0; 8];
+        for pause in &mut pauses
+        {
+            last = cwd_busy_pause(last, 0, None).unwrap();
+            *pause = last;
+        }
+        assert_eq!(pauses, [2, 4, 8, 16, 32, 64, 64, 64]);
+        assert_eq!(cwd_busy_pause(64, CWD_BUSY_WAIT_MS - 10, None), Some(10));
+        assert_eq!(cwd_busy_pause(64, CWD_BUSY_WAIT_MS, None), None);
+        assert_eq!(cwd_busy_pause(64, u64::MAX, None), None);
+        assert_eq!(cwd_busy_pause(4, 0, Some(9)), Some(8));
+        assert_eq!(cwd_busy_pause(4, 0, Some(8)), None);
+        assert_eq!(cwd_busy_pause(64, 0, Some(5)), None);
+        assert_eq!(cwd_busy_pause(0, 0, Some(0)), None);
     }
 }

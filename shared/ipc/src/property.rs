@@ -148,7 +148,7 @@ use crate::stop_labels::LIST_CANDIDATES_PAGE;
 use crate::stop_labels::{
     CANDIDATE_WORDS, Candidate, HEADER_WORDS, pack_candidate, unpack_candidate,
 };
-use crate::stream_labels::{LEVEL_INFO, level_bits, level_of, sender_named};
+use crate::stream_labels::{LEVEL_INFO, age_bits, age_of, level_bits, level_of, sender_named};
 use crate::svcmgr_labels::{
     LIST_STOP_SOURCES_PAGE, NAME_MAX, NAME_WORDS, STOP_SOURCE_WORDS, STOP_SOURCES_HEADER_WORDS,
     pack_name, pack_stop_source, unpack_name, unpack_stop_source,
@@ -4231,9 +4231,20 @@ pub(crate) fn devmgr_gate_holds(opcode: u64, raw: u64, more: u16)
 
 /// [`level_of`] reads a label's level field (bits 32..36) of 1 to 8 as that
 /// field less one and any other as [`LEVEL_INFO`]; the field [`level_bits`]
-/// gives that level reads it back. [`sender_named`] reads bit 36.
+/// gives that level reads it back. [`sender_named`] reads bit 36, and
+/// [`age_of`] bits 37..64, which [`age_bits`] gives back for that age.
 pub(crate) fn stream_label_holds(label: u64)
 {
+    assert_eq!(
+        age_of(label),
+        label >> 37,
+        "a stream label's age was misread"
+    );
+    assert_eq!(
+        age_of(age_bits(age_of(label))),
+        age_of(label),
+        "a stream age does not round-trip"
+    );
     let field = (label >> 32) & 0xF;
     let level = if (1..=8).contains(&field)
     {

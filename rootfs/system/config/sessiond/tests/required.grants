@@ -1,0 +1,4 @@
+# required: the image grants of the services layer's profile required,
+# which sessiond takes and passes to the session's view service, which
+# takes them at the digest sessiond accepted.
+grant = test.seraph.fixture leader files

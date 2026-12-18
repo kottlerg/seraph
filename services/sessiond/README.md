@@ -33,28 +33,32 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader and view service on it, or on a session's tree creator, which `TRUST_EXTEND` on it mints, when the session has one, and logs `no session creator` and exits without it |
 
 At start sessiond reads, through procmgr's verified read in the configuration role, the image
-profiles under `/system/config/profiles/`, image policy, `/system/config/sessiond/policy.conf`, and
-the image grants under `/system/config/grants/`, whose formats
-[docs/configuration.md](docs/configuration.md) gives. A file procmgr or its decoder refuses is
-logged naming its path and changes nothing; so is a profile image policy refuses, one the set of
-profiles refuses (a `requires` naming no boot profile, or a cycle), and a profile whose leader is an
-app but that names no set to create it from. Image policy
-that cannot be read is logged and taken as empty: no interface opens a profile, every rank is 0, and
-the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less `SHUTDOWN_DESTROY_MARGIN_MS`
-alone. A thread of sessiond's own then starts each profile with `start = boot` in start order, each
-after the profiles it `requires`, with no interface, no relay and no standard streams; a session of
-such a profile with a `restart_limit` is started again `restart_backoff` after each end, a stop
-included, until the limit is spent, and once memory is no longer critical. A start, at boot or a
-restart, that finds a profile it `requires` with no started session waits, spending no restart,
-until that profile's session has started. An interface opens a profile by name: `OPEN_SESSION` is
-refused `PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
+profiles under `/system/config/profiles/`, image policy, `/system/config/sessiond/policy.conf`, its
+grants ceiling, `/system/config/sessiond/machine.grants`, and the image grants under
+`/system/config/grants/`, whose formats [docs/configuration.md](docs/configuration.md) gives. For a
+profile it took, it keeps the SHA-512 of the image grants body it accepted, and its sessions'
+`INIT` names the profile and that digest to the session's view service (`VIEW_GRANTS`), which reads
+the file again, takes it only at that digest, and applies it at each launch
+([services/viewd/docs/launch.md](../viewd/docs/launch.md#the-rules) § The rules). A file procmgr or
+its decoder refuses is logged naming its path and changes nothing; so is a profile image policy
+refuses, one the set of profiles refuses (a `requires` naming no boot profile, or a cycle), and a
+profile whose leader is an app but that names no set to create it from. Image policy that cannot be
+read is logged and taken as empty: no interface opens a profile, every rank is 0, and the shutdown
+grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less `SHUTDOWN_DESTROY_MARGIN_MS` alone. A thread of
+sessiond's own then starts each profile with `start = boot` in start order, each after the profiles
+it `requires`, with no interface, no relay and no standard streams; a session of such a profile with
+a `restart_limit` is started again `restart_backoff` after each end, a stop included, until the
+limit is spent, and once memory is no longer critical. A start, at boot or a restart, that finds a
+profile it `requires` with no started session waits, spending no restart, until that profile's
+session has started. An interface opens a profile by name: `OPEN_SESSION` is refused
+`PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
 (`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`), and `NOT_READY` while
 a profile it `requires` has no started session. A profile that uses owner storage, opened while no
 mount is at `/data/owners`, is answered, whatever its requirements, with a session of the
 interface's recovery console, the profile image policy's `recovery.<id>` line names, and the reply's
-`data[1]` says so (`OPENED_RECOVERY`); sessiond logs
-`session <slot> of profile <recovery> opened as the recovery console in place of <profile>`, and
-each start `session <slot> of profile <name> started`.
+`data[1]` says so (`OPENED_RECOVERY`); sessiond logs `session <slot> of profile <recovery> opened as
+the recovery console in place of <profile>`, and each start `session <slot> of profile <name>
+started`.
 
 The test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk --svctest` and
 `mkdisk --ubench` stage over this one with the services layer's profiles and image policy from
@@ -314,7 +318,7 @@ sessiond/
 │       ├── lib.rs         # FILE_MAX, Error, the formats' alphabet
 │       ├── value.rs       # The value forms: name, list, decimal, size, time, yes or no
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
-│       ├── policy.rs      # The image policy decoder, check_profile, grace clamp, machine-config
+│       ├── policy.rs      # Image policy decoder: check_profile, grace, machine-config, ceiling
 │       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
 │       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order

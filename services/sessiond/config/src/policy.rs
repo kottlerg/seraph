@@ -7,7 +7,9 @@
 //! profiles each interface may open, each profile's rank, the clamp on the
 //! shutdown grace (docs/session-supervision.md § Profiles), and the roots
 //! whose provisioning statements the machine accepts, with the counts of
-//! roots their trust directories may give (docs/signing.md § Scopes).
+//! roots their trust directories may give (docs/signing.md § Scopes), and
+//! the ceiling on what an admitted statement configures: the sections it may
+//! carry and the fields its machine profiles may set.
 //!
 //! [`decode`] walks the file's lines with [`step`] over a [`Seen`]
 //! record. The lines of one prefix (`interface.<id>`, `rank.<profile>`,
@@ -63,6 +65,35 @@ pub const MACHINE_TRUST_KEY: &str = "machine-config.trust";
 /// `owner-trust.trust = <n>`.
 pub const OWNER_TRUST_KEY: &str = "owner-trust.trust";
 
+/// The key of the configuration sections an admitted statement may carry:
+/// `machine-config.sections = <section> ...`, of [`SECTIONS`].
+pub const MACHINE_SECTIONS_KEY: &str = "machine-config.sections";
+
+/// The sections `machine-config.sections` may name: a statement's machine
+/// grants, its machine profiles and its spaces.
+pub const SECTIONS: [&str; 3] = ["grants", "profiles", "spaces"];
+
+/// The key of the image profile fields a machine profile may set:
+/// `machine-config.profile-fields = <key> ...`, each a key of
+/// `profile::KEYS` but [`TEST_ONLY_FIELD`].
+pub const MACHINE_PROFILE_FIELDS_KEY: &str = "machine-config.profile-fields";
+
+/// The image profile field no machine profile may set: the test seeds,
+/// which only a test image's profiles name. `owner` is no profile field
+/// at all (`profile::OWNER_KEY`).
+pub const TEST_ONLY_FIELD: &str = "seeds";
+
+/// What a list of image policy's `machine-config` ceiling bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ceiling
+{
+    /// `machine-config.sections`: the sections a statement may carry.
+    Sections,
+    /// `machine-config.profile-fields`: the fields a machine profile may
+    /// set.
+    ProfileFields,
+}
+
 /// One line of image policy, read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line<'a>
@@ -110,6 +141,16 @@ pub enum Line<'a>
     MachineTrust(u64),
     /// `owner-trust.trust = <n>`, at most `procmgr_labels::TRUST_COUNT_MAX`.
     OwnerTrust(u64),
+    /// `machine-config.sections = <section> ...` or
+    /// `machine-config.profile-fields = <key> ...`: the validated list,
+    /// ascending.
+    Ceiling
+    {
+        /// Which list.
+        of: Ceiling,
+        /// Its names.
+        names: &'a str,
+    },
 }
 
 /// Read one line of image policy.
@@ -123,7 +164,9 @@ pub enum Line<'a>
 /// `machine-config` value is [`ADMIT`] and 1 to
 /// `procmgr_labels::INDEX_ADMIT_MAX` pins (`value::pins`), refused
 /// [`ErrorKind::Order`] when they are out of order; a count is a decimal of
-/// at most `procmgr_labels::TRUST_COUNT_MAX`.
+/// at most `procmgr_labels::TRUST_COUNT_MAX`. A ceiling's list is a list of
+/// names, each of [`SECTIONS`] or of the image profile's keys but
+/// [`TEST_ONLY_FIELD`], refused [`ErrorKind::Order`] out of order.
 pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
 {
     if let Some(id) = key.strip_prefix(INTERFACE_PREFIX)
@@ -207,7 +250,44 @@ pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
             .map(Line::OwnerTrust)
             .ok_or(ErrorKind::Value(OWNER_TRUST_KEY));
     }
+    if key == MACHINE_SECTIONS_KEY
+    {
+        return ceiling(value, MACHINE_SECTIONS_KEY, |name| SECTIONS.contains(&name)).map(|()| {
+            Line::Ceiling {
+                of: Ceiling::Sections,
+                names: value,
+            }
+        });
+    }
+    if key == MACHINE_PROFILE_FIELDS_KEY
+    {
+        let field = |name: &str| name != TEST_ONLY_FIELD && crate::profile::KEYS.contains(&name);
+        return ceiling(value, MACHINE_PROFILE_FIELDS_KEY, field).map(|()| Line::Ceiling {
+            of: Ceiling::ProfileFields,
+            names: value,
+        });
+    }
     Err(ErrorKind::UnknownKey)
+}
+
+/// Check `value` is a ceiling's list: a list of names (`value::names`),
+/// each one `allowed` takes.
+fn ceiling(value: &str, key: &'static str, allowed: impl Fn(&str) -> bool)
+-> Result<(), ErrorKind>
+{
+    value::names(value).map_err(|fault| match fault
+    {
+        ListFault::Form => ErrorKind::Value(key),
+        ListFault::Order => ErrorKind::Order,
+    })?;
+    if tokens(value).all(allowed)
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(ErrorKind::Value(key))
+    }
 }
 
 /// Check `value` is of `machine-config`'s form: the word [`ADMIT`], then a
@@ -254,6 +334,10 @@ pub struct Seen<'a>
     pub machine_trust: Option<u64>,
     /// `owner-trust.trust`, once set.
     pub owner_trust: Option<u64>,
+    /// `machine-config.sections`, once set.
+    pub machine_sections: Option<&'a str>,
+    /// `machine-config.profile-fields`, once set.
+    pub machine_profile_fields: Option<&'a str>,
 }
 
 /// Take one line of image policy into `seen`.
@@ -263,7 +347,8 @@ pub struct Seen<'a>
 /// `rank.<profile>`, `clients.<profile>` or `recovery.<id>` line whose
 /// name is not above the last of its prefix;
 /// [`ErrorKind::Repeated`] for a second `shutdown_grace_max`,
-/// `machine-config`, `machine-config.trust` or `owner-trust.trust`; each at
+/// `machine-config`, `machine-config.trust`, `owner-trust.trust`,
+/// `machine-config.sections` or `machine-config.profile-fields`; each at
 /// the line.
 pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
 {
@@ -278,6 +363,14 @@ pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
         Line::MachineConfig(admit) => once(&mut seen.machine_config, admit).map_err(refuse),
         Line::MachineTrust(count) => once(&mut seen.machine_trust, count).map_err(refuse),
         Line::OwnerTrust(count) => once(&mut seen.owner_trust, count).map_err(refuse),
+        Line::Ceiling {
+            of: Ceiling::Sections,
+            names,
+        } => once(&mut seen.machine_sections, names).map_err(refuse),
+        Line::Ceiling {
+            of: Ceiling::ProfileFields,
+            names,
+        } => once(&mut seen.machine_profile_fields, names).map_err(refuse),
     }
 }
 
@@ -320,7 +413,9 @@ pub struct Policy<'a>
 
 /// Image policy's admission of provisioning statements: the roots a
 /// statement may be signed under and the two counts, which sessiond passes
-/// procmgr in `OPEN_INDEX` (docs/signing.md § Scopes).
+/// procmgr in `OPEN_INDEX` (docs/signing.md § Scopes), and the ceiling on
+/// what an admitted statement configures: the sections it may carry and the
+/// fields its machine profiles may set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MachineConfig<'a>
 {
@@ -332,10 +427,33 @@ pub struct MachineConfig<'a>
     /// `owner-trust.trust`: the most trust files an owner's trust directory
     /// may hold; 0 with no line.
     pub owner_trust: u64,
+    /// `machine-config.sections`'s validated list; empty with no line.
+    pub(crate) sections: &'a str,
+    /// `machine-config.profile-fields`'s validated list; empty with no
+    /// line.
+    pub(crate) profile_fields: &'a str,
 }
 
 impl MachineConfig<'_>
 {
+    /// Whether an admitted statement may carry the section `section`, of
+    /// [`SECTIONS`]: `machine-config.sections` names it. With no line it
+    /// may carry none.
+    #[must_use]
+    pub fn admits_section(&self, section: &str) -> bool
+    {
+        tokens(self.sections).any(|name| name == section)
+    }
+
+    /// Whether a machine profile may set the field `key`:
+    /// `machine-config.profile-fields` names it. With no line it may set
+    /// none.
+    #[must_use]
+    pub fn admits_profile_field(&self, key: &str) -> bool
+    {
+        tokens(self.profile_fields).any(|name| name == key)
+    }
+
     /// The admitted pins in an array, ascending, and how many there are: 1 to
     /// `procmgr_labels::INDEX_ADMIT_MAX`, the form
     /// `procmgr_labels::OpenIndexRequest::new` takes.
@@ -361,8 +479,8 @@ impl MachineConfig<'_>
 /// # Errors
 /// The first [`Error`]: the file's alphabet and length ([`crate::text`]),
 /// then each line's in order ([`step`]); then
-/// [`ErrorKind::CountWithoutAdmit`] at line 0 for a count with no
-/// `machine-config` line.
+/// [`ErrorKind::WithoutAdmit`] at line 0 for a count or a ceiling's list
+/// with no `machine-config` line.
 pub fn decode(bytes: &[u8]) -> Result<Policy<'_>, Error>
 {
     let text = crate::text(bytes)?;
@@ -381,12 +499,17 @@ pub fn decode(bytes: &[u8]) -> Result<Policy<'_>, Error>
             admit,
             trust: seen.machine_trust.unwrap_or(0),
             owner_trust: seen.owner_trust.unwrap_or(0),
+            sections: seen.machine_sections.unwrap_or(""),
+            profile_fields: seen.machine_profile_fields.unwrap_or(""),
         }),
-        None if seen.machine_trust.is_some() || seen.owner_trust.is_some() =>
+        None if seen.machine_trust.is_some()
+            || seen.owner_trust.is_some()
+            || seen.machine_sections.is_some()
+            || seen.machine_profile_fields.is_some() =>
         {
             return Err(Error {
                 line: 0,
-                kind: ErrorKind::CountWithoutAdmit,
+                kind: ErrorKind::WithoutAdmit,
             });
         }
         None => None,
@@ -423,7 +546,8 @@ impl<'a> Policy<'a>
             | Line::Recovery { .. }
             | Line::MachineConfig(_)
             | Line::MachineTrust(_)
-            | Line::OwnerTrust(_) => None,
+            | Line::OwnerTrust(_)
+            | Line::Ceiling { .. } => None,
         })
     }
 
@@ -462,7 +586,8 @@ impl<'a> Policy<'a>
                 | Line::Recovery { .. }
                 | Line::MachineConfig(_)
                 | Line::MachineTrust(_)
-                | Line::OwnerTrust(_) => None,
+                | Line::OwnerTrust(_)
+                | Line::Ceiling { .. } => None,
             })
             .unwrap_or(0)
     }
@@ -487,7 +612,8 @@ impl<'a> Policy<'a>
             | Line::Recovery { .. }
             | Line::MachineConfig(_)
             | Line::MachineTrust(_)
-            | Line::OwnerTrust(_) => false,
+            | Line::OwnerTrust(_)
+            | Line::Ceiling { .. } => false,
         })
     }
 
@@ -509,7 +635,8 @@ impl<'a> Policy<'a>
             | Line::Clients { .. }
             | Line::MachineConfig(_)
             | Line::MachineTrust(_)
-            | Line::OwnerTrust(_) => None,
+            | Line::OwnerTrust(_)
+            | Line::Ceiling { .. } => None,
         })
     }
 
@@ -528,7 +655,8 @@ impl<'a> Policy<'a>
             | Line::Clients { .. }
             | Line::MachineConfig(_)
             | Line::MachineTrust(_)
-            | Line::OwnerTrust(_) => false,
+            | Line::OwnerTrust(_)
+            | Line::Ceiling { .. } => false,
         })
     }
 }
@@ -872,12 +1000,135 @@ mod tests
             (
                 "machine-config.trust = 1\n".into(),
                 0,
-                ErrorKind::CountWithoutAdmit,
+                ErrorKind::WithoutAdmit,
             ),
             (
                 "owner-trust.trust = 01\n".into(),
                 1,
                 ErrorKind::Value(OWNER_TRUST_KEY),
+            ),
+        ];
+        for (text, line, kind) in cases
+        {
+            assert_eq!(refusal(&text), (line, kind), "{text:?}");
+        }
+    }
+
+    // Defect caught: a statement's section or a machine profile's field
+    // admitted that the ceiling does not name, the test seeds or a key of no
+    // profile admitted as a field, a ceiling kept with no statement admitted,
+    // or a ceiling set twice.
+    #[test]
+    fn machine_config_bounds_sections_and_profile_fields_to_its_lists()
+    {
+        let a = pin_text(0x0a);
+        let text = format!(
+            "machine-config = admit {a}
+machine-config.profile-fields = memory_max sets \
+             trust
+machine-config.sections = grants profiles
+"
+        );
+        let machine = decode(text.as_bytes()).unwrap().machine.unwrap();
+        assert!(machine.admits_section("grants") && machine.admits_section("profiles"));
+        assert!(!machine.admits_section("spaces"));
+        for field in ["memory_max", "sets", "trust"]
+        {
+            assert!(machine.admits_profile_field(field), "{field}");
+        }
+        for field in ["leader", "seeds", "owner", "set"]
+        {
+            assert!(!machine.admits_profile_field(field), "{field}");
+        }
+        let text = format!(
+            "machine-config = admit {a}
+"
+        );
+        let bare = decode(text.as_bytes()).unwrap().machine.unwrap();
+        assert!(SECTIONS.iter().all(|section| !bare.admits_section(section)));
+        assert!(!bare.admits_profile_field("leader"));
+    }
+
+    // Defect caught: a ceiling kept with no statement admitted, a section or
+    // a field of no list taken, the test seeds or `owner` taken as a
+    // machine profile's field, a list out of order or empty taken, or a
+    // ceiling set twice.
+    #[test]
+    fn a_ceiling_out_of_its_form_is_refused()
+    {
+        let a = pin_text(0x0a);
+        let sections = ErrorKind::Value(MACHINE_SECTIONS_KEY);
+        let fields = ErrorKind::Value(MACHINE_PROFILE_FIELDS_KEY);
+        let cases: [(String, usize, ErrorKind); 8] = [
+            (
+                "machine-config.sections = grants
+"
+                .into(),
+                0,
+                ErrorKind::WithoutAdmit,
+            ),
+            (
+                "machine-config.profile-fields = sets
+"
+                .into(),
+                0,
+                ErrorKind::WithoutAdmit,
+            ),
+            (
+                format!(
+                    "machine-config = admit {a}
+machine-config.sections = trust
+"
+                ),
+                2,
+                sections,
+            ),
+            (
+                format!(
+                    "machine-config = admit {a}
+machine-config.sections = spaces grants
+"
+                ),
+                2,
+                ErrorKind::Order,
+            ),
+            (
+                format!(
+                    "machine-config = admit {a}
+machine-config.sections =
+"
+                ),
+                2,
+                sections,
+            ),
+            (
+                format!(
+                    "machine-config = admit {a}
+machine-config.profile-fields = seeds
+"
+                ),
+                2,
+                fields,
+            ),
+            (
+                format!(
+                    "machine-config = admit {a}
+machine-config.profile-fields = owner
+"
+                ),
+                2,
+                fields,
+            ),
+            (
+                format!(
+                    "machine-config = admit {a}
+machine-config.sections = grants
+\
+                     machine-config.sections = spaces
+"
+                ),
+                3,
+                ErrorKind::Repeated,
             ),
         ];
         for (text, line, kind) in cases
@@ -988,18 +1239,21 @@ mod proofs
     use super::Seen;
     use crate::property;
 
-    /// Every key form with each outcome of its value: each prefix's name in
-    /// and out of the form, and none; each value in and out of its key's
-    /// form (a list in order, out of order, repeated; a rank at and past
-    /// `u32::MAX`; a time of each unit); the clamp's key with a byte more; a
-    /// prefix without its dot; a key of no form. The value readers are proved
-    /// on every short value in `crate::value`; this proves the line's reading
-    /// around them. Each line is its own call on constant text, so the solver
-    /// reads its lengths and bytes as constants; the bound covers the longest
-    /// key, 19 bytes.
+    // The key forms with each outcome of their values, dealt over four
+    // harnesses by key so each keeps within its budget: each prefix's name in
+    // and out of the form, and none; each value in and out of its key's form
+    // (a list in order, out of order, repeated; a rank at and past
+    // `u32::MAX`; a time of each unit); the clamp's key with a byte more; a
+    // prefix without its dot; a key of no form. The value readers are proved
+    // on every short value in `crate::value`; these prove the line's reading
+    // around them. Each line is its own call on constant text, so the solver
+    // reads its lengths and bytes as constants; the bound covers the longest
+    // key, 29 bytes.
+
+    /// The interface and rank keys.
     #[kani::proof]
-    #[kani::unwind(21)]
-    fn policy_line_holds_on_every_key_form()
+    #[kani::unwind(31)]
+    fn policy_line_holds_on_interface_and_rank()
     {
         property::policy_line_holds("interface.a", "a b");
         property::policy_line_holds("interface.a", "b a");
@@ -1016,6 +1270,13 @@ mod proofs
         property::policy_line_holds("rank.b", "1");
         property::policy_line_holds("rank.-", "1");
         property::policy_line_holds("rank.", "1");
+    }
+
+    /// The clients and recovery keys.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_line_holds_on_clients_and_recovery()
+    {
         property::policy_line_holds("clients.a", "b c");
         property::policy_line_holds("clients.a", "a");
         property::policy_line_holds("clients.a", "c b");
@@ -1028,6 +1289,13 @@ mod proofs
         property::policy_line_holds("recovery.a", "");
         property::policy_line_holds("recovery.A", "b");
         property::policy_line_holds("recovery.", "b");
+    }
+
+    /// The clamp, the admission, the counts and the keys of no form.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_line_holds_on_the_clamp_and_admission()
+    {
         property::policy_line_holds("shutdown_grace_max", "1s");
         property::policy_line_holds("shutdown_grace_max", "10ms");
         property::policy_line_holds("shutdown_grace_max", "x");
@@ -1041,6 +1309,23 @@ mod proofs
         property::policy_line_holds("machine-config.trust", "17");
         property::policy_line_holds("owner-trust.trust", "0");
         property::policy_line_holds("owner-trust.trust", "x");
+    }
+
+    /// The ceiling's two lists, and the profile fields the ceiling never
+    /// names.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_line_holds_on_the_ceiling_lists()
+    {
+        property::policy_line_holds("machine-config.sections", "grants spaces");
+        property::policy_line_holds("machine-config.sections", "spaces grants");
+        property::policy_line_holds("machine-config.sections", "trust");
+        property::policy_line_holds("machine-config.sections", "");
+        property::policy_line_holds("machine-config.profile-fields", "leader sets");
+        property::policy_line_holds("machine-config.profile-fields", "sets leader");
+        property::policy_line_holds("machine-config.profile-fields", "seeds");
+        property::policy_line_holds("machine-config.profile-fields", "owner");
+        property::policy_line_holds("machine-config.profile-fieldsx", "sets");
     }
 
     /// Two valid pins, the first below the second, as text.
@@ -1062,7 +1347,7 @@ mod proofs
     }
 
     /// The `machine-config` line of `value` against the property's reading.
-    /// The key-form harness's bound does not reach a pin's 128 digits, so
+    /// The key-form harnesses' bound does not reach a pin's 128 digits, so
     /// each pin form is a harness of its own below, bounded by its value's
     /// length: one pin's value is 134 bytes or fewer, two pins' 263. The pins
     /// are constant text, so the solver reads them as constants.
@@ -1127,14 +1412,11 @@ mod proofs
         ));
     }
 
-    /// One line of image policy from any state, each line of
-    /// [`policy_line_holds_on_every_key_form`]: the last interface and rank
-    /// names `a`, `b` or none, the last clients profile and the last
-    /// recovery id likewise, the clamp set or not. The bound is that
-    /// harness's.
-    #[kani::proof]
-    #[kani::unwind(21)]
-    fn policy_step_holds_from_any_state()
+    /// Any state: the last interface and rank names `a`, `b` or none, the
+    /// last clients profile and the last recovery id likewise, the clamp,
+    /// the admission and the counts set or not, and the ceiling's lists
+    /// from `ceiling`.
+    fn any_seen(ceiling: (Option<&'static str>, Option<&'static str>)) -> Seen<'static>
     {
         let last = || match kani::any::<u8>()
         {
@@ -1142,7 +1424,7 @@ mod proofs
             1 => Some("b"),
             _ => None,
         };
-        let seen = Seen {
+        Seen {
             interface: last(),
             rank: last(),
             clients: last(),
@@ -1151,9 +1433,39 @@ mod proofs
             machine_config: if kani::any() { Some("admit") } else { None },
             machine_trust: kani::any(),
             owner_trust: kani::any(),
+            machine_sections: ceiling.0,
+            machine_profile_fields: ceiling.1,
+        }
+    }
+
+    /// The step of one line of image policy from any state ([`any_seen`]),
+    /// with the ceiling's two lists both set or both not, since no line of
+    /// the three harnesses below reads them and the step must keep them.
+    /// The lines are those of the key-form harnesses but the ceiling's, which
+    /// [`ceiling_step_holds_from_any_state`] takes, dealt over three harnesses
+    /// by key so each keeps within its budget; the bound is the key-form
+    /// harnesses'.
+    fn steps_from_any_state() -> impl Fn(&'static str, &'static str)
+    {
+        let ceiling = if kani::any()
+        {
+            (Some("grants"), Some("sets"))
+        }
+        else
+        {
+            (None, None)
         };
+        let seen = any_seen(ceiling);
         let line = kani::any();
-        let step = |key, value| property::policy_step_holds(&seen, Entry { line, key, value });
+        move |key, value| property::policy_step_holds(&seen, Entry { line, key, value })
+    }
+
+    /// The interface and rank lines from any state ([`steps_from_any_state`]).
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_step_holds_on_interface_and_rank()
+    {
+        let step = steps_from_any_state();
         step("interface.a", "a b");
         step("interface.a", "b a");
         step("interface.a", "a a");
@@ -1169,6 +1481,14 @@ mod proofs
         step("rank.b", "1");
         step("rank.-", "1");
         step("rank.", "1");
+    }
+
+    /// The clients and recovery lines from any state ([`steps_from_any_state`]).
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_step_holds_on_clients_and_recovery()
+    {
+        let step = steps_from_any_state();
         step("clients.a", "b c");
         step("clients.a", "a");
         step("clients.a", "c b");
@@ -1178,6 +1498,15 @@ mod proofs
         step("recovery.a", "b c");
         step("recovery.b", "a");
         step("recovery.A", "b");
+    }
+
+    /// The clamp, the admission, the counts and the keys of no form from any
+    /// state ([`steps_from_any_state`]).
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_step_holds_on_the_clamp_and_admission()
+    {
+        let step = steps_from_any_state();
         step("shutdown_grace_max", "1s");
         step("shutdown_grace_max", "10ms");
         step("shutdown_grace_max", "x");
@@ -1190,5 +1519,25 @@ mod proofs
         step("machine-config.trust", "17");
         step("owner-trust.trust", "0");
         step("owner-trust.trust", "x");
+    }
+
+    /// A line of image policy's ceiling from any state ([`any_seen`]), each
+    /// list set or not: a list in and out of its form, and the profile
+    /// field the ceiling never names. Apart from
+    /// [`policy_step_holds_on_interface_and_rank`], so each harness keeps within
+    /// its budget. The bound is the key-form harnesses'.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn ceiling_step_holds_from_any_state()
+    {
+        let sections = if kani::any() { Some("grants") } else { None };
+        let fields = if kani::any() { Some("sets") } else { None };
+        let seen = any_seen((sections, fields));
+        let line = kani::any();
+        let step = |key, value| property::policy_step_holds(&seen, Entry { line, key, value });
+        step("machine-config.sections", "spaces");
+        step("machine-config.sections", "x");
+        step("machine-config.profile-fields", "leader");
+        step("machine-config.profile-fields", "seeds");
     }
 }

@@ -183,7 +183,7 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
     (
         "rootfs/system/config/sessiond/tests/",
         Class::Layer(Layer::Services),
-        "the services layer's image profiles and image policy",
+        "the services layer's image profiles, image grants and image policy",
     ),
     (
         "rootfs/system/config/svcmgr/tests/usertest/",
@@ -193,7 +193,7 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
     (
         "rootfs/system/config/sessiond/usertest/",
         Class::Layer(Layer::Programs),
-        "the test profile, whose session's leader is usertest",
+        "the test profile, whose session's leader is usertest, and its image grants",
     ),
     (
         "rootfs/system/tests/usertest.conf",
@@ -536,7 +536,7 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         "system/config/sessiond/tests/",
         Layer::Services,
         Role::Test,
-        "the services layer's image profiles and image policy",
+        "the services layer's image profiles, image grants and image policy",
     ),
     (
         "data/machine/",
@@ -661,7 +661,7 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         "system/config/sessiond/usertest/",
         Layer::Programs,
         Role::Test,
-        "the test profile",
+        "the test profile and its image grants",
     ),
     (
         "system/tests/usertest.conf",

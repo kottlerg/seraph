@@ -1,0 +1,4 @@
+Einterface.console = console
+machine-config = admit 0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001a ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+machine-config.profile-fields = leader memory_max sets trust
+machine-config.sections = grants profiles spaces

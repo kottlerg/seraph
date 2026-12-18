@@ -451,6 +451,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "ipc",
+        "viewd_labels::proofs::every_grants_init_is_read_in_place",
+        110,
+    ),
+    (
+        "ipc",
         "viewd_labels::proofs::every_job_request_is_read_in_place",
         115,
     ),
@@ -621,13 +626,13 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "sessiond-config",
-        "policy::proofs::policy_line_holds_on_every_key_form",
-        142,
+        "policy::proofs::policy_line_holds_on_one_pin",
+        71,
     ),
     (
         "sessiond-config",
-        "policy::proofs::policy_line_holds_on_one_pin",
-        71,
+        "policy::proofs::policy_line_holds_on_the_ceiling_lists",
+        74,
     ),
     (
         "sessiond-config",
@@ -646,8 +651,18 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "sessiond-config",
-        "policy::proofs::policy_step_holds_from_any_state",
-        278,
+        "policy::proofs::policy_step_holds_on_clients_and_recovery",
+        98,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_step_holds_on_interface_and_rank",
+        155,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_step_holds_on_the_clamp_and_admission",
+        97,
     ),
     (
         "sessiond-config",

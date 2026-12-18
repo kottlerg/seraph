@@ -1,9 +1,9 @@
 # viewd Launch Views
 
-How the view service starts a session's jobs, composes the view of each process a job launches
-from the session's view, installs it, refers a launch beyond its job's ceiling to the leader, and
-frees each. The labels are [ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 8 and
-§ Label 11, and a job badge's resolves of § Label 2 and § Label 3; the session view these views
+How the view service starts a session's jobs, composes the view of each process a job launches from
+the session's view, installs it, refers a launch beyond its job's ceiling or on consent to the
+leader, and frees each. The labels are [ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 8
+and § Label 11, and a job badge's resolves of § Label 2 and § Label 3; the session view these views
 are taken from is [view.md](view.md)'s; the model is the [Application
 Model](../../../docs/application-model.md)'s § Launching and the [Filesystem
 Layout](../../../docs/filesystem-layout.md)'s § Launch view.
@@ -75,9 +75,9 @@ session paths of the entries to grant, whether to grant the launched entry's own
    and logged, a `BUSY` with that cause. An entry whose `callers` is `leader` is launched only on a
    badge carrying `JOB_RIGHT_LEADER`.
 4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
-   `storage` (§ The launch view's tree). A launch naming a path beyond the job's ceiling ends here:
-   it is referred to the leader and answered `PENDING` with a ticket, and nothing is installed
-   (§ Referrals).
+   `storage` (§ The launch view's tree). A launch naming a path beyond the job's ceiling, or one
+   covered only by an ask on consent (§ The rules), ends here: it is referred to the leader and
+   answered `PENDING` with a ticket, and nothing is installed (§ Referrals).
 5. **Walks the working directory** a launch names in the child's composed view, from its root: a
    path the view does not hold is refused `CWD_ABSENT`. The path is session-shaped, absolute and of
    plain components; one holding an empty, `.` or `..` component is refused `INVALID_ARGUMENT`, and
@@ -122,11 +122,12 @@ granted when, checked in this order:
 
 - it names an entry a launch grants, or the launch is refused `INVALID_ARGUMENT`;
 - the launcher's view holds it, or `NOT_IN_VIEW`;
-- an ask of the launched entry covers it, or `NOT_ASKED`: an entry's own ask (`files`,
-  `commands`, `home` for `/settings/common`, `temp`, `runtime`, `volume:<name>` for
-  `/volumes/<name>`) read-write, `namespace` every entry read-write, `namespace:read` every
-  entry read-only;
-- the job's ceiling holds it, or it is referred to the leader (§ Referrals).
+- an ask of the launched entry that the launch's rules do not withhold (§ The rules) covers it, or
+  `NOT_ASKED`: an entry's own ask (`files`, `commands`, `home` for `/settings/common`, `temp`,
+  `runtime`, `volume:<name>` for `/volumes/<name>`) read-write, `namespace` every entry
+  read-write, `namespace:read` every entry read-only;
+- an ask the rules grant covers it and the job's ceiling holds it, or it is referred to the leader
+  (§ Referrals).
 
 Each entry is granted at the narrowest of the launcher's access, the ask's and the ceiling's, and
 `/` grants every entry the launcher holds within the ceiling. An entry beyond the ceiling is
@@ -135,9 +136,8 @@ namespace and every entry the launcher holds. A volume is held by its placement 
 a grant hold each of the session's volumes apart, `/` all of them, and a referral names each by
 its bit (`REFERRED_VOLUMES_SHIFT` plus its index, [ipc-interface.md](ipc-interface.md) § Label 7).
 A refusal of any path the launch names comes before its referral, so a referred launch is one the
-leader's consent alone would let through. Until the session's default rules exist
-([#2155](https://github.com/kottlerg/seraph/issues/2155)), every named ask within the ceiling is
-granted: no rule withholds one and none is referred. `/tmp` is held when
+leader's consent alone would let through. A path an ask on consent alone covers is referred, within
+the ceiling or beyond it. `/tmp` is held when
 `/temp` is granted and the entry's `compat` declares `tmp`. Every launch view holds its job's
 `/scratch`, read and write, which no ask names and no grant withholds.
 
@@ -146,14 +146,15 @@ ask of the launched entry names: `files`, `commands`, `home`, `temp`, `runtime` 
 `volume:<name>` their entries, `namespace` the whole namespace read-write and `namespace:read`
 read-only (`viewd_compose::launch::Grants`). A launcher that does not read the launched app's
 manifest so gives the child the view its entry asks for, as far as the launcher's own view reaches.
-Each part the launcher's view holds is placed as a named path of it is: within the ceiling at the
-narrowest of the three accesses, beyond it referred to the leader. A part the launcher's view does
-not hold, and a volume the session has not placed, is left out of the grant: neither refused nor
-granted from anywhere else, so the flag never widens a launch past its launcher's view. The named
-paths keep every check above, and a refusal of one refuses the launch whatever the asks would
-grant; with the asks, a named path adds only what it names beyond them, which the holdings take
-at the wider of the two accesses. Asks for no part of the namespace (`designated`, `pty`, a space,
-a named capability) grant nothing here.
+Each part the launcher's view holds is placed as a named path of it is: under an ask the rules
+grant, within the ceiling at the narrowest of the three accesses, beyond it referred to the leader;
+under an ask on consent, referred. A part the launcher's view does not hold, a part only an ask the
+rules withhold names, and a volume the session has not placed, is left out of the grant: neither
+refused nor granted from anywhere else, so the flag never widens a launch past its launcher's view.
+The named paths keep every check above, and a refusal of one refuses the launch whatever the asks
+would grant; with the asks, a named path adds only what it names beyond them, which the holdings
+take at the wider of the two accesses. Asks for no part of the namespace (`designated`, `pty`, a
+space, a named capability) grant nothing here.
 
 `/apps/<identifier>` passes that app's tree down the job, read-only, whatever the ceiling, when the
 launcher's view holds it, or the launch is refused `NOT_IN_VIEW`: the child's `/apps` then lists
@@ -165,17 +166,43 @@ gives: the launched entry holds its own by declaring it (§ The launch view's tr
 accepted only as the child's own that its entry declares, and is otherwise refused `NOT_DECLARED`,
 another app's storage and a declaration the manifest does not make alike.
 
+### The rules
+
+Each ask a launch weighs is under one of three rules (`viewd_compose::rules`): granted, on consent,
+or withheld, in that order of strictness. The defaults grant `designated`, `commands`, `temp`,
+`runtime` and `pty`, and leave every other ask to consent
+([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
+declarations). A line of the session's image grants for the launched app's identifier and entry,
+under the root pin that verified the file, is that identity's ceiling: the asks it names are
+granted, and every other ask the defaults leave to consent is withheld. The view service logs each
+ask of the entry's manifest so withheld, and never refers one: a named path only a withheld ask
+covers is refused `NOT_ASKED`.
+
+A launch takes, ask by ask, the stricter of the child's rules and the rules its launcher's launch
+view keeps, so no child turns a refusal of an identity on its job's creation path into consent. Each
+launch view keeps the fold of its own: the stricter of its child's rules and its launcher's
+view's, one set of rules per view whatever the path's length. A launch on the leader's badge takes
+the child's own rules, and a same-app child (`INHERIT_VIEW`) runs under its view's.
+
+The image grants are those of the session's profile that sessiond took: `INIT` names the profile
+and the SHA-512 of the body sessiond accepted under the grants directory's index (`VIEW_GRANTS`,
+[ipc-interface.md](ipc-interface.md) § Label 1). The view service reads
+`/system/config/grants/<profile>.grants` through procmgr's verified read in the configuration
+role, takes it only when its body has that digest and it decodes, under the root pin, and logs
+either outcome; a session whose grants are not taken applies the defaults alone, which grants
+nothing the defaults do not.
+
 ---
 
 ## Referrals
 
-A launch whose paths pass every check of § The grant, some lying beyond the job's ceiling, is
-referred to the leader (`viewd_compose::referral`). The view service records a ticket, answers the
-`LAUNCH_VIEW` `PENDING` with it, and keeps nothing else of the launch: no view is made, the
-launcher handle is deleted as on every path, and the child stays unstarted, for its launcher to
-destroy. The ticket holds its serial, the job and the view of the badge the launch came on, the
-entries referred at the access § The grant gives them, and the launched app's identifier and
-entry. A serial is a session's 64-bit counter from 1, never reused.
+A launch whose paths pass every check of § The grant, some lying beyond the job's ceiling or covered
+only by an ask on consent, is referred to the leader (`viewd_compose::referral`). The view service
+records a ticket, answers the `LAUNCH_VIEW` `PENDING` with it, and keeps nothing else of the launch:
+no view is made, the launcher handle is deleted as on every path, and the child stays unstarted, for
+its launcher to destroy. The ticket holds its serial, the job and the view of the badge the launch
+came on, the entries referred at the access § The grant gives them, and the launched app's
+identifier and entry. A serial is a session's 64-bit counter from 1, never reused.
 
 The ticket is pending until the leader refuses it (`REFERRALS` `REFERRAL_REFUSE`) or its
 timeout, `REFERRAL_TIMEOUT_MS` after it was made, passes; it ends refused or timed out, and stays
@@ -184,9 +211,7 @@ view service never refuses a referred launch itself, and a job holding `REFERRAL
 pending or ended and unread, has its next referred launch refused `REFERRALS_FULL`, so no job fills
 the leader's queue. No referral is granted: granting one is the attention screen's
 ([#2166](https://github.com/kottlerg/seraph/issues/2166)), and until it the leader refuses every
-referral. Which asks the session's rules refer, an `on-consent` ask among them, and the leader's
-rule over a job's creation path are the default rules'
-([#2155](https://github.com/kottlerg/seraph/issues/2155)).
+referral.
 
 No thread keeps time. Each `LAUNCH_VIEW` that refers, `REFERRALS` and `TICKET` first ends every
 pending ticket past its deadline, read from the view service's monotonic clock, so a timeout is

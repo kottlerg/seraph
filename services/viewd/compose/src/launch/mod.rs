@@ -6,7 +6,8 @@
 //! What a launch view holds of the session namespace
 //! (`services/viewd/docs/launch.md`, docs/filesystem-layout.md § Launch view):
 //! the entries a launch names by their session paths, each checked against
-//! the caller's view, the launched entry's asks and the job's ceiling.
+//! the caller's view, the launched entry's asks, the session's rules over
+//! them (`crate::rules`) and the job's ceiling.
 //!
 //! A view's [`Holdings`] are the root entries and the session's volumes it
 //! holds, each read-write or read-only, and whether it holds the whole
@@ -25,6 +26,8 @@ use alloc::vec::Vec;
 
 use app_manifest::{Ask, Declarations};
 use objsig::enrol::Pin;
+
+use crate::rules::{Rule, Rules};
 
 /// A root entry of the session namespace a launch view may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,8 +201,9 @@ pub struct Launched<'s, 'a>
 }
 
 /// What a launch reads of its launcher: its session, its view's holdings,
-/// which apps' trees its view holds, the session's volumes, and its job's
-/// ceiling.
+/// which apps' trees its view holds, the session's volumes, its job's
+/// ceiling, and the rules the launch applies: the stricter of the child's
+/// and those of every identity on the job's creation path.
 #[derive(Clone, Copy)]
 pub struct Launcher<'c>
 {
@@ -213,6 +217,8 @@ pub struct Launcher<'c>
     pub volume: &'c dyn Fn(&[u8]) -> Option<usize>,
     /// The job's ceiling.
     pub ceiling: &'c Holdings,
+    /// The rules over the launched entry's asks.
+    pub rules: &'c Rules,
 }
 
 /// The app's own storage a view holds, as its entry declares it, in a
@@ -567,9 +573,9 @@ pub struct Composed<'a>
     pub grant: Grant,
     /// The apps whose trees the launcher passes.
     pub passed: Vec<&'a [u8]>,
-    /// The entries named beyond the job's ceiling, each at the narrower of
-    /// the caller's access and the ask's: the launch is referred to the
-    /// leader when any is (`services/viewd/docs/launch.md` § Referrals).
+    /// The entries named beyond the job's ceiling, or covered only by an
+    /// ask the rules leave to consent, each at the narrower of the caller's
+    /// access and the ask's: the launch is referred to the leader when any is (`services/viewd/docs/launch.md` § Referrals).
     pub referred: Holdings,
 }
 
@@ -610,11 +616,25 @@ fn ask_part(ask: &Ask<'_>, volume: &dyn Fn(&[u8]) -> Option<usize>) -> Option<(P
     }
 }
 
-/// The access the asks `asks` grant `named` at; `None` when none covers
-/// it. An entry's own ask grants it read-write, as `volume:<name>` does
+/// The access the asks `asks` cover `named` at, and the rule the launch
+/// takes it under: the widest of the asks `rules` grant, else of those it
+/// leaves to consent; `None` when no ask `rules` does not withhold covers
+/// it. An entry's own ask covers it read-write, as `volume:<name>` does
 /// `/volumes/<name>`; `namespace` covers `/`, every entry and every
 /// volume read-write, `namespace:read` read-only.
-fn asked(asks: &[Ask<'_>], named: Named<'_>) -> Option<Access>
+fn asked(asks: &[Ask<'_>], named: Named<'_>, rules: &Rules) -> Option<(Access, Rule)>
+{
+    [Rule::Granted, Rule::OnConsent]
+        .into_iter()
+        .find_map(|rule| {
+            let under = asks.iter().filter(|ask| rules.rule(ask) == rule);
+            covers(under, named).map(|access| (access, rule))
+        })
+}
+
+/// The widest access the asks `asks` cover `named` at; `None` when none
+/// covers it.
+fn covers<'s, 'a: 's>(asks: impl Iterator<Item = &'s Ask<'a>>, named: Named<'_>) -> Option<Access>
 {
     let own = |ask: &Ask<'_>| match (ask, named)
     {
@@ -628,7 +648,7 @@ fn asked(asks: &[Ask<'_>], named: Named<'_>) -> Option<Access>
         (Ask::NamespaceRead, _) => Some(Access::ReadOnly),
         _ => None,
     };
-    asks.iter().filter_map(own).max()
+    asks.filter_map(own).max()
 }
 
 /// The grant of a child whose entry is `launched`, launched by `from`
@@ -636,26 +656,27 @@ fn asked(asks: &[Ask<'_>], named: Named<'_>) -> Option<Access>
 /// the entry's own path asks too.
 ///
 /// Each path of a root entry or a volume must name a grantable entry or a
-/// placed volume, lie in the caller's view and be covered by an ask. Within
-/// the ceiling it is granted at the narrowest of the caller's access, the
-/// ask's and the ceiling's, and `/` grants every entry and volume the
-/// caller holds within the ceiling. Beyond the ceiling it is referred
-/// ([`Composed::referred`]) at the narrower of the caller's access and the
-/// ask's, `/` referring the whole namespace and every entry and volume the
-/// caller holds. Until the default rules are built (#2155),
-/// every named ask within the ceiling is granted: no rule withholds one, and
-/// none within it is referred. A
+/// placed volume, lie in the caller's view and be covered by an ask the
+/// launch's rules (`Launcher::rules`) do not withhold ([`asked`]). Covered
+/// by an ask the rules grant, it is granted within the ceiling at the
+/// narrowest of the caller's access, the ask's and the ceiling's, `/`
+/// granting every entry and volume the caller holds within the ceiling, and
+/// referred beyond it ([`Composed::referred`]) at the narrower of the
+/// caller's access and the ask's, `/` referring the whole namespace and
+/// every entry and volume the caller holds. Covered only by an ask the rules
+/// leave to consent, it is referred so, within the ceiling or not. A
 /// `/apps/<identifier>` the caller's view holds is passed, read-only,
 /// whatever the ceiling. A path of an app's own storage is accepted only as
 /// the child's own, declared: the child holds it by the declaration, named
 /// or not.
 ///
 /// With [`Grants::NamedAndAsks`], each of the entry's own asks that names a
-/// part of the namespace ([`ask_part`]) is then placed as a named path of
-/// that part is, at the ask's access, within the ceiling or referred beyond
-/// it, when the caller's view holds the part; one the caller's view does
-/// not hold is absent from the grant, never refused and never widened. A
-/// path the launch names keeps its checks and refusals.
+/// part of the namespace ([`ask_part`]) and that the rules do not withhold
+/// is then placed as a named path of that part is, at the ask's access and
+/// under its rule, when the caller's view holds the part; one the caller's
+/// view does not hold, and one the rules withhold, is absent from the grant,
+/// never refused and never widened. A path the launch names keeps its
+/// checks and refusals.
 ///
 /// # Errors
 ///
@@ -674,6 +695,7 @@ pub fn grant<'a>(
         holds_app,
         volume,
         ceiling,
+        rules,
     } = from;
     let own = Own::of(launched.declares, session);
     let mut held = Holdings::default();
@@ -705,24 +727,31 @@ pub fn grant<'a>(
             continue;
         };
         let held_at = caller.access_of(part).ok_or(Refusal::NotInView(path))?;
-        let ask = asked(launched.asks, what).ok_or(Refusal::NotAsked(path))?;
+        let (ask, rule) = asked(launched.asks, what, rules).ok_or(Refusal::NotAsked(path))?;
         place(
             part,
-            (held_at, ask),
+            (held_at, ask, rule),
             (caller, ceiling),
             (&mut held, &mut referred),
         );
     }
     if grants == Grants::NamedAndAsks
     {
-        for (part, ask) in launched.asks.iter().filter_map(|ask| ask_part(ask, volume))
+        for asked in launched.asks
         {
-            // An ask whose part the caller's view does not hold is absent.
+            let rule = rules.rule(asked);
+            let Some((part, ask)) = ask_part(asked, volume)
+            else
+            {
+                continue;
+            };
+            // An ask whose part the caller's view does not hold is absent,
+            // and so is one the rules withhold (`place`).
             if let Some(held_at) = caller.access_of(part)
             {
                 place(
                     part,
-                    (held_at, ask),
+                    (held_at, ask, rule),
                     (caller, ceiling),
                     (&mut held, &mut referred),
                 );
@@ -741,17 +770,24 @@ pub fn grant<'a>(
 }
 
 /// Place `part`, which the caller holds at `held_at` and an ask covers at
-/// `ask`: within `ceiling` into `held` at the narrowest of the three, `/`
-/// with every entry and volume the caller holds within the ceiling; beyond
-/// it into `referred` ([`refer`]).
+/// `ask` under `rule`: granted and within `ceiling`, into `held` at the
+/// narrowest of the three, `/` with every entry and volume the caller holds
+/// within the ceiling; granted beyond the ceiling, or left to consent, into
+/// `referred` ([`refer`]); withheld, nowhere.
 fn place(
     part: Part,
-    (held_at, ask): (Access, Access),
+    (held_at, ask, rule): (Access, Access, Rule),
     (caller, ceiling): (&Holdings, &Holdings),
     (held, referred): (&mut Holdings, &mut Holdings),
 )
 {
-    let Some(within) = ceiling.access_of(part)
+    let within = match rule
+    {
+        Rule::Granted => ceiling.access_of(part),
+        Rule::OnConsent => None,
+        Rule::Withheld => return,
+    };
+    let Some(within) = within
     else
     {
         refer(referred, part, caller, ask);
@@ -773,9 +809,9 @@ fn place(
     }
 }
 
-/// Refer `part`, beyond the ceiling, into `referred` at the narrower of
-/// `caller`'s access and `ask`: `/` refers every entry and volume the
-/// caller holds with it.
+/// Refer `part`, beyond the ceiling or under an ask on consent, into `referred`
+/// at the narrower of `caller`'s access and `ask`: `/` refers every entry and
+/// volume the caller holds with it.
 fn refer(referred: &mut Holdings, part: Part, caller: &Holdings, ask: Access)
 {
     if let Some(access) = caller.access_of(part)

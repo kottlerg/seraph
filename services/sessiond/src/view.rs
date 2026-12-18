@@ -61,6 +61,9 @@ const VIEWD_PATH: &str = "/system/services/viewd";
 /// service's start, its round included, in milliseconds (docs/limits.md).
 const INIT_TIMEOUT_MS: u32 = 10_000;
 
+// A profile's name is a label, which an INIT's grants carry whole.
+const _: () = assert!(sessiond_owners::LABEL_MAX <= vl::PROFILE_NAME_MAX);
+
 /// How long an app leader's create waits for the view service's answer to
 /// its `RESOLVE_APP`, in milliseconds (docs/limits.md): the answer reads the
 /// app's seal from its store. The walk to the leader's app tree
@@ -664,12 +667,23 @@ fn init_on(
     {
         flags |= vl::VIEW_MACHINE_SET;
     }
+    // The view reads the profile's grants file and takes it only at the
+    // digest sessiond accepted under the directory's signed index.
+    let grants = record.grants.as_ref().map(|digest| vl::ImageGrants {
+        profile: record.name.as_bytes(),
+        digest,
+    });
+    if grants.is_some()
+    {
+        flags |= vl::VIEW_GRANTS;
+    }
     let Some(request) = vl::InitRequest::new(
         flags,
         sets.get(..count).unwrap_or_default(),
         charges,
         owner,
         machine,
+        grants,
     )
     else
     {

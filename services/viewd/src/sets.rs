@@ -12,7 +12,7 @@
 //! and procmgr refuses a launch of them in any case.
 
 use ipc::viewd_errors;
-use ipc::viewd_labels::MachineSet;
+use ipc::viewd_labels::{ImageGrants, MachineSet};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::listing::{Contents, Listing};
 use objsig::app::set::{Row, Set};
@@ -20,6 +20,7 @@ use objsig::enrol::Pin;
 use std::os::seraph::{
     VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap, startup_info,
 };
+use viewd_compose::rules::{self, SessionGrants};
 use viewd_compose::{Composer, Notice, Roots, View};
 
 /// The composition of a session's sets, with each set's install path and
@@ -75,6 +76,40 @@ pub(crate) fn take(composer: &mut Composer, roots: &mut Roots, set: usize, row: 
     {
         composer.untrusted(set, row.identifier);
     }
+}
+
+/// The session's image grants `grants` names: its profile's grants file,
+/// read through procmgr's verified read in the configuration role, as a set
+/// is, and taken only when its body is the one sessiond accepted under the
+/// grants directory's signed index (`SessionGrants::take`), with the root
+/// that verified it. `None`, logged, when the file cannot be read or is not
+/// taken: the session's launches then apply the defaults alone.
+pub(crate) fn read_grants(grants: &ImageGrants<'_>) -> Option<SessionGrants>
+{
+    let Some(path) = rules::grants_path(grants.profile)
+    else
+    {
+        std::os::seraph::log!(error: "image grants not taken: the profile's name is not a label");
+        return None;
+    };
+    let refused = |what: &dyn core::fmt::Display| {
+        std::os::seraph::log!(error: "image grants {path} not taken, the defaults apply: {what}");
+    };
+    let (cap, size) = namespace_lookup_file(root_dir_cap(), &path)
+        .map_err(|e| refused(&e))
+        .ok()?;
+    let data = read_verified(cap, size, &path, VerifiedRole::Configuration)
+        .map_err(|e| refused(&e))
+        .ok()?;
+    SessionGrants::take(
+        grants.profile,
+        data.bytes(),
+        (data.body_digest(), grants.digest),
+        data.root_pin(),
+    )
+    .inspect(|_| std::os::seraph::log!("image grants {path} taken"))
+    .map_err(|e| refused(&format_args!("{e:?}")))
+    .ok()
 }
 
 /// Read the set at `path` and take its rows, those of its sub-listings

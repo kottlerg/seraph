@@ -32,10 +32,14 @@
 //!   answered `SUCCESS` and posted before their reply, and each capture
 //!   `SUCCESS`; the last stop stands once the captures beside it have
 //!   ended, the child writing no line until its `CONTINUE`;
+//! - an observer bound without `OBSERVE_TRANSITIONS` on a queue of one
+//!   entry is posted none of the stops and continues made past that entry,
+//!   and the end, which the entry holds;
 //! - a process takes `OBSERVERS_MAX` observers, each posted its end, and
 //!   refuses the next `LIMIT`; `OBSERVE` of a cap that is no event queue
-//!   POST is refused `INVALID_ARGUMENT`, and `STOP` and `OBSERVE` on the
-//!   handle of a destroyed process `INVALID_BADGE`;
+//!   POST, or with a flag procmgr does not define, is refused
+//!   `INVALID_ARGUMENT`, and `STOP` and `OBSERVE` on the handle of a
+//!   destroyed process `INVALID_BADGE`;
 //! - `STOP` is refused on svctest's own procmgr cap and `STOP_SELF` on a
 //!   process handle, by procmgr's request gate, and an `INTERRUPT` on the
 //!   process handle of an unstarted child applies its destroy default.
@@ -46,7 +50,7 @@ use ipc::gate::Refusal;
 use ipc::procmgr_labels::{
     self, OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_REQUESTED,
     OBSERVE_CAUSE_SELF, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP,
-    ObserverEvent,
+    OBSERVE_TRANSITIONS, ObserverEvent,
 };
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_process_state};
 use std::os::seraph::process::ChildExt;
@@ -123,6 +127,11 @@ const STOPPED_FOR: Duration = Duration::from_millis(100);
 /// Stops and continues the race of captures makes.
 const RACE_ROUNDS: u32 = 64;
 
+/// Stops, each followed by a continue, made on a process whose observer
+/// asked for its end alone, on a queue of one entry: any one of them posted
+/// would fill the queue before the end.
+const ENDS_ALONE_ROUNDS: u32 = 8;
+
 // ── The children ────────────────────────────────────────────────────────────
 
 /// The `job-caller` role: call the phase over the creator endpoint with a
@@ -178,13 +187,14 @@ fn job_control_phase(caps: &Caps)
     stop_across_a_call();
     stop_self();
     destroy_stopped();
+    ends_alone();
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "{PHASE}: no debug authority");
     captures(authority);
     gate_refusals();
 }
 
-/// An event queue that holds [`QUEUE_CAPACITY`] entries.
+/// An event queue, of [`QUEUE_CAPACITY`] entries unless made smaller.
 struct Queue
 {
     cap: u64,
@@ -194,9 +204,15 @@ impl Queue
 {
     fn new() -> Self
     {
+        Self::with_capacity(QUEUE_CAPACITY)
+    }
+
+    /// A queue of `entries` entries.
+    fn with_capacity(entries: u32) -> Self
+    {
         let cap = std::os::seraph::object_slab_retype(
-            syscall_abi::event_queue_retype_bytes(u64::from(QUEUE_CAPACITY), 0),
-            |slab| syscall::event_queue_create(slab, QUEUE_CAPACITY).ok(),
+            syscall_abi::event_queue_retype_bytes(u64::from(entries), 0),
+            |slab| syscall::event_queue_create(slab, entries).ok(),
         )
         .unwrap_or_else(|| panic!("{PHASE}: creating an event queue failed"));
         Self { cap }
@@ -270,11 +286,20 @@ fn expect_label(handle: u64, label: u64, want: u64, what: &str)
 }
 
 /// Bind an observer of the process `handle` names, posting to `post`
-/// (moved) with [`CORRELATOR`]; procmgr's answer.
+/// (moved) with [`CORRELATOR`] each stop and continue beside the end
+/// (`OBSERVE_TRANSITIONS`); procmgr's answer.
 fn observe(handle: u64, post: u64) -> u64
 {
+    observe_with(handle, post, OBSERVE_TRANSITIONS)
+}
+
+/// Bind an observer of the process `handle` names, posting to `post`
+/// (moved) with [`CORRELATOR`], with the flags word `flags`; procmgr's
+/// answer.
+fn observe_with(handle: u64, post: u64, flags: u64) -> u64
+{
     let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
-        .word(0, CORRELATOR)
+        .words(0, &[CORRELATOR, flags])
         .cap(post)
         .build();
     let reply = call(handle, &msg, "OBSERVE");
@@ -324,16 +349,16 @@ fn create(role: &str, creator: Option<u64>, what: &str) -> (u64, u64)
     (process, thread)
 }
 
-/// The caller child, started and observed on `queue`, with its call
-/// received on `endpoint`: its process handle, its thread, and the copy of
-/// its own space cap the call carried.
-fn caller_in_call(endpoint: u64, queue: &Queue, what: &str) -> (u64, u64, u64)
+/// The caller child, started and observed on `queue` with the flags word
+/// `flags`, with its call received on `endpoint`: its process handle, its
+/// thread, and the copy of its own space cap the call carried.
+fn caller_in_call(endpoint: u64, (queue, flags): (&Queue, u64), what: &str) -> (u64, u64, u64)
 {
     let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND_GRANT, CALLER_BADGE)
         .unwrap_or_else(|e| panic!("{PHASE}: deriving the caller's creator endpoint ({e})"));
     let (process, thread) = create(CALLER_ROLE, Some(send), what);
     assert_eq!(
-        observe(process, queue.post()),
+        observe_with(process, queue.post(), flags),
         procmgr_errors::SUCCESS,
         "{PHASE}: OBSERVE of {what}"
     );
@@ -366,7 +391,7 @@ fn stop_across_a_call()
     let endpoint = std::os::seraph::create_endpoint()
         .unwrap_or_else(|| panic!("{PHASE}: creating an endpoint failed"));
     let queue = Queue::new();
-    let (process, thread, space) = caller_in_call(endpoint, &queue, what);
+    let (process, thread, space) = caller_in_call(endpoint, (&queue, OBSERVE_TRANSITIONS), what);
 
     expect_label(
         process,
@@ -466,7 +491,7 @@ fn destroy_stopped()
     let endpoint = std::os::seraph::create_endpoint()
         .unwrap_or_else(|| panic!("{PHASE}: creating an endpoint failed"));
     let queue = Queue::new();
-    let (process, thread, space) = caller_in_call(endpoint, &queue, what);
+    let (process, thread, space) = caller_in_call(endpoint, (&queue, OBSERVE_TRANSITIONS), what);
     let _ = syscall::cap_delete(space);
     expect_label(
         process,
@@ -492,6 +517,50 @@ fn destroy_stopped()
     queue.expect_none("after the destroy");
     // The caller is gone; the reply finds no one.
     let _ = answer(0);
+    let _ = syscall::cap_delete(thread);
+    let _ = syscall::cap_delete(process);
+    let _ = syscall::cap_delete(endpoint);
+}
+
+/// An observer bound without `OBSERVE_TRANSITIONS` on a queue of one entry:
+/// [`ENDS_ALONE_ROUNDS`] stops and continues post it nothing, and the end,
+/// posted after them, is the one event the entry holds.
+fn ends_alone()
+{
+    let what = "the ends-only caller child";
+    let endpoint = std::os::seraph::create_endpoint()
+        .unwrap_or_else(|| panic!("{PHASE}: creating an endpoint failed"));
+    let queue = Queue::with_capacity(1);
+    let (process, thread, space) = caller_in_call(endpoint, (&queue, 0), what);
+    let _ = syscall::cap_delete(space);
+    for _ in 0..ENDS_ALONE_ROUNDS
+    {
+        for (label, name) in [
+            (procmgr_labels::STOP, "STOP"),
+            (procmgr_labels::CONTINUE, "CONTINUE"),
+        ]
+        {
+            expect_label(
+                process,
+                label,
+                procmgr_errors::SUCCESS,
+                &format!("{name} of {what}"),
+            );
+        }
+    }
+    queue.expect_none("the stops and continues, to the ends-only observer");
+    answer(CALLER_CODE).unwrap_or_else(|e| panic!("{PHASE}: answering {what} failed ({e})"));
+    queue.expect(
+        (OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, CALLER_CODE),
+        "the end after the stops and continues",
+    );
+    let reason = budget::finish(process, what);
+    assert_eq!(
+        reason, CALLER_CODE,
+        "{PHASE}: {what} exit reason {reason:#x}: {CHILD_NO_ENDPOINT}=no creator endpoint, \
+         {CHILD_NO_COPY}=the derive of its own cap refused, {CHILD_CALL_FAILED}=the call failed"
+    );
+    queue.expect_none("after the end, to the ends-only observer");
     let _ = syscall::cap_delete(thread);
     let _ = syscall::cap_delete(process);
     let _ = syscall::cap_delete(endpoint);
@@ -779,7 +848,8 @@ fn race(authority: u64, badge: u64, handle: u64, queue: &Queue)
 
 /// Bind observers of `handle`'s process up to `OBSERVERS_MAX`, the first
 /// bound already; the next is refused `LIMIT`, and a cap that is no queue
-/// POST `INVALID_ARGUMENT`.
+/// POST, or a flags word with a bit procmgr does not define,
+/// `INVALID_ARGUMENT`.
 fn observer_bound(handle: u64, queue: &Queue)
 {
     for observer in 1..process_table::observers::OBSERVERS_MAX
@@ -809,6 +879,11 @@ fn observer_bound(handle: u64, queue: &Queue)
             "{PHASE}: OBSERVE of {what}"
         );
     }
+    assert_eq!(
+        observe_with(handle, queue.post(), OBSERVE_TRANSITIONS << 1),
+        procmgr_errors::INVALID_ARGUMENT,
+        "{PHASE}: OBSERVE with an undefined flag"
+    );
 }
 
 /// `STOP` on svctest's own procmgr cap and `STOP_SELF` on a process handle

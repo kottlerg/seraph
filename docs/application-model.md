@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The service-thread shares and the forward limits (§ Launching) | #2144 |
 | Every program of a session an app (§ Principles) | #2151 |
 | The default rules of the asks, the leader's rule over a job's creation path, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
 | Machine profiles and machine grants from a provisioning statement (§ Grants) | #2156 |
@@ -412,6 +411,11 @@ A process is created from an app inside a job of its session:
   view.
 - **Another app's entry.** A process in a job launches another app's entry through the job badge,
   so the child gets that app's launch view, built from what the job holds, never its parent's.
+- **Shares.** No job holds the leader: the leader's requests reach threads of the view service no
+  job's badge reaches, and a job's walks to servers outside the view service are bounded per job
+  and in all, so one job whose server does not answer holds only its own share of the threads and
+  the leader still launches ([services/viewd/docs/view.md](../services/viewd/docs/view.md)
+  § Threads).
 
 The launch view itself, the trees passed down a job, and the working directory's rule are
 [Namespace Model](namespace-model.md)'s (§ Views, design intent there).

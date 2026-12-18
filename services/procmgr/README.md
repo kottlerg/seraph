@@ -406,9 +406,9 @@ The full procmgr IPC specification is in
   handle, and `STOP_SELF`, `TAKE_EVENTS` and `EXIT_AS` on the sender's own cap — stop and continue
   a process through the one kernel hold of its address space it shares with a capture, interrupt it
   with a code its handler takes as an upcall and from its event queue, or with a default when it has
-  no handler, end it as it states, and bind an event queue procmgr posts each end, stop and continue
-  to (§ Concurrency; [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Jobs and Job
-  Control)
+  no handler, end it as it states, and bind an event queue procmgr posts the end to, and each stop
+  and continue when the observer asks for them (§ Concurrency;
+  [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Jobs and Job Control)
 - `CONFIGURE_NAMESPACE(process_handle)` — install root and (optional)
   cwd caps on the child before start; the sole path that writes
   `ProcessInfo.system_root_cap` / `current_dir_cap`. Procmgr holds no

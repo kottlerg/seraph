@@ -204,17 +204,58 @@ only when its grant holds one or the whole namespace ([launch.md](launch.md) § 
 
 ## Threads
 
-The main thread is the request endpoint's one receiver. Once `INIT` has composed the view, two
-threads receive on the namespace endpoint, so one walk waiting on a forward leaves the other
-serving, and one more drains the ends of launched processes and jobs procmgr posts
-([launch.md](launch.md) § Lifetimes). The view is read-only after `INIT` apart from the forwarded
-entries' caps, whose table is one lock, the volumes, which are another, and the jobs and launch
-views, which are a third; each is held for a lookup or a change, never across a call, and never
-with the volumes' lock. One more thread receives on
-the tmpfs endpoint, under the tmpfs backend's own locks ([tmpfs.md](tmpfs.md) § Threads and
-locks), and one on the apps endpoint, under the apps backend's ([apps.md](apps.md) § Threads and
-locks); a namespace thread's walk to an in-memory tree or an app tree is a call to it, never a lock
-it shares.
+The main thread is the request endpoint's one receiver, and serves sessiond and the leader alone:
+the leader's resolver and its job badges are minted on that endpoint. Every launch view's job badge
+is minted on the jobs endpoint, which the view service makes at `INIT` and on which three threads
+(`JOB_THREADS`) receive; they serve `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, `RESOLVE_COMMAND` and
+`RESOLVE_APP`, the operations a job badge admits, and refuse any other as of the wrong kind. The
+kernel gives a call's reply only to the thread that received it, so no request is handed to another
+thread: a job's request holds a jobs thread, never the leader's. Each of these four threads holds at
+most one install open over the leader's root at once, which procmgr's `INSTALLS_OPEN_MAX` (4)
+admits, as a compile-time assertion holds.
+
+Once `INIT` has composed the view, four threads (`NAMESPACE_THREADS`) receive on the namespace
+endpoint. A walk forwarded to an entry, or walking to it, waits on the entry's server for up to
+`CALL_TIMEOUT_MS` (§ Forwarded walks), so a server that does not answer holds each thread that
+calls it. A launch view's call is made only once it is admitted (`viewd_compose::forwards`): while
+its job has fewer than two such calls in flight (`FORWARDS_PER_JOB`), and the launch views
+together fewer than three, the threads less the leader's share (`LEADER_SHARE`, 1). Otherwise the
+walk is answered `OutOfResources` at once and makes no call. Every forwarded entry's calls are
+counted but the tmpfs trees', whose thread serves from memory and calls no server a client reaches;
+the session view's are not counted, and neither is the walk of the leader's launch to its child's
+working directory, made in the child's launch view before its job has a process
+(`Launches::counts`). So one namespace thread is always free of the launch views' calls and serves
+the leader's walks, and one job's wedged server holds at most two threads.
+
+A jobs thread waits on a server only in the walk to a child's working directory: procmgr confirms
+the child on the installer before any call on the launcher's handle, the manifest and the seal are
+read from the session's own stores, and a resolve reads the app's seal from the session's own store
+and answers with the view service's own trees of the apps. A walk to a working directory outside the
+tmpfs trees (`/temp`, `/tmp`, `/runtime`, `/scratch`) is made only once it is admitted too
+(`LaunchWalks`): while its job has no other in flight (`WALKS_PER_JOB`, 1) and the jobs threads
+fewer than two, the threads less one (`LAUNCH_WALKS_MAX`); otherwise the launch is refused `LIMIT`
+at once. So one jobs thread always serves the requests that wait on no server, whatever the jobs
+whose walks are held. procmgr serves the view service's manifest reads and seal verifications one at
+a time ([launch.md](launch.md) § The launch, step 3), so a jobs thread's read yields: it is held
+back, not sent, while the main thread's read or a verification waits (`viewd_apps::Precedence`).
+What is promised is the leader's: its requests and its walks never wait on a job's server, nor at
+procmgr behind more than the jobs' reads already in flight. Another job's launch is promised a
+thread, not a working directory: while two jobs' walks wait, a third job's launch that names a
+working directory outside the tmpfs trees is refused `LIMIT` until one ends, within
+`CALL_TIMEOUT_MS`, and its walks through the namespace threads may be answered `OutOfResources`
+while the launch views' three calls are held.
+
+One more thread drains the ends of launched processes and jobs procmgr posts ([launch.md](launch.md)
+§ Lifetimes). The view is read-only after `INIT` apart from the forwarded entries' caps, whose table
+is one lock, the volumes, which are another, the jobs and launch views, which are a third, the
+launch views' calls in flight, which are a fourth, and the jobs threads' walks in flight, which are
+a fifth; each is held for a lookup or a change, never across a call, and never with the volumes'
+lock, the calls' lock or the walks' lock. One more thread receives on the tmpfs endpoint, under the
+tmpfs backend's own locks ([tmpfs.md](tmpfs.md) § Threads and locks), and one on the apps endpoint,
+under the apps backend's ([apps.md](apps.md) § Threads and locks); a namespace thread's walk to an
+in-memory tree or an app tree is a call to it, never a lock it shares.
+
+
 
 ---
 

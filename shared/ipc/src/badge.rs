@@ -23,7 +23,7 @@ use core::prelude::rust_2024::*;
 use crate::{
     acpid_labels, blk_labels, crashd_labels, devmgr_labels, fb_labels, input_labels, log_labels,
     memmgr_labels, procmgr_labels, pwrmgr_labels, rtc_labels, serial_labels, sessiond_labels,
-    stop_labels, svcmgr_labels, swapd_labels, vfsd_labels,
+    stop_labels, svcmgr_labels, swapd_labels, vfsd_labels, viewd_labels,
 };
 
 /// Width of a badge's identity field, in bits: bits 0..=47.
@@ -455,6 +455,30 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         KindRights {
             kind: vfsd_labels::SESSION_MINTER,
             rights: Rights::NONE,
+        },
+    ],
+    // viewd's request endpoint: the node (client) kind, the sessiond kind, the
+    // leader resolver, a job badge and a volume placer.
+    &[
+        KindRights {
+            kind: viewd_labels::NODE,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: viewd_labels::SESSIOND,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: viewd_labels::RESOLVER,
+            rights: viewd_labels::RESOLVER_RIGHT_JOBS,
+        },
+        KindRights {
+            kind: viewd_labels::JOB,
+            rights: viewd_labels::JOB_RIGHT_LAUNCH.union(viewd_labels::JOB_RIGHT_LEADER),
+        },
+        KindRights {
+            kind: viewd_labels::VOLUME,
+            rights: viewd_labels::VOLUME_RIGHT_ADD,
         },
     ],
     // devmgr's registry: the client, the class badge and the device badge.

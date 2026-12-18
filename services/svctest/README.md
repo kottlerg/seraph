@@ -197,8 +197,9 @@ services/svctest/
         ├── job_control.rs     # procmgr STOP, CONTINUE, STOP_SELF and OBSERVE: a call in
         │                      #   flight across a stop, a delegate's hold refused, a stop
         │                      #   of itself, a stopped process destroyed, captures of a
-        │                      #   stopped process and beside stops, the observer bound,
-        │                      #   each end and stop posted, the wrong kinds refused
+        │                      #   stopped process and beside stops, an ends-only observer
+        │                      #   posted its end past stops and continues, the observer
+        │                      #   bound, each end and stop posted, the wrong kinds refused
         ├── restore.rs         # Command::restore of a checkpoint: each held value refusing the
         │                      #   quiesce, two restores resumed with their state and every
         │                      #   handle rebound, distinct HashMap keys; the refusals
@@ -272,7 +273,7 @@ services/svctest/
         ├── jobs.rs            # procmgr's jobs: a session's jobs listed and ended through
         │                      #   sessiond's stop endpoint, STOP and CONTINUE on a job,
         │                      #   also after its first process exits, and the job's end
-        │                      #   event
+        │                      #   event, also to an ends-only observer past the verbs
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held, the build's root pin reported; another
         │                      #   name, another role, a flipped byte, no signature, past the
@@ -1303,12 +1304,14 @@ no handler, a handler's upcall and its queued events, an interrupt across a stop
 overrun, a stated end, and the gate's refusals.
 `procmgr_jobs` has a `job-leader` session's leader create two jobs, each a `first`
 operation that creates a program of its own app and the identity app's entry, and checks that
-sessiond's stop endpoint lists the two jobs of the session under two keys (`LIST_CANDIDATES`),
-that a `STOP` or a `CONTINUE` on one job reaches its processes and its observer and nothing of the
-other job, the leader still answering, also once the job's first process has exited, that
-`STOP_CANDIDATE` ends a job, its observer posted the job's end, and answers the ended job's key and
-a key of an earlier listing `NO_CANDIDATE`, that `DESTROY_PROCESS` on a handle naming the other job
-ends it, and that the request gate refuses `LIST_JOBS` on the launcher of each job's first process.
+sessiond's stop endpoint lists the two jobs of the session under two keys (`LIST_CANDIDATES`), that
+a `STOP` or a `CONTINUE` on one job reaches its processes and its observer and nothing of the other
+job, the leader still answering, also once the job's first process has exited, that `STOP_CANDIDATE`
+ends a job, its observer posted the job's end, and its observer bound without `OBSERVE_TRANSITIONS`
+on a queue of one entry posted that end alone past the verbs before it, and answers the ended job's
+key and a key of an earlier listing `NO_CANDIDATE`, that `DESTROY_PROCESS` on a handle naming the
+other job ends it, and that the request gate refuses `LIST_JOBS` on the launcher of each job's first
+process.
 `procmgr_trust` (`OPEN_INDEX`, `READ_MEMBER` and `CLOSE_INDEX`; § Label 54 to § Label 56 of
 procmgr's IPC interface) opens the test statement under `/data/machine/config/`
 (`svctest_fixtures::statements`;

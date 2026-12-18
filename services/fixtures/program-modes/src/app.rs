@@ -57,6 +57,19 @@
 //!   working directory, pass its creator a directory cap on `/scratch/d`
 //!   ([`SCRATCH_HELD`]), start the child, answer its call on the socket, and
 //!   check it exits 0.
+//! - `wedged <pin> <seal hash> <identifier> <entry>`: the first process of a
+//!   job usertest starts, whose launch granted `/volumes/wedged`, a volume
+//!   whose server holds the forwards it receives unanswered. Walk to
+//!   `/volumes/wedged/a` on one thread, and on another create the entry and
+//!   `LAUNCH_VIEW` it on this process's `viewd.job`, naming `/volumes/wedged`
+//!   with `/volumes/wedged/b` as its working directory, answered `CWD_ABSENT` once the server
+//!   answers, and destroy the child. Once its creator answers
+//!   ([`WEDGED_READY`]) that the server holds both forwards, check that a walk
+//!   to `/volumes/wedged/c` answers `OutOfResources` and that a second
+//!   `LAUNCH_VIEW` of the entry with that working directory answers `LIMIT`,
+//!   each within 5 s; pass its creator the call [`WEDGED_CHECKED`], which it
+//!   answers once its own checks ran and the server answered the held
+//!   forwards; check the first walk answers not found.
 //! - `scratch-member`: the child of `scratch`. Read back the file the first
 //!   process wrote in `/scratch`, write in its working directory
 //!   `/scratch/d`, check its granted table holds `viewd.job`, and call the
@@ -165,6 +178,18 @@ const BUNDLE_READY: u64 = 11;
 /// checked it, before the operation starts its child.
 const SCRATCH_HELD: u64 = 12;
 
+/// The label of the `wedged` operation's call that its creator answers once
+/// the volume's server holds both forwards the operation's threads made.
+const WEDGED_READY: u64 = 13;
+
+/// The label of the `wedged` operation's call that its creator answers once
+/// its own checks ran and the server answered the held forwards.
+const WEDGED_CHECKED: u64 = 14;
+
+/// How long a walk or a launch the `wedged` operation checks may take to be
+/// refused.
+const WEDGED_REFUSAL: Duration = Duration::from_secs(5);
+
 /// The bytes the `scratch` operation and its child write and read back.
 const SCRATCH_BYTES: [u8; 16] = *b"seraph-job-share";
 
@@ -201,6 +226,7 @@ pub fn main() -> ExitCode
         Some((&"launch", rest)) => launch(rest),
         Some((&"granted", rest)) => granted(rest),
         Some((&"scratch", rest)) => scratch(rest),
+        Some((&"wedged", rest)) => wedged(rest),
         Some((&"scratch-member", [])) => scratch_member(),
         Some((&"text", [sharing])) => text(sharing),
         Some((&"spin", [])) => spin(),
@@ -656,6 +682,163 @@ fn scratch(operands: &[&str]) -> Result<(), u8>
     let outcome = scratch_child(job, directory, &target, receive);
     let _ = syscall::cap_delete(receive);
     outcome
+}
+
+/// The `wedged` operation; see the module documentation.
+fn wedged(operands: &[&str]) -> Result<(), u8>
+{
+    let &[pin, seal_hash, identifier, entry] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "wedged: not an entry"));
+    };
+    let target = entry_target([pin, seal_hash, identifier, entry], "wedged")?;
+    let job = job_badge("wedged")?;
+    let &[first_directory, second_directory] = directories(2, "wedged")?.as_slice()
+    else
+    {
+        return Err(fail(EXIT_CALL, "wedged: not two directories"));
+    };
+    std::thread::scope(|scope| {
+        let walk = scope.spawn(|| {
+            namespace_lookup_dir(root_dir_cap(), "volumes/wedged/a", 0xFFFF).map(|cap| {
+                let _ = syscall::cap_delete(cap);
+            })
+        });
+        let launch = scope.spawn(|| wedged_launch(job, first_directory, &target));
+        let checked = wedged_checks(job, second_directory, &target);
+        let walked = walk.join();
+        let launched = launch.join();
+        checked?;
+        match walked
+        {
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound =>
+            {}
+            Ok(outcome) =>
+            {
+                return Err(fail(
+                    EXIT_VIEW,
+                    &format!("wedged: the held walk of /volumes/wedged/a answered {outcome:?}"),
+                ));
+            }
+            Err(_) => return Err(fail(EXIT_CALL, "wedged: the walking thread panicked")),
+        }
+        match launched
+        {
+            Ok(Ok(viewd_errors::CWD_ABSENT)) => Ok(()),
+            Ok(Ok(code)) => Err(fail(
+                EXIT_VIEW,
+                &format!("wedged: the held LAUNCH_VIEW replied {code:#x}, not CWD_ABSENT"),
+            )),
+            Ok(Err(code)) => Err(code),
+            Err(_) => Err(fail(EXIT_CALL, "wedged: the launching thread panicked")),
+        }
+    })
+}
+
+/// Create the entry of `target` from `directory`, `LAUNCH_VIEW` it on `job`
+/// naming `/volumes/wedged`, with `/volumes/wedged/b` as its working directory, and destroy it without
+/// starting it: the code the view service answers.
+fn wedged_launch(
+    job: u64,
+    directory: u64,
+    target: &procmgr_labels::AppTarget<'_>,
+) -> Result<u64, u8>
+{
+    let (label, caps) = create_child(directory, target, None, &["app", "spin"])?;
+    let handle = created_handle(label, &caps, "wedged")?;
+    let answered = copy_handle(handle, syscall::RIGHTS_EP_SEND_GRANT).and_then(|launcher| {
+        launch_view_naming(
+            job,
+            launcher,
+            (&[b"/volumes/wedged"], Some(b"/volumes/wedged/b")),
+            "wedged",
+        )
+    });
+    discard(handle);
+    answered
+}
+
+/// The checks of the `wedged` operation made while the two forwards are
+/// held, with `directory` the store directory the second launch creates from.
+fn wedged_checks(job: u64, directory: u64, target: &procmgr_labels::AppTarget<'_>)
+-> Result<(), u8>
+{
+    let creator = creator_endpoint("wedged")?;
+    let ready = order(creator, &IpcMessage::new(WEDGED_READY))?;
+    for &cap in ready.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    // Every step runs, so that the creator is always told the checks are
+    // over and answers the held forwards.
+    let started = Instant::now();
+    let walked = namespace_lookup_dir(root_dir_cap(), "volumes/wedged/c", 0xFFFF);
+    let walk = match walked
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Ok(()),
+        Ok(cap) =>
+        {
+            let _ = syscall::cap_delete(cap);
+            Err(fail(
+                EXIT_VIEW,
+                "wedged: the walk beyond the bound succeeded",
+            ))
+        }
+        Err(e) => Err(fail(
+            EXIT_VIEW,
+            &format!("wedged: the walk beyond the bound failed {e}, not OutOfResources"),
+        )),
+    };
+    let walk = walk.and_then(|()| within(started, "the walk beyond the bound"));
+    let started = Instant::now();
+    let launch = wedged_launch(job, directory, target).and_then(|code| {
+        if code == viewd_errors::LIMIT
+        {
+            within(started, "the launch beyond the bound")
+        }
+        else
+        {
+            Err(fail(
+                EXIT_VIEW,
+                &format!("wedged: the launch beyond the bound replied {code:#x}, not LIMIT"),
+            ))
+        }
+    });
+    let done = order(creator, &IpcMessage::new(WEDGED_CHECKED))?;
+    for &cap in done.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    if done.label != procmgr_errors::SUCCESS
+    {
+        return Err(fail(
+            EXIT_CALL,
+            &format!("wedged: WEDGED_CHECKED answered {}", done.label),
+        ));
+    }
+    if ready.label != procmgr_errors::SUCCESS
+    {
+        return Err(fail(
+            EXIT_CALL,
+            &format!("wedged: WEDGED_READY answered {}", ready.label),
+        ));
+    }
+    walk.and(launch)
+}
+
+/// Check that what started at `started` was refused within
+/// [`WEDGED_REFUSAL`] (`what`, for the message).
+fn within(started: Instant, what: &str) -> Result<(), u8>
+{
+    if started.elapsed() > WEDGED_REFUSAL
+    {
+        return Err(fail(
+            EXIT_VIEW,
+            &format!("wedged: {what} took {:?}", started.elapsed()),
+        ));
+    }
+    Ok(())
 }
 
 /// Write the files and the directory of the `scratch` operation in `/scratch`
@@ -1138,12 +1321,23 @@ fn start(handle: u64, target: &procmgr_labels::AppTarget<'_>) -> Result<(), u8>
 /// afterwards.
 fn launch_view(job: u64, launcher: u64, cwd: Option<&[u8]>, what: &str) -> Result<u64, u8>
 {
-    let Some(msg) = viewd_labels::Paths::new(&[])
+    launch_view_naming(job, launcher, (&[], cwd), what)
+}
+
+/// [`launch_view`] naming `paths` for the child.
+fn launch_view_naming(
+    job: u64,
+    launcher: u64,
+    (paths, cwd): (&[&[u8]], Option<&[u8]>),
+    what: &str,
+) -> Result<u64, u8>
+{
+    let Some(msg) = viewd_labels::Paths::new(paths)
         .and_then(|paths| viewd_labels::launch_view_message(&paths, cwd, launcher))
     else
     {
         let _ = syscall::cap_delete(launcher);
-        return Err(fail(EXIT_CALL, &format!("{what}: no path does not encode")));
+        return Err(fail(EXIT_CALL, &format!("{what}: the paths do not encode")));
     };
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let answer = unsafe { ipc::ipc_call(job, &msg, current_ipc_buf()) };

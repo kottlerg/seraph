@@ -9,9 +9,9 @@
 //! the observer of its end (`OBSERVE`). A call on the handle the launcher
 //! passed is bounded by `walk::CALL_TIMEOUT_MS` (`walk::call_left`): the
 //! handle is the caller's, and a cap that reaches no procmgr must not hold
-//! the request endpoint's one receiver. Under the call deadline of an
-//! `ADOPT_LEADER`'s answer every call of these is bounded by what remains
-//! of it as well.
+//! the request endpoint's one receiver or a jobs thread. Under the call
+//! deadline of an `ADOPT_LEADER`'s answer every call of these is bounded by
+//! what remains of it as well.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
 use objsig::app::store;
@@ -120,6 +120,18 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
     }
 }
 
+/// Where a manifest read stands among the view service's requests to
+/// procmgr, which serves them one at a time (`crate::PROCMGR_ORDER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Order
+{
+    /// The main thread's: the jobs threads' reads are held back while it
+    /// waits.
+    First,
+    /// A jobs thread's: held back while any other request waits.
+    Yields,
+}
+
 /// The manifest of the app whose store directory is `directory`, read by
 /// procmgr under the seal `identity` records (`READ_APP_FILE`), so
 /// its bytes are those the verified seal commits.
@@ -132,9 +144,13 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
 /// map. A `BUSY` refusal is sent again for `viewd_apps::PROCMGR_BUSY_WAIT_MS`
 /// at most, or to the thread's call deadline when it comes first, and one
 /// still standing then is refused `MANIFEST_REFUSED`, logged as `BUSY`.
+/// A read of `order` [`Order::Yields`] is held back while any other of
+/// the view service's requests to procmgr waits; one of [`Order::First`]
+/// holds those back for its whole wait.
 pub(super) fn read_manifest(
     directory: &[u8],
     identity: &Identity,
+    order: Order,
     ipc_buf: *mut u64,
 ) -> Result<Vec<u8>, u64>
 {
@@ -165,11 +181,15 @@ pub(super) fn read_manifest(
     // Each attempt is bounded by the call deadline alone, as read for it by
     // `wait_admitted`.
     let procmgr = startup_info().procmgr_endpoint;
+    let yields = order == Order::Yields;
+    let order = &crate::PROCMGR_ORDER;
+    let first = (!yields).then(|| order.first());
     let start = std::time::Instant::now();
     let reply = viewd_apps::wait_admitted(
         &mut msg,
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
         |msg, until| unsafe { ipc::ipc_call_within(procmgr, msg, ipc_buf, until) },
+        || yields && order.holds_back(),
         |ms| {
             let _ = syscall::thread_sleep(ms);
         },
@@ -182,6 +202,7 @@ pub(super) fn read_manifest(
     // back; one the call moved has a stale handle, whose delete fails, and
     // one a failed call left here is freed (docs/ipc-design.md § Message
     // Format).
+    drop(first);
     delete_all(msg.caps());
     let reply = match reply
     {
@@ -409,11 +430,19 @@ fn refused(what: &str, failure: Failure) -> u64
 /// # Errors
 ///
 /// The code the launch answers, with whether the observer may be bound: a
-/// call that failed, as at its timeout, may have reached procmgr, which
-/// then posts the end, so it counts as bound; a refusal, or a failure
-/// before the call, does not.
+/// call that failed after it may have reached procmgr, as at its timeout or
+/// an interruption (`ipc::call_may_have_reached`), may have bound it, and
+/// procmgr then posts the end, so it counts as bound; procmgr's refusal, a
+/// call the kernel refused before delivering it, as on a launcher handle
+/// revoked meanwhile, and a call not made, past its deadline or for want of
+/// its cap, do not.
 fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Result<(), (u64, bool)>
 {
+    let left = walk::call_left();
+    if left.is_zero()
+    {
+        return Err((refused("the observer", Failure::Failed), false));
+    }
     let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
         .map_err(|_| (viewd_errors::OUT_OF_MEMORY, false))?;
     let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
@@ -421,9 +450,14 @@ fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Resul
         .cap(post)
         .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(walk::call_left())) };
+    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(left)) };
     delete_all(&[post]);
-    let reply = reply.map_err(|_| (refused("the observer", Failure::Failed), true))?;
+    let reply = reply.map_err(|err| {
+        (
+            refused("the observer", Failure::Failed),
+            ipc::call_may_have_reached(err),
+        )
+    })?;
     delete_all(reply.caps());
     match reply.label
     {

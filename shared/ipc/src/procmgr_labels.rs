@@ -2518,8 +2518,9 @@ pub fn launcher_rights_for(kind: Kind, rights: Rights) -> Option<Rights>
 /// request with `gate::REQUEST_REFUSED`.
 ///
 /// Replies `SUCCESS` once the space is held, and posts a stop
-/// ([`OBSERVE_CAUSE_REQUESTED`]) to the process's observers ([`OBSERVE`]);
-/// a process already stopped is answered `SUCCESS` with nothing posted.
+/// ([`OBSERVE_CAUSE_REQUESTED`]) to the process's observers that asked for
+/// stops and continues ([`OBSERVE`], [`OBSERVE_TRANSITIONS`]); a process
+/// already stopped is answered `SUCCESS` with nothing posted.
 /// Refusals: `INVALID_BADGE` when the handle names no live process, or the
 /// process ended during the stop; `SPACE_HELD` when a hold procmgr did not
 /// take holds the space; `OUT_OF_MEMORY` when procmgr's `CSpace` refused
@@ -2534,8 +2535,9 @@ pub const STOP: u64 = 41;
 /// [`JOB_RIGHT_CONTINUE`], or on a process handle.
 ///
 /// Replies `SUCCESS`, and posts a continue ([`OBSERVE_CAUSE_REQUESTED`]) to
-/// the process's observers; a process not stopped is answered `SUCCESS` with
-/// nothing posted; a release the kernel refuses, of a space whose teardown
+/// the process's observers that asked for stops and continues
+/// ([`OBSERVE_TRANSITIONS`]); a process not stopped is answered `SUCCESS`
+/// with nothing posted; a release the kernel refuses, of a space whose teardown
 /// began, commits as made. `INVALID_BADGE` when the handle names no live
 /// process; `OUT_OF_MEMORY` when procmgr's `CSpace` refused the copy of the
 /// space's cap the release names, the process staying stopped. Specified in
@@ -2543,17 +2545,21 @@ pub const STOP: u64 = 41;
 pub const CONTINUE: u64 = 42;
 
 /// Bind an observer of the process a handle names: `data[0]` is the
-/// observer's correlator and `cap[0]` the POST cap of an event queue. procmgr
-/// posts to the queue each stop and continue of the process and its end, one
+/// observer's correlator, `data[1]`, when sent, its flags
+/// ([`ObserveRequest`]), and `cap[0]` the POST cap of an event queue.
+/// procmgr posts to the queue the end of the process, and each stop and
+/// continue of it too when the flags carry [`OBSERVE_TRANSITIONS`], one
 /// [`ObserverEvent`] each with the correlator as its tag, and drops the
-/// observer once the end is posted. Sent on a launcher handle carrying
+/// observer once the end is posted: an observer bound without the flag is
+/// posted one entry in its life. Sent on a launcher handle carrying
 /// [`LAUNCHER_RIGHT_OBSERVE`], a job-control handle carrying
-/// [`JOB_RIGHT_OBSERVE`], or a process handle, with one data word and one
-/// capability; procmgr's request gate ([`HANDLE_TABLE`]) refuses any other
-/// request.
+/// [`JOB_RIGHT_OBSERVE`], or a process handle, with one or two data words
+/// and one capability; procmgr's request gate ([`HANDLE_TABLE`]) refuses any
+/// other request.
 ///
 /// Replies `SUCCESS`. Refusals: `INVALID_ARGUMENT` when `cap[0]` is no event
-/// queue cap carrying POST; `LIMIT` when the process has
+/// queue cap carrying POST, or the flags set a bit other than
+/// [`OBSERVE_TRANSITIONS`]; `LIMIT` when the process has
 /// `process_table::observers::OBSERVERS_MAX` observers already;
 /// `INVALID_BADGE` when the handle names no live process; `OUT_OF_MEMORY`
 /// when procmgr's heap or its `CSpace` refuses the observer. The cap of a
@@ -2568,8 +2574,9 @@ pub const OBSERVE: u64 = 44;
 /// § Stop and Capture Holds).
 ///
 /// Replies `SUCCESS`, and posts a stop ([`OBSERVE_CAUSE_SELF`]) to the
-/// sender's observers; a sender already stopped is answered `SUCCESS` with
-/// nothing posted. `INVALID_BADGE` when the badge names no live process;
+/// sender's observers that asked for stops and continues
+/// ([`OBSERVE_TRANSITIONS`]); a sender already stopped is answered `SUCCESS`
+/// with nothing posted. `INVALID_BADGE` when the badge names no live process;
 /// `SPACE_HELD` and `OUT_OF_MEMORY` as for [`STOP`]. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 46: `STOP_SELF`.
 pub const STOP_SELF: u64 = 46;
@@ -3719,6 +3726,57 @@ pub const OBSERVE_CAUSE_JOB_ENDED: u8 = 6;
 /// process itself ([`EXIT_AS`]), not seen by procmgr.
 pub const OBSERVE_STATED: u64 = 1 << 48;
 
+/// [`OBSERVE`] flag, bit 0 of `data[1]`: post the observer each stop and
+/// continue too. An observer bound without it is posted the end alone, one
+/// entry in its life, so a queue with an entry free for each such observer
+/// bound to it never refuses one.
+pub const OBSERVE_TRANSITIONS: u64 = 1;
+
+/// An [`OBSERVE`] request's data words: the observer's correlator, and
+/// whether it asks for the stops and continues ([`OBSERVE_TRANSITIONS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObserveRequest
+{
+    /// The tag word of every event posted to the observer.
+    pub correlator: u64,
+    /// Whether each stop and continue is posted beside the end.
+    pub transitions: bool,
+}
+
+impl ObserveRequest
+{
+    /// The request `req` carries: the correlator in `data[0]` and the flags
+    /// in `data[1]`, which a request of one word leaves 0, asking for the
+    /// end alone. `None` when the flags set a bit other than
+    /// [`OBSERVE_TRANSITIONS`], which procmgr refuses with
+    /// `INVALID_ARGUMENT`. The request gate admits one or two words
+    /// ([`HANDLE_TABLE`]).
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        let flags = req.word(1);
+        (flags & !OBSERVE_TRANSITIONS == 0).then_some(Self {
+            correlator: req.word(0),
+            transitions: flags == OBSERVE_TRANSITIONS,
+        })
+    }
+
+    /// The request's data words, as [`Self::decode`] reads them.
+    #[must_use]
+    pub fn words(&self) -> [u64; 2]
+    {
+        let flags = if self.transitions
+        {
+            OBSERVE_TRANSITIONS
+        }
+        else
+        {
+            0
+        };
+        [self.correlator, flags]
+    }
+}
+
 /// One event procmgr posts to an observer ([`OBSERVE`]): the payload word of
 /// the event-queue entry, whose tag is the observer's correlator. Bits 0..32
 /// hold the code, 32..40 the event, 40..48 the cause, bit 48 the
@@ -4050,9 +4108,9 @@ const fn handle_row(
 /// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
 /// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
 /// [`INTERRUPT`]'s [`INTERRUPT_WORDS`], [`EXIT_AS`]'s [`EXIT_AS_WORDS`],
-/// [`OBSERVE`]'s correlator with its queue, [`MINT_VIEW_INSTALLER`]'s root
-/// handle, [`INSTALL_VIEW`]'s round word with up to
-/// [`INSTALL_VIEW_MAX_WORDS`] and its child with up to every capability,
+/// [`OBSERVE`]'s correlator and its optional flags with its queue,
+/// [`MINT_VIEW_INSTALLER`]'s root handle, [`INSTALL_VIEW`]'s round word with
+/// up to [`INSTALL_VIEW_MAX_WORDS`] and its child with up to every capability,
 /// [`CONFIGURE_TREE`]'s round word and process handle, [`LIST_JOBS`]'s
 /// start word and the key it resumes after, [`DESTROY_JOB`]'s key,
 /// [`OPEN_INDEX`]'s [`OPEN_INDEX_MIN_WORDS`] to [`OPEN_INDEX_MAX_WORDS`] with
@@ -4132,7 +4190,7 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 36] = {
             HandleOp::Observe,
             OBSERVE,
             LAUNCHER_RIGHT_OBSERVE,
-            Count::exactly(1),
+            Count::between(1, 2),
             Count::exactly(1),
         ),
         launcher_row(
@@ -4163,7 +4221,7 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 36] = {
             OBSERVE,
             JOB_CONTROL_HANDLE,
             Need::Every(JOB_RIGHT_OBSERVE),
-            Count::exactly(1),
+            Count::between(1, 2),
             Count::exactly(1),
         ),
         handle_row(
@@ -4195,7 +4253,7 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 36] = {
             OBSERVE,
             PROCESS_HANDLE,
             Need::Nothing,
-            Count::exactly(1),
+            Count::between(1, 2),
             Count::exactly(1),
         ),
         handle_row(
@@ -5126,13 +5184,14 @@ mod tests
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
-        for (label, op, job, launcher, words, caps) in [
+        // Each label's words, from the fewest to the most, and its caps.
+        for (label, op, job, launcher, (words, most), caps) in [
             (
                 STOP,
                 HandleOp::Stop,
                 JOB_RIGHT_STOP,
                 LAUNCHER_RIGHT_STOP,
-                0,
+                (0, 0),
                 0,
             ),
             (
@@ -5140,7 +5199,7 @@ mod tests
                 HandleOp::Continue,
                 JOB_RIGHT_CONTINUE,
                 LAUNCHER_RIGHT_CONTINUE,
-                0,
+                (0, 0),
                 0,
             ),
             (
@@ -5148,7 +5207,7 @@ mod tests
                 HandleOp::Observe,
                 JOB_RIGHT_OBSERVE,
                 LAUNCHER_RIGHT_OBSERVE,
-                1,
+                (1, 2),
                 1,
             ),
         ]
@@ -5160,8 +5219,9 @@ mod tests
             ]
             {
                 assert_eq!(decide(&request(label, sender, words, caps)), Ok(op));
+                assert_eq!(decide(&request(label, sender, most, caps)), Ok(op));
                 assert_eq!(
-                    decide(&request(label, sender, words + 1, caps)),
+                    decide(&request(label, sender, most + 1, caps)),
                     Err(Refusal::WordCount)
                 );
                 assert_eq!(
@@ -5942,6 +6002,39 @@ mod tests
             Some(LAUNCHER_RIGHT_QUERY)
         );
         assert_eq!(launcher_rights_for(PROCESS_HANDLE, Rights::NONE), None);
+    }
+
+    // Defect caught: an `OBSERVE` of one word read as asking for the stops and
+    // continues, so a queue sized for its observers' ends has an end dropped
+    // behind them; or a flags word with an undefined bit admitted.
+    #[test]
+    fn an_observe_request_asks_for_the_end_alone_unless_it_sets_transitions()
+    {
+        use procmgr_labels::{OBSERVE, OBSERVE_TRANSITIONS, ObserveRequest};
+        let one_word = IpcMessage::builder(OBSERVE).word(0, 0x77).build();
+        assert_eq!(
+            ObserveRequest::decode(&one_word),
+            Some(ObserveRequest {
+                correlator: 0x77,
+                transitions: false
+            })
+        );
+        for transitions in [false, true]
+        {
+            let asked = ObserveRequest {
+                correlator: u64::MAX,
+                transitions,
+            };
+            let msg = IpcMessage::builder(OBSERVE)
+                .words(0, &asked.words())
+                .build();
+            assert_eq!(ObserveRequest::decode(&msg), Some(asked));
+        }
+        for flags in [2, OBSERVE_TRANSITIONS | 2, 1 << 63]
+        {
+            let msg = IpcMessage::builder(OBSERVE).words(0, &[1, flags]).build();
+            assert_eq!(ObserveRequest::decode(&msg), None, "flags {flags:#x}");
+        }
     }
 
     // Defect caught: an observer event's fields packed at other bits than a

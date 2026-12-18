@@ -561,10 +561,12 @@ process as a concept below the language runtimes
   `CONFIGURE_TREE` marks the job root, and returns it in the reply to the commit that sets the
   mark, to the marker alone; no other request mints one. sessiond uses it for its stop candidates
   ([session-supervision.md](session-supervision.md) § Stop Sources).
-- **Observation.** `OBSERVE` binds an observer, an event queue, to which procmgr posts every end of
+- **Observation.** `OBSERVE` binds an observer, an event queue, to which procmgr posts the end of
   what the handle names (an exit or a fault, a destroy, an interrupt's destroy, an end the process
-  stated) with its cause and code, and each stop and continue with its cause; a process takes a
-  bounded number of observers.
+  stated, the end of a job) with its cause and code, once, and each stop and continue with its cause
+  only when the observer asks for them; a process takes a bounded number of observers. An observer
+  that does not ask is posted one entry in its life, so a queue with an entry free for each such
+  observer never drops an end.
 - **Interrupt.** `INTERRUPT(code, default)` delivers an opaque code to the process's main thread as
   an upcall at any instruction. When the main thread cannot take it (no upcall class bound to it, or
   the thread not started or exited), procmgr applies the caller's default: destroy, stop, or none.
@@ -612,9 +614,9 @@ While no transition of the process is in flight:
 3. A capture is refused `SPACE_HELD` only by another capture. A capture of a stopped process rides
    the stop's hold and leaves it held at its end.
 4. `CONTINUE` never ends a capture's hold, and a capture's end never ends a stop's hold.
-5. A stop during a capture takes no hold of its own: it is recorded and posted to the observers at
-   once, and the capture's end leaves the space held, so the process sees the stop begin when the
-   capture ends.
+5. A stop during a capture takes no hold of its own: it is recorded and posted at once to the
+   observers that asked for stops and continues, and the capture's end leaves the space held, so the
+   process sees the stop begin when the capture ends.
 
 Each event is planned from the state, makes its kernel call, if any, and then commits its new
 state:
@@ -651,9 +653,10 @@ kernel refuses, of a space whose teardown began or that no hold holds, commits a
 An end takes no transition: the teardown removes the process's entry and the space ends, held or
 not. A transition in flight across an end finds the entry gone at its commit, releases a hold its
 call took, and answers `INVALID_BADGE`. procmgr posts a stop or a continue to the process's
-observers at its commit, under the process table's lock, so each observer receives them in the
-order of the transitions. The end takes the observers out of the entry in the same critical section
-that ends it, and posts the end to them after, so no stop or continue follows the end.
+observers that asked for them at its commit, under the process table's lock, so each such observer
+receives them in the order of the transitions. The end takes the observers out of the entry in the
+same critical section that ends it, and posts the end to them after, so no stop or continue follows
+the end.
 
 `STOP_SELF` arrives while its sender is parked in its call. procmgr holds the sender's space, then
 replies; the kernel deposits the reply in the parked thread, which returns only after a release.

@@ -13,8 +13,9 @@ that exports it.
 sessiond creates one view service for each session, in the session's services node and before the
 session's leader, with the session's vfsd root as its namespace root
 ([Session Supervision](../../docs/session-supervision.md) § A session's services). It serves four
-endpoints, apart, which sessiond makes for it and whose originals sessiond keeps, so the session's
-end revokes every capability minted on them
+endpoints, apart, which sessiond makes for it and whose originals sessiond keeps, and a fifth, the
+jobs endpoint, which it creates beneath its copy of the request endpoint, so the session's end
+revokes every capability minted on them
 ([Session Supervision](../../docs/session-supervision.md) § Per-session endpoints):
 
 - **The request endpoint.** sessiond's `INIT` names the session's sets, the profile's view flags,
@@ -31,7 +32,10 @@ end revokes every capability minted on them
   resolves only within the view the badge names, answered with the view service's own trees of
   the apps
   ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`),
-  and a job badge composes and installs the launch view of a child `CREATE_FROM_APP` made
+  and a job badge (the leader's, minted on this endpoint, whose main thread serves sessiond and the
+  leader alone; each launch view's, minted on the jobs endpoint the view service creates at `INIT`
+  beneath its copy of this endpoint, served by its own threads) composes and installs the launch
+  view of a child `CREATE_FROM_APP` made
   (`LAUNCH_VIEW`), or installs its own launch view on a same-app child of its holder
   (`INHERIT_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
   a launch naming a path beyond its job's ceiling is referred to the leader instead, which reads
@@ -53,8 +57,8 @@ end revokes every capability minted on them
   object's trailer, with the nodes and pages an open needs charged to its client
   ([docs/apps.md](docs/apps.md)).
 
-Every request on the request and namespace endpoints passes the request gate on one table,
-`ipc::viewd_labels::TABLE`; a request whose operation the other endpoint serves is refused as of
+Every request on the request, jobs and namespace endpoints passes the request gate on one table,
+`ipc::viewd_labels::TABLE`; a request whose operation the endpoint does not serve is refused as of
 the wrong kind. Every request on the tmpfs and apps endpoints passes the request gate on the
 fs-driver protocol's table, `namespace_protocol::driver::TABLE`.
 
@@ -110,7 +114,7 @@ viewd/
 │   │   │                  # REFERRALS, TICKET, INHERIT_VIEW, the ends
 │   │   ├── mod.rs         # Launches, the badges, the launch, the referrals, the event drain
 │   │   └── calls.rs       # QUERY_IDENTITY, the manifest's READ_APP_FILE, INSTALL_VIEW, OBSERVE
-│   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace threads
+│   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace/jobs threads
 │   ├── machine.rs         # The machine set read through the statement's verified-index handle
 │   ├── resolve.rs         # RESOLVE_COMMAND, RESOLVE_APP: the seal read and checked, the reply
 │   ├── sets.rs            # The sets read through procmgr's verified read, the notices logged
@@ -140,7 +144,7 @@ viewd/
 
 | Name | Cap |
 |---|---|
-| `viewd.request` | The request endpoint's RECV, SEND and GRANT, from sessiond's named rounds: the job badges are minted on it |
+| `viewd.request` | The request endpoint's RECV, SEND and GRANT, from sessiond's named rounds: the leader's job badges are minted on it |
 | `viewd.namespace` | The namespace endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.tmpfs` | The tmpfs endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.apps` | The apps endpoint, received on and minted from, from sessiond's named rounds |

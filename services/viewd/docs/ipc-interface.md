@@ -1,12 +1,11 @@
 # viewd IPC Interface
 
-IPC interface specification for the view service: its four endpoints, sessiond's `INIT` and
-`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, on the leader's resolver or a
-job badge, the leader's `JOB_BADGE`,
-`REFERRALS` and `VOLUME_PLACER`, a job badge's `LAUNCH_VIEW` and `TICKET`, a volume placer's
-`ADD_VOLUME`, the namespace labels its node caps serve, and
-the fs-driver labels of its tmpfs and apps endpoints. The label values, the request decoders and the
-gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
+IPC interface specification for the view service: its five endpoints, sessiond's `INIT` and
+`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, on the leader's resolver or a job
+badge, the leader's `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, a job badge's `LAUNCH_VIEW`,
+`INHERIT_VIEW` and `TICKET`, a volume placer's `ADD_VOLUME`, the namespace labels its node caps
+serve, and the fs-driver labels of its tmpfs and apps endpoints. The label values, the request
+decoders and the gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
 `shared/ipc/src/viewd_errors.rs`.
 
 ---
@@ -17,13 +16,20 @@ sessiond creates the four endpoints for each session's view service, keeps their
 the session's life, and serves the view service a cap on each in its named rounds:
 
 - **The request endpoint**, `viewd.request`, whose one receiver is the view service's main
-  thread; the view service holds RECV, SEND and GRANT on it, and mints its job badges on it.
+  thread, which serves sessiond and the leader alone; the view service holds RECV, SEND and GRANT
+  on it, and mints the leader's job badges on it.
   sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT` and `ADOPT_LEADER`; the
   leader holds one with Grant, badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`),
   its `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE`, `REFERRALS` and
   `VOLUME_PLACER`, and sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3)
   serves `LAUNCH_VIEW`, `TICKET`, `INHERIT_VIEW`, and `RESOLVE_COMMAND` and `RESOLVE_APP` within
   the view it names, and a volume placer (kind 4, `VOLUME_PLACER_BADGE`) `ADD_VOLUME` alone.
+- **The jobs endpoint**, which the view service creates at `INIT` beneath its copy of the request
+  endpoint and sessiond never holds, so sessiond's revoke of the request endpoint's original at the
+  session's end frees it and every badge minted on it; on it `JOB_THREADS` (3) threads receive and
+  every launch view's job badge (kind 3) is minted. It serves `LAUNCH_VIEW`, `INHERIT_VIEW`,
+  `TICKET`, `RESOLVE_COMMAND` and `RESOLVE_APP`; any other operation sent on it is refused
+  `WrongKind` ([view.md](view.md) § Threads, [launch.md](launch.md) § Jobs and badges).
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -34,18 +40,17 @@ the session's life, and serves the view service a cap on each in its named round
   session caps of the view's app trees, `/apps/<identifier>`, and on which its apps thread
   receives ([apps.md](apps.md)).
 
-The request and namespace endpoints check each request against one table, `viewd_labels::TABLE`,
-before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in
-`data[0]`. The table's node rows serve kind 0, `INIT`'s and `ADOPT_LEADER`'s kind 1,
-`RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s, `REFERRALS`' and `VOLUME_PLACER`'s kind 2,
+The request, jobs and namespace endpoints check each request against one table,
+`viewd_labels::TABLE`, before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the
+refusal's code in `data[0]`. The table's node rows serve kind 0, `INIT`'s and `ADOPT_LEADER`'s kind
+1, `RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s, `REFERRALS`' and `VOLUME_PLACER`'s kind 2,
 `LAUNCH_VIEW`'s, `TICKET`'s and `INHERIT_VIEW`'s kind 3, a second row of each of `RESOLVE_COMMAND`
 and `RESOLVE_APP` kind 3, and `ADD_VOLUME`'s kind 4, so a request on a badge of the wrong kind is
-refused `WrongKind` by the gate, and a `JOB_BADGE`, a `REFERRALS` or a `VOLUME_PLACER` on a
-resolver without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW`, a `TICKET`, an `INHERIT_VIEW`, a
-`RESOLVE_COMMAND` or a `RESOLVE_APP` on a job badge without `JOB_RIGHT_LAUNCH`, or an
-`ADD_VOLUME` on a kind-4 badge
+refused `WrongKind` by the gate, and a `JOB_BADGE`, a `REFERRALS` or a `VOLUME_PLACER` on a resolver
+without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW`, a `TICKET`, an `INHERIT_VIEW`, a `RESOLVE_COMMAND`
+or a `RESOLVE_APP` on a job badge without `JOB_RIGHT_LAUNCH`, or an `ADD_VOLUME` on a kind-4 badge
 without `VOLUME_RIGHT_ADD`, is refused `MissingRights`. A request the gate admits on the endpoint
-that does not serve its operation (`ViewOp::endpoint`), such as a namespace label sent on the
+that does not serve its operation (`ViewOp::served_on`), such as a namespace label sent on the
 request endpoint by the endpoint's unbadged original, is refused `WrongKind` the same way.
 
 | Row | Kind | Data words | Caps |
@@ -295,9 +300,9 @@ down the job; and the app's own storage its entry declares, which a path may nam
 child's own. It walks the working directory, when the launch names one, in the child's composed
 view. It installs the view on the child through the view installer sessiond handed it
 (`INSTALL_VIEW`): the launch view's root, the app's tree as the bundle, the working directory, and a
-job badge naming the new view, without `JOB_RIGHT_LEADER`, as the granted entry `viewd.job`; and it
-observes the child, or for a job's first process its job, so the view, and at the job's end its
-badges, are freed.
+job badge naming the new view, minted on the jobs endpoint and without `JOB_RIGHT_LEADER`, as the
+granted entry `viewd.job`; and it observes the child, or for a job's first process its job, so the
+view, and at the job's end its badges, are freed.
 
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
 
@@ -323,7 +328,7 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `NOT_ASKED` | No ask of the launched entry covers a path the launch names |
 | `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
-| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
+| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, holds `EVENTS` (256) observers whose end it has not received, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256), or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
@@ -507,7 +512,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `STALE_JOB` | The badge's job or launch view has ended |
 | `NOT_ADMITTED` | As for `LAUNCH_VIEW`, for the launcher handle |
 | `CWD_ABSENT` | The view does not hold the working directory |
-| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes |
+| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes or holds `EVENTS` (256) observers whose end it has not received, or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |

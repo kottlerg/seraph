@@ -6,25 +6,25 @@
 //! IPC labels for the view service (`viewd`), the per-session namespace
 //! server (`services/viewd/README.md`).
 //!
-//! The view service serves four endpoints, apart: the namespace endpoint, on
+//! The view service serves five endpoints, apart: the namespace endpoint, on
 //! which every node cap of the session's view outside its in-memory and app
-//! trees is minted, the request
-//! endpoint, on which sessiond initialises the view ([`INIT`]) and a launcher
-//! resolves a command name ([`RESOLVE_COMMAND`]), the tmpfs endpoint, on
-//! which a tmpfs thread serves the fs-driver protocol for the session's
-//! in-memory trees, and the apps endpoint ([`APPS_NAME`]), on which a thread
-//! serves the view's app trees read-only. Every request on the first two is
-//! checked against one request-gate table, [`TABLE`] (`crate::gate`), before
-//! a handler sees it, and an admitted request of the other endpoint's
-//! operations is refused there too ([`ViewOp::endpoint`]). Its badges are in
-//! the kind and rights layout (`crate::badge`): a node cap, which
-//! `namespace_protocol` mints with its node and rights in the low 48 bits, is
-//! of kind 0 ([`NODE`]), and a request-endpoint SEND of its holder's kind
-//! ([`SESSIOND`], [`RESOLVER`]). So a namespace request sent on the request
-//! endpoint, and a request-endpoint label sent on a node cap, is refused
-//! `crate::gate::Refusal::WrongKind`. The labels carry no version: the gate
-//! refuses a request of another shape (`shared/ipc/README.md` § Wire
-//! Stability).
+//! trees is minted, the request endpoint, on which sessiond initialises the
+//! view ([`INIT`]) and a launcher resolves a command name
+//! ([`RESOLVE_COMMAND`]), the jobs endpoint, on which every launch view's job
+//! badge is minted and served, the tmpfs endpoint, on which a tmpfs thread
+//! serves the fs-driver protocol for the session's in-memory trees, and the
+//! apps endpoint ([`APPS_NAME`]), on which a thread serves the view's app trees
+//! read-only. Every request on the first three is checked against one
+//! request-gate table, [`TABLE`] (`crate::gate`), before a handler sees it, and
+//! an admitted request of an operation its endpoint does not serve is refused
+//! there too ([`ViewOp::served_on`]). Its badges are in the kind and rights
+//! layout (`crate::badge`): a node cap, which `namespace_protocol` mints with
+//! its node and rights in the low 48 bits, is of kind 0 ([`NODE`]), and a
+//! request-endpoint SEND of its holder's kind ([`SESSIOND`], [`RESOLVER`]). So
+//! a namespace request sent on the request endpoint, and a request-endpoint
+//! label sent on a node cap, is refused `crate::gate::Refusal::WrongKind`. The
+//! labels carry no version: the gate refuses a request of another shape
+//! (`shared/ipc/README.md` § Wire Stability).
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -49,8 +49,9 @@ pub const SESSIOND: Kind = Kind::new::<1>();
 /// The kind of a launcher's SEND on the request endpoint, which
 /// [`RESOLVE_COMMAND`] needs.
 pub const RESOLVER: Kind = Kind::new::<2>();
-/// The kind of a job badge, a SEND on the request endpoint the view service
-/// mints for one job ([`JOB_BADGE`]), which [`LAUNCH_VIEW`] needs.
+/// The kind of a job badge, a SEND the view service mints for one job
+/// ([`JOB_BADGE`]) on the request endpoint, or for a launch view on its jobs
+/// endpoint, which [`LAUNCH_VIEW`] needs.
 pub const JOB: Kind = Kind::new::<3>();
 /// The kind of a volume placer, a SEND on the request endpoint the view
 /// service mints for the leader ([`VOLUME_PLACER`]), which [`ADD_VOLUME`]
@@ -232,7 +233,8 @@ pub const JOB_BADGE: u64 = 4;
 /// some lie beyond the job's ceiling: the launch is referred to the leader
 /// ([`REFERRALS`]), the view is not installed, and [`TICKET`] reads the
 /// referral's end; `REFERRALS_FULL` for such a launch while its job holds
-/// the most tickets, `LIMIT` past the launch views the view service holds,
+/// the most tickets, `LIMIT` past the launch views the view service holds
+/// or the observers of ends it awaits,
 /// `INSTALL_REFUSED` when procmgr refuses the install or the observer,
 /// `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
@@ -346,7 +348,8 @@ pub const ADD_VOLUME: u64 = 10;
 /// ended, `NOT_ADMITTED` for a launcher handle procmgr does not confirm as
 /// for [`LAUNCH_VIEW`], `CWD_REFUSED` for a working directory under `/self`
 /// and `CWD_ABSENT` as for [`LAUNCH_VIEW`], `LIMIT` past the processes the view
-/// service observes, `INSTALL_REFUSED`, `IO_ERROR` and `OUT_OF_MEMORY`.
+/// service observes or the observers of ends it awaits, `INSTALL_REFUSED`,
+/// `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `INHERIT_VIEW`.
 pub const INHERIT_VIEW: u64 = 11;
 
@@ -525,8 +528,13 @@ pub enum Endpoint
 {
     /// The namespace endpoint: the node caps of the view.
     Namespace,
-    /// The request endpoint: sessiond's and the launchers' SENDs.
+    /// The request endpoint: sessiond's SEND, the resolvers and the leader's
+    /// job badges.
     Request,
+    /// The jobs endpoint: the launch views' job badges, which the view
+    /// service mints on an endpoint of its own so that no job's request
+    /// reaches the request endpoint's thread.
+    Jobs,
 }
 
 /// The view service's operations, one per row of [`TABLE`].
@@ -571,27 +579,32 @@ pub enum ViewOp
 
 impl ViewOp
 {
-    /// The endpoint the operation is served on: a request admitted on the
-    /// other is refused as of the wrong kind.
+    /// Whether the operation is served on `endpoint`: a request admitted on
+    /// an endpoint that does not serve it is refused as of the wrong kind.
+    /// A job badge's operations are served on the request endpoint, the
+    /// leader's, and on the jobs endpoint, a launch view's.
     #[must_use]
-    pub const fn endpoint(self) -> Endpoint
+    pub const fn served_on(self, endpoint: Endpoint) -> bool
     {
         match self
         {
-            Self::Lookup | Self::Stat | Self::Readdir | Self::Forward => Endpoint::Namespace,
+            Self::Lookup | Self::Stat | Self::Readdir | Self::Forward =>
+            {
+                matches!(endpoint, Endpoint::Namespace)
+            }
             Self::Init
             | Self::Resolve
             | Self::ResolveApp
             | Self::JobBadge
-            | Self::LaunchView
             | Self::AdoptLeader
             | Self::Referrals
-            | Self::Ticket
             | Self::VolumePlacer
-            | Self::AddVolume
+            | Self::AddVolume => matches!(endpoint, Endpoint::Request),
+            Self::LaunchView
+            | Self::Ticket
             | Self::InheritView
             | Self::ResolveInJob
-            | Self::ResolveAppInJob => Endpoint::Request,
+            | Self::ResolveAppInJob => matches!(endpoint, Endpoint::Request | Endpoint::Jobs),
         }
     }
 }
@@ -2294,11 +2307,21 @@ mod tests
         assert_eq!(admit(&inherit, RESOLVER_BADGE), Err(Refusal::WrongKind));
         for op in ROWS.map(|row| row.op)
         {
-            let on_request = !matches!(
+            let walk = matches!(
                 op,
                 ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward
             );
-            assert_eq!(op.endpoint() == Endpoint::Request, on_request, "{op:?}");
+            let job = matches!(
+                op,
+                ViewOp::LaunchView
+                    | ViewOp::InheritView
+                    | ViewOp::Ticket
+                    | ViewOp::ResolveInJob
+                    | ViewOp::ResolveAppInJob
+            );
+            assert_eq!(op.served_on(Endpoint::Namespace), walk, "{op:?}");
+            assert_eq!(op.served_on(Endpoint::Request), !walk, "{op:?}");
+            assert_eq!(op.served_on(Endpoint::Jobs), job, "{op:?}");
         }
     }
 

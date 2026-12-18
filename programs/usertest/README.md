@@ -207,11 +207,11 @@ as of the wrong kind. `ADD_VOLUME` of `media` succeeds: the session view's `/vol
 `media`, and `/volumes/media/placed` reads back; a second `ADD_VOLUME` of `media` is refused
 `ALREADY_PLACED`. Then the launches:
 
-- `test.seraph.asks.volume`, which asks `volume:media`, `/volumes/media` within a ceiling of it:
-  `/` lists `apps`, `volumes` and `self`, `/volumes` lists `media` alone, which lists `placed`
-  and takes a file.
-- `test.seraph.asks.none`, no path: `/` lists `apps` and `self`, and a lookup of `/volumes` and of
-  `/volumes/media` answers not found (`program-modes view`'s `notfound` check).
+- `test.seraph.asks.volume`, which asks `volume:media` and `volume:wedged`, `/volumes/media`
+  within a ceiling of it: `/` lists `apps`, `volumes`, `scratch` and `self`, `/volumes` lists
+  `media` alone, which lists `placed` and takes a file.
+- `test.seraph.asks.none`, no path: `/` lists `apps`, `scratch` and `self`, and a lookup of
+  `/volumes` and of `/volumes/media` answers not found (`program-modes view`'s `notfound` check).
 - `test.seraph.asks.namespace-read`, `/` within a ceiling of `/`: `/volumes` lists `media`,
   read-only.
 
@@ -220,6 +220,31 @@ On a job whose ceiling is `/temp`, `LAUNCH_VIEW` of `test.seraph.asks.volume` wi
 `test.seraph.asks.none` with `/volumes/media`, `NOT_ASKED`; of `test.seraph.asks.volume` with
 `/volumes/media`, beyond the ceiling, it answers `PENDING`, and `REFERRAL_NEXT` reads the ticket
 with the volume's bit read-write, index 0 as the session's first volume, which the leader refuses.
+
+`volume: a wedged server holds only its job's forwards` places an endpoint of usertest's own as the
+volume `wedged`, whose three receiver threads each take one forwarded call and hold it unanswered. A
+job of ceiling `/volumes/wedged` starts a child of `test.seraph.asks.volume` with that path, running
+`program-modes app`'s `wedged`, which has two calls on the volume in flight: a walk of
+`/volumes/wedged/a`, and a `LAUNCH_VIEW` of an entry of `test.seraph.nested` (which any caller may
+launch, and which asks `volume:wedged`) naming `/volumes/wedged` with the working directory
+`/volumes/wedged/b`. usertest answers the child's call once two receivers hold a call (within 3
+s). The child's further walk of the volume is answered `OutOfResources` and its further such
+`LAUNCH_VIEW` `LIMIT`, each within 5 s. While the forwards are still held, the leader walks `/temp`
+within 5 s and runs `launch: a nested launch` below in a job of its own, whose child's `LAUNCH_VIEW`
+a jobs thread serves beside the one the wedged walk holds. A child of `test.seraph.asks.volume`,
+the first process of a third job granted `/volumes/wedged`, then walks `/volumes/wedged/z`, which
+the third receiver holds, so the launch views' three forwards are all held, and the leader's
+`LAUNCH_VIEW` of a child of `test.seraph.asks.files` with `/files` its working directory answers
+`SUCCESS` within 5 s: the walk to it is the view service's own. Every check ends within the view
+service's 10 s wait on the first held forward, or the case fails. Then the receivers answer the held
+calls `NotFound`, the child finds its first walk not found and its first launch `CWD_ABSENT`, and
+it and the third job's child exit 0. The case reports the leader's three checks as lines of their
+own.
+
+`launch: the cost of a LAUNCH_VIEW` times 8 `LAUNCH_VIEW`s of the leader's, each of a child of
+`test.seraph.asks.none` created for it as the first process of a job of its own and destroyed
+unstarted, and logs their median and their longest, the figure `docs/limits.md` takes for the cost
+of a launch.
 
 The nested cases (`src/inherit.rs`) have a launch view's own process create children and ask the
 view service for their views, through the job badge in its granted table (`program-modes app`'s
@@ -246,7 +271,7 @@ the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of
   (`LAUNCH_VIEW`) on its job badge, and is refused `LEADER_ONLY`.
 - `launch: a nested launch`: a child of `test.seraph.asks.files`, launched with `/files`, creates
   the entry of `test.seraph.nested`, which any caller may launch, launches it on its job badge,
-  and the grandchild's `/` lists `apps` and `self`, with `/files` absent.
+  and the grandchild's `/` lists `apps`, `scratch` and `self`, with `/files` absent.
 - `scratch: a job's processes share its /scratch`: a child of `test.seraph.asks.none`, launched with
   no path, runs `program-modes app`'s `scratch`, naming `test.seraph.nested`'s entry. It writes
   `/scratch/shared` and `/scratch/d/keep` in its job's own `/scratch`, binds the socket `sock`
@@ -293,13 +318,14 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
   own app, `HOME` `/files`, no build-path variable, and `current_exe` its executable; spawned in the
   working directory `/apps/test.seraph.nested.files`, which its view holds, it starts there.
 - `test.seraph.asks.files`, `/files` and `/apps/test.seraph.nested`: it spawns
-  `/apps/test.seraph.nested/bin/nested`, whose view holds no `/files`, since the entry asks for
-  nothing, and whose `HOME` is `/scratch` and `CPATH` unset: the spawner's values were dropped at
-  the app boundary and the grandchild computed its own. A spawn of it in `/files`, which the
-  spawner holds and the grandchild's view does not, fails `NotFound` and starts nothing. Its own
-  program `/self/bundle/bin/files`, which inherits the spawner's `HOME` and `CPATH` as they are,
-  spawns the same entry, whose `HOME` is `/scratch` and `CPATH` unset: values a same-app parent
-  passed are dropped at the boundary as the runtime's own are.
+  `/apps/test.seraph.nested/bin/nested`, whose view holds no `/files`, since the entry asks only
+  `volume:wedged`, which the spawner does not hold, and whose `HOME` is `/scratch` and `CPATH`
+  unset: the spawner's values were dropped at the app boundary and the grandchild computed its own.
+  A spawn of it in `/files`, which the spawner holds and the grandchild's view does not, fails
+  `NotFound` and starts nothing. Its own program `/self/bundle/bin/files`, which inherits the
+  spawner's `HOME` and `CPATH` as they are, spawns the same entry, whose `HOME` is `/scratch` and
+  `CPATH` unset: values a same-app parent passed are dropped at the boundary as the runtime's own
+  are.
 - `test.seraph.asks.none`, `/apps/test.seraph.nested.files`: the spawn of that entry gets no
   `/files`, which the spawner does not hold.
 - `test.seraph.asks.commands`, `/commands` and `/runtime`: `XDG_RUNTIME_DIR` is `/runtime`. It

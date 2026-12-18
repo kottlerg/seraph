@@ -104,7 +104,8 @@ pub enum Posted
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome
 {
-    /// It took effect, posting the event, if any, to the observers.
+    /// It took effect, posting the event, if any, to the observers that asked
+    /// for stops and continues.
     Made(Option<Posted>),
     /// A capture against a capture, or a hold procmgr did not take, holds the
     /// space (`SPACE_HELD`); nothing changed.

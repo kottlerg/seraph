@@ -924,7 +924,7 @@ fn restore_entry(info: &process_abi::ProcessInfo, startup: StartupInfo) -> ! {
 
 /// The most capabilities the runtime keeps from its creator's named rounds;
 /// an entry past it, or under a name already kept, is deleted on arrival.
-const BOOTSTRAP_NAMES_MAX: usize = 32;
+pub(crate) const BOOTSTRAP_NAMES_MAX: usize = 32;
 
 /// The capabilities the creator's named rounds gave this process, each under
 /// its name (`ipc::bootstrap`, named rounds), taken by `_start` before
@@ -4354,6 +4354,28 @@ pub mod process {
         /// thread stop cancels is received again.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn bootstrap_caps(&mut self, slots: &[u64]) -> &mut Self;
+
+        /// Pass the child `cap` as its descriptor `number`, which it finds
+        /// under `fd.<number>` among its named caps
+        /// ([`super::bootstrap_cap`]) and opens at `/dev/fd/<number>` with
+        /// `std::fs` (runtime/ruststd/README.md § Descriptors). The cap's
+        /// ownership transfers to the `Command`: the next `spawn` moves it to
+        /// the child, and deletes it if it does not, as dropping the `Command`
+        /// does; a later call for the same `number` deletes the earlier cap,
+        /// and `0` passes nothing under it.
+        ///
+        /// `spawn` serves the descriptors to the child in named rounds once it
+        /// has started, and returns once the child has taken them, waiting as
+        /// [`Self::bootstrap_caps`] does. It refuses with `InvalidInput` a
+        /// number below 3, the stdio streams'; more than 32 descriptors, what a
+        /// child's named caps hold; descriptors beside bootstrap caps or a
+        /// restore; and descriptors for another app's entry or a command,
+        /// whose view is built from what its job holds and never from its
+        /// spawner's (docs/application-model.md § Principles). A file's child
+        /// and a program of the spawner's own app, which runs in the spawner's
+        /// view, take them.
+        #[stable(feature = "seraph_ext", since = "1.0.0")]
+        fn descriptor(&mut self, number: u32, cap: u64) -> &mut Self;
     }
 
     #[stable(feature = "seraph_ext", since = "1.0.0")]
@@ -4397,6 +4419,22 @@ pub mod process {
             self.as_inner_mut().set_bootstrap_caps(slots);
             self
         }
+
+        fn descriptor(&mut self, number: u32, cap: u64) -> &mut Command {
+            self.as_inner_mut().set_descriptor(number, cap);
+            self
+        }
+    }
+
+    /// The number this process's spawner gave itself when it started this
+    /// process (`ProcessInfo::parent_number`), as [`crate::process::id`] is
+    /// the number it gave this process: the spawner's own
+    /// `std::process::id()`. A name, which grants nothing; zero when the
+    /// creator numbered none, or numbered itself none.
+    #[must_use]
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    pub fn parent_id() -> u32 {
+        super::process_info().map_or(0, |info| info.parent_number)
     }
 
     /// Seraph-specific extensions to [`Child`].
@@ -4409,8 +4447,8 @@ pub mod process {
         /// app's entry or program (`/apps`, `/self/bundle`, `/commands`) it is
         /// the launcher handle, which starts, queries, pipes and destroys the
         /// child and nothing else (services/procmgr/docs/ipc-interface.md
-        /// § Label 39). [`Child::id`] returns only its slot index, which fits
-        /// upstream's `u32` and so cannot carry the generation.
+        /// § Label 39). [`Child::id`] is the child's number instead, which
+        /// names it and acts on nothing.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn process_handle(&self) -> u64;
 

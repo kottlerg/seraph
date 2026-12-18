@@ -40,6 +40,15 @@
 //!   named), and the spawn is `<outcome>`: `ok`, the child exits 0, or the
 //!   spawn's error kind, `notfound`, `denied`, `unsupported` or `invalid`,
 //!   with no child started.
+//! - `descriptor:<path>:<file>`: this process has a number, and it spawns
+//!   `<path>` twice with the arguments `view report:3`, passing a node cap
+//!   of `<file>` as descriptor 3 and its standard output piped: each child
+//!   reports the number `Child::id` names, this process's number as its
+//!   parent's, and the length and hash of `<file>`'s bytes, and the two
+//!   numbers differ.
+//! - `report:<n>`: write on `/dev/stdout` this process's number, its
+//!   parent's, and the length and hash of the bytes read at `/dev/fd/<n>`,
+//!   one line, for the `descriptor` check of its spawner.
 //!
 //! It runs every check, writes one line on stderr for each that fails, and
 //! exits 0 when all hold and with a code of its own when one does not.
@@ -170,6 +179,16 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         "unreadable" => unreadable(operand),
         "writable" => writable(operand),
         "readonly" => readonly(operand),
+        "descriptor" =>
+        {
+            let Some((path, file)) = operand.split_once(':')
+            else
+            {
+                return Err((EXIT_USAGE, "descriptor: no path and file".to_string()));
+            };
+            descriptor(path, file)
+        }
+        "report" => report(operand),
         _ => return Err((EXIT_USAGE, format!("no check {kind}"))),
     };
     held.map_err(|reason| (EXIT_CHECK, reason))
@@ -406,4 +425,93 @@ fn readonly(dir: &str) -> Result<(), String>
             Err(format!("{path} was made"))
         }
     }
+}
+
+/// The FNV-1a hash of `bytes`, which the `report` and `descriptor` checks
+/// compare a file's bytes by.
+fn fnv1a(bytes: &[u8]) -> u64
+{
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The line the `report` check writes: a process's number, its parent's,
+/// and the length and hash of the bytes it read.
+fn report_line(number: u32, parent: u32, bytes: &[u8]) -> String
+{
+    format!("{number} {parent} {} {:016x}\n", bytes.len(), fnv1a(bytes))
+}
+
+/// Check this process has a number, and that two children of `path` spawned
+/// with descriptor 3 naming `file` each report the number `Child::id`
+/// names, this process's number as their parent's, and `file`'s bytes read
+/// at `/dev/fd/3`, under two different numbers.
+fn descriptor(path: &str, file: &str) -> Result<(), String>
+{
+    use std::os::seraph::process::CommandExt;
+
+    let own = std::process::id();
+    if own == 0
+    {
+        return Err("this process has no number".to_string());
+    }
+    let bytes = std::fs::read(file).map_err(|e| format!("{file} not read: {e}"))?;
+    let mut numbers = Vec::new();
+    for _ in 0..2
+    {
+        let (node, _) =
+            std::os::seraph::namespace_lookup_file(std::os::seraph::root_dir_cap(), file)
+                .map_err(|e| format!("{file} not walked to: {e}"))?;
+        let child = std::process::Command::new(path)
+            .args(["view", "report:3"])
+            .descriptor(3, node)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{path} not spawned: {e}"))?;
+        let number = child.id();
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("{path} not waited for: {e}"))?;
+        if !output.status.success()
+        {
+            return Err(format!("{path} exited {}", output.status));
+        }
+        let want = report_line(number, own, &bytes);
+        if output.stdout != want.as_bytes()
+        {
+            return Err(format!(
+                "{path} reported {:?}, not {want:?}",
+                String::from_utf8_lossy(&output.stdout)
+            ));
+        }
+        if number == 0 || numbers.contains(&number)
+        {
+            return Err(format!("{path} was numbered {number}, after {numbers:?}"));
+        }
+        numbers.push(number);
+    }
+    Ok(())
+}
+
+/// Write the `report` line for the bytes read at `/dev/fd/<n>` on
+/// `/dev/stdout`.
+fn report(n: &str) -> Result<(), String>
+{
+    use std::io::Write;
+
+    let path = format!("/dev/fd/{n}");
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path} not read: {e}"))?;
+    let line = report_line(
+        std::process::id(),
+        std::os::seraph::process::parent_id(),
+        &bytes,
+    );
+    let mut stdout = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/stdout")
+        .map_err(|e| format!("/dev/stdout not opened: {e}"))?;
+    stdout
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("/dev/stdout not written: {e}"))
 }

@@ -25,12 +25,15 @@
 //!             CONFIGURE_PIPE, data=[direction, ring_capacity],
 //!             caps=[memory_handoff, data_sig_handoff, space_sig_handoff]).
 //!             Parent retains its own Pipe end (the originals).
-//!   * Start: ipc_call(process_handle, START_PROCESS, 0, &[]).
-//!   * Bootstrap (only with `CommandExt::bootstrap_caps`): the create
-//!             request carries a badged SEND on a spawn-own endpoint at
-//!             caps[1], the child's creator endpoint; after the start, spawn
-//!             serves the child's `ipc::bootstrap` rounds on it, then
-//!             deletes it.
+//!   * Start: ipc_call(process_handle, START_PROCESS, data=[number,
+//!             parent_number]): the child's number and the spawner's.
+//!   * Bootstrap (only with `CommandExt::bootstrap_caps` or
+//!             `CommandExt::descriptor`): the create request carries a badged
+//!             SEND on a spawn-own endpoint after the target's caps, the
+//!             child's creator endpoint, flagged `CREATE_CREATOR_NAMED` for
+//!             descriptors; after the start, spawn serves the child's
+//!             `ipc::bootstrap` rounds on it, positional or named `fd.<n>`,
+//!             then deletes it.
 //!   * Wait: syscall::event_recv(event_queue_cap) — blocks until procmgr
 //!           posts the child's end to the death relay, once, after its
 //!           teardown of the child: the one exit reason procmgr gives the
@@ -54,11 +57,11 @@
 //!     `ChildStdin` / `ChildStdout` / `ChildStderr`.
 //!
 //! Identity:
-//!   * `Process::id()` returns the slot index of the process-handle cap in
-//!     the caller's CSpace, unique only within that CSpace and only while
-//!     the handle is held; `std::os::seraph::process::ChildExt::process_handle`
-//!     returns the full handle, generation included. Not a POSIX pid —
-//!     processes in Seraph are identified by capability, not pid.
+//!   * `Process::id()` returns the number the spawner gave the child at its
+//!     start, from 1, never given twice in the spawner's life, which the
+//!     child's `process::id` reads; a name the spawner keeps for its child,
+//!     which grants nothing. `std::os::seraph::process::ChildExt::process_handle`
+//!     returns the capability that acts on the child.
 //!
 //! Argv/env:
 //!   * `Command::arg(...)` accumulates into `self.args`; `Command::env_mut()`
@@ -80,7 +83,7 @@ use crate::num::NonZero;
 use crate::path::Path;
 use crate::process::StdioPipes;
 use crate::sync::Arc;
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sys::fs::File;
 use crate::thread::JoinHandle;
 use super::CommandEnvs;
@@ -196,6 +199,10 @@ pub struct Command {
     /// for an absent slot. Set via `CommandExt::bootstrap_caps`; empty (the
     /// default) gives the child no creator endpoint.
     bootstrap: BootstrapCaps,
+    /// Descriptors the child finds beyond its stdio streams, each under
+    /// `fd.<number>` among its named caps. Set via `CommandExt::descriptor`;
+    /// empty (the default) passes none.
+    descriptors: Descriptors,
     /// Counted while `namespace_cap` or `cwd_dir_cap` holds a cap this
     /// `Command` owns, which a quiesce point refuses
     /// (docs/checkpoint-restore.md § Quiesce point); a spawn ends it once it
@@ -221,6 +228,7 @@ impl Command {
             priority: 0,
             sched_max: 0,
             bootstrap: BootstrapCaps::new(Vec::new()),
+            descriptors: Descriptors::new(),
             overrides_held: None,
         }
     }
@@ -282,6 +290,13 @@ impl Command {
     /// `CommandExt::bootstrap_caps`; the caps of an earlier call are deleted.
     pub fn set_bootstrap_caps(&mut self, slots: &[u64]) {
         self.bootstrap = BootstrapCaps::new(slots.to_vec());
+    }
+
+    /// Pass the child `cap` as its descriptor `number`, or pass none under
+    /// it for `0`. Called by `CommandExt::descriptor`; the cap an earlier
+    /// call passed under `number` is deleted.
+    pub fn set_descriptor(&mut self, number: u32, cap: u64) {
+        self.descriptors.set(number, cap);
     }
 
     pub fn arg(&mut self, arg: &OsStr) {
@@ -617,6 +632,8 @@ impl Command {
         // The bootstrap caps leave the `Command` here, so every return below
         // deletes those no round moved to the child, as the guard's drop does.
         let mut bootstrap = core::mem::replace(&mut self.bootstrap, BootstrapCaps::new(Vec::new()));
+        // So do the descriptors.
+        let mut descriptors = core::mem::replace(&mut self.descriptors, Descriptors::new());
         // So does the restore: one spawn restores the checkpoint, and the
         // borrowed handle is not used again past it.
         let restore = core::mem::take(&mut self.restore);
@@ -663,6 +680,7 @@ impl Command {
                  pin or restore",
             ));
         }
+        descriptors.check(&target, !bootstrap.0.is_empty(), restore != 0)?;
         let app_cwd = match view {
             Some(_) => self.app_working_dir(own)?,
             None => None,
@@ -745,6 +763,11 @@ impl Command {
             None
         };
 
+        // The child's number, and this process's own, which the start gives
+        // the child; a spawner whose numbers are spent spawns no more.
+        let number = take_number()?;
+        let parent_number = crate::os::seraph::process_info().map_or(0, |info| info.number);
+
         // Create the per-child death `EventQueue` BEFORE issuing the create
         // so a POST-only copy can ride along as the
         // death-relay cap. procmgr holds the relay from the create on, before
@@ -773,12 +796,13 @@ impl Command {
             }
         };
 
-        // The creator endpoint of a child given bootstrap caps: its badged
-        // SEND rides after the target's caps, and procmgr installs a copy as
-        // the child's `creator_endpoint_cap`. A child given none gets no
-        // creator endpoint. Dropped at the end of `spawn`, which deletes the
-        // endpoint once its rounds are served.
-        let creator = if bootstrap.0.is_empty() {
+        // The creator endpoint of a child given bootstrap caps or descriptors:
+        // its badged SEND rides after the target's caps, and procmgr installs
+        // a copy as the child's `creator_endpoint_cap`, serving named rounds
+        // for descriptors (`CREATE_CREATOR_NAMED`). A child given neither gets
+        // no creator endpoint. Dropped at the end of `spawn`, which deletes
+        // the endpoint once its rounds are served.
+        let creator = if bootstrap.0.is_empty() && descriptors.is_empty() {
             None
         } else {
             match CreatorEndpoint::new() {
@@ -810,12 +834,14 @@ impl Command {
 
         // Caps: the target's (the file's cap, or the app's directory and an
         // interpreted entry's interpreter's), then the creator endpoint, present
-        // only for a child given bootstrap caps; then the argv/env cap (flagged
+        // only for a child given bootstrap caps or descriptors; then the
+        // argv/env cap (flagged
         // by `CREATE_ARGV_ENV`) or a restore's object handle (flagged by
         // `CREATE_RESTORE`), and the death relay (flagged by
         // `CREATE_DEATH_RELAY`), last.
         let flags = if self.pinned { procmgr_labels::CREATE_PINNED } else { 0 }
             | if self.private_image { procmgr_labels::CREATE_PRIVATE_IMAGE } else { 0 }
+            | if descriptors.is_empty() { 0 } else { procmgr_labels::CREATE_CREATOR_NAMED }
             | procmgr_labels::CREATE_DEATH_RELAY
             | procmgr_labels::create_sched_bits(self.priority, self.sched_max);
         let (mut msg, create_what) = match target.request(
@@ -1072,8 +1098,11 @@ impl Command {
             return Err(e);
         }
 
-        // Kick the child off.
-        let start_msg = ipc::IpcMessage::new(procmgr_labels::START_PROCESS);
+        // Kick the child off, giving it its number and this process's.
+        let start_msg = ipc::IpcMessage::builder(procmgr_labels::START_PROCESS)
+            .word(0, u64::from(number))
+            .word(1, u64::from(parent_number))
+            .build();
         // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
         let start_result = unsafe { deadline_call(process_handle, &start_msg, ipc_ptr) };
         let start_error = match &start_result {
@@ -1081,12 +1110,16 @@ impl Command {
             Ok(reply) => Some(map_procmgr_error(reply.label)),
             Err(e) => Some(call_failed(*e, "START_PROCESS syscall failed")),
         };
-        // A started child given bootstrap caps takes them before `spawn`
-        // returns; a child that dies first, or a call deadline that passes
-        // first, fails the spawn as a failed start does.
+        // A started child given bootstrap caps or descriptors takes them
+        // before `spawn` returns; a child that dies first, or a call deadline
+        // that passes first, fails the spawn as a failed start does.
+        let death = || child_death(thread_cap, death_eq, bridge.as_ref());
         let start_error = match (start_error, &creator) {
+            (None, Some(creator)) if descriptors.is_empty() => {
+                serve_bootstrap(creator.endpoint, ipc_ptr, &mut bootstrap, death).err()
+            }
             (None, Some(creator)) => {
-                serve_bootstrap(creator.endpoint, thread_cap, ipc_ptr, &mut bootstrap).err()
+                serve_descriptors(creator.endpoint, ipc_ptr, &mut descriptors, death).err()
             }
             (start_error, _) => start_error,
         };
@@ -1120,6 +1153,7 @@ impl Command {
         Ok((
             Process {
                 process_handle,
+                number,
                 thread_cap,
                 death_eq,
                 bridge,
@@ -1192,6 +1226,116 @@ impl Drop for BootstrapCaps {
     }
 }
 
+/// Descriptors a `Command` passes its child beyond its stdio streams
+/// (`CommandExt::descriptor`): each number with the cap the child finds
+/// under `fd.<number>` among its named caps, `0` once a round has moved it
+/// to the child. Dropping it deletes every cap still held, as
+/// [`BootstrapCaps`] does, and a value that holds one is counted for a
+/// quiesce point to refuse.
+struct Descriptors(Vec<(u32, u64)>, Option<crate::os::seraph::checkpoint::Held<{ crate::os::seraph::checkpoint::CAP }>>);
+
+impl Descriptors {
+    fn new() -> Self {
+        Descriptors(Vec::new(), None)
+    }
+
+    /// Pass `cap` under `number`, deleting the cap passed under it before;
+    /// `0` passes none under it.
+    fn set(&mut self, number: u32, cap: u64) {
+        if let Some(at) = self.0.iter().position(|&(n, _)| n == number) {
+            let (_, old) = self.0.remove(at);
+            let _ = syscall::cap_delete(old);
+        }
+        if cap != 0 {
+            self.0.push((number, cap));
+        }
+        let held = !self.0.is_empty();
+        if held != self.1.is_some() {
+            self.1 = held.then(crate::os::seraph::checkpoint::Held::new);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the spawn of `target` may pass these descriptors, with
+    /// bootstrap caps when `bootstrap` and as a restore when `restore`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a descriptor below 3, the stdio streams' numbers;
+    /// more than the child's named caps hold
+    /// (`os::seraph::BOOTSTRAP_NAMES_MAX`); bootstrap caps beside them, since
+    /// one creator endpoint serves one protocol; a restore, whose child
+    /// resumes past the startup that takes them; and another app's entry or
+    /// a command, whose view is built from what its job holds, never from
+    /// its spawner's (docs/application-model.md § Principles).
+    fn check(&self, target: &Target, bootstrap: bool, restore: bool) -> io::Result<()> {
+        let refused = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        if self.is_empty() {
+            Ok(())
+        } else if self.0.iter().any(|&(number, _)| number < 3) {
+            refused("Command::spawn: descriptors 0 to 2 are the stdio streams")
+        } else if self.0.len() > crate::os::seraph::BOOTSTRAP_NAMES_MAX {
+            refused("Command::spawn: more descriptors than a child's named caps hold")
+        } else if bootstrap {
+            refused("Command::spawn: a child takes bootstrap caps or descriptors, not both")
+        } else if restore {
+            refused("Command::spawn: a restored child takes no descriptor")
+        } else if target.launches() {
+            refused("Command::spawn: another app's entry or a command takes no descriptor")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for Descriptors {
+    fn drop(&mut self) {
+        for &(_, cap) in self.0.iter().filter(|&&(_, cap)| cap != 0) {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+}
+
+/// The numbers this process has given the children it spawned
+/// (`START_PROCESS`, `ProcessInfo::number`); the next spawn's number is
+/// one more, so no number is given twice in the process's life.
+// restore: none
+static NUMBERS_GIVEN: AtomicU32 = AtomicU32::new(0);
+
+/// The number of the next child this process spawns, from 1.
+///
+/// # Errors
+///
+/// `QuotaExceeded` once `u32::MAX` numbers are given, upstream's
+/// `Child::id` width (docs/limits.md).
+fn take_number() -> io::Result<u32> {
+    NUMBERS_GIVEN
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |given| given.checked_add(1))
+        .map(|given| given + 1)
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::QuotaExceeded, "Command::spawn: this process's child numbers are spent")
+        })
+}
+
+/// The exit reason of the spawned child once it has died, else `None`: read
+/// on its main thread's cap `thread_cap` for a file's child, and for an
+/// app's child, whose creator holds no thread cap, from its death relay: the
+/// flag `bridge` sets for a piped child, else a post taken from
+/// `death_eq` without waiting. A post so taken is the spawn's: a child that
+/// dies before its rounds fails the spawn, which deletes the queue.
+fn child_death(thread_cap: u64, death_eq: u64, bridge: Option<&Bridge>) -> Option<u64> {
+    if thread_cap != 0 {
+        return ipc::bootstrap::thread_cap_death(thread_cap);
+    }
+    match bridge {
+        Some(b) => b.peer_dead.load(Ordering::Acquire).then(|| b.exit_reason.load(Ordering::Acquire)),
+        None => syscall::event_try_recv(death_eq).ok(),
+    }
+}
+
 /// The creator endpoint of one spawn whose child takes bootstrap caps: the
 /// endpoint the spawner receives the child's requests on, and the badged
 /// SEND `CREATE_FROM_FILE` moves to procmgr. Dropping it deletes both; the
@@ -1226,78 +1370,108 @@ impl Drop for CreatorEndpoint {
 /// Serve a started child's bootstrap rounds on `endpoint`: `bootstrap`'s
 /// slots split by `ipc::bootstrap::slot_rounds`, one round per request
 /// (`ceil(slots / MSG_CAP_SLOTS_MAX)` rounds), the last marked done. Each
-/// round moves its caps to the child, whose slots are then cleared.
-///
-/// The calling thread waits for each request in `WATCH_POLL_MS` receives,
-/// and at each one that expires reads whether the child has died, on
-/// `thread_cap`, and whether the thread's call deadline
-/// (`with_call_deadline`) has passed, so a request is waited for until the
-/// child asks, dies, or the deadline passes, the last one poll late at most.
-/// With no deadline set, a live child that never asks holds the spawner as
-/// `Child::wait` would.
+/// round moves its caps to the child, whose slots are then cleared. Each
+/// round is waited for as [`serve_round`] says, `death` reading whether the
+/// child has died ([`child_death`]).
 ///
 /// # Errors
-/// `TimedOut` when the deadline passed first, `Other` when the child died
-/// or a round failed. The caps of the rounds not delivered stay in
+/// As [`serve_round`]'s. The caps of the rounds not delivered stay in
 /// `bootstrap`, whose drop deletes them.
 fn serve_bootstrap(
     endpoint: u64,
-    thread_cap: u64,
     ipc_ptr: *mut u64,
     bootstrap: &mut BootstrapCaps,
+    mut death: impl FnMut() -> Option<u64>,
 ) -> io::Result<()> {
-    use ipc::bootstrap::{
-        ServeFailure, WATCH_POLL_MS, serve_round_watched, slot_rounds, thread_cap_death,
-    };
-    let rounds: Vec<_> = slot_rounds(&bootstrap.0).collect();
+    let rounds: Vec<_> = ipc::bootstrap::slot_rounds(&bootstrap.0).collect();
     let count = rounds.len();
     for (k, packed) in rounds.iter().enumerate() {
-        let mut deadline_passed = false;
-        // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
-        let served = unsafe {
-            serve_round_watched(
-                endpoint,
-                BOOTSTRAP_BADGE,
-                ipc_ptr,
-                k + 1 == count,
-                packed.caps(),
-                &[packed.presence()],
-                WATCH_POLL_MS,
-                || {
-                    thread_cap_death(thread_cap).or_else(|| {
-                        let passed = crate::os::seraph::call_time_left()
-                            == Some(crate::time::Duration::ZERO);
-                        deadline_passed |= passed;
-                        passed.then_some(0)
-                    })
-                },
-            )
-        };
-        match served {
-            Ok(()) => {
-                let window = k * syscall_abi::MSG_CAP_SLOTS_MAX;
-                for slot in bootstrap.0.iter_mut().skip(window).take(syscall_abi::MSG_CAP_SLOTS_MAX)
-                {
-                    *slot = 0;
-                }
-            }
-            Err(_) if deadline_passed => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Command::spawn: call deadline passed before the child took its bootstrap caps",
-                ));
-            }
-            Err(ServeFailure::ChildDied(_)) => {
-                return Err(io::Error::other(
-                    "Command::spawn: child died before taking its bootstrap caps",
-                ));
-            }
-            Err(ServeFailure::Refused(_)) => {
-                return Err(io::Error::other("Command::spawn: bootstrap round failed"));
-            }
+        serve_round(endpoint, ipc_ptr, k + 1 == count, packed.caps(), &[packed.presence()], &mut death)?;
+        let window = k * syscall_abi::MSG_CAP_SLOTS_MAX;
+        for slot in bootstrap.0.iter_mut().skip(window).take(syscall_abi::MSG_CAP_SLOTS_MAX) {
+            *slot = 0;
         }
     }
     Ok(())
+}
+
+/// Serve a started child's named rounds on `endpoint`: `descriptors`, each
+/// under `fd.<number>`, packed by `ipc::bootstrap::pack_named` in windows
+/// of `MSG_CAP_SLOTS_MAX`, the last marked done, which the child's `_start`
+/// takes into its named caps. Each round moves its caps to the child, whose
+/// entries are then cleared, and is waited for as [`serve_round`] says.
+///
+/// # Errors
+/// As [`serve_round`]'s. The caps of the rounds not delivered stay in
+/// `descriptors`, whose drop deletes them.
+fn serve_descriptors(
+    endpoint: u64,
+    ipc_ptr: *mut u64,
+    descriptors: &mut Descriptors,
+    mut death: impl FnMut() -> Option<u64>,
+) -> io::Result<()> {
+    let per_round = syscall_abi::MSG_CAP_SLOTS_MAX;
+    let count = descriptors.0.len().div_ceil(per_round);
+    for k in 0..count {
+        let window = descriptors.0.iter_mut().skip(k * per_round).take(per_round);
+        let (names, caps): (Vec<String>, Vec<u64>) =
+            window.map(|&mut (number, cap)| (format!("fd.{number}"), cap)).unzip();
+        let names: Vec<&[u8]> = names.iter().map(String::as_bytes).collect();
+        let round = ipc::bootstrap::pack_named(&names, &caps)
+            .ok_or_else(|| io::Error::other("Command::spawn: a descriptor round does not pack"))?;
+        serve_round(endpoint, ipc_ptr, k + 1 == count, round.caps(), round.data(), &mut death)?;
+        for entry in descriptors.0.iter_mut().skip(k * per_round).take(per_round) {
+            entry.1 = 0;
+        }
+    }
+    Ok(())
+}
+
+/// Serve one round, `caps` and `data`, the last when `done`, to the child
+/// whose request arrives on `endpoint` badged [`BOOTSTRAP_BADGE`].
+///
+/// The calling thread waits for the request in `WATCH_POLL_MS` receives,
+/// and at each one that expires reads whether the child has died
+/// (`death`) and whether the thread's call deadline (`with_call_deadline`)
+/// has passed, so a request is waited for until the child asks, dies, or
+/// the deadline passes, the last one poll late at most. With no deadline
+/// set, a live child that never asks holds the spawner as `Child::wait`
+/// would.
+///
+/// # Errors
+/// `TimedOut` when the deadline passed first, `Other` when the child died
+/// or the round failed.
+fn serve_round(
+    endpoint: u64,
+    ipc_ptr: *mut u64,
+    done: bool,
+    caps: &[u64],
+    data: &[u64],
+    death: &mut impl FnMut() -> Option<u64>,
+) -> io::Result<()> {
+    use ipc::bootstrap::{ServeFailure, WATCH_POLL_MS, serve_round_watched};
+    let mut deadline_passed = false;
+    // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
+    let served = unsafe {
+        serve_round_watched(endpoint, BOOTSTRAP_BADGE, ipc_ptr, done, caps, data, WATCH_POLL_MS, || {
+            death().or_else(|| {
+                let passed = crate::os::seraph::call_time_left() == Some(crate::time::Duration::ZERO);
+                deadline_passed |= passed;
+                passed.then_some(0)
+            })
+        })
+    };
+    match served {
+        Ok(()) => Ok(()),
+        Err(_) if deadline_passed => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Command::spawn: call deadline passed before the child took its caps",
+        )),
+        Err(ServeFailure::ChildDied(_)) => {
+            Err(io::Error::other("Command::spawn: child died before taking its caps"))
+        }
+        Err(ServeFailure::Refused(_)) => Err(io::Error::other("Command::spawn: bootstrap round failed")),
+    }
 }
 
 /// Mark every parent-side pipe end's ring grant releasable on a
@@ -1427,6 +1601,9 @@ struct Bridge {
 
 pub struct Process {
     process_handle: u64,
+    /// The number this process gave the child at its start
+    /// (`ProcessInfo::number`).
+    number: u32,
     thread_cap: u64,
     /// Per-child death queue, bound to no thread: its POST copy is the
     /// death relay procmgr posts the process's one exit reason to, and the
@@ -1448,11 +1625,9 @@ pub struct Process {
 
 impl Process {
     pub fn id(&self) -> u32 {
-        // No POSIX pid on Seraph; the slot index of the process-handle cap
-        // identifies the process among this caller's live children, and fits
-        // upstream's `u32` `Child::id` width (the handle's generation bits
-        // above it do not).
-        syscall_abi::cap_handle_index(self.process_handle)
+        // The number this process gave the child, which the child's
+        // `process::id` reads (runtime/ruststd/README.md § Process numbers).
+        self.number
     }
 
     /// The full process-handle cap (`std::os::seraph::process::ChildExt`).
@@ -1884,9 +2059,11 @@ pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
 }
 
 pub fn getpid() -> u32 {
-    // Seraph does not have POSIX pids; return a sentinel. Callers needing
-    // a unique identity use capability slot indices.
-    0
+    // The number this process's spawner gave it, read from its `ProcessInfo`
+    // at each call, so a restored process reports its restoring spawner's;
+    // zero when its creator numbered none (runtime/ruststd/README.md
+    // § Process numbers).
+    crate::os::seraph::process_info().map_or(0, |info| info.number)
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -2157,7 +2334,7 @@ impl Target {
                     | flags
                     | with_argv;
                 (
-                    app_request(label, &target, self.first, 0, argv_env)
+                    app_request(label, &target, self.first, 0, creator, argv_env)
                         .ok_or_else(|| too_long("Command::spawn: program path too long"))?,
                     "CREATE_FROM_APP syscall failed",
                 )
@@ -2171,7 +2348,7 @@ impl Target {
                     | flags
                     | with_argv;
                 (
-                    app_request(label, &resolved.target(), self.first, self.interpreter, argv_env)
+                    app_request(label, &resolved.target(), self.first, self.interpreter, creator, argv_env)
                         .ok_or_else(|| too_long("Command::spawn: app block does not encode"))?,
                     "CREATE_FROM_APP syscall failed",
                 )
@@ -2196,13 +2373,15 @@ impl Drop for Target {
 
 /// The builder of a `CREATE_FROM_APP` labelled `label` of `target`, from the
 /// directory `directory` and, when non-zero, the interpreter's directory
-/// `interpreter`, carrying `argv_env` when given; the death relay is
-/// appended by the caller. `None` when the app block does not encode.
+/// `interpreter`, carrying the creator endpoint `creator` and `argv_env`
+/// when given; the death relay is appended by the caller. `None` when the
+/// app block does not encode.
 fn app_request(
     label: u64,
     target: &procmgr_labels::AppTarget<'_>,
     directory: u64,
     interpreter: u64,
+    creator: Option<u64>,
     argv_env: Option<&crate::os::seraph::process::ArgvEnvCap>,
 ) -> Option<ipc::IpcMessageBuilder> {
     let builder = ipc::IpcMessage::builder(label);
@@ -2212,6 +2391,10 @@ fn app_request(
     };
     let builder = procmgr_labels::with_app_target(builder, label, target)?.cap(directory);
     let builder = if interpreter != 0 { builder.cap(interpreter) } else { builder };
+    let builder = match creator {
+        Some(creator) => builder.cap(creator),
+        None => builder,
+    };
     Some(match argv_env {
         Some(memory) => builder.cap(memory.cap()),
         None => builder,

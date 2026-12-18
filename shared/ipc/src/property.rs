@@ -6918,6 +6918,40 @@ mod tests
             crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, m, |_| {})
                 .is_ok_and(|admitted| admitted.kind().code() == creator)
         }));
+        // A create whose creator endpoint serves named rounds, on each table.
+        let named = crate::procmgr_labels::CREATE_CREATOR_NAMED;
+        assert!(messages.iter().any(|m| {
+            m.label & named != 0
+                && crate::gate::gate_with(&crate::procmgr_labels::HANDLE_TABLE, m, |_| {})
+                    .is_ok_and(|admitted| admitted.kind().code() == creator)
+        }));
+        assert!(messages.iter().any(|m| {
+            m.label & named != 0
+                && crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, m, |_| {})
+                    .is_ok_and(|admitted| admitted.kind().code() == creator)
+        }));
+    }
+
+    // Defect caught: seeds that no longer reach the launcher's
+    // START_PROCESS row with the two words of a spawner's numbers, so the
+    // search starts from no numbered start the row admits.
+    #[test]
+    fn the_seeds_reach_a_numbered_start()
+    {
+        use crate::procmgr_labels::{HANDLE_TABLE, LAUNCHER_HANDLE, START_PROCESS};
+        let launcher = LAUNCHER_HANDLE.code();
+        // `request_gates_hold` reads the badge from `data[0]`.
+        assert!(named_seeds().iter().any(|(_, bytes)| {
+            let msg = input_message(bytes);
+            let msg = IpcMessage {
+                badge: word_of(&msg, 0),
+                ..msg
+            };
+            msg.label == START_PROCESS
+                && msg.words().len() == 2
+                && crate::gate::gate_with(&HANDLE_TABLE, &msg, |_| {})
+                    .is_ok_and(|admitted| admitted.kind().code() == launcher)
+        }));
     }
 
     // Defect caught: seeds that no longer reach the view installer's row of

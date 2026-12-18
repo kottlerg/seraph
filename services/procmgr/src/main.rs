@@ -783,7 +783,12 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::START_PROCESS =>
         {
             release_caps(req.caps());
-            reply.set_status(start_in_job(badge, ctx));
+            let status = match procmgr_labels::start_numbers(req.words())
+            {
+                Ok(numbers) => start_in_job(badge, numbers, ctx),
+                Err(code) => code,
+            };
+            reply.set_status(status);
         }
 
         procmgr_labels::DESTROY_PROCESS =>
@@ -1940,9 +1945,10 @@ fn destroy_named(sender: u64, badge: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
 /// `STOP` holds it, before its thread starts, which the kernel then defers
 /// until the release; and a `CONTINUE` of the job that came between that
 /// hold and the start is made after it, so the process ends in the state the
-/// job's last verb set. Returns the reply code.
+/// job's last verb set. `numbers` are the start's, which the process's
+/// `ProcessInfo` takes. Returns the reply code.
 #[inline(never)]
-fn start_in_job(badge: u64, ctx: &ProcmgrCtx) -> u64
+fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u64
 {
     let held = ctx.tables.lock().table.job_stopped(badge);
     if held
@@ -1954,7 +1960,12 @@ fn start_in_job(badge: u64, ctx: &ProcmgrCtx) -> u64
             None,
         );
     }
-    let started = process::start_process(badge, &mut ctx.tables.lock().table, ctx.self_aspace);
+    let started = process::start_process(
+        badge,
+        numbers,
+        &mut ctx.tables.lock().table,
+        ctx.self_aspace,
+    );
     if held && !ctx.tables.lock().table.job_stopped(badge)
     {
         let _ = job_control::transition(&ctx.tables, badge, HoldEvent::Continue, None);
@@ -3721,6 +3732,12 @@ fn create_child(
 {
     // procmgr owns the object handle from here on every path.
     let snapshot = (request.snapshot != 0).then(|| process::CapGuard::new(request.snapshot));
+    // The protocol the create's creator endpoint serves, refused before
+    // anything is acquired for the child.
+    let creator = process::CreatorEndpoint {
+        cap: request.creator_ep,
+        rounds: process_table::creator::create_rounds(request.label, request.creator_ep)?,
+    };
     // memmgr's badged SEND for the child: every page procmgr takes for the
     // child, the object's buffer included, is billed to the child's record
     // from the moment it leaves the pool. The guard owns the registration
@@ -3783,7 +3800,7 @@ fn create_child(
             handle: process_table::CreatorHandle::of_label(request.label),
             self_memmgr_ep: ctx.memmgr_ep,
         },
-        creator_ep: request.creator_ep,
+        creator,
         relay: request.relay,
         argv_env,
         // A checkpoint of a private image restores private, and a creator
@@ -3840,7 +3857,7 @@ struct Loader<'r>
 {
     ctx: &'r ProcmgrCtx,
     universals: process::UniversalCaps,
-    creator_ep: u64,
+    creator: process::CreatorEndpoint,
     relay: u64,
     argv_env: process::ChildArgvEnv,
     sharing: process::Sharing,
@@ -3867,7 +3884,7 @@ impl Loader<'_>
             self.ctx.self_aspace,
             &self.ctx.tables,
             self.ctx.self_endpoint,
-            self.creator_ep,
+            self.creator,
             &self.universals,
             self.argv_env,
             &self.ctx.deaths,

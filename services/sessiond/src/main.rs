@@ -144,9 +144,9 @@ const SERVICE_THREADS: usize = 3;
 /// and the stop endpoint follow the minters, and the last slots are absent.
 const SLOTS_MAX: usize = 5 + ipc::sessiond_labels::TEST_SEEDS.len();
 
-/// Ring entries of each death queue: procmgr posts each leader's stops,
-/// continues and end; a post a full ring drops is found by the resync
-/// (docs/limits.md).
+/// Ring entries of each death queue: procmgr posts each leader's end alone,
+/// since sessiond's `OBSERVE` asks for no stop or continue; a post a full
+/// ring drops is found by the resync (docs/limits.md).
 const DEATH_ENTRIES: u32 = 64;
 
 /// Observer nodes of the first death queue: procmgr's observer of a leader

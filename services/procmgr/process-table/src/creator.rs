@@ -8,8 +8,9 @@
 //! creator endpoint on a created, not yet started child whose create carried
 //! none. A child takes its creator endpoint from the create's cap[1] or from
 //! this request, never both, so the handler refuses a child that holds one.
+//! And the protocol a create's own cap[1] serves ([`create_rounds`]).
 
-use ipc::procmgr_errors;
+use ipc::{procmgr_errors, procmgr_labels};
 use process_abi::{CREATOR_ROUNDS_NAMED, CREATOR_ROUNDS_OWN};
 
 /// What the request carries: `cap` its cap[0] (0 when absent), `send`
@@ -75,6 +76,30 @@ pub fn check_target(target: Option<CreatorTarget>) -> Result<(), u64>
     Ok(())
 }
 
+/// The value `ProcessInfo.creator_rounds` takes for a create labelled
+/// `label` whose request carries the creator endpoint `endpoint`, `0` for
+/// none:
+/// `CREATOR_ROUNDS_NAMED` under `procmgr_labels::CREATE_CREATOR_NAMED`,
+/// `CREATOR_ROUNDS_OWN` otherwise.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` for the flag on a create without a creator endpoint,
+/// whose child would wait for rounds on nothing, or with
+/// `procmgr_labels::CREATE_RESTORE`, whose child resumes past the startup
+/// that reads its rounds.
+pub fn create_rounds(label: u64, endpoint: u64) -> Result<u32, u64>
+{
+    if label & procmgr_labels::CREATE_CREATOR_NAMED == 0
+    {
+        return Ok(CREATOR_ROUNDS_OWN);
+    }
+    if endpoint == 0 || label & procmgr_labels::CREATE_RESTORE != 0
+    {
+        return Err(procmgr_errors::INVALID_ARGUMENT);
+    }
+    Ok(CREATOR_ROUNDS_NAMED)
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -124,6 +149,32 @@ mod tests
         {
             assert_eq!(
                 check_request(bad),
+                Err(procmgr_errors::INVALID_ARGUMENT),
+                "{bad:?}"
+            );
+        }
+    }
+
+    // Defect guarded: a create's endpoint read under the protocol its label
+    // did not name, or the named flag honoured on a create whose child takes
+    // no rounds from it: one with no endpoint, or a restore.
+    #[test]
+    fn a_create_names_its_endpoint_rounds_only_with_an_endpoint_and_no_restore()
+    {
+        use procmgr_labels::{CREATE_CREATOR_NAMED, CREATE_FROM_FILE, CREATE_RESTORE};
+        assert_eq!(create_rounds(CREATE_FROM_FILE, 9), Ok(CREATOR_ROUNDS_OWN));
+        assert_eq!(create_rounds(CREATE_FROM_FILE, 0), Ok(CREATOR_ROUNDS_OWN));
+        assert_eq!(
+            create_rounds(CREATE_FROM_FILE | CREATE_CREATOR_NAMED, 9),
+            Ok(CREATOR_ROUNDS_NAMED)
+        );
+        for bad in [
+            (CREATE_FROM_FILE | CREATE_CREATOR_NAMED, 0),
+            (CREATE_FROM_FILE | CREATE_CREATOR_NAMED | CREATE_RESTORE, 9),
+        ]
+        {
+            assert_eq!(
+                create_rounds(bad.0, bad.1),
                 Err(procmgr_errors::INVALID_ARGUMENT),
                 "{bad:?}"
             );

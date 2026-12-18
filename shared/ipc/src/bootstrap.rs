@@ -24,8 +24,9 @@
 //! [`pack_named`] / [`unpack_named`] for one round, and [`NameTable`] /
 //! [`request_named`] for the rounds a creator serves when it installs its
 //! endpoint with `procmgr_labels::CONFIGURE_CREATOR` naming
-//! `CREATOR_ROUNDS_NAMED`, which std's `_start` drains before `main` (the
-//! leaders sessiond creates).
+//! `CREATOR_ROUNDS_NAMED` (the leaders sessiond creates) or names it on the
+//! create with `procmgr_labels::CREATE_CREATOR_NAMED` (std's spawn with
+//! descriptors), which std's `_start` drains before `main`.
 
 // When this crate is compiled as a std dep via rustc-dep-of-std, the
 // crate root is `no_core` and the usual prelude is not auto-imported.

@@ -33,8 +33,39 @@ use crate::badge::{Kind, Rights};
 /// independently and so the core process-creation primitive stays
 /// stdio-agnostic.
 pub const CREATE_PROCESS: u64 = 1;
-/// Start a previously created (suspended) process.
+/// Start a previously created (suspended) process, sent on its
+/// `process_handle` or a launcher carrying [`LAUNCHER_RIGHT_START`]. Data
+/// words: none, or two, the number the spawner gives the child and the
+/// number the spawner gave itself, each a `u32` in a word, which procmgr
+/// writes into the child's `process_abi::ProcessInfo::number` and
+/// `parent_number` before its thread starts ([`start_numbers`]). The
+/// numbers are the spawner's word: procmgr checks their form alone, keeps no
+/// copy, and grants nothing on them; a start without them leaves both zero.
+/// Replies `SUCCESS`; `INVALID_ARGUMENT` for one data word or a number past
+/// `u32::MAX`; and the codes of
+/// `services/procmgr/docs/ipc-interface.md` § Label 2: `START_PROCESS`.
 pub const START_PROCESS: u64 = 2;
+
+/// The numbers a [`START_PROCESS`] request's `data` carries: `None` for no
+/// word, `Some((number, parent_number))` for two words that each fit a
+/// `u32`.
+///
+/// # Errors
+/// `procmgr_errors::INVALID_ARGUMENT` for another word count or a word past
+/// `u32::MAX`.
+pub fn start_numbers(data: &[u64]) -> Result<Option<(u32, u32)>, u64>
+{
+    match *data
+    {
+        [] => Ok(None),
+        [number, parent] => match (u32::try_from(number), u32::try_from(parent))
+        {
+            (Ok(number), Ok(parent)) => Ok(Some((number, parent))),
+            _ => Err(crate::procmgr_errors::INVALID_ARGUMENT),
+        },
+        _ => Err(crate::procmgr_errors::INVALID_ARGUMENT),
+    }
+}
 /// Create a new process from a caller-supplied file cap (a signed ELF
 /// binary).
 ///
@@ -64,7 +95,8 @@ pub const START_PROCESS: u64 = 2;
 /// * bits `38`, `39` — reserved (zero; [`CREATE_FROM_APP`]'s own flags there)
 /// * bit `40` — [`CREATE_FATAL`]
 /// * bit `41` — [`CREATE_SESSION_CREATOR`]
-/// * bits `[42..64]` — reserved (zero; see [`CREATE_RESERVED_MASK`])
+/// * bit `42` — [`CREATE_CREATOR_NAMED`]
+/// * bits `[43..64]` — reserved (zero; see [`CREATE_RESERVED_MASK`])
 ///
 /// IPC data words:
 /// * `word 0` — `file_size` (u64), as reported by the caller's `NS_LOOKUP` size hint
@@ -309,11 +341,23 @@ pub const CREATE_FATAL: u64 = 1 << 40;
 /// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
 /// (**Session-creator flag**).
 pub const CREATE_SESSION_CREATOR: u64 = 1 << 41;
-/// Still-reserved bits of a create label: `38`, `39` and `[42..64]`. Procmgr rejects
+/// Label flag (bit 42) for [`CREATE_PROCESS`], [`CREATE_FROM_FILE`] and
+/// [`CREATE_FROM_APP`]: the creator endpoint the create carries serves named
+/// rounds (`ipc::bootstrap::pack_named`), and procmgr writes
+/// `process_abi::CREATOR_ROUNDS_NAMED` into the child's
+/// `ProcessInfo.creator_rounds` instead of `CREATOR_ROUNDS_OWN`. procmgr
+/// refuses it (`INVALID_ARGUMENT`) on a create that carries no creator
+/// endpoint, and with [`CREATE_RESTORE`], whose child resumes past the
+/// startup that reads its rounds. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
+/// (**Named-rounds flag**).
+pub const CREATE_CREATOR_NAMED: u64 = 1 << 42;
+/// Still-reserved bits of a create label: `38`, `39` and `[43..64]`. Procmgr rejects
 /// labels with any of these set (`INVALID_ARGUMENT`), so a future field
 /// addition is provably additive: existing senders are known to send
 /// zeros.
-pub const CREATE_RESERVED_MASK: u64 = !((1 << 38) - 1) & !CREATE_FATAL & !CREATE_SESSION_CREATOR;
+pub const CREATE_RESERVED_MASK: u64 =
+    !((1 << 38) - 1) & !CREATE_FATAL & !CREATE_SESSION_CREATOR & !CREATE_CREATOR_NAMED;
 
 // One bit means one thing across the create labels: `CREATE_PROCESS` and
 // `CREATE_FROM_FILE` refuse `CREATE_FROM_APP`'s own flags, and
@@ -326,6 +370,8 @@ const _: () = assert!(CREATE_APP_RESERVED_MASK & CREATE_FATAL == CREATE_FATAL);
 const _: () = assert!(CREATE_RESERVED_MASK & CREATE_FATAL == 0);
 const _: () = assert!(CREATE_APP_RESERVED_MASK & CREATE_SESSION_CREATOR == CREATE_SESSION_CREATOR);
 const _: () = assert!(CREATE_RESERVED_MASK & CREATE_SESSION_CREATOR == 0);
+const _: () = assert!(CREATE_RESERVED_MASK & CREATE_CREATOR_NAMED == 0);
+const _: () = assert!(CREATE_APP_RESERVED_MASK & CREATE_CREATOR_NAMED == 0);
 /// Data words an [`ArgvEnvHeader`] takes in a create request.
 pub const ARGV_ENV_HEADER_WORDS: usize = 4;
 /// The first data word of a create request after its fixed word 0, the
@@ -1753,8 +1799,9 @@ impl<'a> ReadAppFileRequest<'a>
 ///
 /// Label layout: bits `[16..38]` as for [`CREATE_FROM_FILE`], save that
 /// [`CREATE_APP_REFUSED`]'s flags are refused with `INVALID_ARGUMENT`; bit
-/// 38 [`CREATE_APP_INTERPRETER`], bit 39 [`CREATE_APP_OWN_PROGRAM`], and bits
-/// `[40..64]` reserved ([`CREATE_APP_RESERVED_MASK`]).
+/// 38 [`CREATE_APP_INTERPRETER`], bit 39 [`CREATE_APP_OWN_PROGRAM`], bit 42
+/// [`CREATE_CREATOR_NAMED`], and bits 40, 41 and `[43..64]` reserved
+/// ([`CREATE_APP_RESERVED_MASK`]).
 ///
 /// Data words: from word 0 the [`ArgvEnvHeader`] when [`CREATE_ARGV_ENV`] is
 /// set, then the memory max when [`CREATE_MEMORY_MAX`] is set, then the app
@@ -1814,10 +1861,10 @@ pub const CREATE_APP_INTERPRETER: u64 = 1 << 38;
 /// and seal hash procmgr takes from the creator's recorded identity.
 pub const CREATE_APP_OWN_PROGRAM: u64 = 1 << 39;
 
-/// Still-reserved bits `[40..64]` of a [`CREATE_FROM_APP`] label, which
-/// procmgr refuses (`INVALID_ARGUMENT`), its request gate first for bits 48
-/// to 63.
-pub const CREATE_APP_RESERVED_MASK: u64 = !((1 << 40) - 1);
+/// Still-reserved bits 40, 41 and `[43..64]` of a [`CREATE_FROM_APP`]
+/// label, which procmgr refuses (`INVALID_ARGUMENT`), its request gate first
+/// for bits 48 to 63.
+pub const CREATE_APP_RESERVED_MASK: u64 = !((1 << 40) - 1) & !CREATE_CREATOR_NAMED;
 
 /// The create flags a [`CREATE_FROM_APP`] label may not set, which procmgr
 /// refuses with `INVALID_ARGUMENT`: an app is demand-paged, holds no device
@@ -4055,6 +4102,8 @@ const fn handle_row(
 /// a verified-index handle, and of [`TRUST_EXTEND`] on a session creator
 /// carrying [`SESSION_RIGHT_TRUST_EXTEND`]. The counts are each label's wire
 /// layout:
+/// [`START_PROCESS`]'s none or two numbers ([`start_numbers`], which
+/// refuses one),
 /// [`CONFIGURE_PIPE`]'s direction and ring capacity with its three
 /// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
 /// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
@@ -4078,7 +4127,7 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 36] = {
             HandleOp::Start,
             START_PROCESS,
             LAUNCHER_RIGHT_START,
-            Count::exactly(0),
+            Count::between(0, 2),
             Count::exactly(0),
         ),
         launcher_row(
@@ -4962,6 +5011,25 @@ mod tests
         }
     }
 
+    // Defect caught: a start's numbers taken from one word, or truncated from
+    // a word past `u32::MAX` into another process's number.
+    #[test]
+    fn a_start_carries_no_numbers_or_two_that_fit_a_u32()
+    {
+        use crate::procmgr_errors::INVALID_ARGUMENT;
+        use procmgr_labels::start_numbers;
+        assert_eq!(start_numbers(&[]), Ok(None));
+        assert_eq!(start_numbers(&[7, 1]), Ok(Some((7, 1))));
+        assert_eq!(
+            start_numbers(&[u64::from(u32::MAX), 0]),
+            Ok(Some((u32::MAX, 0)))
+        );
+        for bad in [&[7][..], &[1 << 32, 1], &[1, 1 << 32], &[1, 2, 3]]
+        {
+            assert_eq!(start_numbers(bad), Err(INVALID_ARGUMENT), "{bad:?}");
+        }
+    }
+
     // Defect caught: a launcher served a label it holds no right for, a label
     // with no row (CONFIGURE_NAMESPACE, CHECKPOINT, the debug labels), or a
     // request of another layout than its label's; or a NARROW served on a
@@ -4986,7 +5054,7 @@ mod tests
                 .map_err(|refused| refused.refusal())
         };
         for (label, op, right, words, caps) in [
-            (START_PROCESS, HandleOp::Start, LAUNCHER_RIGHT_START, 0, 0),
+            (START_PROCESS, HandleOp::Start, LAUNCHER_RIGHT_START, 2, 0),
             (
                 DESTROY_PROCESS,
                 HandleOp::Destroy,
@@ -5062,6 +5130,36 @@ mod tests
             assert_eq!(
                 decide(&request(NARROW, badge, 2, 0)),
                 Err(Refusal::WrongKind)
+            );
+        }
+    }
+
+    // Defect caught: a launcher's start without numbers refused by the row
+    // that admits one with them; procmgr refuses the one word the row admits
+    // between them (`start_numbers`).
+    #[test]
+    fn the_handle_table_admits_a_launcher_start_of_none_to_two_words()
+    {
+        use crate::badge::Badge;
+        use crate::gate::gate_with;
+        use procmgr_labels::{
+            HANDLE_TABLE, HandleOp, LAUNCHER_HANDLE, LAUNCHER_RIGHT_START, START_PROCESS,
+        };
+        let badge = Badge::new(LAUNCHER_HANDLE, LAUNCHER_RIGHT_START, 0x50)
+            .unwrap()
+            .raw();
+        for words in 0..=2
+        {
+            assert_eq!(
+                gate_with(
+                    &HANDLE_TABLE,
+                    &request(START_PROCESS, badge, words, 0),
+                    |_| {}
+                )
+                .map(|admitted| admitted.op())
+                .ok(),
+                Some(HandleOp::Start),
+                "{words} words"
             );
         }
     }
@@ -5220,9 +5318,10 @@ mod tests
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            APP_TABLE, AppOp, CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS,
-            CREATE_SESSION_CREATOR, HANDLE_TABLE, HandleOp, LAUNCHER_HANDLE, LAUNCHER_RIGHTS,
-            NARROW, QUERY_PROCESS, SESSION_CREATOR, SESSION_CREATOR_RIGHTS, START_PROCESS, STOP,
+            APP_TABLE, AppOp, CREATE_CREATOR_NAMED, CREATE_FROM_APP, CREATE_FROM_FILE,
+            CREATE_PROCESS, CREATE_SESSION_CREATOR, HANDLE_TABLE, HandleOp, LAUNCHER_HANDLE,
+            LAUNCHER_RIGHTS, NARROW, QUERY_PROCESS, SESSION_CREATOR, SESSION_CREATOR_RIGHTS,
+            START_PROCESS, STOP,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
@@ -5236,7 +5335,7 @@ mod tests
             for label in [CREATE_PROCESS, CREATE_FROM_FILE]
             {
                 // The flags are packed fields the row's mask leaves out.
-                let flagged = label | CREATE_SESSION_CREATOR | (1 << 29);
+                let flagged = label | CREATE_SESSION_CREATOR | CREATE_CREATOR_NAMED | (1 << 29);
                 assert_eq!(
                     decide(&request(flagged, session, 1, 1)),
                     Ok(HandleOp::Create)
@@ -5261,12 +5360,15 @@ mod tests
                     Err(Refusal::WrongKind)
                 );
             }
-            assert_eq!(
-                gate_with(&APP_TABLE, &request(CREATE_FROM_APP, session, 2, 1), |_| {})
-                    .map(|admitted| admitted.op())
-                    .map_err(|refused| refused.refusal()),
-                Ok(AppOp::Create)
-            );
+            for label in [CREATE_FROM_APP, CREATE_FROM_APP | CREATE_CREATOR_NAMED]
+            {
+                assert_eq!(
+                    gate_with(&APP_TABLE, &request(label, session, 2, 1), |_| {})
+                        .map(|admitted| admitted.op())
+                        .map_err(|refused| refused.refusal()),
+                    Ok(AppOp::Create)
+                );
+            }
         }
         // The creates are not handle labels of any other kind.
         assert_eq!(

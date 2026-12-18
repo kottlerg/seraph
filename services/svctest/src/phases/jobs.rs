@@ -28,7 +28,9 @@
 //!   each with pages, and a `STOP` or a `CONTINUE` on a handle naming one
 //!   job reaches its processes, posted to their observers and the job's,
 //!   and none of the other job's nor the leader, also once the job's first
-//!   process has exited;
+//!   process has exited; a job observer bound without
+//!   `OBSERVE_TRANSITIONS` on a queue of one entry is posted none of the
+//!   verbs, and the job's end once it ends, whatever verbs came before;
 //! - sessiond's `STOP_CANDIDATE` of a job's key destroys every process of
 //!   the job it names, the job's observer posted its end
 //!   (`OBSERVE_CAUSE_JOB_ENDED`); the key, and a key of the listing before,
@@ -103,13 +105,15 @@ struct Member
 
 /// A job the session's leader created: its first process's launcher, which
 /// names the job, a job-control handle narrowed from it, the job's observer,
-/// the two processes its first process created, and the first process's
-/// creator endpoint and create reply.
+/// its observer of the end alone, on a queue of one entry
+/// (`Observer::bind_ends`), the two processes its first process created,
+/// and the first process's creator endpoint and create reply.
 struct Job
 {
     first: u64,
     control: u64,
     observer: Observer,
+    ends: Observer,
     members: [Member; 2],
     creator: Creator,
     reply: super::app_create::Reply,
@@ -187,6 +191,7 @@ fn stop_one<'a>(stop: u64, leader: &JobLeader, a: &'a Job, b: &'a Job, first: [u
             .expect_event(job_end(), "the end of the job STOP_CANDIDATE named");
         (b, a)
     };
+    expect_job_end_alone(ended, "the end of the job STOP_CANDIDATE named");
     for member in &ended.members
     {
         member
@@ -240,6 +245,18 @@ fn destroy_live(live: &Job)
     }
     live.observer
         .expect_event(job_end(), "the job's end after DESTROY_PROCESS");
+    expect_job_end_alone(live, "the job's end after DESTROY_PROCESS");
+}
+
+/// Require `job`'s observer of the end alone to hold the job's end and
+/// nothing else (`what`): the verbs before it posted it nothing, so its one
+/// entry held the end.
+fn expect_job_end_alone(job: &Job, what: &str)
+{
+    job.ends
+        .expect_event(job_end(), &format!("{what}, to the ends-only observer"));
+    job.ends
+        .expect_none(&format!("{what}, after it to the ends-only observer"));
 }
 
 /// Have the session's leader create a job (`what`): the job's first process,
@@ -282,6 +299,7 @@ fn order_job(leader: &JobLeader, apps: &Apps, what: &str) -> Job
     );
     let control = narrowed_cap(first, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, what);
     let observer = Observer::bind(control);
+    let ends = Observer::bind_ends(control);
     expect_label(
         first,
         procmgr_labels::START_PROCESS,
@@ -311,6 +329,7 @@ fn order_job(leader: &JobLeader, apps: &Apps, what: &str) -> Job
         first,
         control,
         observer,
+        ends,
         members: [member(own), member(other)],
         creator,
         reply,
@@ -380,6 +399,8 @@ fn verb(a: &Job, b: &Job, leader: &JobLeader, label: u64, event: u8)
     }
     a.observer
         .expect(event, OBSERVE_CAUSE_REQUESTED, "a verb on the job");
+    a.ends
+        .expect_none("a verb on the job, to its ends-only observer");
     expect_quiet(b, "a verb on the other job");
     assert!(
         leader.answers(),
@@ -391,6 +412,7 @@ fn verb(a: &Job, b: &Job, leader: &JobLeader, label: u64, event: u8)
 fn expect_quiet(job: &Job, what: &str)
 {
     job.observer.expect_none(what);
+    job.ends.expect_none(what);
     for member in &job.members
     {
         member.observer.expect_none(what);

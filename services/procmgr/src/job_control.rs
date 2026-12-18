@@ -15,7 +15,7 @@ use crate::process::{CapGuard, Tables};
 use ipc::procmgr_labels::{
     ExitAsRequest, INTERRUPT_DEFAULT_APPLIED, INTERRUPT_POSTED, InterruptDefault, InterruptRequest,
     OBSERVE_CAUSE_JOB_ENDED, OBSERVE_CAUSE_REQUESTED, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END,
-    OBSERVE_EVENT_STOP, ObserverEvent, TakenEvents,
+    OBSERVE_EVENT_STOP, ObserveRequest, ObserverEvent, TakenEvents,
 };
 use ipc::{IpcMessage, procmgr_errors};
 use process_table::ProcessEntry;
@@ -35,9 +35,9 @@ use syscall_abi::SyscallError;
 /// process's space cap the caller holds, or else on a copy derived under the
 /// lock and deleted after; then, under the lock again, the kernel's answer is
 /// committed and the waiters woken. A stop or a continue that took effect is
-/// posted to the process's observers at its commit, under the lock, so each
-/// observer receives them in the order of the transitions, and none after
-/// the end, which takes the observers out with the entry.
+/// posted to the process's observers that asked for them at its commit,
+/// under the lock, so each receives them in the order of the transitions,
+/// and none after the end, which takes the observers out with the entry.
 ///
 /// A process a destroy has marked is refused every event but a capture's
 /// end, which commits to it, so the capture's hold is released. An event in
@@ -135,8 +135,9 @@ fn kernel_call(call: KernelCall, aspace: u64) -> KernelAnswer
 }
 
 /// Post the stop or the continue `outcome` made, if any, to the observers
-/// of `entry`, under the table lock the caller holds. A post a full queue
-/// refuses is dropped, as the kernel drops a death post.
+/// of `entry` that asked for them ([`post`]), under the table lock the
+/// caller holds. A post a full queue refuses is dropped, as the kernel drops
+/// a death post.
 fn post_transition(entry: &ProcessEntry, outcome: Outcome)
 {
     let posted = match outcome
@@ -161,9 +162,17 @@ fn post_transition(entry: &ProcessEntry, outcome: Outcome)
         .for_each(|observer| post(observer, posted));
 }
 
-/// Post `event` to `observer`'s queue, tagged with its correlator.
+/// Post `event` to `observer`'s queue, tagged with its correlator, when the
+/// observer takes it ([`Observer::takes`]): an end always, a stop or a
+/// continue only to an observer that asked for them, so an observer that
+/// did not is posted its end alone, which no transition crowds out of its
+/// queue.
 pub fn post(observer: &Observer, event: ObserverEvent)
 {
+    if !observer.takes(event.event)
+    {
+        return;
+    }
     let entry = syscall::EventEntry {
         payload: event.payload(),
         tag: observer.correlator,
@@ -193,11 +202,11 @@ pub fn post_job_end(observers: &[Observer])
 /// first process's badge is `first` (`process_table::ProcessTable::job_named`):
 /// under the table lock the job's state is recorded and its members taken
 /// (`process_table::ProcessTable::begin_job_verb`), after a verb of the job
-/// in flight has ended, and the job's observers are posted the stop or the
-/// continue, cause `OBSERVE_CAUSE_REQUESTED`, when it changed the job's
-/// state; then each member makes the event as `STOP` or `CONTINUE` makes it
-/// on one process ([`transition`]), its own observers posted as for that
-/// verb. A member that ended meanwhile is passed over. Returns the reply
+/// in flight has ended, and the job's observers that asked for them are
+/// posted the stop or the continue, cause `OBSERVE_CAUSE_REQUESTED`, when it
+/// changed the job's state ([`post`]); then each member makes the event as
+/// `STOP` or `CONTINUE` makes it on one process ([`transition`]), its own
+/// observers posted as for that verb. A member that ended meanwhile is passed over. Returns the reply
 /// code: `SUCCESS`, or `INVALID_BADGE` when the job has ended.
 #[inline(never)]
 pub fn job_stop_or_continue(tables: &Tables, first: u64, verb: JobVerbKind) -> u64
@@ -457,19 +466,28 @@ pub fn handle_exit_as(req: &IpcMessage, tables: &Tables, memmgr_ep: u64, ipc_buf
 /// Handle `OBSERVE`: bind `caps[0]`, an event queue's POST cap, as an
 /// observer of the process the handle names, or of the job when it names one
 /// (`job`, its id: `process_table::jobs::names_job`), with correlator
-/// `data[0]` (`services/procmgr/docs/ipc-interface.md` § Label 44:
-/// `OBSERVE`). The request gate admitted it with one word and one cap.
-/// Returns the reply code; the queue of a refused request is deleted.
+/// `data[0]` and, when `data[1]` carries `OBSERVE_TRANSITIONS`, the stops
+/// and continues beside the end ([`ObserveRequest`];
+/// `services/procmgr/docs/ipc-interface.md` § Label 44: `OBSERVE`). The
+/// request gate admitted it with one or two words and one cap. Returns the
+/// reply code: `INVALID_ARGUMENT` for a cap that is no queue POST or a flag
+/// procmgr does not define. The queue of a refused request is deleted.
 pub fn handle_observe(req: &IpcMessage, job: Option<u64>, tables: &Tables) -> u64
 {
     let queue = CapGuard::new(req.caps().first().copied().unwrap_or(0));
+    let Some(request) = ObserveRequest::decode(req)
+    else
+    {
+        return procmgr_errors::INVALID_ARGUMENT;
+    };
     if !is_post_queue(queue.cap())
     {
         return procmgr_errors::INVALID_ARGUMENT;
     }
     let observer = Observer {
         queue: queue.cap(),
-        correlator: req.word(0),
+        correlator: request.correlator,
+        transitions: request.transitions,
     };
     let bound = {
         let mut state = tables.lock();

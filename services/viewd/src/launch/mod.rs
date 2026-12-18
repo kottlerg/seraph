@@ -34,10 +34,12 @@
 //! job's end frees the job and every view in it, and each freed badge's
 //! original is revoked, so no copy outlives what it names. A serial is
 //! never reused in a session, so a node cap of a freed view names nothing.
-//! Each observer's posts carry its view's serial. The first process of a
-//! job is observed through the job, as procmgr binds an observer on a
-//! handle that names a job to the job, so its view lives until the job
-//! ends.
+//! Each observer's end carries its view's serial, and every observer is
+//! bound to be posted its end alone, so the queue holds an entry for each
+//! observer bound whose end is not yet received ([`Observers`]). The first
+//! process of a job is observed through the job, as procmgr binds an
+//! observer on a handle that names a job to the job, so its view lives
+//! until the job ends.
 //!
 //! `INHERIT_VIEW` on a job badge naming a launch view installs that view
 //! on a same-app child of its holder: a program of the view's own app that
@@ -81,8 +83,8 @@ use ipc::{IpcMessage, procmgr_labels, viewd_errors};
 use objsig::app::seal::{Callers, Seal};
 use viewd_compose::forwards::LaunchWalks;
 use viewd_compose::launch::{
-    self as compose, Access, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
-    Launched, LaunchedBy, Launcher, Lifetime, Own, Posted, Refusal,
+    self as compose, Access, Bind, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
+    Launched, LaunchedBy, Launcher, Lifetime, Observers, Own, Posted, Refusal,
 };
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
 
@@ -112,13 +114,16 @@ pub(crate) const PROCESSES_MAX: usize = 96;
 
 const _: () = assert!(PROCESSES_MAX >= LAUNCH_VIEWS_MAX);
 
-/// Entries the event queue holds: an end of each process and job the view
-/// service observes, and room for the stops and continues procmgr posts
-/// too, which no bound holds: a post the full queue refuses is dropped
+/// Entries the event queue holds, and the observers bound on it whose end
+/// the view service has not received ([`Observers`]): procmgr posts each
+/// its end alone, one entry, so the queue never refuses a post; a
+/// `LAUNCH_VIEW` or an `INHERIT_VIEW` past it is refused `LIMIT`
 /// (services/viewd/docs/launch.md § Bounds).
 const EVENTS: u32 = 256;
 
-const _: () = assert!(EVENTS as usize > 2 * (PROCESSES_MAX + JOBS_MAX));
+// Each process observed holds an observer, so the observers refuse no
+// launch the processes admit while no observer outlives its view.
+const _: () = assert!(EVENTS as usize >= PROCESSES_MAX);
 
 // The tickets' bounds are the protocol's, and a session holds at most a
 // job's quota for each job it holds.
@@ -204,6 +209,9 @@ struct State
     next_view: u32,
     /// The launches referred to the leader.
     referrals: Referrals,
+    /// The observers bound on the event queue, or held for a bind, whose
+    /// end has not been received.
+    observers: Observers,
 }
 
 impl State
@@ -263,6 +271,7 @@ impl Launches
                 next_job: 1,
                 next_view: 1,
                 referrals: Referrals::new(),
+                observers: Observers::new(EVENTS),
             }),
             events: OnceLock::new(),
             adopted: OnceLock::new(),
@@ -600,14 +609,15 @@ impl Launches
     }
 
     /// An observer of the launch view whose serial `tag` carries was posted
-    /// an end of `cause`: a process's end frees its view once it was the
-    /// view's last, and a job's end (`OBSERVE_CAUSE_JOB_ENDED`), posted to
-    /// the view of the job's first process, frees the job and every view in
-    /// it: the job's `/scratch` then, for the caller to end. An end posted to a same-app child's observer
-    /// (`compose::INHERITED`) is one process's, a job's included, since that
-    /// child's job is not necessarily the view's. An end for a serial no live view holds, as
-    /// from the observer of a launch refused after its bind, frees nothing:
-    /// a serial is never reused.
+    /// an end of `cause`: the observer's place is freed, a process's end
+    /// frees its view once it was the view's last, and a job's end
+    /// (`OBSERVE_CAUSE_JOB_ENDED`), posted to the view of the job's first
+    /// process, frees the job and every view in it: the job's `/scratch`
+    /// then, for the caller to end. An end posted to a same-app child's
+    /// observer (`compose::INHERITED`) is one process's, a job's included,
+    /// since that child's job is not necessarily the view's. An end for a
+    /// serial no live view holds, as from the observer of a launch refused
+    /// after its bind, frees no view: a serial is never reused.
     fn ended(&self, tag: u64, cause: u8) -> Option<JobScratch>
     {
         let cause = if cause == procmgr_labels::OBSERVE_CAUSE_JOB_ENDED
@@ -618,21 +628,25 @@ impl Launches
         {
             Posted::ProcessEnded
         };
-        let (serial, posted) = compose::posted(tag, cause)?;
-        let freed = self
-            .state()
-            .views
-            .get_mut(&serial)
-            .map(|view| (view.lifetime.ended(posted), view.job));
-        match freed
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let mut held = None;
+        let view = compose::posted(tag, cause).and_then(|(serial, posted)| {
+            let view = state.views.get_mut(&serial)?;
+            held = Some((serial, view.job));
+            Some((&mut view.lifetime, posted))
+        });
+        let freed = state.observers.received(view);
+        drop(guard);
+        match (freed, held)
         {
-            Some((Freed::View, _)) =>
+            (Freed::View, Some((serial, _))) =>
             {
                 self.free_view(serial);
                 None
             }
-            Some((Freed::Job, job)) => self.free_job(job),
-            Some((Freed::Nothing, _)) | None => None,
+            (Freed::Job, Some((_, job))) => self.free_job(job),
+            (Freed::View | Freed::Job | Freed::Nothing, _) => None,
         }
     }
 }
@@ -1586,7 +1600,8 @@ fn stated<'a>(
 /// # Errors
 ///
 /// `CWD_ABSENT` for a working directory the view does not hold, `LIMIT`
-/// when its walk is not admitted, `IO_ERROR` when it fails, and those of
+/// when its walk is not admitted or the event queue's observers are all
+/// held ([`Observers`]), `IO_ERROR` when the walk fails, and those of
 /// `calls::install`, each with whether the child's observer was bound.
 fn install(
     viewd: &Viewd,
@@ -1651,7 +1666,14 @@ fn install(
             }
         },
     };
-    calls::install(
+    // The observer's place is held before its bind, and kept from then
+    // until its end is received, whatever becomes of its view.
+    if !viewd.launches().state().observers.hold()
+    {
+        staged.extend(cwd);
+        return Err(fail(&staged, viewd_errors::LIMIT));
+    }
+    let outcome = calls::install(
         installer,
         launcher,
         calls::Staged {
@@ -1662,7 +1684,14 @@ fn install(
         },
         (queue, tag),
         ipc_buf,
-    )
+    );
+    let bind = match outcome
+    {
+        Err(failed) if !failed.observed => Bind::Refused,
+        Ok(()) | Err(_) => Bind::Bound,
+    };
+    viewd.launches().state().observers.bound(bind);
+    outcome
 }
 
 /// Make the event queue procmgr posts the ends of launched processes and
@@ -1696,8 +1725,9 @@ pub(crate) fn start(viewd: &'static Viewd)
 }
 
 /// Receive the ends procmgr posts to `queue` for `viewd`'s view, for
-/// viewd's lifetime: a job's end frees the job, a process's end its view
-/// once its last process ended. Stops and continues change nothing.
+/// viewd's lifetime: each frees its observer's place, a job's end the job,
+/// and a process's end its view once its last process ended. procmgr posts
+/// these observers no stop or continue.
 fn drain(viewd: &'static Viewd, queue: u64) -> !
 {
     loop

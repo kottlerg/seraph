@@ -234,12 +234,14 @@ and answers with the view service's own trees of the apps. A walk to a working d
 tmpfs trees (`/temp`, `/tmp`, `/runtime`, `/scratch`) is made only once it is admitted too
 (`LaunchWalks`): while its job has no other in flight (`WALKS_PER_JOB`, 1) and the jobs threads
 fewer than two, the threads less one (`LAUNCH_WALKS_MAX`); otherwise the launch is refused
-`CWD_BUSY` at once. Whether the walk would be admitted is checked first, before procmgr is called, so
-a launch refused this way costs a jobs thread one short request, and is checked again when the walk
-starts, which decides. So one jobs thread always serves the requests that wait on no server,
-whatever the jobs whose walks are held. procmgr serves the view service's manifest reads and seal
-verifications one at a time ([launch.md](launch.md) § The launch, step 3), so a jobs thread's read
-yields: it is held back, not sent, while the main thread's read or a verification waits
+`CWD_BUSY` at once. Whether the walk would be admitted is checked first, before anything else of the
+request and before procmgr is called, so a launch refused this way costs a jobs thread one short
+request; it is therefore answered `CWD_BUSY` before any other refusal or a referral the later steps
+would make, which it meets when sent again once a walk ends. The admission when the walk starts
+decides for a launch that reaches it. So one jobs thread always serves the requests that wait on no
+server, whatever the jobs whose walks are held. procmgr serves the view service's manifest reads and
+seal verifications one at a time ([launch.md](launch.md) § The launch, step 3), so a jobs thread's
+read yields: it is held back, not sent, while the main thread's read or a verification waits
 (`viewd_apps::Precedence`). What is promised is the leader's: its requests and its walks never wait
 on a job's server, nor at procmgr behind more than the jobs' reads already in flight. Another job's
 launch is promised a thread, not a working directory: while two jobs' walks wait, or one of its own

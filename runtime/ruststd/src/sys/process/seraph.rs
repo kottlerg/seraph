@@ -2410,7 +2410,8 @@ fn app_request(
 /// request refused `CWD_BUSY`, its walk to the working directory not
 /// admitted while other walks wait on servers, is sent again after
 /// `viewd_labels::cwd_busy_pause` for `viewd_labels::CWD_BUSY_WAIT_MS` at
-/// most, and never past the thread's call deadline.
+/// most, and not once its next pause would reach the thread's call
+/// deadline, so the refusal, not the deadline, ends the spawn.
 ///
 /// # Errors
 ///

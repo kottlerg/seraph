@@ -444,10 +444,13 @@ impl Launches
     }
 
     /// Refuse a launch of the job `by_job` names whose walk to the working
-    /// directory `cwd` [`Self::walk_cwd`] would not admit now, before the
-    /// launch calls procmgr, so that a launcher that sends it again while
-    /// other walks wait costs the jobs threads one call each time. The
-    /// admission of the walk itself still decides: a place taken meanwhile
+    /// directory `cwd` [`Self::walk_cwd`] would not admit now, before
+    /// anything else of the launch is checked and before it calls procmgr, so
+    /// that a launcher that sends it again while other walks wait costs the
+    /// jobs threads one short request each time. A launch the later steps
+    /// would refuse or refer is therefore answered `CWD_BUSY` first, and
+    /// meets that answer once a walk ends. The admission of the walk itself
+    /// still decides for a launch that reaches it: a place taken meanwhile
     /// refuses it there.
     ///
     /// # Errors

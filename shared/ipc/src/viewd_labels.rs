@@ -221,8 +221,9 @@ pub const JOB_BADGE: u64 = 4;
 /// `CWD_REFUSED` for a working directory under `/self`, or under `/scratch` on
 /// the leader's job badge, `CWD_ABSENT` for one the child's view does not hold,
 /// `CWD_BUSY` for one outside the tmpfs trees whose walk the view service
-/// does not admit while other walks wait on servers, which may be sent again
-/// for [`CWD_BUSY_WAIT_MS`],
+/// does not admit while other walks wait on servers, checked before any
+/// other refusal and a referral, which may be sent again for
+/// [`CWD_BUSY_WAIT_MS`],
 /// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one procmgr
 /// does not confirm as an unstarted child of the leader's tree whose view no
 /// install holds or an identity no set row of the session maps, `LEADER_ONLY`
@@ -429,8 +430,9 @@ pub const CWD_BUSY_PAUSE_MAX_MS: u64 = 64;
 /// attempt, for a caller with `deadline_ms` left to its own deadline, `None`
 /// for one with none: [`CWD_BUSY_PAUSE_FIRST_MS`], then twice the pause
 /// before up to [`CWD_BUSY_PAUSE_MAX_MS`], cut to what remains of
-/// [`CWD_BUSY_WAIT_MS`] and of the deadline. `None` once either has
-/// passed: the request is not sent again.
+/// [`CWD_BUSY_WAIT_MS`]. `None` once the bound has passed, or when the
+/// deadline would pass before the pause ends: the request is not sent
+/// again, and the refusal stands, rather than a resend the deadline ends.
 #[must_use]
 pub fn cwd_busy_pause(last_ms: u64, waited_ms: u64, deadline_ms: Option<u64>) -> Option<u64>
 {
@@ -442,10 +444,9 @@ pub fn cwd_busy_pause(last_ms: u64, waited_ms: u64, deadline_ms: Option<u64>) ->
     {
         last_ms.saturating_mul(2).min(CWD_BUSY_PAUSE_MAX_MS)
     };
-    let left = CWD_BUSY_WAIT_MS
-        .saturating_sub(waited_ms)
-        .min(deadline_ms.unwrap_or(u64::MAX));
-    (left > 0).then_some(next.min(left))
+    let left = CWD_BUSY_WAIT_MS.saturating_sub(waited_ms);
+    let pause = next.min(left);
+    (left > 0 && deadline_ms.is_none_or(|deadline| pause < deadline)).then_some(pause)
 }
 
 /// The bit the view service sends a launcher's signal ([`TICKET`]) when its
@@ -3462,9 +3463,10 @@ mod tests
     }
 
     // Defect caught: a client that sends a refused request again without a
-    // pause, with a pause that grows without bound, or past the bound or its
-    // own deadline, so a spawn spins on the jobs thread, answers long after
-    // the walk that held it back ended, or outlives the caller's deadline.
+    // pause, with a pause that grows without bound, past the bound, or into
+    // its own deadline, so a spawn spins on the jobs thread, answers long
+    // after the walk that held it back ended, or ends `TimedOut` at the
+    // deadline rather than with the refusal.
     #[test]
     fn a_cwd_busy_wait_doubles_its_pause_and_ends_at_its_bound_or_deadline()
     {
@@ -3479,7 +3481,9 @@ mod tests
         assert_eq!(cwd_busy_pause(64, CWD_BUSY_WAIT_MS - 10, None), Some(10));
         assert_eq!(cwd_busy_pause(64, CWD_BUSY_WAIT_MS, None), None);
         assert_eq!(cwd_busy_pause(64, u64::MAX, None), None);
-        assert_eq!(cwd_busy_pause(64, 0, Some(5)), Some(5));
+        assert_eq!(cwd_busy_pause(4, 0, Some(9)), Some(8));
+        assert_eq!(cwd_busy_pause(4, 0, Some(8)), None);
+        assert_eq!(cwd_busy_pause(64, 0, Some(5)), None);
         assert_eq!(cwd_busy_pause(0, 0, Some(0)), None);
     }
 }

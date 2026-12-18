@@ -126,6 +126,13 @@ const EVENTS: u32 = 256;
 // launch the processes admit while no observer outlives its view.
 const _: () = assert!(EVENTS as usize >= PROCESSES_MAX);
 
+// A launcher sends a launch refused `CWD_BUSY` again for the protocol's
+// bound. Each call of a walk is bounded by `CALL_TIMEOUT_MS`, and a walk
+// ends at the first call its server does not answer, so a walk a stalled
+// server holds frees its place within one bound; the protocol's wait covers
+// two, a freed place taken once by another launch first.
+const _: () = assert!(vl::CWD_BUSY_WAIT_MS >= 2 * crate::walk::CALL_TIMEOUT_MS as u64);
+
 // The tickets' bounds are the protocol's, and a session holds at most a
 // job's quota for each job it holds.
 const _: () = assert!(
@@ -414,7 +421,7 @@ impl Launches
     /// Run `walk`, the walk to a child's working directory, for a launch of
     /// the job `by_job` names once the jobs threads' walks admit it, or for
     /// the leader's, `None`, at once: its outcome, or `None` when it was not
-    /// admitted and not run.
+    /// admitted and not run, which the launch answers `CWD_BUSY`.
     fn walk_cwd<T>(&self, by_job: Option<u32>, walk: impl FnOnce() -> T) -> Option<T>
     {
         let Some(job) = by_job
@@ -434,6 +441,41 @@ impl Launches
             .unwrap_or_else(PoisonError::into_inner)
             .release(admitted);
         Some(walked)
+    }
+
+    /// Refuse a launch of the job `by_job` names whose walk to the working
+    /// directory `cwd` [`Self::walk_cwd`] would not admit now, before the
+    /// launch calls procmgr, so that a launcher that sends it again while
+    /// other walks wait costs the jobs threads one call each time. The
+    /// admission of the walk itself still decides: a place taken meanwhile
+    /// refuses it there.
+    ///
+    /// # Errors
+    ///
+    /// `CWD_BUSY` for a working directory outside the tmpfs trees, of a
+    /// job's launch, that its job's or the session's walks in flight would
+    /// not admit.
+    fn check_walk(&self, cwd: Option<&[u8]>, by_job: Option<u32>) -> Result<(), u64>
+    {
+        let (Some(path), Some(job)) = (cwd, by_job)
+        else
+        {
+            return Ok(());
+        };
+        let admits = || {
+            self.walks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .admits(job)
+        };
+        if path.is_empty() || !crate::tree::may_wait_outside(path) || admits()
+        {
+            Ok(())
+        }
+        else
+        {
+            Err(viewd_errors::CWD_BUSY)
+        }
     }
 
     /// Mint every later launch view's job badge on `jobs`, the jobs
@@ -913,6 +955,7 @@ fn inherit(
         return Err(viewd_errors::NOT_INHERITABLE);
     }
     let app = records.view_app(job, serial)?;
+    records.check_walk(cwd, Some(job))?;
     calls::check_child(installer, launcher, ipc_buf)?;
     let identity = calls::identity(launcher, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?;
     if !identity
@@ -1231,6 +1274,11 @@ fn launch(
     let records = viewd.launches();
     let installer = records.state().installer.ok_or(viewd_errors::NOT_ADOPTED)?;
     let caller = caller_of(viewd, admitted.identity(), admitted.rights())?;
+    // The leader's launch is its job's first process, observed through the
+    // job, and its walk is admitted at once; any other is observed itself.
+    let first = admitted_is_leader(admitted);
+    let by_job = (!first).then_some(caller.job);
+    records.check_walk(cwd, by_job)?;
     calls::check_child(installer, launcher, ipc_buf)?;
     let (identity, own, interpreter) = launched_app(viewd, launcher, ipc_buf)?;
     // A job's launch is served on a jobs thread, whose read yields to the
@@ -1278,9 +1326,6 @@ fn launch(
             .chain(passed),
     );
     let owned = owned(viewd, own, stated.declares, &stated.groups)?;
-    // The leader's launch is its job's first process, observed through the
-    // job; any other is observed itself.
-    let first = admitted_is_leader(admitted);
     let ends = if first
     {
         Ends::WithJob
@@ -1307,7 +1352,7 @@ fn launch(
             job_badge,
             own,
         ),
-        (cwd, (!first).then_some(caller.job)),
+        (cwd, by_job),
         ipc_buf,
     );
     match outcome
@@ -1651,10 +1696,10 @@ fn stated<'a>(
 ///
 /// # Errors
 ///
-/// `CWD_ABSENT` for a working directory the view does not hold, `LIMIT`
-/// when its walk is not admitted or the event queue's observers are all
-/// held ([`Observers`]), `IO_ERROR` when the walk fails, and those of
-/// `calls::install`, each with whether the child's observer was bound.
+/// `CWD_ABSENT` for a working directory the view does not hold, `CWD_BUSY`
+/// when its walk is not admitted, `LIMIT` when the event queue's observers
+/// are all held ([`Observers`]), `IO_ERROR` when the walk fails, and those
+/// of `calls::install`, each with whether the child's observer was bound.
 fn install(
     viewd: &Viewd,
     (installer, launcher): (u64, u64),
@@ -1707,7 +1752,7 @@ fn install(
         )
         {
             Some(Ok(cap)) => Some(cap),
-            None => return Err(fail(&staged, viewd_errors::LIMIT)),
+            None => return Err(fail(&staged, viewd_errors::CWD_BUSY)),
             Some(Err(crate::walk::Unreached::Absent)) =>
             {
                 return Err(fail(&staged, viewd_errors::CWD_ABSENT));

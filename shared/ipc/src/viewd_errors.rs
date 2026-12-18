@@ -92,3 +92,10 @@ pub const NOT_INHERITABLE: u64 = 29;
 /// A `RESOLVE_APP` with `RESOLVE_BY_EXEC` naming an executable two or more
 /// of the app's entries run: the path names no one entry.
 pub const EXEC_AMBIGUOUS: u64 = 32;
+/// A `LAUNCH_VIEW` or `INHERIT_VIEW` whose walk to a working directory
+/// outside the tmpfs trees was not admitted, while other walks of its job or
+/// of the session's jobs wait on servers (`docs/limits.md`): nothing was
+/// installed, and the request may be sent again, which
+/// `viewd_labels::CWD_BUSY_WAIT_MS` bounds. Not `LIMIT`, which no
+/// repeat of the request passes while the view service holds what it holds.
+pub const CWD_BUSY: u64 = 33;

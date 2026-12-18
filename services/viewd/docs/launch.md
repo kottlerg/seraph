@@ -85,7 +85,10 @@ session paths of the entries to grant, whether to grant the launched entry's own
    else is read. One under `/scratch` on the leader's badge is refused `CWD_REFUSED` too: the
    leader's `/scratch` is not the job's, so the path names another tree in the child. On a launch
    view's badge, as in an `INHERIT_VIEW`, the launcher is in the job and the path passes. A launch
-   that names none gives the child none.
+   that names none gives the child none. A path outside the tmpfs trees on a launch view's badge is
+   walked only once the jobs threads admit the walk, and is refused `CWD_BUSY` otherwise, the
+   launcher sending it again ([view.md](view.md) § Threads); whether it would be admitted is
+   checked first, before procmgr is called in step 1.
 6. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
    (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, the
    working directory, and its job badge as `viewd.job`. Before the commit it observes the child
@@ -333,7 +336,7 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `EVENTS` | 256 event queue entries, and as many observers bound on the queue whose end the view service has not received | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 | `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `OutOfResources` |
 | Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `OutOfResources` |
-| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
+| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `CWD_BUSY`, sent again for `CWD_BUSY_WAIT_MS` (20 s) at most |
 
 A job whose first process was never launched is never observed, and holds its place until the
 session ends. The view service binds each observer with no flags, so procmgr posts it its end

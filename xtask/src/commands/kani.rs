@@ -451,6 +451,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "ipc",
+        "viewd_labels::proofs::every_grants_init_is_read_in_place",
+        110,
+    ),
+    (
+        "ipc",
         "viewd_labels::proofs::every_job_request_is_read_in_place",
         115,
     ),

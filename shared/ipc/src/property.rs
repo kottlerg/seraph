@@ -7117,6 +7117,28 @@ mod tests
         assert!(seeds.iter().any(|m| inherits(m, true)));
     }
 
+    // Defect caught: seeds that no longer reach an INIT naming the session's
+    // image grants, so the search starts from no input that reads them.
+    #[test]
+    fn the_seeds_reach_an_init_with_image_grants()
+    {
+        use crate::viewd_labels::{SESSIOND_BADGE, TABLE, decode_init};
+        let reads_grants = |m: &IpcMessage| {
+            let m = IpcMessage {
+                badge: SESSIOND_BADGE,
+                ..*m
+            };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                decode_init(&admitted).is_ok_and(|request| request.grants.is_some())
+            })
+        };
+        assert!(
+            named_seeds()
+                .iter()
+                .any(|(_, bytes)| reads_grants(&input_message(bytes)))
+        );
+    }
+
     // Defect caught: seeds that no longer reach the view service's INIT,
     // RESOLVE_COMMAND, RESOLVE_APP, JOB_BADGE, LAUNCH_VIEW and ADOPT_LEADER
     // decoders on their kinds, a node cap's row, or its answers, so the
@@ -7166,16 +7188,6 @@ mod tests
                 .iter()
                 .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::Init))
         );
-        // An INIT naming the session's image grants.
-        assert!(seeds.iter().any(|m| {
-            let m = IpcMessage {
-                badge: SESSIOND_BADGE,
-                ..*m
-            };
-            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
-                decode_init(&admitted).is_ok_and(|request| request.grants.is_some())
-            })
-        }));
         assert!(
             seeds
                 .iter()

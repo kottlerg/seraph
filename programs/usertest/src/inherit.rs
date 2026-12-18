@@ -798,25 +798,9 @@ fn serve_wedged(
             }
             WEDGED_CHECKED if directories =>
             {
-                // On a thread of their own: a call this thread received is
-                // answered only by this thread, and only while it receives no
-                // other, and the launch the checks make serves its child's.
-                let (walk, launch) = std::thread::spawn(move || leader_checks(resolver))
-                    .join()
-                    .map_err(|_| "the leader's checks panicked".to_string())?;
-                let cwd = leader_cwd_check(resolver, held, release);
-                let ended = first_held.map(|first| first.elapsed());
-                release.clear();
+                let checks = held_checks(resolver, held, release, first_held);
                 answer(&IpcMessage::new(procmgr_errors::SUCCESS))?;
-                if let Some(ended) = ended.filter(|&ended| ended >= VIEWD_CALL_TIMEOUT)
-                {
-                    return Err(format!(
-                        "the checks ended {ended:?} after the first forward was held, past the \
-                         view service's {VIEWD_CALL_TIMEOUT:?} wait on it: the forwards were no \
-                         longer held"
-                    ));
-                }
-                return Ok((walk, launch, cwd));
+                return checks;
             }
             label =>
             {
@@ -825,6 +809,39 @@ fn serve_wedged(
             }
         }
     }
+}
+
+/// The leader's checks while the wedged forwards are held, the first held
+/// at `first_held`, ended by clearing `release`: their verdicts, or why
+/// they show nothing, ended past the view service's wait on the first
+/// forward.
+///
+/// A helper of [`serve_wedged`], whose frame stays under the crate's
+/// `stack-size-threshold` with these checks out of it.
+fn held_checks(
+    resolver: u64,
+    held: &mpsc::Receiver<Instant>,
+    release: &mut Vec<mpsc::Sender<()>>,
+    first_held: Option<Instant>,
+) -> Result<LeaderChecks, String>
+{
+    // On a thread of their own: a call this thread received is answered
+    // only by this thread, and only while it receives no other, and the
+    // launch the checks make serves its child's.
+    let (walk, launch) = std::thread::spawn(move || leader_checks(resolver))
+        .join()
+        .map_err(|_| "the leader's checks panicked".to_string())?;
+    let cwd = leader_cwd_check(resolver, held, release);
+    let ended = first_held.map(|first| first.elapsed());
+    release.clear();
+    if let Some(ended) = ended.filter(|&ended| ended >= VIEWD_CALL_TIMEOUT)
+    {
+        return Err(format!(
+            "the checks ended {ended:?} after the first forward was held, past the view \
+             service's {VIEWD_CALL_TIMEOUT:?} wait on it: the forwards were no longer held"
+        ));
+    }
+    Ok((walk, launch, cwd))
 }
 
 /// A wedged volume's server holds only its job's forwards: the volume

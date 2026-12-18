@@ -120,6 +120,18 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
     }
 }
 
+/// Where a manifest read stands among the view service's requests to
+/// procmgr, which serves them one at a time (`crate::PROCMGR_ORDER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Order
+{
+    /// The main thread's: the jobs threads' reads are held back while it
+    /// waits.
+    First,
+    /// A jobs thread's: held back while any other request waits.
+    Yields,
+}
+
 /// The manifest of the app whose store directory is `directory`, read by
 /// procmgr under the seal `identity` records (`READ_APP_FILE`), so
 /// its bytes are those the verified seal commits.
@@ -132,13 +144,13 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
 /// map. A `BUSY` refusal is sent again for `viewd_apps::PROCMGR_BUSY_WAIT_MS`
 /// at most, or to the thread's call deadline when it comes first, and one
 /// still standing then is refused `MANIFEST_REFUSED`, logged as `BUSY`.
-/// A read that `yields`, a jobs thread's, is held back while any other of
-/// the view service's requests to procmgr waits (`crate::PROCMGR_ORDER`);
-/// any other read holds those back for its whole wait.
+/// A read of `order` [`Order::Yields`] is held back while any other of
+/// the view service's requests to procmgr waits; one of [`Order::First`]
+/// holds those back for its whole wait.
 pub(super) fn read_manifest(
     directory: &[u8],
     identity: &Identity,
-    yields: bool,
+    order: Order,
     ipc_buf: *mut u64,
 ) -> Result<Vec<u8>, u64>
 {
@@ -169,6 +181,7 @@ pub(super) fn read_manifest(
     // Each attempt is bounded by the call deadline alone, as read for it by
     // `wait_admitted`.
     let procmgr = startup_info().procmgr_endpoint;
+    let yields = order == Order::Yields;
     let order = &crate::PROCMGR_ORDER;
     let first = (!yields).then(|| order.first());
     let start = std::time::Instant::now();

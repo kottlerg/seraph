@@ -789,7 +789,7 @@ fn adopted(
             let identity = calls::identity(query, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
                 .ok_or(viewd_errors::NOT_ADMITTED)?;
             let app = admitted_app(viewd, &identity)?;
-            let (manifest, object) = sealed(viewd, app, &identity, false, ipc_buf)?;
+            let (manifest, object) = sealed(viewd, app, &identity, calls::Order::First, ipc_buf)?;
             let stated = stated(viewd, &manifest, &object, &identity.entry)?;
             Some(owned(viewd, app, stated.declares, &stated.groups)?)
         }
@@ -1171,7 +1171,15 @@ fn launch(
     let (identity, own, interpreter) = launched_app(viewd, launcher, ipc_buf)?;
     // A job's launch is served on a jobs thread, whose read yields to the
     // leader's and sessiond's on the main thread.
-    let (manifest, object) = sealed(viewd, own, &identity, !caller.leader, ipc_buf)?;
+    let order = if caller.leader
+    {
+        calls::Order::First
+    }
+    else
+    {
+        calls::Order::Yields
+    };
+    let (manifest, object) = sealed(viewd, own, &identity, order, ipc_buf)?;
     let stated = stated(viewd, &manifest, &object, &identity.entry)?;
     if stated.callers == Callers::Leader && !caller.leader
     {
@@ -1489,8 +1497,8 @@ fn admitted_is_leader(admitted: &Admitted<'_, ViewOp>) -> bool
 }
 
 /// The manifest of the app at `app` that `identity` records, read from its
-/// store directory, a jobs thread's read yielding when `yields`
-/// (`calls::read_manifest`), and its seal object.
+/// store directory in the order `order` (`calls::read_manifest`), and its
+/// seal object.
 ///
 /// # Errors
 ///
@@ -1501,12 +1509,12 @@ fn sealed(
     viewd: &Viewd,
     app: usize,
     identity: &calls::Identity,
-    yields: bool,
+    order: calls::Order,
     ipc_buf: *mut u64,
 ) -> Result<(Vec<u8>, Vec<u8>), u64>
 {
     let directory = viewd.app_directory(app).ok_or(viewd_errors::NOT_ADMITTED)?;
-    let manifest = calls::read_manifest(&directory, identity, yields, ipc_buf)?;
+    let manifest = calls::read_manifest(&directory, identity, order, ipc_buf)?;
     let object = crate::resolve::seal_object(viewd, app).map_err(|code| {
         std::os::seraph::log!(warn: "launch: the app's seal is refused, code {code:#x}");
         if code == viewd_errors::IO_ERROR

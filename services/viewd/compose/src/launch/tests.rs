@@ -9,7 +9,7 @@
 use super::*;
 use crate::rules::Rules;
 
-/// A session with owner storage and `/system`, as the test profile's.
+/// A session with owner storage and `/system`, as a services-layer profile's.
 fn leader() -> Holdings
 {
     Holdings::session(Session {
@@ -19,7 +19,7 @@ fn leader() -> Holdings
     })
 }
 
-/// The test profile's session: owner storage and `/system`.
+/// A services-layer profile's session: owner storage and `/system`.
 const OWNED: Session = Session {
     owner: true,
     system: true,

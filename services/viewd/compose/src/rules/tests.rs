@@ -97,7 +97,7 @@ fn a_launch_takes_the_stricter_of_the_child_and_its_creation_path()
     assert_eq!(both_granted.rule(&Ask::Volume(b"card")), Rule::Withheld);
 }
 
-/// The test profile's session: owner storage and `/system`.
+/// A services-layer profile's session: owner storage and `/system`.
 const OWNED: Session = Session {
     owner: true,
     system: true,

@@ -34,15 +34,13 @@ fn main()
     {
         Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS =>
         {
-            match ipc::memmgr_labels::decode_pressure(reply.words())
+            let Some(status) = ipc::memmgr_labels::decode_pressure(reply.words())
+            else
             {
-                Some(status) => status,
-                None =>
-                {
-                    report(TOOL, "memmgr", &"QUERY_PRESSURE reply malformed");
-                    std::process::exit(EXIT_FAILURE);
-                }
-            }
+                report(TOOL, "memmgr", &"QUERY_PRESSURE reply malformed");
+                std::process::exit(EXIT_FAILURE);
+            };
+            status
         }
         Ok(reply) =>
         {

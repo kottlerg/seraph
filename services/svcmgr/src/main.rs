@@ -427,8 +427,8 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
 
 /// Publish logd's authority names, each a SEND minted from the reserved
 /// master-log `source`: `logd.query`, `logd.follow`, `logd.control`,
-/// `logd.flush` and `logd.sessions` (`services/logd/docs/ipc-interface.md`
-/// § Endpoint).
+/// `logd.flush`, `logd.sessions` and `logd.sessions.test`
+/// (`services/logd/docs/ipc-interface.md` § Endpoint).
 fn publish_logd_names(registry: &mut registry::Registry, source: u64)
 {
     use ipc::log_labels::{
@@ -459,13 +459,20 @@ fn publish_logd_names(registry: &mut registry::Registry, source: u64)
             authority_badge(LOG_CONTROL_AUTHORITY),
             Visibility::SeedOnly,
         ),
-        // logd.sessions — logd's session minter, a SEND of its session-minter
-        // kind, on which logd serves no label. Seed-only, without
-        // `GRANT`: sessiond's recipes and svctest's seed it.
+        // logd.sessions and logd.sessions.test — logd's session minters, SENDs
+        // of its session-minter kind over identities 0 and 1, on which logd
+        // serves only its session-minter labels. Seed-only, their seeds
+        // keeping `GRANT`: `OPEN_SESSION` moves caps to logd. sessiond's
+        // recipes seed the first, svctest's the second.
         (
             ipc::published_names::LOGD_SESSIONS,
             ipc::log_labels::SESSION_MINTER_BADGE,
-            Visibility::SeedOnly,
+            Visibility::SeedOnlyGrant,
+        ),
+        (
+            ipc::published_names::LOGD_SESSIONS_TEST,
+            ipc::log_labels::SESSION_MINTER_TEST_BADGE,
+            Visibility::SeedOnlyGrant,
         ),
     ]
     {

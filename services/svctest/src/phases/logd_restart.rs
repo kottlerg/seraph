@@ -29,6 +29,11 @@
 //! of the child's name, so the instance it reads holds a fresh table, not the
 //! one the earlier run of the check left a retired slot in.
 //!
+//! sessiond opens its sessions again on the new instance: within the restart bound, the
+//! history must hold sessiond's line `logd ended: <opened> of <held> sessions opened again on the
+//! next logd` with the two counts equal, so every session sessiond held at logd's end has its
+//! endpoint served by the next instance ([`await_sessions_reopened`]).
+//!
 //! The new instance reads the wall clock again: within the restart bound, its
 //! history must hold its notice
 //! `wall clock <RFC 3339 UTC to the second> at uptime <sec.usfrac>`
@@ -384,11 +389,80 @@ pub fn logd_restart_phase(caps: &Caps)
         await_line_after(caps.logd_query, SVCMGR_LINES[1], killed_us, "logd_restart");
     await_open_line(caps.logd_query, restarted_us, "logd_restart");
     std::os::seraph::log!("logd_restart: logd restarted in {took} ms");
+    await_sessions_reopened(caps.logd_query, killed_us, "logd_restart");
     check_first_line_named(caps.logd_query);
     check_wall_clock_notice(caps.logd_query);
     std::os::seraph::log!("logd_restart: the new instance's wall clock notice agrees with timed");
     check_name_probe(caps.logd_query);
     super::procmgr::logd_death_forward_phase(caps);
+}
+
+/// The text sessiond's line about the logd it saw end starts with.
+const SESSIONS_REOPENED_PREFIX: &[u8] = b"logd ended: ";
+
+/// The two counts of a sessiond line `logd ended: <opened> of <held> sessions
+/// ...` in `bytes`: `None` when `bytes` holds no such line or its counts are no
+/// numbers.
+fn reopened_counts(bytes: &[u8]) -> Option<(u64, u64)>
+{
+    let start = bytes
+        .windows(SESSIONS_REOPENED_PREFIX.len())
+        .position(|w| w == SESSIONS_REOPENED_PREFIX)?;
+    let text =
+        core::str::from_utf8(bytes.get(start.saturating_add(SESSIONS_REOPENED_PREFIX.len())..)?)
+            .ok()?;
+    let mut words = text.split_whitespace();
+    let opened = words.next()?.parse().ok()?;
+    (words.next()? == "of").then_some(())?;
+    let held = words.next()?.parse().ok()?;
+    Some((opened, held))
+}
+
+/// Wait, within [`RESTART_TIMEOUT`], until the history of logd's instance
+/// after the kill at `killed_us`, read through `query`, holds sessiond's
+/// line that it opened its sessions again on the next logd, and assert that
+/// it opened every session it held. `phase` names the phase in a failure.
+fn await_sessions_reopened(query: u64, killed_us: u64, phase: &str)
+{
+    let start = Instant::now();
+    let mut last = None;
+    loop
+    {
+        let mut counts = Vec::new();
+        match super::procmgr::try_logd_history_of(query, None, |entry| {
+            if entry.us >= killed_us
+                && entry.origin == ipc::log_query::ORIGIN_LIVE
+                && let Some(found) = reopened_counts(entry.bytes)
+            {
+                counts.push(found);
+            }
+            true
+        })
+        {
+            Ok(()) =>
+            {}
+            Err(e) => last = Some(e),
+        }
+        if !counts.is_empty()
+        {
+            for (opened, held) in counts
+            {
+                assert_eq!(
+                    opened, held,
+                    "{phase}: sessiond opened {opened} of its {held} sessions again on the next \
+                     logd"
+                );
+            }
+            return;
+        }
+        assert!(
+            start.elapsed() < RESTART_TIMEOUT,
+            "{phase}: logd's history holds no sessiond line \"logd ended: \" stamped after \
+             {killed_us} us{}",
+            last_failure(last.as_deref())
+        );
+        std::thread::sleep(POLL_INTERVAL);
+    }
 }
 
 /// The text every wall clock notice of logd's starts with.

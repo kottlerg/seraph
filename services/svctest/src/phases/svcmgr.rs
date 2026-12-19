@@ -1087,6 +1087,7 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::VFSD_SESSIONS,
     ipc::published_names::VFSD_SESSIONS_TEST,
     ipc::published_names::LOGD_SESSIONS,
+    ipc::published_names::LOGD_SESSIONS_TEST,
     b"devmgr.class.block",
     b"devmgr.class.serial",
     b"devmgr.class.framebuffer",
@@ -1152,7 +1153,7 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
         (caps.logd_control, "logd.control"),
         (caps.logd_flush, "logd.flush"),
         (caps.vfsd_sessions_test, "vfsd.sessions.test"),
-        (caps.logd_sessions, "logd.sessions"),
+        (caps.logd_sessions_test, "logd.sessions.test"),
     ]
     {
         assert_ne!(cap, 0, "svcmgr_seed_only_names_refused: no {shown} seed");

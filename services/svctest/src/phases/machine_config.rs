@@ -58,7 +58,8 @@ pub fn phases() -> &'static [Phase]
 ///    logged: `machine-ceiling`, which sets a key image policy's
 ///    `machine-config.profile-fields` does not name; `operator`, an image
 ///    profile's name; and `machine-damaged`, which no record of the owner
-///    registry names while a damaged record may be its own.
+///    registry names while a damaged record may be its own. Every slot
+///    logd keeps of the reader carries the system's origin.
 /// 5. A session of `machine-owned` starts, and its owner root is the
 ///    directory of the owner the registry records for it.
 /// 6. With the older statement in place of the test statement, sessiond
@@ -111,6 +112,7 @@ fn machine_config_phase(caps: &Caps)
         );
     }
     read(operator, 1);
+    reader_origin(query);
     for (profile, why) in [
         (
             CEILING_PROFILE,
@@ -153,6 +155,32 @@ fn machine_config_phase(caps: &Caps)
         Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
         {}
         Err(e) => panic!("{PHASE}: removing {path}: {e}"),
+    }
+}
+
+/// The configuration reader, which no session owns, logs as the system:
+/// each slot of logd's named `sessiond-reader`, read through `query` once a
+/// read has run, carries no session reference and no service mark
+/// (services/logd/docs/sinks.md § Session origin).
+fn reader_origin(query: u64)
+{
+    let readers: Vec<_> = super::logd_sessions::slots(query, PHASE)
+        .into_iter()
+        .filter(|entry| entry.name() == b"sessiond-reader")
+        .collect();
+    assert!(
+        !readers.is_empty(),
+        "{PHASE}: QUERY_SLOTS lists no slot of the configuration reader"
+    );
+    for entry in readers
+    {
+        assert!(
+            entry.session == 0 && !entry.service,
+            "{PHASE}: a configuration reader's slot has session reference {} and service {}, \
+             not the system's origin",
+            entry.session,
+            entry.service
+        );
     }
 }
 

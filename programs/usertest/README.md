@@ -102,6 +102,13 @@ marked `absent`, one in a copy's store directory that its seal does not name, is
 holds a read-only `/system` (`view_system = yes`) and, as a program leader's, a read-only
 `/programs`. The command-line testers make their fixture directories under `/files/usertest`.
 
+Once its testers have run, usertest checks that its session's lines carry the session's origin
+(`src/origin.rs`): logd's live slot named `usertest`, read through its `logd.query` seed, names a
+session and not a service of it, another slot of that session is marked its service, the view
+service's, and a third is not, a child's of usertest; `QUERY_ORIGIN` of that session reads the
+server class of a session started at boot, the profile name `usertest`, and not ended
+([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Session origin).
+
 ---
 
 ## Launch views
@@ -402,6 +409,7 @@ programs/usertest/
     ├── inherit.rs # nested launches and INHERIT_VIEW, from a launch view's process
     ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals, referrals and rules
     ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
+    ├── origin.rs # logd's slot of usertest carries its session's origin
     ├── spawn.rs  # spawns from a launch view's process and the compatibility variables
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```

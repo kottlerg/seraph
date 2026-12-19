@@ -2,7 +2,7 @@
 # Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
 # std: the reader's side of logd's query interface, shared by the programs
-# that follow the log (programs/log, services/logdisk): the slot table that
+# that follow the log (apps/log, services/logdisk): the slot table that
 # names each entry's sender, the ascending walk of the history, and the
 # follower's kernel objects. The table and the walk are host-tested; the
 # follower makes the syscalls and compiles only for seraph.

@@ -278,7 +278,7 @@ function run(prompt, opts) {
     return agent(prompt, opts)
 }
 
-const NESTED = ['core', 'services', 'runtime', 'abi', 'shared', 'programs']
+const NESTED = ['core', 'services', 'runtime', 'abi', 'shared', 'apps']
 
 function component_of(path) {
     const parts = path.split('/')

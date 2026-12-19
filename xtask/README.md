@@ -2467,7 +2467,7 @@ first rule that holds places it:
 4. A file of a workspace package takes the most demanding directory row among the package and every
    package whose dependencies reach it (`cargo metadata`), the std port counting as a package of
    `runtime/ruststd/` that links the crates std depends on. The directory rows: `core/` and
-   `abi/` are `kernel`; `services/` and `runtime/` `services`; `programs/` `programs`;
+   `abi/` are `kernel`; `services/` and `runtime/` `services`; `apps/` `programs`;
    `xtask/fuzz/` and `xtask/path-account-plugin/` `host`; `xtask/` `build`.
 5. Any other file takes its directory row.
 

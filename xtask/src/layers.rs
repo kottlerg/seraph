@@ -281,11 +281,7 @@ pub const DIR_ROWS: &[(&str, Class, &str)] = &[
         Class::Layer(Layer::Services),
         "the runtime and std port",
     ),
-    (
-        "programs/",
-        Class::Layer(Layer::Programs),
-        "the programs layer",
-    ),
+    ("apps/", Class::Layer(Layer::Programs), "the programs layer"),
     (
         "xtask/fuzz/",
         Class::Host,
@@ -1003,11 +999,7 @@ mod tests
                     &["shared/svcshared", "services/vfsd/gpt"],
                 ),
                 package("vfsd-gpt", "services/vfsd/gpt", &[]),
-                package(
-                    "shell",
-                    "programs/shell",
-                    &["shared/svcshared", "abi/syscall"],
-                ),
+                package("shell", "apps/shell", &["shared/svcshared", "abi/syscall"]),
                 package("xtask", "xtask", &["services/vfsd/gpt"]),
                 package("targets", "xtask/fuzz/targets", &["shared/fuzzonly"]),
                 package("fuzzonly", "shared/fuzzonly", &[]),
@@ -1039,7 +1031,7 @@ mod tests
         assert_eq!(class(&ws, "services/vfsd/src/main.rs"), services);
         assert_eq!(class(&ws, "shared/svcshared/Cargo.toml"), services);
         assert_eq!(
-            class(&ws, "programs/shell/src/main.rs"),
+            class(&ws, "apps/shell/src/main.rs"),
             Class::Layer(Layer::Programs)
         );
         assert_eq!(class(&ws, "shared/fuzzonly/src/lib.rs"), Class::Host);
@@ -1170,7 +1162,7 @@ mod tests
         );
         // A deleted path a row places keeps its class.
         assert_eq!(
-            place(&ws, "programs/old/src/main.rs", Presence::Deleted)
+            place(&ws, "apps/old/src/main.rs", Presence::Deleted)
                 .unwrap()
                 .class,
             Class::Layer(Layer::Programs)
@@ -1788,16 +1780,16 @@ seed = vfsd.sessions pwrmgr.denied deny
         "services/fixtures/",
         "services/drivers/test-dma/",
         "services/drivers/test-fault/",
-        "programs/usertest/",
+        "apps/usertest/",
     ];
 
     /// Whether the crate whose directory is `dir` (relative to the root) builds a
     /// test feature: it lies under one of [`TEST_SOURCES`], or it is a program's
-    /// tester, a `tester` directory under `programs/`.
+    /// tester, a `tester` directory under `apps/`.
     fn is_test_source(dir: &str) -> bool
     {
         TEST_SOURCES.iter().any(|source| under(dir, source))
-            || (under(dir, "programs/") && dir.trim_end_matches('/').ends_with("/tester"))
+            || (under(dir, "apps/") && dir.trim_end_matches('/').ends_with("/tester"))
     }
 
     /// The layer the directory row of `dir` places a crate in, when one does.

@@ -43,7 +43,7 @@
 //! [`Tables::next_deadline`] free while none is armed, and
 //! [`Tables::retire_expired`] retires a session whose deadline has passed.
 
-use crate::held::Held;
+use crate::held::{Held, SERVED_MAX, USED_MAX};
 use crate::slots::Slots;
 
 /// A session: its leader, created and maybe started.
@@ -149,6 +149,103 @@ pub struct ViewCaps
     /// The session-scratch node, under the jobs node, which the view's
     /// `/temp`, `/runtime` and in-memory owner storage are charged to.
     pub scratch: u64,
+}
+
+impl ViewCaps
+{
+    /// How many capabilities [`Self::caps`] lists.
+    pub const CAPS: usize = 8;
+
+    /// Every capability sessiond holds of the view service. The destructure
+    /// names each field, so a field added to `ViewCaps` fails the build here
+    /// until it is listed or set aside, and [`Self::CAPS`], which
+    /// sessiond's `CSpace` headroom counts, follows the list.
+    #[must_use]
+    pub const fn caps(&self) -> [u64; Self::CAPS]
+    {
+        let Self {
+            handle,
+            request,
+            namespace,
+            root,
+            resolver,
+            tmpfs,
+            apps,
+            scratch,
+        } = *self;
+        [
+            handle, request, namespace, root, resolver, tmpfs, apps, scratch,
+        ]
+    }
+}
+
+/// How many of a [`Session`]'s own fields are capabilities, its held parents
+/// and its view's apart.
+const SESSION_OWN_CAPS: usize = 12;
+
+impl Session
+{
+    /// How many capabilities [`Self::caps`] lists: the session's own, its
+    /// parents on server-session endpoints, up to [`SERVED_MAX`] and
+    /// [`USED_MAX`], and its view's.
+    pub const CAPS: usize = SESSION_OWN_CAPS + SERVED_MAX + USED_MAX + ViewCaps::CAPS;
+
+    /// Every capability the entry keeps, 0 for one not made: what one
+    /// session's entry holds of sessiond's `CSpace` for the session's life
+    /// (services/sessiond/src/headroom.rs). The destructure names each
+    /// field, so a field added to `Session` fails the build here until it is
+    /// listed as a capability or set aside as none, and [`Self::CAPS`]
+    /// follows the list.
+    #[expect(
+        clippy::unneeded_field_pattern,
+        reason = "each field that is no capability is named, not left to `..`, so a field \
+                  added to `Session` fails the build until it is classified"
+    )]
+    pub fn caps(&self) -> impl Iterator<Item = u64>
+    {
+        let Self {
+            interface: _,
+            profile: _,
+            rank: _,
+            node,
+            services_node,
+            jobs_node,
+            handle,
+            jobs,
+            started: _,
+            console: _,
+            busy: _,
+            vfsd_endpoint,
+            vfsd_parent,
+            vfsd_session: _,
+            vfsd_root,
+            owner_root,
+            log_endpoint,
+            log_parent,
+            tree,
+            hangup_ms: _,
+            held,
+            view,
+        } = *self;
+        let own: [u64; SESSION_OWN_CAPS] = [
+            node,
+            services_node,
+            jobs_node,
+            handle,
+            jobs,
+            vfsd_endpoint,
+            vfsd_parent,
+            vfsd_root,
+            owner_root,
+            log_endpoint,
+            log_parent,
+            tree,
+        ];
+        own.into_iter()
+            .chain(held.served)
+            .chain(held.used)
+            .chain(view.caps())
+    }
 }
 
 /// A registered interface.
@@ -1176,5 +1273,63 @@ mod tests
         end(&mut t, key);
         assert_eq!(t.next_deadline(), None);
         assert_eq!(t.retire_expired(u64::MAX), None);
+    }
+
+    // Defect caught: a capability field of the entry left out of the count
+    // sessiond's CSpace headroom keeps per session, or a field that is no
+    // capability (an id, a key, a deadline) counted as one, so the low-water
+    // mark falls short of, or overstates, what each session's entry holds.
+    #[test]
+    fn session_caps_list_every_capability_field_once()
+    {
+        let view = ViewCaps {
+            handle: 101,
+            request: 102,
+            namespace: 103,
+            root: 104,
+            resolver: 105,
+            tmpfs: 106,
+            apps: 107,
+            scratch: 108,
+        };
+        let held = Held {
+            served: core::array::from_fn(|i| 200 + i as u64),
+            used: core::array::from_fn(|i| 300 + i as u64),
+        };
+        let session = Session {
+            interface: 1,
+            profile: 2,
+            rank: 3,
+            node: 11,
+            services_node: 12,
+            jobs_node: 13,
+            handle: 14,
+            jobs: 15,
+            started: true,
+            console: true,
+            busy: true,
+            vfsd_endpoint: 16,
+            vfsd_parent: 17,
+            vfsd_session: 4,
+            vfsd_root: 18,
+            owner_root: 19,
+            log_endpoint: 20,
+            log_parent: 21,
+            tree: 22,
+            hangup_ms: 5,
+            held,
+            view,
+        };
+        let mut caps: Vec<u64> = session.caps().collect();
+        assert_eq!(caps.len(), Session::CAPS);
+        caps.sort_unstable();
+        let mut expected: Vec<u64> = (11..=22)
+            .chain(held.served)
+            .chain(held.used)
+            .chain(101..=108)
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(caps, expected);
+        assert_eq!(view.caps().len(), ViewCaps::CAPS);
     }
 }

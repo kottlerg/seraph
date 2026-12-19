@@ -21,7 +21,7 @@ fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtur
 | [`free/`](free/README.md) | Writes memmgr's memory-pressure level and draw-room state |
 | [`grep/`](grep/README.md) | Writes the lines of files that contain a fixed string |
 | [`head/`](head/README.md) | Writes the first lines of files |
-| [`hello/`](hello/README.md) | Hello-world program; std-only, no Seraph cap awareness |
+| [`hello/`](hello/README.md) | Hello-world app; std-only, no Seraph cap awareness |
 | [`log/`](log/README.md) | Shows, filters and follows logd's history; lists and sets its sinks |
 | [`ls/`](ls/README.md) | Lists directories |
 | [`mkdir/`](mkdir/README.md) | Makes directories |

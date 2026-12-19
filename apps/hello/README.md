@@ -1,6 +1,6 @@
 # hello
 
-Hello-world program built against `std` with no `std::os::seraph` imports: it prints one line
+Hello-world app built against `std` with no `std::os::seraph` imports: it prints one line
 through `println!` and exits `0`. Its per-program tester, which the `usertest` orchestrator
 launches, checks that line and that exit. It is the executable of the base app `seraph.hello`, which
 a session finds as `/commands/hello`.
@@ -27,7 +27,7 @@ apps/hello/
 
 ## Output
 
-The program writes one line to stdout and returns from `main`:
+The app writes one line to stdout and returns from `main`:
 
 ```
 hello from seraph userspace

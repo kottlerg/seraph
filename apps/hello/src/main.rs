@@ -3,7 +3,7 @@
 
 // apps/hello/src/main.rs
 
-//! Hello-world program. Idiomatic Rust, no Seraph cap awareness.
+//! Hello-world app. Idiomatic Rust, no Seraph cap awareness.
 //!
 //! Demonstrates that a binary built against `std` with zero `std::os::seraph`
 //! imports can produce stdout output via `println!`. The spawner wires the

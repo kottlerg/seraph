@@ -175,7 +175,7 @@ streams of the leader of an operator session, which sessiond creates. See
 [`services/terminal/README.md`](../services/terminal/README.md).
 
 **programs**
-Unprivileged programs (shell and utilities) under `apps/`, the input of the pack of the base
+Unprivileged apps (shell and utilities) under `apps/`, the input of the pack of the base
 apps.
 
 ---

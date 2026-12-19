@@ -137,9 +137,10 @@ pub fn unstage(ctx: &Context, arch: Arch, layout: DiskLayout) -> Result<()>
 /// The ELF that holds the symbols of the sysroot binary a process named
 /// `target` runs, best effort: the symbols store's file of the binary's build
 /// id, the binary being the `binary` of a staged recipe whose `argv` begins
-/// with the name, or else the first of `/programs/<target>`,
-/// `/system/services/<target>`, `/system/tests/fixtures/programs/<target>` and
-/// `/system/tests/fixtures/<target>` that exists.
+/// with the name, or else the first of `programs/<target>` (the body of a base
+/// app's executable, which shares its build id), `system/services/<target>`,
+/// `system/tests/fixtures/programs/<target>` and `system/tests/fixtures/<target>`
+/// in the sysroot that exists.
 pub fn binary_for(ctx: &Context, target: &str) -> Option<PathBuf>
 {
     let installed = installed_binary_for(ctx, target)?;

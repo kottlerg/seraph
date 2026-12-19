@@ -16,7 +16,7 @@
 //! the file (xtask/README.md § `cargo xtask release-scope` states the
 //! encoding).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -96,7 +96,7 @@ struct RangeFile
 }
 
 /// One first-parent commit of the range, with the files its own diff
-/// (`<sha>^1..<sha>`) names.
+/// (`<sha>^1..<sha>`) names, each as its path at the head (`head_paths`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Unit
 {
@@ -208,6 +208,105 @@ fn nul_paths(out: &str) -> Vec<String>
         .filter(|p| !p.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// One entry of `git diff -M --name-status -z`: a rename, a deletion, or any
+/// other change, which names one path that exists after the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change
+{
+    Renamed
+    {
+        from: String,
+        to: String,
+    },
+    Deleted(String),
+    Other(String),
+}
+
+/// The entries of `git diff -M --name-status -z`: each a status field and its
+/// path, or for a rename or a copy (`R<score>`, `C<score>`) its source and its
+/// destination. A copy leaves its source unchanged, so it counts as a change
+/// of its destination only.
+fn name_status(out: &str) -> Result<Vec<Change>>
+{
+    let mut fields = out.split('\0').filter(|f| !f.is_empty());
+    let mut changes = Vec::new();
+    while let Some(status) = fields.next()
+    {
+        let Some(path) = fields.next()
+        else
+        {
+            bail!("name-status record {status:?} without its path");
+        };
+        let mut second = || {
+            fields
+                .next()
+                .map(str::to_owned)
+                .with_context(|| format!("name-status record {status:?} without its destination"))
+        };
+        changes.push(match status.as_bytes().first()
+        {
+            Some(b'R') => Change::Renamed {
+                from: path.to_owned(),
+                to: second()?,
+            },
+            Some(b'C') => Change::Other(second()?),
+            Some(b'D') => Change::Deleted(path.to_owned()),
+            _ => Change::Other(path.to_owned()),
+        });
+    }
+    Ok(changes)
+}
+
+/// Each unit's files as paths at the head, from the units' changes in range
+/// order (oldest first). A path a later unit renames, once or several times,
+/// becomes the path the last rename gives it, so a file renamed during the
+/// range counts every unit that touched it under any of its names. A path a
+/// later unit deletes, and the path a unit deletes itself, keep their own
+/// name, which the head does not hold. A unit's rename names its destination
+/// only. Each list is sorted and holds a path once.
+fn head_paths(units: &[Vec<Change>]) -> Vec<Vec<String>>
+{
+    // A path as it stands right after the unit being read: its path at the
+    // head, or `None` when a later unit deletes it. A path absent from the
+    // map is its own path at the head.
+    let mut later: HashMap<String, Option<String>> = HashMap::new();
+    let resolve = |later: &HashMap<String, Option<String>>, p: &str| -> Option<String> {
+        later.get(p).cloned().unwrap_or_else(|| Some(p.to_owned()))
+    };
+    let mut lists = vec![Vec::new(); units.len()];
+    for (changes, list) in units.iter().zip(lists.iter_mut()).rev()
+    {
+        let mut files = BTreeSet::new();
+        let mut updates = Vec::new();
+        for change in changes
+        {
+            match change
+            {
+                Change::Renamed { from, to } =>
+                {
+                    let at_head = resolve(&later, to);
+                    files.insert(at_head.clone().unwrap_or_else(|| to.clone()));
+                    updates.push((from.clone(), at_head));
+                }
+                Change::Deleted(p) =>
+                {
+                    files.insert(p.clone());
+                    updates.push((p.clone(), None));
+                }
+                Change::Other(p) =>
+                {
+                    files.insert(resolve(&later, p).unwrap_or_else(|| p.clone()));
+                }
+            }
+        }
+        // Applied after the unit's own reads, so two renames that swap two
+        // paths each resolve against the state after the unit.
+        later.extend(updates);
+        *list = files.into_iter().collect();
+    }
+    lists
 }
 
 /// The `(path, changed)` pairs of `git diff --numstat --no-renames -z`: each
@@ -575,30 +674,47 @@ fn read_units(root: &Path, from_sha: &str, head: &str) -> Result<Vec<Unit>>
             &format!("{from_sha}..{head}"),
         ],
     )?;
-    let mut units = Vec::new();
-    for sha in shas.lines().filter(|l| !l.is_empty())
+    // `git log` lists the newest first; `head_paths` reads the units oldest
+    // first.
+    let mut metas = Vec::new();
+    let mut changes = Vec::new();
+    for sha in shas
+        .lines()
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
     {
         let message = git(root, &["log", "-1", "--format=%s%x00%b", sha])?;
         let (subject, body) = message.split_once('\0').unwrap_or((message.trim(), ""));
         let (pr, title) = title_of(subject, body);
-        let files = nul_paths(&git(
+        // `-l0` lifts the rename limit, so a rename of a whole tree is found
+        // whatever its size.
+        changes.push(name_status(&git(
             root,
             &[
                 "diff",
-                "--name-only",
-                "--no-renames",
+                "--name-status",
+                "-M",
+                "-l0",
                 "-z",
                 &format!("{sha}^1"),
                 sha,
             ],
-        )?);
-        units.push(Unit {
-            sha: sha.to_owned(),
+        )?)?);
+        metas.push((sha.to_owned(), pr, title));
+    }
+    let mut units: Vec<Unit> = metas
+        .into_iter()
+        .zip(head_paths(&changes))
+        .map(|((sha, pr, title), files)| Unit {
+            sha,
             pr,
             title,
             files,
-        });
-    }
+        })
+        .collect();
+    units.reverse();
     Ok(units)
 }
 
@@ -729,6 +845,79 @@ mod tests
         let mut d = Digest::new();
         d.field("seraph").field("").field("é→1");
         assert_eq!(d.hex(), "cd2f6e72302ab053");
+    }
+
+    fn renamed(from: &str, to: &str) -> Change
+    {
+        Change::Renamed {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        }
+    }
+
+    fn other(p: &str) -> Change
+    {
+        Change::Other(p.to_owned())
+    }
+
+    #[test]
+    fn name_status_reads_renames_copies_and_deletions()
+    {
+        let out = "M\0a.rs\0R087\0old/b.rs\0new/b.rs\0D\0c.rs\0C100\0d.rs\0e.rs\0A\0f.rs\0";
+        assert_eq!(
+            name_status(out).unwrap(),
+            vec![
+                other("a.rs"),
+                renamed("old/b.rs", "new/b.rs"),
+                Change::Deleted("c.rs".to_owned()),
+                other("e.rs"),
+                other("f.rs"),
+            ]
+        );
+        name_status("R100\0only-source.rs\0").unwrap_err();
+    }
+
+    #[test]
+    fn a_unit_s_files_are_their_paths_at_the_head()
+    {
+        // Oldest first: a tree rename that a later unit edits, a path renamed
+        // twice, a path renamed and then deleted.
+        let range = vec![
+            vec![
+                other("programs/a.rs"),
+                other("programs/b.rs"),
+                other("programs/d.rs"),
+            ],
+            vec![
+                renamed("programs/a.rs", "apps/a.rs"),
+                renamed("programs/b.rs", "apps/b.rs"),
+                renamed("programs/d.rs", "apps/d.rs"),
+            ],
+            vec![other("apps/a.rs"), Change::Deleted("apps/d.rs".to_owned())],
+            vec![renamed("apps/b.rs", "apps/c.rs")],
+        ];
+        assert_eq!(
+            head_paths(&range),
+            vec![
+                vec!["apps/a.rs", "apps/c.rs", "programs/d.rs"],
+                vec!["apps/a.rs", "apps/c.rs", "apps/d.rs"],
+                vec!["apps/a.rs", "apps/d.rs"],
+                vec!["apps/c.rs"],
+            ]
+        );
+    }
+
+    #[test]
+    fn two_renames_that_swap_paths_resolve_after_the_unit()
+    {
+        let range = vec![
+            vec![other("x.rs"), other("y.rs")],
+            vec![renamed("x.rs", "y.rs"), renamed("y.rs", "x.rs")],
+        ];
+        assert_eq!(
+            head_paths(&range),
+            vec![vec!["x.rs", "y.rs"], vec!["x.rs", "y.rs"]]
+        );
     }
 
     #[test]

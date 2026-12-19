@@ -3278,7 +3278,11 @@ The three lists:
 - `units`: one per commit `git log --first-parent <from>..<head>` lists, in its order, with `sha`,
   `pr` (N when the subject is `Merge pull request #N ...`, else 0), `title` (a merge's first
   non-empty body line, else the subject), and `files`, every path
-  `git diff --name-only --no-renames <sha>^1 <sha>` prints.
+  `git diff --name-status -M -l0 <sha>^1 <sha>` names, as its path at the head: a path a later unit
+  renames, once or several times, is written as the last rename leaves it, so a file renamed during
+  the range counts every unit that touched it under any of its names. A path a later unit deletes
+  keeps its own name, a rename names its destination only, a copy its destination only, and each
+  unit's list is sorted and holds a path once.
 - `open_issues`: every open Issue by `number` and `title`, in ascending number. The command
   refuses a list of 1000 or more, which `gh` may have truncated.
 

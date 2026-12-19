@@ -686,7 +686,9 @@ if (MODE === 'audit') {
 
 // The shard rule: a code file is reviewed line by line only when two or more
 // units of the range touched it. The units of a file are the first-parent
-// commits whose own diff (`<sha>^1..<sha>`) names it. A Markdown file, a
+// commits whose own diff (`<sha>^1..<sha>`) names it, under its path at the
+// head or a path the range later renamed to it (the scope writes each unit's
+// files as their paths at the head). A Markdown file, a
 // document or an instruction file under `.claude/` or `.github/`, is read by
 // the documents lens instead; a rules file that is not Markdown (a CI
 // workflow, this script, the settings) is code and is sharded.

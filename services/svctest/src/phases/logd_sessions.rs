@@ -31,12 +31,22 @@
 //!   A process's badge registering the name svctest registered on the master
 //!   endpoint is refused `NAME_REFUSED`. The endpoint's table refuses a
 //!   stream label on the `END_SESSION` badge and `END_SESSION` on a
-//!   process's badge, each with the gate's `WrongKind`. `END_SESSION` on the
-//!   `END_SESSION` badge replies `SESSION_OK`; a line sent after it is not
-//!   answered, since logd receives on the endpoint no more, and
-//!   `QUERY_ORIGIN` still reads the origin, ended, while the slot holds its
-//!   line. `RESET_SESSIONS` replies the count of the sessions it drops, one
+//!   process's badge, each with the gate's `WrongKind`. The session ends in
+//!   sessiond's order (services/sessiond/src/logd.rs `Logd::close`): while a
+//!   thread sends line after line on a process's badge, svctest revokes the
+//!   parent of the session's SENDs and sends `END_SESSION` on the
+//!   `END_SESSION` badge, which replies `SESSION_OK`. Every call of the
+//!   thread is answered or refused at once, none left waiting: logd served
+//!   every line queued before `END_SESSION`, each in the history, and the
+//!   process's SEND is dead after the revoke. A line on a SEND derived from
+//!   the original after the end is not answered, since logd receives on the
+//!   endpoint no more, and `QUERY_ORIGIN` still reads the origin, ended, while
+//!   the slot holds its line. `RESET_SESSIONS` replies the count of the sessions it drops, one
 //!   for a second session opened after.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use ipc::IpcMessage;
 use ipc::badge::{Badge, Kind, Rights};
@@ -100,6 +110,19 @@ const SERVICE_B: u64 = 0x5e55_0002;
 
 /// The identity of the process badge that claims the system's name.
 const PROCESS_C: u64 = 0x5e55_0003;
+
+/// The identity of the process badge that sends while the session ends.
+const PROCESS_D: u64 = 0x5e55_0004;
+
+/// The identity of the badge derived from the original after the end.
+const PROCESS_E: u64 = 0x5e55_0005;
+
+/// The text each line the ending session's sender sends starts with.
+const DRAIN_LINE: &str = "logd_sessions drain line ";
+
+/// The lines the ending session's sender has answered before svctest
+/// revokes the parent: some are then in logd's history before the end.
+const DRAIN_BEFORE_REVOKE: u64 = 4;
 
 /// Send `msg` on `cap` and return the reply, within `bound_ms`; `Err` when
 /// no reply arrives.
@@ -338,6 +361,8 @@ struct Senders
     claimant: u64,
     /// The `END_SESSION` badge, derived from the original.
     ender: u64,
+    /// A process's badge, which sends while the session ends.
+    drainer: u64,
 }
 
 impl Senders
@@ -357,13 +382,20 @@ impl Senders
             service: derive(badge_of(SESSION_SERVICE, SERVICE_B), "service"),
             claimant: derive(badge_of(Kind::CLIENT, PROCESS_C), "claimant"),
             ender,
+            drainer: derive(badge_of(Kind::CLIENT, PROCESS_D), "drainer"),
         }
     }
 
     /// Delete every sender.
     fn delete(&self)
     {
-        for cap in [self.process, self.service, self.claimant, self.ender]
+        for cap in [
+            self.process,
+            self.service,
+            self.claimant,
+            self.ender,
+            self.drainer,
+        ]
         {
             let _ = syscall::cap_delete(cap);
         }
@@ -400,7 +432,7 @@ fn logd_sessions_phase(caps: &Caps)
         "{phase}: the open session's origin reads ended"
     );
     check_refusals(&senders, phase);
-    check_end(query, &senders, session, id, phase);
+    check_end(query, &fresh, &senders, session, id, phase);
     check_reset_count(minter, phase);
     senders.delete();
     fresh.delete();
@@ -578,22 +610,120 @@ fn check_refusals(senders: &Senders, phase: &str)
     );
 }
 
-/// `END_SESSION` ends the session; its origin stays while its line does.
-fn check_end(query: u64, senders: &Senders, session: u32, id: SessionId, phase: &str)
+/// What the ending session's sender saw: the lines logd answered, and how
+/// its first call that was not answered ended.
+struct Drained
 {
+    answered: u64,
+    /// The reply's label, or why there was none.
+    last: Result<u64, String>,
+    /// How long that call took.
+    took: Duration,
+}
+
+/// Send numbered lines on `drainer` until a call is not answered `0`,
+/// counting the answered ones in `answered` as they come.
+fn drain_sender(drainer: u64, answered: &AtomicU64) -> Drained
+{
+    loop
+    {
+        let n = answered.load(Ordering::Acquire);
+        let text = format!("{DRAIN_LINE}{n}\n");
+        let start = Instant::now();
+        let reply = try_call(
+            drainer,
+            &stream(STREAM_BYTES, text.as_bytes()),
+            CALL_BOUND_MS,
+        );
+        match reply
+        {
+            Ok(reply) if reply.label == 0 =>
+            {
+                answered.fetch_add(1, Ordering::AcqRel);
+            }
+            last =>
+            {
+                return Drained {
+                    answered: answered.load(Ordering::Acquire),
+                    last,
+                    took: start.elapsed(),
+                };
+            }
+        }
+    }
+}
+
+/// Send lines on `senders`' drainer from a thread of its own and, once
+/// [`DRAIN_BEFORE_REVOKE`] are answered, end the session in sessiond's order:
+/// revoke `fresh`'s parent, then `END_SESSION`. What the thread saw.
+fn end_while_sending(fresh: &Fresh, senders: &Senders, phase: &str) -> Drained
+{
+    let answered = Arc::new(AtomicU64::new(0));
+    let cap = senders.drainer;
+    let counted = Arc::clone(&answered);
+    let sender = std::thread::spawn(move || drain_sender(cap, &counted));
+    let start = Instant::now();
+    while answered.load(Ordering::Acquire) < DRAIN_BEFORE_REVOKE
+    {
+        assert!(
+            start.elapsed() < Duration::from_millis(u64::from(CALL_BOUND_MS)),
+            "{phase}: the ending session's sender had {} lines answered, not {DRAIN_BEFORE_REVOKE}",
+            answered.load(Ordering::Acquire)
+        );
+        std::thread::yield_now();
+    }
+    syscall::cap_revoke_all(fresh.parent)
+        .unwrap_or_else(|e| panic!("{phase}: revoking the session's SEND parent failed ({e})"));
     minter_call(
         senders.ender,
         &IpcMessage::new(END_SESSION),
         SESSION_OK,
         "END_SESSION",
     );
+    sender
+        .join()
+        .unwrap_or_else(|_| panic!("{phase}: the ending session's sender panicked"))
+}
+
+/// The session ends in sessiond's order while a sender sends: the revoke of
+/// the parent kills every SEND derived from it, `END_SESSION` is answered
+/// once logd has served every line queued before it, and the origin stays
+/// while its lines do.
+fn check_end(query: u64, fresh: &Fresh, senders: &Senders, session: u32, id: SessionId, phase: &str)
+{
+    let drained = end_while_sending(fresh, senders, phase);
     assert!(
-        try_call(
-            senders.process,
-            &stream(STREAM_BYTES, LINE),
-            UNSERVED_BOUND_MS
-        )
-        .is_err(),
+        drained.last.is_err(),
+        "{phase}: a line after the revoke was answered {:#x}, not refused as a dead SEND",
+        drained.last.as_ref().map_or(0, |&label| label)
+    );
+    assert!(
+        drained.took < Duration::from_millis(u64::from(UNSERVED_BOUND_MS)),
+        "{phase}: a line on the revoked SEND waited {} ms, not refused at once ({:?})",
+        drained.took.as_millis(),
+        drained.last.err()
+    );
+    let held = drained_lines(query, phase);
+    assert_eq!(
+        held, drained.answered,
+        "{phase}: logd's history holds {held} of the {} lines it answered before the session's end",
+        drained.answered
+    );
+    let dead = try_call(senders.process, &stream(STREAM_BYTES, LINE), CALL_BOUND_MS);
+    assert!(
+        dead.is_err(),
+        "{phase}: the process's SEND still reaches logd after the revoke"
+    );
+    let late = syscall::cap_derive_badge(
+        fresh.original,
+        syscall::RIGHTS_EP_SEND,
+        badge_of(Kind::CLIENT, PROCESS_E),
+    )
+    .unwrap_or_else(|e| panic!("{phase}: deriving a SEND from the original failed ({e})"));
+    let unserved = try_call(late, &stream(STREAM_BYTES, LINE), UNSERVED_BOUND_MS);
+    let _ = syscall::cap_delete(late);
+    assert!(
+        unserved.is_err(),
         "{phase}: logd still answers on the session's endpoint after END_SESSION"
     );
     let process = badge_of(Kind::CLIENT, PROCESS_A);
@@ -609,6 +739,25 @@ fn check_end(query: u64, senders: &Senders, session: u32, id: SessionId, phase: 
         "{phase}: the ended session's origin reads open"
     );
     assert_eq!(closed.id, id, "{phase}: the ended origin's session id");
+}
+
+/// The entries of logd's history, read through `query`, that hold a line
+/// of the ending session's sender.
+fn drained_lines(query: u64, phase: &str) -> u64
+{
+    let mut held = 0u64;
+    super::procmgr::try_logd_history_of(query, Some(badge_of(Kind::CLIENT, PROCESS_D)), |entry| {
+        if entry
+            .bytes
+            .windows(DRAIN_LINE.len())
+            .any(|w| w == DRAIN_LINE.as_bytes())
+        {
+            held = held.saturating_add(1);
+        }
+        true
+    })
+    .unwrap_or_else(|e| panic!("{phase}: logd's history was not read ({e})"));
+    held
 }
 
 /// `RESET_SESSIONS` drops the sessions that remain: one opened after the

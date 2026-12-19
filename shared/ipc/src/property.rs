@@ -267,6 +267,7 @@ fn messages_hold(words: &[u64], shape: u64)
         slot_entry_holds(&msg, index);
         slot_round_trip_holds(&msg, index);
     }
+    origin_wire_holds(&msg);
     history_holds(&msg);
     history_round_trip_holds(&msg);
     for offset in 0..=data.len()
@@ -1048,11 +1049,12 @@ pub(crate) fn subscribed_holds(msg: &IpcMessage)
 
 /// [`slot_entry`] reads entry `index` of a `QUERY_SLOTS` reply from its
 /// [`SLOT_ENTRY_WORDS`] words from word `index * SLOT_ENTRY_WORDS`: the
-/// badge, the state (bits 0..8 of the second word) and the name length (bits
-/// 8..16) and the instance number (bits 32..64), the exit reason, the name's
-/// six words, the serial and the generation. It refuses an index at or past
-/// the label's count or the reply's words, a name longer than
-/// [`SLOT_NAME_MAX`] and a generation past `u32::MAX`; a page
+/// badge, the state (bits 0..8 of the second word), the name length (bits
+/// 8..16), the service flag (bit 16) and the instance number (bits 32..64),
+/// the exit reason, the name's six words, the serial, and the generation
+/// (bits 0..32 of the last word) and the session reference (bits 32..64). It
+/// refuses an index at or past the label's count or the reply's words and a
+/// name longer than [`SLOT_NAME_MAX`]; a page
 /// [`SlotPage::push`] writes of what it reads reads the same.
 pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
 {
@@ -1067,8 +1069,7 @@ pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
     let name_len = usize::from(byte(at(1), 1));
     let taken = u64::try_from(index).is_ok_and(|i| i < (reply.label >> 16) & 0xFFFF)
         && words.is_some()
-        && name_len <= SLOT_NAME_MAX
-        && u32::try_from(at(10)).is_ok();
+        && name_len <= SLOT_NAME_MAX;
     let Some(entry) = got
     else
     {
@@ -1082,9 +1083,19 @@ pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
         "a slot entry was misread"
     );
     assert_eq!(
-        (u64::from(entry.generation), u64::from(entry.instance)),
-        (at(10), at(1) >> 32),
-        "a slot's generation or instance number was misread"
+        (
+            u64::from(entry.generation),
+            u64::from(entry.instance),
+            u64::from(entry.session),
+            entry.service
+        ),
+        (
+            at(10) & 0xFFFF_FFFF,
+            at(1) >> 32,
+            at(10) >> 32,
+            at(1) & (1 << 16) != 0
+        ),
+        "a slot's generation, instance number or origin was misread"
     );
     let mut name = [0u8; SLOT_NAME_MAX];
     for (chunk, &w) in name
@@ -1113,8 +1124,38 @@ pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
             serial: entry.serial,
             generation: entry.generation,
             instance: entry.instance,
+            session: entry.session,
+            service: entry.service,
             name: entry.name(),
         });
+    }
+}
+
+/// A [`QUERY_ORIGIN`] request [`log_query::decode_origin_request`] takes
+/// names a session reference other than 0 and is built again the same by
+/// [`log_query::origin_request`]; a reply [`log_query::origin_entry`] reads
+/// is read again the same from what [`log_query::origin_reply`] builds of it.
+///
+/// [`QUERY_ORIGIN`]: crate::log_labels::QUERY_ORIGIN
+pub(crate) fn origin_wire_holds(msg: &IpcMessage)
+{
+    use crate::log_query::{decode_origin_request, origin_entry, origin_reply, origin_request};
+    if let Ok(session) = decode_origin_request(msg)
+    {
+        assert!(session != 0, "the system's origin was taken as a session's");
+        assert_eq!(
+            decode_origin_request(&origin_request(session)),
+            Ok(session),
+            "an origin request does not round-trip"
+        );
+    }
+    if let Some(origin) = origin_entry(msg)
+    {
+        assert_eq!(
+            origin_entry(&origin_reply(&origin)),
+            Some(origin),
+            "an origin does not round-trip"
+        );
     }
 }
 
@@ -1139,7 +1180,9 @@ pub(crate) fn slot_push_holds(fields: &SlotFields<'_>)
             again.exit_reason,
             again.serial,
             again.generation,
-            again.instance
+            again.instance,
+            again.session,
+            again.service
         ),
         (
             fields.badge,
@@ -1147,7 +1190,9 @@ pub(crate) fn slot_push_holds(fields: &SlotFields<'_>)
             fields.exit_reason,
             fields.serial,
             fields.generation,
-            fields.instance
+            fields.instance,
+            fields.session,
+            fields.service
         ),
         "a slot entry does not round-trip"
     );
@@ -2753,8 +2798,8 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 
 /// The request gate's checks on `msg`, badged `badge`: each table of
 /// sessiond's, its service endpoint's, its stop endpoint's and its bootstrap
-/// endpoint's, vfsd's session-minter table, procmgr's app table and its
-/// handle table, an fs driver's per-session endpoint table, and the view
+/// endpoint's, vfsd's session-minter table, logd's session-minter table and
+/// its session-endpoint table, procmgr's app table and its handle table, an fs driver's per-session endpoint table, and the view
 /// service's table, decides it
 /// as [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
 /// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
@@ -2766,6 +2811,8 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     request_gate_holds(&sessiond_labels::STOP_TABLE, msg, badge, more);
     request_gate_holds(&sessiond_labels::BOOTSTRAP_TABLE, msg, badge, more);
     request_gate_holds(&vfsd_labels::MINTER_TABLE, msg, badge, more);
+    request_gate_holds(&crate::log_labels::MINTER_TABLE, msg, badge, more);
+    request_gate_holds(&crate::log_labels::SESSION_TABLE, msg, badge, more);
     request_gate_holds(&crate::procmgr_labels::APP_TABLE, msg, badge, more);
     request_gate_holds(&crate::procmgr_labels::HANDLE_TABLE, msg, badge, more);
     request_gate_holds(&fs_labels::ENDPOINT_TABLE, msg, badge, more);
@@ -2781,6 +2828,14 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     ]
     {
         minter_requests_hold(msg, minter);
+    }
+    log_minter_requests_hold(msg, badge);
+    for minter in [
+        crate::log_labels::SESSION_MINTER_BADGE,
+        crate::log_labels::SESSION_MINTER_TEST_BADGE,
+    ]
+    {
+        log_minter_requests_hold(msg, minter);
     }
     // A request-endpoint request carries no badge in its words either: each
     // is also checked on both request-endpoint badges.
@@ -3859,6 +3914,127 @@ pub(crate) fn minter_request_decodes(
             None
         }
     }
+}
+
+/// logd's session-minter requests (`services/logd/docs/ipc-interface.md`
+/// § Session minter), on `msg` badged `badge`: a request
+/// [`crate::log_labels::MINTER_TABLE`] admits is read by
+/// [`crate::log_labels::decode_minter`] as the badge's minter, or refused
+/// with one of its two codes; what it reads, sent again as
+/// [`crate::log_labels::minter_message`] builds it, is read back the same,
+/// its profile name of the name form; and a message
+/// [`crate::log_labels::SESSION_TABLE`] admits is a stream label on a
+/// process's or a session service's badge with no cap, or [`END_SESSION`] on
+/// the minter's kind.
+///
+/// [`END_SESSION`]: crate::log_labels::END_SESSION
+pub(crate) fn log_minter_requests_hold(msg: &IpcMessage, badge: u64)
+{
+    use crate::log_labels::{MINTER_TABLE, decode_minter, minter_message};
+    log_session_endpoint_holds(msg, badge);
+    let Some((minter, request)) = log_minter_request_decodes(msg, badge)
+    else
+    {
+        return;
+    };
+    let sent = IpcMessage {
+        badge,
+        ..minter_message(&request)
+    };
+    assert!(
+        sent.label == msg.label && sent.caps() == msg.caps(),
+        "a logd session-minter request was built with another label or other caps"
+    );
+    let again = gate::gate_with(&MINTER_TABLE, &sent, |_| {})
+        .ok()
+        .and_then(|admitted| decode_minter(&admitted).ok());
+    assert!(
+        again == Some((minter, request)),
+        "a logd session-minter request was not read back as it was built"
+    );
+}
+
+/// A request on `msg` badged `badge` that logd's minter table admits is
+/// read as its badge's minter, an `OPEN_SESSION`'s profile name of the name
+/// form, or refused with one of the decoder's codes: the read, when there is
+/// one.
+pub(crate) fn log_minter_request_decodes(
+    msg: &IpcMessage,
+    badge: u64,
+) -> Option<(crate::log_labels::Minter, crate::log_labels::MinterRequest)>
+{
+    use crate::log_labels::{
+        MINTER_TABLE, Minter, MinterRequest, PROFILE_NAME_MAX, SESSION_INVALID,
+        SESSION_UNAUTHORIZED, decode_minter,
+    };
+    let msg = IpcMessage { badge, ..*msg };
+    let admitted = gate::gate_with(&MINTER_TABLE, &msg, |_| {}).ok()?;
+    match decode_minter(&admitted)
+    {
+        Ok((minter, request)) =>
+        {
+            assert!(
+                Minter::from_identity(badge & BADGE_IDENTITY) == Some(minter),
+                "a logd session-minter request was read as another minter's"
+            );
+            if let MinterRequest::Open(open) = request
+            {
+                let name = open.profile.as_bytes();
+                assert!(
+                    !name.is_empty()
+                        && name.len() <= PROFILE_NAME_MAX
+                        && name.iter().all(|&b| b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'.' | b'_' | b'+' | b'-')),
+                    "a profile name outside the name form was read"
+                );
+            }
+            Some((minter, request))
+        }
+        Err(code) =>
+        {
+            assert!(
+                code == SESSION_UNAUTHORIZED || code == SESSION_INVALID,
+                "a logd session-minter request was refused with another code"
+            );
+            None
+        }
+    }
+}
+
+/// A message on `msg` badged `badge` that a session's log endpoint admits
+/// ([`crate::log_labels::SESSION_TABLE`]) carries no cap, and is a stream
+/// label, its low 16 bits and no bit of the shared labels, on a client or a
+/// session-service badge, or `END_SESSION` whole, with no data word, on a
+/// session-minter badge.
+pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
+{
+    use crate::log_labels::{
+        END_SESSION, SESSION_MINTER, SESSION_SERVICE, SESSION_TABLE, SessionOp,
+    };
+    use crate::stream_labels::{STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME};
+    let msg = IpcMessage { badge, ..*msg };
+    let Ok(admitted) = gate::gate_with(&SESSION_TABLE, &msg, |_| {})
+    else
+    {
+        return;
+    };
+    let kind = crate::badge::Badge::from_raw(badge).kind();
+    let opcode = msg.label & 0xFFFF;
+    let stream = kind == crate::badge::Kind::CLIENT || kind == SESSION_SERVICE;
+    let holds = msg.caps().is_empty()
+        && match admitted.op()
+        {
+            SessionOp::Bytes => stream && opcode == STREAM_BYTES,
+            SessionOp::Record => stream && opcode == STREAM_RECORD,
+            SessionOp::RegisterName => stream && opcode == STREAM_REGISTER_NAME,
+            SessionOp::End =>
+            {
+                kind == SESSION_MINTER && msg.label == END_SESSION && msg.word_count() == 0
+            }
+        }
+        && msg.label & gate::SHARED_LABELS != gate::SHARED_LABELS;
+    assert!(holds, "a session's log endpoint admitted another message");
 }
 
 /// An fs driver's per-session endpoint requests and replies
@@ -6898,10 +7074,10 @@ mod tests
     // decoders of received messages accepts (a version bump leaves every
     // request seed refused at its version word), so the search starts from
     // no input past that decoder's first refusal.
-    #[test]
-    fn the_seeds_reach_each_message_decoder()
+    /// Each seed as the fuzz target reads it: its message and its data words.
+    fn seed_messages() -> Vec<(IpcMessage, Vec<u64>)>
     {
-        let messages: Vec<(IpcMessage, Vec<u64>)> = fuzz_inputs(&["seeds"])
+        fuzz_inputs(&["seeds"])
             .iter()
             .map(|input| {
                 let mut words = [0u64; MAX_WORDS];
@@ -6917,7 +7093,13 @@ mod tests
                 let data = words.get(META_WORDS..).unwrap_or_default();
                 (message(at(0), caps, data), data.to_vec())
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn the_seeds_reach_each_message_decoder()
+    {
+        let messages = seed_messages();
         let reaches =
             |f: &dyn Fn(&IpcMessage, &[u64]) -> bool| messages.iter().any(|(m, d)| f(m, d));
         assert!(reaches(&|m, _| decode_slots_request(m).is_ok()));
@@ -6996,6 +7178,52 @@ mod tests
             &mut [0; NAME_MAX]
         )
         .is_some()));
+    }
+
+    // Defect caught: seeds that no longer reach logd's session decoders (an
+    // OPEN_SESSION, a RESET_SESSIONS, a session endpoint's END_SESSION and
+    // stream bytes, a QUERY_ORIGIN request), so the search starts from no
+    // input past their gate or version word.
+    #[test]
+    fn the_seeds_reach_logds_session_decoders()
+    {
+        let messages = seed_messages();
+        let reaches =
+            |f: &dyn Fn(&IpcMessage, &[u64]) -> bool| messages.iter().any(|(m, d)| f(m, d));
+        // logd's session-minter requests and a session endpoint's messages,
+        // as `request_gates_hold` checks them.
+        let log_minter = |m: &IpcMessage| {
+            let badged = IpcMessage {
+                badge: crate::log_labels::SESSION_MINTER_BADGE,
+                ..*m
+            };
+            crate::gate::gate_with(&crate::log_labels::MINTER_TABLE, &badged, |_| {})
+                .ok()
+                .and_then(|admitted| crate::log_labels::decode_minter(&admitted).ok())
+                .map(|(_, request)| request)
+        };
+        assert!(reaches(&|m, _| matches!(
+            log_minter(m),
+            Some(crate::log_labels::MinterRequest::Open(_))
+        )));
+        assert!(reaches(
+            &|m, _| log_minter(m) == Some(crate::log_labels::MinterRequest::Reset)
+        ));
+        assert!(reaches(&|m, _| {
+            let badged = IpcMessage {
+                badge: crate::log_labels::END_BADGE,
+                ..*m
+            };
+            crate::gate::gate_with(&crate::log_labels::SESSION_TABLE, &badged, |_| {})
+                .is_ok_and(|admitted| admitted.op() == crate::log_labels::SessionOp::End)
+        }));
+        assert!(reaches(&|m, _| {
+            crate::gate::gate_with(&crate::log_labels::SESSION_TABLE, m, |_| {})
+                .is_ok_and(|admitted| admitted.op() == crate::log_labels::SessionOp::Bytes)
+        }));
+        assert!(reaches(
+            &|m, _| crate::log_query::decode_origin_request(m).is_ok()
+        ));
     }
 
     // Defect caught: seeds that no longer reach a create admitted on a
@@ -7574,13 +7802,18 @@ mod tests
     /// The prefixes of the file names of the seeds written for logd's query
     /// requests, each of which carries `LOG_LABELS_VERSION` in `data[0]`, in
     /// the order [`request_decoded`] reads them.
-    const REQUEST_PREFIXES: [&str; 3] = ["slots-request", "history-request", "subscribe-request"];
+    const REQUEST_PREFIXES: [&str; 4] = [
+        "slots-request",
+        "history-request",
+        "subscribe-request",
+        "origin-request",
+    ];
 
     /// The outcome of the decoder of the request a seed named `name` was
     /// written for, or `None` for a seed of no logd query request.
     fn request_decoded(name: &str, msg: &IpcMessage) -> Option<Result<(), u64>>
     {
-        let [slots, history, subscribe] = REQUEST_PREFIXES;
+        let [slots, history, subscribe, origin] = REQUEST_PREFIXES;
         if name.starts_with(slots)
         {
             Some(decode_slots_request(msg).map(drop))
@@ -7592,6 +7825,10 @@ mod tests
         else if name.starts_with(subscribe)
         {
             Some(decode_subscribe_request(msg).map(drop))
+        }
+        else if name.starts_with(origin)
+        {
+            Some(crate::log_query::decode_origin_request(msg).map(drop))
         }
         else
         {
@@ -7622,10 +7859,10 @@ mod tests
                 }
             }
         }
-        let [slots, history, _] = decoded;
+        let [slots, history, _, origin] = decoded;
         assert!(
-            slots > 0 && history > 0,
-            "no seed of a slots or a history request: {decoded:?}"
+            slots > 0 && history > 0 && origin > 0,
+            "no seed of a slots, a history or an origin request: {decoded:?}"
         );
     }
 }

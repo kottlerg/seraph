@@ -28,6 +28,7 @@ use core::prelude::rust_2024::*;
 use crate::IpcMessage;
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+pub use crate::session_minter::{Minter, OwnerId, SessionId};
 
 /// Mount a filesystem at a path. The request body carries a
 /// `MountRole` byte (see `services/vfsd/docs/vfs-ipc-interface.md`)
@@ -287,33 +288,6 @@ pub const MAX_OWNER_WATCHES: usize = 4;
 /// room than this.
 pub const MAX_SESSIONS: usize = 1024;
 
-/// The holder of a session-minter badge, named by the badge's identity: the
-/// set is closed, and [`decode_minter`] refuses any other identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Minter
-{
-    /// sessiond, identity 0 ([`SESSION_MINTER_BADGE`]).
-    Sessiond,
-    /// svctest in a test image, identity 1 ([`SESSION_MINTER_TEST_BADGE`]).
-    Test,
-}
-
-impl Minter
-{
-    /// The minter a badge's identity names, or `None` for any identity but 0
-    /// and 1.
-    #[must_use]
-    pub const fn from_identity(identity: u64) -> Option<Self>
-    {
-        match identity
-        {
-            0 => Some(Self::Sessiond),
-            1 => Some(Self::Test),
-            _ => None,
-        }
-    }
-}
-
 /// The operations of the session-minter kind, one per label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MinterOp
@@ -457,93 +431,6 @@ const _: () = core::assert!(
         && !is_minter_label(GET_SWAP_PARTITION),
     "a session-minter label is a client label"
 );
-
-/// A session's id, as [`OPEN_SESSION`] replies it: its slot in bits 0 to 15
-/// and the slot's generation, never zero, in bits 16 to 47. An id whose slot
-/// was freed and taken again names no session, since the generation moved on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SessionId
-{
-    /// The slot in vfsd's session table.
-    pub slot: u16,
-    /// The slot's generation when the session opened.
-    pub generation: u32,
-}
-
-impl SessionId
-{
-    /// The id's word.
-    #[must_use]
-    pub fn word(self) -> u64
-    {
-        u64::from(self.slot) | (u64::from(self.generation) << 16)
-    }
-
-    /// The id a word holds, or `None` for a zero generation or a bit set
-    /// above bit 47.
-    #[must_use]
-    pub fn from_word(word: u64) -> Option<Self>
-    {
-        if word >> 48 != 0
-        {
-            return None;
-        }
-        let slot = u16::try_from(word & 0xFFFF).ok()?;
-        let generation = u32::try_from((word >> 16) & 0xFFFF_FFFF).ok()?;
-        if generation == 0
-        {
-            return None;
-        }
-        Some(Self { slot, generation })
-    }
-}
-
-/// An owner's 128-bit identifier (docs/filesystem-layout.md § Owners), as
-/// opaque bytes: [`OWNER_ROOT`] carries its bytes 0 to 7 in `data[2]` and 8
-/// to 15 in `data[3]`, each word little-endian.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OwnerId(pub [u8; 16]);
-
-impl OwnerId
-{
-    /// The id the two words hold.
-    #[must_use]
-    pub fn from_words(low: u64, high: u64) -> Self
-    {
-        let mut bytes = [0u8; 16];
-        let (a, b) = bytes.split_at_mut(8);
-        a.copy_from_slice(&low.to_le_bytes());
-        b.copy_from_slice(&high.to_le_bytes());
-        Self(bytes)
-    }
-
-    /// The two words that carry the id.
-    #[must_use]
-    pub fn words(self) -> [u64; 2]
-    {
-        let mut low = [0u8; 8];
-        let mut high = [0u8; 8];
-        let (a, b) = self.0.split_at(8);
-        low.copy_from_slice(a);
-        high.copy_from_slice(b);
-        [u64::from_le_bytes(low), u64::from_le_bytes(high)]
-    }
-
-    /// The id written as its directory's name: 32 lower-case hexadecimal
-    /// digits, byte 0 first, the high digit of each byte first.
-    #[must_use]
-    pub fn hex(self) -> [u8; 32]
-    {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut out = [0u8; 32];
-        for ([high, low], byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(self.0)
-        {
-            *high = DIGITS.get(usize::from(byte >> 4)).copied().unwrap_or(b'0');
-            *low = DIGITS.get(usize::from(byte & 0xF)).copied().unwrap_or(b'0');
-        }
-        out
-    }
-}
 
 /// A root path, as [`PATH_ROOT`] carries it: at most [`MAX_ROOT_PATH`]
 /// bytes.

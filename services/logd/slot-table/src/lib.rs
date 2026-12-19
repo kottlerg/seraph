@@ -1226,6 +1226,8 @@ impl SlotTable
             serial: slot.serial,
             generation: slot.generation,
             instance: slot.instance,
+            session: 0,
+            service: false,
             name: &slot.name,
         });
         let retired = self.retired.iter().map(|r| {
@@ -1241,6 +1243,8 @@ impl SlotTable
                 serial: r.slot.serial,
                 generation: r.slot.generation,
                 instance: r.slot.instance,
+                session: 0,
+                service: false,
                 name: &r.slot.name,
             }
         });
@@ -1260,6 +1264,8 @@ impl SlotTable
                 serial: p.slot.serial,
                 generation: p.slot.generation,
                 instance: p.slot.instance,
+                session: 0,
+                service: false,
                 name: &p.slot.name,
             });
         live.chain(retired).chain(previous)

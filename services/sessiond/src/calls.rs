@@ -7,7 +7,7 @@
 //! thread of sessiond's waits in them on nothing of sessiond's own. Each call
 //! uses the calling thread's own IPC buffer ([`call`]), and none takes a lock.
 
-use ipc::procmgr_labels::{InterruptDefault, TreeRound};
+use ipc::procmgr_labels::{InterruptDefault, LogSource, TreeRound};
 use ipc::viewd_labels::ResolveAnswer;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use sessiond_config::launch::{LeaderCreate, NO_MAX};
@@ -697,48 +697,98 @@ pub fn node_pages(node: u64) -> Option<u64>
 /// Configure the tree of the leader `handle` names on the session creator
 /// `creator`, which created it: a `CONFIGURE_TREE` round staging the
 /// job-root mark, one staging the no-opt-out mark when `opt_out` is
-/// [`OptOut::Denied`], then the commit, each carrying a copy of the handle,
-/// which procmgr deletes. The job-root capability the commit replies, or
+/// [`OptOut::Denied`], one stating the log source `log`, then the commit
+/// ([`configure_tree`]). The job-root capability the commit replies, or
 /// procmgr's code (0 when a call failed or the reply carried no capability).
 #[inline(never)]
-pub fn mark_job_root(creator: u64, handle: u64, opt_out: OptOut) -> Result<u64, u64>
+pub fn mark_job_root(creator: u64, handle: u64, opt_out: OptOut, log: LogSource)
+-> Result<u64, u64>
 {
+    let log = TreeRound::LogSource(log);
     let rounds = match opt_out
     {
-        OptOut::Allowed => &[TreeRound::JobRoot, TreeRound::Commit][..],
-        OptOut::Denied => &[TreeRound::JobRoot, TreeRound::NoOptOut, TreeRound::Commit][..],
+        OptOut::Allowed => &[TreeRound::JobRoot, log, TreeRound::Commit][..],
+        OptOut::Denied => &[
+            TreeRound::JobRoot,
+            TreeRound::NoOptOut,
+            log,
+            TreeRound::Commit,
+        ][..],
     };
-    for &round in rounds
+    match configure_tree(creator, handle, rounds)
     {
-        let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND).map_err(|_| 0u64)?;
-        let Ok(reply) = call(creator, &procmgr_labels::tree_round(copy, round))
+        Ok(0) => Err(0),
+        outcome => outcome,
+    }
+}
+
+/// State the log source `log` of the process `handle` names, which the
+/// session creator `creator` created, and commit its tree configuration
+/// ([`configure_tree`]): procmgr starts no process created on a session
+/// creator or a tree creator before that (`procmgr_labels::TREE_LOG_SOURCE`).
+/// procmgr's code, or 0 when a call failed.
+#[inline(never)]
+pub fn state_log_source(creator: u64, handle: u64, log: LogSource) -> Result<(), u64>
+{
+    configure_tree(
+        creator,
+        handle,
+        &[TreeRound::LogSource(log), TreeRound::Commit],
+    )
+    .map(drop)
+}
+
+/// Send the `CONFIGURE_TREE` rounds `rounds` for the process `handle`
+/// names on the session creator `creator`, each carrying a copy of the
+/// handle, which procmgr deletes; a log source's session endpoint is moved
+/// to procmgr, or deleted when its round is not sent. The job-root
+/// capability a commit that applied the mark replies, or 0 for a commit
+/// that applied none; procmgr's code, or 0 when a call failed or a reply was
+/// of the wrong shape.
+fn configure_tree(creator: u64, handle: u64, rounds: &[TreeRound]) -> Result<u64, u64>
+{
+    let endpoint = |round: &TreeRound| match *round
+    {
+        TreeRound::LogSource(LogSource::Session { endpoint, .. }) => Some(endpoint),
+        TreeRound::LogSource(LogSource::System)
+        | TreeRound::JobRoot
+        | TreeRound::Commit
+        | TreeRound::NoOptOut => None,
+    };
+    let unsent = |rest: &[TreeRound]| {
+        for cap in rest.iter().filter_map(endpoint)
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    };
+    for (at, &round) in rounds.iter().enumerate()
+    {
+        let Ok(copy) = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND)
         else
         {
-            // The call did not transfer the copy.
-            let _ = syscall::cap_delete(copy);
+            unsent(rounds.get(at..).unwrap_or_default());
             return Err(0);
+        };
+        let reply = call_moving(creator, &procmgr_labels::tree_round(copy, round));
+        let reply = match reply
+        {
+            Ok(reply) => reply,
+            Err(code) =>
+            {
+                unsent(rounds.get(at.saturating_add(1)..).unwrap_or_default());
+                return Err(code);
+            }
         };
         match (reply.label, reply.caps(), round)
         {
-            (procmgr_errors::SUCCESS, &[], TreeRound::JobRoot | TreeRound::NoOptOut) =>
-            {}
+            (procmgr_errors::SUCCESS, &[], TreeRound::Commit) => return Ok(0),
             (procmgr_errors::SUCCESS, &[root], TreeRound::Commit) => return Ok(root),
+            (procmgr_errors::SUCCESS, &[], _) =>
+            {}
             (label, caps, _) =>
             {
-                for &cap in caps
-                {
-                    let _ = syscall::cap_delete(cap);
-                }
-                return Err(
-                    if label == procmgr_errors::SUCCESS
-                    {
-                        0
-                    }
-                    else
-                    {
-                        label
-                    },
-                );
+                unsent(rounds.get(at.saturating_add(1)..).unwrap_or_default());
+                return Err(refused(label, caps));
             }
         }
     }

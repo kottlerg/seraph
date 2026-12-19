@@ -114,7 +114,11 @@ const SHARDS: &[(&str, usize)] = &[
 /// `build-test` run 49823436782, but for sessiond-config's, whose times are
 /// those of run 50425065174, devmgr-firmware's and fatfs-parse's, whose times
 /// are those of run 50116663585, and ipc's, whose times are those of run
-/// 50439695817, which proved each of its harnesses.
+/// 50439695817, which proved each of its harnesses but
+/// `gate::proofs::every_log_minter_request_is_read_as_its_minters`, whose
+/// weight is its local time scaled by the ratio of
+/// `bootstrap::proofs::every_round_is_read_exactly`'s weight to its local
+/// time, until a run that proves it gives its time.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -320,6 +324,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     ("fatfs-parse", "proofs::every_short_name_is_encoded", 71),
     ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 81),
+    (
+        "ipc",
+        "gate::proofs::every_log_minter_request_is_read_as_its_minters",
+        252,
+    ),
     (
         "ipc",
         "log_query::proofs::every_slot_entry_is_read_exactly",

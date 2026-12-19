@@ -1965,7 +1965,7 @@ fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u6
         badge,
         numbers,
         &mut ctx.tables.lock().table,
-        ctx.self_aspace,
+        (ctx.self_aspace, ctx.log_ep),
     );
     if held && !ctx.tables.lock().table.job_stopped(badge)
     {
@@ -2627,6 +2627,7 @@ fn resolve_create_sched(
         on: process_table::CreateOn::Other,
         private_image: label & procmgr_labels::CREATE_PRIVATE_IMAGE != 0,
         trust_set: None,
+        log_source: 0,
     })
 }
 
@@ -3766,6 +3767,10 @@ fn create_child(
         return Err(process_table::memmgr_refusal(registration.refusal));
     }
 
+    // The child's log source, before anything is loaded for it.
+    let (log_send_source, log_source) = child_log_source(ctx, sched)?;
+    sched.log_source = log_source.cap();
+
     // A restore's checkpoint, read through a window on the child's account,
     // which drops before the registration settles.
     let source = snapshot
@@ -3800,7 +3805,7 @@ fn create_child(
         ctx,
         universals: process::UniversalCaps {
             procmgr_endpoint: ctx.self_endpoint,
-            log_send_source: ctx.log_ep,
+            log_send_source,
             memmgr_endpoint: mms.cap(),
             memmgr_badge: mms.badge(),
             memmgr_max: mms.max(),
@@ -3813,17 +3818,7 @@ fn create_child(
         creator,
         relay: request.relay,
         argv_env,
-        // A checkpoint of a private image restores private, and a creator
-        // that carries the private-image tree attribute creates private.
-        sharing: if source.as_ref().is_some_and(restore::Source::private_image)
-            || ctx.tables.lock().table.creates_private(sched.creator)
-        {
-            process::Sharing::Private
-        }
-        else
-        {
-            process::Sharing::of_label(request.label)
-        },
+        sharing: child_sharing(ctx, request.label, source.as_ref(), sched.creator),
         source: source.as_ref(),
         ipc_buf,
     };
@@ -3852,6 +3847,13 @@ fn create_child(
     };
     let regions = source.map(restore::Source::into_regions);
     mms.settle(&mut result);
+    // The child's entry owns its log source once it is inserted; a child
+    // made and then discarded below deleted it with its entry, and the
+    // guard's delete of that stale handle is refused.
+    if result.is_ok()
+    {
+        let _ = log_source.disarm();
+    }
     if let (Ok(created), Some(regions)) = (&result, &regions)
         && let Err(code) = remake_regions(ctx, created.badge, regions, ipc_buf)
     {
@@ -3859,6 +3861,66 @@ fn create_child(
         return Err(code);
     }
     result
+}
+
+/// How a create of label `label` below the creator `creator` shares its
+/// image: a checkpoint `source` of a private image restores private, and a
+/// creator that carries the private-image tree attribute creates private;
+/// otherwise as the label asks.
+fn child_sharing(
+    ctx: &ProcmgrCtx,
+    label: u64,
+    source: Option<&restore::Source>,
+    creator: u64,
+) -> process::Sharing
+{
+    if source.is_some_and(restore::Source::private_image)
+        || ctx.tables.lock().table.creates_private(creator)
+    {
+        process::Sharing::Private
+    }
+    else
+    {
+        process::Sharing::of_label(label)
+    }
+}
+
+/// The log source of the child of the create `sched` places: the source its
+/// `log_send_cap` is minted from at its create, and the copy of its
+/// creator's source its entry keeps (`ChildSched::log_source`), which the
+/// guard deletes unless the create succeeds. A child created on a session
+/// creator gets neither: its tree configuration states its source, and its
+/// start installs the cap (`procmgr_labels::TREE_LOG_SOURCE`). A child of a
+/// process whose source is a session's gets a copy of it, derived under the
+/// table lock while the creator's entry holds it; every other child is
+/// minted from procmgr's master log source, which it keeps no copy of.
+///
+/// # Errors
+/// `OUT_OF_MEMORY` when the copy cannot be derived: a creator whose source
+/// a session's end revoked is refused, so none of its children logs to the
+/// master endpoint in its session's stead.
+fn child_log_source(
+    ctx: &ProcmgrCtx,
+    sched: &process::ChildSched,
+) -> Result<(u64, process::CapGuard), u64>
+{
+    if sched.on == process_table::CreateOn::SessionCreator
+    {
+        return Ok((0, process::CapGuard::new(0)));
+    }
+    let tables = ctx.tables.lock();
+    let source = tables
+        .table
+        .find_by_badge(sched.creator)
+        .map_or(0, |creator| creator.log_source);
+    if source == 0
+    {
+        return Ok((ctx.log_ep, process::CapGuard::new(0)));
+    }
+    let copy = syscall::cap_derive(source, syscall::RIGHTS_EP_SEND)
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    drop(tables);
+    Ok((copy, process::CapGuard::new(copy)))
 }
 
 /// What every create loads its checked body with

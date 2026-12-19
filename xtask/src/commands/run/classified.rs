@@ -774,6 +774,12 @@ fn default_pass(harnesses: &[ImageHarness], focus: KtestFocus) -> Result<String>
     match harnesses
     {
         [ImageHarness::Ktest] if focus == KtestFocus::Selected => Ok(KTEST_SELECTED_PASS.into()),
+        // usertest leads a session, whose lines logd labels with the session's
+        // profile name first (services/logd/docs/sinks.md § Session origin).
+        [ImageHarness::Usertest] => Ok(format!(
+            r"\[[^\]\s:]+:{}\] ALL TESTS PASSED",
+            ImageHarness::Usertest.name()
+        )),
         [harness] => Ok(format!(r"\[{}\] ALL TESTS PASSED", harness.name())),
         [] => bail!(
             "the image boots no harness, so --pass has no default: name the run's pass marker \
@@ -2539,8 +2545,8 @@ mod tests
         {
             let line = format!("[    6.250000] {refusal}");
             for log in [
-                format!("{line}\n[   20.000000] INFO   [usertest] ALL TESTS PASSED\n"),
-                format!("[   20.000000] INFO   [usertest] ALL TESTS PASSED\n{line}\r\n"),
+                format!("{line}\n[   20.000000] INFO   [usertest:usertest] ALL TESTS PASSED\n"),
+                format!("[   20.000000] INFO   [usertest:usertest] ALL TESTS PASSED\n{line}\r\n"),
             ]
             {
                 for hung in [false, true]
@@ -2580,7 +2586,7 @@ mod tests
         for other in others
         {
             let log = format!(
-                "[    6.250000] {other}\n[   20.000000] INFO   [usertest] ALL TESTS PASSED\n"
+                "[    6.250000] {other}\n[   20.000000] INFO   [usertest:usertest] ALL TESTS PASSED\n"
             );
             let (status, reason) = classify(0, true, &log, &markers);
             assert!(
@@ -2678,7 +2684,7 @@ mod tests
     fn the_end_of_the_session_usertest_leads_before_its_marker_fails_the_run()
     {
         let usertest = markers(&[ImageHarness::Usertest]);
-        let marker = "[20.0] INFO   [usertest] ALL TESTS PASSED\n";
+        let marker = "[20.0] INFO   [usertest:usertest] ALL TESTS PASSED\n";
         for line in [
             "[9.2] INFO   [sessiond] session 0 ended: its leader exited\n",
             "[9.2] INFO   [sessiond] session 12 ended: its leader ended abnormally\r\n",
@@ -2835,7 +2841,7 @@ mod tests
             Status::Pass
         ));
         for log in [
-            "[30.1] INFO   [usertest] ALL TESTS PASSED\n",
+            "[30.1] INFO   [usertest:usertest] ALL TESTS PASSED\n",
             "[30.1] INFO   [vfsd] note: ALL TESTS PASSED\n",
             "ALL TESTS PASSED\n",
         ]
@@ -2845,6 +2851,14 @@ mod tests
                 "{log}"
             );
         }
+        // usertest's marker carries its session's profile name, which a
+        // line of the system's origin does not.
+        let usertest =
+            Regex::new(&default_pass(&[ImageHarness::Usertest], KtestFocus::Full).unwrap())
+                .unwrap();
+        assert!(usertest.is_match("[30.1] INFO   [usertest:usertest] ALL TESTS PASSED"));
+        assert!(!usertest.is_match("[30.1] INFO   [usertest] ALL TESTS PASSED"));
+        assert!(!usertest.is_match("[30.1] INFO   [usertest:hello] ALL TESTS PASSED"));
         let none = default_pass(&[], KtestFocus::Full).unwrap_err().to_string();
         assert!(none.contains("no harness"), "{none}");
         let several = default_pass(
@@ -3149,7 +3163,8 @@ mod tests
             &[],
         )
         .unwrap();
-        let one = "[1.0] DEBUG  [vfsd] mounted\n[2.0] INFO   [usertest] ALL TESTS PASSED\n";
+        let one =
+            "[1.0] DEBUG  [vfsd] mounted\n[2.0] INFO   [usertest:usertest] ALL TESTS PASSED\n";
         let (status, reason) = checks.judge(Status::Pass, None, one);
         assert!(matches!(status, Status::Fail));
         assert!(reason.unwrap().contains("fatfs"));
@@ -3164,7 +3179,7 @@ mod tests
     fn the_crash_report_check_fails_a_pass_and_leaves_other_verdicts()
     {
         let checks = PassChecks::new(&[], Some(CrashReportExpect::Reports), &[]).unwrap();
-        let no_reports = "[2.0] INFO   [usertest] ALL TESTS PASSED\n";
+        let no_reports = "[2.0] INFO   [usertest:usertest] ALL TESTS PASSED\n";
         let (status, reason) = checks.judge(Status::Pass, None, no_reports);
         assert!(matches!(status, Status::Fail));
         assert!(reason.unwrap().starts_with("--crash-reports: "));

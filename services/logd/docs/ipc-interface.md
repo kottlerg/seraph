@@ -12,7 +12,9 @@ thread dispatches on (§ Owner thread).
 
 logd additionally calls procmgr's
 [`procmgr_labels::REGISTER_DEATH_EQ`](../../procmgr/docs/ipc-interface.md)
-once during its own startup; see that document for the wire format.
+and `REGISTER_END_QUEUE` once each during its own startup; see that document for the wire
+format. Each session's log endpoint, which logd serves beside the master one, is described in
+§ Session minter and § Session endpoints.
 
 ## Bootstrap caps
 
@@ -68,7 +70,7 @@ lifetime.
 | a service that seeds `logd.follow` (an external sink) | `SEND|GRANT` badged with the follow right (`LOG_FOLLOW_AUTHORITY`) | `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool |
 | a service that seeds `logd.control` | `SEND` badged with the control right (`LOG_CONTROL_AUTHORITY`) | `SINK_LIST`, `SINK_SET` (§ Sink control) |
 | a service that seeds `logd.flush` | `SEND` badged with the flush right (`LOG_FLUSH_AUTHORITY`) | `LOG_FLUSH` (§ Flush barrier) |
-| a service that seeds `logd.sessions` | `SEND` badged `SESSION_MINTER_BADGE` | none (§ Badge kinds) |
+| a service that seeds `logd.sessions` (sessiond) or `logd.sessions.test` (svctest) | `SEND|GRANT` badged `SESSION_MINTER_BADGE` or `SESSION_MINTER_TEST_BADGE` | `OPEN_SESSION`, `RESET_SESSIONS` (§ Session minter) |
 | real-logd on its first launch, or on a restart before procmgr reports init reaped | `SEND` (un-badged) | single-use `HANDOVER_PULL` drain to init-logd, then `HANDOVER_RELEASE` (a failed call retried for up to `RELEASE_RETRY_BUDGET_US` (1 s); repeated after a further drain while init-logd defers it), then deleted via `cap_delete` whether or not it was acked. Absent (`cap[1]` reads as `0`) on a later restart. Each call is bounded by `HANDOVER_CALL_TIMEOUT_MS` (1 s) |
 
 ### Badge kinds
@@ -81,12 +83,13 @@ of the label's kind that carries the label's rights (`log_labels::served_on`).
 | Kind | Code | Rights | Served |
 |---|---|---|---|
 | client | 0 | query (0, `LOG_QUERY_AUTHORITY`), flush (1, `LOG_FLUSH_AUTHORITY`), control (2, `LOG_CONTROL_AUTHORITY`), follow (3, `LOG_FOLLOW_AUTHORITY`) | the labels below |
-| session minter | 1 | none | no label |
+| session minter | 1 | none | `OPEN_SESSION`, `RESET_SESSIONS` on the master endpoint (§ Session minter); `END_SESSION` on a session's endpoint (§ Session endpoints) |
+| session service | 2 | none | the stream labels, on a session's endpoint only (§ Session endpoints) |
 
 | Label | Served on |
 |---|---|
 | `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | any client badge, whatever its rights |
-| `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` | a client badge with the query or the follow right |
+| `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `LOG_SUBSCRIBE` | a client badge with the query or the follow right |
 | `SINK_LIST`, `SINK_SET` | a client badge with the control right |
 | `LOG_FLUSH` | a client badge with the flush right |
 
@@ -96,10 +99,12 @@ of the label's kind that carries the label's rights (`log_labels::served_on`).
 - svcmgr mints each authority name from its master-log source over identity 0 with
   `log_labels::authority_badge(right)`, and publishes it seed-only: `logd.query`, `logd.flush`,
   `logd.control`, `logd.follow`.
-- The session minter is `log_labels::SESSION_MINTER_BADGE`, the session-minter kind over identity
-  0. svcmgr mints it from its master-log source, without `GRANT`, and publishes it seed-only as
-  `logd.sessions`; sessiond's and svctest's recipes seed it. logd serves no label on it; labels
-  that open a per-session log endpoint through it are design intent; not yet implemented.
+- The session minters are `log_labels::SESSION_MINTER_BADGE` and `SESSION_MINTER_TEST_BADGE`, the
+  session-minter kind over identities 0 and 1. svcmgr mints them from its master-log source and
+  publishes them seed-only, their seeds keeping `GRANT`, as `logd.sessions`, which sessiond's
+  recipes seed, and `logd.sessions.test`, which svctest's seeds. logd serves only the minter labels
+  on them, checked by the request gate (`log_labels::MINTER_TABLE`), and any other label as on a
+  badge that does not serve it.
 - A stream label on a badge of another kind makes no slot: a `STREAM_RECORD` is answered
   `RECORD_REJECTED`, and `STREAM_BYTES` and `STREAM_REGISTER_NAME` get an empty reply (label 0)
   and are dropped.
@@ -327,7 +332,9 @@ as `_`, so a label's `#` is always its number's. A registration of the
 name the slot holds changes nothing; one of another name takes that
 name's next number and counts in the slot's name generation.
 
-Reply: `label = 0`. Sender unblocks.
+Reply: `label = 0`. Sender unblocks. A sender of a session's origin (§ Session endpoints)
+that registers a name a sender of the system's origin registered in this instance is answered
+`NAME_REFUSED` (4) and keeps the name it had ([sinks.md](sinks.md) § Session origin).
 
 The name `kernel` belongs to the kernel's slot (`LOG_BADGE_KERNEL`, 3;
 [`handover-protocol.md`](handover-protocol.md) § Kernel log): a sender that registers it is stored
@@ -446,7 +453,7 @@ is among logd's most recent evictions (§ Wait-set).
 
 ## Queries
 
-Two labels read the badge table, the retired slots, and the history. They are
+Three labels read the badge table, the retired slots, the session origins and the history. They are
 served only on a client badge carrying `log_labels::LOG_QUERY_AUTHORITY` or
 `log_labels::LOG_FOLLOW_AUTHORITY` (§ Badge kinds):
 svcmgr mints a `SEND|GRANT` on the master log endpoint with each badge from its
@@ -466,7 +473,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (12) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (13) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -476,7 +483,7 @@ bits 16-31, and in bit 32 whether more entries follow this page:
 | `QUERY_DENIED` | 1 | the badge carries no authority the label is served on |
 | `QUERY_VERSION_MISMATCH` | 2 | `data[0]` is not logd's `LOG_LABELS_VERSION` |
 | `QUERY_INVALID` | 3 | a request word holds a value the label does not define, or a capability the label does not take |
-| `QUERY_STALE` | 4 | an ascending walk names another logd instance's epoch (§ Subscriptions), or init-logd answered, before the handover |
+| `QUERY_STALE` | 4 | an ascending walk names another logd instance's epoch (§ Subscriptions), a `QUERY_ORIGIN` names an origin logd no longer keeps, or init-logd answered, before the handover |
 | `QUERY_FULL` | 5 | the subscription pool the badge draws from is full |
 | `QUERY_NO_SINK` | 6 | `SINK_SET` names no sink logd has |
 
@@ -538,12 +545,12 @@ words each, from `data[0]`:
 
 | Word | Content |
 |---|---|
-| 0 | badge |
-| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2, `SLOT_PREVIOUS` 3), the name's length in bits 8-15, bits 16-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
+| 0 | badge: the sender's badge; for a sender on a session's endpoint, the badge's identity, its process badge, whatever the kind (§ Session endpoints) |
+| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2, `SLOT_PREVIOUS` 3), the name's length in bits 8-15, in bit 16 whether the slot is a service of its session (its badge of the session-service kind), bits 17-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
 | 2 | exit reason of the death that evicted the slot; 0 for any other state |
 | 3-8 | the display name, `MAX_NAME_LEN` (48) bytes little-endian, zero-padded; empty for a slot that registered none |
 | 9 | the slot serial: logd numbers each slot it creates from 1, never reusing a number within an instance, and a history entry names its slot by it |
-| 10 | the name generation: the changes of the slot's name and its instance number, a count from 0 that stops at `u32::MAX`, where the slot keeps its last name |
+| 10 | in bits 0-31 the name generation: the changes of the slot's name and its instance number, a count from 0 that stops at `u32::MAX`, where the slot keeps its last name; in bits 32-63 the session reference of the slot's origin, which `QUERY_ORIGIN` reads: from 1, one per session logd opened, never reused within an instance; 0 for the system's origin ([sinks.md](sinks.md) § Session origin) |
 
 ### `log_labels::QUERY_HISTORY` (17)
 
@@ -580,6 +587,26 @@ The reply carries as many whole entries as fit its 64 data words, from
 Every entry fits one reply: the longest, a `RECORD_MAX_BYTES` (480) record,
 takes 4 + 60 words. A record's bytes are its `STREAM_RECORD` payload, which
 `ipc::log_record::Record::decode` reads back to its message and fields.
+
+### `log_labels::QUERY_ORIGIN` (22)
+
+The session origin a `QUERY_SLOTS` entry's session reference names ([sinks.md](sinks.md) § Session
+origin). logd keeps an origin while its session is open and, after its end, while a live or retired
+slot of it remains.
+
+| Request word | Content |
+|---|---|
+| `data[0]` | `LOG_LABELS_VERSION` |
+| `data[1]` | the session reference, 1 to `u32::MAX`; 0, the system's origin, or a larger value: `QUERY_INVALID` |
+
+The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a reference logd keeps no origin of:
+
+| Word | Content |
+|---|---|
+| 0 | the class in bits 0-7 (0 interactive, 1 server), the profile name's length in bits 8-15, in bit 16 whether the session ended |
+| 1-2 | the owner's id, 16 bytes little-endian |
+| 3 | logd's id of the session, as `OPEN_SESSION` replied it |
+| 4 on | the profile name, up to `PROFILE_NAME_MAX` (64) bytes, zero-padded to a word |
 
 ## Subscriptions
 
@@ -702,6 +729,73 @@ may now show or hold differently, and logd records the change in its own
 notice line, `<sink>: settings set to <string>`, which the sinks show as any
 other entry.
 
+## Session minter
+
+A session minter opens a log endpoint for each session with logd. logd serves its two labels on the
+master endpoint, on a badge of the session-minter kind (§ Badge kinds) whose identity names a
+minter: 0 sessiond, 1 svctest's test minter; another identity is refused `SESSION_UNAUTHORIZED` (4).
+A minter's sessions are its own: no minter ends another's. Each label is checked by the request gate
+against `log_labels::MINTER_TABLE`; the wire format is `ipc::log_labels`'s `minter_message` and
+`decode_minter`. The reply's label is the status, `SESSION_OK` (0) on success. Before the handover
+init-logd answers both labels `SESSION_NOT_SERVED` (5), on which the minter asks again
+([`handover-protocol.md`](handover-protocol.md) § Answers before the release).
+
+- **`OPEN_SESSION` (24).** `caps[0]` the endpoint's receive side, `caps[1]` an un-badged
+  `SEND|GRANT` on it, `caps[2]` a charge-only handle to the node the session's services are charged
+  to; `data[0]` the class (0 interactive, 1 server) in bits 0-7 and the profile name's length in
+  bits 8-15, `data[1]` and `data[2]` the owner's id, the profile name from `data[3]`, of
+  sessiond's name form and at most `PROFILE_NAME_MAX` (64) bytes. logd joins the receive side to
+  its session wait set and serves the endpoint from then on (§ Session endpoints), and replies
+  `data[0]` the session's id (`SessionId`: slot in bits 0-15, generation in bits 16-47). Refused
+  `SESSION_INVALID` (1) for fewer than three caps or a malformed word, `SESSION_FULL` (2) while
+  logd serves `LOG_SESSIONS_MAX` (1024) sessions, the most its session wait set holds, and
+  `SESSION_NO_MEMORY` (3) when the receive side does not join it; a refused request's caps are
+  deleted. logd keeps the SEND and the handle with the session, for the session's reader
+  capabilities and their charges.
+- **`RESET_SESSIONS` (25).** No word and no cap. Ends every session of the calling minter, as
+  `END_SESSION` ends one but without its drain, and replies `data[0]` the sessions ended: a
+  restarted minter's first request, since the sessions an earlier instance opened are not its own.
+  To sessiond's minter the reply carries `caps[0]`, a receive copy of logd's end queue: an
+  `EventQueue` of one entry that logd registers on itself with procmgr at its start
+  (`REGISTER_END_QUEUE`), to which procmgr posts once when logd ends. sessiond waits on it, and on
+  its post sends `RESET_SESSIONS` to the next logd and opens each of its sessions again there
+  ([services/sessiond/README.md](../../sessiond/README.md) § Session log endpoints), so the
+  sessions' endpoints, which sessiond holds, are served across a restart of logd, and the lines
+  queued on them while no logd ran are served by the next, apart from those of the session whose
+  `END_SESSION` was in flight.
+
+The session's minter keeps the endpoint's original and the parent of every other SEND on it; the
+SEND logd holds descends from the original, so the parent's revoke at the session's end ends every
+process's capability on the endpoint and leaves logd's.
+
+## Session endpoints
+
+logd serves the sessions' endpoints on one session thread, which waits on a `WaitSet` of up to
+`LOG_SESSIONS_MAX` members, one per session's receive side, made at logd's start. The thread checks
+each message against the request gate's `log_labels::SESSION_TABLE`:
+
+| Label | Served on |
+|---|---|
+| `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | a client badge with no rights, which procmgr mints for each of the session's processes, or a badge of the session-service kind, which it mints for the session's view service |
+| `END_SESSION` (26) | `log_labels::END_BADGE`, the session-minter kind over identity 0, which the minter mints on the endpoint's original |
+
+A refused message is answered with the gate's refusal and its caps deleted. The thread hands each
+admitted stream message to the owner, which alone holds logd's state, by a call with a lent buffer
+(`internal::SESSION_LINE`, § Owner thread), and the owner serves it as a sender of the session's
+origin under the badge's identity, exactly as it serves the master endpoint's stream labels: the
+window, the name refusal (`NAME_REFUSED`) and the history are the same. The thread replies to the
+sender with the owner's answer. A message of a session that ended meanwhile is dropped and answered
+as an evicted sender's.
+
+`END_SESSION` takes no word and no cap. The minter sends it after it revoked the parent of the
+session's SENDs and ended the session's processes, so by the endpoint's order every line queued
+before it has been served: the owner then takes the receive side out of the wait set, deletes the
+session's caps, and replies `SESSION_OK`; the origin stays while a live or retired slot of it
+remains (`QUERY_ORIGIN`). A cap whose receive side the session thread may still be waiting on is
+deleted only once the thread has left it: the thread names the slot it serves, and the owner, which
+clears the slot's receive side first, defers the delete of the one the thread is at to its next
+call.
+
 ## Owner thread
 
 logd serves the master log endpoint from one thread, the owner, which alone holds logd's state: the
@@ -765,6 +859,9 @@ a client's request. The owner receives on its own IPC buffer page and keeps
   does not wait for the new thread's start, so the main thread goes on to open the gate, and the
   reader's registration completes once the owner serves procmgr's log calls. The writers and the
   reader wait on their notifications until the gate, and the calls to the owner start only then.
+- **The session thread** calls the owner for each stream message and each `END_SESSION` a
+  session's endpoint carries (§ Session endpoints), on a lent buffer of its own, and waits on
+  nothing else of logd's.
 - **Lent buffers.** A writer lends the owner a buffer for each of its calls: the owner copies the
   entry at the writer's cursor, the walk back before an emergency entry and the sink's settings
   into it, and the writer renders and writes the entry outside the owner (§ Output sinks). The

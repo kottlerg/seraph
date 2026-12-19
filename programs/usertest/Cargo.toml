@@ -19,6 +19,9 @@ test = false
 # host-tested library does not pull them into a host build.
 [target.'cfg(target_os = "seraph")'.dependencies]
 ipc = { path = "../../shared/ipc" }
+# The floor's name of timed's endpoint, which the leader's clock check finds
+# (`process_abi::TIMED_NAME`).
+process-abi = { path = "../../abi/process-abi" }
 shmem = { path = "../../shared/shmem" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }

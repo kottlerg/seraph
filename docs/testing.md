@@ -257,7 +257,11 @@ completion:
 [<harness>] SOME TESTS FAILED
 ```
 
-`<harness>` is the harness name (`ktest`, `svctest`, `usertest`, `ubench`).
+`<harness>` is the harness name (`ktest`, `svctest`, `usertest`, `ubench`). usertest, which leads
+the test profile's session (§ Harnesses in sessions), logs with its session's origin, which logd
+renders with the profile name first, so its lines read `[<profile>:usertest] ALL TESTS PASSED` and
+`[<profile>:usertest] SOME TESTS FAILED`
+([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Session origin).
 
 A focused ktest, which runs only the tests a build's selection names
 ([core/ktest/README.md](../core/ktest/README.md#test-selection) § Test selection), ends a passing
@@ -357,8 +361,10 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   service grants it to the tester's launch. The tester finds it by name, with
   `std::os::seraph::bootstrap_cap`. usertest holds none, and no capability reaches a tester through
   usertest.
-- A tester whose entry asks for no named capability holds none, and the testers of the command-line
-  tools fail when they hold one (`programs/cli-tester`).
+- A tester whose entry asks for no named capability holds only the floor's `timed`, which every
+  launch's install carries ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
+  § Named capabilities), and the testers of the command-line tools fail when they hold one of the
+  test seeds `pwrmgr.deny`, `logd.query` or `logd.control` (`programs/cli-tester`).
 
 ---
 

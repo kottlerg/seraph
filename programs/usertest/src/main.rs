@@ -85,6 +85,7 @@ fn main()
 
     let mut failed = check_view(&decl.apps)
         .saturating_add(check_floor())
+        .saturating_add(check_clock())
         .saturating_add(check_app_files(&decl.app_files))
         .saturating_add(launch::check());
     let reconciled = decl.testers.reconcile(&discover_testers());
@@ -209,6 +210,30 @@ fn check_view(apps: &[String]) -> usize
         failed = failed.saturating_add(report(what, verdict));
     }
     failed
+}
+
+/// Check the wall clock of a session process (abi/process-abi/README.md
+/// § ProcessInfo): usertest, an app leader, holds `timed` by name
+/// (`process_abi::TIMED_NAME`) in its granted table, from sessiond's install at
+/// its create, and `std::time::SystemTime::now`, which looks for it by that
+/// name first, reads past the Unix epoch. Logs its verdict and returns 1 when it failed.
+fn check_clock() -> usize
+{
+    let name = process_abi::TIMED_NAME;
+    let verdict = std::os::seraph::bootstrap_cap(name)
+        .filter(|&cap| cap != 0)
+        .ok_or_else(|| format!("no capability named {name}"))
+        .and_then(|_| {
+            let since = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            if since.is_zero()
+            {
+                return Err(format!("the wall clock reads the Unix epoch, {name} held"));
+            }
+            Ok(())
+        });
+    report("floor clock", verdict)
 }
 
 /// Check the memory floor of a session process (abi/process-abi/README.md):

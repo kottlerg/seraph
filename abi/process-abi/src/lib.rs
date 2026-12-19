@@ -140,6 +140,21 @@ pub const EXEC_PATH_MAX: usize = 255;
 /// installer grants one process at most.
 pub const GRANTED_MAX: usize = 16;
 
+/// The name under which a process of a session finds `timed`'s service
+/// endpoint, a SEND for `ipc::timed_labels`, the floor's wall clock
+/// ([`FLOOR_NAMES`]).
+pub const TIMED_NAME: &str = "timed";
+
+/// The floor's named capabilities: those a session's leader and every process
+/// its view service installs hold by name, whatever its entry asks: a program
+/// leader in its named rounds, an app leader and every launch view's or
+/// same-app child's process in [`ProcessInfo::granted`]. A child a program
+/// spawns from a file (`CREATE_FROM_FILE`) is given none. Each is of no named
+/// capability's form, so no manifest asks one and a granted table holds each
+/// at most once. A process whose session's supervisor does not hold one runs
+/// without it (README § `ProcessInfo`).
+pub const FLOOR_NAMES: [&str; 1] = [TIMED_NAME];
+
 /// The longest name of a [`GrantedCap`], in bytes: the bound of every name a
 /// named capability carries (`ipc::bootstrap::NAME_MAX`), which procmgr
 /// asserts equal.
@@ -681,9 +696,11 @@ pub struct ProcessInfo
     ///
     /// This is the **only** service-discovery slot in `ProcessInfo`.
     /// New services do not get their own dedicated slot; they are
-    /// resolved by name through this single handle. The deprecated
-    /// `log_send_cap` below predates this convention and is migrating
-    /// to the same mechanism (#74).
+    /// resolved by name through this single handle. `log_send_cap`
+    /// below is the one exception: the endpoint it names differs by the
+    /// process's session, and is the origin of the process's lines,
+    /// which a name the registry resolves alike for every caller cannot
+    /// give.
     ///
     /// init creates svcmgr's endpoint before it bootstraps procmgr, so
     /// procmgr mints a nonzero cap for every child it spawns, svcmgr
@@ -816,21 +833,23 @@ pub struct ProcessInfo
     /// is installed (e.g. via `std::env::set_current_dir`).
     pub current_dir_cap: u64,
 
-    /// `CSpace` slot of a badged SEND cap on the system log endpoint
-    /// suitable for direct `STREAM_BYTES` / `STREAM_RECORD` /
-    /// `STREAM_REGISTER_NAME` use.
-    ///
-    /// **Deprecated**: this slot predates the service registry and is
-    /// on a migration path to lookup via [`Self::service_registry_cap`]. New
-    /// services MUST NOT add per-service fixed slots like this one;
-    /// the registry is the system-wide service-discovery channel from
-    /// this point forward. The migration is tracked by #74.
+    /// `CSpace` slot of a badged SEND cap on the log endpoint of the
+    /// process's tree, suitable for direct `STREAM_BYTES` /
+    /// `STREAM_RECORD` / `STREAM_REGISTER_NAME` use: logd's master log
+    /// endpoint for a process outside every session, its session's log
+    /// endpoint for a process of a session (docs/process-lifecycle.md
+    /// § Tree Attributes). The endpoint is the origin logd gives the
+    /// process's lines (services/logd/docs/sinks.md § Session origin), so the
+    /// slot is not resolved through [`Self::service_registry_cap`], which
+    /// names one endpoint for every caller.
     ///
     /// Procmgr derives this cap per spawn via `cap_derive_badge` on
-    /// the log endpoint it holds, using the child's procmgr-assigned
-    /// badge as the cap's badge. Logd sees the same badge on every
-    /// IPC the child makes, keys its per-sender slot map by it, and
-    /// matches it directly against the death-notification correlator
+    /// the log source of the child's tree, using the child's
+    /// procmgr-assigned badge as the cap's badge, or for a session's
+    /// service a badge of logd's session-service kind over its
+    /// identity. Logd sees the same badge on every IPC the child makes,
+    /// keys its per-sender slot map by the badge's identity, the process
+    /// badge, and matches that against the death-notification correlator
     /// procmgr posts on child exit.
     ///
     /// Zero for memmgr (init populates its `ProcessInfo` without a log cap)

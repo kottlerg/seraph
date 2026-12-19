@@ -102,6 +102,8 @@ impl Logd
                         serial,
                         generation,
                         instance,
+                        session: 0,
+                        service: false,
                         name: name.as_bytes(),
                     },
                 )

@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use ipc::badge::Rights;
 use ipc::gate::Admitted;
+use ipc::log_labels::Class;
 use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
 use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
@@ -319,7 +320,7 @@ impl Sessiond
         {
             process_abi::CREATOR_ROUNDS_NAMED
         };
-        match self.create_leader(key, slot, profile, relay, rounds)
+        match self.create_leader(key, slot, (profile, Class::Interactive), relay, rounds)
         {
             Ok(()) if recovered =>
             {
@@ -531,7 +532,13 @@ impl Sessiond
                 return;
             }
         };
-        match self.create_leader(key, slot, profile, 0, process_abi::CREATOR_ROUNDS_NAMED)
+        match self.create_leader(
+            key,
+            slot,
+            (profile, Class::Server),
+            0,
+            process_abi::CREATOR_ROUNDS_NAMED,
+        )
         {
             Ok(()) => (),
             Err(Unmade::Failed(code)) =>
@@ -725,17 +732,20 @@ impl Sessiond
     /// in `slot`, busy and pinned for the caller, in this order: its budget
     /// nodes; its vfsd endpoint and root, its record charged to the services
     /// node (`vfsd::Vfsd::open`), and its owner root ([`Self::open_vfsd`]);
-    /// its tree creator, when the profile's `trust` rule names the machine
+    /// its log endpoint, of the origin class `class`, logd's memory for it
+    /// charged to the services node ([`Self::open_logd`]); its tree creator, when the profile's `trust` rule names the machine
     /// scope, image policy admits the machine's statement and procmgr takes it
     /// (`crate::trust`); its view service, started and its
     /// view composed, with the machine set when the tree holds the statement
-    /// (`Sessiond::start_view`); and its leader, with the death relay `relay`
+    /// (`Sessiond::start_view`), and its log source the session's endpoint
+    /// with the service flag; and its leader, with the death relay `relay`
     /// (0 for none), charged to the jobs node ([`Self::make_leader`]); the
     /// view service and the leader on the tree creator when there is one. The
     /// view comes before the leader, since an app leader is created from the
     /// row the view resolves and installed with the view's root. Then
-    /// configure the leader's tree (a job root, and the no-opt-out mark when
-    /// the profile denies the opt-out), fill the entry with what was made and
+    /// configure the leader's tree (a job root, the no-opt-out mark when the
+    /// profile denies the opt-out, and its log source the session's
+    /// endpoint), fill the entry with what was made and
     /// the job-root capability, give a program leader a copy of the session's
     /// SEND on the bootstrap endpoint as its creator endpoint serving
     /// `rounds`, and observe the leader; the pin is given up whatever the
@@ -746,7 +756,7 @@ impl Sessiond
         &self,
         key: u64,
         slot: usize,
-        profile: usize,
+        (profile, class): (usize, Class),
         relay: u64,
         rounds: u32,
     ) -> Result<(), Unmade>
@@ -784,6 +794,7 @@ impl Sessiond
             owner_root,
             ..Session::default()
         };
+        let opened = self.open_logd(key, slot, (record, class), &opened, relay)?;
         let viewed = Session {
             held: self.endpoints.open(profile, record, slot),
             ..self.open_tree_view(key, slot, record, &opened, relay)?
@@ -799,7 +810,9 @@ impl Sessiond
         let bootstrap = self.leader_bootstrap(&record.leader, key);
         // Each create of the leader starts a job of its own, which the
         // job-root capability lists and destroys (§ Stop Sources).
-        let marked = calls::mark_job_root(self.session_creator, handle, record.opt_out());
+        let marked = crate::logd::source(viewed.log_parent).and_then(|log| {
+            calls::mark_job_root(self.session_creator, handle, record.opt_out(), log)
+        });
         let jobs = *marked.as_ref().unwrap_or(&0);
         let made = Session {
             handle,
@@ -1001,6 +1014,49 @@ impl Sessiond
         }
     }
 
+    /// Open the session `key`'s log endpoint, of the profile `record` and the
+    /// origin class `class`, logd's memory for it charged to the services
+    /// node of `opened`, what was made for the session so far
+    /// (`logd::Logd::open`): `opened` with the endpoint. When it fails, the
+    /// relay `relay` (0 for none) is deleted, what `opened` holds deleted,
+    /// the session ended and its slot `slot` released, and the code
+    /// `CREATE_FAILED` carries is 0: logd's code is logged.
+    fn open_logd(
+        &self,
+        key: u64,
+        slot: usize,
+        (record, class): (&crate::profiles::Record, Class),
+        opened: &Session,
+        relay: u64,
+    ) -> Result<Session, Unmade>
+    {
+        match self.logd.open(
+            class,
+            record.owner.to_bytes(),
+            &record.name,
+            opened.services_node,
+        )
+        {
+            Ok(log) => Ok(Session {
+                log_endpoint: log.endpoint,
+                log_parent: log.parent,
+                ..*opened
+            }),
+            Err(code) =>
+            {
+                std::os::seraph::log!(warn: "logd refused a session's log endpoint, code {code:#x}");
+                if relay != 0
+                {
+                    let _ = syscall::cap_delete(relay);
+                }
+                self.finish(opened);
+                self.end_session(key, "its log endpoint was not opened");
+                self.release_session(slot);
+                Err(Unmade::Failed(0))
+            }
+        }
+    }
+
     /// Give the session `key` names, in `slot`, of the profile `record`, its
     /// tree creator, when the profile's `trust` names the machine scope,
     /// image policy admits the machine's statement and procmgr takes it
@@ -1057,7 +1113,7 @@ impl Sessiond
         machine: Option<&crate::trust::Opened<'_>>,
     ) -> Result<sessiond_table::ViewCaps, Unmade>
     {
-        let roots = (made.vfsd_root, made.owner_root);
+        let roots = (made.vfsd_root, made.owner_root, made.log_parent);
         let nodes = (made.services_node, made.jobs_node);
         let spaces = crate::spaces::roots(&self.vfsd, &self.loaded, made.vfsd_session, record);
         let started = self.start_view(
@@ -1254,6 +1310,8 @@ impl Sessiond
                 session.vfsd_session = made.vfsd_session;
                 session.vfsd_root = made.vfsd_root;
                 session.owner_root = made.owner_root;
+                session.log_endpoint = made.log_endpoint;
+                session.log_parent = made.log_parent;
                 session.tree = made.tree;
                 session.held = made.held;
                 session.view = made.view;

@@ -21,12 +21,12 @@
 //! eviction is driven by the death events logd drains
 //! (`services/logd/docs/ipc-interface.md` § Wait-set).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 
 use ipc::log_query::{
-    ENTRY_RECORD, ENTRY_TEXT, HistoryEntryView, SLOT_EVICTED_DEATH, SLOT_EVICTED_RESYNC, SLOT_LIVE,
-    SLOT_PREVIOUS, SlotFields,
+    ENTRY_RECORD, ENTRY_TEXT, HistoryEntryView, OriginEntry, SLOT_EVICTED_DEATH,
+    SLOT_EVICTED_RESYNC, SLOT_LIVE, SLOT_PREVIOUS, SlotFields,
 };
 use ipc::log_record::{FieldSpan, RECORD_MAX_BYTES, Record, Span};
 use ipc::stream_labels::level_or_info;
@@ -253,6 +253,9 @@ pub struct Slot
     /// `u32::MAX`, and the name with it ([`Self::set_name`]). A
     /// registration of the slot's current name is none.
     generation: u32,
+    /// The slot's origin, set when the table creates it
+    /// ([`SlotTable::origin_slot`]).
+    origin: SlotOrigin,
     pub partial: Vec<u8>,
     /// Level of the in-progress line: that of the `STREAM_BYTES` message
     /// that carried its first byte. Meaningful only once that byte has
@@ -292,6 +295,13 @@ impl Slot
     pub const fn generation(&self) -> u32
     {
         self.generation
+    }
+
+    /// The slot's origin.
+    #[must_use]
+    pub const fn origin(&self) -> SlotOrigin
+    {
+        self.origin
     }
 
     /// Make `name`, truncated to `MAX_NAME_LEN` bytes, the slot's name with
@@ -942,16 +952,58 @@ struct PreviousSlot
     slot: Slot,
 }
 
-/// A new slot, with the serial after the last of `serials`, which it counts.
-fn new_slot(serials: &mut u64) -> Slot
+/// A new slot of `origin`, with the serial after the last of `serials`,
+/// which it counts.
+fn new_slot(serials: &mut u64, origin: SlotOrigin) -> Slot
 {
     // One per slot created: a `u64` counting them does not wrap.
     *serials = serials.saturating_add(1);
     Slot {
         serial: *serials,
+        origin,
         ..Slot::default()
     }
 }
+
+/// The endpoint a slot's sender writes on: the master log endpoint, the
+/// system's origin, or a session's log endpoint, by the session reference
+/// logd gave the session's origin ([`SlotTable::open_session`]), with whether
+/// the sender is a service of the session (`services/logd/docs/sinks.md`
+/// § Session origin).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotOrigin
+{
+    /// The session reference; 0 for the system's origin.
+    pub session: u32,
+    /// Whether the sender's badge is of the session-service kind
+    /// (`ipc::log_labels::SESSION_SERVICE`); `false` for the system's origin.
+    pub service: bool,
+}
+
+impl SlotOrigin
+{
+    /// The system's origin: a sender on the master log endpoint.
+    pub const SYSTEM: Self = Self {
+        session: 0,
+        service: false,
+    };
+}
+
+/// A session origin the table keeps: what the session's `OPEN_SESSION`
+/// stated, and the slots, live and retired, of that origin.
+struct SessionRecord
+{
+    origin: OriginEntry,
+    slots: usize,
+}
+
+/// The display names a sender of the system's origin registered that the
+/// table keeps, at most this many: a sender of a session's origin is refused
+/// each of them ([`SlotTable::register_origin_name`]). As many as the table
+/// numbers ([`NAME_COUNTERS`]); a system name past them is not kept, and a
+/// session's sender may then register it, shown under its session's profile
+/// all the same (`services/logd/docs/sinks.md` § Display names).
+pub const SYSTEM_NAMES_MAX: usize = NAME_COUNTERS;
 
 /// The instance counts of the names a [`SlotTable`] numbered, for
 /// [`NAME_COUNTERS`] names, on the heap.
@@ -999,6 +1051,14 @@ pub struct SlotTable
     /// The instance count of each name a slot registered, over the logd
     /// instance's life, init-logd's counts raising them at the handover.
     names: Names,
+    /// Each session origin the table keeps, by its session reference: from
+    /// its open until it has ended and no slot is of it.
+    origins: BTreeMap<u32, SessionRecord>,
+    /// The last session reference the table gave; 0 before the first.
+    sessions: u32,
+    /// The stored names senders of the system's origin registered in this
+    /// logd instance, at most [`SYSTEM_NAMES_MAX`].
+    system_names: BTreeSet<Box<[u8]>>,
 }
 
 impl SlotTable
@@ -1012,22 +1072,167 @@ impl SlotTable
         table
     }
 
-    /// The slot for `badge`, created when absent, and the history it retains
-    /// its entries in.
+    /// The slot for `badge`, created of the system's origin when absent, and
+    /// the history it retains its entries in.
     fn slot_with_history(&mut self, badge: u64) -> (&mut Slot, &mut History)
     {
         let serials = &mut self.serials;
-        let slot = self.slots.entry(badge).or_insert_with(|| new_slot(serials));
+        let slot = self
+            .slots
+            .entry(badge)
+            .or_insert_with(|| new_slot(serials, SlotOrigin::SYSTEM));
         (slot, &mut self.history)
     }
 
-    /// The slot for `badge`, created when absent, and the table's instance
-    /// counts.
+    /// The slot for `badge`, created of the system's origin when absent, and
+    /// the table's instance counts.
     fn slot_with_names(&mut self, badge: u64) -> (&mut Slot, &mut NameCounters<Box<[NameCount]>>)
     {
         let serials = &mut self.serials;
-        let slot = self.slots.entry(badge).or_insert_with(|| new_slot(serials));
+        let slot = self
+            .slots
+            .entry(badge)
+            .or_insert_with(|| new_slot(serials, SlotOrigin::SYSTEM));
         (slot, &mut self.names.0)
+    }
+
+    /// The live slot of `badge` in `slots`, created of `origin` when absent,
+    /// which then counts in its session's record in `origins`; `None` when
+    /// the live slot is of another origin, or `origin` names a session the
+    /// table keeps no record of.
+    fn live_slot<'a>(
+        slots: &'a mut HashMap<u64, Slot>,
+        serials: &mut u64,
+        origins: &mut BTreeMap<u32, SessionRecord>,
+        badge: u64,
+        origin: SlotOrigin,
+    ) -> Option<&'a mut Slot>
+    {
+        if let Some(slot) = slots.get(&badge)
+        {
+            return (slot.origin == origin)
+                .then(|| slots.get_mut(&badge))
+                .flatten();
+        }
+        if origin.session != 0
+        {
+            let record = origins.get_mut(&origin.session)?;
+            record.slots = record.slots.saturating_add(1);
+        }
+        Some(
+            slots
+                .entry(badge)
+                .or_insert_with(|| new_slot(serials, origin)),
+        )
+    }
+
+    /// A slot of session `session` left the table: the record counts it no
+    /// more, and goes once its session has ended and no slot is of it.
+    fn release_origin(&mut self, session: u32)
+    {
+        if let Some(record) = self.origins.get_mut(&session)
+        {
+            record.slots = record.slots.saturating_sub(1);
+            if record.slots == 0 && record.origin.ended
+            {
+                self.origins.remove(&session);
+            }
+        }
+    }
+
+    /// Keep the session origin `origin` under a new session reference, which
+    /// it returns: from 1, one per session, never reused within the logd
+    /// instance. `None` once `u32::MAX` references were given.
+    pub fn open_session(&mut self, origin: OriginEntry) -> Option<u32>
+    {
+        let session = self.sessions.checked_add(1)?;
+        self.sessions = session;
+        self.origins
+            .insert(session, SessionRecord { origin, slots: 0 });
+        Some(session)
+    }
+
+    /// Session `session` ended: its record says so, and goes now when no slot
+    /// is of it, or else with the last that is.
+    pub fn end_session(&mut self, session: u32)
+    {
+        if let Some(record) = self.origins.get_mut(&session)
+        {
+            record.origin.ended = true;
+            if record.slots == 0
+            {
+                self.origins.remove(&session);
+            }
+        }
+    }
+
+    /// The origin of session reference `session`; `None` for one the table
+    /// keeps no record of.
+    #[must_use]
+    pub fn origin(&self, session: u32) -> Option<&OriginEntry>
+    {
+        self.origins.get(&session).map(|record| &record.origin)
+    }
+
+    /// The profile name of session reference `session`; empty for the
+    /// system's origin, 0, and for a reference the table keeps no record of.
+    #[must_use]
+    pub fn profile(&self, session: u32) -> &[u8]
+    {
+        self.origin(session)
+            .map_or(&[], |origin| origin.profile.as_bytes())
+    }
+
+    /// The live slot of the sender `badge` of `origin`, created when absent,
+    /// and the history, as [`Self::sender_slot`] gives a sender of the
+    /// system's origin; `None` too when the badge's live slot is of another
+    /// origin, whose sender's message logd drops: procmgr draws each process's
+    /// badge at random, so another origin's sender takes a live slot's badge
+    /// only by chance.
+    pub fn origin_slot(
+        &mut self,
+        badge: u64,
+        origin: SlotOrigin,
+    ) -> Option<(&mut Slot, &mut History)>
+    {
+        if !self.slots.contains_key(&badge) && self.evicted.contains(&badge)
+        {
+            return None;
+        }
+        let slot = Self::live_slot(
+            &mut self.slots,
+            &mut self.serials,
+            &mut self.origins,
+            badge,
+            origin,
+        )?;
+        Some((slot, &mut self.history))
+    }
+
+    /// The session reference of the slot an entry of `entry`'s badge is
+    /// rendered under now (as [`Self::name_of_entry`] finds it); 0 for the
+    /// system's origin, a previous boot's entry, and a badge with no slot.
+    #[must_use]
+    pub fn session_of_entry(&self, entry: &HistoryEntry) -> u32
+    {
+        if entry.origin == Origin::Previous
+        {
+            return 0;
+        }
+        self.slot_of(entry.badge)
+            .map_or(0, |slot| slot.origin.session)
+    }
+
+    /// The live slot of `badge`, or else its newest retired slot.
+    fn slot_of(&self, badge: u64) -> Option<&Slot>
+    {
+        self.slots.get(&badge).or_else(|| {
+            self.retired
+                .iter()
+                .rev()
+                .find(|r| r.badge == badge)
+                .map(|r| &r.slot)
+        })
     }
 
     /// The live slot of the sender `badge`, created when absent, and the
@@ -1043,11 +1248,7 @@ impl SlotTable
     /// badge only by chance.
     pub fn sender_slot(&mut self, badge: u64) -> Option<(&mut Slot, &mut History)>
     {
-        if !self.slots.contains_key(&badge) && self.evicted.contains(&badge)
-        {
-            return None;
-        }
-        Some(self.slot_with_history(badge))
+        self.origin_slot(badge, SlotOrigin::SYSTEM)
     }
 
     /// Whether a message from `badge` that says its sender registered a
@@ -1110,15 +1311,8 @@ impl SlotTable
     #[must_use]
     pub fn name_of(&self, badge: u64) -> (&[u8], u32)
     {
-        if let Some(slot) = self.slots.get(&badge)
-        {
-            return (&slot.name, slot.instance);
-        }
-        self.retired
-            .iter()
-            .rev()
-            .find(|r| r.badge == badge)
-            .map_or((&[], 0), |r| (r.slot.name.as_slice(), r.slot.instance))
+        self.slot_of(badge)
+            .map_or((&[], 0), |slot| (slot.name.as_slice(), slot.instance))
     }
 
     /// Register `name`, a stored name (`logd_codec::instance::stored_name`),
@@ -1129,12 +1323,59 @@ impl SlotTable
     /// dropped ([`Self::sender_slot`]).
     pub fn register_name(&mut self, badge: u64, name: &[u8])
     {
+        let _ = self.register_origin_name(badge, SlotOrigin::SYSTEM, name);
+    }
+
+    /// Register `name` as [`Self::register_name`] does, for the sender
+    /// `badge` of `origin`. `false`, the name refused and the slot's name
+    /// unchanged, for a sender of a session's origin and a name a sender of
+    /// the system's origin registered in this logd instance (kept among
+    /// [`SYSTEM_NAMES_MAX`]); `true` otherwise, a name dropped as an evicted
+    /// sender's, or as that of a sender whose badge's live slot is of another
+    /// origin ([`Self::origin_slot`]), included. A name a sender of the
+    /// system's origin registers joins the kept names.
+    pub fn register_origin_name(&mut self, badge: u64, origin: SlotOrigin, name: &[u8]) -> bool
+    {
+        let name = name.get(..MAX_NAME_LEN).unwrap_or(name);
+        let system = origin.session == 0;
+        if !system && self.system_names.contains(name)
+        {
+            return false;
+        }
         if !self.slots.contains_key(&badge) && self.evicted.contains(&badge)
         {
-            return;
+            return true;
         }
-        let (slot, names) = self.slot_with_names(badge);
+        let Some(slot) = Self::live_slot(
+            &mut self.slots,
+            &mut self.serials,
+            &mut self.origins,
+            badge,
+            origin,
+        )
+        else
+        {
+            return true;
+        };
+        let names = &mut self.names.0;
         slot.set_name(name, |name| names.next(name));
+        if system
+        {
+            self.keep_system_name(name);
+        }
+        true
+    }
+
+    /// Keep `name`, a stored name a sender of the system's origin holds, among
+    /// the system names, while fewer than [`SYSTEM_NAMES_MAX`] are kept.
+    fn keep_system_name(&mut self, name: &[u8])
+    {
+        if !name.is_empty()
+            && self.system_names.len() < SYSTEM_NAMES_MAX
+            && !self.system_names.contains(name)
+        {
+            self.system_names.insert(name.into());
+        }
     }
 
     /// The entries of `badge`'s live slot a `hold` sink among those
@@ -1177,6 +1418,7 @@ impl SlotTable
             {
                 let (slot, names) = self.slot_with_names(entry.badge);
                 slot.set_name(&named.name, |name| names.next(name));
+                self.keep_system_name(&named.name);
             }
             let (slot, history) = self.slot_with_history(entry.badge);
             history.push(slot, entry);
@@ -1205,11 +1447,13 @@ impl SlotTable
             && let Some(replaced) = self.retired.remove(at)
         {
             self.history.forget(&replaced.slot);
+            self.release_origin(replaced.slot.origin.session);
         }
         if self.retired.len() == RETIRED_SLOTS
             && let Some(dropped) = self.retired.pop_front()
         {
             self.history.forget(&dropped.slot);
+            self.release_origin(dropped.slot.origin.session);
         }
         self.retired.push_back(Retired { badge, cause, slot });
         self.retired.back().map(|r| &r.slot)
@@ -1226,6 +1470,8 @@ impl SlotTable
             serial: slot.serial,
             generation: slot.generation,
             instance: slot.instance,
+            session: slot.origin.session,
+            service: slot.origin.service,
             name: &slot.name,
         });
         let retired = self.retired.iter().map(|r| {
@@ -1241,6 +1487,8 @@ impl SlotTable
                 serial: r.slot.serial,
                 generation: r.slot.generation,
                 instance: r.slot.instance,
+                session: r.slot.origin.session,
+                service: r.slot.origin.service,
                 name: &r.slot.name,
             }
         });
@@ -1260,6 +1508,8 @@ impl SlotTable
                 serial: p.slot.serial,
                 generation: p.slot.generation,
                 instance: p.slot.instance,
+                session: 0,
+                service: false,
                 name: &p.slot.name,
             });
         live.chain(retired).chain(previous)
@@ -1295,6 +1545,7 @@ impl SlotTable
         let (slot, names) = self.slot_with_names(badge);
         names.observe(name.get(..MAX_NAME_LEN).unwrap_or(name), instance);
         slot.install_label(name, instance);
+        self.keep_system_name(name.get(..MAX_NAME_LEN).unwrap_or(name));
     }
 
     /// Raise the count of the stored name `name` to at least `count`, a
@@ -1419,7 +1670,7 @@ impl SlotTable
             p.badge == sender.badge && p.slot.instance == sender.instance && p.slot.name == name
         });
         let at = found.unwrap_or_else(|| {
-            let mut slot = new_slot(serials);
+            let mut slot = new_slot(serials, SlotOrigin::SYSTEM);
             slot.name = name.to_vec();
             slot.instance = sender.instance;
             previous.push(PreviousSlot {
@@ -2380,5 +2631,111 @@ mod tests
             push(&mut table, 100 + n, INFO, &[b'x'; LINE_BUF_SIZE]);
         }
         assert!(table.slot_rows().all(|r| r.state == SLOT_LIVE));
+    }
+
+    fn session_origin(profile: &[u8]) -> OriginEntry
+    {
+        OriginEntry {
+            class: ipc::log_labels::Class::Server,
+            ended: false,
+            owner: ipc::log_labels::OwnerId([1; 16]),
+            id: ipc::log_labels::SessionId {
+                slot: 0,
+                generation: 1,
+            },
+            profile: ipc::log_labels::ProfileName::new(profile).unwrap(),
+        }
+    }
+
+    // Defect caught: a session's sender whose slot takes the system's origin,
+    // a sender of another origin whose message joins a live slot's, or a
+    // QUERY_SLOTS entry without its slot's origin.
+    #[test]
+    fn a_slot_keeps_the_origin_it_was_created_of()
+    {
+        let mut table = SlotTable::default();
+        let session = table.open_session(session_origin(b"alice")).unwrap();
+        assert_eq!(session, 1);
+        let ours = SlotOrigin {
+            session,
+            service: true,
+        };
+        let (slot, history) = table.origin_slot(9, ours).unwrap();
+        history.push_text(slot, 9, 0, 6, b"line");
+        assert_eq!(table.slots[&9].origin(), ours);
+        assert!(table.origin_slot(9, SlotOrigin::SYSTEM).is_none());
+        assert!(table.sender_slot(9).is_none());
+        let row = table.slot_rows().find(|row| row.badge == 9).unwrap();
+        assert_eq!((row.session, row.service), (session, true));
+        let entry = table.history().entry_from(0).unwrap().1.clone();
+        assert_eq!(table.session_of_entry(&entry), session);
+        assert_eq!(table.profile(session), b"alice");
+        assert_eq!(table.profile(0), b"");
+        // A reference no open gave makes no slot.
+        assert!(
+            table
+                .origin_slot(
+                    10,
+                    SlotOrigin {
+                        session: 7,
+                        service: false
+                    }
+                )
+                .is_none()
+        );
+    }
+
+    // Defect caught: a session origin dropped while a retained slot is of it,
+    // so its lines lose their profile, or kept for ever after its last slot.
+    #[test]
+    fn an_ended_origin_lasts_as_long_as_its_slots()
+    {
+        let mut table = SlotTable::default();
+        let session = table.open_session(session_origin(b"bob")).unwrap();
+        let origin = SlotOrigin {
+            session,
+            service: false,
+        };
+        let _ = table.origin_slot(5, origin).unwrap();
+        table.end_session(session);
+        assert!(table.origin(session).is_some_and(|o| o.ended));
+        let _ = table.retire(5, Eviction::Resync);
+        assert!(table.origin(session).is_some(), "a retired slot keeps it");
+        // Later retirements push the retired slot out of the set.
+        for badge in 100..100 + RETIRED_SLOTS as u64
+        {
+            let _ = table.sender_slot(badge).unwrap();
+            let _ = table.retire(badge, Eviction::Resync);
+        }
+        assert!(table.origin(session).is_none());
+        // An origin no slot is of goes at its end.
+        let other = table.open_session(session_origin(b"carol")).unwrap();
+        assert_eq!(other, session + 1);
+        table.end_session(other);
+        assert!(table.origin(other).is_none());
+    }
+
+    // Defect caught: a session's sender that takes a name a system sender
+    // registered, or a system sender refused one.
+    #[test]
+    fn a_session_sender_is_refused_a_system_name()
+    {
+        let mut table = SlotTable::default();
+        table.register_name(1, b"vfsd");
+        table.install_from_handover(2, b"init", 1);
+        let session = table.open_session(session_origin(b"dave")).unwrap();
+        let origin = SlotOrigin {
+            session,
+            service: false,
+        };
+        assert!(!table.register_origin_name(3, origin, b"vfsd"));
+        assert!(!table.register_origin_name(3, origin, b"init"));
+        assert_eq!(table.name_of(3), (&b""[..], 0));
+        assert!(table.register_origin_name(3, origin, b"shell"));
+        assert_eq!(table.name_of(3), (&b"shell"[..], 1));
+        // A system sender takes a session's name, and another system name.
+        assert!(table.register_origin_name(4, SlotOrigin::SYSTEM, b"shell"));
+        table.register_name(4, b"vfsd");
+        assert_eq!(table.name_of(4), (&b"vfsd"[..], 2));
     }
 }

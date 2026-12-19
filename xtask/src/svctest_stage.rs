@@ -1328,8 +1328,8 @@ mod tests
     }
 
     // Defect caught: sessiond's usertest recipe drifting from the table of
-    // test seeds, which sessiond takes by position, so a seed reaches the
-    // wrong name.
+    // test seeds, or from timed's place before them, which sessiond takes by
+    // position, so a seed reaches the wrong name.
     #[test]
     fn the_usertest_sessiond_recipe_seeds_the_test_seeds_in_order()
     {
@@ -1349,7 +1349,13 @@ mod tests
                 })
                 .unwrap_or_else(|| panic!("{} has no {key} line", path.display()))
         };
-        let mut want = vec!["vfsd.sessions".to_owned(), "logd.sessions".to_owned()];
+        // timed's endpoint follows the minters, as in the default recipe
+        // (sessiond's `TIMED_SLOT`), and the test seeds follow it.
+        let mut want = vec![
+            "vfsd.sessions".to_owned(),
+            "logd.sessions".to_owned(),
+            process_abi::TIMED_NAME.to_owned(),
+        ];
         want.extend(
             ipc::sessiond_labels::TEST_SEEDS
                 .iter()

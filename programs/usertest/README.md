@@ -81,7 +81,9 @@ asks `pwrmgr.deny`, which the tester checks pwrmgr refuses
 ([programs/hello/README.md](../hello/README.md) § Tester). The log tester's entry asks `logd.query`
 and `logd.control`, which `/commands/log` launched in its job receives by the same grant
 ([programs/log/README.md](../log/README.md) § Tester). The entries of the command-line testers ask
-none, and those testers fail when they hold one.
+none, and those testers fail when they hold `pwrmgr.deny`, `logd.query` or `logd.control`. Every
+tester holds the floor's `timed`, which every launch's install carries
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities).
 
 ---
 
@@ -121,7 +123,12 @@ Beside the session view, usertest checks the memory floor it holds as a session'
 status, `QUERY_POOL_STATUS`, with `UNAUTHORIZED`, and answers the coarse one, `QUERY_PRESSURE`,
 with a level and two flags
 ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Label 40).
-The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`.
+The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`. It checks too that
+it holds `timed`'s endpoint by name (`process_abi::TIMED_NAME`), as a session's leader does,
+and that the wall clock reads past the Unix epoch, logged as `floor clock`.
+
+That its session's lines carry the session's origin is the log tester's check, since the tester
+holds `logd.query` and usertest none ([programs/log/README.md](../log/README.md) § Tester).
 
 ---
 
@@ -156,7 +163,8 @@ launches, in order:
   starts one job. The child's identity (`QUERY_IDENTITY` on its launcher handle,
   [services/procmgr/docs/ipc-interface.md](../../services/procmgr/docs/ipc-interface.md) § Label 40:
   `QUERY_IDENTITY`) names its app and the system scope with a nonempty label, since the build root
-  seals the programs set.
+  seals the programs set. The child holds `timed` by name with the wall clock reading past the Unix
+  epoch (`clock:timed`), as does the same-app child it spawns.
 - `test.seraph.asks.files`, `/files`: `/` lists `apps` and `files`, and `/files` takes a file.
 - `test.seraph.asks.namespace-read`, `/files` and `/temp`: `/` lists `apps`, `files` and `temp`, and
   both are read-only.
@@ -178,7 +186,8 @@ launches, in order:
   `pwrmgr.shutdown`, which the session's view does not hold.
 - `test.seraph.asks.ungranted`, which asks `pwrmgr.deny` and which no grant names, no path: the
   child holds no `pwrmgr.deny`, an ask the default rules leave to consent, which the launch neither
-  grants nor refers.
+  grants nor refers, and holds `timed` by name with the wall clock reading past the Unix epoch
+  (`clock:timed`).
 - `test.seraph.declares.storage`, which declares `storage` and `settings` and whose app names the
   group `test.seraph.declares.shared`, naming its own `/settings/<id>` and `/containers/<id>`:
   `/` lists `apps`, `settings`, `containers`, `groups` and `self`; `/self` lists `bundle`,

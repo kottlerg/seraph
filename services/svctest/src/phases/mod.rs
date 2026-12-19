@@ -166,6 +166,7 @@ pub mod log_client;
 pub mod logd_flood;
 pub mod logd_follow;
 pub mod logd_restart;
+pub mod logd_sessions;
 pub mod logd_sinks;
 pub mod logdisk;
 mod machine_config;
@@ -381,6 +382,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(acpi::phases());
     out.extend_from_slice(vfsd::phases());
     out.extend_from_slice(session_minters::phases());
+    out.extend_from_slice(logd_sessions::phases());
     out.extend_from_slice(vfsd_sessions::phases());
     out.extend_from_slice(unmount::phases());
     out.extend_from_slice(vfsd_caps::phases());

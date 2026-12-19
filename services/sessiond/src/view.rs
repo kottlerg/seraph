@@ -13,12 +13,13 @@
 //! made from them; gives it the RECV of the request endpoint, the namespace
 //! endpoint, the tmpfs endpoint and the apps endpoint in the one named
 //! bootstrap round it serves it; installs the session's vfsd root as its root and starts it; makes the
-//! session-scratch node (`crate::scratch`); hands it a copy of each test
-//! seed the profile's `seeds` names (`NAMED_CAPS`), which a launch grants an
-//! entry its image grant grants it to; hands it a copy of the root of each
-//! space granted to the profile, named by the space's name (`SPACES`,
-//! `crate::spaces`), which the view places at `/spaces/<name>`; and
-//! initialises the view
+//! session-scratch node (`crate::scratch`); hands it a copy of each of the
+//! floor's capabilities sessiond holds, `timed`'s endpoint, which every
+//! install it makes carries, and of each test seed the profile's `seeds`
+//! names, which a launch grants an entry its image grant grants it to
+//! (`NAMED_CAPS`); hands it a copy of the root of each space granted to the
+//! profile, named by the space's name (`SPACES`, `crate::spaces`), which the
+//! view places at `/spaces/<name>`; and initialises the view
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
 //! the session-scratch node and the jobs node, a copy of the owner root, and,
 //! when the session's tree holds the machine's statement, a copy of the
@@ -307,7 +308,8 @@ impl Sessiond
     /// the owner root `owner_root` (0 for none), a copy of each of `spaces`,
     /// the roots of the session's spaces by name, and the machine set of
     /// `machine`, the statement open for the session's tree when it holds
-    /// one; create it on `creator`, the session's tree creator or the
+    /// one; its log source the session's log endpoint, of the service kind,
+    /// from the parent `log`; create it on `creator`, the session's tree creator or the
     /// session creator; observe its end. What sessiond holds of it, or the
     /// code `CREATE_FAILED` carries (0 for a step of sessiond's own, or a
     /// wait that ran out), nothing left made.
@@ -316,7 +318,7 @@ impl Sessiond
         key: u64,
         record: &Record,
         (services, jobs): (u64, u64),
-        roots: ((u64, u64), &[(&str, u64)]),
+        roots: ((u64, u64, u64), NamedCaps<'_>),
         (creator, machine): (u64, Option<&Opened<'_>>),
     ) -> Result<ViewCaps, u64>
     {
@@ -344,7 +346,7 @@ impl Sessiond
         key: u64,
         record: &Record,
         (node, jobs): (u64, u64),
-        ((vfsd_root, owner_root), spaces): ((u64, u64), &[(&str, u64)]),
+        ((vfsd_root, owner_root, log), spaces): ((u64, u64, u64), NamedCaps<'_>),
         (creator, machine): (u64, Option<&Opened<'_>>),
         view: &mut ViewCaps,
     ) -> Result<(), u64>
@@ -385,12 +387,18 @@ impl Sessiond
             .and_then(|copy| {
                 calls::configure_creator(handle, copy, process_abi::CREATOR_ROUNDS_NAMED)
             })
+            .and_then(|()| crate::logd::service_source(log))
+            .and_then(|log| calls::state_log_source(self.session_creator, handle, log))
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
             .and_then(|()| scratch::charges(view.scratch, jobs))
             .and_then(|charges| {
                 let machine =
                     machine.map(|opened| (opened, self.trust.mark(), self.loaded.ceiling.as_ref()));
-                let seeds: Vec<_> = self.named.test_seeds(record.seeds).collect();
+                let seeds: Vec<_> = self
+                    .named
+                    .floor()
+                    .chain(self.named.test_seeds(record.seeds))
+                    .collect();
                 init(
                     view.request,
                     record,
@@ -603,10 +611,10 @@ pub fn app_tree(root: u64, identifier: &str) -> Result<u64, u64>
 type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64, Option<&'a [u8; 64]>)>;
 
 /// Send the view service, on a SEND of sessiond's kind on its request
-/// endpoint `request`, a copy of each of `seeds`, the test seeds `record`
-/// names, in `NAMED_CAPS` requests, and a copy of each of `spaces`, the
-/// roots of the session's spaces by name, in `SPACES` requests
-/// ([`hand_named`]), then `INIT`: the sets
+/// endpoint `request`, a copy of each of `seeds`, the floor's entries
+/// sessiond holds and the test seeds `record` names, in `NAMED_CAPS`
+/// requests, and a copy of each of `spaces`, the roots of the session's
+/// spaces by name, in `SPACES` requests ([`hand_named`]), then `INIT`: the sets
 /// and view flags of `record`, the charge-only handles `charges`, which the
 /// request moves, a copy of `owner_root` (0 for
 /// none), and of `machine`, a copy of the statement's handle and the mark
@@ -673,7 +681,8 @@ type NamedCaps<'a> = &'a [(&'a str, u64)];
 /// builder and its label's name, for the log.
 type Named = (fn(&[&[u8]], &[u64]) -> Option<IpcMessage>, &'static str);
 
-/// `NAMED_CAPS`: the test seeds, each under its
+/// `NAMED_CAPS`: the floor's entries sessiond holds, each under its
+/// `process_abi::FLOOR_NAMES` name, and the test seeds, each under its
 /// `sessiond_labels::TEST_SEEDS` name.
 const NAMED_CAPS: Named = (vl::named_caps_message, "NAMED_CAPS");
 
@@ -714,7 +723,7 @@ fn hand_named(
             else
             {
                 delete(&copies);
-                return Err(failed("a named cap's copy"));
+                return Err(failed("a named capability's copy"));
             };
             names.push(name.as_bytes());
             copies.push(copy);

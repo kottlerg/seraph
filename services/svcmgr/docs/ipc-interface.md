@@ -166,7 +166,8 @@ definition is paired at reconciliation, on
 endowment svcmgr publishes the well-known names it owns (`rootfs.root`,
 `svcmgr`, `svcmgr.grant`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, `devmgr.acpi`,
 `vfsd.mount`, `vfsd.deny`, `vfsd.swap`, `vfsd.sessions`, `vfsd.sessions.test`, `memmgr.swap`,
-`logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`) into its own registry,
+`logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, `logd.sessions.test`)
+into its own registry,
 configures devmgr's device classes and publishes each as `devmgr.class.<stem>` (the class file's
 name without `.class`), and installs devmgr's `/system/services/drivers/` cap via `SET_DRIVERS_DIR`,
 with the cap of `/system/config/devmgr/platform/` as its optional second cap when the walk to it
@@ -265,28 +266,31 @@ freshly-derived `RIGHTS_EP_SEND` cap on the published endpoint. `QUERY_ENDPOINT`
 Only public names resolve. A name whose cap carries authority is published seed-only and answers
 `UNKNOWN_NAME`, as an unknown name does: `rootfs.root`, the five `devmgr.*` names (`devmgr.bind` and
 `devmgr.acpi` included), `vfsd.mount`, `vfsd.swap`, `vfsd.sessions`, `vfsd.sessions.test`,
-`memmgr.swap`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, and each
-provider name whose badge carries a kind or rights bit, or whose SEND carries `GRANT` (today
-`pwrmgr.shutdown`, `acpid.power`, `swapd.restore`, `sessiond.operator`, `sessiond.console`,
-`sessiond.shutdown` and `crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no authority but are
-seed-only too: they are svctest's test twins, reached only through svctest's recipe. `vfsd.sessions`
-and `logd.sessions` are SENDs of the session-minter kind of vfsd and logd; sessiond's recipes seed
-both, and svctest's seeds `vfsd.sessions.test` and `logd.sessions`. vfsd serves the session-minter
-labels on its minter kind ([vfsd's IPC interface](../../vfsd/docs/vfs-ipc-interface.md) § Session
-minter), on which sessiond opens every session's vfsd endpoint; logd serves no label on its minter
-kind, and its labels are design intent; not yet implemented. `svcmgr.grant` is a `SEND|GRANT` on
-svcmgr's own service endpoint under the published `svcmgr` badge, through which svctest sends
-requests that carry caps, which svcmgr deletes. A seed-only name reaches a process only through a
-recipe's `seed = ...` line, which svcmgr resolves itself, so its authority stays with the recipes
-that seed it ([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND`
-except `devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant`
-entry (`sessiond.operator`, `sessiond.console`, `crashd.core`), which are `SEND|GRANT`:
-`BIND_DRIVERS` moves a directory cap and the kernel requires `GRANT` for that, the swap labels move
-caps to memmgr, `LOG_SUBSCRIBE` moves a signal to logd, and a `:grant` name's seeds move caps to its
-provider. The public names are `svcmgr`, `timed`, any name published through
-[`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages pwrmgr's and
-acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and `acpid.deny`, and only in
-an image that stages sessiond's test recipe (an svctest or ubench image), `sessiond.deny`.
+`memmgr.swap`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`,
+`logd.sessions.test`, and each provider name whose badge carries a kind or rights bit, or whose SEND
+carries `GRANT` (today `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`, `sessiond.operator`,
+`sessiond.console`, `sessiond.shutdown` and `crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no
+authority but are seed-only too: they are svctest's test twins, reached only through svctest's
+recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the session-minter kind of vfsd and logd;
+sessiond's recipes seed both, and `timed` besides, and svctest's seeds `vfsd.sessions.test` and
+`logd.sessions.test`. vfsd and logd serve their session-minter labels on their minter kinds
+([vfsd's IPC interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter; [logd's IPC
+interface](../../logd/docs/ipc-interface.md) § Session minter), on which sessiond opens every
+session's vfsd endpoint and log endpoint. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own service
+endpoint under the published `svcmgr` badge, through which svctest sends requests that carry caps,
+which svcmgr deletes. A seed-only name reaches a process only through a recipe's `seed = ...` line,
+which svcmgr resolves itself, so its authority stays with the recipes that seed it
+([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND` except
+`devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant`, the four session-minter
+names (`vfsd.sessions`, `logd.sessions` and their `.test` twins) and each `:grant` entry
+(`sessiond.operator`, `sessiond.console`, `crashd.core`), which are `SEND|GRANT`: `BIND_DRIVERS`
+moves a directory cap and the kernel requires `GRANT` for that, the swap labels move caps to memmgr,
+`LOG_SUBSCRIBE` moves a signal to logd, `OPEN_SESSION` moves a session's caps to vfsd or logd, and a
+`:grant` name's seeds move caps to its provider. The public names are `svcmgr`, `timed`, any name
+published through [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages
+pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and
+`acpid.deny`, and only in an image that stages sessiond's test recipe (an svctest or ubench image),
+`sessiond.deny`.
 
 **Request:**
 
@@ -450,10 +454,10 @@ no cap, and svcmgr deletes any it carries.
 `svcmgr_labels::PUBLISH_AUTHORITY` is right 0 of the client kind (badge bit 48) and gates
 `PUBLISH_ENDPOINT` for *external* publishers. svcmgr publishes the well-known names it owns
 (`rootfs.root`, `svcmgr`, `svcmgr.grant`, the four `devmgr.*` names, the four `vfsd.*` names,
-`logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, and each provider's
-`provides` names) directly into its own registry, so those need no badge. The gate exists for a
-future external publisher — devmgr holds a `PUBLISH_BADGE` SEND from its bootstrap bundle, reserved
-for driver registrations. The SEND distributed to every process via
+`logd.query`, `logd.follow`, `logd.control`, `logd.flush`, the two `logd.sessions*` names, and each
+provider's `provides` names) directly into its own registry, so those need no badge. The gate exists
+for a future external publisher — devmgr holds a `PUBLISH_BADGE` SEND from its bootstrap bundle,
+reserved for driver registrations. The SEND distributed to every process via
 `ProcessInfo.service_registry_cap` carries a per-process client badge *without* the right, so it is
 accepted for `QUERY_ENDPOINT` only.
 

@@ -340,12 +340,14 @@ a tool that reads the files its operands name, `namespace` for one that writes t
 shell, and `logd.control logd.query` for `log`. An app is packed when the sysroot installs every
 program it holds, so a build of some components alone packs fewer, and none is packed on a sysroot
 that stages a services-layer harness, whose image holds no program. The test sets
-(`src/apps/test_sets.rs`) are written when the sysroot installs every file of `SOURCES`:
-`/system/tests/fixtures/programs/program-modes`, whose body is each test app's program (its `app`
-mode is what svctest's procmgr phases run), `/system/tests/fixtures/programs/leader`, the leader
-app's executable, `/system/tests/usertest`, `/system/tests/usertest.conf` and
-`/system/tests/fixtures/programs/stdiotest`, and only at install paths whose install row carries the
-test role (`src/layers.rs`), so no image without the test features holds them
+(`src/apps/test_sets.rs`) are written each when the sysroot installs every file its apps copy (its
+`Place::sources`), and a set whose files are not all installed is removed: the services layer's two
+sets copy `/system/tests/fixtures/programs/program-modes`, whose body is each test app's program
+(its `app` mode is what svctest's procmgr phases run), and `/system/tests/fixtures/programs/leader`,
+the leader app's executable; the programs layer's set copies `program-modes`,
+`/system/tests/usertest`, `/system/tests/usertest.conf` and
+`/system/tests/fixtures/programs/stdiotest`. They lie only at install paths whose install row
+carries the test role (`src/layers.rs`), so no image without the test features holds them
 ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § Sysroot layout):
 
 | Set | Store | Layer | Apps |
@@ -621,7 +623,7 @@ boots ktest, which runs no svcmgr to launch the stub.
 | `--runs` | (interactive boot) | Total runs, dispatched in waves of `--parallel`; selects the classified boot |
 | `--parallel` | `1` | Concurrency: QEMU instances in flight at once |
 | `--timeout` | `30` | Per-run timeout in seconds; expired runs are SIGKILLed and classified `HANG` (unless a pass marker matched first) |
-| `--pass` | the marker of the image's harness | Regex marking a successful run. The default is `\[<harness>\] ALL TESTS PASSED`, the terminal marker ([docs/testing.md](../docs/testing.md) § Reporting marker) of the one harness the image boots, which its pack recorded in `sysroot/.image-harness`: `ktest` for the ktest bundle, otherwise each of `svctest`, `usertest` and `ubench` whose recipe was staged on a layer the image holds. An image that boots no harness, or several, has no default, and `--runs` refuses to start without `--pass`; an image with no record is refused until it is packed again (`cargo xtask mkdisk`). An image of a focused ktest runs only with `--ktest-only-ok`, and its default is `\[ktest\] SELECTED TESTS PASSED`. On match, and every `--require`, `--crash-reports` and `--whole-lines` check holding, the log is discarded and the run is classified `PASS` |
+| `--pass` | the marker of the image's harness | Regex marking a successful run. The default is `\[<harness>\] ALL TESTS PASSED`, and `\[[^\]\s:]+:usertest\] ALL TESTS PASSED` for usertest, whose lines logd renders with its session's profile name first, the terminal marker ([docs/testing.md](../docs/testing.md) § Reporting marker) of the one harness the image boots, which its pack recorded in `sysroot/.image-harness`: `ktest` for the ktest bundle, otherwise each of `svctest`, `usertest` and `ubench` whose recipe was staged on a layer the image holds. An image that boots no harness, or several, has no default, and `--runs` refuses to start without `--pass`; an image with no record is refused until it is packed again (`cargo xtask mkdisk`). An image of a focused ktest runs only with `--ktest-only-ok`, and its default is `\[ktest\] SELECTED TESTS PASSED`. On match, and every `--require`, `--crash-reports` and `--whole-lines` check holding, the log is discarded and the run is classified `PASS` |
 | `--fail` | `SOME TESTS FAILED\|KERNEL EXCEPTION\|FATAL:\|PANIC( at \|: )\|=== WATCHDOG\|entropy: SELFTEST FAIL` | Regex marking a failed run; the **first** match wins, the log is preserved as `FAIL-<run>.log`, and failure takes precedence over success. The default's markers are explained below the table |
 | `--fail-also` | (none) | A further regex marking a failed run, matched beside `--fail` rather than in its place, so the default's markers still apply: a log matching either is `FAIL`, at `--fail`'s precedence and with its `--fail-grace-secs` kill. The framebuffer device cell passes `'framebuffer case skipped'`, so a boot in which svctest's framebuffer case skips fails |
 | `--require` | (none) | A regex a line of the log must match for the run to pass; repeatable, each must match a line. A run whose `--pass` matched but whose log has no line matching one of them is `FAIL`, its reason naming the pattern |
@@ -878,7 +880,7 @@ judged otherwise, with its judgement.
 
 It then reads the stores and sets on the root partition (`src/apps/check.rs`): the image set and the
 image store in every image that holds the services layer (the ktest image holds none of it), and
-each test set the image's kind holds, when the image installs both `program-modes` and `leader` or
+each test set the image's kind holds, when the image installs every file the set's apps copy or
 holds the set; a test set in an image whose kind does not hold it fails the check. Each set must
 parse, its sub-listings open under its references, and each row's directory, named by its seal hash,
 agree with its seal: the seal parses, its body's SHA-512 is the row's seal hash and its identifier

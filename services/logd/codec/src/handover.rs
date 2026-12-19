@@ -18,8 +18,8 @@ use core::fmt::Write;
 
 use ipc::log_flush::{FLUSH_DENIED, FlushAnswer};
 use ipc::log_labels::{
-    HANDOVER_PULL, HANDOVER_RELEASE, LOG_FLUSH, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS,
-    SINK_LIST, SINK_SET, served_on,
+    HANDOVER_PULL, HANDOVER_RELEASE, LOG_FLUSH, LOG_SUBSCRIBE, OPEN_SESSION, QUERY_HISTORY,
+    QUERY_ORIGIN, QUERY_SLOTS, RESET_SESSIONS, SESSION_NOT_SERVED, SINK_LIST, SINK_SET, served_on,
 };
 use ipc::log_query::{QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH};
 use ipc::log_record::RECORD_MAX_BYTES;
@@ -100,7 +100,7 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 /// before the release). Each of logd's protocols gets the answer it reads
 /// as a refusal, never the empty reply that reads as success in every one:
 ///
-/// * `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE`, and `SINK_LIST` and
+/// * `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN` and `LOG_SUBSCRIBE`, and `SINK_LIST` and
 ///   `SINK_SET`: `QUERY_DENIED` on a badge logd does not serve the label on,
 ///   `QUERY_VERSION_MISMATCH` for another version, and otherwise
 ///   `QUERY_STALE`, which a follower reads as the end of the logd instance it
@@ -118,6 +118,8 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 ///   new flush, until real-logd's owner thread takes the call, so real-logd
 ///   marks the token itself.
 /// * `HANDOVER_PULL` and `HANDOVER_RELEASE`: [`HANDOVER_REFUSED`].
+/// * `OPEN_SESSION` and `RESET_SESSIONS`: `SESSION_NOT_SERVED`, which a
+///   session minter reads as no logd serving it yet, and asks again.
 /// * Any other label, `GET_LOG_CAP` included, the empty reply: no protocol
 ///   is spoken with it, and `GET_LOG_CAP`'s caller finds no capability in it.
 #[must_use]
@@ -130,10 +132,8 @@ pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
 {
     match msg.label & STATUS_MASK
     {
-        label @ (QUERY_SLOTS | QUERY_HISTORY | LOG_SUBSCRIBE | SINK_LIST | SINK_SET) =>
-        {
-            query_refusal(label, msg)
-        }
+        label @ (QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN | LOG_SUBSCRIBE | SINK_LIST
+        | SINK_SET) => query_refusal(label, msg),
         LOG_FLUSH =>
         {
             if !served_on(LOG_FLUSH, msg.badge)
@@ -155,6 +155,7 @@ pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
             }
         }
         HANDOVER_PULL | HANDOVER_RELEASE => IpcMessage::new(HANDOVER_REFUSED),
+        OPEN_SESSION | RESET_SESSIONS => IpcMessage::new(SESSION_NOT_SERVED),
         _ => IpcMessage::new(0),
     }
 }
@@ -914,6 +915,34 @@ mod tests
             ),
         );
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
+    }
+
+    /// Defect caught: a session minter's `RESET_SESSIONS` and `OPEN_SESSION`
+    /// sent before the handover got the empty reply, which reads
+    /// `SESSION_OK`: sessiond took init-logd's answer for a reset with no end
+    /// queue, and its sessions' opens failed; and a `QUERY_ORIGIN` got the
+    /// empty reply, which reads `QUERY_OK`.
+    #[test]
+    fn init_logd_refuses_a_minter_label_and_an_origin_query()
+    {
+        use ipc::log_labels::{
+            LOG_QUERY_AUTHORITY, MinterRequest, SESSION_MINTER_BADGE, SESSION_OK, minter_message,
+        };
+        use ipc::log_query::{QUERY_OK, QUERY_STALE, origin_request, reply_status};
+
+        let reset = badged(minter_message(&MinterRequest::Reset), SESSION_MINTER_BADGE);
+        let reply = super::unserved_reply(false, &reset);
+        assert_eq!(reply.label, SESSION_NOT_SERVED);
+        assert_ne!(reply.label, SESSION_OK);
+        let open = badged(
+            ipc::IpcMessage::new(ipc::log_labels::OPEN_SESSION),
+            SESSION_MINTER_BADGE,
+        );
+        assert_eq!(super::unserved_reply(true, &open).label, SESSION_NOT_SERVED);
+        let origin = badged(origin_request(1), authority_badge(LOG_QUERY_AUTHORITY));
+        let status = reply_status(super::unserved_reply(false, &origin).label);
+        assert_eq!(status, QUERY_STALE);
+        assert_ne!(status, QUERY_OK);
     }
 
     /// Defect caught: a log sender's `HANDOVER_RELEASE` got the empty reply,

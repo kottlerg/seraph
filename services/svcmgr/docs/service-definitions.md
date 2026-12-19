@@ -300,7 +300,8 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `logd.flush` | svcmgr (minted from the reserved master-log source) | client-kind SEND carrying the flush right over identity 0 on the master log endpoint: logd's `LOG_FLUSH` barrier ([logd IPC interface](../../logd/docs/ipc-interface.md) § Flush barrier; seeded by pwrmgr, which waits on it before a power-off or reset, acpid, which waits on it before the register write of one, crashd, which waits on it before it declines a fault, and svctest) | no |
 | `vfsd.sessions` | svcmgr (endowed session-minter SEND, CAPS slot `VFSD_SESSIONS`) | `vfsd_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 0) on vfsd's service endpoint, published seed-only, its seeds keeping `GRANT` (`OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd) (seeded by sessiond's recipes, which open every session's vfsd endpoint on it) | no |
 | `vfsd.sessions.test` | svcmgr (endowed session-minter SEND, CAPS slot `VFSD_SESSIONS_TEST`) | `vfsd_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 1) on vfsd's service endpoint, published seed-only, its seeds keeping `GRANT`, whose sessions vfsd keeps apart from sessiond's (seeded by svctest's recipe) | no |
-| `logd.sessions` | svcmgr (minted from the reserved master-log source) | `log_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 0) on the master log endpoint, published seed-only without `GRANT`: logd serves no label on it, and minting a per-session log endpoint through it is design intent; not yet implemented (seeded by sessiond's recipes and svctest's) | no |
+| `logd.sessions` | svcmgr (minted from the reserved master-log source) | `log_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 0) on the master log endpoint, published seed-only, its seeds keeping `GRANT` (`OPEN_SESSION` moves the session's endpoint caps to logd) (seeded by sessiond's recipes, which open every session's log endpoint on it) | no |
+| `logd.sessions.test` | svcmgr (minted from the reserved master-log source) | `log_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 1) on the master log endpoint, published seed-only, its seeds keeping `GRANT`, whose sessions logd keeps apart from sessiond's (seeded by svctest's recipe) | no |
 
 ## `provides`
 
@@ -586,7 +587,7 @@ Interface](../../procmgr/docs/ipc-interface.md) § Session creator). A create ma
 instance's own create, and one that starts an app's hidden entry is admitted whatever the
 instance's identity. svcmgr delivers it in the bootstrap slot after the `seed` caps, after any
 debug-, stop-, entropy- and PMU-authority slots and the shutdown actuator's core-death slot, and
-before the [`stop_endpoint`](#stop_endpoint) slot (`cap[3]` for sessiond, after its two seeds). A
+before the [`stop_endpoint`](#stop_endpoint) slot (`cap[4]` for sessiond, after its three seeds). A
 launch that fails after the create deletes it with the rest of the round; svcmgr keeps no copy, so
 a restart's create mints the next instance its own, and the old one names a process that is gone.
 
@@ -649,11 +650,11 @@ Stop Sources](../../../docs/session-supervision.md#stop-sources)). svcmgr create
 the service's first launch and holds its original for the service's life, as it holds the provided
 endpoint, so a SEND on it that is still held reaches the next instance. On every launch it serves
 the instance a derivation of it carrying the receive right alone, in the bootstrap slot after the
-`seed` caps and after any authority slots, the last slot (`cap[4]` for sessiond, after its two seeds
-and its session creator), and `LIST_STOP_SOURCES` hands a stop-authority holder the stop-badged SEND
-on this endpoint in place of one on the service endpoint. svcmgr publishes no name on it, so the
-only SENDs on it are those the stop-source list hands out. A create or derive that fails fails the
-launch.
+`seed` caps and after any authority slots, the last slot (`cap[5]` for sessiond, after its three
+seeds and its session creator), and `LIST_STOP_SOURCES` hands a stop-authority holder the
+stop-badged SEND on this endpoint in place of one on the service endpoint. svcmgr publishes no name
+on it, so the only SENDs on it are those the stop-source list hands out. A create or derive that
+fails fails the launch.
 
 The parser rejects `yes` on a recipe without `stop_source`, since only a stop source is listed.
 sessiond's recipe sets it: its stop thread is the stop endpoint's one receiver

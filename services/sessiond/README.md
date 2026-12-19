@@ -138,7 +138,8 @@ through procmgr's `INTERRUPT`, and ends the session once its profile's `hangup_g
 Where image policy admits provisioning statements (its `machine-config` line,
 [docs/configuration.md](docs/configuration.md) § Image policy), each session whose profile's
 `trust` rule names the machine scope (§ Image profiles of that document) first opens
-the statement under `/data/machine/config` with procmgr's `OPEN_INDEX` and builds the session's
+the statement under `/data/machine/config` with procmgr's `OPEN_INDEX`, naming the pins the line
+admits and, under `admit local`, the machine's local root, and builds the session's
 process tree's anchor set from its machine trust directory with `TRUST_EXTEND`, charged to the
 session's node (`src/trust.rs`); the tree creator its reply carries is the creator of the session's
 view service and leader, and sessiond releases it at the session's end. It holds the statement open

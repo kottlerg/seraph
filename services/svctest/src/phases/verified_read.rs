@@ -100,26 +100,31 @@ pub(super) fn build_root_pin() -> [u8; 64]
     let (cap, size) = lookup(ROOT_PIN_PATH);
     let file = read_verified(cap, size, ROOT_PIN_PATH, VerifiedRole::Data)
         .expect("verified read: the root pin file");
-    parse_pin(file.bytes())
+    parse_pin(file.bytes(), ROOT_PIN_PATH)
 }
 
-/// The pin `text` states: 128 hex digits, then an optional newline.
-fn parse_pin(text: &[u8]) -> [u8; 64]
+/// The pin `text`, the body of `what`, states: 128 hex digits, then an
+/// optional newline.
+///
+/// # Panics
+///
+/// When `text` is not of that form.
+pub(super) fn parse_pin(text: &[u8], what: &str) -> [u8; 64]
 {
     let digits = text.strip_suffix(b"\n").unwrap_or(text);
     assert_eq!(
         digits.len(),
         128,
-        "verified read: {ROOT_PIN_PATH} holds other than 128 hex digits"
+        "verified read: {what} holds other than 128 hex digits"
     );
     let mut pin = [0u8; 64];
     let (pairs, _) = digits.as_chunks::<2>();
     for (byte, pair) in pin.iter_mut().zip(pairs)
     {
         let pair = core::str::from_utf8(pair.as_slice())
-            .unwrap_or_else(|e| panic!("verified read: {ROOT_PIN_PATH}: {e}"));
-        *byte = u8::from_str_radix(pair, 16)
-            .unwrap_or_else(|e| panic!("verified read: {ROOT_PIN_PATH}: {e}"));
+            .unwrap_or_else(|e| panic!("verified read: {what}: {e}"));
+        *byte =
+            u8::from_str_radix(pair, 16).unwrap_or_else(|e| panic!("verified read: {what}: {e}"));
     }
     pin
 }
@@ -159,7 +164,7 @@ fn procmgr_read_verified_phase(_caps: &Caps)
     let (pin_cap, pin_size) = lookup(ROOT_PIN_PATH);
     let pin_file = read_verified(pin_cap, pin_size, ROOT_PIN_PATH, VerifiedRole::Data)
         .expect("verified read: the root pin file");
-    let root_pin = parse_pin(pin_file.bytes());
+    let root_pin = parse_pin(pin_file.bytes(), ROOT_PIN_PATH);
     assert_eq!(
         pin_file.root_pin(),
         &root_pin,

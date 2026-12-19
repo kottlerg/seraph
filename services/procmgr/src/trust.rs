@@ -37,8 +37,8 @@ use objsig::store::ANCHOR_LEN;
 use objsig::{AnchorSet, Role, RoleSet};
 use process_table::app_read::{APP_REQUEST_DEADLINE_MS, Deadline};
 use process_table::trust_sets::{
-    HeldRun, IndexRecord, STATEMENT_PATH_MAX, TrustRefusal, install_path, takes_trust_file,
-    trust_refusal,
+    HeldRun, INDEX_ROOTS_MAX, IndexRecord, STATEMENT_PATH_MAX, TrustRefusal, admitted_roots,
+    install_path, takes_trust_file, trust_refusal,
 };
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::sync::{Mutex, PoisonError};
@@ -248,7 +248,7 @@ struct Member
     /// The SHA-512 of the member's body, from its index line.
     digest: [u8; 64],
     /// The roots the handle admits.
-    pins: [[u8; 64]; procmgr_labels::INDEX_ADMIT_MAX],
+    pins: [[u8; 64]; INDEX_ROOTS_MAX],
     pin_count: usize,
 }
 
@@ -409,7 +409,8 @@ fn handle_open_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
         deadline: Deadline::after(crate::now_ns(), APP_REQUEST_DEADLINE_MS),
         scope: None,
     };
-    let verified = verify_index(ctx, &read, &request);
+    let (pins, pin_count) = admitted_roots(&request, &ctx.trust_store);
+    let verified = verify_index(ctx, &read, pins.get(..pin_count).unwrap_or_default());
     drop(wait);
     let (run, answer, digest) = match verified
     {
@@ -420,19 +421,13 @@ fn handle_open_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
             return;
         }
     };
-    let mut pins = [[0u8; 64]; procmgr_labels::INDEX_ADMIT_MAX];
-    let admitted = request.pins();
-    for (slot, pin) in pins.iter_mut().zip(admitted)
-    {
-        *slot = *pin;
-    }
     let record = IndexRecord {
         opener,
         run,
         directory: directory.disarm(),
         account: memmgr.disarm(),
         pins,
-        pin_count: admitted.len(),
+        pin_count,
         machine_count: request.machine_count,
         owner_count: request.owner_count,
         sequence: answer.sequence,
@@ -515,18 +510,19 @@ fn record_index(
 }
 
 /// Read the directory's `index` once on the opener's account, verify it in
-/// the machine-configuration role under its install path, a root among the
-/// request's pins, and parse it as a statement index; keep its run mapped.
+/// the machine-configuration role under its install path, a root among
+/// `admitted`, the request's admitted roots by pin ([`admitted_roots`]), and
+/// parse it as a statement index; keep its run mapped.
 ///
 /// # Errors
 /// `INVALID_ARGUMENT` for an index of no bytes or past
 /// `procmgr_labels::STATEMENT_INDEX_MAX`; `SIGNATURE_REFUSED` when it does
-/// not verify or parse; `NOT_ADMITTED` when its root is none of the pins;
+/// not verify or parse; `NOT_ADMITTED` when its root is none of `admitted`;
 /// `OUT_OF_MEMORY` when the run cannot be kept; the read's codes.
 fn verify_index(
     ctx: &ProcmgrCtx,
     read: &AppRead<'_>,
-    request: &procmgr_labels::OpenIndexRequest,
+    admitted: &[[u8; 64]],
 ) -> Result<(HeldRun, procmgr_labels::OpenIndexReply, [u8; 64]), u64>
 {
     let mut path = [0u8; STATEMENT_PATH_MAX];
@@ -541,7 +537,7 @@ fn verify_index(
         let verified = image::verify(ctx, buffer.bytes(), path, STATEMENT_ROLES)
             .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
         let pin = objsig::enrol::pin(verified.anchor.key);
-        if !request.pins().contains(&pin)
+        if !admitted.contains(&pin)
         {
             return Err(procmgr_errors::NOT_ADMITTED);
         }

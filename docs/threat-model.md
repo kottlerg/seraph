@@ -336,7 +336,11 @@ service executes as built, since procmgr verified it.
   `services/procmgr/process-table/src/jobs.rs`).
 - procmgr's verified-index handle and tree creator add no trust a statement's signer did not give: a
   handle is opened only on an index that verifies in the machine-configuration role under a root
-  among the opener's pins, each member it reads is verified the same way and checked against its
+  among the opener's pins, or, when the request sets `INDEX_ADMIT_LOCAL`, under the boot store's
+  anchor marked `MACHINE_LOCAL`, which procmgr resolves from the store the bootloader handed it, so
+  the flag admits no root an enrolment or a build did not put there and admits nothing on a store
+  without one, and a request with neither a pin nor the flag, or a bit past the flag, is refused at
+  decode; each member it reads is verified the same way and checked against its
   index line, and a process holds at most `INDEX_HANDLES_PER_PROCESS` of them, their indexes on its
   own account. Any holder of a handle may read its index (`READ_INDEX`): the index names only the
   statement's members and their digests, which no holder is denied since it reads each member

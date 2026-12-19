@@ -369,7 +369,8 @@ When image policy admits provisioning statements (`machine-config = admit`,
 [services/sessiond/docs/configuration.md](../services/sessiond/docs/configuration.md) § Image
 policy), sessiond gives each session's process tree the machine scope as the session opens
 ([Signing](signing.md) § Scopes). It opens the statement under `/data/machine/config/` with
-procmgr's `OPEN_INDEX`, naming the admitted pins and image policy's two counts, and asks
+procmgr's `OPEN_INDEX`, naming the admitted pins, whether `local` admits the machine's local root,
+and image policy's two counts, and asks
 `TRUST_EXTEND` on its session creator for the tree's anchor set from the statement's machine trust
 directory, passing a copy of the verified-index handle and a charge-only handle to the session's
 node, to which the set is charged. sessiond creates the session's view service and its leader, a

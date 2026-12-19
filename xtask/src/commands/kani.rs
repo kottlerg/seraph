@@ -381,7 +381,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "ipc",
-        "procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused",
+        "procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_decoded_exactly",
         261,
     ),
     (

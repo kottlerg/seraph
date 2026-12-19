@@ -113,7 +113,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| `admit local` (§ Scopes) | #2156 |
 | `CREATE_UNSEALED` and unsealed agents (§ Code with no signer, § Verifier Discipline, § Signature Policy in procmgr) | #2158 |
 | The local signer and its `MACHINE_LOCAL` root (§ Configuration) | #1416 (v0.5.0) |
 | Owner scope: owners' trust directories and sets (§ Scopes) | #2172 (v0.5.0) |
@@ -1182,8 +1181,9 @@ trust file, the anchor set and `TRUST_EXTEND`
 ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to §
 Label 58), sessiond gives the machine scope to each session's tree whose profile's `trust` rule
 names it ([session-supervision.md](session-supervision.md) § The machine scope), and the view
-service composes the machine set it reads through the handle `INIT` carries. Design intent, not yet
-implemented: `admit local` (#2156) and the owner scope (#2172, v0.5.0).
+service composes the machine set it reads through the handle `INIT` carries, and `admit local`
+admits a statement signed under the boot store's anchor marked `MACHINE_LOCAL`. Design intent, not
+yet implemented: the owner scope (#2172, v0.5.0).
 [application-model.md](application-model.md) § Stores and sets summarizes this section.
 
 Every root an app's seal chains to belongs to one trust scope, given by where the root is held:
@@ -1205,20 +1205,24 @@ or more components in the canonical form of § Signed Attributes separated by si
 ascending byte for byte, none the index itself; the names rule is `shared/objsig`'s. A name whose
 install path, the statement's directory, `/` and the name, is longer than a signed name's 256 bytes
 names a file no signature can name, which no read verifies. Image policy
-names the roots whose statements a machine accepts (`machine-config = admit <root pin> ...`, and
-`admit local` for the `MACHINE_LOCAL` anchor, #2156), and two counts: `machine-config.trust`,
+names the roots whose statements a machine accepts (`machine-config = admit [local] <root pin> ...`,
+`local` naming the machine's local root, the anchor marked `MACHINE_LOCAL`, whatever its pin), and
+two counts: `machine-config.trust`,
 the roots a statement's trust directory may give, and `owner-trust.trust`, an owner's.
 
 **The verified-index handle.** sessiond passes procmgr the statement's directory, the pins image
-policy admits and the two counts (`OPEN_INDEX`). procmgr verifies the index in the
-machine-configuration role, refuses it unless the root that verified it is one of the admitted pins
-(`READ_VERIFIED` itself takes no expected roots), and returns a handle that carries the pins and the
-counts, with the index's `sequence` in the same reply; a process holds at most two handles at once
-([limits.md](limits.md)). Every read of a file of the statement names the handle (`READ_MEMBER`):
-procmgr verifies the file under its install path in the same role and under an admitted pin, and
-checks its body's SHA-512 against its index line. Every consumer of the statement reads through one
-verification, and none enforces the pins or the counts alone. sessiond chooses which directories a
-tree is given, and parses no trust material.
+policy admits, whether it admits the local root, and the two counts (`OPEN_INDEX`). procmgr
+resolves `local` to the pin of the anchor of its boot store, the merge of the built-in and enrolled
+stores, that carries `MACHINE_LOCAL`, and adds it to the admitted pins; with no such anchor `local`
+admits nothing. procmgr verifies the index in the machine-configuration role, refuses it unless the
+root that verified it is one of the admitted pins (`READ_VERIFIED` itself takes no expected roots),
+and returns a handle that carries the admitted pins and the counts, with the index's `sequence` in
+the same reply; a process holds at most two handles at once ([limits.md](limits.md)). Every read of
+a file of the statement names the handle (`READ_MEMBER`): procmgr verifies the file under its
+install path in the same role and under an admitted pin, and checks its body's SHA-512 against its
+index line. Every consumer of the statement reads through one verification, and none enforces the
+pins or the counts alone. sessiond chooses which directories a tree is given, and parses no trust
+material.
 
 **The trust file.** A root of a `trust/` directory is one file: one 2,024-byte anchor record in the
 trust store's layout (§ Trust Store), whose `label` is a nonempty UTF-8 name of at most 32 bytes
@@ -1494,7 +1498,13 @@ The same generation draws a fourth root key, the machine test root, which no cer
 the build's trust store does not hold. The pack writes with it the trust file of the test
 statement under `/data/machine/config/` and signs the machine test app's seal directly, as a root
 in the app role, so the app verifies only in a process tree whose anchor set holds that trust file
-(§ Scopes; [testing.md](testing.md) § Harnesses in sessions).
+(§ Scopes; [testing.md](testing.md) § Harnesses in sessions). The machine local test root is a fifth
+root key, which no store built into a bootloader holds and no file of the identity holds: each half
+of its seed is the first 32 bytes of the SHA-512 of a domain string and the machine test root's
+seed, so it is fixed by that seed. svctest's image enrols it marked `MACHINE_LOCAL` by a trust
+request that `cargo xtask mkdisk --svctest` stages and the identity signs in the enrolment role, and
+it signs the statement svctest opens under `admit local` ([xtask/README.md](../xtask/README.md) §
+Signing).
 
 The secret keys of the root, of the intermediate and of the fixture intermediate each certify during
 that one generation and are never written: the directory holds the signing key's secret, its two

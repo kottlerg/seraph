@@ -3327,12 +3327,16 @@ pub const DESTROY_JOB: u64 = 53;
 /// on the sender's own procmgr cap, a client badge of kind 0, with any
 /// rights, `caps[0]` the statement's directory (deleted whatever the
 /// outcome) and the data words an [`OpenIndexRequest`] lays out: the
-/// `machine-config.trust` and `owner-trust.trust` counts and the pins of
-/// the roots the statement may be signed under, 1 to [`INDEX_ADMIT_MAX`].
-/// procmgr reads the directory's `index` once into frames on the sender's
-/// account, verifies it in the machine-configuration role under
-/// `/data/machine/config/index`, refuses it unless the root that verified it
-/// is one of the pins, and parses it as a statement index
+/// `machine-config.trust` and `owner-trust.trust` counts, whether the
+/// machine's local root is admitted ([`INDEX_ADMIT_LOCAL`]), and the pins of
+/// the roots the statement may be signed under, 0 to [`INDEX_ADMIT_MAX`] with
+/// the local root and 1 to [`INDEX_ADMIT_MAX`] without it. procmgr admits the
+/// local root as the pin of the boot trust store's one anchor marked
+/// `MACHINE_LOCAL`, and nothing when the store holds none. It reads the
+/// directory's `index` once into frames on the sender's account, verifies it
+/// in the machine-configuration role under `/data/machine/config/index`,
+/// refuses it unless the root that verified it is one it admits, and parses it
+/// as a statement index
 /// (`objsig::Statement`). Reply (`SUCCESS`): `caps[0]` the handle, a SEND
 /// of kind [`VERIFIED_INDEX`], and the words an [`OpenIndexReply`] lays
 /// out: the index's `sequence` and the pin of the root that verified it.
@@ -3344,7 +3348,7 @@ pub const DESTROY_JOB: u64 = 53;
 /// holds [`INDEX_HANDLES_PER_PROCESS`] handles; `FILE_MISMATCH` when the
 /// directory holds no `index` file; `SIGNATURE_REFUSED` when the index does
 /// not verify or does not parse; `NOT_ADMITTED` when the root that verified
-/// it is none of the pins; a read's codes. Specified in
+/// it is none of the roots it admits; a read's codes. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 54: `OPEN_INDEX`.
 pub const OPEN_INDEX: u64 = 54;
 
@@ -3495,27 +3499,61 @@ pub const INDEX_HANDLES_PER_PROCESS: usize = 2;
 /// trailer included.
 pub const STATEMENT_INDEX_MAX: u64 = 64 * 1024;
 
-/// The data word of an [`OPEN_INDEX`] request holding the number of pins.
+/// The data word of an [`OPEN_INDEX`] request holding the number of pins, in
+/// its bits below [`INDEX_ADMIT_LOCAL`], and that flag.
 pub const OPEN_INDEX_PIN_COUNT_WORD: usize = 2;
+
+/// The bit of an [`OPEN_INDEX`] request's [`OPEN_INDEX_PIN_COUNT_WORD`] that
+/// admits the machine's local root: image policy's `admit local`.
+pub const INDEX_ADMIT_LOCAL: u64 = 1 << 8;
+
+/// The bits of [`OPEN_INDEX_PIN_COUNT_WORD`] holding the number of pins.
+const OPEN_INDEX_PIN_COUNT_BITS: u64 = INDEX_ADMIT_LOCAL - 1;
+
+const _: () = core::assert!(INDEX_ADMIT_MAX as u64 <= OPEN_INDEX_PIN_COUNT_BITS);
 
 /// The first data word of an [`OPEN_INDEX`] request holding a pin.
 pub const OPEN_INDEX_PINS_WORD: usize = OPEN_INDEX_PIN_COUNT_WORD + 1;
 
-/// The fewest data words an [`OPEN_INDEX`] request carries: the counts, the
-/// number of pins and one pin.
-pub const OPEN_INDEX_MIN_WORDS: usize = OPEN_INDEX_PINS_WORD + APP_DIGEST_WORDS;
+/// The fewest data words an [`OPEN_INDEX`] request carries: the counts and
+/// the word of the number of pins, for one that admits the local root alone.
+pub const OPEN_INDEX_MIN_WORDS: usize = OPEN_INDEX_PINS_WORD;
 
 /// The most data words an [`OPEN_INDEX`] request carries: the counts, the
-/// number of pins and [`INDEX_ADMIT_MAX`] pins.
+/// word of the number of pins and [`INDEX_ADMIT_MAX`] pins.
 pub const OPEN_INDEX_MAX_WORDS: usize = OPEN_INDEX_PINS_WORD + INDEX_ADMIT_MAX * APP_DIGEST_WORDS;
 
 const _: () = core::assert!(OPEN_INDEX_MAX_WORDS <= crate::MSG_DATA_WORDS_MAX);
 
+/// Whether an [`OPEN_INDEX`] request admits the machine's local root, the
+/// boot store's anchor marked `MACHINE_LOCAL`, beside its pins
+/// ([`INDEX_ADMIT_LOCAL`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalRoot
+{
+    /// Only the pins are admitted.
+    Excluded,
+    /// The local root is admitted too.
+    Admitted,
+}
+
+impl LocalRoot
+{
+    /// Whether the local root is admitted.
+    #[must_use]
+    pub const fn is_admitted(self) -> bool
+    {
+        matches!(self, Self::Admitted)
+    }
+}
+
 /// An [`OPEN_INDEX`] request's data words: `data[0]` the
 /// `machine-config.trust` count, `data[1]` the `owner-trust.trust` count,
-/// each 0 to [`TRUST_COUNT_MAX`], `data[2]` the number of pins, 1 to
-/// [`INDEX_ADMIT_MAX`], and that many pins after it, eight words each, each
-/// word's bytes in little-endian order; no word after them.
+/// each 0 to [`TRUST_COUNT_MAX`], `data[2]` the number of pins in its bits
+/// below [`INDEX_ADMIT_LOCAL`], 0 to [`INDEX_ADMIT_MAX`], and that flag, at
+/// least one pin without it and no other bit set, and that many pins after it,
+/// eight words each, each word's bytes in little-endian order; no word after
+/// them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenIndexRequest
 {
@@ -3523,21 +3561,29 @@ pub struct OpenIndexRequest
     pub machine_count: u64,
     /// The most trust files an owner's trust directory may hold.
     pub owner_count: u64,
+    /// Whether the machine's local root is admitted ([`INDEX_ADMIT_LOCAL`]).
+    pub local: LocalRoot,
     pins: [[u8; 64]; INDEX_ADMIT_MAX],
     pin_count: usize,
 }
 
 impl OpenIndexRequest
 {
-    /// The request of `machine_count`, `owner_count` and `pins`; `None`
-    /// for a count past [`TRUST_COUNT_MAX`], or no pin or more than
-    /// [`INDEX_ADMIT_MAX`], which procmgr would refuse.
+    /// The request of `machine_count`, `owner_count`, `local` and `pins`;
+    /// `None` for a count past [`TRUST_COUNT_MAX`], more pins than
+    /// [`INDEX_ADMIT_MAX`], or no pin without `local`, which procmgr would
+    /// refuse.
     #[must_use]
-    pub fn new(machine_count: u64, owner_count: u64, pins: &[[u8; 64]]) -> Option<Self>
+    pub fn new(
+        machine_count: u64,
+        owner_count: u64,
+        local: LocalRoot,
+        pins: &[[u8; 64]],
+    ) -> Option<Self>
     {
         if machine_count > TRUST_COUNT_MAX
             || owner_count > TRUST_COUNT_MAX
-            || pins.is_empty()
+            || (pins.is_empty() && !local.is_admitted())
             || pins.len() > INDEX_ADMIT_MAX
         {
             return None;
@@ -3550,6 +3596,7 @@ impl OpenIndexRequest
         Some(Self {
             machine_count,
             owner_count,
+            local,
             pins: held,
             pin_count: pins.len(),
         })
@@ -3563,8 +3610,10 @@ impl OpenIndexRequest
     }
 
     /// The request `req` carries: `None` unless its word count is exactly
-    /// the counts', the number's and that number of pins', the number is 1 to
-    /// [`INDEX_ADMIT_MAX`], and each count is at most [`TRUST_COUNT_MAX`].
+    /// the counts', the number's and that number of pins', the number's word
+    /// sets no bit above [`INDEX_ADMIT_LOCAL`], the number is at most
+    /// [`INDEX_ADMIT_MAX`] and at least 1 without that flag, and each count
+    /// is at most [`TRUST_COUNT_MAX`].
     #[must_use]
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
@@ -3572,8 +3621,21 @@ impl OpenIndexRequest
         {
             return None;
         }
-        let count = usize::try_from(req.word(OPEN_INDEX_PIN_COUNT_WORD)).ok()?;
-        if count == 0 || count > INDEX_ADMIT_MAX
+        let word = req.word(OPEN_INDEX_PIN_COUNT_WORD);
+        if word & !(INDEX_ADMIT_LOCAL | OPEN_INDEX_PIN_COUNT_BITS) != 0
+        {
+            return None;
+        }
+        let local = if word & INDEX_ADMIT_LOCAL == 0
+        {
+            LocalRoot::Excluded
+        }
+        else
+        {
+            LocalRoot::Admitted
+        };
+        let count = usize::try_from(word & OPEN_INDEX_PIN_COUNT_BITS).ok()?;
+        if (count == 0 && !local.is_admitted()) || count > INDEX_ADMIT_MAX
         {
             return None;
         }
@@ -3599,6 +3661,7 @@ impl OpenIndexRequest
         Some(Self {
             machine_count,
             owner_count,
+            local,
             pins,
             pin_count: count,
         })
@@ -3611,9 +3674,19 @@ impl OpenIndexRequest
     pub fn encode(&self, out: &mut [u64; OPEN_INDEX_MAX_WORDS]) -> usize
     {
         let (head, pins) = out.split_at_mut(OPEN_INDEX_PINS_WORD);
-        for (word, value) in
-            head.iter_mut()
-                .zip([self.machine_count, self.owner_count, self.pin_count as u64])
+        let flag = if self.local.is_admitted()
+        {
+            INDEX_ADMIT_LOCAL
+        }
+        else
+        {
+            0
+        };
+        for (word, value) in head.iter_mut().zip([
+            self.machine_count,
+            self.owner_count,
+            self.pin_count as u64 | flag,
+        ])
         {
             *word = value;
         }
@@ -4433,7 +4506,7 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 37] = {
             OPEN_INDEX,
             Kind::CLIENT,
             Need::Nothing,
-            Count::between(11, 35),
+            Count::between(3, 35),
             Count::exactly(1),
         ),
         handle_row(
@@ -4547,7 +4620,7 @@ pub const HANDLE_GATED_LABELS: [u64; 19] = [
 
 const _: () = core::assert!(
     HANDLE_TABLE.serves_labels(&HANDLE_LABELS)
-        && OPEN_INDEX_MIN_WORDS == 11
+        && OPEN_INDEX_MIN_WORDS == 3
         && OPEN_INDEX_MAX_WORDS == 35
         && READ_MEMBER_MAX_WORDS == 33
         && INSTALL_VIEW_MAX_WORDS == 26
@@ -5020,13 +5093,14 @@ mod proofs
     }
 
     /// Every request of 11 data words is decoded as an `OPEN_INDEX` request
-    /// exactly when its words are the counts, one pin and no more, and read
-    /// from their places (`property::open_index_request_read_holds`); 11
-    /// words are the layout of one pin, and reach every refusal of the number
-    /// of pins and of each count. With
-    /// [`every_open_index_request_shorter_than_one_pin_is_refused`] it covers
-    /// every request of up to 11 words, split at the layout of one pin so that
-    /// neither harness carries the time of the whole bound. Layouts of
+    /// exactly when its words are the counts, the number's word, one pin and
+    /// no more, and read from their places
+    /// (`property::open_index_request_read_holds`); 11 words are the layout
+    /// of one pin, and reach every refusal of the number's word and of each
+    /// count. With
+    /// [`every_open_index_request_shorter_than_one_pin_is_decoded_exactly`]
+    /// it covers every request of up to 11 words, split at the layout of one
+    /// pin so that neither harness carries the time of the whole bound. Layouts of
     /// two to four pins, whose words the decoder reads by the same walk, and
     /// the write back of a request read (`property::open_index_request_holds`),
     /// the fuzz target and the host tests reach. The longest loop is the
@@ -5044,12 +5118,13 @@ mod proofs
     }
 
     /// Every request of up to 10 data words, fewer than the layout of one pin,
-    /// is refused as an `OPEN_INDEX` request
-    /// (`property::open_index_request_read_holds`). The longest loop is the
-    /// harness's fill of the 10 words, so an unwind bound of 11 covers it.
+    /// is decoded as an `OPEN_INDEX` request exactly when it is the 3 words
+    /// of a request that admits the local root alone, and read from their
+    /// places (`property::open_index_request_read_holds`). The longest loop is
+    /// the harness's fill of the 10 words, so an unwind bound of 11 covers it.
     #[kani::proof]
     #[kani::unwind(11)]
-    fn every_open_index_request_shorter_than_one_pin_is_refused()
+    fn every_open_index_request_shorter_than_one_pin_is_decoded_exactly()
     {
         let _ = property::open_index_request_read_holds(&property::any_message::<10>());
     }
@@ -5097,6 +5172,8 @@ mod proofs
 mod tests
 {
     use crate::{IpcMessage, MSG_DATA_WORDS_MAX, procmgr_labels, svcmgr_labels};
+
+    use super::LocalRoot;
 
     /// A request of label `label` with `words` data words and `caps` caps,
     /// on the badge `badge`.
@@ -5511,8 +5588,8 @@ mod tests
         let index = badge(VERIFIED_INDEX, Rights::NONE);
         let session = badge(SESSION_CREATOR, SESSION_CREATOR_RIGHTS);
 
-        // OPEN_INDEX: the counts, the number and one to four pins, one cap.
-        for pins in 1..=4
+        // OPEN_INDEX: the counts, the number and none to four pins, one cap.
+        for pins in 0..=4
         {
             assert_eq!(
                 decide(&request(OPEN_INDEX, client, 3 + 8 * pins, 1)),
@@ -5520,7 +5597,7 @@ mod tests
             );
         }
         assert_eq!(
-            decide(&request(OPEN_INDEX, client, 10, 1)),
+            decide(&request(OPEN_INDEX, client, 2, 1)),
             Err(Refusal::WordCount)
         );
         assert_eq!(
@@ -5692,9 +5769,10 @@ mod tests
         );
     }
 
-    // Defect caught: an OPEN_INDEX request whose pins or counts procmgr
-    // reads at other words than its sender wrote, or one decoded with no
-    // pin, too many, a count past the bound, or a word after its pins.
+    // Defect caught: an OPEN_INDEX request whose pins, counts or local flag
+    // procmgr reads at other words than its sender wrote, or one decoded with
+    // no pin and no local root, too many pins, a count past the bound, a bit
+    // of the number's word above the flag, or a word after its pins.
     #[test]
     fn an_open_index_request_round_trips_and_refuses_what_its_layout_does_not_hold()
     {
@@ -5713,34 +5791,44 @@ mod tests
             }
             msg.build()
         };
-        for count in 1..=INDEX_ADMIT_MAX
+        for local in [LocalRoot::Excluded, LocalRoot::Admitted]
         {
-            let sent = OpenIndexRequest::new(3, TRUST_COUNT_MAX, &pins[..count]).unwrap();
-            let mut out = [0u64; OPEN_INDEX_MAX_WORDS];
-            let len = sent.encode(&mut out);
-            assert_eq!(len, 3 + 8 * count);
-            let decoded = OpenIndexRequest::decode(&message(&out[..len])).unwrap();
-            assert_eq!(decoded, sent);
-            assert_eq!(decoded.pins(), &pins[..count]);
-            // A word short or a word over.
-            assert_eq!(OpenIndexRequest::decode(&message(&out[..len - 1])), None);
-            let mut over = out.to_vec();
-            over.truncate(len);
-            over.push(0);
-            assert_eq!(OpenIndexRequest::decode(&message(&over)), None);
+            for count in usize::from(!local.is_admitted())..=INDEX_ADMIT_MAX
+            {
+                let sent =
+                    OpenIndexRequest::new(3, TRUST_COUNT_MAX, local, &pins[..count]).unwrap();
+                let mut out = [0u64; OPEN_INDEX_MAX_WORDS];
+                let len = sent.encode(&mut out);
+                assert_eq!(len, 3 + 8 * count);
+                assert_eq!(out[2], count as u64 | (u64::from(local.is_admitted()) << 8));
+                let decoded = OpenIndexRequest::decode(&message(&out[..len])).unwrap();
+                assert_eq!(decoded, sent);
+                assert_eq!(decoded.local, local);
+                assert_eq!(decoded.pins(), &pins[..count]);
+                // A word short or a word over.
+                assert_eq!(OpenIndexRequest::decode(&message(&out[..len - 1])), None);
+                let mut over = out.to_vec();
+                over.truncate(len);
+                over.push(0);
+                assert_eq!(OpenIndexRequest::decode(&message(&over)), None);
+            }
         }
-        assert_eq!(OpenIndexRequest::new(1, 1, &[]), None);
-        assert_eq!(OpenIndexRequest::new(1, 1, &pins), None);
-        assert_eq!(
-            OpenIndexRequest::new(TRUST_COUNT_MAX + 1, 1, &pins[..1]),
-            None
-        );
-        assert_eq!(
-            OpenIndexRequest::new(1, TRUST_COUNT_MAX + 1, &pins[..1]),
-            None
-        );
+        assert_eq!(OpenIndexRequest::new(1, 1, LocalRoot::Excluded, &[]), None);
+        assert!(OpenIndexRequest::new(1, 1, LocalRoot::Admitted, &[]).is_some());
+        for local in [LocalRoot::Excluded, LocalRoot::Admitted]
+        {
+            assert_eq!(OpenIndexRequest::new(1, 1, local, &pins), None);
+            assert_eq!(
+                OpenIndexRequest::new(TRUST_COUNT_MAX + 1, 1, local, &pins[..1]),
+                None
+            );
+            assert_eq!(
+                OpenIndexRequest::new(1, TRUST_COUNT_MAX + 1, local, &pins[..1]),
+                None
+            );
+        }
         let mut out = [0u64; OPEN_INDEX_MAX_WORDS];
-        let len = OpenIndexRequest::new(1, 1, &pins[..1])
+        let len = OpenIndexRequest::new(1, 1, LocalRoot::Excluded, &pins[..1])
             .unwrap()
             .encode(&mut out);
         for (word, value) in [
@@ -5749,12 +5837,24 @@ mod tests
             (2, 0),
             (2, 2),
             (2, u64::MAX),
+            // A bit above the flag, with and without it.
+            (2, 1 | (1 << 9)),
+            (2, 1 | (1 << 8) | (1 << 63)),
+            // A number past INDEX_ADMIT_MAX in the number's high bits.
+            (2, 1 | (1 << 7)),
         ]
         {
             let mut bad = out;
             bad[word] = value;
             assert_eq!(OpenIndexRequest::decode(&message(&bad[..len])), None);
         }
+        // The local root alone: the counts and the flag's word.
+        assert_eq!(
+            OpenIndexRequest::decode(&message(&[1, 1, 1 << 8])),
+            OpenIndexRequest::new(1, 1, LocalRoot::Admitted, &[])
+        );
+        assert_eq!(OpenIndexRequest::decode(&message(&[1, 1, 0])), None);
+        assert_eq!(OpenIndexRequest::decode(&message(&[1, 1, 1 << 9])), None);
         assert_eq!(OpenIndexRequest::decode(&message(&[1, 1])), None);
 
         let reply = OpenIndexReply {

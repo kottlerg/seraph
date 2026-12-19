@@ -5592,12 +5592,15 @@ pub(crate) fn tree_round_holds(req: &IpcMessage)
         expected,
         "a CONFIGURE_TREE round was judged otherwise"
     );
+    // Compared word by word: a slice comparison of `u64`s is a `memcmp`
+    // over their bytes, whose loop the harness's unwind bound does not cover.
+    let same = |a: &[u64], b: &[u64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y);
     if let (Some(round), Some(&handle)) = (decoded, req.caps().first())
     {
         let again = tree_round(handle, round);
         assert!(
-            again.words() == req.words()
-                && again.caps() == req.caps()
+            same(again.words(), req.words())
+                && same(again.caps(), req.caps())
                 && TreeRound::decode(&again) == Some(round),
             "a CONFIGURE_TREE round was not read back as it was built"
         );

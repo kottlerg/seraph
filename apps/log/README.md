@@ -1,0 +1,166 @@
+# log
+
+The interactive client of logd's history and sinks, in the manner of `journalctl` or a network
+device's `show logging`: it shows, filters and follows the history in logd's console format, and
+lists and sets logd's sinks. It is the executable of the base app `seraph.log`, which a session
+finds as `/commands/log`; its crate is `log-cli`, since `shared/log` holds the package name `log`.
+
+---
+
+## Usage
+
+```
+log [--level <level>] [--sender <name|name#n|0xbadge>] [-n <count>] [-f]
+log sinks
+log sink <name> <key> <value>
+```
+
+- `log` writes the history, oldest first, newest last.
+- `--level <level>` shows only entries at that level or more severe, one of the eight keywords of
+  a service's log level (`emergency` to `debug`).
+- `--sender` shows only one sender's entries: `name` every instance of a display name, `name#n`
+  its n-th instance (`name#1` the one the console shows as `[name]`), `0x<hex>` every slot of a
+  badge, live or retired. A stored display name holds no `#`, so the `#` is always the
+  instance's ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Display names).
+  A sender no slot matches is reported on stderr, and the history shown is empty.
+- `-n <count>` shows only the last `count` entries that pass the filters.
+- `-f` follows: after the history, `log` writes each entry logd retains, until it is killed.
+- `log sinks` writes one line per device sink: its name, its state (`served`, `unserved`,
+  `stalled`), its cursor, the entries it dropped, and its settings in the recipe's syntax.
+- `log sink <name> <key> <value>` sets one key of a sink's settings, any key of the recipe syntax
+  ([sinks.md](../../services/logd/docs/sinks.md) § Settings), for the life of the logd instance;
+  logd's parser judges the value. A key or value holding `,` or `=`, which would set another
+  key, is refused before it is sent.
+- `-h` or `--help` writes the usage.
+
+---
+
+## Authorities
+
+`log` finds its two authorities by name, with `std::os::seraph::bootstrap_cap("logd.query")` and
+`bootstrap_cap("logd.control")`, the named capabilities its entry asks for, either absent
+([sinks.md](../../services/logd/docs/sinks.md) § Authority to read and steer). `log_cli::authority`
+picks the one a command runs on: the query authority for showing and following, the control
+authority for `log sinks` and `log sink`. A command whose authority is absent writes
+`log: no logd.query authority` or `log: no logd.control authority` on stderr, or
+`log: no log authority` when both are, and exits `1`. A process whose launch grants neither named
+capability holds neither.
+
+---
+
+## Output
+
+Each entry is one line in logd's console format, in the default fields and the uptime, as serial
+writes it, through `logd_codec::console`
+([sinks.md](../../services/logd/docs/sinks.md) § The console format); a record is rendered by
+`logd_codec::record::render`. No colour is written and no field of `log`'s own: a sink's settings
+do not change what `log` writes. A line ends with `\n`.
+
+`log` names each entry's sender by its slot serial, as an external sink does: it reads
+`QUERY_SLOTS` at start, again for a serial it has not seen or whose name generation is below the
+entry's, and writes a serial logd no longer holds as the unnamed sender `[?]`
+([sinks.md](../../services/logd/docs/sinks.md) § External sinks). `-n` walks the history newest
+first and stops once it holds the count; without `-n` the walk is oldest first. Without `-f`, `log`
+subscribes before it reads, so a logd that restarts during the read ends it with `logd restarted`
+rather than mixing the new instance's entries in; with no free subscription it says so on stderr and
+reads unchecked.
+
+| Exit | Meaning |
+|---|---|
+| `0` | the command ran |
+| `1` | an authority is absent, or logd refused the request or could not be called; stderr says which |
+| `2` | a command line `log` does not take; stderr gives the usage |
+
+---
+
+## Follow
+
+`-f` subscribes before it reads the history
+([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) § Subscriptions):
+it makes a Notification, moves logd a copy with the notify right (`LOG_SUBSCRIBE`), and binds a
+sole-reference observer on the token the reply carries, posting to an event queue of its own; a wait
+set holds the two. It writes the history before the reply's next `seq`, then on each signal reads
+oldest first from its cursor with the instance epoch. When the token falls to its own reference, a
+read is refused `QUERY_STALE`, or a call is interrupted, which logd's death mid-call does, logd has
+ended or restarted, at whatever point of the follow: `log` subscribes again, and for a new instance
+writes `log: logd restarted` on stderr and goes on from that instance's oldest entry with its slots
+read afresh; for the same instance it goes on after the last line it wrote. It reads the slots once
+subscribed, so they are the subscribed instance's, and a page whose senders read the table again is
+written only once the page's request, asked again with the epoch, confirms the instance has not
+ended, since `QUERY_SLOTS` carries no epoch. Idle, it makes no call. A follow takes one of logd's
+`SUBSCRIBERS_MAX` subscriptions ([docs/limits.md](../../docs/limits.md)); a full pool is reported as
+`log: logd has no free subscription`.
+
+---
+
+## Source Layout
+
+```
+apps/log/
+├── Cargo.toml            # Crate log-cli, the executable of seraph.log
+├── README.md
+├── src/
+│   ├── lib.rs            # Command line, sender selector, history walks, rendering,
+│   │                     # sink lines (host-tested)
+│   └── main.rs           # The named capabilities, the IPC calls, the follow loop
+└── tester/
+    ├── Cargo.toml        # Crate log-tester
+    └── src/
+        └── main.rs       # Drives /commands/log, reads its session's origin; see § Tester
+```
+
+---
+
+## Tester
+
+The `log-tester` crate installs at `/system/tests/programs/log`, per the [per-program tester
+protocol](../../docs/testing.md#per-program-tester-protocol). The tester's entry asks
+`logd.query` and `logd.control` ([apps/usertest/README.md](../usertest/README.md)
+§ Named capabilities), which it finds by name (exit `4` if not). It registers the name
+`log-tester`, logs a warning and an informational line, and launches `/commands/log` in its job,
+which gets both authorities by its grant:
+
+| Check | On failure |
+|---|---|
+| `logd.query` and `logd.control` are both found by name | Prints `[log-tester] FAIL …`; exits `4` |
+| `log --sender log-tester -n 5` exits `0` with at most five lines, among them both of the tester's in the console format | exits `10` or `11` |
+| `log --level warn --sender log-tester -n 5` shows the warning and not the informational line | exits `12` |
+| `log sinks` lists `serial` with its `level` | exits `23` (`20`, `21`: `SINK_LIST` names no serial level) |
+| `log sink serial level <l>` exits `0` and `SINK_LIST` reports the level | exits `25` |
+| `log -f -n 1 --sender log-tester` shows a line, then the line the tester logs after it | exits `40` or `41` |
+| `QUERY_SLOTS` lists usertest's live slot with a session reference, not a service | exits `51` or `52` (`50`: `QUERY_SLOTS` refused) |
+| A slot of that session is marked a service, the view service's | exits `53` |
+| The tester's own slot, `log-tester`, is a live slot of that session, not a service | exits `54` |
+| `QUERY_ORIGIN` of the session reads the server class, the profile `usertest`, and not ended | exits `56` (`55`: `QUERY_ORIGIN` refused or empty) |
+
+The level set is `warn`, or `error` when serial is at `warn`. The tester sets serial's level back
+to the one `SINK_LIST` reported before, with its own `SINK_SET`, before it judges either run, since
+serial does not show the informational lines usertest forwards while it is above `info`; a failed
+`SINK_SET` exits `22`. A failed spawn, read or wait panics through `expect`, and the panic's
+non-zero exit is the verdict. When every check passes it prints `[log-tester] PASS` and exits `0`.
+
+The last four checks read, on the tester's own `logd.query`, the origin of the session the tester
+runs in, the usertest session, which usertest, leading it as an app, holds no named capability to
+read: the session's lines carry its origin, and its view service's slot is told apart from its
+other processes' ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Session
+origin).
+
+A command given one authority only is the host test
+`tests::each_command_runs_on_its_own_authority_by_name` of `log-cli`, and one given neither is
+checked by the hello tester ([apps/hello/README.md](../hello/README.md) § Tester).
+
+---
+
+## Relevant Design Documents
+
+| Document | Content |
+|---|---|
+| [services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) | The console format, the sinks' settings, external sinks, the authorities |
+| [services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` |
+| [docs/testing.md](../../docs/testing.md) | Per-program tester protocol, `usertest` harness |
+
+---
+
+## Summarized By
+
+[logd Sinks](../../services/logd/docs/sinks.md)

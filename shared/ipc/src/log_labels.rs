@@ -335,6 +335,9 @@ pub const SESSION_NO_MEMORY: u64 = 3;
 /// A minter label on a session-minter badge whose identity names no
 /// [`Minter`].
 pub const SESSION_UNAUTHORIZED: u64 = 4;
+/// [`OPEN_SESSION`] and [`RESET_SESSIONS`]: init-logd answered, before the
+/// handover, so no logd serves the minter yet; the minter asks again.
+pub const SESSION_NOT_SERVED: u64 = 5;
 
 /// The most sessions logd serves at once, across every minter: one wait set
 /// of logd's holds every receive side, and a wait set holds at most

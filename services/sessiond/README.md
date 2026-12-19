@@ -485,10 +485,12 @@ sessiond call pwrmgr `SHUTDOWN` with `pwrmgr.shutdown` when the leader exits
 sessiond requests its slots at start (the six above, ten in the usertest image), opens every
 session's vfsd endpoint on vfsd's minter and its log endpoint on logd's. It logs an error and exits
 when an endpoint, a minter or the session creator is missing, when vfsd refuses the start of its
-side of the minter (`RESET_SESSIONS`, `WATCH_OWNERS`), or when its end queue for logd's sessions
-cannot be made; a `RESET_SESSIONS` logd refuses is logged, and sessiond then outlives no logd
-restart with its sessions' log endpoints served. It starts without `timed`'s endpoint, logs a
-warning, and its sessions then have no wall clock.
+side of the minter (`RESET_SESSIONS`, `WATCH_OWNERS`), when logd refuses its `RESET_SESSIONS`, or
+when its end queue for logd's sessions cannot be made. While init-logd answers `RESET_SESSIONS`,
+before logd's handover (`SESSION_NOT_SERVED`), sessiond logs once that it waits and asks again
+every 100 ms. A `RESET_SESSIONS` reply that carries no end queue is logged, and sessiond then
+outlives no logd restart with its sessions' log endpoints served. It starts without `timed`'s
+endpoint, logs a warning, and its sessions then have no wall clock.
 
 memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in through
 `ProcessInfo`, so they are not part of the bootstrap round.

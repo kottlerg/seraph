@@ -736,7 +736,9 @@ master endpoint, on a badge of the session-minter kind (§ Badge kinds) whose id
 minter: 0 sessiond, 1 svctest's test minter; another identity is refused `SESSION_UNAUTHORIZED` (4).
 A minter's sessions are its own: no minter ends another's. Each label is checked by the request gate
 against `log_labels::MINTER_TABLE`; the wire format is `ipc::log_labels`'s `minter_message` and
-`decode_minter`. The reply's label is the status, `SESSION_OK` (0) on success.
+`decode_minter`. The reply's label is the status, `SESSION_OK` (0) on success. Before the handover
+init-logd answers both labels `SESSION_NOT_SERVED` (5), on which the minter asks again
+([`handover-protocol.md`](handover-protocol.md) § Answers before the release).
 
 - **`OPEN_SESSION` (24).** `caps[0]` the endpoint's receive side, `caps[1]` an un-badged
   `SEND|GRANT` on it, `caps[2]` a charge-only handle to the node the session's services are charged

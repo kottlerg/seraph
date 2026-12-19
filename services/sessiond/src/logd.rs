@@ -108,11 +108,30 @@ impl Logd
 {
     /// Start sessiond's side on the session minter `minter`: drop every
     /// session an earlier instance left (`RESET_SESSIONS`), whose reply
-    /// carries logd's end queue, and make the end queue. `None`, logged,
-    /// when a step fails: sessiond does not start without them.
+    /// carries logd's end queue, asked again while init-logd answers it
+    /// before logd's handover (`SESSION_NOT_SERVED`), and make the end
+    /// queue. `None`, logged, when a step fails: sessiond does not start
+    /// without them.
     pub fn start(minter: u64) -> Option<Self>
     {
-        let restart_queue = reset(minter)?;
+        let mut waited = false;
+        let restart_queue = loop
+        {
+            match reset(minter)
+            {
+                Ok(queue) => break queue,
+                Err(ll::SESSION_NOT_SERVED) =>
+                {
+                    if !waited
+                    {
+                        std::os::seraph::log!("waiting for logd's handover to open log sessions");
+                        waited = true;
+                    }
+                    let _ = syscall::thread_sleep(crate::WAIT_RETRY_MS);
+                }
+                Err(_) => return None,
+            }
+        };
         let ends = std::os::seraph::object_slab_retype(
             std::os::seraph::event_queue_retype_bytes(u64::from(END_ENTRIES), 0),
             |slab| syscall::event_queue_create(slab, END_ENTRIES).ok(),
@@ -364,7 +383,7 @@ impl Logd
             let mut sessions = self.sessions();
             let next = loop
             {
-                if let Some(next) = reset(self.minter)
+                if let Ok(next) = reset(self.minter)
                 {
                     break next;
                 }
@@ -528,9 +547,10 @@ fn send_open(minter: u64, session: &Session) -> Result<u64, u64>
 
 /// Drop every session of sessiond's minter an earlier instance of sessiond
 /// or of logd left (`RESET_SESSIONS`): the receive copy of logd's end queue
-/// the reply carries, 0 when it carries none; `None`, logged, when logd
-/// refused it or the call failed.
-fn reset(minter: u64) -> Option<u64>
+/// the reply carries, 0 when it carries none. The code on a refusal, logged
+/// unless it is `SESSION_NOT_SERVED`, init-logd's answer before logd's
+/// handover; 0, logged, when the call failed.
+fn reset(minter: u64) -> Result<u64, u64>
 {
     let reply = match call(minter, &minter_message(&MinterRequest::Reset))
     {
@@ -538,7 +558,7 @@ fn reset(minter: u64) -> Option<u64>
         Err(e) =>
         {
             std::os::seraph::log!(warn: "RESET_SESSIONS to logd failed, err={e}");
-            return None;
+            return Err(0);
         }
     };
     match (reply.label, reply.caps())
@@ -557,13 +577,16 @@ fn reset(minter: u64) -> Option<u64>
             {
                 delete(cap);
             }
-            Some(queue)
+            Ok(queue)
         }
         (code, _) =>
         {
             delete_caps(&reply);
-            std::os::seraph::log!(warn: "logd refused RESET_SESSIONS ({code:#x})");
-            None
+            if code != ll::SESSION_NOT_SERVED
+            {
+                std::os::seraph::log!(warn: "logd refused RESET_SESSIONS ({code:#x})");
+            }
+            Err(code)
         }
     }
 }

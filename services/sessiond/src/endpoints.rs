@@ -12,7 +12,7 @@
 //! session of a profile that uses one a `SEND|GRANT` parent badged with the
 //! client kind, the rights its `uses` entry names and an identity drawn for
 //! it (`sessiond_table::identity`); the entry holds each parent
-//! (`sessiond_table::held::Held`) and the leader's named rounds carry a copy,
+//! (`sessiond_table::held::Held`) and the leader's granted table carries a copy,
 //! so the revoke of the parent at the session's end removes the copy and
 //! every capability derived from it.
 //!

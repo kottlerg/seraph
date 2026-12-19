@@ -1,7 +1,7 @@
 # rm
 
-`rm` removes files, and with `-r` directories: `rm [-r] [-f] path...`. It installs at
-`/programs/rm`.
+`rm` removes files, and with `-r` directories: `rm [-r] [-f] path...`. It is an executable of the
+base app `seraph.commands`, which a session finds as `/commands/rm`.
 
 ---
 

@@ -16,11 +16,13 @@ test = false
 # The death queues and the wait set the service threads wait on.
 death-set = { path = "../../shared/death-set" }
 ipc = { path = "../../shared/ipc" }
-# The namespace rights of the root every leader receives by name.
+# The namespace rights of the roots sessiond has vfsd mint.
 namespace-protocol = { path = "../../shared/namespace-protocol" }
 # The signed index of the profiles and grants directories (`objsig::index`).
 objsig = { path = "../../shared/objsig" }
-# The rounds protocol a leader's creator endpoint serves (CREATOR_ROUNDS_*).
+# The floor's names (FLOOR_NAMES, TIMED_NAME) a leader's granted table holds, and
+# the rounds protocol the view services' and the reader's creators serve
+# (CREATOR_ROUNDS_*).
 process-abi = { path = "../../abi/process-abi" }
 # The decoders of the image profiles, image policy and image grants, the rules
 # over the set of profiles, and what a profile asks of a session's start.

@@ -78,7 +78,7 @@ pub const SESSIOND_BADGE: u64 = Badge::with_identity_bits(SESSIOND, Rights::NONE
 /// resolves names and starts no job.
 pub const RESOLVER_BADGE: u64 = Badge::with_identity_bits(RESOLVER, Rights::NONE, 0).raw();
 /// The badge sessiond mints its resolver on a session's request endpoint
-/// with, whose copy the leader's named rounds carry as [`RESOLVER_NAME`]:
+/// with, whose copy the leader's granted table carries as [`RESOLVER_NAME`]:
 /// [`RESOLVER`], [`RESOLVER_RIGHT_JOBS`], identity 0.
 pub const LEADER_RESOLVER_BADGE: u64 =
     Badge::with_identity_bits(RESOLVER, RESOLVER_RIGHT_JOBS, 0).raw();

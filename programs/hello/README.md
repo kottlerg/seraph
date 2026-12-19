@@ -2,7 +2,8 @@
 
 Hello-world program built against `std` with no `std::os::seraph` imports: it prints one line
 through `println!` and exits `0`. Its per-program tester, which the `usertest` orchestrator
-launches, checks that line and that exit. It installs at `/programs/hello`.
+launches, checks that line and that exit. It is the executable of the base app `seraph.hello`, which
+a session finds as `/commands/hello`.
 
 ---
 

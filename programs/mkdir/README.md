@@ -1,6 +1,7 @@
 # mkdir
 
-Makes directories. It installs at `/programs/mkdir`.
+Makes directories. It is an executable of the base app `seraph.commands`, which a session finds as
+`/commands/mkdir`.
 
 ---
 

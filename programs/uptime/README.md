@@ -1,6 +1,7 @@
 # uptime
 
-Writes how long the kernel timer has run. It installs at `/programs/uptime`.
+Writes how long the kernel timer has run. It is an executable of the base app `seraph.commands`,
+which a session finds as `/commands/uptime`.
 
 ---
 

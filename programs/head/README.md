@@ -1,6 +1,7 @@
 # head
 
-Writes the first lines of files to stdout. It installs at `/programs/head`.
+Writes the first lines of files to stdout. It is an executable of the base app `seraph.commands`,
+which a session finds as `/commands/head`.
 
 ---
 

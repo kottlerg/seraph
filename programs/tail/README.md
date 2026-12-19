@@ -1,6 +1,7 @@
 # tail
 
-Writes the last lines of files to stdout. It installs at `/programs/tail`.
+Writes the last lines of files to stdout. It is an executable of the base app `seraph.commands`,
+which a session finds as `/commands/tail`.
 
 ---
 

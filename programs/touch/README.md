@@ -1,6 +1,7 @@
 # touch
 
-Creates empty files. It installs at `/programs/touch`.
+Creates empty files. It is an executable of the base app `seraph.commands`, which a session finds as
+`/commands/touch`.
 
 ---
 

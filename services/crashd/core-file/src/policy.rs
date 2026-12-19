@@ -9,7 +9,7 @@
 //! `CORE_DUMP=no`, or no entry, writes none. Otherwise the value is a
 //! comma-separated list of process names, each matched against a process's
 //! name (the first string of its argv) or that name's last path component,
-//! so `crashme` names a process started as `/programs/crashme`. A process
+//! so `crashme` names a process whose name is a path ending `/crashme`. A process
 //! with an empty name is never named.
 
 use alloc::string::String;
@@ -75,7 +75,7 @@ impl Policy
 
 /// Whether `asked` names the process `listed`, its name as procmgr lists it:
 /// the whole name or its last path component, so `crashme` names a process
-/// listed as `/programs/crashme`. An empty name names no process.
+/// listed as a path ending `/crashme`. An empty name names no process.
 #[must_use]
 pub fn names(asked: &[u8], listed: &[u8]) -> bool
 {

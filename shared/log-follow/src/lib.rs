@@ -88,6 +88,9 @@ pub struct Slot
     pub instance: u32,
     /// The slot's name generation when it was read.
     pub generation: u32,
+    /// The slot's state when it was read: `ipc::log_query::SLOT_LIVE`, or the
+    /// reason it was retired.
+    pub state: u8,
     /// The profile name of the slot's session, which its label shows before
     /// its name (`[profile:name]`); `None` for a slot of the system's origin,
     /// and [`UNKNOWN_PROFILE`] for a session origin logd no longer kept when
@@ -165,6 +168,7 @@ impl Slots
                         name: entry.name().to_vec(),
                         instance: entry.instance,
                         generation: entry.generation,
+                        state: entry.state,
                         profile,
                     },
                 );
@@ -244,6 +248,12 @@ impl Slots
     pub fn iter(&self) -> impl Iterator<Item = &Slot>
     {
         self.by_serial.values()
+    }
+
+    /// Every slot held with its serial, in ascending serial.
+    pub fn by_serial(&self) -> impl Iterator<Item = (u64, &Slot)>
+    {
+        self.by_serial.iter().map(|(&serial, slot)| (serial, slot))
     }
 }
 

@@ -23,7 +23,8 @@ use ipc::log_control::{
 };
 use ipc::log_query::{
     ENTRY_RECORD, HistoryEntries, HistoryEntryView, HistoryRequest, QUERY_DENIED, QUERY_FULL,
-    QUERY_INVALID, QUERY_NO_SINK, QUERY_STALE, QUERY_VERSION_MISMATCH, Walk, reply_more,
+    QUERY_INVALID, QUERY_NO_SINK, QUERY_STALE, QUERY_VERSION_MISMATCH, SLOT_LIVE, SlotIdentity,
+    Walk, reply_more, slot_identity_request,
 };
 use ipc::log_record::Record;
 /// The IPC call on one of `log`'s authorities, and the slot table that names
@@ -36,6 +37,7 @@ use logd_codec::settings::{Fields, Time};
 /// The usage text `log` prints for `-h` and with a usage error.
 pub const USAGE: &str =
     "usage: log [--level <level>] [--sender <name|name#n|0xbadge>] [-n <count>] [-f]
+       log senders
        log sinks
        log sink <name> <key> <value>";
 
@@ -45,6 +47,8 @@ pub enum Command
 {
     /// Show the history, and follow it with [`Show::follow`].
     Show(Show),
+    /// List the senders logd keeps a slot of, with each one's app identity.
+    Senders,
     /// List the sinks and their settings.
     Sinks,
     /// Set one key of one sink's settings.
@@ -214,6 +218,7 @@ where
     {
         match arg.as_str()
         {
+            "senders" if first => return end_of(args, Command::Senders),
             "sinks" if first => return end_of(args, Command::Sinks),
             "sink" if first => return parse_sink_set(args),
             "-h" | "--help" => return Ok(Command::Help),
@@ -580,6 +585,94 @@ pub fn sink_line(sink: &SinkView<'_>) -> String
     )
 }
 
+/// The line `log senders` writes for the slot `slot` whose app identity
+/// `QUERY_SLOT_IDENTITY` answered `identity`: its label as a line shows it
+/// (`[profile:name#n]`), its badge in hex, `live` or `retired`, then
+/// its identity: the app's identifier, the entry's name, the scope the
+/// sender's tree gave the app's root and the root's label, last as it may
+/// hold spaces; `none` for a sender not created from an app, `pending`
+/// while logd asks procmgr, and `-` for one logd could not learn
+/// (services/logd/docs/sinks.md § Sender identity).
+#[must_use]
+pub fn sender_line(slot: &Slot, identity: Option<SlotIdentity<'_>>) -> String
+{
+    let mut label = Vec::new();
+    logd_codec::prefix::write_name(
+        slot.profile.as_deref(),
+        &slot.name,
+        slot.instance,
+        &mut |b| label.push(b),
+    );
+    let state = if slot.state == SLOT_LIVE
+    {
+        "live"
+    }
+    else
+    {
+        "retired"
+    };
+    let identity = match identity
+    {
+        Some(SlotIdentity::Recorded {
+            root,
+            identifier,
+            entry,
+            ..
+        }) => format!(
+            "{} {} {} {}",
+            String::from_utf8_lossy(identifier),
+            String::from_utf8_lossy(entry),
+            scope_name(root.scope),
+            String::from_utf8_lossy(root.label)
+        ),
+        Some(SlotIdentity::NoApp) => "none".to_owned(),
+        Some(SlotIdentity::Pending) => "pending".to_owned(),
+        Some(SlotIdentity::Unknown) | None => "-".to_owned(),
+    };
+    format!(
+        "{} {:x} {state} {identity}",
+        String::from_utf8_lossy(&label),
+        slot.badge
+    )
+}
+
+/// The name of the trust scope `scope` (`procmgr_labels::RootScope`).
+fn scope_name(scope: u64) -> &'static str
+{
+    use ipc::procmgr_labels::{TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM};
+    match scope
+    {
+        TRUST_SCOPE_SYSTEM => "system",
+        TRUST_SCOPE_MACHINE => "machine",
+        TRUST_SCOPE_OWNER => "owner",
+        _ => "none",
+    }
+}
+
+/// Every slot's [`sender_line`], live and retired, in ascending serial. A
+/// slot logd dropped between the reads, which `QUERY_SLOT_IDENTITY` refuses
+/// `QUERY_STALE`, or whose answer does not decode, shows `-`.
+///
+/// # Errors
+/// The [`Error`] of the table's read, or of a call that fails or is refused
+/// otherwise.
+pub fn list_senders(call: &mut Call<'_>) -> Result<Vec<String>, Error>
+{
+    let slots = Slots::read(call)?;
+    let mut lines = Vec::new();
+    for (serial, slot) in slots.by_serial()
+    {
+        let line = match ask(call, &slot_identity_request(serial))
+        {
+            Ok(reply) => sender_line(slot, SlotIdentity::decode(&reply)),
+            Err(log_follow::Error::Refused(QUERY_STALE)) => sender_line(slot, None),
+            Err(e) => return Err(e.into()),
+        };
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
 /// Every sink's [`sink_line`], by index from 0.
 ///
 /// # Errors
@@ -649,7 +742,7 @@ pub fn authority(command: &Command, held: impl Fn(&str) -> bool) -> Result<&'sta
 {
     let name = match command
     {
-        Command::Show(_) => QUERY,
+        Command::Show(_) | Command::Senders => QUERY,
         Command::Sinks | Command::SinkSet { .. } | Command::Help => CONTROL,
     };
     if held(name)
@@ -781,6 +874,7 @@ mod tests
             name: name.as_bytes().to_vec(),
             instance,
             generation: 1,
+            state: ipc::log_query::SLOT_LIVE,
             profile: None,
         }
     }
@@ -980,6 +1074,68 @@ mod tests
         );
         assert_eq!(logd.sinks[1].1, "level=warn");
     }
+    // Defect caught: a sender's label, badge or state misread, an identity's
+    // fields shown out of order or under another scope's name, a state shown
+    // as another, or a slot dropped between the reads failing the listing.
+    #[test]
+    fn each_sender_is_listed_with_its_identity()
+    {
+        use ipc::procmgr_labels::{RootScope, TRUST_SCOPE_MACHINE};
+        let rows = vec![
+            (5, SLOT_LIVE, 1, 1, 1, "vfsd"),
+            (5, ipc::log_query::SLOT_EVICTED_DEATH, 2, 1, 2, "editor"),
+            (6, SLOT_LIVE, 3, 1, 1, "fatfs"),
+            (7, SLOT_LIVE, 4, 1, 1, "late"),
+            (9, SLOT_LIVE, 5, 1, 0, ""),
+        ];
+        let mut logd = Logd::new(rows, Vec::new());
+        logd.sessions = vec![(2, 4)];
+        logd.origins = vec![(4, "operator")];
+        logd.identities = vec![
+            (1, SlotIdentity::NoApp),
+            (
+                2,
+                SlotIdentity::Recorded {
+                    flags: ipc::procmgr_labels::IDENTITY_RECORDED,
+                    root: RootScope {
+                        scope: TRUST_SCOPE_MACHINE,
+                        label: b"site root",
+                    },
+                    identifier: b"org.example.editor",
+                    entry: b"edit",
+                },
+            ),
+            (3, SlotIdentity::Pending),
+        ];
+        let lines = list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m))).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "[vfsd] 5 live none".to_string(),
+                "[operator:editor#2] 5 retired org.example.editor edit machine site root"
+                    .to_string(),
+                "[fatfs] 6 live pending".to_string(),
+                "[late] 7 live -".to_string(),
+                "[?] 9 live -".to_string(),
+            ]
+        );
+        // A slot logd dropped after the table was read shows `-`.
+        let slot = Slot {
+            badge: 0x2a,
+            name: b"gone".to_vec(),
+            instance: 1,
+            generation: 1,
+            state: SLOT_LIVE,
+            profile: None,
+        };
+        assert_eq!(sender_line(&slot, None), "[gone] 2a live -");
+        logd.deny = true;
+        assert_eq!(
+            list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m))),
+            Err(Error::Refused(QUERY_DENIED))
+        );
+    }
+
     // Defect caught: a show run on the control authority or a sink setting on
     // the query one, or a run that lacks its authority not refused, so a
     // grant of one authority alone would act on the other.
@@ -989,12 +1145,19 @@ mod tests
         let show = parse_args(["-n", "1"].map(String::from)).unwrap();
         let set = parse_args(["sink", "serial", "level", "warn"].map(String::from)).unwrap();
         let sinks = parse_args(["sinks"].map(String::from)).unwrap();
+        let senders = parse_args(["senders"].map(String::from)).unwrap();
+        assert_eq!(senders, Command::Senders);
         let both = |_: &str| true;
         let query = |name: &str| name == QUERY;
         let control = |name: &str| name == CONTROL;
         let none = |_: &str| false;
         assert_eq!(authority(&show, both), Ok(QUERY));
         assert_eq!(authority(&show, query), Ok(QUERY));
+        assert_eq!(authority(&senders, query), Ok(QUERY));
+        assert_eq!(
+            parse_args(["senders", "x"].map(String::from)),
+            Err(UsageError::Unknown("x".to_owned()))
+        );
         assert_eq!(authority(&sinks, control), Ok(CONTROL));
         assert_eq!(authority(&set, both), Ok(CONTROL));
         assert_eq!(

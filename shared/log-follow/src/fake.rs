@@ -13,13 +13,14 @@ use ipc::log_control::{
     SINK_SERVED, SINK_UNSERVED, SetRequest, SinkView, decode_list_request, list_end,
 };
 use ipc::log_labels::{
-    Class, OwnerId, ProfileName, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOTS, SINK_LIST, SINK_SET,
-    SessionId,
+    Class, OwnerId, ProfileName, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS,
+    SINK_LIST, SINK_SET, SessionId,
 };
 use ipc::log_query::{
     ENTRY_TEXT, HistoryEntryView, HistoryRequest, ORIGIN_LIVE, OriginEntry, QUERY_DENIED,
     QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE, SLOT_EVICTED_DEATH, SLOT_LIVE, SlotFields,
-    Walk, decode_origin_request, decode_slots_request, origin_reply, refusal, reply_label,
+    SlotIdentity, Walk, decode_origin_request, decode_slot_identity_request, decode_slots_request,
+    origin_reply, refusal, reply_label,
 };
 use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
 use logd_codec::query::{HistoryRow, history_page, slot_page};
@@ -52,6 +53,10 @@ pub struct Logd
     pub origins: Vec<(u32, &'static str)>,
     /// `QUERY_ORIGIN` requests answered.
     pub origin_reads: usize,
+    /// The app identity of each slot serial listed; any other slot of the
+    /// table answers [`SlotIdentity::Unknown`], and a serial the table does
+    /// not hold is refused `QUERY_STALE`.
+    pub identities: Vec<(u64, SlotIdentity<'static>)>,
 }
 
 impl Logd
@@ -74,6 +79,7 @@ impl Logd
             sessions: Vec::new(),
             origins: Vec::new(),
             origin_reads: 0,
+            identities: Vec::new(),
         }
     }
 
@@ -89,6 +95,7 @@ impl Logd
             QUERY_SLOTS => self.slots(msg),
             QUERY_HISTORY => self.history(msg),
             QUERY_ORIGIN => self.origin(msg),
+            QUERY_SLOT_IDENTITY => self.identity(msg),
             SINK_LIST => self.list(msg),
             SINK_SET => self.set(msg),
             _ => refusal(QUERY_INVALID),
@@ -160,6 +167,25 @@ impl Logd
             }),
             None => refusal(QUERY_STALE),
         }
+    }
+
+    fn identity(&self, msg: &IpcMessage) -> IpcMessage
+    {
+        let serial = match decode_slot_identity_request(msg)
+        {
+            Ok(serial) => serial,
+            Err(status) => return refusal(status),
+        };
+        if !self.slots.iter().any(|r| r.2 == serial)
+        {
+            return refusal(QUERY_STALE);
+        }
+        self.identities
+            .iter()
+            .find(|&&(s, _)| s == serial)
+            .map_or(SlotIdentity::Unknown, |&(_, identity)| identity)
+            .reply()
+            .unwrap_or_else(|| refusal(QUERY_INVALID))
     }
 
     fn badge_of(&self, serial: u64) -> u64

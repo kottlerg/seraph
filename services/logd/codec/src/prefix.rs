@@ -51,12 +51,7 @@ pub fn write(us: u64, level: u64, name: &[u8], instance: u32, mut out: impl FnMu
 /// (`[name]`, `[name#2]`; [`write_label`]), `?` for an empty `name`, after
 /// the session's `profile` name and a `:` for a sender of a session's
 /// origin (`[profile:name#2]`, `[profile:?]`).
-pub(crate) fn write_name(
-    profile: Option<&[u8]>,
-    name: &[u8],
-    instance: u32,
-    out: &mut impl FnMut(u8),
-)
+pub fn write_name(profile: Option<&[u8]>, name: &[u8], instance: u32, out: &mut impl FnMut(u8))
 {
     out(b'[');
     if let Some(profile) = profile

@@ -183,7 +183,11 @@ The full memmgr IPC specification is in
   (procmgr-only)
 - `QUERY_POOL_STATUS` — read the all-RAM-accounted identity terms, the free and deferred
   totals, the largest free run, the system reserve, the memory-pressure level, and the pages
-  promised to committed regions
+  promised to committed regions; served only on a badge carrying `POOL_STATUS`, which procmgr asks
+  for every process outside a session's tree (`REGISTER_POOL_STATUS`)
+- `QUERY_PRESSURE` — read the coarse pool status every process may read: the memory-pressure
+  level, whether the draw room is open, and whether memmgr evicts for a short committed draw, with
+  no size, count or total
 - `REGISTER_REGION` / `UNREGISTER_REGION` — register and tear down a demand-paged region;
   `REGION_COMMIT` makes it a committed region
 - `EXTEND_REGION` / `SHRINK_REGION` — grow a committed region in place, or lower its top to a

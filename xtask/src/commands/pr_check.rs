@@ -2559,7 +2559,9 @@ fn check_contained(batch: Option<&Batch>, head_selected: Option<&str>, base: &st
 /// commit since the newest one whose run passed, so the next green run of
 /// the batch proves its merges together, and the merge that joins it too.
 /// After the tip's run failed or ended without a verdict, only a head run
-/// that selected its cells after that proved the tip's change with its own.
+/// that selected its cells after that proved the tip's change with its own:
+/// its base then lies below the tip, so it owed the kani jobs too and proved
+/// the proofs the tip's run left unproven (`cargo xtask cells`).
 ///
 /// A head that contains the tip passes when the tip's run succeeded, or
 /// ended otherwise before the head's run selected its cells. One that does
@@ -4602,6 +4604,64 @@ mod tests
             blocked
         );
         assert_eq!(check(None, after), blocked);
+    }
+
+    // Defect caught: the fix of a proof that failed on master's push run
+    // refused although its run proved the proof again, or admitted on a run
+    // that selected its cells before the failure and so proved no proof of
+    // the tip's change (a pull request's run proves Kani only from a base
+    // below a red or cancelled tip, docs/conventions.md § CI Gating); or a
+    // pull request's run owing the proofs while the tip's run passed.
+    #[test]
+    fn the_fix_of_a_red_proof_merges_on_a_run_that_proved_it()
+    {
+        let history = ["c2".to_owned(), "c1".to_owned()];
+        let runs = |tip: &str| {
+            json::parse(&format!(
+                r#"[{{"headSha":"c2","status":"completed","conclusion":"{tip}"}},
+                {{"headSha":"c1","status":"completed","conclusion":"success"}}]"#
+            ))
+            .unwrap()
+        };
+        let check = |tip: &BaseCi, started: &str| {
+            rules(&check_master(
+                &MasterCase::Contained,
+                "MERGEABLE",
+                Some(&tip_of(tip)),
+                Some(started),
+                "origin/master",
+                "0123456789",
+            ))
+        };
+        for (tip, conclusion) in failed_runs().iter().zip(["failure", "cancelled"])
+        {
+            // The fix's run, selected after the tip's run ended, finds the
+            // tip's parent as its base and so owes the proofs from it, the
+            // failed one among them; its green run is admitted.
+            let owed =
+                crate::commands::cells::pull_request_kani("HEAD^1", &history, &runs(conclusion));
+            assert!(
+                owed.is_some_and(|why| why.contains("c1 lies below")),
+                "{conclusion}"
+            );
+            assert_eq!(
+                check(tip, "2026-11-24T12:50:00Z"),
+                [] as [&str; 0],
+                "{conclusion}"
+            );
+            // A run that selected before the failure is refused.
+            assert_eq!(
+                check(tip, "2026-11-24T12:10:00Z"),
+                ["gate-base-green"],
+                "{conclusion}"
+            );
+        }
+        // While the tip's run passed, a pull request's run owes no proof:
+        // master's push run of its merge proves it.
+        assert_eq!(
+            crate::commands::cells::pull_request_kani("HEAD^1", &history, &runs("success")),
+            None
+        );
     }
 
     // Defect caught: a merge refused while the tip's run is pending although

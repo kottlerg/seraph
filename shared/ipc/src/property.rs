@@ -112,8 +112,10 @@ use crate::log_record::{
 use crate::memmgr_capture::{Chunk, DESCRIPTOR_WORDS, Descriptor, Region, RegionClass, dest_spans};
 use crate::memmgr_labels::{
     NODE_CHARGE_HANDLE, NODE_CHARGE_ONLY, NODE_HANDLE_RIGHTS, NODE_QUERY_USAGE, NODE_REGISTER,
-    NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM, OBJECT_RELEASE, is_node_label, is_object_label,
-    node_label_right, served_on,
+    NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM, OBJECT_RELEASE, PHYS_CLASS, POOL_STATUS,
+    PRESSURE_CRITICAL, PRESSURE_WORDS, Pressure, QUERY_POOL_STATUS, QUERY_PRESSURE, REGISTER_FLAGS,
+    REGISTER_PHYS_CLASS, REGISTER_POOL_STATUS, decode_pressure, is_node_label, is_object_label,
+    node_label_right, pressure_reply, register_rights, served_on,
 };
 use crate::procmgr_busy::{self, Step};
 use crate::procmgr_debug_client::{
@@ -356,6 +358,8 @@ fn messages_hold(words: &[u64], shape: u64)
     // word, and each data word as a word of its own.
     grant_layout_holds(&msg);
     memmgr_label_holds(at(0));
+    memmgr_register_holds(at(META_WORDS));
+    memmgr_pressure_holds(data);
     gates_hold(at(0), at(META_WORDS), shape);
     request_gates_hold(&msg, at(META_WORDS), shape);
     stream_label_holds(at(0));
@@ -2442,6 +2446,10 @@ pub(crate) fn memmgr_gate_holds(opcode: u64, raw: u64, more: u16)
             Kind::CLIENT
         };
         assert!(badge.kind() == kind, "a label was served on another kind");
+        assert!(
+            opcode != QUERY_POOL_STATUS || badge.rights().contains(POOL_STATUS),
+            "the full pool status was served without its right"
+        );
         let Some(more) = Rights::from_raw(more)
         else
         {
@@ -2452,6 +2460,85 @@ pub(crate) fn memmgr_gate_holds(opcode: u64, raw: u64, more: u16)
         assert!(
             served_on(opcode, wider.raw()),
             "a badge with more rights was refused a label"
+        );
+    }
+}
+
+/// [`register_rights`] mints [`PHYS_CLASS`] for [`REGISTER_PHYS_CLASS`] and
+/// [`POOL_STATUS`] for [`REGISTER_POOL_STATUS`] and no other right, and
+/// refuses a flags word setting a bit outside [`REGISTER_FLAGS`]; and every
+/// badge it gives rights for is served the coarse status, the full one only
+/// with [`REGISTER_POOL_STATUS`] (`services/memmgr/docs/ipc-interface.md`
+/// § Label 3).
+pub(crate) fn memmgr_register_holds(flags: u64)
+{
+    let rights = register_rights(flags);
+    assert_eq!(
+        rights.is_some(),
+        flags & !REGISTER_FLAGS == 0,
+        "an unknown register flag was judged wrongly"
+    );
+    let Some(rights) = rights
+    else
+    {
+        return;
+    };
+    let mut want = Rights::NONE;
+    if flags & REGISTER_PHYS_CLASS != 0
+    {
+        want = want.union(PHYS_CLASS);
+    }
+    if flags & REGISTER_POOL_STATUS != 0
+    {
+        want = want.union(POOL_STATUS);
+    }
+    assert!(
+        rights == want,
+        "a register flag minted a right it does not name"
+    );
+    let badge = Badge::with_identity_bits(Kind::CLIENT, rights, 0x40).raw();
+    assert!(
+        served_on(QUERY_PRESSURE, badge),
+        "a registered process was refused the coarse status"
+    );
+    assert_eq!(
+        served_on(QUERY_POOL_STATUS, badge),
+        flags & REGISTER_POOL_STATUS != 0,
+        "the full pool status was served against its flag"
+    );
+}
+
+/// [`pressure_reply`] writes a level and two flags, every word bounded by
+/// [`PRESSURE_CRITICAL`], so no reply carries a size, a count or a total,
+/// whatever status it is given; [`decode_pressure`] reads back what it
+/// wrote, and accepts only words of that form
+/// (`services/memmgr/docs/ipc-interface.md` § Label 40).
+pub(crate) fn memmgr_pressure_holds(words: &[u64])
+{
+    let word = |i: usize| words.get(i).copied().unwrap_or(0);
+    let status = Pressure {
+        level: word(0),
+        draw_open: word(1) & 1 != 0,
+        draw_short: word(2) & 1 != 0,
+    };
+    let reply = pressure_reply(status);
+    assert!(
+        reply.iter().all(|&w| w <= PRESSURE_CRITICAL),
+        "a coarse reply word carries a quantity"
+    );
+    assert!(
+        decode_pressure(&reply)
+            == Some(Pressure {
+                level: status.level.min(PRESSURE_CRITICAL),
+                ..status
+            }),
+        "a coarse reply did not read back"
+    );
+    if let Some(read) = decode_pressure(words)
+    {
+        assert!(
+            words.get(..PRESSURE_WORDS) == Some(&pressure_reply(read)[..]),
+            "a coarse reply was read from words of another form"
         );
     }
 }
@@ -7024,6 +7111,29 @@ mod tests
                 && crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, m, |_| {})
                     .is_ok_and(|admitted| admitted.kind().code() == creator)
         }));
+    }
+
+    // Defect caught: seeds that no longer reach a coarse pool-status reply
+    // that reads back, or a register flags word minting the pool-status
+    // right, so the search starts from neither past the form checks.
+    #[test]
+    fn the_seeds_reach_a_coarse_reply_and_the_pool_status_flag()
+    {
+        use crate::memmgr_labels::{POOL_STATUS, decode_pressure, register_rights};
+        let messages: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| decode_pressure(m.words()).is_some_and(|p| p.draw_open))
+        );
+        assert!(
+            messages.iter().any(|m| {
+                register_rights(word_of(m, 0)).is_some_and(|r| r.contains(POOL_STATUS))
+            })
+        );
     }
 
     // Defect caught: seeds that no longer reach the launcher's

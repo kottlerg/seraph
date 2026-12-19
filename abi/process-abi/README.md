@@ -65,7 +65,18 @@ handle):
   runtime takes before `main` ([runtime/ruststd/README.md](../../runtime/ruststd/README.md)
   § Bootstrap caps).
 - **Universal service endpoints** — `procmgr_endpoint_cap`, `memmgr_endpoint_cap`,
-  `service_registry_cap` (the single system-wide service-discovery handle).
+  `service_registry_cap` (the single system-wide service-discovery handle). Every process holds
+  memmgr's endpoint, and memmgr serves each process the coarse pool status, the memory-pressure
+  level and the draw room's state with no size (`QUERY_PRESSURE`): that is the floor a session's
+  process holds. The full pool status, the machine's memory shape (`QUERY_POOL_STATUS`), is served
+  only on a badge carrying memmgr's `POOL_STATUS` right, which procmgr asks for every process
+  outside a session's tree: the services init creates, every service svcmgr launches, sessiond
+  among them, and every process those create other than through a session creator. A process
+  created through a session creator or a tree creator (a session's leader or view service, or
+  sessiond's configuration reader) and every process created below it is in a session tree and is
+  registered without the right
+  ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Badge
+  Discipline; [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Tree Attributes).
 - **Stdio rings** — `stdin_memory_cap`, `stdout_memory_cap`, `stderr_memory_cap`
   and their six `*_data_notification_cap` / `*_space_notification_cap` wakeup slots. Each
   ring's header carries a waiter word per direction, and an end rings its peer's notification

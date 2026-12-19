@@ -106,6 +106,17 @@ holds a read-only `/system` (`view_system = yes`) and, as a program leader's, a 
 
 ---
 
+## Session floor
+
+Beside the session view, usertest checks the memory floor it holds as a session's leader
+([abi/process-abi/README.md](../../abi/process-abi/README.md)): memmgr refuses it the full pool
+status, `QUERY_POOL_STATUS`, with `UNAUTHORIZED`, and answers the coarse one, `QUERY_PRESSURE`,
+with a level and two flags
+([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Label 40).
+The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`.
+
+---
+
 ## Launch views
 
 After the session view, usertest launches the programs set's launch apps (`test.seraph.asks.*` and

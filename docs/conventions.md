@@ -625,7 +625,8 @@ gives the PR-level linear view.
   sizes MUST report, in its `## Validation` section, the local sizing run of each such harness
   that [testing.md](testing.md#bounded-verification) § Bounded verification owes: its
   verification time, the peak resident memory of the run, its unwind bounds, and the head it
-  ran at.
+  ran at. That run is the PR's proof of the harness: its CI run proves no harness while
+  `master`'s tip run passed or is running (§ CI Gating).
 
 ## CI Gating
 
@@ -716,7 +717,13 @@ be read, every cell is owed.
 `host-tests` runs on every change. The `kani` jobs prove the crates the change can affect, one job
 per crate or per shard of a crate, and `fuzz` runs when the change can affect a crate it fuzzes, its
 engine, or xtask, which drives it. Both measure the change from the same base as the cells, so a
-proof or a fuzz run that a red or cancelled `master` run left unproven stays owed too. An input of
+proof or a fuzz run that a red or cancelled `master` run left unproven stays owed too. The proofs
+follow the rule above that a run proves the change no other run proves or is proving: `master`'s
+push run of a merge proves the merge's change, so a pull request whose base is `master`'s tip, whose
+run passed or is proving its change, owes no proof and runs no `kani` job. While a red or cancelled
+`master` run leaves a change unproven, a pull request's base lies below the tip, and its run proves
+from that base, its own change included, so the head that merges onto a red tip under the batch rule
+has shown the tip's proofs green. An input of
 every proof is what can change a harness's verdict or what is stored as one: Cargo's configuration,
 the toolchain pin, the command that holds the Kani pin, the arguments Kani runs with and the judge
 of its output, and `kani.yml`, whose `prove` job runs that command and stores its pass. The
@@ -728,14 +735,18 @@ job runs, not what a harness proves, so they are inputs of every build but of no
 harnesses, past any pass stored for it, so the call is exercised. The `summary` job reports the run:
 it fails when a job failed or was cancelled, or was skipped although the change owed it.
 
-The `kani-result` check gates a pull request on the bounded proofs of the crates the change can
-affect, not on the whole set, which burn-in checks against the stored passes and the release host
-runs prove past them ([testing.md](testing.md#bounded-verification) § Bounded verification). It runs
-in every run and fails when a proof job failed, ran past its timeout or was cancelled, so it is fit
-to be a required check. A job whose pass a run of this repository stored, at the same inputs, runs
-no proof job (testing.md § Bounded verification), and a pull request that affects no proof crate, or
-whose jobs all have stored passes, runs no proof job and passes it, with a notice that no job was
-owed.
+The bounded proofs gate `master`'s push runs on the crates their merges can affect, not on the whole
+set, which burn-in checks against the stored passes and the release host runs prove past them
+([testing.md](testing.md#bounded-verification) § Bounded verification). A failed proof fails
+`master`'s run of the merge, a red run of the batch: nothing merges but a head whose run, selected
+after it, proved the proof again. A pull request can thus merge having broken a proof of a harness
+it did not change, and the break shows on `master`'s run of its merge; a harness its diff adds or
+changes it proves locally (§ PR-body checklist discipline). The `kani-result` job judges the `kani`
+jobs of a run that calls them, failing when a proof job failed, ran past its timeout or was
+cancelled, and `summary` judges the call, passing a skipped one only when `select` owed no proof. A
+job whose pass a run of this repository stored, at the same inputs, runs no proof job (testing.md §
+Bounded verification), and a run whose change affects no proof crate, or whose jobs all have stored
+passes, runs no proof job and passes, with a notice that no job was owed.
 
 ## Release Production
 

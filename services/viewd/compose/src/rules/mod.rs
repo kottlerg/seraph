@@ -10,20 +10,21 @@
 //!
 //! An identity's [`Rules`] are the defaults, or, when an image grant names
 //! its identity and entry, the grant: the asks the grant names are granted,
-//! and every other ask the defaults leave to consent is withheld, since the
-//! grant is the identity's ceiling. A launch applies the stricter of the
-//! child's rules and those of every identity on its job's creation path
-//! ([`Rules::stricter`]): each launch view keeps the fold of its path, so a
-//! rule a job's own app holds is never relaxed by a child it starts. The
-//! session's image grants are held as [`SessionGrants`], taken only from a
-//! body whose digest is the one sessiond accepted. Nothing here makes a
-//! syscall.
+//! with each ask one of them covers (`covers`), and every other ask the
+//! defaults leave to consent is withheld, since the grant is the identity's
+//! ceiling. A launch applies the stricter of the child's rules and those of
+//! every identity on its job's creation path ([`Rules::stricter`]): each
+//! launch view keeps the fold of its path, so a rule a job's own app holds is
+//! never relaxed by a child it starts. The session's image grants are held as
+//! [`SessionGrants`], taken only from a body whose digest is the one sessiond
+//! accepted. Nothing here makes a syscall.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use app_manifest::Ask;
+use app_manifest::forms::NAMED_ASKS;
 use objsig::enrol::Pin;
 
 /// How a session decides an ask, the strictest last.
@@ -77,6 +78,29 @@ const DEFAULTS: [Rule; NAMED] = [
     Rule::Granted,   // pty
 ];
 
+/// Whether a grant of `wider` covers the ask `narrower`, a different one:
+/// `wider` holds every part of the namespace `narrower` names, at
+/// `narrower`'s access or wider, so granting `narrower` too grants nothing
+/// `wider` does not (`crate::launch`). `namespace` covers each ask for a
+/// part of the namespace: `namespace:read`, `files`, `home`, `commands`,
+/// `temp`, `runtime` and every `volume:<name>`, whatever its name. No other
+/// ask covers another: `namespace:read` holds each part read-only, and every
+/// other ask for a part, a single entry.
+const fn covers(wider: &Ask<'_>, narrower: &Ask<'_>) -> bool
+{
+    matches!(wider, Ask::Namespace)
+        && matches!(
+            narrower,
+            Ask::NamespaceRead
+                | Ask::Files
+                | Ask::Home
+                | Ask::Commands
+                | Ask::Temp
+                | Ask::Runtime
+                | Ask::Volume(_)
+        )
+}
+
 /// An ask with a name: a volume, a space or a named capability.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Param
@@ -125,16 +149,20 @@ impl Param
 }
 
 /// The rule of each ask for one identity, or folded over a job's creation
-/// path: one rule per one-word ask, a rule for every ask with a name, and
-/// the asks with a name whose rule differs from it.
+/// path: one rule per one-word ask, a rule for every volume, a rule for every
+/// other ask with a name, and the asks with a name whose rule differs from
+/// the one for their kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rules
 {
     named: [Rule; NAMED],
-    /// The rule of an ask with a name that [`Self::exceptions`] does not
-    /// list.
+    /// The rule of a volume that [`Self::exceptions`] does not list.
+    volumes: Rule,
+    /// The rule of a space or a named capability that
+    /// [`Self::exceptions`] does not list.
     otherwise: Rule,
-    /// Asks with a name, each with its rule, none at [`Self::otherwise`].
+    /// Asks with a name, each with its rule, none at the rule for its kind
+    /// ([`Self::base`]).
     exceptions: Vec<(Param, Rule)>,
 }
 
@@ -147,13 +175,15 @@ impl Rules
     {
         Self {
             named: DEFAULTS,
+            volumes: Rule::OnConsent,
             otherwise: Rule::OnConsent,
             exceptions: Vec::new(),
         }
     }
 
-    /// The rules of an identity whose grant names `asks`: each granted, the
-    /// asks the defaults grant granted, and every other ask withheld.
+    /// The rules of an identity whose grant names `asks`: each granted, with
+    /// every ask one of them covers (`covers`), the asks the defaults grant
+    /// granted, and every other ask withheld.
     #[must_use]
     pub fn granting<'a>(asks: impl IntoIterator<Item = Ask<'a>>) -> Self
     {
@@ -163,6 +193,7 @@ impl Rules
                 Rule::Granted => Rule::Granted,
                 Rule::OnConsent | Rule::Withheld => Rule::Withheld,
             }),
+            volumes: Rule::Withheld,
             otherwise: Rule::Withheld,
             exceptions: Vec::new(),
         };
@@ -177,7 +208,25 @@ impl Rules
             {
                 rules.exceptions.push((param, Rule::Granted));
             }
+            for (_, covered) in NAMED_ASKS
+            {
+                if covers(&ask, &covered)
+                    && let Some(slot) =
+                        named_index(&covered).and_then(|index| rules.named.get_mut(index))
+                {
+                    *slot = Rule::Granted;
+                }
+            }
+            // A volume's name does not enter whether an ask covers it.
+            if covers(&ask, &Ask::Volume(&[]))
+            {
+                rules.volumes = Rule::Granted;
+            }
         }
+        let (volumes, otherwise) = (rules.volumes, rules.otherwise);
+        rules
+            .exceptions
+            .retain(|(param, rule)| *rule != base_of(param, volumes, otherwise));
         rules
     }
 
@@ -189,10 +238,18 @@ impl Rules
         {
             return self.named.get(index).copied().unwrap_or(Rule::Withheld);
         }
+        let base = if matches!(ask, Ask::Volume(_))
+        {
+            self.volumes
+        }
+        else
+        {
+            self.otherwise
+        };
         self.exceptions
             .iter()
             .find(|(param, _)| param.is(ask))
-            .map_or(self.otherwise, |&(_, rule)| rule)
+            .map_or(base, |&(_, rule)| rule)
     }
 
     /// The stricter of `self` and `other` for every ask: the rules of a
@@ -205,6 +262,7 @@ impl Rules
         {
             *rule = (*rule).max(theirs);
         }
+        let volumes = self.volumes.max(other.volumes);
         let otherwise = self.otherwise.max(other.otherwise);
         let mut exceptions: Vec<(Param, Rule)> = Vec::new();
         for (param, _) in self.exceptions.iter().chain(&other.exceptions)
@@ -214,13 +272,14 @@ impl Rules
                 continue;
             }
             let rule = self.param_rule(param).max(other.param_rule(param));
-            if rule != otherwise
+            if rule != base_of(param, volumes, otherwise)
             {
                 exceptions.push((param.clone(), rule));
             }
         }
         Self {
             named,
+            volumes,
             otherwise,
             exceptions,
         }
@@ -232,7 +291,14 @@ impl Rules
         self.exceptions
             .iter()
             .find(|(held, _)| held == param)
-            .map_or(self.otherwise, |&(_, rule)| rule)
+            .map_or_else(|| self.base(param), |&(_, rule)| rule)
+    }
+
+    /// The rule of an ask with a name of `param`'s kind that
+    /// [`Self::exceptions`] does not list.
+    fn base(&self, param: &Param) -> Rule
+    {
+        base_of(param, self.volumes, self.otherwise)
     }
 
     /// The asks of `asks` these rules withhold, in order: what a launch
@@ -241,6 +307,17 @@ impl Rules
     {
         asks.iter()
             .filter(move |ask| self.rule(ask) == Rule::Withheld)
+    }
+}
+
+/// The rule for `param`'s kind: `volumes` for a volume, `otherwise` for a
+/// space or a named capability.
+const fn base_of(param: &Param, volumes: Rule, otherwise: Rule) -> Rule
+{
+    match param
+    {
+        Param::Volume(_) => volumes,
+        Param::Space(_) | Param::Capability(_) => otherwise,
     }
 }
 

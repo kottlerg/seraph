@@ -488,8 +488,11 @@ ceiling.
   § Image grants). sessiond takes a profile's file under the directory's signed index and passes
   its digest to the view service of each of the profile's sessions, which reads the file again and
   applies it only at that digest; one it does not take leaves the session with the defaults alone.
-  A grant line is its identity's ceiling: the asks it names are granted, and every other ask the
-  defaults leave to consent is withheld, logged, never referred.
+  A grant line is its identity's ceiling: the asks it names are granted, with each ask one of them
+  covers (`namespace` covers `namespace:read`, `files`, `home`, `commands`, `temp`, `runtime`
+  and every `volume:<name>`), and every other ask the defaults leave to consent is withheld,
+  logged, never referred ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
+  § The rules).
 - Image policy bounds machine grants: its `machine-config` lines name the sections and the profile
   fields a provisioning statement may set, and `/system/config/sessiond/machine.grants`, in the
   image grants format, the most a machine grant may give an identity and entry

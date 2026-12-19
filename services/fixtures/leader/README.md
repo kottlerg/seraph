@@ -118,6 +118,10 @@ The `oom_policy` phase (`oom.rs`) opens a session whose leader runs a job that o
 asserts that the leader does not exit cleanly while oomd stops programs. The `namespace` phase
 asserts that `NS_READDIR` of `/system/tests/fixtures/programs` surfaces `leader` verbatim.
 
+The `logd_restart` phase (`logd_restart.rs`) opens an operator session before it kills logd and
+has the leader `log` a line to each logd instance, then asserts that each line reached that
+instance's history under the session's origin, with the leader's app identity.
+
 ---
 
 ## Relevant Design Documents

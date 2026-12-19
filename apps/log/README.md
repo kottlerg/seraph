@@ -11,6 +11,7 @@ finds as `/commands/log`; its crate is `log-cli`, since `shared/log` holds the p
 
 ```
 log [--level <level>] [--sender <name|name#n|0xbadge>] [-n <count>] [-f]
+log senders
 log sinks
 log sink <name> <key> <value>
 ```
@@ -25,6 +26,14 @@ log sink <name> <key> <value>
   A sender no slot matches is reported on stderr, and the history shown is empty.
 - `-n <count>` shows only the last `count` entries that pass the filters.
 - `-f` follows: after the history, `log` writes each entry logd retains, until it is killed.
+- `log senders` writes one line per slot logd keeps, live and retired, in slot serial order: its
+  label as a line shows it (`[name#n]`, `[profile:name#n]` for a session's sender), its badge in
+  hex, `live` or `retired`, and the app identity logd learned of procmgr for it
+  ([sinks.md](../../services/logd/docs/sinks.md) § Sender identity): the app's identifier, the
+  entry's name, the scope the sender's tree gave the app's root (`system`, `machine`, `owner`, or
+  `none`) and the root's label, last since it may hold spaces; `none` for a sender not created
+  from an app, `pending` while logd still asks procmgr, and `-` for one logd could not learn. A
+  slot logd drops between the reads shows `-`.
 - `log sinks` writes one line per device sink: its name, its state (`served`, `unserved`,
   `stalled`), its cursor, the entries it dropped, and its settings in the recipe's syntax.
 - `log sink <name> <key> <value>` sets one key of a sink's settings, any key of the recipe syntax
@@ -41,10 +50,10 @@ log sink <name> <key> <value>
 `bootstrap_cap("logd.control")`, the named capabilities its entry asks for, either absent
 ([sinks.md](../../services/logd/docs/sinks.md) § Authority to read and steer). `log_cli::authority`
 picks the one a command runs on: the query authority for showing and following, the control
-authority for `log sinks` and `log sink`. A command whose authority is absent writes
-`log: no logd.query authority` or `log: no logd.control authority` on stderr, or
-`log: no log authority` when both are, and exits `1`. A process whose launch grants neither named
-capability holds neither.
+authority for `log sinks` and `log sink`; `log senders` runs on the query authority. A command whose
+authority is absent writes `log: no logd.query authority` or `log: no logd.control authority` on
+stderr, or `log: no log authority` when both are, and exits `1`. A process whose launch grants
+neither named capability holds neither.
 
 ---
 
@@ -56,10 +65,13 @@ writes it, through `logd_codec::console`
 `logd_codec::record::render`. No colour is written and no field of `log`'s own: a sink's settings
 do not change what `log` writes. A line ends with `\n`.
 
-`log` names each entry's sender by its slot serial, as an external sink does: it reads
-`QUERY_SLOTS` at start, again for a serial it has not seen or whose name generation is below the
-entry's, and writes a serial logd no longer holds as the unnamed sender `[?]`
-([sinks.md](../../services/logd/docs/sinks.md) § External sinks). `-n` walks the history newest
+`log` names each entry's sender by its slot serial, as an external sink does: it reads `QUERY_SLOTS`
+at start, again for a serial it has not seen or whose name generation is below the entry's, and
+writes a serial logd no longer holds as the unnamed sender `[?]`
+([sinks.md](../../services/logd/docs/sinks.md) § External sinks). A slot of a session's origin
+carries the session's profile, which `log` reads with `QUERY_ORIGIN` once per session reference, so
+its lines show `[profile:name]` as serial's do, and `[?:name]` for an origin logd no longer keeps
+([sinks.md](../../services/logd/docs/sinks.md) § Session origin). `-n` walks the history newest
 first and stops once it holds the count; without `-n` the walk is oldest first. Without `-f`, `log`
 subscribes before it reads, so a logd that restarts during the read ends it with `logd restarted`
 rather than mixing the new instance's entries in; with no free subscription it says so on stderr and
@@ -101,7 +113,7 @@ apps/log/
 ├── README.md
 ├── src/
 │   ├── lib.rs            # Command line, sender selector, history walks, rendering,
-│   │                     # sink lines (host-tested)
+│   │                     # sender and sink lines (host-tested)
 │   └── main.rs           # The named capabilities, the IPC calls, the follow loop
 └── tester/
     ├── Cargo.toml        # Crate log-tester
@@ -117,14 +129,15 @@ The `log-tester` crate installs at `/system/tests/programs/log`, per the [per-pr
 protocol](../../docs/testing.md#per-program-tester-protocol). The tester's entry asks
 `logd.query` and `logd.control` ([apps/usertest/README.md](../usertest/README.md)
 § Named capabilities), which it finds by name (exit `4` if not). It registers the name
-`log-tester`, logs a warning and an informational line, and launches `/commands/log` in its job,
-which gets both authorities by its grant:
+`log-tester`, logs a warning, an informational line and a line of control characters, and
+launches `/commands/log` in its job, which gets both authorities by its grant:
 
 | Check | On failure |
 |---|---|
 | `logd.query` and `logd.control` are both found by name | Prints `[log-tester] FAIL …`; exits `4` |
-| `log --sender log-tester -n 5` exits `0` with at most five lines, among them both of the tester's in the console format | exits `10` or `11` |
+| `log --sender log-tester -n 5` exits `0` with at most five lines, among them both of the tester's in the console format, labelled `[usertest:log-tester]` | exits `10` or `11` |
 | `log --level warn --sender log-tester -n 5` shows the warning and not the informational line | exits `12` |
+| `log --sender log-tester -n 5` shows the control line with ESC, DEL, BEL and U+009B each as `\xNN` and no raw ESC | exits `13` |
 | `log sinks` lists `serial` with its `level` | exits `23` (`20`, `21`: `SINK_LIST` names no serial level) |
 | `log sink serial level <l>` exits `0` and `SINK_LIST` reports the level | exits `25` |
 | `log -f -n 1 --sender log-tester` shows a line, then the line the tester logs after it | exits `40` or `41` |
@@ -132,6 +145,7 @@ which gets both authorities by its grant:
 | A slot of that session is marked a service, the view service's | exits `53` |
 | The tester's own slot, `log-tester`, is a live slot of that session, not a service | exits `54` |
 | `QUERY_ORIGIN` of the session reads the server class, the profile `usertest`, and not ended | exits `56` (`55`: `QUERY_ORIGIN` refused or empty) |
+| `log senders` lists the tester's live slot, `[usertest:log-tester]`, with the app `test.seraph.usertest`, the entry `log` and the `system` scope, read again while it is `pending`, for up to 2 s | exits `60` |
 
 The level set is `warn`, or `error` when serial is at `warn`. The tester sets serial's level back
 to the one `SINK_LIST` reported before, with its own `SINK_SET`, before it judges either run, since
@@ -139,11 +153,11 @@ serial does not show the informational lines usertest forwards while it is above
 `SINK_SET` exits `22`. A failed spawn, read or wait panics through `expect`, and the panic's
 non-zero exit is the verdict. When every check passes it prints `[log-tester] PASS` and exits `0`.
 
-The last four checks read, on the tester's own `logd.query`, the origin of the session the tester
-runs in, the usertest session, which usertest, leading it as an app, holds no named capability to
-read: the session's lines carry its origin, and its view service's slot is told apart from its
-other processes' ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Session
-origin).
+The four checks before the last read, on the tester's own `logd.query`, the origin of the session
+the tester runs in, the usertest session, which usertest, leading it as an app, holds no named
+capability to read: the session's lines carry its origin, and its view service's slot is told apart
+from its other processes' ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) §
+Session origin).
 
 A command given one authority only is the host test
 `tests::each_command_runs_on_its_own_authority_by_name` of `log-cli`, and one given neither is
@@ -156,7 +170,7 @@ checked by the hello tester ([apps/hello/README.md](../hello/README.md) § Teste
 | Document | Content |
 |---|---|
 | [services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) | The console format, the sinks' settings, external sinks, the authorities |
-| [services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` |
+| [services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` |
 | [docs/testing.md](../../docs/testing.md) | Per-program tester protocol, `usertest` harness |
 
 ---

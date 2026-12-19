@@ -20,8 +20,9 @@
 //! serial sink a halt writes to), the output sinks' writer threads
 //! ([`Sink`]), the death EQ and its
 //! registration, the wait set, the owner thread (spawned behind its gate,
-//! `services/logd/docs/ipc-interface.md` § Owner thread), the handover
-//! pull, the opening of the sinks once init-logd stops writing the UART
+//! `services/logd/docs/ipc-interface.md` § Owner thread), the session
+//! thread and the identity asker ([`spawn_asker`]), the handover pull,
+//! the opening of the sinks once init-logd stops writing the UART
 //! ([`open_output`]), the kernel log reader's thread ([`read_kernel_log`]),
 //! then the gate's opening, which hands logd's state to the owner
 //! ([`Owner::open`]), and the control loop. logd's journal, its history, is

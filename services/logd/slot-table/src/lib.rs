@@ -2038,6 +2038,9 @@ mod tests
         };
         let stored = StoredIdentity::new(&recorded).unwrap();
         assert_eq!(stored.bytes.len(), STORED_IDENTITY_MAX_BYTES);
+        // The bytes each slot holds for its identity, which docs/limits.md
+        // states.
+        assert_eq!(core::mem::size_of::<SenderIdentity>(), 32);
         assert_eq!(stored.view(), recorded);
         let short = SlotIdentity::Recorded {
             flags: IDENTITY_RECORDED,

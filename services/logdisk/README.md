@@ -23,7 +23,10 @@ logdisk counts them, and the entries before its start that logd no longer holds,
 count as one drop line, `disk: <n> lines dropped`, before the next entry of this boot it writes
 ([sinks.md](../logd/docs/sinks.md) § Drops), so a `previous` entry never follows it directly. An
 entry below its level, or a `relayed` or `previous` one its settings do not show, is skipped,
-uncounted.
+uncounted. A line of a session's sender carries the session's profile in its label in both formats,
+`[profile:name]` and the rfc5424 APP-NAME, as logd's own sinks write it; logdisk reads the profile
+with `QUERY_ORIGIN` once per session reference, and writes `[?:name]` for an origin logd no longer
+keeps ([sinks.md](../logd/docs/sinks.md) § Session origin).
 
 A subscription refused `QUERY_STALE` or interrupted is made again after a 10 ms pause: before
 logd's handover, init-logd refuses it so ([handover-protocol.md](../logd/docs/handover-protocol.md)

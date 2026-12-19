@@ -592,6 +592,9 @@ mod tests
             ended.record(0x100 + i, 10 * i, 10 * i + 5, identity(b"org.example.app"));
         }
         assert_eq!(ended.len(), RECENT_IDENTITIES);
+        // The bytes each kept identity holds in the ring, beside its record's
+        // heap bytes, which docs/limits.md states.
+        assert_eq!(core::mem::size_of::<EndedIdentity>(), 112);
         for i in 0..extra
         {
             assert_eq!(named(ended.answer(0x100 + i, 10 * i)), None, "{i}");

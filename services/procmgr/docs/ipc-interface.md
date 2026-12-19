@@ -130,6 +130,7 @@ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Labe
 `LIST_JOBS` and § Label 53: `DESTROY_JOB`, labels 54–58 in § Label 54: `OPEN_INDEX`, § Label 55:
 `READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and § Label 58:
 `RELEASE_TREE_CREATOR`, label 59 in § Label 59: `QUERY_ROOT`, label 60 in § Label 60: `READ_INDEX`,
+label 61 in § Label 61: `QUERY_SENDER_IDENTITY`,
 label 45 in § Label 45: `NARROW`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33:
 `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in
 § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE`
@@ -655,11 +656,11 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (720 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+entry (776 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
 and 24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
 for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
-(§ Jobs), about 1.1 to 4.4 KiB with the growth of their containers, and
+(§ Jobs), about 1.2 to 4.5 KiB with the growth of their containers, and
 96 bytes for each thread it registers (Label 22). Every page of the child itself, at least 55, is
 charged to the child's node, so that state is at most 2.0% of what the child's node already pays,
 and it goes with the child
@@ -3243,6 +3244,49 @@ and the pin of the root that verified the index, and cap[0] the map-only Memory 
 | 18 | `SIGNATURE_REFUSED` | The kept index no longer splits into a body and a trailer, which a verified one always does |
 | 21 | `LIMIT` | As for `READ_VERIFIED` (§ Label 31) |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a data word, or not one cap |
+
+### Label 61: `QUERY_SENDER_IDENTITY`
+
+Read which app the process that held a badge at a given moment was created from. logd asks it of
+each sender slot it makes, the moment being the slot's creation, and shows the answer to the
+readers of its slots ([services/logd/docs/sinks.md](../../logd/docs/sinks.md) § Sender identity).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::QUERY_SENDER_IDENTITY` (61) |
+| caller's cap badge | A client badge (kind 0) carrying `DEATH_EQ_AUTHORITY`, which logd alone holds |
+| `data[0]` | The process badge asked about (`procmgr_labels::SenderIdentityRequest`) |
+| `data[1]` | The moment, in microseconds since boot |
+| caps | None |
+
+procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge carrying
+`DEATH_EQ_AUTHORITY` with exactly `SENDER_IDENTITY_WORDS` (2) data words and no cap, and refuses
+any other with `ipc::gate::REQUEST_REFUSED`. The right already shows its holder every process's
+badge and end (§ `REGISTER_DEATH_EQ`, § `QUERY_LIVE_PROCESSES`), and this answer names only the app
+a badge's process was created from, so it reaches no process and no capability.
+
+procmgr answers from the process whose life spans the moment: created at or before it and not
+ended by it. It looks first at the live process of the badge, then at the identities of the last
+`procmgr_labels::RECENT_IDENTITIES` (64) ended processes created from an app, which it keeps in a
+ring for this label (`process_table::EndedIdentities`), the oldest giving way to the next end. A
+process badge is drawn at random and may be drawn again once its process has ended, so the window,
+not the badge alone, names the process. procmgr stamps each process's creation when it inserts its
+entry and its end when the entry leaves the table, each in microseconds since boot. It answers under
+one hold of the table lock, reads no anchor set and allocates nothing.
+
+**Reply (success):** `procmgr_labels::IdentityAnswer` of `IDENTITY_OF_APP` for that process, laid
+out as for `QUERY_IDENTITY` (§ Label 40): one word, zero, for a process not created from an app, or
+the record with its root's scope and label. The scope and the label are those the process's tree
+gave the root when the process was created, which hold for its whole life, so a live and an ended
+process are answered alike.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_BADGE` | No process procmgr knows of held the badge at the moment: one created after it, one ended before it, or an ended one the ring no longer keeps |
+| 7 | `INVALID_ARGUMENT` | The answer does not encode, which a recorded identity always does |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: another badge kind, no `DEATH_EQ_AUTHORITY`, not two data words, or a cap |
 
 ### Label 32: `MAKE_PRIVATE`
 

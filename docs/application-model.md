@@ -402,7 +402,7 @@ Every launched entry holds, whatever it asks:
   view;
 - the universal floor every process receives
   ([abi/process-abi/README.md](../abi/process-abi/README.md)), with the wall clock as the named
-  capability `timed` in place of the service registry (#2154).
+  capability `timed` in place of the service registry.
 
 Nothing else: `/files`, `/settings/common`, `/commands`, `/temp`, `/runtime`, a volume and a
 space each come only by an ask. An entry's language runtime sets the compatibility variables from

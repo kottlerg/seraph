@@ -674,16 +674,13 @@ Implementation status: the session-creator capability is implemented, served the
 hidden-entry right and its view-installer right, and so is the view installer it mints ([procmgr IPC
 interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Label 49:
 `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`), and so are `CONFIGURE_TREE`'s rounds and commit
-with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), the
-private-image attribute (`CREATE_PRIVATE_IMAGE`), the session mark and the full pool status it
-withholds, and the anchor set, which procmgr builds on
-`TRUST_EXTEND` and sessiond asks for each session's tree whose profile's `trust` rule names the
-machine scope (§ Label 57: `TRUST_EXTEND`;
+with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), the private-image
+attribute (`CREATE_PRIVATE_IMAGE`), the session mark and the full pool status and service registry
+it withholds, and the anchor set, which procmgr builds on `TRUST_EXTEND` and sessiond asks for each
+session's tree whose profile's `trust` rule names the machine scope (§ Label 57: `TRUST_EXTEND`;
 [Session Supervision](session-supervision.md) § The machine scope). Design intent, not yet
-implemented: the session mark's withholding of the service registry by
-[#2154](https://github.com/kottlerg/seraph/issues/2154), the unsealed flag by
-[#2158](https://github.com/kottlerg/seraph/issues/2158) and the origin token by
-[#2161](https://github.com/kottlerg/seraph/issues/2161).
+implemented: the unsealed flag by [#2158](https://github.com/kottlerg/seraph/issues/2158) and the
+origin token by [#2161](https://github.com/kottlerg/seraph/issues/2161).
 
 A tree attribute is a value procmgr keeps for a process and gives every process that process
 creates, so it holds for a whole process tree; the job-root mark alone is the marked process's own

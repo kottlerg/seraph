@@ -285,7 +285,7 @@ harness-specific and MUST NOT include the bracketed summary substring.
 
 ## Per-program tester protocol
 
-An app under `apps/<name>/` MAY ship a tester. Its author opts in or skips; absence is the
+A crate under `apps/<name>/` MAY ship a tester. Its author opts in or skips; absence is the
 default. A test fixture under `services/fixtures/` ships none: svctest's phases drive the fixtures.
 
 ### Layout

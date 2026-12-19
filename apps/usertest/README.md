@@ -432,7 +432,7 @@ apps/usertest/
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```
 
-`usertest` ships no per-program testers itself. Each app under `apps/<name>/` may ship a
+`usertest` ships no per-program testers itself. Each crate under `apps/<name>/` may ship a
 tester at `apps/<name>/tester/`; the tester binary lands at `/system/tests/programs/<name>`, is
 packed as the hidden entry `<name>` of usertest's app, is named in the plan file's `TESTERS`
 (§ Testers), and is discovered at runtime under `/self/bundle/testers`, per [docs/testing.md §

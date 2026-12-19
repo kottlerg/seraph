@@ -3745,6 +3745,15 @@ fn create_child(
     // record (PROCESS_DIED, which returns every page already billed to the
     // child) and drops the slot, except after an argv/env copy window that
     // would not unmap, whose record `settle_failed_argv_env` withholds.
+    // A child outside every session tree may read the full pool status
+    // (`memmgr_labels::POOL_STATUS`); one in a session reads the coarse
+    // status alone. The creator's tree attributes never change once it is
+    // inserted, so the reservation below records the same tree.
+    sched.budget.pool_status = !ctx
+        .tables
+        .lock()
+        .table
+        .creates_in_session(sched.creator, sched.on);
     let registration = register_with_memmgr(ctx.memmgr_ep, &sched.budget, ipc_buf);
     let mms = process::MemmgrSendGuard::new(registration, ctx.memmgr_ep, ipc_buf);
     if mms.cap() == 0

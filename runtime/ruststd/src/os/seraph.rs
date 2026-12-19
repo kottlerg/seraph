@@ -1771,9 +1771,11 @@ pub fn object_slab_release(grant: ObjectGrant) {
 }
 
 /// memmgr's current free-pool size in bytes, or `None` if memmgr is
-/// unreachable. Thin wrapper over the `QUERY_POOL_STATUS` aggregate query;
-/// used by tests asserting that a churn loop holds a bounded memmgr-pool
-/// footprint.
+/// unreachable or refuses the query: memmgr serves the full pool status to a
+/// process outside every session tree alone
+/// (`ipc::memmgr_labels::POOL_STATUS`). Thin wrapper over the
+/// `QUERY_POOL_STATUS` aggregate query; used by tests asserting that a churn
+/// loop holds a bounded memmgr-pool footprint.
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub fn memmgr_pool_free_bytes() -> Option<u64> {
     pal_alloc::memmgr_query_free_bytes()
@@ -1802,10 +1804,10 @@ pub enum MemoryPressure {
 }
 
 /// memmgr's current memory-pressure level, or `None` if memmgr is
-/// unreachable.
+/// unreachable. Every process may read it (`QUERY_PRESSURE`).
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub fn memory_pressure() -> Option<MemoryPressure> {
-    match pal_alloc::memmgr_query_pressure()? {
+    match pal_alloc::memmgr_query_pressure()?.level {
         ipc::memmgr_labels::PRESSURE_NORMAL => Some(MemoryPressure::Normal),
         ipc::memmgr_labels::PRESSURE_LOW => Some(MemoryPressure::Low),
         ipc::memmgr_labels::PRESSURE_CRITICAL => Some(MemoryPressure::Critical),
@@ -1813,24 +1815,25 @@ pub fn memory_pressure() -> Option<MemoryPressure> {
     }
 }
 
-/// memmgr's draw room, read in one `QUERY_POOL_STATUS` reply
-/// ([`commit_draw_room`]; `services/memmgr/docs/memory-pool.md` § Commit,
-/// Overcommit).
+/// memmgr's draw room, read in one `QUERY_PRESSURE` reply, which every
+/// process may read and which carries no size ([`commit_draw_room`];
+/// `services/memmgr/docs/memory-pool.md` § Commit, Overcommit).
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitDrawRoom {
-    /// What a fault on a committed page of a process outside the system
-    /// reserve may take from the free pool now, in bytes (`data[16]`). A
-    /// fault memmgr declined as a commit overrun can be backed once it is
-    /// open, at a demand chunk's bytes or more, which write-out to swap
+    /// Whether the draw room is open: what a fault on a committed page of a
+    /// process outside the system reserve may take from the free pool now is
+    /// a demand chunk's bytes (`ipc::memmgr_labels::DEMAND_CHUNK_BYTES`) or
+    /// more, the most one committed draw takes. A fault memmgr declined as a
+    /// commit overrun can be backed once it is open, which write-out to swap
     /// brings about while the level stays `Critical`; memmgr signals its
     /// opening ([`COMMIT_DRAW_ROOM_BIT`]) and not its closing.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
-    pub bytes: u64,
+    pub open: bool,
     /// Whether memmgr evicts for a committed draw it found short since the
-    /// draw room last opened (`data[22]`), which opens the room again; it
-    /// stops at the opening, so a room another draw closed after it reads
-    /// short with this false.
+    /// draw room last opened, which opens the room again; it stops at the
+    /// opening, so a room another draw closed after it reads short with this
+    /// false.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub evicting: bool,
 }
@@ -1839,8 +1842,8 @@ pub struct CommitDrawRoom {
 /// ([`CommitDrawRoom`]), one snapshot. `None` if memmgr is unreachable.
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub fn commit_draw_room() -> Option<CommitDrawRoom> {
-    let (bytes, evicting) = pal_alloc::memmgr_query_draw_room()?;
-    Some(CommitDrawRoom { bytes, evicting })
+    let status = pal_alloc::memmgr_query_pressure()?;
+    Some(CommitDrawRoom { open: status.draw_open, evicting: status.draw_short })
 }
 
 /// The bit memmgr sends on [`memory_pressure_notification`] when the

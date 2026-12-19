@@ -1405,12 +1405,16 @@ reached memmgr. A failure leaves the process unregistered, and nothing else depe
 pressure):
 
 - `memory_pressure()` reads the level (`MemoryPressure::Normal`, `Low` or `Critical`) from
-  `QUERY_POOL_STATUS`.
-- `commit_draw_room()` reads memmgr's draw room, the free bytes a fault on a committed page may
-  take, and whether memmgr evicts for a committed draw found short since the room last opened, from
-  one `QUERY_POOL_STATUS` reply; the room is open at a demand chunk's bytes or more
+  `QUERY_PRESSURE`, which memmgr serves every process.
+- `commit_draw_room()` reads whether memmgr's draw room is open, room for a demand chunk's bytes
+  that a fault on a committed page may take, and whether memmgr evicts for a committed draw found
+  short since the room last opened, from one `QUERY_PRESSURE` reply, which carries no size
   ([services/memmgr/docs/memory-pool.md](../../services/memmgr/docs/memory-pool.md#commit) § Commit,
   Overcommit).
+- `memmgr_pool_free_bytes()` reads the free pool's bytes from `QUERY_POOL_STATUS`, which memmgr
+  serves only a process outside every session's tree; in a session it returns `None`
+  ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Badge
+  Discipline).
 - `memory_pressure_notification()` is the registered Notification, with every right, which memmgr
   sends `MEMORY_PRESSURE_BIT` on at each change of level, and `COMMIT_DRAW_ROOM_BIT` at each
   opening of the draw room, not at its closing; a server adds it to its wait set. Sends coalesce,

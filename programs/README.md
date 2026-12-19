@@ -14,7 +14,7 @@ fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtur
 | [`date/`](date/README.md) | Writes the wall clock in UTC |
 | [`echo/`](echo/README.md) | Writes its arguments |
 | [`fb-charset/`](fb-charset/README.md) | Framebuffer character-set demo program |
-| [`free/`](free/README.md) | Writes memmgr's view of the system's memory |
+| [`free/`](free/README.md) | Writes memmgr's memory-pressure level and draw-room state |
 | [`grep/`](grep/README.md) | Writes the lines of files that contain a fixed string |
 | [`head/`](head/README.md) | Writes the first lines of files |
 | [`hello/`](hello/README.md) | Hello-world program; std-only, no Seraph cap awareness |

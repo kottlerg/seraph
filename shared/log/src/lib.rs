@@ -763,8 +763,8 @@ pub const HELD_BYTES: usize = 4096;
 pub const SENDER_BYTES: usize = 4 * HELD_BYTES;
 
 /// Bytes of a queued message's header in a [`MessageQueue`]: its label, whose
-/// bits 16-31 give its payload's length, and the time it was emitted, in
-/// microseconds since boot.
+/// length field gives its payload's length (`ipc::stream_labels::length_of`),
+/// and the time it was emitted, in microseconds since boot.
 const QUEUE_HEADER: usize = 16;
 
 /// Bytes of the label in a [`QUEUE_HEADER`].

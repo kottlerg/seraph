@@ -134,8 +134,11 @@ pub const fn level_of(label: u64) -> u64
 
 /// The length field of a stream label for a payload of `len` bytes, already
 /// shifted, saturated at [`LENGTH_MASK`]: a length past the field reads as
-/// one larger than any payload, which a receiver refuses, never as a short
-/// one, and never reaches the level field.
+/// one larger than any payload a message carries, never as a short one, and
+/// never reaches the level field. A receiver takes at most the bytes the
+/// message carries of a [`STREAM_BYTES`] or [`STREAM_REGISTER_NAME`] and
+/// refuses a [`STREAM_RECORD`] longer than
+/// [`crate::log_record::RECORD_MAX_BYTES`].
 #[must_use]
 pub const fn length_bits(len: usize) -> u64
 {

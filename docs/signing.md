@@ -79,7 +79,8 @@ to create from an image no record verifies, is `CREATE_UNSEALED` (§ Code with n
 process of an entry whose seal carries `runs-unsealed`, below the leader of a session whose profile
 sets `unsealed = yes`, or an agent of one, holds it, and no profile the default image ships sets it.
 svctest's `procmgr_app_create` phase creates an agent, and is refused the create from svctest, from
-an entry without the attribute and from the leader, on both architectures.
+an entry without the attribute, from the leader and from the entry outside such a tree, on both
+architectures.
 `cargo xtask test signing` boots each refusal on both
 architectures: a tampered kernel, a tampered bundle entry, a validly signed driver added to the
 bundle under a name its index does not hold, a bundle entry validly signed over a body other than

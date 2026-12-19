@@ -950,6 +950,9 @@ impl Apps
 ///     every launch app is created again, twice over: more seals than
 ///     procmgr's seal cache holds, so the second pass verifies seals the
 ///     first evicted.
+/// 12. A session of the `job-leader-sealed` profile, whose tree its profile
+///     leaves unmarked, is opened, and the agents app's create is refused
+///     in it (`super::app_agents::unmarked_tree`).
 fn procmgr_app_create_phase(caps: &Caps)
 {
     let data = fixtures_set();
@@ -985,6 +988,7 @@ fn procmgr_app_create_phase(caps: &Caps)
     );
     host.close(PHASE);
     leader.close(PHASE);
+    super::app_agents::unmarked_tree(caps);
 }
 
 /// Step 2 of the phase.

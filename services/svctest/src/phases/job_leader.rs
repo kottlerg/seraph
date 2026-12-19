@@ -86,8 +86,15 @@ impl JobLeader
     /// within [`WAIT`].
     pub(super) fn open(caps: &Caps, phase: &str) -> Self
     {
+        Self::open_profile(caps, PROFILE, phase)
+    }
+
+    /// [`JobLeader::open`], a session of the profile `profile`, whose leader
+    /// is the job-leader profile's.
+    pub(super) fn open_profile(caps: &Caps, profile: &[u8], phase: &str) -> Self
+    {
         let operator = super::sessiond::operator(caps, phase);
-        let session = Session::open_profile(operator, PROFILE, phase);
+        let session = Session::open_profile(operator, profile, phase);
         let root = super::sessiond::view_root(operator, session.key, phase);
         let relay = connect(root, phase);
         Self {
@@ -166,12 +173,14 @@ impl Host
     /// passes (`phase`, for the messages).
     pub(super) fn start(leader: &JobLeader, phase: &str) -> Self
     {
-        Self::start_as(leader, IDENTITY_APP, IDENTITY_ENTRY, phase)
+        Self::start_as(leader.relay(), IDENTITY_APP, IDENTITY_ENTRY, phase)
     }
 
     /// [`Host::start`], the host the entry `entry` of the fixtures set's
-    /// app `identifier`, whose executable is program-modes.
-    pub(super) fn start_as(leader: &JobLeader, identifier: &str, entry: &str, phase: &str) -> Self
+    /// app `identifier`, whose executable is program-modes, created through
+    /// `at`: a leader's relay, or procmgr's endpoint for a host in svctest's
+    /// own tree, outside every session.
+    pub(super) fn start_as(at: u64, identifier: &str, entry: &str, phase: &str) -> Self
     {
         let data = fixtures_set();
         let set = Set::parse(data.bytes())
@@ -183,7 +192,7 @@ impl Host
         };
         let creator = Creator::granting();
         let reply = create_app_at(
-            leader.relay(),
+            at,
             &launch.app,
             &launch.target(),
             (0, None, Some(&creator)),

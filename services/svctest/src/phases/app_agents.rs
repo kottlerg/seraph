@@ -18,8 +18,10 @@
 //! (services/fixtures/program-modes/README.md § app). The same create is
 //! refused from a creator the rule does not admit: svctest, which has no
 //! identity in an unmarked tree, the identity app's host, whose entry does
-//! not carry `runs-unsealed`, and the job leader, a job root whose entry
-//! carries it; and on a launcher handle, by procmgr's request gate.
+//! not carry `runs-unsealed`, the job leader, a job root whose entry
+//! carries it; on a launcher handle, by procmgr's request gate; and from a
+//! host of the agents app in a session of the `job-leader-sealed` profile,
+//! whose tree its profile leaves unmarked (`unmarked_tree`).
 //! procmgr's table tests show the rule's other cases
 //! (`process_table::ProcessTable::agent_identity`).
 
@@ -29,12 +31,17 @@ use std::os::seraph::process::ArgvEnvCap;
 use std::os::seraph::{current_ipc_buf, startup_info};
 use svctest_fixtures::apps::{AGENT_APP, AGENT_ENTRY};
 
+use crate::bootstrap::Caps;
+
 use super::app_create::{Launch, Reply, created, expect_identity, expect_refused, run, send};
 use super::app_read::row;
 use super::job_leader::{Host, JobLeader};
 
 /// The phase's name, in its messages.
 const PHASE: &str = "procmgr_app_create";
+
+/// The profile of the job-leader session with its tree left unmarked.
+const SEALED_PROFILE: &[u8] = b"job-leader-sealed";
 
 /// The name of the file an agent is created from, in
 /// `/system/tests/fixtures/programs`.
@@ -69,7 +76,7 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
         identifier: AGENT_APP,
         entry: AGENT_ENTRY,
     };
-    let host = Host::start_as(leader, AGENT_APP, AGENT_ENTRY, PHASE);
+    let host = Host::start_as(leader.relay(), AGENT_APP, AGENT_ENTRY, PHASE);
     let reply = create_agent(host.relay(), None, &AGENT_ARGS);
     let handle = created(&reply, "the agent");
     expect_identity(
@@ -135,6 +142,23 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
         );
     }
     host.close(PHASE);
+}
+
+/// The same create refused in a tree no profile marked: a session of the
+/// `job-leader-sealed` profile, the job-leader session with `unsealed` left
+/// at its default, whose host of the agents app is refused `UNAUTHORIZED`.
+/// `caps` holds sessiond's operator SEND.
+pub(super) fn unmarked_tree(caps: &Caps)
+{
+    let leader = JobLeader::open_profile(caps, SEALED_PROFILE, PHASE);
+    let host = Host::start_as(leader.relay(), AGENT_APP, AGENT_ENTRY, PHASE);
+    expect_refused(
+        &create_agent(host.relay(), None, &[]),
+        procmgr_errors::UNAUTHORIZED,
+        "CREATE_UNSEALED from the agents app in a tree no profile marked unsealed",
+    );
+    host.close(PHASE);
+    leader.close(PHASE);
 }
 
 /// Send `CREATE_UNSEALED` of [`AGENT_FILE`], named [`AGENT_PATH`], through

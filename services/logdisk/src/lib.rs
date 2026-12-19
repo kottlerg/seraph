@@ -1189,6 +1189,7 @@ mod tests
             name: b"vfsd".to_vec(),
             instance: 2,
             generation: 1,
+            state: ipc::log_query::SLOT_LIVE,
             profile: None,
         };
         let line = |r: &Render, slot| {

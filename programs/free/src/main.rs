@@ -39,7 +39,7 @@ fn main()
                 Some(status) => status,
                 None =>
                 {
-                    report(TOOL, "memmgr", "QUERY_PRESSURE reply malformed");
+                    report(TOOL, "memmgr", &"QUERY_PRESSURE reply malformed");
                     std::process::exit(EXIT_FAILURE);
                 }
             }

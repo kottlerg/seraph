@@ -18,7 +18,7 @@ use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
 use super::check::{Fault, Fixtures, Volume, check, faults};
 use super::test_sets::{self, LEADER_SOURCE, PROGRAM_SOURCE};
 use super::{
-    AppSpec, EntrySpec, FileSpec, Layout, NoInterpreters, Packed, Row, Triple, app_directory,
+    AppSpec, EntrySpec, FileSpec, Layout, NoInterpreters, Packed, Row, Triple, app_directory, base,
     encode_set, pack, pack_image, seal,
 };
 use crate::arch::Arch;
@@ -398,6 +398,95 @@ fn a_sysroot_without_every_test_program_holds_no_test_set()
         );
         checked(&files, &dirs, Fixtures::All).unwrap();
     }
+}
+
+// Defect caught: a base app whose manifest does not decode, asks what the
+// manifest grammar does not take, or disagrees with its seal; an app left out
+// of the image set on a sysroot that installs its programs, or packed on one
+// that lacks one of them; or an app's command names not its entries'.
+#[test]
+fn the_base_apps_pack_into_the_image_set_and_pass_the_image_check()
+{
+    for app in base::BASE_APPS
+    {
+        for entry in app.entries
+        {
+            for ask in entry.asks.into_iter().flat_map(str::split_ascii_whitespace)
+            {
+                assert!(
+                    app_manifest::ask(ask.as_bytes()).is_ok(),
+                    "{}: {ask}",
+                    app.identifier
+                );
+            }
+        }
+    }
+    let dir = scratch("base-apps");
+    let signer = signer(&dir.join("keys"), Arch::Riscv64);
+    let sysroot = dir.join("sysroot");
+    let programs = sysroot.join(base::PROGRAMS);
+    fs::create_dir_all(&programs).unwrap();
+    for entry in base::BASE_APPS.iter().flat_map(|app| app.entries)
+    {
+        let body: Vec<u8> = b"\x7fELF "
+            .iter()
+            .copied()
+            .chain(entry.program.bytes())
+            .collect();
+        fs::write(programs.join(entry.program), body).unwrap();
+    }
+    // A build of some components alone installs no hello: its app is left
+    // out, the others packed.
+    fs::remove_file(programs.join("hello")).unwrap();
+    pack_image(&signer, &sysroot).unwrap();
+    let (files, dirs) = volume_of(&sysroot);
+    checked(&files, &dirs, Fixtures::None).unwrap();
+    let object = &files[&format!("/{}", super::IMAGE_SET)];
+    let set = Set::parse(crate::signing::body_of(object).unwrap()).unwrap();
+    let Contents::Inline(rows) = &set.contents
+    else
+    {
+        panic!("the image set lies inline");
+    };
+    let packed: Vec<(&[u8], Vec<&[u8]>)> = rows
+        .iter()
+        .map(|row| (row.identifier, row.commands.iter().collect()))
+        .collect();
+    let want: Vec<(&[u8], Vec<&[u8]>)> = base::BASE_APPS
+        .iter()
+        .filter(|app| app.identifier != "seraph.hello")
+        .map(|app| {
+            (
+                app.identifier.as_bytes(),
+                app.entries
+                    .iter()
+                    .map(|entry| entry.name.as_bytes())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(packed, want);
+    // A sysroot staged for svctest packs no base app: its image is a
+    // services-layer image, which holds no program.
+    let staged = sysroot.join(crate::sysroot::ImageHarness::Svctest.staged().unwrap());
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    fs::write(&staged, b"binary = /system/tests/svctest\n").unwrap();
+    pack_image(&signer, &sysroot).unwrap();
+    let (files, dirs) = volume_of(&sysroot);
+    checked(&files, &dirs, Fixtures::None).unwrap();
+    let set =
+        Set::parse(crate::signing::body_of(&files[&format!("/{}", super::IMAGE_SET)]).unwrap())
+            .unwrap();
+    assert!(
+        matches!(&set.contents, Contents::Inline(rows) if rows.is_empty()),
+        "a services-layer sysroot's image set holds a base app"
+    );
+    assert!(
+        !dirs
+            .iter()
+            .any(|dir| dir.starts_with(&format!("/{}/", super::IMAGE_STORE))),
+        "a services-layer sysroot's image store holds a base app"
+    );
 }
 
 /// The image check of `files` and `dirs` as an image holding every set.

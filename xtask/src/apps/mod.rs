@@ -913,17 +913,29 @@ pub fn write_set(signer: &Signer, sysroot: &Path, install: &str, set: &EncodedSe
 /// of ([`base::specs`]), each sealed and signed by `signer` under its
 /// identifier, and the set `/system/config/apps.set` of their rows under
 /// `signer`'s root, with the [`APP_SET_SEQUENCE`]; returns whether the set
-/// changed.
+/// changed. A sysroot that stages a services-layer harness
+/// (`crate::svctest_stage::services_layer`) gets no base app: the base apps
+/// are programs, and a services-layer image holds no file of the programs
+/// layer (`crate::layers::Image::Services`), though the store and the set
+/// lie in the services layer's rows.
 ///
 /// # Errors
 ///
-/// Those of [`base::specs`], [`pack`], [`write_store`], [`encode_set`] and
-/// [`write_set`].
+/// Those of `crate::svctest_stage::services_layer`, [`base::specs`],
+/// [`pack`], [`write_store`], [`encode_set`] and [`write_set`].
 pub fn pack_image(signer: &Signer, sysroot: &Path) -> Result<bool>
 {
     let pin = signer.root_pin()?;
     let mut packed = Vec::new();
-    for spec in base::specs(sysroot)?
+    let specs = if crate::svctest_stage::services_layer(sysroot)?
+    {
+        Vec::new()
+    }
+    else
+    {
+        base::specs(sysroot)?
+    };
+    for spec in specs
     {
         let app = pack(&spec, Layout::Fit, &NoInterpreters, &|body| {
             sign_seal(signer, body, &spec.identifier)

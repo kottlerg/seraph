@@ -6,7 +6,7 @@
 //! Terminal interactive test (#111, #291). Launches QEMU (headless) with a QMP
 //! control socket and the debug port, with the GDB stub staged on the
 //! virtio-input driver. Waits for the guest `terminal` to print its READY
-//! marker on the serial log, then runs three rounds in one boot:
+//! marker on the serial log, then runs four rounds in one boot:
 //!
 //! 1. **Keyboard round** — inject a known key sequence through the virtio-input
 //!    driver over QMP, assert the terminal's local echo and the child's relayed
@@ -15,7 +15,12 @@
 //!    the guest UART receive path (QEMU's `-serial stdio` is bidirectional, so
 //!    host stdin reaches the guest serial RX), assert the same echo + child
 //!    round-trip. This proves the serial-input source (#291).
-//! 3. **Input restart round** — the host kills the virtio-input driver
+//! 3. **App round** — on the serial receive path, one line at a time, the
+//!    shell launches `hello`, a base app's command, through the session's
+//!    view service, refuses `absent`, which `/commands` does not hold, and
+//!    lists the commands with their apps' identities (`commands`); each line's
+//!    output is asserted before the next is written.
+//! 4. **Input restart round** — the host kills the virtio-input driver
 //!    through the GDB stub (`debug_stub::kill_held`), devmgr restarts it at the
 //!    class's next ordinal, and the terminal must log that it holds the new
 //!    instance; on a cleared transcript the keyboard sequence is injected again,
@@ -29,7 +34,8 @@
 //!
 //! The verdict is computed here, not emitted by the guest: the terminal cannot
 //! know the expected sequence, so the host scans the post-READY serial
-//! transcript. The child is `programs/shell` (#112); the injected `help`
+//! transcript. The child is the shell, the entry `shell` of the base app
+//! `seraph.shell` that leads the console session; the injected `help`
 //! exercises a built-in whose output and the shell's `$ ` prompt are asserted
 //! on serial.
 //!
@@ -119,6 +125,16 @@ const PROMPT: &str = "$ ";
 /// line discipline erases the `x` before sending and translates CR→LF.
 const SERIAL_INPUT: &[u8] = b"helpx\x7f\r";
 
+/// The app round's turns: each line written to the guest UART and the serial
+/// output that shows the shell ran it. `hello` is the command of the base
+/// app `seraph.hello`, which prints its greeting; `absent` names no command;
+/// `commands` lists `hello` with its app's identity, under the image's root.
+const APP_TURNS: &[(&[u8], &str)] = &[
+    (b"hello\r", "hello from seraph userspace"),
+    (b"absent\r", "shell: command not found: absent"),
+    (b"commands\r", "hello: seraph.hello hello, system root"),
+];
+
 /// The virtio-input driver's process name, which the GDB stub is staged on:
 /// its install path, which devmgr creates it with as its `argv[0]`.
 const INPUT_DRIVER: &str = "/system/services/drivers/virtio-input";
@@ -135,7 +151,7 @@ const FIRST_ANSWER_TIMEOUT: Duration = Duration::from_mins(2);
 /// Budget for any later answer of the stub.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Overall wall-clock budget for boot, the three rounds, and the restart.
+/// Overall wall-clock budget for boot, the four rounds, and the restart.
 const TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Where the test stands.
@@ -146,6 +162,9 @@ enum Round
     Boot,
     Keyboard,
     SerialRx,
+    /// The turn of [`APP_TURNS`] at the index is written; waiting for its
+    /// output.
+    Apps(usize),
     /// The input driver is killed; waiting for the terminal to hold the
     /// restarted one.
     Killed,
@@ -164,6 +183,7 @@ impl Round
             Self::Boot => "boot (READY marker never seen)",
             Self::Keyboard => "keyboard round",
             Self::SerialRx => "serial round",
+            Self::Apps(_) => "app round",
             Self::Killed => "input restart (the terminal never held the restarted driver)",
             Self::Restarted => "input restart round",
             Self::Passed => "none",
@@ -298,7 +318,10 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
     let _ = reader.join();
 
     driven?;
-    step("terminal interactive test: PASS (keyboard + serial input, input driver restart)");
+    step(
+        "terminal interactive test: PASS (keyboard + serial input, app launches, input driver \
+         restart)",
+    );
     Ok(())
 }
 
@@ -339,6 +362,17 @@ impl Test<'_>
         let saw_child = self.transcript.contains(CHILD_LINE);
         let saw_prompt = self.saw_prompt();
         let saw_echo = is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
+        if let Round::Apps(turn) = self.round
+        {
+            let (input, want) = APP_TURNS.get(turn).copied().unwrap_or((b"", ""));
+            bail!(
+                "terminal interactive test: incomplete within {}s (failed at {}: wrote {:?}, \
+                 never saw {want:?})",
+                TIMEOUT.as_secs(),
+                self.round.name(),
+                String::from_utf8_lossy(input)
+            );
+        }
         bail!(
             "terminal interactive test: incomplete within {}s (failed at {}; \
              prompt={saw_prompt}, child output={saw_child}, local echo={saw_echo})",
@@ -414,8 +448,17 @@ impl Test<'_>
                     .and_then(|()| self.qemu_stdin.flush())
                     .context("serial RX injection failed")?;
             }
-            Round::SerialRx if round_done =>
+            Round::SerialRx if round_done => self.app_turn(0)?,
+            Round::Apps(turn)
+                if APP_TURNS
+                    .get(turn)
+                    .is_some_and(|&(_, want)| self.transcript.contains(want)) =>
             {
+                if turn.saturating_add(1) < APP_TURNS.len()
+                {
+                    self.app_turn(turn.saturating_add(1))?;
+                    return Ok(());
+                }
                 let stub = self
                     .stub
                     .as_mut()
@@ -445,12 +488,27 @@ impl Test<'_>
             Round::Boot
             | Round::Keyboard
             | Round::SerialRx
+            | Round::Apps(_)
             | Round::Killed
             | Round::Restarted
             | Round::Passed =>
             {}
         }
         Ok(())
+    }
+
+    /// Start the app round's turn `turn` of [`APP_TURNS`] on a cleared
+    /// transcript: write its line to the guest UART.
+    fn app_turn(&mut self, turn: usize) -> Result<()>
+    {
+        let (input, _) = APP_TURNS
+            .get(turn)
+            .context("the app round has no such turn")?;
+        self.next(Round::Apps(turn));
+        self.qemu_stdin
+            .write_all(input)
+            .and_then(|()| self.qemu_stdin.flush())
+            .context("serial RX injection failed")
     }
 
     /// Whether the current round has seen the shell's prompt: in its

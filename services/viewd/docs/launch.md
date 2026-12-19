@@ -181,11 +181,17 @@ Each ask a launch weighs is under one of three rules (`viewd_compose::rules`): g
 or withheld, in that order of strictness. The defaults grant `designated`, `commands`, `temp`,
 `runtime` and `pty`, and leave every other ask to consent
 ([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
-declarations). A line of the session's image grants for the launched app's identifier and entry,
-under the root pin that verified the file, is that identity's ceiling: the asks it names are
-granted, and every other ask the defaults leave to consent is withheld. The view service logs each
-ask of the entry's manifest so withheld, and never refers one: a named path only a withheld ask
-covers is refused `NOT_ASKED`.
+declarations). The launched app's identity has a grant when a line of the session's image grants
+names its identifier and entry under the root pin that verified the file, or a line of the
+session's machine grants names them and the grants ceiling's line of the scope the session's tree
+gives the app's root admits them (a system or a machine root; never an owner root). Its grant is
+the asks of its image line joined with those of its machine line that the ceiling's line names
+too, and it is that identity's ceiling: the asks it names are granted, and every other ask the
+defaults leave to consent is withheld. The view service logs each ask of the entry's manifest so
+withheld, and never refers one: a named path only a withheld ask covers is refused `NOT_ASKED`. It
+logs each ask of the entry's machine line beyond the ceiling's line too, which is not granted. The
+view service keeps the scope procmgr gave each root while it composed the view (`QUERY_ROOT`), by
+which a launch finds its app's.
 
 A launch takes, ask by ask, the stricter of the child's rules and the rules its launcher's launch
 view keeps, so no child turns a refusal of an identity on its job's creation path into consent. Each
@@ -201,6 +207,18 @@ role, takes it only when its body has that digest and it decodes, under the root
 either outcome; a session whose grants are not taken applies the defaults alone, which grants
 nothing the defaults do not.
 
+The machine grants are those of the session's profile in the machine's provisioning statement,
+under image policy's grants ceiling
+([sessiond Configuration Formats](../../sessiond/docs/configuration.md#machine-grants) § Machine
+grants): `INIT` names the profile and the SHA-512 of the ceiling's body sessiond accepted
+(`VIEW_MACHINE_GRANTS`), only beside the statement's verified-index handle. The view service reads
+`grants/<profile>.grants` through the handle (procmgr's `READ_MEMBER`) and
+`/system/config/sessiond/machine.grants` through procmgr's verified read in the configuration
+role, takes them only when the ceiling's body has that digest and both decode, and logs either
+outcome and each machine line the ceiling bounds in neither scope; a statement that holds no file
+for the profile grants nothing, and a session whose machine grants are not taken applies its image
+grants alone.
+
 ### Named capabilities
 
 A named capability is a capability of a service under a `<service>.<name>` name, as svcmgr's
@@ -211,19 +229,19 @@ declarations). The session's view holds those sessiond hands it before `INIT` (`
 `seeds` names ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)).
 The table is complete once `INIT` is answered, and no launch sees it before that.
 
-A launch grants the child a copy of each named capability its entry asks for that the launch's
-rules grant (§ The rules) and the session's view holds (`viewd_compose::named`), at every right the
-view's original carries, in the child's granted table, where `std::os::seraph::bootstrap_cap`
-finds it by name. A named capability is no part of the namespace, so neither the job's ceiling nor
-the launcher's view bounds it, and `LAUNCH_ASKS` does not speak of it; the image grant of the
-launched identity is its authority, and the fold of the rules along the job's creation path keeps a
-nested launch from granting one its launcher's identity is not granted. The defaults leave every
-named capability to consent, so a launch grants one only under a line of the session's image
-grants that names it. An ask the rules leave to consent or withhold, and one the view does not
-hold, is left out and logged with the child's identifier, entry and name: neither refused nor
-referred, since a referral names paths and volumes alone. A launch grants `GRANTED_PER_LAUNCH`
-(15) at most, the child's granted table less the job badge's entry; each ask past them is left out
-the same way.
+A launch grants the child a copy of each named capability its entry asks for that the launch's rules
+grant (§ The rules) and the session's view holds (`viewd_compose::named`), at every right the view's
+original carries, in the child's granted table, where `std::os::seraph::bootstrap_cap` finds it by
+name. A named capability is no part of the namespace, so neither the job's ceiling nor the
+launcher's view bounds it, and `LAUNCH_ASKS` does not speak of it; the grant of the launched
+identity is its authority, and the fold of the rules along the job's creation path keeps a nested
+launch from granting one its launcher's identity is not granted. The defaults leave every named
+capability to consent, so a launch grants one only under a grant that names it: a line of the
+session's image grants, or of its machine grants within the ceiling. An ask the rules leave to
+consent or withhold, and one the view does not hold, is left out and logged with the child's
+identifier, entry and name: neither refused nor referred, since a referral names paths and volumes
+alone. A launch grants `GRANTED_PER_LAUNCH` (15) at most, the child's granted table less the job
+badge's entry; each ask past them is left out the same way.
 
 ---
 

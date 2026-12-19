@@ -121,8 +121,8 @@ shell holds no capabilities but those its session gives its leader.
   by the shell as text against its cwd; there are no symlinks to follow, and a
   resolved path is validated only when used (`cd` validates the target exists;
   a command reports the namespace error of an operand otherwise).
-- **No consent.** A launch referred to the leader is refused; an app needs an image grant for
-  every ask the rules leave to consent.
+- **No consent.** A launch referred to the leader is refused; an app needs a grant, of the image or
+  of the machine, for every ask the rules leave to consent.
 - **stdin-handoff race.** A line typed in the instant between an external
   child's last read and its exit may be delivered to the child rather than the
   shell. A kernel tty would avoid this via atomic foreground-group switching;

@@ -186,6 +186,12 @@ pub struct Loaded
     pub texts: Texts,
     /// The machine profiles of the statement sessiond applied, set once.
     pub statement: OnceLock<Machine>,
+    /// The SHA-512 of image policy's grants ceiling, when it decoded and
+    /// image policy admits a statement whose sections name its grants: each
+    /// session given the statement has its view service read the
+    /// statement's grants of its profile and take the ceiling at this
+    /// digest (`viewd_labels::VIEW_MACHINE_GRANTS`).
+    pub ceiling: Option<[u8; 64]>,
 }
 
 /// The texts a statement's machine profiles are judged beside, each kept as
@@ -305,7 +311,16 @@ pub fn load(held: u8) -> Loaded
         loaded.texts = keep_texts(&loaded.records, policy_data.as_ref(), &files);
     }
     read_grants(&mut loaded);
-    read_machine_grants();
+    let ceiling = read_machine_grants();
+    // A statement's grants reach a session only when image policy admits a
+    // statement whose sections name them, and under a ceiling that decoded.
+    if policy
+        .machine
+        .as_ref()
+        .is_some_and(|machine| machine.admits_section("grants"))
+    {
+        loaded.ceiling = ceiling;
+    }
     loaded
 }
 
@@ -699,31 +714,37 @@ fn read_grants(loaded: &mut Loaded)
 }
 
 /// Read and decode image policy's grants ceiling, [`MACHINE_GRANTS_PATH`],
-/// through procmgr's verified read alone, as image policy is read: a file
-/// that does not decode is refused, logged. An image with no such file has
-/// an empty ceiling, under which a machine grant gives no ask. The machine
-/// statement's grants, which the ceiling bounds, are applied by #2156.
-fn read_machine_grants()
+/// through procmgr's verified read alone, as image policy is read: the
+/// SHA-512 of the body that decoded, which each session's view service
+/// takes the ceiling at (`crate::view`). A file that does not decode is
+/// refused, logged. An image with no such file has an empty ceiling, under
+/// which a machine grant gives no ask: `None` for each.
+fn read_machine_grants() -> Option<[u8; 64]>
 {
     match read(MACHINE_GRANTS_PATH)
     {
-        Ok(data) =>
+        Ok(data) => match grants::decode_ceiling(data.bytes())
         {
-            if let Err(e) = grants::decode(b"machine", data.bytes())
+            Ok(_) => Some(*data.body_digest()),
+            Err(e) =>
             {
                 std::os::seraph::log!(
                     warn: "{MACHINE_GRANTS_PATH} refused at line {}, no machine grant gives an ask: {:?}",
                     e.line,
                     e.kind
                 );
+                None
             }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) =>
+        {
+            std::os::seraph::log!(
+                warn: "{MACHINE_GRANTS_PATH} not read, no machine grant gives an ask: {:?}",
+                e.kind()
+            );
+            None
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound =>
-        {}
-        Err(e) => std::os::seraph::log!(
-            warn: "{MACHINE_GRANTS_PATH} not read, no machine grant gives an ask: {:?}",
-            e.kind()
-        ),
     }
 }
 

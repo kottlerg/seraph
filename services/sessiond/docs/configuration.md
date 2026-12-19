@@ -187,12 +187,24 @@ counts. It refuses a profile that a `recovery.<id>` line names and that uses own
 `interface.<id>` line: the interface opens it only in another profile's place.
 
 Image policy's grants ceiling is `/system/config/sessiond/machine.grants`
-(`sessiond_config::MACHINE_GRANTS_PATH`), one file in the format of § Image grants: the most a
-machine grant may give each app and entry. sessiond reads it as it reads image policy, through
-procmgr's verified read alone, and refuses, and logs, one that does not decode; an image with no
-such file has an empty ceiling, so a machine grant gives no ask. The sections and the profile fields
-bound a provisioning statement's machine profiles (§ Machine profiles); applying the grants ceiling
-to a statement's machine grants is design intent (#2156).
+(`sessiond_config::MACHINE_GRANTS_PATH`), one file in the format of § Image grants with a second
+key beside `grant`: the most a machine grant may give each app and entry in each trust scope
+([docs/signing.md](../../../docs/signing.md#scopes) § Scopes).
+
+| Key | Value | Meaning |
+|---|---|---|
+| `grant` | as an image grant's | the asks a machine grant may give the entry `<entry>` of the app `<identifier>` of a system root |
+| `machine-grant` | as an image grant's | the asks a machine grant may give the entry `<entry>` of the app `<identifier>` of a machine root |
+
+The lines are strictly ascending by identifier, then by entry, then by scope, a `grant` line before
+a `machine-grant` line, so each app, entry and scope is bounded once (`grants::decode_ceiling`);
+an image grants file or a statement's machine grants that holds a `machine-grant` line is refused at
+that line, as for any key it does not take. No line bounds an owner root's apps: no machine grant
+reaches them. sessiond reads the ceiling as it reads image policy, through procmgr's verified read
+alone, and refuses, and logs, one that does not decode; an image with no such file has an empty
+ceiling, so a machine grant gives no ask. The sections and the profile fields bound a provisioning
+statement's machine profiles (§ Machine profiles), and the ceiling its machine grants (§ Machine
+grants).
 
 ### Image grants
 
@@ -225,6 +237,30 @@ not take. For each profile it took one of, sessiond keeps the SHA-512 of the bod
 the directory's index, and passes the profile's name and that digest to the view service of each of
 the profile's sessions (`INIT`'s `VIEW_GRANTS`), which reads the file again and applies it only at
 that digest ([viewd Launch](../../viewd/docs/launch.md#the-grant) § The grant).
+
+### Machine grants
+
+A provisioning statement's machine grants are files `grants/<profile>.grants` of the statement
+(`sessiond_config::STATEMENT_GRANTS_DIR`), one per profile, its name the profile's, in the format
+of § Image grants: the asks the machine grants the apps in that profile's sessions, within the
+grants ceiling (§ Image policy). Image policy's `machine-config.sections` must name `grants`, or
+no machine grant applies. sessiond decodes no machine grant: when image policy names the section
+and its grants ceiling decoded, sessiond passes the SHA-512 of the ceiling's body to the view
+service of each session whose `trust` names the machine scope, since only those open the
+statement (`INIT`'s `VIEW_MACHINE_GRANTS`, beside the statement's verified-index handle). The view
+service reads its profile's file through that handle, decodes it with the image grants decoder,
+reads the ceiling and takes it only at that digest. A statement that holds no file for the profile
+grants nothing in its sessions; one that does not read or decode, or a ceiling at another digest,
+is logged, and the session's launches apply its image grants alone.
+
+A machine line names an app by its identifier and no root. It applies to the app of that identifier
+in the session only where the ceiling's line of the scope the session's tree gives the app's root
+admits it: a `grant` line for a system root, a `machine-grant` line for a machine root, none for
+an owner root. Its grant is the asks it names that the ceiling's line names too, joined with the
+entry's image grant, if any ([viewd Launch](../../viewd/docs/launch.md#the-grant) § The grant). The
+view service logs each machine line the ceiling bounds in neither scope when it takes the grants,
+and at a launch each ask of the launched entry's machine line beyond the ceiling's line of its
+root's scope ([docs/application-model.md](../../../docs/application-model.md#grants) § Grants).
 
 ### Machine profiles
 

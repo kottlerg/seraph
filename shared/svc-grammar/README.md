@@ -39,7 +39,7 @@ parser, which keeps its own error type over this one.
 | [`services/devmgr/firmware`](../../services/devmgr/README.md) | The platform description tables (`firmware::platform::parse_table`) |
 | [`shared/app-manifest`](../app-manifest/README.md) | An app's manifest (`app_manifest::Manifest::decode`) |
 | [`shared/boot-policy`](../boot-policy/README.md) | The boot-time policy, `/system/config/boot/policy.conf` (`boot_policy::parse`) |
-| [`services/sessiond/config`](../../services/sessiond/README.md) | The image profiles (`/system/config/profiles/<name>.profile`), image policy (`/system/config/sessiond/policy.conf`), the image grants (`/system/config/grants/<profile>.grants`) and image policy's grants ceiling (`/system/config/sessiond/machine.grants`) (`sessiond_config::profile::decode`, `policy::decode`, `grants::decode`) |
+| [`services/sessiond/config`](../../services/sessiond/README.md) | The image profiles (`/system/config/profiles/<name>.profile`), image policy (`/system/config/sessiond/policy.conf`), the image grants (`/system/config/grants/<profile>.grants`) and image policy's grants ceiling (`/system/config/sessiond/machine.grants`), and a provisioning statement's machine grants (`grants/<profile>.grants`), which the view service decodes (`sessiond_config::profile::decode`, `policy::decode`, `grants::decode`, `grants::decode_ceiling`) |
 
 ---
 

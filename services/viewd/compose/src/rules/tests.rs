@@ -212,8 +212,29 @@ fn grants_are_taken_only_from_the_accepted_body_that_decodes()
     ));
     let taken = SessionGrants::take(b"usertest", GRANTS, (&ACCEPTED, &ACCEPTED), &IMAGE).ok();
     assert!(taken.is_some());
-    let untaken = rules_of(None, &IMAGE, b"org.example.app", b"main");
+    let untaken = session(None, None).rules(&IMAGE, b"org.example.app", b"main");
     assert_eq!(untaken, Rules::defaults());
+}
+
+/// The rules of a session of the image grants `image` and the machine grants
+/// `machine`, whose tree gives [`IMAGE`] the system scope, [`MACHINE`] the
+/// machine scope and [`OWNER`] the owner scope, as its composition asked.
+fn session(image: Option<SessionGrants>, machine: Option<MachineGrants>) -> SessionRules
+{
+    let mut roots = Roots::new();
+    for (pin, scope) in [
+        (IMAGE, RootScope::System),
+        (MACHINE, RootScope::Machine),
+        (OWNER, RootScope::Owner),
+    ]
+    {
+        assert!(roots.trusts(&pin, |_| Some(scope)));
+    }
+    SessionRules {
+        image,
+        machine,
+        roots,
+    }
 }
 
 // Defect caught: a grant read for another root's app of the same identifier,
@@ -223,18 +244,146 @@ fn grants_are_taken_only_from_the_accepted_body_that_decodes()
 fn a_grant_reaches_only_its_entry_under_the_pin_that_verified_it()
 {
     let taken = SessionGrants::take(b"usertest", GRANTS, (&ACCEPTED, &ACCEPTED), &IMAGE).unwrap();
-    let grants = Some(&taken);
-    let main = rules_of(grants, &IMAGE, b"org.example.app", b"main");
+    let rules = session(Some(taken), None);
+    let main = rules.rules(&IMAGE, b"org.example.app", b"main");
     assert_eq!(main.rule(&Ask::Files), Rule::Granted);
     assert_eq!(main.rule(&Ask::Home), Rule::Withheld);
     for (pin, identifier, entry) in [
         (&OTHER_ROOT, &b"org.example.app"[..], &b"main"[..]),
+        (&MACHINE, b"org.example.app", b"main"),
         (&IMAGE, b"org.example.app", b"other"),
         (&IMAGE, b"org.example.other", b"main"),
     ]
     {
-        assert_eq!(rules_of(grants, pin, identifier, entry), Rules::defaults());
+        assert_eq!(rules.rules(pin, identifier, entry), Rules::defaults());
     }
+}
+
+/// A grants ceiling: `org.example.app main` bounded to `files` and
+/// `volume:media` in the system scope and to `pty` in the machine scope, and
+/// `org.example.tool main` to `home` in the machine scope alone.
+const CEILING: &[u8] = b"grant = org.example.app main files volume:media
+    machine-grant = org.example.app main pty
+    machine-grant = org.example.tool main home
+";
+
+/// The test profile's machine grants: `org.example.app main` asks
+/// `files`, `home` and `pty`, `org.example.tool main` `home`, and
+/// `org.example.free main`, which no ceiling line bounds, `files`.
+const MACHINE_GRANTS: &[u8] = b"grant = org.example.app main files home pty
+    grant = org.example.free main files
+    grant = org.example.tool main home
+";
+
+/// A machine root's pin.
+const MACHINE: Pin = [5; 64];
+
+/// An owner root's pin.
+const OWNER: Pin = [6; 64];
+
+/// The machine grants of the test profile, taken under [`CEILING`].
+fn machine_grants() -> MachineGrants
+{
+    MachineGrants::take(b"usertest", MACHINE_GRANTS, CEILING, (&ACCEPTED, &ACCEPTED)).unwrap()
+}
+
+// Defect caught: machine grants taken under a ceiling other than the one
+// sessiond accepted, or one that does not decode, or grants that do not
+// decode, or a ceiling's `machine-grant` key taken in a grants file.
+#[test]
+fn machine_grants_are_taken_only_under_the_accepted_ceiling()
+{
+    let other: Digest = [4; 64];
+    let take = |body: &[u8], ceiling: &[u8], read: &Digest| {
+        MachineGrants::take(b"usertest", body, ceiling, (read, &ACCEPTED))
+    };
+    assert_eq!(take(MACHINE_GRANTS, CEILING, &other), Err(NotTaken::Digest));
+    assert!(matches!(
+        take(
+            MACHINE_GRANTS,
+            b"grant = org.example.app
+",
+            &ACCEPTED
+        ),
+        Err(NotTaken::Ceiling(_))
+    ));
+    assert!(matches!(
+        take(CEILING, CEILING, &ACCEPTED),
+        Err(NotTaken::Decode(_))
+    ));
+    assert_eq!(
+        take(MACHINE_GRANTS, CEILING, &ACCEPTED),
+        Ok(machine_grants())
+    );
+}
+
+// Defect caught: a machine grant applied beyond the ceiling's line for its
+// root's scope, to an owner's root, under the other scope's line, or with no
+// ceiling line at all; or an ask beyond the ceiling not reported, so a
+// provisioner's app sealed under an image app's identifier on a machine root
+// takes what the image designer bounded to the image's root.
+#[test]
+fn a_machine_grant_reaches_an_app_only_within_its_roots_scope_line()
+{
+    let rules = session(None, Some(machine_grants()));
+    let app = |pin| rules.rules(pin, b"org.example.app", b"main");
+    // The system scope's line admits files of the three asks.
+    let system = app(&IMAGE);
+    assert_eq!(system.rule(&Ask::Files), Rule::Granted);
+    assert_eq!(system.rule(&Ask::Home), Rule::Withheld);
+    assert_eq!(system.rule(&Ask::Volume(b"media")), Rule::Withheld);
+    // The machine scope's line admits pty alone.
+    let machine = app(&MACHINE);
+    assert_eq!(machine.rule(&Ask::Files), Rule::Withheld);
+    assert_eq!(machine.rule(&Ask::Home), Rule::Withheld);
+    assert_eq!(machine.rule(&Ask::Pty), Rule::Granted);
+    // No machine grant reaches an owner's root or a root the view did not
+    // compose; one no ceiling line bounds in the root's scope applies not.
+    assert_eq!(app(&OWNER), Rules::defaults());
+    assert_eq!(app(&OTHER_ROOT), Rules::defaults());
+    assert_eq!(
+        rules.rules(&IMAGE, b"org.example.tool", b"main"),
+        Rules::defaults()
+    );
+    assert_eq!(
+        rules
+            .rules(&MACHINE, b"org.example.tool", b"main")
+            .rule(&Ask::Home),
+        Rule::Granted
+    );
+    let beyond = |pin, identifier: &[u8]| -> Vec<String> {
+        rules
+            .beyond_ceiling(pin, identifier, b"main")
+            .map(|ask| alloc::format!("{}", AskText(&ask)))
+            .collect()
+    };
+    assert_eq!(beyond(&IMAGE, b"org.example.app"), ["home", "pty"]);
+    assert_eq!(beyond(&MACHINE, b"org.example.app"), ["files", "home"]);
+    assert_eq!(beyond(&IMAGE, b"org.example.tool"), ["home"]);
+    assert_eq!(beyond(&MACHINE, b"org.example.tool"), [] as [String; 0]);
+    assert_eq!(beyond(&OWNER, b"org.example.app"), [] as [String; 0]);
+    let unbounded: Vec<_> = rules.machine.as_ref().unwrap().unbounded().collect();
+    assert_eq!(unbounded, [("org.example.free", "main")]);
+}
+
+// Defect caught: an entry's image line and machine line not joined, so a
+// machine grant takes away what the image grants or the image grants hide the
+// machine grant's asks.
+#[test]
+fn an_entrys_grant_is_its_image_line_and_its_machine_line_within_the_ceiling()
+{
+    let image = SessionGrants::take(b"usertest", GRANTS, (&ACCEPTED, &ACCEPTED), &IMAGE).unwrap();
+    let both = session(Some(image), Some(machine_grants()));
+    let main = both.rules(&IMAGE, b"org.example.app", b"main");
+    assert_eq!(main.rule(&Ask::Files), Rule::Granted);
+    assert_eq!(main.rule(&Ask::Volume(b"media")), Rule::Granted);
+    assert_eq!(main.rule(&Ask::Home), Rule::Withheld);
+    // Under the machine root the image line applies not, the machine line
+    // within the machine scope's line does.
+    let machine = both.rules(&MACHINE, b"org.example.app", b"main");
+    assert_eq!(machine.rule(&Ask::Pty), Rule::Granted);
+    assert_eq!(machine.rule(&Ask::Files), Rule::Withheld);
+    assert_eq!(machine.rule(&Ask::Volume(b"media")), Rule::Withheld);
 }
 
 // Defect caught: a grants path built from a profile name that leaves the
@@ -247,9 +396,14 @@ fn a_grants_path_takes_a_label_and_an_ask_reads_as_written()
         grants_path(b"usertest").as_deref(),
         Some("/system/config/grants/usertest.grants")
     );
+    assert_eq!(
+        machine_grants_member(b"usertest").as_deref(),
+        Some("grants/usertest.grants")
+    );
     for name in [&b""[..], b"../x", b"a/b", b"Upper", b"a\0"]
     {
         assert_eq!(grants_path(name), None);
+        assert_eq!(machine_grants_member(name), None);
     }
     let text = |ask| alloc::format!("{}", AskText(&ask));
     assert_eq!(text(Ask::NamespaceRead), "namespace:read");

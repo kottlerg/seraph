@@ -69,14 +69,14 @@ only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its profile
   names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default image holds
-  two profiles: `console`, which image policy binds to the console and whose leader is the shell by
-  path, and `recovery`, the console's recovery console, led by the shell too, with `persist = none`
-  (§ Session end). The terminal opens a session of it through its `sessiond.console` seed, and
-  sessiond creates the leader on its session-creator capability, or on the tree creator it mints for
-  a session with the machine scope (§ The machine scope), contained and charged to the session's
-  jobs node. The leader's root is its session's view (below). The terminal holds no
-  process handle and no namespace; svcmgr supervises it (`restart = on_failure`), and when the
-  leader ends it opens a new session
+  two profiles: `console`, which image policy binds to the console and whose leader is the entry
+  `shell` of the base app `seraph.shell`, under the image set, and `recovery`, the console's
+  recovery console, led by the same entry, with `persist = none` (§ Session end). The terminal opens
+  a session of it through its `sessiond.console` seed, and sessiond creates the leader on its
+  session-creator capability, or on the tree creator it mints for a session with the machine scope
+  (§ The machine scope), contained and charged to the session's jobs node. The leader's root is its
+  session's view (below). The terminal holds no process handle and no namespace; svcmgr supervises
+  it (`restart = on_failure`), and when the leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
 - Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, and
   a program leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on

@@ -198,7 +198,13 @@ service executes as built, since procmgr verified it.
   `ALREADY_INIT`; an `INIT` names the session's image grants by the profile's name and the
   SHA-512 of the body sessiond accepted (`VIEW_GRANTS`), which is all the view service takes from
   sessiond of them: it reads the file through procmgr's verified read, takes it only at that digest,
-  and decodes it itself, so a wrong name or digest leaves the session with the defaults alone; a
+  and decodes it itself, so a wrong name or digest leaves the session with its machine grants within
+  the ceiling, when it took them, and otherwise with the defaults alone; an
+  `INIT` names the statement's machine grants of the profile by the same name and the SHA-512 of
+  image policy's grants ceiling sessiond accepted (`VIEW_MACHINE_GRANTS`, only beside the machine
+  set's handle): the view service reads the grants through that handle and the ceiling through
+  procmgr's verified read, takes the ceiling only at that digest, and decodes both itself, so a
+  wrong name, digest or ceiling leaves the session with its image grants alone; a
   `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on the view
   service's installer, so no request holds the request endpoint's thread on a server its caller
   chose, and a launch view's calls through a forwarded entry and walks are admitted by job and in
@@ -1114,8 +1120,13 @@ servers of a session's endpoints execute as built.
   [#2141](https://github.com/kottlerg/seraph/issues/2141),
   [#2144](https://github.com/kottlerg/seraph/issues/2144)).
 - Grants are ceilings: a manifest requests and never grants. The view service grants an ask only
-  under the default rules or an image grant of the session's profile, whose line is its identity's
-  ceiling, an ask beyond it withheld and logged; it refers an ask beyond the launching job's
+  under the default rules, an image grant of the session's profile, or a machine grant of it within
+  image policy's grants ceiling, whose joined line is its identity's ceiling, an ask beyond it
+  withheld and logged. A machine grant names an app by identifier, which does not say which root
+  seals it: it reaches an app only where the ceiling's line of the scope the session's tree gives
+  the app's root admits it, never an owner root's app, so a provisioner that seals its own app under
+  an image app's identifier on a machine root gains nothing the image designer bounded to the
+  system scope; it refers an ask beyond the launching job's
   ceiling, and one the rules leave to consent, to the leader, under the stricter rule of every
   identity on the job's creation path, so no child turns a refusal of its job's own app into
   consent ([application-model.md](application-model.md) § Grants;
@@ -1162,15 +1173,16 @@ servers of a session's endpoints execute as built.
   text's bytes and the accessors are left to `app-manifest`.
 - `sessiond-config` (`xtask/fuzz/targets/src/bin/sessiond-config.rs`) drives
   `sessiond_config::property::sessiond_config_holds` over an input read as an image profile, image
-  policy and image grants, from the seeds in `services/sessiond/config/fuzz/sessiond-config/seeds/`:
-  each decoder against the property's own reading of its grammar, each step of its decoder, each
-  value read as each field's, each `endpoints` and `uses` entry, its rights and its list, image
-  policy's admission of clients and of provisioning statements (`machine-config` and its two
-  counts), and `check_profile` and `shutdown_grace_ms` on a profile and a policy both taken. The
-  crate's `proofs` modules prove the decoders' steps by induction: each value reader on its short
-  values and its one step, each profile, policy and grants line from any state on each outcome of
-  its value, an ask after any ask, the leader's words, the `endpoints` and `uses` entries, rights
-  and lists on their short values, and the profile's end check.
+  policy, image grants and image policy's grants ceiling, from the seeds in
+  `services/sessiond/config/fuzz/sessiond-config/seeds/`: each decoder against the property's own
+  reading of its grammar, each step of its decoder, each value read as each field's, each
+  `endpoints` and `uses` entry, its rights and its list, image policy's admission of clients and of
+  provisioning statements (`machine-config` and its two counts), and `check_profile` and
+  `shutdown_grace_ms` on a profile and a policy both taken. The crate's `proofs` modules prove the
+  decoders' steps by induction: each value reader on its short values and its one step, each
+  profile, policy and grants line from any state on each outcome of its value, an ask after any ask,
+  the leader's words, the `endpoints` and `uses` entries, rights and lists on their short values,
+  and the profile's end check.
 - `sessiond-records` (`xtask/fuzz/targets/src/bin/sessiond-records.rs`) drives
   `sessiond_config::property::sessiond_records_holds` over an input read as a profile file and as a
   header and a record of the configuration reader's output, from the seeds in
@@ -1283,7 +1295,9 @@ configuration role ([signing.md](signing.md)).
   property also drives the sequence record (`sessiond_owners::sequence`) on the input and on each
   of its 32-byte chunks, from the seeds `sequence-record` and `sequence-version-2`, and the
   `every_sequence_record_is_judged_by_its_fields` harness proves its decoder over every record.
-- The profile, image-policy and image-grants decoders (`services/sessiond/config`) have the
+- The profile, image-policy and grants decoders (`services/sessiond/config`), the grants decoder
+  reading image grants, a provisioning statement's machine grants, which the view service decodes,
+  and image policy's grants ceiling, have the
   `sessiond-config` fuzz target and their crate's proof harnesses; the configuration reader's
   records have the `sessiond-records` target above.
 

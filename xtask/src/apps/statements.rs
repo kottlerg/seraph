@@ -60,8 +60,23 @@ fn profile_file(profile: &str) -> String
     format!("{}/{profile}.profile", fixture::PROFILES_DIR)
 }
 
-/// The names of the test statement's files in its index: [`CONFIG_FILES`]
-/// and each machine profile's.
+/// The name in the statement's index of the machine grants file of the
+/// machine profile `profile`.
+fn grants_file(profile: &str) -> String
+{
+    format!(
+        "{}/{profile}{}",
+        fixture::GRANTS_DIR,
+        sessiond_config::GRANTS_SUFFIX
+    )
+}
+
+/// The test statement's machine grants, each with its profile and body
+/// (`fixture::GRANTS_DIR`).
+const MACHINE_GRANTS: [(&str, &str); 1] = [(fixture::OWNED_PROFILE, fixture::OWNED_GRANTS)];
+
+/// The names of the test statement's files in its index: [`CONFIG_FILES`],
+/// each machine profile's and each machine grants file's.
 fn config_files() -> Vec<String>
 {
     CONFIG_FILES
@@ -71,6 +86,11 @@ fn config_files() -> Vec<String>
             MACHINE_PROFILES
                 .iter()
                 .map(|(profile, _)| profile_file(profile)),
+        )
+        .chain(
+            MACHINE_GRANTS
+                .iter()
+                .map(|(profile, _)| grants_file(profile)),
         )
         .collect()
 }
@@ -187,6 +207,11 @@ pub fn write_statements(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<b
         MACHINE_PROFILES
             .iter()
             .map(|(profile, text)| (profile_file(profile), text.as_bytes().to_vec())),
+    );
+    files.extend(
+        MACHINE_GRANTS
+            .iter()
+            .map(|(profile, text)| (grants_file(profile), text.as_bytes().to_vec())),
     );
     let statement = Statement {
         files,

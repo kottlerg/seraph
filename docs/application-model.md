@@ -43,7 +43,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | Every program of a session an app (§ Principles) | #2151 |
-| Machine grants from a provisioning statement (§ Grants) | #2156 |
 | Server sessions (§ Server preset) | #2157 |
 | Unsealed agents and the runner entry (§ Unsealed agents) | #2158 |
 | Consent on the attention screen (§ Grants) | #2166 (v0.3.0) |
@@ -487,22 +486,37 @@ ceiling.
   ([sessiond Configuration Formats](../services/sessiond/docs/configuration.md#image-grants)
   § Image grants). sessiond takes a profile's file under the directory's signed index and passes
   its digest to the view service of each of the profile's sessions, which reads the file again and
-  applies it only at that digest; one it does not take leaves the session with the defaults alone.
+  applies it only at that digest; one it does not take leaves the session with its machine grants
+  within the ceiling, when it took them, and otherwise with the defaults alone.
   A grant line is its identity's ceiling: the asks it names are granted, with each ask one of them
   covers (`namespace` covers `namespace:read`, `files`, `home`, `commands`, `temp`, `runtime`
   and every `volume:<name>`), and every other ask the defaults leave to consent is withheld,
   logged, never referred ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
   § The rules).
 - Image policy bounds machine grants: its `machine-config` lines name the sections and the profile
-  fields a provisioning statement may set, and `/system/config/sessiond/machine.grants`, in the
-  image grants format, the most a machine grant may give an identity and entry
+  fields a provisioning statement may set, and its grants ceiling,
+  `/system/config/sessiond/machine.grants`, the most a machine grant may give an identifier and
+  entry in each trust scope: a `grant` line bounds the apps of the system scope's roots, a
+  `machine-grant` line those of the machine scope's
   ([sessiond Configuration Formats](../services/sessiond/docs/configuration.md#image-policy)
   § Image policy). sessiond decodes them and logs a refusal. The sections and profile fields bound
-  the machine profiles a statement sets; applying the grants ceiling to machine grants
-  is #2156's.
+  the machine profiles a statement sets, and the ceiling its machine grants.
 - Machine grants are kept in the machine's configuration under `/data/machine/config/`: from a
-  provisioning statement (design intent, #2156), and from on-box administration on the attention
-  screen (#2173, v0.5.0).
+  provisioning statement, a file `grants/<profile>.grants` in the image grants format under the
+  statement's index, when image policy's `machine-config.sections` names `grants`; and from
+  on-box administration on the attention screen (#2173, v0.5.0). sessiond passes the digest of the
+  ceiling it took to the view service of each session whose `trust` names the machine scope, the
+  sessions that open the statement; the view service reads its profile's machine grants through the
+  statement's verified-index handle, as it reads the machine set, decodes them with the image
+  grants decoder, and takes the ceiling only at that digest. A machine line names an app by
+  identifier: it applies to an app only where the ceiling's line of the scope the session's tree
+  gives the app's root admits it, never to an owner root's app, and each of its asks beyond that
+  line is logged and not granted. An identifier does not say which root seals it, since an anchor
+  carries no prefix ([Signing](signing.md) § Certificate Format): this closes a provisioner's
+  sealing its own app under an image app's identifier on a machine root and composing it in a
+  session that lacks the image's app, where a machine grant meant for the image's app would
+  otherwise reach it. An entry's grant is its image line, under the root that verified the image
+  grants, joined with its machine line within the ceiling.
 - Owner grants are kept in usermgr's account record, approved on the attention screen while the
   owner is logged in, and apply to the account's sessions (#2170, v0.5.0).
 - A consent given on the attention screen (#2166, v0.3.0) answers the one ask it was shown for.
@@ -510,7 +524,7 @@ ceiling.
   approvals are batched and remembered is #683's (v0.9.0).
 
 **A session with no person** runs its leader with profile ∩ (image grants ∪ (machine grants ∩
-image policy's ceiling)) for the leader's verified identity.
+image policy's ceiling for the scope of its root)) for the leader's verified identity.
 
 **Referral.** In a session with a person, an ask a rule or a grant grants is granted within the
 launching job's ceiling, and referred to the leader beyond it; an ask the rules leave to consent is

@@ -43,7 +43,7 @@ fn an_untrusted_roots_rows_take_no_part()
     {
         let trusted = roots.trusts(&pin, |pin| {
             asked.push(*pin);
-            *pin == B
+            (*pin == B).then_some(RootScope::Machine)
         });
         if trusted
         {
@@ -58,6 +58,11 @@ fn an_untrusted_roots_rows_take_no_part()
     let view = c.finish();
     assert_eq!(ids(&view), [&b"org.example.app"[..]]);
     assert_eq!(view.apps()[0].pin, B);
+    // The scopes are kept for the rules: an untrusted root and one never
+    // asked about have none.
+    assert_eq!(roots.scope(&B), Some(RootScope::Machine));
+    assert_eq!(roots.scope(&A), None);
+    assert_eq!(roots.scope(&[0xC0; 64]), None);
     assert_eq!(
         view.notices(),
         [

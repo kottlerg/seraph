@@ -20,8 +20,8 @@
 use ipc::{IpcMessage, sessiond_labels as sl};
 use sessiond_owners::OwnerId;
 use svctest_fixtures::statements::{
-    CEILING_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, IMAGE_NAMED_PROFILE, OLDER, OLDER_SEQUENCE,
-    OWNED_OWNER, OWNED_PROFILE, SEQUENCE, WRONG_ROLE,
+    CEILING_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, GRANTS_DIR, IMAGE_NAMED_PROFILE, OLDER,
+    OLDER_SEQUENCE, OWNED_OWNER, OWNED_PROFILE, SEQUENCE, UNBOUNDED_GRANT, WRONG_ROLE,
 };
 
 use super::session_trust::{STATEMENT_FILES, Swapped, logged};
@@ -60,7 +60,10 @@ pub fn phases() -> &'static [Phase]
 ///    profile's name; and `machine-damaged`, which no record of the owner
 ///    registry names while a damaged record may be its own.
 /// 5. A session of `machine-owned` starts, and its owner root is the
-///    directory of the owner the registry records for it.
+///    directory of the owner the registry records for it. Its view service
+///    takes the statement's machine grants of the profile under image
+///    policy's grants ceiling, and logs the one line the ceiling bounds in
+///    neither scope.
 /// 6. With the older statement in place of the test statement, sessiond
 ///    refuses it `REFUSED_SEQUENCE`: its `sequence` is below the one
 ///    step 4 recorded.
@@ -131,6 +134,19 @@ fn machine_config_phase(caps: &Caps)
         );
     }
     owned_session(operator);
+    let grants = format!("machine grants {GRANTS_DIR}/{OWNED_PROFILE}.grants");
+    logged(
+        PHASE,
+        query,
+        &format!("{grants} taken"),
+        "the machine-owned session",
+    );
+    logged(
+        PHASE,
+        query,
+        &format!("{grants}: {UNBOUNDED_GRANT} beyond the ceiling in every scope"),
+        "the machine-owned session",
+    );
     {
         let _older = Swapped::from(PHASE, OLDER, &STATEMENT_FILES);
         let sequence = refused(

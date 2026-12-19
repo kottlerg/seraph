@@ -12,7 +12,7 @@
 //! and procmgr refuses a launch of them in any case.
 
 use ipc::viewd_errors;
-use ipc::viewd_labels::{ImageGrants, MachineSet};
+use ipc::viewd_labels::{Grants, MachineSet};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::listing::{Contents, Listing};
 use objsig::app::set::{Row, Set};
@@ -21,24 +21,27 @@ use std::os::seraph::{
     VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap, startup_info,
 };
 use viewd_compose::rules::{self, SessionGrants};
-use viewd_compose::{Composer, Notice, Roots, View};
+use viewd_compose::{Composer, Notice, RootScope, Roots, View};
 
 /// The composition of a session's sets, with each set's install path and
-/// store directory, by the set's index, and the machine set's sequence the
-/// view accepted (`crate::machine::read`; 0 with no machine set).
+/// store directory, by the set's index, the machine set's sequence the
+/// view accepted (`crate::machine::read`; 0 with no machine set), and the
+/// roots it asked about, with their scopes.
 pub(crate) struct Composed
 {
     pub(crate) view: View,
     pub(crate) paths: Vec<Vec<u8>>,
     pub(crate) stores: Vec<Vec<u8>>,
     pub(crate) sequence: u64,
+    pub(crate) roots: Roots,
 }
 
-/// Whether this view service's tree trusts the root `pin` pins: procmgr's
-/// `QUERY_ROOT` gives it a scope (services/procmgr/docs/ipc-interface.md
-/// § Label 59: `QUERY_ROOT`). A call that fails, or an answer that does not
-/// read, is logged and taken as no scope, so the row is refused.
-fn trusted(pin: &Pin) -> bool
+/// The scope this view service's tree gives the root `pin` pins, as
+/// procmgr's `QUERY_ROOT` answers it (services/procmgr/docs/ipc-interface.md
+/// § Label 59: `QUERY_ROOT`); `None` when it trusts the root in no scope. A
+/// call that fails, or an answer that does not read, is logged and taken as no
+/// scope, so the row is refused.
+fn trusted(pin: &Pin) -> Option<RootScope>
 {
     let request = procmgr_labels::QueryRootRequest { pin: *pin };
     let msg = IpcMessage::builder(procmgr_labels::QUERY_ROOT)
@@ -52,10 +55,18 @@ fn trusted(pin: &Pin) -> bool
             .then(|| procmgr_labels::RootScope::decode(&reply, 0).map(|root| root.scope))
             .flatten()
     });
-    scope.unwrap_or_else(|| {
-        std::os::seraph::log!(error: "procmgr did not answer the scope of a root");
-        0
-    }) != 0
+    match scope
+    {
+        Some(procmgr_labels::TRUST_SCOPE_SYSTEM) => Some(RootScope::System),
+        Some(procmgr_labels::TRUST_SCOPE_MACHINE) => Some(RootScope::Machine),
+        Some(procmgr_labels::TRUST_SCOPE_OWNER) => Some(RootScope::Owner),
+        Some(_) => None,
+        None =>
+        {
+            std::os::seraph::log!(error: "procmgr did not answer the scope of a root");
+            None
+        }
+    }
 }
 
 /// Take `row` of set `set` into `composer` when the session's tree trusts
@@ -78,14 +89,16 @@ pub(crate) fn take(composer: &mut Composer, roots: &mut Roots, set: usize, row: 
     }
 }
 
-/// The session's image grants `grants` names: its profile's grants file,
-/// read through procmgr's verified read in the configuration role, as a set
-/// is, and taken only when its body is the one sessiond accepted under the
-/// grants directory's signed index (`SessionGrants::take`), with the root
-/// that verified it. `None`, logged, when the file cannot be read or is not
-/// taken: the session's launches then apply the defaults alone.
-pub(crate) fn read_grants(grants: &ImageGrants<'_>) -> Option<SessionGrants>
+/// The session's image grants `grants` names, with [`ipc::viewd_labels::VIEW_GRANTS`]:
+/// its profile's grants file, read through procmgr's verified read in the
+/// configuration role, as a set is, and taken only when its body is the one
+/// sessiond accepted under the grants directory's signed index
+/// (`SessionGrants::take`), with the root that verified it. `None` for
+/// grants that name none, and, logged, when the file cannot be read or is
+/// not taken: the session's launches then apply the rest of its grants.
+pub(crate) fn read_grants(grants: &Grants<'_>) -> Option<SessionGrants>
 {
+    let accepted = grants.image?;
     let Some(path) = rules::grants_path(grants.profile)
     else
     {
@@ -93,7 +106,7 @@ pub(crate) fn read_grants(grants: &ImageGrants<'_>) -> Option<SessionGrants>
         return None;
     };
     let refused = |what: &dyn core::fmt::Display| {
-        std::os::seraph::log!(error: "image grants {path} not taken, the defaults apply: {what}");
+        std::os::seraph::log!(error: "image grants {path} not taken, none of its lines applies: {what}");
     };
     let (cap, size) = namespace_lookup_file(root_dir_cap(), &path)
         .map_err(|e| refused(&e))
@@ -104,7 +117,7 @@ pub(crate) fn read_grants(grants: &ImageGrants<'_>) -> Option<SessionGrants>
     SessionGrants::take(
         grants.profile,
         data.bytes(),
-        (data.body_digest(), grants.digest),
+        (data.body_digest(), accepted),
         data.root_pin(),
     )
     .inspect(|_| std::os::seraph::log!("image grants {path} taken"))
@@ -199,6 +212,7 @@ pub(crate) fn compose<'p>(
         paths: held,
         stores,
         sequence,
+        roots,
     })
 }
 

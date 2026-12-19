@@ -50,17 +50,24 @@ pub const PROFILE_SUFFIX: &str = ".profile";
 pub const POLICY_PATH: &str = "/system/config/sessiond/policy.conf";
 
 /// The install path of image policy's grants ceiling: the asks a machine
-/// grant may give each identity and entry, in the image grants' format
-/// (`grants`); one file, read alone, with no index. With no file a machine
-/// grant gives no ask.
+/// grant may give each identifier and entry in each scope, in the grants
+/// format with `machine-grant` lines beside `grant` lines
+/// (`grants::decode_ceiling`); one file, read alone, with no index. With no
+/// file a machine grant gives no ask.
 pub const MACHINE_GRANTS_PATH: &str = "/system/config/sessiond/machine.grants";
 
 /// The directory of the image grants, under its signed index: one file per
 /// profile, its name the profile's then [`GRANTS_SUFFIX`].
 pub const GRANTS_DIR: &str = "/system/config/grants";
 
-/// The suffix of an image grants file's name, after its profile's name.
+/// The suffix of a grants file's name, after its profile's name: of the
+/// image's and of the provisioning statement's.
 pub const GRANTS_SUFFIX: &str = ".grants";
+
+/// The directory of a provisioning statement's machine grants, among its
+/// members: one file per profile, its name the profile's then
+/// [`GRANTS_SUFFIX`], under the statement's index.
+pub const STATEMENT_GRANTS_DIR: &str = "grants";
 
 /// The longest file, in bytes: one verified read
 /// (`procmgr_labels::READ_VERIFIED_MAX`), through which sessiond reads each

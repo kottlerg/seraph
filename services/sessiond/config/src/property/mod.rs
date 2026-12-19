@@ -43,8 +43,9 @@ const NAMES: [&str; 5] = ["console", "test", "base", "p", "Console"];
 
 /// Check the decoders' contract on `input`: its first byte picks the profile
 /// name ([`NAMES`]); the rest, split at its NUL bytes, is read as that
-/// profile, as image policy and as that profile's image grants, the first,
-/// second and third parts (the whole rest for a part the rest lacks); each
+/// profile, as image policy and as that profile's image grants and as image
+/// policy's grants ceiling, the first, second and third parts (the whole rest
+/// for a part the rest lacks); each
 /// line of the rest is read by every value reader; and a profile and a policy
 /// both taken are judged together.
 ///
@@ -74,7 +75,12 @@ pub fn sessiond_config_holds(input: &[u8])
             );
         }
     }
-    grants_holds(name.as_bytes(), grants_bytes);
+    grants_holds(grants::Kind::Grants, name.as_bytes(), grants_bytes);
+    grants_holds(
+        grants::Kind::Ceiling,
+        grants::CEILING_NAME.as_bytes(),
+        grants_bytes,
+    );
     let taken = profile_holds(name.as_bytes(), profile_bytes);
     let decoded = policy_holds(policy_bytes);
     if let (Some(profile), Some(policy)) = (taken, decoded)
@@ -2145,19 +2151,30 @@ fn admits_holds(policy: &Policy<'_>, text: &str)
     }
 }
 
-/// How the line `key = value` of image grants reads by the formats
-/// document's § Image grants: the refusal of a key other than `grant`; of a
-/// value whose first word is no identifier, whose second is no entry, that
-/// has no word after them, or a word after them `app_manifest::ask` does
-/// not take (each a value refusal); and of asks not strictly ascending, in
-/// word order. Else the identifier and the entry.
-fn grant_line_reading<'a>(key: &str, value: &'a str) -> Result<(&'a [u8], &'a [u8]), ErrorKind>
+/// How the line `key = value` of a file of `kind` reads by the formats
+/// document's § Image grants and § Image policy: the refusal of a key other
+/// than `grant`, and in the ceiling `machine-grant`; of a value whose first
+/// word is no identifier, whose second is no entry, that has no word after
+/// them, or a word after them `app_manifest::ask` does not take (each a
+/// value refusal of the line's key); and of asks not strictly ascending, in
+/// word order. Else the identifier, the entry and the scope: the machine
+/// scope for `machine-grant`, the system scope for `grant`.
+fn grant_line_reading<'a>(
+    kind: grants::Kind,
+    key: &str,
+    value: &'a str,
+) -> Result<(&'a [u8], &'a [u8], grants::Scope), ErrorKind>
 {
-    let bad = ErrorKind::Value("grant");
-    if key != "grant"
+    let (scope, name) = match key
     {
-        return Err(ErrorKind::UnknownKey);
-    }
+        "grant" => (grants::Scope::System, "grant"),
+        "machine-grant" if kind == grants::Kind::Ceiling =>
+        {
+            (grants::Scope::Machine, "machine-grant")
+        }
+        _ => return Err(ErrorKind::UnknownKey),
+    };
+    let bad = ErrorKind::Value(name);
     let mut all = words(value);
     let identifier = all
         .next()
@@ -2180,11 +2197,11 @@ fn grant_line_reading<'a>(key: &str, value: &'a str) -> Result<(&'a [u8], &'a [u
         }
         last = Some(word);
     }
-    last.map(|_| (identifier, entry)).ok_or(bad)
+    last.map(|_| (identifier, entry, scope)).ok_or(bad)
 }
 
-/// [`grants::ask_step`] judges the ask `token` after `last` as
-/// [`grant_line_reading`] judges a word after the one before it.
+/// [`grants::ask_step`] judges the ask `token` of a `grant` line after
+/// `last` as [`grant_line_reading`] judges a word after the one before it.
 pub(crate) fn ask_step_holds(last: Option<&str>, token: &str)
 {
     let read = if app_manifest::ask(token.as_bytes()).is_err()
@@ -2199,22 +2216,27 @@ pub(crate) fn ask_step_holds(last: Option<&str>, token: &str)
     {
         Ok(())
     };
-    assert_eq!(grants::ask_step(last, token), read, "an ask misjudged");
+    assert_eq!(
+        grants::ask_step(grants::GRANT_KEY, last, token),
+        read,
+        "an ask misjudged"
+    );
 }
 
-/// [`grants::line`] reads `key = value` as [`grant_line_reading`] does: the
-/// same refusal, or the same identifier and entry with the asks of the
-/// words after them, in order.
-pub(crate) fn grant_line_holds(key: &str, value: &str)
+/// [`grants::line`] reads `key = value` in a file of `kind` as
+/// [`grant_line_reading`] does: the same refusal, or the same identifier,
+/// entry and scope with the asks of the words after them, in order.
+pub(crate) fn grant_line_holds(kind: grants::Kind, key: &str, value: &str)
 {
-    let got = grants::line(key, value);
-    let read = grant_line_reading(key, value);
+    let got = grants::line(kind, key, value);
+    let read = grant_line_reading(kind, key, value);
     let same = match (got, read)
     {
-        (Ok(grant), Ok((identifier, entry))) =>
+        (Ok(grant), Ok((identifier, entry, scope))) =>
         {
             grant.identifier.as_bytes() == identifier
                 && grant.entry.as_bytes() == entry
+                && grant.scope == scope
                 && grant.asks().eq(words(value)
                     .skip(2)
                     .filter_map(|word| app_manifest::ask(word).ok()))
@@ -2223,17 +2245,22 @@ pub(crate) fn grant_line_holds(key: &str, value: &str)
         (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
     };
     assert!(same, "a grant line misread");
-    let before = core::iter::once(None).chain(value::tokens(value).skip(2).map(Some));
-    for (token, last) in value::tokens(value).skip(2).zip(before)
+    if key == grants::GRANT_KEY
     {
-        ask_step_holds(last, token);
+        let before = core::iter::once(None).chain(value::tokens(value).skip(2).map(Some));
+        for (token, last) in value::tokens(value).skip(2).zip(before)
+        {
+            ask_step_holds(last, token);
+        }
     }
 }
 
-/// What the grants line `entry` does to `seen`: [`grant_line_reading`]'s
-/// refusal; the refusal of an identifier and entry not above the last
-/// line's, the identifier compared first; else they are made the last.
+/// What the line `entry` of a file of `kind` does to `seen`:
+/// [`grant_line_reading`]'s refusal; the refusal of an identifier, entry and
+/// scope not above the last line's, the identifier compared first and the
+/// system scope below the machine scope; else they are made the last.
 pub(crate) fn grants_step_reading<'a>(
+    kind: grants::Kind,
     seen: &mut grants::Seen<'a>,
     entry: Entry<'a>,
 ) -> Result<(), Error>
@@ -2242,13 +2269,20 @@ pub(crate) fn grants_step_reading<'a>(
         line: entry.line,
         kind,
     };
-    let (identifier, name) = grant_line_reading(entry.key, entry.value).map_err(fail)?;
-    if let Some((last_identifier, last_name)) = seen.last
+    let (identifier, name, scope) =
+        grant_line_reading(kind, entry.key, entry.value).map_err(fail)?;
+    if let Some((last_identifier, last_name, last_scope)) = seen.last
     {
+        let machine = |scope| scope == grants::Scope::Machine;
         let above = match identifier.cmp(last_identifier.as_bytes())
         {
             core::cmp::Ordering::Greater => true,
-            core::cmp::Ordering::Equal => name > last_name.as_bytes(),
+            core::cmp::Ordering::Equal => match name.cmp(last_name.as_bytes())
+            {
+                core::cmp::Ordering::Greater => true,
+                core::cmp::Ordering::Equal => machine(scope) && !machine(last_scope),
+                core::cmp::Ordering::Less => false,
+            },
             core::cmp::Ordering::Less => false,
         };
         if !above
@@ -2257,20 +2291,21 @@ pub(crate) fn grants_step_reading<'a>(
         }
     }
     let text = |word: &'a [u8]| core::str::from_utf8(word).unwrap_or_default();
-    seen.last = Some((text(identifier), text(name)));
+    seen.last = Some((text(identifier), text(name), scope));
     Ok(())
 }
 
-/// [`grants::step`] takes `entry` into `seen` as [`grants_step_reading`]
-/// does: the same refusal, or the same state after it.
-pub(crate) fn grants_step_holds<'a>(seen: &grants::Seen<'a>, entry: Entry<'a>)
+/// [`grants::step`] takes `entry` of a file of `kind` into `seen` as
+/// [`grants_step_reading`] does: the same refusal, or the same state after
+/// it.
+pub(crate) fn grants_step_holds<'a>(kind: grants::Kind, seen: &grants::Seen<'a>, entry: Entry<'a>)
 {
     let mut got = *seen;
     let mut read = *seen;
-    let taken = grants::step(&mut got, entry);
+    let taken = grants::step(kind, &mut got, entry);
     assert_eq!(
         taken,
-        grants_step_reading(&mut read, entry),
+        grants_step_reading(kind, &mut read, entry),
         "a grants line misread"
     );
     if taken.is_ok()
@@ -2279,10 +2314,10 @@ pub(crate) fn grants_step_holds<'a>(seen: &grants::Seen<'a>, entry: Entry<'a>)
     }
 }
 
-/// How the image grants `bytes` of the profile `name` read by the formats
+/// How the file `bytes` of `kind` named `name` reads by the formats
 /// document: the refusal of a name not of the name form at line 0, then the
 /// text of the alphabet, then each line read in order.
-fn grants_reading(name: &[u8], bytes: &[u8]) -> Result<(), Error>
+fn grants_reading(kind: grants::Kind, name: &[u8], bytes: &[u8]) -> Result<(), Error>
 {
     if !objsig::app::ident::is_entry_name(name)
     {
@@ -2299,25 +2334,41 @@ fn grants_reading(name: &[u8], bytes: &[u8]) -> Result<(), Error>
             line,
             kind: ErrorKind::NoSeparator,
         })?;
-        grants_step_reading(&mut seen, entry)?;
+        grants_step_reading(kind, &mut seen, entry)?;
     }
     Ok(())
 }
 
-/// [`grants::decode`] takes the image grants `bytes` of the profile `name`
-/// as [`grants_reading`] does, each of its lines as [`grant_line_holds`]
-/// and [`grants_step_holds`] state; and taken grants answer as their lines
-/// state: every line in order, and for each of the first
-/// [`ANSWERS_CHECKED`] lines' identifiers and entries, the grant of exactly
-/// the line that names both. Returns the taken grants.
-pub(crate) fn grants_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Grants<'a>>
+/// The decoder of `kind` takes the file `bytes` named `name` as
+/// [`grants_reading`] does, each of its lines as [`grant_line_holds`] and
+/// [`grants_step_holds`] state, and [`grants::decode`] or, for the ceiling
+/// named [`grants::CEILING_NAME`], [`grants::decode_ceiling`] alike; and
+/// what it takes answers as its lines state: every line in order, and for
+/// each of the first [`ANSWERS_CHECKED`] lines' identifiers and entries and
+/// each scope, the line of exactly that key that names both. Returns what it
+/// took.
+pub(crate) fn grants_holds<'a>(
+    kind: grants::Kind,
+    name: &'a [u8],
+    bytes: &'a [u8],
+) -> Option<Grants<'a>>
 {
-    let got = grants::decode(name, bytes);
+    let got = grants::decode_kind(kind, name, bytes);
     assert_eq!(
         got.map(|_| ()),
-        grants_reading(name, bytes),
-        "image grants misread"
+        grants_reading(kind, name, bytes),
+        "grants misread"
     );
+    match kind
+    {
+        grants::Kind::Grants => assert_eq!(grants::decode(name, bytes), got, "grants misread"),
+        grants::Kind::Ceiling if name == grants::CEILING_NAME.as_bytes() =>
+        {
+            assert_eq!(grants::decode_ceiling(bytes), got, "a ceiling misread");
+        }
+        grants::Kind::Ceiling =>
+        {}
+    }
     let text = core::str::from_utf8(bytes).ok()?;
     let mut seen = grants::Seen::default();
     for entry in svc_grammar::entries(text)
@@ -2327,33 +2378,30 @@ pub(crate) fn grants_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Grants
         {
             break;
         };
-        grant_line_holds(entry.key, entry.value);
-        grants_step_holds(&seen, entry);
-        if grants::step(&mut seen, entry).is_err()
+        grant_line_holds(kind, entry.key, entry.value);
+        grants_step_holds(kind, &seen, entry);
+        if grants::step(kind, &mut seen, entry).is_err()
         {
             break;
         }
     }
     let taken = got.ok()?;
-    assert_eq!(
-        taken.profile.as_bytes(),
-        name,
-        "image grants of another profile"
-    );
-    let stated = || {
-        svc_grammar::entries(text)
-            .filter_map(Result::ok)
-            .map(|entry| entry.value)
+    assert_eq!(taken.profile.as_bytes(), name, "grants of another profile");
+    let stated = || svc_grammar::entries(text).filter_map(Result::ok);
+    let key_of = |scope| match scope
+    {
+        grants::Scope::System => grants::GRANT_KEY,
+        grants::Scope::Machine => grants::MACHINE_GRANT_KEY,
     };
     assert!(
         taken
             .lines()
-            .map(|grant| (grant.identifier, grant.entry))
-            .eq(stated().filter_map(|value| {
-                let mut all = value::tokens(value);
-                Some((all.next()?, all.next()?))
+            .map(|grant| (grant.identifier, grant.entry, key_of(grant.scope)))
+            .eq(stated().filter_map(|entry| {
+                let mut all = value::tokens(entry.value);
+                Some((all.next()?, all.next()?, entry.key))
             })),
-        "image grants listed other lines"
+        "grants listed other lines"
     );
     let pairs = || {
         taken
@@ -2365,16 +2413,26 @@ pub(crate) fn grants_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Grants
     {
         for (_, entry) in pairs()
         {
-            let line = stated().find(|value| {
-                let mut all = words(value);
-                all.next() == Some(identifier.as_bytes()) && all.next() == Some(entry.as_bytes())
-            });
+            for scope in [grants::Scope::System, grants::Scope::Machine]
+            {
+                let line = stated().find(|stated| {
+                    let mut all = words(stated.value);
+                    stated.key == key_of(scope)
+                        && all.next() == Some(identifier.as_bytes())
+                        && all.next() == Some(entry.as_bytes())
+                });
+                assert_eq!(
+                    taken
+                        .bound(scope, identifier, entry)
+                        .map(|grant| grant.asks().count()),
+                    line.map(|stated| words(stated.value).count().saturating_sub(2)),
+                    "an entry granted another line's asks"
+                );
+            }
             assert_eq!(
-                taken
-                    .for_entry(identifier, entry)
-                    .map(|grant| grant.asks().count()),
-                line.map(|value| words(value).count().saturating_sub(2)),
-                "an entry granted another line's asks"
+                taken.for_entry(identifier, entry),
+                taken.bound(grants::Scope::System, identifier, entry),
+                "an entry's grant is not its system scope's line"
             );
         }
     }
@@ -2572,6 +2630,33 @@ mod tests
                 .is_some_and(|machine| {
                     machine.admits_section("spaces") && machine.admits_profile_field("sets")
                 })
+        }));
+    }
+
+    // Defect caught: seeds that no longer reach a grants ceiling taken with
+    // a line of each scope for one entry, or a machine-grant line a grants
+    // file refuses, so the search starts from no input that reads the
+    // ceiling's second key.
+    #[test]
+    fn the_seeds_reach_a_ceiling_of_both_scopes()
+    {
+        let parts = |seed: &[u8]| -> Vec<u8> {
+            let rest = seed.split_first().map_or(&[][..], |(_, rest)| rest);
+            let mut parts = rest.split(|&b| b == 0);
+            let _ = parts.next();
+            let _ = parts.next();
+            parts.next().unwrap_or(rest).to_vec()
+        };
+        let seeds: Vec<Vec<u8>> = fuzz_inputs(&["seeds"]).iter().map(|s| parts(s)).collect();
+        assert!(seeds.iter().any(|bytes| {
+            grants::decode_ceiling(bytes).is_ok_and(|ceiling| {
+                ceiling.lines().any(|grant| {
+                    grant.scope == grants::Scope::Machine
+                        && ceiling
+                            .bound(grants::Scope::System, grant.identifier, grant.entry)
+                            .is_some()
+                })
+            }) && grants::decode(b"p", bytes).is_err()
         }));
     }
 }

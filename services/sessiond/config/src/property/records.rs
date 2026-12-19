@@ -104,28 +104,48 @@ fn field(index: usize) -> Fault
     Fault::Field(KEYS.get(index).copied().unwrap_or_default())
 }
 
-/// The header `bytes` by the layout: the magic, the version, a count of at
-/// most [`PROFILES_MAX`], and every byte past the count zero.
-fn header_reading(bytes: &[u8; RECORD_SIZE]) -> Result<usize, Fault>
+/// The header's first 12 bytes `fields` by the layout: the magic, the
+/// version, and a count of at most [`PROFILES_MAX`].
+fn header_fields_reading(fields: &[u8]) -> Result<usize, Fault>
 {
-    if bytes.get(..8) != Some(&HEADER_MAGIC[..])
+    if fields.get(..8) != Some(&HEADER_MAGIC[..])
     {
         return Err(Fault::Magic);
     }
-    if le(bytes, 8, 2) != u64::from(VERSION)
+    if le(fields, 8, 2) != u64::from(VERSION)
     {
         return Err(Fault::Version);
     }
-    let count = usize::try_from(le(bytes, 10, 2)).unwrap_or(usize::MAX);
+    let count = usize::try_from(le(fields, 10, 2)).unwrap_or(usize::MAX);
     if count > PROFILES_MAX
     {
         return Err(Fault::Count);
     }
+    Ok(count)
+}
+
+/// The header `bytes` by the layout: its first 12 bytes
+/// ([`header_fields_reading`]), and every byte past the count zero.
+fn header_reading(bytes: &[u8; RECORD_SIZE]) -> Result<usize, Fault>
+{
+    let count = header_fields_reading(bytes.get(..12).unwrap_or_default())?;
     if !zeros(bytes, 12, RECORD_SIZE)
     {
         return Err(Fault::Reserved);
     }
     Ok(count)
+}
+
+/// [`record::decode_header_fields`] reads the header's fields `fields` as
+/// [`header_fields_reading`] does.
+#[cfg(kani)]
+pub(crate) fn header_fields_holds(fields: &[u8])
+{
+    assert_eq!(
+        record::decode_header_fields(fields),
+        header_fields_reading(fields),
+        "a header's fields misjudged"
+    );
 }
 
 /// [`record::decode_header`] reads the header `bytes` as
@@ -143,51 +163,70 @@ pub(crate) fn header_holds(bytes: &[u8; RECORD_SIZE])
     }
 }
 
-/// A record's head by the layout: the magic, the version, a key mask of the
-/// format's keys without `seeds`, a name of 1 to [`NAME_MAX`] bytes of the
-/// name form with zero after it, and zero at bytes 11, 92 to 95, and from
-/// 3372 to the end.
-pub(crate) fn head_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
+/// A record's head `head`, its bytes up to the end of the name's field,
+/// that field all of `head` from byte 16, by the layout: the magic, the
+/// version, a key mask of the format's keys without `seeds`, a name of 1 to
+/// [`NAME_MAX`] bytes of the name form with zero after it to the field's
+/// end, and zero at byte 11.
+fn head_fields_reading(head: &[u8]) -> Result<(u32, &str), Fault>
 {
-    if bytes.get(..8) != Some(&PROFILE_MAGIC[..])
+    if head.get(..8) != Some(&PROFILE_MAGIC[..])
     {
         return Err(Fault::Magic);
     }
-    if le(bytes, 8, 2) != u64::from(VERSION)
+    if le(head, 8, 2) != u64::from(VERSION)
     {
         return Err(Fault::Version);
     }
-    let keys = u32::try_from(le(bytes, 12, 4)).unwrap_or(u32::MAX);
+    let keys = u32::try_from(le(head, 12, 4)).unwrap_or(u32::MAX);
     let past = u32::try_from(KEYS.len()).unwrap_or(u32::MAX);
     if keys.checked_shr(past).unwrap_or(0) != 0 || sets(keys, key::SEEDS)
     {
         return Err(Fault::Keys);
     }
-    let len = usize::from(bytes.get(10).copied().unwrap_or(0));
+    let len = usize::from(head.get(10).copied().unwrap_or(0));
     let end = 16usize.saturating_add(len);
-    let name = bytes.get(16..end).unwrap_or_default();
+    let Some(name) = head.get(16..end)
+    else
+    {
+        return Err(Fault::Name);
+    };
     if len == 0
         || len > NAME_MAX
-        || !zeros(bytes, end, 80)
+        || !zeros(head, end, head.len())
         || !objsig::app::ident::is_entry_name(name)
     {
         return Err(Fault::Name);
     }
     let name = core::str::from_utf8(name).map_err(|_| Fault::Name)?;
-    if !(zeros(bytes, 11, 12) && zeros(bytes, 92, 96) && zeros(bytes, 3372, RECORD_SIZE))
+    if !zeros(head, 11, 12)
     {
         return Err(Fault::Reserved);
     }
     Ok((keys, name))
 }
 
-/// [`record::decode_head`] reads `bytes` as [`head_reading`] does.
+/// A record's head by the layout: its first 80 bytes
+/// ([`head_fields_reading`]), and zero at bytes 92 to 95 and from 3372 to
+/// the end.
+pub(crate) fn head_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
+{
+    let (keys, name) = head_fields_reading(bytes.get(..80).unwrap_or_default())?;
+    if !(zeros(bytes, 92, 96) && zeros(bytes, 3372, RECORD_SIZE))
+    {
+        return Err(Fault::Reserved);
+    }
+    Ok((keys, name))
+}
+
+/// [`record::decode_head_fields`] reads the head `head` as
+/// [`head_fields_reading`] does.
 #[cfg(kani)]
-pub(crate) fn head_holds(bytes: &[u8; RECORD_SIZE])
+pub(crate) fn head_fields_holds(head: &[u8])
 {
     assert_eq!(
-        record::decode_head(bytes),
-        head_reading(bytes),
+        record::decode_head_fields(head),
+        head_fields_reading(head),
         "a record's head misjudged"
     );
 }
@@ -325,49 +364,43 @@ fn text(bytes: &[u8], start: usize, len: usize) -> Option<&str>
         .flatten()
 }
 
-/// The leader of the record `bytes` whose mask is `keys`, by the layout:
-/// when `keys` sets it, a kind byte at 128 (1 a program, 2 an app), the
-/// entry's length at 129 (0 for a program, at most [`NAME_MAX`]), the
-/// path's or identifier's length at 130 (at most [`LEADER_FIELD`]), its
-/// text from 132 and the entry's from 388, zero after each, the words
-/// reading as a leader (`super::leader_of_reading`); when not, every byte
-/// from 128 to 451 zero.
-pub(crate) fn leader_reading(
-    bytes: &[u8; RECORD_SIZE],
+/// The leader of the kind byte `kind`, the path's or identifier's length
+/// and field `text` and the entry's length and field `entry`, under the mask
+/// `keys`: when `keys` sets it, a kind of 1 (a program) or 2 (an app), each
+/// length at most its field's size, each text then zero to its field's end,
+/// an entry of none for a program, the words reading as a leader
+/// (`super::leader_of_reading`); when not, the kind, both lengths and both
+/// fields zero.
+fn leader_fields_reading<'a>(
     keys: u32,
-) -> Result<Option<Leader<'_>>, Fault>
+    kind: u8,
+    (text_len, text_field): (usize, &'a [u8]),
+    (entry_len, entry_field): (usize, &'a [u8]),
+) -> Result<Option<Leader<'a>>, Fault>
 {
     let refused = field(key::LEADER);
     if !sets(keys, key::LEADER)
     {
-        return if zeros(bytes, 128, 452)
-        {
-            Ok(None)
-        }
-        else
-        {
-            Err(refused)
-        };
+        let blank = kind == 0
+            && text_len == 0
+            && entry_len == 0
+            && zeros(text_field, 0, text_field.len())
+            && zeros(entry_field, 0, entry_field.len());
+        return if blank { Ok(None) } else { Err(refused) };
     }
-    let kind = bytes.get(128).copied().unwrap_or(0);
-    let entry_len = usize::from(bytes.get(129).copied().unwrap_or(0));
-    let text_len = usize::try_from(le(bytes, 130, 2)).unwrap_or(usize::MAX);
-    if text_len > LEADER_FIELD || entry_len > NAME_MAX
+    if text_len > text_field.len() || entry_len > entry_field.len()
     {
         return Err(refused);
     }
-    let (text_end, entry_end) = (
-        132usize.saturating_add(text_len),
-        388usize.saturating_add(entry_len),
-    );
-    if !zeros(bytes, text_end, 388) || !zeros(bytes, entry_end, 452)
+    if !zeros(text_field, text_len, text_field.len())
+        || !zeros(entry_field, entry_len, entry_field.len())
     {
         return Err(refused);
     }
     let words = match (
         kind,
-        text(bytes, 132, text_len),
-        text(bytes, 388, entry_len),
+        text(text_field, 0, text_len),
+        text(entry_field, 0, entry_len),
     )
     {
         (1, Some(path), Some("")) => [Some("program"), Some(path), None, None],
@@ -377,16 +410,29 @@ pub(crate) fn leader_reading(
     super::leader_of_reading(words).map(Some).ok_or(refused)
 }
 
-/// [`record::decode_leader`] reads the leader of `bytes` under the mask
-/// `keys` as [`leader_reading`] does.
-#[cfg(kani)]
-pub(crate) fn leader_holds(bytes: &[u8; RECORD_SIZE], keys: u32)
+/// The leader of the record `bytes` whose mask is `keys`, by the layout:
+/// the kind byte at 128, the entry's length at 129, the path's or
+/// identifier's length at 130, its field of [`LEADER_FIELD`] bytes from 132
+/// and the entry's of [`NAME_MAX`] bytes from 388, read as
+/// [`leader_fields_reading`] reads them.
+fn leader_reading(bytes: &[u8; RECORD_SIZE], keys: u32) -> Result<Option<Leader<'_>>, Fault>
 {
-    let mut fields = Fields::default();
-    let got = record::decode_leader(bytes, keys, &mut fields).map(|()| fields.leader);
+    let kind = bytes.get(128).copied().unwrap_or(0);
+    let entry_len = usize::from(bytes.get(129).copied().unwrap_or(0));
+    let text_len = usize::try_from(le(bytes, 130, 2)).unwrap_or(usize::MAX);
+    let text_field = bytes.get(132..132 + LEADER_FIELD).unwrap_or_default();
+    let entry_field = bytes.get(388..388 + NAME_MAX).unwrap_or_default();
+    leader_fields_reading(keys, kind, (text_len, text_field), (entry_len, entry_field))
+}
+
+/// [`record::decode_leader_fields`] reads the leader of `kind`, `text` and
+/// `entry` under the mask `keys` as [`leader_fields_reading`] does.
+#[cfg(kani)]
+pub(crate) fn leader_fields_holds(keys: u32, kind: u8, text: (usize, &[u8]), entry: (usize, &[u8]))
+{
     assert_eq!(
-        got,
-        leader_reading(bytes, keys),
+        record::decode_leader_fields(keys, kind, text, entry),
+        leader_fields_reading(keys, kind, text, entry),
         "a record's leader misread"
     );
 }
@@ -404,57 +450,64 @@ fn list<'a>(fields: &Fields<'a>, index: usize) -> &'a str
     }
 }
 
-/// The list at `slot` of [`LIST_FIELDS`] of the record `bytes` whose
-/// mask is `keys` and whose profile is `name`, by the layout: when `keys`
-/// sets its key, a length of 1 to its field's size, its text then zero to
-/// the field's end, the text its words joined by one space (no tab, no space
-/// first, last or after a space), which the key's line takes
-/// (`super::profile_step_reading`); when not, a length and a field of zero.
-/// A value the line refuses is the field's refusal; a rule of the line that
-/// spans the profile (a list naming it) is [`Fault::Profile`].
-pub(crate) fn list_reading<'a>(
-    bytes: &'a [u8; RECORD_SIZE],
+/// The text of the list of the key at `slot` of [`LIST_KEYS`] whose length
+/// is `len` and whose field is `run`, under the mask `keys`: when `keys`
+/// sets its key, a length of 1 to the field's size, its text then zero to
+/// the field's end, the text one line (each byte a tab or printable ASCII)
+/// of its words joined by one space (no tab, no space first, last or after
+/// a space); when not, a length and a field of zero, and no text.
+fn list_text_reading(
     keys: u32,
     slot: usize,
-    name: &str,
-) -> Result<&'a str, Fault>
+    (len, run): (usize, &[u8]),
+) -> Result<Option<&[u8]>, Fault>
 {
-    let (Some(&index), Some(&(len_at, start)), Some(&size)) = (
-        LIST_KEYS.get(slot),
-        LIST_AT.get(slot),
-        LIST_FIELDS.get(slot),
-    )
-    else
+    let refused = field(LIST_KEYS.get(slot).copied().unwrap_or(usize::MAX));
+    if !LIST_KEYS.get(slot).is_some_and(|&index| sets(keys, index))
     {
-        return Err(Fault::Field(""));
-    };
-    let refused = field(index);
-    let end = start.saturating_add(size);
-    let len = usize::try_from(le(bytes, len_at, 2)).unwrap_or(usize::MAX);
-    if !sets(keys, index)
-    {
-        return if len == 0 && zeros(bytes, start, end)
+        return if len == 0 && zeros(run, 0, run.len())
         {
-            Ok("")
+            Ok(None)
         }
         else
         {
             Err(refused)
         };
     }
-    if len == 0 || len > size || !zeros(bytes, start.saturating_add(len), end)
+    if len == 0 || len > run.len() || !zeros(run, len, run.len())
     {
         return Err(refused);
     }
-    let value = text(bytes, start, len).ok_or(refused)?;
-    let joined = !value.contains('\t')
-        && !value.starts_with(' ')
-        && !value.ends_with(' ')
-        && !value.contains("  ");
-    if !joined
+    let value = run.get(..len).unwrap_or_default();
+    let one_line = value
+        .iter()
+        .all(|&b| b == b'\t' || (0x20..=0x7e).contains(&b));
+    let joined = !value.contains(&b'\t')
+        && value.first() != Some(&b' ')
+        && value.last() != Some(&b' ')
+        && !value.windows(2).any(|pair| pair == b"  ");
+    if one_line && joined
     {
-        return Err(refused);
+        Ok(Some(value))
     }
+    else
+    {
+        Err(refused)
+    }
+}
+
+/// The list text `value` of the key at `slot` of [`LIST_KEYS`], of the
+/// profile `name`, as the key's line takes it
+/// (`super::profile_step_reading`). A value the line refuses is the
+/// field's refusal; a rule of the line that spans the profile (a list naming
+/// it) is [`Fault::Profile`].
+fn list_value_reading<'a>(slot: usize, name: &str, value: &'a str) -> Result<&'a str, Fault>
+{
+    let Some(&index) = LIST_KEYS.get(slot)
+    else
+    {
+        return Err(Fault::Field(""));
+    };
     let mut fields = Fields::default();
     let entry = Entry {
         line: 1,
@@ -467,15 +520,77 @@ pub(crate) fn list_reading<'a>(
         Err(Error {
             kind: ErrorKind::Value(_),
             ..
-        }) => Err(refused),
+        }) => Err(field(index)),
         Err(Error { kind, .. }) => Err(Fault::Profile(kind)),
     }
 }
 
-/// [`record::decode_list`] reads the list at `slot` of `bytes` under the
-/// mask `keys`, of the profile `name`, as [`list_reading`] does.
+/// The list of the key at `slot` of [`LIST_KEYS`] whose length and field
+/// are `list`, under the mask `keys`, of the profile `name`: its text
+/// ([`list_text_reading`]) as the key's line takes it
+/// ([`list_value_reading`]); empty when the mask does not set the key.
+fn list_field_reading<'a>(
+    keys: u32,
+    slot: usize,
+    name: &str,
+    list: (usize, &'a [u8]),
+) -> Result<&'a str, Fault>
+{
+    let Some(bytes) = list_text_reading(keys, slot, list)?
+    else
+    {
+        return Ok("");
+    };
+    let refused = field(LIST_KEYS.get(slot).copied().unwrap_or(usize::MAX));
+    let value = core::str::from_utf8(bytes).map_err(|_| refused)?;
+    list_value_reading(slot, name, value)
+}
+
+/// The list at `slot` of [`LIST_FIELDS`] of the record `bytes` whose
+/// mask is `keys` and whose profile is `name`, by the layout: its length
+/// and its field at the slot's offsets ([`LIST_AT`]), read as
+/// [`list_field_reading`] reads them.
+fn list_reading<'a>(
+    bytes: &'a [u8; RECORD_SIZE],
+    keys: u32,
+    slot: usize,
+    name: &str,
+) -> Result<&'a str, Fault>
+{
+    let (Some(&(len_at, start)), Some(&size)) = (LIST_AT.get(slot), LIST_FIELDS.get(slot))
+    else
+    {
+        return Err(Fault::Field(""));
+    };
+    let len = usize::try_from(le(bytes, len_at, 2)).unwrap_or(usize::MAX);
+    let list = bytes
+        .get(start..start.saturating_add(size))
+        .unwrap_or_default();
+    list_field_reading(keys, slot, name, (len, list))
+}
+
+/// [`record::list_text`] reads the text of the list of the key at `slot`
+/// whose length and field are `list`, under the mask `keys`, as
+/// [`list_text_reading`] does.
 #[cfg(kani)]
-pub(crate) fn list_holds(bytes: &[u8; RECORD_SIZE], keys: u32, slot: usize, name: &str)
+pub(crate) fn list_text_holds(keys: u32, slot: usize, list: (usize, &[u8]))
+{
+    let Some(&index) = LIST_KEYS.get(slot)
+    else
+    {
+        return;
+    };
+    assert_eq!(
+        record::list_text(keys, index, list),
+        list_text_reading(keys, slot, list),
+        "a record's list text misread"
+    );
+}
+
+/// [`record::take_list`] takes the list text `value` of the key at `slot`,
+/// of the profile `name`, as [`list_value_reading`] does.
+#[cfg(kani)]
+pub(crate) fn list_value_holds(slot: usize, name: &str, value: &str)
 {
     let Some(&index) = LIST_KEYS.get(slot)
     else
@@ -483,11 +598,10 @@ pub(crate) fn list_holds(bytes: &[u8; RECORD_SIZE], keys: u32, slot: usize, name
         return;
     };
     let mut fields = Fields::default();
-    let got = record::decode_list(bytes, keys, slot, index, name, &mut fields)
-        .map(|()| list(&fields, index));
+    let got = record::take_list(index, name, value, &mut fields).map(|()| list(&fields, index));
     assert_eq!(
         got,
-        list_reading(bytes, keys, slot, name),
+        list_value_reading(slot, name, value),
         "a record's list misread"
     );
 }

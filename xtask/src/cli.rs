@@ -273,7 +273,8 @@ impl CliCommand
     /// build (`crate::host_lock::admit_build`), which `main` admits before it
     /// runs the command; `None` for every other command. A command that boots
     /// QEMU is admitted by its own entry point instead, which knows the size
-    /// of its boot.
+    /// of its boot, and so is `kani`, which knows its memory limit
+    /// (`crate::host_lock::admit_kani`).
     ///
     /// The match names every command, so a new one states here whether it
     /// compiles on the shared host.
@@ -286,9 +287,10 @@ impl CliCommand
             Self::Test(args) => args.unit_tests().then_some(&args.host.common),
             Self::CryptoVectors(args) => Some(&args.host),
             Self::Fuzz(args) => (!args.list).then_some(&args.host),
-            Self::Kani(args) => (!args.pin && !args.list).then_some(&args.host),
             Self::CompareImages(args) => Some(&args.host),
-            Self::Run(_)
+            // A run that verifies admits itself as a kani run.
+            Self::Kani(_)
+            | Self::Run(_)
             | Self::Cells(_)
             | Self::KtestTiming(_)
             | Self::BenchCheck(_)
@@ -2417,14 +2419,7 @@ mod tests
     #[test]
     fn each_command_that_compiles_is_admitted_as_a_build_with_its_host_options()
     {
-        for command in [
-            "build",
-            "clean",
-            "test",
-            "crypto-vectors",
-            "kani",
-            "compare-images",
-        ]
+        for command in ["build", "clean", "test", "crypto-vectors", "compare-images"]
         {
             let host = build_host_of(&["xtask", command, "--wait-host", "30"])
                 .unwrap_or_else(|| panic!("`{command}` is not admitted as a build"));
@@ -2445,10 +2440,10 @@ mod tests
         assert!(build_host_of(&["xtask", "lint-docs"]).is_none());
         assert!(build_host_of(&["xtask", "host", "status"]).is_none());
         assert!(build_host_of(&["xtask", "fuzz", "--list"]).is_none());
-        // Printing the pinned Kani release, or the crates a run would
-        // verify, compiles nothing.
+        // A Kani run admits itself as a kani run, which a build's admission
+        // would not bound.
+        assert!(build_host_of(&["xtask", "kani"]).is_none());
         assert!(build_host_of(&["xtask", "kani", "--pin"]).is_none());
-        assert!(build_host_of(&["xtask", "kani", "--since", "HEAD", "--list"]).is_none());
         // A case or a cell boots, and admits each boot itself.
         assert!(build_host_of(&["xtask", "test", "kaslr"]).is_none());
         assert!(build_host_of(&["xtask", "test", "--cell", "usertest"]).is_none());

@@ -39,13 +39,13 @@ Elsewhere:
 ## Implementation Status
 
 What the code builds is stated as fact (the procmgr mechanism of § procmgr Mechanism but the tree
-attributes of its last item other than the job-root mark, the no-opt-out mark, the anchor set, the
-private-image attribute and the log source, the machine scope of § The machine scope, the
-attribution to a session's nodes, the profiles and image policy sessiond reads, the sessions it
-starts as they name, each session's view service, the stop sources, oomd's order, the test profile,
-the configuration reader, machine profiles and their owners, and the reader as a stop candidate),
-and the parts below state design intent, not yet implemented, each under the Issue that builds it;
-the PR that builds a part removes its row.
+attributes of its last item other than the job-root mark, the no-opt-out mark, the unsealed mark,
+the anchor set, the private-image attribute and the log source, the machine scope of § The machine
+scope, the attribution to a session's nodes, the profiles and image policy sessiond reads, the
+sessions it starts as they name, each session's view service, the stop sources, oomd's order, the
+test profile, the configuration reader, machine profiles and their owners, and the reader as a stop
+candidate), and the parts below state design intent, not yet implemented, each under the Issue that
+builds it; the PR that builds a part removes its row.
 
 | Part | Issue |
 |---|---|

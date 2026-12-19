@@ -453,11 +453,14 @@ The launch view itself, the trees passed down a job, and the working directory's
 ## Unsealed agents
 
 Code with no signer (a build script, a program a person just compiled) runs as an agent of the app
-that starts it ([Signing and Chain of Trust](signing.md) § Code with no signer, design intent there;
-#2158):
+that starts it ([Signing and Chain of Trust](signing.md) § Code with no signer). procmgr's create of
+an agent, its record and sessiond's flag of a tree are built
+([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 61:
+`CREATE_UNSEALED`); an agent's start under its creator's view and the runner entry are design
+intent, not yet implemented (#2158). The rule:
 
 - Only an entry whose seal carries `runs-unsealed`, in a process tree its profile's
-  `unsealed = allow` flags, or an agent of one, creates an agent; both are off by default.
+  `unsealed = yes` flags, or an agent of one, creates an agent; both are off by default.
 - An agent is recorded as an agent of its creator's identity. It has no container and no grant of
   its own: it runs under its creator's view, so it holds exactly what that view holds, the
   creator's container and `/self` names included, and nothing more.

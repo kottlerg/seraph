@@ -5314,14 +5314,17 @@ fn start_log_source(
 /// `ProcessInfo.current_dir_cap` and its bundle cap into
 /// `ProcessInfo.bundle_cap`, with the endpoint rights a `CONFIGURE_NAMESPACE`
 /// cap keeps, and its granted table into `ProcessInfo.granted`, each cap with
-/// the rights the installer gave it. procmgr's copies are deleted once the
-/// child holds its own, and the view is marked delivered
-/// (`ProcessTable::view_delivered`), so a retried start copies nothing again.
-/// A process with no view, or one already delivered, is left as it is.
+/// the rights the installer gave it. A granted entry whose capability was
+/// revoked since its install is left out of the table, and the rest stay in
+/// order. procmgr's copies are deleted once the child holds its own, and the
+/// view is marked delivered (`ProcessTable::view_delivered`), so a retried
+/// start copies nothing again. A process with no view, or one already
+/// delivered, is left as it is.
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when the `ProcessInfo` page cannot be mapped or a copy
-/// fails; nothing is installed, and the view stays committed.
+/// fails for a reason other than a revoked granted entry; nothing is
+/// installed, and the view stays committed.
 fn deliver_view(
     table: &mut ProcessTable,
     badge: u64,
@@ -5339,20 +5342,50 @@ fn deliver_view(
     {
         return Ok(());
     }
-    let mut pairs = [(0u64, 0u64); 3 + process_abi::GRANTED_MAX];
-    for (pair, cap) in pairs
-        .iter_mut()
-        .zip([view.root(), view.cwd(), view.bundle()])
-    {
-        *pair = (cap, syscall::RIGHTS_EP_SEND_GRANT);
-    }
-    for (pair, entry) in pairs.iter_mut().skip(3).zip(view.granted())
-    {
-        *pair = (entry.cap, syscall::RIGHTS_ALL);
-    }
+    let granted = view.granted();
+    // A granted entry whose capability its holder revoked since the install
+    // (sessiond's copy of a server-session endpoint the server's close
+    // revoked) is left out, as the revoke would have taken it from the child
+    // had it come after the start. A revoke between the check and the copy
+    // fails the copy, and the copy is retried without that entry: each retry
+    // leaves out one more, so the loop ends.
+    let names_cap = |cap: u64| syscall::cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
     let scratch = ScratchMapping::map(self_aspace, pi_memory, 1, syscall::MAP_WRITABLE)
         .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
-    let slots = copy_all_into_child(child_cspace, pairs).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+    let mut live = [false; process_abi::GRANTED_MAX];
+    let slots = loop
+    {
+        for (live, entry) in live.iter_mut().zip(granted)
+        {
+            *live = names_cap(entry.cap);
+        }
+        let mut pairs = [(0u64, 0u64); 3 + process_abi::GRANTED_MAX];
+        for (pair, cap) in pairs
+            .iter_mut()
+            .zip([view.root(), view.cwd(), view.bundle()])
+        {
+            *pair = (cap, syscall::RIGHTS_EP_SEND_GRANT);
+        }
+        for ((pair, entry), &live) in pairs.iter_mut().skip(3).zip(granted).zip(&live)
+        {
+            if live
+            {
+                *pair = (entry.cap, syscall::RIGHTS_ALL);
+            }
+        }
+        if let Some(slots) = copy_all_into_child(child_cspace, pairs)
+        {
+            break slots;
+        }
+        let revoked = granted
+            .iter()
+            .zip(&live)
+            .any(|(entry, &live)| live && !names_cap(entry.cap));
+        if !revoked
+        {
+            return Err(procmgr_errors::OUT_OF_MEMORY);
+        }
+    };
     // SAFETY: the scratch VA is page-aligned and mapped writable; the
     // `ProcessInfo` struct lives at offset 0 per the ABI.
     let pi = unsafe { process_abi::process_info_mut(scratch.va()) };
@@ -5366,16 +5399,21 @@ fn deliver_view(
         pi.current_dir_cap = cwd;
     }
     pi.bundle_cap = bundle;
-    let granted = view.granted();
-    for ((out, entry), slot) in pi.granted.iter_mut().zip(granted).zip(granted_slots)
+    let delivered = granted
+        .iter()
+        .zip(granted_slots)
+        .filter(|&(_, slot)| slot != 0);
+    let mut count = 0u32;
+    for (out, (entry, slot)) in pi.granted.iter_mut().zip(delivered)
     {
         *out = process_abi::GrantedCap {
             cap: slot,
             ..*entry
         };
+        count = count.saturating_add(1);
     }
     // At most `GRANTED_MAX`, 16.
-    pi.granted_count = u32::try_from(granted.len()).unwrap_or(0);
+    pi.granted_count = count;
     for cap in view.caps()
     {
         let _ = syscall::cap_delete(cap);

@@ -206,6 +206,7 @@ pub fn handle_create_from_app(
     let mut sched = checked.sched;
     sched.budget.charge = caps.charge;
     sched.on = crate::create_on(sender);
+    sched.sign_roles = process_table::sign_policy::create_roles(sched.sign_roles, sched.on);
     sched.trust_set = given;
     let request = CreateRequest {
         label,

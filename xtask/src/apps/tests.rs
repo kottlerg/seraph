@@ -391,31 +391,113 @@ fn packed_sysroot(dir: &Path, signer: &Signer) -> (BTreeMap<String, Vec<u8>>, BT
     volume_of(&sysroot)
 }
 
-// Defect caught: the pack failing, or writing test sets, on a sysroot that
-// installs one of the programs the test apps copy but not the other, as a
-// build of some components alone does; a test set kept there from an earlier
-// pack; or the image check asking for the sets the pack did not write.
+// Defect caught: the pack failing, or writing a test set, on a sysroot that
+// installs some of the files the set's apps copy but not all, as a
+// services-layer sysroot or a build of some components alone does; the pack
+// leaving out a set whose files the sysroot installs; a test set kept there
+// from an earlier pack; or the image check asking for a set the pack did not
+// write.
 #[test]
-fn a_sysroot_without_every_test_program_holds_no_test_set()
+fn a_sysroot_without_every_file_of_a_test_set_holds_not_that_set()
 {
     let dir = scratch("test-sets-partial");
     let signer = signer(&dir.join("keys"), Arch::Riscv64);
     let sysroot = dir.join("sysroot");
-    for source in test_sets::SOURCES
+    let sources: BTreeSet<&str> = test_sets::PLACES
+        .iter()
+        .flat_map(|place| place.sources.iter().copied())
+        .collect();
+    for source in sources
     {
         packed_sysroot(&dir, &signer);
         fs::remove_file(sysroot.join(source)).unwrap();
+        let kept = |place: &test_sets::Place| !place.sources.contains(&source);
         assert_eq!(
             test_sets::pack_test_sets(&signer, &sysroot, Arch::Riscv64).unwrap(),
-            0
+            test_sets::PLACES.iter().filter(|place| kept(place)).count(),
+            "without {source}"
         );
         let (files, dirs) = volume_of(&sysroot);
-        assert!(
-            !files.contains_key(TestSet::Fixtures.set_path()),
-            "a test set kept without {source}"
-        );
+        for place in test_sets::PLACES
+        {
+            assert_eq!(
+                files.contains_key(place.set) && dirs.contains(place.store),
+                kept(&place),
+                "{} without {source}",
+                place.set
+            );
+        }
         checked(&files, &dirs, Fixtures::All).unwrap();
     }
+}
+
+// Defect caught: the image check skipping a services-layer test set absent
+// from an image that installs the programs its apps copy but none of the
+// programs layer's files, as a svctest or ubench image does, because it asks
+// for every file any test set copies.
+#[test]
+fn a_services_image_missing_a_services_test_set_fails_the_image_check()
+{
+    let dir = scratch("test-sets-services");
+    let signer = signer(&dir.join("keys"), Arch::Riscv64);
+    let (mut files, mut dirs) = packed_sysroot(&dir, &signer);
+    // What only the programs layer installs: usertest's files and the
+    // programs set.
+    let only_programs = [
+        USERTEST_SOURCE,
+        PLAN_SOURCE,
+        STDIOTEST_SOURCE,
+        TESTERS_SOURCE,
+        test_sets::PROGRAMS.set.trim_start_matches('/'),
+        test_sets::PROGRAMS.store.trim_start_matches('/'),
+    ];
+    let programs_layer = |path: &str| {
+        only_programs
+            .iter()
+            .any(|source| path.trim_start_matches('/').starts_with(source))
+    };
+    files.retain(|path, _| !programs_layer(path));
+    dirs.retain(|path| !programs_layer(path));
+    let services_kind = |path: &str| path != test_sets::PROGRAMS.set;
+    check(
+        &Volume {
+            files: &files,
+            dirs: &dirs,
+        },
+        &services_kind,
+        Fixtures::All,
+    )
+    .unwrap();
+    // Each services-layer set left out whole, set and store, as a pack that
+    // wrote neither leaves it.
+    for set in [TestSet::Fixtures, TestSet::Composition]
+    {
+        let store = set.store_path();
+        let in_store = |path: &str| {
+            path == store
+                || path
+                    .strip_prefix(store)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let mut missing = files.clone();
+        missing.retain(|path, _| path != set.set_path() && !in_store(path));
+        let mut missing_dirs = dirs.clone();
+        missing_dirs.retain(|path| !in_store(path));
+        let error = check(
+            &Volume {
+                files: &missing,
+                dirs: &missing_dirs,
+            },
+            &services_kind,
+            Fixtures::All,
+        )
+        .map_or_else(|e| format!("{e:#}"), |()| String::new());
+        assert!(
+            error.contains(&format!("{}: absent", set.set_path())),
+            "{error}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 // Defect caught: usertest's app packed without a tester the sysroot installs,

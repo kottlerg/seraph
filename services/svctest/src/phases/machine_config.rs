@@ -48,8 +48,8 @@ pub fn phases() -> &'static [Phase]
 ///    sessiond refuses it whole, `REFUSED_POLICY`, and runs no reader.
 /// 2. With the crash fixture in the reader's place, the reader dies of a
 ///    fault before it writes a record: sessiond refuses the statement
-///    `REFUSED_READER` with the fixture's exit reason, logs it, and serves
-///    the next step.
+///    `REFUSED_READER` with the `ObserverEvent` word of the reader's end,
+///    which is not 0, logs it, and serves the next step.
 /// 3. With an index signed in the configuration role in place of the test
 ///    statement's, procmgr refuses its open and sessiond refuses the
 ///    statement `REFUSED_INDEX`.
@@ -85,15 +85,15 @@ fn machine_config_phase(caps: &Caps)
         sl::REFUSED_POLICY,
         "a read as refuse",
     );
-    let reason = refused(
+    let end = refused(
         operator,
         sl::READ_FAULT,
         sl::REFUSED_READER,
         "the crashing reader",
     );
     assert_ne!(
-        reason, 0,
-        "{PHASE}: the crashing reader's refusal carried no exit reason"
+        end, 0,
+        "{PHASE}: the crashing reader's refusal carried no end"
     );
     logged(
         PHASE,

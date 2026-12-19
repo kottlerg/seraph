@@ -1015,10 +1015,12 @@ mod proofs
     /// and any kind byte: a path's field `/a` and an entry's `a`, each with
     /// zero past it, at each text length of 0 to the field's 4 bytes, one past
     /// it and the largest, and each entry length of 0 to 2, one past the field
-    /// and the largest. The checks compare a length only with its field's
-    /// size, so these reach every branch of them: the blank leader, a length
-    /// past its field, a text cut short or run into the zero past it, and both
-    /// forms' predicates on each. Each length is a constant of its call, so
+    /// and the largest; then fields of zero at lengths of 0, 1 and the
+    /// largest, and each field of zero beside the other's text, both lengths
+    /// 0. The checks compare a length only with its field's size, so these
+    /// reach every branch of them: the blank leader taken, and refused for a
+    /// length or a field that is not zero, a length past its field, a text cut
+    /// short or run into the zero past it, and both forms' predicates on each. Each length is a constant of its call, so
     /// the solver reads each text as a constant. The forms are `objsig`'s, proved
     /// there, and the words' structure is `profile::leader_of`'s, proved in
     /// `crate::profile`; this proves the reads around them.
@@ -1033,6 +1035,16 @@ mod proofs
                 leader_is_judged((text_len, b"/a\0\0"), (entry_len, b"a\0\0\0"));
             }
         }
+        let blank = b"\0\0\0\0";
+        for text_len in [0, 1, usize::from(u16::MAX)]
+        {
+            for entry_len in [0, 1, usize::from(u8::MAX)]
+            {
+                leader_is_judged((text_len, blank), (entry_len, blank));
+            }
+        }
+        leader_is_judged((0, blank), (0, b"a\0\0\0"));
+        leader_is_judged((0, b"/a\0\0"), (0, blank));
     }
 
     /// Each case of the leader's forms is read as the layout reads it, under
@@ -1055,11 +1067,13 @@ mod proofs
     }
 
     /// Every record's list text is read as the layout reads it, under any
-    /// mask, on `requires`: a field of `a` with zero past it at each length
-    /// of 0 to the field's 4 bytes, one past it and the largest, which reach
-    /// every branch of the length's checks, since they compare it only with
-    /// the field's size: the blank list, a length past the field, and the
-    /// word cut short or run into the zero past it; then, each at its own
+    /// mask, on `requires`: a field of zero at lengths of 0, 1 and the
+    /// largest, and a field of `a` with zero past it at each length of 0 to
+    /// the field's 4 bytes, one past it and the largest, which reach every
+    /// branch of the length's checks, since they compare it only with the
+    /// field's size: the blank list taken, and refused for a length or a field
+    /// that is not zero, a length past the field, and the word cut short or
+    /// run into the zero past it; then, each at its own
     /// length on a constant field of 8 bytes, a byte past the text that is not
     /// zero, and each text the line and joined-words checks refuse: a
     /// doubled, leading or trailing space, a tab, a line break and a byte out
@@ -1071,6 +1085,10 @@ mod proofs
     {
         let text =
             |len, field: &[u8]| property::records::list_text_holds(kani::any(), 0, (len, field));
+        for len in [0, 1, usize::from(u16::MAX)]
+        {
+            text(len, b"\0\0\0\0");
+        }
         for len in [0, 1, 2, 3, 4, 5, usize::from(u16::MAX)]
         {
             text(len, b"a\0\0\0");

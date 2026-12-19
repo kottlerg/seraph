@@ -4,8 +4,8 @@
 // programs/free/tester/src/main.rs
 
 //! Per-program tester for `/commands/free` (docs/testing.md § Per-program
-//! tester protocol): the header line, a `Mem:` line of four KiB counts with
-//! a non-zero total that holds the free count, and an argument refused.
+//! tester protocol): the level, draw-room and evicting lines, each with a
+//! value of its own set, and an argument refused.
 
 use cli_tester::Tester;
 
@@ -13,27 +13,34 @@ fn main()
 {
     let t = Tester::new("free");
 
-    // Defect guarded: the query's reply not read (a refused or failed call),
-    // or words read at the wrong offsets, giving a zero total or a free
-    // count larger than the RAM.
+    // Defect guarded: the query refused to a session process (the full pool
+    // status in its place) or its reply not read, or the lines written in
+    // another order or with a value outside their set.
     let run = t.run(&[]);
     t.check(run.code == Some(0), "free exits non-zero", &run);
     let lines: Vec<&str> = run.out.lines().collect();
-    t.check(lines.len() == 2, "not two lines", &run);
-    t.check(lines.first() == Some(&free::HEADER), "no header line", &run);
-    let counts: Vec<u64> = match lines.get(1).and_then(|l| l.strip_prefix("Mem:"))
-    {
-        Some(l) => l
-            .split_whitespace()
-            .filter_map(|w| w.parse().ok())
-            .collect(),
-        None => Vec::new(),
+    t.check(lines.len() == 3, "not three lines", &run);
+    let value = |i: usize, prefix: &str| {
+        lines
+            .get(i)
+            .and_then(|l| l.strip_prefix(prefix))
+            .unwrap_or("")
     };
-    t.check(counts.len() == 4, "no Mem: line of four counts", &run);
-    let total = counts.first().copied().unwrap_or(0);
-    let free = counts.get(2).copied().unwrap_or(u64::MAX);
-    t.check(total > 0, "a zero total", &run);
-    t.check(free <= total, "more free than the total", &run);
+    t.check(
+        free::LEVELS.contains(&value(0, free::PRESSURE)),
+        "no pressure line naming a level",
+        &run,
+    );
+    t.check(
+        ["open", "short"].contains(&value(1, free::DRAW_ROOM)),
+        "no draw room line",
+        &run,
+    );
+    t.check(
+        ["yes", "no"].contains(&value(2, free::EVICTING)),
+        "no evicting line",
+        &run,
+    );
 
     // Defect guarded: an argument accepted and ignored.
     let run = t.run(&["-h"]);

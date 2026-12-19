@@ -97,6 +97,117 @@ fn a_launch_takes_the_stricter_of_the_child_and_its_creation_path()
     assert_eq!(both_granted.rule(&Ask::Volume(b"card")), Rule::Withheld);
 }
 
+/// Every ask, one of each kind, for a table over all of them.
+const EVERY_ASK: [Ask<'static>; 12] = [
+    Ask::Designated,
+    Ask::Files,
+    Ask::Namespace,
+    Ask::NamespaceRead,
+    Ask::Home,
+    Ask::Commands,
+    Ask::Temp,
+    Ask::Runtime,
+    Ask::Pty,
+    Ask::Volume(b"media"),
+    Ask::Space(b"shared"),
+    Ask::Capability(b"logd.query"),
+];
+
+// Defect caught: a grant of `namespace` withholding an ask for a part of the
+// namespace it holds, such as `namespace:read`, `files` or a volume, or a
+// grant covering an ask it holds no part of, or one it holds only read-only.
+#[test]
+fn a_grant_covers_each_ask_for_a_part_it_holds()
+{
+    let wide = Rules::granting([Ask::Namespace]);
+    for ask in [
+        Ask::Namespace,
+        Ask::NamespaceRead,
+        Ask::Files,
+        Ask::Home,
+        Ask::Volume(b"media"),
+        Ask::Volume(b"card"),
+        Ask::Commands,
+    ]
+    {
+        assert_eq!(wide.rule(&ask), Rule::Granted, "{ask:?}");
+    }
+    assert_eq!(wide.rule(&Ask::Space(b"shared")), Rule::Withheld);
+    assert_eq!(wide.rule(&Ask::Capability(b"logd.query")), Rule::Withheld);
+    let read = Rules::granting([Ask::NamespaceRead]);
+    let entry = Rules::granting([Ask::Files, Ask::Volume(b"media")]);
+    for ask in [Ask::Namespace, Ask::Home, Ask::Volume(b"card")]
+    {
+        assert_eq!(read.rule(&ask), Rule::Withheld, "{ask:?}");
+        assert_eq!(entry.rule(&ask), Rule::Withheld, "{ask:?}");
+    }
+    assert_eq!(read.rule(&Ask::Files), Rule::Withheld);
+    assert_eq!(entry.rule(&Ask::NamespaceRead), Rule::Withheld);
+    assert_eq!(
+        Rules::granting([Ask::Volume(b"media"), Ask::Namespace]),
+        wide,
+        "a volume the grant covers is no exception"
+    );
+}
+
+// Defect caught: a launcher granted `namespace` withholding `namespace:read`,
+// `files`, `home` or a volume from a launch below it whose own grant names
+// them, so the narrower ask is refused where the wider one is granted; or one
+// granted `namespace:read` passing a child's `namespace` or `files`.
+#[test]
+fn a_fold_over_a_granted_namespace_grants_the_asks_it_covers()
+{
+    let shell = Rules::granting([Ask::Namespace]);
+    let ls = Rules::granting([Ask::NamespaceRead]);
+    assert_eq!(ls.stricter(&shell).rule(&Ask::NamespaceRead), Rule::Granted);
+    let child = Rules::granting([Ask::Files, Ask::Home, Ask::Volume(b"media")]);
+    let folded = child.stricter(&shell);
+    for ask in [Ask::Files, Ask::Home, Ask::Volume(b"media")]
+    {
+        assert_eq!(folded.rule(&ask), Rule::Granted, "{ask:?}");
+    }
+    assert_eq!(folded.rule(&Ask::Volume(b"card")), Rule::Withheld);
+    assert_eq!(folded.rule(&Ask::NamespaceRead), Rule::Withheld);
+    let writer = Rules::granting([Ask::Namespace, Ask::Files]);
+    let under_read = writer.stricter(&ls);
+    assert_eq!(under_read.rule(&Ask::Namespace), Rule::Withheld);
+    assert_eq!(under_read.rule(&Ask::Files), Rule::Withheld);
+    assert_eq!(under_read.rule(&Ask::NamespaceRead), Rule::Granted);
+}
+
+// Defect caught: an ask a grant covers that holds more than the covering ask
+// itself would, a part or an access beyond it, or a pair the defaults rule so
+// that the narrower ask is stricter than the wider.
+#[test]
+fn a_covered_ask_holds_nothing_the_covering_ask_does_not()
+{
+    for wider in EVERY_ASK
+    {
+        for narrower in EVERY_ASK.into_iter().filter(|ask| covers(&wider, ask))
+        {
+            let defaults = Rules::defaults();
+            assert!(
+                defaults.rule(&narrower) <= defaults.rule(&wider),
+                "{wider:?} {narrower:?}"
+            );
+            let rules = Rules::granting([wider]);
+            let (by_narrower, referred) = launched(&[narrower], &rules);
+            let (by_wider, _) = launched(&[wider], &rules);
+            assert!(referred.is_empty(), "{narrower:?}");
+            assert!(!by_narrower.is_empty(), "{narrower:?}");
+            assert!(by_narrower.whole() <= by_wider.whole(), "{narrower:?}");
+            assert!(by_narrower.volume(0) <= by_wider.volume(0), "{narrower:?}");
+            for entry in Entry::ALL
+            {
+                assert!(
+                    by_narrower.access(entry) <= by_wider.access(entry),
+                    "{narrower:?} {entry:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A services-layer profile's session: owner storage and `/system`.
 const OWNED: Session = Session {
     owner: true,

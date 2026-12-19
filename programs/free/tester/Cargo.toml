@@ -15,7 +15,7 @@ test = false
 [dependencies]
 # The fixture directory, the run of the tool and the verdict lines.
 cli-tester = { path = "../../cli-tester" }
-# The header line the tool writes.
+# The line prefixes and level names the tool writes.
 free = { path = ".." }
 
 [lints]

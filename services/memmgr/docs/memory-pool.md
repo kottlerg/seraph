@@ -2465,7 +2465,9 @@ the draw room. The
 send ORs the bits into the Notification and never blocks, so no client can hold memmgr, and bits not
 yet taken coalesce: a registrant that wakes with its level bits knows the level changed at least
 once, perhaps back to where it was, and with its draw-room bits that the draw room opened, and reads
-the level and the draw room, which `QUERY_POOL_STATUS` returns in `data[7]` and `data[16]`. The
+the level and whether the draw room is open from `QUERY_PRESSURE`, which memmgr serves every
+process and which carries no size (`QUERY_POOL_STATUS` reports them in `data[7]` and `data[16]` to
+a process outside every session's tree). The
 draw room's closing is signalled to no one. The host-tested `free-pool` module `pressure` decides
 what a turn signals (`PressureState`), chooses the bits (`PressureBits`) and runs the pass
 (`PressurePass`). A send that fails, to a cap the client revoked, is dropped.

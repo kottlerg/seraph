@@ -84,6 +84,7 @@ fn main()
     };
 
     let mut failed = check_view(&decl.apps)
+        .saturating_add(check_floor())
         .saturating_add(check_app_files(&decl.app_files))
         .saturating_add(launch::check());
     let reconciled = decl.testers.reconcile(&discover_testers());
@@ -208,6 +209,46 @@ fn check_view(apps: &[String]) -> usize
         failed = failed.saturating_add(report(what, verdict));
     }
     failed
+}
+
+/// Check the memory floor of a session process (abi/process-abi/README.md):
+/// memmgr refuses usertest, a session's leader, the full pool status
+/// (`QUERY_POOL_STATUS`, `UNAUTHORIZED`), the machine's memory shape, and
+/// answers the coarse one (`QUERY_PRESSURE`) with a level and two flags.
+/// Logs its verdict and returns 1 when it failed.
+fn check_floor() -> usize
+{
+    use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
+    let memmgr = startup_info().memmgr_endpoint;
+    let verdict = launch::ipc_call(
+        memmgr,
+        &IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS),
+        "QUERY_POOL_STATUS",
+    )
+    .and_then(|reply| match reply.label
+    {
+        memmgr_errors::UNAUTHORIZED => Ok(()),
+        label => Err(format!(
+            "QUERY_POOL_STATUS replied {label:#x}, not UNAUTHORIZED"
+        )),
+    })
+    .and_then(|()| {
+        launch::ipc_call(
+            memmgr,
+            &IpcMessage::new(memmgr_labels::QUERY_PRESSURE),
+            "QUERY_PRESSURE",
+        )
+    })
+    .and_then(|reply| {
+        if reply.label != memmgr_errors::SUCCESS
+        {
+            return Err(format!("QUERY_PRESSURE replied {:#x}", reply.label));
+        }
+        memmgr_labels::decode_pressure(reply.words())
+            .map(|_| ())
+            .ok_or_else(|| format!("QUERY_PRESSURE reply {:?} malformed", reply.words()))
+    });
+    report("floor memmgr", verdict)
 }
 
 /// Bytes an inline read takes at a time: fewer than an inline `FS_READ`

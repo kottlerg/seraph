@@ -22,6 +22,16 @@
 //! unproven, or took in and failed on, stays owed). The diff is taken from the merge base of the base
 //! and `HEAD` (`affected::changed_files`). `build-test.yml` builds its
 //! validate, build and bench matrices from `--github-output`.
+//!
+//! The selection also says whether the run owes the kani jobs, which prove
+//! from the same base. A run proves the change no other run proves or is
+//! proving, so a pull request whose base is the revision `--since-covered`
+//! names itself, `master`'s tip, whose own run passed or is proving its
+//! change, owes no proof: `master`'s push run of its merge proves its own
+//! change. While a red or cancelled `master` run leaves a change unproven,
+//! the base lies below the tip and the pull request's run proves from it, so
+//! a head that merges onto a red tip shows the tip's proofs green too
+//! (docs/conventions.md § CI Gating). Every other run owes the kani jobs.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -139,6 +149,9 @@ pub struct Selection
     /// Why the change owes the fuzz job: the first changed file that is an
     /// input of it, or that there is no base; `None` when it does not.
     pub fuzz: Option<String>,
+    /// Why the run owes the kani jobs; `None` when it does not: a pull
+    /// request whose base is `master`'s tip ([`kani_owed`]).
+    pub kani: Option<String>,
 }
 
 /// The fuzz targets' package, whose build closure (the engine and the crates
@@ -174,15 +187,31 @@ fn fuzz_input(workspace: &Workspace, changed: &[String]) -> Result<Option<String
 /// Entry point for `cargo xtask cells`.
 pub fn run(ctx: &BuildContext, args: &CellsArgs) -> Result<()>
 {
-    let base = match (&args.since, &args.since_green, &args.since_covered)
+    let (base, kani) = match (&args.since, &args.since_green, &args.since_covered)
     {
-        (Some(commit), None, None) => Some((commit.clone(), format!("--since {commit}"))),
-        (None, Some(rev), None) => green_base(&ctx.root, rev, Proving::Passed),
-        (None, None, Some(rev)) => green_base(&ctx.root, rev, Proving::PassedOrRunning),
-        (None, None, None) => None,
+        (Some(commit), None, None) => (
+            Some((commit.clone(), format!("--since {commit}"))),
+            Some("the base is given".to_owned()),
+        ),
+        (None, Some(rev), None) => (
+            green_base(&ctx.root, rev, Proving::Passed).map(|(commit, how, _)| (commit, how)),
+            Some("a push to master proves every commit since its base".to_owned()),
+        ),
+        (None, None, Some(rev)) =>
+        {
+            let base = green_base(&ctx.root, rev, Proving::PassedOrRunning);
+            let kani = kani_owed(
+                rev,
+                base.as_ref()
+                    .map(|(commit, _, tip)| (commit.as_str(), *tip)),
+            );
+            (base.map(|(commit, how, _)| (commit, how)), kani)
+        }
+        (None, None, None) => (None, Some("no base".to_owned())),
         _ => bail!("give one of --since, --since-green and --since-covered"),
     };
-    let selection = select(&ctx.root, base)?;
+    let mut selection = select(&ctx.root, base)?;
+    selection.kani = kani;
     print!("{}", report(&selection));
     if let Some(file) = &args.github_output
     {
@@ -202,6 +231,7 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
             placed: Vec::new(),
             owed: EVERY_CELL,
             fuzz: Some("no base".to_owned()),
+            kani: Some("no base".to_owned()),
         });
     };
     let changed = affected::changed_files(root, &commit)?;
@@ -222,7 +252,29 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
         placed,
         owed,
         fuzz,
+        kani: Some("the base is given".to_owned()),
     })
+}
+
+/// Why a pull request's run owes the kani jobs, `base` being the base
+/// `--since-covered rev` found (the commit, and whether it is `rev`'s own
+/// commit); `None` when it owes none. A base that is `rev` itself, `master`'s
+/// tip, leaves `master`'s change to `master`'s run of it, which passed or is
+/// proving it, and the pull request's own change to `master`'s push run of its
+/// merge. A base below the tip means a red or cancelled `master` run left the
+/// change since it unproven, so the run proves from it, its own change
+/// included. No base owes every proof.
+fn kani_owed(rev: &str, base: Option<(&str, bool)>) -> Option<String>
+{
+    match base
+    {
+        None => Some("no base".to_owned()),
+        Some((_, true)) => None,
+        Some((commit, false)) => Some(format!(
+            "the base {commit} lies below {rev}: a red or cancelled master run left the change \
+             since it unproven"
+        )),
+    }
 }
 
 /// Each of `changed` placed in `workspace`'s layer record, `presence` saying
@@ -276,21 +328,22 @@ fn most_demanding(placed: &[(String, Placed)]) -> Option<&(String, Placed)>
 /// The base `--since-green rev` (`proving` [`Proving::Passed`]) or
 /// `--since-covered rev` names: the newest commit of `rev`'s first-parent
 /// history with a `build-test` run on a push to `master` that `proving`
-/// counts, with how it was chosen; `None`, after a warning, when the history
-/// or the runs cannot be read or hold no such commit, so the change owes
-/// every cell.
-fn green_base(root: &Path, rev: &str, proving: Proving) -> Option<(String, String)>
+/// counts, with how it was chosen and whether it is `rev`'s own commit;
+/// `None`, after a warning, when the history or the runs cannot be read or
+/// hold no such commit, so the change owes every cell.
+fn green_base(root: &Path, rev: &str, proving: Proving) -> Option<(String, String, bool)>
 {
     let found = first_parents(root, rev).and_then(|history| {
         let runs = master_runs(root)?;
-        Ok(base_commit(&history, &runs, proving).cloned())
+        Ok(found_base(&history, &runs, proving))
     });
     let how = proving.describe();
     match found
     {
-        Ok(Some(commit)) => Some((
+        Ok(Some((commit, tip))) => Some((
             commit,
             format!("the newest commit of {rev}'s first-parent history whose master run {how}"),
+            tip,
         )),
         Ok(None) =>
         {
@@ -306,6 +359,30 @@ fn green_base(root: &Path, rev: &str, proving: Proving) -> Option<(String, Strin
             None
         }
     }
+}
+
+/// The base of `history` (`rev`'s first-parent history, newest first) that
+/// `proving` counts in `runs` ([`base_commit`]), and whether it is `rev`'s
+/// own commit, the first of `history`.
+fn found_base(history: &[String], runs: &json::Value, proving: Proving) -> Option<(String, bool)>
+{
+    base_commit(history, runs, proving)
+        .map(|commit| (commit.clone(), history.first() == Some(commit)))
+}
+
+/// Why a pull request's run owes the kani jobs, from `history`, the
+/// first-parent history of `rev` (`master`'s tip) newest first, and `runs`,
+/// `gh run list`'s list of `master`'s push runs: [`kani_owed`] of the base
+/// `--since-covered rev` finds in them. `None` when it owes none.
+#[cfg(test)]
+pub(crate) fn pull_request_kani(rev: &str, history: &[String], runs: &json::Value)
+-> Option<String>
+{
+    let base = found_base(history, runs, Proving::PassedOrRunning);
+    kani_owed(
+        rev,
+        base.as_ref().map(|(commit, tip)| (commit.as_str(), *tip)),
+    )
 }
 
 /// The first-parent history of `rev`, newest first, `GREEN_SEARCH` long at
@@ -504,6 +581,16 @@ fn report(selection: &Selection) -> String
             .as_ref()
             .map_or_else(|| "no".to_owned(), |why| format!("yes ({why})"))
     );
+    let _ = writeln!(
+        out,
+        "==> kani jobs owed: {}",
+        selection.kani.as_ref().map_or_else(
+            || "no (the base is master's tip, whose run passed or is proving its change; \
+                master's push run of the merge proves this change)"
+                .to_owned(),
+            |why| format!("yes ({why})")
+        )
+    );
     out
 }
 
@@ -550,8 +637,9 @@ pub fn build_trees(owed: Owed) -> Vec<(&'static str, &'static str, bool)>
 /// The workflow's outputs (`key=value` lines for `$GITHUB_OUTPUT`): the
 /// validate matrix, the build matrix of the trees its cells and the bench
 /// cell boot, and the bench matrix, as `include` lists, whether each is owed,
-/// whether the bench cell's ktest boots are, whether the fuzz job is, and the
-/// base commit the selection measured from, empty when there is none.
+/// whether the bench cell's ktest boots are, whether the fuzz job is, whether
+/// the kani jobs are, and the base commit the selection measured from, empty
+/// when there is none.
 fn github_output(selection: &Selection) -> String
 {
     let owed = selection.owed;
@@ -581,7 +669,7 @@ fn github_output(selection: &Selection) -> String
     format!(
         "validate={{\"include\":[{}]}}\nvalidate-owed={}\nbuild={{\"include\":[{}]}}\n\
          build-owed={}\nbench={{\"include\":[{}]}}\nbench-owed={}\nktest-bench={}\n\
-         fuzz-owed={}\nbase={}\n",
+         fuzz-owed={}\nkani-owed={}\nbase={}\n",
         validate.join(","),
         !validate.is_empty(),
         build.join(","),
@@ -590,6 +678,7 @@ fn github_output(selection: &Selection) -> String
         owed.bench,
         owed.ktest_bench,
         selection.fuzz.is_some(),
+        selection.kani.is_some(),
         selection
             .base
             .as_ref()
@@ -631,6 +720,7 @@ mod tests
             placed: Vec::new(),
             owed,
             fuzz: fuzz.map(str::to_owned),
+            kani: None,
         })
     }
 
@@ -833,7 +923,10 @@ mod tests
             upper.contains("bench-owed=true\nktest-bench=false\nfuzz-owed=true\n"),
             "{upper}"
         );
-        assert!(none.ends_with("fuzz-owed=false\nbase=\n"), "{none}");
+        assert!(
+            none.ends_with("fuzz-owed=false\nkani-owed=false\nbase=\n"),
+            "{none}"
+        );
         let every = output(EVERY_CELL, None);
         assert_eq!(every.matches("\"tester\"").count(), 12, "{every}");
         assert!(every.starts_with(
@@ -1026,8 +1119,9 @@ mod tests
             placed: Vec::new(),
             owed: NO_CELL,
             fuzz: None,
+            kani: Some(String::new()),
         });
-        assert!(with.ends_with("\nbase=c2\n"), "{with}");
+        assert!(with.ends_with("\nkani-owed=true\nbase=c2\n"), "{with}");
         let workflow = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/build-test.yml"),
         )
@@ -1045,6 +1139,64 @@ mod tests
         );
         assert!(kani.contains("needs.select.outputs.base"), "{kani}");
         assert!(!kani.contains("github.event.before"), "{kani}");
+    }
+
+    // Defect caught: a pull request's run proving master's change while
+    // master's own run passed it or is proving it, or its own change, which
+    // master's push run of its merge proves; or one proving nothing while a
+    // red or cancelled master run left a proof unproven, so a head merged onto
+    // a red tip has not shown the tip's proofs green; or a run with no base
+    // owing no proof.
+    #[test]
+    fn a_pull_request_proves_only_what_a_red_master_run_left_unproven()
+    {
+        assert_eq!(kani_owed("HEAD^1", Some(("c4", true))), None);
+        assert!(
+            kani_owed("HEAD^1", Some(("c1", false)))
+                .is_some_and(|why| why.contains("c1 lies below HEAD^1")),
+        );
+        assert_eq!(kani_owed("HEAD^1", None).as_deref(), Some("no base"));
+        let tip = Selection {
+            base: Some(("c4".to_owned(), String::new())),
+            placed: Vec::new(),
+            owed: NO_CELL,
+            fuzz: None,
+            kani: kani_owed("HEAD^1", Some(("c4", true))),
+        };
+        assert!(github_output(&tip).contains("\nkani-owed=false\n"));
+        assert!(
+            report(&tip).contains("==> kani jobs owed: no ("),
+            "{}",
+            report(&tip)
+        );
+    }
+
+    // Defect caught: the kani jobs run on a pull request that owes no proof,
+    // or skipped on a run that owes one; or the summary passing a skipped
+    // kani call the run owed, or failing one it did not owe.
+    #[test]
+    fn the_kani_call_runs_when_the_selection_owes_it()
+    {
+        let workflow = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/build-test.yml"),
+        )
+        .unwrap();
+        assert!(workflow.contains("      kani-owed: ${{ steps.cells.outputs.kani-owed }}\n"));
+        let kani = workflow
+            .split("\n  kani:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  fuzz:\n").next())
+            .unwrap();
+        assert!(
+            kani.contains("\n    if: needs.select.outputs.kani-owed == 'true'\n"),
+            "{kani}"
+        );
+        let summary = workflow.split("\n  summary:\n").nth(1).unwrap();
+        assert!(
+            summary.contains("KANI_OWED: ${{ needs.select.outputs.kani-owed }}\n"),
+            "{summary}"
+        );
+        assert!(summary.contains("kani) owed=$KANI_OWED ;;\n"), "{summary}");
     }
 
     // Defect caught: a pull request's base found as a push's is, so a run
@@ -1177,6 +1329,7 @@ mod tests
         let selection = select(Path::new("/nonexistent"), None).unwrap();
         assert_eq!(selection.owed, EVERY_CELL);
         assert!(selection.fuzz.is_some());
+        assert!(selection.kani.is_some());
         assert!(report(&selection).contains("no base, so every cell is owed"));
     }
 }

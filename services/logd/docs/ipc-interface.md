@@ -382,10 +382,9 @@ cap, sends no bit and is never refused.
 
 One-shot init-logd → real-logd state transfer. Documented in
 [`handover-protocol.md`](handover-protocol.md). real-logd is the caller,
-not a handler: its owner thread dispatches only `STREAM_BYTES`,
-`STREAM_RECORD`, `STREAM_REGISTER_NAME`, `QUERY_SLOTS`, and `QUERY_HISTORY`,
-and any other label, this one included, gets an empty reply. init-logd is the
-only receiver of the label.
+not a handler: its owner thread does not serve this label, and gives it the
+empty reply it gives every label it does not serve. init-logd is the only
+receiver of the label.
 
 ### `log_labels::GET_LOG_CAP` (12) — legacy
 

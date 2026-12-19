@@ -163,7 +163,7 @@ impl TreePlace
         Self {
             attrs: TreeAttrs {
                 private_image,
-                no_opt_out: false,
+                ..TreeAttrs::default()
             },
             ..Self::default()
         }
@@ -187,6 +187,12 @@ pub struct TreeAttrs
     /// process may not declare itself undebuggable or core-less
     /// ([`ProcessTable::opt_out`]).
     pub no_opt_out: bool,
+    /// The session tree attribute: the process roots a session tree or was
+    /// created in one. [`ProcessTable::insert`] sets it for a session root
+    /// and for every child of a marked creator, and nothing clears it; a
+    /// process created in a session is not given the full pool status
+    /// ([`ProcessTable::creates_in_session`]).
+    pub session: bool,
 }
 
 /// The tree configuration of a process a session creator created
@@ -725,6 +731,39 @@ mod tests
         assert!(!table.creates_private(0x99));
     }
 
+    // Defect caught: a process created in a session registered with the full
+    // pool status, one outside every session registered without it, or the
+    // attribute lost a generation down the tree.
+    #[test]
+    fn a_session_root_and_everything_below_it_create_in_session()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        assert!(!table.creates_in_session(HOLDER, CreateOn::Other));
+        assert!(!table.creates_in_session(0, CreateOn::Other));
+        assert!(table.creates_in_session(HOLDER, CreateOn::SessionCreator));
+        create(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        for badge in [LEADER, 0x30, 0x31]
+        {
+            assert!(
+                table
+                    .find_by_badge(badge)
+                    .is_some_and(|e| e.tree.attrs.session),
+                "{badge:#x}"
+            );
+            assert!(
+                table.creates_in_session(badge, CreateOn::Other),
+                "{badge:#x}"
+            );
+        }
+        // The holder's other creates, and a badge no entry holds, are outside.
+        create(&mut table, 0x40, HOLDER, CreateOn::Other);
+        assert!(!table.creates_in_session(0x40, CreateOn::Other));
+        assert!(!table.creates_in_session(0x99, CreateOn::Other));
+    }
+
     // Defect caught: a session whose profile denies the opt-out whose leader,
     // or a process below it, still declares itself undebuggable or
     // core-less; the mark applied before the commit or staged twice.
@@ -770,6 +809,11 @@ mod tests
         let _ = table.settle_jobs(&ended);
         assert_eq!(table.insert(entry_with_badge(0x30)), Ok(()));
         assert!(private(&table, 0x30));
+        assert!(
+            table
+                .find_by_badge(0x30)
+                .is_some_and(|e| e.tree.attrs.session)
+        );
     }
 
     fn observer(queue: u64) -> Observer

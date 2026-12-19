@@ -715,9 +715,9 @@ fn holdable(msg: &IpcMessage) -> Option<Key>
 }
 
 /// memmgr's memory: the level, short at `CRITICAL`, and the draw room, short
-/// below a demand chunk's bytes (`ipc::memmgr_labels::DEMAND_CHUNK_BYTES`),
-/// the most one committed draw takes, with whether memmgr evicts for a short
-/// committed draw, read in the same reply; each short, and memmgr taken as
+/// until it is open, room for the most one committed draw takes
+/// (`std::os::seraph::CommitDrawRoom::open`), with whether memmgr evicts for
+/// a short committed draw, read in the same reply; each short, and memmgr taken as
 /// evicting, when it cannot be read, so a held fault is declined at its
 /// deadline rather than resumed into another decline.
 fn read_rooms() -> Rooms
@@ -730,7 +730,7 @@ fn read_rooms() -> Rooms
     let room = std::os::seraph::commit_draw_room();
     let draw = match room
     {
-        Some(r) if r.bytes >= ipc::memmgr_labels::DEMAND_CHUNK_BYTES => Room::Open,
+        Some(r) if r.open => Room::Open,
         Some(_) | None => Room::Short,
     };
     Rooms {

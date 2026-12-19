@@ -348,11 +348,14 @@ at creation time. Examples:
   identifying this process; minted by `REGISTER_PROCESS` per child.
 - `ProcessInfo.procmgr_endpoint_cap` — badged SEND on procmgr's
   endpoint, for process-lifecycle queries.
-- `ProcessInfo.log_send_cap` — badged SEND cap on the master log
-  endpoint, minted by procmgr per child via
-  `cap_derive_badge(log_send_source, RIGHTS_EP_SEND, process_badge)`.
+- `ProcessInfo.log_send_cap` — badged SEND cap on the log endpoint
+  of the child's tree, the master one or its session's (§ Tree
+  Attributes), minted by procmgr per child via
+  `cap_derive_badge(source, RIGHTS_EP_SEND, process_badge)`.
   The cap's kernel-attached badge equals procmgr's process badge, a
-  client badge (kind 0, no rights) over 48 random bits of identity,
+  client badge (kind 0, no rights) over 48 random bits of identity
+  (a session's service's is of logd's session-service kind over the
+  same identity),
   which is also the death-EQ correlator procmgr binds and the
   correlator of the death entry procmgr posts to logd's death queue
   (logd evicts the slot of that exact badge). Identity is
@@ -678,8 +681,7 @@ machine scope (§ Label 57: `TRUST_EXTEND`;
 [Session Supervision](session-supervision.md) § The machine scope). Design intent, not yet
 implemented: the session mark by
 [#2154](https://github.com/kottlerg/seraph/issues/2154), the unsealed flag by
-[#2158](https://github.com/kottlerg/seraph/issues/2158), the log source by
-[#2159](https://github.com/kottlerg/seraph/issues/2159) and the origin token by
+[#2158](https://github.com/kottlerg/seraph/issues/2158) and the origin token by
 [#2161](https://github.com/kottlerg/seraph/issues/2161).
 
 A tree attribute is a value procmgr keeps for a process and gives every process that process
@@ -709,11 +711,14 @@ sessiond); its rights are minting a view installer, starting a profile's hidden 
 - **The per-tree log source.** procmgr mints each process's `log_send_cap` from its tree's log
   source: a session's leader and services from the session's source, which sessiond configures, and
   every other process of a session from its creator's. A process outside every session is minted
-  from the master source. For a process created with the session mark, procmgr leaves
-  `log_send_cap` empty at the create, installs it from the configured source at `START`, and refuses
-  `START` before the source is configured, since it cannot take back a capability it copied into a
-  child. logd thereby tells from the endpoint a line arrives on whether a system service or a
-  session sent it, and which session
+  from the master source. For a process created on a session creator or a tree creator, procmgr
+  leaves `log_send_cap` empty at the create, installs it at `START` from the source a committed
+  `TREE_LOG_SOURCE` round of `CONFIGURE_TREE` states, the session's log endpoint or the master one,
+  and refuses `START` (`LOG_SOURCE_UNSET`) before that round is committed, since it cannot take back
+  a capability it copied into a child; sessiond states the master source for its configuration
+  reader, which no session owns. A session's service is minted a badge of logd's session-service
+  kind over its process badge, which logd shows as a service of the session. logd thereby tells from
+  the endpoint a line arrives on whether a system service or a session sent it, and which session
   ([session-supervision.md](session-supervision.md) § Per-session endpoints).
 
 ---

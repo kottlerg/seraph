@@ -40,7 +40,8 @@ Elsewhere:
 
 § Today states the system as built. Elsewhere, what the code builds today is stated as fact (the
 procmgr mechanism of § procmgr Mechanism but the tree attributes of its last item other than the
-job-root mark, the no-opt-out mark, the anchor set and the private-image attribute, the machine
+job-root mark, the no-opt-out mark, the anchor set, the private-image attribute and the log
+source, the machine
 scope of § The machine scope, the attribution to a session's
 nodes, the profiles and image policy sessiond reads, the sessions it starts as they name, each
 session's view service, the stop sources, oomd's order, the test profile, the configuration
@@ -52,7 +53,7 @@ part removes its row.
 |---|---|
 | Machine grants, spaces, and the owners of spaces in the owner registry (§ The configuration reader, § Profiles) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
-| The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
+| An app sender's identity in its lines' origin (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
 | Accounts as owners (§ Profiles and Interfaces) | #2170 (v0.5.0) |
@@ -83,7 +84,10 @@ only interface through which a person starts a program:
   that endpoint, while an app leader receives none, its root being its view, installed at its
   create; sessiond holds the root of the profile's owner's directory under `/data/owners`, which
   vfsd makes on the owner's first session; the session's end revokes every capability vfsd minted
-  for it (§ Per-session endpoints). A profile with `persist = none` keeps its owner's storage in
+  for it (§ Per-session endpoints). Each session has a log endpoint of its own too, which sessiond
+  opens on logd's session minter and from which procmgr mints the log capability of every process
+  of the session, so logd gives each of their lines the session's origin; the session's end revokes
+  every one of them. A profile with `persist = none` keeps its owner's storage in
   its view service's memory, and sessiond asks vfsd for no owner root for it; every other profile
   uses owner storage, so sessiond opens none of their sessions while no mount is at `/data/owners`,
   opening the interface's recovery console in their place when image policy names one, and the

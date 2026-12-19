@@ -72,11 +72,16 @@ pub const TESTERS_SOURCE: &str = "system/tests/programs";
 /// executable of [`STDIOTEST_APP`]'s entry.
 pub const STDIOTEST_SOURCE: &str = "system/tests/fixtures/programs/stdiotest";
 
-/// The installed files the test apps copy, relative to the sysroot: the test
-/// sets are written only into a sysroot that installs every one.
-pub const SOURCES: [&str; 5] = [
+/// The installed programs the services layer's test sets copy, relative to
+/// the sysroot: the fixtures set's apps copy both, and the composition set's
+/// copy the fixtures set's. A services-layer sysroot installs both.
+pub const SERVICES_SOURCES: [&str; 2] = [PROGRAM_SOURCE, LEADER_SOURCE];
+
+/// The installed files the programs layer's test set ([`PROGRAMS`]) copies,
+/// relative to the sysroot, beside its installed testers: only a sysroot
+/// that installs usertest installs them.
+pub const PROGRAMS_SOURCES: [&str; 4] = [
     PROGRAM_SOURCE,
-    LEADER_SOURCE,
     USERTEST_SOURCE,
     PLAN_SOURCE,
     STDIOTEST_SOURCE,
@@ -85,7 +90,8 @@ pub const SOURCES: [&str; 5] = [
 /// The version every test app's seal carries.
 const VERSION: &str = "1";
 
-/// Where a test set lies: its set and its store, by install path.
+/// Where a test set lies: its set and its store, by install path, and the
+/// installed files its apps copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place
 {
@@ -93,6 +99,10 @@ pub struct Place
     pub set: &'static str,
     /// The install path of its store.
     pub store: &'static str,
+    /// The installed files its apps copy, relative to the sysroot: the pack
+    /// writes the set into a sysroot that installs every one, and an image
+    /// that installs every one holds the set wherever its kind holds it.
+    pub sources: &'static [&'static str],
 }
 
 impl Place
@@ -104,6 +114,7 @@ impl Place
         Self {
             set: set.set_path(),
             store: set.store_path(),
+            sources: &SERVICES_SOURCES,
         }
     }
 }
@@ -114,6 +125,7 @@ impl Place
 pub const PROGRAMS: Place = Place {
     set: "/system/tests/apps/programs/usertest.set",
     store: "/system/tests/apps/programs/usertest",
+    sources: &PROGRAMS_SOURCES,
 };
 
 /// Every test set, the services layer's and the programs layer's.
@@ -215,12 +227,6 @@ pub const BROKEN_SHORT: &str = "share/short";
 /// manifest names another `exec` for its entry, and the packer seals it
 /// unchecked ([`pack_unagreed`]).
 pub const DISAGREEING_APP: &str = "test.seraph.disagrees";
-
-/// The test-sets directory, relative to the sysroot.
-fn tests_dir() -> &'static str
-{
-    catalogue::TEST_APPS_DIR.trim_start_matches('/')
-}
 
 /// Whether the sysroot-relative `path` lies in a test set's store.
 pub fn in_test_store(path: &Path) -> bool
@@ -448,45 +454,77 @@ impl Signing<'_>
     }
 }
 
-/// Write every test set into the sysroot at `sysroot`, signed by `signer`
-/// for `arch`; returns how many sets were written. Without every file of
-/// [`SOURCES`] installed (a build of some components alone) the test sets
-/// are removed and none is written.
+/// Write into the sysroot at `sysroot` each test set whose
+/// [`Place::sources`] it installs, signed by `signer` for `arch`; returns
+/// how many sets were written. A set whose sources are not all installed (a
+/// services-layer sysroot, a build of some components alone) is removed.
 ///
 /// # Errors
 ///
 /// On an I/O failure; the errors of the packer and of the refusal writer.
 pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usize>
 {
-    let dir = sysroot.join(tests_dir());
-    if !SOURCES.iter().all(|source| sysroot.join(source).is_file())
+    let installed = |place: Place| {
+        place
+            .sources
+            .iter()
+            .all(|source| sysroot.join(source).is_file())
+    };
+    for place in PLACES.into_iter().filter(|place| !installed(*place))
     {
-        if dir.exists()
-        {
-            fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
-        }
+        remove_test_set(sysroot, place)?;
+    }
+    if !PLACES.into_iter().any(installed)
+    {
         return Ok(0);
     }
     let source = sysroot.join(PROGRAM_SOURCE);
     let bytes = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
     let body = signing::body_of(&bytes)?.to_vec();
-    let leader_source = sysroot.join(LEADER_SOURCE);
-    let leader_bytes =
-        fs::read(&leader_source).with_context(|| format!("reading {}", leader_source.display()))?;
-    let leader = signing::body_of(&leader_bytes)?;
     let signing = Signing {
         signer,
         pin: signer.root_pin()?,
         arch,
     };
-    let fixtures = fixtures_set(&signing, &body, leader)?;
-    let composition = composition_set(&signing, &body, &fixtures)?;
-    let programs = programs_set(&signing, &body, usertest_apps(&signing, sysroot, &body)?)?;
-    for (place, packed) in PLACES.into_iter().zip([fixtures, composition, programs])
+    let [fixtures_place, composition_place, programs_place] = PLACES;
+    if installed(fixtures_place)
     {
-        write_test_set(signer, sysroot, place, &packed)?;
+        let leader_source = sysroot.join(LEADER_SOURCE);
+        let leader_bytes = fs::read(&leader_source)
+            .with_context(|| format!("reading {}", leader_source.display()))?;
+        let leader = signing::body_of(&leader_bytes)?;
+        let fixtures = fixtures_set(&signing, &body, leader)?;
+        let composition = composition_set(&signing, &body, &fixtures)?;
+        write_test_set(signer, sysroot, fixtures_place, &fixtures)?;
+        write_test_set(signer, sysroot, composition_place, &composition)?;
     }
-    Ok(PLACES.len())
+    if installed(programs_place)
+    {
+        let programs = programs_set(&signing, &body, usertest_apps(&signing, sysroot, &body)?)?;
+        write_test_set(signer, sysroot, programs_place, &programs)?;
+    }
+    Ok(PLACES.into_iter().filter(|place| installed(*place)).count())
+}
+
+/// Remove the test set at `place` from the sysroot at `sysroot`: its set
+/// and its store, where a pack left them.
+///
+/// # Errors
+///
+/// On an I/O failure.
+fn remove_test_set(sysroot: &Path, place: Place) -> Result<()>
+{
+    let set = sysroot.join(place.set.trim_start_matches('/'));
+    if set.exists()
+    {
+        fs::remove_file(&set).with_context(|| format!("removing {}", set.display()))?;
+    }
+    let store = sysroot.join(place.store.trim_start_matches('/'));
+    if store.exists()
+    {
+        fs::remove_dir_all(&store).with_context(|| format!("removing {}", store.display()))?;
+    }
+    Ok(())
 }
 
 /// The install path of `path`, relative to the sysroot, checked to carry the

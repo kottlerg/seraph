@@ -398,7 +398,7 @@ fn check_set(
 
 /// Check the stores and sets of the root volume `volume`: the image set and
 /// store when `holds` holds their install paths, and each test set it holds
-/// when the volume holds the program the test apps copy or the set, the
+/// when the volume holds every file that set's apps copy or the set, the
 /// fixtures set with the refusal fixtures `fixtures` says; a test set the
 /// volume holds and `holds` does not is a fault.
 ///
@@ -414,13 +414,18 @@ pub fn check(volume: &Volume<'_>, holds: &dyn Fn(&str) -> bool, fixtures: Fixtur
     {
         check_set(volume, &image_set, &image_store, Fixtures::None, &mut found);
     }
-    // The pack writes the test sets whenever the sysroot installs every
-    // program their apps' programs copy (`test_sets::SOURCES`).
-    let source = super::test_sets::SOURCES
-        .iter()
-        .all(|path| volume.files.contains_key(&format!("/{path}")));
-    for Place { set, store } in PLACES
+    // The pack writes each test set whenever the sysroot installs every
+    // file its apps copy (`Place::sources`), so an image that installs them
+    // holds the set wherever its kind holds it.
+    for Place {
+        set,
+        store,
+        sources,
+    } in PLACES
     {
+        let source = sources
+            .iter()
+            .all(|path| volume.files.contains_key(&format!("/{path}")));
         let present = volume.files.contains_key(set) || volume.dirs.contains(store);
         if holds(set) && (source || present)
         {

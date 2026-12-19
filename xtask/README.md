@@ -340,12 +340,14 @@ a tool that reads the files its operands name, `namespace` for one that writes t
 shell, and `logd.control logd.query` for `log`. An app is packed when the sysroot installs every
 program it holds, so a build of some components alone packs fewer, and none is packed on a sysroot
 that stages a services-layer harness, whose image holds no program. The test sets
-(`src/apps/test_sets.rs`) are written when the sysroot installs every file of `SOURCES`:
-`/system/tests/fixtures/programs/program-modes`, whose body is each test app's program (its `app`
-mode is what svctest's procmgr phases run), `/system/tests/fixtures/programs/leader`, the leader
-app's executable, `/system/tests/usertest`, `/system/tests/usertest.conf` and
-`/system/tests/fixtures/programs/stdiotest`, and only at install paths whose install row carries the
-test role (`src/layers.rs`), so no image without the test features holds them
+(`src/apps/test_sets.rs`) are written each when the sysroot installs every file its apps copy (its
+`Place::sources`), and a set whose files are not all installed is removed: the services layer's two
+sets copy `/system/tests/fixtures/programs/program-modes`, whose body is each test app's program
+(its `app` mode is what svctest's procmgr phases run), and `/system/tests/fixtures/programs/leader`,
+the leader app's executable; the programs layer's set copies `program-modes`,
+`/system/tests/usertest`, `/system/tests/usertest.conf` and
+`/system/tests/fixtures/programs/stdiotest`. They lie only at install paths whose install row
+carries the test role (`src/layers.rs`), so no image without the test features holds them
 ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § Sysroot layout):
 
 | Set | Store | Layer | Apps |
@@ -875,7 +877,7 @@ judged otherwise, with its judgement.
 
 It then reads the stores and sets on the root partition (`src/apps/check.rs`): the image set and the
 image store in every image that holds the services layer (the ktest image holds none of it), and
-each test set the image's kind holds, when the image installs both `program-modes` and `leader` or
+each test set the image's kind holds, when the image installs every file the set's apps copy or
 holds the set; a test set in an image whose kind does not hold it fails the check. Each set must
 parse, its sub-listings open under its references, and each row's directory, named by its seal hash,
 agree with its seal: the seal parses, its body's SHA-512 is the row's seal hash and its identifier

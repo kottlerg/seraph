@@ -127,7 +127,7 @@ There is one decoder per driver process, alongside the single cursor.
 | label | `0` (`SUCCESS`), `4` (`UNAUTHORIZED` — badge lacks `WRITE_AUTHORITY`), or `2` (`UNKNOWN_OPCODE`) |
 
 The driver's UTF-8 / font output is exercised by
-[`programs/fb-charset`](../../../programs/fb-charset/README.md), a
+[`apps/fb-charset`](../../../apps/fb-charset/README.md), a
 manual demo run from the shell — it prints a representative sample of every
 glyph class to stdout, which `services/terminal` relays to this driver. It is
 no longer auto-started.
@@ -202,8 +202,8 @@ and mode-set are deferred to a follow-up issue when a real consumer
 
 ## Summarized By
 
+[apps/fb-charset/README.md](../../../apps/fb-charset/README.md),
 [Console Model](../../../docs/console-model.md),
-[programs/fb-charset/README.md](../../../programs/fb-charset/README.md),
 [services/terminal/README.md](../../../services/terminal/README.md),
 [shared/ansi/README.md](../../../shared/ansi/README.md),
 [shared/text/README.md](../../../shared/text/README.md)

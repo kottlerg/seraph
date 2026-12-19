@@ -95,6 +95,11 @@ pub fn create_process(
     create_file(creator, (path, &[]), node, relay, options)
 }
 
+/// Slots [`create_file`] holds at once during the create call: the argv cap,
+/// its map-only transfer copy, the file's cap and the charge copy of the node.
+/// The thread cap the create replies is the caller's to count.
+pub const CREATE_FILE_SLOTS: u64 = 4;
+
 /// Create the executable at `path` as [`create_process`] creates the view
 /// service, its argv `path` then `args`: the configuration reader, or under the services
 /// layer's hold the crash fixture in its place (`crate::statement`).
@@ -211,6 +216,10 @@ pub fn create_file(
     }
 }
 
+/// Slots [`create_from_app`] takes beyond the caps it is given: the charge
+/// node's handle the create moves.
+pub const CREATE_FROM_APP_SLOTS: u64 = 1;
+
 /// Create the app leader `answer` names, from its app's store directory
 /// `directory` and, for an interpreted entry, its interpreter's
 /// `interpreter`, on `creator`, the session creator or the session's tree
@@ -326,6 +335,13 @@ pub fn create_from_app(
         }
     }
 }
+
+/// Slots [`install_view`] takes beyond its bundle: the handle's copy the
+/// installer's mint moves, the installer, the open round's copies of the
+/// handle and the root, a grants round's copies, up to
+/// `procmgr_labels::INSTALL_GRANTS_MAX`, and its copy of the handle, and the
+/// commit's copy of the handle.
+pub const INSTALL_VIEW_SLOTS: u64 = 6 + procmgr_labels::INSTALL_GRANTS_MAX as u64;
 
 /// Install the view of the app leader `handle` names, before its start,
 /// through a view installer minted over it on the session creator
@@ -536,6 +552,12 @@ fn copy(cap: u64) -> Result<u64, u64>
     syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND).map_err(|_| 0u64)
 }
 
+/// Slots one bind of [`observe`] through sessiond's death set takes: the
+/// queue's POST copy, and the growth the bind may make of the set
+/// (`death_set::DeathSet::bind_with`), a new queue and a replacement wait
+/// set with its grant cap.
+pub const OBSERVE_SLOTS: u64 = 4;
+
 /// `OBSERVE` on the leader `handle` names: procmgr posts the end of the
 /// leader to the queue `queue`, one `ObserverEvent` tagged `key`, and no
 /// stop or continue, since the request carries no flags word. A refusal is
@@ -693,6 +715,11 @@ pub fn node_pages(node: u64) -> Option<u64>
     let reply = call(node, &IpcMessage::new(memmgr_labels::NODE_QUERY_USAGE)).ok()?;
     (reply.label == memmgr_errors::SUCCESS).then(|| reply.word(2))
 }
+
+/// Slots [`mark_job_root`] and [`state_log_source`] take beyond what they
+/// reply: the log source's endpoint, made by the caller and moved by its
+/// round, and a round's copy of the handle, which procmgr deletes.
+pub const CONFIGURE_TREE_SLOTS: u64 = 2;
 
 /// Configure the tree of the leader `handle` names on the session creator
 /// `creator`, which created it: a `CONFIGURE_TREE` round staging the

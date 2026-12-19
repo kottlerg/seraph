@@ -71,7 +71,6 @@ GPL-2.0-only for code. The bitmap data the crate resolves into lives in
 
 ## Summarized By
 
-[Early Console](../../core/boot/docs/console.md),
-[Console Model](../../docs/console-model.md),
-[programs/fb-charset/README.md](../../programs/fb-charset/README.md),
+[apps/fb-charset/README.md](../../apps/fb-charset/README.md),
+[Early Console](../../core/boot/docs/console.md), [Console Model](../../docs/console-model.md),
 [services/drivers/framebuffer/README.md](../../services/drivers/framebuffer/README.md)

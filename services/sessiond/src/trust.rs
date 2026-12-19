@@ -235,6 +235,12 @@ impl Trust
         self.mark.fetch_max(sequence, Ordering::AcqRel);
     }
 
+    /// Slots a session's start takes of the statement, none of which the
+    /// session keeps: the directory `OPEN_INDEX` moves, the handle, held
+    /// until the view service has read the machine set, and the charge
+    /// handle and the handle's copy `TRUST_EXTEND` moves.
+    pub const OPEN_SLOTS: u64 = 4;
+
     /// Open the statement for a session's start: its handle, held with a
     /// permit, waited for when every permit is taken, until dropped; `None`
     /// when image policy admits no statement, and when procmgr refuses it, its

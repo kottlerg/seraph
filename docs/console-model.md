@@ -239,7 +239,7 @@ direct console paths remain as fallbacks for the life of the system.
      screen, mirrored to serial.
      This is the production console path: ordinary programs do not resolve the
      framebuffer themselves; they write stdout and the terminal relays it.
-     [programs/fb-charset/README.md](../programs/fb-charset/README.md) describes one such
+     [apps/fb-charset/README.md](../apps/fb-charset/README.md) describes one such
      program — a manual demo (a step above
      "hello world") that prints a sample of every glyph class (ASCII, CP437
      high half, box-drawing, font-extension, ASCII fallback, and one ill-formed

@@ -1,0 +1,23 @@
+# console: the console profile's image grants
+# (services/sessiond/docs/configuration.md, section Image grants;
+# docs/application-model.md, section Grants).
+#
+# The default rules leave namespace and namespace:read to consent, which no
+# person is asked at a terminal: each base app's entry that reads or writes
+# the files its operands name is granted its ask here, and the shell, which a
+# job's process may start, the namespace it works in. The table of the base
+# apps and their asks is xtask/src/apps/base.rs.
+grant = seraph.commands cat namespace:read
+grant = seraph.commands cp namespace
+grant = seraph.commands grep namespace:read
+grant = seraph.commands head namespace:read
+grant = seraph.commands ls namespace:read
+grant = seraph.commands mkdir namespace
+grant = seraph.commands mv namespace
+grant = seraph.commands pwd namespace:read
+grant = seraph.commands rm namespace
+grant = seraph.commands stat namespace:read
+grant = seraph.commands tail namespace:read
+grant = seraph.commands touch namespace
+grant = seraph.commands wc namespace:read
+grant = seraph.shell shell namespace

@@ -9,6 +9,12 @@
 //! and its error lines. See [docs/testing.md](../../../../docs/testing.md)
 //! § Per-program tester protocol.
 //!
+//! The shell it starts is a file's child, which holds neither a view
+//! service's resolver nor a job's `viewd.job`, so it launches no command of
+//! `/commands`: each program runs by its path under `/programs`, and a bare
+//! name is checked only for the error line of a name `/commands` does not
+//! hold.
+//!
 //! Each turn writes one command line and reads the shell's stdout up to its
 //! next `$ ` prompt, which the shell writes only once the command is done
 //! (a child's exit and the last of its output). A turn must end before the
@@ -147,20 +153,20 @@ fn main()
 {
     let mut sh = Shell::start();
 
-    // Defect guarded: a command line not run as /programs/<name>, or its
-    // arguments not passed.
-    let out = sh.turn("echo hello-shell\n");
+    // Defect guarded: a command line not run as the program its path names,
+    // or its arguments not passed.
+    let out = sh.turn("/programs/echo hello-shell\n");
     expect_line(&out, "hello-shell", "echo output missing");
 
     // Defect guarded: a child that does not learn its working directory's
     // path (the spawner's PWD entry), so pwd fails in every child. The
     // shell starts at the root, a path with no components.
-    let out = sh.turn("pwd\n");
+    let out = sh.turn("/programs/pwd\n");
     expect_line(&out, "/", "pwd in a child is not the root `/`");
 
     // `ls /` lists the session view's entries: the read-only `programs` the
     // test profile's leader adds and the owner's `files`.
-    let out = sh.turn("ls /\n");
+    let out = sh.turn("/programs/ls /\n");
     expect_line(&out, "programs", "ls / did not list `programs`");
     expect_line(&out, "files", "ls / did not list `files`");
 
@@ -171,7 +177,7 @@ fn main()
     {
         fail("cd programs wrote output", &out);
     }
-    let out = sh.turn("pwd\n");
+    let out = sh.turn("/programs/pwd\n");
     expect_line(
         &out,
         "/programs",
@@ -181,7 +187,7 @@ fn main()
     // Defect guarded: `..` not returning to the root, or a relative operand
     // of a child not opened in the shell's working directory.
     sh.turn("cd ..\n");
-    let out = sh.turn("ls programs\n");
+    let out = sh.turn("/programs/ls programs\n");
     expect_line(
         &out,
         "shell",
@@ -197,22 +203,22 @@ fn main()
     // capability but not as a path: `ls` with no operand, a relative file
     // operand and a `..` operand all resolve through the path.
     sh.turn("cd /system/tests/data\n");
-    let out = sh.turn("ls\n");
+    let out = sh.turn("/programs/ls\n");
     expect_line(
         &out,
         "test.txt",
         "no-operand `ls` in /system/tests/data did not list `test.txt`",
     );
-    let out = sh.turn("cat test.txt\n");
+    let out = sh.turn("/programs/cat test.txt\n");
     expect_line(
         &out,
         "srv-test-marker",
         "relative `cat test.txt` content missing",
     );
-    let out = sh.turn("ls ..\n");
+    let out = sh.turn("/programs/ls ..\n");
     expect_line(&out, "fixtures", "`ls ..` missed /system/tests");
 
-    let out = sh.turn("hello\n");
+    let out = sh.turn("/programs/hello\n");
     if !out.contains("hello from seraph userspace")
     {
         fail("external /programs/hello output missing", &out);
@@ -234,8 +240,9 @@ fn main()
         fail("stdiotest PASS marker missing", &out);
     }
 
-    // Defect guarded: a command naming no program, or a file that is no
-    // program, that ends the shell or writes no error line.
+    // Defect guarded: a command naming no program, a bare name `/commands`
+    // does not hold, or a file that is no program, that ends the shell or
+    // writes no error line.
     for (command, after) in [
         (
             "/system/tests/fixtures/programs/absent",
@@ -246,7 +253,7 @@ fn main()
     ]
     {
         sh.turn(&format!("{command}\n"));
-        let out = sh.turn(&format!("echo {after}\n"));
+        let out = sh.turn(&format!("/programs/echo {after}\n"));
         expect_line(
             &out,
             after,

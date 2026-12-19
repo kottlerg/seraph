@@ -35,6 +35,7 @@ use svctest_fixtures::apps::{
     self as catalogue, AppDefect, AppFixture, HIDDEN_EXEC, INTERPRETER_EXEC, SECOND_EXEC, TestSet,
 };
 
+use super::manifest::{self, ManifestEntry, Requests};
 use super::{
     APP_SET_SEQUENCE, AppSpec, EntrySpec, FileSpec, Interpreters, Layout, Packed, Row, Triple,
     encode_set, pack, pack_unagreed, sign_seal, write_set, write_store,
@@ -185,33 +186,10 @@ pub fn in_test_store(path: &Path) -> bool
         .any(|place| path.starts_with(place.store.trim_start_matches('/')))
 }
 
-/// What a test app's entry asks for and declares in its manifest beside the
-/// fields its seal states.
-#[derive(Clone, Copy, Debug, Default)]
-struct Requests
-{
-    /// The `asks` value, a list, if any.
-    asks: Option<&'static str>,
-    /// The `compat` value, if any.
-    compat: Option<&'static str>,
-    /// Whether it declares `storage`.
-    storage: bool,
-    /// Whether it declares `settings`.
-    settings: bool,
-}
-
-/// An entry of a test app with its manifest requests.
-#[derive(Clone, Debug)]
-struct TestEntry
-{
-    entry: EntrySpec,
-    requests: Requests,
-}
-
 /// An entry of `exec` presenting `presents`, launched by `any` caller.
-fn entry(name: &str, exec: &str, presents: Presents) -> TestEntry
+fn entry(name: &str, exec: &str, presents: Presents) -> ManifestEntry
 {
-    TestEntry {
+    ManifestEntry {
         entry: EntrySpec {
             name: name.to_owned(),
             exec: exec.to_owned(),
@@ -225,68 +203,12 @@ fn entry(name: &str, exec: &str, presents: Presents) -> TestEntry
     }
 }
 
-/// The manifest of an app of `groups` and `entries`, in the manifest
-/// decoder's grammar (docs/application-model.md § The manifest): the app's
-/// keys, then one block per entry, ascending by name, each stating what the
-/// seal states of it and what it requests.
-fn manifest(groups: &[String], entries: &[TestEntry]) -> Vec<u8>
-{
-    use std::fmt::Write as _;
-    let mut text = String::new();
-    if !groups.is_empty()
-    {
-        let mut sorted: Vec<&str> = groups.iter().map(String::as_str).collect();
-        sorted.sort_unstable();
-        let _ = writeln!(text, "groups = {}", sorted.join(" "));
-    }
-    let mut sorted: Vec<&TestEntry> = entries.iter().collect();
-    sorted.sort_by(|a, b| {
-        objsig::app::ident::key_cmp(a.entry.name.as_bytes(), b.entry.name.as_bytes())
-    });
-    for TestEntry { entry, requests } in sorted
-    {
-        let _ = writeln!(text, "entry = {}", entry.name);
-        let _ = writeln!(text, "exec = {}", entry.exec);
-        let presents = match entry.presents
-        {
-            Presents::Terminal => "terminal",
-            Presents::Display => "display",
-            Presents::None => "none",
-        };
-        let _ = writeln!(text, "presents = {presents}");
-        if entry.callers == Callers::Any
-        {
-            let _ = writeln!(text, "callers = any");
-        }
-        for (key, set) in [
-            ("hidden", entry.hidden),
-            ("interpreter", entry.interpreter),
-            ("storage", requests.storage),
-            ("settings", requests.settings),
-        ]
-        {
-            if set
-            {
-                let _ = writeln!(text, "{key} = yes");
-            }
-        }
-        for (key, value) in [("asks", requests.asks), ("compat", requests.compat)]
-        {
-            if let Some(value) = value
-            {
-                let _ = writeln!(text, "{key} = {value}");
-            }
-        }
-    }
-    text.into_bytes()
-}
-
 /// A test app: `identifier` with `entries`, `groups` and `files`, and the
 /// manifest that states them.
 fn test_app(
     identifier: &str,
     groups: &[&str],
-    entries: &[TestEntry],
+    entries: &[ManifestEntry],
     mut files: Vec<FileSpec>,
 ) -> AppSpec
 {
@@ -294,7 +216,7 @@ fn test_app(
     files.push(FileSpec {
         path: objsig::app::store::MANIFEST.to_owned(),
         role: Role::Data,
-        bytes: manifest(&groups, entries),
+        bytes: manifest::text(&groups, entries),
     });
     AppSpec {
         identifier: identifier.to_owned(),
@@ -868,17 +790,6 @@ const REQUESTERS: [(&str, &str, Requests); 15] = [
         },
     ),
 ];
-
-impl Requests
-{
-    /// No ask and no declaration.
-    const NONE: Self = Self {
-        asks: None,
-        compat: None,
-        storage: false,
-        settings: false,
-    };
-}
 
 /// The library app's spec under `identifier`: a data file of less than a
 /// block and one of several.

@@ -111,17 +111,19 @@ of the label's kind that carries the label's rights (`log_labels::served_on`).
 ### `stream_labels::STREAM_BYTES` (10)
 
 Per-line byte stream. Sender packs the chunk byte length into bits
-16-31 of the label (`label | (len << 16)`), the chunk's log level into
-bits 32-35 (§ Levels), once it has registered a display name, bit 36
-(`SENDER_NAMED`, § `stream_labels::STREAM_REGISTER_NAME`), and in bits 37-63
-the message's age (`stream_labels::age_bits`): the microseconds from its emit
-to its send, saturating at `AGE_MASK` (about 134 s), nonzero only for a message
-its sender queued before it sent it (shared/log's held lines and log sender).
+16-25 of the label (`stream_labels::length_bits`), the chunk's log level into
+bits 26-29 (§ Levels), once it has registered a display name, bit 30
+(`SENDER_NAMED`, § `stream_labels::STREAM_REGISTER_NAME`), and in bits 31-47
+the message's age (`stream_labels::age_bits`): the time from its emit to its
+send in units of 1024 µs, rounded down and saturating at `AGE_MAX_US` (about
+134 s), nonzero only for a message its sender queued before it sent it
+(shared/log's held lines and log sender). Bits 48-63 are zero, so no stream
+label reaches the request gate's shared labels (`ipc::gate::SHARED_LABELS`).
 logd stamps the line a message completes with the time it receives the
-message less that age, so a queued line keeps the time it was emitted. The sender sets the age at
-each call of the message, so the age leaves out only the time that call waits for logd to receive
-it, and the stamp is at most the call's bound after the emit. Inline bytes
-arrive in the IPC message's data words, packed at word 0. logd
+message less that age, so a queued line keeps the time it was emitted, less than 1024 µs late.
+The sender sets the age at each call of the message, so the age leaves out only the time that
+call waits for logd to receive it, and the stamp is at most the call's bound after the emit.
+Inline bytes arrive in the IPC message's data words, packed at word 0. logd
 appends the bytes to the slot keyed by the kernel-delivered
 `msg.badge`; every `\n` flushes the slot's partial buffer as one
 line, retained in logd's history as the slot's entry with
@@ -153,7 +155,7 @@ A log line carries one of the eight RFC 5424 severities, from least to most
 verbose: emergency, alert, critical, error, warn (RFC 5424's warning), notice,
 info (informational), debug. The `ipc::stream_labels::LEVEL_*` codes are the
 severities, 0 (`LEVEL_EMERGENCY`) to 7 (`LEVEL_DEBUG`). The level rides bits
-32-35 of every `STREAM_BYTES` and `STREAM_RECORD` label
+26-29 of every `STREAM_BYTES` and `STREAM_RECORD` label
 (`ipc::stream_labels::LEVEL_SHIFT`, `LEVEL_MASK`) as the severity plus one
 (`level_bits`). A field of 0 means no level was given and, like the unassigned
 fields 9 to 15, reads as info (`ipc::stream_labels::level_of`), so a sender
@@ -252,8 +254,8 @@ that sets no level logs at info.
 
 One log record per message: a message text and a list of fields, each a key
 and a value, delimited by lengths rather than by text, so no value or
-message byte can read as a key. Bits 16-31 of the label carry the record's
-byte length, bits 32-35 its level (§ Levels) and bits 37-63 its age, which
+message byte can read as a key. Bits 16-25 of the label carry the record's
+byte length, bits 26-29 its level (§ Levels) and bits 31-47 its age, which
 dates the record as it dates a line (§ `stream_labels::STREAM_BYTES`); the record's bytes are
 packed into the data words from word 0. `ipc::log_record` defines the
 layout and its encoder and decoder:
@@ -304,7 +306,7 @@ exactly. A key may repeat; a reader sees each occurrence, in order.
   that overruns the payload, a key outside the alphabet, bytes left over):
   such a payload is neither rendered nor retained. logd answers
   `NAME_UNKNOWN` (2) to a record that decodes and carries `SENDER_NAMED`
-  (bit 36) from a sender whose name it does not hold, and neither renders nor
+  (bit 30) from a sender whose name it does not hold, and neither renders nor
   retains it (§ `stream_labels::STREAM_REGISTER_NAME`), and `WINDOW_FULL` (3),
   with a retry hint in `data[0]`, to a record past the sender's window, which it
   neither renders nor retains (§ Hold window). Otherwise the payload is empty.
@@ -340,7 +342,7 @@ therefore keeps its name and states that it has one, and logd asks for it again:
 
 - **Sender.** `shared/log` keeps the first `SLOT_NAME_MAX` (48) bytes of the name
   a process registers on its own log cap (`std::os::seraph::log::register_name`)
-  and sets `SENDER_NAMED` (bit 36 of the label) on every `STREAM_BYTES` and
+  and sets `SENDER_NAMED` (bit 30 of the label) on every `STREAM_BYTES` and
   `STREAM_RECORD` it sends on that cap from then on.
 - **logd.** A `STREAM_BYTES` or `STREAM_RECORD` that carries `SENDER_NAMED`, from a
   badge whose live slot holds no name, or that has no live slot and is not among the
@@ -398,7 +400,7 @@ The stored form `log_labels::QUERY_HISTORY` reads (§ Queries). Each entry of lo
 |---|---|
 | `seq` | logd-wide arrival sequence: one counter across every slot, taken when the entry is retained, so a larger `seq` is a later entry whatever its sender; entries installed from the handover take theirs in install order, oldest first |
 | `badge` | the sender's badge |
-| `us` | the stamp, microseconds since boot. A sender's line is stamped with its receipt time less the age the sender's label carried (§ `stream_labels::STREAM_BYTES`), so at most `AGE_MASK` before the receipt and never after it; a kernel line with its own time ([sinks.md](sinks.md) § The kernel's lines); an `ORIGIN_PREVIOUS` entry carries the previous boot's clock (§ `log_labels::QUERY_HISTORY`). Stamps need not rise with `seq` ([sinks.md](sinks.md) § The record) |
+| `us` | the stamp, microseconds since boot. A sender's line is stamped with its receipt time less the age the sender's label carried (§ `stream_labels::STREAM_BYTES`), so at most `AGE_MAX_US` before the receipt and never after it; a kernel line with its own time ([sinks.md](sinks.md) § The kernel's lines); an `ORIGIN_PREVIOUS` entry carries the previous boot's clock (§ `log_labels::QUERY_HISTORY`). Stamps need not rise with `seq` ([sinks.md](sinks.md) § The record) |
 | `level` | an `ipc::stream_labels::LEVEL_*` code (§ Levels) |
 | `kind` | `Text`, a `STREAM_BYTES` line, or `Record`, a `STREAM_RECORD` record with its field table |
 | `bytes` | a text line's bytes without its newline (at most `LINE_BUF_SIZE`, 256), or a record's payload as it arrived (at most `RECORD_MAX_BYTES`, 480) |
@@ -464,7 +466,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (11) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (12) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -893,7 +895,7 @@ does not wait inside logd: the caller asks again. The wire format is defined in 
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` (11), checked on every request |
+| `data[0]` | `LOG_LABELS_VERSION` (12), checked on every request |
 | `data[1]` | flags: bit 0 (`AGAIN`) set to ask again for the token in `data[2]`, clear for a new flush; bit 1 (`ORDERLY`) set for a flush before an orderly end of the system; bit 2 (`RESUME`) set for one after an orderly end that did not happen; any other bit, or both `ORDERLY` and `RESUME`, set: `FLUSH_INVALID` |
 | `data[2]` | the token of an earlier answer, with `AGAIN` |
 

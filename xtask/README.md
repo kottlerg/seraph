@@ -332,8 +332,15 @@ The pack signs each set with the configuration role under its install path, and 
 sub-listings beside it as `<set>.0` onwards. The pack rewrites each store whole, so it holds exactly
 the directories of its set's rows.
 
-The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold no app, since
-no program of the image is one yet. The test sets (`src/apps/test_sets.rs`) are written when the
+The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold the base apps
+(`src/apps/base.rs`): `seraph.commands`, whose entries are the command-line tools, `seraph.hello`,
+`seraph.log` and `seraph.shell`, each entry's executable the body of the program the build installs
+at `/programs/<name>`, presenting `terminal` to any caller, its manifest asking `namespace:read`
+for a tool that reads the files its operands name, `namespace` for one that writes them or for the
+shell, and `logd.control logd.query` for `log`. An app is packed when the sysroot installs every
+program it holds, so a build of some components alone packs fewer, and none is packed on a sysroot
+that stages a services-layer harness, whose image holds no program. The test sets
+(`src/apps/test_sets.rs`) are written when the
 sysroot installs both `/system/tests/fixtures/programs/program-modes`, whose body is each test app's
 program (its `app` mode is what svctest's procmgr phases run), and
 `/system/tests/fixtures/programs/leader`, the leader app's executable, and only at install paths
@@ -369,17 +376,26 @@ labelled `machine test root`, for the app role; the machine set, of `sequence` 2
 `test.seraph.machine`, whose seal the machine test root signs directly, with an entry of the
 `program-modes` fixture and a hidden `leader` entry of the leader fixture, in the machine store
 `/data/machine/apps/`, so procmgr creates it only in a tree whose anchor set holds the trust file.
+The index also names four machine profiles under `profiles/` (`MACHINE_PROFILES`), which sessiond's
+configuration reader reads: `machine-owned`, whose owner the registry records; `machine-ceiling`,
+which sets a key image policy's `machine-config.profile-fields` does not name; `operator`, an image
+profile's name; and `machine-damaged`. Beside the statement the pack writes the owner registry,
+`/data/machine/state/sessiond/owners` (`write_registry`), with one record of `machine-owned`'s
+owner and one record of `machine-damaged` whose checksum is broken.
 The pack writes it only when the sysroot installs both programs. It writes the same machine set
 signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
 `machine-unadmitted`, `machine-excluded` and `system-trust` profiles name. Under
 `/system/tests/statements/` it writes the statements
 procmgr refuses, `unsigned/`, an index with no signature; `older/`, the test statement of
-`sequence` 1 with a machine set of `sequence` 1; and `bad-usage/`, whose one file is the trust
-file, holding the machine test root for the app and data roles, written past the encoder, which
-refuses that usage; their files signed under the install paths of `/data/machine/config/`.
+`sequence` 1 with a machine set of `sequence` 1; `wrong-role/`, whose index is signed in the
+configuration role in place of the machine-configuration role (`IndexSignature::WrongRole`); and
+`bad-usage/`, whose one file is the trust file, holding the machine test root for the app and data
+roles, written past the encoder, which refuses that usage; their files signed under the install
+paths of `/data/machine/config/`.
 svctest's `procmgr_trust` phase opens `unsigned/`, and its `session_trust` phase puts `older/`,
-`unsigned/` and `bad-usage/` in place of the test statement
-([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
+`unsigned/` and `bad-usage/` in place of the test statement, and its `machine_config` phase reads
+the test statement through sessiond's configuration reader, with `wrong-role/` in its place for
+one read ([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---
 
@@ -1209,7 +1225,12 @@ first; the keyboard round counts a prompt seen before the READY line. After the
 keyboard round passes, the transcript is cleared and the same
 sequence is written to the guest UART over QEMU's bidirectional `-serial stdio`,
 with the same echo, prompt, and `shell built-ins:` assertions (the serial RX
-round, #291). It then kills the virtio-input driver through the stub, moving its
+round, #291). On the serial line it then writes `hello`, `absent` and `commands`, each on a
+cleared transcript once the one before shows its output, and asserts `hello from seraph
+userspace`, `shell: command not found: absent`, and the listing line `hello: seraph.hello
+hello, system root` (the app round: the shell launches a base app's command through the view
+service, refuses a name `/commands` does not hold, and lists the commands with their roots). It
+then kills the virtio-input driver through the stub, moving its
 main thread to program counter 0, waits for the terminal's
 `[terminal] input driver at ordinal 1` line once devmgr has restarted it, and
 injects the key sequence again on a cleared transcript, with the echo and

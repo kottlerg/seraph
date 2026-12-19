@@ -297,7 +297,7 @@ impl Sessiond
             return self.named.test_seed(past, session.seeds);
         }
         let (side, cap) = session.held.nth(past.saturating_sub(seeds))?;
-        let record = self.loaded.records.get(session.profile)?;
+        let record = self.loaded.record(session.profile)?;
         let name = self.endpoints.name(session.profile, record, side)?;
         Some((name, cap))
     }

@@ -142,17 +142,21 @@ images and the layer rules above are unchanged.
   procmgr's at `READ_APP_FILE` and `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal
   fixtures ([services/svctest/README.md](../services/svctest/README.md) § Fixtures);
   sessiond's at profile validation and at an open, by svctest's `sessiond_profiles` and
-  `sessiond_operator` phases on the services layer's profiles; the view service's composition and
-  launch refusals, by svctest on a second test set and
+  `sessiond_operator` phases on the services layer's profiles, and its refusals of a provisioning
+  statement and of a machine profile, by svctest's `machine_config` phase; the view service's
+  composition and launch refusals, by svctest on a second test set and
   by usertest on the test apps. A refusal no boot can reach is a host test, and the
   PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
 - **Parsers.** The image inputs the model stages, the services layer's profiles, image grants and
   image policy and the test profile with its image grants, are decoded by sessiond's image-profile,
   image-policy and image-grants decoders, `services/sessiond/config`, which meet the parser rule (§
-  Fuzzing) with the `sessiond-config` fuzz target. The test profile's `seeds` and `on_exit` keys (§
-  Test-image exception below) are part of the image-profile grammar, covered by that decoder's
-  property, seeds, replay test, fuzz target and proof harnesses. The model adds no parser of its
-  own.
+  Fuzzing) with the `sessiond-config` fuzz target; the fixed-form records of a statement's machine
+  profiles, which sessiond decodes from the configuration reader's output, meet it with the
+  `sessiond-records` fuzz target, and the record of the highest statement `sequence` applied
+  (`services/sessiond/owners`) with the `sessiond-owners` fuzz target. The test profile's `seeds`
+  and `on_exit` keys (§ Test-image exception below) are part of the image-profile grammar, covered
+  by that decoder's property, seeds, replay test, fuzz target and proof harnesses. The model adds
+  no parser of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP`, from their store directories, and from the view service's trees of a
@@ -436,7 +440,8 @@ fixtures; those live under `/system/tests/`. Test features also install under
 look for them; the default image holds none of them, nor anything under `/system/tests/`
 ([Harnesses](#harnesses)), and the install rows of [`xtask/src/layers.rs`](../xtask/src/layers.rs)
 name each. Under `/data/machine/config/` and `/data/machine/apps/` a test image holds the test
-statement and its machine store, which svctest's `procmgr_trust` phase opens
+statement and its machine store, which svctest's `procmgr_trust` phase opens and its
+`machine_config` phase has sessiond's configuration reader read
 ([xtask/README.md](../xtask/README.md) § Apps and sets). Under `/system/services/drivers/` is
 [`test-dma`](../services/drivers/test-dma/README.md), the test-only driver of the `edu` DMA test
 device. Under `/system/tests/drivers/` is [`test-fault`](../services/drivers/test-fault/README.md),
@@ -686,7 +691,13 @@ sources and a restart of the input driver in one boot (command reference:
 2. **Serial RX round** — on a cleared transcript, write the same sequence to the
    guest UART receive path via QEMU's bidirectional `-serial stdio` (host stdin
    reaches the guest serial RX), assert the same echo + child round-trip.
-3. **Input restart round** — the host kills the virtio-input driver through the
+3. **App round** — on the serial line, one line at a time: `hello`, which the shell launches as
+   the command of the base app `seraph.hello` through the session's view service; `absent`,
+   which `/commands` does not hold; and `commands`, whose listing names `hello`'s app under the
+   system root. Each line is written once the one before has shown its output, and after
+   `hello`, which starts a child, once the shell's prompt has come after it too, so the line
+   reaches the shell and not the child.
+4. **Input restart round** — the host kills the virtio-input driver through the
    GDB stub, which the test stages on that driver and attaches over the debug
    port; devmgr restarts it at the class's next ordinal
    ([Driver Restart](../services/devmgr/docs/responsibilities.md#driver-restart)).
@@ -706,7 +717,7 @@ Unlike the other harnesses the verdict is computed by the host (the terminal
 cannot know the expected sequence), and the host kills QEMU on success. The
 driver carries no test hooks — injection happens at the hardware boundary, so
 the whole stack (device → decode/IRQ → IPC → terminal → child → output) is
-exercised as in production. All three rounds run on both arches.
+exercised as in production. All four rounds run on both arches.
 
 The terminal autostarts on a normal boot, and the test stages the GDB stub itself
 and removes it again, so no recipe staging is needed; just build, repack, and run
@@ -1367,12 +1378,12 @@ the fault is terminal. Two more causes, memmgr-loop and memmgr-deadlock, wedge m
   shell over the serial line, whose spawn and reap run it: `memmgr::admit` (a memmgr receive thread
   other than the main one, in an allocation's admission; the kill takes only a stop whose stack
   pointer lies in memmgr's receive-thread zone, which holds every receive thread's stack but the
-  main one's, so the boot has at least 2 CPUs, and the shell runs `/programs/hello` up to 8 times
-  until such a stop), `procmgr::handle_create` (a procmgr request worker, in the create), and
-  `procmgr::process::reap_dead` (procmgr's reaper, a thread other than its main thread, in the
-  reap). On each stop it checks that the program counter is the function's and the code there is the
-  binary's, since another process can run code at the same address, moves that CPU's program
-  counter, removes the breakpoint, and resumes the VM.
+  main one's, so the boot has at least 2 CPUs, and the shell runs `hello` up to 8 times until such
+  a stop), `procmgr::app_create::handle_create_from_app` (a procmgr request worker, in the create
+  from the command's app), and `procmgr::process::reap_dead` (procmgr's reaper, a thread other than
+  its main thread, in the reap). On each stop it checks that the program counter is the function's
+  and the code there is the binary's, since another process can run code at the same address, moves
+  that CPU's program counter, removes the breakpoint, and resumes the VM.
 
 A memmgr that is alive and serves nothing is system death too, which the run limit on each of its
 threads detects ([supervision.md § Core Set and System
@@ -1909,8 +1920,8 @@ that took a second or more with the cause it found, and checks the used ring onc
 request is in flight, so a completion whose interrupt never arrives is found
 ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Slow requests
 names the lines). `cargo xtask test blk-stall [--arch]` (both arches) boots the default boot set
-once and, in each of two rounds, types at the shell the name of a program every image holds and no
-boot runs, so procmgr's reads of its binary reach the disk:
+once and, in each of two rounds, types at the shell the name of a command every image holds and no
+boot runs, so procmgr's reads of its executable reach the disk:
 
 1. Limit the boot disk to one byte a second (QMP `block_set_io_throttle`), a device that completes
    late: the driver logs `request in flight: `, and the stall record the host takes then reads
@@ -3526,13 +3537,13 @@ descriptor proof at 386 s and ipc's
 `procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
 it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
 `prove` job holds at most 417 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782, run 50071300516 for sessiond-config, run 50116663585 for devmgr-firmware and
+run 49823436782, run 50425065174 for sessiond-config, run 50116663585 for devmgr-firmware and
 fatfs-parse, run 50425469333 for objsig's two layout proofs of version 1, and run 50439695817 for
 ipc): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in four of 311 to
 365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in three of 281 to 325 s,
 fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 7042 s in twenty of 281 to 401 s, objsig's 2279
-s in six of 361 to 409 s, and sessiond-config's 2725 s in eight of 303 to 371 s. Each job adds about
-1.5 minutes of setup and build. The whole set runs as 70 jobs side by side. In the matrix's measured
+s in six of 361 to 409 s, and sessiond-config's 3007 s in nine of 276 to 385 s. Each job adds about
+1.5 minutes of setup and build. The whole set runs as 71 jobs side by side. In the matrix's measured
 run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last
 end, as runners came free beside the rest of the run, which ended a minute later.
 

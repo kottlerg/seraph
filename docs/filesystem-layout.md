@@ -38,7 +38,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | `/programs` removed (§ Today, § Session view) | #2151 |
-| Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
+| Spaces, and space owners found and recorded in the owner registry (§ Owners) | #2156 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
 | Accounts as owners (§ Owners) | #2170 (v0.5.0) |
 | An owner's `trust/`, store and set (§ Owners) | #2172 (v0.5.0) |
@@ -52,8 +52,9 @@ the table names the Issue that builds each part, and the PR that builds it remov
 ## Today
 
 The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services`
-(with `drivers/` and `fs/`), `apps` (the image store, empty), `config` (with the image set,
-`apps.set`, of no app) and `tests`, `/programs`, and `/data/machine`, as the image
+(with `drivers/` and `fs/`), `apps` (the image store, the base apps the image packs from its
+programs), `config` (with the image set, `apps.set`, of the base apps) and `tests`, `/programs`,
+and `/data/machine`, as the image
 stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
 `/esp` and the boot disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and
 `/data/owners` is an empty directory, never the root filesystem's, when the partition is absent
@@ -131,6 +132,7 @@ vfsd's root, which no session's view holds whole:
 | `/data/machine/apps/` | the machine store | the updater |
 | `/data/machine/apps.set` | in an image that holds test features, the test statement's machine set signed as an image set, which a services-layer profile names ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions) | the updater |
 | `/data/machine/state/<service>/` | a service's state, the directory its recipe's `state` field names | that service |
+| `/data/machine/state/sessiond/` | `owners`, the owner registry, and `statement`, the record of the highest provisioning-statement `sequence` applied (§ Owners; [Session Supervision](session-supervision.md) § The configuration reader) | sessiond, whose recipes set `state = yes` |
 | `/data/machine/log/` | persisted log records | logdisk |
 | `/data/machine/crash/` | cores (crash blocks go to the system log through logd) | crashd |
 | `/data/owners/` | the data partition: one directory per owner (§ Owners) | vfsd, sessiond's sessions |
@@ -161,7 +163,8 @@ belongs to its session's owner, and an owner holds nothing outside its directory
   [sessiond Owner Registry](../services/sessiond/docs/owner-registry.md)'s. A record that fails to
   decode refuses its owner's sessions and no other owner's. No record holds an image profile's
   owner: one that does is refused for its key, and no new owner is drawn as one. `owner` is never a
-  profile field.
+  profile field. Machine-profile owners are found and recorded; space owners are design
+  intent (#2156).
 - **Accounts** are owners from v0.5.0 (#2170).
 
 **The owner directory**, `/data/owners/<owner id>/`:

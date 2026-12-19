@@ -113,7 +113,7 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| `admit local`, and the statement's `sequence` against machine state (§ Scopes) | #2156 |
+| `admit local` (§ Scopes) | #2156 |
 | `CREATE_UNSEALED` and unsealed agents (§ Code with no signer, § Verifier Discipline, § Signature Policy in procmgr) | #2158 |
 | The local signer and its `MACHINE_LOCAL` root (§ Configuration) | #1416 (v0.5.0) |
 | Owner scope: owners' trust directories and sets (§ Scopes) | #2172 (v0.5.0) |
@@ -172,14 +172,14 @@ holds to code it runs (§ Code with no signer).
 | **Tampering.** Change the bytes of a signed object. | The signed attributes carry the SHA-512 of the body and the body's length; the verifier hashes the bytes it will load. | None within the chain. |
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
-| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). Design intent (#2141, #2156): an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
+| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). An app's freshness is its set's `sequence` (design intent, #2141), and a machine statement's is its index's `sequence`, which sessiond holds against the floor it records in machine state (§ Seals and Sets, § Scopes). | An older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's floor, kept in machine state, is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
 | **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). An app key's prefix keeps it to its party's identifiers in the seals it signs: a record whose chain's prefixes exclude the seal's identifier or a group is passed over (§ Verification); procmgr verifies seals so at a reader's request (`READ_APP_FILE`) and at create (`CREATE_FROM_APP`). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
 | **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, which the running system cannot write where the firmware confines its variable store (§ Trust Store, The effective lock), and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). The enrolled store holds root pins, and the bootloader uses a root's key file only when its SHA-512 equals the pin, so a changed key file makes no other key trusted. | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it; on riscv64 and on x86_64's OVMF built without SMM so can the running system, which can also enrol roots in it for the boots after it (§ Trust Store, The effective lock). An ESP writer who deletes or changes key files makes their roots unusable, a denial, and blocks no signed revocation. |
 | **Lock rollback.** Loosen the boot chain's lock (whether Secure Boot is required, who may enrol roots, whether the debug knobs apply) by putting back an older signed object. | The lock is in no signed object a storage writer can put back: it lives in the enrolled store and the built-in store, the boot runs under the stricter of the two, read once the floor check has passed and before any trust request, and the variable's lock loosens only by a request signed under its `lock_root` that names this machine's `machine_id` and `generation`, which the loosening raises, so no request replays (§ Trust Store). | An attacker at the firmware's shell who deletes the variable drops the lock to the built-in one. On riscv64 and on x86_64's OVMF built without SMM the running system can rewrite the variable, so the lock there is no boundary (§ Trust Store, The effective lock). |
-| **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Built for the machine scope and the identity reply's scope and label; design intent for the owner scope (#2172) and the places that show them (#2151, #2159): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. |
+| **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Built for the machine scope, the identity reply's scope and label, and the shell's listing of them; design intent for the owner scope (#2172) and the other places that show them (#2159): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. |
 | **Unverified code.** Run code no trusted key signed. | Design intent (#2158): only a process of an entry whose seal carries `runs-unsealed`, in a process tree its profile flags, creates unsealed code, which runs as an agent of its creator, under its creator's view and with nothing more (§ Code with no signer). | An agent holds everything its creator's view holds: a creator that runs code an attacker supplied hands it that view. |
 | **Configuration tampering.** Change a policy-bearing configuration file (`/system/config/svcmgr/services/*.svc`) so a verified binary runs under altered policy. | Each policy-bearing file is signed in the configuration role, which no binary is accepted in, and its consumer has procmgr verify it before it parses it (§ Configuration). | None within the chain. |
 | **Bundle entry removal, addition or mixing.** Drop an entry from the unsigned bundle container, add a signed boot module to it (a driver devmgr would run from the bundle), or put back an entry of another signed bundle. | The bundle's signed index names `init` and every other entry with the SHA-512 of its body; the bootloader verifies the index before it parses a byte of it, refuses a bundle whose entries are not exactly the ones the index names before it verifies any other entry, and refuses an entry whose body is not the one its line holds (§ Which Stage Verifies What). | A whole other bundle with its own index, all signed at a security version the machine's floor admits, verifies, as an older configuration directory does (Configuration removal, addition or mixing, below). |
@@ -943,9 +943,10 @@ system writes the store's flash directly and can lower or delete the floor for t
 release line (kernel, init, boot module, service, driver, program, data, configuration, enrolment;
 `objsig::RoleSet::RELEASE_LINE`), whatever else it holds, and no other record: app,
 machine-configuration, owner-trust and boot-configuration are bound by the freshness of their own
-kind, design intent: an app's by its set's `sequence` (§ Seals and Sets, #2141), a provisioning
-statement's by its index's `sequence` (§ Scopes, #2156), and a boot configuration the local signer
-signs by its counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate
+kind: an app's by its set's `sequence` (§ Seals and Sets, design intent, #2141), a provisioning
+statement's by its index's `sequence`, against the floor sessiond records in machine state (§
+Scopes), and a boot configuration the local signer signs by its counter, design intent
+([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate
 ranges of a key's chain still bound every record it signs.
 
 The floor rises only when a release raises its store's floor (§ Signing), a deliberate revocation,
@@ -1182,9 +1183,8 @@ trust file, the anchor set and `TRUST_EXTEND`
 Label 58), sessiond gives the machine scope to each session's tree whose profile's `trust` rule
 names it ([session-supervision.md](session-supervision.md) § The machine scope), and the view
 service composes the machine set it reads through the handle `INIT` carries. Design intent, not yet
-implemented: `admit local` and the statement's `sequence` against machine state (#2156), and the
-owner scope (#2172, v0.5.0). [application-model.md](application-model.md) § Stores and sets
-summarizes this section.
+implemented: `admit local` (#2156) and the owner scope (#2172, v0.5.0).
+[application-model.md](application-model.md) § Stores and sets summarizes this section.
 
 Every root an app's seal chains to belongs to one trust scope, given by where the root is held:
 
@@ -1249,9 +1249,18 @@ same handle (`READ_MEMBER`), which sessiond passes it in `INIT`, and composed wi
 Its `sequence` holds within a boot: sessiond passes in `INIT` the highest machine-set `sequence` a
 view service has reported this boot, the view service refuses and logs a set below it and composes
 none of its apps, and reports the `sequence` of the set it accepted; sessiond stores and compares a
-number and parses no trust material. The index's `sequence` is checked against machine state by
-#2156, and across a restore made while the system is off by the local signer's counter
-([#1416](https://github.com/kottlerg/seraph/issues/1416)).
+number and parses no trust material. sessiond checks the index's `sequence` against the floor it
+records in machine state, `/data/machine/state/sessiond/statement`, at every `OPEN_INDEX`, and
+refuses an index below it as no machine configuration
+([session-supervision.md](session-supervision.md) § The configuration reader). A restore made while
+the system is off brings an older record back with an older statement, which only the local signer's
+counter would catch (design intent, [#1416](https://github.com/kottlerg/seraph/issues/1416)).
+
+**Recovery of the floor.** sessiond never repairs the record. One that is damaged refuses every
+statement, and one above a statement's `sequence` refuses that statement. The statement's writer,
+off the machine, rewrites the record or removes it together with the statement, the same writer
+that restores both with the machine's state; an absent record is no floor, a machine's first
+statement.
 
 **Owner scope.** An owner's trust files, the index of its trust directory and its set are signed in
 the owner-trust role under install paths that carry the owner's identifier, so a signature for one
@@ -1267,14 +1276,18 @@ the attention screen, an agent's "agent of"), it shows the identifier with its r
 label, both taken from trust material and never from the app's own text: a system root's label from
 the boot store's anchor, a machine root's from its signed trust file (§ Scopes), and an owner root's
 from the owner's (#2172). procmgr's identity reply carries the scope and the label beside the root
-pin, the identifier and the entry, so every place that shows an identity reads one source
+pin, the identifier and the entry, so every place that shows a process's identity reads one source
 ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 40:
 `QUERY_IDENTITY`). procmgr reads both as it answers, from the boot store first and then from the
 anchor set of the process's tree, so a root the boot store holds is shown as a system root wherever
 else it is listed. A label is signer-chosen text, shown escaped as the bootloader shows one (§ Trust
-Store, On every boot). Design intent, not yet implemented: the places that show the reply's fields,
-the shell's launch listing (#2151), the `log` viewer (#2159), the attention screen (#2166, v0.3.0)
-and an agent's "agent of" (#2158).
+Store, On every boot). The shell shows an app before any process of it runs: its `commands` listing
+and the line it writes before it launches an app of a root not of the system scope take the scope
+and the label from procmgr's `QUERY_ROOT` for the root the view service resolved the command to,
+which answers from the same trust material
+([programs/shell/README.md](../programs/shell/README.md)).
+Design intent, not yet implemented: the other places that show the reply's fields, the `log` viewer
+(#2159), the attention screen (#2166, v0.3.0) and an agent's "agent of" (#2158).
 
 A profile's `trust` rule names the scopes its launches accept: `trust = system machine owner`, all
 three by default in an interactive profile, system and machine in a server profile. The rule names
@@ -1338,7 +1351,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
 | Image profiles, image grants, image policy (`/system/config/sessiond/policy.conf`) and its grants ceiling (`/system/config/sessiond/machine.grants`) | sessiond, through procmgr's verified read; each session's view service reads its profile's image grants again, at the digest sessiond accepted | configuration; the profiles and grants with their directories' indexes, image policy and its grants ceiling alone, since their removal binds no profile and lets a machine grant give no ask |
 | The image set, `/system/config/apps.set` | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
-| The provisioning statement under `/data/machine/config/`; its configuration reader is design intent (#2156) | sessiond's configuration reader, the view service for the machine set, and procmgr for its index and trust files | machine-configuration, through the verified-index handle (§ Scopes); svctest's `procmgr_trust` phase opens the test statement a test image carries |
+| The provisioning statement under `/data/machine/config/` | sessiond's configuration reader, the view service for the machine set, and procmgr for its index and trust files | machine-configuration, through the verified-index handle (§ Scopes); svctest's `procmgr_trust` phase opens the test statement a test image carries, and its `machine_config` phase has sessiond's reader read it |
 | The per-machine storage statement, `/data/machine/boot/storage.conf`; design intent (#1416) | vfsd, through procmgr's verified read | boot-configuration, under its install path; vfsd accepts the role for that path alone |
 | An owner's trust directory and set; design intent (#2172, v0.5.0) | procmgr, the view service | owner-trust (§ Scopes) |
 

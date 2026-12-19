@@ -1559,6 +1559,41 @@ pub fn read_member(handle: u64, name: &str) -> crate::io::Result<VerifiedData> {
     verified_data(&reply, "seraph: member read refused")
 }
 
+/// Have procmgr copy the index of the machine's provisioning statement that
+/// the verified-index handle `handle` holds (`procmgr_labels::READ_INDEX`):
+/// the index's body, verified when the handle opened, mapped read-only as
+/// [`read_verified`] maps a file, with the pin of the root that verified it.
+/// The call sends a copy of `handle`, which the caller keeps.
+///
+/// The copy is charged to this process's memmgr account while the returned
+/// value lives.
+///
+/// # Errors
+/// `PermissionDenied` for a handle that is closed or of another kind;
+/// `QuotaExceeded` and `OutOfMemory` as [`read_verified`]; `Other` for a
+/// failed IPC.
+#[stable(feature = "seraph_ext", since = "1.0.0")]
+pub fn read_index(handle: u64) -> crate::io::Result<VerifiedData> {
+    use crate::io::{Error, ErrorKind};
+    let ipc_buf = current_ipc_buf();
+    let info = startup_info();
+    if ipc_buf.is_null() || info.procmgr_endpoint == 0 {
+        return Err(Error::new(ErrorKind::InvalidInput, "seraph: index read not sendable"));
+    }
+    let Ok(copy) = syscall::cap_copy(handle, info.self_cspace, syscall::RIGHTS_EP_SEND) else {
+        return Err(Error::other("seraph: index read handle not copied"));
+    };
+    let mut msg = ipc::IpcMessage::builder(ipc::procmgr_labels::READ_INDEX).cap(copy).build();
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
+    let reply = unsafe { procmgr_busy_call(info.procmgr_endpoint, &mut msg, ipc_buf) };
+    // As in `read_verified`: the copy is gone whatever the outcome.
+    for &cap in msg.caps() {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = reply.map_err(|e| call_failed(e, "seraph: index read IPC failed"))?;
+    verified_data(&reply, "seraph: index read refused")
+}
+
 /// The verified body a `READ_VERIFIED` or `READ_MEMBER` reply `reply`
 /// carries, mapped read-only; a refusal as the error kind its code maps to,
 /// with the message `refused`. Every cap the reply carries is the value's

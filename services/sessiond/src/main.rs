@@ -82,22 +82,28 @@
 //!   calls on a capability slot another thread deleted.
 //! - [`Sessiond::deaths`] holds the death queues and the wait set. Only the
 //!   service threads take it, and never with the tables' lock held.
-//! - The stop thread takes no lock but the tables', and waits otherwise only
-//!   in its calls to procmgr and memmgr, which never call sessiond. A request
-//!   on the service endpoint, however slow, delays a stop by at most one
-//!   section under the tables' lock. The stop path allocates nothing: its
+//! - The stop thread takes no lock but the tables' and the configuration
+//!   reader's (`statement::Reader::running`), and waits otherwise only in its
+//!   calls to procmgr and memmgr, which never call sessiond. It holds the
+//!   reader's lock across its calls on the reader; the read holds it only to
+//!   set or clear the running reader, across no call. A request on the service
+//!   endpoint, however slow, delays a stop by at most one section under the
+//!   tables' lock or one such set or clear. The stop path allocates nothing: its
 //!   reply is built in a fixed array, its stack is touched at start, and the
-//!   thread parks once at start, so the notification its lock waits on is made
+//!   thread parks once at start, so the notification its locks wait on is made
 //!   before memory runs short.
 
 mod calls;
 mod endpoints;
 mod headroom;
+mod machine;
 mod owners;
 mod profiles;
 mod rounds;
 mod scratch;
 mod service;
+mod state;
+mod statement;
 mod stop;
 mod trust;
 mod vfsd;
@@ -110,8 +116,7 @@ use death_set::DeathSet;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, sessiond_labels as sl};
-use sessiond_config::profile::Start;
-use sessiond_table::{Limits, Restarts, Session, Storage, Tables};
+use sessiond_table::{Limits, Session, Storage, Tables};
 use syscall_abi::SyscallError;
 
 /// Interfaces sessiond holds at once (docs/limits.md): the room of the
@@ -236,8 +241,14 @@ struct Sessiond
     /// The view services' named rounds, which the view round thread serves.
     view_rounds: view::ViewRounds,
     /// The machine's statement as image policy admits it, the permits of
-    /// its open handles, and the machine-set mark.
+    /// its open handles, the machine-set mark and the floor.
     trust: trust::Trust,
+    /// The configuration reader (`statement`).
+    reader: statement::Reader,
+    /// The owner registry, read at start, to which each machine profile's
+    /// new owner is added (`machine`). Taken only by the thread that applies
+    /// a statement, with no other lock held.
+    registry: Mutex<sessiond_owners::Registry>,
 }
 
 /// The capabilities of sessiond's bootstrap slots, as [`Slots::read`] places
@@ -375,20 +386,24 @@ fn main() -> !
     .map(|named| named.with_test_seeds(seeds));
     let held_seeds = named.as_ref().map_or(0, rounds::Named::test_seeds_held);
     let loaded = profiles::load(held_seeds);
-    owners::report(&loaded);
+    let registry = owners::report(&loaded);
     let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
     else
     {
         syscall::thread_exit();
     };
-    let Some(mut sessiond) = named
-        .and_then(|named| Sessiond::start((service, stop, session_creator), loaded, named, vfsd))
+    let Some(sessiond) = named.and_then(|named| {
+        Sessiond::start(
+            (service, stop, session_creator),
+            (loaded, registry),
+            (named, hold),
+            vfsd,
+        )
+    })
     else
     {
         syscall::thread_exit();
     };
-    sessiond.hold = hold;
-    let sessiond: &'static Sessiond = Box::leak(Box::new(sessiond));
     let spawned = (0..SERVICE_THREADS)
         .filter(|_| {
             std::thread::Builder::new()
@@ -434,14 +449,16 @@ impl Sessiond
     /// and the tables, with the restarts of the profiles in `loaded` and
     /// vfsd's state of `/data/owners`, the leaders' rounds serving `named`,
     /// for the service endpoint's RECV `service`, the stop endpoint's `stop`
-    /// and the session creator `session_creator`; `None`, logged, when one
-    /// of them cannot be made or the state cannot be read.
+    /// and the session creator `session_creator`, under the services
+    /// layer's `hold` or not; `None`, logged, when one of them cannot be
+    /// made or the state cannot be read. Made on the heap and kept for the
+    /// life of sessiond, so no copy of it is on `main`'s stack.
     fn start(
         (service, stop, session_creator): (u64, u64, u64),
-        loaded: profiles::Loaded,
-        named: rounds::Named,
+        (loaded, registry): (profiles::Loaded, sessiond_owners::Registry),
+        (named, hold): (rounds::Named, bool),
         vfsd: vfsd::Vfsd,
-    ) -> Option<Self>
+    ) -> Option<&'static Self>
     {
         let Some(bootstrap) = std::os::seraph::create_endpoint()
         else
@@ -513,12 +530,7 @@ impl Sessiond
             std::os::seraph::log!(error: "restart table not made");
             return None;
         }
-        restarts.extend(loaded.records.iter().map(|record| {
-            record
-                .restart
-                .filter(|_| record.start == Start::Boot)
-                .map_or_else(Restarts::default, |r| Restarts::new(r.limit))
-        }));
+        restarts.extend(loaded.records.iter().map(statement::restarts_of));
         tables.restarts = restarts;
         let view_rounds = view::ViewRounds::new()?;
         let _ = tables.owners_read(vfsd::mount_of(&owners), owners.losses);
@@ -527,8 +539,8 @@ impl Sessiond
             std::os::seraph::log!(warn: "/data/owners is not mounted: no profile that uses owner storage starts");
         }
         let endpoints = endpoints::Endpoints::make(&loaded.records, endpoints::draw_key());
-        let trust = trust::Trust::new(loaded.machine.as_ref());
-        Some(Self {
+        let trust = trust::Trust::new(loaded.machine.as_ref(), trust::Floor::read());
+        Some(Box::leak(Box::new(Self {
             service,
             stop,
             session_creator,
@@ -542,10 +554,12 @@ impl Sessiond
             owners: Mutex::new(()),
             changed: Condvar::new(),
             deaths: Mutex::new(deaths),
-            hold: false,
+            hold,
             view_rounds,
             trust,
-        })
+            reader: statement::Reader::new(),
+            registry: Mutex::new(registry),
+        })))
     }
 
     /// The tables, locked. A thread that panicked under the lock left every
@@ -554,6 +568,14 @@ impl Sessiond
     fn tables(&self) -> MutexGuard<'_, Tables>
     {
         self.tables.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The owner registry, locked. Each section is one apply's attach, which
+    /// leaves the registry whole when it fails, so a poisoned lock is taken
+    /// as it is.
+    fn registry(&self) -> MutexGuard<'_, sessiond_owners::Registry>
+    {
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The death set, locked; a service thread's alone, never taken with the
@@ -655,6 +677,7 @@ impl Sessiond
             sl::ServiceOp::EndSessions => self.end_sessions(),
             sl::ServiceOp::ResumeSessions => self.resume_sessions(),
             sl::ServiceOp::HoldRoots => self.hold_roots(request.word(0), request.word(1)),
+            sl::ServiceOp::ReadStatement => self.read_statement_hook(request.word(0)),
         };
         for cap in caps.into_iter().filter(|&cap| cap != 0)
         {

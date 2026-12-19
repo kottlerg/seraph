@@ -72,14 +72,14 @@ const STALL_BPS: u64 = 1;
 /// The throttle's rate that lifts the limit.
 const NO_LIMIT: u64 = 0;
 
-/// The command of the device round: runs `/programs/fb-charset`, a program
-/// of every image that no boot runs, so procmgr's reads of its binary reach
-/// the disk.
+/// The command of the device round: launches `fb-charset`, a command of the
+/// base app `seraph.commands` that every image holds and no boot runs, so
+/// procmgr's reads of its executable reach the disk.
 const DEVICE_COMMAND: &str = "fb-charset";
 
-/// The command of the interrupt round: runs `/programs/hello`, another
-/// program of every image that no boot runs, none of whose binary the device
-/// round read.
+/// The command of the interrupt round: launches `hello`, the command of the
+/// base app `seraph.hello`, another that every image holds and no boot runs,
+/// none of whose executable the device round read.
 const INTERRUPT_COMMAND: &str = "hello";
 
 /// The driver's line for a request still in flight 5 s after its submission.

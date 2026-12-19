@@ -540,12 +540,12 @@ fn name_probe_child_main() -> !
 {
     use ipc::stream_labels::{
         LEVEL_INFO, NAME_UNKNOWN, SENDER_NAMED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME,
-        level_bits,
+        length_bits, level_bits,
     };
 
     let cap = std::os::seraph::log::acquire();
     let send = |id: u64, bytes: &[u8]| {
-        let label = id | ((bytes.len() as u64) << 16) | level_bits(LEVEL_INFO);
+        let label = id | length_bits(bytes.len()) | level_bits(LEVEL_INFO);
         let msg = ipc::IpcMessage::builder(label).bytes(0, bytes).build();
         super::procmgr::logd_child_send(cap, &msg, "logd name probe").label
     };

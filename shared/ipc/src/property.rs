@@ -150,7 +150,10 @@ use crate::stop_labels::LIST_CANDIDATES_PAGE;
 use crate::stop_labels::{
     CANDIDATE_WORDS, Candidate, HEADER_WORDS, pack_candidate, unpack_candidate,
 };
-use crate::stream_labels::{LEVEL_INFO, age_bits, age_of, level_bits, level_of, sender_named};
+use crate::stream_labels::{
+    LEVEL_INFO, age_bits, age_of, length_bits, length_of, level_bits, level_of, sender_named,
+    with_age, with_length,
+};
 use crate::svcmgr_labels::{
     LIST_STOP_SOURCES_PAGE, NAME_MAX, NAME_WORDS, STOP_SOURCE_WORDS, STOP_SOURCES_HEADER_WORDS,
     pack_name, pack_stop_source, unpack_name, unpack_stop_source,
@@ -4363,15 +4366,18 @@ pub(crate) fn devmgr_gate_holds(opcode: u64, raw: u64, more: u16)
 
 // ── stream_labels: a STREAM_BYTES or STREAM_RECORD label ────────────────────
 
-/// [`level_of`] reads a label's level field (bits 32..36) of 1 to 8 as that
+/// [`level_of`] reads a label's level field (bits 26..30) of 1 to 8 as that
 /// field less one and any other as [`LEVEL_INFO`]; the field [`level_bits`]
-/// gives that level reads it back. [`sender_named`] reads bit 36, and
-/// [`age_of`] bits 37..64, which [`age_bits`] gives back for that age.
+/// gives that level reads it back. [`sender_named`] reads bit 30,
+/// [`length_of`] bits 16..26 and [`age_of`] bits 31..48 in units of
+/// 1024 µs, each of which its writer ([`length_bits`], [`age_bits`]) gives
+/// back. No field a writer sets reaches bit 48, and a rewrite of the length
+/// or the age ([`with_length`], [`with_age`]) keeps every other bit.
 pub(crate) fn stream_label_holds(label: u64)
 {
     assert_eq!(
         age_of(label),
-        label >> 37,
+        ((label >> 31) & 0x1_FFFF) << 10,
         "a stream label's age was misread"
     );
     assert_eq!(
@@ -4379,7 +4385,25 @@ pub(crate) fn stream_label_holds(label: u64)
         age_of(label),
         "a stream age does not round-trip"
     );
-    let field = (label >> 32) & 0xF;
+    assert!(age_of(age_bits(label)) <= label, "a stream age grew");
+    assert_eq!(age_bits(label) >> 48, 0, "a stream age reaches bit 48");
+    assert_eq!(
+        length_of(label),
+        usize::try_from((label >> 16) & 0x3FF).unwrap_or(usize::MAX),
+        "a stream label's length was misread"
+    );
+    let len = usize::try_from(label).unwrap_or(usize::MAX);
+    assert_eq!(
+        length_of(length_bits(length_of(label))),
+        length_of(label),
+        "a stream length does not round-trip"
+    );
+    assert_eq!(
+        length_bits(len) >> 26,
+        0,
+        "a stream length leaves its field"
+    );
+    let field = (label >> 26) & 0xF;
     let level = if (1..=8).contains(&field)
     {
         field.saturating_sub(1)
@@ -4396,8 +4420,20 @@ pub(crate) fn stream_label_holds(label: u64)
     );
     assert_eq!(
         sender_named(label),
-        label & (1 << 36) != 0,
+        label & (1 << 30) != 0,
         "a stream label's named bit was misread"
+    );
+    let age_field = 0x1_FFFF << 31;
+    assert_eq!(
+        with_age(label, label) & !age_field,
+        label & !age_field,
+        "an age rewrite changed another field"
+    );
+    let length_field = 0x3FF << 16;
+    assert_eq!(
+        with_length(label, len) & !length_field,
+        label & !length_field,
+        "a length rewrite changed another field"
     );
 }
 

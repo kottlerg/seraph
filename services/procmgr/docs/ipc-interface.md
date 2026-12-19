@@ -129,12 +129,12 @@ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Labe
 `INSTALL_VIEW`, label 51 in § Label 51: `CONFIGURE_TREE`, labels 52 and 53 in § Label 52:
 `LIST_JOBS` and § Label 53: `DESTROY_JOB`, labels 54–58 in § Label 54: `OPEN_INDEX`, § Label 55:
 `READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and § Label 58:
-`RELEASE_TREE_CREATOR`, label 59 in § Label 59: `QUERY_ROOT`, label 45 in § Label 45: `NARROW`,
-label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34:
-`QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`.
-Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any
-other unknown opcode, and deletes the caps such a request carried (see § Capability Transfer); on a
-launcher handle its request gate refuses them first, as above.
+`RELEASE_TREE_CREATOR`, label 59 in § Label 59: `QUERY_ROOT`, label 60 in § Label 60: `READ_INDEX`,
+label 45 in § Label 45: `NARROW`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33:
+`SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in
+§ Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE`
+(`0xFFFF`) to them and to any other unknown opcode, and deletes the caps such a request carried (see
+§ Capability Transfer); on a launcher handle its request gate refuses them first, as above.
 
 Memory-cap allocation is owned by memmgr, not procmgr, per
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md)
@@ -189,7 +189,9 @@ holds the statement's verified index, kept mapped in procmgr in frames on the op
 statement's directory, the pins of the roots the handle admits and the counts of trust files the
 handle allows ([docs/signing.md](../../../docs/signing.md) § Scopes). A process reads a member
 through the handle by sending a copy of it as `caps[0]` of `READ_MEMBER` (§ Label 55) on its
-own procmgr cap, and a holder of a session creator carrying `SESSION_RIGHT_TRUST_EXTEND` builds an
+own procmgr cap, and reads the index itself the same way with `READ_INDEX` (§ Label 60): the index
+names the statement's members and their digests, which no holder of a handle is denied, so any
+holder may read it. A holder of a session creator carrying `SESSION_RIGHT_TRUST_EXTEND` builds an
 anchor set through it with `TRUST_EXTEND` (§ Label 57).
 
 Its request gate serves `CLOSE_INDEX` (§ Label 56) on the kind against the handle table
@@ -3171,6 +3173,47 @@ no reply names `TRUST_SCOPE_OWNER` (4).
 | 13 | `UNAUTHORIZED` | The sender's signature policy does not hold the app role |
 | 18 | `SIGNATURE_REFUSED` | The sender's tree's set no longer reads as one set, which a set `TRUST_EXTEND` built always does |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: another badge kind, not eight data words, or a cap |
+
+### Label 60: `READ_INDEX`
+
+Read the index of a statement through a verified-index handle and give the sender its verified body
+read-only ([docs/signing.md](../../../docs/signing.md) § Scopes). A reader of the statement learns
+its members from it, then reads each with `READ_MEMBER` (§ Label 55).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::READ_INDEX` (60) |
+| caller's cap | The sender's own procmgr cap (kind 0), with any rights |
+| data words | None |
+| cap[0] | A copy of the handle the sender derived; procmgr deletes it whatever the outcome |
+
+procmgr serves it as follows:
+
+1. **Checks.** A request whose cap is no handle on procmgr's endpoint is refused with
+   `INVALID_ARGUMENT`, and a handle of another kind or one closed with `INVALID_BADGE`. A sender
+   with no memmgr SEND is refused with `OUT_OF_MEMORY`.
+2. **One copy.** procmgr asks the sender's account for one run of frames of the body's length, at
+   most `procmgr_labels::STATEMENT_INDEX_MAX` (64 KiB) as the handle's open read it, and copies the
+   body of the index, verified at the open and kept mapped since, into it under the table lock. It
+   reads no file and calls no server the sender chose, so it is not among the requests that wait on
+   one (§ Requests that wait on a sender's server).
+3. **Hand over.** As for `READ_VERIFIED` (§ Label 31, step 6).
+
+**Reply (success):** as for `READ_VERIFIED` (§ Label 31): the 19 words of
+`procmgr_labels::ReadVerifiedReply`, the body's SHA-512 as the index's verified signature states it
+and the pin of the root that verified the index, and cap[0] the map-only Memory cap.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | As for `READ_VERIFIED` (§ Label 31) |
+| 4 | `INVALID_BADGE` | No live process carries the badge, or the handle is of another kind or closed, before or during the copy |
+| 7 | `INVALID_ARGUMENT` | A cap that is no handle on procmgr's endpoint |
+| 11 | `MAP_FAILED` | As for `READ_VERIFIED` (§ Label 31) |
+| 18 | `SIGNATURE_REFUSED` | The kept index no longer splits into a body and a trailer, which a verified one always does |
+| 21 | `LIMIT` | As for `READ_VERIFIED` (§ Label 31) |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a data word, or not one cap |
 
 ### Label 32: `MAKE_PRIVATE`
 

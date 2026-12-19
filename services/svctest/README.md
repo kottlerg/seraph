@@ -290,6 +290,12 @@ services/svctest/
         │                      #   composed, an older one refused, an unsigned statement's
         │                      #   session and one whose trust rule excludes the machine
         │                      #   scope refused the machine app, the identity's scope
+        ├── machine_config.rs  # The provisioning statement read through sessiond's configuration
+        │                      #   reader (`READ_STATEMENT`): a read refused as image policy
+        │                      #   admitting none, the crashing reader, a wrong-role index, the
+        │                      #   machine profiles taken and refused, a session of the owned
+        │                      #   profile in its registry owner's directory, an older statement
+        │                      #   refused below the floor, a second read applying nothing
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
         ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed started
@@ -873,10 +879,12 @@ validation, `bound-boot` (a boot profile image policy binds to an interface),
 with no finite `memory_max`, which would leave the view service bounded by nothing below the
 session's own node), and started the boot session of `required`
 before that of `dependent`, which requires it though its file is read after. It also fails unless
-no owner registry is present at `/data/machine/state/sessiond/owners`, and sessiond logged the
-registry absent and the owner of `operator` that svctest derives from the pin of the root that
-verified `operator`'s profile and the profile's name
-([sessiond](../sessiond/README.md)).
+the owner registry at `/data/machine/state/sessiond/owners` is the one the image calls for, and
+sessiond logged it so: in an image whose build wrote the test statement, the build's registry
+(`svctest_fixtures::statements::REGISTRY_RECORDS`, one record and one damaged record), logged
+`owner registry read, records=1 damaged=1`; in any other, none, logged absent. In both, sessiond
+must have logged the owner of `operator` that svctest derives from the pin of the root that verified
+`operator`'s profile and the profile's name ([sessiond](../sessiond/README.md)).
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and no

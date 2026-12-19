@@ -10,13 +10,15 @@
 //! apps by identifier.
 //!
 //! Every pack writes the image store, `/system/apps/`, and the image set,
-//! `/system/config/apps.set` ([`pack_image`]), and the test sets under
+//! `/system/config/apps.set`, of the base apps ([`pack_image`], [`base`]), and
+//! the test sets under
 //! `/system/tests/apps/` with their stores and refusal fixtures
 //! ([`test_sets`]), and the test statement with the machine store and the
 //! refusal statements ([`statements`]). A seal is signed in the app role under its identifier,
 //! and a set in the configuration role under its install path
 //! (docs/signing.md § Signing).
 
+pub mod base;
 pub mod check;
 mod manifest;
 pub mod statements;
@@ -907,17 +909,43 @@ pub fn write_set(signer: &Signer, sysroot: &Path, install: &str, set: &EncodedSe
 }
 
 /// Pack the image store and the image set into the sysroot at `sysroot`: the
-/// store `/system/apps/`, which holds no app until the base programs are
-/// apps, and the set `/system/config/apps.set` of its apps, with the
-/// [`APP_SET_SEQUENCE`], signed by `signer`; returns whether the set changed.
+/// store `/system/apps/` of the base apps the sysroot installs every program
+/// of ([`base::specs`]), each sealed and signed by `signer` under its
+/// identifier, and the set `/system/config/apps.set` of their rows under
+/// `signer`'s root, with the [`APP_SET_SEQUENCE`]; returns whether the set
+/// changed. A sysroot that stages a services-layer harness
+/// (`crate::svctest_stage::services_layer`) gets no base app: the base apps
+/// are programs, and a services-layer image holds no file of the programs
+/// layer (`crate::layers::Image::Services`), though the store and the set
+/// lie in the services layer's rows.
 ///
 /// # Errors
 ///
-/// Those of [`write_store`], [`encode_set`] and [`write_set`].
+/// Those of `crate::svctest_stage::services_layer`, [`base::specs`],
+/// [`pack`], [`write_store`], [`encode_set`] and [`write_set`].
 pub fn pack_image(signer: &Signer, sysroot: &Path) -> Result<bool>
 {
-    write_store(&sysroot.join(IMAGE_STORE), &[])?;
-    let set = encode_set(&[], APP_SET_SEQUENCE)?;
+    let pin = signer.root_pin()?;
+    let mut packed = Vec::new();
+    let specs = if crate::svctest_stage::services_layer(sysroot)?
+    {
+        Vec::new()
+    }
+    else
+    {
+        base::specs(sysroot)?
+    };
+    for spec in specs
+    {
+        let app = pack(&spec, Layout::Fit, &NoInterpreters, &|body| {
+            sign_seal(signer, body, &spec.identifier)
+        })
+        .with_context(|| format!("packing the base app {}", spec.identifier))?;
+        packed.push(app);
+    }
+    let rows: Vec<Row> = packed.iter().map(|app| Row::of(app, pin)).collect();
+    write_store(&sysroot.join(IMAGE_STORE), &packed)?;
+    let set = encode_set(&rows, APP_SET_SEQUENCE)?;
     write_set(signer, sysroot, IMAGE_SET, &set)
 }
 

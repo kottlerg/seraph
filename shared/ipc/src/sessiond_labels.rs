@@ -9,11 +9,11 @@
 //! and a stop-authority holder lists and stops the programs of those sessions
 //! (docs/session-supervision.md).
 //!
-//! sessiond serves three endpoints, each through the request gate
+//! sessiond serves five endpoints, each through the request gate
 //! ([`crate::gate`]) and a table of its own. Its service endpoint, the one its
 //! recipe provides, serves the interface labels, [`END_SESSIONS`] and
-//! [`RESUME_SESSIONS`] on client badges, and [`HOLD_ROOTS`] in a services-layer
-//! image, by [`SERVICE_TABLE`]: svcmgr mints
+//! [`RESUME_SESSIONS`] on client badges, and [`HOLD_ROOTS`] and
+//! [`READ_STATEMENT`] in a services-layer image, by [`SERVICE_TABLE`]: svcmgr mints
 //! them on the recipe's `provides` entries,
 //! [`crate::published_names::SESSIOND_OPERATOR`] carrying
 //! [`OPERATOR_AUTHORITY`]. Its stop endpoint, the one its recipe's
@@ -25,7 +25,10 @@
 //! a client badge with no right, by [`BOOTSTRAP_TABLE`]: each session's
 //! leader holds a SEND on it whose badge's identity names its session, and
 //! asks it for its named rounds ([`crate::bootstrap::pack_named`]) until
-//! the rounds end or [`LEADER_ROUND_DEADLINE_MS`] passes. Each gate refuses
+//! the rounds end or [`LEADER_ROUND_DEADLINE_MS`] passes. Its two other
+//! round endpoints, which it also creates, serve the same request by the
+//! same table: the view services' and the configuration reader's, whose
+//! one process asks it for its named rounds. Each gate refuses
 //! every request its table has no row for, the other endpoint's labels among
 //! them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
 //! the reply codes below answer the refusals the handlers make on a request's
@@ -353,6 +356,74 @@ pub const HOLD_QUEUE_NAME: &str = "svctest.event-queue";
 /// show a node capability of an ended session sessiond created dead.
 pub const HOLD_ROOTS: u64 = 9;
 
+/// Read the machine's provisioning statement now, in a services-layer image
+/// only: under [`HOLD_ARG`], where sessiond makes no read of its own at boot,
+/// one read is made as the boot read is (docs/session-supervision.md § The
+/// configuration reader), `data[0]` its mode: [`READ_PLAIN`],
+/// [`READ_FAULT`] or [`READ_AS_REFUSE`]. The first read sessiond accepts
+/// applies the statement's machine profiles; a later one judges the
+/// statement and applies nothing. Replies [`SUCCESS`] with `data[0]` the
+/// statement's `sequence`, `data[1]` the machine profiles taken and
+/// `data[2]` those refused, each logged, and `data[3]` 1 when the read
+/// applied the statement; [`STATEMENT_REFUSED`] with `data[0]` the cause
+/// ([`REFUSED_POLICY`] and the others) and `data[1]` its code (procmgr's
+/// for [`REFUSED_INDEX`], the index's `sequence` for
+/// [`REFUSED_SEQUENCE`], the `procmgr_labels::ObserverEvent` word of the
+/// reader's end for [`REFUSED_READER`] (0 only for its deadline),
+/// the failed call's code for [`REFUSED_UNMADE`], else 0). Without the
+/// argument every request is refused [`INVALID_ARGUMENT`], and so is a
+/// mode word that names no mode.
+pub const READ_STATEMENT: u64 = 10;
+
+/// [`READ_STATEMENT`]'s mode: a read as sessiond's boot read makes it.
+pub const READ_PLAIN: u64 = 0;
+
+/// [`READ_STATEMENT`]'s mode: the crash fixture
+/// (`/system/tests/fixtures/programs/crashme`, mode `vm`) is
+/// created in the reader's place, with the reader's node, rounds and
+/// deadline, and dies of a fault before it writes a record, so svctest shows a
+/// reader's crash refusing the statement while sessiond lives.
+pub const READ_FAULT: u64 = 1;
+
+/// [`READ_STATEMENT`]'s mode: the statement is judged as image policy's
+/// `machine-config = refuse` judges it, so svctest shows a valid statement
+/// ignored under it.
+pub const READ_AS_REFUSE: u64 = 2;
+
+/// [`READ_STATEMENT`]: the statement was refused as a whole, logged.
+pub const STATEMENT_REFUSED: u64 = 12;
+
+/// [`STATEMENT_REFUSED`]'s cause: image policy admits no statement.
+pub const REFUSED_POLICY: u64 = 1;
+/// [`STATEMENT_REFUSED`]'s cause: procmgr refused the statement's index, or
+/// none is at `/data/machine/config`.
+pub const REFUSED_INDEX: u64 = 2;
+/// [`STATEMENT_REFUSED`]'s cause: the index's `sequence` is below the one
+/// sessiond recorded, or the record of it is damaged.
+pub const REFUSED_SEQUENCE: u64 = 3;
+/// [`STATEMENT_REFUSED`]'s cause: the reader crashed, exited other than 0,
+/// was interrupted or destroyed (a stop by oomd included), or outlived its
+/// deadline.
+pub const REFUSED_READER: u64 = 4;
+/// [`STATEMENT_REFUSED`]'s cause: the reader's records did not decode.
+pub const REFUSED_RECORDS: u64 = 5;
+/// [`STATEMENT_REFUSED`]'s cause: sessiond could not make the reader, its
+/// node, its buffer or its rounds.
+pub const REFUSED_UNMADE: u64 = 6;
+
+/// The words of a [`READ_STATEMENT`] reply.
+pub const READ_STATEMENT_REPLY_WORDS: usize = 4;
+
+/// The name under which the configuration reader's named rounds give it a
+/// copy of the verified-index handle of the statement it reads
+/// (`procmgr_labels::VERIFIED_INDEX`).
+pub const READER_INDEX_NAME: &str = "sessiond.statement";
+
+/// The name under which the configuration reader's named rounds give it the
+/// buffer it writes its records into: a Memory cap with map and write rights
+/// on `sessiond_config::record::BUFFER_SIZE` bytes, charged to its node.
+pub const READER_RECORDS_NAME: &str = "sessiond.records";
+
 /// The name under which every leader's named rounds give it its session's
 /// vfsd root: a root of vfsd's tree at `/`, minted on the session's endpoint
 /// (services/vfsd/docs/vfs-ipc-interface.md § Session minter), which dies
@@ -419,6 +490,8 @@ pub enum ServiceOp
     ResumeSessions,
     /// [`HOLD_ROOTS`].
     HoldRoots,
+    /// [`READ_STATEMENT`].
+    ReadStatement,
 }
 
 /// The operations of sessiond's stop endpoint.
@@ -464,7 +537,7 @@ const _: () = core::assert!(
 /// the sender was committed with none (docs/ipc-design.md § Receive-Failure
 /// Policy): the handler then refuses it with [`INVALID_ARGUMENT`] and ends the
 /// session, as it does a request whose caps are of the wrong type.
-const SERVICE_ROWS: [Row<ServiceOp>; 7] = [
+const SERVICE_ROWS: [Row<ServiceOp>; 8] = [
     client(
         ServiceOp::Register,
         REGISTER_INTERFACE,
@@ -516,13 +589,20 @@ const SERVICE_ROWS: [Row<ServiceOp>; 7] = [
         2,
         Count::exactly(0),
     ),
+    client(
+        ServiceOp::ReadStatement,
+        READ_STATEMENT,
+        OPERATOR_AUTHORITY,
+        1,
+        Count::exactly(0),
+    ),
 ];
 
 /// The table sessiond's service endpoint checks every request against.
 pub const SERVICE_TABLE: Table<ServiceOp, BadgeLayout> = Table::new(&SERVICE_ROWS);
 
 /// Every label the service endpoint serves.
-pub const SERVICE_LABELS: [u64; 7] = [
+pub const SERVICE_LABELS: [u64; 8] = [
     REGISTER_INTERFACE,
     OPEN_SESSION,
     SESSION_STDIO,
@@ -530,6 +610,7 @@ pub const SERVICE_LABELS: [u64; 7] = [
     END_SESSIONS,
     RESUME_SESSIONS,
     HOLD_ROOTS,
+    READ_STATEMENT,
 ];
 
 /// The stop endpoint's gate rows: the stop protocol's, as every stop source
@@ -619,6 +700,7 @@ mod tests
             (END_SESSIONS, SHUTDOWN_AUTHORITY, 0, 0),
             (RESUME_SESSIONS, SHUTDOWN_AUTHORITY, 0, 0),
             (HOLD_ROOTS, OPERATOR_AUTHORITY, 2, 0),
+            (READ_STATEMENT, OPERATOR_AUTHORITY, 1, 0),
         ];
         for (label, right, words, caps) in shapes
         {

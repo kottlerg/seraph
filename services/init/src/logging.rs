@@ -55,7 +55,7 @@ use ipc::log_record::{RECORD_MAX_BYTES, Record};
 use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
     LEVEL_CRITICAL, LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_WARN, RECORD_ACCEPTED, RECORD_REJECTED,
-    STREAM_BYTES, STREAM_RECORD, age_of, level_bits, level_of,
+    STREAM_BYTES, STREAM_RECORD, age_of, length_bits, length_of, level_bits, level_of,
 };
 use logd_codec::LINE_BUF_SIZE;
 use logd_codec::handover::{self, NameResend};
@@ -201,7 +201,7 @@ pub fn register_name(name: &[u8])
         return;
     }
     let len = name.len().min(STREAM_CHUNK_SIZE);
-    let label = ipc::stream_labels::STREAM_REGISTER_NAME | ((len as u64 & 0xFFFF) << 16);
+    let label = ipc::stream_labels::STREAM_REGISTER_NAME | length_bits(len);
     let msg = ipc::IpcMessage::builder(label)
         // `len` is at most `name.len()`.
         .bytes(0, name.get(..len).unwrap_or_default())
@@ -248,7 +248,7 @@ fn ipc_log(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
     for chunk in bytes.chunks(STREAM_CHUNK_SIZE)
     {
         let chunk_len = chunk.len();
-        let label = STREAM_BYTES | ((chunk_len as u64 & 0xFFFF) << 16) | level_bits(level);
+        let label = STREAM_BYTES | length_bits(chunk_len) | level_bits(level);
         let msg = ipc::IpcMessage::builder(label).bytes(0, chunk).build();
         // SAFETY: ipc_buf was registered by the caller (init main thread).
         let _ = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) };
@@ -557,7 +557,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
         guard.on_success();
 
         let label_id = recv.label & 0xFFFF;
-        let byte_len = ((recv.label >> 16) & 0xFFFF) as usize;
+        let byte_len = length_of(recv.label);
         if label_id == STREAM_BYTES
         {
             consume_bytes(senders, history, &recv, recv.badge, byte_len);

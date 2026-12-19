@@ -504,13 +504,30 @@ fn stage_profiles(sysroot: &Path) -> Result<()>
 /// test statement's `trust/` directory hold: the one it holds.
 const MACHINE_TRUST: u64 = 1;
 
+/// The lines after `machine-config.trust` that let the test statement set
+/// machine profiles (`svctest_fixtures::statements::PROFILE_FIELDS`).
+const MACHINE_LINES: &str = concat!(
+    "machine-config.sections = profiles\n",
+    "machine-config.profile-fields = leader memory_max services_share sets\n"
+);
+
 /// Whether `line` of image policy is one of the lines that admit
 /// provisioning statements, which [`write_machine_admit`] writes.
 fn is_admit_line(line: &str) -> bool
 {
-    use sessiond_config::policy::{MACHINE_CONFIG_KEY, MACHINE_TRUST_KEY, OWNER_TRUST_KEY};
+    use sessiond_config::policy::{
+        MACHINE_CONFIG_KEY, MACHINE_PROFILE_FIELDS_KEY, MACHINE_SECTIONS_KEY, MACHINE_TRUST_KEY,
+        OWNER_TRUST_KEY,
+    };
     line.split_once('=').is_some_and(|(key, _)| {
-        [MACHINE_CONFIG_KEY, MACHINE_TRUST_KEY, OWNER_TRUST_KEY].contains(&key.trim())
+        [
+            MACHINE_CONFIG_KEY,
+            MACHINE_TRUST_KEY,
+            OWNER_TRUST_KEY,
+            MACHINE_SECTIONS_KEY,
+            MACHINE_PROFILE_FIELDS_KEY,
+        ]
+        .contains(&key.trim())
     })
 }
 
@@ -519,7 +536,9 @@ fn is_admit_line(line: &str) -> bool
 /// statement (`svctest_fixtures::statements`) when the pack writes it
 /// (`crate::apps::statements::writes_statements`): `machine-config = admit`
 /// the pin of the build's root (`Signer::root_pin`), which signs the
-/// statement, and `machine-config.trust` [`MACHINE_TRUST`]. Lines of those
+/// statement, `machine-config.trust` [`MACHINE_TRUST`], and the
+/// `profiles` section with the profile fields its machine profiles may set
+/// ([`MACHINE_LINES`]). Lines of those
 /// keys an earlier sign wrote are dropped first, so a sysroot whose pack
 /// writes no statement admits none. Called by the sign before it signs the
 /// configuration trees; a policy whose body already holds those lines is
@@ -557,7 +576,7 @@ pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
         let pin = crate::signing::store::hex(&signer.root_pin()?);
         let _ = write!(
             text,
-            "{MACHINE_CONFIG_KEY} = {ADMIT} {pin}\n{MACHINE_TRUST_KEY} = {MACHINE_TRUST}\n"
+            "{MACHINE_CONFIG_KEY} = {ADMIT} {pin}\n{MACHINE_TRUST_KEY} = {MACHINE_TRUST}\n{MACHINE_LINES}"
         );
     }
     if text.as_bytes() != body
@@ -1300,12 +1319,12 @@ mod tests
         );
     }
 
-    // Defect caught: usertest's plan file naming other apps than the
-    // programs layer's test set holds, so usertest's /apps and /settings
-    // checks fail a view that lists the test profile's sets as composed, or
-    // pass one that leaves an app out.
+    // Defect caught: usertest's plan file naming other apps than the image
+    // set's base apps and the programs layer's test set hold, so usertest's
+    // /apps and /settings checks fail a view that lists the test profile's
+    // sets as composed, or pass one that leaves an app out.
     #[test]
-    fn the_usertest_plan_names_the_apps_of_the_programs_test_set()
+    fn the_usertest_plan_names_the_apps_of_the_image_and_programs_test_sets()
     {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/system/tests/usertest.conf");
@@ -1318,7 +1337,11 @@ mod tests
                     .map(|(_, value)| value.trim().split(';').collect())
             })
             .unwrap_or_else(|| panic!("{} has no APPS line", path.display()));
-        let mut held = crate::apps::test_sets::programs_identifiers();
+        let mut held: Vec<&str> = crate::apps::base::BASE_APPS
+            .iter()
+            .map(|app| app.identifier)
+            .chain(crate::apps::test_sets::programs_identifiers())
+            .collect();
         named.sort_unstable();
         held.sort_unstable();
         assert_eq!(named, held);
@@ -1660,13 +1683,19 @@ mod tests
         }
         write_machine_admit(&sysroot, &signer).unwrap();
         let pin = crate::signing::store::hex(&signer.root_pin().unwrap());
-        let admitted =
-            format!("{base}machine-config = admit {pin}\nmachine-config.trust = {MACHINE_TRUST}\n");
+        let admitted = format!(
+            "{base}machine-config = admit {pin}\nmachine-config.trust = {MACHINE_TRUST}\n{MACHINE_LINES}"
+        );
         assert_eq!(read(), admitted);
         let text = read();
         let decoded = sessiond_config::policy::decode(text.as_bytes()).unwrap();
         let machine = decoded.machine.expect("the policy admits a statement");
         assert_eq!(machine.trust, MACHINE_TRUST);
+        for field in svctest_fixtures::statements::PROFILE_FIELDS.split(' ')
+        {
+            assert!(machine.admits_profile_field(field), "{field}");
+        }
+        assert!(!machine.admits_profile_field("view_system"));
         let (pins, count) = machine.pins();
         assert_eq!(count, 1);
         assert_eq!(pins[0], signer.root_pin().unwrap());

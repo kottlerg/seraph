@@ -168,6 +168,7 @@ pub mod logd_follow;
 pub mod logd_restart;
 pub mod logd_sinks;
 pub mod logdisk;
+mod machine_config;
 pub mod memmgr;
 pub mod memory_object_text;
 pub mod memory_objects;
@@ -342,6 +343,9 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(svcmgr::phases());
     out.extend_from_slice(sessiond::phases());
     out.extend_from_slice(session_trust::phases());
+    // After session_trust, whose older statement sessiond would refuse below
+    // the sequence this phase records.
+    out.extend_from_slice(machine_config::phases());
     out.extend_from_slice(oom::phases());
     out.extend_from_slice(timed::phases());
     out.extend_from_slice(fair_load::phases());

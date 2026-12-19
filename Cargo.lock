@@ -1130,6 +1130,7 @@ dependencies = [
  "sessiond-config",
  "sessiond-owners",
  "sessiond-table",
+ "shmem",
  "syscall",
  "syscall-abi",
 ]
@@ -1154,6 +1155,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sessiond-reader"
+version = "0.1.6"
+dependencies = [
+ "ipc",
+ "objsig",
+ "sessiond-config",
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
 name = "sessiond-table"
 version = "0.1.6"
 dependencies = [
@@ -1164,12 +1176,19 @@ dependencies = [
 name = "shell"
 version = "0.0.1"
 dependencies = [
+ "ipc",
  "shell-path",
+ "syscall",
 ]
 
 [[package]]
 name = "shell-path"
 version = "0.0.1"
+dependencies = [
+ "app-manifest",
+ "ipc",
+ "objsig",
+]
 
 [[package]]
 name = "shell-tester"
@@ -1667,6 +1686,7 @@ dependencies = [
  "restart-budget",
  "seraph-path-account-plugin",
  "sessiond-config",
+ "sessiond-owners",
  "storage-statement",
  "svcmgr-defs",
  "svctest-fixtures",

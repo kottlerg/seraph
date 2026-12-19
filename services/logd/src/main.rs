@@ -52,7 +52,7 @@ use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
     LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_UNKNOWN, RECORD_ACCEPTED,
     RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, age_of,
-    level_of, level_or_info, sender_named,
+    length_of, level_of, level_or_info, sender_named,
 };
 use ipc::{IpcMessage, memmgr_labels, procmgr_errors, procmgr_labels};
 use logd_codec::history::ENTRY_MAX_BYTES;
@@ -1387,7 +1387,7 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     }
     drain_deaths(st, logd);
     let label_id = msg.label & 0xFFFF;
-    let byte_len = ((msg.label >> 16) & 0xFFFF) as usize;
+    let byte_len = length_of(msg.label);
     let stream =
         label_id == STREAM_BYTES || label_id == STREAM_RECORD || label_id == STREAM_REGISTER_NAME;
     if stream && !served_on(label_id, msg.badge)

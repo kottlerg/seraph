@@ -7,11 +7,11 @@
 //! log endpoint each process holds (`ProcessInfo.log_send_cap`).
 //!
 //! Text is a byte stream. The producer issues
-//! `ipc_call(cap, label=STREAM_BYTES | (byte_len << 16) | level_bits(level), …)`
+//! `ipc_call(cap, label=STREAM_BYTES | length_bits(byte_len) | level_bits(level), …)`
 //! per write (chunked at `MSG_DATA_WORDS_MAX * 8` per call). The receiver
 //! reads `byte_len.div_ceil(8)` data words from its IPC buffer and unpacks
 //! `byte_len` bytes. The receiver replies with label 0 and no payload to
-//! unblock the writer, or with [`stream_labels::NAME_UNKNOWN`](crate::stream_labels::NAME_UNKNOWN) (bit 36 below)
+//! unblock the writer, or with [`stream_labels::NAME_UNKNOWN`](crate::stream_labels::NAME_UNKNOWN) (bit 30 below)
 //! or [`stream_labels::WINDOW_FULL`](crate::stream_labels::WINDOW_FULL) to a message it did not consume.
 //! No multi-chunk reassembly framing on the wire — line buffering
 //! (e.g. logd's `[name]` per-newline prefix) lives in the receiver.
@@ -21,19 +21,22 @@
 //!
 //! # Label encoding
 //! - Bits 0-15: label ID ([`STREAM_BYTES`] or [`STREAM_RECORD`])
-//! - Bits 16-31: byte length of the payload in this call (0..=512; at most
-//!   [`crate::log_record::RECORD_MAX_BYTES`] for a record).
-//! - Bits 32-35 ([`LEVEL_SHIFT`], [`LEVEL_MASK`]): the log level, the RFC 5424
+//! - Bits 16-25 ([`LENGTH_SHIFT`], [`LENGTH_MASK`]): byte length of the
+//!   payload in this call (0..=512; at most
+//!   [`crate::log_record::RECORD_MAX_BYTES`] for a record), written by
+//!   [`length_bits`] and read by [`length_of`].
+//! - Bits 26-29 ([`LEVEL_SHIFT`], [`LEVEL_MASK`]): the log level, the RFC 5424
 //!   severity plus one ([`level_bits`]), 0 when the sender gives none, which
 //!   reads as informational ([`level_of`]). A text line takes the level of
 //!   the message that carries its first byte
 //!   (`services/logd/docs/ipc-interface.md` § `stream_labels::STREAM_BYTES`);
 //!   a record carries its own.
-//! - Bit 36 ([`SENDER_NAMED`]): the sender has registered a display name
+//! - Bit 30 ([`SENDER_NAMED`]): the sender has registered a display name
 //!   ([`STREAM_REGISTER_NAME`]), so a receiver that holds none for its badge
 //!   answers [`NAME_UNKNOWN`] and consumes nothing.
-//! - Bits 37-63 ([`AGE_SHIFT`], [`AGE_MASK`]): the message's age, the
-//!   microseconds from its emit to its send, saturated at [`AGE_MASK`]
+//! - Bits 31-47 ([`AGE_SHIFT`], [`AGE_MASK`]): the message's age, the time
+//!   from its emit to its send in units of 1024 µs ([`AGE_UNIT_SHIFT`]),
+//!   rounded down and saturated at [`AGE_MAX_US`], about 134 s
 //!   ([`age_bits`]), 0 for a message sent as it was emitted. A sender that
 //!   queues a message before it sends it (`shared/log`'s held and sent
 //!   queues) gives its age, so the receiver stamps the line it completes with
@@ -41,11 +44,20 @@
 //!   is set at each call of the message, so it leaves out only the time that
 //!   call waits for the receiver: the stamp is at most the call's bound after
 //!   the emit.
+//! - Bits 48-63: zero. A sender sets none of them, so a request-gate row for
+//!   these labels masks them all and no stream label reaches the gate's
+//!   [`crate::gate::SHARED_LABELS`].
 
 /// Base label ID for stream-bytes messages (bits 0-15).
 pub const STREAM_BYTES: u64 = 10;
+/// Shift of the length field in a [`STREAM_BYTES`], [`STREAM_RECORD`] or
+/// [`STREAM_REGISTER_NAME`] label.
+pub const LENGTH_SHIFT: u32 = 16;
+/// Mask of the length field, applied after [`LENGTH_SHIFT`]: 10 bits, room
+/// for every payload a message carries (`MSG_DATA_WORDS_MAX * 8` bytes).
+pub const LENGTH_MASK: u64 = 0x3FF;
 /// Shift of the level field in a [`STREAM_BYTES`] or [`STREAM_RECORD`] label.
-pub const LEVEL_SHIFT: u32 = 32;
+pub const LEVEL_SHIFT: u32 = 26;
 /// Mask of the level field, applied after [`LEVEL_SHIFT`].
 pub const LEVEL_MASK: u64 = 0xF;
 
@@ -120,32 +132,76 @@ pub const fn level_of(label: u64) -> u64
     }
 }
 
+/// The length field of a stream label for a payload of `len` bytes, already
+/// shifted, saturated at [`LENGTH_MASK`]: a length past the field reads as
+/// one larger than any payload a message carries, never as a short one, and
+/// never reaches the level field. A receiver takes at most the bytes the
+/// message carries of a [`STREAM_BYTES`] or [`STREAM_REGISTER_NAME`] and
+/// refuses a [`STREAM_RECORD`] longer than
+/// [`crate::log_record::RECORD_MAX_BYTES`].
+#[must_use]
+pub const fn length_bits(len: usize) -> u64
+{
+    let len = len as u64;
+    let field = if len > LENGTH_MASK { LENGTH_MASK } else { len };
+    field << LENGTH_SHIFT
+}
+
+/// The payload length in bytes a stream label carries.
+#[must_use]
+pub const fn length_of(label: u64) -> usize
+{
+    ((label >> LENGTH_SHIFT) & LENGTH_MASK) as usize
+}
+
+/// `label` with its length field set to `len` bytes ([`length_bits`]),
+/// every other field kept.
+#[must_use]
+pub const fn with_length(label: u64, len: usize) -> u64
+{
+    (label & !(LENGTH_MASK << LENGTH_SHIFT)) | length_bits(len)
+}
+
 /// Shift of the age field in a [`STREAM_BYTES`] or [`STREAM_RECORD`] label.
-pub const AGE_SHIFT: u32 = 37;
-/// Mask of the age field, applied after [`AGE_SHIFT`]: 27 bits of
-/// microseconds, about 134 s, the largest age a label carries. A message
+pub const AGE_SHIFT: u32 = 31;
+/// Mask of the age field, applied after [`AGE_SHIFT`]: 17 bits of
+/// [`AGE_UNIT_SHIFT`] units, ending at bit 47.
+pub const AGE_MASK: u64 = (1 << 17) - 1;
+/// The age field's unit, as a shift of microseconds: 1024 µs.
+pub const AGE_UNIT_SHIFT: u32 = 10;
+/// The largest age a label carries, in microseconds, about 134 s. A message
 /// queued longer is sent with this age, so its line is stamped no earlier than
 /// this long before its receipt.
-pub const AGE_MASK: u64 = (1 << 27) - 1;
+pub const AGE_MAX_US: u64 = AGE_MASK << AGE_UNIT_SHIFT;
 
 /// The age field of a [`STREAM_BYTES`] or [`STREAM_RECORD`] label for a
-/// message sent `age_us` microseconds after it was emitted, already shifted,
-/// saturated at [`AGE_MASK`].
+/// message sent `age_us` microseconds after it was emitted, already shifted:
+/// whole [`AGE_UNIT_SHIFT`] units, rounded down, so the stamp a receiver
+/// takes from it is never before the emit, saturated at [`AGE_MAX_US`].
 #[must_use]
 pub const fn age_bits(age_us: u64) -> u64
 {
-    let age = if age_us > AGE_MASK { AGE_MASK } else { age_us };
-    age << AGE_SHIFT
+    let units = age_us >> AGE_UNIT_SHIFT;
+    let field = if units > AGE_MASK { AGE_MASK } else { units };
+    field << AGE_SHIFT
 }
 
 /// The age a [`STREAM_BYTES`] or [`STREAM_RECORD`] label carries, in
-/// microseconds: how long before its send the message was emitted, 0 for one
-/// sent as it was emitted. A receiver stamps the line the message completes
-/// with its receipt time less this.
+/// microseconds: how long before its send the message was emitted, a multiple
+/// of 1024 µs, 0 for one sent as it was emitted. A receiver stamps the line
+/// the message completes with its receipt time less this.
 #[must_use]
 pub const fn age_of(label: u64) -> u64
 {
-    (label >> AGE_SHIFT) & AGE_MASK
+    ((label >> AGE_SHIFT) & AGE_MASK) << AGE_UNIT_SHIFT
+}
+
+/// `label` with its age field set to `age_us` microseconds ([`age_bits`]),
+/// every other field kept.
+#[must_use]
+pub const fn with_age(label: u64, age_us: u64) -> u64
+{
+    (label & !(AGE_MASK << AGE_SHIFT)) | age_bits(age_us)
 }
 
 /// [`STREAM_BYTES`] and [`STREAM_RECORD`] label bit: the sender has
@@ -155,7 +211,40 @@ pub const fn age_of(label: u64) -> u64
 /// lost the name, as a restarted logd's fresh table has
 /// (`services/logd/docs/ipc-interface.md`
 /// § `stream_labels::STREAM_REGISTER_NAME`). init-logd ignores it.
-pub const SENDER_NAMED: u64 = 1 << 36;
+pub const SENDER_NAMED: u64 = 1 << 30;
+
+// The fields are disjoint and lie below bit 48, so no stream label sets a
+// bit of `gate::SHARED_LABELS` and a gate row can mask them all.
+const _: () = {
+    let id: u64 = 0xFFFF;
+    let length = LENGTH_MASK << LENGTH_SHIFT;
+    core::assert!(id & length == 0, "the length field overlaps the id");
+    let level = LEVEL_MASK << LEVEL_SHIFT;
+    core::assert!(
+        (id | length) & level == 0,
+        "the level field overlaps a field"
+    );
+    core::assert!(
+        (id | length | level) & SENDER_NAMED == 0,
+        "the named bit overlaps a field"
+    );
+    let age = AGE_MASK << AGE_SHIFT;
+    let all = id | length | level | SENDER_NAMED;
+    core::assert!(all & age == 0, "the age field overlaps a field");
+    let all = all | age;
+    core::assert!(
+        all & crate::gate::SHARED_LABELS == 0,
+        "a stream label field reaches bit 48"
+    );
+    core::assert!(
+        LENGTH_MASK as usize >= crate::MSG_DATA_WORDS_MAX * 8,
+        "the length field is too narrow for a payload"
+    );
+    core::assert!(
+        AGE_MAX_US >= 134_000_000,
+        "the age range is not about 134 s"
+    );
+};
 
 /// Whether a [`STREAM_BYTES`] or [`STREAM_RECORD`] label carries
 /// [`SENDER_NAMED`].
@@ -180,8 +269,8 @@ pub const NAME_UNKNOWN: u64 = 2;
 pub const WINDOW_FULL: u64 = 3;
 /// Register (or update) the display name for the sender's log stream.
 ///
-/// Payload: name bytes via `.bytes(0, name)` with byte length in bits
-/// 16-31 of the label, same encoding as `STREAM_BYTES`. The mediator
+/// Payload: name bytes via `.bytes(0, name)` with byte length in the
+/// label's length field ([`length_bits`]), same encoding as `STREAM_BYTES`. The mediator
 /// looks up the slot for the sender's badge (delivered by the kernel
 /// from the badged SEND cap) and stores the bytes as that slot's
 /// display name, truncated to the mediator's per-slot buffer.
@@ -195,7 +284,7 @@ pub const STREAM_REGISTER_NAME: u64 = 11;
 
 /// One log record: a message and its fields, framed apart
 /// ([`crate::log_record`]). Payload: the record via `.bytes(0, record)`,
-/// its byte length in bits 16-31 and its level in bits 32-35, as on
+/// its byte length and its level in the label's fields, as on
 /// [`STREAM_BYTES`]. A record is complete in its message, so it does not
 /// join the sender's partial text line. The receiver replies
 /// [`RECORD_ACCEPTED`], or [`RECORD_REJECTED`] for a payload that is not a
@@ -249,14 +338,14 @@ mod tests
     #[test]
     fn each_severity_reads_back_from_its_label()
     {
-        use stream_labels::{STREAM_BYTES, level_bits, level_of};
+        use stream_labels::{STREAM_BYTES, length_bits, length_of, level_bits, level_of};
         for level in LEVELS
         {
-            let label = STREAM_BYTES | (40 << 16) | level_bits(level);
+            let label = STREAM_BYTES | length_bits(40) | level_bits(level);
             assert_eq!(level_of(label), level);
             // The level field leaves the id and the length intact.
             assert_eq!(label & 0xFFFF, STREAM_BYTES);
-            assert_eq!((label >> 16) & 0xFFFF, 40);
+            assert_eq!(length_of(label), 40);
         }
     }
 
@@ -266,9 +355,10 @@ mod tests
     fn a_label_without_a_level_and_an_unassigned_field_read_as_info()
     {
         use stream_labels::{
-            LEVEL_DEBUG, LEVEL_INFO, LEVEL_SHIFT, STREAM_BYTES, level_bits, level_of, level_or_info,
+            LEVEL_DEBUG, LEVEL_INFO, LEVEL_SHIFT, STREAM_BYTES, length_bits, level_bits, level_of,
+            level_or_info,
         };
-        assert_eq!(level_of(STREAM_BYTES | (40 << 16)), LEVEL_INFO);
+        assert_eq!(level_of(STREAM_BYTES | length_bits(40)), LEVEL_INFO);
         for field in 9..=15u64
         {
             assert_eq!(level_of(STREAM_BYTES | (field << LEVEL_SHIFT)), LEVEL_INFO);
@@ -287,44 +377,114 @@ mod tests
     fn the_named_sender_bit_lies_outside_every_other_label_field()
     {
         use stream_labels::{
-            LEVEL_MASK, LEVEL_SHIFT, LEVEL_WARN, SENDER_NAMED, STREAM_RECORD, level_bits, level_of,
-            sender_named,
+            LENGTH_MASK, LENGTH_SHIFT, LEVEL_MASK, LEVEL_SHIFT, LEVEL_WARN, SENDER_NAMED,
+            STREAM_RECORD, length_bits, length_of, level_bits, level_of, sender_named,
         };
-        let full = 0xFFFF | (0xFFFF << 16) | (LEVEL_MASK << LEVEL_SHIFT);
+        let full = 0xFFFF | (LENGTH_MASK << LENGTH_SHIFT) | (LEVEL_MASK << LEVEL_SHIFT);
         assert!(!sender_named(full));
         assert_eq!(full & SENDER_NAMED, 0);
-        let label = STREAM_RECORD | (37 << 16) | level_bits(LEVEL_WARN) | SENDER_NAMED;
+        let label = STREAM_RECORD | length_bits(37) | level_bits(LEVEL_WARN) | SENDER_NAMED;
         assert!(sender_named(label));
         assert_eq!(label & 0xFFFF, STREAM_RECORD);
-        assert_eq!((label >> 16) & 0xFFFF, 37);
+        assert_eq!(length_of(label), 37);
         assert_eq!(level_of(label), LEVEL_WARN);
+    }
+
+    // Defect caught: a length past the field that wraps to a short length, or
+    // spills into the level field; a payload of a full message that does not
+    // fit; or a length rewrite that disturbs another field.
+    #[test]
+    fn the_length_reads_back_saturates_and_rewrites_alone()
+    {
+        use stream_labels::{
+            LENGTH_MASK, LEVEL_DEBUG, SENDER_NAMED, STREAM_BYTES, age_bits, age_of, length_bits,
+            length_of, level_bits, level_of, sender_named, with_length,
+        };
+        let most = crate::MSG_DATA_WORDS_MAX * 8;
+        assert_eq!(length_of(length_bits(most)), most);
+        assert_eq!(length_of(length_bits(0)), 0);
+        for past in [LENGTH_MASK as usize + 1, 0x1_0000, usize::MAX]
+        {
+            assert_eq!(length_of(length_bits(past)), LENGTH_MASK as usize);
+            assert_eq!(level_of(length_bits(past)), level_of(0));
+        }
+        let label = STREAM_BYTES
+            | length_bits(300)
+            | level_bits(LEVEL_DEBUG)
+            | SENDER_NAMED
+            | age_bits(9 << 10);
+        let one = with_length(label, 1);
+        assert_eq!(length_of(one), 1);
+        assert_eq!(one & 0xFFFF, STREAM_BYTES);
+        assert_eq!(level_of(one), LEVEL_DEBUG);
+        assert!(sender_named(one));
+        assert_eq!(age_of(one), 9 << 10);
     }
 
     // Defect caught: an age field that overlaps the id, length, level or
     // named bit, which would change what a receiver reads of a line; an age
-    // that does not read back; or one past the field that wraps to a small
-    // age rather than saturating, stamping an old line as new.
+    // that reads back larger than it was sent, stamping a line before its
+    // emit; or one past the field that wraps to a small age rather than
+    // saturating, stamping an old line as new.
     #[test]
     fn the_age_reads_back_saturates_and_leaves_every_other_field_intact()
     {
         use stream_labels::{
-            AGE_MASK, LEVEL_MASK, LEVEL_SHIFT, LEVEL_WARN, SENDER_NAMED, STREAM_BYTES, age_bits,
-            age_of, level_bits, level_of, sender_named,
+            AGE_MASK, AGE_MAX_US, LENGTH_MASK, LENGTH_SHIFT, LEVEL_MASK, LEVEL_SHIFT, LEVEL_WARN,
+            SENDER_NAMED, STREAM_BYTES, age_bits, age_of, length_bits, length_of, level_bits,
+            level_of, sender_named, with_age,
         };
-        let full = 0xFFFF | (0xFFFF << 16) | (LEVEL_MASK << LEVEL_SHIFT) | SENDER_NAMED;
+        let full =
+            0xFFFF | (LENGTH_MASK << LENGTH_SHIFT) | (LEVEL_MASK << LEVEL_SHIFT) | SENDER_NAMED;
         assert_eq!(age_of(full), 0);
-        assert_eq!(full & age_bits(AGE_MASK), 0);
-        for age in [0, 1, 5_000_000, AGE_MASK]
+        assert_eq!(full & age_bits(AGE_MAX_US), 0);
+        for (sent, read) in [
+            (0, 0),
+            (1, 0),
+            (1023, 0),
+            (1024, 1024),
+            (5_000_000, 4_999_168),
+            (AGE_MAX_US, AGE_MAX_US),
+        ]
         {
-            let label =
-                STREAM_BYTES | (40 << 16) | level_bits(LEVEL_WARN) | SENDER_NAMED | age_bits(age);
-            assert_eq!(age_of(label), age);
+            let label = STREAM_BYTES
+                | length_bits(40)
+                | level_bits(LEVEL_WARN)
+                | SENDER_NAMED
+                | age_bits(sent);
+            assert_eq!(age_of(label), read);
+            assert!(age_of(label) <= sent);
             assert_eq!(label & 0xFFFF, STREAM_BYTES);
-            assert_eq!((label >> 16) & 0xFFFF, 40);
+            assert_eq!(length_of(label), 40);
             assert_eq!(level_of(label), LEVEL_WARN);
             assert!(sender_named(label));
+            assert_eq!(age_of(with_age(label, 0)), 0);
+            assert_eq!(
+                with_age(label, 0),
+                label & !(AGE_MASK << stream_labels::AGE_SHIFT)
+            );
         }
-        assert_eq!(age_of(age_bits(AGE_MASK + 1)), AGE_MASK);
-        assert_eq!(age_of(age_bits(u64::MAX)), AGE_MASK);
+        assert_eq!(age_of(age_bits(AGE_MAX_US + 1024)), AGE_MAX_US);
+        assert_eq!(age_of(age_bits(u64::MAX)), AGE_MAX_US);
+    }
+
+    // Defect caught: a label of any field values that sets a bit of the
+    // gate's shared labels, which a gate row for the stream labels then
+    // cannot mask (#1916): the oldest age above all.
+    #[test]
+    fn no_stream_label_reaches_the_shared_labels()
+    {
+        use stream_labels::{
+            AGE_MAX_US, LEVEL_EMERGENCY, SENDER_NAMED, STREAM_REGISTER_NAME, age_bits, length_bits,
+            level_bits,
+        };
+        let label = STREAM_REGISTER_NAME
+            | length_bits(usize::MAX)
+            | level_bits(LEVEL_EMERGENCY)
+            | SENDER_NAMED
+            | age_bits(u64::MAX);
+        assert_eq!(label & crate::gate::SHARED_LABELS, 0);
+        assert_eq!(label >> 48, 0);
+        assert_eq!(age_bits(AGE_MAX_US) >> 48, 0);
     }
 }

@@ -28,13 +28,21 @@
 //! The machine-set mark is the highest `sequence` of the machine set a view
 //! service accepted this boot: each `INIT` carries it, a view service refuses
 //! a set below it, and its reply raises it ([`Trust::raise`]).
+//!
+//! The floor is the highest statement `sequence` sessiond has applied, which
+//! its machine state records (`sessiond_owners::sequence`): every open, a
+//! session's and the configuration reader's (`crate::statement`), compares
+//! the `sequence` procmgr verified with it and refuses an index below it as
+//! no machine configuration, so a statement rolled back to an earlier one
+//! configures nothing. sessiond parses no trust material to do so. A damaged
+//! record refuses every statement ([`Floor::Damaged`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use ipc::procmgr_labels::{
-    INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, OPEN_INDEX, OPEN_INDEX_MAX_WORDS, OpenIndexRequest,
-    RELEASE_TREE_CREATOR, TRUST_DIR_MACHINE, TRUST_EXTEND,
+    INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, OPEN_INDEX, OPEN_INDEX_MAX_WORDS, OpenIndexReply,
+    OpenIndexRequest, RELEASE_TREE_CREATOR, TRUST_DIR_MACHINE, TRUST_EXTEND,
 };
 use ipc::{IpcMessage, procmgr_errors};
 use sessiond_config::policy::MachineConfig;
@@ -76,7 +84,81 @@ impl Admission
     }
 }
 
-/// The admission, the open handles' permits, and the machine-set mark.
+/// The floor a statement's `sequence` is held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Floor
+{
+    /// No record: the machine's first statement, which any `sequence`
+    /// passes.
+    Absent,
+    /// The recorded `sequence`, which a statement's must reach.
+    At(u64),
+    /// The record did not read or decode: every statement is refused until
+    /// it is rewritten or removed with the statement.
+    Damaged,
+}
+
+impl Floor
+{
+    /// Whether a statement of `sequence` passes.
+    pub const fn passes(self, sequence: u64) -> bool
+    {
+        match self
+        {
+            Self::Absent => true,
+            Self::At(floor) => sequence >= floor,
+            Self::Damaged => false,
+        }
+    }
+
+    /// The floor sessiond's machine state records, read once at start;
+    /// logged when it is damaged.
+    pub fn read() -> Self
+    {
+        use sessiond_owners::sequence::{PATH, SIZE, decode};
+        match crate::state::read(PATH, SIZE)
+        {
+            Ok(None) => Self::Absent,
+            // Created, and ended before its first write.
+            Ok(Some(bytes)) if bytes.is_empty() => Self::Absent,
+            Ok(Some(bytes)) => match decode(&bytes)
+            {
+                Ok(sequence) => Self::At(sequence),
+                Err(damage) =>
+                {
+                    std::os::seraph::log!(
+                        warn: "{PATH} damaged ({damage:?}): every statement is refused until it is rewritten"
+                    );
+                    Self::Damaged
+                }
+            },
+            Err(e) =>
+            {
+                std::os::seraph::log!(
+                    warn: "{PATH} not read ({:?}): every statement is refused",
+                    e.kind()
+                );
+                Self::Damaged
+            }
+        }
+    }
+}
+
+/// Why an open gave no handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused
+{
+    /// Image policy admits no statement.
+    Policy,
+    /// procmgr refused the index with this code, or a step of sessiond's own
+    /// failed (0).
+    Index(u64),
+    /// The index's `sequence` is below the floor, or the floor is damaged.
+    Sequence(u64),
+}
+
+/// The admission, the open handles' permits, the machine-set mark and the
+/// floor.
 pub struct Trust
 {
     admission: Option<Admission>,
@@ -85,19 +167,51 @@ pub struct Trust
     /// Notified, under no lock, when a permit is given back.
     freed: Condvar,
     mark: AtomicU64,
+    /// The floor; each section is a read or a raise.
+    floor: Mutex<Floor>,
 }
 
 impl Trust
 {
     /// The trust of sessiond's sessions under image policy's `admission`
-    /// (`None`: policy admits no statement).
-    pub fn new(admission: Option<&Admission>) -> Self
+    /// (`None`: policy admits no statement), held to `floor`.
+    pub fn new(admission: Option<&Admission>, floor: Floor) -> Self
     {
         Self {
             admission: admission.copied(),
             taken: Mutex::new(0),
             freed: Condvar::new(),
             mark: AtomicU64::new(0),
+            floor: Mutex::new(floor),
+        }
+    }
+
+    /// The floor, locked; each section is a read or a raise, so a poisoned
+    /// lock is taken as it is.
+    fn floor(&self) -> MutexGuard<'_, Floor>
+    {
+        self.floor.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record `sequence`, a statement's sessiond applied, as the floor: in
+    /// the machine state first, then here. A record not written is logged,
+    /// and the floor stays as it was.
+    pub fn record(&self, sequence: u64)
+    {
+        use sessiond_owners::sequence::{PATH, encode};
+        let mut floor = self.floor();
+        if let Floor::At(at) = *floor
+            && at >= sequence
+        {
+            return;
+        }
+        match crate::state::write(PATH, &encode(sequence))
+        {
+            Ok(()) => *floor = Floor::At(sequence),
+            Err(e) => std::os::seraph::log!(
+                warn: "{PATH} not written ({:?}): the floor stays below sequence {sequence}",
+                e.kind()
+            ),
         }
     }
 
@@ -123,11 +237,30 @@ impl Trust
 
     /// Open the statement for a session's start: its handle, held with a
     /// permit, waited for when every permit is taken, until dropped; `None`
-    /// when image policy admits no statement, and when procmgr refuses it or
-    /// a step fails, logged.
+    /// when image policy admits no statement, and when procmgr refuses it, its
+    /// `sequence` is below the floor or a step fails, logged.
     pub fn open(&self) -> Option<Opened<'_>>
     {
-        let admission = self.admission.as_ref()?;
+        self.open_index()
+            .inspect_err(|refused| match refused
+            {
+                Refused::Policy => (),
+                Refused::Index(code) => std::os::seraph::log!(
+                    warn: "the machine's statement was refused, code {code:#x}: the session runs on the image's sets"
+                ),
+                Refused::Sequence(sequence) => std::os::seraph::log!(
+                    warn: "the machine's statement of sequence {sequence} is below the one applied: the session runs on the image's sets"
+                ),
+            })
+            .ok()
+    }
+
+    /// Open the statement as [`Self::open`] does, for a session's start or
+    /// the configuration reader's run: the handle, or why there is none,
+    /// not logged.
+    pub fn open_index(&self) -> Result<Opened<'_>, Refused>
+    {
+        let admission = self.admission.as_ref().ok_or(Refused::Policy)?;
         {
             let mut taken = self.taken();
             while *taken >= INDEX_HANDLES_PER_PROCESS
@@ -140,17 +273,22 @@ impl Trust
             *taken = taken.saturating_add(1);
         }
         let held = Permit(self);
-        let handle = open_index(admission)
-            .inspect_err(|code| {
-                std::os::seraph::log!(
-                    warn: "the machine's statement was refused, code {code:#x}: the session runs on the image's sets"
-                );
-            })
-            .ok()?;
-        Some(Opened {
+        let (handle, reply) = open_index(admission).map_err(Refused::Index)?;
+        let opened = Opened {
             handle,
+            sequence: reply.sequence,
+            pin: reply.pin,
             _permit: held,
-        })
+        };
+        let floor = *self.floor();
+        if floor.passes(reply.sequence)
+        {
+            Ok(opened)
+        }
+        else
+        {
+            Err(Refused::Sequence(reply.sequence))
+        }
     }
 }
 
@@ -174,6 +312,10 @@ impl Drop for Permit<'_>
 pub struct Opened<'a>
 {
     handle: u64,
+    /// The index's `sequence`, which procmgr verified.
+    sequence: u64,
+    /// The pin of the root that verified the index.
+    pin: [u8; 64],
     // Dropped after `Drop::drop` has closed the handle.
     _permit: Permit<'a>,
 }
@@ -185,6 +327,18 @@ impl Opened<'_>
     pub fn handle_copy(&self) -> Option<u64>
     {
         copy(self.handle)
+    }
+
+    /// The index's `sequence`, which procmgr verified.
+    pub const fn sequence(&self) -> u64
+    {
+        self.sequence
+    }
+
+    /// The pin of the root that verified the index.
+    pub const fn pin(&self) -> &[u8; 64]
+    {
+        &self.pin
     }
 
     /// Build the set of the session whose node is `node` on the session
@@ -227,8 +381,9 @@ fn copy(handle: u64) -> Option<u64>
 }
 
 /// `OPEN_INDEX` of the statement at [`STATEMENT_DIR`] under `admission`:
-/// the handle, or procmgr's code (0 for a step of sessiond's own).
-fn open_index(admission: &Admission) -> Result<u64, u64>
+/// the handle and the reply's words, or procmgr's code (0 for a step of
+/// sessiond's own).
+fn open_index(admission: &Admission) -> Result<(u64, OpenIndexReply), u64>
 {
     let pins = admission.pins.get(..admission.count).unwrap_or_default();
     let request =
@@ -246,10 +401,10 @@ fn open_index(admission: &Admission) -> Result<u64, u64>
         .cap(dir)
         .build();
     let reply = busy_call(std::os::seraph::startup_info().procmgr_endpoint, msg)?;
-    match (reply.label, reply.caps())
+    match (reply.label, reply.caps(), OpenIndexReply::decode(&reply))
     {
-        (procmgr_errors::SUCCESS, &[handle]) => Ok(handle),
-        (code, caps) =>
+        (procmgr_errors::SUCCESS, &[handle], Some(words)) => Ok((handle, words)),
+        (code, caps, _) =>
         {
             for &cap in caps
             {

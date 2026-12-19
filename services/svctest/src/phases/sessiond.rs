@@ -144,8 +144,8 @@ fn holds(bytes: &[u8], text: &str) -> bool
 ///   view service at the digest sessiond passed it;
 /// - `required` started at boot before `dependent`, which requires it,
 ///   though its name sorts after and so its file is read after;
-/// - the owner of `operator` derived with no owner registry present
-///   ([`owner_found_with_no_registry`]).
+/// - the owner of `operator` derived from the profile, whatever the owner
+///   registry holds ([`image_owner_derived`]).
 fn profiles_phase(caps: &Caps)
 {
     let phase = "sessiond_profiles";
@@ -188,26 +188,43 @@ fn profiles_phase(caps: &Caps)
         dependent.is_some_and(|dependent| dependent < required),
         "{phase}: profile dependent started before the profile it requires"
     );
-    owner_found_with_no_registry(&history, phase);
+    image_owner_derived(&history, phase);
 }
 
 /// The owner of the image profile `operator`, as sessiond logged it from its
 /// start in `history`: derived by svctest from the pin of the root that
-/// verified the profile's file and the profile's name, while no owner
-/// registry is present and sessiond logged it absent.
-fn owner_found_with_no_registry(history: &[(u8, Vec<u8>)], phase: &str)
+/// verified the profile's file and the profile's name. The owner registry
+/// holds no image profile's owner: an image whose build wrote the test
+/// statement holds the build's registry
+/// (`svctest_fixtures::statements::REGISTRY_RECORDS`), of one record and one
+/// damaged record, which sessiond logged read; any other holds none, and
+/// sessiond logged it absent.
+fn image_owner_derived(history: &[(u8, Vec<u8>)], phase: &str)
 {
     use sessiond_owners::{Label, OwnerId, PATH};
     use std::os::seraph::{VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap};
+    use svctest_fixtures::statements::CONFIG_DIR;
+    let statement = std::fs::metadata(format!("{CONFIG_DIR}/index")).is_ok();
+    let registry = std::fs::metadata(PATH);
+    let read = if statement
+    {
+        assert!(
+            registry.is_ok(),
+            "{phase}: no owner registry is at {PATH} beside the test statement"
+        );
+        "owner registry read, records=1 damaged=1"
+    }
+    else
+    {
+        assert!(
+            registry.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "{phase}: an owner registry is present at {PATH}"
+        );
+        "owner registry absent"
+    };
     assert!(
-        std::fs::metadata(PATH).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-        "{phase}: an owner registry is present at {PATH}"
-    );
-    assert!(
-        history
-            .iter()
-            .any(|(_, bytes)| holds(bytes, "owner registry absent")),
-        "{phase}: sessiond's log holds no \"owner registry absent\""
+        history.iter().any(|(_, bytes)| holds(bytes, read)),
+        "{phase}: sessiond's log holds no {read:?}"
     );
     let path = "/system/config/profiles/operator.profile";
     let (cap, size) = namespace_lookup_file(root_dir_cap(), path)

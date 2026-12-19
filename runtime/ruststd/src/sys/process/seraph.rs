@@ -2276,7 +2276,7 @@ impl Target {
         })?;
         // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
         let answer = unsafe { deadline_call(job, &request, ipc_ptr) }
-            .map_err(|e| call_failed(e, "RESOLVE on viewd.job failed"))?;
+            .map_err(|e| job_call_failed(job, e, "RESOLVE on viewd.job failed"))?;
         let resolved = viewd_labels::ResolveAnswer::from_reply(&answer).map(|a| a.interpreted);
         let caps: Vec<u64> = answer.caps().to_vec();
         match (answer.label, resolved) {
@@ -2515,7 +2515,8 @@ fn view_request(
     // The view service deletes the launcher on every path; one a failed call
     // left here is freed.
     let _ = syscall::cap_delete(launcher);
-    let reply = answer.map_err(|e| call_failed(e, "the view install on viewd.job failed"))?;
+    let reply =
+        answer.map_err(|e| job_call_failed(view.job, e, "the view install on viewd.job failed"))?;
     for &cap in reply.caps() {
         let _ = syscall::cap_delete(cap);
     }
@@ -2553,7 +2554,7 @@ fn await_referral(job: u64, ticket: u64, ipc_ptr: *mut u64) -> io::Result<()> {
             if let Some(signal) = signal {
                 let _ = syscall::cap_delete(signal);
             }
-            let reply = answer.map_err(|e| call_failed(e, "TICKET on viewd.job failed"))?;
+            let reply = answer.map_err(|e| job_call_failed(job, e, "TICKET on viewd.job failed"))?;
             for &cap in reply.caps() {
                 let _ = syscall::cap_delete(cap);
             }
@@ -2574,6 +2575,21 @@ fn await_referral(job: u64, ticket: u64, ipc_ptr: *mut u64) -> io::Result<()> {
     })();
     let _ = syscall::cap_delete(notification);
     outcome
+}
+
+/// The `io::Error` of a call on the job badge `job` that failed with `code`,
+/// `what` naming it: `StaleNetworkFileHandle` when `job`'s slot holds no
+/// capability, a job that ended, whose badges the view service revoked, so
+/// the badge launches nothing more, as for [`map_viewd_error`]'s `STALE_JOB`;
+/// else as [`call_failed`] reads `code`.
+fn job_call_failed(job: u64, code: i64, what: &'static str) -> io::Error {
+    if syscall::cap_info(job, syscall::CAP_INFO_TAG_RIGHTS)
+        == Err(SyscallError::InvalidCapability as i64)
+    {
+        io::Error::new(io::ErrorKind::StaleNetworkFileHandle, what)
+    } else {
+        call_failed(code, what)
+    }
 }
 
 /// The `io::Error` of the view service's code `code`, for a resolve, a view
@@ -2599,6 +2615,12 @@ fn map_viewd_error(code: u64) -> io::Error {
         viewd_errors::EXEC_AMBIGUOUS => (K::InvalidInput, "EXEC_AMBIGUOUS"),
         viewd_errors::MANIFEST_REFUSED => (K::InvalidData, "MANIFEST_REFUSED"),
         viewd_errors::OUT_OF_MEMORY => (K::OutOfMemory, "OUT_OF_MEMORY"),
+        // A job badge that launches nothing more: its job ended, or its
+        // first process was launched. A leader that keeps an unlaunched job
+        // for its next spawn starts a new one on this kind alone, since a job
+        // no launch used holds its place in the session until the end.
+        viewd_errors::STALE_JOB => (K::StaleNetworkFileHandle, "STALE_JOB"),
+        viewd_errors::JOB_LAUNCHED => (K::StaleNetworkFileHandle, "JOB_LAUNCHED"),
         other => return io::Error::other(format!("view service error {other}")),
     };
     io::Error::new(kind, name)

@@ -81,7 +81,9 @@ asks `pwrmgr.deny`, which the tester checks pwrmgr refuses
 ([programs/hello/README.md](../hello/README.md) § Tester). The log tester's entry asks `logd.query`
 and `logd.control`, which `/commands/log` launched in its job receives by the same grant
 ([programs/log/README.md](../log/README.md) § Tester). The entries of the command-line testers ask
-none, and those testers fail when they hold one.
+none, and those testers fail when they hold `pwrmgr.deny`, `logd.query` or `logd.control`. Every
+tester holds the floor's `timed`, which every launch's install carries
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities).
 
 ---
 

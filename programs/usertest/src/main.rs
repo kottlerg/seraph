@@ -213,10 +213,10 @@ fn check_view(apps: &[String]) -> usize
 }
 
 /// Check the wall clock of a session process (abi/process-abi/README.md
-/// § ProcessInfo): usertest, a session's leader, was given `timed` by name in
-/// its named rounds (`process_abi::TIMED_NAME`), and
-/// `std::time::SystemTime::now`, which looks for it by that name first, reads
-/// past the Unix epoch. Logs its verdict and returns 1 when it failed.
+/// § ProcessInfo): usertest, an app leader, holds `timed` by name
+/// (`process_abi::TIMED_NAME`) in its granted table, from sessiond's install at
+/// its create, and `std::time::SystemTime::now`, which looks for it by that
+/// name first, reads past the Unix epoch. Logs its verdict and returns 1 when it failed.
 fn check_clock() -> usize
 {
     let name = process_abi::TIMED_NAME;

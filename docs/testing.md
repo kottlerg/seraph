@@ -1371,10 +1371,10 @@ the fault is terminal. Two more causes, memmgr-loop and memmgr-deadlock, wedge m
   shell over the serial line, whose spawn and reap run it: `memmgr::admit` (a memmgr receive thread
   other than the main one, in an allocation's admission; the kill takes only a stop whose stack
   pointer lies in memmgr's receive-thread zone, which holds every receive thread's stack but the
-  main one's, so the boot has at least 2 CPUs, and the shell runs `/programs/hello` up to 8 times
-  until such a stop), `procmgr::handle_create` (a procmgr request worker, in the create), and
-  `procmgr::process::reap_dead` (procmgr's reaper, a thread other than its main thread, in the
-  reap). On each stop it checks that the program counter is the function's and the code there is the
+  main one's, so the boot has at least 2 CPUs, and the shell runs `hello` up to 8 times until such
+  a stop), `procmgr::app_create::handle_create_from_app` (a procmgr request worker, in the create
+  from the command's app), and `procmgr::process::reap_dead` (procmgr's reaper, a thread other than
+  its main thread, in the reap). On each stop it checks that the program counter is the function's and the code there is the
   binary's, since another process can run code at the same address, moves that CPU's program
   counter, removes the breakpoint, and resumes the VM.
 
@@ -1913,8 +1913,8 @@ that took a second or more with the cause it found, and checks the used ring onc
 request is in flight, so a completion whose interrupt never arrives is found
 ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Slow requests
 names the lines). `cargo xtask test blk-stall [--arch]` (both arches) boots the default boot set
-once and, in each of two rounds, types at the shell the name of a program every image holds and no
-boot runs, so procmgr's reads of its binary reach the disk:
+once and, in each of two rounds, types at the shell the name of a command every image holds and no
+boot runs, so procmgr's reads of its executable reach the disk:
 
 1. Limit the boot disk to one byte a second (QMP `block_set_io_throttle`), a device that completes
    late: the driver logs `request in flight: `, and the stall record the host takes then reads

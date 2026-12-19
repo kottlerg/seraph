@@ -57,6 +57,13 @@ pub const KERNEL_PULL: u64 = 11;
 /// Whether every holding `hold` sink has passed entry `seq` (word 0);
 /// answered 1 when it has, 0 otherwise.
 pub const KERNEL_PASSED: u64 = 12;
+/// Serve the stream message the session thread lends in [`SESSION_MESSAGE`],
+/// with the slot of the session endpoint it arrived on, as a sender of that
+/// session's origin; answered as the master endpoint answers the message.
+pub const SESSION_LINE: u64 = 13;
+/// End the session of slot word 0 on its `END_SESSION`
+/// (`crate::sessions::Sessions::end`).
+pub const SESSION_END: u64 = 14;
 
 /// [`WRITER_NEXT`]: nothing is left above the cursor.
 pub const NEXT_IDLE: u64 = 0;
@@ -193,3 +200,8 @@ impl<T> Lent<T>
 /// The live badges a resync's walk listed, which the main thread lends the
 /// owner for its [`RESYNC_EVICT`] call.
 pub static LIVE: Lent<Vec<u64>> = Lent::new(Vec::new());
+
+/// The message the session thread received, with the slot of the session
+/// endpoint it arrived on, which the thread lends the owner for its
+/// [`SESSION_LINE`] call.
+pub static SESSION_MESSAGE: Lent<(u16, IpcMessage)> = Lent::new((0, IpcMessage::new(0)));

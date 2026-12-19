@@ -31,6 +31,7 @@
 mod handover;
 mod internal;
 mod pstore;
+mod sessions;
 
 use core::cell::RefCell;
 use core::fmt::Write;
@@ -40,19 +41,21 @@ use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SINK_UNSERVED, SetRequest, SinkView};
 use ipc::log_flush::{FLUSH_DENIED, Flush, FlushAnswer};
 use ipc::log_labels::{
-    LOG_FLUSH, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS, SINK_LIST, SINK_SET, follows, served_on,
+    LOG_FLUSH, LOG_SUBSCRIBE, PROFILE_NAME_MAX, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOTS,
+    SINK_LIST, SINK_SET, follows, is_minter_label, served_on,
 };
 use ipc::log_query::{
     HistoryRequest, QUERY_DENIED, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE,
-    Subscribed, Walk as HistoryWalk, decode_slots_request, decode_subscribe_request, refusal,
+    Subscribed, Walk as HistoryWalk, decode_origin_request, decode_slots_request,
+    decode_subscribe_request, origin_reply, refusal,
 };
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
 use ipc::recv_guard::RecvGuard;
 use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
-    LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_UNKNOWN, RECORD_ACCEPTED,
-    RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, age_of,
-    length_of, level_of, level_or_info, sender_named,
+    LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_REFUSED, NAME_UNKNOWN,
+    RECORD_ACCEPTED, RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME,
+    WINDOW_FULL, age_of, length_of, level_of, level_or_info, sender_named,
 };
 use ipc::{IpcMessage, memmgr_labels, procmgr_errors, procmgr_labels};
 use logd_codec::history::ENTRY_MAX_BYTES;
@@ -71,7 +74,7 @@ use syscall::RIGHTS_EQ_POST;
 
 use logd_slot_table::{
     Admit, Bounds, Eviction, History, HistoryEntry, LINE_BUF_SIZE, MARKS, MAX_NAME_LEN, Mark,
-    Origin, Slot, SlotTable, admit, lines_completed,
+    Origin, Slot, SlotOrigin, SlotTable, admit, lines_completed,
 };
 
 /// `WaitSet` badge for the death-notification event queue.
@@ -208,6 +211,9 @@ fn main() -> !
     };
 
     declare_no_core(startup.procmgr_endpoint, ipc_buf);
+    // logd's end queue, registered on itself before any thread starts, as
+    // the declaration above; sessiond takes a copy with its reset.
+    let end_queue = sessions::register_end_queue(startup.procmgr_endpoint, ipc_buf);
 
     // The journal's bounds, before the first line logd retains. The main
     // thread owns the state until the owner thread takes it at the gate.
@@ -310,6 +316,8 @@ fn main() -> !
     // them.
     spawn_writers();
     let _ = owned(LogdState::sync_marks);
+    // The session thread, spawned now for the same reason.
+    let _ = owned(|st| st.sessions = sessions::start(end_queue));
 
     if caps.log_ep_handover_send != 0
     {
@@ -498,6 +506,8 @@ struct LogdState
     /// The persistent-store sink's settings (`LOGD_SINK_PSTORE`), kept
     /// whether or not the sink runs, as `SINK_LIST` reports them.
     pstore_settings: SinkSettings,
+    /// The sessions' log endpoints ([`sessions`]).
+    sessions: sessions::Sessions,
 }
 
 impl LogdState
@@ -526,6 +536,7 @@ impl LogdState
             internal: 0,
             pstore: None,
             pstore_settings: SinkKind::Pstore.defaults(),
+            sessions: sessions::Sessions::new(0, 0),
         };
         state.sync_marks();
         state
@@ -1385,9 +1396,16 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
         serve_internal(st, logd, msg, reply);
         return;
     }
+    st.sessions.reap();
     drain_deaths(st, logd);
     let label_id = msg.label & 0xFFFF;
-    let byte_len = length_of(msg.label);
+    if is_minter_label(label_id)
+    {
+        // The minter keeps the caps an opened session moved, and deletes
+        // those of a refused request itself.
+        sessions::serve_minter(&mut st.sessions, &mut st.table, msg, reply);
+        return;
+    }
     let stream =
         label_id == STREAM_BYTES || label_id == STREAM_RECORD || label_id == STREAM_REGISTER_NAME;
     if stream && !served_on(label_id, msg.badge)
@@ -1406,20 +1424,11 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
             },
         );
     }
-    else if label_id == STREAM_BYTES
+    else if stream
     {
-        consume_bytes(st, msg.badge, msg, byte_len).reply(reply);
+        serve_stream(st, msg.badge, SlotOrigin::SYSTEM, msg, reply);
     }
-    else if label_id == STREAM_RECORD
-    {
-        consume_record(st, msg.badge, msg, byte_len).reply(reply);
-    }
-    else if label_id == STREAM_REGISTER_NAME
-    {
-        register_name(st, msg.badge, msg, byte_len);
-        reply.set_status(0);
-    }
-    else if label_id == QUERY_SLOTS || label_id == QUERY_HISTORY
+    else if label_id == QUERY_SLOTS || label_id == QUERY_HISTORY || label_id == QUERY_ORIGIN
     {
         reply.set(answer_query(st, msg));
     }
@@ -1455,6 +1464,69 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     {
         let _ = syscall::cap_delete(cap);
     }
+}
+
+/// Serve the stream message `msg` (`STREAM_BYTES`, `STREAM_RECORD` or
+/// `STREAM_REGISTER_NAME`) of the sender `badge` of `origin`, leaving its
+/// reply in `reply`: on the master log endpoint, a sender of the system's
+/// origin under its badge; on a session's, one of the session's origin under
+/// its badge's identity ([`sessions::sender`]).
+fn serve_stream(
+    st: &mut LogdState,
+    badge: u64,
+    origin: SlotOrigin,
+    msg: &IpcMessage,
+    reply: &mut Reply,
+)
+{
+    let label_id = msg.label & 0xFFFF;
+    let byte_len = length_of(msg.label);
+    if label_id == STREAM_BYTES
+    {
+        consume_bytes(st, badge, origin, msg, byte_len).reply(reply);
+    }
+    else if label_id == STREAM_RECORD
+    {
+        consume_record(st, badge, origin, msg, byte_len).reply(reply);
+    }
+    else
+    {
+        let taken = register_name(st, badge, origin, msg, byte_len);
+        reply.set_status(if taken { 0 } else { NAME_REFUSED });
+    }
+}
+
+/// Serve the session thread's [`internal::SESSION_LINE`] call: the stream
+/// message it lent, with the slot of the session endpoint it arrived on, as
+/// a sender of that session's origin, leaving the answer in `reply`. A
+/// message of a session that ended meanwhile is dropped, answered as an
+/// evicted sender's is.
+fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
+{
+    st.sessions.reap_in_call();
+    let Some((slot, msg)) = internal::SESSION_MESSAGE.owner().map(|lent| *lent)
+    else
+    {
+        reply.set_status(0);
+        return;
+    };
+    let Some((badge, origin)) = sessions::sender(&st.sessions, slot, msg.badge)
+    else
+    {
+        reply.set_status(
+            if msg.label & 0xFFFF == STREAM_RECORD
+            {
+                RECORD_ACCEPTED
+            }
+            else
+            {
+                0
+            },
+        );
+        return;
+    };
+    drain_deaths(st, logd);
+    serve_stream(st, badge, origin, &msg, reply);
 }
 
 /// Serve a call of one of logd's own threads ([`internal`]), leaving its
@@ -1498,6 +1570,17 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             return;
         }
         (internal::KERNEL_PASSED, _) => u64::from(hold_passed(st, msg.word(0))),
+        (internal::SESSION_LINE, _) =>
+        {
+            serve_session_line(st, logd, reply);
+            return;
+        }
+        (internal::SESSION_END, _) =>
+        {
+            st.sessions.reap_in_call();
+            st.sessions.end(&mut st.table, msg.word(0));
+            0
+        }
         (internal::WRITER_NEXT, Some(sink)) =>
         {
             reply.set(sink.serve_next(st));
@@ -1600,7 +1683,7 @@ fn slowest_entry_us(holding: [bool; MARKS]) -> u64
         .unwrap_or(0)
 }
 
-/// Answer a `QUERY_SLOTS` or `QUERY_HISTORY` request from the slot table
+/// Answer a `QUERY_SLOTS`, `QUERY_HISTORY` or `QUERY_ORIGIN` request from the slot table
 /// and history logd owns (`services/logd/docs/ipc-interface.md` § Queries),
 /// from the owner's state `st`. It reads only that state and calls
 /// no other service, so a query never waits on one. `QUERY_DENIED` for a badge
@@ -1613,6 +1696,16 @@ fn answer_query(st: &LogdState, msg: &IpcMessage) -> IpcMessage
     if !served_on(msg.label & 0xFFFF, msg.badge)
     {
         return refusal(QUERY_DENIED);
+    }
+    if msg.label & 0xFFFF == QUERY_ORIGIN
+    {
+        return match decode_origin_request(msg)
+        {
+            Ok(session) => table
+                .origin(session)
+                .map_or_else(|| refusal(QUERY_STALE), origin_reply),
+            Err(status) => refusal(status),
+        };
     }
     if msg.label & 0xFFFF == QUERY_SLOTS
     {
@@ -2061,7 +2154,13 @@ fn flush_answer(st: &LogdState, token: Option<u64>) -> FlushAnswer
 /// (`services/logd/docs/ipc-interface.md` § `stream_labels::STREAM_REGISTER_NAME`);
 /// or `WINDOW_FULL` for a message past the sender's window
 /// ([`window_refusal`]). Nothing is consumed of a refused message.
-fn consume_bytes(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usize) -> Consumed
+fn consume_bytes(
+    st: &mut LogdState,
+    badge: u64,
+    origin: SlotOrigin,
+    msg: &IpcMessage,
+    byte_len: usize,
+) -> Consumed
 {
     const STREAM_CHUNK_SIZE: usize = syscall_abi::MSG_DATA_WORDS_MAX * 8;
 
@@ -2081,11 +2180,12 @@ fn consume_bytes(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usi
         {
             return refused;
         }
-        let Some((slot, history)) = st.table.sender_slot(badge)
+        let Some((slot, history)) = st.table.origin_slot(badge, origin)
         else
         {
-            // An evicted sender's message (`SlotTable::sender_slot`):
-            // dropped, and answered as consumed.
+            // An evicted sender's message (`SlotTable::sender_slot`), or one
+            // of another origin than its badge's live slot
+            // (`SlotTable::origin_slot`): dropped, and answered as consumed.
             return Consumed::Status(0);
         };
         for &b in text
@@ -2121,7 +2221,13 @@ fn consume_bytes(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usi
 /// or one `ipc::log_record` refuses, which is not retained; or
 /// `NAME_UNKNOWN` or `WINDOW_FULL`, of a record not retained either, as
 /// [`consume_bytes`] answers.
-fn consume_record(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usize) -> Consumed
+fn consume_record(
+    st: &mut LogdState,
+    badge: u64,
+    origin: SlotOrigin,
+    msg: &IpcMessage,
+    byte_len: usize,
+) -> Consumed
 {
     let bytes = msg.data_bytes();
     if byte_len > RECORD_MAX_BYTES || byte_len > bytes.len()
@@ -2143,11 +2249,12 @@ fn consume_record(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: us
         {
             return refused;
         }
-        let Some((slot, history)) = st.table.sender_slot(badge)
+        let Some((slot, history)) = st.table.origin_slot(badge, origin)
         else
         {
-            // An evicted sender's record (`SlotTable::sender_slot`): dropped,
-            // and answered as consumed, since nothing is wrong with it.
+            // An evicted sender's record (`SlotTable::sender_slot`), or one of
+            // another origin (`SlotTable::origin_slot`): dropped, and answered
+            // as consumed, since nothing is wrong with it.
             return Consumed::Status(RECORD_ACCEPTED);
         };
         let _ = history.push_record(slot, badge, emitted_at(msg.label), level, &record);
@@ -2509,8 +2616,16 @@ fn keep_kernel_record(
 /// show under one label. History entries carry no name, only their slot's
 /// serial and name generation (`QUERY_HISTORY`), so a rename changes the
 /// slot's one current name and number (`QUERY_SLOTS`), which every line of
-/// the sender then renders under, earlier ones included.
-fn register_name(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usize)
+/// the sender then renders under, earlier ones included. `false` when the
+/// name is refused: a sender of a session's `origin` claimed a name a sender
+/// of the system's origin registered (`SlotTable::register_origin_name`).
+fn register_name(
+    st: &mut LogdState,
+    badge: u64,
+    origin: SlotOrigin,
+    msg: &IpcMessage,
+    byte_len: usize,
+) -> bool
 {
     let bytes = msg.data_bytes();
     let n = byte_len.min(bytes.len()).min(MAX_NAME_LEN);
@@ -2518,7 +2633,7 @@ fn register_name(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usi
     let len = logd_codec::instance::stored_name(bytes.get(..n).unwrap_or_default(), &mut name);
     // An evicted sender's name is dropped (`SlotTable::register_name`).
     st.table
-        .register_name(badge, name.get(..len).unwrap_or_default());
+        .register_origin_name(badge, origin, name.get(..len).unwrap_or_default())
 }
 
 // ── Serial output (driver-mediated) ────────────────────────────────────────
@@ -2931,7 +3046,10 @@ struct Taken
     record: bool,
     bytes: [u8; ENTRY_MAX_BYTES],
     len: usize,
-    name: [u8; MAX_NAME_LEN],
+    /// The sender's label: its name, after its session's profile name and a
+    /// `:` for a sender of a session's origin, whose label shows `?` for a
+    /// name it has not registered (`services/logd/docs/sinks.md` § Session origin).
+    name: [u8; LABEL_MAX],
     name_len: usize,
     instance: u32,
     settings: SinkSettings,
@@ -2952,24 +3070,42 @@ impl Taken
             previous: false,
             bytes: [0; ENTRY_MAX_BYTES],
             len: 0,
-            name: [0; MAX_NAME_LEN],
+            name: [0; LABEL_MAX],
             name_len: 0,
             instance: 0,
             settings: SinkKind::Serial.defaults(),
         }
     }
 
-    /// Copy `entry`, to be rendered under the label of the instance
-    /// `instance` of `name` in `settings`.
-    fn copy(&mut self, entry: &HistoryEntry, (name, instance): (&[u8], u32), settings: SinkSettings)
+    /// Copy `entry`, to be rendered in `settings` under its sender's label in
+    /// `table`: the instance of its name, after its session's profile name
+    /// for a sender of a session's origin.
+    fn copy(&mut self, entry: &HistoryEntry, table: &SlotTable, settings: SinkSettings)
     {
+        let (name, instance) = table.name_of_entry(entry);
+        let profile = table.profile(table.session_of_entry(entry));
+        let len = if profile.is_empty()
+        {
+            copy_into(&mut self.name, name)
+        }
+        else
+        {
+            let name: &[u8] = if name.is_empty() { b"?" } else { name };
+            [profile, b":", name].iter().fold(0usize, |len, part| {
+                len.saturating_add(
+                    self.name
+                        .get_mut(len..)
+                        .map_or(0, |rest| copy_into(rest, part)),
+                )
+            })
+        };
         self.us = entry.us;
         self.level = entry.level;
         self.badge = entry.badge;
         self.record = matches!(entry.kind, logd_slot_table::EntryKind::Record { .. });
         self.previous = entry.origin == Origin::Previous;
         self.len = copy_into(&mut self.bytes, &entry.bytes);
-        self.name_len = copy_into(&mut self.name, name);
+        self.name_len = len;
         self.instance = instance;
         self.settings = settings;
     }
@@ -3145,6 +3281,9 @@ fn render_line(
         .map(|(start, end)| Tag { start, end, colour })
 }
 
+/// The longest label [`Taken`] holds: a profile name, its `:` and a name.
+const LABEL_MAX: usize = PROFILE_NAME_MAX + 1 + MAX_NAME_LEN;
+
 /// Copy as much of `src` as fits into `dst`; the bytes copied.
 fn copy_into(dst: &mut [u8], src: &[u8]) -> usize
 {
@@ -3305,7 +3444,7 @@ impl Sink
                 cursor.next = seq.saturating_add(1);
                 continue;
             }
-            taken.copy(entry, table.name_of_entry(entry), settings);
+            taken.copy(entry, table, settings);
             found = Some(seq);
             break;
         }
@@ -3753,7 +3892,7 @@ fn copy_held(st: &LogdState, seq: u64, settings: SinkSettings, context: &mut Tak
     {
         Some((at, entry)) if at == seq =>
         {
-            context.copy(entry, st.table.name_of_entry(entry), settings);
+            context.copy(entry, &st.table, settings);
             true
         }
         _ => false,

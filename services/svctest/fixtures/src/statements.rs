@@ -23,6 +23,16 @@
 //! The build writes the statement only when its signing identity holds the
 //! machine test root, as one xtask generates always does, and the phase
 //! skips when the image holds none.
+//!
+//! The statement also sets the section `profiles`: four machine profiles,
+//! each a file [`PROFILES_DIR`]`/<name>.profile`, which svctest's
+//! `machine_config` phase has sessiond read through its configuration reader
+//! (`sessiond_labels::READ_STATEMENT`): [`OWNED_PROFILE`], which sessiond
+//! takes, with the owner the owner registry the build writes beside the
+//! statement records for it, [`OWNED_OWNER`]; [`DAMAGED_PROFILE`], which
+//! the registry's damaged record refuses; [`CEILING_PROFILE`], which sets a
+//! key image policy's `machine-config.profile-fields` does not name; and
+//! [`IMAGE_NAMED_PROFILE`], an image profile's name.
 
 /// The test statement's directory, the machine's provisioning statement's.
 pub const CONFIG_DIR: &str = "/data/machine/config";
@@ -92,6 +102,60 @@ pub const REFUSALS_DIR: &str = "/system/tests/statements";
 
 /// A statement whose index carries no signature.
 pub const UNSIGNED: &str = "unsigned";
+
+/// A statement whose index is signed in the configuration role, not the
+/// machine-configuration role: procmgr refuses to open it.
+pub const WRONG_ROLE: &str = "wrong-role";
+
+/// The directory of the test statement's machine profiles, in its index.
+pub const PROFILES_DIR: &str = "profiles";
+
+/// The test statement's machine profile that sessiond takes: led by the
+/// leader fixture's app, with the keys [`PROFILE_FIELDS`] names, and bound
+/// to the services layer's interface.
+pub const OWNED_PROFILE: &str = "machine-owned";
+
+/// The owner the build's owner registry records for [`OWNED_PROFILE`] under
+/// the build's root, which verifies the test statement.
+pub const OWNED_OWNER: [u8; 16] = *b"svctest-machine1";
+
+/// The test statement's machine profile that no record of the build's owner
+/// registry names, which also holds a damaged record: sessiond refuses it,
+/// since the damaged record may be its own.
+pub const DAMAGED_PROFILE: &str = "machine-damaged";
+
+/// The test statement's machine profile that also sets `view_system`, a key
+/// [`PROFILE_FIELDS`] does not name: sessiond refuses it.
+pub const CEILING_PROFILE: &str = "machine-ceiling";
+
+/// The test statement's machine profile named as one of the services layer's
+/// image profiles: sessiond refuses it.
+pub const IMAGE_NAMED_PROFILE: &str = "operator";
+
+/// The keys image policy's `machine-config.profile-fields` admits, in its
+/// order.
+pub const PROFILE_FIELDS: &str = "leader memory_max services_share sets";
+
+/// The body of each of the test statement's machine profiles but
+/// [`CEILING_PROFILE`]'s.
+pub const PROFILE_TEXT: &str = "leader = app test.seraph.leader leader
+sets = /system/tests/apps/fixtures.set
+memory_max = 128M
+services_share = 8M
+";
+
+/// The body of [`CEILING_PROFILE`].
+pub const CEILING_TEXT: &str = "leader = app test.seraph.leader leader
+sets = /system/tests/apps/fixtures.set
+memory_max = 128M
+services_share = 8M
+view_system = yes
+";
+
+/// The owner registry the build writes beside the test statement
+/// (`sessiond_owners::PATH`): a record of [`OWNED_OWNER`] for
+/// [`OWNED_PROFILE`], then one damaged record.
+pub const REGISTRY_RECORDS: usize = 2;
 
 /// The test statement of [`OLDER_SEQUENCE`]: its files, signed as the test
 /// statement's are, under their install paths in [`CONFIG_DIR`], so svctest

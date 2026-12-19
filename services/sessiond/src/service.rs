@@ -323,11 +323,7 @@ impl Sessiond
         {
             Ok(()) if recovered =>
             {
-                let recovery = self
-                    .loaded
-                    .records
-                    .get(profile)
-                    .map_or("", |r| r.name.as_str());
+                let recovery = self.loaded.record(profile).map_or("", |r| r.name.as_str());
                 std::os::seraph::log!(
                     "session {slot} of profile {recovery} opened as the recovery console in place of {}: no mount is at /data/owners",
                     String::from_utf8_lossy(name)
@@ -361,7 +357,7 @@ impl Sessiond
     fn recovery(&self, id: Option<&str>) -> Option<usize>
     {
         let id = id?;
-        self.loaded.records.iter().position(|record| {
+        self.loaded.all().position(|record| {
             record.recovers(id)
                 && record.start == Start::Open
                 && record.owner_storage == OwnerStorage::Unused
@@ -374,7 +370,7 @@ impl Sessiond
     {
         let id = id?;
         let profile = self.loaded.find(name)?;
-        let record = self.loaded.records.get(profile)?;
+        let record = self.loaded.record(profile)?;
         (record.start == Start::Open && record.binds(id)).then_some(profile)
     }
 
@@ -412,7 +408,7 @@ impl Sessiond
                     }
                     None => asked,
                 };
-                let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
+                let rank = self.loaded.record(profile).map_or(0, |r| r.rank);
                 match tables.open(interface, profile, rank)
                 {
                     Ok(key) =>
@@ -442,7 +438,7 @@ impl Sessiond
     /// requirements, which wait for the mount too when they use it.
     fn waits(&self, tables: &Tables, profile: usize) -> Option<Waits>
     {
-        let Some(record) = self.loaded.records.get(profile)
+        let Some(record) = self.loaded.record(profile)
         else
         {
             return Some(Waits::Requirement);
@@ -480,7 +476,7 @@ impl Sessiond
     /// ([`Tables::hold_start`]).
     fn take_boot_slot(&self, profile: usize) -> Result<(u64, usize), &'static str>
     {
-        let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
+        let rank = self.loaded.record(profile).map_or(0, |r| r.rank);
         for _ in 0..GROW_TRIES
         {
             let wanted = {
@@ -525,11 +521,7 @@ impl Sessiond
     /// session not started is logged, and ended.
     pub(crate) fn start_boot(&self, profile: usize)
     {
-        let name = self
-            .loaded
-            .records
-            .get(profile)
-            .map_or("", |r| r.name.as_str());
+        let name = self.loaded.record(profile).map_or("", |r| r.name.as_str());
         let (key, slot) = match self.take_boot_slot(profile)
         {
             Ok(taken) => taken,
@@ -582,11 +574,20 @@ impl Sessiond
     /// each profile whose start waits for one it requires once that one has
     /// started, and restart each session whose profile has a restart due,
     /// once the pressure level is below critical. Never returns.
-    pub(crate) fn run_boot(&self) -> !
+    pub(crate) fn run_boot(&'static self) -> !
     {
         for &profile in &self.loaded.order
         {
             self.start_boot(profile);
+        }
+        // The statement is read once the image's boot profiles have
+        // started, the console among them, and on a thread of its own, so a
+        // reader's run delays no restart; under the services layer's hold
+        // only `READ_STATEMENT` reads it.
+        if !self.hold
+            && let Err(e) = std::thread::Builder::new().spawn(move || self.read_at_boot())
+        {
+            std::os::seraph::log!(warn: "statement thread not started, no statement is read: {e}");
         }
         loop
         {
@@ -621,8 +622,7 @@ impl Sessiond
             let mut tables = self.tables();
             let ready = tables.take_ready(|profile| {
                 self.loaded
-                    .records
-                    .get(profile)
+                    .record(profile)
                     .map_or((&[][..], OwnerStorage::Unused), |r| {
                         (r.requires.as_slice(), r.owner_storage)
                     })
@@ -675,7 +675,7 @@ impl Sessiond
     /// (`endpoints::Endpoints::close`).
     pub(crate) fn charge_restart(&self, profile: usize)
     {
-        let Some(record) = self.loaded.records.get(profile)
+        let Some(record) = self.loaded.record(profile)
         else
         {
             return;
@@ -751,7 +751,7 @@ impl Sessiond
         rounds: u32,
     ) -> Result<(), Unmade>
     {
-        let Some(record) = self.loaded.records.get(profile)
+        let Some(record) = self.loaded.record(profile)
         else
         {
             return Err(self.unmade_before(key, slot, relay, "its profile is gone"));
@@ -1404,7 +1404,7 @@ impl Sessiond
             {
                 let profile = self.tables().sessions.get(key).map(|s| s.profile);
                 let name = profile
-                    .and_then(|profile| self.loaded.records.get(profile))
+                    .and_then(|profile| self.loaded.record(profile))
                     .map_or("", |r| r.name.as_str());
                 std::os::seraph::log!("session {slot} of profile {name} started");
                 IpcMessage::new(sl::SUCCESS)
@@ -1428,8 +1428,7 @@ impl Sessiond
             .map_or((0, usize::MAX), |s| (s.view.root, s.profile));
         let app = self
             .loaded
-            .records
-            .get(profile)
+            .record(profile)
             .is_some_and(|record| matches!(record.leader, LeaderRecord::App { .. }));
         let started = if app
         {
@@ -1532,8 +1531,7 @@ impl Sessiond
                 terminated = terminated.saturating_add(1);
                 let grace = self
                     .loaded
-                    .records
-                    .get(session.profile)
+                    .record(session.profile)
                     .map_or(0, |r| r.grace_ms);
                 grace_ms = grace_ms.max(grace);
             }
@@ -1671,8 +1669,7 @@ impl Sessiond
         }
         let grace = self
             .loaded
-            .records
-            .get(session.profile)
+            .record(session.profile)
             .map_or(0, |r| r.hangup_ms);
         // A deadline of 0 reads as no hangup, so the earliest is 1.
         let deadline = crate::rounds::now_ms(self.epoch)
@@ -1836,8 +1833,7 @@ impl Sessiond
         self.end_retired(slot, why);
         let shutdown = self
             .loaded
-            .records
-            .get(profile)
+            .record(profile)
             .is_some_and(|record| record.on_exit == OnExit::Shutdown);
         // A profile of `on_exit = shutdown` is taken only while sessiond
         // holds the seed (`profiles::load`).

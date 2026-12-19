@@ -43,7 +43,7 @@ const PHASE: &str = "session_trust";
 const LOG_WAIT: Duration = Duration::from_secs(5);
 
 /// The test statement's files, by their names in its index.
-const STATEMENT_FILES: [&str; 3] = ["index", fixture::SET_NAME, fixture::TRUST_NAME];
+pub(super) const STATEMENT_FILES: [&str; 3] = ["index", fixture::SET_NAME, fixture::TRUST_NAME];
 
 pub fn phases() -> &'static [Phase]
 {
@@ -104,11 +104,11 @@ fn session_trust_phase(caps: &Caps)
     let operator = operator(caps, PHASE);
     machine_leader(operator, caps.logd_query);
     {
-        let _older = Swapped::from(OLDER, &STATEMENT_FILES);
+        let _older = Swapped::from(PHASE, OLDER, &STATEMENT_FILES);
         older_refused(operator, caps.logd_query);
     }
     {
-        let _unsigned = Swapped::from(UNSIGNED, &["index"]);
+        let _unsigned = Swapped::from(PHASE, UNSIGNED, &["index"]);
         unadmitted(
             operator,
             caps.logd_query,
@@ -117,7 +117,7 @@ fn session_trust_phase(caps: &Caps)
         );
     }
     {
-        let _bad_usage = Swapped::from(BAD_USAGE, &["index", fixture::TRUST_NAME]);
+        let _bad_usage = Swapped::from(PHASE, BAD_USAGE, &["index", fixture::TRUST_NAME]);
         let refused = format!(
             "the machine's trust was not extended to a session, code {:#x}",
             procmgr_errors::TRUST_REFUSED
@@ -135,32 +135,33 @@ fn session_trust_phase(caps: &Caps)
 
 /// The test statement's files `names`, each replaced by the file of the same
 /// name of the refusal statement `name` until the value is dropped, which
-/// writes each back.
-struct Swapped
+/// writes each back; a failure fails `phase`.
+pub(super) struct Swapped
 {
+    phase: &'static str,
     held: Vec<(String, Vec<u8>)>,
 }
 
 impl Swapped
 {
-    fn from(name: &str, names: &[&str]) -> Self
+    pub(super) fn from(phase: &'static str, name: &str, names: &[&str]) -> Self
     {
         let mut held = Vec::with_capacity(names.len());
         for file in names
         {
             let path = config_path(file);
             let bytes =
-                std::fs::read(&path).unwrap_or_else(|e| panic!("{PHASE}: reading {path}: {e}"));
+                std::fs::read(&path).unwrap_or_else(|e| panic!("{phase}: reading {path}: {e}"));
             held.push((path, bytes));
         }
-        let swapped = Self { held };
+        let swapped = Self { phase, held };
         for file in names
         {
             let source = format!("{}/{name}/{file}", fixture::REFUSALS_DIR);
             let bytes =
-                std::fs::read(&source).unwrap_or_else(|e| panic!("{PHASE}: reading {source}: {e}"));
+                std::fs::read(&source).unwrap_or_else(|e| panic!("{phase}: reading {source}: {e}"));
             let path = config_path(file);
-            std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{PHASE}: writing {path}: {e}"));
+            std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{phase}: writing {path}: {e}"));
         }
         swapped
     }
@@ -174,15 +175,15 @@ impl Drop for Swapped
         {
             if let Err(e) = std::fs::write(path, bytes)
             {
-                std::os::seraph::log!(error: "phase={PHASE}: writing back {path}: {e}");
+                std::os::seraph::log!(error: "phase={}: writing back {path}: {e}", self.phase);
             }
         }
     }
 }
 
-/// Wait until logd's history holds a line holding `text`; fails the phase
+/// Wait until logd's history holds a line holding `text`; fails `phase`
 /// after [`LOG_WAIT`].
-fn logged(query: u64, text: &str, what: &str)
+pub(super) fn logged(phase: &str, query: u64, text: &str, what: &str)
 {
     let started = Instant::now();
     loop
@@ -196,7 +197,7 @@ fn logged(query: u64, text: &str, what: &str)
         }
         assert!(
             started.elapsed() < LOG_WAIT,
-            "{PHASE}: {what}: the log holds no {text:?}"
+            "{phase}: {what}: the log holds no {text:?}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -262,7 +263,7 @@ fn refused_leader(operator: u64, query: u64, profile: &str, why: &str)
             );
         }
     }
-    logged(query, &untrusted_line(), why);
+    logged(PHASE, query, &untrusted_line(), why);
 }
 
 /// `RESOLVE_APP` of `entry` of `identifier` on `resolver`: its reply label.
@@ -287,6 +288,7 @@ fn machine_leader(operator: u64, query: u64)
     let mut session = Session::open_profile(operator, MACHINE_PROFILE.as_bytes(), PHASE);
     session.expect(PROMPT, PHASE);
     logged(
+        PHASE,
         query,
         &format!("machine set of sequence {SEQUENCE} composed"),
         "the machine-led session",
@@ -330,6 +332,7 @@ fn older_refused(operator: u64, query: u64)
     let mut session = Session::open_profile(operator, b"app-leader", PHASE);
     session.expect(PROMPT, PHASE);
     logged(
+        PHASE,
         query,
         &format!("machine set refused: its sequence {OLDER_SEQUENCE} is below {SEQUENCE}"),
         "the older statement",
@@ -348,7 +351,7 @@ fn older_refused(operator: u64, query: u64)
 fn unadmitted(operator: u64, query: u64, line: &str, what: &str)
 {
     refused_leader(operator, query, UNADMITTED_PROFILE, &format!("with {what}"));
-    logged(query, line, what);
+    logged(PHASE, query, line, what);
 }
 
 /// Step 5: the machine app is refused as the leader of a session whose
@@ -369,7 +372,7 @@ fn system_trust(operator: u64, query: u64)
 {
     let mut session = Session::open_profile(operator, SYSTEM_TRUST_PROFILE.as_bytes(), PHASE);
     session.expect(PROMPT, PHASE);
-    logged(query, &untrusted_line(), "the system-trust session");
+    logged(PHASE, query, &untrusted_line(), "the system-trust session");
     let apps = apps_listed(&mut session);
     assert!(
         apps.iter().any(|name| name == LEADER_APP) && !apps.iter().any(|name| name == MACHINE_APP),

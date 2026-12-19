@@ -5,7 +5,8 @@
 
 //! A machine statement's verified-index handles, the anchor sets of process
 //! trees and their tree creators (services/procmgr/docs/ipc-interface.md
-//! § Label 54: `OPEN_INDEX` to § Label 58: `RELEASE_TREE_CREATOR`;
+//! § Label 54: `OPEN_INDEX` to § Label 58: `RELEASE_TREE_CREATOR` and
+//! § Label 60: `READ_INDEX`;
 //! docs/signing.md § Scopes). The records are the process table's
 //! (`process_table::trust_sets`); this module reads, verifies, maps and
 //! returns the frames behind them.
@@ -410,7 +411,7 @@ fn handle_open_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
     };
     let verified = verify_index(ctx, &read, &request);
     drop(wait);
-    let (run, answer) = match verified
+    let (run, answer, digest) = match verified
     {
         Ok(verified) => verified,
         Err(code) =>
@@ -435,6 +436,8 @@ fn handle_open_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
         machine_count: request.machine_count,
         owner_count: request.owner_count,
         sequence: answer.sequence,
+        verifier: answer.pin,
+        digest,
     };
     record_index(ctx, &record, &answer, ipc_buf, reply);
 }
@@ -524,7 +527,7 @@ fn verify_index(
     ctx: &ProcmgrCtx,
     read: &AppRead<'_>,
     request: &procmgr_labels::OpenIndexRequest,
-) -> Result<(HeldRun, procmgr_labels::OpenIndexReply), u64>
+) -> Result<(HeldRun, procmgr_labels::OpenIndexReply, [u8; 64]), u64>
 {
     let mut path = [0u8; STATEMENT_PATH_MAX];
     let path =
@@ -534,7 +537,7 @@ fn verify_index(
         procmgr_labels::STATEMENT_INDEX_MAX,
         image::Shape::Contiguous,
     )?;
-    let answer = {
+    let (answer, digest) = {
         let verified = image::verify(ctx, buffer.bytes(), path, STATEMENT_ROLES)
             .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
         let pin = objsig::enrol::pin(verified.anchor.key);
@@ -544,15 +547,16 @@ fn verify_index(
         }
         let statement = objsig::Statement::parse(verified.body)
             .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
-        procmgr_labels::OpenIndexReply {
+        let answer = procmgr_labels::OpenIndexReply {
             sequence: statement.sequence,
             pin,
-        }
+        };
+        (answer, verified.attrs.body_hash)
     };
     let kept = buffer.keep()?;
     match keep(kept)
     {
-        Ok(run) => Ok((run, answer)),
+        Ok(run) => Ok((run, answer, digest)),
         Err(kept) =>
         {
             release_kept(kept, read.account.memmgr, read.ipc_buf);
@@ -629,6 +633,104 @@ fn handle_read_member(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
     });
     drop(wait);
     drop(handle);
+    match result
+    {
+        Ok((body_len, digest, pin, run)) =>
+        {
+            let answer = procmgr_labels::ReadVerifiedReply {
+                body_len,
+                region: run.region,
+                pages: run.pages,
+                digest,
+                pin,
+            };
+            crate::reply_verified_run(&answer, &run, memmgr.cap(), ctx, ipc_buf, reply);
+        }
+        Err(code) => reply.set_status(code),
+    }
+}
+
+/// The body of the index the handle `id` holds, copied into `out` when
+/// `out` is its length, under the table lock; the body's length, its
+/// SHA-512 and the pin of the root that verified it.
+///
+/// # Errors
+/// `INVALID_BADGE` for a closed handle; `SIGNATURE_REFUSED` for an index
+/// that no longer splits, which a verified one always does.
+fn index_body(
+    ctx: &ProcmgrCtx,
+    id: u64,
+    out: Option<&mut [u8]>,
+) -> Result<(usize, [u8; 64], [u8; 64]), u64>
+{
+    let tables = ctx.tables.lock();
+    let record = tables
+        .table
+        .trust()
+        .index(id)
+        .ok_or(procmgr_errors::INVALID_BADGE)?;
+    // SAFETY: as in [`statement_of`]: the record's run is mapped and holds the
+    // object, and the borrow of the table under its lock keeps any close from
+    // unmapping it before the copy ends.
+    let object = unsafe { core::slice::from_raw_parts(record.run.va as *const u8, record.run.len) };
+    let body = objsig::split(object)
+        .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?
+        .body();
+    if let Some(out) = out
+        && out.len() == body.len()
+    {
+        out.copy_from_slice(body);
+    }
+    let read = (body.len(), record.digest, record.verifier);
+    drop(tables);
+    Ok(read)
+}
+
+/// Handle `READ_INDEX` (wire layout: [`procmgr_labels::READ_INDEX`]), once
+/// procmgr's request gate admitted it on the sender's own cap: one cap, the
+/// handle, deleted on every path. The body of the handle's index, verified at
+/// its open and kept mapped since, is copied into one run on the sender's
+/// account and handed over read-only as `READ_MEMBER`'s file is; the index
+/// is at most `procmgr_labels::STATEMENT_INDEX_MAX` bytes, as its open
+/// read it.
+fn handle_read_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+{
+    let caps = req.caps();
+    let id = open_index_id(ctx, caps.first().copied().unwrap_or(0));
+    release_caps(caps);
+    let id = match id
+    {
+        Ok(id) => id,
+        Err(code) =>
+        {
+            reply.set_status(code);
+            return;
+        }
+    };
+    let (memmgr, _) = match crate::sender_account(req.badge, ctx, |_| true)
+    {
+        Ok(account) => account,
+        Err(code) =>
+        {
+            reply.set_status(code);
+            return;
+        }
+    };
+    let result = index_body(ctx, id, None).and_then(|(len, _, _)| {
+        // The frames are asked for with no lock held; the copy is made under
+        // it, from the same record, whose body a close may have taken
+        // meanwhile.
+        let bytes = u64::try_from(len).map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        let mut buffer =
+            image::ImageBuffer::for_copy(ctx.self_aspace, memmgr.cap(), bytes, ipc_buf)?;
+        let (copied, digest, pin) = index_body(ctx, id, Some(buffer.bytes_mut()))?;
+        if copied != len
+        {
+            return Err(procmgr_errors::INVALID_BADGE);
+        }
+        let run = buffer.into_read_only()?;
+        Ok((bytes, digest, pin, run))
+    });
     match result
     {
         Ok((body_len, digest, pin, run)) =>
@@ -1038,6 +1140,7 @@ pub fn dispatch(
     {
         procmgr_labels::OPEN_INDEX => handle_open_index(req, ipc_buf, ctx, reply),
         procmgr_labels::READ_MEMBER => handle_read_member(req, ipc_buf, ctx, reply),
+        procmgr_labels::READ_INDEX => handle_read_index(req, ipc_buf, ctx, reply),
         // No word and no cap: the badge names the handle's record.
         procmgr_labels::CLOSE_INDEX => handle_close_index(req.badge, ipc_buf, ctx, reply),
         procmgr_labels::TRUST_EXTEND => handle_trust_extend(req, sender, ipc_buf, ctx, reply),

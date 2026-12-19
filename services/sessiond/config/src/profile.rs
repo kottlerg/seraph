@@ -64,7 +64,7 @@ pub const KEYS: [&str; 19] = [
 ];
 
 /// The index of each key in [`KEYS`].
-mod key
+pub(crate) mod key
 {
     pub const LEADER: usize = 0;
     pub const PRESET: usize = 1;
@@ -380,6 +380,18 @@ pub struct Fields<'a>
 /// rules that span keys ([`finish`]).
 pub fn decode<'a>(name: &'a [u8], bytes: &'a [u8]) -> Result<Profile<'a>, Error>
 {
+    let (name, fields) = decode_fields(name, bytes)?;
+    finish(name, &fields)
+}
+
+/// The name `name` (a profile file's stem) as text, and the fields of the
+/// file's `bytes`, each line taken; the rules that span keys are
+/// [`finish`]'s.
+///
+/// # Errors
+/// As [`decode`]'s, but [`finish`]'s.
+pub fn decode_fields<'a>(name: &'a [u8], bytes: &'a [u8]) -> Result<(&'a str, Fields<'a>), Error>
+{
     let name = profile_name(name)?;
     let text = crate::text(bytes)?;
     let mut fields = Fields::default();
@@ -391,7 +403,7 @@ pub fn decode<'a>(name: &'a [u8], bytes: &'a [u8]) -> Result<Profile<'a>, Error>
         })?;
         step(&mut fields, name, entry)?;
     }
-    finish(name, &fields)
+    Ok((name, fields))
 }
 
 /// `name` as text when it is of the name form.
@@ -486,7 +498,7 @@ fn list_refusal(bad: ErrorKind) -> impl FnOnce(ListFault) -> ErrorKind
     }
 }
 
-fn take<'a>(
+pub(crate) fn take<'a>(
     fields: &mut Fields<'a>,
     index: usize,
     name: &str,

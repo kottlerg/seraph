@@ -10,7 +10,7 @@ reply codes and their documentation are `shared/ipc/src/sessiond_labels.rs`; the
 
 ## Endpoints
 
-sessiond serves four endpoints, each with a gate table of its own:
+sessiond serves five endpoints, each with a gate table of its own:
 
 - **The service endpoint**, the one its recipe provides, served by sessiond's service threads.
   svcmgr publishes three SENDs on it, each of the client kind, and seeds each only to the recipes
@@ -55,6 +55,16 @@ sessiond serves four endpoints, each with a gate table of its own:
   (`viewd_labels::REQUEST_NAME`) and the namespace endpoint (`viewd_labels::NAMESPACE_NAME`), its
   one round, marked `DONE`; a request whose badge names no round owed is answered
   `bootstrap_errors::NO_CHILD`.
+- **The reader round endpoint**, which sessiond creates at start and the thread that makes a read
+  receives on, through a wait set of its own with the reader's death queue
+  ([docs/session-supervision.md](../../../docs/session-supervision.md#the-configuration-reader)
+  § The configuration reader). Its only SEND of a read is the one sessiond derives for that run's
+  reader, of the client kind with no right and the run's identity, which procmgr installs as the
+  reader's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`); sessiond
+  revokes and deletes it when the run ends. The reader's one request, gated by `BOOTSTRAP_TABLE`,
+  is answered with a copy of the verified-index handle (`READER_INDEX_NAME`) and the record
+  buffer's cap with map and write rights (`READER_RECORDS_NAME`), its one round, marked `DONE`; a
+  request of another identity, or after the round, is answered `bootstrap_errors::NO_CHILD`.
 
 On the service endpoint, the `GRANT` lets an
 interface move its end queue, relay and stdio caps to sessiond, and so lets it send any cap:
@@ -82,6 +92,7 @@ codes of each label below answer the refusals sessiond makes on a request's cont
 | Service | `END_SESSIONS` (7) | Client kind with `SHUTDOWN_AUTHORITY` (right 1) | 0 | 0 |
 | Service | `RESUME_SESSIONS` (8) | Client kind with `SHUTDOWN_AUTHORITY` | 0 | 0 |
 | Service | `HOLD_ROOTS` (9) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
+| Service | `READ_STATEMENT` (10) | Client kind with `OPERATOR_AUTHORITY` | 1 | 0 |
 | Stop | `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
 | Stop | `LIST_CANDIDATES` (6) | The stop kind | 1 | 0 |
 | Bootstrap | `ipc::bootstrap::REQUEST` (1) | Client kind, no right | 0 | 0 |
@@ -354,6 +365,29 @@ capability of an ended session dead with them. Without the argument every reques
 | `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
 | `NO_SESSION` (7) | The key names no live session of the interface with a vfsd root |
 | `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG` |
+
+---
+
+## Label 10: `READ_STATEMENT`
+
+A test hook of the services layer. Under `sessiond_labels::HOLD_ARG`, where sessiond makes no read
+of its own at boot, one read of the machine's provisioning statement is made as the boot read is
+([docs/session-supervision.md](../../../docs/session-supervision.md#the-configuration-reader) § The
+configuration reader), and sessiond answers with its outcome. The first read sessiond accepts
+applies the statement's machine profiles; a later one judges the statement and applies nothing.
+sessiond runs the read on a thread of its own, since it receives on its reader's rounds endpoint
+while the service thread holds the pending reply. Without the argument every request is refused
+`INVALID_ARGUMENT`.
+
+| Field | Value |
+|---|---|
+| `data[0]` | The mode: `READ_PLAIN` (0), a read as the boot read makes it; `READ_FAULT` (1), the crash fixture `/system/tests/fixtures/programs/crashme` created in the reader's place with the reader's node, rounds and deadline, which dies of a fault before it writes a record; `READ_AS_REFUSE` (2), the statement judged as image policy admitting no statement judges it |
+
+| Reply | When |
+|---|---|
+| `SUCCESS` (0) | The statement was read: `data[0]` its `sequence`, `data[1]` the machine profiles taken, `data[2]` those refused, each logged, and `data[3]` 1 when this read applied the statement, else 0 |
+| `STATEMENT_REFUSED` (12) | The statement was refused as a whole, logged: `data[0]` the cause and `data[1]` its code. Causes: `REFUSED_POLICY` (1), image policy admits no statement; `REFUSED_INDEX` (2), procmgr refused the statement's index, or none is at `/data/machine/config`, the code procmgr's; `REFUSED_SEQUENCE` (3), the index's `sequence` is below the one sessiond recorded, or the record of it is damaged; `REFUSED_READER` (4), the reader crashed, exited other than 0, was interrupted or destroyed (a stop by oomd included), or outlived its deadline; `REFUSED_RECORDS` (5), the reader's records did not decode; `REFUSED_UNMADE` (6), sessiond could not make the reader, its node, its buffer or its rounds. The code is procmgr's for `REFUSED_INDEX`, the index's `sequence` for `REFUSED_SEQUENCE`, the `procmgr_labels::ObserverEvent` word of the reader's end for `REFUSED_READER` (its cause and code, as procmgr posted them; 0 only for its deadline), the failed call's code for `REFUSED_UNMADE`, and 0 otherwise |
+| `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG`, or `data[0]` names no mode |
 
 ---
 

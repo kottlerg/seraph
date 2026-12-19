@@ -1130,6 +1130,7 @@ dependencies = [
  "sessiond-config",
  "sessiond-owners",
  "sessiond-table",
+ "shmem",
  "syscall",
  "syscall-abi",
 ]
@@ -1151,6 +1152,17 @@ version = "0.1.6"
 dependencies = [
  "crypto",
  "objsig",
+]
+
+[[package]]
+name = "sessiond-reader"
+version = "0.1.6"
+dependencies = [
+ "ipc",
+ "objsig",
+ "sessiond-config",
+ "syscall",
+ "syscall-abi",
 ]
 
 [[package]]
@@ -1674,6 +1686,7 @@ dependencies = [
  "restart-budget",
  "seraph-path-account-plugin",
  "sessiond-config",
+ "sessiond-owners",
  "storage-statement",
  "svcmgr-defs",
  "svctest-fixtures",

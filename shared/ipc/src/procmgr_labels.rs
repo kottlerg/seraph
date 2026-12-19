@@ -1032,7 +1032,7 @@ pub const JOB_ROOT_RIGHTS: Rights = JOB_ROOT_RIGHT_LIST.union(JOB_ROOT_RIGHT_DES
 /// no rights: the SEND an [`OPEN_INDEX`] reply carries, whose identity names
 /// the handle's record in procmgr, never a process. A process reads a member
 /// through it by sending a copy of it as `caps[0]` of [`READ_MEMBER`] on its
-/// own cap, and a session creator's holder builds a set through it with
+/// own cap, and the index by [`READ_INDEX`] the same way, and a session creator's holder builds a set through it with
 /// [`TRUST_EXTEND`]; procmgr's request gate serves [`CLOSE_INDEX`] on it
 /// against [`HANDLE_TABLE`] and refuses every other label on it. Specified
 /// in `services/procmgr/docs/ipc-interface.md` § Verified-index handle.
@@ -3352,6 +3352,22 @@ pub const RELEASE_TREE_CREATOR: u64 = 58;
 /// `services/procmgr/docs/ipc-interface.md` § Label 59: `QUERY_ROOT`.
 pub const QUERY_ROOT: u64 = 59;
 
+/// Read a statement's index through a verified-index handle: sent on the
+/// sender's own procmgr cap, a client badge of kind 0, with any rights,
+/// `caps[0]` the handle (a copy the sender derived; deleted whatever the
+/// outcome), no data word. procmgr copies the body of the index the handle
+/// holds, verified when it opened, into one run of frames on the sender's
+/// account, at most [`STATEMENT_INDEX_MAX`] bytes, and replies as
+/// [`READ_VERIFIED`] does ([`ReadVerifiedReply`]): the body's length,
+/// its SHA-512 and the pin of the root that verified the index. The index
+/// names the statement's members and their digests, which no holder of a
+/// handle is denied, so any holder may read it. Refusals:
+/// `INVALID_ARGUMENT` for a `caps[0]` that is no handle on procmgr's
+/// endpoint; `INVALID_BADGE` for a handle of another kind or one closed;
+/// `LIMIT` and `OUT_OF_MEMORY` when the copy cannot be had. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 60: `READ_INDEX`.
+pub const READ_INDEX: u64 = 60;
+
 /// The data words of a [`QUERY_ROOT`] request: the pin.
 pub const QUERY_ROOT_WORDS: usize = APP_DIGEST_WORDS;
 
@@ -4015,6 +4031,8 @@ pub enum HandleOp
     OpenIndex,
     /// [`READ_MEMBER`], on the sender's own cap.
     ReadMember,
+    /// [`READ_INDEX`], on the sender's own cap.
+    ReadIndex,
     /// [`CLOSE_INDEX`], on a verified-index handle.
     CloseIndex,
     /// [`TRUST_EXTEND`], on a session creator.
@@ -4098,7 +4116,7 @@ const fn handle_row(
 /// [`DESTROY_JOB`] on a job root, each needing the job-root right of its
 /// name; of [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on a tree creator too,
 /// and [`RELEASE_TREE_CREATOR`] on one; of [`OPEN_INDEX`] and
-/// [`READ_MEMBER`] on a client badge, with any rights, of [`CLOSE_INDEX`] on
+/// [`READ_MEMBER`] and [`READ_INDEX`] on a client badge, with any rights, of [`CLOSE_INDEX`] on
 /// a verified-index handle, and of [`TRUST_EXTEND`] on a session creator
 /// carrying [`SESSION_RIGHT_TRUST_EXTEND`]. The counts are each label's wire
 /// layout:
@@ -4115,12 +4133,13 @@ const fn handle_row(
 /// start word and the key it resumes after, [`DESTROY_JOB`]'s key,
 /// [`OPEN_INDEX`]'s [`OPEN_INDEX_MIN_WORDS`] to [`OPEN_INDEX_MAX_WORDS`] with
 /// the statement's directory, [`READ_MEMBER`]'s name block of up to
-/// [`READ_MEMBER_MAX_WORDS`] with the handle, [`TRUST_EXTEND`]'s directory
+/// [`READ_MEMBER_MAX_WORDS`] with the handle, [`READ_INDEX`]'s handle,
+/// [`TRUST_EXTEND`]'s directory
 /// word with the handle and the charge-only node handle, and no data word for
 /// the others.
 /// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
 /// each word count with a constant to it.
-const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 36] = {
+const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 37] = {
     use crate::gate::{Count, Need};
     [
         launcher_row(
@@ -4349,6 +4368,14 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 36] = {
             Count::exactly(1),
         ),
         handle_row(
+            HandleOp::ReadIndex,
+            READ_INDEX,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(1),
+        ),
+        handle_row(
             HandleOp::CloseIndex,
             CLOSE_INDEX,
             VERIFIED_INDEX,
@@ -4386,7 +4413,7 @@ pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&HANDLE_ROWS);
 
 /// The labels [`HANDLE_TABLE`] serves.
-pub const HANDLE_LABELS: [u64; 26] = [
+pub const HANDLE_LABELS: [u64; 27] = [
     START_PROCESS,
     DESTROY_PROCESS,
     QUERY_PROCESS,
@@ -4410,6 +4437,7 @@ pub const HANDLE_LABELS: [u64; 26] = [
     DESTROY_JOB,
     OPEN_INDEX,
     READ_MEMBER,
+    READ_INDEX,
     CLOSE_INDEX,
     TRUST_EXTEND,
     RELEASE_TREE_CREATOR,
@@ -4418,7 +4446,7 @@ pub const HANDLE_LABELS: [u64; 26] = [
 /// The labels [`HANDLE_TABLE`] checks on a badge of any kind: those no
 /// other gate serves, so a request of one on a badge no row of theirs names
 /// is refused by the table.
-pub const HANDLE_GATED_LABELS: [u64; 18] = [
+pub const HANDLE_GATED_LABELS: [u64; 19] = [
     NARROW,
     STOP,
     CONTINUE,
@@ -4434,6 +4462,7 @@ pub const HANDLE_GATED_LABELS: [u64; 18] = [
     DESTROY_JOB,
     OPEN_INDEX,
     READ_MEMBER,
+    READ_INDEX,
     CLOSE_INDEX,
     TRUST_EXTEND,
     RELEASE_TREE_CREATOR,
@@ -5391,9 +5420,9 @@ mod tests
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            CLOSE_INDEX, HANDLE_TABLE, HandleOp, OPEN_INDEX, READ_MEMBER, RELEASE_TREE_CREATOR,
-            SESSION_CREATOR, SESSION_CREATOR_RIGHTS, SESSION_RIGHT_TRUST_EXTEND, TRUST_EXTEND,
-            VERIFIED_INDEX,
+            CLOSE_INDEX, HANDLE_TABLE, HandleOp, OPEN_INDEX, READ_INDEX, READ_MEMBER,
+            RELEASE_TREE_CREATOR, SESSION_CREATOR, SESSION_CREATOR_RIGHTS,
+            SESSION_RIGHT_TRUST_EXTEND, TRUST_EXTEND, VERIFIED_INDEX,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
@@ -5472,7 +5501,7 @@ mod tests
             decide(&request(CLOSE_INDEX, client, 0, 0)),
             Err(Refusal::WrongKind)
         );
-        for label in [OPEN_INDEX, READ_MEMBER]
+        for label in [OPEN_INDEX, READ_MEMBER, READ_INDEX]
         {
             assert_eq!(
                 decide(&request(label, index, 11, 1)),
@@ -5481,6 +5510,43 @@ mod tests
         }
         assert_eq!(
             decide(&request(RELEASE_TREE_CREATOR, session, 0, 0)),
+            Err(Refusal::WrongKind)
+        );
+    }
+
+    // Defect caught: READ_INDEX served with a data word, with no handle's copy
+    // or more than one cap, or on a badge but a client's.
+    #[test]
+    fn read_index_is_served_on_a_client_badge_with_the_handle_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{HANDLE_TABLE, HandleOp, READ_INDEX, VERIFIED_INDEX};
+        let badge = |kind: Kind| Badge::new(kind, Rights::NONE, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&HANDLE_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        let client = badge(Kind::CLIENT);
+        assert_eq!(
+            decide(&request(READ_INDEX, client, 0, 1)),
+            Ok(HandleOp::ReadIndex)
+        );
+        assert_eq!(
+            decide(&request(READ_INDEX, client, 1, 1)),
+            Err(Refusal::WordCount)
+        );
+        assert_eq!(
+            decide(&request(READ_INDEX, client, 0, 0)),
+            Err(Refusal::CapCount)
+        );
+        assert_eq!(
+            decide(&request(READ_INDEX, client, 0, 2)),
+            Err(Refusal::CapCount)
+        );
+        assert_eq!(
+            decide(&request(READ_INDEX, badge(VERIFIED_INDEX), 0, 1)),
             Err(Refusal::WrongKind)
         );
     }

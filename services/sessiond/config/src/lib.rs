@@ -35,6 +35,7 @@ pub mod policy;
 pub mod profile;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
+pub mod record;
 pub mod set;
 pub mod value;
 

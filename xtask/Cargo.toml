@@ -22,6 +22,7 @@ storage-statement = { path = "../shared/storage-statement" }
 # image policy under the path sessiond reads it from, and the `signing` case
 # substitutes it there.
 sessiond-config = { path = "../services/sessiond/config" }
+sessiond-owners = { path = "../services/sessiond/owners" }
 # The `debug-port` case: the GDB remote serial protocol's framing, shared with the
 # guest fixture it drives.
 gdb-rsp = { path = "../shared/gdb-rsp" }

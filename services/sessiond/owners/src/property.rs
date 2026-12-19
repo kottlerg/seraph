@@ -9,13 +9,15 @@
 //! under `fuzz/sessiond-owners/` runs on every `cargo xtask test`
 //! (docs/testing.md § Fuzzing). Each record is judged by a reading of the
 //! format written apart from the decoder's, with a CRC-32C computed bit by
-//! bit from its definition.
+//! bit from its definition. The sequence record (`crate::sequence`) is judged
+//! the same way, on the whole input and on each 32 bytes of it.
 
 use alloc::vec::Vec;
 
 use crate::{
     Attached, Damage, Damaged, Key, Kind, LABEL_MAX, Label, Origin, OwnerId, RECORD_SIZE,
     RECORDS_MAX, Record, Refusal, Registry, Source, decode, decode_fields, encode, encode_fields,
+    sequence,
 };
 
 /// The offset of a record's checksum.
@@ -35,6 +37,92 @@ pub fn owner_registry_holds(input: &[u8])
         record_holds(bytes);
     }
     registry_holds(input);
+    sequence_holds(input);
+    for bytes in input.as_chunks::<{ sequence::SIZE }>().0
+    {
+        sequence_holds(bytes);
+    }
+}
+
+/// [`sequence::decode`] refuses a file of another size than the sequence
+/// record's, and a record whose stored CRC-32C is not that of the bytes
+/// before it, and otherwise reads its fields; a record it takes is the one
+/// [`sequence::encode`] writes for its sequence.
+pub(crate) fn sequence_holds(bytes: &[u8])
+{
+    use sequence::Damage;
+    let decoded = sequence::decode(bytes);
+    let Ok(record) = <&[u8; sequence::SIZE]>::try_from(bytes)
+    else
+    {
+        assert_eq!(
+            decoded,
+            Err(Damage::Size),
+            "a sequence file of another size read"
+        );
+        return;
+    };
+    let stored = u32::from_le_bytes([record[24], record[25], record[26], record[27]]);
+    if crc32c_by_definition(&record[..24]) == stored
+    {
+        assert_eq!(
+            decoded,
+            sequence::decode_fields(record),
+            "a sound checksum changed the sequence's reading"
+        );
+    }
+    else
+    {
+        assert_eq!(
+            decoded,
+            Err(Damage::Checksum),
+            "a sequence record past a bad checksum read"
+        );
+    }
+    sequence_fields_hold(record);
+    if let Ok(sequence) = decoded
+    {
+        assert_eq!(
+            sequence::encode(sequence),
+            *record,
+            "a sequence record with two encodings"
+        );
+    }
+}
+
+/// [`sequence::decode_fields`] reads the sequence record `record` byte by
+/// byte apart from the decoder: the magic `SRPHSSEQ`, the version 1, six
+/// bytes of zero, the sequence at byte 16, and the four bytes after the
+/// checksum zero.
+pub(crate) fn sequence_fields_hold(record: &[u8; sequence::SIZE])
+{
+    use sequence::Damage;
+    let reading = if record[..8] != *b"SRPHSSEQ"
+    {
+        Err(Damage::Magic)
+    }
+    else if record[8] != 1 || record[9] != 0
+    {
+        Err(Damage::Version)
+    }
+    else if record[10..16]
+        .iter()
+        .chain(&record[28..32])
+        .any(|&b| b != 0)
+    {
+        Err(Damage::Padding)
+    }
+    else
+    {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&record[16..24]);
+        Ok(u64::from_le_bytes(word))
+    };
+    assert_eq!(
+        sequence::decode_fields(record),
+        reading,
+        "a sequence record's fields misread"
+    );
 }
 
 /// CRC-32C of `bytes` from its definition: the message, reflected, divided

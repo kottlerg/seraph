@@ -30,6 +30,7 @@ members = [
     "services/sessiond",
     "services/sessiond/config",
     "services/sessiond/owners",
+    "services/sessiond/reader",
     "services/sessiond/table",
     "services/viewd",
     "services/viewd/apps",

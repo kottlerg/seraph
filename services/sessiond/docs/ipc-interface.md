@@ -25,8 +25,9 @@ sessiond serves five endpoints, each with a gate table of its own:
   its one receiver. svcmgr publishes no name on it: its only SENDs are those of the stop kind
   (`stop_labels::STOP_BADGE`) svcmgr's `LIST_STOP_SOURCES` hands a stop-authority holder
   ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 7). The stop thread takes no
-  lock but that of sessiond's tables, which no thread holds across a call, so a request on the
-  service endpoint, however slow, does not hold up a stop.
+  lock but that of sessiond's tables, which no thread holds across a call, and that of the
+  configuration reader, which the read holds only to set or clear the running reader, so a request
+  on the service endpoint, however slow, does not hold up a stop.
 - **The bootstrap endpoint**, which sessiond creates at start and the service threads receive on
   through the same wait set as the service endpoint. Its only SENDs are the per-session ones
   sessiond derives, of the client kind with no right and the session's bootstrap identity

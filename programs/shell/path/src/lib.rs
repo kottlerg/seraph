@@ -356,10 +356,7 @@ mod tests
     #[test]
     fn only_a_display_entry_is_refused()
     {
-        assert_eq!(
-            display_entry(MANIFEST_TEXT, "bin/view"),
-            Some(&b"view"[..])
-        );
+        assert_eq!(display_entry(MANIFEST_TEXT, "bin/view"), Some(&b"view"[..]));
         assert_eq!(display_entry(MANIFEST_TEXT, "bin/term"), None);
         assert_eq!(display_entry(MANIFEST_TEXT, "bin/other"), None);
         assert_eq!(display_entry(b"entry = \n", "bin/view"), None);

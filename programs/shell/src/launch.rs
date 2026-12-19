@@ -199,8 +199,7 @@ impl Jobs
         {
             return Ok(job);
         }
-        let paths =
-            Paths::new(&[CEILING]).ok_or_else(|| io::Error::other("the job's ceiling"))?;
+        let paths = Paths::new(&[CEILING]).ok_or_else(|| io::Error::other("the job's ceiling"))?;
         let charge = self.charge()?;
         let reply = call(
             self.resolver,
@@ -344,7 +343,8 @@ fn resolve(resolver: u64, message: &IpcMessage) -> io::Result<Option<Resolved>>
 fn root_scope(pin: &[u8; 64]) -> io::Result<(u64, Vec<u8>)>
 {
     let mut builder = IpcMessage::builder(procmgr_labels::QUERY_ROOT);
-    for (index, word) in QueryRootRequest { pin: *pin }.words().into_iter().enumerate()
+    let request = QueryRootRequest { pin: *pin };
+    for (index, word) in request.words().into_iter().enumerate()
     {
         builder = builder.word(index, word);
     }

@@ -64,6 +64,9 @@ struct Session
     class: Class,
     owner: OwnerId,
     profile: ProfileName,
+    /// Whether the current logd took the session's last open; `false` once
+    /// a next logd refused it, until a later one takes it.
+    served: bool,
 }
 
 /// sessiond's side of the session minter.
@@ -84,6 +87,12 @@ pub struct Logd
     /// opened while logd restarts is opened on the next logd too; taken with
     /// no other lock held.
     sessions: Mutex<Vec<Session>>,
+    /// The original of the endpoint whose `END_SESSION` the log end thread
+    /// sends and waits on; 0 while it sends none. Stored under the sessions'
+    /// lock before the call and cleared after its answer, so the restart
+    /// thread, holding the lock, sees whether a refused session's
+    /// `END_SESSION` is still owed an answer ([`answer_end`]).
+    ending: AtomicU64,
 }
 
 impl Logd
@@ -111,6 +120,7 @@ impl Logd
             ends,
             restart_queue: AtomicU64::new(restart_queue),
             sessions: Mutex::new(Vec::new()),
+            ending: AtomicU64::new(0),
         })
     }
 
@@ -154,6 +164,7 @@ impl Logd
             class,
             owner: OwnerId(owner),
             profile,
+            served: true,
         };
         let mut sessions = self.sessions();
         match send_open(self.minter, &session)
@@ -209,7 +220,10 @@ impl Logd
     /// `END_SESSION` on its endpoint, on a SEND of `log_labels::END_BADGE`
     /// minted from the original, which logd answers once it has served every
     /// line queued before it; then forget the session and delete its
-    /// original and its charge handle. Never returns.
+    /// original and its charge handle. A session no logd serves, since the
+    /// next logd refused it, is forgotten with no call; one whose refusal
+    /// comes after this thread took its end has its `END_SESSION` answered by
+    /// the restart thread ([`answer_end`]). Never returns.
     pub fn serve_ends(&self) -> !
     {
         loop
@@ -226,24 +240,12 @@ impl Logd
                 }
             };
             let endpoint = entry.payload;
-            match syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, ll::END_BADGE)
+            // A session no logd serves is forgotten with no call: its
+            // `END_SESSION` would wait unanswered.
+            if self.take_end(endpoint)
             {
-                Ok(end) =>
-                {
-                    match call(end, &IpcMessage::new(ll::END_SESSION))
-                    {
-                        Ok(reply) => delete_caps(&reply),
-                        Err(e) =>
-                        {
-                            std::os::seraph::log!(warn: "END_SESSION to logd failed, err={e}");
-                        }
-                    }
-                    delete(end);
-                }
-                Err(e) =>
-                {
-                    std::os::seraph::log!(warn: "a log session's end badge was not minted, err={e}");
-                }
+                Self::send_end(endpoint);
+                self.ending.store(0, Ordering::SeqCst);
             }
             let charge = {
                 let mut sessions = self.sessions();
@@ -254,6 +256,52 @@ impl Logd
             };
             delete(charge);
             delete(endpoint);
+        }
+    }
+
+    /// Take the end of the session whose endpoint's original is `endpoint`:
+    /// whether its `END_SESSION` is sent, as it is for a session the current
+    /// logd serves, whose endpoint is stored in `ending` under the lock, so
+    /// a refusal of it by a next logd answers that `END_SESSION`
+    /// ([`answer_end`]).
+    fn take_end(&self, endpoint: u64) -> bool
+    {
+        let mut sessions = self.sessions();
+        match sessions.iter_mut().find(|s| s.endpoint == endpoint)
+        {
+            Some(session) if !session.served => false,
+            Some(_) =>
+            {
+                self.ending.store(endpoint, Ordering::SeqCst);
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Send `END_SESSION` on the endpoint whose original is `endpoint`, on a
+    /// SEND of `log_labels::END_BADGE` minted from it, and wait for its
+    /// answer.
+    fn send_end(endpoint: u64)
+    {
+        match syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, ll::END_BADGE)
+        {
+            Ok(end) =>
+            {
+                match call(end, &IpcMessage::new(ll::END_SESSION))
+                {
+                    Ok(reply) => delete_caps(&reply),
+                    Err(e) =>
+                    {
+                        std::os::seraph::log!(warn: "END_SESSION to logd failed, err={e}");
+                    }
+                }
+                delete(end);
+            }
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "a log session's end badge was not minted, err={e}");
+            }
         }
     }
 
@@ -284,7 +332,7 @@ impl Logd
                     continue;
                 }
             }
-            let sessions = self.sessions();
+            let mut sessions = self.sessions();
             let next = loop
             {
                 if let Some(next) = reset(self.minter)
@@ -295,9 +343,10 @@ impl Logd
             };
             delete(queue);
             self.restart_queue.store(next, Ordering::Relaxed);
-            let opened = sessions
-                .iter()
-                .filter(|session| match send_open(self.minter, session)
+            let mut opened = 0usize;
+            for session in sessions.iter_mut()
+            {
+                session.served = match send_open(self.minter, session)
                 {
                     Ok(_) => true,
                     Err(code) =>
@@ -305,8 +354,16 @@ impl Logd
                         std::os::seraph::log!(error: "a log session was not opened again on the next logd ({code:#x})");
                         false
                     }
-                })
-                .count();
+                };
+                if session.served
+                {
+                    opened = opened.saturating_add(1);
+                }
+                else if self.ending.load(Ordering::SeqCst) == session.endpoint
+                {
+                    answer_end(session.endpoint, &self.ending);
+                }
+            }
             let held = sessions.len();
             drop(sessions);
             std::os::seraph::log!(
@@ -344,6 +401,46 @@ pub fn service_source(parent: u64) -> Result<LogSource, u64>
 fn derive_source(parent: u64) -> Result<u64, u64>
 {
     syscall::cap_derive(parent, syscall::RIGHTS_EP_SEND).map_err(|_| 0)
+}
+
+/// Answer the `END_SESSION` the log end thread owes on the endpoint whose
+/// original is `endpoint`, of a session no logd serves, while `ending` names
+/// it: receive on the endpoint, answering and dropping each line the
+/// session's processes queued before its end revoked their capabilities,
+/// until that `END_SESSION` (`log_labels::END_BADGE`) arrives and is
+/// answered too, or until `ending` moves off it, as it does when an earlier
+/// logd answered or failed the call. The caller holds the sessions' lock, so
+/// no other end starts meanwhile.
+fn answer_end(endpoint: u64, ending: &AtomicU64)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    while ending.load(Ordering::SeqCst) == endpoint
+    {
+        // SAFETY: current_ipc_buf is the calling thread's registered IPC
+        // buffer page.
+        let msg = match unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, crate::WAIT_RETRY_MS) }
+        {
+            Ok(msg) => msg,
+            Err(e)
+                if e == SyscallError::Interrupted as i64
+                    || e == SyscallError::WouldBlock as i64 =>
+            {
+                continue;
+            }
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "an unserved log session's end was not received, err={e}");
+                return;
+            }
+        };
+        delete_caps(&msg);
+        // SAFETY: as above; a caller gone before the reply is no error here.
+        let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(ll::SESSION_OK), ipc_buf) };
+        if msg.badge == ll::END_BADGE
+        {
+            return;
+        }
+    }
 }
 
 /// Send `OPEN_SESSION` for `session` on the minter `minter`, with copies of

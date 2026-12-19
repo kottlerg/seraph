@@ -338,8 +338,10 @@ session it keeps again, logging how many of them the next logd took
 open or end of a session passes it. The lines the session's processes sent while no logd ran wait
 on the endpoint and are served by the next logd; an `END_SESSION` sent to a logd that ended waits
 on its original until the session is opened again, and is then served after them. A session the
-next logd refuses is logged; its `END_SESSION` then waits unanswered, so the log end thread stops
-there until sessiond restarts.
+next logd refuses is logged and kept unserved until a later logd takes it: its processes' lines wait
+out their senders' bounds unserved, its end sends no `END_SESSION`, and an `END_SESSION` the log end
+thread had already sent is answered by the restart thread, which receives on the endpoint, dropping
+the lines queued before it, so the end thread goes on to the next session's end.
 
 ---
 

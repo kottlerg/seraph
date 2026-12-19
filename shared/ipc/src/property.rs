@@ -32,7 +32,8 @@
 //! a `READ_VERIFIED` reader procmgr's reply ([`ReadVerifiedReply::decode`]),
 //! a launcher procmgr's `QUERY_IDENTITY` answer ([`IdentityAnswer::decode`])
 //! and a view service its `QUERY_ROOT` answer ([`RootScope::decode`]),
-//! procmgr a `QUERY_ROOT` request's pin ([`QueryRootRequest::decode`]),
+//! procmgr a `QUERY_ROOT` request's pin ([`QueryRootRequest::decode`]) and a
+//! `QUERY_SENDER_IDENTITY` request's words ([`SenderIdentityRequest::decode`]),
 //! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
@@ -129,7 +130,7 @@ use crate::procmgr_labels::{
     IDENTITY_RECORDED, IDENTITY_REPLY_MAX_WORDS, IDENTITY_TARGET_WORD, INTERRUPT_WORDS,
     IdentityAnswer, InterruptRequest, LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE,
     LIST_PROCESSES_WORDS_PER_ENTRY, NARROW_WORDS, NarrowRequest, QUERY_ROOT_WORDS,
-    QueryRootRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
+    QueryRootRequest, SENDER_IDENTITY_WORDS, SenderIdentityRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
     READ_VERIFIED_REPLY_WORDS, ROOT_SCOPE_WORDS, ReadAppFileRequest, ReadVerifiedReply,
     ReadVerifiedRequest, RootScope, TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM,
     TakenEvents, create_name, pack_child_entry, pack_list_entry, read_verified_name,
@@ -5278,8 +5279,8 @@ pub(crate) fn trust_dirs_holds(req: &IpcMessage)
 /// `NARROW`, `INTERRUPT`, `EXIT_AS`, an `INSTALL_VIEW` round, a
 /// `CONFIGURE_TREE` round, `LIST_JOBS`, `TAKE_EVENTS`'s reply, an
 /// `OPEN_INDEX` request and reply, a `READ_MEMBER` request, a
-/// `TRUST_EXTEND` request's directories, and a `QUERY_ROOT` request and
-/// reply.
+/// `TRUST_EXTEND` request's directories, a `QUERY_ROOT` request and
+/// reply, and a `QUERY_SENDER_IDENTITY` request.
 fn app_requests_hold(msg: &IpcMessage)
 {
     open_index_request_holds(msg);
@@ -5291,6 +5292,7 @@ fn app_requests_hold(msg: &IpcMessage)
     create_from_app_request_holds(msg);
     identity_answer_holds(msg);
     query_root_request_holds(msg);
+    sender_identity_request_holds(msg);
     root_scope_holds(msg);
     narrow_request_holds(msg);
     interrupt_request_holds(msg);
@@ -6141,6 +6143,29 @@ pub(crate) fn query_root_request_holds(req: &IpcMessage)
             QueryRootRequest::decode(&again)
                 .is_some_and(|again| same_digest(&again.pin, &read.pin)),
             "a QUERY_ROOT request was not read back as it was built"
+        );
+    }
+}
+
+/// [`SenderIdentityRequest::decode`] reads a request of exactly 2 data words
+/// as the badge in `data[0]` and the moment in `data[1]`, and nothing else;
+/// what it reads is read back the same.
+pub(crate) fn sender_identity_request_holds(req: &IpcMessage)
+{
+    let decoded = SenderIdentityRequest::decode(req);
+    assert!(
+        decoded.is_some() == (req.word_count() == SENDER_IDENTITY_WORDS)
+            && decoded.is_none_or(|read| read.badge == req.word(0) && read.at_us == req.word(1)),
+        "a QUERY_SENDER_IDENTITY request was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        let again = IpcMessage::builder(req.label)
+            .words(0, &read.words())
+            .build();
+        assert!(
+            SenderIdentityRequest::decode(&again) == Some(read),
+            "a QUERY_SENDER_IDENTITY request was not read back as it was built"
         );
     }
 }
@@ -7339,6 +7364,24 @@ mod tests
         assert!(reaches(
             &|m, _| crate::log_query::decode_origin_request(m).is_ok()
         ));
+    }
+
+    // Defect caught: seeds that no longer reach a sender-identity request
+    // admitted on the death-queue authority, so the search starts from no
+    // input past the row's right check.
+    #[test]
+    fn the_seeds_reach_the_sender_identity_row()
+    {
+        let reached = named_seeds().iter().any(|(_, bytes)| {
+            let msg = input_message(bytes);
+            let msg = IpcMessage {
+                badge: word_of(&msg, 0),
+                ..msg
+            };
+            crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, &msg, |_| {})
+                .is_ok_and(|admitted| admitted.op() == crate::procmgr_labels::AppOp::QuerySender)
+        });
+        assert!(reached);
     }
 
     // Defect caught: seeds that no longer reach a create admitted on a

@@ -19,7 +19,7 @@
 //! services/sessiond/docs/owner-registry.md's.
 //!
 //! The crate performs no I/O: sessiond hands [`Registry::read`] the file's
-//! bytes and [`Registry::attach`] a closure that replaces the file, so the
+//! bytes and [`Registry::attach`] a closure that writes the file, so the
 //! rules stay host-testable
 //! ([coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants)).
 
@@ -30,13 +30,14 @@ extern crate alloc;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 mod registry;
+pub mod sequence;
 
 pub use registry::{Attached, Damaged, Refusal, Registry, admit_machine_profile};
 
 /// The registry's path, in sessiond's state directory
-/// (services/svcmgr/docs/service-definitions.md § `state`), which no
-/// sessiond recipe asks for yet, so the file is absent (design intent; not
-/// yet implemented, #2156).
+/// (services/svcmgr/docs/service-definitions.md § `state`), which
+/// sessiond's recipes ask for; the file is absent until a statement's first
+/// machine profile is given an owner.
 pub const PATH: &str = "/data/machine/state/sessiond/owners";
 
 /// The size of one record in bytes. Every record lies within one 512-byte
@@ -725,6 +726,19 @@ mod tests
             let run = std::panic::catch_unwind(|| property::owner_registry_holds(&input));
             assert!(run.is_ok(), "{name} breaks the contract");
         }
+    }
+
+    // Defect caught: no seed that is a sequence record the decoder takes, so
+    // the fuzz target starts the sequence record's reading from refusals
+    // alone.
+    #[test]
+    fn a_seed_is_a_taken_sequence_record()
+    {
+        assert!(
+            fuzz_inputs(&["seeds"])
+                .iter()
+                .any(|(_, input)| crate::sequence::decode(input).is_ok())
+        );
     }
 }
 

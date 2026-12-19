@@ -325,6 +325,18 @@ impl ImageBuffer
         })
     }
 
+    /// A buffer of `len` bytes in one run of frames on `memmgr`, the
+    /// account of the process a copy is made for, to fill and hand over with
+    /// [`Self::into_read_only`].
+    ///
+    /// # Errors
+    /// As the constructor's.
+    pub fn for_copy(self_aspace: u64, memmgr: u64, len: u64, ipc_buf: *mut u64)
+    -> Result<Self, u64>
+    {
+        Self::new(self_aspace, memmgr, len, ipc_buf, Shape::Contiguous)
+    }
+
     /// A buffer of `pages` pages to fill as a memory object, from frames
     /// requested on `memmgr` (the image store's account) as many runs as
     /// memmgr has, for [`Self::seal`].

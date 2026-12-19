@@ -155,7 +155,7 @@ impl Registry
     /// The owner of `key`: the recorded one, or a new owner `fresh`, which
     /// sessiond drew at random. A new owner is made only when [`Registry::find`]
     /// gives none: `write` is handed the whole new file, every record in file
-    /// order then the new one, and replaces the registry's file with it, and
+    /// order then the new one, and writes it over the registry's file, and
     /// the record is kept only when it returns `Ok`.
     ///
     /// # Errors

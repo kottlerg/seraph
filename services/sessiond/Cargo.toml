@@ -28,6 +28,8 @@ sessiond-config = { path = "config" }
 # The derivation of an image profile's owner and the owner registry's reader.
 sessiond-owners = { path = "owners" }
 sessiond-table = { path = "table" }
+# The one copy of the configuration reader's buffer out of its mapping.
+shmem = { path = "../../shared/shmem" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 

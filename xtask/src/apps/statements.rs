@@ -10,8 +10,11 @@
 //! trust file's root seals, and under `/system/tests/statements/` the
 //! statements procmgr refuses, which svctest's `procmgr_trust` phase opens,
 //! and the older statement its `session_trust` phase puts in place of the
-//! test statement (docs/signing.md § Scopes); and the machine set signed as an
-//! image set (`fixture::IMAGE_SET`), which a services-layer profile names.
+//! test statement (docs/signing.md § Scopes); the machine set signed as an
+//! image set (`fixture::IMAGE_SET`), which a services-layer profile names;
+//! and the owner registry beside the statement, which records the owner of
+//! one of its machine profiles and holds one damaged record, which svctest's
+//! `machine_config` phase reads through sessiond.
 //!
 //! The pack writes them when the sysroot installs the programs the machine
 //! app's programs copy (`test_sets::PROGRAM_SOURCE` and
@@ -41,6 +44,37 @@ const STATEMENT_ROLE: Role = Role::MachineConfiguration;
 /// [`fixture::CONFIG_DIR`], by their names in its index.
 const CONFIG_FILES: [&str; 3] = ["index", fixture::SET_NAME, fixture::TRUST_NAME];
 
+/// The test statement's machine profiles, each with its body
+/// (`fixture::PROFILES_DIR`).
+const MACHINE_PROFILES: [(&str, &str); 4] = [
+    (fixture::CEILING_PROFILE, fixture::CEILING_TEXT),
+    (fixture::DAMAGED_PROFILE, fixture::PROFILE_TEXT),
+    (fixture::OWNED_PROFILE, fixture::PROFILE_TEXT),
+    (fixture::IMAGE_NAMED_PROFILE, fixture::PROFILE_TEXT),
+];
+
+/// The name in the statement's index of the machine profile `profile`'s
+/// file.
+fn profile_file(profile: &str) -> String
+{
+    format!("{}/{profile}.profile", fixture::PROFILES_DIR)
+}
+
+/// The names of the test statement's files in its index: [`CONFIG_FILES`]
+/// and each machine profile's.
+fn config_files() -> Vec<String>
+{
+    CONFIG_FILES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(
+            MACHINE_PROFILES
+                .iter()
+                .map(|(profile, _)| profile_file(profile)),
+        )
+        .collect()
+}
+
 /// The install path of `name` in the test statement's directory, which every
 /// statement's files are signed under, wherever they lie.
 fn config_path(name: &str) -> String
@@ -62,15 +96,16 @@ pub fn in_machine_store(path: &Path) -> bool
 }
 
 /// The files under `sysroot` the test statement, the image set of the
-/// machine set and the machine store occupy, which the pack writes afresh and
-/// the rootfs mirror's prune keeps.
+/// machine set, the owner registry and the machine store occupy, which the
+/// pack writes afresh and the rootfs mirror's prune keeps.
 pub fn statement_files(sysroot: &Path) -> Vec<PathBuf>
 {
-    let mut files: Vec<PathBuf> = CONFIG_FILES
+    let mut files: Vec<PathBuf> = config_files()
         .iter()
         .map(|name| sysroot.join(config_path(name).trim_start_matches('/')))
         .collect();
     files.push(sysroot.join(fixture::IMAGE_SET.trim_start_matches('/')));
+    files.push(sysroot.join(sessiond_owners::PATH.trim_start_matches('/')));
     let mut dirs = vec![sysroot.join(fixture::STORE_DIR.trim_start_matches('/'))];
     while let Some(dir) = dirs.pop()
     {
@@ -144,36 +179,93 @@ pub fn write_statements(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<b
         set.listings.is_empty() && older.listings.is_empty(),
         "the machine set of one row has sub-listings, which its statement's index does not name"
     );
+    let mut files = vec![
+        (fixture::SET_NAME.to_owned(), set.root.clone()),
+        (fixture::TRUST_NAME.to_owned(), trust.to_vec()),
+    ];
+    files.extend(
+        MACHINE_PROFILES
+            .iter()
+            .map(|(profile, text)| (profile_file(profile), text.as_bytes().to_vec())),
+    );
     let statement = Statement {
-        files: vec![
-            (fixture::SET_NAME, set.root.clone()),
-            (fixture::TRUST_NAME, trust.to_vec()),
-        ],
+        files,
         index: IndexSignature::Signed,
         sequence: fixture::SEQUENCE,
     };
     statement.write(signer, sysroot, fixture::CONFIG_DIR)?;
     write_set(signer, sysroot, test_install(fixture::IMAGE_SET)?, &set)?;
+    write_registry(sysroot, &signer.root_pin()?)?;
     write_refusals(signer, sysroot, root, older.root)?;
     Ok(true)
 }
 
-/// Remove the files an earlier pack wrote: the test statement's, the
-/// machine store and the refusal statements.
+/// Write the owner registry beside the test statement
+/// (`fixture::REGISTRY_RECORDS`): a record of `fixture::OWNED_OWNER` for
+/// the machine profile `fixture::OWNED_PROFILE` of a statement the root
+/// pinned by `pin` verified, then a record of
+/// `fixture::DAMAGED_PROFILE` whose checksum is broken.
+///
+/// # Errors
+///
+/// On an I/O failure; when the damaged record decodes.
+fn write_registry(sysroot: &Path, pin: &[u8; 64]) -> Result<()>
+{
+    use sessiond_owners::{Key, Kind, Label, Origin, OwnerId, Record, Source, decode, encode};
+    let record = |profile: &str, owner: [u8; 16]| -> Result<_> {
+        let label = Label::new(profile.as_bytes())
+            .with_context(|| format!("{profile} is no owner registry label"))?;
+        Ok(encode(&Record {
+            owner: OwnerId::from_bytes(owner),
+            key: Key {
+                kind: Kind::MachineProfile,
+                label,
+                source: Source {
+                    origin: Origin::Machine,
+                    pin: *pin,
+                },
+            },
+        }))
+    };
+    let owned = record(fixture::OWNED_PROFILE, fixture::OWNED_OWNER)?;
+    let mut damaged = record(fixture::DAMAGED_PROFILE, [0x5a; 16])?;
+    let last = damaged
+        .last_mut()
+        .context("an owner registry record has no bytes")?;
+    *last ^= 0xff;
+    ensure!(
+        decode(&damaged).is_err(),
+        "the damaged owner registry record decodes"
+    );
+    let path = sysroot_path(sysroot, sessiond_owners::PATH)?;
+    if let Some(parent) = path.parent()
+    {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let file = [owned, damaged].concat();
+    ensure!(
+        file.len() == fixture::REGISTRY_RECORDS * sessiond_owners::RECORD_SIZE,
+        "the owner registry holds other than its records"
+    );
+    fs::write(&path, file).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Remove the files an earlier pack wrote: the test statement's, the image
+/// set, the owner registry, the machine store and the refusal statements.
 fn remove_written(sysroot: &Path) -> Result<()>
 {
-    for name in CONFIG_FILES
+    let mut files: Vec<PathBuf> = config_files()
+        .iter()
+        .map(|name| sysroot.join(config_path(name).trim_start_matches('/')))
+        .collect();
+    files.push(sysroot.join(fixture::IMAGE_SET.trim_start_matches('/')));
+    files.push(sysroot.join(sessiond_owners::PATH.trim_start_matches('/')));
+    for path in files
     {
-        let path = sysroot.join(config_path(name).trim_start_matches('/'));
         if path.is_file()
         {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
-    }
-    let image_set = sysroot.join(fixture::IMAGE_SET.trim_start_matches('/'));
-    if image_set.is_file()
-    {
-        fs::remove_file(&image_set).with_context(|| format!("removing {}", image_set.display()))?;
     }
     for dir in [fixture::STORE_DIR, fixture::REFUSALS_DIR]
     {
@@ -243,11 +335,15 @@ fn machine_app(
     Ok(row)
 }
 
-/// Whether a statement's index carries the build key's signature.
+/// Whether a statement's index carries the build key's signature, and in
+/// which role.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IndexSignature
 {
+    /// In the machine-configuration role.
     Signed,
+    /// In the configuration role, which procmgr refuses for an index.
+    WrongRole,
     Unsigned,
 }
 
@@ -257,7 +353,7 @@ enum IndexSignature
 /// `sequence`.
 struct Statement
 {
-    files: Vec<(&'static str, Vec<u8>)>,
+    files: Vec<(String, Vec<u8>)>,
     index: IndexSignature,
     sequence: u64,
 }
@@ -287,18 +383,21 @@ impl Statement
         let used = encode_statement(self.sequence, &entries, &mut index)
             .map_err(|e| err!("encoding a statement's index ({e:?})"))?;
         index.truncate(used);
-        let index = if self.index == IndexSignature::Signed
+        let index = match self.index
         {
-            signer.sign(&index, roles, &config_path("index"))?
-        }
-        else
-        {
-            index
+            IndexSignature::Signed => signer.sign(&index, roles, &config_path("index"))?,
+            IndexSignature::WrongRole => signer.sign(
+                &index,
+                RoleSet::of(&[Role::Configuration]),
+                &config_path("index"),
+            )?,
+            IndexSignature::Unsigned => index,
         };
-        let mut objects = vec![("index", index)];
+        let mut objects = vec![("index".to_owned(), index)];
         for (name, body) in files
         {
-            objects.push((name, signer.sign(&body, roles, &config_path(name))?));
+            let object = signer.sign(&body, roles, &config_path(&name))?;
+            objects.push((name, object));
         }
         for (name, object) in objects
         {
@@ -316,6 +415,8 @@ impl Statement
 
 /// Write the refusal statements under [`fixture::REFUSALS_DIR`]:
 /// [`fixture::UNSIGNED`], whose index carries no signature;
+/// [`fixture::WRONG_ROLE`], whose index is signed in the configuration
+/// role;
 /// [`fixture::OLDER`], the test statement of
 /// [`fixture::OLDER_SEQUENCE`], whose machine set is `older_set`; and
 /// [`fixture::BAD_USAGE`], whose one file, its trust file, holds the root
@@ -331,8 +432,8 @@ fn write_refusals(
     let trust = trust_file(root, RoleSet::of(&[Role::App]))?;
     let older = Statement {
         files: vec![
-            (fixture::SET_NAME, older_set),
-            (fixture::TRUST_NAME, trust.to_vec()),
+            (fixture::SET_NAME.to_owned(), older_set),
+            (fixture::TRUST_NAME.to_owned(), trust.to_vec()),
         ],
         index: IndexSignature::Signed,
         sequence: fixture::OLDER_SEQUENCE,
@@ -342,16 +443,22 @@ fn write_refusals(
         sysroot,
         &format!("{}/{}", fixture::REFUSALS_DIR, fixture::OLDER),
     )?;
-    let unsigned = Statement {
-        files: vec![(fixture::TRUST_NAME, trust.to_vec())],
-        index: IndexSignature::Unsigned,
-        sequence: fixture::SEQUENCE,
-    };
-    unsigned.write(
-        signer,
-        sysroot,
-        &format!("{}/{}", fixture::REFUSALS_DIR, fixture::UNSIGNED),
-    )?;
+    for (name, index) in [
+        (fixture::UNSIGNED, IndexSignature::Unsigned),
+        (fixture::WRONG_ROLE, IndexSignature::WrongRole),
+    ]
+    {
+        let statement = Statement {
+            files: vec![(fixture::TRUST_NAME.to_owned(), trust.to_vec())],
+            index,
+            sequence: fixture::SEQUENCE,
+        };
+        statement.write(
+            signer,
+            sysroot,
+            &format!("{}/{name}", fixture::REFUSALS_DIR),
+        )?;
+    }
     let mut bad = trust;
     let usage = RoleSet::of(&[Role::App, Role::Data]).bits().to_le_bytes();
     bad.get_mut(objsig::composite::PUBLIC_KEY_LEN..)
@@ -363,7 +470,7 @@ fn write_refusals(
         "the bad-usage trust file is not refused for its usage"
     );
     let bad_usage = Statement {
-        files: vec![(fixture::TRUST_NAME, bad.to_vec())],
+        files: vec![(fixture::TRUST_NAME.to_owned(), bad.to_vec())],
         index: IndexSignature::Signed,
         sequence: fixture::SEQUENCE,
     };

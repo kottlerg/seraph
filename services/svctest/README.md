@@ -290,6 +290,12 @@ services/svctest/
         │                      #   composed, an older one refused, an unsigned statement's
         │                      #   session and one whose trust rule excludes the machine
         │                      #   scope refused the machine app, the identity's scope
+        ├── machine_config.rs  # The provisioning statement read through sessiond's configuration
+        │                      #   reader (`READ_STATEMENT`): a read refused as image policy
+        │                      #   admitting none, the crashing reader, a wrong-role index, the
+        │                      #   machine profiles taken and refused, a session of the owned
+        │                      #   profile in its registry owner's directory, an older statement
+        │                      #   refused below the floor, a second read applying nothing
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
         ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed started

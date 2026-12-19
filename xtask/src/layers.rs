@@ -565,6 +565,13 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
          profile names",
     ),
     (
+        "data/machine/state/sessiond/owners",
+        Layer::Services,
+        Role::Test,
+        "the owner registry beside the test statement, which records one of its machine \
+         profiles' owners and holds one damaged record",
+    ),
+    (
         "data/machine/state/crasher-boot/",
         Layer::Services,
         Role::Test,

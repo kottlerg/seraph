@@ -84,16 +84,30 @@ pub fn release_node(node: u64)
 /// they ask for one, the death relay `relay` (moved to procmgr, or
 /// deleted): its process handle and main-thread cap, or the code
 /// `CREATE_FAILED` carries.
+pub fn create_process(
+    creator: u64,
+    leader: &str,
+    node: u64,
+    relay: u64,
+    options: LeaderCreate,
+) -> Result<(u64, u64), u64>
+{
+    create_file(creator, (leader, &[]), node, relay, options)
+}
+
+/// Create the program at `path` as [`create_process`] creates a leader, its
+/// argv `path` then `args`: the configuration reader, or under the services
+/// layer's hold the crash fixture in its place (`crate::statement`).
 #[inline(never)]
 #[expect(
     clippy::large_stack_frames,
     reason = "clippy adds up each 576-byte message of the builder chains and calls without \
-              overlap; this is the open path, on a service thread, which runs only while memory \
-              is not critical"
+              overlap; this is the open path, on a service thread, or the statement read, which \
+              run only while memory is not critical"
 )]
-pub fn create_process(
+pub fn create_file(
     creator: u64,
-    leader: &str,
+    (leader, extra): (&str, &[&str]),
     node: u64,
     relay: u64,
     options: LeaderCreate,
@@ -108,7 +122,15 @@ pub fn create_process(
     };
     let mut blob = leader.as_bytes().to_vec();
     blob.push(0);
-    let Ok(Some(argv)) = std::os::seraph::process::ArgvEnvCap::new(&blob, 1, b"", 0)
+    for arg in extra
+    {
+        blob.extend_from_slice(arg.as_bytes());
+        blob.push(0);
+    }
+    let words = u64::try_from(extra.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let Ok(Some(argv)) = std::os::seraph::process::ArgvEnvCap::new(&blob, words, b"", 0)
     else
     {
         return Err(unmade(0));

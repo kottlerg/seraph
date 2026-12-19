@@ -4,13 +4,16 @@
 // services/sessiond/src/stop.rs
 
 //! The stop endpoint's handlers: the work of the stop thread, which takes no
-//! lock but the tables' and allocates nothing. A candidate's caps are used
-//! under a pin on its session's slot, so a session another thread ends
-//! meanwhile keeps its caps until the walk lets it go.
+//! lock but the tables' and the configuration reader's (`statement::Reader`),
+//! and allocates nothing. A candidate's caps are used under a pin on its
+//! session's slot, so a session another thread ends meanwhile keeps its caps
+//! until the walk lets it go; the reader's are used under its lock, which its
+//! run takes to clear them before it deletes them.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, stop_labels as stop};
 use sessiond_table::{Key, Page, Place, SESSION_NAME_MAX, session_name};
 
+use crate::statement::READER_KEY;
 use crate::{Sessiond, calls};
 
 /// What a walk of the started sessions reads of one, under a pin on its slot.
@@ -43,9 +46,11 @@ impl Sessiond
         })
     }
 
-    /// `LIST_CANDIDATES` from `cursor`: for each started session, in slot
-    /// order, the session, then each job its leader started, in the key order
-    /// of the leader's `LIST_JOBS` listing, each at its profile's rank.
+    /// `LIST_CANDIDATES` from `cursor`: the configuration reader while one
+    /// runs, at a job's rank of 0, so it is stopped before every session;
+    /// then for each started session, in slot order, the session, then each
+    /// job its leader started, in the key order of the leader's `LIST_JOBS`
+    /// listing, each at its profile's rank.
     ///
     /// A listing's first page (`cursor` 0) starts a `LIST_JOBS` listing of
     /// every started session's jobs, which draws each job's key afresh, also
@@ -63,7 +68,16 @@ impl Sessiond
         // the listing resumed before its first key.
         let start = (cursor != 0).then_some(0);
         let mut from = 0;
-        let mut full = false;
+        let mut full = match self.list_reader(&mut page, &mut words)
+        {
+            Walk::More => false,
+            Walk::Full => true,
+            Walk::Unavailable => return IpcMessage::new(stop::UNAVAILABLE),
+        };
+        if full && start.is_some()
+        {
+            from = usize::MAX;
+        }
         while let Some(session) = self.next_started(from)
         {
             from = session.slot.saturating_add(1);
@@ -107,6 +121,10 @@ impl Sessiond
     #[inline(never)]
     pub(crate) fn stop(&self, key: u64) -> IpcMessage
     {
+        if key == READER_KEY
+        {
+            return self.stop_reader();
+        }
         match Key::of(key)
         {
             Key::Session(key) =>
@@ -160,6 +178,55 @@ impl Sessiond
                 IpcMessage::new(stop::NO_CANDIDATE)
             }
         }
+    }
+}
+
+impl Sessiond
+{
+    /// Place the configuration reader on `page` while one runs, packing it
+    /// into `words` when taken.
+    fn list_reader(&self, page: &mut Page, words: &mut [u64]) -> Walk
+    {
+        // Held across the node's read, so the run releases no node read.
+        let running = self.reader.running();
+        if running.handle == 0
+        {
+            return Walk::More;
+        }
+        let walk = match page.place()
+        {
+            Place::Skip => Walk::More,
+            Place::Take(index) => match calls::node_pages(running.node)
+            {
+                Some(pages) =>
+                {
+                    let name = b"sessiond-reader";
+                    let _ =
+                        stop::pack_candidate(words, index, READER_KEY, stop::RANK_JOB, pages, name);
+                    Walk::More
+                }
+                None => Walk::Unavailable,
+            },
+            Place::Full => Walk::Full,
+        };
+        drop(running);
+        walk
+    }
+
+    /// `STOP_CANDIDATE` of the configuration reader: destroyed under its
+    /// lock, so its run, which ends on its observed end, refuses the
+    /// statement.
+    fn stop_reader(&self) -> IpcMessage
+    {
+        let running = self.reader.running();
+        if running.handle == 0
+        {
+            return IpcMessage::new(stop::NO_CANDIDATE);
+        }
+        calls::destroy_process(running.handle);
+        drop(running);
+        std::os::seraph::log!(notice: "the configuration reader stopped for a stop-authority holder");
+        IpcMessage::new(stop::SUCCESS)
     }
 }
 

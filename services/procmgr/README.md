@@ -115,14 +115,15 @@ procmgr/
 - **Machine statements and anchor sets** — open a machine's provisioning
   statement (`OPEN_INDEX`): verify its index in the machine-configuration
   role under a root among the pins the opener names, and return a handle
-  through which each member is read verified (`READ_MEMBER`). Build a
+  through which the index itself (`READ_INDEX`) and each member are read
+  verified (`READ_MEMBER`). Build a
   process tree's anchor set from the statement's trust files for a session
   creator's holder (`TRUST_EXTEND`), charged to the node it names, and mint
   the tree creator on which the tree's first processes are created; every
   process created there, and every child of one, verifies apps against the
   boot store together with that set, and no request widens it. See
   [docs/ipc-interface.md](docs/ipc-interface.md) § Verified-index handle,
-  § Tree creator and § Label 54 to § Label 58, and
+  § Tree creator, § Label 54 to § Label 58 and § Label 60, and
   [docs/signing.md](../../docs/signing.md) § Scopes.
 - **Apps** — read a file an app's seal lists for a process whose policy holds
   the app role (`READ_APP_FILE`), and create a process from an app's entry

@@ -369,17 +369,26 @@ labelled `machine test root`, for the app role; the machine set, of `sequence` 2
 `test.seraph.machine`, whose seal the machine test root signs directly, with an entry of the
 `program-modes` fixture and a hidden `leader` entry of the leader fixture, in the machine store
 `/data/machine/apps/`, so procmgr creates it only in a tree whose anchor set holds the trust file.
+The index also names four machine profiles under `profiles/` (`MACHINE_PROFILES`), which sessiond's
+configuration reader reads: `machine-owned`, whose owner the registry records; `machine-ceiling`,
+which sets a key image policy's `machine-config.profile-fields` does not name; `operator`, an image
+profile's name; and `machine-damaged`. Beside the statement the pack writes the owner registry,
+`/data/machine/state/sessiond/owners` (`write_registry`), with one record of `machine-owned`'s
+owner and one record of `machine-damaged` whose checksum is broken.
 The pack writes it only when the sysroot installs both programs. It writes the same machine set
 signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
 `machine-unadmitted`, `machine-excluded` and `system-trust` profiles name. Under
 `/system/tests/statements/` it writes the statements
 procmgr refuses, `unsigned/`, an index with no signature; `older/`, the test statement of
-`sequence` 1 with a machine set of `sequence` 1; and `bad-usage/`, whose one file is the trust
-file, holding the machine test root for the app and data roles, written past the encoder, which
-refuses that usage; their files signed under the install paths of `/data/machine/config/`.
+`sequence` 1 with a machine set of `sequence` 1; `wrong-role/`, whose index is signed in the
+configuration role in place of the machine-configuration role (`IndexSignature::WrongRole`); and
+`bad-usage/`, whose one file is the trust file, holding the machine test root for the app and data
+roles, written past the encoder, which refuses that usage; their files signed under the install
+paths of `/data/machine/config/`.
 svctest's `procmgr_trust` phase opens `unsigned/`, and its `session_trust` phase puts `older/`,
-`unsigned/` and `bad-usage/` in place of the test statement
-([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
+`unsigned/` and `bad-usage/` in place of the test statement, and its `machine_config` phase reads
+the test statement through sessiond's configuration reader, with `wrong-role/` in its place for
+one read ([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---
 

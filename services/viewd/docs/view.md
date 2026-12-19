@@ -115,8 +115,8 @@ same one. Renaming a profile leaves its containers under the old name, unreached
 that name runs again; nothing moves or frees them. Two profiles of one name cannot reach one owner's
 containers apart from being the same profile: an image profile's owner is derived from the root pin
 that verified it and its name, and a profile's name is its file's stem, so one image holds one
-profile of a name; a machine profile's owner is recorded under its name
-([#2156](https://github.com/kottlerg/seraph/issues/2156)), and sessiond refuses a machine profile
+profile of a name; a machine profile's owner is recorded in the owner registry under its name,
+and sessiond refuses a machine profile
 named as an image profile ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Owners,
 [docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles).
 

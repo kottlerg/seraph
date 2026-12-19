@@ -175,6 +175,16 @@ service executes as built, since procmgr verified it.
   word count or capability count no row admits is refused with one reply, and its capabilities
   deleted, so a label of one endpoint sent on the other is refused as one it does not serve
   ([ipc-design.md](ipc-design.md) § Request Contract).
+- `READ_STATEMENT`, which has sessiond make one read of the provisioning statement, is a test hook:
+  sessiond serves it only under the services-layer hold and refuses it `INVALID_ARGUMENT` in any
+  other image, so no session of a default image can ask for a read (`services/sessiond`;
+  `sessiond_labels::READ_STATEMENT`).
+- The records of the configuration reader are hostile input to sessiond, the reader being a
+  process that decodes a signed but untrusted statement. sessiond decodes them from a copy in its
+  own memory, taken once after it has observed the reader's exit of 0 and revoked every cap to the
+  buffer, so no writer lives at decode, by `sessiond_config::record::decode`, which refuses a
+  record unless every byte is its profile's one encoding, under the parser rule (§ Fuzz targets and
+  proof harnesses, `sessiond-records`; `services/sessiond/config/src/record.rs`).
 - The view service checks every request on its namespace, request and jobs endpoints against one
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
   namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
@@ -317,17 +327,22 @@ service executes as built, since procmgr verified it.
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 51,
   § Job root, § Jobs; `services/procmgr/src/job_tree.rs`,
   `services/procmgr/process-table/src/jobs.rs`).
-- procmgr's verified-index handle and tree creator add no trust a statement's signer did not give:
-  a handle is opened only on an index that verifies in the machine-configuration role under a root
+- procmgr's verified-index handle and tree creator add no trust a statement's signer did not give: a
+  handle is opened only on an index that verifies in the machine-configuration role under a root
   among the opener's pins, each member it reads is verified the same way and checked against its
   index line, and a process holds at most `INDEX_HANDLES_PER_PROCESS` of them, their indexes on its
-  own account. A set is built only on a session creator carrying `SESSION_RIGHT_TRUST_EXTEND`, from
-  trust files of the app role alone, at most the handle's count of them, none sharing a boot-store
-  root's key id under another key, and is charged to the node the sender names. The tree creator it
-  mints is served creates and its own release, and its gate refuses `TRUST_EXTEND`, so no holder of
-  it, and no process of its tree, mints or widens a set; every child inherits its creator's set
+  own account. Any holder of a handle may read its index (`READ_INDEX`): the index names only the
+  statement's members and their digests, which no holder is denied since it reads each member
+  through the same handle, and the copy is bounded by `STATEMENT_INDEX_MAX` and charged to the
+  sender, as a `READ_VERIFIED` copy is. A set is built only on a session creator carrying
+  `SESSION_RIGHT_TRUST_EXTEND`, from trust files of the app role alone, at most the handle's count
+  of them, none sharing a boot-store root's key id under another key, and is charged to the node the
+  sender names. The tree creator it mints is served creates and its own release, and its gate
+  refuses `TRUST_EXTEND`, so no holder of it, and no process of its tree, mints or widens a set;
+  every child inherits its creator's set
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to
-  § Label 58; `services/procmgr/src/trust.rs`, `services/procmgr/process-table/src/trust_sets.rs`).
+  § Label 58, § Label 60; `services/procmgr/src/trust.rs`,
+  `services/procmgr/process-table/src/trust_sets.rs`).
 - procmgr's `QUERY_ROOT` tells its sender no more than its own tree already gives it: it is served
   on the sender's own procmgr cap alone, to a sender whose signature policy holds the app role, and
   answers the scope and label its own tree gives one root pin, read from the boot store and that
@@ -1008,9 +1023,8 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   Measured on QEMU with the EDK2 and OVMF builds the project runs; hardware firmware and other
   builds are unverified, an x86_64 firmware with SMM included.
 - An older signed provisioning statement or machine set restored while the system is off is
-  accepted: a machine set's `sequence` holds within one boot, and by design a statement's, kept in
-  machine state ([#2156](https://github.com/kottlerg/seraph/issues/2156)), is restored with it by
-  the same writer; until the local signer's counter
+  accepted: a machine set's `sequence` holds within one boot, and a statement's floor, kept in
+  machine state, is restored with it by the same writer; until the local signer's counter
   ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 ---
@@ -1156,6 +1170,15 @@ servers of a session's endpoints execute as built.
   values and its one step, each profile, policy and grants line from any state on each outcome of
   its value, an ask after any ask, the leader's words, the `endpoints` and `uses` entries, rights
   and lists on their short values, and the profile's end check.
+- `sessiond-records` (`xtask/fuzz/targets/src/bin/sessiond-records.rs`) drives
+  `sessiond_config::property::sessiond_records_holds` over an input read as a profile file and as a
+  header and a record of the configuration reader's output, from the seeds in
+  `services/sessiond/config/fuzz/sessiond-records/seeds/`: the header, a record's head, scalars,
+  leader and each list read by the layout of
+  [sessiond configuration](../services/sessiond/docs/configuration.md), the encoder's refusals,
+  and a profile file written as a record and decoded back, the one encoding of the profile. The
+  `proofs` module of `services/sessiond/config/src/record.rs` proves each part of the decoder over
+  every input up to its bounds.
 - `viewd-apps` (`xtask/fuzz/targets/src/bin/viewd-apps.rs`) drives
   `viewd_apps::property::viewd_apps_holds` over an input read as a request on the apps endpoint, a
   node id, and a file's bytes against a line, from the seeds in
@@ -1221,9 +1244,9 @@ configuration role ([signing.md](signing.md)).
   [sessiond IPC interface](../services/sessiond/docs/ipc-interface.md) § Label 2;
   [sessiond configuration](../services/sessiond/docs/configuration.md) § Image policy).
 - A session's owner comes from its profile, never from a request: derived for an image profile,
-  recorded for a machine profile, and never a profile field; vfsd mints on the session's endpoint
-  only that owner's directory and the spaces granted to it (`services/sessiond`, `services/vfsd`;
-  [#2141](https://github.com/kottlerg/seraph/issues/2141),
+  recorded for a machine profile, and never a profile field; vfsd mints on the session's
+  endpoint only that owner's directory and the spaces granted to it (`services/sessiond`,
+  `services/vfsd`; [#2141](https://github.com/kottlerg/seraph/issues/2141); spaces, design intent:
   [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
   admits another, and each client's badge identity is drawn per (client, endpoint) pair under a key
@@ -1234,13 +1257,14 @@ configuration role ([signing.md](signing.md)).
   owners, so another owner cannot time its starts through that image, as built (`services/procmgr`,
   `services/sessiond`; [process-lifecycle.md](process-lifecycle.md) § Tree Attributes).
 - The owner registry's records are fixed-size and checksummed, a record that fails to decode refuses
-  its own owner's sessions alone, and no record holds an image profile's owner ([sessiond Owner
-  Registry](../services/sessiond/docs/owner-registry.md); `services/sessiond`;
-  [#2156](https://github.com/kottlerg/seraph/issues/2156)).
+  its own owner's sessions alone, and no record holds an image profile's owner ([sessiond
+  Owner Registry](../services/sessiond/docs/owner-registry.md); `services/sessiond`).
 - sessiond never decodes a provisioning statement: a configuration reader in a budget node with a
   fixed max, under a deadline, returns fixed-form records, so a hostile or malformed statement costs
-  at most its own sessions; an index below the highest `sequence` applied is refused
-  (`services/sessiond`; [#2156](https://github.com/kottlerg/seraph/issues/2156)).
+  at most its own sessions; an index below the highest `sequence` applied, which sessiond keeps in a
+  checksummed record of machine state, is refused, and a damaged record refuses every statement
+  until the statement's writer rewrites or removes it (`services/sessiond`; [Session
+  Supervision](session-supervision.md) § The configuration reader).
 - Machine state lives apart from owners' storage, vfsd never serves a `/data/owners` path from the
   root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it,
   as built (`services/vfsd`, `services/sessiond`).
@@ -1253,12 +1277,14 @@ configuration role ([signing.md](signing.md)).
   `services/sessiond/owners/src/lib.rs` and `services/sessiond/owners/src/registry.rs` prove the
   record decoder over every record, the CRC-32C by its step, the walk of the file and the lookup.
   CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs. sessiond reads the
-  registry at start for its damage, and finds and makes owners in it once it loads machine profiles
-  and spaces ([#2156](https://github.com/kottlerg/seraph/issues/2156)).
+  registry at start for its damage, and finds and makes owners in it when it loads machine profiles;
+  space owners are design intent ([#2156](https://github.com/kottlerg/seraph/issues/2156)). The
+  property also drives the sequence record (`sessiond_owners::sequence`) on the input and on each
+  of its 32-byte chunks, from the seeds `sequence-record` and `sequence-version-2`, and the
+  `every_sequence_record_is_judged_by_its_fields` harness proves its decoder over every record.
 - The profile, image-policy and image-grants decoders (`services/sessiond/config`) have the
-  `sessiond-config` fuzz target and their crate's proof harnesses. The configuration reader's
-  records land with their properties, seeds, fuzz targets and proof harnesses in
-  [#2156](https://github.com/kottlerg/seraph/issues/2156).
+  `sessiond-config` fuzz target and their crate's proof harnesses; the configuration reader's
+  records have the `sessiond-records` target above.
 
 **Gaps.**
 

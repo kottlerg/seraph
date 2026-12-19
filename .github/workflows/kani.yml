@@ -221,11 +221,14 @@ jobs:
           overwrite: true
 
   result:
-    # The one Kani job of every run, whatever the plan owes, so it can be a
-    # required check where a matrix job, which runs only when owed, cannot:
-    # it fails when the plan failed, or a prove job failed, ran past its
-    # harness limit or its timeout, or was cancelled, or the prove jobs were
-    # skipped although the plan owed them.
+    # The one Kani job of every run that calls this file, whatever the plan
+    # owes, so the caller judges the proofs by one job where it could not
+    # judge a matrix job, which runs only when owed: it fails when the plan
+    # failed, or a prove job failed, ran past its harness limit or its
+    # timeout, or was cancelled, or the prove jobs were skipped although the
+    # plan owed them. build-test.yml skips its call when the run owes no
+    # proof, so the required check is its summary job, not this one
+    # (docs/conventions.md § Branch protection).
     name: kani-result
     needs: [plan, prove]
     if: always()

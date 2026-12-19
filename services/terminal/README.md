@@ -186,7 +186,7 @@ cell. See
 ## Summarized By
 
 [Architecture Overview](../../docs/architecture.md), [Console Model](../../docs/console-model.md),
-[Session Supervision](../../docs/session-supervision.md), [Testing](../../docs/testing.md),
+[Testing](../../docs/testing.md),
 [programs/fb-charset/README.md](../../programs/fb-charset/README.md),
 [programs/shell/README.md](../../programs/shell/README.md),
 [services/drivers/framebuffer/README.md](../../services/drivers/framebuffer/README.md),

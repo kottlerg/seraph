@@ -8,8 +8,9 @@
 //!
 //! Every object is signed once, in the sysroot, under its install path and the
 //! roles it may be loaded in ([`sign_sysroot`]): the kernel, every ELF image
-//! under `system/services/`, `programs/` and `system/tests/` outside an app
-//! store, the data files, the configuration files with the index of each of
+//! under `system/services/` and `system/tests/` outside an app store (the base
+//! programs under `programs/` stay unsigned: the pack seals them into the base
+//! apps), the data files, the configuration files with the index of each of
 //! their directories, every other file a bundle list names, the seals and sets
 //! of the apps the pack packs (`crate::apps`), and, last, the index of the
 //! bundle a pack composes. [`crate::disk::create_disk_image`] signs the sysroot as
@@ -87,8 +88,10 @@ const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 
 /// The sysroot trees whose ELF images [`sign_sysroot`] signs, each installed
-/// on the root filesystem at its sysroot path.
-const SIGNED_TREES: &[&str] = &["system/services", "programs", "system/tests"];
+/// on the root filesystem at its sysroot path. `programs/` is not one: the base
+/// programs there are the input the pack seals into the base apps, and no
+/// image holds them.
+const SIGNED_TREES: &[&str] = &["system/services", "system/tests"];
 
 /// The sysroot trees whose every regular file [`sign_sysroot`] signs in the
 /// data role, each under its install path: the data files a process reads
@@ -929,7 +932,7 @@ pub fn objsig_arch(arch: Arch) -> objsig::Arch
 
 /// The role of the image installed at `path`, relative to the root of the
 /// root filesystem: a driver under a `drivers/` directory, a program under a
-/// `programs/` directory, and a service otherwise (docs/signing.md
+/// `programs/` directory (the test fixtures' and the testers' directories), and a service otherwise (docs/signing.md
 /// § Signing).
 fn location_role(path: &Path) -> Role
 {
@@ -2366,7 +2369,7 @@ mod tests
 
     /// Each ELF image of the test sysroot of riscv64 under the init harness:
     /// its sysroot-relative path, its role set and its name.
-    const SIGNED_IMAGES: [(&str, &[Role], &str); 11] = [
+    const SIGNED_IMAGES: [(&str, &[Role], &str); 10] = [
         ("system/kernel/kernel", &[Role::Kernel], "kernel"),
         ("system/services/init", &[Role::Init], "init"),
         (
@@ -2394,7 +2397,6 @@ mod tests
             &[Role::Driver, Role::BootModule],
             "/system/services/drivers/iommu-riscv",
         ),
-        ("programs/hello", &[Role::Program], "/programs/hello"),
         (
             "system/tests/programs/fixture",
             &[Role::Program],
@@ -2458,6 +2460,7 @@ mod tests
         let data: Vec<&str> = [table, listed].into();
         // ELF files outside the signed trees, and a text file inside one.
         let outside = [
+            "programs/hello",
             "system/config/x",
             "system/kernel/boot.efi",
             "esp/EFI/seraph/kernel",
@@ -2808,7 +2811,7 @@ mod tests
         // which holds every driver.
         let profile = ctx.sysroot.join("system/config/profiles/usertest.profile");
         fs::create_dir_all(profile.parent().unwrap()).unwrap();
-        fs::write(&profile, b"leader = program /system/tests/usertest\n").unwrap();
+        fs::write(&profile, b"leader = app test.seraph.usertest usertest\nsets = /system/tests/apps/programs/usertest.set\n").unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
         assert_eq!(
             index("system/services/drivers"),

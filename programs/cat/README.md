@@ -1,6 +1,7 @@
 # cat
 
-Writes the bytes of files to stdout, in the order named. It installs at `/programs/cat`.
+Writes the bytes of files to stdout, in the order named. It is an executable of the base app
+`seraph.commands`, which a session finds as `/commands/cat`.
 
 ---
 

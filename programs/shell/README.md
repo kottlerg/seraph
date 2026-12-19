@@ -177,5 +177,4 @@ See [docs/testing.md](../../docs/testing.md).
 
 ## Summarized By
 
-[Session Supervision](../../docs/session-supervision.md),
 [services/fixtures/stdiotest/README.md](../../services/fixtures/stdiotest/README.md)

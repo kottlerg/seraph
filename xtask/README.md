@@ -215,7 +215,7 @@ when the image has no such section. No other build has the check.
 Every object a build packs is signed once, in the sysroot, as [docs/signing.md](../docs/signing.md)
 § Signing specifies: each packing of a disk image (`build`, `mkdisk` and every command that repacks)
 signs in place the kernel installed at `system/kernel/kernel` (`kernel`, the kernel role), every ELF
-image under `system/services/`, `programs/` and `system/tests/` outside an app store (under its
+image under `system/services/` and `system/tests/` outside an app store (under its
 install path with the role of its location, and the boot-module role when a bundle list names it
 as an entry;
 `/system/services/init` as `init` with the init role, and `/system/tests/ktest` too when the pack
@@ -335,7 +335,8 @@ the directories of its set's rows.
 The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold the base apps
 (`src/apps/base.rs`): `seraph.commands`, whose entries are the command-line tools, `seraph.hello`,
 `seraph.log` and `seraph.shell`, each entry's executable the body of the program the build installs
-at `/programs/<name>`, presenting `terminal` to any caller, its manifest asking `namespace:read` for
+at `programs/<name>` in the sysroot (the sign leaves it unsigned, and no image holds it), presenting
+`terminal` to any caller, its manifest asking `namespace:read` for
 a tool that reads the files its operands name, `namespace` for one that writes them or for the
 shell, and `logd.control logd.query` for `log`. An app is packed when the sysroot installs every
 program it holds, so a build of some components alone packs fewer, and none is packed on a sysroot
@@ -962,7 +963,7 @@ rows (`src/layers.rs`; [docs/testing.md](../docs/testing.md#harnesses) § Harnes
 by the install paths it names. With the ktest bundle (`--harness ktest`) it writes the kernel
 layer's image, whose root and data partitions hold no file. When the staged services hold
 `svctest.svc` or `ubench.svc`, it writes a services-layer image, which holds no file of the programs
-layer (`/programs/`, `/system/tests/programs/`, `/system/tests/usertest`, and every recipe that
+layer (`/system/tests/programs/`, `/system/tests/usertest`, and every recipe that
 names one). When a staged recipe names a test feature (usertest's, a case's fixture's) or publishes
 a negative-test twin (pwrmgr's and acpid's test recipes), it writes a test image, the whole system
 with its test features. Otherwise it writes the default image, the whole system without any test
@@ -976,8 +977,8 @@ then the one harness's staging.
 file of the programs layer (the default sessiond among them) or another services-layer harness,
 and the autostarted terminal's `terminal.svc` by name, and stage sessiond's test recipe
 (`system/config/svcmgr/tests/sessiond.svc`) over the default one and the services layer's profiles
-and image policy (`system/config/sessiond/tests/`, whose profiles name the fixture
-`/system/tests/fixtures/programs/leader` as the session leader) over the image's, so a later
+and image policy (`system/config/sessiond/tests/`, whose profiles name the test app
+`test.seraph.leader` of the fixtures set as the session leader) over the image's, so a later
 `--repack-only` keeps the
 composition and the boot runs no program. In a sysroot that stages the svctest boot, the sign
 writes into that image policy, before it signs the configuration trees, the lines that admit the

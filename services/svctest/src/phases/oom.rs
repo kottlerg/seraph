@@ -24,7 +24,7 @@ use std::os::seraph::MemoryPressure;
 use svctest_fixtures::Fixture;
 
 use super::fixtures;
-use super::sessiond::CRASHME_PATH;
+use super::sessiond::crashme_path;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -69,8 +69,11 @@ const JOB_STOP_LINE: &[u8] = b"stopped stopsrc-job: ";
 /// leaves the level `CRITICAL` while memhog tops its fill up.
 const JOB_PAGES: u64 = 64;
 
+/// The installed program the touch step creates outside a session.
+const CRASHME_PROGRAM: &str = "/system/tests/fixtures/programs/crashme";
+
 /// The prefix of oomd's line for a stop of the session's job.
-const HOLD_STOP_LINE: &[u8] = b"stopped /system/tests/fixtures/programs/crashme: ";
+const HOLD_STOP_LINE: &[u8] = b"stopped /apps/test.seraph.crashme/bin/crashme: ";
 
 /// The prefix of oomd's line for a stop of a session.
 const SESSION_STOP_LINE: &[u8] = b"stopped session ";
@@ -784,7 +787,7 @@ impl Held
     {
         let send = super::sessiond::stop_send(caps, phase);
         let mut session = super::sessiond::Session::open(caps.sessiond_operator, phase);
-        session.send(&format!("{CRASHME_PATH} oom-hold {HOLD_PAGES}"), phase);
+        session.send(&format!("{} oom-hold {HOLD_PAGES}", crashme_path()), phase);
         session.expect(&format!("holding {HOLD_PAGES}"), phase);
         Self { session, send }
     }
@@ -873,8 +876,8 @@ impl Toucher
     /// demand region registered and its buffers made.
     fn start(caps: &Caps, phase: &str) -> Self
     {
-        let before = super::crash::badges_named(caps.debug_authority, CRASHME_PATH.as_bytes());
-        let mut child = Command::new(CRASHME_PATH)
+        let before = super::crash::badges_named(caps.debug_authority, CRASHME_PROGRAM.as_bytes());
+        let mut child = Command::new(CRASHME_PROGRAM)
             .arg("oom-touch")
             .arg(TOUCH_PAGES.to_string())
             .stdin(Stdio::piped())
@@ -895,7 +898,7 @@ impl Toucher
         assert_eq!(line.trim(), "ready", "{phase}: oom-touch printed {line:?}");
         line.clear();
         let new: Vec<u64> =
-            super::crash::badges_named(caps.debug_authority, CRASHME_PATH.as_bytes())
+            super::crash::badges_named(caps.debug_authority, CRASHME_PROGRAM.as_bytes())
                 .into_iter()
                 .filter(|badge| !before.contains(badge))
                 .collect();

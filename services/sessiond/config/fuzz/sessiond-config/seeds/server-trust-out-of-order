@@ -1,4 +1,4 @@
-Cleader = program /a
+Cleader = app test.seraph.a main
 preset = server
 start = boot
 trust = machine system

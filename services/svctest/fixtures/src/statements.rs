@@ -128,7 +128,7 @@ pub const OWNED_OWNER: [u8; 16] = *b"svctest-machine1";
 /// since the damaged record may be its own.
 pub const DAMAGED_PROFILE: &str = "machine-damaged";
 
-/// The test statement's machine profile that also sets `view_system`, a key
+/// The test statement's machine profile that also sets `debug_opt_out`, a key
 /// [`PROFILE_FIELDS`] does not name: sessiond refuses it.
 pub const CEILING_PROFILE: &str = "machine-ceiling";
 
@@ -180,7 +180,7 @@ pub const CEILING_TEXT: &str = "leader = app test.seraph.leader leader
 sets = /system/tests/apps/fixtures.set
 memory_max = 128M
 services_share = 8M
-view_system = yes
+debug_opt_out = yes
 ";
 
 /// The test statement's spaces file, in its index

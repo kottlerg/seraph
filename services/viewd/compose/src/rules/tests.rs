@@ -231,11 +231,9 @@ fn a_covered_ask_holds_nothing_the_covering_ask_does_not()
     }
 }
 
-/// A services-layer profile's session: owner storage and `/system`.
+/// A services-layer profile's session: owner storage and one space.
 const OWNED: Session = Session {
     owner: true,
-    system: true,
-    programs: false,
     spaces: 1,
 };
 

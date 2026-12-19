@@ -12,4 +12,3 @@ sets = /system/tests/apps/fixtures.set
 memory_max = 128M
 services_share = 8M
 persist = none
-view_system = yes

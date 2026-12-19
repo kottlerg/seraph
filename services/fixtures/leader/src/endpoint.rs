@@ -5,8 +5,8 @@
 
 //! The leader's side of a server-session endpoint
 //! (services/sessiond/README.md § Server endpoints): it serves
-//! [`SERVED`] when its named rounds gave it one, and its `call`, `give` and
-//! `probe` commands call an endpoint the rounds gave it a SEND on.
+//! [`SERVED`] when its granted table holds one, and its `call`, `give` and
+//! `probe` commands call an endpoint the table holds a SEND on.
 //!
 //! The endpoint's protocol, which only this fixture speaks:
 //!
@@ -22,10 +22,12 @@ use std::thread;
 
 use ipc::IpcMessage;
 use ipc::badge::Badge;
-use std::os::seraph::{bootstrap_cap, current_ipc_buf};
+use std::os::seraph::current_ipc_buf;
 
-/// The name of the endpoint the leader serves, as its rounds carry the
-/// receive side of a declared endpoint `echo`.
+use crate::granted;
+
+/// The name the granted table holds the receive side of a declared endpoint
+/// `echo` under, the endpoint the leader serves.
 pub const SERVED: &str = ":echo";
 
 /// Reply with the caller's badge.
@@ -43,10 +45,10 @@ const REFUSED: u64 = 1;
 /// The capabilities callers gave with [`KEEP`], in order.
 static KEPT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// Serve [`SERVED`] on a thread of its own when the rounds gave it.
+/// Serve [`SERVED`] on a thread of its own when the granted table holds it.
 pub fn serve_if_given()
 {
-    if let Some(endpoint) = bootstrap_cap(SERVED)
+    if let Some(endpoint) = granted(SERVED)
     {
         thread::spawn(move || serve(endpoint));
     }
@@ -107,11 +109,11 @@ fn answer(request: &IpcMessage) -> (u64, u64)
     }
 }
 
-/// Call the endpoint the rounds gave under `name` with `msg`: its reply's
+/// Call the endpoint the granted table holds under `name` with `msg`: its reply's
 /// word 0, or the line saying why there is none.
 fn call(name: &str, msg: &IpcMessage) -> Result<u64, String>
 {
-    let Some(endpoint) = bootstrap_cap(name)
+    let Some(endpoint) = granted(name)
     else
     {
         return Err(format!("{name} missing"));
@@ -152,7 +154,7 @@ pub fn call_line(name: &str) -> String
 /// `name`; `<name> kept=<index>`.
 pub fn give_line(name: &str) -> String
 {
-    let Some(endpoint) = bootstrap_cap(name)
+    let Some(endpoint) = granted(name)
     else
     {
         return format!("{name} missing");

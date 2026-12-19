@@ -26,7 +26,8 @@
 //! (`super::jobs`). A child that is to be one process alone, not a job,
 //! is created through the [`Host`], a job's first process the leader
 //! launched, which relays in the same way and launches each child into its
-//! job as a member.
+//! job as a member. A program-role `CREATE_PROCESS` relayed through the
+//! leader is refused ([`program_create_refused`]).
 
 use std::time::{Duration, Instant};
 
@@ -259,6 +260,49 @@ impl Host
             let _ = syscall::cap_delete(cap);
         }
     }
+}
+
+/// A program-role create from a process of a session is refused: svctest
+/// relays a `CREATE_PROCESS` of `/system/tests/fixtures/programs/spawn-target`,
+/// from a memory grant built as the create-verification step builds it,
+/// through `leader`, which sends it on procmgr as its own, and the reply is
+/// `SIGNATURE_REFUSED` with no child (`phase`, for the messages).
+///
+/// # Panics
+///
+/// When the reply is not that refusal, or carries a child.
+pub(super) fn program_create_refused(leader: &JobLeader, phase: &str)
+{
+    let image = std::fs::read(super::procmgr::SPAWN_TARGET_PATH)
+        .unwrap_or_else(|e| panic!("{phase}: reading the spawn-target program failed: {e}"));
+    let len = image.len() as u64;
+    let pages = len.div_ceil(syscall_abi::PAGE_SIZE);
+    let (grant, region_id) =
+        super::memmgr::try_request_contiguous(u32::try_from(pages).expect("page count fits u32"))
+            .unwrap_or_else(|label| panic!("{phase}: REQUEST_MEMORY_CAPS status {label:#x}"));
+    super::procmgr::edit_grant(grant, pages, image.len(), &|dst| {
+        dst.copy_from_slice(&image);
+    });
+    // Defect guarded: a process of a session creates a program of the
+    // services layer's image, which only a service outside every session may.
+    let reply = super::procmgr::create_process_of_grant_at(
+        leader.relay(),
+        grant,
+        len,
+        Some(super::procmgr::SPAWN_TARGET_PATH),
+    );
+    super::memmgr::release_grant(grant, region_id);
+    assert_eq!(
+        reply.label,
+        procmgr_errors::SIGNATURE_REFUSED,
+        "{phase}: a program CREATE_PROCESS from a session process replied {}",
+        reply.label
+    );
+    assert!(
+        reply.caps().is_empty(),
+        "{phase}: the refused program create carried {} caps: it made a child",
+        reply.caps().len()
+    );
 }
 
 /// Connect to the leader's socket from the view root `root`, waiting up to

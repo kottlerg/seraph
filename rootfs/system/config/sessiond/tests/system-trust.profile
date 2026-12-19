@@ -9,5 +9,4 @@ leader = app test.seraph.leader leader
 sets = /system/tests/apps/fixtures.set /data/machine/apps.set
 memory_max = 128M
 services_share = 8M
-view_system = yes
 trust = system

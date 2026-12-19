@@ -925,6 +925,9 @@ impl Apps
 ///    `CREATE_FROM_APP`, and from svctest's badged creator on the other create
 ///    labels; the job leader, a hidden entry sessiond started on a session
 ///    creator, reports that identity.
+///    A program-role `CREATE_PROCESS` of the spawn-target program, sent
+///    through the job leader from a memory grant, is refused
+///    `SIGNATURE_REFUSED` and makes no child.
 /// 8. A start before the view's commit is refused `VIEW_PENDING`. The view service
 ///    refuses the host's launch of svctest's own child, of a child launched
 ///    already, and of a started child `NOT_ADMITTED`.
@@ -957,6 +960,7 @@ fn procmgr_app_create_phase(caps: &Caps)
     view_tree_creates(&apps, &leader, &host);
     hidden_entry(&apps, &host);
     session_creator(&apps, &leader);
+    super::job_leader::program_create_refused(&leader, PHASE);
     view_pending(&apps);
     launch_refusals(&apps, &host);
     granted_table(&apps, &host);

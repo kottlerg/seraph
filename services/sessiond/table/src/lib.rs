@@ -30,8 +30,8 @@ pub mod tables;
 
 pub use slots::{Slots, Storage};
 pub use tables::{
-    Expired, Interface, Limits, OwnerStorage, OwnersChange, OwnersMount, Refused, Restarts, Round,
-    Session, Tables, ViewCaps,
+    Interface, Limits, OwnerStorage, OwnersChange, OwnersMount, Refused, Restarts, Session, Tables,
+    ViewCaps,
 };
 
 /// The bit every session key carries. procmgr draws a job's listing key
@@ -75,9 +75,9 @@ pub const BOOTSTRAP_IDENTITY_BIT: u64 = 1u64 << 47;
 /// [`BOOTSTRAP_IDENTITY_BIT`].
 const BOOTSTRAP_GENERATION_MASK: u64 = 0x7FFF;
 
-/// The identity of the badge on a session's per-session SEND on sessiond's
-/// bootstrap endpoint: [`BOOTSTRAP_IDENTITY_BIT`], the low 15 bits of the
-/// key's generation, and its slot in the low 32 bits, so
+/// The identity of the badges sessiond mints for a session's view service
+/// and configuration reader: [`BOOTSTRAP_IDENTITY_BIT`], the low 15 bits of
+/// the key's generation, and its slot in the low 32 bits, so
 /// [`Tables::session_of_identity`] finds the session from its slot, and a
 /// SEND of the slot's earlier session names it only when the two
 /// generations agree in those bits.

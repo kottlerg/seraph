@@ -1,6 +1,7 @@
 # echo
 
-Writes its arguments. It installs at `/programs/echo`.
+Writes its arguments. It is an executable of the base app `seraph.commands`, which a session finds
+as `/commands/echo`.
 
 ---
 

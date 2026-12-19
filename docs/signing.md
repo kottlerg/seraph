@@ -1123,7 +1123,11 @@ by the bootloader alone, the boot-module role is the bootloader's permission alo
 configuration object is never code. So every process procmgr creates, from a bundle entry's Memory
 cap or from a file, is verified in the role it runs in. A child takes its creator's set, narrowed to
 programs when its object's set holds program: a program starts programs and nothing else, and no
-child holds more than its creator.
+child holds more than its creator. A create on a session creator (a tree creator's counts as its
+session creator's) loads only an image signed in the service, driver or app role: procmgr
+intersects the creator's role set with those three, so a program-role image is refused
+`SIGNATURE_REFUSED` for sessiond and for every process of every session. The program role serves
+the processes made from a file outside sessions, svctest's program fixtures among them.
 
 Both creation labels carry the name the creator expects, in the canonical form of § Signed
 Attributes, which procmgr checks before it reads the object: `CREATE_FROM_FILE` the install path of
@@ -1561,21 +1565,22 @@ A deterministic signature keeps a build reproducible under one key: two builds o
 with the same key produce the same image.
 
 **What is signed.** xtask signs each object once, in the sysroot, under the roles and the name of §
-Signed Attributes: the kernel, and every ELF image it installs under `system/services/`, `programs/`
-and `system/tests/` outside an app store ([build-system.md](build-system.md) § Build Output: the
-Sysroot). An image under a `drivers/` directory is a driver, one under a `programs/` directory a
-program, and every other a service; an image a bundle list names as an entry carries boot module
-beside that role. The kernel, installed at `/system/kernel/kernel`, is signed `kernel`, and
-`/system/services/init`, the object of the init harness's `init` slot, `init`, each with its one
-role. `/system/tests/ktest`, the ktest harness's, is signed `init` with the init role only in an
-image packed with the ktest harness's bundle, and in every other image as the service its location
-makes it, so an image that does not boot the harness carries no second object that boots as init.
-The configuration files a bundle list names (the log-level configuration,
-`/system/config/init/log-levels.conf`, and the boot-time policy, `/system/config/boot/policy.conf`)
-are installed files, each signed with the configuration role, in which the bootloader verifies a
-bundle entry under `/system/config/` but a platform table, the boot-time policy in
-boot-configuration too (§ Which Stage Verifies What), and their readers take the body through the
-parse-only split (§ Verifier Discipline). A platform table, installed at
+Signed Attributes: the kernel, and every ELF image it installs under `system/services/` and
+`system/tests/` outside an app store ([build-system.md](build-system.md) § Build Output: the
+Sysroot). The base programs under `sysroot/programs/` are unsigned build output, signed only as the
+executables of their apps in the bundles the pack seals. An image under a `drivers/` directory is a
+driver, one under a `programs/` directory a program, and every other a service; an image a bundle
+list names as an entry carries boot module beside that role. The kernel, installed at
+`/system/kernel/kernel`, is signed `kernel`, and `/system/services/init`, the object of the init
+harness's `init` slot, `init`, each with its one role. `/system/tests/ktest`, the ktest harness's,
+is signed `init` with the init role only in an image packed with the ktest harness's bundle, and in
+every other image as the service its location makes it, so an image that does not boot the harness
+carries no second object that boots as init. The configuration files a bundle list names (the
+log-level configuration, `/system/config/init/log-levels.conf`, and the boot-time policy,
+`/system/config/boot/policy.conf`) are installed files, each signed with the configuration role, in
+which the bootloader verifies a bundle entry under `/system/config/` but a platform table, the
+boot-time policy in boot-configuration too (§ Which Stage Verifies What), and their readers take the
+body through the parse-only split (§ Verifier Discipline). A platform table, installed at
 `/system/config/devmgr/platform/`, is signed with the data role alone, and procmgr verifies it for
 devmgr before devmgr parses it (§ Which Stage Verifies What). Every regular file under a data tree
 (`DATA_TREES` in `xtask/src/signing/mod.rs`: `/system/config/devmgr/platform/` and

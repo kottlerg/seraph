@@ -1,3 +1,3 @@
-leader = program /a
+leader = app test.seraph.a main
 endpoints = echo
 sets = /system/config/apps.set

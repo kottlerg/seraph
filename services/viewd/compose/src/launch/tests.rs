@@ -9,22 +9,18 @@
 use super::*;
 use crate::rules::Rules;
 
-/// A session with owner storage and `/system`, as a services-layer profile's.
+/// A session with owner storage, as a services-layer profile's.
 fn leader() -> Holdings
 {
     Holdings::session(Session {
         owner: true,
-        system: true,
-        programs: false,
         spaces: 2,
     })
 }
 
-/// A services-layer profile's session: owner storage and `/system`.
+/// A services-layer profile's session: owner storage and two spaces.
 const OWNED: Session = Session {
     owner: true,
-    system: true,
-    programs: false,
     spaces: 2,
 };
 
@@ -119,20 +115,14 @@ fn granted<'a>(
     grant(entry(asks, tmp, NONE), paths, Grants::Named, launcher).map(|composed| composed.grant)
 }
 
-// Defect caught: a session view listing `/files` with no owner storage, or
-// `/programs` without its flag, so a ceiling or a grant could name an entry
-// the session does not have.
+// Defect caught: a session view listing `/files` with no owner storage, so a
+// ceiling or a grant could name an entry the session does not have.
 #[test]
 fn the_session_view_holds_what_the_session_has()
 {
     let none = Holdings::session(Session::default());
     assert_eq!(none.whole(), Some(Access::ReadWrite));
-    for entry in [
-        Entry::Files,
-        Entry::SettingsCommon,
-        Entry::System,
-        Entry::Programs,
-    ]
+    for entry in [Entry::Files, Entry::SettingsCommon]
     {
         assert_eq!(none.access(entry), None, "{entry:?}");
     }
@@ -142,8 +132,7 @@ fn the_session_view_holds_what_the_session_has()
     }
     let held = leader();
     assert_eq!(held.access(Entry::Files), Some(Access::ReadWrite));
-    assert_eq!(held.access(Entry::System), Some(Access::ReadWrite));
-    assert_eq!(held.access(Entry::Programs), None);
+    assert_eq!(held.access(Entry::SettingsCommon), Some(Access::ReadWrite));
 }
 
 // Defect caught: a path read by prefix or with a trailing slash, so a launch
@@ -304,7 +293,6 @@ fn namespace_read_holds_every_entry_read_only()
         .unwrap()
         .holdings;
     assert_eq!(rw.access(Entry::Runtime), Some(Access::ReadWrite));
-    assert_eq!(rw.access(Entry::Programs), None);
 }
 
 // Defect caught: a child wider than its caller: a caller holding an entry
@@ -726,7 +714,6 @@ fn a_path_beyond_the_ceiling_is_referred_at_the_narrower_access()
     let (_, read) = referred(&[Ask::NamespaceRead], [ROOT_PATH], &leader, &ceiling_temp).unwrap();
     assert_eq!(read.whole(), Some(Access::ReadOnly));
     assert_eq!(read.access(Entry::Files), Some(Access::ReadOnly));
-    assert_eq!(read.access(Entry::Programs), None);
     let caller = granted(
         &[Ask::NamespaceRead],
         Tmp::No,

@@ -1,6 +1,7 @@
 # stat
 
-Writes the kind and size of each operand. It installs at `/programs/stat`.
+Writes the kind and size of each operand. It is an executable of the base app `seraph.commands`,
+which a session finds as `/commands/stat`.
 
 ---
 

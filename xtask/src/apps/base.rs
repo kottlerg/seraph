@@ -7,7 +7,7 @@
 //! (docs/application-model.md § Today): the shell, `log`, `hello`, and the
 //! command batch `seraph.commands`, one entry per command. Each entry's
 //! executable is the body of the program the build installs under
-//! `programs/`, and its manifest asks the narrowest part of the session
+//! `programs/`, which the sign leaves unsigned, and its manifest asks the narrowest part of the session
 //! namespace its program reads (§ Asks and declarations there): a reader of
 //! the files its operands name asks `namespace:read`, a writer `namespace`,
 //! and a program that reads no file nothing. The image grants under
@@ -113,13 +113,13 @@ pub const BASE_APPS: [BaseApp; 4] = [
 
 /// The apps of [`BASE_APPS`] whose every program the sysroot at `sysroot`
 /// installs, each as the packer takes it: an entry per program, its
-/// executable `bin/<program>` the body of the installed, signed program,
+/// executable `bin/<program>` the body of the installed program, which the sign leaves unsigned,
 /// and its manifest. An app a build of some components alone does not
 /// install every program of is left out.
 ///
 /// # Errors
 ///
-/// When an installed program cannot be read or is no signed object.
+/// When an installed program cannot be read.
 pub fn specs(sysroot: &Path) -> Result<Vec<AppSpec>>
 {
     let mut specs = Vec::new();

@@ -1,6 +1,7 @@
 # ls
 
-Lists directories. It installs at `/programs/ls`.
+Lists directories. It is an executable of the base app `seraph.commands`, which a session finds as
+`/commands/ls`.
 
 ---
 

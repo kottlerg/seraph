@@ -6,8 +6,7 @@
 # root pin, which the view service refuses and logs: as a second root when the
 # pin is the machine test root's, which the session's tree trusts with the test
 # statement staged, and as untrusted otherwise.
-leader = program /system/tests/fixtures/programs/leader
+leader = app test.seraph.leader leader
 sets = /system/config/apps.set /system/tests/apps/fixtures.set /system/tests/apps/composition.set
 memory_max = 128M
 services_share = 8M
-view_system = yes

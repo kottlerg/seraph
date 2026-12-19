@@ -56,9 +56,10 @@ pub const READER_KEY: u64 = sessiond_table::SESSION_KEY_BIT | u32::MAX as u64;
 /// The reader's install path.
 const READER_PATH: &str = "/system/services/sessiond-reader";
 
-/// The crash fixture a services-layer read of `READ_FAULT` creates in the
-/// reader's place, and the mode in which it faults at once.
-const CRASH_FIXTURE: (&str, &[&str]) = ("/system/tests/fixtures/programs/crashme", &["vm"]);
+/// The service fixture a services-layer read of `READ_FAULT` creates in the
+/// reader's place, a service as the reader is, and the mode in which it
+/// faults at once.
+const CRASH_FIXTURE: (&str, &[&str]) = ("/system/tests/fixtures/service-modes", &["fault"]);
 
 /// The max of the reader's budget node in pages (docs/limits.md): its image,
 /// stacks and heap, the index and each file procmgr reads for it, and the

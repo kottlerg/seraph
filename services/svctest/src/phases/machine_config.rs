@@ -172,7 +172,7 @@ fn plain_read_logged(query: u64)
     for (profile, why) in [
         (
             CEILING_PROFILE,
-            "image policy admits no machine profile setting view_system",
+            "image policy admits no machine profile setting debug_opt_out",
         ),
         (IMAGE_NAMED_PROFILE, "another profile has its name"),
         (

@@ -2973,6 +2973,8 @@ fn handle_create(
     release_caps(caps.extra);
     checked.sched.budget.charge = caps.charge;
     checked.sched.on = create_on(sender);
+    checked.sched.sign_roles =
+        process_table::sign_policy::create_roles(checked.sched.sign_roles, checked.sched.on);
     checked.sched.trust_set = given;
 
     let request = CreateRequest {

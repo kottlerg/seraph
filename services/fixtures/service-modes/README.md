@@ -17,6 +17,7 @@ first argument.
 | [`crasher`](#crasher) | `crasher-boot.svc` | `service-modes crasher boot-fault` |
 | [`crasher`](#crasher) | `crasher-worker.svc` | `service-modes crasher worker-fault` |
 | [`crasher`](#crasher) | `crasher-once.svc` | `service-modes crasher worker-fault` |
+| [`fault`](#fault) | a service-role recipe whose process must die before it serves | `service-modes fault` |
 | [`memhog`](#memhog) | `memhog.svc` | `service-modes memhog` |
 | [`stopsrc`](#stopsrc) | `stopsrc.svc` | `service-modes stopsrc`; its job `/system/tests/fixtures/service-modes stopsrc job <pages>` |
 
@@ -111,6 +112,15 @@ bootstrap round.
 | [docs/testing.md](../../../docs/testing.md) | How harnesses and fixtures are staged and co-staged |
 | [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) | Process startup and `ProcessInfo` handover |
 | [Restart Protocol](../../svcmgr/docs/restart-protocol.md) | svcmgr restart policy |
+
+---
+
+## fault
+
+Test-tier fixture for a service that faults at once: it registers the log name `fault`, logs
+`faulting`, and writes to the null pointer, so the kernel ends its process with a fault before it
+asks for a bootstrap round or serves anything. It stands in for sessiond's configuration reader in
+svctest's `READ_FAULT` read. It takes no further argument. Source: `src/fault.rs`.
 
 ---
 

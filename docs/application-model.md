@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| Every program of a session an app (§ Principles) | #2151 |
 | Server sessions (§ Server preset) | #2157 |
 | Unsealed agents and the runner entry (§ Unsealed agents) | #2158 |
 | Consent on the attention screen (§ Grants) | #2166 (v0.3.0) |
@@ -59,18 +58,20 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 ## Today
 
-The system's own programs are ELF files installed under `/programs` and signed in the program role,
-and the image packs the base apps from them: `seraph.shell`, `seraph.log`, `seraph.hello` and
-`seraph.commands`, whose entries are the commands (`cat`, `ls` and the rest), each entry's
-executable the body of its program (xtask/src/apps/base.rs). The console and recovery profiles are
-led by the entry `shell` of `seraph.shell`, under the image set, and their image grants give each
-base entry the namespace ask it makes; the shell launches a bare name as `/commands/<name>` and an
-`/apps` path on a job it starts, refuses an entry that presents `display`, and lists the commands
-with their apps' identities ([programs/shell/README.md](../programs/shell/README.md)). A program
-spawned by path is created from its file through ruststd's `Command`, and procmgr verifies the file
-under the install path its creator names, in the roles its creator's policy admits ([Signing and
-Chain of Trust](signing.md) § Signature Policy in procmgr). A child
-receives the namespace its creator delivers ([Namespace Model](namespace-model.md) § Sandboxing).
+The system's own programs are ELF files the build installs under `sysroot/programs/`, unsigned, as
+the input of the pack, which no image holds. The image packs the base apps from them:
+`seraph.shell`, `seraph.log`, `seraph.hello` and `seraph.commands`, whose entries are the commands
+(`cat`, `ls` and the rest), each entry's executable the body of its program
+(xtask/src/apps/base.rs). The console and recovery profiles are led by the entry `shell` of
+`seraph.shell`, under the image set, and their image grants give each base entry the namespace ask
+it makes; the shell launches a bare name as `/commands/<name>` and an `/apps` path on a job it
+starts, refuses an entry that presents `display`, and lists the commands with their apps' identities
+([programs/shell/README.md](../programs/shell/README.md)). Every leader of a session is an app, and
+no process of a session is created from a program-role image. A program spawned by path outside a
+session is created from its file through ruststd's `Command`, and procmgr verifies the file under
+the install path its creator names, in the roles its creator's policy admits ([Signing and Chain of
+Trust](signing.md) § Signature Policy in procmgr). A child receives the namespace its creator
+delivers ([Namespace Model](namespace-model.md) § Sandboxing).
 `shared/objsig` parses and encodes the seal and the set and computes a file's hash tree ([Signing
 and Chain of Trust](signing.md) § Seals and Sets), and
 [`shared/app-manifest`](../shared/app-manifest/README.md) decodes a manifest and checks it against

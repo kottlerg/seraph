@@ -41,7 +41,7 @@ pub const IMAGE_SET: &str = "/system/config/apps.set";
 pub const SCOPES: [&str; 3] = ["system", "machine", "owner"];
 
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 19] = [
+pub const KEYS: [&str; 18] = [
     "leader",
     "preset",
     "start",
@@ -54,7 +54,6 @@ pub const KEYS: [&str; 19] = [
     "private_image",
     "debug_opt_out",
     "sets",
-    "view_system",
     crate::endpoints::ENDPOINTS_KEY,
     crate::endpoints::USES_KEY,
     "persist",
@@ -78,31 +77,24 @@ pub(crate) mod key
     pub const PRIVATE_IMAGE: usize = 9;
     pub const DEBUG_OPT_OUT: usize = 10;
     pub const SETS: usize = 11;
-    pub const VIEW_SYSTEM: usize = 12;
-    pub const ENDPOINTS: usize = 13;
-    pub const USES: usize = 14;
-    pub const PERSIST: usize = 15;
-    pub const SEEDS: usize = 16;
-    pub const ON_EXIT: usize = 17;
-    pub const TRUST: usize = 18;
+    pub const ENDPOINTS: usize = 12;
+    pub const USES: usize = 13;
+    pub const PERSIST: usize = 14;
+    pub const SEEDS: usize = 15;
+    pub const ON_EXIT: usize = 16;
+    pub const TRUST: usize = 17;
 }
 
-/// What a session of the profile runs as its leader.
+/// What a session of the profile runs as its leader, `app <identifier>
+/// <entry>`: the entry of the app the session's set names under the
+/// identifier, created through `CREATE_FROM_APP`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Leader<'a>
+pub struct Leader<'a>
 {
-    /// `program <path>`: the program at the absolute install path, created
-    /// as a program by path (until the base programs are apps, #2151).
-    Program(&'a str),
-    /// `app <identifier> <entry>`: the entry of the app the session's set
-    /// names under the identifier, created through `CREATE_FROM_APP`.
-    App
-    {
-        /// The app's identifier (`objsig::app::ident::is_identifier`).
-        identifier: &'a str,
-        /// The entry's name (`objsig::app::ident::is_entry_name`).
-        entry: &'a str,
-    },
+    /// The app's identifier (`objsig::app::ident::is_identifier`).
+    pub identifier: &'a str,
+    /// The entry's name (`objsig::app::ident::is_entry_name`).
+    pub entry: &'a str,
 }
 
 /// The profile's preset (docs/session-supervision.md § Sessions).
@@ -246,10 +238,6 @@ pub struct Profile<'a>
     /// sets, in the profile's order; empty when the key is absent, for the
     /// image set alone ([`Profile::sets`]).
     pub(crate) sets: &'a str,
-    /// `view_system`, default no: the session view holds a read-only
-    /// `/system` (the operator option, docs/filesystem-layout.md § Session
-    /// view).
-    pub view_system: bool,
     /// `endpoints`, the validated list; empty when the key is absent.
     pub(crate) endpoints: &'a str,
     /// `uses`, the validated list; empty when the key is absent.
@@ -356,8 +344,6 @@ pub struct Fields<'a>
     pub debug_opt_out: Option<bool>,
     /// `sets`, the validated list, or empty.
     pub sets: &'a str,
-    /// `view_system`.
-    pub view_system: bool,
     /// `endpoints`, the validated list, or empty.
     pub endpoints: &'a str,
     /// `uses`, the validated list, or empty.
@@ -428,25 +414,18 @@ pub fn leader(value: &str) -> Option<Leader<'_>>
     leader_of([words.next(), words.next(), words.next(), words.next()])
 }
 
-/// The leader the first four words of a value, `words`, name: `program
-/// <path>`, the path an absolute install path (`objsig::name_is_install_path`)
-/// of at most `procmgr_labels::CREATE_NAME_MAX` bytes, or `app <identifier>
+/// The leader the first four words of a value, `words`, name: `app <identifier>
 /// <entry>`, with no word after.
 #[must_use]
 pub fn leader_of(words: [Option<&str>; 4]) -> Option<Leader<'_>>
 {
     match words
     {
-        [Some("program"), Some(path), None, None] =>
-        {
-            let fits = path.len() <= ipc::procmgr_labels::CREATE_NAME_MAX;
-            (fits && objsig::name_is_install_path(path.as_bytes())).then_some(Leader::Program(path))
-        }
         [Some("app"), Some(identifier), Some(entry), None] =>
         {
             (objsig::app::ident::is_identifier(identifier.as_bytes())
                 && objsig::app::ident::is_entry_name(entry.as_bytes()))
-            .then_some(Leader::App { identifier, entry })
+            .then_some(Leader { identifier, entry })
         }
         _ => None,
     }
@@ -557,7 +536,6 @@ pub(crate) fn take<'a>(
         key::PRIVATE_IMAGE => fields.private_image = value::yes_no(bytes).ok_or(bad)?,
         key::DEBUG_OPT_OUT => fields.debug_opt_out = Some(value::yes_no(bytes).ok_or(bad)?),
         key::SETS => fields.sets = sets(value).ok_or(bad)?,
-        key::VIEW_SYSTEM => fields.view_system = value::yes_no(bytes).ok_or(bad)?,
         key::ENDPOINTS =>
         {
             crate::endpoints::check_endpoints(value, name)?;
@@ -716,8 +694,8 @@ fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
 /// [`ErrorKind::ServerNotAtBoot`] at the later of the `preset` and
 /// `start` lines; [`ErrorKind::RestartNotServer`] at the earlier restart
 /// field's line; [`ErrorKind::EndpointsNotServer`] at the later of the
-/// `preset` and `endpoints` lines; [`ErrorKind::EndpointsAppLeader`] at the
-/// latest of the `leader`, `endpoints` and `uses` lines;
+/// `preset` and `endpoints` lines; [`ErrorKind::LeaderGrantsPastMax`] at the
+/// later of the `endpoints` and `uses` lines;
 /// [`ErrorKind::ShareNotBelowMax`] at the later of the two memory lines.
 pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Error>
 {
@@ -743,13 +721,13 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         let later = line(key::PRESET).max(line(key::ENDPOINTS));
         return Err(at(later)(ErrorKind::EndpointsNotServer));
     }
-    if matches!(leader, Leader::App { .. })
-        && !(fields.endpoints.is_empty() && fields.uses.is_empty())
+    let grants = crate::endpoints::declared_entries(fields.endpoints)
+        .count()
+        .saturating_add(crate::endpoints::used_entries(fields.uses).count());
+    if grants > crate::endpoints::LEADER_GRANTS_MAX
     {
-        let later = line(key::LEADER)
-            .max(line(key::ENDPOINTS))
-            .max(line(key::USES));
-        return Err(at(later)(ErrorKind::EndpointsAppLeader));
+        let later = line(key::ENDPOINTS).max(line(key::USES));
+        return Err(at(later)(ErrorKind::LeaderGrantsPastMax));
     }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && share >= max
@@ -770,7 +748,6 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         private_image: fields.private_image,
         debug_opt_out: fields.debug_opt_out.unwrap_or(true),
         sets: fields.sets,
-        view_system: fields.view_system,
         endpoints: fields.endpoints,
         uses: fields.uses,
         persist: fields.persist,
@@ -802,7 +779,7 @@ mod tests
 {
     use super::*;
 
-    const CONSOLE: &str = "leader = program /bin/shell\n";
+    const CONSOLE: &str = "leader = app test.seraph.a main\n";
 
     fn decode_str<'a>(name: &'a str, text: &'a str) -> Result<Profile<'a>, Error>
     {
@@ -811,7 +788,12 @@ mod tests
 
     fn refusal(text: &str) -> (usize, ErrorKind)
     {
-        let error = decode_str("p", text).unwrap_err();
+        refusal_of("p", text)
+    }
+
+    fn refusal_of(name: &str, text: &str) -> (usize, ErrorKind)
+    {
+        let error = decode_str(name, text).unwrap_err();
         (error.line, error.kind)
     }
 
@@ -826,7 +808,10 @@ mod tests
             profile,
             Profile {
                 name: "console",
-                leader: Leader::Program("/bin/shell"),
+                leader: Leader {
+                    identifier: "test.seraph.a",
+                    entry: "main"
+                },
                 preset: Preset::Interactive,
                 start: Start::Open,
                 requires: "",
@@ -837,7 +822,6 @@ mod tests
                 private_image: false,
                 debug_opt_out: true,
                 sets: "",
-                view_system: false,
                 endpoints: "",
                 uses: "",
                 persist: Persist::Owner,
@@ -860,7 +844,7 @@ mod tests
     #[test]
     fn trust_names_the_scopes_a_session_accepts_system_always()
     {
-        let server = "leader = program /a\npreset = server\nstart = boot\n";
+        let server = "leader = app test.seraph.a main\npreset = server\nstart = boot\n";
         assert_eq!(decode_str("s", server).unwrap().trust, Trust::SERVER);
         for (list, machine, owner) in [
             ("system", false, false),
@@ -898,7 +882,7 @@ mod tests
     #[test]
     fn endpoints_are_a_servers_and_uses_any_profiles()
     {
-        let text = "leader = program /a\npreset = server\nstart = boot\n\
+        let text = "leader = app test.seraph.a main\npreset = server\nstart = boot\n\
                     endpoints = echo:0+1 log\nuses = db:sql:2\n";
         let profile = decode_str("srv", text).unwrap();
         let declared: Vec<_> = profile
@@ -908,41 +892,104 @@ mod tests
         assert_eq!(declared, [("echo", 3), ("log", 0)]);
         let used: Vec<_> = profile.uses().map(|u| (u.name, u.rights)).collect();
         assert_eq!(used, [("db:sql", 4)]);
-        let client = decode_str("c", "leader = program /a\nuses = srv:echo\n").unwrap();
+        let client = decode_str("c", "leader = app test.seraph.a main\nuses = srv:echo\n").unwrap();
         assert_eq!(
             client.uses().map(|u| u.profile).collect::<Vec<_>>(),
             ["srv"]
         );
         assert_eq!(
-            refusal("leader = program /a\nendpoints = echo\n"),
+            refusal("leader = app test.seraph.a main\nendpoints = echo\n"),
             (2, ErrorKind::EndpointsNotServer)
         );
         assert_eq!(
-            refusal("endpoints = echo\nleader = program /a\npreset = interactive\n"),
+            refusal("endpoints = echo\nleader = app test.seraph.a main\npreset = interactive\n"),
             (3, ErrorKind::EndpointsNotServer)
         );
         assert_eq!(
-            refusal("leader = program /a\nuses = p:echo\n"),
+            refusal("leader = app test.seraph.a main\nuses = p:echo\n"),
             (2, ErrorKind::SelfUses)
         );
         assert_eq!(
-            refusal("uses = srv:echo\nleader = app test.seraph.a main\nsets = /x.set\n"),
-            (2, ErrorKind::EndpointsAppLeader)
-        );
-        assert_eq!(
-            refusal(
-                "leader = app test.seraph.a main\npreset = server\nstart = boot\nendpoints = echo\n"
-            ),
-            (4, ErrorKind::EndpointsAppLeader)
-        );
-        assert_eq!(
-            refusal("leader = program /a\nuses = b:x a:x\n"),
+            refusal("leader = app test.seraph.a main\nuses = b:x a:x\n"),
             (2, ErrorKind::Order)
         );
         assert_eq!(
-            refusal("leader = program /a\nuses = a:x\nuses = b:x\n"),
+            refusal("leader = app test.seraph.a main\nuses = a:x\nuses = b:x\n"),
             (3, ErrorKind::Repeated)
         );
+    }
+
+    // Defect caught: an app leader's profile refused for the endpoints it
+    // serves or uses, so an app cannot be a server or a client.
+    #[test]
+    fn an_app_leader_serves_and_uses_endpoints()
+    {
+        let text = "leader = app test.seraph.a main\npreset = server\nstart = boot\n\
+                    endpoints = echo log\nuses = db:sql\n";
+        let profile = decode_str("srv", text).unwrap();
+        assert_eq!(
+            (profile.endpoints().count(), profile.uses().count()),
+            (2, 1)
+        );
+        let client = decode_str("c", "leader = app test.seraph.a main\nuses = srv:echo\n").unwrap();
+        assert_eq!(client.uses().count(), 1);
+    }
+
+    /// The `endpoints` line serving `endpoints` endpoints and the `uses` line
+    /// using `uses` endpoints, each at most 8 names in ascending order.
+    fn grants_lines(endpoints: usize, uses: usize) -> (String, String)
+    {
+        let names = "abcdefgh";
+        let endpoints_line = format!(
+            "endpoints = {}\n",
+            (0..endpoints)
+                .map(|i| names[i..=i].to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let uses_line = format!(
+            "uses = {}\n",
+            (0..uses)
+                .map(|i| format!("q:{}", &names[i..=i]))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        (endpoints_line, uses_line)
+    }
+
+    /// The profile of an app leader that serves and uses the given lines, the
+    /// later of which is line 5.
+    fn grants_text(first: &str, second: &str) -> String
+    {
+        format!("leader = app test.seraph.a main\npreset = server\nstart = boot\n{first}{second}")
+    }
+
+    // Defect caught: the granted-table bound counted against one list alone,
+    // off by one, or the refusal placed at the earlier of the two lines.
+    #[test]
+    fn endpoints_and_uses_together_fit_the_leaders_granted_table()
+    {
+        assert_eq!(crate::endpoints::LEADER_GRANTS_MAX, 12);
+        for (endpoints, uses) in [(8, 4), (4, 8), (6, 6), (8, 1), (1, 8)]
+        {
+            let (e, u) = grants_lines(endpoints, uses);
+            for text in [grants_text(&e, &u), grants_text(&u, &e)]
+            {
+                assert!(decode_str("srv", &text).is_ok(), "{text}");
+            }
+        }
+        for (endpoints, uses) in [(8, 5), (5, 8), (8, 8)]
+        {
+            let (e, u) = grants_lines(endpoints, uses);
+            for text in [grants_text(&e, &u), grants_text(&u, &e)]
+            {
+                assert_eq!(
+                    refusal_of("srv", &text),
+                    (5, ErrorKind::LeaderGrantsPastMax),
+                    "{text}"
+                );
+            }
+        }
     }
 
     // Defect caught: a set list the view service's INIT cannot carry taken
@@ -965,12 +1012,12 @@ mod tests
             five,
         ]
         {
-            let text = format!("leader = program /a\nsets = {value}\n");
+            let text = format!("leader = app test.seraph.a main\nsets = {value}\n");
             assert_eq!(refusal(&text), (2, ErrorKind::Value("sets")), "{value:?}");
         }
         let four = decode_str(
             "p",
-            "leader = program /a\nsets = /a.set /b.set /c.set /d.set\n",
+            "leader = app test.seraph.a main\nsets = /a.set /b.set /c.set /d.set\n",
         )
         .unwrap();
         assert_eq!(four.sets().count(), ipc::viewd_labels::SETS_MAX);
@@ -993,19 +1040,17 @@ mod tests
                     private_image = yes\n\
                     debug_opt_out = no\n\
                     sets = /system/tests/b.set /system/config/apps.set\n\
-                    view_system = yes\n\
                     persist = none\n";
         let profile = decode_str("server", text).unwrap();
         assert!(!profile.debug_opt_out);
         assert_eq!(profile.persist, Persist::None);
-        assert!(profile.view_system);
         assert_eq!(
             profile.sets().collect::<Vec<_>>(),
             ["/system/tests/b.set", IMAGE_SET]
         );
         assert_eq!(
             profile.leader,
-            Leader::App {
+            Leader {
                 identifier: "org.seraph.leader",
                 entry: "main"
             }
@@ -1035,7 +1080,7 @@ mod tests
     {
         let profile = decode_str(
             "usertest",
-            "leader = program /system/tests/usertest
+            "leader = app test.seraph.a main
              seeds = logd.control logd.query pwrmgr.deny
              on_exit = shutdown
 ",
@@ -1046,7 +1091,7 @@ mod tests
         assert_eq!(
             decode_str(
                 "p",
-                "leader = program /a
+                "leader = app test.seraph.a main
 on_exit = end
 "
             )
@@ -1069,7 +1114,7 @@ on_exit = end
         {
             assert_eq!(
                 refusal(&format!(
-                    "leader = program /a
+                    "leader = app test.seraph.a main
 seeds = {value}
 "
                 )),
@@ -1079,7 +1124,7 @@ seeds = {value}
         }
         assert_eq!(
             refusal(
-                "leader = program /a
+                "leader = app test.seraph.a main
 on_exit = power-off
 "
             ),
@@ -1106,7 +1151,7 @@ leader = app org.seraph.leader main
     {
         let shutdown = decode_str(
             "t",
-            "leader = program /a
+            "leader = app test.seraph.a main
 on_exit = shutdown
 ",
         )
@@ -1116,7 +1161,7 @@ on_exit = shutdown
         assert!(!shutdown.lacks_test_seeds(0b0001));
         let seeded = decode_str(
             "t",
-            "leader = program /a
+            "leader = app test.seraph.a main
 seeds = logd.query pwrmgr.deny
 ",
         )
@@ -1128,25 +1173,25 @@ seeds = logd.query pwrmgr.deny
         assert!(!plain.lacks_test_seeds(0));
     }
 
-    // Defect caught: a leader of neither form, or one with a relative or
-    // non-canonical path, an identifier of one component or a trailing word,
-    // taken, so sessiond creates what the signer did not name.
+    // Defect caught: a leader of no form but an app's, a program path taken as
+    // a leader, an identifier of one component or a trailing word taken, so
+    // sessiond creates what the signer did not name.
     #[test]
-    fn a_leader_is_a_program_path_or_an_app_entry()
+    fn a_leader_is_an_app_entry()
     {
-        assert_eq!(leader("program   /a/b"), Some(Leader::Program("/a/b")));
-        let longest = format!("program /{}", "a".repeat(255));
-        assert!(leader(&longest).is_some());
-        let too_long = format!("program /{}", "a".repeat(256));
+        assert_eq!(
+            leader("app   org.seraph.shell   main"),
+            Some(Leader {
+                identifier: "org.seraph.shell",
+                entry: "main"
+            })
+        );
         for bad in [
             "",
             "program",
-            "program a/b",
-            "program /a//b",
-            "program /a/../b",
-            "program /a/",
-            "program /a /b",
-            too_long.as_str(),
+            "program /a",
+            "program /a/b",
+            "program   /a /b",
             "app shell main",
             "app org.seraph.shell",
             "app org.seraph.shell Main",
@@ -1164,65 +1209,69 @@ seeds = logd.query pwrmgr.deny
     fn a_line_at_fault_refuses_the_profile_with_its_line()
     {
         let cases: [(&str, usize, ErrorKind); 14] = [
-            ("leader = program /a\nmode = x\n", 2, ErrorKind::UnknownKey),
             (
-                "leader = program /a\nLeader = program /b\n",
+                "leader = app test.seraph.a main\nmode = x\n",
                 2,
                 ErrorKind::UnknownKey,
             ),
             (
-                "leader = program /a\nleader = program /b\n",
+                "leader = app test.seraph.a main\nLeader = program /b\n",
+                2,
+                ErrorKind::UnknownKey,
+            ),
+            (
+                "leader = app test.seraph.a main\nleader = app test.seraph.a main\n",
                 2,
                 ErrorKind::Repeated,
             ),
             (
-                "leader = program /a\nno separator\n",
+                "leader = app test.seraph.a main\nno separator\n",
                 2,
                 ErrorKind::NoSeparator,
             ),
             ("leader = program a\n", 1, ErrorKind::Value("leader")),
             (
-                "# c\nleader = program /a\npreset = desktop\n",
+                "# c\nleader = app test.seraph.a main\npreset = desktop\n",
                 3,
                 ErrorKind::Value("preset"),
             ),
             (
-                "leader = program /a\nstart = later\n",
+                "leader = app test.seraph.a main\nstart = later\n",
                 2,
                 ErrorKind::Value("start"),
             ),
             (
-                "leader = program /a\npersist = disk\n",
+                "leader = app test.seraph.a main\npersist = disk\n",
                 2,
                 ErrorKind::Value("persist"),
             ),
             (
-                "leader = program /a\nmemory_max = 0M\n",
+                "leader = app test.seraph.a main\nmemory_max = 0M\n",
                 2,
                 ErrorKind::Value("memory_max"),
             ),
             (
-                "leader = program /a\nservices_share = 1K\n",
+                "leader = app test.seraph.a main\nservices_share = 1K\n",
                 2,
                 ErrorKind::Value("services_share"),
             ),
             (
-                "leader = program /a\nhangup_grace = 2\n",
+                "leader = app test.seraph.a main\nhangup_grace = 2\n",
                 2,
                 ErrorKind::Value("hangup_grace"),
             ),
             (
-                "leader = program /a\ndebug_opt_out = off\n",
+                "leader = app test.seraph.a main\ndebug_opt_out = off\n",
                 2,
                 ErrorKind::Value("debug_opt_out"),
             ),
             (
-                "leader = program /a\nprivate_image = on\n",
+                "leader = app test.seraph.a main\nprivate_image = on\n",
                 2,
                 ErrorKind::Value("private_image"),
             ),
             (
-                "leader = program /a\nrequires = \n",
+                "leader = app test.seraph.a main\nrequires = \n",
                 2,
                 ErrorKind::Value("requires"),
             ),
@@ -1232,8 +1281,12 @@ seeds = logd.query pwrmgr.deny
             assert_eq!(refusal(text), (line, kind), "{text:?}");
         }
         assert_eq!(
-            refusal("leader = program /a\nview_system = on\n"),
-            (2, ErrorKind::Value("view_system"))
+            refusal("leader = app test.seraph.a main\nview_system = on\n"),
+            (2, ErrorKind::UnknownKey)
+        );
+        assert_eq!(
+            refusal("leader = program /a\n"),
+            (1, ErrorKind::Value("leader"))
         );
         assert_eq!(
             Error {
@@ -1251,7 +1304,7 @@ seeds = logd.query pwrmgr.deny
     fn owner_is_never_a_profile_field()
     {
         assert_eq!(
-            refusal("leader = program /a\nowner = 0123\n"),
+            refusal("leader = app test.seraph.a main\nowner = 0123\n"),
             (2, ErrorKind::OwnerField)
         );
     }
@@ -1263,19 +1316,19 @@ seeds = logd.query pwrmgr.deny
     fn requires_is_ascending_and_never_names_the_profile()
     {
         assert_eq!(
-            refusal("leader = program /a\nrequires = b p\n"),
+            refusal("leader = app test.seraph.a main\nrequires = b p\n"),
             (2, ErrorKind::SelfRequires)
         );
         assert_eq!(
-            refusal("leader = program /a\nrequires = c b\n"),
+            refusal("leader = app test.seraph.a main\nrequires = c b\n"),
             (2, ErrorKind::Order)
         );
         assert_eq!(
-            refusal("leader = program /a\nrequires = b b\n"),
+            refusal("leader = app test.seraph.a main\nrequires = b b\n"),
             (2, ErrorKind::Order)
         );
         assert_eq!(
-            refusal("leader = program /a\nrequires = b B\n"),
+            refusal("leader = app test.seraph.a main\nrequires = b B\n"),
             (2, ErrorKind::Value("requires"))
         );
     }
@@ -1312,7 +1365,7 @@ seeds = logd.query pwrmgr.deny
     #[test]
     fn a_profile_restarts_only_with_both_its_limit_and_its_backoff()
     {
-        let server = "leader = program /a\npreset = server\nstart = boot\n";
+        let server = "leader = app test.seraph.a main\npreset = server\nstart = boot\n";
         let with = |rest: &str| format!("{server}{rest}");
         assert_eq!(
             refusal(&with("restart_limit = 1\n")),
@@ -1356,19 +1409,21 @@ seeds = logd.query pwrmgr.deny
     fn a_server_starts_at_boot_and_only_a_server_restarts()
     {
         assert_eq!(
-            refusal("leader = program /a\npreset = server\n"),
+            refusal("leader = app test.seraph.a main\npreset = server\n"),
             (2, ErrorKind::ServerNotAtBoot)
         );
         assert_eq!(
-            refusal("leader = program /a\nstart = open\npreset = server\n"),
+            refusal("leader = app test.seraph.a main\nstart = open\npreset = server\n"),
             (3, ErrorKind::ServerNotAtBoot)
         );
         assert_eq!(
-            refusal("leader = program /a\nstart = boot\nrestart_backoff = 1s\nrestart_limit = 1\n"),
+            refusal(
+                "leader = app test.seraph.a main\nstart = boot\nrestart_backoff = 1s\nrestart_limit = 1\n"
+            ),
             (3, ErrorKind::RestartNotServer)
         );
         // An interactive profile sessiond starts at boot, as the test profile.
-        decode_str("test", "leader = program /a\nstart = boot\n").unwrap();
+        decode_str("test", "leader = app test.seraph.a main\nstart = boot\n").unwrap();
     }
 
     // Defect caught: a services share at or above a finite session max,
@@ -1377,16 +1432,16 @@ seeds = logd.query pwrmgr.deny
     fn services_share_lies_below_a_finite_memory_max()
     {
         assert_eq!(
-            refusal("leader = program /a\nmemory_max = 64M\nservices_share = 64M\n"),
+            refusal("leader = app test.seraph.a main\nmemory_max = 64M\nservices_share = 64M\n"),
             (3, ErrorKind::ShareNotBelowMax)
         );
         assert_eq!(
-            refusal("leader = program /a\nservices_share = 1G\nmemory_max = 512M\n"),
+            refusal("leader = app test.seraph.a main\nservices_share = 1G\nmemory_max = 512M\n"),
             (3, ErrorKind::ShareNotBelowMax)
         );
         let split = decode_str(
             "p",
-            "leader = program /a\nmemory_max = 64M\nservices_share = 63M\n",
+            "leader = app test.seraph.a main\nmemory_max = 64M\nservices_share = 63M\n",
         )
         .unwrap();
         assert_eq!(
@@ -1395,7 +1450,7 @@ seeds = logd.query pwrmgr.deny
         );
         let open = decode_str(
             "p",
-            "leader = program /a\nmemory_max = none\nservices_share = 1G\n",
+            "leader = app test.seraph.a main\nmemory_max = none\nservices_share = 1G\n",
         )
         .unwrap();
         assert_eq!(
@@ -1410,17 +1465,24 @@ seeds = logd.query pwrmgr.deny
     fn a_file_is_printable_ascii_within_one_verified_read()
     {
         assert_eq!(
-            refusal("leader = program /a\n# caf\u{e9}\n"),
+            refusal("leader = app test.seraph.a main\n# caf\u{e9}\n"),
             (2, ErrorKind::NotAscii)
         );
-        assert_eq!(refusal("leader = program /a\0\n"), (1, ErrorKind::NotAscii));
+        assert_eq!(
+            refusal("leader = app test.seraph.a main\0\n"),
+            (1, ErrorKind::NotAscii)
+        );
         let comment = "#".repeat(usize::try_from(crate::FILE_MAX).unwrap() - CONSOLE.len());
         decode_str("p", &format!("{CONSOLE}{comment}")).unwrap();
         assert_eq!(
             refusal(&format!("{CONSOLE}{comment}#")),
             (0, ErrorKind::TooLong)
         );
-        decode_str("p", "leader = program /a\r\n\tprivate_image = yes\r\n").unwrap();
+        decode_str(
+            "p",
+            "leader = app test.seraph.a main\r\n\tprivate_image = yes\r\n",
+        )
+        .unwrap();
     }
 }
 
@@ -1451,17 +1513,14 @@ mod proofs
     /// `objsig::app::ident::is_identifier`, `is_entry_name`) are the
     /// `objsig` crate's and are reached here on both outcomes; this proves
     /// the structure of the words around them. The bound covers the longest
-    /// word, `program`. Each case is its own call on constant words, so the
+    /// word, `app`. Each case is its own call on constant words, so the
     /// solver reads each word's length and bytes as constants.
     #[kani::proof]
     #[kani::unwind(9)]
     fn leader_of_holds_on_every_word_form()
     {
         property::leader_of_holds([None, None, None, None]);
-        property::leader_of_holds([Some("program"), None, None, None]);
         property::leader_of_holds([Some("program"), Some("/a"), None, None]);
-        property::leader_of_holds([Some("program"), Some("a"), None, None]);
-        property::leader_of_holds([Some("program"), Some("/a"), Some("a"), None]);
         property::leader_of_holds([Some("app"), Some("a.b"), Some("a"), None]);
         property::leader_of_holds([Some("app"), Some("a"), Some("a"), None]);
         property::leader_of_holds([Some("app"), Some("a.b"), Some("A"), None]);
@@ -1480,7 +1539,7 @@ mod proofs
     /// them: its key lookup, its repeat check and its setting of one field.
     /// Each line is its own call on constant text, so the solver reads its
     /// lengths and bytes as constants; the bound of 20 covers the longest
-    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 19 keys.
+    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 18 keys.
     fn step_from_any_state(key: &str, value: &str)
     {
         let fields = Fields {
@@ -1500,7 +1559,7 @@ mod proofs
     #[kani::unwind(20)]
     fn profile_step_holds_on_a_leader()
     {
-        step_from_any_state("leader", "program /a");
+        step_from_any_state("leader", "app a.b a");
     }
 
     /// [`step_from_any_state`] on a leader refused.
@@ -1644,7 +1703,10 @@ mod proofs
     {
         let fields = Fields {
             lines: kani::any(),
-            leader: kani::any::<bool>().then_some(Leader::Program("/a")),
+            leader: kani::any::<bool>().then_some(Leader {
+                identifier: "a.b",
+                entry: "a",
+            }),
             preset: if kani::any()
             {
                 Preset::Server
@@ -1680,7 +1742,6 @@ mod proofs
             private_image: kani::any(),
             debug_opt_out: kani::any(),
             sets: "",
-            view_system: kani::any(),
             seeds: kani::any(),
             on_exit: if kani::any()
             {

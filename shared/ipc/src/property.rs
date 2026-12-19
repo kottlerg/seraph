@@ -2887,10 +2887,11 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 }
 
 /// The request gate's checks on `msg`, badged `badge`: each table of
-/// sessiond's, its service endpoint's, its stop endpoint's and its bootstrap
-/// endpoint's, vfsd's session-minter table, logd's session-minter table and
-/// its session-endpoint table, procmgr's app table and its handle table, an fs driver's per-session endpoint table, and the view
-/// service's table, decides it
+/// sessiond's, its service endpoint's, its stop endpoint's and its round
+/// endpoints', vfsd's session-minter table, logd's session-minter table and
+/// its session-endpoint table, procmgr's app table and its handle table, an
+/// fs driver's per-session endpoint table, and the view service's table,
+/// decides it
 /// as [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
 /// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
 /// two rights sets intersect as [`rights_intersect_holds`] says.
@@ -3538,8 +3539,7 @@ pub(crate) fn viewd_adopt_round_trip_holds(instance: &[u8])
     use crate::viewd_labels::{
         INSTANCE_MAX, SESSIOND_BADGE, TABLE, adopt_leader_message, decode_adopt,
     };
-    let query = (instance.len() % 2 == 0).then_some(2);
-    let Some(mut built) = adopt_leader_message(instance, 1, query)
+    let Some(mut built) = adopt_leader_message(instance, 1, 2)
     else
     {
         assert!(

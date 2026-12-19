@@ -12,8 +12,8 @@
 //! sessiond's svctest recipe is staged over the default one, and the services
 //! layer's image profiles, image grants and image policy, from
 //! `system/config/sessiond/tests/`, over the image's ([`stage_profiles`]): each of their sessions is led by
-//! the fixture `/system/tests/fixtures/programs/leader`, or by the test app
-//! whose executable is that fixture's. A pack of a sysroot
+//! the test app `test.seraph.leader` of the fixtures set
+//! (`/system/tests/apps/fixtures.set`). A pack of a sysroot
 //! so staged writes a services-layer image ([`services_layer`], `crate::layers::Image`), which
 //! holds no file of the programs layer, so the image runs no program.
 //!
@@ -885,7 +885,7 @@ mod tests
         fs::create_dir_all(&usertest).unwrap();
         fs::write(
             usertest.join(USERTEST_PROFILE),
-            "leader = program /system/tests/usertest\n",
+            "leader = app test.seraph.usertest usertest\nsets = /system/tests/apps/programs/usertest.set\n",
         )
         .unwrap();
         fs::write(usertest.join(USERTEST_GRANTS), "grant = a.b c files\n").unwrap();
@@ -932,7 +932,7 @@ mod tests
         fs::create_dir_all(&profiles).unwrap();
         fs::write(
             profiles.join("console.profile"),
-            "leader = program /programs/shell\n",
+            "leader = app seraph.shell shell\nsets = /system/config/apps.set\n",
         )
         .unwrap();
         fs::write(profiles.join("index"), "an earlier index").unwrap();
@@ -1082,7 +1082,7 @@ mod tests
             );
             fs::write(
                 root.join(ImageHarness::Usertest.staged().unwrap()),
-                "leader = program /system/tests/usertest\n",
+                "leader = app test.seraph.usertest usertest\nsets = /system/tests/apps/programs/usertest.set\n",
             )
             .unwrap();
             fs::write(
@@ -1194,7 +1194,9 @@ mod tests
         let root = sysroot("ubench-boot-sessions");
         let tests = root.join(TEST_SESSIOND_DIR);
         let profile = |start: &str| {
-            format!("leader = program /system/tests/fixtures/programs/leader\nstart = {start}\n")
+            format!(
+                "leader = app test.seraph.leader leader\nsets = /system/tests/apps/fixtures.set\nstart = {start}\n"
+            )
         };
         fs::write(tests.join("booted.profile"), profile("boot")).unwrap();
         fs::write(tests.join("booted.grants"), "grants").unwrap();
@@ -1281,7 +1283,7 @@ mod tests
         assert!(staged(&root, "timed.svc").is_some());
         assert_eq!(
             fs::read_to_string(root.join(ImageHarness::Usertest.staged().unwrap())).unwrap(),
-            "leader = program /system/tests/usertest\n"
+            "leader = app test.seraph.usertest usertest\nsets = /system/tests/apps/programs/usertest.set\n"
         );
         assert_eq!(
             fs::read_to_string(root.join(GRANTS_DIR).join(USERTEST_GRANTS)).unwrap(),
@@ -1804,7 +1806,6 @@ mod tests
         {
             assert!(machine.admits_profile_field(field), "{field}");
         }
-        assert!(!machine.admits_profile_field("view_system"));
         let (pins, count) = machine.pins();
         assert_eq!(count, 1);
         assert_eq!(pins[0], signer.root_pin().unwrap());
@@ -1857,9 +1858,8 @@ mod tests
         let _ = fs::remove_dir_all(&root);
     }
 
-    // Defect caught: a profile of the services layer led by a program, which
-    // its image does not hold, or by another binary than the leader fixture
-    // svctest drives or the test apps that run it (the fixtures set's leader app, the test
+    // Defect caught: a profile of the services layer led by another app than
+    // the test apps that run svctest (the fixtures set's leader app, the test
     // statement's machine app, and the hidden app's hidden entry, which leads the job-leader
     // session); a services layer with no image policy of its own; or
     // either sessiond recipe naming a leader in its argv again, so the two
@@ -1904,10 +1904,7 @@ mod tests
                 svctest_fixtures::apps::HIDDEN_ENTRY
             );
             assert!(
-                leaders == ["program /system/tests/fixtures/programs/leader"]
-                    || leaders == [app]
-                    || leaders == [machine]
-                    || leaders == [job_leader],
+                leaders == [app] || leaders == [machine] || leaders == [job_leader],
                 "{}: {leaders:?}",
                 path.display()
             );

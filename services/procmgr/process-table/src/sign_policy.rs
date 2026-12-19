@@ -159,6 +159,26 @@ pub const fn child_roles(creator: RoleSet, roles: RoleSet) -> RoleSet
     }
 }
 
+/// Every role a create on a session creator may load: [`LOADABLE`] without
+/// the program role.
+const SESSION_LOADABLE: RoleSet = RoleSet::of(&[Role::Service, Role::Driver, Role::App]);
+
+/// The set a create made on a badge of the kind `on` takes, by a creator
+/// whose set is `creator`: a create on a session creator (a tree creator's
+/// served as its session creator's) loads no program, so no session's leader,
+/// view service or configuration reader is a program, and no process of a
+/// session tree holds the program role; any other create keeps `creator`.
+/// Never wider than `creator`.
+#[must_use]
+pub const fn create_roles(creator: RoleSet, on: crate::CreateOn) -> RoleSet
+{
+    match on
+    {
+        crate::CreateOn::SessionCreator => creator.intersection(SESSION_LOADABLE),
+        crate::CreateOn::Other => creator,
+    }
+}
+
 /// The set of a child created from an app (`CREATE_FROM_APP`), by a creator
 /// whose set is `creator`: `creator` narrowed to the app role, so an app's
 /// process creates from apps and reads their files, as its launcher does,
@@ -512,5 +532,28 @@ mod tests
             app_child_roles(RoleSet::of(&[Role::Program])),
             RoleSet::of(&[])
         );
+    }
+
+    // Defect caught: a create on a session creator (or a tree creator served
+    // as one) loading a program, so a session process holds the program role
+    // and starts programs, or a create elsewhere narrowed.
+    #[test]
+    fn a_session_create_loads_no_program()
+    {
+        let session = create_roles(LOADABLE, crate::CreateOn::SessionCreator);
+        assert!(!session.contains(Role::Program));
+        assert_eq!(
+            session,
+            RoleSet::of(&[Role::Service, Role::Driver, Role::App])
+        );
+        assert!(!image_roles(session).contains(Role::Program));
+        assert_eq!(
+            create_roles(
+                RoleSet::of(&[Role::Program]),
+                crate::CreateOn::SessionCreator
+            ),
+            RoleSet::of(&[])
+        );
+        assert_eq!(create_roles(LOADABLE, crate::CreateOn::Other), LOADABLE);
     }
 }

@@ -37,7 +37,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| `/programs` removed (§ Today, § Session view) | #2151 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
 | Accounts as owners (§ Owners) | #2170 (v0.5.0) |
 | An owner's `trust/`, store and set (§ Owners) | #2172 (v0.5.0) |
@@ -50,35 +49,31 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 ## Today
 
-The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services`
-(with `drivers/` and `fs/`), `apps` (the image store, the base apps the image packs from its
-programs), `config` (with the image set, `apps.set`, of the base apps) and `tests`, `/programs`,
-and `/data/machine`, as the image
-stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
-`/esp` and the boot disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and
+The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services` (with
+`drivers/` and `fs/`), `apps` (the image store, the base apps the image packs from its programs),
+`config` (with the image set, `apps.set`, of the base apps) and `tests`, and `/data/machine`, as the
+image stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP
+at `/esp` and the boot disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and
 `/data/owners` is an empty directory, never the root filesystem's, when the partition is absent
-([Storage](storage.md) § GPT Role-GUID Discovery). Logs are written under `/data/machine/log`,
-cores under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state
-in `/data/machine/state/<service>/`. A provisioning statement, where a machine has one, lies in
+([Storage](storage.md) § GPT Role-GUID Discovery). Logs are written under `/data/machine/log`, cores
+under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state in
+`/data/machine/state/<service>/`. A provisioning statement, where a machine has one, lies in
 `/data/machine/config/`, and the machine store its machine set names in `/data/machine/apps/`; an
 image that holds the test features carries the test statement there, with the machine set signed as
 an image set at `/data/machine/apps.set`, which a services-layer profile names (§ The machine's
-tree). A session's leader's root is its session view (§ Session view),
-which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, `/temp`,
-`/runtime`, `/volumes`, which holds the roots placed in the session, and the leader's `/scratch`, a
-read-only `/programs` while the leader is a program,
-and a read-only `/system` for a profile that sets `view_system`
-([Session Supervision](session-supervision.md) § Today); an app leader's holds its own `/self`,
-and its container and groups as its entry declares. `/temp`, `/runtime` and `/scratch` are
-trees in the view service's memory, charged to the session's nodes, as is the owner storage of a
-profile with `persist = none` (§ Owners;
-[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). `/apps/<identifier>` is the app's
-tree, the files its seal lists and the seal's own, which the view service serves read-only from the
-app's store directory, every byte a reader reads checked against the seal first, but for a seal
-object's trailer ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). sessiond derives
-each image profile's owner and reads the owner registry at start, which no owner is recorded in yet.
-vfsd makes each such owner's directory, with `files/` and `settings/`, on the owner's first session,
-and sessiond holds its root and gives a copy to the session's view service, never to the leader (§
+tree). A session's leader's root is its session view (§ Session view), which its view service
+composes: `/apps`, `/commands`, `/files` and `/settings`, `/temp`, `/runtime`, `/volumes`, which
+holds the roots placed in the session, and the leader's `/scratch`, its own `/self`, and its
+container and groups as its entry declares. `/temp`, `/runtime` and `/scratch` are trees in the view
+service's memory, charged to the session's nodes, as is the owner storage of a profile with
+`persist = none` (§ Owners; [services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)).
+`/apps/<identifier>` is the app's tree, the files its seal lists and the seal's own, which the view
+service serves read-only from the app's store directory, every byte a reader reads checked against
+the seal first, but for a seal object's trailer
+([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). sessiond derives each image
+profile's owner and reads the owner registry at start, which no owner is recorded in yet. vfsd makes
+each such owner's directory, with `files/` and `settings/`, on the owner's first session, and
+sessiond holds its root and gives a copy to the session's view service, never to the leader (§
 Owners). A launch view (§ Launch view) is composed for each child a leader's jobs launch, with
 `/apps`, the entries granted, `/self`, the app's own settings, container and groups as its entry
 declares, the `/apps` trees its launcher passes, the working directory the launch names, `/tmp` as
@@ -86,10 +81,6 @@ declares, the `/apps` trees its launcher passes, the working directory the launc
 the test sets of a services-layer or test image ([Testing](testing.md) § Sysroot layout). ruststd
 sets the compatibility variables in a process that runs in a job's view, one whose granted table
 names `viewd.job`, and not in an app leader (§ Compatibility mapping).
-
-| Today | Moves to | Issue |
-|---|---|---|
-| `/programs` | the base programs as apps, found through `/commands` | #2151 |
 
 ---
 
@@ -238,9 +229,6 @@ is absent from it: not listed, and a lookup of it answers not found
   root from a medium's location or a statement line's path, never from an on-disk label. The root
   is placed by `ADD_VOLUME` on a volume placer the leader mints, and held for the session's life
   ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes).
-- **The operator option.** A profile may add a read-only view of `/system`; the services layer's
-  profiles add it. Until the base programs are apps (#2151), a profile whose
-  leader is not an app also adds a read-only view of `/programs`, and both views end then.
 
 ---
 

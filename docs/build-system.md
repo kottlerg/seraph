@@ -526,11 +526,11 @@ sysroot/
                           # bundle's `init` entry; ktest is monolithic
                           # so its bundle holds no module but the
                           # boot-time policy every bundle carries.
-  programs/               # Userspace programs sourced from programs/
+  programs/               # The base programs sourced from programs/
                           # in the repo tree (the InstallDest::Programs
                           # entries in xtask/src/commands/build.rs
-                          # SPECS). Loaded by procmgr from the root
-                          # partition via VFS at runtime.
+                          # SPECS), unsigned: the input of the pack of
+                          # the base apps, which no image holds.
   data/
     machine/              # The machine's state, on the root partition:
       crash/              # Created empty: the directory crashd writes
@@ -602,19 +602,19 @@ The `esp/` and root-partition trees are populated from two sources:
   the build keeps by name, are left untouched (see
   [`rootfs/README.md`](../rootfs/README.md)).
 
-Each packing of a disk image signs the kernel, the ELF images under `system/services/`, `programs/`
-and `system/tests/` outside an app store and every other file a bundle list names in place, before
-it composes the ESP, so each ends in a signature trailer ([signing.md § Signed Object
+Each packing of a disk image signs the kernel, the ELF images under `system/services/` and
+`system/tests/` outside an app store and every other file a bundle list names in place, before it
+composes the ESP, so each ends in a signature trailer ([signing.md § Signed Object
 Format](signing.md#signed-object-format)); the bootloader verifies the kernel and each bundle entry,
 and procmgr every image it creates, and each loads only the body the verifier returns. In
 `bootstrap.bundle` every entry is its body plus a trailer, the data files included ([xtask/README.md
 § Signing](../xtask/README.md#signing)). The pack then writes the image store, `system/apps/`, and
-the image set, `system/config/apps.set`, and in a services-layer image or a test image the test
-sets and their stores under `system/tests/apps/`, signing each app's seal in the app role and each
-set in the configuration role ([xtask/README.md § Apps and sets](../xtask/README.md#apps-and-sets);
+the image set, `system/config/apps.set`, and in a services-layer image or a test image the test sets
+and their stores under `system/tests/apps/`, signing each app's seal in the app role and each set in
+the configuration role ([xtask/README.md § Apps and sets](../xtask/README.md#apps-and-sets);
 [signing.md § Seals and Sets](signing.md#seals-and-sets)); `cargo xtask hash-tree <file>` prints the
-values the packer writes in a file's line ([xtask/README.md § `cargo xtask
-hash-tree`](../xtask/README.md#cargo-xtask-hash-tree)).
+values the packer writes in a file's line ([xtask/README.md §
+`cargo xtask hash-tree`](../xtask/README.md#cargo-xtask-hash-tree)).
 
 The disk image is assembled by xtask after the sysroot is populated. Cargo's
 own `target/` directory contains intermediate compilation artifacts and is

@@ -458,8 +458,11 @@ session namespace holds and where each lies in storage are
   ends.
 - **A launch view.** For each child launched from an app, the view service composes the child's
   view and installs it through the view installer it adopted from sessiond (`INSTALL_VIEW`): the
-  root, the app's own tree in the `bundle` slot, the working directory the launch names, and its job
-  badge by name (`viewd.job`); the other granted capabilities are design intent, not yet
+  root, the app's own tree in the `bundle` slot, the working directory the launch names, its job
+  badge by name (`viewd.job`), and by name a copy of each named capability its entry asks for that
+  the launch's rules grant and the session's view holds
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#named-capabilities) § Named
+  capabilities); what the `pty` and `designated` asks would grant is design intent, not yet
   implemented.
   procmgr refuses to start such a child before the view is committed, and refuses an install outside
   the installer's tree or after the start. The child's parent never holds what the child was

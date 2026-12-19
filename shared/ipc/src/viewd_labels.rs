@@ -358,6 +358,24 @@ pub const ADD_VOLUME: u64 = 10;
 /// `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `INHERIT_VIEW`.
 pub const INHERIT_VIEW: u64 = 11;
+/// Hand the view named capabilities, before [`INIT`], from sessiond's SEND
+/// ([`SESSIOND`]): a launch grants each to a child whose entry asks for it
+/// under an ask the launch's rules grant
+/// (`services/viewd/docs/launch.md` § Named capabilities).
+///
+/// Request: 1 to `MSG_CAP_SLOTS_MAX` caps, each named, in order, by the
+/// request's words, as `crate::bootstrap::pack_named` packs a named round
+/// ([`decode_named_caps`]). Reply `SUCCESS` with no word and no cap: the
+/// view holds each cap under its name for the session's life. It may be sent
+/// more than once before `INIT`. `INVALID_ARGUMENT` for a request
+/// [`decode_named_caps`] refuses, a name not of a named capability's form
+/// (`app_manifest::is_capability`), or a name an earlier `NAMED_CAPS`
+/// carried; `LIMIT` past `process_abi::GRANTED_MAX` names in all, a child's
+/// granted table's entries; `ALREADY_INIT` after [`INIT`]; and
+/// `OUT_OF_MEMORY`. A refused request adds none of its names. The view
+/// service keeps the caps on `SUCCESS` and deletes them on every other path.
+/// Specified in `services/viewd/docs/ipc-interface.md` § `NAMED_CAPS`.
+pub const NAMED_CAPS: u64 = 12;
 
 /// [`REFERRALS`] verb: read the first pending referral after a ticket.
 pub const REFERRAL_NEXT: u64 = 0;
@@ -642,6 +660,8 @@ pub enum ViewOp
     ResolveInJob,
     /// [`RESOLVE_APP`] on a job badge, in the view it names.
     ResolveAppInJob,
+    /// [`NAMED_CAPS`].
+    NamedCaps,
 }
 
 impl ViewOp
@@ -666,7 +686,8 @@ impl ViewOp
             | Self::AdoptLeader
             | Self::Referrals
             | Self::VolumePlacer
-            | Self::AddVolume => matches!(endpoint, Endpoint::Request),
+            | Self::AddVolume
+            | Self::NamedCaps => matches!(endpoint, Endpoint::Request),
             Self::LaunchView
             | Self::Ticket
             | Self::InheritView
@@ -703,7 +724,7 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 /// [`RESOLVE_COMMAND`] and [`RESOLVE_APP`] have a row for each of two
 /// kinds: the leader's resolver's, in the session view, and a job badge's,
 /// in the view the badge names.
-const ROWS: [Row<ViewOp>; 17] = [
+const ROWS: [Row<ViewOp>; 18] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -840,6 +861,15 @@ const ROWS: [Row<ViewOp>; 17] = [
         words: Count::between(4, RESOLVE_APP_MAX_WORDS as u8),
         caps: Count::exactly(0),
     },
+    Row {
+        op: ViewOp::NamedCaps,
+        opcode: NAMED_CAPS,
+        mask: WHOLE_LABEL,
+        kind: SESSIOND,
+        rights: Need::Nothing,
+        words: Count::between(2, crate::bootstrap::NAMED_ROUND_WORDS as u8),
+        caps: Count::between(1, crate::MSG_CAP_SLOTS_MAX as u8),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -847,7 +877,7 @@ const ROWS: [Row<ViewOp>; 17] = [
 pub const TABLE: Table<ViewOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label of [`TABLE`].
-pub const LABELS: [u64; 15] = [
+pub const LABELS: [u64; 16] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
@@ -863,6 +893,7 @@ pub const LABELS: [u64; 15] = [
     VOLUME_PLACER,
     ADD_VOLUME,
     INHERIT_VIEW,
+    NAMED_CAPS,
 ];
 
 const _: () = core::assert!(
@@ -1807,6 +1838,98 @@ pub fn add_volume_message(name: &[u8], root: u64) -> Option<IpcMessage>
     )
 }
 
+/// The named caps of a [`NAMED_CAPS`] request, each with its name, in the
+/// request's order, read as `crate::bootstrap::unpack_named` reads a named
+/// round of its caps.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for no cap or more than
+/// `MSG_CAP_SLOTS_MAX`, a cap of `0`, the handle the kernel delivers for a
+/// cap a revoke freed in transfer, which no builder writes, words
+/// `unpack_named` refuses, or a name an earlier cap of the request carries.
+/// Whether a name is of a named capability's form, and whether an earlier
+/// request carried it, is the view service's to check. The caller deletes the
+/// request's caps on a refusal.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the request's `BootstrapRound` copy (568 B) and the `NamedWindow` read from it \
+              (300 B), with their moves; on the view service's request thread's stack or a host \
+              test's"
+)]
+pub fn decode_named_caps(
+    admitted: &Admitted<'_, ViewOp>,
+) -> Result<crate::bootstrap::NamedWindow, u64>
+{
+    let invalid = viewd_errors::INVALID_ARGUMENT;
+    let caps = admitted.caps();
+    let words = admitted.words();
+    // A fixed walk of every slot a message holds, which a proof unrolls
+    // whatever the count.
+    if caps.is_empty()
+        || caps.len() > crate::MSG_CAP_SLOTS_MAX
+        || (0..crate::MSG_CAP_SLOTS_MAX).any(|i| caps.get(i) == Some(&0))
+    {
+        return Err(invalid);
+    }
+    let mut round = crate::bootstrap::BootstrapRound {
+        caps: [0; crate::MSG_CAP_SLOTS_MAX],
+        cap_count: caps.len(),
+        data: [0; MSG_DATA_WORDS_MAX],
+        data_words: words.len(),
+        done: true,
+    };
+    round
+        .caps
+        .get_mut(..caps.len())
+        .ok_or(invalid)?
+        .copy_from_slice(caps);
+    round
+        .data
+        .get_mut(..words.len())
+        .ok_or(invalid)?
+        .copy_from_slice(words);
+    let window = crate::bootstrap::unpack_named(&round).map_err(|_| invalid)?;
+    for later in 1..crate::MSG_CAP_SLOTS_MAX
+    {
+        for earlier in 0..later
+        {
+            if let (Some((name, _)), Some((other, _))) =
+                (window.entry(later), window.entry(earlier))
+                && name == other
+            {
+                return Err(invalid);
+            }
+        }
+    }
+    Ok(window)
+}
+
+/// The message of a [`NAMED_CAPS`] handing over `caps`, `names[i]` naming
+/// `caps[i]`: [`decode_named_caps`] reads it back as those pairs. `None`
+/// when `caps` is empty, or `crate::bootstrap::pack_named` packs no round of
+/// them.
+#[must_use]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the packed `NamedRound` and `pack_named`'s name buffer, the message builder, its \
+              copies and the built `msg` (an `IpcMessage`, 568 B each); on its caller's stack, \
+              a sessiond thread's or a host test's"
+)]
+pub fn named_caps_message(names: &[&[u8]], caps: &[u64]) -> Option<IpcMessage>
+{
+    if caps.is_empty()
+    {
+        return None;
+    }
+    let round = crate::bootstrap::pack_named(names, caps)?;
+    let mut msg = IpcMessage::builder(NAMED_CAPS)
+        .words(0, round.data())
+        .build();
+    msg.replace_caps(round.caps());
+    Some(msg)
+}
+
 /// A [`REFERRALS`] request, as [`decode_referrals`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReferralsRequest
@@ -2069,8 +2192,8 @@ mod proofs
     //! tables of its rows, whose gates search fewer rows, as
     //! `crate::property::viewd_requests_hold_on` states: the namespace and
     //! session rows, one table for each job row or pair of rows, and the
-    //! adopt and volume rows, each proof checking the reading of its own
-    //! table's requests alone.
+    //! adopt and volume rows, and the `NAMED_CAPS` row, each proof checking
+    //! the reading of its own table's requests alone.
 
     use super::{BadgeLayout, ROWS, Table, ViewOp};
     use crate::property;
@@ -2103,9 +2226,13 @@ mod proofs
     const INHERITS: Table<ViewOp, BadgeLayout> =
         Table::new(ROWS.split_at(INHERIT_ROW).1.split_at(1).0);
 
-    /// The job badge's resolve rows of [`super::TABLE`], its last two:
-    /// `RESOLVE_COMMAND` and `RESOLVE_APP`.
-    const JOB_RESOLVES: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(JOB_RESOLVE_ROWS).1);
+    /// The job badge's resolve rows of [`super::TABLE`]: `RESOLVE_COMMAND`
+    /// and `RESOLVE_APP`.
+    const JOB_RESOLVES: Table<ViewOp, BadgeLayout> =
+        Table::new(ROWS.split_at(JOB_RESOLVE_ROWS).1.split_at(2).0);
+
+    /// The `NAMED_CAPS` row of [`super::TABLE`], its last.
+    const NAMED: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(NAMED_ROW).1);
 
     /// The index of [`super::TABLE`]'s first job row.
     const JOB_ROWS: usize = 7;
@@ -2134,7 +2261,7 @@ mod proofs
     const _: () = assert!(ROWS[INHERIT_ROW].opcode == super::INHERIT_VIEW);
 
     /// The index of [`super::TABLE`]'s job badge `RESOLVE_COMMAND` row; its
-    /// `RESOLVE_APP` row follows it, the table's last.
+    /// `RESOLVE_APP` row follows it.
     const JOB_RESOLVE_ROWS: usize = INHERIT_ROW + 1;
     const _: () = assert!(
         ROWS[JOB_RESOLVE_ROWS].opcode == super::RESOLVE_COMMAND
@@ -2144,7 +2271,11 @@ mod proofs
         ROWS[JOB_RESOLVE_ROWS + 1].opcode == super::RESOLVE_APP
             && ROWS[JOB_RESOLVE_ROWS + 1].kind.code() == super::JOB.code()
     );
-    const _: () = assert!(ROWS.len() == JOB_RESOLVE_ROWS + 2);
+
+    /// The index of [`super::TABLE`]'s `NAMED_CAPS` row, its last.
+    const NAMED_ROW: usize = JOB_RESOLVE_ROWS + 2;
+    const _: () = assert!(ROWS[NAMED_ROW].opcode == super::NAMED_CAPS);
+    const _: () = assert!(ROWS.len() == NAMED_ROW + 1);
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by [`super::TABLE`]'s first check that fails, its badge
@@ -2152,7 +2283,7 @@ mod proofs
     /// its reply the refusal's (`property::request_gate_holds`). The longest
     /// loop is the byte compare of the admitted request's 6 data words with
     /// the message's, 48 bytes, so an unwind bound of 50 covers it and the
-    /// search of the 17 rows and the walks of the capabilities.
+    /// search of the 18 rows and the walks of the capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_request_is_decided_by_the_first_failing_check()
@@ -2334,6 +2465,21 @@ mod proofs
             kani::any(),
             property::VIEW_READS_JOB_RESOLVE,
         );
+    }
+
+    /// Any request of up to three words, on any label and badge, that
+    /// [`NAMED`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: three words reach the length word and
+    /// 16 bytes of names, so up to four caps each named, a name repeated, and
+    /// every refusal. The longest loop is the walk of the names' 16 bytes,
+    /// longer than the length word's 8 and the search of the one row, so an
+    /// unwind bound of 18 covers it.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn every_named_caps_request_is_read_in_place()
+    {
+        let msg = property::any_message::<3>();
+        property::viewd_requests_hold_on(&NAMED, &msg, kani::any(), property::VIEW_READS_NAMED);
     }
 
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it
@@ -2541,6 +2687,72 @@ mod tests
             });
             assert_eq!(read, Some(Ok(true)));
         }
+    }
+
+    /// `msg`'s `NAMED_CAPS` decode on sessiond's badge, when the gate admits
+    /// it: whether the names and caps read are `pairs`, in order.
+    fn decode_named(msg: &IpcMessage, pairs: &[(&[u8], u64)]) -> Option<Result<bool, u64>>
+    {
+        let msg = IpcMessage {
+            badge: SESSIOND_BADGE,
+            ..*msg
+        };
+        let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
+        Some(decode_named_caps(&admitted).map(|window| window.entries().eq(pairs.iter().copied())))
+    }
+
+    // Defect caught: a NAMED_CAPS whose decode loses a cap or a name, pairs a
+    // name with another cap, or is admitted from a sender other than sessiond.
+    #[test]
+    fn named_caps_read_back_as_built()
+    {
+        let names: [&[u8]; 4] = [b"pwrmgr.deny", b"logd.query", b"logd.control", b"a.b"];
+        let caps = [21, 22, 23, 24];
+        for count in 1..=names.len()
+        {
+            let msg = named_caps_message(&names[..count], &caps[..count]).unwrap();
+            assert_eq!(admit(&msg, SESSIOND_BADGE), Ok(ViewOp::NamedCaps));
+            assert_eq!(admit(&msg, RESOLVER_BADGE), Err(Refusal::WrongKind));
+            assert_eq!(admit(&msg, node_badge()), Err(Refusal::WrongKind));
+            let pairs: [(&[u8], u64); 4] = core::array::from_fn(|i| (names[i], caps[i]));
+            assert_eq!(decode_named(&msg, &pairs[..count]), Some(Ok(true)));
+        }
+        assert!(named_caps_message(&[], &[]).is_none());
+        assert!(named_caps_message(&[b"a.b"], &[0]).is_none());
+        assert!(named_caps_message(&[b"a b"], &[1]).is_none());
+        assert!(named_caps_message(&[b"a.b"], &[1, 2]).is_none());
+    }
+
+    // Defect caught: a NAMED_CAPS taken with no cap, a cap of 0, a name
+    // repeated within it, a name for a cap it does not carry, a cap it names
+    // nothing for, or a padding byte that is not zero.
+    #[test]
+    fn an_ill_formed_named_caps_is_refused()
+    {
+        let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
+        let no_cap = IpcMessage::builder(NAMED_CAPS).words(0, &[1, 0x61]).build();
+        assert_eq!(admit(&no_cap, SESSIOND_BADGE), Err(Refusal::CapCount));
+        let mut zero = named_caps_message(&[b"a.b"], &[7]).unwrap();
+        zero.replace_caps(&[0]);
+        assert_eq!(decode_named(&zero, &[]), invalid);
+        let twice = named_caps_message(&[b"a.b", b"a.b"], &[7, 8]).unwrap();
+        assert_eq!(decode_named(&twice, &[]), invalid);
+        let mut fewer = named_caps_message(&[b"a.b", b"c.d"], &[7, 8]).unwrap();
+        fewer.replace_caps(&[7]);
+        assert_eq!(decode_named(&fewer, &[]), invalid);
+        let mut more = named_caps_message(&[b"a.b"], &[7]).unwrap();
+        more.replace_caps(&[7, 8]);
+        assert_eq!(decode_named(&more, &[]), invalid);
+        let one = named_caps_message(&[b"a.b"], &[7]).unwrap();
+        let mut padded = one.words().to_vec();
+        if let Some(last) = padded.last_mut()
+        {
+            *last |= 1 << 56;
+        }
+        let mut padded = IpcMessage::builder(NAMED_CAPS).words(0, &padded).build();
+        padded.replace_caps(&[7]);
+        assert_eq!(decode_named(&padded, &[]), invalid);
+        assert_eq!(decode_named(&one, &[(b"a.b", 7)]), Some(Ok(true)));
     }
 
     /// An INIT of `words` carrying `caps`.

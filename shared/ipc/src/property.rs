@@ -2864,31 +2864,34 @@ pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
 
 /// The requests [`viewd_requests_hold_on`] reads back: `INIT`,
 /// `RESOLVE_COMMAND` and `RESOLVE_APP`.
-pub(crate) const VIEW_READS_SESSION: u8 = 1;
+pub(crate) const VIEW_READS_SESSION: u16 = 1;
 /// [`VIEW_READS_SESSION`] for `JOB_BADGE`.
-pub(crate) const VIEW_READS_JOB_BADGE: u8 = 2;
+pub(crate) const VIEW_READS_JOB_BADGE: u16 = 2;
 /// [`VIEW_READS_SESSION`] for `LAUNCH_VIEW`.
-pub(crate) const VIEW_READS_LAUNCH: u8 = 4;
+pub(crate) const VIEW_READS_LAUNCH: u16 = 4;
 /// [`VIEW_READS_SESSION`] for `ADOPT_LEADER`.
-pub(crate) const VIEW_READS_ADOPT: u8 = 8;
+pub(crate) const VIEW_READS_ADOPT: u16 = 8;
 /// [`VIEW_READS_SESSION`] for `REFERRALS` and `TICKET`.
-pub(crate) const VIEW_READS_REFERRALS: u8 = 16;
+pub(crate) const VIEW_READS_REFERRALS: u16 = 16;
 /// [`VIEW_READS_SESSION`] for `VOLUME_PLACER` and `ADD_VOLUME`.
-pub(crate) const VIEW_READS_VOLUMES: u8 = 32;
+pub(crate) const VIEW_READS_VOLUMES: u16 = 32;
 /// [`VIEW_READS_SESSION`] for `INHERIT_VIEW`.
-pub(crate) const VIEW_READS_INHERIT: u8 = 64;
+pub(crate) const VIEW_READS_INHERIT: u16 = 64;
 /// [`VIEW_READS_SESSION`] for `RESOLVE_COMMAND` and `RESOLVE_APP` on a job
 /// badge.
-pub(crate) const VIEW_READS_JOB_RESOLVE: u8 = 128;
+pub(crate) const VIEW_READS_JOB_RESOLVE: u16 = 128;
+/// [`VIEW_READS_SESSION`] for `NAMED_CAPS`.
+pub(crate) const VIEW_READS_NAMED: u16 = 256;
 /// Every request [`viewd_requests_hold_on`] can read back.
-pub(crate) const VIEW_READS_ALL: u8 = VIEW_READS_SESSION
+pub(crate) const VIEW_READS_ALL: u16 = VIEW_READS_SESSION
     | VIEW_READS_JOB_BADGE
     | VIEW_READS_LAUNCH
     | VIEW_READS_ADOPT
     | VIEW_READS_REFERRALS
     | VIEW_READS_VOLUMES
     | VIEW_READS_INHERIT
-    | VIEW_READS_JOB_RESOLVE;
+    | VIEW_READS_JOB_RESOLVE
+    | VIEW_READS_NAMED;
 
 /// [`viewd_requests_hold`] for the requests `table`, a table of rows of
 /// [`viewd_labels::TABLE`], admits. Two rows of one kind never match one
@@ -2905,13 +2908,13 @@ pub(crate) fn viewd_requests_hold_on(
     table: &Table<crate::viewd_labels::ViewOp, BadgeLayout>,
     msg: &IpcMessage,
     badge: u64,
-    reads: u8,
+    reads: u16,
 )
 {
     use crate::viewd_labels::{
         COMMAND_NAME_MAX, INSTANCE_MAX, Paths, VOLUME_NAME_MAX, ViewOp, decode_add_volume,
-        decode_adopt, decode_inherit, decode_init, decode_launch, decode_paths, decode_referrals,
-        decode_resolve, decode_resolve_app, decode_ticket,
+        decode_adopt, decode_inherit, decode_init, decode_launch, decode_named_caps, decode_paths,
+        decode_referrals, decode_resolve, decode_resolve_app, decode_ticket,
     };
     let sent = IpcMessage { badge, ..*msg };
     let placed_paths = |paths: &Paths<'_>, count: u64| view_paths_placed(&sent, paths, count);
@@ -2928,6 +2931,7 @@ pub(crate) fn viewd_requests_hold_on(
     let volumes = reads & VIEW_READS_VOLUMES != 0;
     let inherit = reads & VIEW_READS_INHERIT != 0;
     let job_resolve = reads & VIEW_READS_JOB_RESOLVE != 0;
+    let named = reads & VIEW_READS_NAMED != 0;
     let resolve_placed = |name: &[u8]| {
         view_block_at(&sent, 0, COMMAND_NAME_MAX)
             .is_some_and(|(block, next)| same(block, name) && next == sent.word_count())
@@ -2973,6 +2977,10 @@ pub(crate) fn viewd_requests_hold_on(
         {
             decode_inherit(&admitted).map(|cwd| view_inherit_placed(&sent, cwd))
         }
+        ViewOp::NamedCaps if named =>
+        {
+            decode_named_caps(&admitted).map(|window| view_named_placed(&sent, &window))
+        }
         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
         ViewOp::Init
         | ViewOp::Resolve
@@ -2986,7 +2994,8 @@ pub(crate) fn viewd_requests_hold_on(
         | ViewOp::AddVolume
         | ViewOp::InheritView
         | ViewOp::ResolveInJob
-        | ViewOp::ResolveAppInJob => Ok(false),
+        | ViewOp::ResolveAppInJob
+        | ViewOp::NamedCaps => Ok(false),
     };
     match read
     {
@@ -2996,6 +3005,44 @@ pub(crate) fn viewd_requests_hold_on(
             "a view-service request was refused with another code"
         ),
     }
+}
+
+/// Whether `window`, the named caps of a `NAMED_CAPS` the gate admitted, is
+/// `sent` read in place: one entry for each of its caps, in order, each the
+/// cap at its place, its name the bytes after the length word at the place
+/// the lengths before it end, of the length byte `data[0]` gives it, no two
+/// names alike, and the names' bytes ending in the last word.
+fn view_named_placed(sent: &IpcMessage, window: &crate::bootstrap::NamedWindow) -> bool
+{
+    let caps = sent.caps();
+    let lengths = sent.word(0).to_le_bytes();
+    if window.len() != caps.len()
+    {
+        return false;
+    }
+    let mut at = 0usize;
+    for i in 0..crate::MSG_CAP_SLOTS_MAX
+    {
+        let Some((name, cap)) = window.entry(i)
+        else
+        {
+            continue;
+        };
+        let placed = caps.get(i) == Some(&cap)
+            && lengths.get(i).map(|&len| usize::from(len)) == Some(name.len())
+            && name.iter().enumerate().all(|(k, &byte)| {
+                let j = at.saturating_add(k);
+                let word = sent.word(1usize.saturating_add(j / 8));
+                word.to_le_bytes().get(j % 8) == Some(&byte)
+            })
+            && (0..i).all(|earlier| window.entry(earlier).is_none_or(|(other, _)| other != name));
+        if !placed
+        {
+            return false;
+        }
+        at = at.saturating_add(name.len());
+    }
+    at.div_ceil(8).saturating_add(1) == sent.word_count()
 }
 
 /// Whether `request`, an `INIT` the gate admitted, is `sent` read in place:
@@ -7194,8 +7241,8 @@ mod tests
         use crate::viewd_labels::{
             InitAnswer, LEADER_RESOLVER_BADGE, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE,
             TABLE, VOLUME_PLACER_BADGE, ViewOp, decode_add_volume, decode_adopt, decode_inherit,
-            decode_init, decode_launch, decode_paths, decode_referrals, decode_resolve,
-            decode_resolve_app, decode_ticket,
+            decode_init, decode_launch, decode_named_caps, decode_paths, decode_referrals,
+            decode_resolve, decode_resolve_app, decode_ticket,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -7220,6 +7267,7 @@ mod tests
                         ViewOp::Referrals => decode_referrals(&admitted).is_ok(),
                         ViewOp::Ticket => decode_ticket(&admitted).signal.is_some(),
                         ViewOp::AddVolume => decode_add_volume(&admitted).is_ok(),
+                        ViewOp::NamedCaps => decode_named_caps(&admitted).is_ok(),
                         ViewOp::VolumePlacer
                         | ViewOp::Lookup
                         | ViewOp::Stat

@@ -15,7 +15,11 @@
 //! and serves, [`TMPFS_NAME`], the tmpfs endpoint, on which the
 //! session's in-memory trees are served (`tmpfs`), and [`APPS_NAME`], the
 //! apps endpoint, on which the view's app trees are served from the store,
-//! each block checked against the app's seal (`apps`). `INIT` names the
+//! each block checked against the app's seal (`apps`). Before `INIT`,
+//! sessiond may hand it named capabilities in `NAMED_CAPS` requests, which
+//! it holds in one table (`viewd_compose::named`) that `INIT` seals: a launch
+//! grants a child a copy of each its entry asks for under an ask the launch's
+//! rules grant (`launch`). `INIT` names the
 //! session's sets, its view flags, the charge-only handles of the
 //! session-scratch node and the jobs node, its owner root, and, when the
 //! session's tree holds the machine's statement, a verified-index handle on
@@ -158,8 +162,8 @@ struct Endpoints
     apps: u64,
 }
 
-/// Serve the request endpoint `request` for viewd's lifetime: `INIT`
-/// once, then `RESOLVE_COMMAND`, `RESOLVE_APP`, `ADOPT_LEADER`, `JOB_BADGE`,
+/// Serve the request endpoint `request` for viewd's lifetime: `NAMED_CAPS`
+/// before `INIT`, `INIT` once, then `RESOLVE_COMMAND`, `RESOLVE_APP`, `ADOPT_LEADER`, `JOB_BADGE`,
 /// `LAUNCH_VIEW`, `REFERRALS`, `TICKET`, `VOLUME_PLACER` and `ADD_VOLUME`. A receive that keeps failing exits viewd
 /// (`ipc::recv_guard`), and sessiond ends the session.
 fn serve_requests(request: u64, endpoints: Endpoints) -> !
@@ -168,6 +172,7 @@ fn serve_requests(request: u64, endpoints: Endpoints) -> !
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     let mut viewd: Option<&'static Viewd> = None;
+    let mut named = viewd_compose::named::Table::new();
     loop
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
@@ -183,18 +188,28 @@ fn serve_requests(request: u64, endpoints: Endpoints) -> !
         guard.on_success();
         match gate(&vl::TABLE, &msg)
         {
-            Ok(admitted) => answer(&admitted, &mut viewd, endpoints, ipc_buf, &mut reply),
+            Ok(admitted) => answer(
+                &admitted,
+                (&mut viewd, &mut named),
+                endpoints,
+                ipc_buf,
+                &mut reply,
+            ),
             Err(refused) => reply.set(refused.reply()),
         }
     }
 }
 
 /// Answer the request `admitted` on the request endpoint into `reply`:
-/// `INIT` sets `viewd` and starts the threads of `endpoints`.
+/// `NAMED_CAPS` adds to `named` before `INIT`, and `INIT` moves `named`
+/// into the view, sets `viewd` and starts the threads of `endpoints`.
 #[inline(never)]
 fn answer(
     admitted: &Admitted<'_, ViewOp>,
-    viewd: &mut Option<&'static Viewd>,
+    (viewd, named): (
+        &mut Option<&'static Viewd>,
+        &mut viewd_compose::named::Table,
+    ),
     endpoints: Endpoints,
     ipc_buf: *mut u64,
     reply: &mut Reply,
@@ -208,12 +223,13 @@ fn answer(
     }
     match (admitted.op(), *viewd)
     {
-        (ViewOp::Init, Some(_)) =>
+        (ViewOp::Init | ViewOp::NamedCaps, Some(_)) =>
         {
             delete_caps(admitted.caps());
             reply.set_status(viewd_errors::ALREADY_INIT);
         }
-        (ViewOp::Init, None) => init_into(admitted, viewd, endpoints, reply),
+        (ViewOp::Init, None) => init_into(admitted, (viewd, named), endpoints, reply),
+        (ViewOp::NamedCaps, None) => named_into(admitted, named, reply),
         (
             ViewOp::Resolve | ViewOp::ResolveApp | ViewOp::ResolveInJob | ViewOp::ResolveAppInJob,
             None,
@@ -317,6 +333,7 @@ fn answer_job(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, ipc_buf: *mut u64,
         | ViewOp::Referrals
         | ViewOp::VolumePlacer
         | ViewOp::AddVolume
+        | ViewOp::NamedCaps
         | ViewOp::Lookup
         | ViewOp::Stat
         | ViewOp::Readdir
@@ -328,17 +345,20 @@ fn answer_job(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, ipc_buf: *mut u64,
     }
 }
 
-/// Answer the first `INIT` `admitted` into `reply`: on success, set
-/// `viewd` and start the threads of `endpoints`.
+/// Answer the first `INIT` `admitted` into `reply`: on success, move
+/// `named` into the view, set `viewd` and start the threads of `endpoints`.
 fn init_into(
     admitted: &Admitted<'_, ViewOp>,
-    viewd: &mut Option<&'static Viewd>,
+    (viewd, named): (
+        &mut Option<&'static Viewd>,
+        &mut viewd_compose::named::Table,
+    ),
     endpoints: Endpoints,
     reply: &mut Reply,
 )
 {
     let decoded = vl::decode_init(admitted);
-    match decoded.and_then(|init| init_view(&init, endpoints))
+    match decoded.and_then(|init| init_view(&init, endpoints, named))
     {
         Ok((started, answer)) =>
         {
@@ -364,6 +384,33 @@ fn init_into(
             reply.set_status(code);
         }
     }
+}
+
+/// Answer the `NAMED_CAPS` `admitted` into `reply`, adding its caps to
+/// `named` under their names, all or none: the table keeps them on success,
+/// and every other path deletes them.
+#[inline(never)]
+fn named_into(
+    admitted: &Admitted<'_, ViewOp>,
+    named: &mut viewd_compose::named::Table,
+    reply: &mut Reply,
+)
+{
+    use viewd_compose::named::Refused;
+    let added = vl::decode_named_caps(admitted).and_then(|window| {
+        let pairs: Vec<(&[u8], u64)> = window.entries().collect();
+        named.add(&pairs).map_err(|refused| match refused
+        {
+            Refused::Invalid => viewd_errors::INVALID_ARGUMENT,
+            Refused::Limit => viewd_errors::LIMIT,
+            Refused::Memory => viewd_errors::OUT_OF_MEMORY,
+        })
+    });
+    if added.is_err()
+    {
+        delete_caps(admitted.caps());
+    }
+    reply.set_status(added.err().unwrap_or(viewd_errors::SUCCESS));
 }
 
 /// Answer the `REFERRALS` `admitted` on `viewd`'s view into `reply`: kept
@@ -444,11 +491,13 @@ fn resolve_into(
 /// Compose the view `init` names, start its in-memory trees on the tmpfs
 /// endpoint and its app trees on the apps endpoint, and mint the leader's root on the namespace endpoint: the view,
 /// kept for viewd's lifetime, and the `INIT` reply; the error code
-/// otherwise. The view keeps `init`'s owner root, and the trees its charge
-/// handles; the caller deletes its machine set's handle.
+/// otherwise. The view keeps `init`'s owner root, the trees its charge
+/// handles, and the named capabilities of `named`, which a view it makes
+/// takes; the caller deletes its machine set's handle.
 fn init_view(
     init: &vl::InitRequest<'_>,
     endpoints: Endpoints,
+    named: &mut viewd_compose::named::Table,
 ) -> Result<(&'static Viewd, IpcMessage), u64>
 {
     let namespace = endpoints.namespace;
@@ -525,7 +574,7 @@ fn init_view(
         init.flags,
         (owner, tmpfs, apps),
         namespace,
-        grants,
+        (grants, core::mem::take(named)),
     );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
 }

@@ -56,6 +56,7 @@ use namespace_protocol::{
 use syscall_abi::SyscallError;
 use viewd_compose::forwards::{self, Forwards};
 use viewd_compose::launch::{Access, Entry, Holdings, Session};
+use viewd_compose::named::Table as NamedTable;
 use viewd_compose::rules::SessionGrants;
 use viewd_compose::{SETTINGS_COMMON, View};
 
@@ -421,6 +422,10 @@ pub(crate) struct Viewd
     /// The session's image grants, when `INIT` named them and they were
     /// taken: the rules of the entries they name (`viewd_compose::rules`).
     grants: Option<SessionGrants>,
+    /// The session's named capabilities, which `NAMED_CAPS` handed over
+    /// before `INIT`: a launch grants copies of them
+    /// (`viewd_compose::named`).
+    named: NamedTable,
 }
 
 impl Viewd
@@ -428,14 +433,15 @@ impl Viewd
     /// The view `view` of sets whose store directories are `stores`, with
     /// `flags` and the owner root `owner`, served on `namespace`, its
     /// in-memory trees `tmpfs`'s and its app trees `apps`'s, its launches
-    /// ruled by the image grants `grants`.
-    pub(crate) const fn new(
+    /// ruled by the image grants `grants` and granting of the named
+    /// capabilities `named`.
+    pub(crate) fn new(
         view: View,
         stores: Vec<Vec<u8>>,
         flags: u64,
         (owner, tmpfs, apps): (Option<u64>, &'static Tmpfs, &'static Apps),
         namespace: u64,
-        grants: Option<SessionGrants>,
+        (grants, named): (Option<SessionGrants>, NamedTable),
     ) -> Self
     {
         Self {
@@ -451,7 +457,14 @@ impl Viewd
             volumes: Mutex::new(Vec::new()),
             launches: Launches::new(),
             grants,
+            named,
         }
+    }
+
+    /// The session's named capabilities.
+    pub(crate) const fn named(&self) -> &NamedTable
+    {
+        &self.named
     }
 
     /// The session's image grants, when it took them.

@@ -270,9 +270,11 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   `logd.control`. The test profile's `on_exit = shutdown` has sessiond itself invoke
   `pwrmgr.shutdown` when the leader exits, and sessiond honours the key only while it holds that
   seed, otherwise refusing the profile at load and logging the refusal; the profile's `seeds` key
-  names the test seeds (`pwrmgr.deny`, `logd.query`, `logd.control`) that reach the leader as
-  named capabilities, which sessiond takes from its own seeds. The leader never holds
-  `pwrmgr.shutdown`.
+  names the test seeds (`pwrmgr.deny`, `logd.query`, `logd.control`) that sessiond takes from its
+  own seeds and hands the session's view service, which grants each to a launch whose image grant
+  names it ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#named-capabilities)
+  § Named capabilities), and a program leader as named capabilities in its bootstrap rounds; an
+  app leader holds none itself. The leader never holds `pwrmgr.shutdown`.
 - **Restart.** A server session that ends, by its leader's end or an oomd stop, is started again as
   a new session of its profile under the profile's restart limit and backoff. The originals of its
   declared endpoints are held for the profile, not the session (§ Per-session endpoints), so its

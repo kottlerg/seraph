@@ -97,7 +97,7 @@ const SHARDS: &[(&str, usize)] = &[
     ("devmgr-firmware", 5),
     ("elf", 3),
     ("fatfs-parse", 3),
-    ("ipc", 18),
+    ("ipc", 20),
     ("objsig", 6),
     ("sessiond-config", 8),
 ];
@@ -112,8 +112,9 @@ const SHARDS: &[(&str, usize)] = &[
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
 /// no harness of the tree. The times of every split crate are those of
 /// `build-test` run 49823436782, but for sessiond-config's, whose times are
-/// those of run 50071300516, and devmgr-firmware's, fatfs-parse's and ipc's,
-/// whose times are those of run 50116663585.
+/// those of run 50071300516, devmgr-firmware's and fatfs-parse's, whose times
+/// are those of run 50116663585, and ipc's, whose times are those of run
+/// 50439695817, which proved each of its harnesses.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -318,55 +319,56 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         196,
     ),
     ("fatfs-parse", "proofs::every_short_name_is_encoded", 71),
+    ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 81),
     (
         "ipc",
         "log_query::proofs::every_slot_entry_is_read_exactly",
-        234,
+        248,
     ),
     (
         "ipc",
         "log_query::proofs::every_slot_entry_round_trips",
-        242,
+        254,
     ),
     (
         "ipc",
         "log_record::proofs::every_short_record_is_decoded_whole",
-        182,
+        303,
     ),
     (
         "ipc",
         "memmgr_capture::proofs::every_destination_is_split_exactly",
-        143,
+        107,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_child_entry_is_read_exactly",
-        136,
+        141,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_child_entry_round_trips",
-        109,
+        164,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_identity_answer_is_decoded_exactly",
-        87,
+        72,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_identity_answer_is_read_back_as_it_was_built",
-        262,
+        250,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_install_round_is_decoded_exactly",
-        85,
+        103,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_open_index_request_of_one_pin_is_decoded_exactly",
-        238,
+        167,
     ),
     (
         "ipc",
@@ -376,118 +378,128 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "ipc",
         "procmgr_labels::proofs::every_process_entry_is_read_exactly",
-        92,
+        95,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_process_entry_round_trips",
-        199,
+        155,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_read_app_file_request_is_decoded_in_place",
-        121,
+        100,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_read_member_request_is_decoded_in_place",
-        272,
+        195,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_read_verified_reply_is_decoded_exactly",
-        105,
+        79,
     ),
     (
         "ipc",
         "procmgr_labels::proofs::every_take_events_reply_is_read_exactly",
-        107,
+        80,
     ),
     (
         "ipc",
         "procmgr_snapshot::proofs::every_checkpoint_is_decoded_exactly",
-        208,
-    ),
-    (
-        "ipc",
-        "procmgr_snapshot::proofs::every_region_entry_is_decoded_exactly",
-        86,
-    ),
-    (
-        "ipc",
-        "procmgr_snapshot::proofs::every_run_entry_is_decoded_exactly",
-        110,
-    ),
-    (
-        "ipc",
-        "procmgr_snapshot::proofs::every_thread_record_round_trips",
-        61,
-    ),
-    (
-        "ipc",
-        "sessiond_labels::proofs::every_open_is_read_exactly",
-        350,
-    ),
-    (
-        "ipc",
-        "stop_labels::proofs::every_candidate_is_read_exactly",
         175,
     ),
     (
         "ipc",
-        "stop_labels::proofs::every_candidate_round_trips",
-        107,
+        "procmgr_snapshot::proofs::every_region_entry_is_decoded_exactly",
+        184,
     ),
-    ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 98),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_run_entry_is_decoded_exactly",
+        152,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_thread_record_round_trips",
+        66,
+    ),
+    (
+        "ipc",
+        "sessiond_labels::proofs::every_open_is_read_exactly",
+        385,
+    ),
+    (
+        "ipc",
+        "stop_labels::proofs::every_candidate_is_read_exactly",
+        179,
+    ),
+    (
+        "ipc",
+        "stop_labels::proofs::every_candidate_round_trips",
+        123,
+    ),
+    (
+        "ipc",
+        "svcmgr_labels::proofs::every_name_is_read_exactly",
+        64,
+    ),
+    ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 154),
     (
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_is_read_exactly",
-        135,
+        202,
     ),
     (
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_round_trips",
-        230,
+        267,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_grants_init_is_read_in_place",
-        110,
+        118,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_job_request_is_read_in_place",
-        115,
+        114,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_launch_request_is_read_in_place",
-        153,
+        133,
+    ),
+    (
+        "ipc",
+        "viewd_labels::proofs::every_named_caps_request_is_read_in_place",
+        173,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_referral_reply_is_read_exactly",
-        125,
+        130,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_reply_is_read_exactly",
-        101,
+        84,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_request_is_decided_and_read_in_place",
-        91,
+        101,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_resolve_answer_is_read_in_place",
-        73,
+        76,
     ),
     (
         "ipc",
         "viewd_labels::proofs::every_resolve_is_read_back_as_it_was_built",
-        203,
+        238,
     ),
     (
         "objsig",

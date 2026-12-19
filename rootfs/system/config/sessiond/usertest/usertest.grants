@@ -9,7 +9,12 @@
 # granted, not referred. test.seraph.asks.beyond is granted fewer asks than
 # its manifest asks, so its excess ask is withheld; test.seraph.asks.consent,
 # which asks files, is granted nothing, so its ask is referred.
+# test.seraph.asks.capability is granted the two test seeds it asks, of which
+# the profile hands its view pwrmgr.deny alone, so it holds that one;
+# test.seraph.asks.ungranted, which asks pwrmgr.deny, is granted nothing, so
+# it holds none.
 grant = test.seraph.asks.beyond beyond files
+grant = test.seraph.asks.capability capability pwrmgr.deny pwrmgr.shutdown
 grant = test.seraph.asks.files files files
 grant = test.seraph.asks.home home home
 grant = test.seraph.asks.namespace-read namespace-read namespace:read

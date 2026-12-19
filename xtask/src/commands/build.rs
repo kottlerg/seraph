@@ -44,9 +44,10 @@ enum BuildProfile
 /// Where the built binary is installed in the sysroot.
 ///
 /// Mirrors the repo's source-tree shape: a service under `services/<x>/`
-/// installs under `/system/services/`, a program under `programs/<x>/` under
-/// `sysroot/programs/`, as the base apps' input, which no image holds. The test features (harnesses, per-program testers, and the
-/// fixtures of `services/fixtures/<x>/`) install under `/system/tests/`, their own
+/// installs under `/system/services/`, a crate under `apps/<x>/` under
+/// `sysroot/programs/`, as the base apps' input, which no image holds. The test
+/// features (harnesses, per-program testers, and the fixtures of
+/// `services/fixtures/<x>/`) install under `/system/tests/`, their own
 /// Seraph-native tree rather than borrowed FHS spelling.
 #[derive(Clone, Copy, Debug)]
 enum InstallDest
@@ -77,7 +78,7 @@ enum InstallDest
     /// drivers and can be confined to `/system/services/fs/`.
     ServicesFs,
     /// Installed under `sysroot/programs/<install_name>` — the userspace
-    /// programs sourced from `programs/<x>/`, as the input the pack seals
+    /// programs sourced from `apps/<x>/`, as the input the pack seals
     /// into the base apps (`crate::apps::base`), which no image holds.
     Programs,
     /// Installed under `sysroot/system/tests/<install_name>` — the test

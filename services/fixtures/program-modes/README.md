@@ -28,7 +28,7 @@ first argument.
 | [`stackoverflow`](#stackoverflow) | `program-modes stackoverflow` | `stack_overflow` |
 | [`threadchurn`](#threadchurn) | `program-modes threadchurn` | `threadchurn` |
 | [`threadstack`](#threadstack) | `program-modes threadstack <mode>` | `threadstack` |
-| [`view`](#view) | `program-modes view <check> ...` | none; usertest's launch cases (`programs/usertest/src/launch.rs`) |
+| [`view`](#view) | `program-modes view <check> ...` | none; usertest's launch cases (`apps/usertest/src/launch.rs`) |
 
 No argument: the binary is the job leader (§ job leader). Unknown mode: with a first argument that
 names no mode above, it prints `program-modes: no mode <argument>` on stderr, the argument in Rust's
@@ -106,7 +106,7 @@ list or lists as data refused. The `procmgr_interrupt` phase starts `spin` and `
 through the host, and the `procmgr_jobs` phase has the session's leader create two jobs whose first
 processes run `first`. The `procmgr_image_sharing` phase creates two `text` children of one entry,
 one with `CREATE_PRIVATE_IMAGE`, each writing its own text. usertest's `scratch: a job's processes
-share its /scratch` case (`programs/usertest/src/inherit.rs`) starts a child running `scratch`.
+share its /scratch` case (`apps/usertest/src/inherit.rs`) starts a child running `scratch`.
 
 ---
 
@@ -1020,6 +1020,7 @@ Each argument after `program-modes view` is one check:
 | `exe:<path>` | `std::env::current_exe()` is `<path>` |
 | `pwd:<path>` | `std::env::current_dir()` is `<path>` |
 | `clock:<name>` | The process holds a capability named `<name>` (`std::os::seraph::bootstrap_cap`) and `std::time::SystemTime::now` reads past the Unix epoch |
+| `unregistered:<name>` | The process holds no service registry (`std::os::seraph::registry::registry_cap` is 0), and `std::os::seraph::registry::lookup(<name>)` finds nothing: a process in a session's tree ([abi/process-abi/README.md](../../../abi/process-abi/README.md) § ProcessInfo) |
 | `spawn:<outcome>:<cwd>:<path>` | `std::process::Command::new(<path>)` with the arguments that follow up to a lone `;` or the last argument, in the working directory `<cwd>` (`-` names none, so the spawner's own passes), run to its exit: `ok` when the child exits 0, `both` when two such spawns, started at once from two threads, each exit 0, or `notfound`, `denied`, `unsupported` or `invalid` when the spawn fails with `NotFound`, `PermissionDenied`, `Unsupported` or `InvalidInput`. The child's arguments are not checks of this run; a `program-modes view` child runs its own |
 | `descriptor:<path>:<file>` | `std::process::id()` is not 0, and two children of `<path>`, spawned with the arguments `view report:3`, a node cap of `<file>` as descriptor 3 (`CommandExt::descriptor`) and a piped standard output, each exit 0 having written the line `report:3` writes, with the number `Child::id` returns, this process's number as its parent's, and `<file>`'s length and hash; the two numbers differ ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Process numbers, § Descriptors) |
 | `report:<n>` | `read("/dev/fd/<n>")` succeeds, and one line is written on `/dev/stdout`, opened as a file: `std::process::id()`, `std::os::seraph::process::parent_id()`, the byte count, and the bytes' FNV-1a hash in 16 hex digits, separated by spaces |
@@ -1037,10 +1038,10 @@ It runs every check and writes one line on stderr for each that fails, `program-
 
 ### Driven By
 
-usertest's launch and spawn checks (`programs/usertest/src/launch.rs`, `src/spawn.rs`), which create
+usertest's launch and spawn checks (`apps/usertest/src/launch.rs`, `src/spawn.rs`), which create
 each launch app's entry with its checks as the arguments, have the view service install the child's
 launch view, and start it; and usertest's spawn of this file with a `descriptor` check, the file's
-route ([programs/usertest/README.md](../../../programs/usertest/README.md)
+route ([apps/usertest/README.md](../../../apps/usertest/README.md)
 § Launch views, § Spawns).
 
 ---

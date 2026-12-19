@@ -157,6 +157,11 @@ impl Vfsd
         state
     }
 
+    /// Slots [`Self::open`] takes beyond what the session keeps: the
+    /// receive-only copy, the SEND minted from the parent and the charge
+    /// handle, alive together until vfsd's reply.
+    pub const OPEN_SLOTS: u64 = 3;
+
     /// Open a session with vfsd, its record page charged to the node
     /// `node`: make its endpoint and keep the original, derive the
     /// receive-only copy and the `SEND|GRANT` parent, hand vfsd the copy, a

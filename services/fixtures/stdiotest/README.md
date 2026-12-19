@@ -4,7 +4,7 @@ Test fixture that proves a line written to a child's piped stdin comes back on i
 uses only `std::io` and has no Seraph capability awareness. The [`svctest`](../../svctest/README.md)
 `pipes` phase ([pipes.rs](../../svctest/src/phases/pipes.rs)) and `death_queue_growth` phase
 ([procmgr.rs](../../svctest/src/phases/procmgr.rs)) spawn it directly; and the
-[shell](../../../programs/shell/README.md) per-program tester has its shell launch it, as
+[shell](../../../apps/shell/README.md) per-program tester has its shell launch it, as
 `/apps/test.seraph.stdiotest/bin/stdiotest`, to prove stdin forwarding. Nothing starts it
 automatically on a normal boot.
 

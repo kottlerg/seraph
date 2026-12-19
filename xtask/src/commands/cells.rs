@@ -835,7 +835,7 @@ mod tests
                 package("vfsd", "services/vfsd", &["shared/both"]),
                 package(
                     "shell",
-                    "programs/shell",
+                    "apps/shell",
                     &["shared/both", "shared/kshared", "shared/progonly"],
                 ),
                 package("both", "shared/both", &[]),
@@ -859,7 +859,7 @@ mod tests
             ktest_bench: false,
         };
         for (files, want) in [
-            (&["programs/shell/src/main.rs"][..], usertest),
+            (&["apps/shell/src/main.rs"][..], usertest),
             (
                 &["shared/progonly/src/lib.rs", "docs/testing.md"][..],
                 usertest,
@@ -879,20 +879,20 @@ mod tests
             (&["services/vfsd/src/main.rs"][..], services),
             (&["shared/both/src/lib.rs"][..], services),
             (
-                &["programs/shell/src/main.rs", "services/vfsd/src/main.rs"][..],
+                &["apps/shell/src/main.rs", "services/vfsd/src/main.rs"][..],
                 services,
             ),
             (&["shared/kshared/src/lib.rs"][..], EVERY_CELL),
             (&["core/kernel/src/lib.rs"][..], EVERY_CELL),
             (
-                &["programs/shell/src/main.rs", "core/ktest/src/main.rs"][..],
+                &["apps/shell/src/main.rs", "core/ktest/src/main.rs"][..],
                 EVERY_CELL,
             ),
         ]
         {
             assert_eq!(owes(files).unwrap(), want, "{files:?}");
         }
-        let refused = owes(&["programs/shell/src/main.rs", "tools/new.sh"])
+        let refused = owes(&["apps/shell/src/main.rs", "tools/new.sh"])
             .unwrap_err()
             .to_string();
         assert!(
@@ -1290,7 +1290,7 @@ mod tests
                 package("vfsd-gpt", "services/vfsd/gpt", &["shared/crc"]),
                 package("crc", "shared/crc", &[]),
                 package("kernel", "core/kernel", &[]),
-                package("shell", "programs/shell", &["shared/crc"]),
+                package("shell", "apps/shell", &["shared/crc"]),
                 package("xtask", "xtask", &["shared/json"]),
                 package("json", "shared/json", &[]),
             ],
@@ -1315,7 +1315,7 @@ mod tests
             "core/kernel/src/lib.rs",
             "docs/testing.md",
             "services/vfsd/src/main.rs",
-            "programs/shell/src/main.rs",
+            "apps/shell/src/main.rs",
         ]
         {
             assert_eq!(owes(file), None, "{file}");

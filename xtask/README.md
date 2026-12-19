@@ -2471,7 +2471,7 @@ first rule that holds places it:
 4. A file of a workspace package takes the most demanding directory row among the package and every
    package whose dependencies reach it (`cargo metadata`), the std port counting as a package of
    `runtime/ruststd/` that links the crates std depends on. The directory rows: `core/` and
-   `abi/` are `kernel`; `services/` and `runtime/` `services`; `programs/` `programs`;
+   `abi/` are `kernel`; `services/` and `runtime/` `services`; `apps/` `programs`;
    `xtask/fuzz/` and `xtask/path-account-plugin/` `host`; `xtask/` `build`.
 5. Any other file takes its directory row.
 
@@ -3282,7 +3282,13 @@ The three lists:
 - `units`: one per commit `git log --first-parent <from>..<head>` lists, in its order, with `sha`,
   `pr` (N when the subject is `Merge pull request #N ...`, else 0), `title` (a merge's first
   non-empty body line, else the subject), and `files`, every path
-  `git diff --name-only --no-renames <sha>^1 <sha>` prints.
+  `git diff --name-status -M -l0 <sha>^1 <sha>` names, as its path at the head: a path a later unit
+  renames, once or several times, is written as the last rename leaves it, so a file renamed during
+  the range counts every unit that touched it under any of its names. A path a later unit deletes
+  keeps its own name, a rename names its destination only, a copy its destination only, and each
+  unit's list is sorted and holds a path once; and `own_paths`, for each of those files whose path
+  in the unit's own diff differs, the pair `[path at the head, path in the unit]`, sorted by the
+  path at the head, which the shard prompt shows beside the PR.
 - `open_issues`: every open Issue by `number` and `title`, in ascending number. The command
   refuses a list of 1000 or more, which `gh` may have truncated.
 
@@ -3295,7 +3301,7 @@ The fields:
 | a whole list | the list's name (`files`, `units` or `issues`), then each entry's fields |
 | the scope | `summary`, `from`, `head`, `from_sha`, `repo_root`, `tree_at_head`, `from_ancestor`, `version_at_head`, `version_at_from`, the count and digest of `files`, `units` and `issues` in that order, `unit_file_entries`, the number of milestones, then each milestone |
 | a range file | `path`, `changed`, `at_head`, `kind` |
-| a unit | `sha`, `pr`, `title`, the number of files, then each file |
+| a unit | `sha`, `pr`, `title`, the number of files, then each file, the number of `own_paths` pairs, then each pair's two paths |
 | an open Issue | `number`, `title` |
 
 The workflow recomputes every digest: an altered scope file fails the scope's digest or the name it

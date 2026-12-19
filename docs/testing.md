@@ -27,7 +27,7 @@ layer and the layers below and nothing above.
 |---|---|---|---|
 | Kernel | `ktest` | the bootloader, the kernel, the ABI crates, and ktest | the ESP alone: the bootloader, the kernel, and the ktest bundle (`/system/tests/ktest` in the `init` slot and the boot-time policy); the root and data partitions hold no file |
 | Services | `svctest` | init, every core service, driver and filesystem driver, the terminal, the runtime (`runtime/`), and the services' test features: svctest, its fixtures, the test-only drivers, and `ubench` | the kernel layer's, and the default service set less the terminal's recipe (crashd included, except in the `crash-endpoint` set, which stages none), the test recipe of each service svctest configures for its checks, svctest, the fixtures of its set, and the test class files; no file of the programs layer: nothing under `/system/tests/programs/`, and no recipe that names a file of the programs layer |
-| Programs | `usertest` | the programs a user runs for their own purpose, their testers, and usertest | the whole system |
+| Programs | `usertest` | the apps a user runs for their own purpose, their testers, and usertest | the whole system |
 
 - **A component is in exactly one layer.** The record is
   [`xtask/src/layers.rs`](../xtask/src/layers.rs), and the CI selection reads it
@@ -47,7 +47,7 @@ layer and the layers below and nothing above.
   list that names a file above its harness's layer, and on a build invocation that builds the
   components of two layers.
 - **A harness asserts on its own layer.** ktest on the kernel; svctest on the services, the runtime
-  and the kernel objects they hand out; usertest on each program's real I/O surface, consuming the
+  and the kernel objects they hand out; usertest on each app's real I/O surface, consuming the
   services as any program does. A tester asserts nothing about a service's internals.
 - **A change in a layer can affect that layer's harness and those above it, never one below.** A
   component's checks live in its own layer's harness, so a change runs them wherever it can affect
@@ -60,7 +60,8 @@ layer and the layers below and nothing above.
   where that component looks, and is still a test feature: `test-dma`, which devmgr binds from
   `/system/services/drivers/`, and the test recipes, class files and data files under
   `/system/config/` and `/data/` that the services read from their own directories. Nothing but a
-  program installs under `/programs/`.
+  program installs in the sysroot's `programs/`, which no image holds: the pack seals each into a
+  base app.
 - **The default image holds no test feature.** The pack composes four kinds of image from the
   record ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle,
   a services-layer image when svctest or ubench is staged, a test image, the whole system with its
@@ -72,7 +73,7 @@ layer and the layers below and nothing above.
   images back and fails when they hold a file their kind does not
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 - The layers have directories: `core/` is the kernel layer, `services/` the services layer, and
-  `programs/` the programs layer; `abi/` is the kernel layer, `runtime/` the services layer,
+  `apps/` the programs layer; `abi/` is the kernel layer, `runtime/` the services layer,
   and `shared/` as the first rule says.
 
 Each harness is launched as follows:
@@ -81,7 +82,7 @@ Each harness is launched as follows:
 |---|---|---|
 | `ktest` | [`core/ktest/`](../core/ktest/README.md) | Bootloader-loaded init replacement (`cargo xtask mkdisk --harness ktest`) |
 | `svctest` | [`services/svctest/`](../services/svctest/README.md) | `svcmgr` spawns from `/system/config/svcmgr/services/` recipe (`cargo xtask mkdisk --svctest <set>`) |
-| `usertest` | [`programs/usertest/`](../programs/usertest/README.md) | sessiond starts it as the leader of the test profile's session (`mkdisk --usertest` stages the profile); drives binaries under `programs/` through their real I/O surfaces. The terminal interactive test (the `terminal` case, `cargo xtask test terminal`) runs as a separate boot in the `usertest` CI cell; it drives the autostarted terminal through both input sources — keys over QMP through the live virtio-input driver, then the same sequence over the guest serial RX — and then keys again after a restart of the virtio-input driver |
+| `usertest` | [`apps/usertest/`](../apps/usertest/README.md) | sessiond starts it as the leader of the test profile's session (`mkdisk --usertest` stages the profile); drives binaries under `apps/` through their real I/O surfaces. The terminal interactive test (the `terminal` case, `cargo xtask test terminal`) runs as a separate boot in the `usertest` CI cell; it drives the autostarted terminal through both input sources — keys over QMP through the live virtio-input driver, then the same sequence over the guest serial RX — and then keys again after a restart of the virtio-input driver |
 
 `ktest` and `svctest` are authoritative for their own surface; the harness
 itself owns its phases. `usertest` is an orchestrator that runs the per-program
@@ -187,7 +188,7 @@ images and the layer rules above are unchanged.
   usertest-image recipe and the test profile. As the leader, usertest reads its plan file through
   its bundle, runs each tester, a hidden entry of its own app, in a job of its own, and launches
   test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW`, and checks the refusals a
-  boot reaches ([programs/usertest/README.md](../programs/usertest/README.md) § Launch views). The
+  boot reaches ([apps/usertest/README.md](../apps/usertest/README.md) § Launch views). The
   test profile's image grants grant the test apps whose checks name an ask the default rules leave
   to consent, so those launches are granted, not referred.
   Before its testers, usertest checks the session view: `/apps` lists exactly the `APPS` of its plan
@@ -284,12 +285,12 @@ harness-specific and MUST NOT include the bracketed summary substring.
 
 ## Per-program tester protocol
 
-A program under `programs/<name>/` MAY ship a tester. Its author opts in or skips; absence is the
+A crate under `apps/<name>/` MAY ship a tester. Its author opts in or skips; absence is the
 default. A test fixture under `services/fixtures/` ships none: svctest's phases drive the fixtures.
 
 ### Layout
 
-- The tester crate lives at `programs/<name>/tester/`.
+- The tester crate lives at `apps/<name>/tester/`.
 - The tester crate is a workspace member listed in the root `Cargo.toml`.
 - The tester uses the standard userspace build profile (same as the
   program or fixture itself).
@@ -311,7 +312,7 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   (`rootfs/system/tests/usertest.conf`), the testers the image holds. usertest fails the run for
   each tester named and absent from `/self/bundle/testers/`, for each one there that the list
   does not name, and for an empty list
-  ([programs/usertest/README.md](../programs/usertest/README.md) § Testers). The plan file also
+  ([apps/usertest/README.md](../apps/usertest/README.md) § Testers). The plan file also
   holds `TESTER_BOUND_MS`, `TESTER_RUN_BOUND_MS`, `APPS` and `APP_FILES`; it is the data file
   `usertest.conf` of usertest's app, which usertest reads at `/self/bundle/usertest.conf`.
 
@@ -323,7 +324,7 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   run has left of `TESTER_RUN_BOUND_MS`. usertest kills a tester still running
   at the bound, reports it as FAIL, runs the testers after it, and fails each
   tester not started when the whole run's bound passes
-  ([programs/usertest/README.md](../programs/usertest/README.md) § Testers).
+  ([apps/usertest/README.md](../apps/usertest/README.md) § Testers).
 - The tester binary's exit code is the authoritative verdict. Seraph propagates
   it natively, without POSIX 8-bit truncation (see
   [syscalls.md § `SYS_ASPACE_EXIT`](../core/kernel/docs/syscalls.md#sys_aspace_exit-54));
@@ -353,7 +354,7 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 - A tester whose entry asks for no named capability holds only the floor's `timed`, which every
   launch's install carries ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
   § Named capabilities), and the testers of the command-line tools fail when they hold one of the
-  test seeds `pwrmgr.deny`, `logd.query` or `logd.control` (`programs/cli-tester`).
+  test seeds `pwrmgr.deny`, `logd.query` or `logd.control` (`apps/cli-tester`).
 
 ---
 
@@ -411,7 +412,8 @@ sysroot/
 │           ├── ls            # one per command-line tool, each the tester
 │           │                 # of /commands/<tool>
 │           └── …
-└── programs/                 # program binaries
+└── programs/                 # program binaries, the base apps' input, which
+                              # no image holds
     ├── hello
     ├── log
     ├── shell
@@ -421,8 +423,8 @@ sysroot/
     └── …
 ```
 
-`/system/services/` and `/programs/` MUST NOT contain test harnesses, per-program testers or test
-fixtures; those live under `/system/tests/`. Test features also install under
+`/system/services/` and the sysroot's `programs/` MUST NOT contain test harnesses, per-program
+testers or test fixtures; those live under `/system/tests/`. Test features also install under
 `/system/services/drivers/`, `/system/config/svcmgr/tests/`, `/system/config/devmgr/tests/`,
 `/system/config/bundle/` (the ktest bundle's list) and `/data/`, where the components under test
 look for them; the default image holds none of them, nor anything under `/system/tests/`
@@ -440,14 +442,14 @@ Under `/system/tests/fixtures/` are the test fixtures the harnesses spawn, sourc
 [`services/fixtures/`](../services/fixtures/README.md): under `/system/tests/fixtures/programs/` the
 ones spawned as programs, `crashme`, `debugger`, `fsbench`, `leader`, `program-modes`,
 `spawn-target`, and `stdiotest`, each an image of the program role, which the `programs` component
-keeps in the program signing role, and none of which installs under `/programs/`, and the four
-release fixtures the build derives from `spawn-target` (`release-absent`, `release-malformed`,
+keeps in the program signing role, and none of which installs in the sysroot's `programs/`, and the
+four release fixtures the build derives from `spawn-target` (`release-absent`, `release-malformed`,
 `release-newer` and `release-older`); directly under `/system/tests/fixtures/` the ones a harness
 recipe starts as services, `debug-echo`, `hotplug-check`, and `service-modes`. `program-modes` is
 one image whose first argument names the mode, `capexhaust`, `deadline`, `demandpaged`,
 `faultstorm`, `narrow`, `pipefault`, `pipestress`, `relrofault`, `stackoverflow`, `threadchurn` or
-`threadstack`; `service-modes` likewise, `crasher`, `memhog` or `stopsrc`. Which
-consumer spawns or drives each one is owned by [services/svctest/README.md §
+`threadstack`; `service-modes` likewise, `crasher`, `memhog` or `stopsrc`. Which consumer spawns or
+drives each one is owned by [services/svctest/README.md §
 Fixtures](../services/svctest/README.md#fixtures) for `svctest` phases and by each fixture's README
 (`services/fixtures/<name>/README.md`, the modes of `program-modes` and `service-modes` each a
 section of theirs). Under `/system/config/svcmgr/tests/` are the harness recipes, and under
@@ -618,7 +620,7 @@ and one without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers are the 21
 under `/system/tests/programs/`, `hello`, `shell`, `log` and one per command-line tool
-([programs/README.md](../programs/README.md)); `mkdisk --usertest` stages it (sessiond's
+([apps/README.md](../apps/README.md)); `mkdisk --usertest` stages it (sessiond's
 usertest-image recipe over `services/sessiond.svc`, pwrmgr's and acpid's test recipes, the
 terminal's recipe removed, the test profile into `/system/config/profiles/` and its image grants
 into `/system/config/grants/`), and it is booted
@@ -2640,7 +2642,7 @@ it on the CPU-count surface owes a boot of the code that runs it, once each (`--
 debug-profile sysroot at riscv64 16 harts, x86_64 16 vCPUs, and x86_64 128 vCPUs: svctest staged as
 the canonical svctest cell stages it, with the test devices and its crash reports read, for the
 services, drivers, and runtimes its boot starts and for svctest itself; usertest, staged as Gating
-stages it, for a program only usertest runs (under `programs/`); and, for code neither boot starts,
+stages it, for a program only usertest runs (under `apps/`); and, for code neither boot starts,
 the launch of the cell that runs it with `--cpus` at each count, on the architectures that cell
 boots: ubench, on a debug-profile sysroot staged with `mkdisk --harness init --ubench`, booted with
 a framebuffer and without `--icount`, so under KVM on x86_64 as every other boot here; or the device
@@ -2679,7 +2681,7 @@ cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 420 --test-devices \
 cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 660 --test-devices \
     --crash-reports reports
 
-# Userspace boundary boots, usertest (for a line under programs/; per architecture, at the
+# Userspace boundary boots, usertest (for a line under apps/; per architecture, at the
 # counts above, usertest staged as the One-CPU cell's commands below stage it):
 cargo xtask run --arch <arch> --cpus <n> --runs 1 --timeout 120 --crash-reports none
 
@@ -3730,7 +3732,7 @@ The identifier `usertest` formerly named the services-tier harness, which
 lived at `base/usertest/`. The rename pass that landed under PR #119
 relocated that harness to `services/svctest/`, freeing the `usertest`
 name. As of this document, `usertest` is the programs-surface
-orchestrator at `programs/usertest/`. References to `usertest` in commit
+orchestrator at `apps/usertest/`. References to `usertest` in commit
 history before that rename refer to the prior services-tier harness.
 
 See [conventions.md](conventions.md) for the original historical-naming
@@ -3740,14 +3742,13 @@ note in full.
 
 ## Summarized By
 
-[README.md](../README.md), [Kernel Entropy Subsystem](../core/kernel/docs/entropy.md),
+[README.md](../README.md), [apps/hello/README.md](../apps/hello/README.md),
+[apps/log/README.md](../apps/log/README.md), [apps/shell/README.md](../apps/shell/README.md),
+[apps/usertest/README.md](../apps/usertest/README.md),
+[Kernel Entropy Subsystem](../core/kernel/docs/entropy.md),
 [core/ktest/README.md](../core/ktest/README.md), [Build System](build-system.md),
 [Console Model](console-model.md), [Project Conventions](conventions.md),
 [Performance](performance.md), [Threat Model](threat-model.md),
-[programs/hello/README.md](../programs/hello/README.md),
-[programs/log/README.md](../programs/log/README.md),
-[programs/shell/README.md](../programs/shell/README.md),
-[programs/usertest/README.md](../programs/usertest/README.md),
 [services/crashd/README.md](../services/crashd/README.md),
 [services/drivers/virtio/console/README.md](../services/drivers/virtio/console/README.md),
 [services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md),

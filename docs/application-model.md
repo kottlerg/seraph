@@ -66,7 +66,7 @@ the input of the pack, which no image holds. The image packs the base apps from 
 `seraph.shell`, under the image set, and their image grants give each base entry the namespace ask
 it makes; the shell launches a bare name as `/commands/<name>` and an `/apps` path on a job it
 starts, refuses an entry that presents `display`, and lists the commands with their apps' identities
-([programs/shell/README.md](../programs/shell/README.md)). Every leader of a session is an app, and
+([apps/shell/README.md](../apps/shell/README.md)). Every leader of a session is an app, and
 no process of a session is created from a program-role image. A program spawned by path outside a
 session is created from its file through ruststd's `Command`, and procmgr verifies the file under
 the install path its creator names, in the roles its creator's policy admits ([Signing and Chain of
@@ -402,7 +402,7 @@ Every launched entry holds, whatever it asks:
   view;
 - the universal floor every process receives
   ([abi/process-abi/README.md](../abi/process-abi/README.md)), with the wall clock as the named
-  capability `timed` in place of the service registry (#2154).
+  capability `timed` in place of the service registry.
 
 Nothing else: `/files`, `/settings/common`, `/commands`, `/temp`, `/runtime`, a volume and a
 space each come only by an ask. An entry's language runtime sets the compatibility variables from

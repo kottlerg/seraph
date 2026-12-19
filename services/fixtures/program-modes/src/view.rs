@@ -33,6 +33,9 @@
 //! - `clock:<name>`: this process was given a capability named `<name>`, and
 //!   `std::time::SystemTime::now`, which looks for `timed` by name first,
 //!   reads past the Unix epoch.
+//! - `unregistered:<name>`: this process holds no service registry
+//!   (`std::os::seraph::registry::registry_cap` is 0), and a registry lookup
+//!   of `<name>` finds nothing.
 //! - `env:<key>=<value>`: the environment holds `<key>` at `<value>`;
 //!   `env:<key>`, with no `=`, that it does not hold `<key>`.
 //! - `late:<key>=<value>`: a read of the environment under a call deadline
@@ -240,6 +243,7 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         "holds" => holds(operand),
         "lacks" => lacks(operand),
         "clock" => clock(operand),
+        "unregistered" => unregistered(operand),
         "descriptor" =>
         {
             let Some((path, file)) = operand.split_once(':')
@@ -400,6 +404,23 @@ fn clock(name: &str) -> Result<(), String>
         return Err(format!("the wall clock reads the Unix epoch, {name} held"));
     }
     Ok(())
+}
+
+/// Check this process holds no service registry
+/// (`std::os::seraph::registry::registry_cap` is 0) and a registry lookup of
+/// `name` finds nothing.
+fn unregistered(name: &str) -> Result<(), String>
+{
+    let cap = std::os::seraph::registry::registry_cap();
+    if cap != 0
+    {
+        return Err(format!("a service registry cap {cap:#x}"));
+    }
+    match std::os::seraph::registry::lookup(name.as_bytes())
+    {
+        None => Ok(()),
+        Some(_) => Err(format!("the registry resolves {name}")),
+    }
 }
 
 /// Check `path` reads whole and holds a byte.

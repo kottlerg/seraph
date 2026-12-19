@@ -674,16 +674,13 @@ Implementation status: the session-creator capability is implemented, served the
 hidden-entry right and its view-installer right, and so is the view installer it mints ([procmgr IPC
 interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Label 49:
 `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`), and so are `CONFIGURE_TREE`'s rounds and commit
-with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), the
-private-image attribute (`CREATE_PRIVATE_IMAGE`), the session mark and the full pool status it
-withholds, and the anchor set, which procmgr builds on
-`TRUST_EXTEND` and sessiond asks for each session's tree whose profile's `trust` rule names the
-machine scope (§ Label 57: `TRUST_EXTEND`;
+with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), the private-image
+attribute (`CREATE_PRIVATE_IMAGE`), the session mark and the full pool status and service registry
+it withholds, and the anchor set, which procmgr builds on `TRUST_EXTEND` and sessiond asks for each
+session's tree whose profile's `trust` rule names the machine scope (§ Label 57: `TRUST_EXTEND`;
 [Session Supervision](session-supervision.md) § The machine scope). Design intent, not yet
-implemented: the session mark's withholding of the service registry by
-[#2154](https://github.com/kottlerg/seraph/issues/2154), the unsealed flag by
-[#2158](https://github.com/kottlerg/seraph/issues/2158) and the origin token by
-[#2161](https://github.com/kottlerg/seraph/issues/2161).
+implemented: the unsealed flag by [#2158](https://github.com/kottlerg/seraph/issues/2158) and the
+origin token by [#2161](https://github.com/kottlerg/seraph/issues/2161).
 
 A tree attribute is a value procmgr keeps for a process and gives every process that process
 creates, so it holds for a whole process tree; the job-root mark alone is the marked process's own
@@ -702,8 +699,10 @@ sessiond); its rights are minting a view installer, starting a profile's hidden 
   with memmgr's full pool-status right (`REGISTER_POOL_STATUS`) and each with it without, so a
   session's processes read the level and the draw room's state (`QUERY_PRESSURE`) and not the
   machine's memory shape (`QUERY_POOL_STATUS`;
-  [memmgr IPC interface](../services/memmgr/docs/ipc-interface.md) § Label 40); and the
-  private-image attribute
+  [memmgr IPC interface](../services/memmgr/docs/ipc-interface.md) § Label 40), and mints the
+  service registry (`ProcessInfo.service_registry_cap`) only for a process without it, so a
+  session's processes find the wall clock by the named capability `timed` alone
+  ([abi/process-abi/README.md](../abi/process-abi/README.md)); and the private-image attribute
   (`CREATE_PRIVATE_IMAGE`), under which no process of the tree attaches a shared image of its text.
   The private-image attribute is a create flag because the create loads the process's image: the
   choice between the image object's shared text and a private copy is made when the text is

@@ -115,6 +115,13 @@ pub struct Session
     /// The root of the session's owner directory: the session holds owner
     /// storage while it is not 0.
     pub owner_root: u64,
+    /// The original of the session's log endpoint, which sessiond made; 0
+    /// until the open has made it.
+    pub log_endpoint: u64,
+    /// The `SEND|GRANT` parent of the log source procmgr mints each of the
+    /// session's processes' log capabilities from: its revoke ends each of
+    /// them. 0 until the open has made it.
+    pub log_parent: u64,
     /// The session's tree creator (`procmgr_labels::TREE_CREATOR`), on
     /// which its view service and its leader are created, each with the set
     /// of the machine's statement; 0 when the session holds none, and its

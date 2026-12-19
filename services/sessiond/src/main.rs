@@ -32,7 +32,10 @@
 //! leader receives by name, and revokes them at the session's end; it
 //! watches `/data/owners`, hangs up every session that holds owner storage
 //! when vfsd reports the mount there torn down, and starts no profile that
-//! uses owner storage until vfsd reports it mounted again.
+//! uses owner storage until vfsd reports it mounted again. On logd's minter
+//! (`logd`) it opens each session's log endpoint, the log source procmgr
+//! mints the session's processes' log capabilities from, so logd shows each
+//! line with the session's origin, and ends it at the session's end.
 //!
 //! sessiond is a stop source of the program class: on its stop endpoint, the
 //! one its recipe's `stop_endpoint` key has svcmgr create, it lists every
@@ -62,7 +65,9 @@
 //! whose deadline passed; the main thread is the stop thread, the stop
 //! endpoint's one receiver. The end thread tells vfsd of each session's end
 //! (`vfsd::Vfsd::serve_ends`), so no other thread waits on vfsd at a
-//! session's end. A thread that arms a deadline waits next with it
+//! session's end; the log end thread tells logd (`logd::Logd::serve_ends`),
+//! and the restart thread opens the sessions' log endpoints again on a logd
+//! that follows one that ended (`logd::Logd::serve_restarts`). A thread that arms a deadline waits next with it
 //! in view, so a deadline is acted on by its time, or once that thread's
 //! request in hand is done. Each thread calls on its own IPC buffer
 //! ([`calls::call`]) and sends each reply before it waits again. The boot
@@ -96,6 +101,7 @@
 mod calls;
 mod endpoints;
 mod headroom;
+mod logd;
 mod machine;
 mod owners;
 mod profiles;
@@ -207,6 +213,10 @@ struct Sessiond
     /// sessiond's side of vfsd's session minter: each session's vfsd
     /// endpoint, the end queue the end thread drains, and the owners watch.
     vfsd: vfsd::Vfsd,
+    /// sessiond's side of logd's session minter: each session's log
+    /// endpoint, the end queue the log end thread drains, and logd's end
+    /// queue the restart thread waits on.
+    logd: logd::Logd,
     /// The endpoints the taken server profiles declare, and the identities
     /// of their clients' badges.
     endpoints: endpoints::Endpoints,
@@ -334,6 +344,34 @@ impl Slots
     }
 }
 
+/// Spawn the threads that tell vfsd and logd of the sessions' ends and the
+/// logd restart thread; end sessiond's main thread, so sessiond serves no
+/// stop, when one does not start.
+fn spawn_end_threads(sessiond: &'static Sessiond)
+{
+    // Without the end thread no session's end reaches vfsd, which then holds
+    // every ended session until sessiond's next instance resets them.
+    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.vfsd.serve_ends())
+    {
+        std::os::seraph::log!(error: "end thread not started: {e}");
+        syscall::thread_exit();
+    }
+    // Without the log end thread no session's end reaches logd, which then
+    // serves every ended session until sessiond's next instance resets them.
+    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.logd.serve_ends())
+    {
+        std::os::seraph::log!(error: "log end thread not started: {e}");
+        syscall::thread_exit();
+    }
+    // Without the restart thread the sessions' log endpoints go unserved
+    // once logd restarts, and their processes' lines are kept nowhere.
+    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.logd.serve_restarts())
+    {
+        std::os::seraph::log!(error: "logd restart thread not started: {e}");
+        syscall::thread_exit();
+    }
+}
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"sessiond");
@@ -363,12 +401,10 @@ fn main() -> !
     let Slots {
         service,
         vfsd_sessions,
+        logd_sessions,
         test_seeds: seeds,
         session_creator,
         stop,
-        // logd's minter, which `complete` requires, stays in the CSpace
-        // unused (README § Capabilities).
-        ..
     } = slots;
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     // The first blocking park makes the thread's notification; make it now,
@@ -392,12 +428,17 @@ fn main() -> !
     {
         syscall::thread_exit();
     };
+    let Some(logd) = logd::Logd::start(logd_sessions)
+    else
+    {
+        syscall::thread_exit();
+    };
     let Some(sessiond) = named.and_then(|named| {
         Sessiond::start(
             (service, stop, session_creator),
             (loaded, registry),
             (named, hold),
-            vfsd,
+            (vfsd, logd),
         )
     })
     else
@@ -417,13 +458,7 @@ fn main() -> !
         std::os::seraph::log!(error: "no service thread started");
         syscall::thread_exit();
     }
-    // Without the end thread no session's end reaches vfsd, which then holds
-    // every ended session until sessiond's next instance resets them.
-    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.vfsd.serve_ends())
-    {
-        std::os::seraph::log!(error: "end thread not started: {e}");
-        syscall::thread_exit();
-    }
+    spawn_end_threads(sessiond);
     // Without the view round thread no view service starts, so no session.
     if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.view_rounds.serve())
     {
@@ -457,7 +492,7 @@ impl Sessiond
         (service, stop, session_creator): (u64, u64, u64),
         (loaded, registry): (profiles::Loaded, sessiond_owners::Registry),
         (named, hold): (rounds::Named, bool),
-        vfsd: vfsd::Vfsd,
+        (vfsd, logd): (vfsd::Vfsd, logd::Logd),
     ) -> Option<&'static Self>
     {
         let Some(bootstrap) = std::os::seraph::create_endpoint()
@@ -547,6 +582,7 @@ impl Sessiond
             bootstrap,
             named,
             vfsd,
+            logd,
             endpoints,
             epoch: Instant::now(),
             loaded,
@@ -742,7 +778,9 @@ impl Sessiond
     /// destroyed and its endpoints revoked first (`view::end`), then
     /// its vfsd endpoint closed, the parent revoked so every capability vfsd minted for the
     /// session dies, and the endpoint's original queued for the end thread's
-    /// `END_SESSION` (`vfsd::Vfsd::close`); the per-session SEND on the
+    /// `END_SESSION` (`vfsd::Vfsd::close`); its log endpoint closed alike,
+    /// every process's log capability ended with the parent's revoke and the
+    /// original queued for the log end thread (`logd::Logd::close`); the per-session SEND on the
     /// bootstrap endpoint, revoked first so the leader's copy goes with it,
     /// the parents of its copies on server-session endpoints, revoked so
     /// every capability derived from them goes with them,
@@ -763,6 +801,10 @@ impl Sessiond
             },
             &[session.vfsd_root, session.owner_root],
         );
+        self.logd.close(&logd::Opened {
+            endpoint: session.log_endpoint,
+            parent: session.log_parent,
+        });
         if session.bootstrap != 0
         {
             let _ = syscall::cap_revoke_all(session.bootstrap);

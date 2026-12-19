@@ -45,7 +45,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::gate::gate;
-use ipc::procmgr_labels::LogSource;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels as vl};
 use sessiond_config::launch::LeaderCreate;
@@ -304,7 +303,8 @@ impl Sessiond
     /// node it makes under the jobs node `jobs` and to `jobs`, a copy of
     /// the owner root `owner_root` (0 for none), and the machine set of
     /// `machine`, the statement open for the session's tree when it holds
-    /// one; create it on `creator`, the session's tree creator or the
+    /// one; its log source the session's log endpoint, of the service kind,
+    /// from the parent `log`; create it on `creator`, the session's tree creator or the
     /// session creator; observe its end. What sessiond holds of it, or the
     /// code `CREATE_FAILED` carries (0 for a step of sessiond's own, or a
     /// wait that ran out), nothing left made.
@@ -313,7 +313,7 @@ impl Sessiond
         key: u64,
         record: &Record,
         (services, jobs): (u64, u64),
-        (vfsd_root, owner_root): (u64, u64),
+        (vfsd_root, owner_root, log): (u64, u64, u64),
         (creator, machine): (u64, Option<&Opened<'_>>),
     ) -> Result<ViewCaps, u64>
     {
@@ -322,7 +322,7 @@ impl Sessiond
             key,
             record,
             (services, jobs),
-            (vfsd_root, owner_root),
+            (vfsd_root, owner_root, log),
             (creator, machine),
             &mut view,
         );
@@ -341,7 +341,7 @@ impl Sessiond
         key: u64,
         record: &Record,
         (node, jobs): (u64, u64),
-        (vfsd_root, owner_root): (u64, u64),
+        (vfsd_root, owner_root, log): (u64, u64, u64),
         (creator, machine): (u64, Option<&Opened<'_>>),
         view: &mut ViewCaps,
     ) -> Result<(), u64>
@@ -382,7 +382,8 @@ impl Sessiond
             .and_then(|copy| {
                 calls::configure_creator(handle, copy, process_abi::CREATOR_ROUNDS_NAMED)
             })
-            .and_then(|()| calls::state_log_source(self.session_creator, handle, LogSource::System))
+            .and_then(|()| crate::logd::service_source(log))
+            .and_then(|log| calls::state_log_source(self.session_creator, handle, log))
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
             .and_then(|()| scratch::charges(view.scratch, jobs))
             .and_then(|charges| {

@@ -3,7 +3,7 @@
 
 // programs/touch/tester/src/main.rs
 
-//! Per-program tester for `/programs/touch` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/touch` (docs/testing.md § Per-program
 //! tester protocol): a new file created empty, an existing file left
 //! unchanged, an uncreatable operand reported, and no operand refused.
 

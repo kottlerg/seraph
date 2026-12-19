@@ -3,7 +3,7 @@
 
 // programs/rm/tester/src/main.rs
 
-//! Per-program tester for `/programs/rm` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/rm` (docs/testing.md § Per-program
 //! tester protocol): a file removed, a directory refused without `-r` and
 //! removed with it, a missing operand reported and quietly passed under
 //! `-f`, no operand a usage error unless `-f`, and `.` and `..` refused.
@@ -96,7 +96,7 @@ fn main()
     let run = t.run(&["-rf", ".."]);
     t.check(run.code == Some(1), "rm -rf .. does not exit 1", &run);
     t.check(
-        std::fs::metadata("/files/usertest").is_ok(),
+        std::fs::metadata("/scratch").is_ok(),
         "rm -rf .. removed the parent directory",
         &run,
     );

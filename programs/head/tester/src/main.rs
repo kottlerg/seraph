@@ -3,7 +3,7 @@
 
 // programs/head/tester/src/main.rs
 
-//! Per-program tester for `/programs/head` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/head` (docs/testing.md § Per-program
 //! tester protocol): the first ten lines by default, `-n` in both its
 //! spellings, the headers of a run over several files, a missing operand
 //! reported while the files after it are still written, and a malformed

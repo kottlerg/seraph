@@ -3,7 +3,7 @@
 
 // programs/stat/tester/src/main.rs
 
-//! Per-program tester for `/programs/stat` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/stat` (docs/testing.md § Per-program
 //! tester protocol): a regular file's line with its size, a directory's
 //! line, a missing operand reported while the operands after it are still
 //! written, and no operand refused.

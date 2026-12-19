@@ -335,23 +335,24 @@ the directories of its set's rows.
 The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold the base apps
 (`src/apps/base.rs`): `seraph.commands`, whose entries are the command-line tools, `seraph.hello`,
 `seraph.log` and `seraph.shell`, each entry's executable the body of the program the build installs
-at `/programs/<name>`, presenting `terminal` to any caller, its manifest asking `namespace:read`
-for a tool that reads the files its operands name, `namespace` for one that writes them or for the
+at `/programs/<name>`, presenting `terminal` to any caller, its manifest asking `namespace:read` for
+a tool that reads the files its operands name, `namespace` for one that writes them or for the
 shell, and `logd.control logd.query` for `log`. An app is packed when the sysroot installs every
 program it holds, so a build of some components alone packs fewer, and none is packed on a sysroot
 that stages a services-layer harness, whose image holds no program. The test sets
-(`src/apps/test_sets.rs`) are written when the
-sysroot installs both `/system/tests/fixtures/programs/program-modes`, whose body is each test app's
-program (its `app` mode is what svctest's procmgr phases run), and
-`/system/tests/fixtures/programs/leader`, the leader app's executable, and only at install paths
-whose install row carries the test role (`src/layers.rs`), so no image without the test features
-holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § Sysroot layout):
+(`src/apps/test_sets.rs`) are written when the sysroot installs every file of `SOURCES`:
+`/system/tests/fixtures/programs/program-modes`, whose body is each test app's program (its `app`
+mode is what svctest's procmgr phases run), `/system/tests/fixtures/programs/leader`, the leader
+app's executable, `/system/tests/usertest`, `/system/tests/usertest.conf` and
+`/system/tests/fixtures/programs/stdiotest`, and only at install paths whose install row carries the
+test role (`src/layers.rs`), so no image without the test features holds them
+([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § Sysroot layout):
 
 | Set | Store | Layer | Apps |
 |---|---|---|---|
 | `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose entry declares `storage` and `settings` and whose app names the group `test.seraph.leader.shared` (`LEADER_GROUP`), whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file, whose seal lists its files in sub-listings; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin: the machine test root's when the identity holds one, else a pin no store holds |
-| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; the broken-data app (`BROKEN_APP`), whose bundle holds a file with a block changed, one a byte short and one its seal does not name, which usertest reads through `/self/bundle` and the image check finds broken as listed; the app whose manifest disagrees with its seal's entry table (`DISAGREEING_APP`), the one app the packer seals without checking the manifest, which the view service refuses at `LAUNCH_VIEW`; one app for each ask and declaration usertest's launches exercise; and the two apps any caller may launch (`NESTED_APP`, and `NESTED_FILES_APP`, which asks `files`), which a launch view's process launches or spawns |
+| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; the broken-data app (`BROKEN_APP`), whose bundle holds a file with a block changed, one a byte short and one its seal does not name, which usertest reads through `/self/bundle` and the image check finds broken as listed; the app whose manifest disagrees with its seal's entry table (`DISAGREEING_APP`), the one app the packer seals without checking the manifest, which the view service refuses at `LAUNCH_VIEW`; one app for each ask and declaration usertest's launches exercise; and the two apps any caller may launch (`NESTED_APP`, and `NESTED_FILES_APP`, which asks `files`), which a launch view's process launches or spawns; usertest's app (`USERTEST_APP`, `test.seraph.usertest`, `usertest_apps`), whose hidden entry `usertest` (executable `bin/usertest`, the installed usertest) leads the test profile's session, whose data file `usertest.conf` is the installed plan file, and which holds each installed tester `/system/tests/programs/<name>` as a hidden entry `<name>` (callers leader, executable `testers/<name>`) that asks `commands` and what its subject's entry asks; the app `test.seraph.stdiotest` (entry `stdiotest`, callers any, from the installed `stdiotest`); and `test.seraph.shell.targets` (entries `display`, which presents `display`, and `plain`), which the shell tester's shell launches |
 
 The svctest fixtures crate holds the catalogue the boot and the image check share
 (`svctest_fixtures::apps`): the sets' paths, the fixture apps' identifiers and entries, and

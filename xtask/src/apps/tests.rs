@@ -16,7 +16,10 @@ use objsig::{Certificate, RecordFailure, Refusal, Role, RoleSet, TrustStore, Usa
 use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
 
 use super::check::{Fault, Fixtures, Volume, check, faults};
-use super::test_sets::{self, LEADER_SOURCE, PROGRAM_SOURCE};
+use super::test_sets::{
+    self, LEADER_SOURCE, PLAN_SOURCE, PROGRAM_SOURCE, STDIOTEST_SOURCE, TESTERS_SOURCE,
+    USERTEST_SOURCE,
+};
 use super::{
     AppSpec, EntrySpec, FileSpec, Layout, NoInterpreters, Packed, Row, Triple, app_directory, base,
     encode_set, pack, pack_image, seal,
@@ -350,8 +353,11 @@ fn volume_of(root: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>)
     (files, dirs)
 }
 
-/// A sysroot under `dir` with the programs the test apps copy, packed with
-/// the image set and the test sets by `signer`.
+/// The testers [`packed_sysroot`] installs.
+const PACKED_TESTERS: [&str; 4] = ["cat", "hello", "log", "uptime"];
+
+/// A sysroot under `dir` with the files the test apps copy, packed with the
+/// image set and the test sets by `signer`.
 fn packed_sysroot(dir: &Path, signer: &Signer) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>)
 {
     let sysroot = dir.join("sysroot");
@@ -365,6 +371,18 @@ fn packed_sysroot(dir: &Path, signer: &Signer) -> (BTreeMap<String, Vec<u8>>, BT
     fs::write(&program, &body).unwrap();
     let leader: Vec<u8> = body.iter().copied().chain(*b"the leader").collect();
     fs::write(sysroot.join(LEADER_SOURCE), leader).unwrap();
+    let copy = |path: &str, tail: &[u8]| {
+        let path = sysroot.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, [&body, tail].concat()).unwrap();
+    };
+    copy(USERTEST_SOURCE, b"usertest");
+    copy(STDIOTEST_SOURCE, b"stdiotest");
+    for tester in PACKED_TESTERS
+    {
+        copy(&format!("{TESTERS_SOURCE}/{tester}"), tester.as_bytes());
+    }
+    fs::write(sysroot.join(PLAN_SOURCE), "TESTERS = hello\n").unwrap();
     pack_image(signer, &sysroot).unwrap();
     assert_eq!(
         test_sets::pack_test_sets(signer, &sysroot, Arch::Riscv64).unwrap(),
@@ -398,6 +416,116 @@ fn a_sysroot_without_every_test_program_holds_no_test_set()
         );
         checked(&files, &dirs, Fixtures::All).unwrap();
     }
+}
+
+// Defect caught: usertest's app packed without a tester the sysroot installs,
+// with a tester's entry listed or launchable by another app's process, with
+// an executable other than the one usertest launches it by, asking other than
+// `/commands` and its grant line's asks (no tester finds its subject without
+// `/commands`, which no consent ask carries to it), or without the
+// plan file usertest reads through its bundle; or a tester line of the test
+// profile's image grants that grants other than its entry asks, so a
+// tester's subject is withheld what its tester checks, or given what it does
+// not ask.
+#[test]
+fn usertest_packs_as_an_app_whose_testers_are_granted_their_asks()
+{
+    let dir = scratch("usertest-app");
+    let signer = signer(&dir.join("keys"), Arch::Riscv64);
+    let (files, dirs) = packed_sysroot(&dir, &signer);
+    checked(&files, &dirs, Fixtures::All).unwrap();
+    let object = &files[test_sets::PROGRAMS.set];
+    let set = Set::parse(crate::signing::body_of(object).unwrap()).unwrap();
+    let Contents::Inline(rows) = &set.contents
+    else
+    {
+        panic!("the programs set lies inline");
+    };
+    let row = rows
+        .iter()
+        .find(|row| row.identifier == test_sets::USERTEST_APP.as_bytes())
+        .expect("a row of usertest's app");
+    let app = format!(
+        "{}/{}",
+        test_sets::PROGRAMS.store,
+        app_directory(row.seal_hash)
+    );
+    let seal =
+        objsig::app::Seal::parse(crate::signing::body_of(&files[&format!("{app}/seal")]).unwrap())
+            .unwrap();
+    let manifest_bytes = &files[&format!("{app}/manifest")];
+    let manifest = app_manifest::Manifest::decode(manifest_bytes).unwrap();
+    let leader = seal.entry(b"usertest").expect("the entry usertest");
+    assert!(leader.hidden);
+    assert_eq!(leader.exec, b"bin/usertest");
+    for tester in PACKED_TESTERS
+    {
+        let entry = seal
+            .entry(tester.as_bytes())
+            .unwrap_or_else(|| panic!("no entry of the tester {tester}"));
+        assert!(entry.hidden, "{tester}");
+        assert_eq!(entry.callers, Callers::Leader, "{tester}");
+        let exec = format!("{}/{tester}", test_sets::TESTERS_DIR);
+        assert_eq!(entry.exec, exec.as_bytes());
+        assert!(files.contains_key(&format!("{app}/{exec}")), "{tester}");
+        let asks: Vec<&[u8]> = manifest
+            .entry(tester.as_bytes())
+            .unwrap()
+            .ask_tokens()
+            .iter()
+            .collect();
+        let mut expected = vec![test_sets::TESTER_BASE_ASK.as_bytes()];
+        expected.extend(
+            test_sets::tester_asks(tester)
+                .into_iter()
+                .flat_map(str::split_ascii_whitespace)
+                .map(str::as_bytes),
+        );
+        assert_eq!(asks, expected, "{tester}");
+    }
+    assert_eq!(
+        files[&format!("{app}/{}", test_sets::PLAN_FILE)],
+        b"TESTERS = hello\n"
+    );
+    for identifier in [test_sets::STDIOTEST_APP, test_sets::SHELL_TARGETS_APP]
+    {
+        assert!(
+            rows.iter()
+                .any(|row| row.identifier == identifier.as_bytes()),
+            "{identifier}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let plan = fs::read_to_string(root.join("rootfs/system/tests/usertest.conf")).unwrap();
+    let testers: Vec<&str> = plan
+        .lines()
+        .find_map(|line| {
+            line.split_once('=')
+                .filter(|(key, _)| key.trim() == "TESTERS")
+                .map(|(_, value)| value.trim().split(';').collect())
+        })
+        .expect("a TESTERS line");
+    let grants =
+        fs::read_to_string(root.join("rootfs/system/config/sessiond/usertest/usertest.grants"))
+            .unwrap();
+    let mut granted: Vec<(String, String)> = grants
+        .lines()
+        .filter_map(|line| line.strip_prefix("grant = "))
+        .filter_map(|line| line.strip_prefix(test_sets::USERTEST_APP))
+        .filter_map(|line| line.trim().split_once(' '))
+        .map(|(entry, asks)| (entry.to_owned(), asks.to_owned()))
+        .collect();
+    let mut asked: Vec<(String, String)> = testers
+        .iter()
+        .filter_map(|tester| {
+            test_sets::tester_asks(tester).map(|asks| ((*tester).to_owned(), asks.to_owned()))
+        })
+        .collect();
+    granted.sort_unstable();
+    asked.sort_unstable();
+    assert_eq!(granted, asked);
 }
 
 // Defect caught: a base app whose manifest does not decode, asks what the

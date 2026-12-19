@@ -36,7 +36,7 @@ It does not take the POSIX options `-c` and `-f`, nor the `+count` form of `-n`.
 
 The `tail-tester` crate, `programs/tail/tester`, installs at `/system/tests/programs/tail`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It writes its
-fixtures in a directory of its own, runs `/programs/tail` there, and checks:
+fixtures in a directory of its own under `/scratch`, runs `/commands/tail` there, and checks:
 
 - the last ten lines by default
 - `-n 2` and `-n2` both the last two lines

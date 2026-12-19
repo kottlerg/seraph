@@ -121,7 +121,9 @@ const SHARDS: &[(&str, usize)] = &[
 /// time, until a run that proves it gives its time. sessiond-config's
 /// `profile::proofs::profile_finish_holds_on_any_state` weighs its local time
 /// scaled by the ratio of `record::proofs::every_record_leader_is_judged`'s
-/// weight to its local time, until a run that proves it gives its time.
+/// weight to its local time, until a run that proves it gives its time, and
+/// so does its `policy::proofs::policy_line_holds_on_the_local_root_and_one_pin`,
+/// by the ratio of `policy::proofs::policy_line_holds_on_two_ascending_pins`'s.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -637,6 +639,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "sessiond-config",
         "policy::proofs::policy_line_holds_on_the_ceiling_lists",
         83,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_line_holds_on_the_local_root_and_one_pin",
+        231,
     ),
     (
         "sessiond-config",

@@ -1682,19 +1682,6 @@ fn ceiling_reading(value: &str, key: &'static str, allowed: &[&str]) -> Result<(
     }
 }
 
-/// The rest of `value` after its first word when that word is `word`.
-fn after_word<'a>(value: &'a str, word: &str) -> Option<&'a str>
-{
-    let start = value
-        .bytes()
-        .position(|b| b != b' ' && b != b'\t')
-        .unwrap_or(value.len());
-    value
-        .get(start..)
-        .and_then(|value| value.strip_prefix(word))
-        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
-}
-
 /// How a `machine-config` value reads: its first word `admit`, then the
 /// word `local` or not, the rest of the value after them a list of pins
 /// ([`pins_reading`]) of at most 4, which after `local` may be no word at
@@ -1703,20 +1690,42 @@ fn after_word<'a>(value: &'a str, word: &str) -> Option<&'a str>
 fn admit_reading(value: &str) -> Result<(), ErrorKind>
 {
     let form = ErrorKind::Value("machine-config");
-    let rest = after_word(value, "admit").ok_or(form)?;
-    let (local, pins) = match after_word(rest, "local")
+    // Each word is matched against its literal in place: matched through a
+    // helper that takes the word as an argument, the policy-line proofs run
+    // past their time limit.
+    let start = value
+        .bytes()
+        .position(|b| b != b' ' && b != b'\t')
+        .unwrap_or(value.len());
+    let rest = value
+        .get(start..)
+        .and_then(|value| value.strip_prefix("admit"))
+        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+        .ok_or(form)?;
+    let start = rest
+        .bytes()
+        .position(|b| b != b' ' && b != b'\t')
+        .unwrap_or(rest.len());
+    match rest
+        .get(start..)
+        .and_then(|rest| rest.strip_prefix("local"))
+        .filter(|pins| pins.is_empty() || pins.starts_with([' ', '\t']))
     {
-        Some(pins) => (true, pins),
-        None => (false, rest),
-    };
-    if local && pins.bytes().all(|b| b == b' ' || b == b'\t')
-    {
-        return Ok(());
+        Some(pins) if pins.bytes().all(|b| b == b' ' || b == b'\t') => Ok(()),
+        Some(pins) => pins_list_reading(pins),
+        None => pins_list_reading(rest),
     }
+}
+
+/// How the pins of a `machine-config` value read: a list of pins
+/// ([`pins_reading`]) of 1 to 4, a list out of order refused as the order
+/// fault, any other fault as the key's value.
+fn pins_list_reading(pins: &str) -> Result<(), ErrorKind>
+{
     match pins_reading(pins)
     {
         Ok(1..=4) => Ok(()),
-        Ok(_) | Err(ListFault::Form) => Err(form),
+        Ok(_) | Err(ListFault::Form) => Err(ErrorKind::Value("machine-config")),
         Err(ListFault::Order) => Err(ErrorKind::Order),
     }
 }

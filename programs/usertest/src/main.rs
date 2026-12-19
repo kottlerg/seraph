@@ -219,7 +219,7 @@ fn check_view(apps: &[String]) -> usize
 fn check_floor() -> usize
 {
     use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
-    let memmgr = startup_info().memmgr_endpoint;
+    let memmgr = std::os::seraph::startup_info().memmgr_endpoint;
     let verdict = launch::ipc_call(
         memmgr,
         &IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS),

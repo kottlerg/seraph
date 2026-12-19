@@ -45,7 +45,7 @@ enum BuildProfile
 ///
 /// Mirrors the repo's source-tree shape: a service under `services/<x>/`
 /// installs under `/system/services/`, a program under `programs/<x>/` under
-/// `/programs/`. The test features (harnesses, per-program testers, and the
+/// `sysroot/programs/`, as the base apps' input, which no image holds. The test features (harnesses, per-program testers, and the
 /// fixtures of `services/fixtures/<x>/`) install under `/system/tests/`, their own
 /// Seraph-native tree rather than borrowed FHS spelling.
 #[derive(Clone, Copy, Debug)]
@@ -77,8 +77,8 @@ enum InstallDest
     /// drivers and can be confined to `/system/services/fs/`.
     ServicesFs,
     /// Installed under `sysroot/programs/<install_name>` — the userspace
-    /// programs sourced from `programs/<x>/`. Loaded by procmgr from the
-    /// root partition via VFS at runtime.
+    /// programs sourced from `programs/<x>/`, as the input the pack seals
+    /// into the base apps (`crate::apps::base`), which no image holds.
     Programs,
     /// Installed under `sysroot/system/tests/<install_name>` — the test
     /// harnesses (kernel-surface `ktest`, service-surface `svctest`,

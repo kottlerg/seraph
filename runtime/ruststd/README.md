@@ -855,7 +855,7 @@ default, sends no cap[1], and the child's `creator_endpoint` is `0`.
 ### Named rounds
 
 A creator may serve named rounds instead (`ipc::bootstrap`, named rounds): capabilities the child
-finds by name rather than by position, as sessiond serves each session's leader. procmgr writes
+finds by name rather than by position, as sessiond serves a session's view service. procmgr writes
 `ProcessInfo.creator_rounds` `CREATOR_ROUNDS_NAMED` when the creator installs its endpoint with
 `CONFIGURE_CREATOR` naming that protocol
 ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 37), or a create
@@ -1008,8 +1008,8 @@ does not hold it and the program has not set or removed it, from what the proces
 | `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CPATH`, `LIBRARY_PATH` | For each `/apps/<identifier>` tree the view holds other than its own, in the order `/apps` lists them, `/apps/<identifier>` and the subpath the mapping states, joined by `:`; unset when it holds none |
 
 A node is held when a walk from the process's root reaches it, and not held when the walk answers
-not found. A process whose granted table names no `viewd.job` (a service, a session's leader, an app
-leader among them, or a program made from a file) is given none, since the mapping describes a job's
+not found. A process whose granted table names no `viewd.job` (a service, a session's leader, or a
+program made from a file) is given none, since the mapping describes a job's
 view; a program that moves or deletes the entry leaves its variables as they are. An
 access that cannot learn the values (the thread's call deadline passed, a walk or the identity query
 failed) sets none, and a later access asks again.

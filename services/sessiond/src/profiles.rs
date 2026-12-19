@@ -75,9 +75,6 @@ pub struct Record
     /// The install paths of its sessions' sets, in the profile's order,
     /// which the view service's `INIT` names.
     pub sets: Vec<String>,
-    /// The view flags its sessions' `INIT` carries
-    /// (`viewd_labels::VIEW_SYSTEM`, `VIEW_PROGRAMS`).
-    pub view_flags: u64,
     /// The SHA-512 of its image grants' body, when the signed index of
     /// [`GRANTS_DIR`] names its grants file and that file decoded: its
     /// sessions' `INIT` names it (`viewd_labels::VIEW_GRANTS`), and the
@@ -119,20 +116,14 @@ pub struct Use
     pub rights: Rights,
 }
 
-/// What a session's leader is created from.
-pub enum LeaderRecord
+/// What a session's leader is created from: an app's entry, created by
+/// `CREATE_FROM_APP` from the row of the session's sets naming the app.
+pub struct LeaderRecord
 {
-    /// The program at an install path, created by procmgr's `CREATE_PROCESS`.
-    Program(String),
-    /// An app's entry, created by `CREATE_FROM_APP` from the row of the
-    /// session's sets naming the app.
-    App
-    {
-        /// The app's identifier.
-        identifier: String,
-        /// The entry's name.
-        entry: String,
-    },
+    /// The app's identifier.
+    pub identifier: String,
+    /// The entry's name.
+    pub entry: String,
 }
 
 impl Record
@@ -436,13 +427,13 @@ fn judge<'a>(
         );
         return None;
     }
-    if let Leader::App { identifier, entry } = profile.leader
-        && profile.sets().next().is_none()
+    if profile.sets().next().is_none()
     {
-        // An app leader is created from the row of its session's sets that
+        // The leader is created from the row of its session's sets that
         // names its app.
+        let Leader { identifier, entry } = profile.leader;
         std::os::seraph::log!(
-            warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused: an app leader ({identifier} {entry}) has no set to start from"
+            warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused: its app leader ({identifier} {entry}) has no set to start from"
         );
         return None;
     }
@@ -594,29 +585,10 @@ fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> L
 /// `requires` filled after.
 pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) -> Record
 {
-    let (leader, programs) = match profile.leader
-    {
-        // A program leader runs programs by path until they are apps (#2151).
-        Leader::Program(path) => (
-            LeaderRecord::Program(String::from(path)),
-            ipc::viewd_labels::VIEW_PROGRAMS,
-        ),
-        // An app runs apps alone: its view holds no `/programs`.
-        Leader::App { identifier, entry } => (
-            LeaderRecord::App {
-                identifier: String::from(identifier),
-                entry: String::from(entry),
-            },
-            0,
-        ),
-    };
-    let system = if profile.view_system
-    {
-        ipc::viewd_labels::VIEW_SYSTEM
-    }
-    else
-    {
-        0
+    let Leader { identifier, entry } = profile.leader;
+    let leader = LeaderRecord {
+        identifier: String::from(identifier),
+        entry: String::from(entry),
     };
     Record {
         name: String::from(profile.name),
@@ -637,7 +609,6 @@ pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>
         debug_opt_out: profile.debug_opt_out,
         rank: policy.rank(profile.name),
         sets: profile.sets().map(String::from).collect(),
-        view_flags: system | programs,
         grants: None,
         interfaces: policy
             .interfaces()

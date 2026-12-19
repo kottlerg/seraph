@@ -11,7 +11,7 @@
 //!
 //! An endpoint is named `<profile>:<endpoint>` system-wide, the server's
 //! profile then the endpoint's name; a client's SEND arrives in its leader's
-//! named rounds under that name, and the server's RECV under
+//! granted table under that name, and the server's RECV under
 //! `:<endpoint>`, which no profile's name begins. A right is a bit of the
 //! badge's rights field (`ipc::badge`), written as its number.
 
@@ -24,13 +24,28 @@ pub const ENDPOINTS_MAX: usize = 8;
 /// The most endpoints one profile uses (docs/limits.md).
 pub const USES_MAX: usize = 8;
 
+/// The entries of an app leader's granted table that sessiond fills unasked:
+/// the services layer's two held capabilities, the resolver of the session's
+/// view service, and each name of `process_abi::FLOOR_NAMES`. sessiond asserts
+/// at build time that its entries fit (docs/limits.md).
+pub const LEADER_GRANTS_RESERVED: usize = 4;
+
+/// The most `endpoints` and `uses` entries one profile states together: what
+/// an app leader's granted table holds past [`LEADER_GRANTS_RESERVED`].
+pub const LEADER_GRANTS_MAX: usize = process_abi::GRANTED_MAX - LEADER_GRANTS_RESERVED;
+
+const _: () = assert!(
+    LEADER_GRANTS_RESERVED < process_abi::GRANTED_MAX,
+    "the entries sessiond fills unasked leave an app leader's granted table no room"
+);
+
 /// The highest right number: a badge's rights field holds
 /// `ipc::badge::RIGHTS_BITS` rights.
 pub const RIGHT_MAX: u32 = ipc::badge::RIGHTS_BITS - 1;
 
 /// The longest `<profile>:<endpoint>`: the name a client's SEND arrives
-/// under in its leader's named rounds (`ipc::bootstrap::NAME_MAX`).
-pub const ENDPOINT_NAME_MAX: usize = ipc::bootstrap::NAME_MAX;
+/// under in its leader's granted table (`process_abi::GRANTED_NAME_MAX`).
+pub const ENDPOINT_NAME_MAX: usize = process_abi::GRANTED_NAME_MAX;
 
 /// The byte between an entry's parts.
 pub const SEPARATOR: u8 = b':';
@@ -529,7 +544,7 @@ mod tests
     }
 
     // Defect caught: a use with one part, a name out of form, or a name too
-    // long to arrive under in the named rounds taken.
+    // long to arrive under in the leader's granted table.
     #[test]
     fn a_used_entry_names_a_profile_and_its_endpoint()
     {

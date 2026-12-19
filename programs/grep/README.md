@@ -1,6 +1,7 @@
 # grep
 
-Writes the lines of files that contain a fixed string. It installs at `/programs/grep`.
+Writes the lines of files that contain a fixed string. It is an executable of the base app
+`seraph.commands`, which a session finds as `/commands/grep`.
 
 ---
 

@@ -334,6 +334,7 @@ fn check_contents(volumes: &Volumes, image: Image) -> Result<()>
                 {
                     Role::System => "system file",
                     Role::Test => "test feature",
+                    Role::Packed => "packed file",
                 },
                 placed.layer
             )),
@@ -933,7 +934,7 @@ mod tests
         let _ = fs::remove_dir_all(&dir);
     }
     // Defect caught: an image holding what its kind does not (a test feature on the default
-    // image, a program on a services-layer image, anything on the root or data partition of the
+    // image, a packed program on any image, a recipe starting a program on a services-layer image, anything on the root or data partition of the
     // kernel layer's), or a file no install row places, passing the check; or a recipe judged
     // by its path alone, so a staged copy that starts a program passes on a services-layer
     // image.
@@ -964,15 +965,25 @@ mod tests
             b"binary = /system/services/sessiond\nargv = sessiond /programs/shell\n",
         );
         pack(&image, &esp, &root, &data);
-        contents(&image, Image::Harness).unwrap();
+        // No image holds a packed file: the programs are held as the base apps' executables.
+        for kind in [Image::Harness, Image::Services, Image::Default]
+        {
+            let error = format!("{:#}", contents(&image, kind).unwrap_err());
+            assert!(
+                error.contains("/programs/shell, a packed file of the Programs layer"),
+                "{error}"
+            );
+        }
         let error = format!("{:#}", contents(&image, Image::Services).unwrap_err());
         assert!(
-            error.contains("/programs/shell, a system file of the Programs layer")
-                && error.contains(
-                    "/system/config/svcmgr/services/sessiond.svc, a system file of the Programs layer"
-                ),
+            error.contains(
+                "/system/config/svcmgr/services/sessiond.svc, a system file of the Programs layer"
+            ),
             "{error}"
         );
+        fs::remove_file(root.join("programs/shell")).unwrap();
+        pack(&image, &esp, &root, &data);
+        contents(&image, Image::Harness).unwrap();
 
         put(&root, "stray/file", b"?");
         pack(&image, &esp, &root, &data);

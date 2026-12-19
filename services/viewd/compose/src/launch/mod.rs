@@ -41,10 +41,6 @@ pub enum Entry
     Files,
     /// `/settings/common`.
     SettingsCommon,
-    /// `/system`, the operator option.
-    System,
-    /// `/programs`, for a leader that is not an app.
-    Programs,
     /// `/temp`, the session's scratch.
     Temp,
     /// `/runtime`, the rendezvous tree.
@@ -52,7 +48,7 @@ pub enum Entry
 }
 
 /// The count of [`Entry`] values.
-pub const ENTRIES: usize = 8;
+pub const ENTRIES: usize = 6;
 
 impl Entry
 {
@@ -62,8 +58,6 @@ impl Entry
         Self::Commands,
         Self::Files,
         Self::SettingsCommon,
-        Self::System,
-        Self::Programs,
         Self::Temp,
         Self::Runtime,
     ];
@@ -79,8 +73,6 @@ impl Entry
             Self::Commands => b"commands",
             Self::Files => b"files",
             Self::SettingsCommon => b"settings/common",
-            Self::System => b"system",
-            Self::Programs => b"programs",
             Self::Temp => b"temp",
             Self::Runtime => b"runtime",
         }
@@ -182,10 +174,6 @@ pub struct Session
 {
     /// Owner storage: `/files` and `/settings/common`.
     pub owner: bool,
-    /// `/system` (`viewd_labels::VIEW_SYSTEM`).
-    pub system: bool,
-    /// `/programs` (`viewd_labels::VIEW_PROGRAMS`).
-    pub programs: bool,
     /// The count of spaces the session holds (`viewd_labels::SPACES`), each
     /// at its index below it.
     pub spaces: usize,
@@ -449,12 +437,7 @@ impl Holdings
     #[must_use]
     pub fn session(session: Session) -> Self
     {
-        let Session {
-            owner,
-            system,
-            programs,
-            spaces,
-        } = session;
+        let Session { owner, spaces } = session;
         let spaces = u32::try_from(spaces)
             .ok()
             .and_then(|count| 1u64.checked_shl(count))
@@ -474,8 +457,6 @@ impl Holdings
             let present = match entry
             {
                 Entry::Files | Entry::SettingsCommon => owner,
-                Entry::System => system,
-                Entry::Programs => programs,
                 Entry::Apps | Entry::Commands | Entry::Temp | Entry::Runtime => true,
             };
             if present

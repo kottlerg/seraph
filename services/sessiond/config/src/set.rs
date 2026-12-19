@@ -370,7 +370,7 @@ mod tests
     {
         let profile = crate::profile::decode(
             b"web",
-            b"leader = program /a\nstart = boot\npreset = server\nrequires = db logs\nendpoints = http:0\nuses = db:sql\n",
+            b"leader = app test.seraph.a main\nstart = boot\npreset = server\nrequires = db logs\nendpoints = http:0\nuses = db:sql\n",
         )
         .unwrap();
         let member = Member::new(&profile, b"owner");

@@ -1,6 +1,7 @@
 # wc
 
-Counts the lines, words and bytes of files. It installs at `/programs/wc`.
+Counts the lines, words and bytes of files. It is an executable of the base app `seraph.commands`,
+which a session finds as `/commands/wc`.
 
 ---
 

@@ -1,6 +1,7 @@
 # nproc
 
-Writes the number of CPUs available to the process. It installs at `/programs/nproc`.
+Writes the number of CPUs available to the process. It is an executable of the base app
+`seraph.commands`, which a session finds as `/commands/nproc`.
 
 ---
 

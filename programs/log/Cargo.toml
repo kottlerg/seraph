@@ -2,7 +2,7 @@
 # Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
 # The package is `log-cli` because shared/log holds the name `log`; xtask
-# installs the binary as /programs/log.
+# packs the binary as the entry `log` of the base app `seraph.log`.
 [package]
 name = "log-cli"
 version.workspace = true

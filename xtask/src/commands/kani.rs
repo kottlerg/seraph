@@ -118,7 +118,10 @@ const SHARDS: &[(&str, usize)] = &[
 /// `gate::proofs::every_log_minter_request_is_read_as_its_minters`, whose
 /// weight is its local time scaled by the ratio of
 /// `bootstrap::proofs::every_round_is_read_exactly`'s weight to its local
-/// time, until a run that proves it gives its time.
+/// time, until a run that proves it gives its time. sessiond-config's
+/// `profile::proofs::profile_finish_holds_on_any_state` weighs its local time
+/// scaled by the ratio of `record::proofs::every_record_leader_is_judged`'s
+/// weight to its local time, until a run that proves it gives its time.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -664,6 +667,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "sessiond-config",
         "policy::proofs::policy_step_holds_on_the_clamp_and_admission",
         89,
+    ),
+    (
+        "sessiond-config",
+        "profile::proofs::profile_finish_holds_on_any_state",
+        67,
     ),
     (
         "sessiond-config",

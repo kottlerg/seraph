@@ -29,7 +29,7 @@
 
 use sessiond_config::launch;
 use sessiond_config::policy::{self, MachineConfig, Policy};
-use sessiond_config::profile::{self, Leader, Profile};
+use sessiond_config::profile::{self, Profile};
 use sessiond_config::record::{self, BUFFER_SIZE, RECORD_SIZE, SPACES_AT};
 use sessiond_config::set;
 use sessiond_owners::{
@@ -244,9 +244,9 @@ impl Judge<'_>
             refuse(format_args!("against image policy: {conflict:?}"));
             return None;
         }
-        if matches!(profile.leader, Leader::App { .. }) && profile.sets().next().is_none()
+        if profile.sets().next().is_none()
         {
-            refuse(format_args!("an app leader has no set to start from"));
+            refuse(format_args!("its app leader has no set to start from"));
             return None;
         }
         if !launch::bounds_view(profile.memory_max, profile.services_share)

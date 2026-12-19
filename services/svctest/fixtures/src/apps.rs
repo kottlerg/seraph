@@ -158,6 +158,17 @@ pub const SECOND_EXEC: &str = "bin/main";
 /// The second program-role file of [`SECOND_APP`].
 pub const SECOND_PROGRAM: &str = "bin/helper";
 
+/// The app whose one entry, [`CRASHME_ENTRY`], shown, runs the `crashme`
+/// fixture, which a session leader launches as a job by its path
+/// (`/apps/<identifier>/bin/<exec>`), in [`TestSet::Fixtures`].
+pub const CRASHME_APP: &str = "test.seraph.crashme";
+
+/// The entry of [`CRASHME_APP`].
+pub const CRASHME_ENTRY: &str = "crashme";
+
+/// The seal path of [`CRASHME_ENTRY`]'s executable.
+pub const CRASHME_EXEC: &str = "bin/crashme";
+
 /// The control of the prefix fixtures, signed as they are under the
 /// prefixed intermediate, with its identifier inside the prefix: it loads.
 pub const PREFIXED_APP: &str = "test.seraph.prefixed.ok";
@@ -389,6 +400,7 @@ mod tests
             HIDDEN_APP,
             LEADER_APP,
             SECOND_APP,
+            CRASHME_APP,
         ]
         {
             assert!(!needs_fixture_chain(app), "{app}");

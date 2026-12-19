@@ -1,6 +1,7 @@
 # pwd
 
-Writes the absolute path of the working directory. It installs at `/programs/pwd`.
+Writes the absolute path of the working directory. It is an executable of the base app
+`seraph.commands`, which a session finds as `/commands/pwd`.
 
 ---
 

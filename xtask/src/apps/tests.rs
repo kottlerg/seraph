@@ -17,8 +17,8 @@ use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
 
 use super::check::{Fault, Fixtures, Volume, check, faults};
 use super::test_sets::{
-    self, LEADER_SOURCE, PLAN_SOURCE, PROGRAM_SOURCE, STDIOTEST_SOURCE, TESTERS_SOURCE,
-    USERTEST_SOURCE,
+    self, CRASHME_SOURCE, LEADER_SOURCE, PLAN_SOURCE, PROGRAM_SOURCE, STDIOTEST_SOURCE,
+    TESTERS_SOURCE, USERTEST_SOURCE,
 };
 use super::{
     AppSpec, EntrySpec, FileSpec, Layout, NoInterpreters, Packed, Row, Triple, app_directory, base,
@@ -371,6 +371,8 @@ fn packed_sysroot(dir: &Path, signer: &Signer) -> (BTreeMap<String, Vec<u8>>, BT
     fs::write(&program, &body).unwrap();
     let leader: Vec<u8> = body.iter().copied().chain(*b"the leader").collect();
     fs::write(sysroot.join(LEADER_SOURCE), leader).unwrap();
+    let crashme: Vec<u8> = body.iter().copied().chain(*b"crashme").collect();
+    fs::write(sysroot.join(CRASHME_SOURCE), crashme).unwrap();
     let copy = |path: &str, tail: &[u8]| {
         let path = sysroot.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -77,26 +77,26 @@ pub fn release_node(node: u64)
     let _ = syscall::cap_delete(node);
 }
 
-/// Create the leader `leader` names on `creator`, the session creator
-/// (`procmgr_labels::SESSION_CREATOR`) or the session's tree creator
-/// (`procmgr_labels::TREE_CREATOR`), suspended, contained and charged to
-/// `node`, with the options `options` (`LeaderCreate::label`) and, when
-/// they ask for one, the death relay `relay` (moved to procmgr, or
+/// Create the service at `path`, a session's view service, on `creator`,
+/// the session creator (`procmgr_labels::SESSION_CREATOR`) or the session's
+/// tree creator (`procmgr_labels::TREE_CREATOR`), suspended, contained and
+/// charged to `node`, with the options `options` (`LeaderCreate::label`)
+/// and, when they ask for one, the death relay `relay` (moved to procmgr, or
 /// deleted): its process handle and main-thread cap, or the code
 /// `CREATE_FAILED` carries.
 pub fn create_process(
     creator: u64,
-    leader: &str,
+    path: &str,
     node: u64,
     relay: u64,
     options: LeaderCreate,
 ) -> Result<(u64, u64), u64>
 {
-    create_file(creator, (leader, &[]), node, relay, options)
+    create_file(creator, (path, &[]), node, relay, options)
 }
 
-/// Create the program at `path` as [`create_process`] creates a leader, its
-/// argv `path` then `args`: the configuration reader, or under the services
+/// Create the executable at `path` as [`create_process`] creates the view
+/// service, its argv `path` then `args`: the configuration reader, or under the services
 /// layer's hold the crash fixture in its place (`crate::statement`).
 #[inline(never)]
 #[expect(

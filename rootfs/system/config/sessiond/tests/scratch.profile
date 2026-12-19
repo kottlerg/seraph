@@ -4,7 +4,8 @@
 # the session: svctest's sessiond_operator phase writes /files in one
 # session and finds it absent in the next
 # (services/svctest/src/phases/session_scratch.rs).
-leader = program /system/tests/fixtures/programs/leader
+leader = app test.seraph.leader leader
+sets = /system/tests/apps/fixtures.set
 memory_max = 64M
 services_share = 8M
 persist = none

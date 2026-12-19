@@ -170,10 +170,10 @@ service executes as built, since procmgr verified it.
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
   through the request gate of `shared/ipc` (`ipc::gate`; `sessiond_labels::SERVICE_TABLE` on its
-  service endpoint, `STOP_TABLE` on its stop endpoint, `BOOTSTRAP_TABLE` on the bootstrap endpoint
-  its leaders take their named rounds on): a request whose label, badge kind, rights,
-  word count or capability count no row admits is refused with one reply, and its capabilities
-  deleted, so a label of one endpoint sent on the other is refused as one it does not serve
+  service endpoint, `STOP_TABLE` on its stop endpoint, `BOOTSTRAP_TABLE` on the round endpoints of
+  its view services and its configuration reader): a request whose label, badge kind, rights, word
+  count or capability count no row admits is refused with one reply, and its capabilities deleted,
+  so a label of one endpoint sent on the other is refused as one it does not serve
   ([ipc-design.md](ipc-design.md) § Request Contract).
 - `READ_STATEMENT`, which has sessiond make one read of the provisioning statement, is a test hook:
   sessiond serves it only under the services-layer hold and refuses it `INVALID_ARGUMENT` in any
@@ -1046,9 +1046,9 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 
 Implementation status: partly implemented, and provisional until v0.13.0
 ([#686](https://github.com/kottlerg/seraph/issues/686)). Sessions run from image profiles, and each
-session's leader is a program of the image or the app entry its profile names, whose root is the
-session view its view service composes ([session-supervision.md](session-supervision.md) § Today);
-no program of the image is an app, and sessiond's handlers are § IPC Handlers'. Built: procmgr's
+session's leader is the app entry its profile names, whose root is the session view its view
+service composes ([session-supervision.md](session-supervision.md) § Sessions); the system's own
+programs are packed as base apps, and sessiond's handlers are § IPC Handlers'. Built: procmgr's
 creation of a process from an app's entry and the identity it records, the view service and the
 session view, sessiond's creation of an app leader from the view service's `RESOLVE_APP` answer
 and its install of that leader's view through an installer it mints, the per-session endpoints of

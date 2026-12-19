@@ -1,6 +1,7 @@
 # date
 
-Writes the wall clock in UTC. It installs at `/programs/date`.
+Writes the wall clock in UTC. It is an executable of the base app `seraph.commands`, which a session
+finds as `/commands/date`.
 
 ---
 

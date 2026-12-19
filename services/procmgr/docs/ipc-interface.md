@@ -251,7 +251,10 @@ creates the child only from an object that verifies under that name
   signature policy, and parses and loads only the body the verifier returned. A refusal replies
   `SIGNATURE_REFUSED` (18) and logs one warning naming the name and the verifier's reason; the
   create releases everything it took, as any failed create does. A child takes its creator's
-  policy, narrowed to programs when its own object's role set holds program.
+  policy, narrowed to programs when its own object's role set holds program. A create on a session
+  creator (a tree creator's create counts as its session creator's) loads only images signed in
+  the service, driver or app role, the creator's set intersected with those three: a program-role
+  image is refused `SIGNATURE_REFUSED` for sessiond and for every process of every session.
 - **Served release.** procmgr then validates the verified body as an executable for this machine
   (`INVALID_ELF` otherwise) and reads the release it declares in its `.note.seraph.release` note
   with `elf::check_release`
@@ -789,8 +792,12 @@ A process `CREATE_FROM_APP` made (§ Label 39) starts only once a view installer
 may be sent again after the commit. At the start procmgr copies the committed view into the child's
 CSpace: the root and cwd caps as `system_root_cap` and `current_dir_cap`, the bundle as
 `bundle_cap`, each a `SEND|GRANT`, and the granted table as `ProcessInfo.granted`, each cap with
-the rights it was granted with ([abi/process-abi](../../../abi/process-abi/README.md)). The copies
-are made all or none, and procmgr deletes its own afterwards. A view with no cap copies nothing.
+the rights it was granted with ([abi/process-abi](../../../abi/process-abi/README.md)). A granted
+entry whose capability its holder revoked since the install is left out of the table, the rest
+kept in order, as the revoke would have taken it from the child after the start: sessiond's copy
+of a server-session endpoint whose server closed between the leader's create and its start is one.
+The copies are made all or none, and procmgr deletes its own afterwards. A view with no cap copies
+nothing.
 
 **Request:**
 

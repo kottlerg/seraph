@@ -1,5 +1,4 @@
 leader = app test.seraph.machine leader
 sets = /system/config/apps.set
-view_system = yes
 memory_max = 64M
 services_share = 16M

@@ -1,7 +1,7 @@
 # mv
 
-`mv` moves or renames files and directories: `mv source dest`, or `mv source... directory`. It
-installs at `/programs/mv`.
+`mv` moves or renames files and directories: `mv source dest`, or `mv source... directory`. It is
+an executable of the base app `seraph.commands`, which a session finds as `/commands/mv`.
 
 ---
 

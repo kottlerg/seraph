@@ -12,7 +12,7 @@
 //! session of a profile that uses one a `SEND|GRANT` parent badged with the
 //! client kind, the rights its `uses` entry names and an identity drawn for
 //! it (`sessiond_table::identity`); the entry holds each parent
-//! (`sessiond_table::held::Held`) and the leader's named rounds carry a copy,
+//! (`sessiond_table::held::Held`) and the leader's granted table carries a copy,
 //! so the revoke of the parent at the session's end removes the copy and
 //! every capability derived from it.
 //!
@@ -41,7 +41,7 @@ const _: () = assert!(
 /// An endpoint a server profile declares.
 struct Declared
 {
-    /// The name its receive side arrives under in the leader's rounds:
+    /// The name its receive side takes in the leader's granted table:
     /// `:<endpoint>`.
     name: String,
     /// Its original; 0 when it was not made.
@@ -173,7 +173,7 @@ impl Endpoints
     }
 
     /// The name of the held capability `side` of a session of the profile
-    /// `profile` whose record is `record`, as its leader's rounds carry it.
+    /// `profile` whose record is `record`, as its leader's granted table names it.
     pub fn name<'a>(&'a self, profile: usize, record: &'a Record, side: Side) -> Option<&'a str>
     {
         match side

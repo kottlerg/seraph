@@ -19,7 +19,7 @@
 //! `tput` / `showcfont` make the VT character set inspectable elsewhere.
 //!
 //! Not auto-started — there is no `fb-charset.svc`; it is a plain
-//! `/programs/fb-charset` invoked manually. Pure `std`: no driver or cap
+//! `/commands/fb-charset`, of the base app `seraph.commands`, invoked manually. Pure `std`: no driver or cap
 //! awareness; with no stdout attached the output silently drops.
 
 use std::io::Write;

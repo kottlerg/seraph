@@ -26,6 +26,7 @@ use syscall::EXIT_KILLED;
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
+use svctest_fixtures::apps::{CRASHME_APP, CRASHME_EXEC, LEADER_APP, LEADER_ENTRY};
 
 /// The profile svctest's sessions are of unless a step names another: image
 /// policy binds it to svctest's interface, with no rank.
@@ -59,9 +60,12 @@ const DEPENDENT_RANK: u32 = 8;
 /// past the required profile's 2 s backoff.
 const REQUIRES_WAIT: Duration = Duration::from_secs(10);
 
-/// The path of the leader fixture, which leads every session of the
-/// services layer.
-pub(super) const LEADER_PATH: &str = "/system/tests/fixtures/programs/leader";
+/// The path of the leader fixture's executable in its own view, by which
+/// procmgr names the job the leader starts of its own entry.
+pub(super) fn leader_path() -> String
+{
+    format!("/apps/{LEADER_APP}/bin/{LEADER_ENTRY}")
+}
 
 /// The marker the session phase has the leader echo.
 const ECHO_MARKER: &str = "sessiond-echo-ok";
@@ -73,8 +77,12 @@ pub(super) const PROMPT: &str = "$ ";
 const PHASE_JOB_PAGES: u64 = 16;
 
 /// The path procmgr names a job of the leader by: the first word of the
-/// argv the leader creates it with.
-pub(super) const CRASHME_PATH: &str = "/system/tests/fixtures/programs/crashme";
+/// argv the leader creates it with, the executable of the fixtures set's
+/// crashme app in the leader's view.
+pub(super) fn crashme_path() -> String
+{
+    format!("/apps/{CRASHME_APP}/{CRASHME_EXEC}")
+}
 
 /// The sessions the many-sessions step runs at once: more than the 16 a
 /// fixed table held.
@@ -782,12 +790,11 @@ impl Session
 ///   request is unanswered.
 /// - [`MANY_SESSIONS`] sessions, more than a fixed table of 16 held, run at
 ///   once, and each ends on its leader's exit.
-/// - A leader finds by name the two capabilities the services layer's
-///   sessiond serves every leader in its named rounds, a Notification and an
-///   `EventQueue` (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), its
-///   session's vfsd root (`VFSD_ROOT_NAME`) and its view service's resolver
-///   (`viewd_labels::RESOLVER_NAME`), and no longer holds its creator
-///   endpoint once its rounds have ended.
+/// - A leader finds by name, in its granted table, the two capabilities the
+///   services layer's sessiond gives every leader, a Notification and an
+///   `EventQueue` (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), and its
+///   view service's resolver (`viewd_labels::RESOLVER_NAME`), and holds no
+///   creator endpoint.
 /// - A session sessiond opened has a vfsd endpoint of its own: a copy of
 ///   its vfsd root (`HOLD_ROOTS`) serves vfsd's tree, and it, a node
 ///   reached through it, and the copies of its owner root, its view's root
@@ -800,18 +807,13 @@ impl Session
 ///   composition set's row under another root ([`composition`]); a job at its session's jobs-node max leaves the
 ///   view service serving ([`jobs_max`]).
 /// - A session of the `app-leader` profile is led by the fixtures set's
-///   leader app, whose root is its view, which holds no `/programs`; the
-///   leader finds the services layer's named capabilities and its view
-///   service's resolver in its granted table, its bundle is the view's
+///   leader app, whose root is its view, which holds no `/system` and no
+///   `/programs`; the leader finds the services layer's named capabilities
+///   and its view service's resolver in its granted table, its bundle is the view's
 ///   app tree, which refuses the block of the app's file the store
 ///   changes, and its view service's resolver answers
 ///   `RESOLVE_APP` for the leader app and not found for an app or an entry
 ///   no set names ([`app_leader`]).
-/// - A leader that never asks for its rounds, a session of an interface
-///   registered under `SILENT_NONCE`, holds no sessiond thread: another
-///   session runs and ends meanwhile. It is ended when
-///   `LEADER_ROUND_DEADLINE_MS` passes: its relay gives `EXIT_KILLED`, and
-///   its session is no candidate after.
 /// - Server-session endpoints serve their clients each under a badge of its
 ///   own, and none to a session whose profile does not use them, and are
 ///   revoked at a client's end and at the server's last
@@ -837,7 +839,6 @@ fn sessiond_phase(caps: &Caps)
     composition(caps, operator, phase);
     app_leader(operator, phase);
     jobs_max(operator, phase);
-    silent_leader(operator, send, phase);
     super::session_endpoints::server_endpoints(operator, send, phase);
     super::session_scratch::scratch_trees(operator, phase);
     let _ = syscall::cap_delete(send);
@@ -996,7 +997,7 @@ fn opt_out(operator: u64, phase: &str)
     {
         let mut session = Session::open_profile(operator, profile, phase);
         session.expect(PROMPT, phase);
-        session.send(&format!("{CRASHME_PATH} declare"), phase);
+        session.send(&format!("{} declare", crashme_path()), phase);
         let line = session.line_after("declare: ", phase);
         assert_eq!(
             line,
@@ -1029,7 +1030,8 @@ fn private_image(authority: u64, operator: u64, send: u64, phase: &str)
         let before = super::swap::listed_badges(authority);
         let mut session = Session::open_profile(operator, profile, phase);
         session.expect(PROMPT, phase);
-        let leader = new_leader(authority, &before, phase);
+        // The leader, an app sessiond creates with no argv, is listed nameless.
+        let leader = new_process(authority, &before, b"", phase);
         session.send("text", phase);
         let page = text_page(&session.line_after("text ", phase), phase);
         write_ran_page(
@@ -1041,9 +1043,9 @@ fn private_image(authority: u64, operator: u64, send: u64, phase: &str)
         );
         session.expect(PROMPT, phase);
         let before = super::swap::listed_badges(authority);
-        session.send(LEADER_PATH, phase);
+        session.send(&leader_path(), phase);
         session.expect(PROMPT, phase);
-        let job = new_leader(authority, &before, phase);
+        let job = new_process(authority, &before, leader_path().as_bytes(), phase);
         if profile != OPERATOR_PROFILE
         {
             ranked(send, session.key, PRIVATE_RANK, phase);
@@ -1080,23 +1082,26 @@ fn ranked(send: u64, key: u64, rank: u32, phase: &str)
     assert!(
         listed
             .iter()
-            .any(|c| c.rank == u64::from(rank) && c.name == LEADER_PATH),
+            .any(|c| c.rank == u64::from(rank) && c.name == leader_path()),
         "{phase}: the session's job is not listed at {rank}: {listed:?}"
     );
 }
 
-/// The one process named [`LEADER_PATH`] that `LIST_PROCESSES` lists and
-/// did not in `before`.
-fn new_leader(authority: u64, before: &[u64], phase: &str) -> u64
+/// The one process named `name` that `LIST_PROCESSES` lists and did not
+/// in `before`.
+fn new_process(authority: u64, before: &[u64], name: &[u8], phase: &str) -> u64
 {
-    let new: Vec<u64> = super::crash::badges_named(authority, LEADER_PATH.as_bytes())
+    let new: Vec<u64> = super::crash::badges_named(authority, name)
         .into_iter()
         .filter(|badge| !before.contains(badge))
         .collect();
     let [badge] = new[..]
     else
     {
-        panic!("{phase}: LIST_PROCESSES lists {new:#x?} as new leaders");
+        panic!(
+            "{phase}: LIST_PROCESSES lists {new:#x?} as new processes named {:?}",
+            String::from_utf8_lossy(name)
+        );
     };
     badge
 }
@@ -1410,7 +1415,10 @@ fn session_life(operator: u64, send: u64, phase: &str)
     let mut session = Session::open(operator, phase);
     session.send(&format!("echo {ECHO_MARKER}"), phase);
     session.expect(ECHO_MARKER, phase);
-    session.send(&format!("{CRASHME_PATH} oom-hold {PHASE_JOB_PAGES}"), phase);
+    session.send(
+        &format!("{} oom-hold {PHASE_JOB_PAGES}", crashme_path()),
+        phase,
+    );
     session.expect(&format!("holding {PHASE_JOB_PAGES}"), phase);
     let listed = super::svcmgr::list_candidates(send, phase);
     assert!(
@@ -1422,7 +1430,7 @@ fn session_life(operator: u64, send: u64, phase: &str)
     );
     let job = listed
         .iter()
-        .find(|c| c.rank == stop_labels::RANK_JOB && c.name == CRASHME_PATH)
+        .find(|c| c.rank == stop_labels::RANK_JOB && c.name == crashme_path())
         .unwrap_or_else(|| panic!("{phase}: the session's job is not listed: {listed:?}"));
     assert!(
         job.pages >= PHASE_JOB_PAGES,
@@ -1467,28 +1475,26 @@ fn session_life(operator: u64, send: u64, phase: &str)
 }
 
 /// A leader finds the services layer's two named capabilities, each of its
-/// kind, its session's vfsd root and its view service's resolver, and its
-/// creator endpoint is gone once its rounds have ended.
+/// kind, and its view service's resolver in its granted table, and holds no
+/// creator endpoint.
 fn named_caps(operator: u64, phase: &str)
 {
     let mut session = Session::open(operator, phase);
     session.expect(PROMPT, phase);
     session.send(
         &format!(
-            "caps {} {} {} {}",
+            "caps {} {} {}",
             sl::HOLD_NOTIFICATION_NAME,
             sl::HOLD_QUEUE_NAME,
-            sl::VFSD_ROOT_NAME,
             ipc::viewd_labels::RESOLVER_NAME
         ),
         phase,
     );
     session.expect(
         &format!(
-            "{}=notification {}=event-queue {}=endpoint {}=endpoint creator=gone",
+            "{}=notification {}=event-queue {}=endpoint creator=gone",
             sl::HOLD_NOTIFICATION_NAME,
             sl::HOLD_QUEUE_NAME,
-            sl::VFSD_ROOT_NAME,
             ipc::viewd_labels::RESOLVER_NAME
         ),
         phase,
@@ -1592,10 +1598,9 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
 /// A session of the `app-leader` profile, led by the hidden entry of the
 /// fixtures set's leader app, which sessiond resolves on the session's view
 /// service and creates from the set's row. The leader's root is its view: `/`
-/// lists `system`, which the profile's `view_system` gives, and no
-/// `programs`, which an app's view never holds, and a lookup of `/programs`
-/// answers not found. Its granted table holds the services layer's two named
-/// capabilities and its view service's resolver, and no vfsd root; its
+/// lists neither `system` nor `programs`, which an app's view never holds,
+/// and a lookup of `/programs` answers not found. Its granted table holds the
+/// services layer's two named capabilities and its view service's resolver; its
 /// `CREATE_FROM_APP` carries no creator endpoint, so `caps` reports
 /// `creator=gone`. Its bundle is the view's `/apps/<identifier>`: through it
 /// the leader reads block 0 of the app's file whose block 1 the store
@@ -1616,17 +1621,16 @@ fn app_leader(operator: u64, phase: &str)
     let listed = session.line_after("ls /: ", phase);
     let names: Vec<&str> = listed.split(' ').collect();
     assert!(
-        names.contains(&"system") && !names.contains(&programs),
+        !names.contains(&"system") && !names.contains(&programs),
         "{phase}: the app leader's root lists {listed:?}"
     );
     session.send(&format!("look /{programs}"), phase);
     session.expect(&format!("look /{programs}: NotFound"), phase);
     session.send(
         &format!(
-            "caps {} {} {} {}",
+            "caps {} {} {}",
             sl::HOLD_NOTIFICATION_NAME,
             sl::HOLD_QUEUE_NAME,
-            sl::VFSD_ROOT_NAME,
             ipc::viewd_labels::RESOLVER_NAME
         ),
         phase,
@@ -1637,9 +1641,8 @@ fn app_leader(operator: u64, phase: &str)
     assert_eq!(
         caps,
         format!(
-            "notification {}=event-queue {}=missing {}=endpoint creator=gone",
+            "notification {}=event-queue {}=endpoint creator=gone",
             sl::HOLD_QUEUE_NAME,
-            sl::VFSD_ROOT_NAME,
             ipc::viewd_labels::RESOLVER_NAME
         ),
         "{phase}: the app leader's caps"
@@ -1780,7 +1783,10 @@ fn jobs_max(operator: u64, phase: &str)
     let mut session = Session::open_profile(operator, b"jobs-max", phase);
     let [_, _, view, _] = hold_roots(operator, session.key, phase);
     session.expect(PROMPT, phase);
-    session.send(&format!("{CRASHME_PATH} oom-hold {PAST_THE_MAX}"), phase);
+    session.send(
+        &format!("{} oom-hold {PAST_THE_MAX}", crashme_path()),
+        phase,
+    );
     // The leader prompts again once the job has ended; a job that held its
     // pages would print its holding line and never end.
     session.expect(PROMPT, phase);
@@ -1792,73 +1798,6 @@ fn jobs_max(operator: u64, phase: &str)
     );
     let _ = syscall::cap_delete(view);
     session.close(phase);
-}
-
-/// A leader that never asks for its named rounds: sessiond ends its session
-/// once `LEADER_ROUND_DEADLINE_MS` has passed, and not before the leader
-/// answers. The silent interface registers under `SILENT_NONCE` with an end
-/// queue of its own, which svctest posts afterwards to end it.
-fn silent_leader(operator: u64, send: u64, phase: &str)
-{
-    let queue = std::os::seraph::object_slab_retype(
-        std::os::seraph::event_queue_retype_bytes(1, 0),
-        |slab| syscall::event_queue_create(slab, 1).ok(),
-    )
-    .unwrap_or_else(|| panic!("{phase}: silent end queue creation failed"));
-    let recv = syscall::cap_derive(queue, syscall::RIGHTS_EQ_RECV)
-        .unwrap_or_else(|e| panic!("{phase}: RECV derivation failed: {e}"));
-    let (label, _) = call(
-        operator,
-        sl::REGISTER_INTERFACE,
-        &[sl::SILENT_NONCE],
-        &[recv],
-        phase,
-    );
-    assert_eq!(
-        label,
-        sl::SUCCESS,
-        "{phase}: REGISTER_INTERFACE under SILENT_NONCE replied {label:#x}"
-    );
-    let started = std::time::Instant::now();
-    let mut silent = Session::open_under(operator, sl::SILENT_NONCE, OPERATOR_PROFILE, phase);
-    // The leader runs: the deadline ends a leader that has not asked, not
-    // one that never started.
-    silent.send(&format!("echo {ECHO_MARKER}"), phase);
-    silent.expect(ECHO_MARKER, phase);
-    // No sessiond thread waits on the silent leader: another session runs
-    // and ends meanwhile.
-    let mut other = Session::open(operator, phase);
-    other.send(&format!("echo {ECHO_MARKER}"), phase);
-    other.expect(ECHO_MARKER, phase);
-    other.send("exit", phase);
-    let status = other.wait(phase);
-    assert!(
-        status.success(),
-        "{phase}: a leader's exit beside the silent one gave {status}"
-    );
-    let key = silent.key;
-    let status = silent.wait(phase);
-    let waited = started.elapsed();
-    assert_eq!(
-        status.code().and_then(|c| u64::try_from(c).ok()),
-        Some(EXIT_KILLED),
-        "{phase}: the silent leader's relay gave {status}"
-    );
-    assert!(
-        waited >= Duration::from_millis(sl::LEADER_ROUND_DEADLINE_MS),
-        "{phase}: the silent leader ended after {waited:?}, before the deadline"
-    );
-    let label = super::svcmgr::stop_candidate(send, key);
-    assert_eq!(
-        label,
-        stop_labels::NO_CANDIDATE,
-        "{phase}: STOP_CANDIDATE of the silent session replied {label:#x}"
-    );
-    let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
-        .unwrap_or_else(|e| panic!("{phase}: POST derivation failed: {e}"));
-    let _ = syscall::event_post(post, 0);
-    let _ = syscall::cap_delete(post);
-    let _ = syscall::cap_delete(queue);
 }
 
 /// A session stopped through the stop SEND: its relay gives `EXIT_KILLED`.
@@ -2040,19 +1979,20 @@ fn vfsd_roots(operator: u64, phase: &str)
 }
 
 /// The names the root of an operator session's view lists, in order: the
-/// profile uses owner storage and sets `view_system`, and its leader is a
-/// program.
-const OPERATOR_VIEW_ROOT: [&[u8]; 10] = [
+/// profile uses owner storage, and its leader's app entry holds its storage,
+/// so the view holds that app's container, groups and `/self`.
+const OPERATOR_VIEW_ROOT: [&[u8]; 11] = [
     b"apps",
     b"commands",
     b"files",
     b"settings",
-    b"system",
-    b"programs",
+    b"containers",
+    b"groups",
     b"temp",
     b"runtime",
     b"volumes",
     b"scratch",
+    b"self",
 ];
 
 /// The view of an operator session, of root `view`, and its view service's

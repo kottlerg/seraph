@@ -121,9 +121,8 @@ handle):
   fields. Zero and empty in any other process
   ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 50). A
   session's leader and every process its view service installs hold the floor's named
-  capabilities (`FLOOR_NAMES`: `timed`'s endpoint, the wall clock) whatever its entry asks: a
-  program leader in its named rounds, an app leader and every launch view's or same-app child's
-  process in this table
+  capabilities (`FLOOR_NAMES`: `timed`'s endpoint, the wall clock) whatever its entry asks, in
+  this table
   ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities). A
   child a program spawns from a file (`CREATE_FROM_FILE`) is given none, and finds `timed` through
   the service registry.

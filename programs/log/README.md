@@ -2,8 +2,8 @@
 
 The interactive client of logd's history and sinks, in the manner of `journalctl` or a network
 device's `show logging`: it shows, filters and follows the history in logd's console format, and
-lists and sets logd's sinks. It installs at `/programs/log`; its crate is `log-cli`, since
-`shared/log` holds the package name `log`.
+lists and sets logd's sinks. It is the executable of the base app `seraph.log`, which a session
+finds as `/commands/log`; its crate is `log-cli`, since `shared/log` holds the package name `log`.
 
 ---
 
@@ -97,7 +97,7 @@ ended, since `QUERY_SLOTS` carries no epoch. Idle, it makes no call. A follow ta
 
 ```
 programs/log/
-├── Cargo.toml            # Crate log-cli, installed as /programs/log
+├── Cargo.toml            # Crate log-cli, the executable of seraph.log
 ├── README.md
 ├── src/
 │   ├── lib.rs            # Command line, sender selector, history walks, rendering,

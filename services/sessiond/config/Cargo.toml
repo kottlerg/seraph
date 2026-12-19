@@ -18,10 +18,13 @@ doctest = false
 # through which image grants read each ask granted.
 app-manifest = { path = "../../../shared/app-manifest" }
 # `procmgr_labels::READ_VERIFIED_MAX` bounds a file, which sessiond reads in
-# one verified read; the create options make a leader's label; `procmgr_labels::CREATE_NAME_MAX` bounds a program
-# leader's path; `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` clamps the
-# shutdown grace.
+# one verified read; the create options make a leader's label;
+# `procmgr_labels::CREATE_NAME_MAX` bounds an app leader's identifier;
+# `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` clamps the shutdown grace.
 ipc = { path = "../../../shared/ipc" }
+# `process_abi::GRANTED_MAX` bounds an app leader's granted table, which holds
+# the session's endpoint and uses capabilities beside sessiond's own entries.
+process-abi = { path = "../../../abi/process-abi" }
 # The name forms: an app's identifier and entry name (`objsig::app::ident`),
 # which a profile name and an interface id share, and an install path.
 objsig = { path = "../../../shared/objsig" }

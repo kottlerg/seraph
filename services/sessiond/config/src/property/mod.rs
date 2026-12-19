@@ -463,9 +463,7 @@ pub(crate) fn pins_holds(value: &str)
     }
 }
 
-/// The leader four words name: exactly `program <path>`, the path an
-/// install path of at most `CREATE_NAME_MAX` bytes, or `app <identifier>
-/// <entry>`.
+/// The leader four words name: exactly `app <identifier> <entry>`.
 pub(crate) fn leader_of_reading(words: [Option<&str>; 4]) -> Option<Leader<'_>>
 {
     let [first, second, third, fourth] = words;
@@ -475,17 +473,11 @@ pub(crate) fn leader_of_reading(words: [Option<&str>; 4]) -> Option<Leader<'_>>
     }
     match (first?, second?, third)
     {
-        ("program", path, None)
-            if path.len() <= ipc::procmgr_labels::CREATE_NAME_MAX
-                && objsig::name_is_install_path(path.as_bytes()) =>
-        {
-            Some(Leader::Program(path))
-        }
         ("app", identifier, Some(entry))
             if objsig::app::ident::is_identifier(identifier.as_bytes())
                 && objsig::app::ident::is_entry_name(entry.as_bytes()) =>
         {
-            Some(Leader::App { identifier, entry })
+            Some(Leader { identifier, entry })
         }
         _ => None,
     }
@@ -923,10 +915,10 @@ fn text_reading(bytes: &[u8]) -> Result<&str, Error>
 /// The index of the `endpoints` key, which [`profile_key`] gives and
 /// [`profile_finish_reading`] reads an interactive profile's refusal at;
 /// named so the model's refusal line follows the key order.
-const ENDPOINTS_KEY: usize = 13;
+const ENDPOINTS_KEY: usize = 12;
 
 /// The index of the `seeds` key, which [`profile_key`] gives.
-const SEEDS_KEY: usize = 16;
+const SEEDS_KEY: usize = 15;
 
 /// The `seeds` list `value` by the formats document: one or more of the
 /// names of `sessiond_labels::TEST_SEEDS` other than `pwrmgr.shutdown`,
@@ -1043,13 +1035,12 @@ fn profile_key(key: &str) -> Option<usize>
         "private_image" => 9,
         "debug_opt_out" => 10,
         "sets" => 11,
-        "view_system" => 12,
         "endpoints" => ENDPOINTS_KEY,
-        "uses" => 14,
-        "persist" => 15,
+        "uses" => 13,
+        "persist" => 14,
         "seeds" => SEEDS_KEY,
-        "on_exit" => 17,
-        "trust" => 18,
+        "on_exit" => 16,
+        "trust" => 17,
         _ => return None,
     })
 }
@@ -1211,11 +1202,6 @@ fn profile_value_reading<'a>(
         },
         "sets" if sets_reading(value) => fields.sets = value,
         "sets" => return Err(ErrorKind::Value("sets")),
-        "view_system" => match yes_no(value)
-        {
-            Some(system) => fields.view_system = system,
-            None => return Err(ErrorKind::Value("view_system")),
-        },
         "endpoints" | "uses" => profile_endpoints_value_reading(fields, name, key, value)?,
         "persist" | "seeds" | "on_exit" => profile_session_value_reading(fields, key, value)?,
         "trust" => match trust_reading(value)
@@ -1297,7 +1283,6 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         private_image,
         debug_opt_out,
         sets,
-        view_system,
         endpoints,
         uses,
         persist,
@@ -1318,7 +1303,6 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && private_image == b.private_image
         && debug_opt_out == b.debug_opt_out
         && sets == b.sets
-        && view_system == b.view_system
         && endpoints == b.endpoints
         && uses == b.uses
         && persist == b.persist
@@ -1332,9 +1316,9 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
 /// neither (else the line of the one set); a server started at boot (else the
 /// later of the `preset` and `start` lines); a restart only on a server
 /// (else the earlier restart line); `endpoints` only on a server (else the
-/// later of the `preset` and `endpoints` lines); neither `endpoints` nor
-/// `uses` on a profile an app leads (else the latest of the `leader`,
-/// `endpoints` and `uses` lines); a services share
+/// later of the `preset` and `endpoints` lines); `endpoints` and
+/// `uses` entries together within [`endpoints::LEADER_GRANTS_MAX`] (else the
+/// later of the `endpoints` and `uses` lines); a services share
 /// below a finite max (else the later memory line).
 pub(crate) fn profile_finish_reading<'a>(
     name: &'a str,
@@ -1371,12 +1355,14 @@ pub(crate) fn profile_finish_reading<'a>(
             ErrorKind::EndpointsNotServer,
         );
     }
-    if matches!(leader, Leader::App { .. })
-        && (!fields.endpoints.is_empty() || !fields.uses.is_empty())
+    if words(fields.endpoints)
+        .count()
+        .saturating_add(words(fields.uses).count())
+        > endpoints::LEADER_GRANTS_MAX
     {
         return fail(
-            line(0).max(line(ENDPOINTS_KEY)).max(line(14)),
-            ErrorKind::EndpointsAppLeader,
+            line(ENDPOINTS_KEY).max(line(13)),
+            ErrorKind::LeaderGrantsPastMax,
         );
     }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
@@ -1397,7 +1383,6 @@ pub(crate) fn profile_finish_reading<'a>(
         private_image: fields.private_image,
         debug_opt_out: fields.debug_opt_out.unwrap_or(true),
         sets: fields.sets,
-        view_system: fields.view_system,
         endpoints: fields.endpoints,
         uses: fields.uses,
         persist: fields.persist,
@@ -1661,7 +1646,7 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
 
 /// The image profile's keys a machine profile may set, as the formats
 /// document lists them: every key but `seeds`.
-const MACHINE_PROFILE_FIELDS: [&str; 18] = [
+const MACHINE_PROFILE_FIELDS: [&str; 17] = [
     "debug_opt_out",
     "endpoints",
     "hangup_grace",
@@ -1679,7 +1664,6 @@ const MACHINE_PROFILE_FIELDS: [&str; 18] = [
     "start",
     "trust",
     "uses",
-    "view_system",
 ];
 
 /// How a ceiling's list of `key` reads: a list of names
@@ -2621,7 +2605,6 @@ mod tests
         let profiles = || pairs.iter().filter_map(|(profile, _)| profile.as_ref());
         assert!(profiles().any(|p| p.preset == Preset::Interactive && p.start == Start::Open));
         assert!(profiles().any(|p| p.restart.is_some()));
-        assert!(profiles().any(|p| matches!(p.leader, Leader::App { .. })));
         assert!(profiles().any(|p| p.requires().count() > 0 && p.memory_max.is_some()));
         assert!(
             profiles().any(|p| p.endpoints().count() > 1 && p.endpoints().any(|d| d.rights != 0))

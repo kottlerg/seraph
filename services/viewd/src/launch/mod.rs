@@ -186,8 +186,8 @@ struct Adopted
     /// The session's instance, its profile's name, which keys its
     /// containers.
     instance: Vec<u8>,
-    /// The leader's own app, when the leader is an app.
-    leader: Option<Owned>,
+    /// The leader's own app.
+    leader: Owned,
 }
 
 /// A launch view the view service holds.
@@ -305,12 +305,10 @@ impl Launches
             .map(|adopted| adopted.instance.as_slice())
     }
 
-    /// The leader's own app, once `ADOPT_LEADER` found the leader an app.
+    /// The leader's own app, once `ADOPT_LEADER` read it.
     pub(crate) fn leader(&self) -> Option<&Owned>
     {
-        self.adopted
-            .get()
-            .and_then(|adopted| adopted.leader.as_ref())
+        self.adopted.get().map(|adopted| &adopted.leader)
     }
 
     /// The root pin and the name of the group at `index` in the session's
@@ -817,14 +815,15 @@ pub(crate) fn adopt_leader(
     ipc_buf: *mut u64,
 ) -> Result<(), u64>
 {
-    let installer = admitted.caps().first().copied().unwrap_or(0);
-    let query = admitted.caps().get(1).copied();
+    // The gate admits exactly the installer and the launcher handle.
+    let &[installer, query] = admitted.caps()
+    else
+    {
+        return Err(viewd_errors::INVALID_ARGUMENT);
+    };
     let outcome = adopted(viewd, admitted, query, ipc_buf)
         .and_then(|adopted| viewd.launches().adopt(installer, adopted));
-    if let Some(query) = query
-    {
-        let _ = syscall::cap_delete(query);
-    }
+    let _ = syscall::cap_delete(query);
     if outcome.is_err()
     {
         let _ = syscall::cap_delete(installer);
@@ -833,12 +832,12 @@ pub(crate) fn adopt_leader(
 }
 
 /// What the `ADOPT_LEADER` `admitted` hands over beside its installer:
-/// its instance, and the own app of an app leader, read on the launcher
-/// handle `query` its request carries.
+/// its instance, and the leader's own app, read on the launcher handle
+/// `query` its request carries.
 fn adopted(
     viewd: &Viewd,
     admitted: &Admitted<'_, ViewOp>,
-    query: Option<u64>,
+    query: u64,
     ipc_buf: *mut u64,
 ) -> Result<Adopted, u64>
 {
@@ -851,22 +850,14 @@ fn adopted(
     {
         return Err(viewd_errors::ALREADY_ADOPTED);
     }
-    // A program leader holds no app's own storage. An app leader's app is
-    // procmgr's record, never sessiond's word: an unrecorded one is
-    // refused.
-    let leader = match query
-    {
-        None => None,
-        Some(query) =>
-        {
-            let identity = calls::identity(query, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
-                .ok_or(viewd_errors::NOT_ADMITTED)?;
-            let app = admitted_app(viewd, &identity)?;
-            let (manifest, object) = sealed(viewd, app, &identity, calls::Order::First, ipc_buf)?;
-            let stated = stated(viewd, &manifest, &object, &identity.entry)?;
-            Some(owned(viewd, app, stated.declares, &stated.groups)?)
-        }
-    };
+    // The leader's app is procmgr's record, never sessiond's word: an
+    // unrecorded one is refused.
+    let identity = calls::identity(query, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
+        .ok_or(viewd_errors::NOT_ADMITTED)?;
+    let app = admitted_app(viewd, &identity)?;
+    let (manifest, object) = sealed(viewd, app, &identity, calls::Order::First, ipc_buf)?;
+    let stated = stated(viewd, &manifest, &object, &identity.entry)?;
+    let leader = owned(viewd, app, stated.declares, &stated.groups)?;
     Ok(Adopted {
         instance: instance.to_vec(),
         leader,
@@ -1612,8 +1603,6 @@ const fn referred_bit(entry: Entry) -> u64
         Entry::Commands => vl::REFERRED_COMMANDS,
         Entry::Files => vl::REFERRED_FILES,
         Entry::SettingsCommon => vl::REFERRED_SETTINGS_COMMON,
-        Entry::System => vl::REFERRED_SYSTEM,
-        Entry::Programs => vl::REFERRED_PROGRAMS,
         Entry::Temp => vl::REFERRED_TEMP,
         Entry::Runtime => vl::REFERRED_RUNTIME,
     }

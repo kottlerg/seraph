@@ -857,7 +857,7 @@ mod tests
         let profile_of = |grace: &str| {
             profile::decode(
                 b"p",
-                format!("leader = program /a\nhangup_grace = {grace}\n")
+                format!("leader = app test.seraph.a main\nhangup_grace = {grace}\n")
                     .as_bytes()
                     .to_vec()
                     .leak(),
@@ -884,7 +884,7 @@ mod tests
         let profile_of = |grace: &str| {
             profile::decode(
                 b"p",
-                format!("leader = program /a\nhangup_grace = {grace}\n")
+                format!("leader = app test.seraph.a main\nhangup_grace = {grace}\n")
                     .as_bytes()
                     .to_vec()
                     .leak(),
@@ -1213,11 +1213,12 @@ machine-config.sections = grants
     fn a_boot_profile_bound_to_an_interface_is_refused()
     {
         let policy = decode(b"interface.console = console test\n").unwrap();
-        let boot = profile::decode(b"test", b"leader = program /a\nstart = boot\n").unwrap();
-        let open = profile::decode(b"console", b"leader = program /a\n").unwrap();
+        let boot =
+            profile::decode(b"test", b"leader = app test.seraph.a main\nstart = boot\n").unwrap();
+        let open = profile::decode(b"console", b"leader = app test.seraph.a main\n").unwrap();
         let unbound = profile::decode(
             b"server",
-            b"leader = program /a\npreset = server\nstart = boot\n",
+            b"leader = app test.seraph.a main\npreset = server\nstart = boot\n",
         )
         .unwrap();
         assert_eq!(
@@ -1273,21 +1274,24 @@ machine-config.sections = grants
         let policy = decode(b"recovery.console = recovery\n").unwrap();
         let of = |text: &'static [u8]| profile::decode(b"recovery", text).unwrap();
         assert_eq!(
-            check_profile(&of(b"leader = program /a\npersist = none\n"), &policy),
+            check_profile(
+                &of(b"leader = app test.seraph.a main\npersist = none\n"),
+                &policy
+            ),
             Ok(())
         );
         assert_eq!(
-            check_profile(&of(b"leader = program /a\n"), &policy),
+            check_profile(&of(b"leader = app test.seraph.a main\n"), &policy),
             Err(Conflict::RecoveryUsesOwnerStorage)
         );
         assert_eq!(
             check_profile(
-                &of(b"leader = program /a\npersist = none\nstart = boot\n"),
+                &of(b"leader = app test.seraph.a main\npersist = none\nstart = boot\n"),
                 &policy
             ),
             Err(Conflict::BootProfileBound)
         );
-        let other = profile::decode(b"console", b"leader = program /a\n").unwrap();
+        let other = profile::decode(b"console", b"leader = app test.seraph.a main\n").unwrap();
         assert_eq!(check_profile(&other, &policy), Ok(()));
     }
 }

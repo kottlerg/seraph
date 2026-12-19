@@ -1,6 +1,7 @@
 # cp
 
-`cp` copies files: `cp source dest`, or `cp source... directory`. It installs at `/programs/cp`.
+`cp` copies files: `cp source dest`, or `cp source... directory`. It is an executable of the base
+app `seraph.commands`, which a session finds as `/commands/cp`.
 
 ---
 

@@ -20,15 +20,12 @@
 //! `stop_endpoint` key has svcmgr create, serves [`crate::stop_labels`] on a
 //! badge of the stop kind [`crate::stop_labels::STOP_AUTHORITY`], by
 //! [`STOP_TABLE`]: only the SEND svcmgr hands a stop-authority holder carries
-//! it, and one thread of sessiond's alone receives on it. Its bootstrap
-//! endpoint, which sessiond creates, serves [`crate::bootstrap::REQUEST`] on
-//! a client badge with no right, by [`BOOTSTRAP_TABLE`]: each session's
-//! leader holds a SEND on it whose badge's identity names its session, and
-//! asks it for its named rounds ([`crate::bootstrap::pack_named`]) until
-//! the rounds end or [`LEADER_ROUND_DEADLINE_MS`] passes. Its two other
-//! round endpoints, which it also creates, serve the same request by the
-//! same table: the view services' and the configuration reader's, whose
-//! one process asks it for its named rounds. Each gate refuses
+//! it, and one thread of sessiond's alone receives on it. Its two round
+//! endpoints, which it creates, serve [`crate::bootstrap::REQUEST`] on a
+//! client badge with no right, by [`BOOTSTRAP_TABLE`]: the view services'
+//! and the configuration reader's, whose one process holds a SEND on it whose
+//! badge's identity names its session, and asks it for its named rounds
+//! ([`crate::bootstrap::pack_named`]). Each gate refuses
 //! every request its table has no row for, the other endpoint's labels among
 //! them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
 //! the reply codes below answer the refusals the handlers make on a request's
@@ -140,7 +137,7 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// death relay. sessiond makes the session's budget nodes as the profile
 /// sets them, creates the leader the profile names, suspended, contained
 /// and charged to the session's jobs node, and opens the session's vfsd
-/// endpoint, whose root the leader receives as [`VFSD_ROOT_NAME`]. While the
+/// endpoint, from whose root the session's view service composes its view. While the
 /// profile uses owner storage and no mount is at `/data/owners`, sessiond
 /// opens instead the interface's recovery console, the profile image
 /// policy's `recovery.<id>` line names. Replies [`SUCCESS`] with `data[0]`
@@ -161,7 +158,7 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// [`CREATE_FAILED`] when the node, the leader or the session's vfsd
 /// endpoint or root is not made, with `data[0]` the label of memmgr's,
 /// procmgr's or vfsd's refusal, or 0 for a step of
-/// sessiond's own (the lookup of the leader's binary, a derivation). On every
+/// sessiond's own (a derivation). On every
 /// refusal no leader exists: the relay is deleted, or posted when a leader
 /// made was destroyed again (a death binding failed).
 pub const OPEN_SESSION: u64 = 2;
@@ -194,8 +191,8 @@ pub const OPENED_RECOVERY: u64 = 1;
 pub const SESSION_STDIO: u64 = 3;
 
 /// Start the session the key in `data[1]` names, of the interface whose
-/// nonce is `data[0]`: sessiond hands the leader its own namespace root
-/// and starts it. Replies [`SUCCESS`]; [`UNKNOWN_INTERFACE`];
+/// nonce is `data[0]`: sessiond starts the leader, whose view and granted
+/// table its create installed. Replies [`SUCCESS`]; [`UNKNOWN_INTERFACE`];
 /// [`NO_SESSION`]; [`CREATE_FAILED`] with `data[0]` procmgr's error, the
 /// session then ended and its relay posted.
 pub const START_SESSION: u64 = 4;
@@ -306,8 +303,8 @@ pub const TEST_SEEDS_ARG: &str = "test-seeds";
 /// The seeds sessiond takes under [`TEST_SEEDS_ARG`], by name, in the order
 /// its usertest-image recipe's `seed` key lists them after its two session
 /// minters. The first is the authority sessiond powers off with, which no
-/// leader receives; a profile's `seeds` key names any of the others for its
-/// leader's named rounds.
+/// session receives; a profile's `seeds` key names any of the others for its
+/// sessions' view service, which takes them in `viewd_labels::NAMED_CAPS`.
 pub const TEST_SEEDS: [&str; 4] = [
     "pwrmgr.shutdown",
     "pwrmgr.deny",
@@ -318,35 +315,19 @@ pub const TEST_SEEDS: [&str; 4] = [
 /// The index in [`TEST_SEEDS`] of `pwrmgr.shutdown`.
 pub const TEST_SEED_SHUTDOWN: usize = 0;
 
-/// The bound on a leader's named rounds, in milliseconds from the
-/// [`START_SESSION`] that starts it: a session whose leader has not taken
-/// its last round by then is ended, its leader destroyed and its relay
-/// posted, so no leader that never asks keeps sessiond's state. svcmgr bounds
-/// a service's bootstrap rounds with the same measure
-/// (`svcmgr_labels::BOOTSTRAP_ROUND_BOUND_MS`).
-pub const LEADER_ROUND_DEADLINE_MS: u64 = 12_000;
-
-/// The nonce of the silent interface, in a services-layer image only: under
-/// [`HOLD_ARG`], the leaders of the sessions a [`REGISTER_INTERFACE`] under
-/// this nonce opens are created without named rounds, so they never ask for
-/// them, and svctest shows [`LEADER_ROUND_DEADLINE_MS`] ending each one.
-/// Without the argument the nonce is an ordinary one.
-pub const SILENT_NONCE: u64 = 0x7369_6c65_6e74_6e63;
-
-/// The name under which, under [`HOLD_ARG`], every leader's named rounds
-/// give it a Notification of sessiond's, which svctest's leader finds by
-/// name.
+/// The name under which, under [`HOLD_ARG`], every leader's granted table
+/// holds a Notification of sessiond's, which svctest's leader finds by name.
 pub const HOLD_NOTIFICATION_NAME: &str = "svctest.notification";
 
-/// The name under which, under [`HOLD_ARG`], every leader's named rounds
-/// give it an `EventQueue` of sessiond's.
+/// The name under which, under [`HOLD_ARG`], every leader's granted table
+/// holds an `EventQueue` of sessiond's.
 pub const HOLD_QUEUE_NAME: &str = "svctest.event-queue";
 
 /// Give svctest copies of a session's roots, in a services-layer image
 /// only: under [`HOLD_ARG`], `data[0]` the nonce of the interface and
 /// `data[1]` the key of one of its sessions, which has not ended. Replies
-/// [`SUCCESS`] with copies, in this order, of the session's vfsd root
-/// ([`VFSD_ROOT_NAME`]), its owner root, the leader's root its view service
+/// [`SUCCESS`] with copies, in this order, of the session's vfsd root, at
+/// `/`, its owner root, the leader's root its view service
 /// composed, and the launcher's SEND on the view service's request endpoint
 /// (`viewd_labels::RESOLVER_NAME`), each of them sessiond holds, each
 /// derived from sessiond's, so the revoke that ends the session's endpoints
@@ -378,8 +359,8 @@ pub const READ_STATEMENT: u64 = 10;
 /// [`READ_STATEMENT`]'s mode: a read as sessiond's boot read makes it.
 pub const READ_PLAIN: u64 = 0;
 
-/// [`READ_STATEMENT`]'s mode: the crash fixture
-/// (`/system/tests/fixtures/programs/crashme`, mode `vm`) is
+/// [`READ_STATEMENT`]'s mode: the service fixture
+/// (`/system/tests/fixtures/service-modes`, mode `fault`) is
 /// created in the reader's place, with the reader's node, rounds and
 /// deadline, and dies of a fault before it writes a record, so svctest shows a
 /// reader's crash refusing the statement while sessiond lives.
@@ -423,12 +404,6 @@ pub const READER_INDEX_NAME: &str = "sessiond.statement";
 /// buffer it writes its records into: a Memory cap with map and write rights
 /// on `sessiond_config::record::BUFFER_SIZE` bytes, charged to its node.
 pub const READER_RECORDS_NAME: &str = "sessiond.records";
-
-/// The name under which every leader's named rounds give it its session's
-/// vfsd root: a root of vfsd's tree at `/`, minted on the session's endpoint
-/// (services/vfsd/docs/vfs-ipc-interface.md § Session minter), which dies
-/// with the session.
-pub const VFSD_ROOT_NAME: &str = "vfsd.root";
 
 /// The code sessiond posts to the leader of every session that holds owner
 /// storage through `procmgr_labels::INTERRUPT` when vfsd reports
@@ -504,7 +479,7 @@ pub enum StopOp
     List,
 }
 
-/// The operations of sessiond's bootstrap endpoint.
+/// The operations of sessiond's round endpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapOp
 {
@@ -620,9 +595,9 @@ const STOP_ROWS: [Row<StopOp>; 2] = stop_labels::rows(StopOp::Stop, StopOp::List
 /// The table sessiond's stop endpoint checks every request against.
 pub const STOP_TABLE: Table<StopOp, BadgeLayout> = Table::new(&STOP_ROWS);
 
-/// The bootstrap endpoint's gate row: a leader's request for its next round,
-/// on the client badge sessiond minted for its session, which carries no
-/// right; no word and no cap.
+/// The round endpoints' gate row: a view service's or the configuration
+/// reader's request for its next round, on the client badge sessiond minted
+/// for it, which carries no right; no word and no cap.
 const BOOTSTRAP_ROWS: [Row<BootstrapOp>; 1] = [Row {
     op: BootstrapOp::Request,
     opcode: crate::bootstrap::REQUEST,
@@ -633,15 +608,15 @@ const BOOTSTRAP_ROWS: [Row<BootstrapOp>; 1] = [Row {
     caps: Count::exactly(0),
 }];
 
-/// The table sessiond's bootstrap endpoint checks every request against.
+/// The table sessiond's round endpoints check every request against.
 pub const BOOTSTRAP_TABLE: Table<BootstrapOp, BadgeLayout> = Table::new(&BOOTSTRAP_ROWS);
 
-/// Every label the bootstrap endpoint serves.
+/// Every label the round endpoints serve.
 pub const BOOTSTRAP_LABELS: [u64; 1] = [crate::bootstrap::REQUEST];
 
 const _: () = core::assert!(
     BOOTSTRAP_TABLE.serves_labels(&BOOTSTRAP_LABELS),
-    "the bootstrap request has no row on sessiond's bootstrap endpoint, or a row no label"
+    "the bootstrap request has no row on sessiond's round endpoints, or a row no label"
 );
 
 const _: () = core::assert!(
@@ -826,26 +801,27 @@ mod tests
         }
     }
 
-    // Defect caught: the bootstrap endpoint admitting a request with words or
+    // Defect caught: a round endpoint admitting a request with words or
     // caps, on the stop kind, or on the un-badged 0 a SEND sessiond did not
-    // mint carries, or serving a service label, so a leader reaches the
-    // session operations or a stray cap lands in sessiond's CSpace.
+    // mint carries, or serving a service label, so a view service or the
+    // reader reaches the session operations or a stray cap lands in
+    // sessiond's CSpace.
     #[test]
-    fn the_bootstrap_endpoint_admits_its_request_alone()
+    fn a_round_endpoint_admits_its_request_alone()
     {
-        let leader = client(Rights::from_raw(0).unwrap());
+        let creator = client(Rights::from_raw(0).unwrap());
         assert_eq!(
             BOOTSTRAP_TABLE
-                .admit(crate::bootstrap::REQUEST, leader, 0, 0)
+                .admit(crate::bootstrap::REQUEST, creator, 0, 0)
                 .map(|admitted| admitted.op),
             Ok(BootstrapOp::Request)
         );
         assert_eq!(
-            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, leader, 1, 0),
+            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, creator, 1, 0),
             Err(Refusal::WordCount)
         );
         assert_eq!(
-            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, leader, 0, 1),
+            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, creator, 0, 1),
             Err(Refusal::CapCount)
         );
         assert_eq!(

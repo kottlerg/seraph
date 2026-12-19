@@ -78,7 +78,7 @@ pub const SESSIOND_BADGE: u64 = Badge::with_identity_bits(SESSIOND, Rights::NONE
 /// resolves names and starts no job.
 pub const RESOLVER_BADGE: u64 = Badge::with_identity_bits(RESOLVER, Rights::NONE, 0).raw();
 /// The badge sessiond mints its resolver on a session's request endpoint
-/// with, whose copy the leader's named rounds carry as [`RESOLVER_NAME`]:
+/// with, whose copy the leader's granted table carries as [`RESOLVER_NAME`]:
 /// [`RESOLVER`], [`RESOLVER_RIGHT_JOBS`], identity 0.
 pub const LEADER_RESOLVER_BADGE: u64 =
     Badge::with_identity_bits(RESOLVER, RESOLVER_RIGHT_JOBS, 0).raw();
@@ -256,7 +256,7 @@ pub const LAUNCH_VIEW: u64 = 5;
 /// instance, its profile's name, of 1 to [`INSTANCE_MAX`] bytes, and
 /// nothing after it ([`decode_adopt`]); cap[0] the installer
 /// (`procmgr_labels::VIEW_INSTALLER`) sessiond minted over the leader,
-/// and, when the leader is an app, cap[1] a launcher handle over the leader
+/// and cap[1] a launcher handle over the leader
 /// carrying `procmgr_labels::LAUNCHER_RIGHT_QUERY` alone, on which the view
 /// service asks procmgr for the leader's app (`QUERY_IDENTITY`). Reply
 /// `SUCCESS` with no word and no cap. `INVALID_ARGUMENT` for a request
@@ -416,10 +416,6 @@ pub const REFERRED_COMMANDS: u64 = 1 << 1;
 pub const REFERRED_FILES: u64 = 1 << 2;
 /// [`ReferralAnswer`] entry bit: `/settings/common`.
 pub const REFERRED_SETTINGS_COMMON: u64 = 1 << 3;
-/// [`ReferralAnswer`] entry bit: `/system`.
-pub const REFERRED_SYSTEM: u64 = 1 << 4;
-/// [`ReferralAnswer`] entry bit: `/programs`.
-pub const REFERRED_PROGRAMS: u64 = 1 << 5;
 /// [`ReferralAnswer`] entry bit: `/temp`.
 pub const REFERRED_TEMP: u64 = 1 << 6;
 /// [`ReferralAnswer`] entry bit: `/runtime`.
@@ -439,7 +435,15 @@ pub const REFERRED_SPACES_SHIFT: u32 = 16;
 /// Every [`ReferralAnswer`] space bit.
 pub const REFERRED_SPACES: u64 = ((1 << SPACES_MAX) - 1) << REFERRED_SPACES_SHIFT;
 /// Every [`ReferralAnswer`] bit.
-pub const REFERRED_ALL: u64 = ((1 << 9) - 1) | REFERRED_SPACES | REFERRED_VOLUMES;
+pub const REFERRED_ALL: u64 = REFERRED_APPS
+    | REFERRED_COMMANDS
+    | REFERRED_FILES
+    | REFERRED_SETTINGS_COMMON
+    | REFERRED_TEMP
+    | REFERRED_RUNTIME
+    | REFERRED_WHOLE
+    | REFERRED_SPACES
+    | REFERRED_VOLUMES;
 
 /// The most volumes a session holds: an [`ADD_VOLUME`] past it is refused
 /// `LIMIT` (`docs/limits.md`).
@@ -508,12 +512,6 @@ pub fn cwd_busy_pause(last_ms: u64, waited_ms: u64, deadline_ms: Option<u64>) ->
 /// queued.
 pub const REFERRAL_SIGNALLED: u64 = 1 << 0;
 
-/// [`INIT`] flag: the view holds a read-only `/system` (the operator option,
-/// `docs/filesystem-layout.md` § Session view).
-pub const VIEW_SYSTEM: u64 = 1 << 0;
-/// [`INIT`] flag: the view holds a read-only `/programs`, for a leader that
-/// is not an app.
-pub const VIEW_PROGRAMS: u64 = 1 << 1;
 /// [`INIT`] flag: the session's owner storage is in memory, ending with the
 /// session (a `persist = none` profile): the view serves `/files` and
 /// `/settings` from a tree of its own, and the request carries no owner
@@ -540,12 +538,8 @@ pub const VIEW_GRANTS: u64 = 1 << 4;
 /// takes the ceiling only at that body.
 pub const VIEW_MACHINE_GRANTS: u64 = 1 << 5;
 /// Every [`INIT`] flag; a request setting any other bit is refused.
-pub const VIEW_FLAGS: u64 = VIEW_SYSTEM
-    | VIEW_PROGRAMS
-    | VIEW_OWNER_IN_MEMORY
-    | VIEW_MACHINE_SET
-    | VIEW_GRANTS
-    | VIEW_MACHINE_GRANTS;
+pub const VIEW_FLAGS: u64 =
+    VIEW_OWNER_IN_MEMORY | VIEW_MACHINE_SET | VIEW_GRANTS | VIEW_MACHINE_GRANTS;
 
 /// The most sets one [`INIT`] names (`docs/limits.md`).
 pub const SETS_MAX: usize = 4;
@@ -853,7 +847,7 @@ const ROWS: [Row<ViewOp>; 19] = [
         kind: SESSIOND,
         rights: Need::Nothing,
         words: Count::between(2, ADOPT_MAX_WORDS as u8),
-        caps: Count::between(1, 2),
+        caps: Count::exactly(2),
     },
     Row {
         op: ViewOp::Referrals,
@@ -1876,15 +1870,11 @@ pub fn decode_adopt<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<&'a [u8], 
 }
 
 /// The message of an [`ADOPT_LEADER`] naming the instance `instance` and
-/// handing over `installer` and, for an app leader, the launcher handle
+/// handing over `installer` and the launcher handle
 /// `query`: [`decode_adopt`] reads it back as `instance`. `None` for an
 /// instance that is empty or longer than [`INSTANCE_MAX`].
 #[must_use]
-pub fn adopt_leader_message(
-    instance: &[u8],
-    installer: u64,
-    query: Option<u64>,
-) -> Option<IpcMessage>
+pub fn adopt_leader_message(instance: &[u8], installer: u64, query: u64) -> Option<IpcMessage>
 {
     if instance.is_empty() || instance.len() > INSTANCE_MAX
     {
@@ -1894,11 +1884,7 @@ pub fn adopt_leader_message(
         .word(0, instance.len() as u64)
         .bytes(1, instance)
         .build();
-    match query
-    {
-        Some(query) => msg.replace_caps(&[installer, query]),
-        None => msg.replace_caps(&[installer]),
-    }
+    msg.replace_caps(&[installer, query]);
     Some(msg)
 }
 
@@ -2823,16 +2809,10 @@ mod tests
         };
         let long_sets: [&[u8]; SETS_MAX] = [&[b'/'; SET_PATH_MAX]; SETS_MAX];
         for (flags, owner, machine, grants) in [
-            (VIEW_SYSTEM | VIEW_PROGRAMS, None, None, None),
-            (VIEW_SYSTEM | VIEW_PROGRAMS, Some(41), None, None),
+            (0, Some(41), None, None),
             (VIEW_OWNER_IN_MEMORY, None, None, None),
             (VIEW_MACHINE_SET, None, Some(machine), None),
-            (
-                VIEW_MACHINE_SET | VIEW_SYSTEM,
-                Some(41),
-                Some(machine),
-                None,
-            ),
+            (VIEW_MACHINE_SET, Some(41), Some(machine), None),
             (
                 VIEW_MACHINE_SET | VIEW_OWNER_IN_MEMORY,
                 None,
@@ -3565,17 +3545,16 @@ mod tests
             let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
             Some(decode_adopt(&admitted).map(<[u8]>::len))
         };
-        let adopt = adopt_leader_message(b"app-leader", 4, Some(5)).unwrap();
+        let adopt = adopt_leader_message(b"app-leader", 4, 5).unwrap();
         assert_eq!(adopt.caps(), &[4, 5]);
         assert_eq!(read(&adopt), Some(Ok(10)));
-        let program = adopt_leader_message(b"console", 4, None).unwrap();
-        assert_eq!(program.caps(), &[4]);
-        assert_eq!(read(&program), Some(Ok(7)));
+        let console = adopt_leader_message(b"console", 4, 5).unwrap();
+        assert_eq!(read(&console), Some(Ok(7)));
         let longest = [b'a'; INSTANCE_MAX];
-        let built = adopt_leader_message(&longest, 4, None).unwrap();
+        let built = adopt_leader_message(&longest, 4, 5).unwrap();
         assert_eq!(read(&built), Some(Ok(INSTANCE_MAX)));
-        assert!(adopt_leader_message(b"", 4, None).is_none());
-        assert!(adopt_leader_message(&[b'a'; INSTANCE_MAX + 1], 4, None).is_none());
+        assert!(adopt_leader_message(b"", 4, 5).is_none());
+        assert!(adopt_leader_message(&[b'a'; INSTANCE_MAX + 1], 4, 5).is_none());
         let trailing = IpcMessage::builder(ADOPT_LEADER)
             .words(0, adopt.words())
             .word(adopt.word_count(), 0)
@@ -3626,11 +3605,17 @@ mod tests
             admit(&bare, launcher(JOB_RIGHT_LAUNCH)),
             Err(Refusal::CapCount)
         );
-        let adopt = adopt_leader_message(b"console", 4, Some(5)).unwrap();
+        let adopt = adopt_leader_message(b"console", 4, 5).unwrap();
         assert_eq!(admit(&adopt, SESSIOND_BADGE), Ok(ViewOp::AdoptLeader));
         let mut no_cap = adopt;
         no_cap.replace_caps(&[]);
         assert_eq!(admit(&no_cap, SESSIOND_BADGE), Err(Refusal::CapCount));
+        let mut installer_only = adopt;
+        installer_only.replace_caps(&[4]);
+        assert_eq!(
+            admit(&installer_only, SESSIOND_BADGE),
+            Err(Refusal::CapCount)
+        );
         assert_eq!(
             admit(&adopt, LEADER_RESOLVER_BADGE),
             Err(Refusal::WrongKind)

@@ -1142,6 +1142,7 @@ dependencies = [
  "app-manifest",
  "ipc",
  "objsig",
+ "process-abi",
  "svc-grammar",
  "syscall-abi",
 ]

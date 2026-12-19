@@ -1,2 +1,2 @@
-leader = program /a
+leader = app test.seraph.a main
 mode = x

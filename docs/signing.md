@@ -1289,7 +1289,7 @@ Store, On every boot). The shell shows an app before any process of it runs: its
 and the line it writes before it launches an app of a root not of the system scope take the scope
 and the label from procmgr's `QUERY_ROOT` for the root the view service resolved the command to,
 which answers from the same trust material
-([programs/shell/README.md](../programs/shell/README.md)).
+([apps/shell/README.md](../apps/shell/README.md)).
 Design intent, not yet implemented: the other places that show the reply's fields, the `log` viewer
 (#2159), the attention screen (#2166, v0.3.0) and an agent's "agent of" (#2158).
 

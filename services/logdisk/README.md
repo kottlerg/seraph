@@ -122,7 +122,7 @@ logdisk/
 ```
 
 The subscription, the slot table and the ascending walk are `shared/log-follow`'s
-([shared/log-follow/README.md](../../shared/log-follow/README.md)), which `programs/log` follows the
+([shared/log-follow/README.md](../../shared/log-follow/README.md)), which `apps/log` follows the
 log with too. Every decision on what a line holds and where it goes is `src/lib.rs`'s: the settings'
 parse, the rotation's bounds, the files' numbering, rotation and deletion, each entry's rendering,
 and the drop count, from the walk's gaps and from a failed write.

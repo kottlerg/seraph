@@ -28,7 +28,7 @@ first argument.
 | [`stackoverflow`](#stackoverflow) | `program-modes stackoverflow` | `stack_overflow` |
 | [`threadchurn`](#threadchurn) | `program-modes threadchurn` | `threadchurn` |
 | [`threadstack`](#threadstack) | `program-modes threadstack <mode>` | `threadstack` |
-| [`view`](#view) | `program-modes view <check> ...` | none; usertest's launch cases (`programs/usertest/src/launch.rs`) |
+| [`view`](#view) | `program-modes view <check> ...` | none; usertest's launch cases (`apps/usertest/src/launch.rs`) |
 
 No argument: the binary is the job leader (§ job leader). Unknown mode: with a first argument that
 names no mode above, it prints `program-modes: no mode <argument>` on stderr, the argument in Rust's
@@ -106,7 +106,7 @@ list or lists as data refused. The `procmgr_interrupt` phase starts `spin` and `
 through the host, and the `procmgr_jobs` phase has the session's leader create two jobs whose first
 processes run `first`. The `procmgr_image_sharing` phase creates two `text` children of one entry,
 one with `CREATE_PRIVATE_IMAGE`, each writing its own text. usertest's `scratch: a job's processes
-share its /scratch` case (`programs/usertest/src/inherit.rs`) starts a child running `scratch`.
+share its /scratch` case (`apps/usertest/src/inherit.rs`) starts a child running `scratch`.
 
 ---
 
@@ -1038,10 +1038,10 @@ It runs every check and writes one line on stderr for each that fails, `program-
 
 ### Driven By
 
-usertest's launch and spawn checks (`programs/usertest/src/launch.rs`, `src/spawn.rs`), which create
+usertest's launch and spawn checks (`apps/usertest/src/launch.rs`, `src/spawn.rs`), which create
 each launch app's entry with its checks as the arguments, have the view service install the child's
 launch view, and start it; and usertest's spawn of this file with a `descriptor` check, the file's
-route ([programs/usertest/README.md](../../../programs/usertest/README.md)
+route ([apps/usertest/README.md](../../../apps/usertest/README.md)
 § Launch views, § Spawns).
 
 ---

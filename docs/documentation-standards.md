@@ -24,7 +24,7 @@ Five documentation scopes exist:
 | System | `docs/*.md` | Authoritative for system-wide behavior and invariants |
 | Component | `<component>/README.md` | Authoritative for that component's scope and structure |
 | Design-authority | `<component>/docs/*.md` | Authoritative for component-internal design decisions |
-| Grouping | `<group>/README.md` (`abi/`, `core/`, `programs/`, `runtime/`, `services/`, `shared/`) | Indexes the components the directory groups; carries no original content |
+| Grouping | `<group>/README.md` (`abi/`, `apps/`, `core/`, `runtime/`, `services/`, `shared/`) | Indexes the components the directory groups; carries no original content |
 | Routing | Root `README.md` | Routes to authoritative documents; may summarize their content; carries no original behavior |
 
 - Every component MUST have a `README.md`.

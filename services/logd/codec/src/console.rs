@@ -83,6 +83,21 @@ impl<F: FnMut(u8)> Counter<'_, F>
     }
 }
 
+/// Write `msg` through `out` as a console line writes its message: each
+/// control character and each byte that is not part of valid UTF-8 written
+/// `\xNN` ([`Utf8Escape::console`]). init-logd's serial writer writes each
+/// line's message with it, so a line written before the handover is escaped
+/// as [`write`] escapes one of logd's.
+pub fn write_message(msg: &[u8], out: &mut impl FnMut(u8))
+{
+    let mut escape = Utf8Escape::console();
+    for &b in msg
+    {
+        escape.push(b, out);
+    }
+    escape.finish(out);
+}
+
 /// Write `entry`'s line in `fields` through `out`, its message written by
 /// `msg` with each control character and each byte that is not part of
 /// valid UTF-8 written `\xNN` ([`Utf8Escape::console`]), without the line's
@@ -397,6 +412,29 @@ mod tests
             escaped(&fields("level:msg"), &ENTRY, b"\x1b"),
             r"NOTICE \x1b"
         );
+    }
+
+    // Defect caught: init-logd's serial writer wrote a message's bytes as
+    // they are, so a line sent before the handover reached the terminal with
+    // its control characters, where logd's own lines escape them.
+    #[test]
+    fn a_message_alone_is_escaped_as_a_console_line_escapes_it()
+    {
+        let msg = fields("msg");
+        for text in [
+            &b"a\x00b\x07c\td\re\nf"[..],
+            b"\x1b[2J\x1b]0;t\x07",
+            b"x\x7fy \xc2\x9b2J \x9b \xe2\x82x\xe2",
+            "\u{20ac} \u{e9} ok".as_bytes(),
+        ]
+        {
+            let mut alone = Vec::new();
+            write_message(text, &mut |b| alone.push(b));
+            assert_eq!(
+                String::from_utf8(alone).unwrap(),
+                escaped(&msg, &ENTRY, text)
+            );
+        }
     }
 
     // Defect caught: a session sender's line without its profile, so a

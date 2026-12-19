@@ -453,7 +453,9 @@ The default console line, the same on serial and the framebuffer:
   cursor, clear its screen or start a terminal's control sequence. A byte that is not part of a
   UTF-8 character, a lone 0x80 to 0x9f byte among them, is written as `\xNN` too, and every other
   character as it is. The other fields are written as they are. Serial, the framebuffer, logdisk
-  and `log` share the one writer (`logd_codec::console`).
+  and `log` share the one writer (`logd_codec::console`), and init-logd writes each sender's and
+  the kernel's message on serial before the handover through its `write_message`, so a line
+  written before real-logd serves is escaped the same way.
 - **Kernel lines** take the same shape, with the name `kernel` and the record's severity.
 - **Patterns.** Every pattern xtask or CI matches on a console line changes with the format, in the
   same PR as the line it matches.

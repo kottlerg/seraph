@@ -855,10 +855,7 @@ impl KernelReader
         {
             history.push(ipc::log_badges::LOG_BADGE_KERNEL, record.us, level, part);
             write_line_prefix_at(KERNEL_NAME, 1, level, record.us);
-            for &b in part
-            {
-                arch::current::serial_write_byte(b);
-            }
+            logd_codec::console::write_message(part, &mut arch::current::serial_write_byte);
             arch::current::serial_write_byte(b'\r');
             arch::current::serial_write_byte(b'\n');
         }
@@ -1264,20 +1261,15 @@ fn consume_record(
 }
 
 /// Emit the line's prefix, stamped `us` (`write_line_prefix_at`), its
-/// buffered bytes and `\r\n` to the serial port. `[label]` is the label of the display name
+/// buffered bytes with each control character written `\xNN`, as logd's
+/// console lines write a message (`logd_codec::console::write_message`), and
+/// `\r\n` to the serial port. `[label]` is the label of the display name
 /// registered via `STREAM_REGISTER_NAME` with its instance number; senders
 /// that have not registered yet render as `[?]`.
 fn flush_line(slot: &SenderSlot, us: u64)
 {
     write_line_prefix_at(slot.name(), slot.instance(), slot.level(), us);
-    for &b in slot.line()
-    {
-        if b == b'\n'
-        {
-            arch::current::serial_write_byte(b'\r');
-        }
-        arch::current::serial_write_byte(b);
-    }
+    logd_codec::console::write_message(slot.line(), &mut arch::current::serial_write_byte);
     arch::current::serial_write_byte(b'\r');
     arch::current::serial_write_byte(b'\n');
 }

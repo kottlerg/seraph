@@ -848,10 +848,11 @@ fields:
   information keeps the kind and the rights clear: procmgr's random
   per-process badge, stamped on the child's svcmgr registry and log SENDs, is
   a kind 0 badge with no rights over 48 bits of identity.
-- svcmgr's `QUERY_ENDPOINT` answers every process, so a queryable SEND whose
-  badge carries a kind other than 0 or a right would be ambient: such a SEND
-  svcmgr publishes itself (its well-known names and each provider's
-  `provides` names) is seed-only, reaching only the recipes that seed it, and
+- svcmgr's `QUERY_ENDPOINT` answers every process holding a registry SEND,
+  so a queryable SEND whose badge carries a kind other than 0 or a right
+  would be ambient: such a SEND svcmgr publishes itself (its well-known
+  names and each provider's `provides` names) is seed-only, reaching only
+  the recipes that seed it, and
   a name published through `PUBLISH_ENDPOINT` is always public, so an
   external publisher MUST NOT publish such a SEND there
   ([services/svcmgr/docs/ipc-interface.md](../services/svcmgr/docs/ipc-interface.md)

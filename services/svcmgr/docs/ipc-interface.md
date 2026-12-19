@@ -14,7 +14,7 @@ endowment) and multiplexes it with the death-notification EventQueues
 via a WaitSet.
 
 A SEND on the same endpoint whose badge is a client badge with no rights over a process identity
-([Badge discipline](#badge-discipline)) is delivered to every process via
+([Badge discipline](#badge-discipline)) is delivered to every process outside a session's tree via
 [`ProcessInfo.service_registry_cap`](../../../abi/process-abi/README.md#processinfo) so userspace
 consumers can `QUERY_ENDPOINT` for the public published names. Besides devmgr's `PUBLISH_BADGE`
 SEND, only the seeds of `svcmgr.grant` hold a `SEND|GRANT` on the endpoint.
@@ -457,9 +457,9 @@ no cap, and svcmgr deletes any it carries.
 `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, the two `logd.sessions*` names, and each
 provider's `provides` names) directly into its own registry, so those need no badge. The gate exists
 for a future external publisher — devmgr holds a `PUBLISH_BADGE` SEND from its bootstrap bundle,
-reserved for driver registrations. The SEND distributed to every process via
-`ProcessInfo.service_registry_cap` carries a per-process client badge *without* the right, so it is
-accepted for `QUERY_ENDPOINT` only.
+reserved for driver registrations. The SEND distributed to every process outside a session's tree
+via `ProcessInfo.service_registry_cap` carries a per-process client badge *without* the right, so
+it is accepted for `QUERY_ENDPOINT` only.
 
 Cap derivation for an external publish cap MUST use `RIGHTS_EP_SEND_GRANT`,
 not `RIGHTS_EP_SEND`: `PUBLISH_ENDPOINT` carries the value cap in the

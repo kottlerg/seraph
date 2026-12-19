@@ -132,7 +132,7 @@ pub struct StartupInfo {
     /// `_start` consumes this to install the cap into the
     /// `registry-client` cache, so later `registry_client::lookup(name)`
     /// calls resolve names to service caps. Zero if svcmgr is not
-    /// reachable.
+    /// reachable, and in a process in a session's tree.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub service_registry_cap: u64,
     /// Shmem memory cap backing `std::io::stdin`. Zero when no input
@@ -3216,7 +3216,8 @@ pub mod registry {
     }
 
     /// Return the installed registry cap, or zero if `_start` did not
-    /// seed one (e.g. process spawned before svcmgr existed).
+    /// seed one (e.g. process spawned before svcmgr existed, or a process
+    /// in a session's tree).
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn registry_cap() -> u64 {
         ::registry_client::registry_cap()

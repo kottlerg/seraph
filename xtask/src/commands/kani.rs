@@ -496,18 +496,8 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "objsig",
-        "enrol::proofs::every_request_of_version_1_lays_out_as_its_header_says",
-        62,
-    ),
-    (
-        "objsig",
         "enrol::proofs::every_request_of_version_2_lays_out_as_its_header_says",
         161,
-    ),
-    (
-        "objsig",
-        "enrol::proofs::every_store_of_version_1_lays_out_as_its_header_says",
-        98,
     ),
     (
         "objsig",

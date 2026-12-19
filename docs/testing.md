@@ -3525,11 +3525,12 @@ descriptor proof at 386 s and ipc's
 `procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
 it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
 `prove` job holds at most 417 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782, run 50071300516 for sessiond-config, and run 50116663585 for devmgr-firmware,
-fatfs-parse and ipc): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s
+run 49823436782, run 50071300516 for sessiond-config, run 50116663585 for devmgr-firmware,
+fatfs-parse and ipc, and run 50425469333 for objsig's two layout proofs of version 1):
+app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s
 in four of 311 to 365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in three of
 281 to 325 s, fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 6495 s in eighteen of 312 to
-400 s, objsig's 2362 s in seven of 313 to 396 s, and sessiond-config's 2725 s in eight of 303 to
+400 s, objsig's 2279 s in seven of 307 to 359 s, and sessiond-config's 2725 s in eight of 303 to
 371 s. Each job adds about 1.5 minutes of setup and build. The whole set runs as 69 jobs side by
 side. In the matrix's measured run
 `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,

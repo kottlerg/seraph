@@ -3,7 +3,7 @@
 
 // programs/free/tester/src/main.rs
 
-//! Per-program tester for `/programs/free` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/free` (docs/testing.md § Per-program
 //! tester protocol): the level, draw-room and evicting lines, each with a
 //! value of its own set, and an argument refused.
 

@@ -106,7 +106,7 @@ part makes so.
 
 | Part | Issue |
 |---|---|
-| usertest and its testers as apps, and the end of the interim views | [#2151](https://github.com/kottlerg/seraph/issues/2151) |
+| the end of the interim views | [#2151](https://github.com/kottlerg/seraph/issues/2151) |
 | svctest's server-session fixture app | [#2157](https://github.com/kottlerg/seraph/issues/2157) |
 
 A harness reaches an app the way the system runs one: created from a set through
@@ -120,10 +120,12 @@ images and the layer rules above are unchanged.
   has test sets of its own, as the layer rules above require: the services layer's,
   `/system/tests/apps/fixtures.set` and `/system/tests/apps/composition.set`, hold its fixture apps
   (the apps svctest's phases launch, the refusal fixtures and the composition fixtures, and from
-  #2151 the `leader` fixture, `stdiotest` and the `crashme` job), and the programs layer's,
+  #2151 the `leader` fixture and the `crashme` job), and the programs layer's,
   `/system/tests/apps/programs/usertest.set`, the test apps usertest launches, the app
   marked `library` and its broken copies, each with one file broken as a store could break it,
-  and from #2151 usertest and the testers. The test sets and their stores are
+  usertest's own app, `test.seraph.usertest`, whose hidden entries are usertest and its testers,
+  and the apps the shell's tester has the shell launch, `test.seraph.stdiotest` and
+  `test.seraph.shell.targets`. The test sets and their stores are
   test features, so only an image that holds test features (a services-layer image or a test image)
   holds them, each only in images of its layer and above, and the image set,
   `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set entry broken as
@@ -178,10 +180,12 @@ images and the layer rules above are unchanged.
   svctest's server-session phases run a server fixture app of the services layer's test sets
   (#2157). Every file these sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test
-  images carry: sessiond starts the session at boot and creates usertest as its leader, in place of
-  svcmgr's `usertest.svc`. The test profile is a test feature, so the image check refuses a default
-  image that holds it, and xtask recognises the usertest image by sessiond's usertest-image recipe
-  and the test profile. As the leader, usertest runs each tester as a program by path, and launches
+  images carry: sessiond starts the session at boot and launches usertest, the hidden entry
+  `usertest` of the app `test.seraph.usertest`, as its leader (`leader = app test.seraph.usertest
+  usertest`), in place of svcmgr's `usertest.svc`. The test profile is a test feature, so the image
+  check refuses a default image that holds it, and xtask recognises the usertest image by sessiond's
+  usertest-image recipe and the test profile. As the leader, usertest reads its plan file through
+  its bundle, runs each tester, a hidden entry of its own app, in a job of its own, and launches
   test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW`, and checks the refusals a
   boot reaches ([programs/usertest/README.md](../programs/usertest/README.md) § Launch views). The
   test profile's image grants grant the test apps whose checks name an ask the default rules leave
@@ -192,16 +196,13 @@ images and the layer rules above are unchanged.
   one entry per app, and a file is created, renamed, read and removed in `/files/usertest-view`,
   which crosses into the owner's storage; `/temp` and `/scratch` keep their files apart, `/runtime`
   is no part of `/temp`, a socket bound in `/runtime` takes a connection by its path and reaches
-  nobody once removed, and a FIFO made there carries bytes from its write end to its read end. No
-  tester names `/data`, which the session's view does not hold: the command-line testers make their
-  fixture directories under `/files/usertest`, in the test session's owner storage; from #2151 the
-  directory is the `/scratch` of the tester's job. The `shell` tester's read-only fixture is
-  `/system/tests/data/test.txt`, which it shares with svctest, reached through the test profile's
-  read-only view of `/system`; from #2151 the `shell` tester writes its fixture into its job's
-  `/scratch` instead. From #2151 usertest and every tester are apps: usertest leads the session as
-  one, and each tester runs in the launch view the view service composes for it, with what its
-  manifest asks and the test profile's image grants allow. usertest keeps the reporting
-  marker, and each tester the contract of § Per-program tester protocol.
+  nobody once removed, and a FIFO made there carries bytes from its write end to its read end. Its
+  view holds no `/system` and no `/programs`, and `/self/bundle` is the tree of its own app. No
+  tester names `/data`, which the session's view does not hold, or `/system`, which no view of the
+  session holds: each tester runs in the launch view the view service composes for it, with what its
+  entry asks and the test profile's image grants allow, writes its fixtures in its job's
+  `/scratch`, and launches its subject through `/commands`. usertest keeps the reporting marker,
+  and each tester the contract of § Per-program tester protocol.
 
 #### Test-image exception
 
@@ -224,28 +225,25 @@ one exception, and only a test image carries it:
   otherwise refuses the profile at load and logs the refusal
   ([Session Supervision](session-supervision.md#profiles) § Profiles). The test profile never
   restarts its leader.
-- **The named capabilities.** `logd.query`, `logd.control` and `pwrmgr.deny` reach usertest by name,
-  in sessiond's named bootstrap rounds, as the named capabilities the test profile's `seeds` key
-  lists, which sessiond takes from its own seeds; `logd.query` until the session has its own log
-  read capability ([#2160](https://github.com/kottlerg/seraph/issues/2160)). usertest hands each
-  tester the capabilities `TESTER_SEEDS` of its plan file declares for it (§ Per-program tester
-  protocol, Seeds) until #2151, from which the test profile's image grants cover the testers'
-  manifests' asks for them.
+- **The named capabilities.** `logd.query`, `logd.control` and `pwrmgr.deny` reach the session's
+  view service by name, as the named capabilities the test profile's `seeds` key lists, which
+  sessiond takes from its own seeds; `logd.query` until the session has its own log read capability
+  ([#2160](https://github.com/kottlerg/seraph/issues/2160)). usertest, an app leader, receives none.
+  The view service grants each to a launch whose entry asks it and whose line of the test profile's
+  image grants grants it: the hello tester's `pwrmgr.deny`, the log tester's and `log`'s
+  `logd.query` and `logd.control`, and the test apps' that usertest's checks launch (§ Per-program
+  tester protocol, Named capabilities).
 
 #### Interim views
 
 Until the base programs are apps (#2151), a profile whose leader is not an app adds a read-only view
-of `/programs`, and the test profile and the services layer's profiles, and no other, add a
-read-only view of `/system`, the operator option of
-[Filesystem Layout](filesystem-layout.md#session-view) § Session view. Through them a leader
-that is not an app starts programs by path as it did before sessions: usertest its testers under
-`/system/tests/programs/`, and the `leader` fixture its program-role children under
-`/system/tests/fixtures/programs/`. What changes for them is the view they run in, which holds no
-`/data`: the testers' fixtures are under `/files`, as the programs layer above states. Both views
-end when the base programs become apps (#2151). usertest's image is signed in the service role, so
-as a leader it holds the creator set sessiond's creates give it, the app role included. The
-`leader` fixture's image is of the program role, and no interim rule lets a program-role leader
-create from an app: it launches apps once it is a test app (#2151).
+of `/programs`, and the services layer's profiles, and no other, add a read-only view of `/system`,
+the operator option of [Filesystem Layout](filesystem-layout.md#session-view) § Session view.
+Through them the `leader` fixture, a leader that is not an app, starts its program-role children by
+path under `/system/tests/fixtures/programs/`, as a leader did before sessions; what changes for it
+is the view it runs in, which holds no `/data`. Both views end when the base programs become apps
+(#2151). The `leader` fixture's image is of the program role, and no interim rule lets a
+program-role leader create from an app: it launches apps once it is a test app (#2151).
 
 ---
 
@@ -306,23 +304,25 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 ### Install
 
 - The tester binary lands at `/system/tests/programs/<name>` in the sysroot, regardless of the
-  tester crate's `[[bin]]` name. From #2151 a tester is a test app of the programs layer's test sets
-  in place of that file, and usertest launches it through the view service (§ Harnesses in
-  sessions; design intent; not yet implemented, #2151).
+  tester crate's `[[bin]]` name. The pack makes each tester installed there a hidden entry of
+  usertest's app, `test.seraph.usertest`, in the programs layer's test set: the entry `<name>`,
+  which only the leader may launch, whose executable `testers/<name>` is the installed binary's
+  body, and which asks `commands` and what its subject's entry asks, so the rules folded along the
+  tester's job pass the subject its grant (`xtask/src/apps/test_sets.rs`). usertest finds the
+  testers under `/self/bundle/testers/` and launches each through the view service in a job of its
+  own.
 - The install path is controlled by `xtask`'s `SPECS` entry for the tester
   crate; the tester crate MUST NOT rely on its own binary name to land at
   the correct sysroot path.
 - The tester MUST be named in the `TESTERS` key of usertest's plan file
   (`rootfs/system/tests/usertest.conf`), the testers the image holds. usertest fails the run for
-  each tester named and absent from `/system/tests/programs/`, for each one there that the list
+  each tester named and absent from `/self/bundle/testers/`, for each one there that the list
   does not name, and for an empty list
   ([programs/usertest/README.md](../programs/usertest/README.md) § Testers). The plan file also
-  holds `TESTER_BOUND_MS`, `TESTER_RUN_BOUND_MS`, `TESTER_SEEDS` and `APPS`; usertest reads it at
-  `/system/tests/usertest.conf` through the test profile's read-only view of `/system`. From #2151
-  usertest fails each tester named and not an app of the session's sets, and each tester app there
-  that the list does not name (design intent; not yet implemented, #2151).
+  holds `TESTER_BOUND_MS`, `TESTER_RUN_BOUND_MS`, `APPS` and `APP_FILES`; it is the data file
+  `usertest.conf` of usertest's app, which usertest reads at `/self/bundle/usertest.conf`.
 
-  ### Contract
+### Contract
 
 - The tester binary MUST exit `0` on pass and non-zero on fail.
 - The tester MUST exit, and its stdout and stderr MUST close, within the
@@ -338,34 +338,27 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 - The tester SHOULD emit a final stdout line `[<name>-tester] PASS` or
   `[<name>-tester] FAIL` for log readability. The orchestrator does not
   rely on this line for the verdict.
-- The tester drives the program under test, `/programs/<name>`, through its real I/O surface — stdio
-  (via `std::process::Command` with `Stdio::piped()`), argv, environment, filesystem — and asserts
-  whatever invariant fits that program. A tester writes its fixtures only under `/files`, in the
-  owner's storage of the test session, names no `/data`, and until #2151 reads a read-only fixture
-  only under `/system/tests/data/`, through the test profile's read-only view of `/system` (§
-  Harnesses in sessions). From #2151 the tester has no `/system`
-  view: it writes every fixture it needs in its job's `/scratch`, its working directory, and starts
-  its subject through `/commands` or its job badge, never by a path (design intent; not yet
-  implemented, #2151).
+- The tester drives the program under test, `/commands/<name>`, launched in the tester's job,
+  through its real I/O surface — stdio (via `std::process::Command` with `Stdio::piped()`), argv,
+  environment, filesystem — and asserts whatever invariant fits that program. A tester writes its
+  fixtures in its job's `/scratch`, which every process of the job holds, names no `/data` and no
+  `/system`, and starts its subject through `/commands` or an app's path, never by a file's path.
+  A subject a tester launches takes the stricter of its own rules and those folded along the job's
+  path, under which a granted ask grants the asks it covers, `namespace` a reader's
+  `namespace:read` ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#the-rules)
+  § The rules).
 
-### Seeds
+### Named capabilities
 
-- A tester that needs an authority no lookup gives (a seed-only name, or a
-  cap with `GRANT`) takes it as a named capability of the test profile
-  (`rootfs/system/config/sessiond/usertest/usertest.profile`): the profile's `seeds` key names
-  it, and the `TESTER_SEEDS` key of usertest's plan file declares it for the tester
-  (`<tester>:<name>[,<name>...]`, entries joined by `;`), which usertest finds with
-  `bootstrap_cap` among those sessiond's named rounds gave it. usertest holds no
-  `pwrmgr.shutdown`.
-- usertest hands the tester a copy of each declared capability as its bootstrap
-  caps, in the order its entry names them, and the tester takes them with
-  `ipc::bootstrap::request_slots` on its `creator_endpoint` before it writes
-  to its stdout or stderr
-  ([programs/usertest/README.md](../programs/usertest/README.md) § Seeds).
-- A tester with no entry is spawned with no creator endpoint.
-- From #2151 `TESTER_SEEDS` is removed: a tester's manifest asks for the capability, the test
-  profile grants it in test images only, and the tester reads it from its named-capability table
-  (design intent; not yet implemented, #2151).
+- A tester that needs an authority no lookup gives (a seed-only name, or a cap with `GRANT`) asks
+  it in its entry, as a named capability of the test profile
+  (`rootfs/system/config/sessiond/usertest/usertest.profile`): the profile's `seeds` key names it,
+  the test profile's image grants grant it to the tester's entry, in test images only, and the view
+  service grants it to the tester's launch. The tester finds it by name, with
+  `std::os::seraph::bootstrap_cap`. usertest holds none, and no capability reaches a tester through
+  usertest.
+- A tester whose entry asks for no named capability holds none, and the testers of the command-line
+  tools fail when they hold one (`programs/cli-tester`).
 
 ---
 
@@ -417,11 +410,11 @@ sysroot/
 │       │       ├── stdiotest
 │       │       └── …
 │       └── programs/
-│           ├── hello         # per-program tester for /programs/hello
-│           ├── log           # per-program tester for /programs/log
-│           ├── shell         # per-program tester for /programs/shell
+│           ├── hello         # per-program tester for /commands/hello
+│           ├── log           # per-program tester for /commands/log
+│           ├── shell         # per-program tester for /commands/shell
 │           ├── ls            # one per command-line tool, each the tester
-│           │                 # of /programs/<tool>
+│           │                 # of /commands/<tool>
 │           └── …
 └── programs/                 # program binaries
     ├── hello
@@ -478,20 +471,20 @@ the services-layer and harness images also carries a decoy copy of the data part
 Under `/system/tests/apps/` are the test sets and their stores, each store a directory beside its
 set named as the set without `.set`: the services layer's `fixtures.set` and `composition.set`,
 and under `/system/tests/apps/programs/` the programs layer's `usertest.set`
-(§ Harnesses in sessions). usertest's plan file is
-`/system/tests/usertest.conf`. The services layer's profiles, image grants and image policy, kept
-under `system/config/sessiond/tests/` and staged over the image's, are test features, present only
-in the image their harness stages. The test profile
+(§ Harnesses in sessions). usertest's plan file is installed at
+`/system/tests/usertest.conf`, and the pack makes it, usertest and the testers under
+`/system/tests/programs/` the files of usertest's app in the programs layer's test set, which
+usertest and its testers reach as that app's bundle. The services layer's profiles, image grants
+and image policy, kept under `system/config/sessiond/tests/` and staged over the image's, are test
+features, present only in the image their harness stages. The test profile
 (`system/config/sessiond/usertest/usertest.profile`, staged into `/system/config/profiles/`), its
 image grants (`usertest.grants` beside it, staged into `/system/config/grants/`) and sessiond's
 usertest-image recipe (`tests/usertest/sessiond.svc`) are test features too, each present only in
-the image its harness stages. `test.txt`, the fixture svctest and the `shell` tester share, is
-`/system/tests/data/test.txt`. No tester names `/data`: the command-line testers make their fixture
-directories under `/files/usertest`, in the test session's owner storage. From #2151 usertest and
-the testers are test apps of the programs layer's test sets; the `leader` fixture, `stdiotest` and
-the job the `leader` fixture starts for svctest's session phases are test apps of the services
-layer's test sets; `/programs/` is removed; and the program-role fixtures svctest itself creates
-stay under `/system/tests/fixtures/programs/`.
+the image its harness stages. `test.txt`, svctest's fixture, is `/system/tests/data/test.txt`. No
+tester names `/data` or `/system`: the testers make their fixtures in their jobs' `/scratch`. From
+#2151 the `leader` fixture and the job the `leader` fixture starts for svctest's session phases are
+test apps of the services layer's test sets; `/programs/` is removed; and the program-role fixtures
+svctest itself creates stay under `/system/tests/fixtures/programs/`.
 
 ---
 

@@ -3,7 +3,7 @@
 
 // programs/nproc/tester/src/main.rs
 
-//! Per-program tester for `/programs/nproc` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/nproc` (docs/testing.md § Per-program
 //! tester protocol): the count written is the booted CPU count the kernel
 //! reports, and an argument is refused.
 

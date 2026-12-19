@@ -5,11 +5,12 @@
 
 //! Programs-surface test orchestrator.
 //!
-//! Compares the testers under `/system/tests/programs/` with those its plan file names,
-//! spawns each named one present as a child process under the plan's
-//! bounds, and reports a pass/fail verdict from the child's exit status. Each
-//! child (per-program tester) drives its target `/programs/<name>` through
-//! that program's real I/O surface; see
+//! usertest is the app `test.seraph.usertest`, leading the test profile's
+//! session. It compares its testers, the hidden entries of its own app under
+//! `/self/bundle/testers/`, with those its plan file names, launches each named
+//! one present in a job of its own under the plan's bounds, and reports a
+//! pass/fail verdict from the tester's exit status. Each tester drives its
+//! target `/commands/<name>` through that program's real I/O surface; see
 //! [docs/testing.md](../../../docs/testing.md) for the protocol.
 
 #![expect(
@@ -22,7 +23,6 @@
 
 use std::io::{Read, Write};
 use std::os::seraph::process::CommandExt;
-use std::os::seraph::startup_info;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,12 +33,17 @@ mod spawn;
 mod tmpfs;
 
 use usertest::{
-    APP_FILES, APPS, AppFile, Mismatch, PLAN_PATH, Plan, RunEnd, SETTINGS_COMMON, SeedPlan,
-    Supervised, TESTER_BOUND_MS, TESTER_RUN_BOUND_MS, TESTER_SEEDS, TESTERS, TesterList, app_files,
-    apps, parse_bound, pattern_byte, supervise, tester_bound, view_listing,
+    APP_FILES, APPS, AppFile, Mismatch, PLAN_PATH, Plan, RunEnd, SETTINGS_COMMON, Supervised,
+    TESTER_BOUND_MS, TESTER_RUN_BOUND_MS, TESTERS, TesterList, app_files, apps, parse_bound,
+    pattern_byte, supervise, tester_bound, view_listing,
 };
 
-const TESTERS_DIR: &str = "/system/tests/programs";
+/// usertest's own app, whose tree is its bundle.
+const OWN_APP: &str = "test.seraph.usertest";
+
+/// The directory of usertest's bundle that holds its testers' executables,
+/// one per hidden entry of its app, each named as its entry.
+const TESTERS_DIR: &str = "/self/bundle/testers";
 
 /// How often a running tester's exit and the close of its output are
 /// checked.
@@ -48,11 +53,10 @@ const POLL: Duration = Duration::from_millis(20);
 /// its output before the run goes on without them.
 const DRAIN: Duration = Duration::from_secs(5);
 
-/// The plan file's declarations: which capabilities each tester takes, which testers
-/// the image holds, the bound of each tester's run and that of the whole run.
+/// The plan file's declarations: which testers the image holds, the bound of
+/// each tester's run and that of the whole run.
 struct Declarations
 {
-    plan: SeedPlan,
     testers: TesterList,
     bound: Duration,
     run_bound: Duration,
@@ -116,7 +120,7 @@ fn main()
             continue;
         };
         std::os::seraph::log!("running {TESTERS_DIR}/{name}");
-        match run_one(name, &decl.plan, bound)
+        match run_one(name, bound)
         {
             Ok(()) =>
             {
@@ -149,23 +153,8 @@ fn declarations() -> Result<Declarations, String>
     let text =
         std::fs::read_to_string(PLAN_PATH).map_err(|e| format!("{PLAN_PATH} not read: {e}"))?;
     let file = Plan::parse(&text).map_err(|e| format!("{PLAN_PATH} refused: {e:?}"))?;
-    let plan = SeedPlan::parse(file.get(TESTER_SEEDS))
-        .map_err(|e| format!("{TESTER_SEEDS} refused: {e:?}"))?;
     let testers =
         TesterList::parse(file.get(TESTERS)).map_err(|e| format!("{TESTERS} refused: {e:?}"))?;
-    if let Some(tester) = testers.unlisted_seed_entry(&plan)
-    {
-        return Err(format!(
-            "{TESTER_SEEDS} refused: {tester} is not named in {TESTERS}"
-        ));
-    }
-    if let Some((tester, name)) =
-        plan.first_unheld(|name| std::os::seraph::bootstrap_cap(name).is_some())
-    {
-        return Err(format!(
-            "{TESTER_SEEDS} refused: {tester}'s {name} is no capability usertest received"
-        ));
-    }
     let bound_ms = file.get(TESTER_BOUND_MS);
     let bound =
         parse_bound(bound_ms).ok_or_else(|| format!("{TESTER_BOUND_MS} refused: {bound_ms:?}"))?;
@@ -175,7 +164,6 @@ fn declarations() -> Result<Declarations, String>
     let app_files =
         app_files(file.get(APP_FILES)).map_err(|e| format!("{APP_FILES} refused: {e:?}"))?;
     Ok(Declarations {
-        plan,
         testers,
         bound,
         run_bound,
@@ -215,6 +203,8 @@ fn check_view(apps: &[String]) -> usize
         failed = failed.saturating_add(report(&format!("view {dir}"), verdict));
     }
     failed = failed.saturating_add(report("view /files", storage_round_trip()));
+    failed = failed.saturating_add(report("view /: no /system, no /programs", no_file_view()));
+    failed = failed.saturating_add(report("view /self/bundle", bundle_is_own_app()));
     for (what, verdict) in tmpfs::checks()
     {
         failed = failed.saturating_add(report(what, verdict));
@@ -254,7 +244,7 @@ fn check_clock() -> usize
 fn check_floor() -> usize
 {
     use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
-    let memmgr = startup_info().memmgr_endpoint;
+    let memmgr = std::os::seraph::startup_info().memmgr_endpoint;
     let verdict = launch::ipc_call(
         memmgr,
         &IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS),
@@ -544,7 +534,46 @@ fn storage_round_trip() -> Result<(), String>
     gone(STORAGE_DIR, "the rmdir")
 }
 
-/// The names of the files under `/system/tests/programs/`, sorted for the same
+/// Find the leader's view holding no `/system` and no `/programs`: an app
+/// leading its session holds no file tree of the image's.
+fn no_file_view() -> Result<(), String>
+{
+    let root = list("/")?;
+    match root
+        .iter()
+        .find(|name| *name == "system" || *name == "programs")
+    {
+        Some(name) => Err(format!("/ lists {name}: {root:?}")),
+        None => Ok(()),
+    }
+}
+
+/// Find `/self/bundle` the tree of usertest's own app, `/apps/<OWN_APP>`: the
+/// two list the same names, and the plan file reads the same bytes through
+/// both.
+fn bundle_is_own_app() -> Result<(), String>
+{
+    let own = format!("/apps/{OWN_APP}");
+    let (bundle, app) = (list("/self/bundle")?, list(&own)?);
+    if bundle != app
+    {
+        return Err(format!("/self/bundle lists {bundle:?}, {own} {app:?}"));
+    }
+    let plan = PLAN_PATH
+        .strip_prefix("/self/bundle")
+        .ok_or_else(|| format!("{PLAN_PATH} is not under /self/bundle"))?;
+    let read = |path: &str| std::fs::read(path).map_err(|e| format!("{path} not read: {e}"));
+    if read(PLAN_PATH)? == read(&format!("{own}{plan}"))?
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!("{PLAN_PATH} and {own}{plan} differ"))
+    }
+}
+
+/// The names of the files under [`TESTERS_DIR`], sorted for the same
 /// order on every boot. A directory that cannot be read is logged and holds
 /// none, so every tester the plan file names is reported missing and the run
 /// fails; a name that is not UTF-8 is taken lossily, and fails the run as
@@ -569,24 +598,44 @@ fn discover_testers() -> Vec<String>
     out
 }
 
-/// Spawn the tester `name` with a copy of each capability `plan` declares for it
-/// as its bootstrap caps, forward its stdout and stderr to the boot log
-/// under a per-tester prefix, each on a thread of its own, and turn its exit
-/// status into a pass/fail. A tester with no declared seeds gets no creator
-/// endpoint. A run that outlives `bound` fails, its tester killed.
-fn run_one(name: &str, plan: &SeedPlan, bound: Duration) -> Result<(), String>
+/// Launch the tester `name`, a hidden entry of usertest's own app, in a job
+/// of its own whose ceiling is `/`, forward its stdout and stderr to the boot
+/// log under a per-tester prefix, each on a thread of its own, and turn its
+/// exit status into a pass/fail. The tester receives the named capabilities
+/// its entry asks for that the test profile's image grants grant, and its
+/// launches reach its target through `/commands` on the job's `viewd.job`.
+/// A run that outlives `bound` fails, its tester killed.
+fn run_one(name: &str, bound: Duration) -> Result<(), String>
 {
-    let caps = copy_seeds(plan.names_for(name))?;
-    let mut command = Command::new(format!("{TESTERS_DIR}/{name}"));
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if !caps.is_empty()
-    {
-        command.bootstrap_caps(&caps);
-    }
+    let job = tester_job()?;
+    let outcome = run_in_job(name, job, bound);
+    let _ = syscall::cap_delete(job);
+    outcome
+}
+
+/// Start a job whose ceiling is `/`, its `/scratch` charged to usertest's
+/// jobs node, for one tester: the job's badge, which the caller deletes.
+fn tester_job() -> Result<u64, String>
+{
+    let resolver = std::os::seraph::bootstrap_cap(ipc::viewd_labels::RESOLVER_NAME)
+        .ok_or_else(|| "usertest holds no viewd.resolver".to_string())?;
+    let paths = ipc::viewd_labels::Paths::new(&[b"/"])
+        .ok_or_else(|| "the ceiling / does not encode".to_string())?;
+    launch::job_badge(resolver, &paths)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))
+}
+
+/// The run of [`run_one`] on the job badge `job`.
+fn run_in_job(name: &str, job: u64, bound: Duration) -> Result<(), String>
+{
+    let mut command = Command::new(format!("/apps/{OWN_APP}/testers/{name}"));
+    command
+        .job_badge(job)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let start = Instant::now();
-    // The spawn waits for a seeded tester to take its bootstrap caps; the
-    // bound covers that wait too, so a tester hung before it fails the spawn
-    // (`TimedOut`) and the run goes on to the next.
+    // The spawn waits on the view service's launch; the bound covers that
+    // wait too, so a launch that hangs fails the spawn (`TimedOut`) and the
+    // run goes on to the next.
     let deadline = start
         .checked_add(bound)
         .ok_or_else(|| String::from("spawn: the bound is past the clock's range"))?;
@@ -665,36 +714,6 @@ fn run_one(name: &str, plan: &SeedPlan, bound: Duration) -> Result<(), String>
 fn reader_input(stream: impl std::io::Read + Send + 'static) -> Box<dyn std::io::Read + Send>
 {
     Box::new(stream)
-}
-
-/// A copy of each capability `names` names, found by name in the bootstrap
-/// rounds, for one tester. A name with no capability, which [`declarations`]
-/// refuses before any tester starts, fails the tester, and a failure releases
-/// the copies made before it.
-fn copy_seeds(names: &[String]) -> Result<Vec<u64>, String>
-{
-    let mut caps = Vec::new();
-    for name in names
-    {
-        let copied = match std::os::seraph::bootstrap_cap(name)
-        {
-            Some(seed) => copy_seed(seed),
-            None => Err(format!("no capability named {name}")),
-        };
-        match copied
-        {
-            Ok(cap) => caps.push(cap),
-            Err(e) =>
-            {
-                for &cap in caps.iter().filter(|&&cap| cap != 0)
-                {
-                    let _ = syscall::cap_delete(cap);
-                }
-                return Err(e);
-            }
-        }
-    }
-    Ok(caps)
 }
 
 /// One tester's run as `supervise` drives it: the child, the threads that
@@ -777,15 +796,4 @@ fn forward_lines<R: std::io::Read>(tester: &str, stream: &str, mut r: R)
         let s = String::from_utf8_lossy(&line);
         std::os::seraph::log!("  [{tester}:{stream}] {s}");
     }
-}
-
-/// A copy of `seed` with its own rights, for one tester to take.
-fn copy_seed(seed: u64) -> Result<u64, String>
-{
-    let tag_rights = syscall::cap_info(seed, syscall_abi::CAP_INFO_TAG_RIGHTS)
-        .map_err(|e| format!("seed rights: {e}"))?;
-    // CAP_INFO_TAG_RIGHTS packs the tag above bit 32 and the rights below it.
-    let rights = tag_rights & 0xFFFF_FFFF;
-    syscall::cap_copy(seed, startup_info().self_cspace, rights)
-        .map_err(|e| format!("seed copy: {e}"))
 }

@@ -234,8 +234,8 @@ is absent from it: not listed, and a lookup of it answers not found
   root from a medium's location or a statement line's path, never from an on-disk label. The root
   is placed by `ADD_VOLUME` on a volume placer the leader mints, and held for the session's life
   ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes).
-- **The operator option.** A profile may add a read-only view of `/system`; the test profile and
-  the services layer's profiles add it. Until the base programs are apps (#2151), a profile whose
+- **The operator option.** A profile may add a read-only view of `/system`; the services layer's
+  profiles add it. Until the base programs are apps (#2151), a profile whose
   leader is not an app also adds a read-only view of `/programs`, and both views end then.
 
 ---

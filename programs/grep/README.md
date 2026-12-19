@@ -41,7 +41,7 @@ and `-x`.
 
 The `grep-tester` crate, `programs/grep/tester`, installs at `/system/tests/programs/grep`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It writes its
-fixtures in a directory of its own, runs `/programs/grep` there, and checks:
+fixtures in a directory of its own under `/scratch`, runs `/commands/grep` there, and checks:
 
 - a plain match, and exit `0`
 - `-i -n` over two files, with the file and line prefixes

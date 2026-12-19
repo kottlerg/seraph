@@ -3,7 +3,7 @@
 
 // programs/mv/tester/src/main.rs
 
-//! Per-program tester for `/programs/mv` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/mv` (docs/testing.md § Per-program
 //! tester protocol): a file renamed, several sources moved into a directory,
 //! a directory renamed with its files, a directory moved to another
 //! directory refused, a missing source reported, and a lone operand a usage

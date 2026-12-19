@@ -837,9 +837,7 @@ takes the last, and a spawn after it is refused `QuotaExceeded` with nothing cre
 `std::os::seraph::process::CommandExt::bootstrap_caps` hands a spawned child capabilities over the
 bootstrap protocol (`ipc::bootstrap`), as svcmgr hands a service its recipe's seeds: a list of
 positional caps, `0` for an absent slot, whose ownership moves to the `Command`. The child takes
-them with `ipc::bootstrap::request_slots` on its `creator_endpoint`. usertest hands each tester
-the capabilities its plan file declares for it this way
-([docs/testing.md](../../docs/testing.md) § Per-program tester protocol).
+them with `ipc::bootstrap::request_slots` on its `creator_endpoint`.
 
 `spawn` then creates an endpoint of its own and sends a badged SEND on it at cap[1] of
 `CREATE_FROM_FILE`, which procmgr installs as the child's `creator_endpoint_cap`

@@ -29,13 +29,13 @@
 
 The `rm-tester` crate at `programs/rm/tester` installs at `/system/tests/programs/rm`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It makes a fixture
-directory under `/files/usertest/rm-t`, runs `/programs/rm` in it, and checks:
+directory `/scratch/rm-t`, runs `/commands/rm` in it, and checks:
 
 - a file is removed;
 - a directory is refused without `-r` and removed with it, with its nested files;
 - a missing operand exits `1`, and under `-f` exits `0` with no stderr;
 - `-f` alone exits `0`, and no operand exits `2`;
-- `rm -rf .` and `rm -rf ..` exit `1` and remove nothing.
+- `rm -rf .` and `rm -rf ..` exit `1` and remove nothing, `/scratch` surviving the second.
 
 When every check passes it prints `[rm-tester] PASS` and exits `0`.
 

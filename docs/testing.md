@@ -308,8 +308,9 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   usertest's app, `test.seraph.usertest`, in the programs layer's test set: the entry `<name>`,
   which only the leader may launch, whose executable `testers/<name>` is the installed binary's
   body, and which asks `commands` and what its subject's entry asks, so the rules folded along the
-  tester's job pass the subject its grant (`xtask/src/apps/test_sets.rs`). usertest finds the testers under
-  `/self/bundle/testers/` and launches each through the view service in a job of its own.
+  tester's job pass the subject its grant (`xtask/src/apps/test_sets.rs`). usertest finds the
+  testers under `/self/bundle/testers/` and launches each through the view service in a job of its
+  own.
 - The install path is controlled by `xtask`'s `SPECS` entry for the tester
   crate; the tester crate MUST NOT rely on its own binary name to land at
   the correct sysroot path.

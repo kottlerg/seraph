@@ -41,13 +41,14 @@ use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SINK_UNSERVED, SetRequest, SinkView};
 use ipc::log_flush::{FLUSH_DENIED, Flush, FlushAnswer};
 use ipc::log_labels::{
-    LOG_FLUSH, LOG_SUBSCRIBE, PROFILE_NAME_MAX, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOTS,
-    SINK_LIST, SINK_SET, follows, is_minter_label, served_on,
+    LOG_FLUSH, LOG_SUBSCRIBE, PROFILE_NAME_MAX, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOT_IDENTITY,
+    QUERY_SLOTS, SINK_LIST, SINK_SET, follows, is_minter_label, served_on,
 };
 use ipc::log_query::{
     HistoryRequest, QUERY_DENIED, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE,
-    Subscribed, Walk as HistoryWalk, decode_origin_request, decode_slots_request,
-    decode_subscribe_request, origin_reply, refusal,
+    SlotIdentity, Subscribed, Walk as HistoryWalk, decode_origin_request,
+    decode_slot_identity_request, decode_slots_request, decode_subscribe_request, origin_reply,
+    refusal,
 };
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
 use ipc::recv_guard::RecvGuard;
@@ -74,7 +75,7 @@ use syscall::RIGHTS_EQ_POST;
 
 use logd_slot_table::{
     Admit, Bounds, Eviction, History, HistoryEntry, LINE_BUF_SIZE, MARKS, MAX_NAME_LEN, Mark,
-    Origin, Slot, SlotOrigin, SlotTable, admit, lines_completed,
+    Origin, SenderIdentity, Slot, SlotOrigin, SlotTable, StoredIdentity, admit, lines_completed,
 };
 
 /// `WaitSet` badge for the death-notification event queue.
@@ -107,6 +108,17 @@ const RESYNC_WALK_DONE: u64 = 1;
 /// Resync-notification bit a death drain signals when it may have followed a
 /// dropped post: the main thread then starts a [`Resync`].
 const RESYNC_REQUESTED: u64 = 2;
+
+/// The identity asks the owner's queue holds for the asker thread
+/// ([`Asks`]): a burst of new senders larger than this between two of the
+/// asker's takes leaves the rest unqueued, reported unknown until a
+/// `QUERY_SLOT_IDENTITY` of the slot queues it. The boot's services start
+/// well within it.
+const IDENTITY_ASKS: usize = 64;
+
+/// Bit the owner signals the asker thread's notification with: an ask is
+/// queued.
+const ASK_QUEUED: u64 = 1;
 
 /// Caps real-logd receives from svcmgr's bootstrap round; an absent slot is `0`.
 struct BootCaps
@@ -318,6 +330,10 @@ fn main() -> !
     let _ = owned(LogdState::sync_marks);
     // The session thread, spawned now for the same reason.
     let _ = owned(|st| st.sessions = sessions::start(end_queue));
+    // The identity asker, spawned now for the same reason; it asks procmgr
+    // only once the owner queues an ask.
+    let asker = spawn_asker(caps.procmgr_death_auth_send);
+    let _ = owned(|st| st.asks.note = asker);
 
     if caps.log_ep_handover_send != 0
     {
@@ -508,6 +524,8 @@ struct LogdState
     pstore_settings: SinkSettings,
     /// The sessions' log endpoints ([`sessions`]).
     sessions: sessions::Sessions,
+    /// The identity asks queued for the asker thread ([`ask_identity`]).
+    asks: Asks,
 }
 
 impl LogdState
@@ -537,6 +555,10 @@ impl LogdState
             pstore: None,
             pstore_settings: SinkKind::Pstore.defaults(),
             sessions: sessions::Sessions::new(0, 0),
+            asks: Asks {
+                queue: std::collections::VecDeque::with_capacity(IDENTITY_ASKS),
+                note: 0,
+            },
         };
         state.sync_marks();
         state
@@ -1141,6 +1163,245 @@ impl Resync
     }
 }
 
+/// The identity asks the owner keeps for the asker thread
+/// (`services/logd/docs/sinks.md` § Sender identity): the owner queues one as
+/// it makes a sender's slot, and the asker takes them, asks procmgr each, and
+/// hands each answer back to the owner ([`internal::IDENTITY_TAKE`],
+/// [`internal::IDENTITY_ANSWER`]). The owner only queues and signals, so it
+/// never waits on procmgr.
+struct Asks
+{
+    /// The asks the asker has not taken, oldest first, at most
+    /// [`IDENTITY_ASKS`]; its room is reserved at start.
+    queue: std::collections::VecDeque<internal::Ask>,
+    /// The asker thread's notification; 0 when no asker runs
+    /// ([`spawn_asker`]).
+    note: u64,
+}
+
+impl Asks
+{
+    /// Queue `ask` and wake the asker; `false` when the queue is full or no
+    /// asker runs.
+    fn push(&mut self, ask: internal::Ask) -> bool
+    {
+        if self.note == 0 || self.queue.len() >= IDENTITY_ASKS
+        {
+            return false;
+        }
+        self.queue.push_back(ask);
+        let _ = syscall::notification_send(self.note, ASK_QUEUED);
+        true
+    }
+}
+
+/// Ask procmgr the app identity of the sender `badge` when its slot has not
+/// been asked (`SenderIdentity::Unasked`): a slot this message made, or one
+/// the handover installed whose sender now sends to this logd.
+///
+/// The moment asked for is taken here, while the owner serves the sender's
+/// message and the sender is blocked in its call to logd, its reply sent
+/// only with the owner's next receive: so the process that holds the badge
+/// at that moment is the sender itself, alive. procmgr answers
+/// `QUERY_SENDER_IDENTITY` for the process whose life spans the moment, so a
+/// later process that draws the badge again is never taken for the sender,
+/// and a sender that ends before the asker asks is still answered while
+/// procmgr's ring keeps it (`procmgr_labels::RECENT_IDENTITIES`). A badge
+/// that is no process's (`logd_codec::resync::is_resync_candidate`, the
+/// kernel's and logd's own among them) has no app; with no asker, or with
+/// the queue full, the slot is unknown, the latter until a
+/// `QUERY_SLOT_IDENTITY` of it queues the ask ([`answer_slot_identity`]).
+fn ask_identity(st: &mut LogdState, badge: u64)
+{
+    let LogdState { table, asks, .. } = st;
+    let Some(slot) = table.slots.get_mut(&badge)
+    else
+    {
+        return;
+    };
+    if slot.identity != SenderIdentity::Unasked
+    {
+        return;
+    }
+    if !logd_codec::resync::is_resync_candidate(badge)
+    {
+        slot.identity = SenderIdentity::NoApp;
+        return;
+    }
+    if asks.note == 0
+    {
+        slot.identity = SenderIdentity::Unknown;
+        return;
+    }
+    let at_us = elapsed_us();
+    let ask = internal::Ask {
+        badge,
+        serial: slot.serial(),
+        at_us,
+    };
+    slot.identity = if asks.push(ask)
+    {
+        SenderIdentity::Asking { at_us }
+    }
+    else
+    {
+        SenderIdentity::Unqueued { at_us }
+    };
+}
+
+/// Store procmgr's answer `reply` to `ask` on the slot it was asked for,
+/// live or retired, when that slot still waits on this ask: none when
+/// procmgr answered that the sender was not created from an app, the record
+/// when it answered one, unknown when the call failed, procmgr knew no
+/// process that held the badge at the moment (`INVALID_BADGE`), the reply
+/// does not decode, or there is no memory for the record.
+fn store_identity(table: &mut SlotTable, ask: internal::Ask, reply: Option<&IpcMessage>)
+{
+    let Some(identity) = table.identity_of(ask.badge, ask.serial)
+    else
+    {
+        return;
+    };
+    if *identity != (SenderIdentity::Asking { at_us: ask.at_us })
+    {
+        return;
+    }
+    *identity = match reply.and_then(procmgr_labels::IdentityAnswer::decode)
+    {
+        Some(procmgr_labels::IdentityAnswer::Unrecorded) => SenderIdentity::NoApp,
+        Some(procmgr_labels::IdentityAnswer::Recorded(record)) =>
+        {
+            StoredIdentity::new(&SlotIdentity::Recorded {
+                flags: record.flags,
+                root: record.root,
+                identifier: record.identifier,
+                entry: record.entry,
+            })
+            .map_or(SenderIdentity::Unknown, SenderIdentity::Recorded)
+        }
+        None => SenderIdentity::Unknown,
+    };
+}
+
+/// Answer a `QUERY_SLOT_IDENTITY` request (`services/logd/docs/ipc-interface.md`
+/// § Queries) from the slot table in the state `st`: the identity of the live
+/// or retired slot the request names by its serial. A slot whose ask found
+/// the queue full is queued now, and answered pending when it fits. Served
+/// on the badges `QUERY_SLOTS` is, which lists every such slot to its
+/// caller: `QUERY_DENIED` for a badge that is not a client badge carrying
+/// `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY`, `QUERY_STALE` for a
+/// serial no live or retired slot holds.
+fn answer_slot_identity(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
+{
+    if !served_on(QUERY_SLOT_IDENTITY, msg.badge)
+    {
+        return refusal(QUERY_DENIED);
+    }
+    let serial = match decode_slot_identity_request(msg)
+    {
+        Ok(serial) => serial,
+        Err(status) => return refusal(status),
+    };
+    let LogdState { table, asks, .. } = st;
+    let Some((badge, identity)) = table.identity_by_serial(serial)
+    else
+    {
+        return refusal(QUERY_STALE);
+    };
+    if let SenderIdentity::Unqueued { at_us } = *identity
+        && asks.push(internal::Ask {
+            badge,
+            serial,
+            at_us,
+        })
+    {
+        *identity = SenderIdentity::Asking { at_us };
+    }
+    identity
+        .view()
+        .reply()
+        .unwrap_or_else(|| refusal(QUERY_INVALID))
+}
+
+/// Spawn the asker thread (`services/logd/docs/sinks.md` § Sender identity),
+/// which asks procmgr each queued slot's app identity on `procmgr_send`,
+/// logd's SEND on procmgr carrying `DEATH_EQ_AUTHORITY`, and return its
+/// notification. 0 when there is no such SEND, no SEND to the owner, or the
+/// notification or the thread cannot be made: no slot is then asked about,
+/// and each is unknown.
+fn spawn_asker(procmgr_send: u64) -> u64
+{
+    if procmgr_send == 0 || !owned(|st| st.internal != 0).unwrap_or(false)
+    {
+        return 0;
+    }
+    let Some(note) =
+        std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
+            syscall::cap_create_notification(slab).ok()
+        })
+    else
+    {
+        retain_own(LEVEL_WARN, b"identity asker start failed: no notification");
+        return 0;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("logd-asker".into())
+        .spawn(move || run_asker(procmgr_send, note));
+    if spawned.is_err()
+    {
+        let _ = syscall::cap_delete(note);
+        retain_own(LEVEL_WARN, b"identity asker start failed");
+        return 0;
+    }
+    note
+}
+
+/// The asker thread's loop: on each signal of `note`, take the queued asks
+/// from the owner, ask procmgr each on `procmgr_send`
+/// (`QUERY_SENDER_IDENTITY`), and hand each answer back to the owner. It
+/// ends when its wait fails; the slots asked after that stay pending.
+fn run_asker(procmgr_send: u64, note: u64)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    if ipc_buf.is_null()
+    {
+        return;
+    }
+    let mut asks: Vec<internal::Ask> = Vec::new();
+    let _ = asks.try_reserve(IDENTITY_ASKS);
+    while syscall::notification_wait(note).is_ok()
+    {
+        *internal::ASKS.lender() = core::mem::take(&mut asks);
+        let _ = internal::call_words(internal::IDENTITY_TAKE, &[]);
+        asks = core::mem::take(&mut *internal::ASKS.lender());
+        for &ask in &asks
+        {
+            let reply = ask_procmgr(procmgr_send, ask, ipc_buf);
+            *internal::ANSWER.lender() = (ask, reply);
+            let _ = internal::call_words(internal::IDENTITY_ANSWER, &[]);
+        }
+        asks.clear();
+    }
+}
+
+/// Ask procmgr on `procmgr_send` which app the process that held
+/// `ask.badge` at `ask.at_us` was created from, on the calling thread's IPC
+/// buffer `ipc_buf`; runs on the asker thread only. procmgr's reply when it
+/// answered `SUCCESS`, `None` otherwise.
+fn ask_procmgr(procmgr_send: u64, ask: internal::Ask, ipc_buf: *mut u64) -> Option<IpcMessage>
+{
+    let request = procmgr_labels::SenderIdentityRequest {
+        badge: ask.badge,
+        at_us: ask.at_us,
+    };
+    let msg = IpcMessage::builder(procmgr_labels::QUERY_SENDER_IDENTITY)
+        .words(0, &request.words())
+        .build();
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }.ok()?;
+    (reply.label == procmgr_errors::SUCCESS).then_some(reply)
+}
+
 /// Snapshot the child slots for a resync's walk ([`internal::RESYNC_SNAPSHOT`]);
 /// `false` when there is no memory for it.
 fn take_snapshot(st: &mut LogdState) -> bool
@@ -1432,6 +1693,10 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     {
         reply.set(answer_query(st, msg));
     }
+    else if label_id == QUERY_SLOT_IDENTITY
+    {
+        reply.set(answer_slot_identity(st, msg));
+    }
     else if label_id == LOG_SUBSCRIBE
     {
         if answer_subscribe(st, logd, msg, reply)
@@ -1494,6 +1759,9 @@ fn serve_stream(
         let taken = register_name(st, badge, origin, msg, byte_len);
         reply.set_status(if taken { 0 } else { NAME_REFUSED });
     }
+    // The sender's call is still blocked on the reply, which is sent with the
+    // owner's next receive.
+    ask_identity(st, badge);
 }
 
 /// Serve the session thread's [`internal::SESSION_LINE`] call: the stream
@@ -1556,6 +1824,22 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             0
         }
         (internal::RESYNC_SNAPSHOT, _) => u64::from(!take_snapshot(st)),
+        (internal::IDENTITY_TAKE, _) =>
+        {
+            if let Some(mut lent) = internal::ASKS.owner()
+            {
+                lent.extend(st.asks.queue.drain(..));
+            }
+            0
+        }
+        (internal::IDENTITY_ANSWER, _) =>
+        {
+            if let Some(lent) = internal::ANSWER.owner()
+            {
+                store_identity(&mut st.table, lent.0, lent.1.as_ref());
+            }
+            0
+        }
         (internal::RESYNC_EVICT, _) =>
         {
             if let Some(live) = internal::LIVE.owner()

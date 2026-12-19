@@ -64,6 +64,12 @@ pub const SESSION_LINE: u64 = 13;
 /// End the session of slot word 0 on its `END_SESSION`
 /// (`crate::sessions::Sessions::end`).
 pub const SESSION_END: u64 = 14;
+/// Move the queued identity asks into the asker's lent [`ASKS`]
+/// (`crate::Asks`).
+pub const IDENTITY_TAKE: u64 = 15;
+/// Store procmgr's answer to one identity ask, which the asker lends in
+/// [`ANSWER`], on the slot it was asked for.
+pub const IDENTITY_ANSWER: u64 = 16;
 
 /// [`WRITER_NEXT`]: nothing is left above the cursor.
 pub const NEXT_IDLE: u64 = 0;
@@ -200,6 +206,33 @@ impl<T> Lent<T>
 /// The live badges a resync's walk listed, which the main thread lends the
 /// owner for its [`RESYNC_EVICT`] call.
 pub static LIVE: Lent<Vec<u64>> = Lent::new(Vec::new());
+
+/// One ask of a sender slot's app identity: the slot, by its badge and
+/// serial, and the moment asked for, the slot's creation, in microseconds
+/// since boot.
+#[derive(Clone, Copy)]
+pub struct Ask
+{
+    pub badge: u64,
+    pub serial: u64,
+    pub at_us: u64,
+}
+
+/// The asks the owner moves out of its queue for the asker thread, which
+/// lends it for its [`IDENTITY_TAKE`] call.
+pub static ASKS: Lent<Vec<Ask>> = Lent::new(Vec::new());
+
+/// procmgr's answer to one ask: the ask, and procmgr's `SUCCESS` reply, or
+/// `None` when the call failed or procmgr answered otherwise. The asker
+/// lends it for its [`IDENTITY_ANSWER`] call.
+pub static ANSWER: Lent<(Ask, Option<IpcMessage>)> = Lent::new((
+    Ask {
+        badge: 0,
+        serial: 0,
+        at_us: 0,
+    },
+    None,
+));
 
 /// The message the session thread received, with the slot of the session
 /// endpoint it arrived on, which the thread lends the owner for its

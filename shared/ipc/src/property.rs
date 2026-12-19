@@ -271,6 +271,8 @@ fn messages_hold(words: &[u64], shape: u64)
         slot_round_trip_holds(&msg, index);
     }
     origin_wire_holds(&msg);
+    slot_identity_request_holds(&msg);
+    slot_identity_reply_holds(&msg);
     history_holds(&msg);
     history_round_trip_holds(&msg);
     for offset in 0..=data.len()
@@ -1161,6 +1163,50 @@ pub(crate) fn origin_wire_holds(msg: &IpcMessage)
             Some(origin),
             "an origin does not round-trip"
         );
+    }
+}
+
+/// A [`QUERY_SLOT_IDENTITY`] request [`log_query::decode_slot_identity_request`]
+/// takes names a slot serial other than 0 and is built again the same by
+/// [`log_query::slot_identity_request`].
+///
+/// [`QUERY_SLOT_IDENTITY`]: crate::log_labels::QUERY_SLOT_IDENTITY
+pub(crate) fn slot_identity_request_holds(msg: &IpcMessage)
+{
+    use crate::log_query::{decode_slot_identity_request, slot_identity_request};
+    if let Ok(serial) = decode_slot_identity_request(msg)
+    {
+        assert!(serial != 0, "serial 0 was taken as a slot's");
+        assert_eq!(
+            decode_slot_identity_request(&slot_identity_request(serial)),
+            Ok(serial),
+            "a slot identity request does not round-trip"
+        );
+    }
+}
+
+/// A [`QUERY_SLOT_IDENTITY`] reply [`log_query::SlotIdentity::decode`] reads
+/// is built again by [`log_query::SlotIdentity::reply`] and read again the
+/// same.
+///
+/// [`QUERY_SLOT_IDENTITY`]: crate::log_labels::QUERY_SLOT_IDENTITY
+pub(crate) fn slot_identity_reply_holds(msg: &IpcMessage)
+{
+    if let Some(identity) = crate::log_query::SlotIdentity::decode(msg)
+    {
+        let reply = identity.reply();
+        assert!(
+            reply.is_some(),
+            "a slot identity that decodes does not encode"
+        );
+        if let Some(reply) = reply
+        {
+            assert_eq!(
+                crate::log_query::SlotIdentity::decode(&reply),
+                Some(identity),
+                "a slot identity does not round-trip"
+            );
+        }
     }
 }
 
@@ -2676,6 +2722,7 @@ pub(crate) fn log_gate_holds(label_id: u64, raw: u64, more: u16)
         log_labels::QUERY_SLOTS
         | log_labels::QUERY_HISTORY
         | log_labels::QUERY_ORIGIN
+        | log_labels::QUERY_SLOT_IDENTITY
         | log_labels::LOG_SUBSCRIBE =>
         {
             assert!(
@@ -7244,6 +7291,10 @@ mod tests
             |f: &dyn Fn(&IpcMessage, &[u64]) -> bool| messages.iter().any(|(m, d)| f(m, d));
         assert!(reaches(&|m, _| decode_slots_request(m).is_ok()));
         assert!(reaches(&|m, _| HistoryRequest::decode(m).is_ok()));
+        assert!(reaches(&|m, _| matches!(
+            crate::log_query::SlotIdentity::decode(m),
+            Some(crate::log_query::SlotIdentity::Recorded { .. })
+        )));
         assert!(reaches(&|m, _| SetRequest::decode(m)
             .is_ok_and(|r| !r.name.is_empty() && !r.settings.is_empty())));
         assert!(reaches(
@@ -7985,18 +8036,19 @@ mod tests
     /// The prefixes of the file names of the seeds written for logd's query
     /// requests, each of which carries `LOG_LABELS_VERSION` in `data[0]`, in
     /// the order [`request_decoded`] reads them.
-    const REQUEST_PREFIXES: [&str; 4] = [
+    const REQUEST_PREFIXES: [&str; 5] = [
         "slots-request",
         "history-request",
         "subscribe-request",
         "origin-request",
+        "slot-identity-request",
     ];
 
     /// The outcome of the decoder of the request a seed named `name` was
     /// written for, or `None` for a seed of no logd query request.
     fn request_decoded(name: &str, msg: &IpcMessage) -> Option<Result<(), u64>>
     {
-        let [slots, history, subscribe, origin] = REQUEST_PREFIXES;
+        let [slots, history, subscribe, origin, slot_identity] = REQUEST_PREFIXES;
         if name.starts_with(slots)
         {
             Some(decode_slots_request(msg).map(drop))
@@ -8012,6 +8064,10 @@ mod tests
         else if name.starts_with(origin)
         {
             Some(crate::log_query::decode_origin_request(msg).map(drop))
+        }
+        else if name.starts_with(slot_identity)
+        {
+            Some(crate::log_query::decode_slot_identity_request(msg).map(drop))
         }
         else
         {
@@ -8042,10 +8098,10 @@ mod tests
                 }
             }
         }
-        let [slots, history, _, origin] = decoded;
+        let [slots, history, _, origin, slot_identity] = decoded;
         assert!(
-            slots > 0 && history > 0 && origin > 0,
-            "no seed of a slots, a history or an origin request: {decoded:?}"
+            slots > 0 && history > 0 && origin > 0 && slot_identity > 0,
+            "no seed of a slots, a history, an origin or a slot identity request: {decoded:?}"
         );
     }
 }

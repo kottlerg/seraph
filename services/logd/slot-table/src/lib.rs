@@ -24,11 +24,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 
+use ipc::log_query::SlotIdentity;
 use ipc::log_query::{
     ENTRY_RECORD, ENTRY_TEXT, HistoryEntryView, OriginEntry, SLOT_EVICTED_DEATH,
     SLOT_EVICTED_RESYNC, SLOT_LIVE, SLOT_PREVIOUS, SlotFields,
 };
 use ipc::log_record::{FieldSpan, RECORD_MAX_BYTES, Record, Span};
+use ipc::procmgr_labels::{
+    CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX, ROOT_LABEL_MAX, RootScope,
+};
 use ipc::stream_labels::level_or_info;
 use logd_codec::history::ENTRY_MAX_BYTES;
 use logd_codec::instance::{NAME_COUNTERS, NameCount, NameCounters, stored_name};
@@ -231,6 +235,138 @@ impl HistoryEntry
     }
 }
 
+/// What logd knows of a sender slot's app identity
+/// (`services/logd/docs/sinks.md` § Sender identity): what procmgr's
+/// `QUERY_SENDER_IDENTITY` answered for the process that held the slot's
+/// badge when logd made the slot, as `QUERY_SLOT_IDENTITY` reports it
+/// ([`Self::view`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum SenderIdentity
+{
+    /// Not asked: the slot came from another logd instance (the handover),
+    /// or its sender has sent nothing to this instance since it was made.
+    /// Reported unknown.
+    #[default]
+    Unasked,
+    /// Asked of procmgr for the moment `at_us`, the slot's creation, in
+    /// microseconds since boot; reported pending.
+    Asking
+    {
+        at_us: u64
+    },
+    /// To ask for the moment `at_us`, which logd's queue of asks was full to
+    /// hold; reported unknown until a `QUERY_SLOT_IDENTITY` of the slot
+    /// queues it.
+    Unqueued
+    {
+        at_us: u64
+    },
+    /// procmgr knew no process that held the badge at that moment, or the ask
+    /// failed; reported unknown.
+    Unknown,
+    /// The sender was not created from an app, or is not a process.
+    NoApp,
+    /// The identity procmgr recorded.
+    Recorded(StoredIdentity),
+}
+
+impl SenderIdentity
+{
+    /// The identity as a `QUERY_SLOT_IDENTITY` reply carries it.
+    #[must_use]
+    pub fn view(&self) -> SlotIdentity<'_>
+    {
+        match self
+        {
+            Self::Asking { .. } => SlotIdentity::Pending,
+            Self::Unasked | Self::Unqueued { .. } | Self::Unknown => SlotIdentity::Unknown,
+            Self::NoApp => SlotIdentity::NoApp,
+            Self::Recorded(stored) => stored.view(),
+        }
+    }
+}
+
+/// A recorded app identity held by a slot: the flags, the root's scope, and
+/// the root's label, the identifier and the entry's name in one allocation of
+/// at most [`STORED_IDENTITY_MAX_BYTES`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoredIdentity
+{
+    flags: u8,
+    scope: u8,
+    label_len: u8,
+    identifier_len: u8,
+    /// The label, the identifier and the entry's name, in that order.
+    bytes: Box<[u8]>,
+}
+
+/// The most bytes a [`StoredIdentity`]'s allocation holds: the longest root
+/// label, identifier and entry name.
+pub const STORED_IDENTITY_MAX_BYTES: usize =
+    ROOT_LABEL_MAX + CREATE_APP_IDENTIFIER_MAX + CREATE_APP_ENTRY_MAX;
+
+impl StoredIdentity
+{
+    /// The stored form of `identity`, a recorded one. `None` for another
+    /// state, flags or a scope past a byte, names past their longest, or no
+    /// memory for the bytes.
+    #[must_use]
+    pub fn new(identity: &SlotIdentity<'_>) -> Option<Self>
+    {
+        let SlotIdentity::Recorded {
+            flags,
+            root,
+            identifier,
+            entry,
+        } = *identity
+        else
+        {
+            return None;
+        };
+        if root.label.len() > ROOT_LABEL_MAX
+            || identifier.len() > CREATE_APP_IDENTIFIER_MAX
+            || entry.len() > CREATE_APP_ENTRY_MAX
+        {
+            return None;
+        }
+        let len = root.label.len() + identifier.len() + entry.len();
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).ok()?;
+        bytes.extend_from_slice(root.label);
+        bytes.extend_from_slice(identifier);
+        bytes.extend_from_slice(entry);
+        Some(Self {
+            flags: u8::try_from(flags).ok()?,
+            scope: u8::try_from(root.scope).ok()?,
+            label_len: u8::try_from(root.label.len()).ok()?,
+            identifier_len: u8::try_from(identifier.len()).ok()?,
+            bytes: bytes.into_boxed_slice(),
+        })
+    }
+
+    /// The identity as a `QUERY_SLOT_IDENTITY` reply carries it.
+    #[must_use]
+    pub fn view(&self) -> SlotIdentity<'_>
+    {
+        let (label, rest) = self
+            .bytes
+            .split_at_checked(usize::from(self.label_len))
+            .unwrap_or_default();
+        let (identifier, entry) = rest
+            .split_at_checked(usize::from(self.identifier_len))
+            .unwrap_or_default();
+        SlotIdentity::Recorded {
+            flags: u64::from(self.flags),
+            root: RootScope {
+                scope: u64::from(self.scope),
+                label,
+            },
+            identifier,
+            entry,
+        }
+    }
+}
+
 /// Per-sender bucket. Stores the display name registered via
 /// `STREAM_REGISTER_NAME` and its instance number, the in-progress line
 /// buffer and its level, and the sequence numbers of the sender's entries in
@@ -256,6 +392,9 @@ pub struct Slot
     /// The slot's origin, set when the table creates it
     /// ([`SlotTable::origin_slot`]).
     origin: SlotOrigin,
+    /// What logd knows of the sender's app identity; kept when the slot is
+    /// retired, so a retired slot reports it too.
+    pub identity: SenderIdentity,
     pub partial: Vec<u8>,
     /// Level of the in-progress line: that of the `STREAM_BYTES` message
     /// that carried its first byte. Meaningful only once that byte has
@@ -1459,6 +1598,35 @@ impl SlotTable
         self.retired.back().map(|r| &r.slot)
     }
 
+    /// The badge and the identity of the live or retired slot of serial
+    /// `serial`, as `QUERY_SLOT_IDENTITY` names it; `None` for a serial no
+    /// such slot holds. A previous boot's slot holds none.
+    pub fn identity_by_serial(&mut self, serial: u64) -> Option<(u64, &mut SenderIdentity)>
+    {
+        self.slots
+            .iter_mut()
+            .map(|(&badge, slot)| (badge, slot))
+            .chain(self.retired.iter_mut().map(|r| (r.badge, &mut r.slot)))
+            .find(|(_, slot)| slot.serial == serial)
+            .map(|(badge, slot)| (badge, &mut slot.identity))
+    }
+
+    /// The identity of the live or retired slot of `badge` whose serial is
+    /// `serial`; `None` when neither is that slot (it was dropped from the
+    /// retired slots, or the badge has a newer slot).
+    pub fn identity_of(&mut self, badge: u64, serial: u64) -> Option<&mut SenderIdentity>
+    {
+        if let Some(slot) = self.slots.get_mut(&badge)
+            && slot.serial == serial
+        {
+            return Some(&mut slot.identity);
+        }
+        self.retired
+            .iter_mut()
+            .find(|r| r.badge == badge && r.slot.serial == serial)
+            .map(|r| &mut r.slot.identity)
+    }
+
     /// Every live and retired slot, and every previous slot that holds an
     /// entry, as `QUERY_SLOTS` reports it, in no order.
     pub fn slot_rows(&self) -> impl Iterator<Item = SlotFields<'_>>
@@ -1841,6 +2009,83 @@ mod tests
         assert_eq!(us, (4..PER_SLOT_HISTORY_MIN as u64 + 4).collect::<Vec<_>>());
         assert_eq!(seqs_of(&table, 9), [0]);
         assert_eq!(table.history.bytes(), recount(&table));
+    }
+
+    // Defect caught: a recorded identity that loses a byte of its root label,
+    // identifier or entry name between the reply and the slot, or a stored
+    // identity past its stated bound.
+    #[test]
+    fn a_stored_identity_reads_back_as_recorded()
+    {
+        use ipc::procmgr_labels::{IDENTITY_INTERPRETED, IDENTITY_RECORDED, TRUST_SCOPE_OWNER};
+        let identifier = [b'i'; CREATE_APP_IDENTIFIER_MAX];
+        let entry = [b'e'; CREATE_APP_ENTRY_MAX];
+        let label = [b'l'; ROOT_LABEL_MAX];
+        let recorded = SlotIdentity::Recorded {
+            flags: IDENTITY_RECORDED | IDENTITY_INTERPRETED,
+            root: RootScope {
+                scope: TRUST_SCOPE_OWNER,
+                label: &label,
+            },
+            identifier: &identifier,
+            entry: &entry,
+        };
+        let stored = StoredIdentity::new(&recorded).unwrap();
+        assert_eq!(stored.bytes.len(), STORED_IDENTITY_MAX_BYTES);
+        assert_eq!(stored.view(), recorded);
+        let short = SlotIdentity::Recorded {
+            flags: IDENTITY_RECORDED,
+            root: RootScope::NONE,
+            identifier: b"org.example.app",
+            entry: b"main",
+        };
+        assert_eq!(StoredIdentity::new(&short).unwrap().view(), short);
+        assert_eq!(StoredIdentity::new(&SlotIdentity::Pending), None);
+        let long = [b'i'; CREATE_APP_IDENTIFIER_MAX + 1];
+        assert_eq!(
+            StoredIdentity::new(&SlotIdentity::Recorded {
+                flags: IDENTITY_RECORDED,
+                root: RootScope::NONE,
+                identifier: &long,
+                entry: b"main",
+            }),
+            None
+        );
+    }
+
+    // Defect caught: an identity answer stored on a newer slot of the same
+    // badge, an answer lost once its slot is retired, or a serial lookup that
+    // misses a retired slot; or a queued or unqueued ask reported as known.
+    #[test]
+    fn an_identity_is_found_by_its_slot_through_retirement()
+    {
+        let mut table = SlotTable::default();
+        table.install_history_line(0x20, 0, INFO, b"first");
+        let first = table.slots[&0x20].serial();
+        table.retire(0x20, Eviction::Death { exit_reason: 0 });
+        table.install_history_line(0x20, 1, INFO, b"second");
+        let second = table.slots[&0x20].serial();
+        assert_ne!(first, second);
+        *table.identity_of(0x20, first).unwrap() = SenderIdentity::NoApp;
+        *table.identity_of(0x20, second).unwrap() = SenderIdentity::Asking { at_us: 5 };
+        assert_eq!(
+            table.identity_by_serial(first).map(|(b, i)| (b, i.view())),
+            Some((0x20, SlotIdentity::NoApp))
+        );
+        assert_eq!(
+            table.identity_by_serial(second).map(|(b, i)| (b, i.view())),
+            Some((0x20, SlotIdentity::Pending))
+        );
+        assert!(table.identity_of(0x21, first).is_none());
+        assert!(table.identity_by_serial(second + 1).is_none());
+        for unknown in [
+            SenderIdentity::Unasked,
+            SenderIdentity::Unqueued { at_us: 5 },
+            SenderIdentity::Unknown,
+        ]
+        {
+            assert_eq!(unknown.view(), SlotIdentity::Unknown);
+        }
     }
 
     #[test]

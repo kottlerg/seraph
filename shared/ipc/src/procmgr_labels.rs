@@ -3462,12 +3462,11 @@ pub const READ_INDEX: u64 = 60;
 /// process badge is drawn at random and may be drawn again once its process
 /// has ended, so the window, not the badge alone, names the process. Replies
 /// `SUCCESS` with the [`IdentityAnswer`] of [`IDENTITY_OF_APP`] for that
-/// process, as [`QUERY_IDENTITY`] answers it, the scope the one an ended
-/// process's tree gave its root when it was created, which held for its whole
-/// life. `INVALID_BADGE` when no process procmgr knows of held the badge at
-/// that moment: one created after it, one ended before it, or one the ring no
-/// longer keeps. `SIGNATURE_REFUSED` when a live process's tree's set no
-/// longer reads as one set. Specified in
+/// process, its root's scope and label the ones its tree gave the root when
+/// the process was created, which hold for its whole life, so a live and an
+/// ended process are answered alike and no set is read. `INVALID_BADGE` when
+/// no process procmgr knows of held the badge at that moment: one created
+/// after it, one ended before it, or one the ring no longer keeps. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 61:
 /// `QUERY_SENDER_IDENTITY`.
 pub const QUERY_SENDER_IDENTITY: u64 = 61;

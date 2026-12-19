@@ -11,8 +11,8 @@ clock, then serves
 `std::time::SystemTime::now()` resolves through this service (via `SystemTime`'s PAL in
 `runtime/ruststd`), by the capability `timed` a session's leader and every process its view service
 installs hold by name (`process_abi::TIMED_NAME`), and through the service registry when no name
-holds it. logd calls it once at start, through slot 6 of its `log_sink` round, for the wall time its
-sinks show ([logd sinks](../logd/docs/sinks.md) § Wall time).
+holds it, outside a session's tree. logd calls it once at start, through slot 6 of its `log_sink`
+round, for the wall time its sinks show ([logd sinks](../logd/docs/sinks.md) § Wall time).
 
 ---
 

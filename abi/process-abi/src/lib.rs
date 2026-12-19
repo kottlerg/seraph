@@ -706,9 +706,12 @@ pub struct ProcessInfo
     /// give.
     ///
     /// init creates svcmgr's endpoint before it bootstraps procmgr, so
-    /// procmgr mints a nonzero cap for every child it spawns, svcmgr
-    /// included. Zero for the processes init populates directly
-    /// (memmgr, procmgr). Consumers must tolerate zero.
+    /// procmgr mints a nonzero cap for every child it spawns outside a
+    /// session's tree, svcmgr included. Zero for the processes init
+    /// populates directly (memmgr, procmgr) and for a process in a
+    /// session's tree (`ProcessTable::creates_in_session`), which finds
+    /// the wall clock by the named capability `timed` instead. Consumers
+    /// must tolerate zero.
     pub service_registry_cap: u64,
 
     /// `CSpace` slot of the shmem memory cap backing `std::io::stdin`.
@@ -1164,7 +1167,8 @@ pub struct StartupInfo
     /// system-wide service-discovery handle. The cap's badge lacks the
     /// `svcmgr_labels::PUBLISH_AUTHORITY` right, so it answers
     /// `QUERY_ENDPOINT` only. `registry-client::lookup(name)` issues
-    /// the QUERY against this cap. Zero when svcmgr is not reachable.
+    /// the QUERY against this cap. Zero when svcmgr is not reachable and
+    /// in a process in a session's tree.
     /// See `ProcessInfo::service_registry_cap` for the long form.
     pub service_registry_cap: u64,
 

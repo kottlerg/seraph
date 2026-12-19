@@ -5,8 +5,8 @@
 
 //! Client-side helper for the svcmgr name→cap discovery registry.
 //!
-//! Every process holds at most one cap on svcmgr's service endpoint —
-//! the per-process `service_registry_cap` procmgr seeded into
+//! Every process outside a session's tree holds at most one cap on svcmgr's
+//! service endpoint — the per-process `service_registry_cap` procmgr seeded into
 //! [`process_abi::ProcessInfo`] at spawn. This crate caches that cap in
 //! a process-global atomic so callers can issue `QUERY_ENDPOINT` without
 //! threading it through every API surface (mirrors the

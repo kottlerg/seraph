@@ -65,16 +65,16 @@ handle):
   runtime takes before `main` ([runtime/ruststd/README.md](../../runtime/ruststd/README.md)
   § Bootstrap caps).
 - **Universal service endpoints** — `procmgr_endpoint_cap`, `memmgr_endpoint_cap`,
-  `service_registry_cap` (the single system-wide service-discovery handle). Every process holds
-  memmgr's endpoint, and memmgr serves each process the coarse pool status, the memory-pressure
-  level and the draw room's state with no size (`QUERY_PRESSURE`): that is the floor a session's
-  process holds. The full pool status, the machine's memory shape (`QUERY_POOL_STATUS`), is served
-  only on a badge carrying memmgr's `POOL_STATUS` right, which procmgr asks for every process
-  outside a session's tree: the services init creates, every service svcmgr launches, sessiond
-  among them, and every process those create other than through a session creator. A process
-  created through a session creator or a tree creator (a session's leader or view service, or
-  sessiond's configuration reader) and every process created below it is in a session tree and is
-  registered without the right
+  `service_registry_cap` (the single system-wide service-discovery handle, zero in a process in a
+  session's tree). Every process holds memmgr's endpoint, and memmgr serves each process the coarse
+  pool status, the memory-pressure level and the draw room's state with no size (`QUERY_PRESSURE`):
+  that is the floor a session's process holds. The full pool status, the machine's memory shape
+  (`QUERY_POOL_STATUS`), is served only on a badge carrying memmgr's `POOL_STATUS` right, which
+  procmgr asks for every process outside a session's tree: the services init creates, every service
+  svcmgr launches, sessiond among them, and every process those create other than through a session
+  creator. A process created through a session creator or a tree creator (a session's leader or view
+  service, or sessiond's configuration reader) and every process created below it is in a session
+  tree and is registered without the right
   ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Badge
   Discipline; [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Tree Attributes).
 - **Stdio rings** — `stdin_memory_cap`, `stdout_memory_cap`, `stderr_memory_cap`
@@ -124,8 +124,9 @@ handle):
   capabilities (`FLOOR_NAMES`: `timed`'s endpoint, the wall clock) whatever its entry asks, in
   this table
   ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities). A
-  child a program spawns from a file (`CREATE_FROM_FILE`) is given none, and finds `timed` through
-  the service registry.
+  child a session process spawns from a file (`CREATE_FROM_FILE`) is given none in this table and
+  holds no service registry, so it finds `timed` only in a named round its spawner serves; no
+  session process is created from a file in any image.
 - **Executable name** (v29) — `exec_identifier_len`, `exec_path_len`, `exec_identifier`,
   `exec_path`: in a process an app's entry made, the executable procmgr loaded, named by the
   identifier of the app whose seal lists it (the interpreter's for an interpreted entry, the
@@ -179,7 +180,7 @@ protocol on `creator_endpoint_cap`, not through `ProcessInfo`.
 | `creator_endpoint_cap` | Badged send cap back to the creator's bootstrap endpoint (if nonzero) |
 | `memmgr_endpoint_cap` | Badged SEND cap on memmgr's service endpoint (if nonzero) |
 | `procmgr_endpoint_cap` | Badged SEND cap on procmgr's service endpoint (if nonzero) |
-| `service_registry_cap` | SEND cap on svcmgr's service-discovery endpoint (if nonzero) |
+| `service_registry_cap` | SEND cap on svcmgr's service-discovery endpoint (if nonzero; zero in a process in a session's tree) |
 | `log_send_cap` | Badged SEND cap on the master log endpoint, or on its session's log endpoint for a process of a session (if nonzero) |
 | `pager_endpoint_cap` | `Endpoint` cap on the demand-paging pager (if nonzero) |
 

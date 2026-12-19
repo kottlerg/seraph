@@ -9,13 +9,14 @@
 //! split of its caps, the rule a hidden entry and a program of the creator's
 //! own app are held to, the identity procmgr records on the child and
 //! answers `QUERY_IDENTITY` from, and the scope a tree gives a root, which
-//! `QUERY_IDENTITY` and `QUERY_ROOT` (§ Label 59) answer.
+//! `QUERY_IDENTITY` and `QUERY_ROOT` (§ Label 59) answer; and the rule an
+//! agent's creator is held to (§ Label 61: `CREATE_UNSEALED`).
 
 use alloc::vec::Vec;
 use ipc::procmgr_labels::{
-    self, IDENTITY_INTERPRETED, IDENTITY_OF_APP, IDENTITY_OF_INTERPRETER, IDENTITY_OWN_PROGRAM,
-    IDENTITY_RECORDED, IdentityAnswer, IdentityRecord, RootScope, TRUST_SCOPE_MACHINE,
-    TRUST_SCOPE_SYSTEM,
+    self, IDENTITY_AGENT, IDENTITY_INTERPRETED, IDENTITY_OF_APP, IDENTITY_OF_INTERPRETER,
+    IDENTITY_OWN_PROGRAM, IDENTITY_RECORDED, IdentityAnswer, IdentityRecord, RootScope,
+    TRUST_SCOPE_MACHINE, TRUST_SCOPE_SYSTEM,
 };
 use objsig::Holder;
 use objsig::app::{Digest, ident};
@@ -39,6 +40,17 @@ const _: () = assert!(
 pub const fn label_refused(label: u64) -> bool
 {
     label & (procmgr_labels::CREATE_APP_RESERVED_MASK | procmgr_labels::CREATE_APP_REFUSED) != 0
+}
+
+/// Whether a `CREATE_UNSEALED` label is refused before anything is read: it
+/// sets a reserved bit (`procmgr_labels::CREATE_UNSEALED_RESERVED_MASK`), or
+/// a create flag an app may not take, which an agent of an app may not take
+/// either (`procmgr_labels::CREATE_APP_REFUSED`).
+#[must_use]
+pub const fn unsealed_label_refused(label: u64) -> bool
+{
+    label & (procmgr_labels::CREATE_UNSEALED_RESERVED_MASK | procmgr_labels::CREATE_APP_REFUSED)
+        != 0
 }
 
 /// The caps of a `CREATE_FROM_APP` request labelled `label`: the app's
@@ -191,8 +203,9 @@ impl AppRecord
 
 /// The identity procmgr records on a process created from an app
 /// (docs/application-model.md § Identity): the app and its entry, the
-/// interpreter that runs an interpreted entry, and whether the process runs a
-/// program of its creator's app, whose record it then carries.
+/// interpreter that runs an interpreted entry, whether the process runs a
+/// program of its creator's app or is its creator's agent, whose record it
+/// then carries, and whether it may create agents.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AppIdentity
 {
@@ -203,12 +216,21 @@ pub struct AppIdentity
     /// The process runs a program of its creator's app
     /// (`procmgr_labels::CREATE_APP_OWN_PROGRAM`).
     pub own_program: bool,
+    /// The process is an agent of its creator's app
+    /// (`procmgr_labels::CREATE_UNSEALED`): it runs an executable procmgr did
+    /// not verify.
+    pub agent: bool,
+    /// The process may create agents, in a tree that carries the unsealed
+    /// mark (`crate::ProcessTable::agent_identity`): its entry's seal carries
+    /// `runs-unsealed`, or it is an agent itself.
+    pub creates_agents: bool,
 }
 
 impl AppIdentity
 {
     /// The identity of a process created from `app`, run by `interpreter`
-    /// when its entry is interpreted.
+    /// when its entry is interpreted, which creates no agent: an entry whose
+    /// seal carries `runs-unsealed` sets [`Self::creates_agents`].
     #[must_use]
     pub const fn new(app: AppRecord, interpreter: Option<AppRecord>) -> Self
     {
@@ -216,13 +238,17 @@ impl AppIdentity
             app,
             interpreter,
             own_program: false,
+            agent: false,
+            creates_agents: false,
         }
     }
 
     /// The identity of a process that runs a program of the app whose
     /// process carries `creator`: the creator's app and entry, marked as a
     /// program of its app, with no interpreter, since the program is the
-    /// app's own code. `None` when procmgr's heap cannot hold the copy.
+    /// app's own code. A program creates no agent: `runs-unsealed` is its
+    /// entry's, and the program is no entry. `None` when procmgr's heap
+    /// cannot hold the copy.
     #[must_use]
     pub fn own_program_of(creator: &Self) -> Option<Self>
     {
@@ -230,6 +256,26 @@ impl AppIdentity
             app: creator.app.copied()?,
             interpreter: None,
             own_program: true,
+            agent: false,
+            creates_agents: false,
+        })
+    }
+
+    /// The identity of an agent of the process that carries `creator`: the
+    /// creator's app and entry, marked an agent, with no interpreter, since
+    /// the agent runs its own code, and the right to create agents, which
+    /// only a creator that holds it creates one with
+    /// (`crate::ProcessTable::agent_identity`). `None` when procmgr's heap cannot hold the
+    /// copy.
+    #[must_use]
+    pub fn agent_of(creator: &Self) -> Option<Self>
+    {
+        Some(Self {
+            app: creator.app.copied()?,
+            interpreter: None,
+            own_program: false,
+            agent: true,
+            creates_agents: true,
         })
     }
 }
@@ -259,6 +305,10 @@ pub fn answer<'a>(
             if identity.own_program
             {
                 flags |= IDENTITY_OWN_PROGRAM;
+            }
+            if identity.agent
+            {
+                flags |= IDENTITY_AGENT;
             }
             identity.app.answer(flags, scope)
         })),
@@ -356,6 +406,33 @@ mod tests
         for refused in [CREATE_PINNED, CREATE_RESTORE, 1 << 40, 1 << 63]
         {
             assert!(label_refused(fine | refused), "{refused:#x}");
+        }
+    }
+
+    // Defect caught: an agent created pinned, with device memory or from a
+    // checkpoint, or with an app create's own flags, which name a seal; or a
+    // flag an agent's create takes refused.
+    #[test]
+    fn only_an_agents_flags_pass_its_label_check()
+    {
+        use ipc::procmgr_labels::{CREATE_CREATOR_NAMED, CREATE_UNSEALED};
+        let fine = CREATE_UNSEALED
+            | CREATE_PRIVATE_IMAGE
+            | CREATE_ARGV_ENV
+            | CREATE_MEMORY_MAX
+            | CREATE_DEATH_RELAY
+            | CREATE_CREATOR_NAMED;
+        assert!(!unsealed_label_refused(fine));
+        for refused in [
+            CREATE_PINNED,
+            CREATE_RESTORE,
+            CREATE_APP_INTERPRETER,
+            CREATE_APP_OWN_PROGRAM,
+            1 << 40,
+            1 << 63,
+        ]
+        {
+            assert!(unsealed_label_refused(fine | refused), "{refused:#x}");
         }
     }
 
@@ -512,6 +589,41 @@ mod tests
             Some(IdentityAnswer::Unrecorded)
         );
         assert_eq!(answer(Some(&plain), 2, unscoped), None);
+    }
+
+    // Defect caught: an agent answered as its creator, or as a program of the
+    // creator's app, so a view service admits it as one; an agent recorded
+    // with its creator's interpreter, or without the right its creator held;
+    // a program of the creator's app given the right to create agents.
+    #[test]
+    fn an_agent_answers_its_creators_record_flagged_an_agent()
+    {
+        let creator = AppIdentity {
+            creates_agents: true,
+            ..AppIdentity::new(
+                record(b"test.seraph.creator", b"run"),
+                Some(record(b"test.seraph.interp", b"interp")),
+            )
+        };
+        let agent = AppIdentity::agent_of(&creator).unwrap();
+        assert!(agent.agent && agent.creates_agents && !agent.own_program);
+        assert_eq!(agent.interpreter, None);
+        let Some(IdentityAnswer::Recorded(read)) = answer(Some(&agent), IDENTITY_OF_APP, unscoped)
+        else
+        {
+            panic!("no record of the agent's app");
+        };
+        assert_eq!(read.flags, IDENTITY_RECORDED | IDENTITY_AGENT);
+        assert_eq!(
+            (read.identifier, read.entry),
+            (&b"test.seraph.creator"[..], &b"run"[..])
+        );
+        assert_eq!(
+            answer(Some(&agent), IDENTITY_OF_INTERPRETER, unscoped),
+            Some(IdentityAnswer::Unrecorded)
+        );
+        let program = AppIdentity::own_program_of(&creator).unwrap();
+        assert!(!program.creates_agents && !program.agent);
     }
 
     // Defect caught: a record answered with the scope of another root than

@@ -39,6 +39,7 @@ mod restore;
 mod snapshot;
 mod trust;
 mod trust_store;
+mod unsealed;
 mod view_install;
 
 use ipc::badge::Badge;
@@ -930,6 +931,12 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::CREATE_FROM_APP =>
         {
             app_create::handle_create_from_app(&req, sender, given, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::CREATE_UNSEALED =>
+        {
+            // Admitted by `procmgr_labels::APP_TABLE` on a client badge alone.
+            unsealed::handle_create_unsealed(&req, sender, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::OPEN_INDEX
@@ -3626,6 +3633,9 @@ enum Object<'a>
     /// An app's executable (`CREATE_FROM_APP`), found and checked through
     /// its verified seal ([`app_create::load`]).
     App(app_create::AppObject<'a>),
+    /// An agent's executable (`CREATE_UNSEALED`), which no signature names
+    /// ([`unsealed::create`]).
+    Unsealed(unsealed::UnsealedObject<'a>),
 }
 
 /// What [`create_child`] takes from a checked create request.
@@ -3704,6 +3714,11 @@ fn read_object(
 /// (`process_table::sign_policy::app_child_roles`), and records the app's
 /// identity on the child's entry once the child exists
 /// (`process_table::ProcessTable::record_app`).
+///
+/// A create of an agent (`Object::Unsealed`) reads the file its creator
+/// walked and loads it with no signature check, private, with the app role
+/// alone as its policy, and records its creator's identity on its entry,
+/// marked an agent ([`unsealed::create`]).
 ///
 /// A restore (`procmgr_labels::CREATE_RESTORE`) first opens the checkpoint
 /// whose object handle the request carries ([`restore::Source::open`]),
@@ -3824,8 +3839,43 @@ fn create_child(
         source: source.as_ref(),
         ipc_buf,
     };
-    // Each arm's buffer goes back to memmgr before the registration settles.
-    let mut result = match request.object
+    let mut result = load_object(request.object, account, sched, loader);
+    let regions = source.map(restore::Source::into_regions);
+    mms.settle(&mut result);
+    // The child's entry owns its log source once it is inserted; a child
+    // made and then discarded below deleted it with its entry, and the
+    // guard's delete of that stale handle is refused.
+    if result.is_ok()
+    {
+        let _ = log_source.disarm();
+    }
+    if let (Ok(created), Some(regions)) = (&result, &regions)
+        && let Err(code) = remake_regions(ctx, created.badge, regions, ipc_buf)
+    {
+        discard_created(created, ctx, ipc_buf);
+        return Err(code);
+    }
+    result
+}
+
+/// Load the child from `object` on its `account` with `loader`, as its kind
+/// says: a signed object ([`create_signed`]), an app's executable
+/// ([`create_app`]) or an agent's ([`unsealed::create`]). Each kind's
+/// buffer goes back to memmgr before the caller settles the registration.
+/// Kept out of line, so that [`create_child`]'s frame holds no kind's
+/// arguments.
+///
+/// # Errors
+/// The kind's codes.
+#[inline(never)]
+fn load_object(
+    object: Object<'_>,
+    account: image::Account,
+    sched: &mut process::ChildSched,
+    loader: Loader<'_>,
+) -> Result<process::CreateResult, u64>
+{
+    match object
     {
         Object::Signed {
             source: kind,
@@ -3846,23 +3896,8 @@ fn create_child(
             loader,
         ),
         Object::App(app) => create_app(app, account, sched, loader),
-    };
-    let regions = source.map(restore::Source::into_regions);
-    mms.settle(&mut result);
-    // The child's entry owns its log source once it is inserted; a child
-    // made and then discarded below deleted it with its entry, and the
-    // guard's delete of that stale handle is refused.
-    if result.is_ok()
-    {
-        let _ = log_source.disarm();
+        Object::Unsealed(object) => unsealed::create(object, account, sched, loader),
     }
-    if let (Ok(created), Some(regions)) = (&result, &regions)
-        && let Err(code) = remake_regions(ctx, created.badge, regions, ipc_buf)
-    {
-        discard_created(created, ctx, ipc_buf);
-        return Err(code);
-    }
-    result
 }
 
 /// How a create of label `label` below the creator `creator` shares its

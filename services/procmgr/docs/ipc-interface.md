@@ -130,11 +130,12 @@ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Labe
 `LIST_JOBS` and § Label 53: `DESTROY_JOB`, labels 54–58 in § Label 54: `OPEN_INDEX`, § Label 55:
 `READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and § Label 58:
 `RELEASE_TREE_CREATOR`, label 59 in § Label 59: `QUERY_ROOT`, label 60 in § Label 60: `READ_INDEX`,
-label 45 in § Label 45: `NARROW`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33:
-`SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in
-§ Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE`
-(`0xFFFF`) to them and to any other unknown opcode, and deletes the caps such a request carried (see
-§ Capability Transfer); on a launcher handle its request gate refuses them first, as above.
+label 61 in § Label 61: `CREATE_UNSEALED`, label 45 in § Label 45: `NARROW`, label 32 in § Label 32:
+`MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in §
+Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are
+unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other unknown opcode, and
+deletes the caps such a request carried (see § Capability Transfer); on a launcher handle its
+request gate refuses them first, as above.
 
 Memory-cap allocation is owned by memmgr, not procmgr, per
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md)
@@ -2346,8 +2347,10 @@ data words of a message (`MSG_DATA_WORDS_MAX`), so the reply has no room for ano
 reads the scope from the boot store and the process's tree's anchor set as it answers, holding the
 set for the answer. The flags are `IDENTITY_RECORDED` (bit
 0), set on every record; `IDENTITY_INTERPRETED` (bit 1), the entry is interpreted, so selector 1
-answers a record; and `IDENTITY_OWN_PROGRAM` (bit 2), the process runs a program of its creator's
-app under the creator's identity. The interpreter's record names the interpreter's root pin, the
+answers a record; `IDENTITY_OWN_PROGRAM` (bit 2), the process runs a program of its creator's
+app under the creator's identity; and `IDENTITY_AGENT` (bit 3), the process is an agent of its
+creator's app, running an executable no signature names (§ Label 61), under the creator's app
+and entry with no interpreter. The interpreter's record names the interpreter's root pin, the
 hash of the seal procmgr verified, its identifier and its entry, and its flags are
 `IDENTITY_RECORDED` alone.
 
@@ -2764,13 +2767,14 @@ view service, the one installer of a boot, makes none of them.
 
 Configure the tree attributes of a process created on a session creator, before it starts, in
 rounds: each round stages one attribute, and a `TREE_COMMIT` round applies what the rounds staged
-(docs/process-lifecycle.md § Tree Attributes). Three attributes are configured so: the job-root
+(docs/process-lifecycle.md § Tree Attributes). Four attributes are configured so: the job-root
 mark, under which a process is a job root, each create of which starts a job (§ Jobs); the
 no-opt-out mark, which every process later created below the marked one inherits at its insert,
 under which procmgr refuses the process `DECLARE_NO_DEBUG` (§ Label 21) and `DECLARE_NO_CORE`
 (§ Label 26) `UNAUTHORIZED`, and refuses a create from it that restores a checkpoint carrying
-either declaration; and the log source, the endpoint the process's `log_send_cap` and those of
-the processes created below it name.
+either declaration; the unsealed mark, inherited the same way, under which a process of the tree
+that is no job root may create agents (§ Label 61); and the log source, the endpoint the process's
+`log_send_cap` and those of the processes created below it name.
 
 A process created on a session creator or a tree creator gets no `log_send_cap` at its create:
 procmgr refuses its start (§ Label 2) `LOG_SOURCE_UNSET` until a commit has applied a log source,
@@ -2792,7 +2796,7 @@ every one of them.
 | caller's cap | A session creator carrying `SESSION_RIGHT_CONFIGURE_TREE` (§ Session creator) |
 | cap[0] | A handle naming the process: a process, launcher or job-control handle, with any rights |
 | cap[1] | With `TREE_LOG_SOURCE` and a session source: an un-badged SEND on the session's log endpoint, which procmgr keeps |
-| `data[0]` | The round: `TREE_JOB_ROOT` (1) stages the job-root mark, `TREE_NO_OPT_OUT` (3) the no-opt-out mark, `TREE_LOG_SOURCE` (4) the log source, `TREE_COMMIT` (2) applies what is staged |
+| `data[0]` | The round: `TREE_JOB_ROOT` (1) stages the job-root mark, `TREE_NO_OPT_OUT` (3) the no-opt-out mark, `TREE_UNSEALED` (5) the unsealed mark, `TREE_LOG_SOURCE` (4) the log source, `TREE_COMMIT` (2) applies what is staged |
 | `data[1]` | With `TREE_LOG_SOURCE`: the source, `LOG_SOURCE_SYSTEM` (0) with no cap[1], or `LOG_SOURCE_SESSION` (1) or `LOG_SOURCE_SERVICE` (2) with cap[1] |
 
 The request gate admits it on a session creator with the right, one or two data words and one or
@@ -2819,19 +2823,18 @@ staged, carries no cap.
 | 13 | `UNAUTHORIZED` | The holder's session creator did not create the process |
 | 5 | `ALREADY_STARTED` | The process has started |
 | 31 | `COMMITTED` | The configuration is committed |
-| 7 | `INVALID_ARGUMENT` | A `TREE_JOB_ROOT`, `TREE_NO_OPT_OUT` or `TREE_LOG_SOURCE` round with its attribute staged already |
+| 7 | `INVALID_ARGUMENT` | A `TREE_JOB_ROOT`, `TREE_NO_OPT_OUT`, `TREE_UNSEALED` or `TREE_LOG_SOURCE` round with its attribute staged already |
 | 2 | `OUT_OF_MEMORY` | The commit's mint of the job root failed |
 
 sessiond marks each session's leader a job root after its create and keeps the job root in the
-session, and marks it no-opt-out when its profile sets `debug_opt_out = no`
-([services/sessiond/README.md](../../sessiond/README.md)), and states the log source of each
-session's leader and view service, the session's log endpoint, and of its configuration reader,
-the system's; svctest's `sessiond_operator` phase
-shows a job of such a session refused both declarations. The refusals of a round on a started
-leader (`ALREADY_STARTED`), one after the commit (`COMMITTED`), the mark staged twice
-(`INVALID_ARGUMENT`) and a round on a process its creator did not create (`UNAUTHORIZED`) are host
-tests of procmgr's process table (`process-table/src/jobs.rs`): sessiond, the one holder of a
-session creator, makes none of them.
+session, marks it no-opt-out when its profile sets `debug_opt_out = no` and unsealed when it
+sets `unsealed = yes` ([services/sessiond/README.md](../../sessiond/README.md)), and states the log
+source of each session's leader and view service, the session's log endpoint, and of its
+configuration reader, the system's; svctest's `sessiond_operator` phase shows a job of such a
+session refused both declarations. The refusals of a round on a started leader (`ALREADY_STARTED`),
+one after the commit (`COMMITTED`), the mark staged twice (`INVALID_ARGUMENT`) and a round on a
+process its creator did not create (`UNAUTHORIZED`) are host tests of procmgr's process table
+(`process-table/src/jobs.rs`): sessiond, the one holder of a session creator, makes none of them.
 
 ### Job root
 
@@ -3243,6 +3246,100 @@ and the pin of the root that verified the index, and cap[0] the map-only Memory 
 | 18 | `SIGNATURE_REFUSED` | The kept index no longer splits into a body and a trailer, which a verified one always does |
 | 21 | `LIMIT` | As for `READ_VERIFIED` (§ Label 31) |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a data word, or not one cap |
+
+### Label 61: `CREATE_UNSEALED`
+
+Create a suspended process from an executable no signature names: an agent of its creator
+([docs/signing.md](../../../docs/signing.md) § Code with no signer;
+[docs/application-model.md](../../../docs/application-model.md) § Unsealed agents). The creator
+walks its own namespace to the file and passes the file cap, as for `CREATE_FROM_FILE` (§ Label 13);
+procmgr reads it once and loads it with no signature check, and records the creator's app on the
+child, flagged an agent (§ Label 40). It is the one create whose body no verified object names, and
+procmgr admits it only from a creator its rule admits (step 3).
+
+**Request:**
+
+| Field | Value |
+|---|---|
+| label bits `[0..16]` | 61 |
+| label bits `[16..38]` | As for `CREATE_FROM_APP` (§ Label 39): `procmgr_labels::CREATE_APP_REFUSED`'s flags are refused. The child is loaded private whatever `CREATE_PRIVATE_IMAGE` says |
+| label bit 42 | `CREATE_CREATOR_NAMED`, as for `CREATE_PROCESS` (**Named-creator flag**, § Label 1) |
+| label bits `[38..42]` and `[43..64]` | Reserved, zero (`CREATE_UNSEALED_RESERVED_MASK`) |
+| data[0] | The file's size in bytes, 1 to `READ_VERIFIED_IMAGE_MAX` (16 MiB) |
+| data[1..5] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, as for `CREATE_PROCESS` |
+| data[1], or data[5] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages, as for `CREATE_PROCESS` |
+| the words after them | A name block holding the path the creator walked to the file, 1 to `CREATE_UNSEALED_PATH_MAX` (255) bytes (`procmgr_labels::unsealed_path`) |
+| cap[0] | The file cap, as `CREATE_FROM_FILE`'s cap[0] (**Read session**, § Label 13) |
+| the caps after it | As the caps after cap[0] of `CREATE_FROM_FILE`: the optional creator endpoint, then the charge node's handle, the argv/env Memory cap and the death-relay cap when their flags are set |
+
+`procmgr_labels::with_unsealed_path` appends the path to a request: 3 to 39 data words
+(`CREATE_UNSEALED_MIN_WORDS`, `CREATE_UNSEALED_MAX_WORDS`) and 1 to 4 caps.
+
+procmgr serves it as follows:
+
+1. **Gate.** procmgr's request gate (`procmgr_labels::APP_TABLE`) admits the label on a client
+   badge (kind 0) alone, with any rights, 3 to 39 data words and 1 to 4 caps, before any other
+   check; it refuses every other request, one on a process, launcher or job-control handle or a
+   session creator among them, with `ipc::gate::REQUEST_REFUSED` and deletes its caps.
+2. **Checks.** A refused or reserved label bit, or caps that do not match the flags, is refused
+   with `INVALID_ARGUMENT`, and so is a path that does not decode or a size of no bytes or past
+   `READ_VERIFIED_IMAGE_MAX`. The creator, the scheduling fields, the memory max and
+   `CREATE_CREATOR_NAMED` are checked as for `CREATE_PROCESS` (§ Label 1), and a creator whose
+   signature policy does not hold the app role is refused with `UNAUTHORIZED`.
+3. **The rule.** procmgr reads the creator's entry once, under its table lock
+   (`process_table::ProcessTable::agent_identity`): the creator's tree carries the unsealed mark
+   (§ Label 51), the creator is no job root, so a session's leader never creates an agent, and its
+   recorded identity came from an entry whose seal carries `runs-unsealed` or is an agent's.
+   Otherwise, and for a creator with no recorded identity, the create is refused with
+   `UNAUTHORIZED`. A program of an app (**Own program**, § Label 39) creates no agent: the
+   attribute is its entry's, and the program is no entry. The argv and env are then checked as for
+   `CREATE_PROCESS`.
+4. **Admission, and the deadline.** As for `CREATE_FROM_FILE` (§ Requests that wait on a sender's
+   server): admitted, or refused `BUSY` with its caps; the file's read is bounded by the
+   request's deadline.
+5. **The child and the read.** procmgr registers the child with memmgr and builds it as for
+   `CREATE_PROCESS`, and reads the file once into frames on the child's account, as
+   `CREATE_FROM_FILE` reads its object, closing it and deleting its cap on every path.
+6. **Load.** No signature is checked. procmgr checks the body as every body is checked (a valid
+   executable for this machine whose release this image serves; `INVALID_ELF`,
+   `RELEASE_NOT_SERVED`, § Image Verification), plans its load through `elf::plan`, which every
+   create runs ([shared/elf/README.md](../../../shared/elf/README.md)), gives the child its
+   creator's policy narrowed to the app role (`process_table::sign_policy::app_child_roles`), and
+   loads it private: an image no signature names shares no frame with another process and enters
+   no image cache. The child's `ProcessInfo` names the path the creator walked, with no identifier
+   (`ProcessInfo::agent_exec`; [abi/process-abi/README.md](../../../abi/process-abi/README.md)
+   § ProcessInfo). procmgr records the creator's app and entry on the child's entry, flagged
+   `IDENTITY_AGENT`, with no interpreter, before it replies (§ Label 40). The agent may create
+   agents in turn.
+
+**Reply (success):** as for `CREATE_FROM_APP` (§ Label 39): data[0] the max the child's budget
+node took; cap[0] the child's launcher handle, with every right of
+`procmgr_labels::LAUNCHER_RIGHTS`; and cap[1] the child's node handle, only with
+`CREATE_NODE_HANDLE`. No process handle and no capability of the child's threads reaches the
+creator, and the child starts only once a view installer has committed its view (§ Label 2).
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | As for `CREATE_FROM_FILE`, or procmgr's heap could not hold the child's identity |
+| 7 | `INVALID_ARGUMENT` | Step 2's checks, or the argv and env |
+| 13 | `UNAUTHORIZED` | The creator's signature policy does not hold the app role, or the rule of step 3 does not admit it |
+| 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request (step 1) |
+
+`CREATE_FROM_FILE`'s other codes (`IO_ERROR`, `INVALID_ELF`, `RELEASE_NOT_SERVED`, `LIMIT`,
+`MAP_FAILED`, `INSUFFICIENT_RIGHTS`, `ARGV_ENV_STILL_MAPPED`) apply as they do there.
+
+svctest's `procmgr_app_create` phase has a process of a fixture entry carrying `runs-unsealed`, run
+in a job of a session whose profile sets `unsealed = yes`, create an agent from a file, reads the
+agent's identity on its launcher (the creator's app, flagged `IDENTITY_AGENT`) and has the agent
+read the path its `ProcessInfo` names; it is refused the create from an entry without the
+attribute, from the session's leader, whose entry carries it, from svctest, which has no identity,
+on a launcher handle, and for a size of no bytes or past the bound
+([services/svctest/README.md](../../svctest/README.md)). procmgr's table tests show the rule's
+other cases: an unmarked tree, a program of an app, and an agent creating an agent
+(`process_table`).
 
 ### Label 32: `MAKE_PRIVATE`
 

@@ -65,6 +65,8 @@ procmgr/
 │   ├── app_create.rs           # CREATE_FROM_APP, QUERY_IDENTITY and QUERY_ROOT: an
 │   │                           #   entry's executable read through its seal, the
 │   │                           #   interpreter, a root's scope in the sender's tree
+│   ├── unsealed.rs             # CREATE_UNSEALED: an agent's file read once and loaded
+│   │                           #   with no signature check, its creator's identity
 │   ├── snapshot.rs             # SNAPSHOT: the held capture, the image it names, the
 │   │                           #   account's grants, the seal
 │   ├── job_control.rs          # STOP, CONTINUE, STOP_SELF, OBSERVE, INTERRUPT,
@@ -136,6 +138,13 @@ procmgr/
   any root for the sender's own tree. The creator gets a launcher
   handle alone, which its own gate table serves and `NARROW` narrows, and
   which reaches neither the child's namespace, its memory nor its threads.
+  A process of an entry whose seal carries `runs-unsealed`, in a tree
+  sessiond marked unsealed and below its leader, or an agent of one, may
+  create an agent from a file no signature names (`CREATE_UNSEALED`):
+  procmgr reads it once, loads it private through the same load plan as
+  every create (`elf::plan`), names its creator's path in its
+  `ProcessInfo`, and records the creator's app on it, flagged an agent
+  ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 61).
   The child starts only with the view a view installer committed for it
   (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`): its root, cwd and bundle caps
   and its granted table, which its creator never holds.
@@ -513,7 +522,8 @@ choose, so each call on a caller-supplied file cap is bounded at `FILE_CAP_CALL_
 past which the create, or the verified read (`READ_VERIFIED`), fails with `IO_ERROR`, as it does
 for a sender other than the fatal services when the whole read passes `FILE_REQUEST_DEADLINE_MS`
 (30 s)
-([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An app read
+([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An agent's create
+(`CREATE_UNSEALED`) reads its file as `CREATE_FROM_FILE` does, under the same bounds. An app read
 (`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
 sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
 (`APP_REQUEST_DEADLINE_MS`) as well, and so do an index's open (`OPEN_INDEX`), a member's read
@@ -640,13 +650,12 @@ page for its body arena procmgr funds the slot-page pool from memmgr for `CSPACE
 is retried on the next request, and the worker that finds a run of failures unreported logs it
 once. While the headroom is short of the mark and its top-up was refused, procmgr refuses with
 `OUT_OF_MEMORY` the requests whose capabilities it keeps in a number that grows with requests:
-`CREATE_PROCESS`, `CREATE_FROM_FILE` and `CREATE_FROM_APP`, each child's caps, `OBSERVE`, an
-event queue for each of up to `OBSERVERS_MAX` observers of every process and every job, and
-`INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made, before they
-are served
-(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread, at its
-reservation, after the label's own checks, so a debugger's binding on the refused thread is taken
-back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
+`CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP` and `CREATE_UNSEALED`, each child's caps,
+`OBSERVE`, an event queue for each of up to `OBSERVERS_MAX` observers of every process and every
+job, and `INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made, before
+they are served (`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread,
+at its reservation, after the label's own checks, so a debugger's binding on the refused thread is
+taken back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
 capability, or at most one per process or for the boot, so the slots left and the IPC receive
 reserve the next top-up's reply needs stay free.
 

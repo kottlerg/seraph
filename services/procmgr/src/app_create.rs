@@ -406,16 +406,22 @@ pub fn load(
     }
     let app =
         AppRecord::new(&pin, &seal_hash, identifier, entry).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+    // An entry whose seal carries `runs-unsealed` may create agents, which
+    // only a tree marked unsealed admits.
+    let identity = AppIdentity {
+        creates_agents: found.runs_unsealed,
+        ..AppIdentity::new(app, None)
+    };
     if let Some(named) = found.interpreted
     {
         let interpreter = AppRead {
             directory: object.interpreter.cap(),
             ..read
         };
-        return interpreted(&interpreter, &named, app);
+        return interpreted(&interpreter, &named, identity);
     }
     let line = read.line(&seal, found.exec)?;
-    executable(&read, found.exec, &line, AppIdentity::new(app, None))
+    executable(&read, found.exec, &line, identity)
 }
 
 /// Read the executable of the interpreter `named` names, from the
@@ -423,7 +429,8 @@ pub fn load(
 /// the seal there, verified under the triple's root pin and identifier
 /// ([`AppRead::found_seal`]), must hold an entry of the triple's name marked
 /// `interpreter` and itself uninterpreted, whose executable is read
-/// ([`executable`]). The child's identity is `app`'s, run by that entry.
+/// ([`executable`]). The child's identity is `app`'s, the entry's
+/// identity, run by that entry.
 ///
 /// # Errors
 ///
@@ -433,7 +440,7 @@ pub fn load(
 fn interpreted(
     read: &AppRead<'_>,
     named: &objsig::app::Interpreter<'_>,
-    app: AppRecord,
+    app: AppIdentity,
 ) -> Result<LoadedApp, u64>
 {
     let (root, seal_hash) = read
@@ -448,7 +455,11 @@ fn interpreted(
     let record = AppRecord::new(named.pin, &seal_hash, named.identifier, named.entry)
         .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
     let line = read.line(&seal, entry.exec)?;
-    executable(read, entry.exec, &line, AppIdentity::new(app, Some(record)))
+    let identity = AppIdentity {
+        interpreter: Some(record),
+        ..app
+    };
+    executable(read, entry.exec, &line, identity)
 }
 
 /// The line of `path` in the verified seal root `root`.

@@ -669,7 +669,9 @@ fn copy_all_into_child<const N: usize>(child_cspace: u64, caps: [(u64, u64); N])
 /// The executable a child an app's entry made runs, which its `ProcessInfo`
 /// names (`process_abi::ProcessInfo::exec_name`): the identifier of the app
 /// whose seal lists it and its seal path there
-/// (`crate::app_create::LoadedApp::exec_name`).
+/// (`crate::app_create::LoadedApp::exec_name`); for an agent, no identifier
+/// and the path its creator walked to its executable
+/// (`process_abi::ProcessInfo::agent_exec`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ExecName<'a>
 {
@@ -1891,8 +1893,17 @@ unsafe fn populate_child_info(
     // stack pointer for a restored one, where its main thread starts
     // (docs/checkpoint-restore.md § Restore entry and handle rebinding).
     pi.restore_sp = restore_sp;
-    // The executable of a child an app's entry made; zero for any other.
-    if *exec != ExecName::NONE && !pi.set_exec_name(exec.identifier, exec.path)
+    // The executable of a child an app's entry made, or the path an agent's
+    // creator walked to its executable; zero for any other.
+    let named = if exec.identifier.is_empty()
+    {
+        exec.path.is_empty() || pi.set_agent_exec(exec.path)
+    }
+    else
+    {
+        pi.set_exec_name(exec.identifier, exec.path)
+    };
+    if !named
     {
         return Err(procmgr_errors::INVALID_ARGUMENT);
     }
@@ -3397,52 +3408,30 @@ pub fn create_process_from_bytes(
 {
     let machine = crate::arch::current::EXPECTED_ELF_MACHINE;
     let module_bytes = body.bytes;
-    let (ehdr, kind) =
-        elf::validate_executable(module_bytes, machine).map_err(|_| procmgr_errors::INVALID_ELF)?;
-    // `validate_executable` returns the header decoded; the parsers borrow it.
-    let ehdr = &ehdr;
-    let (bias, span_min, span_end) = image_bias(ehdr, module_bytes, kind, restore)?;
-    let entry = elf::entry_point(ehdr)
+    // Every parse of the image, each of which accepted it: an ET_DYN image's
+    // RELATIVE relocation table, each record inside the load span (an ET_EXEC
+    // image is fully linked and any vestigial table is ignored), and every
+    // segment inside the file. The plan is unbiased.
+    let plan = elf::plan(module_bytes, machine).map_err(|_| procmgr_errors::INVALID_ELF)?;
+    let bias = image_bias(plan.span, plan.kind, restore)?;
+    let entry = plan
+        .entry
         .checked_add(bias)
         .ok_or(procmgr_errors::INVALID_ELF)?;
-
-    // Locate and pre-validate the RELATIVE relocation table (ET_DYN only; an
-    // ET_EXEC image is fully linked and any vestigial table is ignored).
-    let rela = if kind == elf::ElfKind::Dyn
-    {
-        elf::rela_table(ehdr, module_bytes).map_err(|_| procmgr_errors::INVALID_ELF)?
-    }
-    else
-    {
-        None
-    };
-    let rela_bytes = match rela
-    {
-        Some(t) => Some(
-            file_range(module_bytes, t.file_offset, t.size).ok_or(procmgr_errors::INVALID_ELF)?,
-        ),
-        None => None,
-    };
-    let total_relocs = match rela_bytes
-    {
-        Some(table) => elf::validate_relative_relocs(table, machine, span_min, span_end)
-            .map_err(|_| procmgr_errors::INVALID_ELF)?,
-        None => 0,
-    };
+    let (rela_bytes, total_relocs) = (plan.relocs, plan.reloc_count);
 
     // PT_GNU_RELRO (biased, page-rounded): fully-covered pages of writable
     // segments are mapped read-only after relocation.
-    let ro_range = elf::relro_span(ehdr, module_bytes)
-        .map_err(|_| procmgr_errors::INVALID_ELF)?
+    let ro_range = plan
+        .relro
         .map(|(va, sz)| relro_page_range(va, sz, bias))
         .map(|range| range.ok_or(procmgr_errors::INVALID_ELF))
         .transpose()?;
 
     // A note outside `1..=MAX_PROCESS_STACK_PAGES` refuses the binary.
-    let stack_pages = resolve_stack_pages(elf::parse_stack_note(ehdr, module_bytes))
-        .ok_or(procmgr_errors::INVALID_ELF)?;
+    let stack_pages = resolve_stack_pages(plan.stack_note).ok_or(procmgr_errors::INVALID_ELF)?;
 
-    let tls_seg = elf::tls_segment(ehdr, module_bytes).map_err(|_| procmgr_errors::INVALID_ELF)?;
+    let tls_seg = plan.tls;
     let tls_vaddr = match tls_seg
     {
         Some(s) => s
@@ -3458,7 +3447,8 @@ pub fn create_process_from_bytes(
         align: s.align,
     });
 
-    let segments = elf::load_segments(ehdr, module_bytes)
+    // The plan checked every segment, so the collect refuses none.
+    let segments = elf::load_segments(&plan.ehdr, module_bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| procmgr_errors::INVALID_ELF)?;
     // A restore takes the checkpoint's bootstrap layout, and only a
@@ -3744,21 +3734,19 @@ pub fn create_process_from_bytes(
     Ok(result)
 }
 
-/// The load bias of the image `ehdr` heads in `module_bytes`, of `kind`,
-/// and its `[span_min, span_end)` before the bias: a restored image takes
-/// its checkpoint's bias, a fully linked one 0, a position-independent one a
-/// chosen bias.
+/// The load bias of an image of `kind` whose load span before the bias is
+/// `(span_min, span_end)`: a restored image takes its checkpoint's bias, a
+/// fully linked one 0, a position-independent one a chosen bias.
 ///
 /// # Errors
-/// `INVALID_ELF` when the image's span cannot be read, or a chosen bias
-/// does not place it; `NOT_RESTORABLE` when the checkpoint's bias does not
-/// (a fully linked image cannot move from 0).
+/// `INVALID_ELF` when a chosen bias does not place the image;
+/// `NOT_RESTORABLE` when the checkpoint's bias does not (a fully linked
+/// image cannot move from 0).
 fn image_bias(
-    ehdr: &elf::Elf64Ehdr,
-    module_bytes: &[u8],
+    (span_min, span_end): (u64, u64),
     kind: elf::ElfKind,
     restore: Option<&crate::restore::Source>,
-) -> Result<(u64, u64, u64), u64>
+) -> Result<u64, u64>
 {
     let (bias, unplaced) = match (restore, kind)
     {
@@ -3769,21 +3757,12 @@ fn image_bias(
         (None, elf::ElfKind::Exec) => (0, procmgr_errors::INVALID_ELF),
         (None, elf::ElfKind::Dyn) => (choose_image_bias_or_default(), procmgr_errors::INVALID_ELF),
     };
-    let (span_min, span_end) =
-        elf::load_span(ehdr, module_bytes).map_err(|_| procmgr_errors::INVALID_ELF)?;
     let placed = match kind
     {
         elf::ElfKind::Exec => bias == 0,
         elf::ElfKind::Dyn => child_image_fits(bias, span_min, span_end),
     };
-    if placed
-    {
-        Ok((bias, span_min, span_end))
-    }
-    else
-    {
-        Err(unplaced)
-    }
+    if placed { Ok(bias) } else { Err(unplaced) }
 }
 
 /// The page-rounded `[start, end)` spans of the executable segments of

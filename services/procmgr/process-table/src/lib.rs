@@ -1152,7 +1152,7 @@ impl ProcessTable
             entry.tree.attrs = jobs::TreeAttrs {
                 private_image: pending.attrs.private_image
                     || (pending.session_root && entry.tree.attrs.private_image),
-                no_opt_out: pending.attrs.no_opt_out,
+                marks: pending.attrs.marks,
                 session: pending.attrs.session || pending.session_root,
             };
             entry.tree.id = pending.tree;
@@ -1239,7 +1239,7 @@ impl ProcessTable
         let entry = self
             .find_by_badge(badge)
             .ok_or(ipc::procmgr_errors::INVALID_BADGE)?;
-        if entry.tree.attrs.no_opt_out
+        if entry.tree.attrs.marks.no_opt_out
         {
             return Err(ipc::procmgr_errors::UNAUTHORIZED);
         }
@@ -1659,6 +1659,36 @@ impl ProcessTable
     pub fn app_of(&self, badge: u64) -> Option<&app_create::AppIdentity>
     {
         self.find_by_badge(badge).and_then(|e| e.app.as_ref())
+    }
+
+    /// The identity of an agent the live process `creator` creates
+    /// (`procmgr_labels::CREATE_UNSEALED`; docs/signing.md § The Unsealed
+    /// Exception): the creator's app record, marked an agent
+    /// ([`app_create::AppIdentity::agent_of`]), when its tree carries the
+    /// unsealed mark ([`jobs::TreeMarks::unsealed`]), it is no job root, so a
+    /// session's leader never creates one, and its recorded identity may
+    /// create agents ([`app_create::AppIdentity::creates_agents`]). A process
+    /// no app's entry made has no identity, and creates none. The identity
+    /// never changes once the entry is recorded, and the mark and the
+    /// job-root mark once the creator is started, before which it sends
+    /// nothing.
+    ///
+    /// # Errors
+    /// `UNAUTHORIZED` when no live entry holds `creator` or the rule does
+    /// not admit it; `OUT_OF_MEMORY` when procmgr's heap cannot hold the
+    /// copy of its record.
+    pub fn agent_identity(&self, creator: u64) -> Result<app_create::AppIdentity, u64>
+    {
+        let entry = self
+            .find_by_badge(creator)
+            .ok_or(ipc::procmgr_errors::UNAUTHORIZED)?;
+        let identity = entry
+            .app
+            .as_ref()
+            .filter(|identity| identity.creates_agents)
+            .filter(|_| entry.tree.attrs.marks.unsealed && !entry.tree.job_root)
+            .ok_or(ipc::procmgr_errors::UNAUTHORIZED)?;
+        app_create::AppIdentity::agent_of(identity).ok_or(ipc::procmgr_errors::OUT_OF_MEMORY)
     }
 
     /// Record `identity` on the entry `badge` of a child whose create has not
@@ -2220,7 +2250,7 @@ pub enum CreatorHandle
     Process,
     /// A launcher handle (`procmgr_labels::LAUNCHER_HANDLE`) with every
     /// right of `procmgr_labels::LAUNCHER_RIGHTS`, and no capability of the
-    /// child's threads: a `CREATE_FROM_APP`.
+    /// child's threads: a `CREATE_FROM_APP` or a `CREATE_UNSEALED`.
     Launcher,
 }
 
@@ -2230,7 +2260,9 @@ impl CreatorHandle
     #[must_use]
     pub const fn of_label(label: u64) -> Self
     {
-        if label & 0xFFFF == ipc::procmgr_labels::CREATE_FROM_APP
+        let opcode = label & 0xFFFF;
+        if opcode == ipc::procmgr_labels::CREATE_FROM_APP
+            || opcode == ipc::procmgr_labels::CREATE_UNSEALED
         {
             Self::Launcher
         }
@@ -2278,7 +2310,8 @@ pub enum Headroom
 
 /// The error procmgr refuses `opcode` with, before it serves it, under
 /// [`Headroom::Short`]: `OUT_OF_MEMORY` for the create labels
-/// (`CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP`), each of whose
+/// (`CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP`,
+/// `CREATE_UNSEALED`), each of whose
 /// children takes several capabilities procmgr keeps, for `OBSERVE`, whose
 /// queue procmgr keeps for each of up to `observers::OBSERVERS_MAX` observers
 /// of every process, and for `INSTALL_VIEW`, whose caps procmgr keeps in the
@@ -2296,6 +2329,7 @@ pub fn headroom_refusal(opcode: u64) -> Option<u64>
         ipc::procmgr_labels::CREATE_PROCESS
             | ipc::procmgr_labels::CREATE_FROM_FILE
             | ipc::procmgr_labels::CREATE_FROM_APP
+            | ipc::procmgr_labels::CREATE_UNSEALED
             | ipc::procmgr_labels::OBSERVE
             | ipc::procmgr_labels::INSTALL_VIEW
     )
@@ -3420,9 +3454,9 @@ mod tests
     fn a_launcher_and_narrow_are_gated_by_the_handle_table_and_app_labels_by_theirs()
     {
         use ipc::procmgr_labels::{
-            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CREATE_FROM_APP, HANDLE_GATED_LABELS,
-            JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, LAUNCHER_RIGHTS, NARROW, QUERY_IDENTITY,
-            QUERY_PROCESS, READ_APP_FILE, START_PROCESS,
+            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CREATE_FROM_APP, CREATE_UNSEALED,
+            HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, LAUNCHER_RIGHTS, NARROW,
+            QUERY_IDENTITY, QUERY_PROCESS, READ_APP_FILE, START_PROCESS,
         };
         let launcher = launcher_of(0x50, LAUNCHER_RIGHTS);
         let handle = handle_of(0x50);
@@ -3432,7 +3466,12 @@ mod tests
             .raw();
         for badge in [0x50, handle, launcher, token, job]
         {
-            for label in [QUERY_IDENTITY, READ_APP_FILE, CREATE_FROM_APP]
+            for label in [
+                QUERY_IDENTITY,
+                READ_APP_FILE,
+                CREATE_FROM_APP,
+                CREATE_UNSEALED,
+            ]
             {
                 assert_eq!(request_gate(label, badge), RequestGate::App);
             }
@@ -3674,16 +3713,18 @@ mod tests
         assert_eq!(table.observe(0x50, observer(97)), Err(INVALID_BADGE));
     }
 
-    // Defect caught: an app child's creator given a process handle, which
-    // reaches its namespace, memory and debugging, or a copy of its main
-    // Thread cap; or a signed object's creator given a launcher.
+    // Defect caught: an app child's or an agent's creator given a process
+    // handle, which reaches its namespace, memory and debugging, or a copy of
+    // its main Thread cap; or a signed object's creator given a launcher.
     #[test]
     fn an_app_create_replies_a_full_launcher_and_no_thread()
     {
         use ipc::procmgr_labels::{
-            CREATE_APP_OWN_PROGRAM, CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS,
-            LAUNCHER_RIGHTS,
+            CREATE_APP_OWN_PROGRAM, CREATE_ARGV_ENV, CREATE_FROM_APP, CREATE_FROM_FILE,
+            CREATE_PROCESS, CREATE_UNSEALED, LAUNCHER_RIGHTS,
         };
+        let agent = CreatorHandle::of_label(CREATE_UNSEALED | CREATE_ARGV_ENV);
+        assert_eq!(agent, CreatorHandle::Launcher);
         let app = CreatorHandle::of_label(CREATE_FROM_APP | CREATE_APP_OWN_PROGRAM);
         assert_eq!(app, CreatorHandle::Launcher);
         assert!(!app.gives_thread());
@@ -3792,12 +3833,14 @@ mod tests
     {
         use ipc::procmgr_errors::OUT_OF_MEMORY;
         use ipc::procmgr_labels::{
-            CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, INSTALL_VIEW, OBSERVE,
+            CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, CREATE_UNSEALED, INSTALL_VIEW,
+            OBSERVE,
         };
         let refused = [
             CREATE_PROCESS,
             CREATE_FROM_FILE,
             CREATE_FROM_APP,
+            CREATE_UNSEALED,
             OBSERVE,
             INSTALL_VIEW,
         ];

@@ -13,7 +13,8 @@ one ([docs/service-definitions.md](docs/service-definitions.md) § Reconciliatio
 svcmgr also owns the system-wide discovery registry: it publishes the well-known names it owns
 (`rootfs.root`, `svcmgr`, `svcmgr.grant`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`,
 `devmgr.acpi`, `vfsd.mount`, `vfsd.deny`, `vfsd.swap`, `vfsd.sessions`, `vfsd.sessions.test`,
-`memmgr.swap`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, a
+`memmgr.swap`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`,
+`logd.sessions.test`, a
 `devmgr.class.<stem>` per device class file (`<stem>` is the file's name without `.class`), and each
 provider's `provides` names like `pwrmgr.shutdown` / `acpid.power` / `timed`) into the registry
 itself — from the source caps init endows it with at handover, and from each provider's launch,
@@ -283,7 +284,8 @@ column). The handover endowment and
 | `logd.flush` | svcmgr (minted from the reserved master-log source) | `LOG_FLUSH_AUTHORITY`-badged SEND on the master log endpoint: logd's `LOG_FLUSH` barrier ([logd IPC interface](../logd/docs/ipc-interface.md) § Flush barrier; seeded by pwrmgr, which waits on it before a power-off or reset, acpid, which waits on it before the register write of one, crashd, which waits on it before it declines a fault, and svctest) | no |
 | `vfsd.sessions` | svcmgr (endowed `SESSION_MINTER_BADGE` SEND) | SEND on vfsd's service endpoint of vfsd's session-minter kind, on which vfsd serves the session-minter labels (seeded by sessiond's recipes, which open every session's vfsd endpoint on it) | no |
 | `vfsd.sessions.test` | svcmgr (endowed `SESSION_MINTER_TEST_BADGE` SEND) | SEND on vfsd's service endpoint of vfsd's session-minter kind over identity 1, whose sessions vfsd keeps apart from sessiond's (seeded by svctest's recipe) | no |
-| `logd.sessions` | svcmgr (minted from the reserved master-log source) | SEND on the master log endpoint of logd's session-minter kind, on which logd serves no label (seeded by sessiond's recipes and svctest's; per-session log endpoints are design intent; not yet implemented) | no |
+| `logd.sessions` | svcmgr (minted from the reserved master-log source) | `SEND\|GRANT` on the master log endpoint of logd's session-minter kind, on which logd serves the session-minter labels (seeded by sessiond's recipes, which open every session's log endpoint on it) | no |
+| `logd.sessions.test` | svcmgr (minted from the reserved master-log source) | `SEND\|GRANT` on the master log endpoint of logd's session-minter kind over identity 1, whose sessions logd keeps apart from sessiond's (seeded by svctest's recipe) | no |
 | `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` [provider](docs/service-definitions.md)) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
 | `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
 | `acpid.power` | svcmgr (`acpid.svc` [provider](docs/service-definitions.md)) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |

@@ -812,9 +812,8 @@ Interface](../services/vfsd/docs/vfs-ipc-interface.md) § Service endpoint badge
 Responsibilities](../services/devmgr/docs/responsibilities.md) § Responsibilities). procmgr serves
 its launcher, job-control, view-installer and job-root kinds' labels, and its session-creator kind's
 creates, hidden-entry right, view-installer right, `CONFIGURE_TREE` right and `TRUST_EXTEND` right,
-which sessiond uses for each session's tree; the labels on logd's session-minter kind are design
-intent, not yet implemented.
-vfsd serves its session-minter kind's labels.
+which sessiond uses for each session's tree. vfsd and logd serve their session-minter kinds'
+labels.
 
 An endpoint that serves a mix of unprivileged and privileged labels gates the
 privileged labels on its callers' badges rather than splitting them across
@@ -879,6 +878,7 @@ number of rights it defines:
 | a server session's declared endpoint | client (up to 12: those its server's profile declares, `endpoints`) | 1 | 12 |
 | stopsrc (a stop source) | client (0); stop (0) | 2 | 0 |
 | logd master | client (4: query, flush, control, follow); session minter (0) | 2 | 4 |
+| a session's log endpoint (logd) | client (0); session minter (0); session service (0) | 3 | 0 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
 | viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
 | devmgr registry | client (6: registry query, drivers directory, shutdown device, bind, class, ACPI); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
@@ -1000,8 +1000,10 @@ session's start and revokes the parent at its end
 endpoints, the namespace endpoint and the request endpoint, which sessiond creates for each session
 before its view service starts and whose originals it revokes at the session's end
 ([services/viewd/README.md](../services/viewd/README.md)). The endpoints of server sessions are
-built ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints), and
-logd's is [#2159](https://github.com/kottlerg/seraph/issues/2159).
+built ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints), and so is
+each session's log endpoint, which sessiond creates and opens on logd's session minter and whose
+parent of every SEND it revokes at the session's end
+([services/logd/docs/ipc-interface.md](../services/logd/docs/ipc-interface.md) § Session minter).
 
 A per-session service capability is one a server mints for one session on an endpoint made for that
 session alone, so that one revoke at the session's end withdraws every capability minted for it,

@@ -154,10 +154,11 @@ host-tested):
 
 | Label | init-logd's answer |
 |---|---|
-| `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` | `QUERY_DENIED` on a badge without `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
+| `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `LOG_SUBSCRIBE` | `QUERY_DENIED` on a badge without `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
 | `SINK_LIST`, `SINK_SET` | `QUERY_DENIED` on a badge without `LOG_CONTROL_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
 | `LOG_FLUSH` | `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`, `FLUSH_VERSION_MISMATCH` or `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` before real-logd's first `HANDOVER_PULL` or `HANDOVER_RELEASE`, and `FLUSH_PENDING` (token 0, which asks the client for a new flush, and a 10 ms retry hint) from then on |
 | `HANDOVER_PULL`, `HANDOVER_RELEASE` on a log sender's SEND | `HANDOVER_REFUSED` |
+| `OPEN_SESSION`, `RESET_SESSIONS` | `SESSION_NOT_SERVED`, on which the session minter asks again |
 | `GET_LOG_CAP`, and a label no protocol defines | the empty reply, which carries no capability |
 
 `QUERY_STALE` is the answer a follower already reads as the end of the logd instance it reached

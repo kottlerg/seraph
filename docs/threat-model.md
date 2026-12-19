@@ -458,14 +458,16 @@ service executes as built, since procmgr verified it.
   and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
   vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
   PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
-  `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
-  app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the view service's
-  `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`,
-  `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and sessiond's,
-  a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
-  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
-  of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
-  creator's bootstrap round, its positional slots, its named entries and a child's request
+  `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, logd's
+  session-minter and session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and
+  logd's read of each minter request, procmgr's app and handle tables, a filesystem driver's
+  `ENDPOINT_TABLE` and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view
+  service's decode of its `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and
+  `ADD_VOLUME` requests and sessiond's, a resolver's and the leader's of their answers
+  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
+  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
+  round, its positional slots, its named entries and a child's request
   (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating
@@ -481,10 +483,10 @@ service executes as built, since procmgr verified it.
 
 **Gaps.**
 
-- Each server's dispatcher checks its own labels, word counts, versions and badges, but sessiond's
-  and a filesystem driver's per-session endpoint requests, which the request gate checks; no shared
-  layer checks the rest until the request gate's conversions
-  ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
+- Each server's dispatcher checks its own labels, word counts, versions and badges, but sessiond's,
+  logd's and a filesystem driver's per-session endpoint requests and logd's session-minter requests,
+  which the request gate checks; no shared layer checks the rest until the request gate's
+  conversions ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
   [#1918](https://github.com/kottlerg/seraph/issues/1918)), and no review has yet covered every
   label of every service against this attacker. The audit of this section
   ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
@@ -1139,8 +1141,8 @@ servers of a session's endpoints execute as built.
   client of a server session holds a SEND from a parent sessiond revokes at the client's end, as
   built for server sessions ([capability-model.md](capability-model.md) § Per-session endpoint
   pattern; `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`,
-  `services/viewd`; [#2159](https://github.com/kottlerg/seraph/issues/2159)). sessiond's endpoints
-  to vfsd and to the view service, and vfsd's to fatfs, are built
+  `services/viewd`). sessiond's endpoints to vfsd, to logd and to the view service, and vfsd's to
+  fatfs, are built
   ([services/sessiond/README.md](../services/sessiond/README.md);
   [namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
   endpoints).

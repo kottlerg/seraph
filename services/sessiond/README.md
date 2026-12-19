@@ -23,7 +23,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `restart` | `on_failure` | A restart ends every session; each interface opens a new one |
 | `critical` | `no` | Without sessiond the system runs with no operator session |
 | `namespace` | `universal` | sessiond reads its configuration and resolves each leader's binary through it, and hands each leader a copy of its root |
-| `seed` | `vfsd.sessions logd.sessions timed` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, `vfsd.sessions` with `GRANT` and `logd.sessions` without; vfsd serves its session-minter labels on the first, on which sessiond opens every session's vfsd endpoint, and logd serves no label on the second (design intent; not yet implemented); and timed's endpoint, which sessiond gives each session's leader and view service by name, for every process the view service installs |
+| `seed` | `vfsd.sessions logd.sessions timed` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, each with `GRANT`; sessiond opens every session's vfsd endpoint on the first and its log endpoint on the second (§ Session log endpoints); and timed's endpoint, which sessiond gives each session's leader and view service by name, for every process the view service installs |
 | `provides` | `sessiond.operator:client+operator+remote:grant` | The operator authority of an interface that is not the local console, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it: it opens the profiles image policy binds to `remote` |
 | | `sessiond.console:client+operator+console:grant` | The operator authority of the local console, the terminal's seed: it opens the profiles image policy binds to `console`, and its opens may take the slots reserved for local-console logins |
 | | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, and `RESUME_SESSIONS` after an act that did not take effect, seeded only to pwrmgr |
@@ -277,7 +277,9 @@ Three service threads wait on one wait set over the service endpoint, the bootst
 death queues, the owners Notification and each interface's end queue, each bounded by the earliest
 armed deadline, a leader's rounds' or a hangup's, and each sends its reply before it waits again.
 The end thread receives on the queue of sessions whose vfsd end is owed, which holds one entry for
-each session vfsd holds open at most (`vfsd_labels::MAX_SESSIONS`). The view round thread is the
+each session vfsd holds open at most (`vfsd_labels::MAX_SESSIONS`); the log end thread on the
+queue of sessions whose logd end is owed, of `log_labels::LOG_SESSIONS_MAX` entries, and the log
+restart thread on logd's end queue (§ Session log endpoints). The view round thread is the
 view round endpoint's one receiver, and answers each view service's round at once from the rounds
 the opening threads owe. The main thread is the stop thread, the stop endpoint's one receiver. A
 boot thread starts the boot profiles and then their restarts as each falls due, and each start that
@@ -302,6 +304,52 @@ the owner of each machine profile in the registry (`src/machine.rs`); it loads n
 finds and makes no owner of one (design intent; not yet implemented,
 [#2156](https://github.com/kottlerg/seraph/issues/2156)). The registry's format and rules are
 [docs/owner-registry.md](docs/owner-registry.md)'s.
+
+---
+
+## Session log endpoints
+
+Each session has a log endpoint of its own, on which logd serves its processes' lines as lines of
+the session's origin: its class, interactive for a session an interface opened and server for a
+boot session, its owner and its profile name
+([services/logd/docs/sinks.md](../logd/docs/sinks.md) § Session origin). sessiond opens it on logd's
+session minter, its `logd.sessions` seed, once the session's budget nodes are made and before its
+view service and leader are created (`OPEN_SESSION`,
+[services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Session minter): it creates
+the endpoint and keeps its original, derives from it a `SEND|GRANT` parent it keeps, and hands logd
+the receive side, a `SEND|GRANT` derived from the original, and a charge-only handle to the
+session's services node, to which logd charges the session's record. A refused open fails the
+session's open (`CREATE_FAILED`), logd's code logged. For the view service and the leader, before
+each starts, it gives procmgr a SEND derived from the parent as their log source
+(`CONFIGURE_TREE`'s `TREE_LOG_SOURCE`,
+[services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) § Label 51), the view
+service's of the session-service kind and the leader's a client's, so every process of the session
+logs to the session's endpoint under its own badge; the configuration reader, which no session
+owns, logs as the system. A session's lines thus carry an origin its processes cannot forge, and
+no name a system service registered.
+
+At a session's end, on whichever thread ends it, sessiond revokes and deletes the parent, which ends
+every process's capability on the endpoint, and posts the original to its end queue, with no call
+and no lock. The log end thread receives it, sends `END_SESSION` on the original under the minter's
+end badge, which logd answers after every line queued before it, and deletes the original and the
+charge handle. sessiond keeps each session it opened on logd, ending ones included, until logd
+answers its end.
+
+logd's end does not end the sessions' endpoints, which sessiond holds. logd's first
+`RESET_SESSIONS`, at sessiond's start, replies a receive copy of logd's end queue, to which
+procmgr posts once when logd ends. The log restart thread waits on it, and on its post sends
+`RESET_SESSIONS` to the next logd until one answers, keeps the new end queue, and opens every
+session it keeps again, logging how many of them the next logd took
+(`logd ended: <opened> of <kept> sessions opened again`), while it holds the sessions' lock, so no
+open or end of a session passes it. The lines the session's processes sent while no logd ran wait
+on the endpoint and are served by the next logd. The session whose `END_SESSION` is in flight is
+the exception, and is not counted in `<kept>`: whether the logd that ended took that
+`END_SESSION` is not known, and a next logd that opened the session after it had would keep it
+with nothing to end it. The restart thread opens it on no next logd and answers its
+`END_SESSION` itself, receiving on the endpoint and dropping the lines queued before it that the
+logd that ended had not received. A session the next logd refuses is logged and kept unserved
+until a later logd takes it: its processes' lines wait out their senders' bounds unserved, and its
+end sends no `END_SESSION`.
 
 ---
 
@@ -389,6 +437,7 @@ sessiond/
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
 │   ├── endpoints.rs       # Server-session endpoints: their originals, each session's parents
 │   ├── headroom.rs        # sessiond's CSpace held above its low-water mark of free slots
+│   ├── logd.rs            # logd's session minter: each session's log endpoint, its end, restarts
 │   ├── machine.rs         # The machine profiles: the records judged and their owners found or made
 │   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── rounds.rs          # The leaders' named rounds and their deadline
@@ -418,7 +467,7 @@ sessiond/
 |---|---|
 | `caps[0]` | The service endpoint's RECV, which svcmgr delivers to the provider |
 | `caps[1]` | `vfsd.sessions`, vfsd's session-minter SEND |
-| `caps[2]` | `logd.sessions`, logd's session-minter SEND |
+| `caps[2]` | `logd.sessions`, logd's session-minter `SEND\|GRANT` |
 | `caps[3]` | `timed`, timed's service endpoint SEND, which sessiond gives each session's leader and view service under `process_abi::TIMED_NAME`; absent when svcmgr did not resolve it |
 | `caps[4]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader and view service on it, or on the session's tree creator `TRUST_EXTEND` on it mints |
 | `caps[5]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
@@ -434,9 +483,13 @@ sessiond call pwrmgr `SHUTDOWN` with `pwrmgr.shutdown` when the leader exits
 ([configuration.md](docs/configuration.md) § Image profiles).
 
 sessiond requests its slots at start (the six above, ten in the usertest image), opens every
-session's vfsd endpoint on vfsd's minter, and holds logd's in its CSpace unused. It logs an error
-and exits when an endpoint, a minter or the session creator is missing, or when vfsd refuses the
-start of its side of the minter (`RESET_SESSIONS`, `WATCH_OWNERS`). It starts without `timed`'s
+session's vfsd endpoint on vfsd's minter and its log endpoint on logd's. It logs an error and exits
+when an endpoint, a minter or the session creator is missing, when vfsd refuses the start of its
+side of the minter (`RESET_SESSIONS`, `WATCH_OWNERS`), when logd refuses its `RESET_SESSIONS`, or
+when its end queue for logd's sessions cannot be made. While init-logd answers `RESET_SESSIONS`,
+before logd's handover (`SESSION_NOT_SERVED`), sessiond logs once that it waits and asks again
+every 100 ms. A `RESET_SESSIONS` reply that carries no end queue is logged, and sessiond then
+outlives no logd restart with its sessions' log endpoints served. It starts without `timed`'s
 endpoint, logs a warning, and its sessions then have no wall clock.
 
 memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in through

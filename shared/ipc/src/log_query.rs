@@ -5,7 +5,8 @@
 
 //! The wire format of logd's query labels,
 //! [`QUERY_SLOTS`](crate::log_labels::QUERY_SLOTS),
-//! [`QUERY_HISTORY`](crate::log_labels::QUERY_HISTORY) and
+//! [`QUERY_HISTORY`](crate::log_labels::QUERY_HISTORY),
+//! [`QUERY_ORIGIN`](crate::log_labels::QUERY_ORIGIN) and
 //! [`LOG_SUBSCRIBE`](crate::log_labels::LOG_SUBSCRIBE)
 //! (`services/logd/docs/ipc-interface.md` § Queries, § Subscriptions).
 //!
@@ -25,7 +26,10 @@ use core::prelude::rust_2024::*;
 
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
-use crate::log_labels::{LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS};
+use crate::log_labels::{
+    Class, LOG_SUBSCRIBE, OwnerId, PROFILE_NAME_MAX, ProfileName, QUERY_HISTORY, QUERY_ORIGIN,
+    QUERY_SLOTS, SessionId,
+};
 use crate::log_record::RECORD_MAX_BYTES;
 use crate::{IpcMessage, LOG_LABELS_VERSION};
 
@@ -375,6 +379,15 @@ pub struct SlotEntry
     /// the name logd numbered, `n` for the n-th, which logd's console shows
     /// as `name#n`; 0 for a slot that registered none.
     pub instance: u32,
+    /// The session reference of the slot's origin, which [`QUERY_ORIGIN`]
+    /// reads: from 1, one per session logd opened, never reused within a logd
+    /// instance; 0 for a slot of the system's origin, a sender on the master
+    /// log endpoint (`services/logd/docs/sinks.md` § Session origin).
+    pub session: u32,
+    /// Whether the slot is a service of its session, its badge of the
+    /// session-service kind (`crate::log_labels::SESSION_SERVICE`); `false`
+    /// for a slot of the system's origin.
+    pub service: bool,
     name: [u8; SLOT_NAME_MAX],
     name_len: usize,
 }
@@ -421,6 +434,10 @@ pub struct SlotFields<'a>
     pub serial: u64,
     pub generation: u32,
     pub instance: u32,
+    /// The session reference of the slot's origin; 0 for the system's.
+    pub session: u32,
+    /// Whether the slot is a service of its session.
+    pub service: bool,
     /// Truncated to [`SLOT_NAME_MAX`] bytes.
     pub name: &'a [u8],
 }
@@ -480,12 +497,14 @@ impl SlotPage
             return false;
         };
         *badge_word = slot.badge;
-        *state_word =
-            u64::from(slot.state) | ((name.len() as u64) << 8) | (u64::from(slot.instance) << 32);
+        *state_word = u64::from(slot.state)
+            | ((name.len() as u64) << 8)
+            | (u64::from(slot.service) << 16)
+            | (u64::from(slot.instance) << 32);
         *reason_word = slot.exit_reason;
         pack_bytes(name_words, name);
         *serial_word = slot.serial;
-        *generation_word = u64::from(slot.generation);
+        *generation_word = u64::from(slot.generation) | (u64::from(slot.session) << 32);
         // The count is below `SLOTS_PAGE`, so this cannot saturate.
         self.count = self.count.saturating_add(1);
         true
@@ -508,8 +527,8 @@ impl SlotPage
 }
 
 /// Entry `index` of a [`QUERY_SLOTS`] reply. `None` when `index` is past the
-/// label's count or the reply's words, the entry's name length is past
-/// [`SLOT_NAME_MAX`], or its name generation past `u32::MAX`.
+/// label's count or the reply's words, or the entry's name length is past
+/// [`SLOT_NAME_MAX`].
 #[must_use]
 pub fn slot_entry(reply: &IpcMessage, index: usize) -> Option<SlotEntry>
 {
@@ -545,10 +564,109 @@ pub fn slot_entry(reply: &IpcMessage, index: usize) -> Option<SlotEntry>
         state: (state_word & 0xFF) as u8,
         exit_reason: *exit_reason,
         serial: *serial,
-        generation: u32::try_from(*generation).ok()?,
+        generation: (*generation & 0xFFFF_FFFF) as u32,
         instance: (state_word >> 32) as u32,
+        session: (*generation >> 32) as u32,
+        service: state_word & (1 << 16) != 0,
         name,
         name_len,
+    })
+}
+
+/// The data words of a [`QUERY_ORIGIN`] reply's origin: four, then the
+/// profile name's.
+pub const ORIGIN_WORDS: usize = 4 + PROFILE_NAME_MAX / 8;
+const _: () = assert!(ORIGIN_WORDS <= MSG_DATA_WORDS_MAX && PROFILE_NAME_MAX % 8 == 0);
+
+/// A [`QUERY_ORIGIN`] request for the origin of session reference
+/// `session` (`SlotEntry::session`).
+#[must_use]
+pub fn origin_request(session: u32) -> IpcMessage
+{
+    IpcMessage::builder(QUERY_ORIGIN)
+        .word(0, u64::from(LOG_LABELS_VERSION))
+        .word(1, u64::from(session))
+        .build()
+}
+
+/// Read a [`QUERY_ORIGIN`] request: the session reference it names.
+///
+/// # Errors
+/// [`QUERY_VERSION_MISMATCH`] for another version, [`QUERY_INVALID`] for a
+/// reference of 0, the system's origin, or one past `u32::MAX`.
+pub fn decode_origin_request(msg: &IpcMessage) -> Result<u32, u64>
+{
+    if msg.word(0) != u64::from(LOG_LABELS_VERSION)
+    {
+        return Err(QUERY_VERSION_MISMATCH);
+    }
+    u32::try_from(msg.word(1))
+        .ok()
+        .filter(|&session| session != 0)
+        .ok_or(QUERY_INVALID)
+}
+
+/// A session origin, as a [`QUERY_ORIGIN`] reply carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginEntry
+{
+    /// The session's origin class.
+    pub class: Class,
+    /// Whether the session ended (`crate::log_labels::END_SESSION`, or its
+    /// minter's `RESET_SESSIONS`).
+    pub ended: bool,
+    /// The session's owner.
+    pub owner: OwnerId,
+    /// logd's id of the session, as its `OPEN_SESSION` replied it.
+    pub id: SessionId,
+    /// The session's profile name.
+    pub profile: ProfileName,
+}
+
+/// The [`QUERY_ORIGIN`] reply of `origin`: [`QUERY_OK`] with one entry,
+/// `data[0]` the class in bits 0 to 7, the profile name's length in bits 8
+/// to 15 and the ended flag in bit 16, `data[1]` and `data[2]` the owner's
+/// id, `data[3]` the session's id, and the profile name from `data[4]` on. A
+/// reference that names no origin logd keeps is refused [`QUERY_STALE`]
+/// ([`refusal`]).
+#[must_use]
+pub fn origin_reply(origin: &OriginEntry) -> IpcMessage
+{
+    let profile = origin.profile.as_bytes();
+    let [low, high] = origin.owner.words();
+    IpcMessage::builder(reply_label(QUERY_OK, 1, false))
+        .word(
+            0,
+            origin.class.code() | ((profile.len() as u64) << 8) | (u64::from(origin.ended) << 16),
+        )
+        .words(1, &[low, high, origin.id.word()])
+        .bytes(4, profile)
+        .build()
+}
+
+/// The origin a [`QUERY_ORIGIN`] reply carries. `None` for a refusal, a
+/// reply of another count, an unknown class, a bit set past the ended flag,
+/// a session id [`SessionId::from_word`] refuses, or a profile name outside
+/// the name form or longer than the reply's words.
+#[must_use]
+pub fn origin_entry(reply: &IpcMessage) -> Option<OriginEntry>
+{
+    if reply_status(reply.label) != QUERY_OK || reply_count(reply.label) != 1
+    {
+        return None;
+    }
+    let head = reply.word(0);
+    if head >> 17 != 0
+    {
+        return None;
+    }
+    let len = usize::try_from((head >> 8) & 0xFF).ok()?;
+    Some(OriginEntry {
+        class: Class::from_code(head & 0xFF)?,
+        ended: head & (1 << 16) != 0,
+        owner: OwnerId::from_words(reply.word(1), reply.word(2)),
+        id: SessionId::from_word(reply.word(3))?,
+        profile: ProfileName::from_words(reply.words().get(4..)?, len)?,
     })
 }
 
@@ -1011,6 +1129,8 @@ mod tests
                 serial: 1 + i as u64,
                 generation: if i == 1 { u32::MAX } else { i as u32 },
                 instance: if i == 1 { u32::MAX } else { 2 * i as u32 },
+                session: if i == 2 { u32::MAX } else { 3 * i as u32 },
+                service: i % 2 == 0,
                 name,
             }));
         }
@@ -1022,6 +1142,8 @@ mod tests
             serial: 99,
             generation: 0,
             instance: 0,
+            session: 0,
+            service: false,
             name: b"over",
         }));
         let reply = page.reply(true);
@@ -1034,12 +1156,16 @@ mod tests
             (100, 0, 0, &b""[..])
         );
         assert_eq!((e.serial, e.generation, e.instance), (1, 0, 0));
+        assert_eq!((e.session, e.service), (0, true));
         let e = slot_entry(&reply, 1).expect("entry 1");
         assert_eq!(e.name(), &long[..SLOT_NAME_MAX]);
         assert_eq!(
             (e.serial, e.generation, e.instance),
             (2, u32::MAX, u32::MAX)
         );
+        assert_eq!((e.session, e.service), (3, false));
+        let e = slot_entry(&reply, 2).expect("entry 2");
+        assert_eq!((e.generation, e.session, e.service), (2, u32::MAX, true));
         let e = slot_entry(&reply, SLOTS_PAGE - 1).expect("last entry");
         assert_eq!(e.badge, 100 + SLOTS_PAGE as u64 - 1);
         assert_eq!(e.name(), b"svc x=1");
@@ -1064,18 +1190,64 @@ mod tests
             .words(0, &words)
             .build();
         assert!(slot_entry(&reply, 0).is_none());
-        // A name generation past a `u32`.
+        // The last word's high half is the session reference, the state
+        // word's bit 16 the service flag.
         let mut words = [0u64; SLOT_ENTRY_WORDS];
-        words[SLOT_ENTRY_WORDS - 1] = u64::from(u32::MAX) + 1;
+        words[1] = 1 << 16;
+        words[SLOT_ENTRY_WORDS - 1] = (7 << 32) | 5;
         let reply = IpcMessage::builder(reply_label(QUERY_OK, 1, false))
             .words(0, &words)
             .build();
-        assert!(slot_entry(&reply, 0).is_none());
+        let e = slot_entry(&reply, 0).expect("entry");
+        assert_eq!((e.generation, e.session, e.service), (5, 7, true));
         // init-logd's empty answer reads as an empty last page.
         let empty = IpcMessage::new(0);
         assert_eq!(reply_status(empty.label), QUERY_OK);
         assert!(slot_entry(&empty, 0).is_none());
         assert!(!reply_more(empty.label));
+    }
+
+    // Defect caught: a QUERY_ORIGIN request taken for the system's origin, or
+    // an origin reply misread.
+    #[test]
+    fn origin_wire_round_trips()
+    {
+        assert_eq!(decode_origin_request(&origin_request(9)), Ok(9));
+        assert_eq!(
+            decode_origin_request(&origin_request(0)),
+            Err(QUERY_INVALID)
+        );
+        let other = IpcMessage::builder(QUERY_ORIGIN)
+            .word(0, u64::from(LOG_LABELS_VERSION) + 1)
+            .word(1, 9)
+            .build();
+        assert_eq!(decode_origin_request(&other), Err(QUERY_VERSION_MISMATCH));
+        let past = IpcMessage::builder(QUERY_ORIGIN)
+            .word(0, u64::from(LOG_LABELS_VERSION))
+            .word(1, u64::from(u32::MAX) + 1)
+            .build();
+        assert_eq!(decode_origin_request(&past), Err(QUERY_INVALID));
+        let longest = [b'z'; PROFILE_NAME_MAX];
+        for (class, ended, name) in [
+            (Class::Interactive, false, &b"user.1"[..]),
+            (Class::Server, true, &longest[..]),
+        ]
+        {
+            let origin = OriginEntry {
+                class,
+                ended,
+                owner: OwnerId([3; 16]),
+                id: SessionId {
+                    slot: 4,
+                    generation: 1,
+                },
+                profile: ProfileName::new(name).unwrap(),
+            };
+            let reply = origin_reply(&origin);
+            assert!(reply.word_count() <= MSG_DATA_WORDS_MAX);
+            assert_eq!(origin_entry(&reply), Some(origin));
+        }
+        assert_eq!(origin_entry(&refusal(QUERY_STALE)), None);
     }
 
     fn view(seq: u64, kind: u8, bytes: &[u8]) -> HistoryEntryView<'_>
@@ -1365,6 +1537,8 @@ mod proofs
             serial: kani::any(),
             generation: kani::any(),
             instance: kani::any(),
+            session: kani::any(),
+            service: kani::any(),
             name: &name[..len],
         });
     }

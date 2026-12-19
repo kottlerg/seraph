@@ -74,9 +74,9 @@ use ipc::{
     log_record::RecordWriter,
     stream_labels::{
         LEVEL_ALERT, LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_EMERGENCY, LEVEL_ERROR, LEVEL_INFO,
-        LEVEL_NOTICE, LEVEL_WARN, NAME_UNKNOWN, SENDER_NAMED, STREAM_BYTES, STREAM_RECORD,
-        STREAM_REGISTER_NAME, WINDOW_FULL, length_bits, length_of, level_bits, level_or_info,
-        with_age, with_length,
+        LEVEL_NOTICE, LEVEL_WARN, NAME_REFUSED, NAME_UNKNOWN, SENDER_NAMED, STREAM_BYTES,
+        STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, length_bits, length_of, level_bits,
+        level_or_info, with_age, with_length,
     },
 };
 use syscall_abi::{MSG_DATA_WORDS_MAX, SyscallError};
@@ -678,6 +678,10 @@ unsafe fn log_call_once(
         registration,
         |m| unsafe { bounded_call(cap, &attempt(m, kind, emitted_us, now_us()), ipc_buf) },
         wait,
+        || {
+            // An empty name is none: the cell's length is 0.
+            let _ = REGISTERED_NAME.store(&[]);
+        },
     )
 }
 
@@ -704,7 +708,8 @@ fn attempt(m: &IpcMessage, kind: u64, emitted_us: Option<u64>, now_us: u64) -> I
 /// was not consumed: the receiver holds no name for the sender (a restarted
 /// logd's fresh table), so the name `registration` builds, when the process
 /// keeps one, is sent, and the message is sent once more without the bit,
-/// which no receiver refuses for it.
+/// which no receiver refuses for it. A registration the receiver answers
+/// [`NAME_REFUSED`] calls `refused`, so the process keeps the name no longer.
 ///
 /// A message answered [`WINDOW_FULL`] was not consumed either: logd's
 /// `hold` sink has not written enough of the sender's lines. `wait` is
@@ -715,10 +720,12 @@ fn deliver(
     registration: impl FnOnce() -> Option<IpcMessage>,
     mut call: impl FnMut(&IpcMessage) -> Option<(u64, u64)>,
     mut wait: impl FnMut(u32) -> bool,
+    refused: impl FnOnce(),
 ) -> Outcome
 {
     let mut msg = *msg;
     let mut registration = Some(registration);
+    let mut refused = Some(refused);
     loop
     {
         let Some((reply, word)) = call(&msg)
@@ -739,10 +746,16 @@ fn deliver(
             return Outcome::Answered;
         }
         if let Some(name) = registration.take().and_then(|build| build())
+            && !keeps_name(call(&name))
         {
-            // A registration that fails leaves the resend below to render as
+            // The receiver refuses the name (`NAME_REFUSED`): the process
+            // keeps none, so its later messages go without the bit. A
+            // registration that fails leaves the resend below to render as
             // unnamed; the next refused message tries again.
-            let _ = call(&name);
+            if let Some(forget) = refused.take()
+            {
+                forget();
+            }
         }
         msg.label &= !SENDER_NAMED;
     }
@@ -1872,7 +1885,10 @@ pub fn build_record(
 /// the process keeps the name's first `ipc::log_query::SLOT_NAME_MAX` bytes,
 /// marks its stream messages on that cap `ipc::stream_labels::SENDER_NAMED`,
 /// and sends the name again to a receiver that answers one of them
-/// `ipc::stream_labels::NAME_UNKNOWN`, as a restarted logd does. Of two
+/// `ipc::stream_labels::NAME_UNKNOWN`, as a restarted logd does. A name
+/// the receiver refuses (`ipc::stream_labels::NAME_REFUSED`, a session
+/// sender's registration of a name a system sender holds) is not kept, and
+/// the one kept before stands, as the receiver's slot keeps its name. Of two
 /// threads that register at once, either name may be the one kept, as
 /// either may reach the receiver last.
 ///
@@ -1886,13 +1902,23 @@ pub unsafe fn register_name(cap: u64, ipc_buf: *mut u64, name: &[u8])
     {
         return;
     }
-    if cap == BADGEED_CAP.load(Ordering::Acquire)
+    // SAFETY: ipc_buf is non-null (checked above), so the caller's contract
+    // makes it this thread's registered IPC buffer page.
+    let reply = unsafe { bounded_call(cap, &name_message(name), ipc_buf) };
+    if cap == BADGEED_CAP.load(Ordering::Acquire) && keeps_name(reply)
     {
         let _ = REGISTERED_NAME.store(name);
     }
-    // SAFETY: ipc_buf is non-null (checked above), so the caller's contract
-    // makes it this thread's registered IPC buffer page.
-    let _ = unsafe { bounded_call(cap, &name_message(name), ipc_buf) };
+}
+
+/// Whether a registration answered `reply` (`None` for a failed call) is
+/// kept to be sent again: every answer but
+/// `ipc::stream_labels::NAME_REFUSED`, after which the receiver holds the
+/// name the sender had, so the name kept before stands. A failed call's name
+/// is kept, for the receiver that answers a later line `NAME_UNKNOWN`.
+fn keeps_name(reply: Option<(u64, u64)>) -> bool
+{
+    !matches!(reply, Some((NAME_REFUSED, _)))
 }
 
 /// Format `args` followed by a newline and emit it at `level` through
@@ -2517,6 +2543,7 @@ mod tests
                     .map(|label| (label, 0))
             },
             |_| panic!("no reply here is WINDOW_FULL"),
+            || (),
         );
         (labels, delivered == Outcome::Answered)
     }
@@ -2545,6 +2572,7 @@ mod tests
                 hints.push(hint);
                 waits.next().expect("a wait past those the test gives")
             },
+            || (),
         );
         (labels, hints, outcome)
     }
@@ -2632,6 +2660,7 @@ mod tests
             || None,
             |_| Some((WINDOW_FULL, 20)),
             |hint| may_wait(0, hint, left),
+            || (),
         );
         assert_eq!(outcome, Outcome::Dropped);
 
@@ -2699,6 +2728,41 @@ mod tests
             &[Some(NAME_UNKNOWN), Some(0), Some(NAME_UNKNOWN)],
         );
         assert_eq!(labels.len(), 3);
+    }
+
+    // Defect caught: a name the receiver refuses kept, so each later line is
+    // marked named, refused NAME_UNKNOWN, registered and refused again, and
+    // resent: three calls a line for good.
+    #[test]
+    fn a_refused_registration_forgets_the_name()
+    {
+        let named = stream_label(5, LEVEL_INFO) | SENDER_NAMED;
+        let msg = IpcMessage::builder(named).bytes(0, b"line\n").build();
+        let mut replies = [NAME_UNKNOWN, NAME_REFUSED, 0].into_iter();
+        let mut forgotten = false;
+        let outcome = deliver(
+            &msg,
+            || Some(name_message(b"vfsd")),
+            |_| replies.next().map(|label| (label, 0)),
+            |_| panic!("no reply here is WINDOW_FULL"),
+            || forgotten = true,
+        );
+        assert_eq!(outcome, Outcome::Answered);
+        assert!(forgotten);
+        // A registration answered, or a failed call, keeps the name.
+        assert!(keeps_name(Some((0, 0))));
+        assert!(keeps_name(None));
+        assert!(!keeps_name(Some((NAME_REFUSED, 0))));
+        let mut forgotten = false;
+        let mut replies = [NAME_UNKNOWN, 0, 0].into_iter();
+        let _ = deliver(
+            &msg,
+            || Some(name_message(b"vfsd")),
+            |_| replies.next().map(|label| (label, 0)),
+            |_| panic!("no reply here is WINDOW_FULL"),
+            || forgotten = true,
+        );
+        assert!(!forgotten);
     }
 
     // Defect caught: a process that keeps no name loops on a refusal, or
@@ -3036,6 +3100,7 @@ mod tests
                 Some((reply, 1))
             },
             |_| true,
+            || (),
         );
         assert_eq!(outcome, Outcome::Answered);
         assert_eq!(ages, vec![2_048, 4_096]);

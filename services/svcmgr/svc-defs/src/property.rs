@@ -616,14 +616,17 @@ mod tests
     }
 
     // Defect caught: a session minter seeded by a recipe other than
-    // sessiond's three and svctest's, so a service that is not the session
-    // supervisor holds a minting capability; vfsd's test minter seeded by any
-    // recipe but svctest's, so a default image's service could end or reset
-    // sessions beside sessiond's; or one of those recipes missing its minter.
+    // sessiond's three, so a service that is not the session supervisor
+    // holds a minting capability, or one svctest's resets would end
+    // sessiond's sessions through; a test minter seeded by any recipe but
+    // svctest's, so a default image's service could end or reset sessions
+    // beside sessiond's; or one of those recipes missing its minter.
     #[test]
     fn the_session_minters_are_seeded_only_by_sessiond_and_svctest()
     {
-        use ipc::published_names::{LOGD_SESSIONS, VFSD_SESSIONS, VFSD_SESSIONS_TEST};
+        use ipc::published_names::{
+            LOGD_SESSIONS, LOGD_SESSIONS_TEST, VFSD_SESSIONS, VFSD_SESSIONS_TEST,
+        };
         let recipes: Vec<(String, Vec<String>)> = shipped_recipes()
             .into_iter()
             .map(|(path, text)| {
@@ -656,9 +659,9 @@ mod tests
             [
                 "services/sessiond",
                 "tests/sessiond",
-                "tests/svctest",
                 "tests/usertest/sessiond"
             ]
         );
+        assert_eq!(seeding(LOGD_SESSIONS_TEST), ["tests/svctest"]);
     }
 }

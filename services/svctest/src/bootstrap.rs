@@ -104,9 +104,9 @@ pub struct Caps
     /// SEND of vfsd's session-minter kind on its service endpoint
     /// (`vfsd.sessions.test`), in slot 26.
     pub vfsd_sessions_test: u64,
-    /// SEND of logd's session-minter kind on the master log endpoint
-    /// (`logd.sessions`), in slot 27.
-    pub logd_sessions: u64,
+    /// SEND of logd's session-minter kind over identity 1 on the master log
+    /// endpoint (`logd.sessions.test`), in slot 27.
+    pub logd_sessions_test: u64,
     /// `DEBUG_AUTHORITY`-badged `SEND|GRANT` on procmgr, which the recipe's
     /// `debug_authority = yes` delivers in slot 28, after the seeds.
     pub debug_authority: u64,
@@ -176,7 +176,7 @@ fn request_round() -> Caps
             logd_control,
             block_class,
             vfsd_sessions_test,
-            logd_sessions,
+            logd_sessions_test,
             debug_authority,
             stop_authority,
             pmu_authority,
@@ -213,7 +213,7 @@ fn request_round() -> Caps
     caps.logd_control = logd_control;
     caps.block_class = block_class;
     caps.vfsd_sessions_test = vfsd_sessions_test;
-    caps.logd_sessions = logd_sessions;
+    caps.logd_sessions_test = logd_sessions_test;
     caps.debug_authority = debug_authority;
     caps.stop_authority = stop_authority;
     caps.pmu_authority = pmu_authority;

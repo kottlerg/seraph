@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/svctest/src/phases/logd_sessions.rs
+
+//! logd's session minter, through `logd.sessions.test`: a SEND of logd's
+//! session-minter kind over identity 1
+//! (`ipc::log_labels::SESSION_MINTER_TEST_BADGE`), which svctest's recipe
+//! seeds in place of sessiond's `logd.sessions`, so the phase's sessions and
+//! reset touch none of sessiond's (services/logd/docs/ipc-interface.md
+//! § Session minter).
+//!
+//! The session is opened as docs/capability-model.md § Per-session endpoint
+//! pattern describes: svctest makes the endpoint and keeps its original, hands
+//! logd a receive-only copy and a `SEND|GRANT` derived from the original, and
+//! a charge-only handle to a node of its own. It keeps a `SEND|GRANT` parent,
+//! from which it derives the badged senders of the session's processes and
+//! services.
+//!
+//! - `logd_sessions`: `RESET_SESSIONS` through the test minter replies
+//!   `SESSION_OK` with no cap, since the end-queue copy goes to sessiond's
+//!   minter only. `OPEN_SESSION` replies `SESSION_OK` and a session id, and
+//!   `SESSION_INVALID` for a request of two caps, a profile name longer than
+//!   its bound and a class code outside the two; on `logd.query`, a client
+//!   badge, the gate refuses it by kind. A process's badge on the
+//!   session endpoint registers a name and sends a line, and a service's badge
+//!   sends a line; `QUERY_SLOTS` shows both slots under one session
+//!   reference, the process's not a service and the service's one, and
+//!   svctest's own slot under none, the system's origin. `QUERY_ORIGIN` of
+//!   the reference reads the session's class, owner and profile, not ended.
+//!   A process's badge registering the name svctest registered on the master
+//!   endpoint is refused `NAME_REFUSED`. The endpoint's table refuses a
+//!   stream label on the `END_SESSION` badge and `END_SESSION` on a
+//!   process's badge, each with the gate's `WrongKind`. `END_SESSION` on the
+//!   `END_SESSION` badge replies `SESSION_OK`; a line sent after it is not
+//!   answered, since logd receives on the endpoint no more, and
+//!   `QUERY_ORIGIN` still reads the origin, ended, while the slot holds its
+//!   line. `RESET_SESSIONS` replies the count of the sessions it drops, one
+//!   for a second session opened after.
+
+use ipc::IpcMessage;
+use ipc::badge::{Badge, Kind, Rights};
+use ipc::gate::{Refusal, refusal_of};
+use ipc::log_labels::{
+    Class, END_BADGE, END_SESSION, MinterRequest, OPEN_SESSION, Open, OwnerId, ProfileName,
+    SESSION_INVALID, SESSION_OK, SESSION_SERVICE, SessionId, minter_message,
+};
+use ipc::log_query::{
+    OriginEntry, QUERY_OK, SLOT_LIVE, SlotEntry, origin_entry, origin_request, reply_more,
+    reply_status, slot_entry, slots_request,
+};
+use ipc::stream_labels::{
+    LEVEL_INFO, NAME_REFUSED, STREAM_BYTES, STREAM_REGISTER_NAME, length_bits, level_bits,
+};
+
+use super::fs_sessions::{charge_handle, sub_node};
+use crate::bootstrap::Caps;
+use crate::runner::Phase;
+
+pub fn phases() -> &'static [Phase]
+{
+    &[Phase {
+        name: "logd_sessions",
+        run: logd_sessions_phase,
+    }]
+}
+
+/// Bound on each call: logd answers each of these at once. A test wait bound,
+/// for a hang.
+const CALL_BOUND_MS: u32 = 5000;
+
+/// How long a line on an endpoint logd no longer receives on waits for an
+/// answer: a test wait bound, long against logd's answer to a session line.
+const UNSERVED_BOUND_MS: u32 = 200;
+
+/// The max of the node the session's services are charged to, in pages.
+const NODE_MAX: u64 = 4;
+
+/// The session's owner.
+const OWNER: OwnerId = OwnerId([0x5e; 16]);
+
+/// The session's profile name.
+const PROFILE: &[u8] = b"svctest-logd";
+
+/// The name the session's process registers.
+const SESSION_NAME: &[u8] = b"svctest-sess";
+
+/// The line the session's process and service send.
+const LINE: &[u8] = b"logd_sessions line\n";
+
+/// The name svctest registered on the master endpoint, which a session's
+/// sender may not claim.
+const SYSTEM_NAME: &[u8] = b"svctest";
+
+/// The identity of the process badge that registers a name and sends a line.
+const PROCESS_A: u64 = 0x5e55_0001;
+
+/// The identity of the service badge that sends a line.
+const SERVICE_B: u64 = 0x5e55_0002;
+
+/// The identity of the process badge that claims the system's name.
+const PROCESS_C: u64 = 0x5e55_0003;
+
+/// Send `msg` on `cap` and return the reply, within `bound_ms`; `Err` when
+/// no reply arrives.
+fn try_call(cap: u64, msg: &IpcMessage, bound_ms: u32) -> Result<IpcMessage, String>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, bound_ms) }.map_err(|e| format!("{e}"))
+}
+
+/// Send `msg` on `cap` and return the reply, bounded by [`CALL_BOUND_MS`].
+fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
+{
+    try_call(cap, msg, CALL_BOUND_MS)
+        .unwrap_or_else(|e| panic!("{what}: call not answered within {CALL_BOUND_MS} ms ({e})"))
+}
+
+/// Delete every cap `reply` carries.
+fn drop_caps(reply: &IpcMessage)
+{
+    for &held in reply.caps()
+    {
+        let _ = syscall::cap_delete(held);
+    }
+}
+
+/// A stream message of `id` carrying `bytes`, at the info level.
+fn stream(id: u64, bytes: &[u8]) -> IpcMessage
+{
+    let label = id | length_bits(bytes.len()) | level_bits(LEVEL_INFO);
+    IpcMessage::builder(label).bytes(0, bytes).build()
+}
+
+/// The raw badge of `kind` with no rights over `identity`.
+fn badge_of(kind: Kind, identity: u64) -> u64
+{
+    Badge::new(kind, Rights::NONE, identity)
+        .unwrap_or_else(|| panic!("logd_sessions: identity {identity:#x} is past the badge"))
+        .raw()
+}
+
+/// The caps of one `OPEN_SESSION` and the ones svctest keeps.
+struct Fresh
+{
+    /// The endpoint's original, with every right.
+    original: u64,
+    /// The `SEND|GRANT` parent the badged senders derive from.
+    parent: u64,
+    /// The node the session's services are charged to.
+    node: u64,
+    /// The receive side handed logd.
+    receive: u64,
+    /// The `SEND|GRANT` handed logd.
+    send: u64,
+    /// The charge-only handle handed logd.
+    charge: u64,
+}
+
+impl Fresh
+{
+    /// A new endpoint with the caps an `OPEN_SESSION` carries.
+    fn new(phase: &str) -> Self
+    {
+        let original = std::os::seraph::create_endpoint()
+            .unwrap_or_else(|| panic!("{phase}: endpoint creation failed"));
+        let receive = syscall::cap_derive(original, syscall::RIGHTS_EP_RECEIVE)
+            .unwrap_or_else(|e| panic!("{phase}: deriving the receive side failed ({e})"));
+        let parent = syscall::cap_derive(original, syscall::RIGHTS_EP_SEND_GRANT)
+            .unwrap_or_else(|e| panic!("{phase}: deriving the SEND parent failed ({e})"));
+        let send = syscall::cap_derive(original, syscall::RIGHTS_EP_SEND_GRANT)
+            .unwrap_or_else(|e| panic!("{phase}: deriving the SEND handed logd failed ({e})"));
+        let node = sub_node(
+            std::os::seraph::startup_info().memmgr_endpoint,
+            NODE_MAX,
+            phase,
+        );
+        let charge = charge_handle(node, phase);
+        Self {
+            original,
+            parent,
+            node,
+            receive,
+            send,
+            charge,
+        }
+    }
+
+    /// Delete every cap the phase made for the session. The ones a call moved
+    /// are stale handles, whose delete is refused harmlessly.
+    fn delete(&self)
+    {
+        for cap in [
+            self.receive,
+            self.send,
+            self.charge,
+            self.parent,
+            self.original,
+            self.node,
+        ]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+}
+
+/// The profile name `PROFILE`.
+fn profile(phase: &str) -> ProfileName
+{
+    ProfileName::new(PROFILE).unwrap_or_else(|| panic!("{phase}: no profile name"))
+}
+
+/// A valid `OPEN_SESSION` over `fresh`'s caps.
+fn open_request(fresh: &Fresh, phase: &str) -> IpcMessage
+{
+    minter_message(&MinterRequest::Open(Open {
+        receive: fresh.receive,
+        send: fresh.send,
+        charge: fresh.charge,
+        class: Class::Server,
+        owner: OWNER,
+        profile: profile(phase),
+    }))
+}
+
+/// An `OPEN_SESSION` over `fresh`'s caps built by hand: `head` is data word
+/// 0, `profile` the bytes from word 3.
+fn crafted_open(fresh: &Fresh, head: u64, profile: &[u8]) -> IpcMessage
+{
+    let [low, high] = OWNER.words();
+    let mut msg = IpcMessage::builder(OPEN_SESSION)
+        .word(0, head)
+        .words(1, &[low, high])
+        .bytes(3, profile)
+        .build();
+    msg.replace_caps(&[fresh.receive, fresh.send, fresh.charge]);
+    msg
+}
+
+/// Send `msg` on `minter` and assert the reply's label is `want`.
+fn minter_call(minter: u64, msg: &IpcMessage, want: u64, what: &str) -> IpcMessage
+{
+    let reply = call(minter, msg, what);
+    assert_eq!(
+        reply.label, want,
+        "{what}: logd replied {:#x}, not {want:#x}",
+        reply.label
+    );
+    reply
+}
+
+/// Open the session `fresh` makes through `minter`, asserting it opens.
+fn open(minter: u64, fresh: &Fresh, phase: &str) -> SessionId
+{
+    let reply = minter_call(
+        minter,
+        &open_request(fresh, phase),
+        SESSION_OK,
+        "OPEN_SESSION",
+    );
+    drop_caps(&reply);
+    SessionId::from_word(reply.word(0))
+        .unwrap_or_else(|| panic!("{phase}: the reply's id {:#x} is no id", reply.word(0)))
+}
+
+/// Every slot of logd's table, read through `query`, a `logd.query` cap,
+/// across every `QUERY_SLOTS` page.
+pub(crate) fn slots(query: u64, phase: &str) -> Vec<SlotEntry>
+{
+    let mut entries = Vec::new();
+    let mut after = None;
+    loop
+    {
+        let reply = super::procmgr::logd_query_call(query, &slots_request(after));
+        assert_eq!(
+            reply_status(reply.label),
+            QUERY_OK,
+            "{phase}: QUERY_SLOTS through logd.query refused, label={:#x}",
+            reply.label
+        );
+        let mut index = 0usize;
+        while let Some(entry) = slot_entry(&reply, index)
+        {
+            after = Some(entry.cursor());
+            entries.push(entry);
+            index = index.saturating_add(1);
+        }
+        if !reply_more(reply.label) || index == 0
+        {
+            return entries;
+        }
+    }
+}
+
+/// The slot of `badge` among `entries`.
+fn slot_of(entries: &[SlotEntry], badge: u64, shown: &str, phase: &str) -> SlotEntry
+{
+    entries
+        .iter()
+        .find(|entry| entry.badge == badge)
+        .copied()
+        .unwrap_or_else(|| panic!("{phase}: QUERY_SLOTS lists no slot for {shown}"))
+}
+
+/// Assert that `cap` replies `label` with the gate's `WrongKind` refusal.
+fn assert_wrong_kind(cap: u64, msg: &IpcMessage, shown: &str, phase: &str)
+{
+    let reply = call(cap, msg, phase);
+    assert_eq!(
+        refusal_of(&reply),
+        Some(Refusal::WrongKind),
+        "{phase}: {shown} replied {:#x} with data[0] {}, not the gate's WrongKind",
+        reply.label,
+        reply.word(0)
+    );
+}
+
+/// Assert that `msg` on `cap` replies `0`.
+fn assert_served(cap: u64, msg: &IpcMessage, shown: &str, phase: &str)
+{
+    let reply = call(cap, msg, phase);
+    assert_eq!(
+        reply.label, 0,
+        "{phase}: {shown} replied {:#x}",
+        reply.label
+    );
+}
+
+/// The senders the phase derives on the session's endpoint.
+struct Senders
+{
+    /// A process's badge, which registers a name and sends a line.
+    process: u64,
+    /// A service's badge, which sends a line.
+    service: u64,
+    /// A process's badge, which claims the system's name.
+    claimant: u64,
+    /// The `END_SESSION` badge, derived from the original.
+    ender: u64,
+}
+
+impl Senders
+{
+    /// Derive each sender from `fresh`'s parent, and the `END_SESSION` one
+    /// from its original.
+    fn derive(fresh: &Fresh, phase: &str) -> Self
+    {
+        let derive = |badge: u64, shown: &str| {
+            syscall::cap_derive_badge(fresh.parent, syscall::RIGHTS_EP_SEND, badge)
+                .unwrap_or_else(|e| panic!("{phase}: deriving the {shown} SEND failed ({e})"))
+        };
+        let ender = syscall::cap_derive_badge(fresh.original, syscall::RIGHTS_EP_SEND, END_BADGE)
+            .unwrap_or_else(|e| panic!("{phase}: deriving the END_SESSION SEND failed ({e})"));
+        Self {
+            process: derive(badge_of(Kind::CLIENT, PROCESS_A), "process"),
+            service: derive(badge_of(SESSION_SERVICE, SERVICE_B), "service"),
+            claimant: derive(badge_of(Kind::CLIENT, PROCESS_C), "claimant"),
+            ender,
+        }
+    }
+
+    /// Delete every sender.
+    fn delete(&self)
+    {
+        for cap in [self.process, self.service, self.claimant, self.ender]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+}
+
+/// See the module documentation.
+fn logd_sessions_phase(caps: &Caps)
+{
+    let phase = "logd_sessions";
+    let minter = caps.logd_sessions_test;
+    let query = caps.logd_query;
+    assert_ne!(minter, 0, "{phase}: no logd.sessions.test seed in slot 27");
+    assert_ne!(query, 0, "{phase}: no logd.query seed");
+
+    check_reset_carries_no_cap(minter, phase);
+    let fresh = Fresh::new(phase);
+    let id = open(minter, &fresh, phase);
+    check_open_refusals(minter, query, phase);
+    let senders = Senders::derive(&fresh, phase);
+    send_lines(&senders, phase);
+    let session = check_slots(query, phase);
+    let live = origin(query, session, "of the open session", phase);
+    assert_eq!(live.class, Class::Server, "{phase}: the origin's class");
+    assert_eq!(live.owner, OWNER, "{phase}: the origin's owner");
+    assert_eq!(
+        live.profile.as_bytes(),
+        PROFILE,
+        "{phase}: the origin's profile"
+    );
+    assert_eq!(live.id, id, "{phase}: the origin's session id");
+    assert!(
+        !live.ended,
+        "{phase}: the open session's origin reads ended"
+    );
+    check_refusals(&senders, phase);
+    check_end(query, &senders, session, id, phase);
+    check_reset_count(minter, phase);
+    senders.delete();
+    fresh.delete();
+    std::os::seraph::log!(
+        "{phase}: logd served a test session's lines with its origin and ended it"
+    );
+}
+
+/// `RESET_SESSIONS` through the test minter carries no cap.
+fn check_reset_carries_no_cap(minter: u64, phase: &str)
+{
+    let reply = minter_call(
+        minter,
+        &minter_message(&MinterRequest::Reset),
+        SESSION_OK,
+        "RESET_SESSIONS",
+    );
+    assert_eq!(
+        reply.caps().len(),
+        0,
+        "{phase}: RESET_SESSIONS through the test minter carried a cap"
+    );
+}
+
+/// The `OPEN_SESSION` requests logd refuses `SESSION_INVALID`, and its
+/// refusal by kind on `query`, a client badge.
+fn check_open_refusals(minter: u64, query: u64, phase: &str)
+{
+    let two = Fresh::new(phase);
+    let mut msg = open_request(&two, phase);
+    msg.replace_caps(&[two.receive, two.send]);
+    minter_call(minter, &msg, SESSION_INVALID, "OPEN_SESSION with two caps");
+    two.delete();
+    // A profile length past the bound, over words that hold the bound.
+    let long = Fresh::new(phase);
+    let head = Class::Server.code() | (65 << 8);
+    let msg = crafted_open(&long, head, &[b'a'; 64]);
+    minter_call(
+        minter,
+        &msg,
+        SESSION_INVALID,
+        "OPEN_SESSION with a profile of 65 bytes",
+    );
+    long.delete();
+    let odd = Fresh::new(phase);
+    let head = 7 | ((PROFILE.len() as u64) << 8);
+    let msg = crafted_open(&odd, head, PROFILE);
+    minter_call(
+        minter,
+        &msg,
+        SESSION_INVALID,
+        "OPEN_SESSION with class code 7",
+    );
+    odd.delete();
+    // A minter label on a client badge (`logd.query`) is refused by kind.
+    let client = Fresh::new(phase);
+    assert_wrong_kind(
+        query,
+        &open_request(&client, phase),
+        "OPEN_SESSION on logd.query",
+        phase,
+    );
+    client.delete();
+}
+
+/// A process and a service send on the session's endpoint.
+fn send_lines(senders: &Senders, phase: &str)
+{
+    assert_served(
+        senders.process,
+        &stream(STREAM_REGISTER_NAME, SESSION_NAME),
+        "STREAM_REGISTER_NAME on the process's badge",
+        phase,
+    );
+    assert_served(
+        senders.process,
+        &stream(STREAM_BYTES, LINE),
+        "STREAM_BYTES on the process's badge",
+        phase,
+    );
+    assert_served(
+        senders.service,
+        &stream(STREAM_BYTES, LINE),
+        "STREAM_BYTES on the service's badge",
+        phase,
+    );
+}
+
+/// The slots carry the session reference and the service flag, and
+/// svctest's own the system's origin. Returns the session reference.
+fn check_slots(query: u64, phase: &str) -> u32
+{
+    let entries = slots(query, phase);
+    let process = slot_of(
+        &entries,
+        badge_of(Kind::CLIENT, PROCESS_A),
+        "the process's badge",
+        phase,
+    );
+    // logd keys a slot by its badge's identity, the process badge procmgr
+    // posts at a death, so the service's slot is listed under the client
+    // badge of its identity.
+    let service = slot_of(
+        &entries,
+        badge_of(Kind::CLIENT, SERVICE_B),
+        "the service's badge",
+        phase,
+    );
+    assert_ne!(
+        process.session, 0,
+        "{phase}: the process's slot has no session reference"
+    );
+    assert!(
+        !process.service,
+        "{phase}: the process's slot is shown as a service"
+    );
+    assert_eq!(
+        service.session, process.session,
+        "{phase}: the service's slot is of another session"
+    );
+    assert!(
+        service.service,
+        "{phase}: the service's slot is not shown as a service"
+    );
+    let own = entries
+        .iter()
+        .find(|entry| entry.name() == SYSTEM_NAME && entry.state == SLOT_LIVE)
+        .unwrap_or_else(|| panic!("{phase}: QUERY_SLOTS lists no live slot named svctest"));
+    assert_eq!(
+        own.session, 0,
+        "{phase}: svctest's own slot has session reference {}, not the system's 0",
+        own.session
+    );
+    process.session
+}
+
+/// The origin `session` names, read through `query`.
+fn origin(query: u64, session: u32, what: &str, phase: &str) -> OriginEntry
+{
+    let reply = super::procmgr::logd_query_call(query, &origin_request(session));
+    assert_eq!(
+        reply_status(reply.label),
+        QUERY_OK,
+        "{phase}: QUERY_ORIGIN {what} replied {:#x}",
+        reply.label
+    );
+    origin_entry(&reply).unwrap_or_else(|| panic!("{phase}: QUERY_ORIGIN {what} replied no origin"))
+}
+
+/// A session's sender may not take a name a system sender registered.
+/// The endpoint's table refuses a label outside its badge's kind.
+fn check_refusals(senders: &Senders, phase: &str)
+{
+    let reply = call(
+        senders.claimant,
+        &stream(STREAM_REGISTER_NAME, SYSTEM_NAME),
+        phase,
+    );
+    assert_eq!(
+        reply.label, NAME_REFUSED,
+        "{phase}: a session sender's STREAM_REGISTER_NAME of svctest replied {:#x}",
+        reply.label
+    );
+    assert_wrong_kind(
+        senders.ender,
+        &stream(STREAM_BYTES, LINE),
+        "STREAM_BYTES on the END_SESSION badge",
+        phase,
+    );
+    assert_wrong_kind(
+        senders.process,
+        &IpcMessage::new(END_SESSION),
+        "END_SESSION on a process's badge",
+        phase,
+    );
+}
+
+/// `END_SESSION` ends the session; its origin stays while its line does.
+fn check_end(query: u64, senders: &Senders, session: u32, id: SessionId, phase: &str)
+{
+    minter_call(
+        senders.ender,
+        &IpcMessage::new(END_SESSION),
+        SESSION_OK,
+        "END_SESSION",
+    );
+    assert!(
+        try_call(
+            senders.process,
+            &stream(STREAM_BYTES, LINE),
+            UNSERVED_BOUND_MS
+        )
+        .is_err(),
+        "{phase}: logd still answers on the session's endpoint after END_SESSION"
+    );
+    let process = badge_of(Kind::CLIENT, PROCESS_A);
+    assert!(
+        slots(query, phase)
+            .iter()
+            .any(|entry| entry.badge == process),
+        "{phase}: the ended session's slot left the table with its endpoint"
+    );
+    let closed = origin(query, session, "of the ended session", phase);
+    assert!(
+        closed.ended,
+        "{phase}: the ended session's origin reads open"
+    );
+    assert_eq!(closed.id, id, "{phase}: the ended origin's session id");
+}
+
+/// `RESET_SESSIONS` drops the sessions that remain: one opened after the
+/// first one ended.
+fn check_reset_count(minter: u64, phase: &str)
+{
+    let second = Fresh::new(phase);
+    open(minter, &second, phase);
+    let reply = minter_call(
+        minter,
+        &minter_message(&MinterRequest::Reset),
+        SESSION_OK,
+        "RESET_SESSIONS",
+    );
+    assert_eq!(
+        reply.word(0),
+        1,
+        "{phase}: RESET_SESSIONS dropped {} sessions, not the 1 open",
+        reply.word(0)
+    );
+    second.delete();
+}

@@ -91,7 +91,8 @@ handle):
   [procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md#label-1-create_process)
   § CREATE_PROCESS).
 - **Namespace** — `system_root_cap`, `current_dir_cap`.
-- **Logging** — `log_send_cap` (deprecated; migrating to `service_registry_cap`).
+- **Logging** — `log_send_cap`, on the log endpoint whose origin the process's lines take: the
+  master one, or its session's.
 - **Main-thread layout** — `stack_top_vaddr`, `stack_pages`, `main_tls_vaddr`
   (TLS block base, zero when the process has no `PT_TLS`). The creator chooses
   these VAs per-process (via `process-layout`), so they are runtime fields, not
@@ -176,7 +177,7 @@ protocol on `creator_endpoint_cap`, not through `ProcessInfo`.
 | `memmgr_endpoint_cap` | Badged SEND cap on memmgr's service endpoint (if nonzero) |
 | `procmgr_endpoint_cap` | Badged SEND cap on procmgr's service endpoint (if nonzero) |
 | `service_registry_cap` | SEND cap on svcmgr's service-discovery endpoint (if nonzero) |
-| `log_send_cap` | Badged SEND cap on the system log endpoint (deprecated; if nonzero) |
+| `log_send_cap` | Badged SEND cap on the master log endpoint, or on its session's log endpoint for a process of a session (if nonzero) |
 | `pager_endpoint_cap` | `Endpoint` cap on the demand-paging pager (if nonzero) |
 
 ---

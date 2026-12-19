@@ -24,7 +24,7 @@ under its sender's name, the first after the restart included
 
 ## Role
 
-* **Receiver of the master log endpoint.** Every userspace process
+* **Receiver of the master log endpoint.** Every userspace process outside a session
   holds a pre-installed badged SEND cap on the same kernel endpoint
   (seeded into `ProcessInfo.log_send_cap` by procmgr at spawn time;
   see [docs/process-lifecycle.md](../../docs/process-lifecycle.md) and
@@ -36,6 +36,16 @@ under its sender's name, the first after the restart included
   [`docs/handover-protocol.md`](docs/handover-protocol.md)). logd
   receives on it from one owner thread, spawned before the handover pull and receiving after it
   (see [`docs/ipc-interface.md`](docs/ipc-interface.md) § Owner thread).
+
+* **Session endpoints and origin.** sessiond opens a log endpoint for each session on logd's
+  session minter, `logd.sessions`, and every process of the session holds its log SEND on that
+  endpoint. logd serves the sessions' endpoints on one session thread, which hands each message to
+  the owner thread, and gives each line the origin of the endpoint it arrived on: the system's, or
+  the session's class, owner and profile, which the console label shows as `[profile:name]` and
+  `QUERY_ORIGIN` reads. A session's sender may not register a name a system sender registered.
+  sessiond keeps the endpoints, so they are served again by a logd that follows one that ended (see
+  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Session minter and § Session endpoints, and
+  [`docs/sinks.md`](docs/sinks.md) § Session origin).
 
 * **Driver-mediated serial writer.** logd emits received log lines and its own diagnostics through
   the userspace serial driver (`services/drivers/serial/`), resolved via devmgr's `QUERY_DEVICE` on
@@ -134,9 +144,8 @@ under its sender's name, the first after the restart included
   `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY` (`QUERY_SLOTS` and `QUERY_HISTORY` on either),
   which svcmgr mints from its master-log source and publishes seed-only as `logd.query` and
   `logd.follow`. `SINK_LIST` and `SINK_SET` read and set the sinks' settings, and are served only
-  on a SEND badged `LOG_CONTROL_AUTHORITY`, published seed-only as `logd.control`. svcmgr also mints
-  a session-minter badge, a kind of its own that logd serves no label on, and publishes it seed-only
-  as `logd.sessions` (labels on it are design intent; not yet implemented). The owner thread answers
+  on a SEND badged `LOG_CONTROL_AUTHORITY`, published seed-only as `logd.control`. `QUERY_ORIGIN`
+  reads a session's origin, on either of the query badges. The owner thread answers
   them from the state it holds and calls no other service to do so (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Queries, § Subscriptions and § Sink control).
 * **Flush barrier.** `LOG_FLUSH` answers whether the sink that holds the log (serial) has written

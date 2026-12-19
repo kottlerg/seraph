@@ -347,7 +347,9 @@ pub struct SvcmgrCaps
     /// client badges carrying `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`,
     /// `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY` minted from it as
     /// `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and the
-    /// session minter (`log_labels::SESSION_MINTER_BADGE`) as `logd.sessions`. Holding it
+    /// session minters (`log_labels::SESSION_MINTER_BADGE`,
+    /// `SESSION_MINTER_TEST_BADGE`) as `logd.sessions` and
+    /// `logd.sessions.test`. Holding it
     /// keeps the log endpoint object alive across a logd crash. Zero if
     /// absent.
     pub master_log_source: u64,

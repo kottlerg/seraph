@@ -34,7 +34,7 @@ use death_set::DeathSet;
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::bootstrap;
 use ipc::gate::gate;
-use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
+use ipc::procmgr_labels::{LogSource, OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
 use ipc::serve::Reply;
 use ipc::{IpcMessage, bootstrap_errors, memmgr_errors, memmgr_labels, sessiond_labels as sl};
 use sessiond_config::launch::LeaderCreate;
@@ -316,7 +316,10 @@ impl Reader
             .and_then(|()| syscall::cap_derive(send, syscall::RIGHTS_EP_SEND).map_err(|_| 0))
             .and_then(|copy| {
                 calls::configure_creator(handle, copy, process_abi::CREATOR_ROUNDS_NAMED)
-            });
+            })
+            // The reader's lines carry the system's origin: it reads the
+            // machine's statement for sessiond, not for a session.
+            .and_then(|()| calls::state_log_source(creator, handle, LogSource::System));
         let outcome = configured.map_err(Refusal::Unmade).and_then(|()| {
             *self.running() = Running { handle, node };
             calls::start(handle).map_err(Refusal::Unmade)?;

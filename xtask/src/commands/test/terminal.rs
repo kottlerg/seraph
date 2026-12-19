@@ -18,8 +18,9 @@
 //! 3. **App round** — on the serial receive path, one line at a time, the
 //!    shell launches `hello`, a base app's command, through the session's
 //!    view service, refuses `absent`, which `/commands` does not hold, and
-//!    lists the commands with their apps' identities (`commands`); each line's
-//!    output is asserted before the next is written.
+//!    lists the commands with their apps' identities (`commands`); each line is
+//!    written once the one before has shown its output and the shell's prompt
+//!    has come after it, so it reaches the shell and not the command.
 //! 4. **Input restart round** — the host kills the virtio-input driver
 //!    through the GDB stub (`debug_stub::kill_held`), devmgr restarts it at the
 //!    class's next ordinal, and the terminal must log that it holds the new
@@ -51,7 +52,7 @@
 //! and `mkdisk` suffice; the CI cell re-stages to drop other harness recipes
 //! before this boot.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc;
@@ -270,22 +271,8 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
 
     // Read serial on a worker thread so the main thread can enforce the overall
     // timeout via recv_timeout (std pipes have no read deadline).
-    let (tx, rx) = mpsc::channel::<String>();
-    let reader = thread::spawn(move || {
-        let buf = BufReader::new(stdout);
-        for line in buf.lines()
-        {
-            let Ok(l) = line
-            else
-            {
-                break;
-            };
-            if tx.send(l).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let (tx, rx) = mpsc::channel::<Serial>();
+    let reader = thread::spawn(move || read_serial(stdout, &tx));
 
     let mut test = Test {
         arch: args.arch,
@@ -296,6 +283,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         transcript: String::new(),
         log: String::new(),
         early_prompt: false,
+        turn_shown: false,
         stub: None,
     };
     let driven = test
@@ -344,6 +332,9 @@ struct Test<'a>
     early_prompt: bool,
     /// The connection to the GDB stub, once it has attached.
     stub: Option<Stub>,
+    /// Whether the current app round's turn has shown its output; its
+    /// next prompt then ends the turn.
+    turn_shown: bool,
 }
 
 impl Test<'_>
@@ -380,17 +371,22 @@ impl Test<'_>
 
     /// Take serial lines from `rx` until the rounds pass, the stream ends, or
     /// [`TIMEOUT`] passes. An error is a failed injection or stub request.
-    fn drive(&mut self, rx: &mpsc::Receiver<String>) -> Result<()>
+    fn drive(&mut self, rx: &mpsc::Receiver<Serial>) -> Result<()>
     {
         let start = Instant::now();
         let attached = format!("{}{INPUT_DRIVER}", debug_stub::ATTACHED_MARKER);
         while self.round != Round::Passed
         {
             let remaining = TIMEOUT.saturating_sub(start.elapsed());
-            let Ok(line) = rx.recv_timeout(remaining)
-            else
+            let line = match rx.recv_timeout(remaining)
             {
-                return Ok(());
+                Ok(Serial::Line(line)) => line,
+                Ok(Serial::Prompt) =>
+                {
+                    self.prompted()?;
+                    continue;
+                }
+                Err(_) => return Ok(()),
             };
             println!("{line}");
             if self.stub.is_none() && line.contains(&attached)
@@ -451,23 +447,7 @@ impl Test<'_>
                     .get(turn)
                     .is_some_and(|&(_, want)| self.transcript.contains(want)) =>
             {
-                if turn.saturating_add(1) < APP_TURNS.len()
-                {
-                    self.app_turn(turn.saturating_add(1))?;
-                    return Ok(());
-                }
-                let stub = self
-                    .stub
-                    .as_mut()
-                    .context("the GDB stub never attached to the input driver")?;
-                // The stub attaches again, holding the driver, for the kill.
-                stub.request(b"qSupported")?;
-                let (pc, _) = debug_stub::kill_held(stub, self.arch, INPUT_DRIVER)?;
-                step(&format!(
-                    "terminal interactive test: moved the input driver's main thread \
-                     from {pc:#x} to 0"
-                ));
-                self.next(Round::Killed);
+                self.turn_shown = true;
             }
             Round::Killed if line.contains(INPUT_REPLACED) =>
             {
@@ -494,6 +474,39 @@ impl Test<'_>
         Ok(())
     }
 
+    /// Act on the shell's prompt, which ends no line: in the app round, a
+    /// prompt after the turn's output means the shell has reaped the command
+    /// and reads its own input again, so the next line reaches the shell and
+    /// not the command; after the last turn, kill the input driver.
+    fn prompted(&mut self) -> Result<()>
+    {
+        let Round::Apps(turn) = self.round
+        else
+        {
+            return Ok(());
+        };
+        if !self.turn_shown
+        {
+            return Ok(());
+        }
+        if turn.saturating_add(1) < APP_TURNS.len()
+        {
+            return self.app_turn(turn.saturating_add(1));
+        }
+        let stub = self
+            .stub
+            .as_mut()
+            .context("the GDB stub never attached to the input driver")?;
+        // The stub attaches again, holding the driver, for the kill.
+        stub.request(b"qSupported")?;
+        let (pc, _) = debug_stub::kill_held(stub, self.arch, INPUT_DRIVER)?;
+        step(&format!(
+            "terminal interactive test: moved the input driver's main thread from {pc:#x} to 0"
+        ));
+        self.next(Round::Killed);
+        Ok(())
+    }
+
     /// Start the app round's turn `turn` of [`APP_TURNS`] on a cleared
     /// transcript: write its line to the guest UART.
     fn app_turn(&mut self, turn: usize) -> Result<()>
@@ -502,6 +515,7 @@ impl Test<'_>
             .get(turn)
             .context("the app round has no such turn")?;
         self.next(Round::Apps(turn));
+        self.turn_shown = false;
         self.qemu_stdin
             .write_all(input)
             .and_then(|()| self.qemu_stdin.flush())
@@ -525,6 +539,59 @@ impl Test<'_>
     }
 }
 
+/// What the serial reader hands the test.
+enum Serial
+{
+    /// A whole line, its line end removed.
+    Line(String),
+    /// The shell's prompt, which ends no line, ending the unfinished one.
+    Prompt,
+}
+
+/// Read QEMU's serial `stdout` into `tx`: each whole line, and
+/// [`Serial::Prompt`] once for an unfinished line that ends in the shell's
+/// [`PROMPT`], since the prompt ends no line and a line reader would hold it
+/// until the next output. Ends with the stream or the receiver.
+fn read_serial(mut stdout: impl Read, tx: &mpsc::Sender<Serial>)
+{
+    let mut pending: Vec<u8> = Vec::new();
+    let mut prompted = false;
+    let mut chunk = [0u8; 4096];
+    loop
+    {
+        let read = match stdout.read(&mut chunk)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        pending.extend_from_slice(chunk.get(..read).unwrap_or_default());
+        while let Some(end) = pending.iter().position(|&byte| byte == b'\n')
+        {
+            let mut line: Vec<u8> = pending.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\r')
+            {
+                line.pop();
+            }
+            prompted = false;
+            if tx
+                .send(Serial::Line(String::from_utf8_lossy(&line).into_owned()))
+                .is_err()
+            {
+                return;
+            }
+        }
+        if !prompted && pending.ends_with(PROMPT.as_bytes())
+        {
+            prompted = true;
+            if tx.send(Serial::Prompt).is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
 /// Whether `needle`'s characters appear in `haystack` in order, not
 /// necessarily contiguously — tolerates logd output interleaving with the
 /// terminal's per-keypress single-byte echoes on the shared serial stream.
@@ -543,4 +610,66 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests
+{
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    use super::{Serial, read_serial};
+
+    /// A reader that hands out one chunk per read, as a pipe does.
+    struct Chunks(VecDeque<&'static [u8]>);
+
+    impl Read for Chunks
+    {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>
+        {
+            let Some(chunk) = self.0.pop_front()
+            else
+            {
+                return Ok(0);
+            };
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    /// What `read_serial` hands over for `chunks`, a prompt as `<prompt>`.
+    fn events(chunks: &[&'static [u8]]) -> Vec<String>
+    {
+        let (tx, rx) = mpsc::channel();
+        read_serial(Chunks(chunks.iter().copied().collect()), &tx);
+        drop(tx);
+        rx.iter()
+            .map(|event| match event
+            {
+                Serial::Line(line) => line,
+                Serial::Prompt => "<prompt>".to_owned(),
+            })
+            .collect()
+    }
+
+    // Defect caught: the app round writing its next line on the command's
+    // output alone, before the shell's prompt shows it has reaped the
+    // command, so the line goes to the command's stdin; a reader of whole
+    // lines never sees the prompt, which ends no line, until later output.
+    #[test]
+    fn the_reader_hands_the_prompt_that_ends_no_line()
+    {
+        assert_eq!(
+            events(&[b"boot\r\nhello from seraph userspace\n$ "]),
+            ["boot", "hello from seraph userspace", "<prompt>"]
+        );
+        // The prompt is handed once, and its line again when it ends.
+        assert_eq!(
+            events(&[b"$ ", b"ab", b"sent\n", b"$ "]),
+            ["<prompt>", "$ absent", "<prompt>"]
+        );
+        // Output that ends in the prompt's text inside a line is no prompt.
+        assert_eq!(events(&[b"cost: $ 5\n"]), ["cost: $ 5"]);
+    }
 }

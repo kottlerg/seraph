@@ -689,7 +689,8 @@ sources and a restart of the input driver in one boot (command reference:
 3. **App round** — on the serial line, one line at a time: `hello`, which the shell launches as
    the command of the base app `seraph.hello` through the session's view service; `absent`,
    which `/commands` does not hold; and `commands`, whose listing names `hello`'s app under the
-   system root. Each line's output is asserted before the next is written.
+   system root. Each line is written once the one before has shown its output and the shell's
+   prompt has come after it, so the line reaches the shell and not the command it launched.
 4. **Input restart round** — the host kills the virtio-input driver through the
    GDB stub, which the test stages on that driver and attaches over the debug
    port; devmgr restarts it at the class's next ordinal

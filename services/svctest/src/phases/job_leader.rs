@@ -147,10 +147,11 @@ impl JobLeader
     }
 }
 
-/// The host: a job's first process the leader launched, the identity app's
-/// entry running the `host` operation of program-modes' `app` mode, which
-/// relays svctest's requests as a member of its job and launches each child
-/// a create of it makes into the job, a process of its own.
+/// The host: a job's first process the leader launched, an entry of the
+/// fixtures set (the identity app's, unless [`Host::start_as`] names
+/// another) running the `host` operation of program-modes' `app` mode,
+/// which relays svctest's requests as a member of its job and launches each
+/// child a create of it makes into the job, a process of its own.
 pub(super) struct Host
 {
     reply: Reply,
@@ -165,14 +166,20 @@ impl Host
     /// passes (`phase`, for the messages).
     pub(super) fn start(leader: &JobLeader, phase: &str) -> Self
     {
+        Self::start_as(leader, IDENTITY_APP, IDENTITY_ENTRY, phase)
+    }
+
+    /// [`Host::start`], the host the entry `entry` of the fixtures set's
+    /// app `identifier`, whose executable is program-modes.
+    pub(super) fn start_as(leader: &JobLeader, identifier: &str, entry: &str, phase: &str) -> Self
+    {
         let data = fixtures_set();
         let set = Set::parse(data.bytes())
             .unwrap_or_else(|_| panic!("{phase}: the fixtures set does not parse"));
         let launch = Launch {
-            app: row(&set, IDENTITY_APP)
-                .unwrap_or_else(|| panic!("{phase}: no row of {IDENTITY_APP}")),
-            identifier: IDENTITY_APP,
-            entry: IDENTITY_ENTRY,
+            app: row(&set, identifier).unwrap_or_else(|| panic!("{phase}: no row of {identifier}")),
+            identifier,
+            entry,
         };
         let creator = Creator::granting();
         let reply = create_app_at(

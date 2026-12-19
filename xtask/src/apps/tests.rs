@@ -59,6 +59,7 @@ fn app(mut files: Vec<FileSpec>) -> AppSpec
             callers: Callers::Any,
             hidden: false,
             interpreter: false,
+            runs_unsealed: false,
             interpreted: None,
         }],
         files,

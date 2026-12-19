@@ -260,6 +260,9 @@ services/svctest/
         │                      #   returned as stored, an unlisted name refused, each refusal
         │                      #   fixture refused as its defect says, and more seals than
         │                      #   the seal cache holds each read twice
+        ├── app_agents.rs      # procmgr_app_create's agents: CREATE_UNSEALED through a
+        │                      #   host of the agents app in the unsealed job-leader
+        │                      #   session, the agent's identity and path, its refusals
         ├── app_create.rs      # procmgr's create from an app's entry and the identity it
         │                      #   records: identity, interpreted, own-program and hidden
         │                      #   entries, creates from a view's trees with the seal
@@ -1264,7 +1267,7 @@ The procmgr app phases, `procmgr_app_read` (`READ_APP_FILE`) and `procmgr_app_cr
 `/system/tests/apps` (`svctest_fixtures::apps`; [xtask/README.md](../../xtask/README.md) § Apps
 and sets), each named by its row in the set, whose program is `program-modes` in its `app` mode
 ([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md) § app): the
-identity, interpreter, script, hidden, second and prefixed apps, and the refusal fixtures
+identity, interpreter, script, hidden, second, agents and prefixed apps, and the refusal fixtures
 (`svctest_fixtures::apps::APP_FIXTURES`). Each phase creates or reads every refusal fixture and
 checks procmgr's answer: `test.seraph.refuse.below-floor`, a seal below the system floor, loads and
 reports its identity; `test.seraph.refuse.changed`, `.missing` and `.length`, a changed, missing
@@ -1320,6 +1323,16 @@ after it. `procmgr_app_create` then checks that a start before the commit is ref
 launched already and of a started child `NOT_ADMITTED`. Last, a child run with `granted
 viewd.job` finds its job badge in its own granted table, which svctest never held, has the view
 service answer it, and reads its app's manifest through its bundle.
+The `job-leader` profile sets `unsealed = yes`, so sessiond marks the session's tree unsealed
+(`TREE_UNSEALED`). `procmgr_app_create` starts a second host from the agents app, whose entry
+carries `runs-unsealed`, and relays through it a `CREATE_UNSEALED` of the `program-modes` file,
+which no seal lists (§ Label 61 of procmgr's IPC interface; `src/phases/app_agents.rs`): procmgr
+answers the agent's identity on its launcher as the agents app's, flagged `IDENTITY_AGENT`, the host
+launches it, and the agent, running `identity ... agent`, finds that identity and the path its
+creator walked in its `ProcessInfo`. The create is refused `UNAUTHORIZED` from svctest, from the
+identity app's host, whose entry does not carry the attribute, and from the leader, a job root whose
+entry carries it; on the agent's launcher handle by the request gate; and for a size of no bytes or
+past `READ_VERIFIED_IMAGE_MAX`, `INVALID_ARGUMENT`.
 `procmgr_interrupt` (`INTERRUPT`, `TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the
 `spin` and `job` operations of the same mode through a `job-leader` session's host, with
 `procmgr_app_create`'s launcher and job-control handles, and checks each default on a process with

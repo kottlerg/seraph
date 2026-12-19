@@ -108,13 +108,15 @@ pub const SCRIPT_APP: &str = "test.seraph.script";
 pub const SCRIPT_ENTRY: &str = "script";
 
 /// The app with a hidden entry: [`SHOWN_ENTRY`], and [`HIDDEN_ENTRY`],
-/// hidden.
+/// hidden, which also carries `runs-unsealed`.
 pub const HIDDEN_APP: &str = "test.seraph.hidden";
 
 /// The unhidden entry of [`HIDDEN_APP`].
 pub const SHOWN_ENTRY: &str = "shown";
 
-/// The hidden entry of [`HIDDEN_APP`].
+/// The hidden entry of [`HIDDEN_APP`]: the leader of the services layer's
+/// `job-leader` profile, a job root, whose `runs-unsealed` procmgr's
+/// `CREATE_UNSEALED` therefore refuses, as it refuses every leader.
 pub const HIDDEN_ENTRY: &str = "secret";
 
 /// The seal path of [`HIDDEN_ENTRY`]'s executable.
@@ -157,6 +159,17 @@ pub const SECOND_EXEC: &str = "bin/main";
 
 /// The second program-role file of [`SECOND_APP`].
 pub const SECOND_PROGRAM: &str = "bin/helper";
+
+/// The app whose one entry, [`AGENT_ENTRY`], carries `runs-unsealed`: a
+/// process of it in a session whose profile sets `unsealed = yes`, below
+/// the session's leader, creates agents through procmgr's `CREATE_UNSEALED`.
+pub const AGENT_APP: &str = "test.seraph.agents";
+
+/// The entry of [`AGENT_APP`].
+pub const AGENT_ENTRY: &str = "unsealed";
+
+/// The seal path of [`AGENT_ENTRY`]'s executable.
+pub const AGENT_EXEC: &str = "bin/unsealed";
 
 /// The app whose one entry, [`CRASHME_ENTRY`], shown, runs the `crashme`
 /// fixture, which a session leader launches as a job by its path

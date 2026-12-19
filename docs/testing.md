@@ -3530,8 +3530,8 @@ fatfs-parse and ipc, and run 50425469333 for objsig's two layout proofs of versi
 app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s
 in four of 311 to 365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in three of
 281 to 325 s, fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 6495 s in eighteen of 312 to
-400 s, objsig's 2279 s in seven of 307 to 359 s, and sessiond-config's 2725 s in eight of 303 to
-371 s. Each job adds about 1.5 minutes of setup and build. The whole set runs as 69 jobs side by
+400 s, objsig's 2279 s in six of 361 to 409 s, and sessiond-config's 2725 s in eight of 303 to
+371 s. Each job adds about 1.5 minutes of setup and build. The whole set runs as 68 jobs side by
 side. In the matrix's measured run
 `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
 as runners came free beside the rest of the run, which ended a minute later.

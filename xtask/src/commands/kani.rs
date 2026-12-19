@@ -98,7 +98,7 @@ const SHARDS: &[(&str, usize)] = &[
     ("elf", 3),
     ("fatfs-parse", 3),
     ("ipc", 18),
-    ("objsig", 7),
+    ("objsig", 6),
     ("sessiond-config", 8),
 ];
 

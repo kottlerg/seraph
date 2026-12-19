@@ -856,8 +856,8 @@ fixture set does not declare `memhog`. It waits for the pressure level to read `
 which fills memory until the level reads `CRITICAL`. With oomd's `OOMD_STOP=yes`, it waits for the
 level to fall to `NORMAL` and checks that oomd logged exactly one `stopped memhog: ` line after at
 least its grace critical, and no advice line. The phase also opens, through `caps[15]`, an operator
-session whose leader runs `/system/tests/fixtures/programs/crashme oom-hold 512`, a job larger than
-`stopsrc`'s; oomd must log one `stopped /system/tests/fixtures/programs/crashme: ` line before its
+session whose leader runs `/apps/test.seraph.crashme/bin/crashme oom-hold 512`, a job larger than
+`stopsrc`'s; oomd must log one `stopped /apps/test.seraph.crashme/bin/crashme: ` line before its
 stop of `stopsrc`'s job, then stop the session, whose relay gives the leader's end, and then memhog.
 When the set declares `stopsrc`, the phase first sends the fixture `EXIT`, waits for its restarted
 instance's new nonce, so the source oomd finds started after oomd, and has it start a job of 64
@@ -910,23 +910,25 @@ cap of the wrong type or rights replies `INVALID_ARGUMENT`: a POST cap as `REGIS
 queue, a RECV cap as `OPEN_SESSION`'s relay, and a notification as `SESSION_STDIO`'s memory cap,
 which also ends the session, whose relay is then posted. A session runs the
 [`leader`](../fixtures/leader/README.md) fixture (`echo`), lists with `RANK_SESSION` (2^32) under
-its key and its job (`/system/tests/fixtures/programs/crashme oom-hold 16`) with `RANK_JOB` (0)
-under `/system/tests/fixtures/programs/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job
+its key and its job (`/apps/test.seraph.crashme/bin/crashme oom-hold 16`) with `RANK_JOB` (0)
+under `/apps/test.seraph.crashme/bin/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job
 leaves the leader answering. The leader's exit gives status 0 on the relay and its key
 `NO_CANDIDATE` once sessiond no longer lists it; a second session stopped whole gives `EXIT_KILLED`
 ([sessiond](../sessiond/README.md)). The phase shows the stop endpoint answering `LIST_CANDIDATES`
 while a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_NONCE` is held (the services-layer recipe
 gives sessiond `argv[2]` `hold`, under which such a registration waits until svctest posts the end
 queue it carries), and 20 sessions (`MANY_SESSIONS`, more than the 16 a fixed table held) run at
-once, each ending on its leader's exit. A leader's `caps` finds by name the Notification and the
-`EventQueue` the services-layer sessiond serves every leader in its named rounds
-(`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), its session's vfsd root (`VFSD_ROOT_NAME`) and its
-view service's resolver (`viewd_labels::RESOLVER_NAME`) endpoints, and reports its creator endpoint
+once, each ending on its leader's exit. A leader's `caps` finds by name, in its granted table, the
+Notification and the
+`EventQueue` the services-layer sessiond gives every leader (`HOLD_NOTIFICATION_NAME`,
+`HOLD_QUEUE_NAME`) and its
+view service's resolver (`viewd_labels::RESOLVER_NAME`) endpoint, and reports its creator endpoint
 gone. A copy of a session's vfsd root that sessiond's `HOLD_ROOTS` gives serves vfsd's root
 directory, and `system` resolves on it; the copy of its owner root it gives beside it serves a
 directory on which `system` does not resolve. The copy of the session's view root it gives third
-lists `apps`, `commands`, `files`, `settings`, `system`, `programs`, `temp`, `runtime`,
-`volumes` and `scratch`, the operator profile's view; `files` on it is the owner's directory, and
+lists `apps`, `commands`, `files`, `settings`, `containers`, `groups`, `temp`, `runtime`,
+`volumes`, `scratch` and `self`, the operator profile's view with its leader app's storage; `files`
+on it is the owner's directory, and
 `data`, which the session does not hold, is not found; a namespace request on the copy of the
 resolver it gives
 fourth, and `RESOLVE_COMMAND` on the view's root, are each refused `REQUEST_REFUSED` with
@@ -943,9 +945,9 @@ otherwise; its `/commands` lists `test.seraph.identity:identity` and
 `/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of `/settings/test.seraph.identity`
 asking `WRITE` alone, is answered. A session of the `app-leader` profile is led by the hidden entry
 `leader` of the fixtures set's app `test.seraph.leader`, whose executable is the `leader`
-fixture's: its `ls /` lists `system` and no `programs`, its `look` of that directory answers
+fixture's: its `ls /` lists neither `system` nor `programs`, its `look` of that directory answers
 `NotFound`, and its `caps` finds sessiond's two test capabilities and the resolver in its granted
-table, no vfsd root, and no creator endpoint; its `bundle share/changed 1` reads block 0 of the
+table, and no creator endpoint; its `bundle share/changed 1` reads block 0 of the
 leader app's file whose block 1 the app's store changes and is refused block 1 `IO_ERROR`, since its
 bundle is the view's `/apps/test.seraph.leader`, whose blocks the view service checks against the
 seal; its entry declares `storage` and `settings`, so its `ls /self` lists `bundle cache settings
@@ -955,16 +957,13 @@ the container; the session's resolver, which `HOLD_ROOTS`
 gives, answers `RESOLVE_APP` of that entry `SUCCESS` with one cap, and of an identifier or an entry
 no set names `NOT_FOUND`. A session of the `jobs-max` profile, whose jobs node holds 16
 MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies, and its leader still
-echoes and its view still serves. A leader of an interface registered under
-`sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes while another session runs and
-ends beside it, and its relay gives `EXIT_KILLED` no sooner than `LEADER_ROUND_DEADLINE_MS` after
-its open, its key `NO_CANDIDATE` after. Two sessions of `echo-client`, whose profile uses the
+echoes and its view still serves. Two sessions of `echo-client`, whose profile uses the
 endpoint `echo` that the boot server `echo-server` declares and image policy admits it to, each call
 it and are answered with a badge of the client kind, right 0 alone and an identity of each its own;
 an operator session holds no SEND on it and no receive side; a copy of a client's SEND that it gave
 the server is alive while the client runs and dead once its session has ended; and a stop of
 `echo-server`, which has no restart, closes the endpoint: the other client's SEND is gone, a client
-opened before and started after holds its vfsd root and no SEND, and a client opened after holds
+opened before and started after holds no SEND, and a client opened after holds
 none ([sessiond](../sessiond/README.md) § Server endpoints; `src/phases/session_endpoints.rs`). An
 operator session's leader writes a file in `/temp`, in `/scratch` and in `/runtime` through its
 `write`, reads each back, and each tree lists its own file alone; the `/temp` file removed reads as
@@ -1110,7 +1109,8 @@ exits 0 only when refused `PermissionDenied`), `pipefault` (pipes), `stackoverfl
 `relrofault` (process faults and console whole lines), `capexhaust` (recv guard and console whole
 lines), `demandpaged` and `faultstorm` (pager), `threadchurn`,
 `threadstack`, `deadline` and `pipestress` (their own phases), `fsbench` (FS IPC), and `crashme`
-(`oom-hold <pages>`, run by its path through a session's leader by the `sessiond_operator` and
+(`oom-hold <pages>`, run by its job path `/apps/test.seraph.crashme/bin/crashme` through a session's
+leader by the `sessiond_operator` and
 `oom_policy` phases: it touches that many heap pages, prints `holding <pages>` and waits to be
 destroyed; `declare`, run so by the `sessiond_operator` phase: it sends `DECLARE_NO_DEBUG` and
 `DECLARE_NO_CORE` and prints procmgr's two answers; and the crash endpoint: svctest, its recipe
@@ -1283,7 +1283,9 @@ boot store holding the fixtures set's root.
 `procmgr_app_create` also checks procmgr's session creator (§ Session creator of
 [procmgr's IPC interface](../procmgr/docs/ipc-interface.md)): `CREATE_FROM_APP` with the
 session-creator flag, and `CREATE_FROM_FILE` and `CREATE_PROCESS` with it from svctest, a badged
-creator, are refused `INVALID_ARGUMENT`; the leader of a `job-leader` session, the hidden
+creator, are refused `INVALID_ARGUMENT`; a `CREATE_PROCESS` of the `spawn-target` program from a
+memory grant, sent through the relay of a `job-leader` session, is refused `SIGNATURE_REFUSED` and
+makes no child (`phases/job_leader.rs`); the leader of a `job-leader` session, the hidden
 app's hidden entry, which procmgr refuses from svctest and sessiond starts on its session creator,
 reports that identity.
 A process an app's entry made starts only once its view is committed (§ Label 50 of procmgr's IPC

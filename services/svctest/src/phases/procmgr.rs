@@ -2905,7 +2905,7 @@ const VERIFIED_MODULE_EXIT_POLLS: u32 = 100_000;
 
 /// Map `grant` (`pages` pages) writable, run `edit` over its first `len`
 /// bytes, and unmap it.
-fn edit_grant(grant: u64, pages: u64, len: usize, edit: &dyn Fn(&mut [u8]))
+pub(super) fn edit_grant(grant: u64, pages: u64, len: usize, edit: &dyn Fn(&mut [u8]))
 {
     let aspace = startup_info().self_aspace;
     let range = std::os::seraph::reserve_pages(pages).expect("reserve_pages for the module");
@@ -2929,9 +2929,20 @@ fn edit_grant(grant: u64, pages: u64, len: usize, edit: &dyn Fn(&mut [u8]))
 /// length `len`, under `name` (no name block when `None`), and return the reply.
 fn create_process_of_grant(grant: u64, len: u64, name: Option<&str>) -> ipc::IpcMessage
 {
+    create_process_of_grant_at(startup_info().procmgr_endpoint, grant, len, name)
+}
+
+/// [`create_process_of_grant`] sent on `procmgr`, svctest's own cap or a
+/// relay's.
+pub(super) fn create_process_of_grant_at(
+    procmgr: u64,
+    grant: u64,
+    len: u64,
+    name: Option<&str>,
+) -> ipc::IpcMessage
+{
     let transfer = syscall::cap_derive(grant, syscall::RIGHTS_MEM_MAP)
         .expect("deriving the module's transfer cap failed");
-    let procmgr = startup_info().procmgr_endpoint;
     if let Some(name) = name
     {
         create_call(

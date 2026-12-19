@@ -1620,7 +1620,7 @@ mod tests
         };
         let field = Err(Fault::Field("space"));
         assert_eq!(refused(0, b'X'), Err(Fault::Magic));
-        assert_eq!(refused(8, 2), Err(Fault::Version));
+        assert_eq!(refused(8, 1), Err(Fault::Version));
         assert_eq!(refused(13, 1), Err(Fault::Reserved));
         assert_eq!(refused(at::LINE_LEN.start, 0), field);
         assert_eq!(refused(at::LINE.start + 20, 1), Err(Fault::Reserved));

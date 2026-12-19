@@ -198,7 +198,8 @@ service executes as built, since procmgr verified it.
   `ALREADY_INIT`; an `INIT` names the session's image grants by the profile's name and the
   SHA-512 of the body sessiond accepted (`VIEW_GRANTS`), which is all the view service takes from
   sessiond of them: it reads the file through procmgr's verified read, takes it only at that digest,
-  and decodes it itself, so a wrong name or digest leaves the session with the defaults alone; an
+  and decodes it itself, so a wrong name or digest leaves the session with its machine grants within
+  the ceiling, when it took them, and otherwise with the defaults alone; an
   `INIT` names the statement's machine grants of the profile by the same name and the SHA-512 of
   image policy's grants ceiling sessiond accepted (`VIEW_MACHINE_GRANTS`, only beside the machine
   set's handle): the view service reads the grants through that handle and the ceiling through

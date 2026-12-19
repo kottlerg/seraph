@@ -486,7 +486,8 @@ ceiling.
   ([sessiond Configuration Formats](../services/sessiond/docs/configuration.md#image-grants)
   § Image grants). sessiond takes a profile's file under the directory's signed index and passes
   its digest to the view service of each of the profile's sessions, which reads the file again and
-  applies it only at that digest; one it does not take leaves the session with the defaults alone.
+  applies it only at that digest; one it does not take leaves the session with its machine grants
+  within the ceiling, when it took them, and otherwise with the defaults alone.
   A grant line is its identity's ceiling: the asks it names are granted, and every other ask the
   defaults leave to consent is withheld, logged, never referred.
 - Image policy bounds machine grants: its `machine-config` lines name the sections and the profile

@@ -204,8 +204,9 @@ and the SHA-512 of the body sessiond accepted under the grants directory's index
 [ipc-interface.md](ipc-interface.md) § Label 1). The view service reads
 `/system/config/grants/<profile>.grants` through procmgr's verified read in the configuration
 role, takes it only when its body has that digest and it decodes, under the root pin, and logs
-either outcome; a session whose grants are not taken applies the defaults alone, which grants
-nothing the defaults do not.
+either outcome; a session whose image grants are not taken applies its machine grants within the
+ceiling, when it took them, and otherwise the defaults alone, which grant nothing the defaults do
+not.
 
 The machine grants are those of the session's profile in the machine's provisioning statement,
 under image policy's grants ceiling

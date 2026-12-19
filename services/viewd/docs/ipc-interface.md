@@ -119,7 +119,8 @@ fails nothing ([docs/view.md](view.md) § Composition).
 With `VIEW_GRANTS`, the view service reads `/system/config/grants/<profile>.grants` through
 procmgr's `READ_VERIFIED` in the configuration role, and takes it for the session's launches only
 when its body's SHA-512 is the one `INIT` names and it decodes; a file refused so, or a name that is
-no label, is logged and fails nothing, and the session's launches apply the default rules alone
+no label, is logged and fails nothing, and the session's launches apply its machine grants within
+the ceiling, when it took them, and otherwise the default rules alone
 ([launch.md](launch.md#the-rules) § The rules). The view service trusts sessiond for the name and
 the digest alone: the file is read, verified and decoded here.
 

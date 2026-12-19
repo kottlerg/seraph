@@ -379,7 +379,9 @@ In the usertest image, whose recipe (`tests/usertest/sessiond.svc`, `argv` `test
 sessiond the four test seeds of `sessiond_labels::TEST_SEEDS` (`pwrmgr.shutdown`, `pwrmgr.deny`,
 `logd.query` and `logd.control`) after `logd.sessions`, the table grows by four: the test seeds are
 `caps[3]` to `caps[6]`, the session creator `caps[7]` and the stop endpoint `caps[8]`. A profile's
-`seeds` key gives its leader the test seeds it names, by name, and its `on_exit = shutdown` has
+`seeds` key hands the session's view service the test seeds it names, by name, for its launches to
+grant, and a program leader each in its named rounds, while an app leader receives none itself;
+its `on_exit = shutdown` has
 sessiond call pwrmgr `SHUTDOWN` with `pwrmgr.shutdown` when the leader exits
 ([configuration.md](docs/configuration.md) § Image profiles).
 

@@ -114,7 +114,11 @@ it to the session's view service (`ADOPT_LEADER`), which installs the view of ea
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the
 launcher's view, and grants each named ask of the entry's manifest that the default rules, or the
-image grants of the session's profile, grant (§ Asks and declarations, § Grants). A launch naming
+image grants of the session's profile, grant (§ Asks and declarations, § Grants). It grants a
+named-capability ask a copy of the capability when the rules grant the ask and sessiond handed the
+session's view that capability before `INIT` (the test seeds a profile's `seeds` names), and refers
+none ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#named-capabilities) § Named
+capabilities). A launch naming
 an entry beyond the job's ceiling, or one an ask the rules leave to consent covers, installs
 nothing: the view service answers it with a ticket and refers it to the leader, which reads and
 refuses its referrals, and the launcher reads the end, refused or timed out, a job holding a quota

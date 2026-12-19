@@ -476,8 +476,9 @@ Before the verb is answered, every pending ticket past its timeout ends timed ou
 
 - `REFERRAL_NEXT` replies `SUCCESS` with the first pending ticket after `data[1]`, in ticket
   order (`ReferralAnswer`): `data[0]` the ticket, `data[1]` and `data[2]` the entries referred
-  read-write and read-only, as masks of the `REFERRED_*` bits (`/apps` to `/runtime` in bits 0 to
-  7 in the order of `JOB_BADGE`'s list, `/` bit 8, and the session's volume at index `i`, in the
+  read-write and read-only, as masks of the `REFERRED_*` bits (`/apps` bit 0, `/commands` bit 1,
+  `/files` bit 2, `/settings/common` bit 3, `/temp` bit 6, `/runtime` bit 7, bits 4 and 5 unused,
+  `/` bit 8, and the session's volume at index `i`, in the
   order the volumes were placed, bit `REFERRED_VOLUMES_SHIFT` (32) plus `i`, and `/spaces/<name>` at
   index `i` of the session's spaces, in the order `SPACES` named them, bit `REFERRED_SPACES_SHIFT`
   (16) plus `i`, `SPACES_MAX` bits in `REFERRED_SPACES`, within `REFERRED_ALL`), then the launched

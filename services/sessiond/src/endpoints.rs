@@ -41,7 +41,7 @@ const _: () = assert!(
 /// An endpoint a server profile declares.
 struct Declared
 {
-    /// The name its receive side arrives under in the leader's rounds:
+    /// The name its receive side takes in the leader's granted table:
     /// `:<endpoint>`.
     name: String,
     /// Its original; 0 when it was not made.
@@ -173,7 +173,7 @@ impl Endpoints
     }
 
     /// The name of the held capability `side` of a session of the profile
-    /// `profile` whose record is `record`, as its leader's rounds carry it.
+    /// `profile` whose record is `record`, as its leader's granted table names it.
     pub fn name<'a>(&'a self, profile: usize, record: &'a Record, side: Side) -> Option<&'a str>
     {
         match side

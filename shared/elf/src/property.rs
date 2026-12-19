@@ -9,8 +9,10 @@
 //! every `cargo xtask test`, and the proofs of `lib.rs` check on every input up
 //! to their bounds (docs/testing.md § Fuzzing, § Bounded verification). The
 //! bootloader, init, procmgr and the kernel run these parsers on the bytes of
-//! an image a storage writer supplies, and devmgr runs the header check and
-//! the streaming note locator on driver files it has not verified.
+//! an image a storage writer supplies, procmgr through the load plan
+//! ([`crate::plan`]) on an agent's image as well, which no signature names,
+//! and devmgr runs the header check and the streaming note locator on driver
+//! files it has not verified.
 //!
 //! Each check holds a parser to a model that reads the image's fields at
 //! their offsets with `from_le_bytes`, apart from the parser's own decoding,
@@ -24,8 +26,8 @@ use crate::{
     PT_DYNAMIC, PT_GNU_RELRO, PT_LOAD, PT_TLS, R_RISCV_RELATIVE, R_X86_64_RELATIVE,
     RELA_ENTRY_SIZE, RelaTable, ReleaseRefusal, SHT_NOTE, apply_relative_relocs, check_release,
     decode_rela, entry_point, find_note, find_note_streaming, load_segments, load_span,
-    parse_stack_note, rela_table, relative_relocs, release_of, reloc_target_in_span, relro_span,
-    served, tls_segment, validate, validate_executable, validate_relative_relocs,
+    parse_stack_note, plan, rela_table, relative_relocs, release_of, reloc_target_in_span,
+    relro_span, served, tls_segment, validate, validate_executable, validate_relative_relocs,
 };
 use process_abi::Release;
 
@@ -76,7 +78,8 @@ pub(crate) const RELEASE_NOTE: Note = Note {
 /// Check the parsers' contract on `input` read as an ELF image: the header
 /// checks for each supported machine and, past an accepted header, every
 /// program-header fold, the relocation table and its records, their
-/// application, and the stack note, in memory and streamed; and the records
+/// application, and the stack note, in memory and streamed; the load plan
+/// that composes them; and the records
 /// of `input` read as a raw relocation table, as the kernel reads the table
 /// the bootloader hands it, against a span its first 16 bytes name; and the
 /// shared reads, of a program header at the index its first byte names, of
@@ -93,6 +96,7 @@ pub fn elf_holds(input: &[u8])
         {
             image_holds(&ehdr, input, machine);
         }
+        plan_holds(input, machine);
     }
     let first = usize::from(input.first().copied().unwrap_or(0));
     phdr_read_holds(input, EHDR_BYTES, first);
@@ -141,6 +145,129 @@ pub(crate) fn image_holds(ehdr: &Elf64Ehdr, data: &[u8], machine: u16)
     release_note_holds(ehdr, data);
     streaming_holds::<NOTE_BUF, MAX_STREAMING_STRTAB>(ehdr, data, &STACK);
     failed_reads_hold::<NOTE_BUF, MAX_STREAMING_STRTAB>(ehdr, data, &STACK);
+}
+
+/// [`plan`] of `data` for `machine` is the composition of the parsers it
+/// runs, in its order ([`composed`]): refused with the first refusal among
+/// them, or `SegmentOverflow` for a TLS template or a RELRO span outside the
+/// load span, and otherwise their results, with the relocation table's bytes
+/// those [`rela_table`] locates inside the image (none for an `ET_EXEC`
+/// image), a record count of the table's length in records, and the entry
+/// the header's `e_entry` field holds. The parsers' results are their own
+/// properties'.
+///
+/// # Panics
+///
+/// When the plan is not that composition: a defect of [`plan`].
+pub(crate) fn plan_holds(data: &[u8], machine: u16)
+{
+    let model = composed(data, machine);
+    assert_eq!(plan(data, machine).map(|plan| Composed::of(&plan)), model);
+    if let Ok(model) = model
+    {
+        assert_eq!(Some(model.entry), le_u64(data, 24));
+        let records = model.relocs.map_or(0, <[u8]>::len) / RELA_ENTRY_SIZE;
+        assert_eq!(model.count, records as u64);
+        assert!(model.kind == ElfKind::Dyn || model.relocs.is_none());
+    }
+}
+
+/// What [`plan_holds`] compares of a plan: every field, the header by the
+/// fields a loader reads past the parsers, the TLS template by its fields.
+#[derive(Debug, PartialEq, Eq)]
+struct Composed<'a>
+{
+    header: (u16, u64, u16, u64),
+    kind: ElfKind,
+    entry: u64,
+    span: (u64, u64),
+    relocs: Option<&'a [u8]>,
+    count: u64,
+    relro: Option<(u64, u64)>,
+    stack_note: Option<u32>,
+    tls: Option<(u64, u64, u64, u64, u64)>,
+}
+
+impl<'a> Composed<'a>
+{
+    /// The compared fields of `plan`.
+    fn of(plan: &crate::Plan<'a>) -> Self
+    {
+        Self {
+            header: header_of(&plan.ehdr),
+            kind: plan.kind,
+            entry: plan.entry,
+            span: plan.span,
+            relocs: plan.relocs,
+            count: plan.reloc_count,
+            relro: plan.relro,
+            stack_note: plan.stack_note,
+            tls: plan.tls.map(tls_of),
+        }
+    }
+}
+
+/// The header fields [`Composed`] compares.
+fn header_of(ehdr: &Elf64Ehdr) -> (u16, u64, u16, u64)
+{
+    (ehdr.e_type, ehdr.e_phoff, ehdr.e_phnum, ehdr.e_shoff)
+}
+
+/// The fields of a TLS template.
+fn tls_of(t: crate::TlsSegment) -> (u64, u64, u64, u64, u64)
+{
+    (t.vaddr, t.offset, t.filesz, t.memsz, t.align)
+}
+
+/// The parsers [`plan`] composes, run on `data` for `machine` in its
+/// order, each refusal ending the run, the table's bytes read through the
+/// model's own slice.
+fn composed(data: &[u8], machine: u16) -> Result<Composed<'_>, ElfError>
+{
+    let (ehdr, kind) = validate_executable(data, machine)?;
+    let span = load_span(&ehdr, data)?;
+    let table = if kind == ElfKind::Dyn
+    {
+        rela_table(&ehdr, data)?
+    }
+    else
+    {
+        None
+    };
+    // A table outside the image reads as empty, which no plan holds: `plan`
+    // refuses it.
+    let relocs = table.map(|table| slice(data, table.file_offset, table.size));
+    let count = match relocs
+    {
+        Some(bytes) => validate_relative_relocs(bytes, machine, span.0, span.1)?,
+        None => 0,
+    };
+    let relro = relro_span(&ehdr, data)?;
+    let tls = tls_segment(&ehdr, data)?.map(tls_of);
+    for segment in load_segments(&ehdr, data)
+    {
+        segment?;
+    }
+    let in_span = |vaddr: u64, size: u64| {
+        u128::from(vaddr) >= u128::from(span.0) && sum(vaddr, size) <= u128::from(span.1)
+    };
+    let relro_in = relro.is_none_or(|(vaddr, size)| in_span(vaddr, size));
+    let tls_in = tls.is_none_or(|(vaddr, _, _, memsz, _)| in_span(vaddr, memsz));
+    if !(relro_in && tls_in)
+    {
+        return Err(ElfError::SegmentOverflow);
+    }
+    Ok(Composed {
+        header: header_of(&ehdr),
+        kind,
+        entry: entry_point(&ehdr),
+        span,
+        relocs,
+        count,
+        relro,
+        stack_note: parse_stack_note(&ehdr, data),
+        tls,
+    })
 }
 
 // ── Model reads ──────────────────────────────────────────────────────────────

@@ -18,12 +18,14 @@
 //!
 //! Every program file of a test app but usertest's and stdiotest's is a copy
 //! of the body of the installed `program-modes` fixture, which a test app's
-//! argument runs in its `app` mode: it reports its identity and creates from the apps it names; the
-//! leader app's is the installed `leader` fixture's, which sessiond runs as
-//! the leader of the services layer's `app-leader` profile, and its data file
-//! `svctest_fixtures::apps::LEADER_CHANGED_FILE` has a block its store copy
-//! changes. usertest's app packs the installed usertest, its plan file and its
-//! testers, and stdiotest's the installed `stdiotest` fixture.
+//! argument runs in its `app` mode: it reports its identity and creates from the
+//! apps it names; the leader app's is the installed `leader` fixture's, which
+//! sessiond runs as the leader of the services layer's `app-leader` profile,
+//! and its data file `svctest_fixtures::apps::LEADER_CHANGED_FILE` has a block
+//! its store copy changes; the crashme app's is the installed `crashme`
+//! fixture's, which a session leader launches as a job. usertest's app packs
+//! the installed usertest, its plan file and its testers, and stdiotest's the
+//! installed `stdiotest` fixture.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -56,6 +58,11 @@ pub const PROGRAM_SOURCE: &str = "system/tests/fixtures/programs/program-modes";
 /// beside [`PROGRAM_SOURCE`].
 pub const LEADER_SOURCE: &str = "system/tests/fixtures/programs/leader";
 
+/// The installed program the crashme app's executable copies, relative to
+/// the sysroot: the crash fixture a session leader launches as a job by the
+/// app's path, which the build installs beside [`PROGRAM_SOURCE`].
+pub const CRASHME_SOURCE: &str = "system/tests/fixtures/programs/crashme";
+
 /// The installed usertest, relative to the sysroot: the executable of the
 /// entry of [`USERTEST_APP`] that leads the test profile's session.
 pub const USERTEST_SOURCE: &str = "system/tests/usertest";
@@ -73,9 +80,10 @@ pub const TESTERS_SOURCE: &str = "system/tests/programs";
 pub const STDIOTEST_SOURCE: &str = "system/tests/fixtures/programs/stdiotest";
 
 /// The installed programs the services layer's test sets copy, relative to
-/// the sysroot: the fixtures set's apps copy both, and the composition set's
-/// copy the fixtures set's. A services-layer sysroot installs both.
-pub const SERVICES_SOURCES: [&str; 2] = [PROGRAM_SOURCE, LEADER_SOURCE];
+/// the sysroot: the fixtures set's apps copy all three, and the composition
+/// set's copy the fixtures set's. A services-layer sysroot installs all
+/// three.
+pub const SERVICES_SOURCES: [&str; 3] = [PROGRAM_SOURCE, LEADER_SOURCE, CRASHME_SOURCE];
 
 /// The installed files the programs layer's test set ([`PROGRAMS`]) copies,
 /// relative to the sysroot, beside its installed testers: only a sysroot
@@ -493,7 +501,11 @@ pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usi
         let leader_bytes = fs::read(&leader_source)
             .with_context(|| format!("reading {}", leader_source.display()))?;
         let leader = signing::body_of(&leader_bytes)?;
-        let fixtures = fixtures_set(&signing, &body, leader)?;
+        let crashme_source = sysroot.join(CRASHME_SOURCE);
+        let crashme_bytes = fs::read(&crashme_source)
+            .with_context(|| format!("reading {}", crashme_source.display()))?;
+        let crashme = signing::body_of(&crashme_bytes)?;
+        let fixtures = fixtures_set(&signing, &body, leader, crashme)?;
         let composition = composition_set(&signing, &body, &fixtures)?;
         write_test_set(signer, sysroot, fixtures_place, &fixtures)?;
         write_test_set(signer, sysroot, composition_place, &composition)?;
@@ -563,16 +575,49 @@ fn write_test_set(signer: &Signer, sysroot: &Path, place: Place, packed: &Packed
     Ok(())
 }
 
+/// The leader app of the fixtures set: its hidden entry `leader`, whose
+/// executable is the leader fixture's body `leader`, asking owner storage and
+/// settings, and its [`catalogue::LEADER_CHANGED_FILE`].
+fn leader_app(leader: &[u8]) -> AppSpec
+{
+    let exec = format!("bin/{}", catalogue::LEADER_ENTRY);
+    let mut leader_entry = entry(catalogue::LEADER_ENTRY, &exec, Presents::None);
+    leader_entry.entry.hidden = true;
+    leader_entry.requests = Requests {
+        storage: true,
+        settings: true,
+        ..Requests::NONE
+    };
+    test_app(
+        catalogue::LEADER_APP,
+        &[catalogue::LEADER_GROUP],
+        &[leader_entry],
+        vec![
+            program(&exec, leader),
+            data(
+                catalogue::LEADER_CHANGED_FILE,
+                pattern(LEADER_CHANGED_LEN, 5),
+            ),
+        ],
+    )
+}
+
 /// The fixtures set: the apps svctest's procmgr phases launch, the leader
-/// app, whose executable is `leader` and whose
-/// [`catalogue::LEADER_CHANGED_FILE`] its store copy changes, then the refusal
+/// app ([`leader_app`]), whose executable is `leader` and whose
+/// [`catalogue::LEADER_CHANGED_FILE`] its store copy changes, the crashme app,
+/// whose one shown entry's executable is `crashme`, then the refusal
 /// fixtures.
 ///
 /// # Errors
 ///
 /// Those of the packer and of [`write_refusals`]; when the leader app's
 /// changed file lacks its changed block.
-fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<PackedSet>
+fn fixtures_set(
+    signing: &Signing<'_>,
+    body: &[u8],
+    leader: &[u8],
+    crashme: &[u8],
+) -> Result<PackedSet>
 {
     let mut set = PackedSet::new();
     let mut apps = SetApps {
@@ -593,14 +638,6 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
     });
     let mut hidden = entry(catalogue::HIDDEN_ENTRY, HIDDEN_EXEC, Presents::None);
     hidden.entry.hidden = true;
-    let leader_exec = format!("bin/{}", catalogue::LEADER_ENTRY);
-    let mut leader_entry = entry(catalogue::LEADER_ENTRY, &leader_exec, Presents::None);
-    leader_entry.entry.hidden = true;
-    leader_entry.requests = Requests {
-        storage: true,
-        settings: true,
-        ..Requests::NONE
-    };
     // The interpreter precedes the app whose entry names it.
     let specs = [
         one_entry_app(catalogue::IDENTITY_APP, catalogue::IDENTITY_ENTRY, body),
@@ -628,18 +665,7 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
             ],
             vec![program("bin/hidden", body)],
         ),
-        test_app(
-            catalogue::LEADER_APP,
-            &[catalogue::LEADER_GROUP],
-            &[leader_entry],
-            vec![
-                program(&leader_exec, leader),
-                data(
-                    catalogue::LEADER_CHANGED_FILE,
-                    pattern(LEADER_CHANGED_LEN, 5),
-                ),
-            ],
-        ),
+        leader_app(leader),
         test_app(
             catalogue::SECOND_APP,
             &[],
@@ -648,6 +674,16 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
                 program(SECOND_EXEC, body),
                 program(catalogue::SECOND_PROGRAM, body),
             ],
+        ),
+        test_app(
+            catalogue::CRASHME_APP,
+            &[],
+            &[entry(
+                catalogue::CRASHME_ENTRY,
+                catalogue::CRASHME_EXEC,
+                Presents::None,
+            )],
+            vec![program(catalogue::CRASHME_EXEC, crashme)],
         ),
     ];
     for spec in &specs

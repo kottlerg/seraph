@@ -460,14 +460,18 @@ const STD_PORT: &str = "runtime/ruststd/";
 
 // ── The image side ───────────────────────────────────────────────────────────
 
-/// What a row installs: a part of the system, or a test feature (a harness, a
+/// What a row installs: a part of the system, a test feature (a harness, a
 /// tester, a fixture, a test driver, or a recipe, class or data file only a
-/// test reads), which the default image leaves out.
+/// test reads), which the default image leaves out, or a packed file, which
+/// no image holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role
 {
     System,
     Test,
+    /// A file the pack seals into an app's bundle and no image holds as a file
+    /// of its own: the base programs ([`crate::apps::base`]).
+    Packed,
 }
 
 /// What an installed file is to the image that holds it.
@@ -487,7 +491,7 @@ pub struct Install
 /// guessed. A host test holds each row to the source row of what installs
 /// there: the layer of the crate or the `rootfs/` file, and the test role
 /// exactly when the source is a harness's, a tester's, a fixture's or a test
-/// driver's.
+/// driver's; the packed role of `programs/` holds the base programs' sources.
 ///
 /// A test feature installs under `system/tests/`, apart from one a component under
 /// test finds by its install path, which installs where that component looks
@@ -624,7 +628,12 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         Role::Test,
         "svctest's file-system data",
     ),
-    ("programs/", Layer::Programs, Role::System, "the programs"),
+    (
+        "programs/",
+        Layer::Programs,
+        Role::Packed,
+        "the base programs, which the image holds only as the executables of the base apps",
+    ),
     (
         "system/apps/",
         Layer::Services,
@@ -932,6 +941,10 @@ impl Image
     #[must_use]
     pub fn holds(self, install: Install) -> bool
     {
+        if install.role == Role::Packed
+        {
+            return false;
+        }
         match self
         {
             Self::Kernel => false,
@@ -1512,7 +1525,7 @@ mod tests
                 "system/tests/apps/programs/usertest/0a/seal",
                 Some((programs, test)),
             ),
-            ("programs/shell", Some((programs, system))),
+            ("programs/shell", Some((programs, Role::Packed))),
             ("system/tests/usertest.conf", Some((programs, test))),
             (
                 "system/config/sessiond/usertest/usertest.profile",
@@ -1531,7 +1544,7 @@ mod tests
         assert!(refused.contains("stray/file: no install row"), "{refused}");
         // A recipe is judged by what it names as well as by its row.
         let staged = installed("system/config/profiles/usertest.profile", || {
-            Ok(b"leader = program /system/tests/usertest\n".to_vec())
+            Ok(b"leader = app test.seraph.usertest usertest\nsets = /system/tests/apps/programs/usertest.set\n".to_vec())
         })
         .unwrap();
         assert_eq!((staged.layer, staged.role), (programs, test));
@@ -1603,8 +1616,9 @@ mod tests
     }
 
     // Defect caught: an image profile judged by its row alone, so a profile
-    // whose leader is a program is packed into a services-layer image, which
-    // holds no program, or one led by a fixture into the default image.
+    // whose leader app lies in a programs-layer set is packed into a
+    // services-layer image, which holds no such set, or one led by a fixture
+    // app into the default image.
     #[test]
     fn a_profile_takes_the_layer_and_the_role_of_the_leader_it_names()
     {
@@ -1615,22 +1629,25 @@ mod tests
         };
         assert_eq!(
             judged(
-                "leader = program /programs/shell
+                "leader = app test.seraph.usertest usertest
+sets = /system/tests/apps/programs/usertest.set
 "
             ),
-            (Layer::Programs, Role::System)
+            (Layer::Programs, Role::Test)
         );
         assert_eq!(
             judged(
-                "leader = program /system/tests/fixtures/programs/leader
+                "leader = app test.seraph.leader leader
+sets = /system/tests/apps/fixtures.set
 "
             ),
             (Layer::Services, Role::Test)
         );
         assert_eq!(
             judged(
-                "# leader = program /programs/shell
+                "# sets = /system/tests/apps/programs/usertest.set
 leader = app a.b c
+sets = /system/config/apps.set
 "
             ),
             (Layer::Services, Role::System)
@@ -1729,9 +1746,24 @@ seed = vfsd.sessions pwrmgr.denied deny
     {
         let all = [Layer::Kernel, Layer::Services, Layer::Programs]
             .into_iter()
-            .flat_map(|layer| [Role::System, Role::Test].map(|role| Install { layer, role }));
+            .flat_map(|layer| {
+                [Role::System, Role::Test, Role::Packed].map(|role| Install { layer, role })
+            });
         for install in all
         {
+            if install.role == Role::Packed
+            {
+                for image in [
+                    Image::Kernel,
+                    Image::Services,
+                    Image::Harness,
+                    Image::Default,
+                ]
+                {
+                    assert!(!image.holds(install), "{image:?} {install:?}");
+                }
+                continue;
+            }
             assert!(!Image::Kernel.holds(install), "{install:?}");
             assert_eq!(
                 Image::Services.holds(install),
@@ -1802,6 +1834,10 @@ seed = vfsd.sessions pwrmgr.denied deny
                 let role = if is_test_source(&package.dir)
                 {
                     Role::Test
+                }
+                else if install.starts_with("programs/")
+                {
+                    Role::Packed
                 }
                 else
                 {

@@ -460,7 +460,7 @@ jobs:
         # staging also composes a services-layer image: it drops the
         # programs layer's recipes and the terminal's, stages
         # sessiond's and crashd's svctest recipes, and the pack leaves the
-        # programs layer (/programs/, /system/tests/programs/, usertest) out of the
+        # programs layer (/system/tests/programs/, usertest) out of the
         # image, so svctest's boot runs no program. `cargo xtask mkdisk`
         # re-mirrors rootfs and repacks the FAT image without invoking
         # cargo. ktest swaps the bundle's `init` entry via

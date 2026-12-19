@@ -50,7 +50,7 @@ use crate::util::step;
 const ESP_PARTITION_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Root partition size. Holds every installed userspace binary under
-/// `/system/services/` and `/programs/` plus the test binaries under `/system/tests/`. With
+/// `/system/services/` plus the test binaries under `/system/tests/`. With
 /// debuginfo off by default the tree is ~10 MiB; 192 MiB covers a full
 /// `--debug` rebuild and ample future components.
 const ROOT_PARTITION_SIZE: u64 = 192 * 1024 * 1024;
@@ -1978,8 +1978,6 @@ mod tests
     /// Every path the sysroot of [`each_kind_of_image_holds_what_its_kind_holds`] puts on
     /// the root and data partitions (the latter after `[data]`), its directories included.
     const EVERY: &[&str] = &[
-        "/programs",
-        "/programs/shell",
         "/system",
         "/system/tests",
         "/system/tests/programs",
@@ -2049,7 +2047,7 @@ mod tests
             ("system/services/drivers/test-dma", "test-dma"),
             (
                 "system/config/sessiond/usertest/usertest.profile",
-                "leader = program /system/tests/usertest\n",
+                "leader = app test.seraph.usertest usertest\nsets = /system/tests/apps/programs/usertest.set\n",
             ),
             (
                 "system/config/svcmgr/tests/svctest.svc",
@@ -2111,11 +2109,12 @@ mod tests
                 .map(|path| (*path).to_owned())
                 .collect()
         };
+        // The sysroot installs programs/shell, the base programs' input, which
+        // no image holds: EVERY names no /programs path.
         assert_eq!(held(Image::Harness), but(&[]));
         assert_eq!(
             held(Image::Services),
             but(&[
-                "/programs",
                 "/system/tests/programs",
                 "/system/tests/usertest",
                 "/system/config/sessiond",
@@ -2150,7 +2149,7 @@ mod tests
             .map(|i| u8::try_from(i % 253).unwrap())
             .collect();
         for (path, bytes) in [
-            ("programs/shell", vec![1u8; 40_000]),
+            ("system/apps/shell", vec![1u8; 40_000]),
             ("system/services/vfsd", vec![2u8; 100_000]),
             ("system/tests/data/test.txt", b"seraph".to_vec()),
             (crate::sysroot::BENCH_BIN, bench.clone()),
@@ -2310,7 +2309,11 @@ mod tests
         assert_eq!(of(Harness::Init).unwrap(), []);
         let usertest = sysroot.join(ImageHarness::Usertest.staged().unwrap());
         fs::create_dir_all(usertest.parent().unwrap()).unwrap();
-        fs::write(&usertest, "leader = program /system/tests/usertest\n").unwrap();
+        fs::write(
+            &usertest,
+            "leader = app test.seraph.usertest usertest\nsets = /system/tests/apps/programs/usertest.set\n",
+        )
+        .unwrap();
         assert_eq!(of(Harness::Init).unwrap(), [ImageHarness::Usertest]);
         assert_eq!(of(Harness::Ktest).unwrap(), [ImageHarness::Ktest]);
         fs::remove_file(&usertest).unwrap();

@@ -39,8 +39,8 @@
 # be minted; of the shipped recipes only sessiond's two seed vfsd.sessions,
 # and svctest's seeds logd.sessions and vfsd's test minter. sessiond takes
 # both at start and holds them, and does not start without them. Then
-# timed's endpoint (`timed`), which every process of a session is given by
-# name, the floor's wall clock (abi/process-abi/README.md § ProcessInfo);
+# timed's endpoint (`timed`), which a session's leader and every process its
+# view service installs are given by name, the floor's wall clock (abi/process-abi/README.md § ProcessInfo);
 # sessiond starts without it, its sessions then without a wall clock.
 #
 # `reserve = yes` makes sessiond's own node a system-reserve node, so it lists

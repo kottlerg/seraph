@@ -25,9 +25,9 @@
 //! terminate code and waits its profile's grace first.
 //!
 //! It holds vfsd's and logd's session minters, seeded as `vfsd.sessions` and
-//! `logd.sessions`, `timed`'s endpoint, seeded as `timed`, which every
-//! process of its sessions is given by name (`process_abi::FLOOR_NAMES`) and
-//! without which it starts, its sessions then without a wall clock, and the
+//! `logd.sessions`, `timed`'s endpoint, seeded as `timed`, which each
+//! session's leader and every process its view service installs are given by
+//! name (`process_abi::FLOOR_NAMES`) and without which it starts, its sessions then without a wall clock, and the
 //! session creator its recipe's `session_creator`
 //! key has svcmgr deliver (`procmgr_labels::SESSION_CREATOR`), on which it
 //! creates every leader, and does not start without them. On vfsd's minter

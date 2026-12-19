@@ -6,9 +6,9 @@
 //! `Instant` reads the kernel's microsecond-granularity elapsed counter via
 //! `SYS_SYSTEM_INFO(SystemInfoType::ElapsedUs)` (see `abi/syscall/src/lib.rs`).
 //! `SystemTime::now()` finds the `timed` service by name first, the
-//! floor's `process_abi::TIMED_NAME` that every process of a session is
-//! given (`std::os::seraph::bootstrap_cap`: its named rounds or its granted
-//! table), and otherwise through the per-process `service_registry_cap`
+//! floor's `process_abi::TIMED_NAME` that a session's leader and every
+//! process its view service installs are given
+//! (`std::os::seraph::bootstrap_cap`: its named rounds or its granted table), and otherwise through the per-process `service_registry_cap`
 //! (installed by `_start` from `ProcessInfo` into
 //! `registry_client::REGISTRY_CAP`); it calls `timed_labels::GET_WALL_TIME`
 //! and returns the reply as a Duration since the Unix epoch. The cap found is

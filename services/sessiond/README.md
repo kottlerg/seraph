@@ -23,7 +23,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `restart` | `on_failure` | A restart ends every session; each interface opens a new one |
 | `critical` | `no` | Without sessiond the system runs with no operator session |
 | `namespace` | `universal` | sessiond reads its configuration and resolves each leader's binary through it, and hands each leader a copy of its root |
-| `seed` | `vfsd.sessions logd.sessions timed` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, `vfsd.sessions` with `GRANT` and `logd.sessions` without; vfsd serves its session-minter labels on the first, on which sessiond opens every session's vfsd endpoint, and logd serves no label on the second (design intent; not yet implemented); and timed's endpoint, which sessiond gives every process of its sessions by name |
+| `seed` | `vfsd.sessions logd.sessions timed` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, `vfsd.sessions` with `GRANT` and `logd.sessions` without; vfsd serves its session-minter labels on the first, on which sessiond opens every session's vfsd endpoint, and logd serves no label on the second (design intent; not yet implemented); and timed's endpoint, which sessiond gives each session's leader and view service by name, for every process the view service installs |
 | `provides` | `sessiond.operator:client+operator+remote:grant` | The operator authority of an interface that is not the local console, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it: it opens the profiles image policy binds to `remote` |
 | | `sessiond.console:client+operator+console:grant` | The operator authority of the local console, the terminal's seed: it opens the profiles image policy binds to `console`, and its opens may take the slots reserved for local-console logins |
 | | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, and `RESUME_SESSIONS` after an act that did not take effect, seeded only to pwrmgr |
@@ -414,7 +414,7 @@ sessiond/
 | `caps[0]` | The service endpoint's RECV, which svcmgr delivers to the provider |
 | `caps[1]` | `vfsd.sessions`, vfsd's session-minter SEND |
 | `caps[2]` | `logd.sessions`, logd's session-minter SEND |
-| `caps[3]` | `timed`, timed's service endpoint SEND, which sessiond gives every process of its sessions under `process_abi::TIMED_NAME`; absent when svcmgr did not resolve it |
+| `caps[3]` | `timed`, timed's service endpoint SEND, which sessiond gives each session's leader and view service under `process_abi::TIMED_NAME`; absent when svcmgr did not resolve it |
 | `caps[4]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader and view service on it, or on the session's tree creator `TRUST_EXTEND` on it mints |
 | `caps[5]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
 

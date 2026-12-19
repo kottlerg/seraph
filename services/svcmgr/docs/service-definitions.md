@@ -586,7 +586,7 @@ Interface](../../procmgr/docs/ipc-interface.md) § Session creator). A create ma
 instance's own create, and one that starts an app's hidden entry is admitted whatever the
 instance's identity. svcmgr delivers it in the bootstrap slot after the `seed` caps, after any
 debug-, stop-, entropy- and PMU-authority slots and the shutdown actuator's core-death slot, and
-before the [`stop_endpoint`](#stop_endpoint) slot (`cap[3]` for sessiond, after its two seeds). A
+before the [`stop_endpoint`](#stop_endpoint) slot (`cap[4]` for sessiond, after its three seeds). A
 launch that fails after the create deletes it with the rest of the round; svcmgr keeps no copy, so
 a restart's create mints the next instance its own, and the old one names a process that is gone.
 
@@ -649,11 +649,11 @@ Stop Sources](../../../docs/session-supervision.md#stop-sources)). svcmgr create
 the service's first launch and holds its original for the service's life, as it holds the provided
 endpoint, so a SEND on it that is still held reaches the next instance. On every launch it serves
 the instance a derivation of it carrying the receive right alone, in the bootstrap slot after the
-`seed` caps and after any authority slots, the last slot (`cap[4]` for sessiond, after its two seeds
-and its session creator), and `LIST_STOP_SOURCES` hands a stop-authority holder the stop-badged SEND
-on this endpoint in place of one on the service endpoint. svcmgr publishes no name on it, so the
-only SENDs on it are those the stop-source list hands out. A create or derive that fails fails the
-launch.
+`seed` caps and after any authority slots, the last slot (`cap[5]` for sessiond, after its three
+seeds and its session creator), and `LIST_STOP_SOURCES` hands a stop-authority holder the
+stop-badged SEND on this endpoint in place of one on the service endpoint. svcmgr publishes no name
+on it, so the only SENDs on it are those the stop-source list hands out. A create or derive that
+fails fails the launch.
 
 The parser rejects `yes` on a recipe without `stop_source`, since only a stop source is listed.
 sessiond's recipe sets it: its stop thread is the stop endpoint's one receiver

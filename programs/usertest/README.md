@@ -112,7 +112,7 @@ status, `QUERY_POOL_STATUS`, with `UNAUTHORIZED`, and answers the coarse one, `Q
 with a level and two flags
 ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Label 40).
 The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`. It checks too that
-it holds `timed`'s endpoint by name (`process_abi::TIMED_NAME`), as every process of a session does,
+it holds `timed`'s endpoint by name (`process_abi::TIMED_NAME`), as a session's leader does,
 and that the wall clock reads past the Unix epoch, logged as `floor clock`.
 
 ---

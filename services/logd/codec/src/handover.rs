@@ -23,7 +23,7 @@ use ipc::log_labels::{
 };
 use ipc::log_query::{QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH};
 use ipc::log_record::RECORD_MAX_BYTES;
-use ipc::stream_labels::{level_bits, level_of};
+use ipc::stream_labels::{length_bits, level_bits, level_of};
 use ipc::{IpcMessage, LOG_LABELS_VERSION};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
@@ -511,11 +511,11 @@ fn clip_to_payload(bytes: &[u8], start_word: usize) -> &[u8]
     bytes.get(..room).unwrap_or(bytes)
 }
 
-/// `status` with an inline byte length packed into the label's upper bits
-/// (the stream-protocol convention).
+/// `status` with an inline byte length packed into the label's length field
+/// (the stream-protocol convention, `ipc::stream_labels::length_bits`).
 fn with_length(status: u64, len: usize) -> u64
 {
-    status | ((len as u64 & STATUS_MASK) << 16)
+    status | length_bits(len)
 }
 
 /// Whether a `HANDOVER_PULL` reply label carries [`REPLY_DONE`], ignoring the
@@ -992,7 +992,7 @@ mod tests
     fn slot_chunk_round_trips_badge_name_and_instance()
     {
         let reply = encode_slot(0x1234, b"svctest", u32::MAX);
-        assert_eq!(reply.label >> 16, 7);
+        assert_eq!(ipc::stream_labels::length_of(reply.label), 7);
         assert_eq!(
             decode(&reply),
             Chunk::Slot {
@@ -1064,7 +1064,7 @@ mod tests
     fn line_chunk_round_trips_badge_timestamp_and_bytes()
     {
         let reply = encode_line(9, 2_742_215, LEVEL_WARN, b"phase=start");
-        assert_eq!((reply.label >> 16) & 0xFFFF, 11);
+        assert_eq!(ipc::stream_labels::length_of(reply.label), 11);
         assert!(!is_done(reply.label));
         assert_eq!(
             decode(&reply),
@@ -1233,8 +1233,8 @@ mod tests
     #[test]
     fn done_status_is_read_below_the_packed_length()
     {
-        assert!(is_done(REPLY_DONE | (24 << 16)));
-        assert!(!is_done(REPLY_MORE | (1 << 16)));
+        assert!(is_done(REPLY_DONE | length_bits(24)));
+        assert!(!is_done(REPLY_MORE | length_bits(1)));
     }
 
     #[test]

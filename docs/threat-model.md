@@ -344,7 +344,7 @@ service executes as built, since procmgr verified it.
   `shared/ipc/src/memmgr_capture.rs` and the label modules), `shared/namespace-protocol` and
   `shared/hwrng-protocol`.
 - A log sender chooses the stamp of its lines only within a bound: logd and init-logd stamp a line
-  with its receipt less the age the sender's label carries, which saturates at `AGE_MASK` (about
+  with its receipt less the age the sender's label carries, which saturates at `AGE_MAX_US` (about
   134 s), so a line is backdated by at most that and is never stamped after its receipt; logd's
   history keeps entries in receipt order, which no sender chooses, and every sink and query reads
   them in that order ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § The record;

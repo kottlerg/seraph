@@ -143,8 +143,8 @@ const MINTER_NAME: &[u8] = b"svctest-session-minter";
 /// A stream message of `id` carrying `bytes`, at the info level.
 fn stream(id: u64, bytes: &[u8]) -> IpcMessage
 {
-    use ipc::stream_labels::{LEVEL_INFO, level_bits};
-    let label = id | ((bytes.len() as u64) << 16) | level_bits(LEVEL_INFO);
+    use ipc::stream_labels::{LEVEL_INFO, length_bits, level_bits};
+    let label = id | length_bits(bytes.len()) | level_bits(LEVEL_INFO);
     IpcMessage::builder(label).bytes(0, bytes).build()
 }
 

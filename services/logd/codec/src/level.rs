@@ -64,7 +64,7 @@ pub const DEFAULT_COLOUR: TagColour = TagColour { fg: 15, bg: 0 };
 mod tests
 {
     use super::*;
-    use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, level_of};
+    use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, length_bits, level_of};
 
     // Defect caught: a level rendered with another's tag, or a tag wider
     // than the column the prefix pads to.
@@ -93,7 +93,7 @@ mod tests
     #[test]
     fn a_label_without_a_level_and_an_unknown_code_are_tagged_info()
     {
-        assert_eq!(tag(level_of(STREAM_BYTES | (5 << 16))), "INFO");
+        assert_eq!(tag(level_of(STREAM_BYTES | length_bits(5))), "INFO");
         assert_eq!(tag(LEVEL_DEBUG + 1), "INFO");
     }
 

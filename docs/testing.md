@@ -26,7 +26,7 @@ layer and the layers below and nothing above.
 | Layer | Harness | What the layer holds | The harness's image |
 |---|---|---|---|
 | Kernel | `ktest` | the bootloader, the kernel, the ABI crates, and ktest | the ESP alone: the bootloader, the kernel, and the ktest bundle (`/system/tests/ktest` in the `init` slot and the boot-time policy); the root and data partitions hold no file |
-| Services | `svctest` | init, every core service, driver and filesystem driver, the terminal, the runtime (`runtime/`), and the services' test features: svctest, its fixtures, the test-only drivers, and `ubench` | the kernel layer's, and the default service set less the terminal's recipe (crashd included, except in the `crash-endpoint` set, which stages none), the test recipe of each service svctest configures for its checks, svctest, the fixtures of its set, and the test class files; no file of the programs layer: nothing under `/programs/` or `/system/tests/programs/`, and no recipe that names a file of the programs layer |
+| Services | `svctest` | init, every core service, driver and filesystem driver, the terminal, the runtime (`runtime/`), and the services' test features: svctest, its fixtures, the test-only drivers, and `ubench` | the kernel layer's, and the default service set less the terminal's recipe (crashd included, except in the `crash-endpoint` set, which stages none), the test recipe of each service svctest configures for its checks, svctest, the fixtures of its set, and the test class files; no file of the programs layer: nothing under `/system/tests/programs/`, and no recipe that names a file of the programs layer |
 | Programs | `usertest` | the programs a user runs for their own purpose, their testers, and usertest | the whole system |
 
 - **A component is in exactly one layer.** The record is
@@ -96,17 +96,15 @@ tests: it logs result lines, and passes when every benchmark ran
 
 Implementation status: design intent; not yet implemented, apart from the test apps and test sets,
 which the pack writes, svctest's procmgr phases on the fixture apps, the job-leader fixture app's
-session, and usertest leading the test-profile session, with the test-image exception and the
-interim views. This subsection states how the harnesses test a system whose programs are apps
-([Application Model](application-model.md)),
-each part under the Issue that builds it. The PR that builds a part removes its row and its marks,
-here and in § Reporting marker, § Per-program tester protocol, § Sysroot layout, § One
-shutdown-invoking harness per boot and § Cross-harness conventions, and states as fact what its
-part makes so.
+session, and usertest leading the test-profile session, with the test-image exception. This
+subsection states how the harnesses test a system whose programs are apps ([Application
+Model](application-model.md)), each part under the Issue that builds it. The PR that builds a part
+removes its row and its marks, here and in § Reporting marker, § Per-program tester protocol, §
+Sysroot layout, § One shutdown-invoking harness per boot and § Cross-harness conventions, and states
+as fact what its part makes so.
 
 | Part | Issue |
 |---|---|
-| the end of the interim views | [#2151](https://github.com/kottlerg/seraph/issues/2151) |
 | svctest's server-session fixture app | [#2157](https://github.com/kottlerg/seraph/issues/2157) |
 
 A harness reaches an app the way the system runs one: created from a set through
@@ -119,8 +117,8 @@ images and the layer rules above are unchanged.
   ([xtask/README.md](../xtask/README.md#apps-and-sets) § Apps and sets). Each layer with test apps
   has test sets of its own, as the layer rules above require: the services layer's,
   `/system/tests/apps/fixtures.set` and `/system/tests/apps/composition.set`, hold its fixture apps
-  (the apps svctest's phases launch, the refusal fixtures and the composition fixtures, and from
-  #2151 the `leader` fixture and the `crashme` job), and the programs layer's,
+  (the apps svctest's phases launch, the refusal fixtures and the composition fixtures, the
+  `leader` fixture and the `crashme` job), and the programs layer's,
   `/system/tests/apps/programs/usertest.set`, the test apps usertest launches, the app
   marked `library` and its broken copies, each with one file broken as a store could break it,
   usertest's own app, `test.seraph.usertest`, whose hidden entries are usertest and its testers,
@@ -172,7 +170,9 @@ images and the layer rules above are unchanged.
   view root (sessiond's `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own,
   and has the session's view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or
   a job's first process it launched does so as a member of its job
-  ([services/svctest/README.md](../services/svctest/README.md) § Fixtures). No fixture holds a
+  ([services/svctest/README.md](../services/svctest/README.md) § Fixtures). svctest shows a
+  program-role `CREATE_PROCESS` relayed through the job leader refused `SIGNATURE_REFUSED`. No
+  fixture holds a
   session creator: sessiond is the kind's one holder, which the image check holds every image to
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check), and what only a
   second holder would reach, procmgr's refusals on the kind, is a host test of procmgr's deciding
@@ -233,17 +233,6 @@ one exception, and only a test image carries it:
   image grants grants it: the hello tester's `pwrmgr.deny`, the log tester's and `log`'s
   `logd.query` and `logd.control`, and the test apps' that usertest's checks launch (§ Per-program
   tester protocol, Named capabilities).
-
-#### Interim views
-
-Until the base programs are apps (#2151), a profile whose leader is not an app adds a read-only view
-of `/programs`, and the services layer's profiles, and no other, add a read-only view of `/system`,
-the operator option of [Filesystem Layout](filesystem-layout.md#session-view) § Session view.
-Through them the `leader` fixture, a leader that is not an app, starts its program-role children by
-path under `/system/tests/fixtures/programs/`, as a leader did before sessions; what changes for it
-is the view it runs in, which holds no `/data`. Both views end when the base programs become apps
-(#2151). The `leader` fixture's image is of the program role, and no interim rule lets a
-program-role leader create from an app: it launches apps once it is a test app (#2151).
 
 ---
 
@@ -487,10 +476,10 @@ features, present only in the image their harness stages. The test profile
 image grants (`usertest.grants` beside it, staged into `/system/config/grants/`) and sessiond's
 usertest-image recipe (`tests/usertest/sessiond.svc`) are test features too, each present only in
 the image its harness stages. `test.txt`, svctest's fixture, is `/system/tests/data/test.txt`. No
-tester names `/data` or `/system`: the testers make their fixtures in their jobs' `/scratch`. From
-#2151 the `leader` fixture and the job the `leader` fixture starts for svctest's session phases are
-test apps of the services layer's test sets; `/programs/` is removed; and the program-role fixtures
-svctest itself creates stay under `/system/tests/fixtures/programs/`.
+tester names `/data` or `/system`: the testers make their fixtures in their jobs' `/scratch`. The
+`leader` fixture and the job the `leader` fixture starts for svctest's session phases are test apps
+of the services layer's test sets, and the program-role fixtures svctest itself creates stay under
+`/system/tests/fixtures/programs/`.
 
 ---
 
@@ -573,10 +562,10 @@ remove from `/system/config/svcmgr/services/` every recipe that names a file of 
 (the default sessiond among them), and the autostarted terminal's `terminal.svc` by name, and stage
 sessiond's test recipe
 (`tests/sessiond.svc`) over the default one, and the services layer's profiles and image policy,
-from `/system/config/sessiond/tests/`, over the image's, whose profiles name the fixture
-`/system/tests/fixtures/programs/leader` as the session leader. The pack then writes a
-services-layer image, which holds no file of the programs layer (`/programs/`,
-`/system/tests/programs/`, `/system/tests/usertest`, and every recipe that names one,
+from `/system/config/sessiond/tests/`, over the image's, whose profiles name the entry `leader` of
+the fixtures set's app `test.seraph.leader` as the session leader. The pack then writes a
+services-layer image, which holds no file of the programs layer (`/system/tests/programs/`,
+`/system/tests/usertest`, and every recipe that names one,
 `/system/config/svcmgr/tests/usertest/sessiond.svc` among them), whenever the staged services hold
 `svctest.svc` or `ubench.svc`, so a later `--repack-only` keeps the omission and the boot runs no
 program.
@@ -2101,24 +2090,21 @@ frees memory), and the write part of the `memmgr_swap_commit` phase (a child's c
 draw room, served by memmgr's direct reclaim or held by crashd until write-out to swap opens
 memmgr's draw room, neither required), and the `memmgr_commit_lend` phase (the same commitment
 written with none of it resident at the floor, served by uncommitted chunks lent to the committed
-draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart = always`, `stop_source
-= program`) is in both sets: svctest's `svcmgr_stop_service` phase reads that svcmgr lists it,
-beside sessiond, as a stop source of the program class and that a job it started ends with it, and
-its `oom_policy` phase has it start a job that oomd stops before memhog. The `oom_policy` phase also
-opens an operator session whose leader, the `leader` fixture, runs
-`/system/tests/fixtures/programs/crashme oom-hold 512`, a job oomd stops before `stopsrc`'s, and
-svctest's `sessiond_operator` phase checks sessiond's operator interface, its gates' refusals of a
-label its endpoint does not serve and of a missing right (`END_SESSIONS` and `RESUME_SESSIONS` among
-them), its stop endpoint answering `LIST_CANDIDATES` while a held `REGISTER_INTERFACE` waits, and 20
-sessions at once; oomd is a default service, which every svctest boot stages, and every svctest boot
-stages
-sessiond's test recipe
-in place of its default one, and the
-services layer's profiles and image
-policy over the image's, whose profiles name the `leader` fixture
-(`/system/tests/fixtures/programs/leader`) as the
-session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
-sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
+draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart = always`,
+`stop_source = program`) is in both sets: svctest's `svcmgr_stop_service` phase reads that svcmgr
+lists it, beside sessiond, as a stop source of the program class and that a job it started ends with
+it, and its `oom_policy` phase has it start a job that oomd stops before memhog. The `oom_policy`
+phase also opens an operator session whose leader, the `leader` fixture, runs
+`/apps/test.seraph.crashme/bin/crashme oom-hold 512`, the `crashme` entry of the fixtures set's app
+`test.seraph.crashme`, a job oomd stops before `stopsrc`'s, and svctest's `sessiond_operator` phase
+checks sessiond's operator interface, its gates' refusals of a label its endpoint does not serve and
+of a missing right (`END_SESSIONS` and `RESUME_SESSIONS` among them), its stop endpoint answering
+`LIST_CANDIDATES` while a held `REGISTER_INTERFACE` waits, and 20 sessions at once; oomd is a
+default service, which every svctest boot stages, and every svctest boot stages sessiond's test
+recipe in place of its default one, and the services layer's profiles and image policy over the
+image's, whose profiles name the `leader` fixture, the entry `leader` of `test.seraph.leader`, as
+the session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in
+both sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
 `/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
 succeed, and of a copy of it renamed into place on `/data/owners`. The build installs 128 empty
 files under `/system/tests/fixtures/cold-names/` on the root volume of every image that holds the

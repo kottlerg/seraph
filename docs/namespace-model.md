@@ -448,14 +448,14 @@ session namespace holds and where each lies in storage are
   entry's capability; an absent mount answers absent.
 - **The leader's root.** sessiond hands the view service the session's storage, its sets and the
   profile's view settings (`INIT`); the view service composes the session namespace and answers its
-  root, which sessiond installs as the leader's before the leader starts. A program leader's comes
-  through procmgr's `CONFIGURE_NAMESPACE`. An app leader is created after `INIT`, from the answer to
-  sessiond's `RESOLVE_APP` of its app and entry, and its view is installed at its create through a
-  view installer sessiond mints over it (`INSTALL_VIEW`): the root, the app's own tree in the
-  `bundle` slot, and by name sessiond's named capabilities and the view service's resolver, which
-  carries the right to start jobs. sessiond then mints a view installer over the made leader and
-  hands it to the view service (`ADOPT_LEADER`); a session whose view service does not adopt it
-  ends.
+  root, which sessiond installs as the leader's at its create. The leader is created after `INIT`,
+  from the answer to sessiond's `RESOLVE_APP` of its app and entry, and its view is installed at its
+  create through a view installer sessiond mints over it (`INSTALL_VIEW`): the root, the app's own
+  tree in the `bundle` slot, and by name sessiond's named capabilities, the view service's resolver,
+  which carries the right to start jobs, and a copy of each capability the session holds on a
+  server-session endpoint. sessiond then mints a view installer over the made leader and hands it,
+  with the leader's launcher handle narrowed to `LAUNCHER_RIGHT_QUERY`, to the view service
+  (`ADOPT_LEADER`); a session whose view service does not adopt it ends.
 - **A launch view.** For each child launched from an app, the view service composes the child's
   view and installs it through the view installer it adopted from sessiond (`INSTALL_VIEW`): the
   root, the app's own tree in the `bundle` slot, the working directory the launch names, its job

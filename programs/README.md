@@ -1,11 +1,11 @@
 # programs
 
 General-purpose userspace applications and utilities, among them the command-line tools a shell user
-runs (`ls`, `cat`, `cp` and the rest, each installed as `/programs/<name>`, its tester as
-`/system/tests/programs/<name>`), and `usertest`, the programs-surface test orchestrator. The image
-packs the shell, `log`, `hello` and the command-line tools as the base apps `seraph.shell`,
-`seraph.log`, `seraph.hello` and `seraph.commands`, whose commands a session finds under
-`/commands` ([xtask/README.md](../xtask/README.md#apps-and-sets) § Apps and sets;
+runs (`ls`, `cat`, `cp` and the rest, each an executable of the base app `seraph.commands`, its
+tester installed as `/system/tests/programs/<name>`), and `usertest`, the programs-surface test
+orchestrator. The image packs the shell, `log`, `hello` and the command-line tools as the base apps
+`seraph.shell`, `seraph.log`, `seraph.hello` and `seraph.commands`, whose commands a session finds
+under `/commands` ([xtask/README.md](../xtask/README.md#apps-and-sets) § Apps and sets;
 [docs/application-model.md](../docs/application-model.md) § Today). The test
 fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtures/README.md).
 

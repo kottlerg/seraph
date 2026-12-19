@@ -44,14 +44,14 @@ pub const HEADER_MAGIC: [u8; 8] = *b"SRPHSTMT";
 pub const PROFILE_MAGIC: [u8; 8] = *b"SRPHMPRF";
 
 /// The version of the header and of each record.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// The longest name, an entry name (`objsig::app::ident::ENTRY_NAME_MAX`).
 pub const NAME_MAX: usize = objsig::app::ident::ENTRY_NAME_MAX;
 
-/// The field of a program leader's path or an app leader's identifier, in
-/// bytes: `procmgr_labels::CREATE_NAME_MAX`, the longer of the path's bound
-/// and `objsig::app::ident::IDENTIFIER_MAX`.
+/// The field of an app leader's identifier, in bytes:
+/// `procmgr_labels::CREATE_NAME_MAX`, which `objsig::app::ident::IDENTIFIER_MAX`
+/// does not exceed.
 pub const LEADER_FIELD: usize = ipc::procmgr_labels::CREATE_NAME_MAX;
 
 /// The fields of the lists, in bytes: `requires`, `sets`, `endpoints` and
@@ -84,14 +84,12 @@ pub(crate) mod at
     pub const ON_EXIT: usize = 83;
     pub const PRIVATE_IMAGE: usize = 84;
     pub const DEBUG_OPT_OUT: usize = 85;
-    pub const VIEW_SYSTEM: usize = 86;
-    pub const TRUST: usize = 87;
+    pub const TRUST: usize = 86;
     pub const RESTART_LIMIT: Range<usize> = 88..92;
     pub const MEMORY_MAX: Range<usize> = 96..104;
     pub const SERVICES_SHARE: Range<usize> = 104..112;
     pub const RESTART_BACKOFF: Range<usize> = 112..120;
     pub const HANGUP_GRACE: Range<usize> = 120..128;
-    pub const LEADER_KIND: Range<usize> = 128..129;
     pub const ENTRY_LEN: Range<usize> = 129..130;
     pub const LEADER_LEN: Range<usize> = 130..132;
     pub const LEADER: Range<usize> = 132..388;
@@ -103,15 +101,10 @@ pub(crate) mod at
     pub const LISTS: [Range<usize>; 4] = [460..1036, 1036..1324, 1324..2092, 2092..3372];
     /// The byte held at zero after the name's length.
     pub const HEAD_ZERO: Range<usize> = 11..12;
-    /// The bytes held at zero past the head: after the restart limit, and
-    /// after the last list.
-    pub const RESERVED: [Range<usize>; 2] = [92..96, 3372..4096];
+    /// The bytes held at zero past the head: after `trust`, after the restart
+    /// limit, before the leader's entry length, and after the last list.
+    pub const RESERVED: [Range<usize>; 4] = [87..88, 92..96, 128..129, 3372..4096];
 }
-
-/// A leader's kind byte: a program by path.
-const LEADER_PROGRAM: u8 = 1;
-/// A leader's kind byte: an app's entry.
-const LEADER_APP: u8 = 2;
 
 /// Why the encoder cannot write a profile as a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,11 +356,6 @@ fn encode_scalars(fields: &Fields<'_>, set: &impl Fn(usize) -> bool, out: &mut [
             u8::from(fields.debug_opt_out.unwrap_or(true)),
         ),
         (
-            key::VIEW_SYSTEM,
-            at::VIEW_SYSTEM,
-            u8::from(fields.view_system),
-        ),
-        (
             key::TRUST,
             at::TRUST,
             u8::from(trust.machine) | (u8::from(trust.owner) << 1),
@@ -418,18 +406,16 @@ fn encode_scalars(fields: &Fields<'_>, set: &impl Fn(usize) -> bool, out: &mut [
 /// Write the leader `leader`.
 fn encode_leader(leader: Leader<'_>, out: &mut [u8; RECORD_SIZE]) -> Result<(), Unfit>
 {
-    let (kind, text, entry) = match leader
-    {
-        Leader::Program(path) => (LEADER_PROGRAM, path, ""),
-        Leader::App { identifier, entry } => (LEADER_APP, identifier, entry),
-    };
+    let Leader {
+        identifier: text,
+        entry,
+    } = leader;
     let text_len = u16::try_from(text.len()).map_err(|_| Unfit::Leader)?;
     let entry_len = u8::try_from(entry.len()).map_err(|_| Unfit::Leader)?;
     if text.is_empty() || text.len() > LEADER_FIELD || entry.len() > NAME_MAX
     {
         return Err(Unfit::Leader);
     }
-    put(out, at::LEADER_KIND, &[kind]);
     put(out, at::ENTRY_LEN, &[entry_len]);
     put(out, at::LEADER_LEN, &text_len.to_le_bytes());
     put(out, prefix(at::LEADER, text.len()), text.as_bytes());
@@ -626,7 +612,6 @@ pub(crate) fn decode_scalars(
     fields.private_image = byte(record, keys, key::PRIVATE_IMAGE, at::PRIVATE_IMAGE, 0, 1)? == 1;
     let debug = byte(record, keys, key::DEBUG_OPT_OUT, at::DEBUG_OPT_OUT, 0, 1)?;
     fields.debug_opt_out = holds(keys, key::DEBUG_OPT_OUT).then_some(debug == 1);
-    fields.view_system = byte(record, keys, key::VIEW_SYSTEM, at::VIEW_SYSTEM, 0, 1)? == 1;
     let trust = byte(record, keys, key::TRUST, at::TRUST, 0, 3)?;
     fields.trust = holds(keys, key::TRUST).then_some(Trust {
         machine: trust & 1 == 1,
@@ -688,17 +673,15 @@ pub(crate) fn decode_leader<'a>(
     fields: &mut Fields<'a>,
 ) -> Result<(), Fault>
 {
-    let [kind] = array::<1>(record, at::LEADER_KIND);
     let entry_len = usize::from(array::<1>(record, at::ENTRY_LEN)[0]);
     let text_len = usize::from(word16(record, at::LEADER_LEN));
     let text = record.get(at::LEADER).unwrap_or_default();
     let entry = record.get(at::ENTRY).unwrap_or_default();
-    fields.leader = decode_leader_fields(keys, kind, (text_len, text), (entry_len, entry))?;
+    fields.leader = decode_leader_fields(keys, (text_len, text), (entry_len, entry))?;
     Ok(())
 }
 
-/// The leader the kind byte `kind`, the path's or identifier's length and
-/// field `text` and the entry's length and field `entry` give when `keys`
+/// The leader the identifier's length and field `text` and the entry's length and field `entry` give when `keys`
 /// sets the leader, by `profile::leader_of`; `None` when it does not and
 /// every one of them is zero: [`decode_leader`] after its fixed reads.
 ///
@@ -706,7 +689,6 @@ pub(crate) fn decode_leader<'a>(
 /// [`Fault::Field`] of `leader`.
 pub(crate) fn decode_leader_fields<'a>(
     keys: u32,
-    kind: u8,
     (text_len, text): (usize, &'a [u8]),
     (entry_len, entry): (usize, &'a [u8]),
 ) -> Result<Option<Leader<'a>>, Fault>
@@ -714,8 +696,7 @@ pub(crate) fn decode_leader_fields<'a>(
     let refusal = refused(profile::key::LEADER);
     if !holds(keys, profile::key::LEADER)
     {
-        let blank = kind == 0
-            && entry_len == 0
+        let blank = entry_len == 0
             && text_len == 0
             && zero(text, 0..text.len())
             && zero(entry, 0..entry.len());
@@ -727,16 +708,9 @@ pub(crate) fn decode_leader_fields<'a>(
     }
     let text = text_of(text, 0..text_len).ok_or(refusal)?;
     let entry = text_of(entry, 0..entry_len).ok_or(refusal)?;
-    let leader = match kind
-    {
-        LEADER_PROGRAM if entry_len == 0 =>
-        {
-            profile::leader_of([Some("program"), Some(text), None, None])
-        }
-        LEADER_APP => profile::leader_of([Some("app"), Some(text), Some(entry), None]),
-        _ => None,
-    };
-    leader.map(Some).ok_or(refusal)
+    profile::leader_of([Some("app"), Some(text), Some(entry), None])
+        .map(Some)
+        .ok_or(refusal)
 }
 
 /// Read the list at `index` of [`LIST_FIELDS`], of the key `key`, into
@@ -858,7 +832,7 @@ pub(crate) fn take_list<'a>(
         | ErrorKind::SelfUses
         | ErrorKind::SelfClient
         | ErrorKind::EndpointsNotServer
-        | ErrorKind::EndpointsAppLeader
+        | ErrorKind::LeaderGrantsPastMax
         | ErrorKind::WithoutAdmit => Fault::Profile(kind),
     })
 }
@@ -1004,14 +978,14 @@ mod proofs
     }
 
     /// The leader of the fields `text` and `entry` at the lengths
-    /// `text_len` and `entry_len`, under any mask and any kind byte.
+    /// `text_len` and `entry_len`, under any mask.
     fn leader_is_judged(text: (usize, &[u8]), entry: (usize, &[u8]))
     {
-        property::records::leader_fields_holds(kani::any(), kani::any(), text, entry);
+        property::records::leader_fields_holds(kani::any(), text, entry);
     }
 
-    /// Every record's leader is read as the layout reads it, under any mask
-    /// and any kind byte: a path's field `/a` and an entry's `a`, each with
+    /// Every record's leader is read as the layout reads it, under any mask:
+    /// a path's field `/a` and an entry's `a`, each with
     /// zero past it, at each text length of 0 to the field's 4 bytes, one past
     /// it and the largest, and each entry length of 0 to 2, one past the field
     /// and the largest; then fields of zero at lengths of 0, 1 and the
@@ -1047,12 +1021,12 @@ mod proofs
     }
 
     /// Each case of the leader's forms is read as the layout reads it, under
-    /// any mask and any kind byte, each field at its text's length: an app
+    /// any mask, each field at its text's length: an app
     /// (`a.b` with `a`), an identifier and an entry out of their forms, a
     /// byte out of the alphabet, and a byte past a text that is not zero, in
     /// either field. Each case is its own call on constant fields at constant
     /// lengths, so the solver reads them as constants; the bound covers the
-    /// longest word the forms compare, `program`.
+    /// longest word the forms compare, `app`.
     #[kani::proof]
     #[kani::unwind(9)]
     fn each_record_leader_form_is_judged()
@@ -1210,7 +1184,7 @@ mod tests
         out
     }
 
-    const SERVER: &str = "leader = program /system/bin/echo\n\
+    const SERVER: &str = "leader = app test.seraph.a main\n\
         preset = server\n\
         start = boot\n\
         requires = base console\n\
@@ -1222,7 +1196,6 @@ mod tests
         private_image = yes\n\
         debug_opt_out = no\n\
         sets = /system/sets/a.set   /system/sets/b.set\n\
-        view_system = yes\n\
         endpoints = echo:0+1 log\n\
         uses = db:sql:2\n\
         persist = none\n\
@@ -1233,7 +1206,7 @@ mod tests
     fn a_profile_decodes_from_its_record_as_from_its_text()
     {
         for (name, text) in [
-            ("console", "leader = program /bin/shell\n"),
+            ("console", "leader = app test.seraph.a main\n"),
             ("srv", SERVER),
         ]
         {
@@ -1262,12 +1235,15 @@ mod tests
     #[test]
     fn the_key_mask_names_the_keys_set_and_no_other()
     {
-        let console = record("console", "leader = program /bin/shell\nview_system = no\n");
+        let console = record(
+            "console",
+            "leader = app test.seraph.a main\ndebug_opt_out = no\n",
+        );
         let decoded = decode(&console).expect("record");
-        assert_eq!(decoded.keys, 1 | (1 << profile::key::VIEW_SYSTEM));
+        assert_eq!(decoded.keys, 1 | (1 << profile::key::DEBUG_OPT_OUT));
         assert_eq!(
             decoded.first_unadmitted(|key| key == "leader"),
-            Some("view_system")
+            Some("debug_opt_out")
         );
         assert_eq!(decoded.first_unadmitted(|_| true), None);
     }
@@ -1276,13 +1252,14 @@ mod tests
     fn a_byte_off_the_canonical_form_is_refused()
     {
         let good = record("srv", SERVER);
-        let cases: [(usize, u8, Fault); 10] = [
+        let cases: [(usize, u8, Fault); 11] = [
             (0, b'X', Fault::Magic),
-            (at::VERSION.start, 2, Fault::Version),
+            (at::VERSION.start, 1, Fault::Version),
             (at::KEYS.start + 3, 0x80, Fault::Keys),
             (at::NAME.start + 10, b'a', Fault::Name),
             (at::HEAD_ZERO.start, 1, Fault::Reserved),
             (at::RESERVED[0].start, 1, Fault::Reserved),
+            (at::RESERVED[1].start, 1, Fault::Reserved),
             (RECORD_SIZE - 1, 1, Fault::Reserved),
             (at::PRESET, 3, Fault::Field("preset")),
             (at::LISTS[1].end - 1, b'x', Fault::Field("sets")),
@@ -1299,7 +1276,7 @@ mod tests
     #[test]
     fn a_field_of_a_key_not_set_holds_zero()
     {
-        let good = record("console", "leader = program /bin/shell\n");
+        let good = record("console", "leader = app test.seraph.a main\n");
         for (offset, key) in [
             (at::PRESET, "preset"),
             (at::TRUST, "trust"),
@@ -1397,10 +1374,14 @@ mod tests
     fn a_profile_no_record_holds_is_unfit()
     {
         let mut out = [0u8; RECORD_SIZE];
-        let seeded = fields("t", "leader = program /bin/shell\nseeds = logd.query\n");
+        let seeded = fields("t", "leader = app test.seraph.a main\nseeds = logd.query\n");
         assert_eq!(encode("t", &seeded, &mut out), Err(Unfit::Seeds));
         assert_eq!(
-            encode("", &fields("t", "leader = program /bin/shell\n"), &mut out),
+            encode(
+                "",
+                &fields("t", "leader = app test.seraph.a main\n"),
+                &mut out
+            ),
             Err(Unfit::Name)
         );
         assert_eq!(

@@ -207,12 +207,15 @@ fn head_fields_reading(head: &[u8]) -> Result<(u32, &str), Fault>
 }
 
 /// A record's head by the layout: its first 80 bytes
-/// ([`head_fields_reading`]), and zero at bytes 92 to 95 and from 3372 to
-/// the end.
+/// ([`head_fields_reading`]), and zero at byte 87, at bytes 92 to 95, at
+/// byte 128 and from 3372 to the end.
 pub(crate) fn head_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
 {
     let (keys, name) = head_fields_reading(bytes.get(..80).unwrap_or_default())?;
-    if !(zeros(bytes, 92, 96) && zeros(bytes, 3372, RECORD_SIZE))
+    if !(zeros(bytes, 87, 88)
+        && zeros(bytes, 92, 96)
+        && zeros(bytes, 128, 129)
+        && zeros(bytes, 3372, RECORD_SIZE))
     {
         return Err(Fault::Reserved);
     }
@@ -275,8 +278,8 @@ fn scalar_word(
 /// The scalars of the record `bytes` whose mask is `keys`, by the layout,
 /// in the order of their offsets: each enum a byte of 1 or 2 at bytes 80 to
 /// 83 (`preset`, `start`, `persist`, `on_exit`, the second variant 2),
-/// each yes or no a byte of 0 or 1 at 84 to 86 (`private_image`,
-/// `debug_opt_out`, `view_system`), `trust` a byte of 0 to 3 at 87 (bit 0
+/// each yes or no a byte of 0 or 1 at 84 and 85 (`private_image`,
+/// `debug_opt_out`), `trust` a byte of 0 to 3 at 86 (bit 0
 /// `machine`, bit 1 `owner`), `restart_limit` a word of 1 to
 /// [`RESTART_LIMIT_MAX`] at 88, the two sizes whole MiB at 96 and 104 with 0
 /// for `none`, `restart_backoff` 1 ms to [`TIME_MAX_MS`] at 112 and
@@ -311,8 +314,7 @@ pub(crate) fn scalars_reading(
     {
         fields.debug_opt_out = Some(debug == 1);
     }
-    fields.view_system = scalar_byte(bytes, keys, key::VIEW_SYSTEM, 86, yes)? == 1;
-    let trust = scalar_byte(bytes, keys, key::TRUST, 87, (0, 3))?;
+    let trust = scalar_byte(bytes, keys, key::TRUST, 86, (0, 3))?;
     if sets(keys, key::TRUST)
     {
         fields.trust = Some(profile::Trust {
@@ -364,16 +366,13 @@ fn text(bytes: &[u8], start: usize, len: usize) -> Option<&str>
         .flatten()
 }
 
-/// The leader of the kind byte `kind`, the path's or identifier's length
-/// and field `text` and the entry's length and field `entry`, under the mask
-/// `keys`: when `keys` sets it, a kind of 1 (a program) or 2 (an app), each
-/// length at most its field's size, each text then zero to its field's end,
-/// an entry of none for a program, the words reading as a leader
-/// (`super::leader_of_reading`); when not, the kind, both lengths and both
-/// fields zero.
+/// The leader of the identifier's length and field `text` and the entry's
+/// length and field `entry`, under the mask `keys`: when `keys` sets it,
+/// each length at most its field's size, each text then zero to its field's
+/// end, the words reading as an app leader (`super::leader_of_reading`);
+/// when not, both lengths and both fields zero.
 fn leader_fields_reading<'a>(
     keys: u32,
-    kind: u8,
     (text_len, text_field): (usize, &'a [u8]),
     (entry_len, entry_field): (usize, &'a [u8]),
 ) -> Result<Option<Leader<'a>>, Fault>
@@ -381,8 +380,7 @@ fn leader_fields_reading<'a>(
     let refused = field(key::LEADER);
     if !sets(keys, key::LEADER)
     {
-        let blank = kind == 0
-            && text_len == 0
+        let blank = text_len == 0
             && entry_len == 0
             && zeros(text_field, 0, text_field.len())
             && zeros(entry_field, 0, entry_field.len());
@@ -398,41 +396,37 @@ fn leader_fields_reading<'a>(
         return Err(refused);
     }
     let words = match (
-        kind,
         text(text_field, 0, text_len),
         text(entry_field, 0, entry_len),
     )
     {
-        (1, Some(path), Some("")) => [Some("program"), Some(path), None, None],
-        (2, Some(identifier), Some(entry)) => [Some("app"), Some(identifier), Some(entry), None],
+        (Some(identifier), Some(entry)) => [Some("app"), Some(identifier), Some(entry), None],
         _ => return Err(refused),
     };
     super::leader_of_reading(words).map(Some).ok_or(refused)
 }
 
 /// The leader of the record `bytes` whose mask is `keys`, by the layout:
-/// the kind byte at 128, the entry's length at 129, the path's or
-/// identifier's length at 130, its field of [`LEADER_FIELD`] bytes from 132
+/// the entry's length at 129, the identifier's length at 130, its field of [`LEADER_FIELD`] bytes from 132
 /// and the entry's of [`NAME_MAX`] bytes from 388, read as
 /// [`leader_fields_reading`] reads them.
 fn leader_reading(bytes: &[u8; RECORD_SIZE], keys: u32) -> Result<Option<Leader<'_>>, Fault>
 {
-    let kind = bytes.get(128).copied().unwrap_or(0);
     let entry_len = usize::from(bytes.get(129).copied().unwrap_or(0));
     let text_len = usize::try_from(le(bytes, 130, 2)).unwrap_or(usize::MAX);
     let text_field = bytes.get(132..132 + LEADER_FIELD).unwrap_or_default();
     let entry_field = bytes.get(388..388 + NAME_MAX).unwrap_or_default();
-    leader_fields_reading(keys, kind, (text_len, text_field), (entry_len, entry_field))
+    leader_fields_reading(keys, (text_len, text_field), (entry_len, entry_field))
 }
 
-/// [`record::decode_leader_fields`] reads the leader of `kind`, `text` and
-/// `entry` under the mask `keys` as [`leader_fields_reading`] does.
+/// [`record::decode_leader_fields`] reads the leader of `text` and `entry`
+/// under the mask `keys` as [`leader_fields_reading`] does.
 #[cfg(kani)]
-pub(crate) fn leader_fields_holds(keys: u32, kind: u8, text: (usize, &[u8]), entry: (usize, &[u8]))
+pub(crate) fn leader_fields_holds(keys: u32, text: (usize, &[u8]), entry: (usize, &[u8]))
 {
     assert_eq!(
-        record::decode_leader_fields(keys, kind, text, entry),
-        leader_fields_reading(keys, kind, text, entry),
+        record::decode_leader_fields(keys, text, entry),
+        leader_fields_reading(keys, text, entry),
         "a record's leader misread"
     );
 }
@@ -697,11 +691,13 @@ fn unfit_reading(name: &str, fields: &Fields<'_>) -> Result<(), Unfit>
     {
         return Err(Unfit::Seeds);
     }
-    let (text, entry) = match fields.leader
+    let Some(Leader {
+        identifier: text,
+        entry,
+    }) = fields.leader
+    else
     {
-        Some(Leader::Program(path)) => (path, ""),
-        Some(Leader::App { identifier, entry }) => (identifier, entry),
-        None => return Err(Unfit::Leader),
+        return Err(Unfit::Leader);
     };
     if text.is_empty() || text.len() > LEADER_FIELD || entry.len() > NAME_MAX
     {
@@ -827,10 +823,10 @@ mod tests
     }
 
     // Defect caught: seeds that no longer reach a taken header, a taken
-    // record of each leader form with every list, and a profile file the
+    // record of an app leader with every list, and a profile file the
     // encoder writes, so the fuzz target starts from refusals alone.
     #[test]
-    fn the_seeds_reach_a_header_a_record_of_each_leader_and_a_written_file()
+    fn the_seeds_reach_a_header_a_record_of_an_app_leader_and_a_written_file()
     {
         let seeds = fuzz_inputs(&["seeds"]);
         let record = |seed: &Vec<u8>| {
@@ -855,16 +851,6 @@ mod tests
                     .map(|d| (d.profile.leader, d.keys))
             })
             .collect();
-        assert!(
-            taken
-                .iter()
-                .any(|(leader, _)| matches!(leader, Leader::Program(_)))
-        );
-        assert!(
-            taken
-                .iter()
-                .any(|(leader, _)| matches!(leader, Leader::App { .. }))
-        );
         let lists = LIST_KEYS
             .iter()
             .fold(0u32, |mask, &index| mask | (1 << index));

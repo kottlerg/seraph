@@ -136,10 +136,10 @@ pub enum ErrorKind
     /// `endpoints` on an interactive profile: only a server session serves
     /// declared endpoints.
     EndpointsNotServer,
-    /// `endpoints` or `uses` on a profile an app leads: an app takes its
-    /// capabilities from its view, and a session's endpoints reach a leader
-    /// only in its named rounds, which an app leader does not serve.
-    EndpointsAppLeader,
+    /// `endpoints` and `uses` entries together past
+    /// `endpoints::LEADER_GRANTS_MAX`: a leader receives each in its granted
+    /// table, which holds `process_abi::GRANTED_MAX` entries.
+    LeaderGrantsPastMax,
     /// Image policy sets `machine-config.trust`, `owner-trust.trust`,
     /// `machine-config.sections` or `machine-config.profile-fields` with no
     /// `machine-config` line, which admits no statement to count or bound.
@@ -175,9 +175,9 @@ impl core::fmt::Display for Error
             ErrorKind::SelfUses => f.write_str("the profile uses its own endpoint"),
             ErrorKind::SelfClient => f.write_str("a profile admitted as its own client"),
             ErrorKind::EndpointsNotServer => f.write_str("endpoints on an interactive profile"),
-            ErrorKind::EndpointsAppLeader =>
+            ErrorKind::LeaderGrantsPastMax =>
             {
-                f.write_str("endpoints or uses on a profile an app leads")
+                f.write_str("endpoints and uses past the leader's granted table")
             }
             ErrorKind::WithoutAdmit =>
             {

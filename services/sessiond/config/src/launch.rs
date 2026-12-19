@@ -99,8 +99,8 @@ pub const fn bounds_view(memory_max: Option<u64>, services_share: Option<u64>) -
 }
 
 /// The options of the create of a session's leader, or its view service, on
-/// the session creator: the `CREATE_FROM_FILE` of a program
-/// ([`Self::label`]) or the `CREATE_FROM_APP` of an app's entry
+/// the session creator: the view service's `CREATE_FROM_FILE`
+/// ([`Self::label`]) or the leader's `CREATE_FROM_APP` of an app's entry
 /// ([`Self::app_label`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaderCreate
@@ -232,10 +232,10 @@ mod tests
 
     // Defect caught: a private-image profile's leader created shared, so its
     // session's processes share text with every other instance; a relay
-    // flag on a boot session's create, which carries no relay cap; an app
-    // leader's create under another opcode, without the program leader's
-    // flags, with a flag CREATE_FROM_APP refuses, or with the interpreter
-    // flag its entry does not call for; an app leader's create asking more
+    // flag on a boot session's create, which carries no relay cap; a
+    // leader's create under another opcode, without the profile's flags,
+    // with a flag CREATE_FROM_APP refuses, or with the interpreter flag its
+    // entry does not call for; a leader's create asking more
     // caps than a message carries, as an interpreted entry's with an argv
     // and a relay does.
     #[test]

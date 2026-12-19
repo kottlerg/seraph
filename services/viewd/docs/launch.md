@@ -183,9 +183,14 @@ or withheld, in that order of strictness. The defaults grant `designated`, `comm
 ([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
 declarations). A line of the session's image grants for the launched app's identifier and entry,
 under the root pin that verified the file, is that identity's ceiling: the asks it names are
-granted, and every other ask the defaults leave to consent is withheld. The view service logs each
-ask of the entry's manifest so withheld, and never refers one: a named path only a withheld ask
-covers is refused `NOT_ASKED`.
+granted, with each ask one of them covers, and every other ask the defaults leave to consent is
+withheld. An ask covers another when it holds every part of the namespace the other names at the
+other's access or wider (§ The grant), so the covered ask grants nothing the covering one does not:
+`namespace` covers `namespace:read`, `files`, `home`, `commands`, `temp`, `runtime` and every
+`volume:<name>`, and no other ask covers another. A launcher granted `namespace` so passes a
+child's `namespace:read` down the fold below. The view service logs each ask of the entry's
+manifest so withheld, and never refers one: a named path only a withheld ask covers is refused
+`NOT_ASKED`.
 
 A launch takes, ask by ask, the stricter of the child's rules and the rules its launcher's launch
 view keeps, so no child turns a refusal of an identity on its job's creation path into consent. Each

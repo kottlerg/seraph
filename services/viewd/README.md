@@ -28,6 +28,9 @@ revokes every capability minted on them
   session's process tree holds (procmgr's
   `QUERY_ROOT`), and answers with the leader's root, a node cap on the root of the view, which
   sessiond installs as the leader's namespace root, and the machine set's `sequence` it accepted.
+  Before `INIT`, sessiond's `NAMED_CAPS` hands it the session's named capabilities, which a launch
+  grants a child whose entry asks for one under an ask the rules grant
+  ([docs/launch.md](docs/launch.md#named-capabilities) § Named capabilities).
   A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block `CREATE_FROM_APP`
   takes and the app's store directory, and `RESOLVE_APP` an app's identifier and an entry's name
   or executable to the same answer, which sessiond takes for an app leader; on a job badge, each
@@ -155,6 +158,7 @@ viewd/
 | (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
 | (`INIT` cap[1]) | A charge-only handle to the jobs node: the leader's `/scratch` |
 | (`JOB_BADGE` cap[0]) | A charge-only handle to the node the leader charges a job to: the job's `/scratch`, held until the job ends |
+| (`NAMED_CAPS` caps) | The session's named capabilities, each under its name, kept for the session's life: a launch grants copies of them |
 | (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files`, `/settings`, the containers and the groups |
 | (`ADOPT_LEADER` cap[0]) | The view installer over the leader: every launch view is installed through it |
 | (`ADOPT_LEADER` cap[1]) | An app leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |

@@ -19,6 +19,9 @@ doctest = false
 app-manifest = { path = "../../../shared/app-manifest" }
 # The name of an app's directory in its store (`objsig::app::store`).
 objsig = { path = "../../../shared/objsig" }
+# The size of a child's granted table, which bounds the session's named
+# capabilities and what one launch grants of them (`named`).
+process-abi = { path = "../../../abi/process-abi" }
 # The image grants' decoder (`sessiond_config::grants`), through which a
 # session's grants are taken and read (`rules`).
 sessiond-config = { path = "../../sessiond/config" }

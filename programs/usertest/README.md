@@ -122,8 +122,11 @@ last; the lists below name the entries before them. The test profile's image gra
 to consent of `test.seraph.asks.files`, `namespace-read`, `home` and `volume`, and of
 `test.seraph.nested` and `test.seraph.nested.files`, so their launches are granted, not
 referred; `temp`, `commands` and `runtime` are granted by the defaults, which no grant names
-([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § The rules). The launches, in
-order:
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § The rules). They grant
+`test.seraph.asks.capability` the test seeds it asks, `pwrmgr.deny` and `pwrmgr.shutdown`, of
+which the test profile's `seeds` hands the session's view `pwrmgr.deny` alone
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities). The
+launches, in order:
 
 - `test.seraph.asks.none`, no path: the child's `/` lists `apps` and `self`, `/apps` lists only its
   own app, `/self` lists `bundle`, the same directory as `/apps/test.seraph.asks.none`, and
@@ -150,6 +153,11 @@ order:
   its own app and the passed one, read-only.
 - `test.seraph.asks.none` in the working directory `/apps/test.seraph.asks.none`, a `/self/bundle`
   named by its session path: each name that tree lists is reached from the working directory.
+- `test.seraph.asks.capability`, no path: the child holds `pwrmgr.deny` in its granted table and no
+  `pwrmgr.shutdown`, which the session's view does not hold.
+- `test.seraph.asks.ungranted`, which asks `pwrmgr.deny` and which no grant names, no path: the
+  child holds no `pwrmgr.deny`, an ask the default rules leave to consent, which the launch neither
+  grants nor refers.
 - `test.seraph.declares.storage`, which declares `storage` and `settings` and whose app names the
   group `test.seraph.declares.shared`, naming its own `/settings/<id>` and `/containers/<id>`:
   `/` lists `apps`, `settings`, `containers`, `groups` and `self`; `/self` lists `bundle`,

@@ -914,8 +914,7 @@ fn text_reading(bytes: &[u8]) -> Result<&str, Error>
 /// named so the model's refusal line follows the key order.
 const ENDPOINTS_KEY: usize = 13;
 
-/// The index of the `seeds` key, at whose line, or the `leader` line,
-/// [`profile_finish_reading`] refuses seeds on a profile an app leads.
+/// The index of the `seeds` key, which [`profile_key`] gives.
 const SEEDS_KEY: usize = 16;
 
 /// The `seeds` list `value` by the formats document: one or more of the
@@ -1324,8 +1323,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
 /// (else the earlier restart line); `endpoints` only on a server (else the
 /// later of the `preset` and `endpoints` lines); neither `endpoints` nor
 /// `uses` on a profile an app leads (else the latest of the `leader`,
-/// `endpoints` and `uses` lines); no `seeds` on a profile an app leads
-/// (else the later of the `leader` and `seeds` lines); a services share
+/// `endpoints` and `uses` lines); a services share
 /// below a finite max (else the later memory line).
 pub(crate) fn profile_finish_reading<'a>(
     name: &'a str,
@@ -1369,10 +1367,6 @@ pub(crate) fn profile_finish_reading<'a>(
             line(0).max(line(ENDPOINTS_KEY)).max(line(14)),
             ErrorKind::EndpointsAppLeader,
         );
-    }
-    if matches!(leader, Leader::App { .. }) && fields.seeds != 0
-    {
-        return fail(line(0).max(line(SEEDS_KEY)), ErrorKind::SeedsAppLeader);
     }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && max <= share

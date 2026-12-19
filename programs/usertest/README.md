@@ -78,13 +78,11 @@ copies to `/programs/log` ([programs/log/README.md](../log/README.md) § Tester)
 
 ## Session view
 
-Before its testers, usertest checks that it holds `timed` by name, as a session's leader does, and
-that the wall clock reads past the Unix epoch (`floor clock`), and the session view it leads.
-`/apps` lists exactly the apps the plan file's key `APPS` names, the apps of the test profile's sets
-(`/system/config/apps.set` and the programs layer's test set
-`/system/tests/apps/programs/usertest.set`), `/settings` lists `common` and one entry per app, and a
-file is created, renamed, read and removed in `/files/usertest-view`, which crosses into the owner's
-storage. The session's in-memory trees are checked too
+Before its testers, usertest checks the session view it leads. `/apps` lists exactly the apps the
+plan file's key `APPS` names, the apps of the test profile's sets (`/system/config/apps.set` and the
+programs layer's test set `/system/tests/apps/programs/usertest.set`), `/settings` lists `common`
+and one entry per app, and a file is created, renamed, read and removed in `/files/usertest-view`,
+which crosses into the owner's storage. The session's in-memory trees are checked too
 ([services/viewd/docs/tmpfs.md](../../services/viewd/docs/tmpfs.md)): a file made in `/temp` is
 absent from `/scratch` and one made in `/scratch` from `/temp`; `/temp` holds no `runtime`, and a
 file made in `/runtime` is absent from `/temp`; a socket bound in `/runtime` takes a connection by
@@ -113,7 +111,9 @@ Beside the session view, usertest checks the memory floor it holds as a session'
 status, `QUERY_POOL_STATUS`, with `UNAUTHORIZED`, and answers the coarse one, `QUERY_PRESSURE`,
 with a level and two flags
 ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Label 40).
-The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`.
+The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`. It checks too that
+it holds `timed`'s endpoint by name (`process_abi::TIMED_NAME`), as every process of a session does,
+and that the wall clock reads past the Unix epoch, logged as `floor clock`.
 
 ---
 

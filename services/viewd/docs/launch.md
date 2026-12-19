@@ -114,9 +114,10 @@ unsealed agent's admission joins ([#2158](https://github.com/kottlerg/seraph/iss
 leader's badge names the session view, and is refused `NOT_INHERITABLE` too: a leader runs a
 program of its own app as a job, which gets a launch view.
 
-Nothing is composed: no manifest is read, and the child holds what the view holds, and no named
-capability: one reaches a process only through a launch of its own entry (§ Named capabilities),
-and a same-app child is granted none of its creator's. The working
+Nothing is composed: no manifest is read, and the child holds what the view holds, and of the named
+capabilities only a copy of each floor entry the session's view holds (`process_abi::FLOOR_NAMES`)
+and its job badge: an asked one reaches a process only through a launch of its own entry
+(§ Named capabilities), and a same-app child is granted none of its creator's. The working
 directory, when the request names one, is walked in the view as a launch's is (§ The launch,
 step 5), and the view is installed as a launch installs it (step 6), with a job badge naming the
 same view, so the child may launch, and start same-app children of its own, from it.

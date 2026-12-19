@@ -1097,15 +1097,27 @@ struct PreviousSlot
     slot: Slot,
 }
 
-/// A new slot of `origin`, with the serial after the last of `serials`,
-/// which it counts.
-fn new_slot(serials: &mut u64, origin: SlotOrigin) -> Slot
+/// A new slot of `origin` for `badge`, with the serial after the last of
+/// `serials`, which it counts. A badge that names no process (the kernel's,
+/// logd's own, the system specials below `LOG_BADGE_FIRST_CHILD`, a badge
+/// with a right) has no app identity to ask of procmgr, so its slot is
+/// [`SenderIdentity::NoApp`] from the start, wherever the slot is made.
+fn new_slot(serials: &mut u64, badge: u64, origin: SlotOrigin) -> Slot
 {
     // One per slot created: a `u64` counting them does not wrap.
     *serials = serials.saturating_add(1);
+    let identity = if logd_codec::resync::is_resync_candidate(badge)
+    {
+        SenderIdentity::Unasked
+    }
+    else
+    {
+        SenderIdentity::NoApp
+    };
     Slot {
         serial: *serials,
         origin,
+        identity,
         ..Slot::default()
     }
 }
@@ -1225,7 +1237,7 @@ impl SlotTable
         let slot = self
             .slots
             .entry(badge)
-            .or_insert_with(|| new_slot(serials, SlotOrigin::SYSTEM));
+            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM));
         (slot, &mut self.history)
     }
 
@@ -1237,7 +1249,7 @@ impl SlotTable
         let slot = self
             .slots
             .entry(badge)
-            .or_insert_with(|| new_slot(serials, SlotOrigin::SYSTEM));
+            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM));
         (slot, &mut self.names.0)
     }
 
@@ -1267,7 +1279,7 @@ impl SlotTable
         Some(
             slots
                 .entry(badge)
-                .or_insert_with(|| new_slot(serials, origin)),
+                .or_insert_with(|| new_slot(serials, badge, origin)),
         )
     }
 
@@ -1844,7 +1856,7 @@ impl SlotTable
             p.badge == sender.badge && p.slot.instance == sender.instance && p.slot.name == name
         });
         let at = found.unwrap_or_else(|| {
-            let mut slot = new_slot(serials, SlotOrigin::SYSTEM);
+            let mut slot = new_slot(serials, sender.badge, SlotOrigin::SYSTEM);
             slot.name = name.to_vec();
             slot.instance = sender.instance;
             previous.push(PreviousSlot {
@@ -2094,6 +2106,41 @@ mod tests
         ]
         {
             assert_eq!(unknown.view(), SlotIdentity::Unknown);
+        }
+    }
+
+    // Defect caught: the kernel's and logd's own slots, made by
+    // `register_name` and filled without a stream message, stayed unasked
+    // and read unknown, where a badge that names no process reads none; and
+    // a process badge's new slot read anything but unknown before its ask.
+    #[test]
+    fn a_slot_of_a_badge_that_names_no_process_has_no_app()
+    {
+        use ipc::log_badges::{
+            LOG_BADGE_FIRST_CHILD, LOG_BADGE_INIT, LOG_BADGE_KERNEL, LOG_BADGE_LOGD,
+        };
+
+        let mut table = SlotTable::default();
+        table.register_name(LOG_BADGE_LOGD, b"logd");
+        table.register_name(LOG_BADGE_KERNEL, b"kernel");
+        table.install_history_line(LOG_BADGE_INIT, 0, INFO, b"init");
+        table.install_history_line(LOG_BADGE_FIRST_CHILD, 1, INFO, b"child");
+        let rights = LOG_BADGE_FIRST_CHILD | (1 << ipc::badge::IDENTITY_BITS);
+        table.install_history_line(rights, 2, INFO, b"with a right");
+        for (badge, expected) in [
+            (LOG_BADGE_LOGD, SlotIdentity::NoApp),
+            (LOG_BADGE_KERNEL, SlotIdentity::NoApp),
+            (LOG_BADGE_INIT, SlotIdentity::NoApp),
+            (rights, SlotIdentity::NoApp),
+            (LOG_BADGE_FIRST_CHILD, SlotIdentity::Unknown),
+        ]
+        {
+            let serial = table.slots[&badge].serial();
+            assert_eq!(
+                table.identity_by_serial(serial).map(|(b, i)| (b, i.view())),
+                Some((badge, expected)),
+                "badge {badge:#x}"
+            );
         }
     }
 

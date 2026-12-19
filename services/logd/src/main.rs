@@ -1209,7 +1209,8 @@ impl Asks
 /// and a sender that ends before the asker asks is still answered while
 /// procmgr's ring keeps it (`procmgr_labels::RECENT_IDENTITIES`). A badge
 /// that is no process's (`logd_codec::resync::is_resync_candidate`, the
-/// kernel's and logd's own among them) has no app; with no asker, or with
+/// kernel's and logd's own among them) has no app from its slot's making and
+/// is never asked; with no asker, or with
 /// the queue full, the slot is unknown, the latter until a
 /// `QUERY_SLOT_IDENTITY` of it queues the ask ([`answer_slot_identity`]).
 fn ask_identity(st: &mut LogdState, badge: u64)
@@ -1220,13 +1221,10 @@ fn ask_identity(st: &mut LogdState, badge: u64)
     {
         return;
     };
+    // A badge that names no process has a NoApp slot from its making
+    // (`new_slot` in the slot table), so only a process badge is asked.
     if slot.identity != SenderIdentity::Unasked
     {
-        return;
-    }
-    if !logd_codec::resync::is_resync_candidate(badge)
-    {
-        slot.identity = SenderIdentity::NoApp;
         return;
     }
     if asks.note == 0

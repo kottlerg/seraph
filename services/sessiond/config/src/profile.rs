@@ -41,7 +41,7 @@ pub const IMAGE_SET: &str = "/system/config/apps.set";
 pub const SCOPES: [&str; 3] = ["system", "machine", "owner"];
 
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 18] = [
+pub const KEYS: [&str; 19] = [
     "leader",
     "preset",
     "start",
@@ -60,6 +60,7 @@ pub const KEYS: [&str; 18] = [
     "seeds",
     "on_exit",
     "trust",
+    "unsealed",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -83,6 +84,7 @@ pub(crate) mod key
     pub const SEEDS: usize = 15;
     pub const ON_EXIT: usize = 16;
     pub const TRUST: usize = 17;
+    pub const UNSEALED: usize = 18;
 }
 
 /// What a session of the profile runs as its leader, `app <identifier>
@@ -234,6 +236,11 @@ pub struct Profile<'a>
     /// `debug_opt_out`, default yes: whether the session's processes may
     /// declare themselves undebuggable or core-less.
     pub debug_opt_out: bool,
+    /// `unsealed`, default no: whether the session's tree carries procmgr's
+    /// unsealed mark, under which a process of the session whose app
+    /// entry's seal carries `runs-unsealed` may create agents from files no
+    /// signature names (`CREATE_UNSEALED`); the session's leader never may.
+    pub unsealed: bool,
     /// `sets`, the validated list of the install paths of the session's
     /// sets, in the profile's order; empty when the key is absent, for the
     /// image set alone ([`Profile::sets`]).
@@ -342,6 +349,8 @@ pub struct Fields<'a>
     pub private_image: bool,
     /// `debug_opt_out`; `None` while no line has set it.
     pub debug_opt_out: Option<bool>,
+    /// `unsealed`; `None` while no line has set it.
+    pub unsealed: Option<bool>,
     /// `sets`, the validated list, or empty.
     pub sets: &'a str,
     /// `endpoints`, the validated list, or empty.
@@ -535,6 +544,7 @@ pub(crate) fn take<'a>(
         key::HANGUP_GRACE => fields.hangup_grace_ms = value::time_ms(bytes).ok_or(bad)?,
         key::PRIVATE_IMAGE => fields.private_image = value::yes_no(bytes).ok_or(bad)?,
         key::DEBUG_OPT_OUT => fields.debug_opt_out = Some(value::yes_no(bytes).ok_or(bad)?),
+        key::UNSEALED => fields.unsealed = Some(value::yes_no(bytes).ok_or(bad)?),
         key::SETS => fields.sets = sets(value).ok_or(bad)?,
         key::ENDPOINTS =>
         {
@@ -747,6 +757,7 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         hangup_grace_ms: fields.hangup_grace_ms,
         private_image: fields.private_image,
         debug_opt_out: fields.debug_opt_out.unwrap_or(true),
+        unsealed: fields.unsealed.unwrap_or(false),
         sets: fields.sets,
         endpoints: fields.endpoints,
         uses: fields.uses,
@@ -821,6 +832,7 @@ mod tests
                 hangup_grace_ms: 0,
                 private_image: false,
                 debug_opt_out: true,
+                unsealed: false,
                 sets: "",
                 endpoints: "",
                 uses: "",
@@ -989,6 +1001,36 @@ mod tests
                     "{text}"
                 );
             }
+        }
+    }
+
+    // Defect caught: `unsealed` read as set when absent, or dropped when
+    // written, so a session's tree carries procmgr's unsealed mark against its
+    // profile, or lacks it under a profile that asks for it.
+    #[test]
+    fn unsealed_defaults_to_no_and_reads_yes_and_no()
+    {
+        let base = "leader = app test.seraph.a main\n";
+        assert!(!decode_str("p", base).unwrap().unsealed);
+        let yes = format!("{base}unsealed = yes\n");
+        assert!(decode_str("p", &yes).unwrap().unsealed);
+        let no = format!("{base}unsealed = no\n");
+        assert!(!decode_str("p", &no).unwrap().unsealed);
+    }
+
+    // Defect caught: a value of `unsealed` other than yes or no taken as one
+    // of them, so the mark follows a misspelt profile.
+    #[test]
+    fn unsealed_refuses_a_value_that_is_not_yes_or_no()
+    {
+        for value in ["on", "true", "1", "", "YES"]
+        {
+            let text = format!("leader = app test.seraph.a main\nunsealed = {value}\n");
+            assert_eq!(
+                refusal(&text),
+                (2, ErrorKind::Value("unsealed")),
+                "{value:?}"
+            );
         }
     }
 
@@ -1208,7 +1250,7 @@ seeds = logd.query pwrmgr.deny
     #[test]
     fn a_line_at_fault_refuses_the_profile_with_its_line()
     {
-        let cases: [(&str, usize, ErrorKind); 14] = [
+        let cases: [(&str, usize, ErrorKind); 15] = [
             (
                 "leader = app test.seraph.a main\nmode = x\n",
                 2,
@@ -1264,6 +1306,11 @@ seeds = logd.query pwrmgr.deny
                 "leader = app test.seraph.a main\ndebug_opt_out = off\n",
                 2,
                 ErrorKind::Value("debug_opt_out"),
+            ),
+            (
+                "leader = app test.seraph.a main\nunsealed = on\n",
+                2,
+                ErrorKind::Value("unsealed"),
             ),
             (
                 "leader = app test.seraph.a main\nprivate_image = on\n",
@@ -1539,7 +1586,7 @@ mod proofs
     /// them: its key lookup, its repeat check and its setting of one field.
     /// Each line is its own call on constant text, so the solver reads its
     /// lengths and bytes as constants; the bound of 20 covers the longest
-    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 18 keys.
+    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 19 keys.
     fn step_from_any_state(key: &str, value: &str)
     {
         let fields = Fields {
@@ -1656,6 +1703,16 @@ mod proofs
         step_from_any_state("debug_opt_out", "x");
     }
 
+    /// [`step_from_any_state`] on the unsealed mark.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn profile_step_holds_on_unsealed()
+    {
+        step_from_any_state("unsealed", "yes");
+        step_from_any_state("unsealed", "no");
+        step_from_any_state("unsealed", "x");
+    }
+
     /// [`step_from_any_state`] on the seeds and the leader's exit.
     #[kani::proof]
     #[kani::unwind(20)]
@@ -1741,6 +1798,7 @@ mod proofs
             hangup_grace_ms: kani::any(),
             private_image: kani::any(),
             debug_opt_out: kani::any(),
+            unsealed: kani::any(),
             sets: "",
             seeds: kani::any(),
             on_exit: if kani::any()

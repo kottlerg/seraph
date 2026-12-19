@@ -330,15 +330,12 @@ fn head_fields_reading(head: &[u8]) -> Result<(u32, &str), Fault>
 }
 
 /// A record's head by the layout: its first 80 bytes
-/// ([`head_fields_reading`]), and zero at byte 87, at bytes 92 to 95, at
-/// byte 128 and from 3372 to the end.
+/// ([`head_fields_reading`]), and zero at bytes 92 to 95, at byte 128 and
+/// from 3372 to the end.
 pub(crate) fn head_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
 {
     let (keys, name) = head_fields_reading(bytes.get(..80).unwrap_or_default())?;
-    if !(zeros(bytes, 87, 88)
-        && zeros(bytes, 92, 96)
-        && zeros(bytes, 128, 129)
-        && zeros(bytes, 3372, RECORD_SIZE))
+    if !(zeros(bytes, 92, 96) && zeros(bytes, 128, 129) && zeros(bytes, 3372, RECORD_SIZE))
     {
         return Err(Fault::Reserved);
     }
@@ -401,8 +398,8 @@ fn scalar_word(
 /// The scalars of the record `bytes` whose mask is `keys`, by the layout,
 /// in the order of their offsets: each enum a byte of 1 or 2 at bytes 80 to
 /// 83 (`preset`, `start`, `persist`, `on_exit`, the second variant 2),
-/// each yes or no a byte of 0 or 1 at 84 and 85 (`private_image`,
-/// `debug_opt_out`), `trust` a byte of 0 to 3 at 86 (bit 0
+/// each yes or no a byte of 0 or 1 at 84, 85 and 87 (`private_image`,
+/// `debug_opt_out`, `unsealed`), `trust` a byte of 0 to 3 at 86 (bit 0
 /// `machine`, bit 1 `owner`), `restart_limit` a word of 1 to
 /// [`RESTART_LIMIT_MAX`] at 88, the two sizes whole MiB at 96 and 104 with 0
 /// for `none`, `restart_backoff` 1 ms to [`TIME_MAX_MS`] at 112 and
@@ -436,6 +433,11 @@ pub(crate) fn scalars_reading(
     if sets(keys, key::DEBUG_OPT_OUT)
     {
         fields.debug_opt_out = Some(debug == 1);
+    }
+    let unsealed = scalar_byte(bytes, keys, key::UNSEALED, 87, yes)?;
+    if sets(keys, key::UNSEALED)
+    {
+        fields.unsealed = Some(unsealed == 1);
     }
     let trust = scalar_byte(bytes, keys, key::TRUST, 86, (0, 3))?;
     if sets(keys, key::TRUST)

@@ -88,11 +88,13 @@ program when the profile sets `private_image` (`CREATE_PRIVATE_IMAGE`, which pro
 leader's tree, so every process of the session is loaded from a private image). It marks the leader
 a job root with procmgr's `CONFIGURE_TREE` on the same session creator, with the no-opt-out mark
 when the profile sets `debug_opt_out = no`, so procmgr refuses `DECLARE_NO_DEBUG` and
-`DECLARE_NO_CORE` to every process of the session, and keeps the job root the commit returns in the
-session; a leader the mark refuses is destroyed and the open refused. The interface then hands over
-the leader's three pipes, which sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks sessiond
-to start the session: sessiond starts the leader, whose view was installed at its create. A session
-started at boot is started at once. The wire exchange is
+`DECLARE_NO_CORE` to every process of the session, and the unsealed mark when it sets
+`unsealed = yes`, so a process of the session below its leader whose app entry's seal carries
+`runs-unsealed` may create agents (`CREATE_UNSEALED`), and keeps the job root the commit returns in
+the session; a leader the mark refuses is destroyed and the open refused. The interface then hands
+over the leader's three pipes, which sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks
+sessiond to start the session: sessiond starts the leader, whose view was installed at its create. A
+session started at boot is started at once. The wire exchange is
 [docs/ipc-interface.md](docs/ipc-interface.md)'s.
 
 Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, its

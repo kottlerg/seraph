@@ -112,6 +112,7 @@ pub(crate) mod at
     pub const PRIVATE_IMAGE: usize = 84;
     pub const DEBUG_OPT_OUT: usize = 85;
     pub const TRUST: usize = 86;
+    pub const UNSEALED: usize = 87;
     pub const RESTART_LIMIT: Range<usize> = 88..92;
     pub const MEMORY_MAX: Range<usize> = 96..104;
     pub const SERVICES_SHARE: Range<usize> = 104..112;
@@ -128,9 +129,9 @@ pub(crate) mod at
     pub const LISTS: [Range<usize>; 4] = [460..1036, 1036..1324, 1324..2092, 2092..3372];
     /// The byte held at zero after the name's length.
     pub const HEAD_ZERO: Range<usize> = 11..12;
-    /// The bytes held at zero past the head: after `trust`, after the restart
-    /// limit, before the leader's entry length, and after the last list.
-    pub const RESERVED: [Range<usize>; 4] = [87..88, 92..96, 128..129, 3372..4096];
+    /// The bytes held at zero past the head: after the restart limit, before
+    /// the leader's entry length, and after the last list.
+    pub const RESERVED: [Range<usize>; 3] = [92..96, 128..129, 3372..4096];
 }
 
 /// Why the encoder cannot write a profile as a record.
@@ -521,6 +522,11 @@ fn encode_scalars(fields: &Fields<'_>, set: &impl Fn(usize) -> bool, out: &mut [
             at::TRUST,
             u8::from(trust.machine) | (u8::from(trust.owner) << 1),
         ),
+        (
+            key::UNSEALED,
+            at::UNSEALED,
+            u8::from(fields.unsealed.unwrap_or(false)),
+        ),
     ];
     for (index, offset, value) in bytes
     {
@@ -773,6 +779,8 @@ pub(crate) fn decode_scalars(
     fields.private_image = byte(record, keys, key::PRIVATE_IMAGE, at::PRIVATE_IMAGE, 0, 1)? == 1;
     let debug = byte(record, keys, key::DEBUG_OPT_OUT, at::DEBUG_OPT_OUT, 0, 1)?;
     fields.debug_opt_out = holds(keys, key::DEBUG_OPT_OUT).then_some(debug == 1);
+    let unsealed = byte(record, keys, key::UNSEALED, at::UNSEALED, 0, 1)?;
+    fields.unsealed = holds(keys, key::UNSEALED).then_some(unsealed == 1);
     let trust = byte(record, keys, key::TRUST, at::TRUST, 0, 3)?;
     fields.trust = holds(keys, key::TRUST).then_some(Trust {
         machine: trust & 1 == 1,

@@ -2345,13 +2345,16 @@ which holds each process of the run (`cargo`, the Kani compiler, and the CBMC of
 Kani runs one at a time) to 12 GiB of address space (`MEMORY_LIMIT_GIB`). It runs `cargo kani` with
 `CARGO_INCREMENTAL=0` (`KANI_ENV`), as CI's job runs it: rustc's MIR inliner runs only in a build
 that is not incremental, and the inlining shapes the program CBMC checks, so an incremental build,
-Cargo's default on a development host, makes a smaller program than the runner's. The limit derives
-from the runner CI's `kani` jobs run on (`ubuntu-latest` for a public repository: 4 vCPUs, 16 GB),
-leaving 4 GB to the runner's own processes, so a harness whose CBMC needs more fails, named as out
-of memory under the limit, where without it the runner would be shut down with no verdict. It prints
-Kani's output as it comes and judges it as well as Kani's verdict: the crate fails when `cargo kani`
-exits unsuccessfully, when a harness's verdict is not `SUCCESSFUL`, when a harness has an
-`UNDETERMINED` check or a `FAILURE` check (a `#[kani::should_panic]` harness's expected panics
+Cargo's default on a development host, makes a smaller program than the runner's. It runs it with
+`RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` empty (`KANI_ENV`), so Cargo starts no compiler
+wrapper whatever the caller's environment or Cargo configuration names, and no compiler cache server
+outlives the run holding its host record ([Host launch rules](#host-launch-rules)). The limit
+derives from the runner CI's `kani` jobs run on (`ubuntu-latest` for a public repository: 4 vCPUs,
+16 GB), leaving 4 GB to the runner's own processes, so a harness whose CBMC needs more fails, named
+as out of memory under the limit, where without it the runner would be shut down with no verdict. It
+prints Kani's output as it comes and judges it as well as Kani's verdict: the crate fails when
+`cargo kani` exits unsuccessfully, when a harness's verdict is not `SUCCESSFUL`, when a harness has
+an `UNDETERMINED` check or a `FAILURE` check (a `#[kani::should_panic]` harness's expected panics
 aside, which Kani's verdict names), and when Kani's closing summary is missing, counts a failure or
 no harness, or counts other harnesses than reported a verdict; a harness that Kani starts and prints
 no verdict for fails too. Kani stops each harness's CBMC after `HARNESS_TIME_LIMIT_SECS` (600 s) of
@@ -2364,8 +2367,8 @@ crate's harness count and the sum of its harnesses' verification times, which si
 `--shard` run labels the crate with its shard, `<package> K/N`, the sum being that shard's), then
 under `Kani: harnesses whose time calls for a change to WEIGHTS` each harness of a crate `SHARDS`
 splits whose time lies past twice its weight or under half of it, by at least `WEIGHT_SLACK_SECS`
-(30 s), or that reached `WEIGHT_THRESHOLD_SECS` (60 s) with no weight, when there is one, and
-fails naming each crate that failed.
+(30 s), or that reached `WEIGHT_THRESHOLD_SECS` (60 s) with no weight, when there is one, and fails
+naming each crate that failed.
 
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with
 `--github-output`, and with `--skip-passed` unless a dispatch's `kani-prove-all` input asks for
@@ -3556,9 +3559,12 @@ GiB) of address space (§ `cargo xtask kani`). Beside the build rules, it is adm
 limits of the kani runs that hold the host, with its own, are at most the host's RAM, as the
 `MemTotal` line of `/proc/meminfo` states it; swap is not counted. One kani run is admitted when
 none holds the host, whatever its RAM, and a host that reports no RAM runs one at a time. The bound
-counts each run's limit, the most it can hold, not what it uses, and it bounds kani runs against
-each other only: a boot or a build beside them is neither counted nor refused by them. On a host of
-23 GiB of RAM that is one run at a time; on one of 48 GiB, four.
+counts each run's limit once, not what the run uses: the limit holds each process of the run apart,
+and the one that holds the most is the CBMC of the harness being verified, which Kani runs one at a
+time, while the run's other processes (`cargo`, the Kani compilers of its build) have limits of
+their own that the sum does not count. It bounds kani runs against each other only: a boot or a
+build beside them is neither counted nor refused by them. On a host of 23 GiB of RAM that is one run
+at a time; on one of 48 GiB, four.
 
 A boot is small when each QEMU it starts has at most 4 vCPUs and it starts at most 3 side by
 side (`run --runs` starts `min(--parallel, --runs)` per wave). Any other boot needs the host
@@ -3589,11 +3595,12 @@ shares (in `target/xtask/host/` outside a git checkout):
 
 - `admission.lock`: held for the length of one admission. Two commands started at the same
   moment decide one after the other, and the second sees the first's record.
-- `holders/<pid>-<nanos>.json`: one record per admitted command, held under a file lock: a
-  build's by the command for as long as it runs, a boot's by the command and by every QEMU it
-  starts, which inherits the descriptor, and a kani run's by the command and by every process it
-  starts, whose CBMC holds memory while it runs. A build's record counts no QEMU, and a kani run's
-  is a build's that states its limit (`kani`). A record whose lock can be taken belongs to no live
+- `holders/<pid>-<nanos>.json`: one record per admitted command, held under a file lock: a build's
+  by the command for as long as it runs, a boot's by the command and by every QEMU it starts, which
+  inherits the descriptor, and a kani run's by the command and by every process it starts, whose
+  CBMC holds memory while it runs (it starts `cargo kani` with no compiler wrapper, so no compiler
+  cache server outlives it holding the record). A build's record counts no QEMU, and a kani run's is
+  a build's that states its limit (`kani`). A record whose lock can be taken belongs to no live
   process, and the next admission removes it, so a killed command leaves nothing to clean up, and
   its QEMUs, or a kani run's CBMC, keep the host held while they run.
 - `grant.json`: the exclusive grant. `cargo xtask orch grant set` writes it, `orch grant clear`

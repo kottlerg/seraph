@@ -2576,8 +2576,16 @@ fn kani_args(package: &str, filter: &Filter) -> Vec<String>
 /// several times smaller than CI's, whose cache action turns incremental
 /// builds off. Both now build the program the job builds, so a harness sized
 /// on the development host is sized on CI's program (docs/testing.md
-/// § Bounded verification).
-const KANI_ENV: [(&str, &str); 1] = [("CARGO_INCREMENTAL", "0")];
+/// § Bounded verification). `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`
+/// empty: Cargo then runs no compiler wrapper, whatever the caller's
+/// environment or Cargo configuration names, so no compiler cache server is
+/// started that would outlive the run holding its host record
+/// (`crate::host_lock::admit_kani`); Kani runs its compiler as `RUSTC`.
+const KANI_ENV: [(&str, &str); 3] = [
+    ("CARGO_INCREMENTAL", "0"),
+    ("RUSTC_WRAPPER", ""),
+    ("RUSTC_WORKSPACE_WRAPPER", ""),
+];
 
 /// The command that verifies the harnesses `filter` takes of `package`:
 /// `cargo kani` under [`MEMORY_LIMIT_GIB`], in [`KANI_ENV`], from `root`.
@@ -3840,15 +3848,30 @@ mod tests
     fn cargo_kani_builds_without_incremental_compilation()
     {
         let command = kani_command(Path::new("/"), "pkg", &Filter::All);
-        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = command.get_envs().collect();
-        assert_eq!(
-            envs,
-            [(
-                std::ffi::OsStr::new("CARGO_INCREMENTAL"),
-                Some(std::ffi::OsStr::new("0"))
-            )]
-        );
+        let incremental = command
+            .get_envs()
+            .find(|(key, _)| *key == "CARGO_INCREMENTAL")
+            .and_then(|(_, value)| value);
+        assert_eq!(incremental, Some(std::ffi::OsStr::new("0")));
         assert_eq!(command.get_program(), "prlimit");
+    }
+
+    // Defect caught: a compiler wrapper the caller's environment or Cargo
+    // configuration names (a compiler cache) started a server that inherited
+    // the run's host record and held it after the run, refusing every later
+    // kani run.
+    #[test]
+    fn cargo_kani_runs_no_compiler_wrapper()
+    {
+        let command = kani_command(Path::new("/"), "pkg", &Filter::All);
+        for wrapper in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"]
+        {
+            let value = command
+                .get_envs()
+                .find(|(key, _)| *key == wrapper)
+                .and_then(|(_, value)| value);
+            assert_eq!(value, Some(std::ffi::OsStr::new("")), "{wrapper}");
+        }
     }
 
     // Defect caught: a run with another Kani release than the pin, or with

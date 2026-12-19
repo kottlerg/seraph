@@ -373,9 +373,13 @@ fn decide_build(
 /// Refuse a kani run of `memory_gib` GiB when the kani runs among `holders`
 /// hold the host and their limits with its own would pass `memory`, the
 /// host's RAM in bytes; a host that reports none runs one at a time. The
-/// bound is each run's address-space limit, the most it can hold, not what it
-/// uses, and it counts kani runs only: a boot or a build beside them is not
-/// counted, and is not refused by them.
+/// bound counts each run's address-space limit, not what it uses, once per
+/// run: the limit holds each process of the run apart, and the one that holds
+/// the most is the CBMC of the harness being verified, which Kani runs one at
+/// a time; the run's other processes (`cargo`, the Kani compilers of its
+/// build) have limits of their own that the sum does not count. It counts
+/// kani runs only: a boot or a build beside them is not counted, and is not
+/// refused by them.
 fn check_kani_memory(memory_gib: u64, holders: &[Holder], memory: Option<u64>)
 -> Result<(), String>
 {
@@ -1196,7 +1200,10 @@ pub fn admit_build(ctx: &Context, host: &HostArgs) -> Result<Admission>
 /// `memory_gib` GiB of address space ([`Request::Kani`]), and share its
 /// record with the processes it starts: a CBMC that outlives the command (the
 /// command killed mid-run) holds its memory, so it keeps the record live. The
-/// returned admission is held until the last of them has exited.
+/// returned admission is held until the last of them has exited. The run
+/// starts `cargo kani` with no compiler wrapper (`KANI_ENV` in
+/// `commands/kani.rs`), so no compiler cache server, which would outlive the
+/// run, inherits the record.
 pub fn admit_kani(ctx: &Context, host: &HostArgs, memory_gib: u64) -> Result<Admission>
 {
     let request = Request::Kani {

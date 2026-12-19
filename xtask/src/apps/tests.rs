@@ -478,7 +478,7 @@ fn the_base_apps_pack_into_the_image_set_and_pass_the_image_check()
         Set::parse(crate::signing::body_of(&files[&format!("/{}", super::IMAGE_SET)]).unwrap())
             .unwrap();
     assert!(
-        matches!(&set.contents, Contents::Inline(rows) if rows.is_empty()),
+        matches!(&set.contents, Contents::Inline(rows) if rows.iter().next().is_none()),
         "a services-layer sysroot's image set holds a base app"
     );
     assert!(

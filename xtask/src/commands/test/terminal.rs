@@ -318,10 +318,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
     let _ = reader.join();
 
     driven?;
-    step(
-        "terminal interactive test: PASS (keyboard + serial input, app launches, input driver \
-         restart)",
-    );
+    step("terminal interactive test: PASS (keyboard + serial input, apps, input restart)");
     Ok(())
 }
 

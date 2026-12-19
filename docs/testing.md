@@ -1374,9 +1374,9 @@ the fault is terminal. Two more causes, memmgr-loop and memmgr-deadlock, wedge m
   main one's, so the boot has at least 2 CPUs, and the shell runs `hello` up to 8 times until such
   a stop), `procmgr::app_create::handle_create_from_app` (a procmgr request worker, in the create
   from the command's app), and `procmgr::process::reap_dead` (procmgr's reaper, a thread other than
-  its main thread, in the reap). On each stop it checks that the program counter is the function's and the code there is the
-  binary's, since another process can run code at the same address, moves that CPU's program
-  counter, removes the breakpoint, and resumes the VM.
+  its main thread, in the reap). On each stop it checks that the program counter is the function's
+  and the code there is the binary's, since another process can run code at the same address, moves
+  that CPU's program counter, removes the breakpoint, and resumes the VM.
 
 A memmgr that is alive and serves nothing is system death too, which the run limit on each of its
 threads detects ([supervision.md § Core Set and System

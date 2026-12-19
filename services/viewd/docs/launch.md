@@ -207,8 +207,9 @@ A named capability is a capability of a service under a `<service>.<name>` name,
 registry names them (`logd.query`, `pwrmgr.deny`), which an entry asks for by that name
 ([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
 declarations). The session's view holds those sessiond hands it before `INIT` (`NAMED_CAPS`,
-[ipc-interface.md](ipc-interface.md) § Label 12), each under its name: the test seeds its profile's
-`seeds` names ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)).
+[ipc-interface.md](ipc-interface.md) § Label 12), each under its name: the floor's capabilities
+sessiond holds (`timed`, `process_abi::FLOOR_NAMES`), then the test seeds its profile's `seeds`
+names ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)).
 The table is complete once `INIT` is answered, and no launch sees it before that.
 
 A launch grants the child a copy of each named capability its entry asks for that the launch's
@@ -221,9 +222,11 @@ nested launch from granting one its launcher's identity is not granted. The defa
 named capability to consent, so a launch grants one only under a line of the session's image
 grants that names it. An ask the rules leave to consent or withhold, and one the view does not
 hold, is left out and logged with the child's identifier, entry and name: neither refused nor
-referred, since a referral names paths and volumes alone. A launch grants `GRANTED_PER_LAUNCH`
-(15) at most, the child's granted table less the job badge's entry; each ask past them is left out
-the same way.
+referred, since a referral names paths and volumes alone. Every install, a launch's or a same-app
+child's (`INHERIT_VIEW`), first carries a copy of each floor entry the table holds (`timed`),
+whatever the entry asks: no manifest can ask a floor name, which is not of the capability form. A
+launch grants `GRANTED_PER_LAUNCH` (15) at most, the child's granted table less the job badge's
+entry and the floor entries held; each ask past them is left out the same way.
 
 ---
 
@@ -360,7 +363,7 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `PROCESSES_MAX` | 96 processes observed at once, each launched or same-app child under a launch view | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 | `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
 | `NAMED_MAX` | 16 named capabilities the session's view holds, `process_abi::GRANTED_MAX` (§ Named capabilities) | `NAMED_CAPS` refused `LIMIT` |
-| `GRANTED_PER_LAUNCH` | 15 named capabilities a launch grants, `GRANTED_MAX` less the job badge's entry | each further one left out and logged |
+| `GRANTED_PER_LAUNCH` | 15 named capabilities a launch grants, `GRANTED_MAX` less the job badge's entry, counting the floor entries held, which every install carries first | each further ask left out and logged |
 | Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
 | `REFERRALS_PER_JOB` | 4 tickets a job holds at once, pending or ended and unread; 64 a session (`JOBS_MAX` jobs) | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |

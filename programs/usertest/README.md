@@ -78,11 +78,13 @@ copies to `/programs/log` ([programs/log/README.md](../log/README.md) § Tester)
 
 ## Session view
 
-Before its testers, usertest checks the session view it leads. `/apps` lists exactly the apps the
-plan file's key `APPS` names, the apps of the test profile's sets (`/system/config/apps.set` and the
-programs layer's test set `/system/tests/apps/programs/usertest.set`), `/settings` lists `common`
-and one entry per app, and a file is created, renamed, read and removed in `/files/usertest-view`,
-which crosses into the owner's storage. The session's in-memory trees are checked too
+Before its testers, usertest checks that it holds `timed` by name, as a session's leader does, and
+that the wall clock reads past the Unix epoch (`floor clock`), and the session view it leads.
+`/apps` lists exactly the apps the plan file's key `APPS` names, the apps of the test profile's sets
+(`/system/config/apps.set` and the programs layer's test set
+`/system/tests/apps/programs/usertest.set`), `/settings` lists `common` and one entry per app, and a
+file is created, renamed, read and removed in `/files/usertest-view`, which crosses into the owner's
+storage. The session's in-memory trees are checked too
 ([services/viewd/docs/tmpfs.md](../../services/viewd/docs/tmpfs.md)): a file made in `/temp` is
 absent from `/scratch` and one made in `/scratch` from `/temp`; `/temp` holds no `runtime`, and a
 file made in `/runtime` is absent from `/temp`; a socket bound in `/runtime` takes a connection by
@@ -135,7 +137,8 @@ launches, in order:
   starts one job. The child's identity (`QUERY_IDENTITY` on its launcher handle,
   [services/procmgr/docs/ipc-interface.md](../../services/procmgr/docs/ipc-interface.md) § Label 40:
   `QUERY_IDENTITY`) names its app and the system scope with a nonempty label, since the build root
-  seals the programs set.
+  seals the programs set. The child holds `timed` by name with the wall clock reading past the Unix
+  epoch (`clock:timed`), as does the same-app child it spawns.
 - `test.seraph.asks.files`, `/files`: `/` lists `apps` and `files`, and `/files` takes a file.
 - `test.seraph.asks.namespace-read`, `/files` and `/temp`: `/` lists `apps`, `files` and `temp`, and
   both are read-only.
@@ -157,7 +160,8 @@ launches, in order:
   `pwrmgr.shutdown`, which the session's view does not hold.
 - `test.seraph.asks.ungranted`, which asks `pwrmgr.deny` and which no grant names, no path: the
   child holds no `pwrmgr.deny`, an ask the default rules leave to consent, which the launch neither
-  grants nor refers.
+  grants nor refers, and holds `timed` by name with the wall clock reading past the Unix epoch
+  (`clock:timed`).
 - `test.seraph.declares.storage`, which declares `storage` and `settings` and whose app names the
   group `test.seraph.declares.shared`, naming its own `/settings/<id>` and `/containers/<id>`:
   `/` lists `apps`, `settings`, `containers`, `groups` and `self`; `/self` lists `bundle`,

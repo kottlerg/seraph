@@ -869,6 +869,9 @@ of `BOOTSTRAP_NAMES_MAX` entries in std's data, so they are found from `main`'s 
 `std::os::seraph::bootstrap_cap(name)`. A name no round gave is looked up in the granted table
 the view service's `INSTALL_VIEW` wrote to `ProcessInfo` (`ProcessInfo::granted_cap`), where an
 app's process finds `viewd.job` (§ Spawning); no capability is inherited from a leader by default.
+`std::time::SystemTime::now` finds timed's endpoint with `bootstrap_cap`, under the floor's name
+`timed` (`process_abi::TIMED_NAME`), which every process of a session holds, and through the service
+registry only when no name holds it.
 An entry past the table's room, or under a name it holds already, is deleted on arrival. A failed
 round deletes every cap the rounds gave, and is logged; `main` runs without them. The capabilities
 stay the table's: a caller that deletes or moves one leaves its name naming an empty slot. The

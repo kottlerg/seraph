@@ -158,7 +158,7 @@ viewd/
 | (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
 | (`INIT` cap[1]) | A charge-only handle to the jobs node: the leader's `/scratch` |
 | (`JOB_BADGE` cap[0]) | A charge-only handle to the node the leader charges a job to: the job's `/scratch`, held until the job ends |
-| (`NAMED_CAPS` caps) | The session's named capabilities, each under its name, kept for the session's life: a launch grants copies of them |
+| (`NAMED_CAPS` caps) | The session's named capabilities, each under its name, kept for the session's life: a launch grants copies of them, and every install carries the floor's (`timed`) |
 | (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files`, `/settings`, the containers and the groups |
 | (`ADOPT_LEADER` cap[0]) | The view installer over the leader: every launch view is installed through it |
 | (`ADOPT_LEADER` cap[1]) | An app leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |

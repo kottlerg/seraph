@@ -645,7 +645,7 @@ fn drain_sender(drainer: u64, answered: &AtomicU64) -> Drained
             {
                 return Drained {
                     answered: answered.load(Ordering::Acquire),
-                    last,
+                    last: last.map(|reply| reply.label),
                     took: start.elapsed(),
                 };
             }

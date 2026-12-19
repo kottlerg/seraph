@@ -106,7 +106,7 @@ programs/log/
 └── tester/
     ├── Cargo.toml        # Crate log-tester
     └── src/
-        └── main.rs       # Drives /commands/log in its job; see § Tester
+        └── main.rs       # Drives /commands/log, reads its session's origin; see § Tester
 ```
 
 ---
@@ -128,12 +128,22 @@ which gets both authorities by its grant:
 | `log sinks` lists `serial` with its `level` | exits `23` (`20`, `21`: `SINK_LIST` names no serial level) |
 | `log sink serial level <l>` exits `0` and `SINK_LIST` reports the level | exits `25` |
 | `log -f -n 1 --sender log-tester` shows a line, then the line the tester logs after it | exits `40` or `41` |
+| `QUERY_SLOTS` lists usertest's live slot with a session reference, not a service | exits `51` or `52` (`50`: `QUERY_SLOTS` refused) |
+| A slot of that session is marked a service, the view service's | exits `53` |
+| The tester's own slot, `log-tester`, is a live slot of that session, not a service | exits `54` |
+| `QUERY_ORIGIN` of the session reads the server class, the profile `usertest`, and not ended | exits `56` (`55`: `QUERY_ORIGIN` refused or empty) |
 
 The level set is `warn`, or `error` when serial is at `warn`. The tester sets serial's level back
 to the one `SINK_LIST` reported before, with its own `SINK_SET`, before it judges either run, since
 serial does not show the informational lines usertest forwards while it is above `info`; a failed
 `SINK_SET` exits `22`. A failed spawn, read or wait panics through `expect`, and the panic's
 non-zero exit is the verdict. When every check passes it prints `[log-tester] PASS` and exits `0`.
+
+The last four checks read, on the tester's own `logd.query`, the origin of the session the tester
+runs in, the usertest session, which usertest, leading it as an app, holds no named capability to
+read: the session's lines carry its origin, and its view service's slot is told apart from its
+other processes' ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Session
+origin).
 
 A command given one authority only is the host test
 `tests::each_command_runs_on_its_own_authority_by_name` of `log-cli`, and one given neither is
@@ -146,7 +156,7 @@ checked by the hello tester ([programs/hello/README.md](../hello/README.md) § T
 | Document | Content |
 |---|---|
 | [services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) | The console format, the sinks' settings, external sinks, the authorities |
-| [services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) | `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` |
+| [services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` |
 | [docs/testing.md](../../docs/testing.md) | Per-program tester protocol, `usertest` harness |
 
 ---

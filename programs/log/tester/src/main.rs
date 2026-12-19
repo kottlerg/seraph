@@ -8,7 +8,9 @@
 //! own, and launches `log` in its job, whose grants give `log` both: it shows
 //! and filters the tester's lines in logd's console format, lists the sinks
 //! and sets serial's level, and follows a line the tester logs after it
-//! started. The tester reads serial's level itself on `logd.control`. See programs/log/README.md § Tester and
+//! started. The tester reads serial's level itself on `logd.control`, and
+//! reads on `logd.query` the origin of the session it runs in, usertest's. See
+//! programs/log/README.md § Tester and
 //! [docs/testing.md](../../../docs/testing.md) for the protocol.
 
 #![expect(
@@ -25,7 +27,11 @@ use std::time::{Duration, Instant};
 
 use ipc::IpcMessage;
 use ipc::log_control::{SetRequest, decode_list_reply, list_request};
-use ipc::log_query::{QUERY_OK, reply_status};
+use ipc::log_labels::Class;
+use ipc::log_query::{
+    QUERY_OK, SLOT_LIVE, SlotEntry, origin_entry, origin_request, reply_more, reply_status,
+    slot_entry, slots_request,
+};
 
 const LOG: &str = "/commands/log";
 
@@ -44,9 +50,13 @@ const FOLLOW_LINE: &str = "a line for log to follow";
 /// How long a follower is given to show a line.
 const FOLLOW_WAIT: Duration = Duration::from_secs(2);
 
+/// The name the leader of the tester's session registers, usertest, and the
+/// test profile's name, which that session's origin carries.
+const LEADER: &[u8] = b"usertest";
+
 fn main()
 {
-    let control = authorities();
+    let (query, control) = authorities();
     std::os::seraph::log::register_name(NAME.as_bytes());
     std::os::seraph::log!(warn: "{WARN_LINE}");
     std::os::seraph::log!(info: "{INFO_LINE}");
@@ -54,6 +64,7 @@ fn main()
     check_show();
     check_sinks(control);
     check_follow();
+    check_origin(query);
 
     println!("[log-tester] PASS");
 }
@@ -65,16 +76,16 @@ fn fail(code: i32, what: &str) -> !
     std::process::exit(code);
 }
 
-/// `logd.control`, after checking the tester holds both named capabilities
-/// its entry asks for, `logd.query` and `logd.control`; `log`, launched in
-/// the tester's job, gets both by the same grant. Defect guarded: an ask of a
-/// tester's entry that its grant line grants not reaching the tester.
-fn authorities() -> u64
+/// `logd.query` and `logd.control`, the two named capabilities the tester's
+/// entry asks for; `log`, launched in the tester's job, gets both by the
+/// same grant. Defect guarded: an ask of a tester's entry that its grant line
+/// grants not reaching the tester.
+fn authorities() -> (u64, u64)
 {
     let named = std::os::seraph::bootstrap_cap;
     match (named("logd.query"), named("logd.control"))
     {
-        (Some(_), Some(control)) => control,
+        (Some(query), Some(control)) => (query, control),
         other => fail(
             4,
             &format!("logd.query and logd.control not received: {other:?}"),
@@ -286,5 +297,96 @@ fn check_follow()
             &format!("log -f showed {first:?}, then no followed line"),
         ),
         (Some(_), Some(_)) => (),
+    }
+}
+
+/// Every slot of logd's table, live and retired, read with `QUERY_SLOTS` on
+/// `query` across every page.
+fn slots(query: u64) -> Vec<SlotEntry>
+{
+    let mut entries = Vec::new();
+    let mut after = None;
+    loop
+    {
+        let reply = call(query, &slots_request(after));
+        if reply_status(reply.label) != QUERY_OK
+        {
+            fail(50, &format!("QUERY_SLOTS replied {:#x}", reply.label));
+        }
+        let mut index = 0usize;
+        while let Some(entry) = slot_entry(&reply, index)
+        {
+            after = Some(entry.cursor());
+            entries.push(entry);
+            index = index.saturating_add(1);
+        }
+        if !reply_more(reply.label) || index == 0
+        {
+            return entries;
+        }
+    }
+}
+
+/// The lines of the tester's session, usertest's, carry the session's
+/// origin (services/logd/docs/sinks.md § Session origin): `QUERY_SLOTS` on
+/// `query` lists the live slot of usertest, the session's leader, with a
+/// session reference and not as a service, a slot of the same session marked
+/// a service, the view service's, and the tester's own, named `log-tester`,
+/// of the same session and not a service; `QUERY_ORIGIN` of the reference
+/// reads the server class of a session sessiond starts at boot, the test
+/// profile's name, `usertest`, and not ended. Defect guarded: a session
+/// process that logs as the system, a session whose processes' lines are not
+/// told apart from its view service's, or an origin that does not name the
+/// session.
+fn check_origin(query: u64)
+{
+    let entries = slots(query);
+    let leader = entries
+        .iter()
+        .find(|entry| entry.name() == LEADER && entry.state == SLOT_LIVE)
+        .copied()
+        .unwrap_or_else(|| fail(51, "QUERY_SLOTS lists no live slot named usertest"));
+    if leader.session == 0 || leader.service
+    {
+        fail(
+            52,
+            &format!(
+                "usertest's slot names session {:#x}, service {}",
+                leader.session, leader.service
+            ),
+        );
+    }
+    let of_session = |entry: &&SlotEntry| entry.session == leader.session;
+    if !entries.iter().filter(of_session).any(|entry| entry.service)
+    {
+        fail(53, "no slot of usertest's session is its view service's");
+    }
+    if !entries
+        .iter()
+        .filter(of_session)
+        .any(|entry| entry.name() == NAME.as_bytes() && entry.state == SLOT_LIVE && !entry.service)
+    {
+        fail(
+            54,
+            "the tester's slot is not a live client slot of usertest's session",
+        );
+    }
+    let reply = call(query, &origin_request(leader.session));
+    if reply_status(reply.label) != QUERY_OK
+    {
+        fail(55, &format!("QUERY_ORIGIN replied {:#x}", reply.label));
+    }
+    let origin = origin_entry(&reply).unwrap_or_else(|| fail(55, "QUERY_ORIGIN replied no origin"));
+    if origin.class != Class::Server || origin.profile.as_bytes() != LEADER || origin.ended
+    {
+        fail(
+            56,
+            &format!(
+                "the session's origin reads class {:?}, profile {:?}, ended {}",
+                origin.class,
+                String::from_utf8_lossy(origin.profile.as_bytes()),
+                origin.ended
+            ),
+        );
     }
 }

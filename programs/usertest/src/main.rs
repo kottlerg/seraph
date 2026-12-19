@@ -29,7 +29,6 @@ use std::time::{Duration, Instant};
 
 mod inherit;
 mod launch;
-mod origin;
 mod spawn;
 mod tmpfs;
 
@@ -136,11 +135,6 @@ fn main()
         }
     }
 
-    // After the testers, usertest's children, have sent their lines.
-    failed = failed.saturating_add(report(
-        "logd: usertest, its children and its view service log with its session's origin",
-        origin::check(),
-    ));
     std::os::seraph::log!("testers passed={passed} failed={failed}");
     if failed == 0
     {

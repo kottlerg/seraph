@@ -348,9 +348,10 @@ impl Sessions
 
     /// End every session of `minter` (its `RESET_SESSIONS`): each leaves the
     /// wait set, and its caps are deleted, or left for [`Self::reap`] when the
-    /// session thread is at its slot.
-    fn reset(&mut self, table: &mut SlotTable, minter: Minter)
+    /// session thread is at its slot. The sessions ended.
+    fn reset(&mut self, table: &mut SlotTable, minter: Minter) -> u64
     {
+        let mut ended = 0u64;
         for index in 0..self.slots.len()
         {
             let ours = self.slots.get(index).is_some_and(
@@ -365,6 +366,7 @@ impl Sessions
             {
                 continue;
             };
+            ended = ended.saturating_add(1);
             if SERVING.load(Ordering::SeqCst) == index as u64
                 && let Some(slot) = self.slots.get_mut(index)
             {
@@ -376,6 +378,7 @@ impl Sessions
                 caps.delete();
             }
         }
+        ended
     }
 
     /// Delete the caps a reset left, and free their slots, for each slot the
@@ -465,7 +468,7 @@ pub fn serve_minter(
         },
         Ok((minter, MinterRequest::Reset)) =>
         {
-            sessions.reset(table, minter);
+            let ended = sessions.reset(table, minter);
             let copy = (minter == Minter::Sessiond && sessions.end_queue != 0)
                 .then(|| syscall::cap_derive(sessions.end_queue, syscall::RIGHTS_EQ_RECV).ok())
                 .flatten();
@@ -473,9 +476,14 @@ pub fn serve_minter(
             {
                 Some(copy) =>
                 {
-                    reply.set_or_delete_caps(IpcMessage::builder(SESSION_OK).cap(copy).build());
+                    reply.set_or_delete_caps(
+                        IpcMessage::builder(SESSION_OK)
+                            .word(0, ended)
+                            .cap(copy)
+                            .build(),
+                    );
                 }
-                None => reply.set_status(SESSION_OK),
+                None => reply.set(IpcMessage::builder(SESSION_OK).word(0, ended).build()),
             }
         }
         Err(code) =>

@@ -65,8 +65,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 ///            `std::os::seraph::log!`.
 ///   caps[2]: un-badged SEND copy of svcmgr's service endpoint (the
 ///            global service registry). Procmgr derives a badged SEND
-///            per child for `ProcessInfo.service_registry_cap`; the
-///            child can `QUERY_ENDPOINT` but not `PUBLISH_ENDPOINT`.
+///            per child outside every session tree for
+///            `ProcessInfo.service_registry_cap`; the child can
+///            `QUERY_ENDPOINT` but not `PUBLISH_ENDPOINT`.
 ///            Zero means no registry is available yet.
 ///   caps[3]: map-only Memory cap on the `trust-store` boot module, with
 ///            data[0] the store's length in bytes ([`trust_store`]).
@@ -3750,14 +3751,18 @@ fn create_child(
     // child) and drops the slot, except after an argv/env copy window that
     // would not unmap, whose record `settle_failed_argv_env` withholds.
     // A child outside every session tree may read the full pool status
-    // (`memmgr_labels::POOL_STATUS`); one in a session reads the coarse
-    // status alone. The creator's tree attributes never change once it is
-    // inserted, so the reservation below records the same tree.
-    sched.budget.pool_status = !ctx
+    // (`memmgr_labels::POOL_STATUS`) and holds the service registry
+    // (`ProcessInfo.service_registry_cap`); one in a session reads the
+    // coarse status alone and holds no registry, its wall clock coming by
+    // name (`process_abi::TIMED_NAME`). The creator's tree attributes never
+    // change once it is inserted, so the reservation below records the same
+    // tree.
+    let in_session = ctx
         .tables
         .lock()
         .table
         .creates_in_session(sched.creator, sched.on);
+    sched.budget.pool_status = !in_session;
     let registration = register_with_memmgr(ctx.memmgr_ep, &sched.budget, ipc_buf);
     let mms = process::MemmgrSendGuard::new(registration, ctx.memmgr_ep, ipc_buf);
     if mms.cap() == 0
@@ -3811,7 +3816,7 @@ fn create_child(
             memmgr_endpoint: mms.cap(),
             memmgr_badge: mms.badge(),
             memmgr_max: mms.max(),
-            registry_send_source: ctx.registry_ep,
+            registry_send_source: if in_session { 0 } else { ctx.registry_ep },
             sched_baseline: ctx.sched_baseline,
             paging: process::Paging::of_label(request.label),
             handle: process_table::CreatorHandle::of_label(request.label),
@@ -4193,8 +4198,9 @@ pub struct ProcmgrCtx
     /// for minting a per-child badged SEND (badge = the child's process
     /// badge), installed in the child's `ProcessInfo.service_registry_cap`
     /// so the child can issue `svcmgr_labels::QUERY_ENDPOINT` against svcmgr
-    /// for service-name lookups. Zero if init has not yet wired it; children
-    /// born in that window receive zero and `registry_client::lookup` no-ops.
+    /// for service-name lookups; a child in a session tree receives none.
+    /// Zero if init has not yet wired it; children born in that window
+    /// receive zero and `registry_client::lookup` no-ops.
     pub registry_ep: u64,
     /// Badged SEND cap on memmgr's service endpoint, identifying procmgr.
     /// Used to mint per-child memmgr SENDs via `REGISTER_PROCESS`, to

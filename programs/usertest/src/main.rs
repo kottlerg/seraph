@@ -86,6 +86,7 @@ fn main()
     let mut failed = check_view(&decl.apps)
         .saturating_add(check_floor())
         .saturating_add(check_clock())
+        .saturating_add(check_registry())
         .saturating_add(check_app_files(&decl.app_files))
         .saturating_add(launch::check());
     let reconciled = decl.testers.reconcile(&discover_testers());
@@ -234,6 +235,30 @@ fn check_clock() -> usize
             Ok(())
         });
     report("floor clock", verdict)
+}
+
+/// Check that a session process holds no service registry
+/// (abi/process-abi/README.md § ProcessInfo): usertest, an app leader in a
+/// session's tree, finds `ProcessInfo.service_registry_cap` 0, so a registry
+/// lookup of `timed` (`std::os::seraph::registry::lookup`) finds nothing, and
+/// [`check_clock`]'s wall clock came by name. Logs its verdict and returns 1
+/// when it failed.
+fn check_registry() -> usize
+{
+    let cap = std::os::seraph::registry::registry_cap();
+    let verdict = if cap != 0
+    {
+        Err(format!("a service registry cap {cap:#x}"))
+    }
+    else if std::os::seraph::registry::lookup(process_abi::TIMED_NAME.as_bytes()).is_some()
+    {
+        Err("the registry resolves timed".to_string())
+    }
+    else
+    {
+        Ok(())
+    };
+    report("floor registry", verdict)
 }
 
 /// Check the memory floor of a session process (abi/process-abi/README.md):

@@ -345,7 +345,9 @@ they name none of their own:
 | `space:<name>` | `/spaces/<name>` | on consent | on consent |
 | `<service>.<name>` | the named capability `<name>` of the service `<service>` | on consent | on consent |
 
-- On consent, an ask is referred to the leader (§ Grants). The asks that reach the owner's
+- On consent, an ask for a part of the namespace is referred to the leader (§ Grants); a named
+  capability on consent is left out of the launch and logged, since a referral names paths and
+  volumes alone, so only a grant reaches one. The asks that reach the owner's
   persistent data wait for consent in both kinds of session: running a command does not consent to
   handing it the owner's files. The image's own programs receive them from image grants that name
   their identities and entries (§ Grants). Asks that reach only the session's scratch, its
@@ -353,7 +355,10 @@ they name none of their own:
   capability each reach beyond those, so each waits for consent too.
 - A named-capability ask, `<service>.<name>`, names a capability of svcmgr's registry
   (`logd.query`, `pwrmgr.deny`); an ask under `devmgr.` is refused at decode, since a device
-  class is never the manifest's to ask for.
+  class is never the manifest's to ask for. A launch grants it from the named capabilities sessiond
+  hands the session's view service
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#named-capabilities) § Named
+  capabilities).
 - The view service applies the rules at `LAUNCH_VIEW`, within the launching job's ceiling, which
   the leader sets when it starts the job
   ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The grant, § The rules). No

@@ -101,6 +101,16 @@ impl Named
             .unwrap_or(0)
     }
 
+    /// The test seeds the mask `seeds` names that sessiond holds, in the order
+    /// of `sessiond_labels::TEST_SEEDS`: each name and sessiond's seed, which
+    /// the session's view service takes (`crate::view`).
+    pub fn test_seeds(&self, seeds: u8) -> impl Iterator<Item = (&'static str, u64)> + '_
+    {
+        (0..sl::TEST_SEEDS.len())
+            .map_while(move |nth| self.test_seed(nth, seeds))
+            .filter(|&(_, cap)| cap != 0)
+    }
+
     /// The `nth` of the test seeds the mask `seeds` gives a leader, in the
     /// order of `sessiond_labels::TEST_SEEDS`: its name and sessiond's seed.
     fn test_seed(&self, nth: usize, seeds: u8) -> Option<(&'static str, u64)>

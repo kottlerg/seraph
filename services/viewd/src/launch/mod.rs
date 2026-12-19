@@ -25,7 +25,9 @@
 //! at the same paths, and the view service installs it on the child itself
 //! (`INSTALL_VIEW`, through the installer sessiond hands over in
 //! `ADOPT_LEADER`), with a job badge naming the new view in the child's granted
-//! table (`viewd_labels::JOB_NAME`).
+//! table (`viewd_labels::JOB_NAME`), and beside it a copy of each of the
+//! session's named capabilities the child's entry asks for under an ask the
+//! launch's rules grant (`viewd_compose::named`).
 //!
 //! Every badge the view service hands out is a copy of an original it keeps:
 //! the leader's of each job, and one per launch view. procmgr posts the end
@@ -86,8 +88,9 @@ use viewd_compose::launch::{
     self as compose, Access, Bind, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
     Launched, LaunchedBy, Launcher, Lifetime, Observers, Own, Posted, Refusal,
 };
+use viewd_compose::named;
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
-use viewd_compose::rules::{self, AskText, Rules};
+use viewd_compose::rules::{self, AskText, Rule, Rules};
 
 use crate::tmpfs::pages::JobScratch;
 use crate::tree::Viewd;
@@ -977,7 +980,7 @@ fn inherit(
             job_badge,
             app,
         ),
-        (cwd, Some(job)),
+        (cwd, Some(job), &[]),
         ipc_buf,
     )
     .map_err(|failed| {
@@ -1219,6 +1222,42 @@ fn launch_rules(
     }
 }
 
+/// The named capabilities a launch of the child `identity` under `rules`
+/// grants of those `asks`, its entry's, ask for: each name with the view's
+/// original, which the install copies (`viewd_compose::named::granted`).
+/// Each left out is logged.
+fn named_grants<'a>(
+    viewd: &Viewd,
+    identity: &calls::Identity,
+    asks: &[Ask<'a>],
+    rules: &Rules,
+) -> Vec<(&'a [u8], u64)>
+{
+    let mut given = Vec::new();
+    for (name, outcome) in named::granted(viewd.named(), asks, rules)
+    {
+        let why = match outcome
+        {
+            named::Outcome::Given(cap) =>
+            {
+                given.push((name, cap));
+                continue;
+            }
+            named::Outcome::NotGranted(Rule::OnConsent) => "left to consent",
+            named::Outcome::NotGranted(_) => "withheld",
+            named::Outcome::NotHeld => "not held by the session",
+            named::Outcome::NoRoom => "past the granted table",
+        };
+        std::os::seraph::log!(
+            warn: "{} {}: named capability {} {why}, not granted",
+            String::from_utf8_lossy(&identity.identifier),
+            String::from_utf8_lossy(&identity.entry),
+            String::from_utf8_lossy(name)
+        );
+    }
+    given
+}
+
 /// What a launch of `request` grants beside the paths it names.
 const fn grants_of(request: &vl::LaunchRequest<'_>) -> compose::Grants
 {
@@ -1317,18 +1356,9 @@ fn launch(
             .refer(badge, composed.referred, &identity)
             .map(Outcome::Referred);
     }
-    let passed = composed
-        .passed
-        .iter()
-        .filter_map(|identifier| viewd.view().app(identifier).map(|(index, _)| index));
-    let apps = listed(
-        [Some(own), interpreter]
-            .into_iter()
-            .flatten()
-            .chain(stated.views.iter().copied())
-            .chain(passed),
-    );
+    let apps = listed(viewd, (own, interpreter), &stated.views, &composed.passed);
     let owned = owned(viewd, own, stated.declares, &stated.groups)?;
+    let given = named_grants(viewd, &identity, &stated.asks, &rules);
     let ends = if first
     {
         Ends::WithJob
@@ -1355,7 +1385,7 @@ fn launch(
             job_badge,
             own,
         ),
-        (cwd, by_job),
+        (cwd, by_job, &given),
         ipc_buf,
     );
     match outcome
@@ -1580,10 +1610,26 @@ fn launch_cwd(path: &[u8], by: LaunchedBy) -> Result<&[u8], u64>
     })
 }
 
-/// The apps of `apps` a launch view's `/apps` lists: ascending, each once.
-fn listed(apps: impl Iterator<Item = usize>) -> Vec<usize>
+/// The apps a launch view's `/apps` lists, ascending, each once: the
+/// launched app `own`, its interpreter's app, the apps `viewed` its manifest
+/// views, and those of the identifiers `passed` the launch passes down the
+/// job that `session`'s view holds.
+fn listed(
+    session: &Viewd,
+    (own, interpreter): (usize, Option<usize>),
+    viewed: &[usize],
+    passed: &[&[u8]],
+) -> Vec<usize>
 {
-    let mut apps: Vec<usize> = apps.collect();
+    let passed = passed
+        .iter()
+        .filter_map(|identifier| session.view().app(identifier).map(|(index, _)| index));
+    let mut apps: Vec<usize> = [Some(own), interpreter]
+        .into_iter()
+        .flatten()
+        .chain(viewed.iter().copied())
+        .chain(passed)
+        .collect();
     apps.sort_unstable();
     apps.dedup();
     apps
@@ -1685,7 +1731,9 @@ fn stated<'a>(
 }
 
 /// Install the launch view `serial` on the child `launcher` names, through
-/// `installer`, granting it `job_badge`: its root the view's, its bundle the
+/// `installer`, granting it `job_badge` and a copy of each of `named`, the
+/// named capabilities its launch grants, each with the view's original: its
+/// root the view's, its bundle the
 /// tree of the app `own`, its working directory the directory at `cwd`
 /// below the view's root when it names one, and its end posted under
 /// `tag` (`compose::correlator`). A job's launch, `by_job` naming the job,
@@ -1707,7 +1755,7 @@ fn install(
     viewd: &Viewd,
     (installer, launcher): (u64, u64),
     (serial, tag, job_badge, own): (u32, u64, u64, usize),
-    (cwd, by_job): (Option<&[u8]>, Option<u32>),
+    (cwd, by_job, named): (Option<&[u8]>, Option<u32>, &calls::Granted<'_>),
     ipc_buf: *mut u64,
 ) -> Result<(), calls::Failed>
 {
@@ -1782,6 +1830,7 @@ fn install(
             bundle,
             job: job_badge,
         },
+        named,
         (queue, tag),
         ipc_buf,
     );

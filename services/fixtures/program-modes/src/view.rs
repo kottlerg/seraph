@@ -27,6 +27,9 @@
 //! - `here:<dir>`: each name `<dir>` lists is reached at its name alone,
 //!   from the working directory, for one that takes no file.
 //! - `reads:<file>`: `<file>` reads whole, and holds a byte.
+//! - `holds:<name>`: this process was given a capability named `<name>`, in
+//!   its granted table (services/viewd/docs/launch.md § Named capabilities);
+//!   `lacks:<name>`, that it was given none of that name.
 //! - `env:<key>=<value>`: the environment holds `<key>` at `<value>`;
 //!   `env:<key>`, with no `=`, that it does not hold `<key>`.
 //! - `late:<key>=<value>`: a read of the environment under a call deadline
@@ -231,6 +234,8 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         "unreadable" => unreadable(operand),
         "writable" => writable(operand),
         "readonly" => readonly(operand),
+        "holds" => holds(operand),
+        "lacks" => lacks(operand),
         "descriptor" =>
         {
             let Some((path, file)) = operand.split_once(':')
@@ -354,6 +359,27 @@ fn not_found(path: &str) -> Result<(), String>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{path} answers {e}, not not found")),
         Ok(_) => Err(format!("{path} is found")),
+    }
+}
+
+/// Check this process was given a capability under `name`
+/// (`std::os::seraph::bootstrap_cap`).
+fn holds(name: &str) -> Result<(), String>
+{
+    match std::os::seraph::bootstrap_cap(name)
+    {
+        Some(cap) if cap != 0 => Ok(()),
+        _ => Err(format!("no capability named {name}")),
+    }
+}
+
+/// Check this process was given no capability under `name`.
+fn lacks(name: &str) -> Result<(), String>
+{
+    match std::os::seraph::bootstrap_cap(name)
+    {
+        None => Ok(()),
+        Some(_) => Err(format!("a capability named {name}")),
     }
 }
 

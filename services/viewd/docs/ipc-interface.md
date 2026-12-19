@@ -15,15 +15,15 @@ decoders and the gate table are `shared/ipc/src/viewd_labels.rs`; the reply code
 sessiond creates the four endpoints for each session's view service, keeps their originals for
 the session's life, and serves the view service a cap on each in its named rounds:
 
-- **The request endpoint**, `viewd.request`, whose one receiver is the view service's main
-  thread, which serves sessiond and the leader alone; the view service holds RECV, SEND and GRANT
-  on it, and mints the leader's job badges on it.
-  sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT` and `ADOPT_LEADER`; the
-  leader holds one with Grant, badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`),
-  its `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE`, `REFERRALS` and
-  `VOLUME_PLACER`, and sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3)
-  serves `LAUNCH_VIEW`, `TICKET`, `INHERIT_VIEW`, and `RESOLVE_COMMAND` and `RESOLVE_APP` within
-  the view it names, and a volume placer (kind 4, `VOLUME_PLACER_BADGE`) `ADD_VOLUME` alone.
+- **The request endpoint**, `viewd.request`, whose one receiver is the view service's main thread,
+  which serves sessiond and the leader alone; the view service holds RECV, SEND and GRANT on it, and
+  mints the leader's job badges on it. sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for
+  `NAMED_CAPS`, `INIT` and `ADOPT_LEADER`; the leader holds one with Grant, badged
+  `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`), its `viewd.resolver`, for
+  `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, and sessiond a
+  copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`, `TICKET`,
+  `INHERIT_VIEW`, and `RESOLVE_COMMAND` and `RESOLVE_APP` within the view it names, and a volume
+  placer (kind 4, `VOLUME_PLACER_BADGE`) `ADD_VOLUME` alone.
 - **The jobs endpoint**, which the view service creates at `INIT` beneath its copy of the request
   endpoint and sessiond never holds, so sessiond's revoke of the request endpoint's original at the
   session's end frees it and every badge minted on it; on it `JOB_THREADS` (3) threads receive and
@@ -42,16 +42,17 @@ the session's life, and serves the view service a cap on each in its named round
 
 The request, jobs and namespace endpoints check each request against one table,
 `viewd_labels::TABLE`, before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the
-refusal's code in `data[0]`. The table's node rows serve kind 0, `INIT`'s and `ADOPT_LEADER`'s kind
-1, `RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s, `REFERRALS`' and `VOLUME_PLACER`'s kind 2,
-`LAUNCH_VIEW`'s, `TICKET`'s and `INHERIT_VIEW`'s kind 3, a second row of each of `RESOLVE_COMMAND`
-and `RESOLVE_APP` kind 3, and `ADD_VOLUME`'s kind 4, so a request on a badge of the wrong kind is
-refused `WrongKind` by the gate, and a `JOB_BADGE`, a `REFERRALS` or a `VOLUME_PLACER` on a resolver
-without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW`, a `TICKET`, an `INHERIT_VIEW`, a `RESOLVE_COMMAND`
-or a `RESOLVE_APP` on a job badge without `JOB_RIGHT_LAUNCH`, or an `ADD_VOLUME` on a kind-4 badge
-without `VOLUME_RIGHT_ADD`, is refused `MissingRights`. A request the gate admits on the endpoint
-that does not serve its operation (`ViewOp::served_on`), such as a namespace label sent on the
-request endpoint by the endpoint's unbadged original, is refused `WrongKind` the same way.
+refusal's code in `data[0]`. The table's node rows serve kind 0, `INIT`'s, `ADOPT_LEADER`'s and
+`NAMED_CAPS`' kind 1, `RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s, `REFERRALS`' and
+`VOLUME_PLACER`'s kind 2, `LAUNCH_VIEW`'s, `TICKET`'s and `INHERIT_VIEW`'s kind 3, a second row of
+each of `RESOLVE_COMMAND` and `RESOLVE_APP` kind 3, and `ADD_VOLUME`'s kind 4, so a request on a
+badge of the wrong kind is refused `WrongKind` by the gate, and a `JOB_BADGE`, a `REFERRALS` or a
+`VOLUME_PLACER` on a resolver without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW`, a `TICKET`, an
+`INHERIT_VIEW`, a `RESOLVE_COMMAND` or a `RESOLVE_APP` on a job badge without `JOB_RIGHT_LAUNCH`, or
+an `ADD_VOLUME` on a kind-4 badge without `VOLUME_RIGHT_ADD`, is refused `MissingRights`. A request
+the gate admits on the endpoint that does not serve its operation (`ViewOp::served_on`), such as a
+namespace label sent on the request endpoint by the endpoint's unbadged original, is refused
+`WrongKind` the same way.
 
 | Row | Kind | Data words | Caps |
 |---|---|---|---|
@@ -72,6 +73,7 @@ request endpoint by the endpoint's unbadged original, is refused `WrongKind` the
 | `INHERIT_VIEW` (11) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
 | `RESOLVE_COMMAND` (2) | 3, `JOB_RIGHT_LAUNCH` | 2 to `RESOLVE_MAX_WORDS` | 0 |
 | `RESOLVE_APP` (3) | 3, `JOB_RIGHT_LAUNCH` | 4 to `RESOLVE_APP_MAX_WORDS` | 0 |
+| `NAMED_CAPS` (12) | 1 | 2 to `bootstrap::NAMED_ROUND_WORDS` | 1 to 4 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -137,6 +139,35 @@ has composed the view.
 | `OUT_OF_MEMORY` | The in-memory trees cannot be made, their thread started, or the leader's root or the in-memory owner root minted |
 
 A refused `INIT`'s caps are deleted.
+
+---
+
+## Label 12: `NAMED_CAPS`
+
+Hand the view service named capabilities for its launches to grant ([launch.md](launch.md) § Named
+capabilities). Sent by sessiond on its `SESSIOND_BADGE` before `INIT`, once for each window of up
+to `MSG_CAP_SLOTS_MAX` (4) of them, as many times as the session's capabilities need; after
+`INIT` succeeded it is refused `ALREADY_INIT`, so `INIT` completes the table and no launch sees
+part of it. The words are a named round's (`ipc::bootstrap::pack_named`): each cap is named by a
+name block, in the caps' order.
+
+| Word | Content |
+|---|---|
+| `data[0]` | The names' lengths, one byte each, in the caps' order |
+| `data[1]` on | The names' bytes, one after the other, zero-padded to a whole word |
+| `caps[0]` to `caps[3]` | The capabilities, `caps[i]` named by the `i`-th name |
+
+Reply `SUCCESS` with no word and no cap: the view service holds each capability under its name for
+the session's life, and copies it into each launch that grants it.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | A cap of 0, words that do not read as a named round of the caps, a name that is not a named capability's `<service>.<name>` (`app_manifest::forms::is_capability`), or a name an earlier cap of this request or an earlier `NAMED_CAPS` carried |
+| `LIMIT` | The view service would then hold more than `NAMED_MAX` (16, `process_abi::GRANTED_MAX`) named capabilities |
+| `ALREADY_INIT` | The view is composed already |
+| `OUT_OF_MEMORY` | The table's memory could not be had |
+
+A refused `NAMED_CAPS`'s caps are deleted, and the table is as it was before it.
 
 ---
 

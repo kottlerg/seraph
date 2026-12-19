@@ -5,8 +5,9 @@
 
 //! The calls a launch makes: procmgr's record of the child's app
 //! (`QUERY_IDENTITY`), the app's manifest under its recorded seal
-//! (`READ_APP_FILE`), the install of the child's view (`INSTALL_VIEW`) and
-//! the observer of its end (`OBSERVE`). A call on the handle the launcher
+//! (`READ_APP_FILE`), the install of the child's view (`INSTALL_VIEW`), its
+//! job badge and named capabilities among it, and the observer of its end
+//! (`OBSERVE`). A call on the handle the launcher
 //! passed is bounded by `walk::CALL_TIMEOUT_MS` (`walk::call_left`): the
 //! handle is the caller's, and a cap that reaches no procmgr must not hold
 //! the request endpoint's one receiver or a jobs thread. Under the call
@@ -338,9 +339,12 @@ pub(super) struct Failed
 }
 
 /// Install the view `staged` of the child `launcher` names on `installer`
-/// (`INSTALL_VIEW`), binding the observer `correlator` on the event queue
+/// (`INSTALL_VIEW`), with a copy of each of `granted`, the named
+/// capabilities granted, each name with the view's original, in the child's
+/// granted table ([`grant_named`]), binding the observer `correlator` on the event queue
 /// `queue` before the commit, so no install is committed whose end goes
-/// unposted. Every cap of `staged` is gone afterwards.
+/// unposted. Every cap of `staged` is gone afterwards, and every copy made of
+/// `granted`.
 ///
 /// # Errors
 ///
@@ -351,6 +355,7 @@ pub(super) fn install(
     installer: u64,
     launcher: u64,
     staged: Staged,
+    granted: &[(&[u8], u64)],
     (queue, correlator): (u64, u64),
     ipc_buf: *mut u64,
 ) -> Result<(), Failed>
@@ -386,6 +391,7 @@ pub(super) fn install(
             let msg = msg.ok_or(viewd_errors::OUT_OF_MEMORY)?;
             call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the grants", failure))
         })
+        .and_then(|()| grant_named(installer, launcher, granted, ipc_buf))
         .and_then(|()| {
             observe(launcher, queue, correlator, ipc_buf).map_err(|(code, bound)| {
                 observed = bound;
@@ -405,6 +411,57 @@ pub(super) fn install(
         let _ = call_moving(installer, &msg, ipc_buf);
     }
     outcome.map_err(|code| Failed { code, observed })
+}
+
+/// The named capabilities a launch grants, each name with the view's
+/// original, of which the install grants copies.
+pub(super) type Granted<'a> = [(&'a [u8], u64)];
+
+/// Stage a copy of each of `granted`, the named capabilities a launch grants,
+/// each name with the view's original, in the install of the child
+/// `launcher` names on `installer`: `INSTALL_GRANTS` rounds of up to
+/// `procmgr_labels::INSTALL_GRANTS_MAX` copies, each copy at every right its
+/// original carries. A round moves its copies; those of a round not sent are
+/// deleted.
+///
+/// # Errors
+///
+/// `OUT_OF_MEMORY` when a copy, of an original or of the launcher, cannot be
+/// made, and `INSTALL_REFUSED` and `IO_ERROR` as for the job badge's round.
+fn grant_named(
+    installer: u64,
+    launcher: u64,
+    granted: &[(&[u8], u64)],
+    ipc_buf: *mut u64,
+) -> Result<(), u64>
+{
+    for window in granted.chunks(procmgr_labels::INSTALL_GRANTS_MAX)
+    {
+        let mut names: Vec<&[u8]> = Vec::with_capacity(window.len());
+        let mut copies: Vec<u64> = Vec::with_capacity(window.len());
+        for &(name, original) in window
+        {
+            let Ok(copy) = syscall::cap_derive(original, syscall::RIGHTS_ALL)
+            else
+            {
+                delete_all(&copies);
+                return Err(viewd_errors::OUT_OF_MEMORY);
+            };
+            names.push(name);
+            copies.push(copy);
+        }
+        let child = copy(launcher).inspect_err(|_| delete_all(&copies))?;
+        let Some(msg) = procmgr_labels::install_grants(child, &names, &copies)
+        else
+        {
+            delete_all(&copies);
+            delete_all(&[child]);
+            return Err(viewd_errors::OUT_OF_MEMORY);
+        };
+        call_moving(installer, &msg, ipc_buf)
+            .map_err(|failure| refused("the named grants", failure))?;
+    }
+    Ok(())
 }
 
 /// The code a launch answers `failure` of the install's step `what` with:

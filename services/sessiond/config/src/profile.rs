@@ -706,9 +706,7 @@ fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
 /// field's line; [`ErrorKind::EndpointsNotServer`] at the later of the
 /// `preset` and `endpoints` lines; [`ErrorKind::EndpointsAppLeader`] at the
 /// latest of the `leader`, `endpoints` and `uses` lines;
-/// [`ErrorKind::SeedsAppLeader`] at the later of the `leader` and `seeds`
-/// lines; [`ErrorKind::ShareNotBelowMax`] at the later of the two memory
-/// lines.
+/// [`ErrorKind::ShareNotBelowMax`] at the later of the two memory lines.
 pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Error>
 {
     let line = |index: usize| fields.lines.get(index).copied().unwrap_or(0);
@@ -740,11 +738,6 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
             .max(line(key::ENDPOINTS))
             .max(line(key::USES));
         return Err(at(later)(ErrorKind::EndpointsAppLeader));
-    }
-    if matches!(leader, Leader::App { .. }) && fields.seeds != 0
-    {
-        let later = line(key::LEADER).max(line(key::SEEDS));
-        return Err(at(later)(ErrorKind::SeedsAppLeader));
     }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && share >= max
@@ -1023,10 +1016,10 @@ mod tests
 
     // Defect caught: a seed sessiond does not take given to a leader, the
     // power-off authority given to a leader, a seed listed twice or out of
-    // order taken, seeds given to an app leader, which
-    // takes no named rounds, or a power-off read from another value.
+    // order taken, seeds refused on a profile an app leads, whose view
+    // service takes them, or a power-off read from another value.
     #[test]
-    fn seeds_name_sessiond_test_seeds_for_a_program_leader()
+    fn seeds_name_sessiond_test_seeds()
     {
         let profile = decode_str(
             "usertest",
@@ -1081,12 +1074,15 @@ on_exit = power-off
             (2, ErrorKind::Value("on_exit"))
         );
         assert_eq!(
-            refusal(
+            decode_str(
+                "p",
                 "seeds = pwrmgr.deny
 leader = app org.seraph.leader main
 "
-            ),
-            (2, ErrorKind::SeedsAppLeader)
+            )
+            .unwrap()
+            .seeds,
+            0b0010
         );
     }
 

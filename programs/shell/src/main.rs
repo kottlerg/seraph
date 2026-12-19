@@ -3,17 +3,21 @@
 
 // programs/shell/src/main.rs
 
-//! Minimal interactive shell (#112). The leader of an operator session
-//! sessiond opens for `services/terminal`.
+//! Minimal interactive shell (#112): the entry `shell` of the app
+//! `seraph.shell`, which leads the operator session sessiond opens for
+//! `services/terminal`.
 //!
-//! Reads `\n`-terminated lines from stdin, runs the built-ins that act on
-//! the shell itself (`help`, `exit`, `cd`), and otherwise spawns an external
-//! command: `/programs/<name>` for a bare name, the file a path names for a
-//! command holding a `/`. Commands such as `ls`, `cat`, `echo` and `pwd` are
-//! the programs under `/programs` (programs/README.md). Pure `std`: no Seraph cap
-//! awareness — stdin/stdout/stderr are the terminal's stdio pipes, and
-//! children are spawned through `std::process::Command`. The terminal renders
-//! no prompt; the shell owns the `$ ` prompt.
+//! Reads `\n`-terminated lines from stdin, runs the built-ins (`help`,
+//! `exit`, `cd`, `commands`), and otherwise starts an external command:
+//! `/commands/<name>` for a bare name, what a path names for a command holding
+//! a `/`. A command or an app's file is launched through the session's view
+//! service, a leader's in a job of its own ([`launch`]); the shell refuses an
+//! entry that presents `display`, and shows the identity of an app whose root
+//! is not of the system scope before it runs. Commands such as `ls`, `cat`,
+//! `echo` and `pwd` are the entries of the app `seraph.commands`
+//! (programs/README.md). stdin/stdout/stderr are the terminal's stdio pipes,
+//! and children are spawned through `std::process::Command`. The terminal
+//! renders no prompt; the shell owns the `$ ` prompt.
 //!
 //! I/O structure. A dedicated reader thread owns the process stdin lock and
 //! feeds lines to the main loop over an `mpsc` channel; the main loop never
@@ -23,7 +27,7 @@
 //! loop then forwards subsequent input lines to the child's stdin until it
 //! exits. The reader/waiter split is what lets the shell forward stdin without
 //! wedging: a blocked stdin read cannot be cancelled, so a child that never
-//! reads stdin (e.g. `/programs/hello`) would otherwise hang the shell until
+//! reads stdin (e.g. `hello`) would otherwise hang the shell until
 //! the next input line. This is the interim stand-in for a shared-tty /
 //! foreground-process-group model; real job control is #29.
 //!
@@ -36,12 +40,18 @@
 //! (v0.0.1): no pipes/redirection, quoting/escaping, variable expansion,
 //! globbing, or job control.
 
+mod launch;
+
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
-use shell_path::{command_path, resolve_path};
+use launch::Launcher;
+use shell_path::{
+    COMMANDS_DIR, app_path, command_path, display_entry, identity_line, listing_line,
+    manifest_path, resolve_path, shows_identity,
+};
 
 /// The prompt. The terminal renders none, so the shell prints its own.
 const PROMPT: &[u8] = b"$ ";
@@ -67,11 +77,12 @@ fn main()
         std::os::seraph::log!(warn: "set_current_dir(\"/\") failed: {e}");
     }
 
+    let mut launcher = Launcher::of_process();
     let (tx, rx) = channel::<Event>();
     let reader_tx = tx.clone();
     thread::spawn(move || stdin_reader(&reader_tx));
 
-    repl(&rx, &tx);
+    repl(&mut launcher, &rx, &tx);
 }
 
 /// Own the process stdin lock and forward each line (newline included) to the
@@ -103,7 +114,7 @@ fn stdin_reader(tx: &Sender<Event>)
 }
 
 /// Prompt, read a command, dispatch. Returns when stdin closes or on `exit`.
-fn repl(rx: &Receiver<Event>, tx: &Sender<Event>)
+fn repl(launcher: &mut Launcher, rx: &Receiver<Event>, tx: &Sender<Event>)
 {
     let mut out = std::io::stdout();
     // Authoritative absolute working directory. `cd` and command paths
@@ -139,9 +150,10 @@ fn repl(rx: &Receiver<Event>, tx: &Sender<Event>)
             "exit" => return,
             "help" => help(&mut out),
             "cd" => cd(&mut cwd, &args),
+            "commands" => commands(launcher, &mut out),
             _ =>
             {
-                if run_external(cmd, &args, &cwd, rx, tx)
+                if run_external(launcher, cmd, &args, &cwd, rx, tx)
                 {
                     return; // stdin reached EOF while the child ran
                 }
@@ -168,8 +180,9 @@ fn help(out: &mut std::io::Stdout)
                 help            show this help\n\
                 exit            exit the shell\n\
                 cd <path>       change directory\n\
-                <name> [args]   run /programs/<name> (ls, cat, pwd, echo, ...)\n\
-                <path> [args]   run the program at <path>\n";
+                commands        list the commands with their apps and roots\n\
+                <name> [args]   run the command /commands/<name> (ls, cat, pwd, echo, ...)\n\
+                <path> [args]   run the app's entry or the program at <path>\n";
     let _ = out.write_all(text.as_bytes());
     let _ = out.flush();
 }
@@ -197,11 +210,107 @@ fn cd(cwd: &mut String, args: &[&str])
     }
 }
 
-/// Spawn the program `cmd` names ([`command_path`]), relay its stdout/stderr
-/// to the shell's, and forward subsequent input lines to its stdin until it
-/// exits. Returns `true` if stdin reached EOF while the child ran (the caller
-/// ends the session).
+/// `commands` — list each name of `/commands` with the app and entry it
+/// launches and that app's root's scope and label, which procmgr answers
+/// (docs/signing.md § Showing scope), one line each ([`listing_line`]).
+fn commands(launcher: &Launcher, out: &mut std::io::Stdout)
+{
+    let Some(resolver) = launcher.resolver()
+    else
+    {
+        eprint_line("commands: this shell holds no view service to resolve a command on");
+        return;
+    };
+    let mut names: Vec<String> = match std::fs::read_dir(COMMANDS_DIR)
+    {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(e) =>
+        {
+            eprint_line(&format!("commands: {COMMANDS_DIR}: {e}"));
+            return;
+        }
+    };
+    names.sort_unstable();
+    let shown = match launch::identities(resolver, &names)
+    {
+        Ok(shown) => shown,
+        Err(e) =>
+        {
+            eprint_line(&format!("commands: {e}"));
+            return;
+        }
+    };
+    let mut text = String::new();
+    for (name, shown) in names.iter().zip(&shown)
+    {
+        match shown
+        {
+            Some(shown) => text.push_str(&listing_line(name.as_bytes(), &shown.identity())),
+            None => text.push_str(&format!("{name}: not resolved")),
+        }
+        text.push('\n');
+    }
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+/// Whether the shell refuses to start the absolute path `path`, typed as
+/// `cmd`, before any spawn, writing why: a path that names nothing (`command
+/// not found`), or an app's entry that presents `display`, which a terminal
+/// does not show, read from the app's manifest ([`display_entry`]). A
+/// manifest the shell cannot read leaves the launch to the view service.
+fn refused(cmd: &str, path: &str) -> bool
+{
+    if let Err(e) = std::fs::metadata(path)
+    {
+        if e.kind() == std::io::ErrorKind::NotFound
+        {
+            eprint_line(&format!("shell: command not found: {cmd}"));
+        }
+        else
+        {
+            eprint_line(&format!("shell: {cmd}: {e}"));
+        }
+        return true;
+    }
+    let Some((identifier, exec)) = app_path(path)
+    else
+    {
+        return false;
+    };
+    let Ok(manifest) = std::fs::read(manifest_path(identifier))
+    else
+    {
+        return false;
+    };
+    match display_entry(&manifest, exec)
+    {
+        Some(entry) =>
+        {
+            eprint_line(&format!(
+                "shell: {cmd}: entry {} presents display; the shell starts terminal and none \
+                 entries",
+                String::from_utf8_lossy(entry)
+            ));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Start the command `cmd` names ([`command_path`]) through `launcher`, relay
+/// its stdout/stderr to the shell's, and forward subsequent input lines to its
+/// stdin until it exits. A launch of an app whose root is not of the system
+/// scope first writes its identity ([`identity_line`]). A spawn that fails
+/// writes the error std reports, the view service's for a launch it refuses
+/// (one whose working directory is absent from the child's view among them),
+/// and starts nothing. Returns `true` if stdin reached EOF while the child ran
+/// (the caller ends the session).
 fn run_external(
+    launcher: &mut Launcher,
     cmd: &str,
     args: &[&str],
     cwd: &str,
@@ -210,24 +319,34 @@ fn run_external(
 ) -> bool
 {
     let path = command_path(cwd, cmd);
-    let mut child = match Command::new(&path)
+    if refused(cmd, &path)
+    {
+        return false;
+    }
+    match launcher.identity_of(&path)
+    {
+        Ok(Some(shown)) if shows_identity(shown.identity().scope) =>
+        {
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "{}", identity_line(&shown.identity()));
+            let _ = out.flush();
+        }
+        Ok(_) =>
+        {}
+        Err(e) => std::os::seraph::log!(warn: "{cmd}: its identity is not shown: {e}"),
+    }
+    let mut command = Command::new(&path);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = match launcher.spawn(&path, &mut command)
     {
         Ok(child) => child,
         Err(e) =>
         {
-            if e.kind() == std::io::ErrorKind::NotFound
-            {
-                eprint_line(&format!("shell: command not found: {cmd}"));
-            }
-            else
-            {
-                eprint_line(&format!("shell: {cmd}: {e}"));
-            }
+            eprint_line(&format!("shell: {cmd}: {e}"));
             return false;
         }
     };

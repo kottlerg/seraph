@@ -12,8 +12,14 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-# Pure lexical path resolver, extracted so its logic is host-testable.
+# The view service's and procmgr's requests and replies: the leader's jobs and
+# referrals, a command's resolution and its root's scope.
+ipc = { path = "../../shared/ipc" }
+# The shell's pure logic (paths, the display refusal, the identity lines),
+# extracted so it is host-testable.
 shell-path = { path = "path" }
+# Cap deletion and the referral thread's notification.
+syscall = { path = "../../shared/syscall" }
 
 [lints]
 workspace = true

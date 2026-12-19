@@ -3,11 +3,10 @@
 
 // programs/shell/path/src/lib.rs
 
-//! Pure lexical path resolution for the shell.
-//!
-//! Normalises `.`/`..`/cwd-relative inputs into an absolute, dot-free path,
-//! and names the file an external command runs, without any namespace I/O —
-//! kept separate from the shell's syscall/IPC glue so it is host-reachable, per
+//! The shell's pure logic: lexical path resolution, the path a command runs,
+//! the refusal of a `display` entry read from its app's manifest, and the text
+//! of the lines that show an app's identity with its root's scope and label,
+//! all without namespace I/O or IPC, so it is host-reachable, per
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
 
 #![cfg_attr(not(test), no_std)]
@@ -17,16 +16,29 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
-/// Directory a bare command name resolves in — Seraph's `/bin`.
-pub const PROGRAMS_DIR: &str = "/programs";
+use app_manifest::Manifest;
+use ipc::procmgr_labels::{TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM};
+use objsig::app::Presents;
 
-/// The absolute path of the file the external command `cmd` runs, typed
-/// with the working directory `cwd`.
+/// The directory a bare command name resolves in: the session's command
+/// index (docs/application-model.md § Discovery).
+pub const COMMANDS_DIR: &str = "/commands";
+
+/// The directory of the session's apps, each at its identifier.
+pub const APPS_DIR: &str = "/apps";
+
+/// The manifest's name in an app's directory (`objsig::app::store::MANIFEST`).
+pub const MANIFEST: &str = "manifest";
+
+/// The absolute path the external command `cmd` runs, typed with the
+/// working directory `cwd`.
 ///
 /// A command holding a `/` is a path, resolved against `cwd` as every path
-/// argument is ([`resolve_path`]); a bare name is the program of that name
-/// under [`PROGRAMS_DIR`]. Whether the file may run is procmgr's to decide.
+/// argument is ([`resolve_path`]); a bare name is the command of that name
+/// under [`COMMANDS_DIR`]. Whether it may run is the view service's and
+/// procmgr's to decide.
 #[must_use]
 pub fn command_path(cwd: &str, cmd: &str) -> String
 {
@@ -36,8 +48,155 @@ pub fn command_path(cwd: &str, cmd: &str) -> String
     }
     else
     {
-        format!("{PROGRAMS_DIR}/{cmd}")
+        format!("{COMMANDS_DIR}/{cmd}")
     }
+}
+
+/// The command name of `path`, an absolute path from [`command_path`],
+/// when it names a command of [`COMMANDS_DIR`]: its one component below it.
+#[must_use]
+pub fn command_name(path: &str) -> Option<&str>
+{
+    let name = path.strip_prefix(COMMANDS_DIR)?.strip_prefix('/')?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+/// The app and the path within it of `path`, an absolute path from
+/// [`command_path`], when it names a file of an app of [`APPS_DIR`]:
+/// `/apps/<identifier>/<exec>` as (`identifier`, `exec`), neither empty.
+#[must_use]
+pub fn app_path(path: &str) -> Option<(&str, &str)>
+{
+    let rest = path.strip_prefix(APPS_DIR)?.strip_prefix('/')?;
+    let (identifier, exec) = rest.split_once('/')?;
+    (!identifier.is_empty() && !exec.is_empty()).then_some((identifier, exec))
+}
+
+/// Whether `path` is launched through the view service, as an app's entry or
+/// a command, rather than spawned from its file: it names a command or a file
+/// of an app.
+#[must_use]
+pub fn is_launched(path: &str) -> bool
+{
+    command_name(path).is_some() || app_path(path).is_some()
+}
+
+/// The path of the manifest of the app `identifier`.
+#[must_use]
+pub fn manifest_path(identifier: &str) -> String
+{
+    format!("{APPS_DIR}/{identifier}/{MANIFEST}")
+}
+
+/// The name of the entry whose executable is `exec` in the app whose
+/// manifest is `manifest`, when that entry presents `display`: an entry
+/// that meets a person on a display, which a terminal shell does not start.
+/// `None` when no entry runs `exec`, that entry presents `terminal` or
+/// `none`, or the manifest does not decode, which leaves the launch to the
+/// view service, which refuses what it does not admit.
+#[must_use]
+pub fn display_entry<'a>(manifest: &'a [u8], exec: &str) -> Option<&'a [u8]>
+{
+    let decoded = Manifest::decode(manifest).ok()?;
+    let entry = decoded
+        .entries()
+        .find(|entry| entry.exec == exec.as_bytes())?;
+    (entry.presents == Presents::Display).then_some(entry.name)
+}
+
+/// The name of the trust scope `scope`, one bit of procmgr's
+/// `TRUST_SCOPES` or `0` for none.
+#[must_use]
+pub const fn scope_name(scope: u64) -> &'static str
+{
+    match scope
+    {
+        TRUST_SCOPE_SYSTEM => "system",
+        TRUST_SCOPE_MACHINE => "machine",
+        TRUST_SCOPE_OWNER => "owner",
+        _ => "untrusted",
+    }
+}
+
+/// Whether the launch of an app under a root of `scope` shows its identity
+/// first: every root not of the system scope, whose apps the image did not
+/// bring.
+#[must_use]
+pub const fn shows_identity(scope: u64) -> bool
+{
+    scope != TRUST_SCOPE_SYSTEM
+}
+
+/// `bytes` written for a terminal: printable ASCII as it is, and a
+/// backslash, a double quote and every other character as a `\u{..}`
+/// escape, as the bootloader writes a root's label (docs/signing.md § Showing
+/// scope). A label is signer-chosen text, and a control character or an
+/// escape sequence in it could rewrite what the terminal shows.
+#[must_use]
+pub fn escaped(bytes: &[u8]) -> String
+{
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(bytes).chars()
+    {
+        if (' '..='~').contains(&c) && c != '\\' && c != '"'
+        {
+            out.push(c);
+        }
+        else
+        {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        }
+    }
+    out
+}
+
+/// An app's identity as the shell shows it: its identifier and entry, with
+/// its root's scope and label (docs/signing.md § Showing scope), the label
+/// in procmgr's words, never the app's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity<'a>
+{
+    /// The app's identifier.
+    pub identifier: &'a [u8],
+    /// The entry's name.
+    pub entry: &'a [u8],
+    /// The root's scope, a bit of procmgr's `TRUST_SCOPES`, `0` for none.
+    pub scope: u64,
+    /// The root's label.
+    pub label: &'a [u8],
+}
+
+impl Identity<'_>
+{
+    /// The identity as text: `<identifier> <entry>, <scope> root "<label>"`,
+    /// each part [`escaped`].
+    #[must_use]
+    pub fn text(&self) -> String
+    {
+        format!(
+            "{} {}, {} root \"{}\"",
+            escaped(self.identifier),
+            escaped(self.entry),
+            scope_name(self.scope),
+            escaped(self.label)
+        )
+    }
+}
+
+/// The line the built-in `commands` writes for the command `name`:
+/// `<name>: ` then its app's identity ([`Identity::text`]).
+#[must_use]
+pub fn listing_line(name: &[u8], identity: &Identity<'_>) -> String
+{
+    format!("{}: {}", escaped(name), identity.text())
+}
+
+/// The line the shell writes before it launches `identity`, an app of a
+/// root that is not of the system scope ([`shows_identity`]).
+#[must_use]
+pub fn identity_line(identity: &Identity<'_>) -> String
+{
+    format!("shell: running {}", identity.text())
 }
 
 /// Resolve `arg` against `cwd` into a normalized absolute path.
@@ -130,10 +289,16 @@ mod tests
         assert_eq!(resolve_path("/home", "a//b"), "/home/a/b");
     }
 
+    // Defect caught: a bare name resolving anywhere but the session's command
+    // index, so the shell would run a file by its install path.
     #[test]
-    fn a_bare_command_runs_from_the_programs_directory()
+    fn a_bare_command_runs_from_the_command_index()
     {
-        assert_eq!(command_path("/data", "hello"), "/programs/hello");
+        assert_eq!(command_path("/files", "hello"), "/commands/hello");
+        assert_eq!(
+            command_path("/", "seraph.hello:hello"),
+            "/commands/seraph.hello:hello"
+        );
     }
 
     #[test]
@@ -148,5 +313,99 @@ mod tests
             command_path("/system/tests/fixtures", "../programs/hello"),
             "/system/tests/programs/hello"
         );
+        assert_eq!(
+            command_path("/apps", "seraph.hello/bin/hello"),
+            "/apps/seraph.hello/bin/hello"
+        );
+    }
+
+    // Defect caught: a path launched through the view service that is not a
+    // command or an app's file, which a job badge refuses (a badge launches no
+    // file), or a command or an app's file spawned as a file.
+    #[test]
+    fn commands_and_app_files_are_launched_and_nothing_else()
+    {
+        assert_eq!(command_name("/commands/ls"), Some("ls"));
+        assert_eq!(command_name("/commands"), None);
+        assert_eq!(command_name("/commands/"), None);
+        assert_eq!(command_name("/commands/a/b"), None);
+        assert_eq!(command_name("/commandsx/ls"), None);
+        assert_eq!(
+            app_path("/apps/seraph.commands/bin/ls"),
+            Some(("seraph.commands", "bin/ls"))
+        );
+        assert_eq!(app_path("/apps/seraph.commands"), None);
+        assert_eq!(app_path("/apps/seraph.commands/"), None);
+        assert_eq!(app_path("/appsx/a/b"), None);
+        assert!(is_launched("/commands/ls"));
+        assert!(is_launched("/apps/seraph.hello/bin/hello"));
+        assert!(!is_launched("/programs/hello"));
+        assert!(!is_launched("/apps"));
+        assert!(!is_launched("/files/commands/ls"));
+        assert_eq!(manifest_path("seraph.hello"), "/apps/seraph.hello/manifest");
+    }
+
+    /// A manifest of a `terminal` entry `term` running `bin/term` and a
+    /// `display` entry `view` running `bin/view`.
+    const MANIFEST_TEXT: &[u8] = b"entry = term\nexec = bin/term\npresents = terminal\n\
+                                    entry = view\nexec = bin/view\npresents = display\n";
+
+    // Defect caught: the shell starting a `display` entry, or refusing a
+    // `terminal` one, or a file no entry runs, which is the view service's
+    // to refuse.
+    #[test]
+    fn only_a_display_entry_is_refused()
+    {
+        assert_eq!(
+            display_entry(MANIFEST_TEXT, "bin/view"),
+            Some(&b"view"[..])
+        );
+        assert_eq!(display_entry(MANIFEST_TEXT, "bin/term"), None);
+        assert_eq!(display_entry(MANIFEST_TEXT, "bin/other"), None);
+        assert_eq!(display_entry(b"entry = \n", "bin/view"), None);
+    }
+
+    // Defect caught: a label shown with a control character, an escape
+    // sequence or a quote that could forge the rest of the line.
+    #[test]
+    fn a_label_is_shown_escaped()
+    {
+        assert_eq!(escaped(b"Seraph dev root"), "Seraph dev root");
+        assert_eq!(escaped(b"a\x1b[2Jb"), "a\\u{1b}[2Jb");
+        assert_eq!(escaped(b"q\"\\\n"), "q\\u{22}\\u{5c}\\u{a}");
+        assert_eq!(escaped("\u{e9}".as_bytes()), "\\u{e9}");
+        assert_eq!(escaped(&[0xff]), "\\u{fffd}");
+    }
+
+    // Defect caught: an identity shown without its root's scope or label, or
+    // a launch of a system app announced, or one of another scope not.
+    #[test]
+    fn an_identity_shows_its_root()
+    {
+        let identity = Identity {
+            identifier: b"seraph.hello",
+            entry: b"hello",
+            scope: TRUST_SCOPE_SYSTEM,
+            label: b"Seraph",
+        };
+        assert_eq!(
+            listing_line(b"hello", &identity),
+            "hello: seraph.hello hello, system root \"Seraph\""
+        );
+        let machine = Identity {
+            scope: TRUST_SCOPE_MACHINE,
+            label: b"lab\n",
+            ..identity
+        };
+        assert_eq!(
+            identity_line(&machine),
+            "shell: running seraph.hello hello, machine root \"lab\\u{a}\""
+        );
+        assert!(!shows_identity(TRUST_SCOPE_SYSTEM));
+        assert!(shows_identity(TRUST_SCOPE_MACHINE));
+        assert!(shows_identity(TRUST_SCOPE_OWNER));
+        assert!(shows_identity(0));
+        assert_eq!(scope_name(0), "untrusted");
+        assert_eq!(scope_name(TRUST_SCOPE_OWNER), "owner");
     }
 }

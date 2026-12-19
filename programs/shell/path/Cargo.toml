@@ -9,5 +9,14 @@ version = "0.0.1"
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The manifest decoder the view service reads an app's manifest with: the
+# shell reads an entry's `presents` from it.
+app-manifest = { path = "../../../shared/app-manifest" }
+# The trust scopes of procmgr's root-scope reply.
+ipc = { path = "../../../shared/ipc" }
+# The seal's `Presents`, which the manifest decoder answers in.
+objsig = { path = "../../../shared/objsig" }
+
 [lints]
 workspace = true

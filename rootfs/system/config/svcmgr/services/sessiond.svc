@@ -6,7 +6,7 @@
 # interface when the interface asks (services/sessiond/docs/configuration.md).
 # An interface holding the sessiond.console SEND (the terminal, the local
 # console) or the sessiond.operator SEND opens its sessions through it.
-# sessiond creates each session's leader, the program its profile names,
+# sessiond creates each session's leader, the app its profile names,
 # charged to budget nodes of the session's own and contained, so the leader's
 # end destroys every process it started (docs/session-supervision.md). The
 # leader runs at priority 5 with a band ceiling of 5, below its interface.
@@ -54,8 +54,8 @@
 # sessiond's own process, and serve it after the seeds: sessiond creates
 # each session's leader on it.
 #
-# `namespace = universal`: sessiond reads its configuration and resolves the
-# leader's binary through it, and hands each leader a copy of its root.
+# `namespace = universal`: sessiond reads its configuration through it, and
+# each session's view service takes a copy of its root.
 # `restart = on_failure`, `critical = no`: without sessiond the system runs
 # with no operator session, and a restart ends every session, which its
 # interface opens again.

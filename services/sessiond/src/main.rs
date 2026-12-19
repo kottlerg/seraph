@@ -16,8 +16,8 @@
 //! server's session within its profile's limit. For each session sessiond
 //! makes a budget node under its own, outside the system reserve, with a
 //! services node and a jobs node under it (`sessiond_config::launch`), and
-//! creates the session's leader, the program its profile names, charged to
-//! the jobs node and contained, so a leader's end destroys every process it
+//! creates the session's leader, the app entry its profile names, from the
+//! session's sets, charged to the jobs node and contained, so a leader's end destroys every process it
 //! started. An interface hands it the leader's stdio pipes and death relay,
 //! and sessiond starts the leader with its own namespace root. pwrmgr ends
 //! every session before the machine goes down
@@ -31,8 +31,9 @@
 //! session creator its recipe's `session_creator`
 //! key has svcmgr deliver (`procmgr_labels::SESSION_CREATOR`), on which it
 //! creates every leader, and does not start without them. On vfsd's minter
-//! (`vfsd`) it makes each session's vfsd endpoint and root, which the
-//! leader receives by name, and revokes them at the session's end; it
+//! (`vfsd`) it makes each session's vfsd endpoint and root, from which the
+//! session's view service composes its view, and revokes them at the
+//! session's end; it
 //! watches `/data/owners`, hangs up every session that holds owner storage
 //! when vfsd reports the mount there torn down, and starts no profile that
 //! uses owner storage until vfsd reports it mounted again. On logd's minter
@@ -49,22 +50,22 @@
 //! restarts none before the level falls, so a stop of a session is not
 //! undone before then; the stop spends one of the profile's restarts.
 //!
-//! Each session's leader takes its named capabilities in bootstrap rounds on
-//! a third endpoint, sessiond's own, through a per-session SEND whose badge
-//! names the session (`rounds`); a started leader whose rounds have not ended
-//! by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` is ended with its session.
+//! Each session's leader is an app, and takes its named capabilities in its
+//! granted table, which sessiond's install of its view fills: sessiond's
+//! named entries, the session's resolver and the capabilities the session
+//! holds on server-session endpoints (`named`, `service`).
 //!
 //! Every request passes the request gate (`ipc::gate`) on its endpoint's
-//! table, `sessiond_labels::SERVICE_TABLE`, `STOP_TABLE` or
-//! `BOOTSTRAP_TABLE`, before a handler sees it.
+//! table before a handler sees it: `sessiond_labels::SERVICE_TABLE` or
+//! `STOP_TABLE`, and `BOOTSTRAP_TABLE` on the endpoints the view services'
+//! and the configuration reader's named rounds are served on.
 //!
 //! # Threads and locks
 //!
 //! [`SERVICE_THREADS`] service threads wait on one wait set over the service
-//! endpoint, the bootstrap endpoint, the death queues procmgr posts each
-//! leader's end to, vfsd's owners Notification, and each
-//! interface's end queue, each wait bounded by the earliest armed deadline, a
-//! leader's rounds' or a hangup's, after which the thread ends the sessions
+//! endpoint, the death queues procmgr posts each leader's end to, vfsd's owners Notification, and each
+//! interface's end queue, each wait bounded by the earliest armed hangup
+//! deadline, after which the thread ends the sessions
 //! whose deadline passed; the main thread is the stop thread, the stop
 //! endpoint's one receiver. The end thread tells vfsd of each session's end
 //! (`vfsd::Vfsd::serve_ends`), so no other thread waits on vfsd at a
@@ -102,13 +103,14 @@
 //!   before memory runs short.
 
 mod calls;
+mod deadline;
 mod endpoints;
 mod headroom;
 mod logd;
 mod machine;
+mod named;
 mod owners;
 mod profiles;
-mod rounds;
 mod scratch;
 mod service;
 mod state;
@@ -173,13 +175,11 @@ const DEATH_OBSERVERS: u32 = 32;
 const WAKE_ENDPOINT: u64 = 0;
 /// Wait-set badge of every death queue.
 const WAKE_DEATH: u64 = 1;
-/// Wait-set badge of the bootstrap endpoint.
-const WAKE_BOOTSTRAP: u64 = 2;
 /// Wait-set badge of the Notification vfsd sets the owners notices on.
-const WAKE_OWNERS: u64 = 3;
+const WAKE_OWNERS: u64 = 2;
 /// Wait-set badge of the end queue of the interface in slot 0; slot `n`
 /// takes `WAKE_INTERFACE + n`.
-const WAKE_INTERFACE: u64 = 4;
+const WAKE_INTERFACE: u64 = 3;
 
 /// Bytes of stack the stop thread touches at start, below its loop's frame,
 /// so its list and stop paths fault no new stack page while memory is
@@ -203,16 +203,13 @@ struct Sessiond
     stop: u64,
     /// The session creator, a SEND|GRANT on procmgr of the session-creator kind
     /// (`procmgr_labels::SESSION_CREATOR`) over sessiond's own process: a
-    /// session's leader and view service are created on it
-    /// (`calls::create_process`), or on the session's tree creator
+    /// session's view service (`calls::create_process`) and its leader
+    /// (`calls::create_from_app`) are created on it, or on the session's tree creator
     /// `TRUST_EXTEND` on it mints (`crate::trust`) when the session has one.
     session_creator: u64,
-    /// The bootstrap endpoint, which sessiond creates: the service threads
-    /// receive the leaders' rounds on it, and each session's entry holds a
-    /// badged SEND on it.
-    bootstrap: u64,
-    /// The capabilities every leader's named rounds give it.
-    named: rounds::Named,
+    /// The capabilities every leader's granted table holds, and the floor's
+    /// and test seeds the view services take.
+    named: named::Named,
     /// sessiond's side of vfsd's session minter: each session's vfsd
     /// endpoint, the end queue the end thread drains, and the owners watch.
     vfsd: vfsd::Vfsd,
@@ -223,7 +220,7 @@ struct Sessiond
     /// The endpoints the taken server profiles declare, and the identities
     /// of their clients' badges.
     endpoints: endpoints::Endpoints,
-    /// The origin of sessiond's millisecond clock, on which the round
+    /// The origin of sessiond's millisecond clock, on which the hangup
     /// deadlines are kept.
     epoch: Instant,
     /// The profiles sessiond took, and the order the boot profiles start in.
@@ -247,9 +244,8 @@ struct Sessiond
     deaths: Mutex<DeathSet>,
     /// Whether the services layer's test hooks are on: `argv[1]` is
     /// `sessiond_labels::HOLD_ARG`, which only that layer's recipe gives. A
-    /// registration under `sessiond_labels::HOLD_NONCE` is then held, the
-    /// leaders of `sessiond_labels::SILENT_NONCE`'s sessions take no named
-    /// rounds, and every leader's rounds carry the two held capabilities.
+    /// registration under `sessiond_labels::HOLD_NONCE` is then held, and
+    /// every leader's granted table holds the two held capabilities.
     hold: bool,
     /// The view services' named rounds, which the view round thread serves.
     view_rounds: view::ViewRounds,
@@ -430,14 +426,14 @@ fn main() -> !
     std::thread::park_timeout(Duration::from_millis(1));
     let named = if hold
     {
-        rounds::Named::held()
+        named::Named::held()
     }
     else
     {
-        Some(rounds::Named::none())
+        Some(named::Named::none())
     }
     .and_then(|named| named.with_test_seeds(seeds).with_timed(timed));
-    let held_seeds = named.as_ref().map_or(0, rounds::Named::test_seeds_held);
+    let held_seeds = named.as_ref().map_or(0, named::Named::test_seeds_held);
     let loaded = profiles::load(held_seeds);
     let registry = owners::report(&loaded);
     let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
@@ -496,10 +492,10 @@ fn main() -> !
 
 impl Sessiond
 {
-    /// Make the bootstrap endpoint, the death set, with the service and
-    /// bootstrap endpoints and `vfsd`'s owners Notification in its wait set,
-    /// and the tables, with the restarts of the profiles in `loaded` and
-    /// vfsd's state of `/data/owners`, the leaders' rounds serving `named`,
+    /// Make the death set, with the service endpoint and `vfsd`'s owners
+    /// Notification in its wait set, and the tables, with the restarts of the
+    /// profiles in `loaded` and vfsd's state of `/data/owners`, the leaders'
+    /// granted tables holding `named`,
     /// for the service endpoint's RECV `service`, the stop endpoint's `stop`
     /// and the session creator `session_creator`, under the services
     /// layer's `hold` or not; `None`, logged, when one of them cannot be
@@ -508,19 +504,12 @@ impl Sessiond
     fn start(
         (service, stop, session_creator): (u64, u64, u64),
         (loaded, registry): (profiles::Loaded, sessiond_owners::Registry),
-        (named, hold): (rounds::Named, bool),
+        (named, hold): (named::Named, bool),
         (vfsd, logd): (vfsd::Vfsd, logd::Logd),
     ) -> Option<&'static Self>
     {
-        let Some(bootstrap) = std::os::seraph::create_endpoint()
-        else
-        {
-            std::os::seraph::log!(error: "bootstrap endpoint not made");
-            return None;
-        };
-        // The interfaces' end queues, the bootstrap endpoint and the owners
-        // Notification.
-        let members = u32::try_from(INTERFACE_MAX.saturating_add(2)).ok()?;
+        // The interfaces' end queues and the owners Notification.
+        let members = u32::try_from(INTERFACE_MAX.saturating_add(1)).ok()?;
         let Some(deaths) = DeathSet::new(
             service,
             WAKE_ENDPOINT,
@@ -534,11 +523,6 @@ impl Sessiond
             std::os::seraph::log!(error: "death queue or wait set not made");
             return None;
         };
-        if deaths.add_member(bootstrap, WAKE_BOOTSTRAP).is_err()
-        {
-            std::os::seraph::log!(error: "bootstrap endpoint not added to the wait set");
-            return None;
-        }
         // The watch is made before the state is read, so a change after the
         // read sets a notice.
         if deaths.add_member(vfsd.owners(), WAKE_OWNERS).is_err()
@@ -596,7 +580,6 @@ impl Sessiond
             service,
             stop,
             session_creator,
-            bootstrap,
             named,
             vfsd,
             logd,
@@ -640,11 +623,11 @@ impl Sessiond
         self.deaths.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A service thread: serve the service and bootstrap endpoints, end the
-    /// sessions whose leaders ended, the sessions of interfaces that ended,
-    /// and those whose leaders' rounds outlived their deadline. The endpoints
-    /// are shared with the other service threads, so the slot sends each reply
-    /// alone ([`Reply::pooled`]), before the next wait.
+    /// A service thread: serve the service endpoint, end the sessions whose
+    /// leaders ended, the sessions of interfaces that ended, and those whose
+    /// hangup's grace ran out. The endpoint is shared with the other service
+    /// threads, so the slot sends each reply alone ([`Reply::pooled`]),
+    /// before the next wait.
     fn serve(&self) -> !
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -671,15 +654,6 @@ impl Sessiond
                         // A reply not delivered takes no cap of sessiond's
                         // with it (`HOLD_ROOTS`'s copies).
                         reply.set_or_delete_caps(self.dispatch(&msg));
-                    }
-                }
-                Ok(WAKE_BOOTSTRAP) =>
-                {
-                    // SAFETY: ipc_buf is this thread's registered IPC buffer
-                    // page.
-                    if let Ok(msg) = unsafe { ipc::ipc_try_recv(self.bootstrap, ipc_buf) }
-                    {
-                        reply.set_or_delete_caps(self.dispatch_bootstrap(&msg));
                     }
                 }
                 Ok(WAKE_DEATH) => self.drain_deaths(),
@@ -797,8 +771,7 @@ impl Sessiond
     /// session dies, and the endpoint's original queued for the end thread's
     /// `END_SESSION` (`vfsd::Vfsd::close`); its log endpoint closed alike,
     /// every process's log capability ended with the parent's revoke and the
-    /// original queued for the log end thread (`logd::Logd::close`); the per-session SEND on the
-    /// bootstrap endpoint, revoked first so the leader's copy goes with it,
+    /// original queued for the log end thread (`logd::Logd::close`);
     /// the parents of its copies on server-session endpoints, revoked so
     /// every capability derived from them goes with them,
     /// its tree creator, released (`trust::release`),
@@ -822,14 +795,9 @@ impl Sessiond
             endpoint: session.log_endpoint,
             parent: session.log_parent,
         });
-        if session.bootstrap != 0
-        {
-            let _ = syscall::cap_revoke_all(session.bootstrap);
-            let _ = syscall::cap_delete(session.bootstrap);
-        }
         endpoints::release_held(&session.held);
         trust::release(session.tree);
-        for cap in [session.handle, session.thread, session.jobs]
+        for cap in [session.handle, session.jobs]
         {
             if cap != 0
             {

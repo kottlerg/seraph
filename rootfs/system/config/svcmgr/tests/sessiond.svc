@@ -4,12 +4,12 @@
 # Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
 # `cargo xtask mkdisk --svctest <set>` and `cargo xtask mkdisk --ubench`
 # stage it over /system/config/svcmgr/services/sessiond.svc. The sessions of a
-# services-layer boot, which holds no program, are led by the fixture
-# /system/tests/fixtures/programs/leader (services/fixtures/leader/README.md),
-# which speaks the protocol svctest's sessiond_operator and oom_policy phases
-# drive: the same staging puts the services layer's profiles and image policy,
-# from /system/config/sessiond/tests/, over the image's. See docs/testing.md
-# § Gating.
+# services-layer boot, which holds no program, are led by the leader fixture
+# (services/fixtures/leader/README.md), the hidden entry of an app of the
+# fixtures set, which speaks the protocol svctest's sessiond_operator and
+# oom_policy phases drive: the same staging puts the services layer's
+# profiles and image policy, from /system/config/sessiond/tests/, over the
+# image's. See docs/testing.md § Gating.
 #
 # The same recipe as services/sessiond.svc but for `argv`, which adds `hold`,
 # under which sessiond holds a registration under `sessiond_labels::HOLD_NONCE`

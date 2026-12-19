@@ -7,9 +7,9 @@
 //! (services/sessiond/README.md § Server endpoints): a server session's
 //! receive-only parent on each endpoint its profile declares, and a client
 //! session's `SEND|GRANT` parent on each endpoint its profile uses, each in
-//! its profile's order and 0 where none was made. The leader's named rounds
-//! carry a copy of each held one after the entries every leader's rounds
-//! carry, the served ones first.
+//! its profile's order and 0 where none was made. The leader's granted table
+//! holds a copy of each held one after sessiond's named entries and the
+//! session's resolver, the served ones first.
 
 /// The most endpoints one profile declares: `sessiond_config::endpoints::ENDPOINTS_MAX`.
 pub const SERVED_MAX: usize = 8;
@@ -56,22 +56,6 @@ impl Held
             .map(|(index, &cap)| (Side::Used(index), cap));
         served.chain(used).filter(|&(_, cap)| cap != 0)
     }
-
-    /// How many named entries the held capabilities add to the leader's
-    /// rounds.
-    #[must_use]
-    pub fn named(&self) -> usize
-    {
-        self.caps().count()
-    }
-
-    /// The held capability the session's named entry `index` (counted from
-    /// the first held one) carries, with its side.
-    #[must_use]
-    pub fn nth(&self, index: usize) -> Option<(Side, u64)>
-    {
-        self.caps().nth(index)
-    }
 }
 
 #[cfg(test)]
@@ -79,22 +63,25 @@ mod tests
 {
     use super::*;
 
-    // Defect caught: a named entry given for a capability not made, or the
-    // served and used entries counted in another order than the rounds
-    // carry them, so a leader takes a capability under another's name.
+    // Defect caught: a granted entry given for a capability not made, or the
+    // served and used entries in another order than the granted table holds
+    // them, so a leader takes a capability under another's name.
     #[test]
-    fn named_entries_skip_unmade_ones_served_first()
+    fn caps_skip_unmade_ones_served_first()
     {
         let mut held = Held::default();
-        assert_eq!(held.named(), 0);
-        assert_eq!(held.nth(0), None);
+        assert_eq!(held.caps().next(), None);
         held.served[1] = 11;
         held.used[0] = 20;
         held.used[3] = 23;
-        assert_eq!(held.named(), 3);
-        assert_eq!(held.nth(0), Some((Side::Served(1), 11)));
-        assert_eq!(held.nth(1), Some((Side::Used(0), 20)));
-        assert_eq!(held.nth(2), Some((Side::Used(3), 23)));
-        assert_eq!(held.nth(3), None);
+        let caps: Vec<_> = held.caps().collect();
+        assert_eq!(
+            caps,
+            [
+                (Side::Served(1), 11),
+                (Side::Used(0), 20),
+                (Side::Used(3), 23)
+            ]
+        );
     }
 }

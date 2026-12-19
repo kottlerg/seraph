@@ -181,7 +181,7 @@ pub const MEMMGR_SWAP: &[u8] = b"memmgr.swap";
 /// its seeds keeping `GRANT`, since a subscription moves its signal to logd;
 /// seeded by svctest, whose logd phases read slots and history and follow
 /// the journal through it, by usertest, which hands copies to the log
-/// tester and `/programs/log`, and by the `pstore-writer` fixture.
+/// tester and the `log` command, and by the `pstore-writer` fixture.
 pub const LOGD_QUERY: &[u8] = b"logd.query";
 
 /// `SEND|GRANT` on the master log endpoint badged
@@ -199,7 +199,7 @@ pub const LOGD_FOLLOW: &[u8] = b"logd.follow";
 /// (`services/logd/docs/ipc-interface.md` § Sink control). svcmgr mints it
 /// from its master-log source. Seed-only; seeded by svctest, whose
 /// `logd_control` phase steers a sink through it, and by usertest, which
-/// hands copies to the log tester and `/programs/log`.
+/// hands copies to the log tester and the `log` command.
 pub const LOGD_CONTROL: &[u8] = b"logd.control";
 
 /// SEND on the master log endpoint badged

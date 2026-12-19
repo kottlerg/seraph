@@ -310,17 +310,7 @@ impl Sessiond
         {
             *cap = 0;
         }
-        // The services layer's silent leaders are given the creator
-        // endpoint for rounds of their own, which they never ask for.
-        let rounds = if self.hold && nonce == sl::SILENT_NONCE
-        {
-            process_abi::CREATOR_ROUNDS_OWN
-        }
-        else
-        {
-            process_abi::CREATOR_ROUNDS_NAMED
-        };
-        match self.create_leader(key, slot, (profile, Class::Interactive), relay, rounds)
+        match self.create_leader(key, slot, (profile, Class::Interactive), relay)
         {
             Ok(()) if recovered =>
             {
@@ -532,13 +522,7 @@ impl Sessiond
                 return;
             }
         };
-        match self.create_leader(
-            key,
-            slot,
-            (profile, Class::Server),
-            0,
-            process_abi::CREATOR_ROUNDS_NAMED,
-        )
+        match self.create_leader(key, slot, (profile, Class::Server), 0)
         {
             Ok(()) => (),
             Err(Unmade::Failed(code)) =>
@@ -625,7 +609,7 @@ impl Sessiond
         loop
         {
             // Read before the lock, which no syscall is made under.
-            let now = crate::rounds::now_ms(self.epoch);
+            let now = crate::deadline::now_ms(self.epoch);
             let mut tables = self.tables();
             let ready = tables.take_ready(|profile| {
                 self.loaded
@@ -693,7 +677,7 @@ impl Sessiond
             self.close_endpoints(profile, record);
             return;
         };
-        let now = crate::rounds::now_ms(self.epoch);
+        let now = crate::deadline::now_ms(self.epoch);
         let (left, spent) = {
             let mut tables = self.tables();
             let charged = tables.charge_restart(profile, now, restart.backoff_ms);
@@ -745,10 +729,8 @@ impl Sessiond
     /// row the view resolves and installed with the view's root. Then
     /// configure the leader's tree (a job root, the no-opt-out mark when the
     /// profile denies the opt-out, and its log source the session's
-    /// endpoint), fill the entry with what was made and
-    /// the job-root capability, give a program leader a copy of the session's
-    /// SEND on the bootstrap endpoint as its creator endpoint serving
-    /// `rounds`, and observe the leader; the pin is given up whatever the
+    /// endpoint), fill the entry with what was made and the job-root
+    /// capability, and observe the leader; the pin is given up whatever the
     /// outcome. On an error nothing is left made, and the relay is deleted or
     /// posted ([`Unmade`]).
     #[inline(never)]
@@ -758,7 +740,6 @@ impl Sessiond
         slot: usize,
         (profile, class): (usize, Class),
         relay: u64,
-        rounds: u32,
     ) -> Result<(), Unmade>
     {
         let Some(record) = self.loaded.record(profile)
@@ -799,15 +780,14 @@ impl Sessiond
             held: self.endpoints.open(profile, record, slot),
             ..self.open_tree_view(key, slot, record, &opened, relay)?
         };
-        let (handle, thread) =
-            self.make_leader(record, &viewed, relay, options)
-                .map_err(|code| {
-                    self.finish(&viewed);
-                    self.end_session(key, "its leader was not made");
-                    self.release_session(slot);
-                    Unmade::Failed(code)
-                })?;
-        let bootstrap = self.leader_bootstrap(&record.leader, key);
+        let handle = self
+            .make_leader((profile, record), &viewed, relay, options)
+            .map_err(|code| {
+                self.finish(&viewed);
+                self.end_session(key, "its leader was not made");
+                self.release_session(slot);
+                Unmade::Failed(code)
+            })?;
         // Each create of the leader starts a job of its own, which the
         // job-root capability lists and destroys (§ Stop Sources).
         let marked = crate::logd::source(viewed.log_parent).and_then(|log| {
@@ -816,10 +796,7 @@ impl Sessiond
         let jobs = *marked.as_ref().unwrap_or(&0);
         let made = Session {
             handle,
-            thread,
-            bootstrap,
             jobs,
-            seeds: record.seeds,
             ..viewed
         };
         match self.fill(key, &made, losses)
@@ -850,7 +827,7 @@ impl Sessiond
             self.release_session(slot);
             return Err(Unmade::Failed(code));
         }
-        if let Err((why, code)) = self.connect_leader(key, record, &made, rounds)
+        if let Err((why, code)) = self.connect_leader(key, record, &made)
         {
             self.end_session(key, why);
             self.release_session(slot);
@@ -864,68 +841,27 @@ impl Sessiond
         Ok(())
     }
 
-    /// Connect the leader `leader` of the session `key`, made as `made`
-    /// holds: install its creator endpoint serving `rounds`, observe it, and
-    /// hand the view service an installer over it, with which it installs
-    /// the views of the leader's children. Why it failed, as the session's
-    /// end states it, and the code its create carries otherwise.
+    /// Connect the leader of the session `key`, of the profile `record`,
+    /// made as `made` holds: observe it, and hand the view service an
+    /// installer over it, with which it installs the views of the leader's
+    /// children. Why it failed, as the session's end states it, and the code
+    /// its create carries otherwise.
     fn connect_leader(
         &self,
         key: u64,
         record: &crate::profiles::Record,
         made: &Session,
-        rounds: u32,
     ) -> Result<(), (&'static str, u64)>
     {
-        let leader = &record.leader;
-        Self::install_creator(leader, made.handle, made.bootstrap, rounds)
-            .map_err(|code| ("its creator endpoint was not installed", code))?;
         self.watch(key, made.handle)
             .map_err(|_| ("its leader could not be observed", 0))?;
-        let app = matches!(leader, LeaderRecord::App { .. });
         crate::view::adopt_leader(
             self.session_creator,
             made.view.request,
             made.handle,
-            (&record.name, app),
+            &record.name,
         )
         .map_err(|code| ("its view service did not adopt its leader", code))
-    }
-
-    /// The copy of sessiond's SEND on the bootstrap endpoint a program
-    /// `leader` of the session `key` is given, badged with the session's
-    /// bootstrap identity (`crate::rounds::leader_send`); 0 when it cannot be made, which fails
-    /// [`Self::install_creator`], and for an app leader, which takes its
-    /// capabilities from the view installed at its create and serves no
-    /// rounds.
-    fn leader_bootstrap(&self, leader: &LeaderRecord, key: u64) -> u64
-    {
-        match leader
-        {
-            LeaderRecord::Program(_) => crate::rounds::leader_send(self.bootstrap, key),
-            LeaderRecord::App { .. } => 0,
-        }
-    }
-
-    /// Install a copy of `bootstrap` as the creator endpoint of the program
-    /// `leader` `handle` names, serving `rounds` (`CONFIGURE_CREATOR`); an
-    /// app leader is given none. The copy descends from the entry's SEND, so
-    /// the revoke that ends the rounds or the session removes it. The code
-    /// `CREATE_FAILED` carries on a failure.
-    fn install_creator(
-        leader: &LeaderRecord,
-        handle: u64,
-        bootstrap: u64,
-        rounds: u32,
-    ) -> Result<(), u64>
-    {
-        match leader
-        {
-            LeaderRecord::Program(_) => syscall::cap_derive(bootstrap, syscall::RIGHTS_EP_SEND)
-                .map_err(|_| 0u64)
-                .and_then(|copy| calls::configure_creator(handle, copy, rounds)),
-            LeaderRecord::App { .. } => Ok(()),
-        }
     }
 
     /// Open the session `key`'s vfsd endpoint on its services node and,
@@ -1143,55 +1079,22 @@ impl Sessiond
         }
     }
 
-    /// Make the leader `record` names, charged to the jobs node of `made`,
-    /// what was made for the session so far, on its creator
-    /// ([`Self::creator`]), with the options `options` and
-    /// the relay `relay` (0 for none): a program by `calls::create_process`,
-    /// an app by [`Self::make_app_leader`]. Its handle and its main-thread
-    /// cap (0 for an app's, which no creator of an app is given), or the code
-    /// `CREATE_FAILED` carries, no leader left and the relay deleted or
-    /// posted.
+    /// Make the app leader of the profile `record`, of index `profile`, in
+    /// the session `made` holds so far ([`Self::create_app_leader`]),
+    /// charged to its jobs node, on its creator ([`Self::creator`]), with
+    /// the options `options` and the relay `relay` (0 for none). Its
+    /// launcher handle, or the code `CREATE_FAILED` carries, logged, no
+    /// leader left and the relay deleted or posted.
     fn make_leader(
         &self,
-        record: &crate::profiles::Record,
-        made: &Session,
-        relay: u64,
-        options: LeaderCreate,
-    ) -> Result<(u64, u64), u64>
-    {
-        match &record.leader
-        {
-            LeaderRecord::Program(path) =>
-            {
-                calls::create_process(self.creator(made), path, made.jobs_node, relay, options)
-            }
-            LeaderRecord::App { identifier, entry } => self
-                .make_app_leader(identifier, entry, made, relay, options)
-                .map(|handle| (handle, 0)),
-        }
-    }
-
-    /// Make the app leader of the entry `entry` of the app `identifier`, in
-    /// the session `made` holds so far: resolve it on the session's view
-    /// service (`RESOLVE_APP`), whose answer is the row of the session's
-    /// sets that names the app; create it from that row (`CREATE_FROM_APP`)
-    /// with the options `options` and the relay `relay` (0 for none); and
-    /// install its view (`calls::install_view`): the view's root, the app's
-    /// tree the view serves as `/apps/<identifier>` as its bundle
-    /// (`view::app_tree`), and sessiond's named entries and the
-    /// session's resolver as its granted table ([`crate::rounds::Named::granted`]).
-    /// Its launcher handle, or the code `CREATE_FAILED` carries, logged, no
-    /// leader left and the relay deleted or posted.
-    fn make_app_leader(
-        &self,
-        identifier: &str,
-        entry: &str,
+        (profile, record): (usize, &crate::profiles::Record),
         made: &Session,
         relay: u64,
         options: LeaderCreate,
     ) -> Result<u64, u64>
     {
-        let made_leader = self.create_app_leader(identifier, entry, made, relay, options);
+        let LeaderRecord { identifier, entry } = &record.leader;
+        let made_leader = self.create_app_leader((profile, record), made, relay, options);
         if let Err(code) = made_leader
         {
             std::os::seraph::log!(
@@ -1201,16 +1104,22 @@ impl Sessiond
         made_leader
     }
 
-    /// [`Self::make_app_leader`]'s steps.
+    /// [`Self::make_leader`]'s steps: resolve the leader's entry on the
+    /// session's view service (`RESOLVE_APP`), whose answer is the row of
+    /// the session's sets that names the app; create it from that row
+    /// (`CREATE_FROM_APP`); and install its view (`calls::install_view`):
+    /// the view's root, the app's tree the view serves as
+    /// `/apps/<identifier>` as its bundle (`view::app_tree`), and its
+    /// granted table ([`Self::leader_grants`]).
     fn create_app_leader(
         &self,
-        identifier: &str,
-        entry: &str,
+        (profile, record): (usize, &crate::profiles::Record),
         made: &Session,
         relay: u64,
         options: LeaderCreate,
     ) -> Result<u64, u64>
     {
+        let LeaderRecord { identifier, entry } = &record.leader;
         let resolved =
             view::resolve_app(made.view.resolver, identifier, entry).inspect_err(|_| {
                 if relay != 0
@@ -1254,7 +1163,7 @@ impl Sessiond
         .inspect_err(|_| {
             let _ = syscall::cap_delete(bundle);
         })?;
-        let grants = self.named.granted(made.view.resolver);
+        let grants = self.leader_grants((profile, record), made);
         if let Err(code) = calls::install_view(
             self.session_creator,
             handle,
@@ -1267,6 +1176,46 @@ impl Sessiond
             return Err(code);
         }
         Ok(handle)
+    }
+
+    /// The granted table of the leader of the profile `record`, of index
+    /// `profile`, in the session `made` holds so far, each name with the
+    /// original its copy is derived from: sessiond's named entries and the
+    /// session's resolver (`named::Named::granted`), then each capability
+    /// the session holds on a server-session endpoint (`Held::caps`), under
+    /// the name `crate::endpoints` gives it. The install fails whole on a
+    /// grant it cannot copy, so a held capability no copy can be derived
+    /// from, one its server profile's close revoked, is logged and left
+    /// out, and the session runs without it. The held ones are this open's, not
+    /// yet in the entry, so no session's end deletes them meanwhile.
+    fn leader_grants<'a>(
+        &'a self,
+        (profile, record): (usize, &'a crate::profiles::Record),
+        made: &Session,
+    ) -> Vec<(&'a str, u64)>
+    {
+        let mut grants = self.named.granted(made.view.resolver);
+        for (side, cap) in made.held.caps()
+        {
+            let Some(name) = self.endpoints.name(profile, record, side)
+            else
+            {
+                continue;
+            };
+            match syscall::cap_derive(cap, syscall::RIGHTS_ALL)
+            {
+                Ok(probe) =>
+                {
+                    let _ = syscall::cap_delete(probe);
+                    grants.push((name, cap));
+                }
+                Err(_) =>
+                {
+                    std::os::seraph::log!(warn: "a leader's {name} is left out of its granted table");
+                }
+            }
+        }
+        grants
     }
 
     /// Fill the entry of the session `key` names with what `made` holds,
@@ -1288,9 +1237,6 @@ impl Sessiond
                 session.services_node = made.services_node;
                 session.jobs_node = made.jobs_node;
                 session.handle = made.handle;
-                session.thread = made.thread;
-                session.bootstrap = made.bootstrap;
-                session.seeds = made.seeds;
                 session.jobs = made.jobs;
                 session.vfsd_endpoint = made.vfsd_endpoint;
                 session.vfsd_parent = made.vfsd_parent;
@@ -1364,26 +1310,18 @@ impl Sessiond
     }
 
     /// End a request's work on the session `key` names, in `slot`: no longer
-    /// busy, started when `settled` says so, its leader's rounds then bounded
-    /// by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` from now and
-    /// [`Self::changed`] notified, so a start waiting for its profile is
-    /// taken, and the request's pin given up.
+    /// busy, started when `settled` says so and [`Self::changed`] then
+    /// notified, so a start waiting for its profile is taken, and the
+    /// request's pin given up.
     fn settle(&self, key: u64, slot: usize, settled: Settled)
     {
         let started = matches!(settled, Settled::Started);
-        // Read before the lock, which no syscall is made under.
-        let deadline =
-            crate::rounds::now_ms(self.epoch).saturating_add(sl::LEADER_ROUND_DEADLINE_MS);
         {
             let mut tables = self.tables();
             if let Some(session) = tables.sessions.get_mut(key)
             {
                 session.busy = false;
                 session.started |= started;
-            }
-            if started
-            {
-                tables.arm(key, deadline);
             }
         }
         if started
@@ -1445,9 +1383,8 @@ impl Sessiond
         reply
     }
 
-    /// `START_SESSION`: install the root the session's view service composed
-    /// as a program leader's and start the leader, whose view an app leader's
-    /// create installed; a session whose start fails is ended.
+    /// `START_SESSION`: start the leader, whose view its create installed; a
+    /// session whose start fails is ended.
     #[inline(never)]
     pub(crate) fn start_session(&self, nonce: u64, key: u64) -> IpcMessage
     {
@@ -1471,32 +1408,13 @@ impl Sessiond
         }
     }
 
-    /// Install the root the view service of the session `key` names
-    /// composed as the root of its program leader `handle` names, claimed in
-    /// `slot`, and start it, or start its app leader, whose view is
-    /// installed, giving up the claim; a session whose start fails is ended,
-    /// and the code `CREATE_FAILED` carries returned.
+    /// Start the leader `handle` names of the session `key` names, claimed
+    /// in `slot`, whose view its create installed, giving up the claim; a
+    /// session whose start fails is ended, and the code `CREATE_FAILED`
+    /// carries returned.
     fn start_claimed(&self, key: u64, handle: u64, slot: usize) -> Result<(), u64>
     {
-        // The claim's pin keeps the entry, and its root, alive.
-        let (root, profile) = self
-            .tables()
-            .sessions
-            .at(slot)
-            .map_or((0, usize::MAX), |s| (s.view.root, s.profile));
-        let app = self
-            .loaded
-            .record(profile)
-            .is_some_and(|record| matches!(record.leader, LeaderRecord::App { .. }));
-        let started = if app
-        {
-            calls::start(handle)
-        }
-        else
-        {
-            calls::configure_and_start(handle, root)
-        };
-        match started
+        match calls::start(handle)
         {
             Ok(()) =>
             {
@@ -1523,7 +1441,7 @@ impl Sessiond
     #[inline(never)]
     pub(crate) fn end_sessions(&self) -> IpcMessage
     {
-        let start = crate::rounds::now_ms(self.epoch);
+        let start = crate::deadline::now_ms(self.epoch);
         self.tables().close();
         let mut ended: u64 = 0;
         loop
@@ -1542,7 +1460,7 @@ impl Sessiond
         let deadline = start.saturating_add(grace_ms);
         loop
         {
-            let now = crate::rounds::now_ms(self.epoch);
+            let now = crate::deadline::now_ms(self.epoch);
             let tables = self.tables();
             if now >= deadline || tables.sessions.iter().next().is_none()
             {
@@ -1730,7 +1648,7 @@ impl Sessiond
             .record(session.profile)
             .map_or(0, |r| r.hangup_ms);
         // A deadline of 0 reads as no hangup, so the earliest is 1.
-        let deadline = crate::rounds::now_ms(self.epoch)
+        let deadline = crate::deadline::now_ms(self.epoch)
             .saturating_add(grace)
             .max(1);
         self.tables().hang_up(key, deadline)

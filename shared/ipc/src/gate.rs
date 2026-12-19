@@ -995,7 +995,7 @@ mod tests
 
 /// Proofs of the gate's contract (`crate::property`, docs/testing.md
 /// § Bounded verification) over sessiond's tables, the pilot's: its service
-/// endpoint's, its stop endpoint's and its bootstrap endpoint's; over
+/// endpoint's, its stop endpoint's and its round endpoints'; over
 /// vfsd's session-minter table; over procmgr's handle table; and over an fs
 /// driver's per-session endpoint table.
 #[cfg(kani)]

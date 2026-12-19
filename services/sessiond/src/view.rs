@@ -499,30 +499,18 @@ pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resol
 /// (`ADOPT_LEADER`), bounded by [`ADOPT_TIMEOUT_MS`]: the authority its
 /// `LAUNCH_VIEW` installs the views of the leader's children with. With it
 /// go the session's instance `instance`, its profile's name, which keys
-/// the containers, and, for an app leader (`app`), a launcher handle over
-/// the leader carrying `LAUNCHER_RIGHT_QUERY` alone, with which the view
-/// service finds the leader's app as procmgr recorded it. The view
+/// the containers, and a launcher handle over the leader carrying
+/// `LAUNCHER_RIGHT_QUERY` alone, with which the view service finds the
+/// leader's app as procmgr recorded it. The view
 /// service's code when it refused, procmgr's when the mint or the narrowing
 /// was refused, or 0 for a step of sessiond's own or a call that failed or
 /// ran out.
 #[inline(never)]
-pub fn adopt_leader(
-    creator: u64,
-    request: u64,
-    handle: u64,
-    (instance, app): (&str, bool),
-) -> Result<(), u64>
+pub fn adopt_leader(creator: u64, request: u64, handle: u64, instance: &str) -> Result<(), u64>
 {
-    let query = if app
-    {
-        Some(crate::calls::query_handle(handle)?)
-    }
-    else
-    {
-        None
-    };
+    let query = crate::calls::query_handle(handle)?;
     let unmade = |code: u64, caps: &[u64]| {
-        for &cap in caps.iter().chain(query.as_slice())
+        for &cap in caps.iter().chain([query].iter())
         {
             let _ = syscall::cap_delete(cap);
         }
@@ -787,11 +775,11 @@ fn init_on(
     };
     let mut flags = if record.owner_storage == OwnerStorage::Unused
     {
-        record.view_flags | vl::VIEW_OWNER_IN_MEMORY
+        vl::VIEW_OWNER_IN_MEMORY
     }
     else
     {
-        record.view_flags
+        0
     };
     if machine.is_some()
     {

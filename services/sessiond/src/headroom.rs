@@ -15,17 +15,17 @@ use std::os::seraph::{CSpaceHeadroom, startup_info};
 /// thread, the end thread, the boot thread and the view round thread.
 const THREADS: u64 = crate::SERVICE_THREADS as u64 + 4;
 
-/// Slots one session's making takes at most: the 36 its entry keeps (its
-/// three nodes, its leader's handle and thread, the job root, its SEND on
-/// the bootstrap endpoint, its four vfsd capabilities, its owner root, its
-/// view service's handle, four endpoints, root and resolver, its
-/// session-scratch node, and its parents on server-session endpoints, up to
-/// [`SERVED_MAX`] and [`USED_MAX`]), the copies made on the way (the view
-/// service's thread, its round's SEND and four copies, the two charge
-/// handles and the owner root's copy `INIT` moves, and the leader's creator
-/// endpoint), and a named round's window and a received message's caps.
+/// Slots one session's making takes at most: the 35 its entry keeps (its
+/// three nodes, its leader's handle and thread, the job root, its four vfsd
+/// capabilities, its owner root, its view service's handle, four endpoints,
+/// root and resolver, its session-scratch node, and its parents on
+/// server-session endpoints, up to [`SERVED_MAX`] and [`USED_MAX`]), the
+/// copies made on the way (the view service's thread, its round's SEND and
+/// four copies, the two charge handles and the owner root's copy `INIT`
+/// moves, and the probe of a held parent before the leader's install), and an
+/// install round's window and a received message's caps.
 const REQUEST_SLOTS: u64 =
-    20 + (SERVED_MAX + USED_MAX) as u64 + 10 + 2 * syscall_abi::MSG_CAP_SLOTS_MAX as u64;
+    19 + (SERVED_MAX + USED_MAX) as u64 + 10 + 2 * syscall_abi::MSG_CAP_SLOTS_MAX as u64;
 
 /// General-allocation headroom of sessiond's `CSpace` below which it tops
 /// the pool up: a session's making for each thread that can take slots

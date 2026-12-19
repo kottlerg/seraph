@@ -53,7 +53,7 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 
 | Key | Value | Default | Meaning |
 |---|---|---|---|
-| `leader` | `program <path>`, the path an absolute install path of at most `procmgr_labels::CREATE_NAME_MAX` bytes; or `app <identifier> <entry>` | none: required | what the session runs as its leader: a program by path, or an entry of an app of the session's set |
+| `leader` | `app <identifier> <entry>` | none: required | what the session runs as its leader: an entry of an app of the session's sets |
 | `preset` | `interactive` or `server` | `interactive` | a session a person meets at an interface, or a server, which no interface opens |
 | `start` | `open` or `boot` | `open` | started when an interface opens it, or by sessiond at boot |
 | `requires` | names | none | the profiles whose sessions start before this one's |
@@ -65,11 +65,10 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 | `private_image` | `yes` or `no` | `no` | whether the session's processes run from a private image of their programs |
 | `debug_opt_out` | `yes` or `no` | `yes` | whether the session's processes may declare themselves undebuggable or core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`) |
 | `sets` | 1 to `viewd_labels::SETS_MAX` (4) absolute install paths separated by spaces or tabs, each ending `.set` and at most `viewd_labels::SET_PATH_MAX` (64) bytes, none twice | `/system/config/apps.set` | the app sets the session's view composes, in order ([viewd](../../viewd/README.md)) |
-| `view_system` | `yes` or `no` | `no` | whether the session's view holds a read-only `/system`, the operator option ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Session view) |
 | `endpoints` | one to `endpoints::ENDPOINTS_MAX` entries `<endpoint>` or `<endpoint>:<rights>`, strictly ascending by `<endpoint>`, a name | none | the endpoints the server's sessions serve, each with the rights a client's badge on it may carry |
 | `uses` | one to `endpoints::USES_MAX` entries `<profile>:<endpoint>` or `<profile>:<endpoint>:<rights>`, strictly ascending by `<profile>:<endpoint>`, each part a name | none | the endpoints the session is a client of, each with the rights its badge carries |
 | `persist` | `owner` or `none` | `owner` | where the session keeps its owner's storage: in the owner's directory under `/data/owners`, so the session waits for that mount, or in its view's memory (`viewd_labels::VIEW_OWNER_IN_MEMORY` in `INIT`), ending with the session and needing no mount ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
-| `seeds` | one or more names among `sessiond_labels::TEST_SEEDS` but `pwrmgr.shutdown` (`pwrmgr.deny`, `logd.query`, `logd.control`), separated by spaces or tabs, strictly ascending | none | the test seeds the session's view service receives before `INIT` (`NAMED_CAPS`), which it grants to each launch whose image grant names them ([services/viewd/docs/launch.md](../../viewd/docs/launch.md#named-capabilities) § Named capabilities), and a program leader receives too, each by name in its named rounds, after the session's own entries (vfsd's root, the resolver) and before the server-session endpoints, while an app leader receives none itself; the usertest image's test profile alone sets it ([docs/testing.md](../../../docs/testing.md) § Test-image exception) |
+| `seeds` | one or more names among `sessiond_labels::TEST_SEEDS` but `pwrmgr.shutdown` (`pwrmgr.deny`, `logd.query`, `logd.control`), separated by spaces or tabs, strictly ascending | none | the test seeds the session's view service receives before `INIT` (`NAMED_CAPS`), which it grants to each launch whose image grant names them ([services/viewd/docs/launch.md](../../viewd/docs/launch.md#named-capabilities) § Named capabilities), and which no leader receives itself; the usertest image's test profile alone sets it ([docs/testing.md](../../../docs/testing.md) § Test-image exception) |
 | `on_exit` | `end` or `shutdown` | `end` | what sessiond does when the leader exits: the session ends, or sessiond also calls pwrmgr `SHUTDOWN` with its `pwrmgr.shutdown` seed |
 | `trust` | one or more of `system`, `machine` and `owner`, separated by spaces or tabs, in that order, none twice, `system` first and always | `system machine owner` for `interactive`, `system machine` for `server` | the trust scopes the session's launches accept ([docs/signing.md](../../../docs/signing.md) § Showing scope): sessiond gives the session's tree the machine scope only when it is named ([docs/session-supervision.md](../../../docs/session-supervision.md) § The machine scope), and the view composes no app of a root the tree does not hold. The system scope cannot be left out: the boot store verifies every process of every tree, so a rule without it would be enforced by the view service alone. No tree holds an owner's root yet (#2172) |
 
@@ -84,7 +83,7 @@ states neither. Beside the refusals of the format, a profile is refused:
 - when its `requires` is out of order, or names the profile itself, at that line;
 - when an entry of its `endpoints` makes `<profile>:<endpoint>` longer than
   `endpoints::ENDPOINT_NAME_MAX` bytes (`ipc::bootstrap::NAME_MAX`), the longest name a leader's
-  named rounds carry, or an entry of its `uses` is longer, at that line;
+  granted table carries, or an entry of its `uses` is longer, at that line;
 - when its `uses` names the profile itself, at that line: a session is never a client of its own
   profile's endpoints;
 - when it sets no `leader`, at line 0;
@@ -95,10 +94,10 @@ states neither. Beside the refusals of the format, a profile is refused:
   server;
 - for `endpoints` on an `interactive` profile, at the later of its `preset` and `endpoints`
   lines: only a server serves declared endpoints;
-- for `endpoints` or `uses` on a profile whose `leader` is an app, at the latest of its
-  `leader`, `endpoints` and `uses` lines: a session's endpoints reach a leader only in its
-  named rounds, which an app leader does not serve, and an app takes its capabilities from its
-  view;
+- for `endpoints` and `uses` together stating more than `endpoints::LEADER_GRANTS_MAX` (12) entries,
+  at the later of the two lines (`ErrorKind::LeaderGrantsPastMax`): the leader's granted table holds
+  at most `process_abi::GRANTED_MAX` (16) entries, of which `endpoints::LEADER_GRANTS_RESERVED` (4)
+  are sessiond's own entries and the resolver, and the rest a copy of each endpoint capability;
 - for a `services_share` at or above a finite `memory_max`, at the later of the two lines, which
   would leave the session's jobs no memory.
 
@@ -273,7 +272,7 @@ of the statement; every key a machine profile sets must be one `machine-config.p
 names, or sessiond refuses the profile, and `seeds` is never one. A machine profile is also
 refused when its name is an image profile's or another machine profile's of the statement, when
 image policy's rules over a profile refuse it, as they do an image profile, and when sessiond's own
-refusals of an image profile at load (a view service bounded by nothing, an app leader with no set)
+refusals of an image profile at load (a view service bounded by nothing, a leader with no set)
 refuse it. The rules that span the set (§ The set of profiles) judge the machine profiles together
 with the image profiles taken, so a machine profile may require an image profile and use its
 endpoints. A file that does not decode as an image profile's does, or that no record holds, is
@@ -295,7 +294,7 @@ header last.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Magic, the bytes `SRPHSTMT` |
-| 8 | 2 | Version, 1 |
+| 8 | 2 | Version, 2 |
 | 10 | 2 | The count of records, 0 to 16 |
 | 12 | 4084 | Zero |
 
@@ -304,10 +303,10 @@ A record is one page:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Magic, the bytes `SRPHMPRF` |
-| 8 | 2 | Version, 1 |
+| 8 | 2 | Version, 2 |
 | 10 | 1 | The name's length, 1 to 64 |
 | 11 | 1 | Zero |
-| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `view_system`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`; a bit past the last key, or the bit of `seeds`, is refused |
+| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`; a bit past the last key, or the bit of `seeds`, is refused |
 | 16 | 64 | The name, zero past its length |
 | 80 | 1 | `preset`: 1 `interactive`, 2 `server` |
 | 81 | 1 | `start`: 1 `open`, 2 `boot` |
@@ -315,19 +314,19 @@ A record is one page:
 | 83 | 1 | `on_exit`: 1 `end`, 2 `shutdown` |
 | 84 | 1 | `private_image`: 0 `no`, 1 `yes` |
 | 85 | 1 | `debug_opt_out`: 0 `no`, 1 `yes` |
-| 86 | 1 | `view_system`: 0 `no`, 1 `yes` |
-| 87 | 1 | `trust`: bit 0 `machine`, bit 1 `owner`; `system` is always held and is not stored |
+| 86 | 1 | `trust`: bit 0 `machine`, bit 1 `owner`; `system` is always held and is not stored |
+| 87 | 1 | Zero |
 | 88 | 4 | `restart_limit`, a `u32`, 1 to `profile::RESTART_LIMIT_MAX` |
 | 92 | 4 | Zero |
 | 96 | 8 | `memory_max`, a `u64` in bytes, a whole number of MiB, 0 for `none` |
 | 104 | 8 | `services_share`, as `memory_max` |
 | 112 | 8 | `restart_backoff`, a `u64` in milliseconds, 1 to `value::TIME_MAX_MS` |
 | 120 | 8 | `hangup_grace`, a `u64` in milliseconds, 0 to `value::TIME_MAX_MS` |
-| 128 | 1 | The leader's kind: 1 `program`, 2 `app` |
-| 129 | 1 | The entry's length, 0 for a program, else 1 to 64 |
-| 130 | 2 | The leader text's length, a `u16`, 1 to 256 |
-| 132 | 256 | The leader text, a program's path or an app's identifier, zero past its length |
-| 388 | 64 | The app leader's entry name, zero past its length |
+| 128 | 1 | Zero |
+| 129 | 1 | The entry's length, 1 to 64 |
+| 130 | 2 | The identifier's length, a `u16`, 1 to 256 |
+| 132 | 256 | The leader's identifier, zero past its length |
+| 388 | 64 | The leader's entry name, zero past its length |
 | 452 | 2 | The length of `requires`, a `u16` |
 | 454 | 2 | The length of `sets` |
 | 456 | 2 | The length of `endpoints` |
@@ -339,10 +338,11 @@ A record is one page:
 | 3372 | 724 | Zero |
 
 A scalar's field holds a value only when the key mask sets the key; a scalar whose key is not set is
-zero, and so are an unset list's length and field and, for an unset `leader`, its kind, lengths,
-text and entry. A set enumeration or flag holds one of the values above, a set size or time one its
-form takes, and a set list a non-empty text of at most its field, with a single space between words
-and none at either end, whose words the list's reader takes in the strict order of its key.
+zero, and so are an unset list's length and field and, for an unset `leader`, its lengths,
+identifier and entry. A set enumeration or flag holds one of the values above, a set size or time
+one its form takes, and a set list a non-empty text of at most its field, with a single space
+between words and none at either end, whose words the list's reader takes in the strict order of its
+key.
 
 The form is canonical: every byte the format holds at zero is zero, a key not set has its field
 zero, and a list's words are joined by one space, so an accepted record is the one encoding of its

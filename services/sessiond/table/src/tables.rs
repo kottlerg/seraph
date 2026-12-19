@@ -29,22 +29,19 @@
 //! next restart here ([`Restarts`]), and a boot profile whose start waits
 //! for a profile it requires to start is marked there.
 //!
-//! A session's leader takes its named capabilities in bootstrap rounds on the
-//! per-session SEND its entry holds ([`Session::bootstrap`]), whose badge's
-//! identity names the session ([`crate::bootstrap_identity`]). Each round
-//! takes the next window of sessiond's named entries
-//! ([`Tables::take_round`]); the last one takes the SEND out of the entry for
-//! its taker to revoke. A started session's rounds are bounded by a deadline
-//! ([`Tables::arm`]): a count of the armed deadlines keeps
-//! [`Tables::next_deadline`] free while none is armed, and
-//! [`Tables::retire_expired`] retires a session whose deadline has passed.
+//! A session's view service and configuration reader are named by its
+//! bootstrap identity ([`crate::bootstrap_identity`]), which badges what
+//! sessiond gives them on its own endpoints; [`Tables::session_of_identity`]
+//! finds the session it names.
 //!
 //! The tables keep what vfsd last reported of `/data/owners`
 //! ([`Tables::owners_read`]): while no mount is there, a profile that uses
 //! owner storage takes no slot, and its start at boot or on a restart is held
 //! until one is again. A loss hangs up every session that holds owner storage
-//! ([`Session::owner_root`]); its end is bounded by a second deadline,
-//! [`Session::hangup_ms`], counted and expired with the rounds'.
+//! ([`Session::owner_root`]); its end is bounded by a deadline,
+//! [`Session::hangup_ms`]: a count of the armed deadlines keeps
+//! [`Tables::next_deadline`] free while none is armed, and
+//! [`Tables::retire_expired`] retires a session whose deadline has passed.
 
 use crate::held::Held;
 use crate::slots::Slots;
@@ -71,8 +68,6 @@ pub struct Session
     pub jobs_node: u64,
     /// The leader's process handle; 0 until the open has made it.
     pub handle: u64,
-    /// The leader's main-thread cap; 0 until the open has made it.
-    pub thread: u64,
     /// The leader's job-root capability (`procmgr_labels::JOB_ROOT`), which
     /// lists and destroys the jobs the leader starts; 0 until the open has
     /// made it.
@@ -85,20 +80,6 @@ pub struct Session
     /// has not made its leader yet, or a `SESSION_STDIO` or `START_SESSION`
     /// in its call to procmgr. No second such request takes it meanwhile.
     pub busy: bool,
-    /// The per-session SEND on sessiond's bootstrap endpoint the leader's
-    /// creator endpoint descends from, which sessiond revokes and deletes when
-    /// the rounds end, or with the entry; 0 before the open has made it, and
-    /// once the last round took it.
-    pub bootstrap: u64,
-    /// The named entries the leader's rounds have taken.
-    pub served: usize,
-    /// The test seeds of sessiond's its profile's `seeds` key gives the
-    /// leader by name, bit `i` for `sessiond_labels::TEST_SEEDS[i]`; 0 for
-    /// none, as in every image but the usertest image.
-    pub seeds: u8,
-    /// When the leader's rounds must have ended, in milliseconds of sessiond's
-    /// monotonic clock; 0 while no deadline is armed.
-    pub deadline_ms: u64,
     /// The original of the session's vfsd endpoint, which sessiond made; 0
     /// until the open has made it.
     pub vfsd_endpoint: u64,
@@ -109,8 +90,8 @@ pub struct Session
     /// The session's id in vfsd (`vfsd_labels::SessionId`'s word); 0 until
     /// `OPEN_SESSION` has replied it.
     pub vfsd_session: u64,
-    /// The session's vfsd root, at `/`, a copy of which the leader's named
-    /// rounds give it; 0 until the open has made it.
+    /// The session's vfsd root, at `/`, from which its view service composes
+    /// its view; 0 until the open has made it.
     pub vfsd_root: u64,
     /// The root of the session's owner directory: the session holds owner
     /// storage while it is not 0.
@@ -155,8 +136,8 @@ pub struct ViewCaps
     /// the leader's root at its start.
     pub root: u64,
     /// A launcher's SEND on the request endpoint
-    /// (`viewd_labels::RESOLVER`), a copy of which the leader's named rounds
-    /// give it.
+    /// (`viewd_labels::RESOLVER`), a copy of which the leader's granted table
+    /// holds.
     pub resolver: u64,
     /// The original of its tmpfs endpoint, which sessiond made: its revoke
     /// ends every node, open and session capability of the view's in-memory
@@ -243,21 +224,6 @@ impl Restarts
     }
 }
 
-/// One bootstrap round [`Tables::take_round`] gave a session's leader.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Round
-{
-    /// The session's key.
-    pub key: u64,
-    /// The first named entry the round carries.
-    pub from: usize,
-    /// The named entries it carries.
-    pub count: usize,
-    /// The per-session SEND, taken out of the entry, when this is the last
-    /// round: its taker revokes and deletes it. 0 for any other round.
-    pub ended: u64,
-}
-
 /// Whether a mount is at `/data/owners`, as vfsd reports it
 /// ([`Tables::owners_read`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,16 +246,6 @@ pub enum OwnerStorage
     Unused,
 }
 
-/// Which deadline of a session [`Tables::retire_expired`] found passed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Expired
-{
-    /// Its leader's rounds outlived [`Session::deadline_ms`].
-    Rounds,
-    /// Its hangup's grace ended at [`Session::hangup_ms`].
-    Hangup,
-}
-
 /// What a read of vfsd's owners state changed ([`Tables::owners_read`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnersChange
@@ -299,16 +255,6 @@ pub struct OwnersChange
     pub lost: bool,
     /// A mount is at `/data/owners` again: the starts held for it are due.
     pub returned: bool,
-}
-
-impl Round
-{
-    /// Whether this is the leader's last round.
-    #[must_use]
-    pub const fn done(&self) -> bool
-    {
-        self.ended != 0
-    }
 }
 
 /// sessiond's sessions and interfaces.
@@ -324,7 +270,7 @@ pub struct Tables
     limits: Limits,
     /// The live sessions of the console reserve's class.
     console_live: usize,
-    /// The armed deadlines of live sessions: rounds' and hangups'.
+    /// The armed hangup deadlines of live sessions.
     armed: usize,
     closing: bool,
     /// Whether a mount was at `/data/owners` at vfsd's last report.
@@ -495,12 +441,9 @@ impl Tables
         {
             self.console_live = self.console_live.saturating_sub(1);
         }
-        for armed in [session.deadline_ms, session.hangup_ms]
+        if session.hangup_ms != 0
         {
-            if armed != 0
-            {
-                self.armed = self.armed.saturating_sub(1);
-            }
+            self.armed = self.armed.saturating_sub(1);
         }
         Some(slot)
     }
@@ -513,7 +456,7 @@ impl Tables
         self.retire_session(key)
     }
 
-    // ── Bootstrap rounds ─────────────────────────────────────────────────
+    // ── Bootstrap identities and deadlines ──────────────────────────────
 
     /// The key of the live session whose bootstrap identity is `identity`
     /// ([`crate::bootstrap_identity`]).
@@ -539,69 +482,8 @@ impl Tables
             .map(|_| key)
     }
 
-    /// Take the next round of the leader of the session whose bootstrap
-    /// identity is `identity`: up to `window` of its named entries, from the
-    /// first its rounds have not taken. It has `base` of them, the ones every
-    /// leader's rounds carry, then one for each test seed its profile gives
-    /// the leader ([`Session::seeds`]), then one for each capability its
-    /// entry holds on a server-session endpoint ([`Held::named`]). The last
-    /// round, the one that
-    /// reaches `total`, takes the per-session SEND out of the entry and
-    /// disarms the deadline. `None` when no live session has the identity or
-    /// its rounds have ended.
-    pub fn take_round(&mut self, identity: u64, base: usize, window: usize) -> Option<Round>
-    {
-        let key = self.session_of_identity(identity)?;
-        let session = self.sessions.get_mut(key)?;
-        if session.bootstrap == 0
-        {
-            return None;
-        }
-        let seeds = usize::try_from(session.seeds.count_ones()).unwrap_or(usize::MAX);
-        let total = base
-            .saturating_add(seeds)
-            .saturating_add(session.held.named());
-        let from = session.served.min(total);
-        let count = total.saturating_sub(from).min(window);
-        session.served = from.saturating_add(count);
-        let mut ended = 0;
-        if session.served >= total
-        {
-            ended = core::mem::take(&mut session.bootstrap);
-            if core::mem::take(&mut session.deadline_ms) != 0
-            {
-                self.armed = self.armed.saturating_sub(1);
-            }
-        }
-        Some(Round {
-            key,
-            from,
-            count,
-            ended,
-        })
-    }
-
-    /// Arm the deadline of the leader's rounds of the session `key` names at
-    /// `deadline_ms` (nonzero), when its rounds have not ended and none is
-    /// armed; `false` when it is not armed.
-    pub fn arm(&mut self, key: u64, deadline_ms: u64) -> bool
-    {
-        let Some(session) = self.sessions.get_mut(key)
-        else
-        {
-            return false;
-        };
-        if deadline_ms == 0 || session.bootstrap == 0 || session.deadline_ms != 0
-        {
-            return false;
-        }
-        session.deadline_ms = deadline_ms;
-        self.armed = self.armed.saturating_add(1);
-        true
-    }
-
-    /// The earliest armed deadline of a live session, its rounds' or its
-    /// hangup's; `None`, without a walk, while none is armed.
+    /// The earliest armed hangup deadline of a live session; `None`, without
+    /// a walk, while none is armed.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64>
     {
@@ -611,34 +493,24 @@ impl Tables
         }
         self.sessions
             .iter()
-            .flat_map(|(_, s)| [s.deadline_ms, s.hangup_ms])
+            .map(|(_, s)| s.hangup_ms)
             .filter(|&deadline| deadline != 0)
             .min()
     }
 
-    /// Retire the first live session one of whose deadlines is armed and at
-    /// or before `now_ms`, as [`Self::retire_session`] does: its slot, pinned
-    /// for the caller, and which deadline passed, its hangup's first. `None`,
-    /// without a walk, while no deadline is armed.
-    pub fn retire_expired(&mut self, now_ms: u64) -> Option<(usize, Expired)>
+    /// Retire the first live session whose hangup deadline is armed and at or
+    /// before `now_ms`, as [`Self::retire_session`] does: its slot, pinned for
+    /// the caller. `None`, without a walk, while no deadline is armed.
+    pub fn retire_expired(&mut self, now_ms: u64) -> Option<usize>
     {
         if self.armed == 0
         {
             return None;
         }
-        let passed = |deadline: u64| deadline != 0 && deadline <= now_ms;
         let key = self
             .sessions
-            .find(|s| passed(s.deadline_ms) || passed(s.hangup_ms))?;
-        let why = if self.sessions.get(key).is_some_and(|s| passed(s.hangup_ms))
-        {
-            Expired::Hangup
-        }
-        else
-        {
-            Expired::Rounds
-        };
-        self.retire_session(key).map(|slot| (slot, why))
+            .find(|s| s.hangup_ms != 0 && s.hangup_ms <= now_ms)?;
+        self.retire_session(key)
     }
 
     // ── Owner storage ────────────────────────────────────────────────────
@@ -1116,13 +988,11 @@ mod tests
         assert_eq!(t.interface_of(3), None);
     }
 
-    /// Tables with one open session of `other` whose entry holds the
-    /// per-session SEND `7`; its key.
-    fn with_rounds() -> (Tables, u64)
+    /// Tables with one open session of `other`; its key.
+    fn with_session() -> (Tables, u64)
     {
         let (mut t, other, _) = tables(8);
         let key = t.open(other, 0, 0).unwrap();
-        t.sessions.get_mut(key).unwrap().bootstrap = 7;
         (t, key)
     }
 
@@ -1131,7 +1001,7 @@ mod tests
     #[test]
     fn a_session_is_found_by_its_identity_alone()
     {
-        let (mut t, key) = with_rounds();
+        let (mut t, key) = with_session();
         let identity = crate::bootstrap_identity(key);
         assert_eq!(t.session_of_identity(identity), Some(key));
         assert_eq!(t.session_of_identity(identity ^ (1 << 40)), None);
@@ -1160,113 +1030,18 @@ mod tests
         assert!(closing.restarts_spent(0));
     }
 
-    // Defect caught: a session's held capabilities on server-session
-    // endpoints left out of its rounds' total, so its leader's last round
-    // ends before they are given, or counted for another session.
-    #[test]
-    fn rounds_carry_the_session_s_held_capabilities_after_the_base()
-    {
-        let (mut t, key) = with_rounds();
-        let identity = crate::bootstrap_identity(key);
-        {
-            let held = &mut t.sessions.get_mut(key).unwrap().held;
-            held.served[0] = 30;
-            held.used[2] = 31;
-        }
-        let first = t.take_round(identity, 3, 4).unwrap();
-        assert_eq!((first.from, first.count, first.ended), (0, 4, 0));
-        let last = t.take_round(identity, 3, 4).unwrap();
-        assert_eq!((last.from, last.count, last.ended), (4, 1, 7));
-        assert!(t.take_round(identity, 3, 4).is_none());
-    }
-
-    // Defect caught: the test seeds a profile gives its leader left out of
-    // its rounds' total, so its last round ends before they are given.
-    #[test]
-    fn rounds_carry_the_profile_s_test_seeds_after_the_base()
-    {
-        let (mut t, key) = with_rounds();
-        let identity = crate::bootstrap_identity(key);
-        t.sessions.get_mut(key).unwrap().seeds = 0b1110;
-        let first = t.take_round(identity, 2, 4).unwrap();
-        assert_eq!((first.from, first.count, first.ended), (0, 4, 0));
-        let last = t.take_round(identity, 2, 4).unwrap();
-        assert_eq!((last.from, last.count, last.ended), (4, 1, 7));
-        assert!(t.take_round(identity, 2, 4).is_none());
-    }
-
     // Defect caught: the end of a view service its open destroyed on a
     // failed start hanging up the session the open ends, or a filled-in
     // session's view service's end, or another session's, mistaken.
     #[test]
     fn a_view_service_end_hangs_up_a_filled_in_session_alone()
     {
-        let (mut t, key) = with_rounds();
+        let (mut t, key) = with_session();
         let identity = crate::bootstrap_identity(key);
         assert_eq!(t.view_ended(identity), None);
         t.sessions.get_mut(key).unwrap().view.handle = 9;
         assert_eq!(t.view_ended(identity), Some(key));
         assert_eq!(t.view_ended(identity ^ 1), None);
-    }
-
-    // Defect caught: a round repeating or skipping entries, a last round that
-    // leaves the SEND in the entry (so the leader keeps asking), or a round
-    // served after the last.
-    #[test]
-    fn rounds_take_each_window_once_and_the_last_takes_the_send()
-    {
-        let (mut t, key) = with_rounds();
-        let identity = crate::bootstrap_identity(key);
-        assert!(t.arm(key, 100));
-        let first = t.take_round(identity, 6, 4).unwrap();
-        assert_eq!(
-            (first.key, first.from, first.count, first.done()),
-            (key, 0, 4, false)
-        );
-        assert_eq!(t.next_deadline(), Some(100));
-        let last = t.take_round(identity, 6, 4).unwrap();
-        assert_eq!((last.from, last.count, last.ended), (4, 2, 7));
-        assert_eq!(t.sessions.get(key).unwrap().bootstrap, 0);
-        assert_eq!(t.next_deadline(), None);
-        assert_eq!(t.take_round(identity, 6, 4), None);
-        // A deadline armed once the rounds ended is not armed.
-        assert!(!t.arm(key, 200));
-        assert_eq!(t.next_deadline(), None);
-    }
-
-    #[test]
-    fn a_leader_with_no_named_entry_takes_one_empty_last_round()
-    {
-        let (mut t, key) = with_rounds();
-        let round = t.take_round(crate::bootstrap_identity(key), 0, 4).unwrap();
-        assert_eq!((round.from, round.count, round.ended), (0, 0, 7));
-    }
-
-    // Defect caught: a leader that never asks keeping its session, or a
-    // deadline still counted after its session ended, so every later wait
-    // walks the table.
-    #[test]
-    fn an_expired_deadline_retires_its_session_and_disarms()
-    {
-        let (mut t, key) = with_rounds();
-        assert!(t.arm(key, 100));
-        assert!(!t.arm(key, 50), "armed twice");
-        assert_eq!(t.retire_expired(99), None);
-        let (slot, why) = t.retire_expired(100).unwrap();
-        assert_eq!(why, Expired::Rounds);
-        assert_eq!(t.next_deadline(), None);
-        assert_eq!(t.retire_expired(u64::MAX), None);
-        let entry = t.sessions.unpin(slot).unwrap();
-        assert_eq!(
-            entry.bootstrap, 7,
-            "the entry keeps the SEND for its finish"
-        );
-        // A session ended otherwise disarms too.
-        let (mut t, key) = with_rounds();
-        assert!(t.arm(key, 100));
-        end(&mut t, key);
-        assert_eq!(t.next_deadline(), None);
-        assert_eq!(t.retire_expired(u64::MAX), None);
     }
 
     // Defect caught: a loss hidden by coalesced notice bits (the mount back
@@ -1377,36 +1152,29 @@ mod tests
         assert!(!t.may_start(&[], OwnerStorage::Used));
     }
 
-    // Defect caught: a hung-up session never ended, ended by its rounds'
-    // deadline's reckoning, or its hangup still counted after it ended, so a
-    // later wait is bounded by a deadline no session holds.
+    // Defect caught: a hung-up session never ended, or its hangup still
+    // counted after it ended, so a later wait is bounded by a deadline no
+    // session holds, or every later wait walks the table.
     #[test]
     fn a_hung_up_session_ends_at_its_grace()
     {
-        let (mut t, key) = with_rounds();
-        assert!(t.arm(key, 500));
+        let (mut t, key) = with_session();
+        assert_eq!(t.next_deadline(), None);
         assert!(t.hang_up(key, 100));
         assert!(!t.hang_up(key, 50), "hung up twice");
         assert!(!t.hang_up(key ^ 1, 50), "no session has the key");
         assert_eq!(t.next_deadline(), Some(100));
         assert_eq!(t.retire_expired(99), None);
-        let (slot, why) = t.retire_expired(100).unwrap();
-        assert_eq!(why, Expired::Hangup);
-        assert_eq!(t.next_deadline(), None, "both deadlines leave with it");
+        let slot = t.retire_expired(100).unwrap();
+        assert_eq!(t.next_deadline(), None, "the deadline leaves with it");
         assert_eq!(t.retire_expired(u64::MAX), None);
         let _ = t.sessions.unpin(slot);
-        // The rounds' end disarms their deadline and leaves the hangup's.
-        let (mut t, key) = with_rounds();
-        assert!(t.arm(key, 500));
+        // A session ended otherwise disarms too.
+        let (mut t, key) = with_session();
         assert!(t.hang_up(key, 900));
-        let round = t.take_round(crate::bootstrap_identity(key), 0, 4).unwrap();
-        assert!(round.done());
         assert_eq!(t.next_deadline(), Some(900));
-        assert_eq!(t.retire_expired(899), None);
-        assert_eq!(
-            t.retire_expired(900).map(|(_, why)| why),
-            Some(Expired::Hangup)
-        );
+        end(&mut t, key);
         assert_eq!(t.next_deadline(), None);
+        assert_eq!(t.retire_expired(u64::MAX), None);
     }
 }

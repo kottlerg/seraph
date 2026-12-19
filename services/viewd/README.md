@@ -33,7 +33,7 @@ revokes every capability minted on them
   asks for one under an ask the rules grant ([docs/launch.md](docs/launch.md#named-capabilities) §
   Named capabilities). A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block
   `CREATE_FROM_APP` takes and the app's store directory, and `RESOLVE_APP` an app's identifier and
-  an entry's name or executable to the same answer, which sessiond takes for an app leader; on a job
+  an entry's name or executable to the same answer, which sessiond takes for the leader; on a job
   badge, each resolves only within the view the badge names, answered with the view service's own
   trees of the apps ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it
   (`JOB_BADGE`), and a job badge (the leader's, minted on this endpoint, whose main thread serves
@@ -67,8 +67,7 @@ the wrong kind. Every request on the tmpfs and apps endpoints passes the request
 fs-driver protocol's table, `namespace_protocol::driver::TABLE`.
 
 The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime`, `/volumes`, the
-roots placed in the session, and `/scratch`, with `/system` and `/programs` read-only for the
-profiles that set the operator option, and an app leader's `/self` and the container and groups
+roots placed in the session, and `/scratch`, and the leader's `/self` and the container and groups
 its entry declares. The composition rules, the tree, its storage mapping and the forwarded walks are
 [docs/view.md](docs/view.md)'s; the jobs, the launch views composed from the view, their install,
 the referrals and their lifetimes are [docs/launch.md](docs/launch.md)'s; the in-memory trees, their
@@ -152,14 +151,14 @@ viewd/
 | `viewd.namespace` | The namespace endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.tmpfs` | The tmpfs endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.apps` | The apps endpoint, received on and minted from, from sessiond's named rounds |
-| (namespace root) | The session's vfsd root: the sets, the stores, `/system` and `/programs` are walked from it |
+| (namespace root) | The session's vfsd root: the sets and the stores are walked from it |
 | (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
 | (`INIT` cap[1]) | A charge-only handle to the jobs node: the leader's `/scratch` |
 | (`JOB_BADGE` cap[0]) | A charge-only handle to the node the leader charges a job to: the job's `/scratch`, held until the job ends |
 | (`NAMED_CAPS` caps) | The session's named capabilities, each under its name, kept for the session's life: a launch grants copies of them, and every install carries the floor's (`timed`) |
 | (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files`, `/settings`, the containers and the groups |
 | (`ADOPT_LEADER` cap[0]) | The view installer over the leader: every launch view is installed through it |
-| (`ADOPT_LEADER` cap[1]) | An app leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |
+| (`ADOPT_LEADER` cap[1]) | The leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |
 | (`REFERRALS` cap[0]) | The leader's signal, a Notification capability with the notify right alone: sent when a referral is queued, kept for the session's life |
 | (`TICKET` cap[0]) | A launcher's signal, a Notification capability with the notify right alone: sent and deleted when its ticket ends |
 | (`ADD_VOLUME` cap[0]) | A volume's root, an endpoint capability with Send and Grant: `/volumes/<name>` is forwarded to it, kept for the session's life |
@@ -200,7 +199,7 @@ launches each of the programs set's launch apps through a job badge, whose child
 launch view lists, absent and read-only, its `/self`, its declared storage, a passed tree and its
 working directory, finds each refusal a boot can reach, and, as the leader, refuses a referred
 launch, lets a second time out and fills a job's ticket quota (§ Launch views); svctest's sessiond
-phase finds an app leader's `/self`, container and group in the session view.
+phase finds the leader's `/self`, container and group in the session view.
 
 ---
 

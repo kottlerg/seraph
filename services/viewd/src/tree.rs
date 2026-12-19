@@ -9,9 +9,8 @@
 //!
 //! viewd's own nodes are the root, `/apps`, `/commands` with a file per
 //! name, `/settings`, `/containers`, `/groups` and `/self`. Every other
-//! entry is forwarded: `/system` and `/programs` from the session's vfsd
-//! root, `/files`, the settings directories, the containers with their
-//! `state` and `cache`, and the groups from the owner root, each made on
+//! entry is forwarded: `/files`, the settings directories, the containers
+//! with their `state` and `cache`, and the groups from the owner root, each made on
 //! first use (`viewd_compose::container_path`, `group_path`), `/temp`,
 //! `/runtime` and `/scratch` to the roots of the tmpfs trees
 //! (`crate::tmpfs`), an app's entry to the root of its app tree, served
@@ -73,8 +72,7 @@ const OWN_DIR: NamespaceRights = NamespaceRights::from_raw(LOOKUP | READDIR | ST
 /// The rights of a command's file: its name, nothing in it.
 const COMMAND_FILE: NamespaceRights = NamespaceRights::from_raw(STAT);
 
-/// The rights of a read-only forwarded directory: an app's store directory,
-/// `/system` and `/programs`.
+/// The rights of a read-only forwarded directory: an app's store directory.
 const READ_ONLY: NamespaceRights = NamespaceRights::from_raw(LOOKUP | READDIR | STAT | READ | EXEC);
 
 /// The rights of a forwarded directory of the owner's storage, and of the
@@ -110,10 +108,6 @@ const NODE_MASK: u64 = (1 << NODE_BITS) - 1;
 const _: () = assert!(COMMAND_BASE + viewd_compose::COMMANDS_MAX as u64 <= NODE_MASK + 1);
 const _: () = assert!(NODE_BITS + SERIAL_BITS <= namespace_protocol::NODE_ID_BITS);
 
-/// The path of `/system` in the session's vfsd root.
-const SYSTEM_PATH: &[u8] = b"system";
-/// The path of `/programs` in the session's vfsd root.
-const PROGRAMS_PATH: &[u8] = b"programs";
 /// The path of `/files` in the owner root.
 pub(crate) const FILES_PATH: &[u8] = b"files";
 
@@ -129,10 +123,6 @@ enum Target
     SettingsCommon,
     /// `/settings/<identifier>` of the view's app at this index.
     Settings(usize),
-    /// `/system`.
-    System,
-    /// `/programs`.
-    Programs,
     /// `/temp`, the session scratch.
     Temp,
     /// `/runtime`, the rendezvous tree.
@@ -179,8 +169,6 @@ enum Root
     Commands,
     Files,
     Settings,
-    System,
-    Programs,
     Temp,
     Runtime,
     /// `/volumes`, the session's volumes.
@@ -195,15 +183,13 @@ enum Root
 }
 
 /// The names of a view's root, in the order it lists them.
-const ROOTS: [(&[u8], Root); 14] = [
+const ROOTS: [(&[u8], Root); 12] = [
     (b"apps", Root::Apps),
     (b"commands", Root::Commands),
     (b"files", Root::Files),
     (b"settings", Root::Settings),
     (b"containers", Root::Containers),
     (b"groups", Root::Groups),
-    (b"system", Root::System),
-    (b"programs", Root::Programs),
     (b"temp", Root::Temp),
     (b"runtime", Root::Runtime),
     (b"volumes", Root::Volumes),
@@ -235,8 +221,8 @@ const SELF_NAMES: [&[u8]; 4] = [b"bundle", b"settings", b"state", b"cache"];
 /// The view a node is of.
 enum Scope<'v>
 {
-    /// The session view, the leader's, with the leader's own app when the
-    /// leader is an app.
+    /// The session view, the leader's, with the leader's own app once
+    /// `ADOPT_LEADER` read it.
     Session(Option<&'v Owned>),
     /// A launch view.
     Launch(Arc<Served>),
@@ -297,8 +283,6 @@ impl Scope<'_>
                     Root::Commands => holdings.access(Entry::Commands),
                     Root::Files => holdings.access(Entry::Files),
                     Root::Settings => self.common().max(own(self.holds_settings())),
-                    Root::System => holdings.access(Entry::System),
-                    Root::Programs => holdings.access(Entry::Programs),
                     Root::Temp => holdings.access(Entry::Temp),
                     Root::Runtime => holdings.access(Entry::Runtime),
                     Root::Scratch => Some(Access::ReadWrite),
@@ -397,8 +381,6 @@ pub(crate) struct Viewd
     view: View,
     /// The store directory of each set, by the set's index.
     stores: Vec<Vec<u8>>,
-    /// The view flags (`viewd_labels::VIEW_FLAGS`).
-    flags: u64,
     /// The owner root, when the session holds owner storage.
     owner: Option<u64>,
     /// The namespace endpoint, which the node caps are minted from.
@@ -432,13 +414,12 @@ pub(crate) struct Viewd
 impl Viewd
 {
     /// The view `view` of sets whose store directories are `stores`, with
-    /// `flags` and the owner root `owner`, served on `namespace`, its
+    /// the owner root `owner`, served on `namespace`, its
     /// in-memory trees `tmpfs`'s and its app trees `apps`'s, its launches
     /// ruled by `rules` and granting of the named capabilities `named`.
     pub(crate) fn new(
         view: View,
         stores: Vec<Vec<u8>>,
-        flags: u64,
         (owner, tmpfs, apps): (Option<u64>, &'static Tmpfs, &'static Apps),
         namespace: u64,
         (rules, named): (SessionRules, NamedTable),
@@ -447,7 +428,6 @@ impl Viewd
         Self {
             view,
             stores,
-            flags,
             owner,
             namespace,
             tmpfs,
@@ -504,8 +484,6 @@ impl Viewd
     {
         Session {
             owner: self.owner.is_some(),
-            system: self.flags & vl::VIEW_SYSTEM != 0,
-            programs: self.flags & vl::VIEW_PROGRAMS != 0,
         }
     }
 
@@ -645,8 +623,8 @@ impl Viewd
     }
 
     /// The names of the root of the view `scope`, in order, each with how
-    /// the view holds it: those the session view's flags and owner storage
-    /// give it, and those of them a launch view's grant holds.
+    /// the view holds it: those the session's owner storage
+    /// gives it, and those of them a launch view's grant holds.
     fn root_names<'s>(
         &'s self,
         scope: &'s Scope<'_>,
@@ -657,8 +635,6 @@ impl Viewd
             let in_session = match root
             {
                 Root::Files | Root::Settings => owned,
-                Root::System => self.flags & vl::VIEW_SYSTEM != 0,
-                Root::Programs => self.flags & vl::VIEW_PROGRAMS != 0,
                 Root::Apps
                 | Root::Commands
                 | Root::Temp
@@ -724,7 +700,6 @@ impl Viewd
     /// root is the one placed ([`Tree::forwarded`]).
     fn walk_to(&self, target: Target, ipc_buf: *mut u64) -> Result<u64, Unreached>
     {
-        let root = std::os::seraph::root_dir_cap();
         let tree = |id| self.tmpfs.root(id, READ_WRITE).ok_or(Unreached::Failed);
         match target
         {
@@ -739,8 +714,6 @@ impl Viewd
                 .ok_or(Unreached::Absent),
             Target::App(index) => self.apps.root(index, READ_ONLY).ok_or(Unreached::Absent),
             Target::Volume(_) => Err(Unreached::Absent),
-            Target::System => walk::directory(root, SYSTEM_PATH, READ_ONLY, ipc_buf),
-            Target::Programs => walk::directory(root, PROGRAMS_PATH, READ_ONLY, ipc_buf),
             Target::Files =>
             {
                 let owner = self.owner.ok_or(Unreached::Absent)?;
@@ -1032,8 +1005,6 @@ impl Tree<'_>
             Root::Groups => Self::local(view, GROUPS, NodeKind::Dir, READ_WRITE),
             Root::OwnSelf => Self::local(view, SELF, NodeKind::Dir, READ_WRITE),
             Root::Files => self.forwarded(Target::Files, rights(READ_WRITE)),
-            Root::System => self.forwarded(Target::System, READ_ONLY),
-            Root::Programs => self.forwarded(Target::Programs, READ_ONLY),
             Root::Temp | Root::Tmp => self.forwarded(Target::Temp, rights(READ_WRITE)),
             Root::Runtime => self.forwarded(Target::Runtime, rights(READ_WRITE)),
             Root::Volumes => Self::local(view, VOLUMES, NodeKind::Dir, rights(READ_WRITE)),

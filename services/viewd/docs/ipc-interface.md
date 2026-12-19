@@ -21,7 +21,7 @@ the session's life, and serves the view service a cap on each in its named round
   `NAMED_CAPS`, `INIT` and `ADOPT_LEADER`; the leader holds one with Grant, badged
   `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`), its `viewd.resolver`, for
   `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, and sessiond a
-  copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`, `TICKET`,
+  copy of it for the leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`, `TICKET`,
   `INHERIT_VIEW`, and `RESOLVE_COMMAND` and `RESOLVE_APP` within the view it names, and a volume
   placer (kind 4, `VOLUME_PLACER_BADGE`) `ADD_VOLUME` alone.
 - **The jobs endpoint**, which the view service creates at `INIT` beneath its copy of the request
@@ -95,7 +95,7 @@ succeeded is refused `ALREADY_INIT`; one that failed leaves the view service uni
 
 | Word | Content |
 |---|---|
-| `data[0]` | The view flags: `VIEW_SYSTEM` (bit 0) adds a read-only `/system`, `VIEW_PROGRAMS` (bit 1) a read-only `/programs`, `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set, `VIEW_GRANTS` (bit 4) names the session's image grants, `VIEW_MACHINE_GRANTS` (bit 5), only with `VIEW_MACHINE_SET`, names the session's machine grants |
+| `data[0]` | The view flags: `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set, `VIEW_GRANTS` (bit 4) names the session's image grants, `VIEW_MACHINE_GRANTS` (bit 5), only with `VIEW_MACHINE_SET`, names the session's machine grants |
 | `data[1]` | The number of sets, at most `SETS_MAX` (4) |
 | `data[2]` | With `VIEW_MACHINE_SET` only: the machine-set mark, the highest machine-set `sequence` a view service reported this boot |
 | next words | One name block per set, in the profile's order: a word holding the path's length, 1 to `SET_PATH_MAX` (64) bytes, then the path's bytes, zero-padded to a whole word |
@@ -257,7 +257,7 @@ entries it resolves, besides the apps its `/apps` lists.
 
 Resolve an entry of an app of the view, named by the app's identifier and the entry's name or the
 path of the executable it runs, for its creator to create it with `CREATE_FROM_APP`. sessiond
-resolves an app leader's entry with it before it creates the leader. On the leader's resolver it
+resolves the leader's entry with it before it creates the leader. On the leader's resolver it
 resolves in the session view; on a job badge, in the view the badge names, as `RESOLVE_COMMAND`
 does (§ Resolving on a job badge).
 
@@ -302,7 +302,7 @@ grant, and takes the job's badge, with which it launches the job's first process
 | `cap[0]` | A charge-only handle of the memory node the leader charges the job to (`NODE_CHARGE_HANDLE`), which the job's `/scratch` is charged to; the view service holds it until the job ends and deletes it then, and deletes it at once on a refusal |
 
 A path is `/`, the whole view, or one of the root entries a launch grants: `/apps`,
-`/commands`, `/files`, `/settings/common`, `/system`, `/programs`, `/temp` and `/runtime`, or a
+`/commands`, `/files`, `/settings/common`, `/temp` and `/runtime`, or a
 volume, `/volumes/<name>` (`/volumes` alone is none). Each must be held by the leader's view, a
 volume by its placement. An app's tree and an app's own storage are no part of a
 ceiling: a tree passes down a job whatever its ceiling, and own storage is held by declaration.
@@ -396,20 +396,21 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 ## Label 6: `ADOPT_LEADER`
 
 Hand the view service the view installer over the session's leader, once: the authority with which
-`LAUNCH_VIEW` installs the views of the leader's descendants, with the session's instance and,
-for an app leader, the means to read its app. sessiond mints the installer on its session creator
+`LAUNCH_VIEW` installs the views of the leader's descendants, with the session's instance and
+the means to read the leader's app. sessiond mints the installer on its session creator
 (`MINT_VIEW_INSTALLER`) once the leader is made, and sends it on its SEND.
 
 | Word | Content |
 |---|---|
 | `data[0]` on | The instance: one name block, its length, 1 to `INSTANCE_MAX` (64) bytes, then its bytes; the profile's name ([view.md](view.md) § The tree) |
 | cap[0] | The view installer (`procmgr_labels::VIEW_INSTALLER`) |
-| cap[1] | An app leader's launcher handle, narrowed to `LAUNCHER_RIGHT_QUERY` alone; absent for a program leader |
+| cap[1] | The leader's launcher handle, narrowed to `LAUNCHER_RIGHT_QUERY` alone |
 
-With cap[1] the view service reads procmgr's record of the leader's app (`QUERY_IDENTITY`), never
-sessiond's word, maps it to an app of the view as a launch does, and reads the entry's manifest
-under the recorded seal: the session view then serves the leader its app's own storage as its entry
-declares it ([view.md](view.md) § The tree). A program leader holds none.
+A request with any other cap count is refused by the gate. On cap[1] the view service reads
+procmgr's record of the leader's app (`QUERY_IDENTITY`), never sessiond's word, maps it to an app of
+the view as a launch does, and reads the entry's manifest under the recorded seal: the session view
+then serves the leader its app's own storage as its entry declares it ([view.md](view.md) § The
+tree).
 
 The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer: each call
 it makes is bounded by what remains of it, and a call the deadline ends fails the request

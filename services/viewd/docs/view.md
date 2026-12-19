@@ -75,8 +75,6 @@ set's, are composed only under a root the tree holds.
 | `/containers/<own identifier>` | forwarded | read and write | `containers/<root pin>/<identifier>/<instance>/` of the owner root, holding `state` and `cache` |
 | `/groups` | the view's | read and write | the groups the view's own app names, when its entry declares `storage` |
 | `/groups/<group>` | forwarded | read and write | `groups/<root pin>/<group>/` of the owner root, the root pin the app's |
-| `/system` | forwarded | read-only | `/system` of the session's vfsd root, with `VIEW_SYSTEM` |
-| `/programs` | forwarded | read-only | `/programs` of the session's vfsd root, with `VIEW_PROGRAMS` |
 | `/temp` | forwarded | read and write | the session scratch, a tree of the tmpfs backend ([tmpfs.md](tmpfs.md)) |
 | `/runtime` | forwarded | read and write | the rendezvous tree, a tree of the tmpfs backend beside `/temp` |
 | `/volumes` | the view's | read and write | the session's volumes, in the order they were placed |
@@ -87,22 +85,21 @@ set's, are composed only under a root the tree holds.
 
 The root lists `apps`, `commands`, then `files` and `settings` when the session holds owner storage,
 on disk or in memory, then `containers` and `groups` when the leader's entry declares `storage`,
-then `system` and `programs` when their flags are set, then `temp`, `runtime`, `volumes`, listed
-whether or not a volume is placed, and `scratch`, then `self` for an app leader. An entry the view
+then `temp`, `runtime`, `volumes`, listed
+whether or not a volume is placed, and `scratch`, then `self`. An entry the view
 does not hold is absent: not listed, and a lookup of it answers `NotFound`. No entry hides behind a
 right, so every directory lists exactly what it holds. A `/settings` directory, a container with
 its `state` and `cache`, and a group are made in the owner's storage, each component of its path,
 when a walk first reaches it and it is absent.
 
 **The leader's own app.** A view's own app is the app its process runs: a launch view's, the
-launched child's ([launch.md](launch.md) § The launch view's tree), and the session view's, an app
+launched child's ([launch.md](launch.md) § The launch view's tree), and the session view's, the
 leader's, which the view service reads on the launcher copy `ADOPT_LEADER` carries, from procmgr's
 record and the entry's manifest, as a launch reads a child's ([ipc-interface.md](ipc-interface.md)
 § Label 6). An entry that declares `settings` holds `/self/settings`; one that declares `storage`
 holds `/self/state`, `/self/cache`, the app's container alone in `/containers` and the groups
-its app names in `/groups`. A program leader has no own app: the session view then holds no
-`/self`, `/containers` or `/groups`, and neither does a session without owner storage hold the
-declared ones. `/self` names another tree in each process, so no launch names a path under it
+its app names in `/groups`. A session without owner storage holds none of the declared ones.
+`/self` names another tree in each process, so no launch names a path under it
 ([launch.md](launch.md) § The launch).
 
 **Keys.** Each part of an app's own storage lies under the root pin of the app, so two apps of one

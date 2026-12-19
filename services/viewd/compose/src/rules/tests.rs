@@ -208,12 +208,8 @@ fn a_covered_ask_holds_nothing_the_covering_ask_does_not()
     }
 }
 
-/// A services-layer profile's session: owner storage and `/system`.
-const OWNED: Session = Session {
-    owner: true,
-    system: true,
-    programs: false,
-};
+/// A services-layer profile's session: owner storage.
+const OWNED: Session = Session { owner: true };
 
 /// The session's one volume, `media`, at index 0.
 fn placed(name: &[u8]) -> Option<usize>

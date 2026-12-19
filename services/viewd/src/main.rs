@@ -579,7 +579,6 @@ fn init_view(
     let viewd = Viewd::new(
         view,
         composed.stores,
-        init.flags,
         (owner, tmpfs, apps),
         namespace,
         (rules, core::mem::take(named)),

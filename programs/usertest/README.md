@@ -122,8 +122,11 @@ last; the lists below name the entries before them. The test profile's image gra
 to consent of `test.seraph.asks.files`, `namespace-read`, `home` and `volume`, and of
 `test.seraph.nested` and `test.seraph.nested.files`, so their launches are granted, not
 referred; `temp`, `commands` and `runtime` are granted by the defaults, which no grant names
-([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § The rules). The launches, in
-order:
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § The rules). They grant
+`test.seraph.asks.capability` the test seeds it asks, `pwrmgr.deny` and `pwrmgr.shutdown`, of
+which the test profile's `seeds` hands the session's view `pwrmgr.deny` alone
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities). The
+launches, in order:
 
 - `test.seraph.asks.none`, no path: the child's `/` lists `apps` and `self`, `/apps` lists only its
   own app, `/self` lists `bundle`, the same directory as `/apps/test.seraph.asks.none`, and
@@ -150,6 +153,11 @@ order:
   its own app and the passed one, read-only.
 - `test.seraph.asks.none` in the working directory `/apps/test.seraph.asks.none`, a `/self/bundle`
   named by its session path: each name that tree lists is reached from the working directory.
+- `test.seraph.asks.capability`, no path: the child holds `pwrmgr.deny` in its granted table and no
+  `pwrmgr.shutdown`, which the session's view does not hold.
+- `test.seraph.asks.ungranted`, which asks `pwrmgr.deny` and which no grant names, no path: the
+  child holds no `pwrmgr.deny`, an ask the default rules leave to consent, which the launch neither
+  grants nor refers.
 - `test.seraph.declares.storage`, which declares `storage` and `settings` and whose app names the
   group `test.seraph.declares.shared`, naming its own `/settings/<id>` and `/containers/<id>`:
   `/` lists `apps`, `settings`, `containers`, `groups` and `self`; `/self` lists `bundle`,
@@ -246,19 +254,21 @@ job of ceiling `/volumes/wedged` starts a child of `test.seraph.asks.volume` wit
 `program-modes app`'s `wedged`, which has two calls on the volume in flight: a walk of
 `/volumes/wedged/a`, and a `LAUNCH_VIEW` of an entry of `test.seraph.nested` (which any caller may
 launch, and which asks `volume:wedged`) naming `/volumes/wedged` with the working directory
-`/volumes/wedged/b`. usertest answers the child's call once two receivers hold a call (within 3
-s). The child's further walk of the volume is answered `OutOfResources` and its further such
-`LAUNCH_VIEW` `LIMIT`, each within 5 s. While the forwards are still held, the leader walks `/temp`
-within 5 s and runs `launch: a nested launch` below in a job of its own, whose child's `LAUNCH_VIEW`
-a jobs thread serves beside the one the wedged walk holds. A child of `test.seraph.asks.volume`,
-the first process of a third job granted `/volumes/wedged`, then walks `/volumes/wedged/z`, which
-the third receiver holds, so the launch views' three forwards are all held, and the leader's
-`LAUNCH_VIEW` of a child of `test.seraph.asks.files` with `/files` its working directory answers
-`SUCCESS` within 5 s: the walk to it is the view service's own. Every check ends within the view
-service's 10 s wait on the first held forward, or the case fails. Then the receivers answer the held
-calls `NotFound`, the child finds its first walk not found and its first launch `CWD_ABSENT`, and
-it and the third job's child exit 0. The case reports the leader's three checks as lines of their
-own.
+`/volumes/wedged/b`. usertest answers the child's call once two receivers hold a call (within 3 s).
+The child's further walk of the volume is answered `OutOfResources` and its further such
+`LAUNCH_VIEW` `CWD_BUSY`, each within 5 s, and its `std::process::Command` spawn of its own program
+in `/apps/test.seraph.asks.volume`, refused `CWD_BUSY` while the job's walk is held and sent again
+by std, starts once the receivers answer and exits 0. While the forwards are still held, the leader
+walks `/temp` within 5 s and runs `launch: a nested launch` below in a job of its own, whose child's
+`LAUNCH_VIEW` a jobs thread serves beside the one the wedged walk holds. A child of
+`test.seraph.asks.volume`, the first process of a third job granted `/volumes/wedged`, then walks
+`/volumes/wedged/z`, which the third receiver holds, so the launch views' three forwards are all
+held, and the leader's `LAUNCH_VIEW` of a child of `test.seraph.asks.files` with `/files` its
+working directory answers `SUCCESS` within 5 s: the walk to it is the view service's own. Every
+check ends within the view service's 10 s wait on the first held forward, or the case fails. Then
+the receivers answer the held calls `NotFound`, the child finds its first walk not found and its
+first launch `CWD_ABSENT`, and it and the third job's child exit 0. The case reports the leader's
+three checks as lines of their own.
 
 `launch: the cost of a LAUNCH_VIEW` times 8 `LAUNCH_VIEW`s of the leader's, each of a child of
 `test.seraph.asks.none` created for it as the first process of a job of its own and destroyed
@@ -335,7 +345,9 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
   tree, `/include`, `/lib`). It spawns the entry `/apps/test.seraph.nested.files/bin/nested-files`,
   whose launch view holds `/files`, writable, from what the spawner holds, `/apps` listing only its
   own app, `HOME` `/files`, no build-path variable, and `current_exe` its executable; spawned in the
-  working directory `/apps/test.seraph.nested.files`, which its view holds, it starts there.
+  working directory `/apps/test.seraph.nested.files`, which its view holds, it starts there. Two
+  such spawns started at once from two threads both start there and exit 0: the view service walks
+  one job's working directories one at a time, and std sends the one refused `CWD_BUSY` again.
 - `test.seraph.asks.files`, `/files` and `/apps/test.seraph.nested`: it spawns
   `/apps/test.seraph.nested/bin/nested`, whose view holds no `/files`, since the entry asks only
   `volume:wedged`, which the spawner does not hold, and whose `HOME` is `/scratch` and `CPATH`
@@ -365,9 +377,17 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
 usertest then spawns the file `/system/tests/fixtures/programs/program-modes` with the same
 `descriptor` check on the file's route: the child, numbered by usertest, spawns the file twice with
 descriptor 3 naming it, and checks each child's report as above. usertest, a leader that holds no
-job badge, then spawns `/apps/test.seraph.nested/bin/nested` and `/commands/nested` itself, each
-refused `Unsupported`. Its testers, programs under
-`/system/tests/programs`, spawn by path from their files as before (§ Testers).
+`viewd.job`, then spawns `/apps/test.seraph.nested/bin/nested` and `/commands/nested` itself, naming
+no job badge, each refused `Unsupported`. It then starts a job whose ceiling holds `/files` and
+`/temp` and spawns `/commands/temp`, the command of `test.seraph.asks.temp`, naming that job's badge
+(`CommandExt::job_badge`, [runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Spawning):
+the child's view lists `apps`, `temp`, `scratch` and `self`, `/temp` writable, and holds neither
+`/files`, which the ceiling holds and the entry does not ask, nor `/commands`. On a second job,
+whose ceiling is `/temp`, a spawn of the command in `/files`, which the child's view does not hold,
+fails `NotFound` and starts nothing, the next spawn on the same badge launches the job's first
+process, a third is refused, and a spawn of the `program-modes` file on the badge is refused
+`InvalidInput`, since a job launches no file. Its testers, programs under `/system/tests/programs`,
+spawn by path from their files as before (§ Testers).
 
 ---
 

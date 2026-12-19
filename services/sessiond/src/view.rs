@@ -13,7 +13,9 @@
 //! made from them; gives it the RECV of the request endpoint, the namespace
 //! endpoint, the tmpfs endpoint and the apps endpoint in the one named
 //! bootstrap round it serves it; installs the session's vfsd root as its root and starts it; makes the
-//! session-scratch node (`crate::scratch`); and initialises the view
+//! session-scratch node (`crate::scratch`); hands it a copy of each test
+//! seed the profile's `seeds` names (`NAMED_CAPS`), which a launch grants an
+//! entry its image grant grants it to; and initialises the view
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
 //! the session-scratch node and the jobs node, a copy of the owner root, and,
 //! when the session's tree holds the machine's statement, a copy of the
@@ -30,8 +32,9 @@
 //! endpoint of its own ([`ViewRounds`]): the opening thread holds its
 //! caller's pending reply, and a receive of its own would release that
 //! caller (docs/ipc-design.md § The Call/Reply Model), so it only calls. Its
-//! `INIT` call waits for the view service to have taken its round and to
-//! receive, bounded by [`INIT_TIMEOUT_MS`]: the view service is a process of
+//! first call, a `NAMED_CAPS` or the `INIT`, waits for the view service to
+//! have taken its round and to receive, and its calls together are bounded by
+//! [`INIT_TIMEOUT_MS`]: the view service is a process of
 //! the session, so no wait on it is unbounded, and the round thread answers
 //! every round at once, so no service thread waits on another. procmgr posts
 //! the view service's end to a death queue under the session's bootstrap
@@ -57,8 +60,9 @@ use crate::trust::Opened;
 /// The view service's install path.
 const VIEWD_PATH: &str = "/system/services/viewd";
 
-/// How long the opening thread waits for the reply to `INIT`, from the view
-/// service's start, its round included, in milliseconds (docs/limits.md).
+/// How long the opening thread waits for the replies to its `NAMED_CAPS`
+/// requests and `INIT`, all from the view service's start, its round
+/// included, in milliseconds (docs/limits.md).
 const INIT_TIMEOUT_MS: u32 = 10_000;
 
 // A profile's name is a label, which an INIT's grants carry whole.
@@ -381,7 +385,8 @@ impl Sessiond
             .and_then(|()| scratch::charges(view.scratch, jobs))
             .and_then(|charges| {
                 let machine = machine.map(|opened| (opened, self.trust.mark()));
-                init(view.request, record, charges, owner_root, machine)
+                let seeds: Vec<_> = self.named.test_seeds(record.seeds).collect();
+                init(view.request, record, (charges, &seeds), owner_root, machine)
             });
         self.view_rounds.settle(identity, send);
         let (root, sequence) = initialised?;
@@ -584,9 +589,11 @@ pub fn app_tree(root: u64, identifier: &str) -> Result<u64, u64>
 /// `INIT` carries as its machine set.
 type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64)>;
 
-/// Send the view service `INIT` on a SEND of sessiond's kind on its request
-/// endpoint `request`: the sets and view flags of `record`, the charge-only
-/// handles `charges`, which the request moves, a copy of `owner_root` (0 for
+/// Send the view service, on a SEND of sessiond's kind on its request
+/// endpoint `request`, a copy of each of `seeds`, the test seeds `record`
+/// names, in `NAMED_CAPS` requests ([`hand_seeds`]), then `INIT`: the sets
+/// and view flags of `record`, the charge-only handles `charges`, which the
+/// request moves, a copy of `owner_root` (0 for
 /// none), and of `machine`, a copy of the statement's handle and the mark
 /// (`viewd_labels::VIEW_MACHINE_SET`). A profile whose sessions keep no owner
 /// storage has the view keep it in memory
@@ -596,7 +603,7 @@ type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64)>;
 fn init(
     request: u64,
     record: &Record,
-    charges: [u64; 2],
+    (charges, seeds): ([u64; 2], &[(&str, u64)]),
     owner_root: u64,
     machine: Machine<'_, '_>,
 ) -> Result<(u64, u64), u64>
@@ -612,19 +619,123 @@ fn init(
         }
         return Err(failed("its INIT send"));
     };
-    let initialised = init_on(send, record, charges, owner_root, machine);
+    // The calls together wait at most INIT_TIMEOUT_MS from here, the first
+    // of them for the view service's round.
+    let now = std::time::Instant::now();
+    let bound = std::time::Duration::from_millis(u64::from(INIT_TIMEOUT_MS));
+    let until = now.checked_add(bound).unwrap_or(now);
+    let initialised = match hand_seeds(send, seeds, until)
+    {
+        Ok(()) => init_on(send, record, charges, owner_root, (machine, until)),
+        Err(code) =>
+        {
+            for handle in charges
+            {
+                let _ = syscall::cap_delete(handle);
+            }
+            Err(code)
+        }
+    };
     let _ = syscall::cap_delete(send);
     initialised
 }
 
-/// [`init`] on sessiond's SEND `send`.
+/// The milliseconds left to `until`, at least 1, as a call's timeout, which
+/// 0 would leave unbounded.
+fn left_ms(until: std::time::Instant) -> u32
+{
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1)
+}
+
+/// Hand the view service, on sessiond's SEND `send`, a copy of each of
+/// `seeds`, each test seed under its `sessiond_labels::TEST_SEEDS` name, in
+/// `NAMED_CAPS` requests of up to `MSG_CAP_SLOTS_MAX`, each call bounded by
+/// what remains to `until`. A request moves its copies, and the view service
+/// deletes those it refuses; a copy not sent is deleted here.
+///
+/// # Errors
+///
+/// 0, the code of a step of sessiond's own, when a copy or a request cannot
+/// be made or a call failed or ran out; the view service's code when it
+/// refuses a request.
+fn hand_seeds(send: u64, seeds: &[(&str, u64)], until: std::time::Instant) -> Result<(), u64>
+{
+    for window in seeds.chunks(syscall_abi::MSG_CAP_SLOTS_MAX)
+    {
+        let mut names: Vec<&[u8]> = Vec::with_capacity(window.len());
+        let mut copies: Vec<u64> = Vec::with_capacity(window.len());
+        let delete = |copies: &[u64]| {
+            for &copy in copies
+            {
+                let _ = syscall::cap_delete(copy);
+            }
+        };
+        for &(name, seed) in window
+        {
+            let Ok(copy) = syscall::cap_derive(seed, syscall::RIGHTS_ALL)
+            else
+            {
+                delete(&copies);
+                return Err(failed("a test seed's copy"));
+            };
+            names.push(name.as_bytes());
+            copies.push(copy);
+        }
+        let Some(msg) = vl::named_caps_message(&names, &copies)
+        else
+        {
+            delete(&copies);
+            return Err(failed("its NAMED_CAPS request"));
+        };
+        // SAFETY: current_ipc_buf is the calling thread's registered IPC
+        // buffer page (`calls::call`).
+        let reply = unsafe {
+            ipc::ipc_call_timeout(
+                send,
+                &msg,
+                std::os::seraph::current_ipc_buf(),
+                left_ms(until),
+            )
+        };
+        let reply = match reply
+        {
+            Ok(reply) => reply,
+            Err(e) =>
+            {
+                // As for INIT's: a call that ran out may have delivered the
+                // request and moved the copies, so they are not deleted here;
+                // each descends from a seed of sessiond's, which no session
+                // reaches past this failed start.
+                std::os::seraph::log!(warn: "a view service's NAMED_CAPS not answered: {e:?}");
+                return Err(0);
+            }
+        };
+        for &cap in reply.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        if reply.label != ipc::viewd_errors::SUCCESS
+        {
+            std::os::seraph::log!(
+                warn: "a view service refused NAMED_CAPS, code {:#x}",
+                reply.label
+            );
+            return Err(reply.label);
+        }
+    }
+    Ok(())
+}
+
+/// [`init`]'s `INIT` on sessiond's SEND `send`, its call bounded by what
+/// remains to `until`.
 #[inline(never)]
 fn init_on(
     send: u64,
     record: &Record,
     charges: [u64; 2],
     owner_root: u64,
-    machine: Machine<'_, '_>,
+    (machine, until): (Machine<'_, '_>, std::time::Instant),
 ) -> Result<(u64, u64), u64>
 {
     // The profile's decoder holds the list within SETS_MAX.
@@ -698,7 +809,7 @@ fn init_on(
             send,
             &msg,
             std::os::seraph::current_ipc_buf(),
-            INIT_TIMEOUT_MS,
+            left_ms(until),
         )
     };
     let reply = match reply

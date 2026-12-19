@@ -45,6 +45,10 @@ pub fn phases() -> &'static [Phase]
             name: "log_hold",
             run: log_hold_phase,
         },
+        Phase {
+            name: "log_sender",
+            run: log_sender_phase,
+        },
     ]
 }
 
@@ -54,6 +58,12 @@ const OWN_HELD: &[u8] = b"log_hold: held line ";
 /// The lines `program-modes heldpanic` logs under its hold, and its panic.
 const CHILD_HELD: &[u8] = b"heldpanic: held line ";
 const CHILD_PANIC: &[u8] = b"heldpanic: panic under the hold";
+
+/// The lines `program-modes senderpanic` logs, the count of them, and its
+/// panic.
+const SENDER_LINE: &[u8] = b"senderpanic: line ";
+const SENDER_LINES: u32 = 27;
+const SENDER_PANIC: &[u8] = b"senderpanic: panic after the sender's lines";
 
 /// Whether `haystack` holds `needle`.
 fn contains(haystack: &[u8], needle: &[u8]) -> bool
@@ -146,6 +156,48 @@ fn log_hold_phase(caps: &Caps)
     );
     std::os::seraph::log!(
         "log_hold: held lines sent in order at the outermost end, and before a panic's"
+    );
+}
+
+/// A process whose log sender sends its lines
+/// (`std::os::seraph::log::send_from_thread`, which virtio-blk, fatfs and vfsd
+/// start): in `program-modes senderpanic`, every line it logs, and the lines
+/// it held when it panicked, reach logd once each, in order, and before the
+/// panic's message.
+fn log_sender_phase(caps: &Caps)
+{
+    use std::process::Command;
+
+    assert_ne!(caps.logd_query, 0, "log_sender: no logd.query seed");
+    let mut child = Command::new(super::PROGRAM_MODES_PATH)
+        .arg("senderpanic")
+        .spawn()
+        .expect("log_sender: spawn program-modes senderpanic");
+    let status = child.wait().expect("log_sender: senderpanic wait");
+    assert!(
+        !status.success(),
+        "log_sender: senderpanic exited cleanly ({status}), not by its panic"
+    );
+    let history = super::procmgr::logd_history(caps.logd_query, None);
+    let lines = numbered_lines(&history, SENDER_LINE);
+    let order: Vec<u32> = lines.iter().map(|&(_, n)| n).collect();
+    let expected: Vec<u32> = (0..SENDER_LINES).collect();
+    assert_eq!(
+        order, expected,
+        "log_sender: senderpanic's lines reached logd as {order:?}, not once each in order"
+    );
+    let panic_at = history
+        .iter()
+        .position(|(_, bytes)| contains(bytes, SENDER_PANIC))
+        .expect("log_sender: senderpanic's panic line is not in logd's history");
+    // Newest first: the panic line comes after the numbered lines when its
+    // index is below theirs.
+    assert!(
+        lines.iter().all(|&(i, _)| panic_at < i),
+        "log_sender: senderpanic's panic line reached logd before its lines"
+    );
+    std::os::seraph::log!(
+        "log_sender: the sender's lines and a held queue sent in order, before a panic's"
     );
 }
 

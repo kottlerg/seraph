@@ -63,7 +63,8 @@ services/svctest/
         │                      # spawned IPC buffers in the arena; stack note parse
         ├── log_client.rs      # Log-call bounds against a log receiver that never answers; held
         │                      #   log lines sent in order at the outermost hold's end and
-        │                      #   before a panic's (program-modes heldpanic)
+        │                      #   before a panic's (program-modes heldpanic); a log sender's
+        │                      #   lines in order before a panic's (program-modes senderpanic)
         ├── logd_restart.rs    # logd killed through an attach and restarted: svcmgr's lines,
         │                      #   names restored by refusal, the new instance's wall clock notice,
         │                      #   a death forward on the new instance; and restarted while memory
@@ -718,9 +719,10 @@ serves a stop and a restart on one event loop, its only thread ([Restart
 Protocol](../svcmgr/docs/restart-protocol.md) § Death detection): a log call it made before it
 created the new instance ended before the create, so only a stop served after the create has its
 line in the new instance's history, and the line checks the order end to end. No stamp gives that
-order: every line the new instance holds is stamped after its creation. A stop line written before
-the gate waits for it within a log call's bound, since svcmgr tells its log client that the receiver
-restarted when it creates the instance (the same document, § Log sink start and emergency print).
+order: every line of svcmgr's the new instance holds is stamped after its creation. A stop line
+written before the gate waits for it within a log call's bound, since svcmgr tells its log client
+that the receiver restarted when it creates the instance (the same document, § Log sink start and
+emergency print).
 The phase's report dates the restart by the instance's creation: the stamp of svcmgr's
 `log sink open: logd` line less its gate time. A create of the next instance that fails in any way,
 procmgr's refusal for want of memory or any other failure, moves the restart into the log sink's

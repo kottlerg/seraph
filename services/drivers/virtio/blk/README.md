@@ -495,8 +495,11 @@ itself. The fatfs driver logs a request it held too long, with the time its bloc
 ([fat § Slow requests](../../../fs/fat/README.md#slow-requests)). A request the device completes
 within its first wait adds four clock reads to its path and a check of the used ring after the
 interrupt; the interrupt-service thread adds a clock read and a store to each interrupt it relays.
-The `blk-stall` case of `cargo xtask test` holds a request at the device and withholds an interrupt
-on a booted system and checks both lines
+The driver starts its log sender at its start (`std::os::seraph::log::send_from_thread`,
+[runtime/ruststd/README.md](../../../../runtime/ruststd/README.md#log-sender) § Log sender), so a
+line logged before a reply waits on no log receiver while logd is down. The `blk-stall` case of
+`cargo xtask test` holds a request at the device and withholds an interrupt on a booted system and
+checks both lines
 ([xtask § The `blk-stall` case](../../../../xtask/README.md#the-blk-stall-case)).
 
 ---

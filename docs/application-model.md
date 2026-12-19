@@ -114,7 +114,11 @@ it to the session's view service (`ADOPT_LEADER`), which installs the view of ea
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the
 launcher's view, and grants each named ask of the entry's manifest that the default rules, or the
-image grants of the session's profile, grant (§ Asks and declarations, § Grants). A launch naming
+image grants of the session's profile, grant (§ Asks and declarations, § Grants). It grants a
+named-capability ask a copy of the capability when the rules grant the ask and sessiond handed the
+session's view that capability before `INIT` (the test seeds a profile's `seeds` names), and refers
+none ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#named-capabilities) § Named
+capabilities). A launch naming
 an entry beyond the job's ceiling, or one an ask the rules leave to consent covers, installs
 nothing: the view service answers it with a ticket and refers it to the leader, which reads and
 refuses its referrals, and the launcher reads the end, refused or timed out, a job holding a quota
@@ -136,9 +140,12 @@ view, another app's entry or a command resolved and launched on its job badge wi
 asks granted from what its view holds, and any other path from its file as before; ruststd names the
 child's working directory, one under `/self` by its session name, and sets the compatibility
 variables ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Spawning, § Compatibility
-variables; [Filesystem Layout](filesystem-layout.md) § Compatibility mapping). An app leader holds
-its own storage, `/self` and groups in the session view, which the view service reads from procmgr's
-record of the leader ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
+variables; [Filesystem Layout](filesystem-layout.md) § Compatibility mapping). A leader, which holds
+no job badge of its own, names to the spawn the badge of a job it started, on which the spawn
+launches an app's entry or a command, a program of the leader's own app among them, as a job's
+process's spawn does (`CommandExt::job_badge`). An app leader holds its own storage, `/self` and
+groups in the session view, which the view service reads from procmgr's record of the leader
+([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 
 ---
 
@@ -342,7 +349,9 @@ they name none of their own:
 | `space:<name>` | `/spaces/<name>` | on consent | on consent |
 | `<service>.<name>` | the named capability `<name>` of the service `<service>` | on consent | on consent |
 
-- On consent, an ask is referred to the leader (§ Grants). The asks that reach the owner's
+- On consent, an ask for a part of the namespace is referred to the leader (§ Grants); a named
+  capability on consent is left out of the launch and logged, since a referral names paths and
+  volumes alone, so only a grant reaches one. The asks that reach the owner's
   persistent data wait for consent in both kinds of session: running a command does not consent to
   handing it the owner's files. The image's own programs receive them from image grants that name
   their identities and entries (§ Grants). Asks that reach only the session's scratch, its
@@ -350,7 +359,10 @@ they name none of their own:
   capability each reach beyond those, so each waits for consent too.
 - A named-capability ask, `<service>.<name>`, names a capability of svcmgr's registry
   (`logd.query`, `pwrmgr.deny`); an ask under `devmgr.` is refused at decode, since a device
-  class is never the manifest's to ask for.
+  class is never the manifest's to ask for. A launch grants it from the named capabilities sessiond
+  hands the session's view service
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#named-capabilities) § Named
+  capabilities).
 - The view service applies the rules at `LAUNCH_VIEW`, within the launching job's ceiling, which
   the leader sets when it starts the job
   ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The grant, § The rules). No

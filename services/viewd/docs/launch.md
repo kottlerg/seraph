@@ -85,10 +85,16 @@ session paths of the entries to grant, whether to grant the launched entry's own
    else is read. One under `/scratch` on the leader's badge is refused `CWD_REFUSED` too: the
    leader's `/scratch` is not the job's, so the path names another tree in the child. On a launch
    view's badge, as in an `INHERIT_VIEW`, the launcher is in the job and the path passes. A launch
-   that names none gives the child none.
+   that names none gives the child none. A path outside the tmpfs trees on a launch view's badge is
+   walked only once the jobs threads admit the walk, and is refused `CWD_BUSY` otherwise, the
+   launcher sending it again ([view.md](view.md) § Threads); whether it would be admitted is
+   checked before step 1, once the request decodes and its badge resolves, so such a launch is
+   answered `CWD_BUSY` after the refusals of its decoding and its badge, and before any refusal or
+   referral of the steps above.
 6. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
    (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, the
-   working directory, and its job badge as `viewd.job`. Before the commit it observes the child
+   working directory, its job badge as `viewd.job`, and a copy of each named capability the launch
+   grants (§ Named capabilities), each under its name. Before the commit it observes the child
    (`OBSERVE`), so no committed view goes unfreed. A refused round or observer aborts the install,
    frees the view and answers `INSTALL_REFUSED`.
 
@@ -108,7 +114,9 @@ unsealed agent's admission joins ([#2158](https://github.com/kottlerg/seraph/iss
 leader's badge names the session view, and is refused `NOT_INHERITABLE` too: a leader runs a
 program of its own app as a job, which gets a launch view.
 
-Nothing is composed: no manifest is read, and the child holds what the view holds. The working
+Nothing is composed: no manifest is read, and the child holds what the view holds, and no named
+capability: one reaches a process only through a launch of its own entry (§ Named capabilities),
+and a same-app child is granted none of its creator's. The working
 directory, when the request names one, is walked in the view as a launch's is (§ The launch,
 step 5), and the view is installed as a launch installs it (step 6), with a job badge naming the
 same view, so the child may launch, and start same-app children of its own, from it.
@@ -154,7 +162,8 @@ refused nor granted from anywhere else, so the flag never widens a launch past i
 The named paths keep every check above, and a refusal of one refuses the launch whatever the asks
 would grant; with the asks, a named path adds only what it names beyond them, which the holdings
 take at the wider of the two accesses. Asks for no part of the namespace (`designated`, `pty`, a
-space, a named capability) grant nothing here.
+space, a named capability) grant nothing here; a launch grants a named capability apart, with the
+flag or without it (§ Named capabilities).
 
 `/apps/<identifier>` passes that app's tree down the job, read-only, whatever the ceiling, when the
 launcher's view holds it, or the launch is refused `NOT_IN_VIEW`: the child's `/apps` then lists
@@ -191,6 +200,30 @@ and the SHA-512 of the body sessiond accepted under the grants directory's index
 role, takes it only when its body has that digest and it decodes, under the root pin, and logs
 either outcome; a session whose grants are not taken applies the defaults alone, which grants
 nothing the defaults do not.
+
+### Named capabilities
+
+A named capability is a capability of a service under a `<service>.<name>` name, as svcmgr's
+registry names them (`logd.query`, `pwrmgr.deny`), which an entry asks for by that name
+([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
+declarations). The session's view holds those sessiond hands it before `INIT` (`NAMED_CAPS`,
+[ipc-interface.md](ipc-interface.md) § Label 12), each under its name: the test seeds its profile's
+`seeds` names ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)).
+The table is complete once `INIT` is answered, and no launch sees it before that.
+
+A launch grants the child a copy of each named capability its entry asks for that the launch's
+rules grant (§ The rules) and the session's view holds (`viewd_compose::named`), at every right the
+view's original carries, in the child's granted table, where `std::os::seraph::bootstrap_cap`
+finds it by name. A named capability is no part of the namespace, so neither the job's ceiling nor
+the launcher's view bounds it, and `LAUNCH_ASKS` does not speak of it; the image grant of the
+launched identity is its authority, and the fold of the rules along the job's creation path keeps a
+nested launch from granting one its launcher's identity is not granted. The defaults leave every
+named capability to consent, so a launch grants one only under a line of the session's image
+grants that names it. An ask the rules leave to consent or withhold, and one the view does not
+hold, is left out and logged with the child's identifier, entry and name: neither refused nor
+referred, since a referral names paths and volumes alone. A launch grants `GRANTED_PER_LAUNCH`
+(15) at most, the child's granted table less the job badge's entry; each ask past them is left out
+the same way.
 
 ---
 
@@ -326,6 +359,8 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `LAUNCH_VIEWS_MAX` | 64 launch views held at once | `LAUNCH_VIEW` refused `LIMIT` |
 | `PROCESSES_MAX` | 96 processes observed at once, each launched or same-app child under a launch view | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 | `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
+| `NAMED_MAX` | 16 named capabilities the session's view holds, `process_abi::GRANTED_MAX` (§ Named capabilities) | `NAMED_CAPS` refused `LIMIT` |
+| `GRANTED_PER_LAUNCH` | 15 named capabilities a launch grants, `GRANTED_MAX` less the job badge's entry | each further one left out and logged |
 | Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
 | `REFERRALS_PER_JOB` | 4 tickets a job holds at once, pending or ended and unread; 64 a session (`JOBS_MAX` jobs) | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |
@@ -333,7 +368,7 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `EVENTS` | 256 event queue entries, and as many observers bound on the queue whose end the view service has not received | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 | `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `OutOfResources` |
 | Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `OutOfResources` |
-| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
+| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `CWD_BUSY`, sent again for `CWD_BUSY_WAIT_MS` (20 s) at most |
 
 A job whose first process was never launched is never observed, and holds its place until the
 session ends. The view service binds each observer with no flags, so procmgr posts it its end

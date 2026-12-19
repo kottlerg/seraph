@@ -133,9 +133,6 @@ pub enum ErrorKind
     /// capabilities from its view, and a session's endpoints reach a leader
     /// only in its named rounds, which an app leader does not serve.
     EndpointsAppLeader,
-    /// `seeds` on a profile an app leads: the seeds reach a leader only in
-    /// its named rounds, which an app leader does not serve.
-    SeedsAppLeader,
     /// Image policy sets `machine-config.trust`, `owner-trust.trust`,
     /// `machine-config.sections` or `machine-config.profile-fields` with no
     /// `machine-config` line, which admits no statement to count or bound.
@@ -175,7 +172,6 @@ impl core::fmt::Display for Error
             {
                 f.write_str("endpoints or uses on a profile an app leads")
             }
-            ErrorKind::SeedsAppLeader => f.write_str("seeds on a profile an app leads"),
             ErrorKind::WithoutAdmit =>
             {
                 f.write_str("a trust count or a ceiling with no machine-config line")

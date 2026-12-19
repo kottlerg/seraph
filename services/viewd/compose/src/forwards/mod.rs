@@ -129,6 +129,15 @@ impl<const MAX: usize, const PER_JOB: usize> Admissions<MAX, PER_JOB>
         Ok(Admitted { slot })
     }
 
+    /// Whether [`Self::admit`] would admit a call of the job `job` now: a
+    /// check that holds nothing, made before work the admission's refusal
+    /// would waste.
+    #[must_use]
+    pub fn admits(&self, job: u32) -> bool
+    {
+        self.of_job(job) < PER_JOB && self.in_flight() < MAX
+    }
+
     /// End the call `admitted`.
     #[expect(
         clippy::needless_pass_by_value,

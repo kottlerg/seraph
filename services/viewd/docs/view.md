@@ -233,17 +233,25 @@ read from the session's own stores, and a resolve reads the app's seal from the 
 and answers with the view service's own trees of the apps. A walk to a working directory outside the
 tmpfs trees (`/temp`, `/tmp`, `/runtime`, `/scratch`) is made only once it is admitted too
 (`LaunchWalks`): while its job has no other in flight (`WALKS_PER_JOB`, 1) and the jobs threads
-fewer than two, the threads less one (`LAUNCH_WALKS_MAX`); otherwise the launch is refused `LIMIT`
-at once. So one jobs thread always serves the requests that wait on no server, whatever the jobs
-whose walks are held. procmgr serves the view service's manifest reads and seal verifications one at
-a time ([launch.md](launch.md) § The launch, step 3), so a jobs thread's read yields: it is held
-back, not sent, while the main thread's read or a verification waits (`viewd_apps::Precedence`).
-What is promised is the leader's: its requests and its walks never wait on a job's server, nor at
-procmgr behind more than the jobs' reads already in flight. Another job's launch is promised a
-thread, not a working directory: while two jobs' walks wait, a third job's launch that names a
-working directory outside the tmpfs trees is refused `LIMIT` until one ends, within
-`CALL_TIMEOUT_MS`, and its walks through the namespace threads may be answered `OutOfResources`
-while the launch views' three calls are held.
+fewer than two, the threads less one (`LAUNCH_WALKS_MAX`); otherwise the launch is refused
+`CWD_BUSY` at once. Whether the walk would be admitted is checked once the request decodes and its
+badge resolves, before procmgr is called, so a launch refused this way costs a jobs thread one short
+request; it is therefore answered `CWD_BUSY` before any refusal or referral that needs procmgr or
+the composition, which it meets when sent again once a walk ends. The admission when the walk starts
+decides for a launch that reaches it. So one jobs thread always serves the requests that wait on no
+server, whatever the jobs whose walks are held. procmgr serves the view service's manifest reads and
+seal verifications one at a time ([launch.md](launch.md) § The launch, step 3), so a jobs thread's
+read yields: it is held back, not sent, while the main thread's read or a verification waits
+(`viewd_apps::Precedence`). What is promised is the leader's: its requests and its walks never wait
+on a job's server, nor at procmgr behind more than the jobs' reads already in flight. Another job's
+launch is promised a thread, not a working directory: while two jobs' walks wait, or one of its own
+job's, a launch that names a working directory outside the tmpfs trees is refused `CWD_BUSY` until
+one ends, within `CALL_TIMEOUT_MS` of each call the walk makes. `CWD_BUSY` asks the launcher to send
+the request again, for `CWD_BUSY_WAIT_MS` (20 s) at most ([ipc-interface.md](ipc-interface.md) §
+Label 5: `LAUNCH_VIEW`), which std does with a pause doubling from 2 ms to 64 ms; a freed place goes
+to whichever launch asks first, not to the one that waited longest, so a launch can still be refused
+at the end of the wait, and std then fails the spawn `ResourceBusy`. Its walks through the namespace
+threads may be answered `OutOfResources` while the launch views' three calls are held.
 
 One more thread drains the ends of launched processes and jobs procmgr posts ([launch.md](launch.md)
 § Lifetimes). The view is read-only after `INIT` apart from the forwarded entries' caps, whose table

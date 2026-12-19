@@ -463,14 +463,14 @@ fn await_line(query: u64, parts: &[&[u8]], after_us: u64, phase: &str) -> u64
     let start = Instant::now();
     loop
     {
-        // Newest first: the last match read is the oldest.
+        // The history is in receipt order, not stamp order (a queued line
+        // is stamped when it was emitted), so the least stamp is taken.
         let oldest = super::procmgr::logd_history_with(query, None, |entry| {
             (entry.us >= after_us && holds(entry.bytes)).then_some(entry.us)
         })
         .into_iter()
-        .rev()
         .flatten()
-        .next();
+        .min();
         if let Some(us) = oldest
         {
             return us;

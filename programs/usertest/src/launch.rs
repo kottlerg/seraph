@@ -53,7 +53,7 @@ pub(crate) struct Launch
 }
 
 /// The launches that succeed, in order.
-const LAUNCHES: [Launch; 13] = [
+const LAUNCHES: [Launch; 15] = [
     Launch {
         identifier: "test.seraph.asks.none",
         ceiling: &[],
@@ -169,6 +169,22 @@ const LAUNCHES: [Launch; 13] = [
         paths: &[],
         cwd: Some("/apps/test.seraph.asks.none"),
         checks: &["here:/apps/test.seraph.asks.none"],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.capability",
+        ceiling: &[],
+        paths: &[],
+        cwd: None,
+        checks: &["holds:pwrmgr.deny", "lacks:pwrmgr.shutdown"],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.ungranted",
+        ceiling: &[],
+        paths: &[],
+        cwd: None,
+        checks: &["lacks:pwrmgr.deny"],
         again: false,
     },
     Launch {

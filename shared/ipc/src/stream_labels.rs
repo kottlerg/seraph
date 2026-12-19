@@ -32,6 +32,15 @@
 //! - Bit 36 ([`SENDER_NAMED`]): the sender has registered a display name
 //!   ([`STREAM_REGISTER_NAME`]), so a receiver that holds none for its badge
 //!   answers [`NAME_UNKNOWN`] and consumes nothing.
+//! - Bits 37-63 ([`AGE_SHIFT`], [`AGE_MASK`]): the message's age, the
+//!   microseconds from its emit to its send, saturated at [`AGE_MASK`]
+//!   ([`age_bits`]), 0 for a message sent as it was emitted. A sender that
+//!   queues a message before it sends it (`shared/log`'s held and sent
+//!   queues) gives its age, so the receiver stamps the line it completes with
+//!   the time it was emitted, its receipt less its age ([`age_of`]). The age
+//!   is set at each call of the message, so it leaves out only the time that
+//!   call waits for the receiver: the stamp is at most the call's bound after
+//!   the emit.
 
 /// Base label ID for stream-bytes messages (bits 0-15).
 pub const STREAM_BYTES: u64 = 10;
@@ -109,6 +118,34 @@ pub const fn level_of(label: u64) -> u64
         field @ 1..=8 => field.saturating_sub(1),
         _ => LEVEL_INFO,
     }
+}
+
+/// Shift of the age field in a [`STREAM_BYTES`] or [`STREAM_RECORD`] label.
+pub const AGE_SHIFT: u32 = 37;
+/// Mask of the age field, applied after [`AGE_SHIFT`]: 27 bits of
+/// microseconds, about 134 s, the largest age a label carries. A message
+/// queued longer is sent with this age, so its line is stamped no earlier than
+/// this long before its receipt.
+pub const AGE_MASK: u64 = (1 << 27) - 1;
+
+/// The age field of a [`STREAM_BYTES`] or [`STREAM_RECORD`] label for a
+/// message sent `age_us` microseconds after it was emitted, already shifted,
+/// saturated at [`AGE_MASK`].
+#[must_use]
+pub const fn age_bits(age_us: u64) -> u64
+{
+    let age = if age_us > AGE_MASK { AGE_MASK } else { age_us };
+    age << AGE_SHIFT
+}
+
+/// The age a [`STREAM_BYTES`] or [`STREAM_RECORD`] label carries, in
+/// microseconds: how long before its send the message was emitted, 0 for one
+/// sent as it was emitted. A receiver stamps the line the message completes
+/// with its receipt time less this.
+#[must_use]
+pub const fn age_of(label: u64) -> u64
+{
+    (label >> AGE_SHIFT) & AGE_MASK
 }
 
 /// [`STREAM_BYTES`] and [`STREAM_RECORD`] label bit: the sender has
@@ -261,5 +298,33 @@ mod tests
         assert_eq!(label & 0xFFFF, STREAM_RECORD);
         assert_eq!((label >> 16) & 0xFFFF, 37);
         assert_eq!(level_of(label), LEVEL_WARN);
+    }
+
+    // Defect caught: an age field that overlaps the id, length, level or
+    // named bit, which would change what a receiver reads of a line; an age
+    // that does not read back; or one past the field that wraps to a small
+    // age rather than saturating, stamping an old line as new.
+    #[test]
+    fn the_age_reads_back_saturates_and_leaves_every_other_field_intact()
+    {
+        use stream_labels::{
+            AGE_MASK, LEVEL_MASK, LEVEL_SHIFT, LEVEL_WARN, SENDER_NAMED, STREAM_BYTES, age_bits,
+            age_of, level_bits, level_of, sender_named,
+        };
+        let full = 0xFFFF | (0xFFFF << 16) | (LEVEL_MASK << LEVEL_SHIFT) | SENDER_NAMED;
+        assert_eq!(age_of(full), 0);
+        assert_eq!(full & age_bits(AGE_MASK), 0);
+        for age in [0, 1, 5_000_000, AGE_MASK]
+        {
+            let label =
+                STREAM_BYTES | (40 << 16) | level_bits(LEVEL_WARN) | SENDER_NAMED | age_bits(age);
+            assert_eq!(age_of(label), age);
+            assert_eq!(label & 0xFFFF, STREAM_BYTES);
+            assert_eq!((label >> 16) & 0xFFFF, 40);
+            assert_eq!(level_of(label), LEVEL_WARN);
+            assert!(sender_named(label));
+        }
+        assert_eq!(age_of(age_bits(AGE_MASK + 1)), AGE_MASK);
+        assert_eq!(age_of(age_bits(u64::MAX)), AGE_MASK);
     }
 }

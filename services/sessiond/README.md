@@ -178,11 +178,14 @@ own, the view round endpoint, by a thread of its own, since the opening thread h
 reply and a receive of its own would release that caller. Before it sends `INIT`, sessiond makes the
 session-scratch node under the jobs node, with a max of `sessiond_config::launch::scratch_quota`
 of the jobs node's (`src/scratch.rs`), which it releases with the session's other nodes. The
-opening thread then sends `INIT`, with the profile's sets and view flags, charge-only handles of
+opening thread first hands the view service a copy of each test seed the profile's `seeds` names,
+under its name, in `NAMED_CAPS` requests, which its launches grant
+([viewd Launch Views](../viewd/docs/launch.md#named-capabilities) § Named capabilities), then sends
+`INIT`, with the profile's sets and view flags, charge-only handles of
 the session-scratch node and the jobs node, and a copy of the owner root, or, for a profile with
 `persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, and, when the session holds the machine
 scope, `VIEW_MACHINE_SET` with a copy of the statement's verified-index handle and the machine-set
-mark, bounded by `INIT_TIMEOUT_MS`
+mark, its calls together bounded by `INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
 SEND with Grant on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
 `RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`, which a program leader's rounds carry
@@ -416,7 +419,9 @@ In the usertest image, whose recipe (`tests/usertest/sessiond.svc`, `argv` `test
 sessiond the four test seeds of `sessiond_labels::TEST_SEEDS` (`pwrmgr.shutdown`, `pwrmgr.deny`,
 `logd.query` and `logd.control`) after `logd.sessions`, the table grows by four: the test seeds are
 `caps[3]` to `caps[6]`, the session creator `caps[7]` and the stop endpoint `caps[8]`. A profile's
-`seeds` key gives its leader the test seeds it names, by name, and its `on_exit = shutdown` has
+`seeds` key hands the session's view service the test seeds it names, by name, for its launches to
+grant, and a program leader each in its named rounds, while an app leader receives none itself;
+its `on_exit = shutdown` has
 sessiond call pwrmgr `SHUTDOWN` with `pwrmgr.shutdown` when the leader exits
 ([configuration.md](docs/configuration.md) § Image profiles).
 

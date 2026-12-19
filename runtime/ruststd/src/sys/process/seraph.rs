@@ -14,11 +14,12 @@
 //! Wire-up:
 //!   * Create: ipc_call(procmgr_endpoint, CREATE_FROM_FILE, ...).
 //!             Reply caps: [process_handle, thread_for_caller]. For a path of
-//!             an app or `/commands`: RESOLVE on `viewd.job` (none for an
-//!             own program), then CREATE_FROM_APP; reply caps:
+//!             an app or `/commands`: RESOLVE on `viewd.job`, or on the job
+//!             badge `CommandExt::job_badge` names (none for an own
+//!             program), then CREATE_FROM_APP; reply caps:
 //!             [launcher_handle], which stands for the process handle.
 //!   * View (an app's child): INHERIT_VIEW (an own program) or LAUNCH_VIEW
-//!             with LAUNCH_ASKS on `viewd.job`, naming the working
+//!             with LAUNCH_ASKS on that badge, naming the working
 //!             directory, in place of CONFIGURE_NAMESPACE.
 //!   * Pipe (per piped direction): allocate (memory, data_sig, space_sig)
 //!             via Pipe::create_for_child; ipc_call(process_handle,
@@ -203,6 +204,10 @@ pub struct Command {
     /// `fd.<number>` among its named caps. Set via `CommandExt::descriptor`;
     /// empty (the default) passes none.
     descriptors: Descriptors,
+    /// The job badge an app's entry or a command is resolved and launched
+    /// on, borrowed: the caller keeps it. Zero (the default) takes the
+    /// process's own `viewd.job`. Set via `CommandExt::job_badge`.
+    job: u64,
     /// Counted while `namespace_cap` or `cwd_dir_cap` holds a cap this
     /// `Command` owns, which a quiesce point refuses
     /// (docs/checkpoint-restore.md § Quiesce point); a spawn ends it once it
@@ -229,6 +234,7 @@ impl Command {
             sched_max: 0,
             bootstrap: BootstrapCaps::new(Vec::new()),
             descriptors: Descriptors::new(),
+            job: 0,
             overrides_held: None,
         }
     }
@@ -297,6 +303,13 @@ impl Command {
     /// call passed under `number` is deleted.
     pub fn set_descriptor(&mut self, number: u32, cap: u64) {
         self.descriptors.set(number, cap);
+    }
+
+    /// Resolve and launch an app's entry or a command on the job badge
+    /// `badge`, which stays the caller's, or on the process's own
+    /// `viewd.job` for `0`. Called by `CommandExt::job_badge`.
+    pub fn set_job_badge(&mut self, badge: u64) {
+        self.job = badge;
     }
 
     pub fn arg(&mut self, arg: &OsStr) {
@@ -523,14 +536,17 @@ impl Command {
     }
 
     /// The target of the program `program` for a spawner whose own app is
-    /// `own` ([`Target::of`]): a path as it is, and a bare name, one holding
-    /// no `/`, searched in the directories of `PATH` in order
-    /// (`argv_env::app::path_dirs`), the `Command`'s own `PATH` when it sets
-    /// one, else the spawner's. A directory that does not hold the name is
-    /// passed over; any other error ends the search.
+    /// `own` ([`Target::of`]), on the `Command`'s job badge when it names
+    /// one: a path as it is, and a bare name, one holding no `/`, searched in
+    /// the directories of `PATH` in order (`argv_env::app::path_dirs`), the
+    /// `Command`'s own `PATH` when it sets one, else the spawner's. A
+    /// directory that does not hold the name is passed over, and so is one
+    /// outside the apps and `/commands` when the `Command` names a job badge,
+    /// which launches no file; any other error ends the search.
     fn target(&self, program: &str, own: Option<&str>, ipc_ptr: *mut u64) -> io::Result<Target> {
+        let job = (self.job != 0).then_some(self.job);
         if program.contains('/') {
-            return Target::of(program, own, ipc_ptr);
+            return Target::of(program, own, job, ipc_ptr);
         }
         let key = OsStr::new("PATH");
         let search = match self.env.iter().find(|(k, _)| *k == key) {
@@ -541,7 +557,12 @@ impl Command {
         let search = search.and_then(|value| value.into_string().ok()).unwrap_or_default();
         for dir in argv_env::app::path_dirs(&search) {
             let candidate = crate::format!("{}/{program}", dir.trim_end_matches('/'));
-            match Target::of(&candidate, own, ipc_ptr) {
+            if job.is_some()
+                && argv_env::app::classify(&candidate, own) == argv_env::app::SpawnPath::File
+            {
+                continue;
+            }
+            match Target::of(&candidate, own, job, ipc_ptr) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 found => return found,
             }
@@ -2178,18 +2199,30 @@ impl Target {
     /// The target of the program at `path` for a spawner whose own app is
     /// `own`: a file walked from `root` as today for a path outside
     /// `/apps`, `/self/bundle` and `/commands`, and otherwise an app's,
-    /// resolved through the job badge the spawner's table holds as
-    /// `viewd.job`.
+    /// resolved through the job badge `job` the `Command` names, or else
+    /// the one the spawner's table holds as `viewd.job`. On a named badge a
+    /// program of the spawner's own app is launched as an entry
+    /// (`argv_env::app::on_job_badge`): a leader runs one as a job, and its
+    /// badge installs no same-app child.
     ///
     /// # Errors
     ///
-    /// `Unsupported` for a path of an app or `/commands` in a process that
-    /// holds no `viewd.job` (a session's leader, a service), or an own
-    /// program in one that holds no bundle; the walk's error for a file; the
-    /// view service's, mapped, for a resolve it refuses.
-    fn of(path: &str, own: Option<&str>, ipc_ptr: *mut u64) -> io::Result<Target> {
+    /// `InvalidInput` for a file's path on a named badge, which launches
+    /// only an app's entry or a command; `Unsupported` for a path of an app
+    /// or `/commands` in a process that holds no `viewd.job` and names no
+    /// badge (a session's leader, a service), or an own program in one that
+    /// holds no bundle; the walk's error for a file; the view service's,
+    /// mapped, for a resolve it refuses.
+    fn of(path: &str, own: Option<&str>, job: Option<u64>, ipc_ptr: *mut u64) -> io::Result<Target> {
         use argv_env::app::SpawnPath;
         let kind = argv_env::app::classify(path, own);
+        let kind = if job.is_some() { argv_env::app::on_job_badge(kind, own) } else { kind };
+        if kind == SpawnPath::File && job.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Command::spawn: a job badge launches an app's entry or a command, not a file",
+            ));
+        }
         if kind == SpawnPath::File {
             let root = crate::os::seraph::root_dir_cap();
             if root == 0 {
@@ -2207,7 +2240,7 @@ impl Target {
                 interpreter: 0,
             });
         }
-        let job = crate::os::seraph::bootstrap_cap(viewd_labels::JOB_NAME).ok_or_else(|| {
+        let job = job.or_else(|| crate::os::seraph::bootstrap_cap(viewd_labels::JOB_NAME)).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Command::spawn: an app or a command is spawned through a viewd.job this process does not hold",
@@ -2406,19 +2439,63 @@ fn app_request(
 /// a program of the spawner's own app, else `LAUNCH_VIEW` naming no path and
 /// granting the entry's own asks (`LAUNCH_ASKS`) from the spawner's view;
 /// each naming the working directory `cwd` when given. A launch referred to
-/// the job's leader waits for the referral's end ([`await_referral`]).
+/// the job's leader waits for the referral's end ([`await_referral`]). A
+/// request refused `CWD_BUSY`, its walk to the working directory not
+/// admitted while other walks wait on servers, is sent again after
+/// `viewd_labels::cwd_busy_pause` for `viewd_labels::CWD_BUSY_WAIT_MS` at
+/// most, and not once its next pause would reach the thread's call
+/// deadline, so the refusal, not the deadline, ends the spawn.
 ///
 /// # Errors
 ///
 /// The view service's refusal, mapped ([`map_viewd_error`]): `NotFound`
 /// for a working directory the child's view does not hold, `PermissionDenied`
-/// for a launch it does not admit or a referral that ends unanswered; the
+/// for a launch it does not admit or a referral that ends unanswered,
+/// `ResourceBusy` for a walk still not admitted at the wait's end; the
 /// call's error.
 fn install_view(view: AppView, handle: u64, cwd: Option<&str>, ipc_ptr: *mut u64) -> io::Result<()> {
+    let cwd = cwd.map(str::as_bytes);
+    let started = crate::time::Instant::now();
+    let mut pause = 0;
+    loop {
+        let (code, ticket) = view_request(view, handle, cwd, ipc_ptr)?;
+        match (code, ticket) {
+            (viewd_errors::SUCCESS, _) => return Ok(()),
+            (_, Some(ticket)) if !view.inherit => {
+                return await_referral(view.job, ticket, ipc_ptr);
+            }
+            (viewd_errors::CWD_BUSY, _) => {
+                let ms = |d: crate::time::Duration| {
+                    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+                };
+                let left = crate::os::seraph::call_time_left().map(ms);
+                pause = viewd_labels::cwd_busy_pause(pause, ms(started.elapsed()), left)
+                    .ok_or_else(|| map_viewd_error(code))?;
+                crate::thread::sleep(crate::time::Duration::from_millis(pause));
+            }
+            (code, _) => return Err(map_viewd_error(code)),
+        }
+    }
+}
+
+/// Send `view`'s request to install a view on the child whose launcher handle
+/// is `handle`, naming the working directory `cwd` ([`install_view`]), once:
+/// the view service's code and, for a launch referred to the leader, its
+/// ticket.
+///
+/// # Errors
+///
+/// `OutOfMemory` when the launcher cannot be copied, `InvalidFilename` for a
+/// working directory past the request's bound, and the call's error.
+fn view_request(
+    view: AppView,
+    handle: u64,
+    cwd: Option<&[u8]>,
+    ipc_ptr: *mut u64,
+) -> io::Result<(u64, Option<u64>)> {
     let launcher = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT).map_err(|_| {
         io::Error::new(io::ErrorKind::OutOfMemory, "Command::spawn: copying the launcher failed")
     })?;
-    let cwd = cwd.map(str::as_bytes);
     let request = if view.inherit {
         viewd_labels::inherit_view_message(cwd, launcher)
     } else {
@@ -2442,11 +2519,7 @@ fn install_view(view: AppView, handle: u64, cwd: Option<&str>, ipc_ptr: *mut u64
     for &cap in reply.caps() {
         let _ = syscall::cap_delete(cap);
     }
-    match (reply.label, viewd_labels::pending_ticket(&reply)) {
-        (viewd_errors::SUCCESS, _) => Ok(()),
-        (_, Some(ticket)) if !view.inherit => await_referral(view.job, ticket, ipc_ptr),
-        (code, _) => Err(map_viewd_error(code)),
-    }
+    Ok((reply.label, viewd_labels::pending_ticket(&reply)))
 }
 
 /// Wait on the job badge `job` for the end of the launch referred to the
@@ -2520,6 +2593,7 @@ fn map_viewd_error(code: u64) -> io::Error {
         viewd_errors::REFERRAL_TIMED_OUT => (K::PermissionDenied, "REFERRAL_TIMED_OUT"),
         viewd_errors::LIMIT => (K::QuotaExceeded, "LIMIT"),
         viewd_errors::REFERRALS_FULL => (K::QuotaExceeded, "REFERRALS_FULL"),
+        viewd_errors::CWD_BUSY => (K::ResourceBusy, "CWD_BUSY"),
         viewd_errors::INVALID_ARGUMENT => (K::InvalidInput, "INVALID_ARGUMENT"),
         viewd_errors::CWD_REFUSED => (K::InvalidInput, "CWD_REFUSED"),
         viewd_errors::EXEC_AMBIGUOUS => (K::InvalidInput, "EXEC_AMBIGUOUS"),

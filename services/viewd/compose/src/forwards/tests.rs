@@ -107,6 +107,7 @@ fn check_every_sequence<const MAX: usize, const PER_JOB: usize>()
                     {
                         None
                     };
+                    assert_eq!(pool.admits(job), expected.is_none(), "{code}");
                     match pool.admit(job)
                     {
                         Ok(admitted) =>
@@ -140,7 +141,8 @@ fn check_every_sequence<const MAX: usize, const PER_JOB: usize>()
 
 // Defect caught: any sequence of admits and releases that admits a call
 // past either bound of either pool, refuses one under both, names the
-// wrong bound, or leaves a released call counted.
+// wrong bound, leaves a released call counted, or whose check ahead of an
+// admission disagrees with it.
 #[test]
 fn every_sequence_keeps_both_bounds()
 {

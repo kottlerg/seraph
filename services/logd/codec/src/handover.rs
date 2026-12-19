@@ -42,12 +42,12 @@ pub const KIND_HEADER: u64 = 1;
 /// ([`crate::instance`]), name bytes from word [`SLOT_NAME_WORD`]).
 pub const KIND_SLOT: u64 = 2;
 /// Chunk kind in `word(0)`: one history line (`word(1)` = badge, `word(2)` =
-/// receipt microseconds, `word(3)` = byte length, line bytes from word
+/// stamp microseconds, `word(3)` = byte length, line bytes from word
 /// [`LINE_BYTES_WORD`]; the line's level rides the reply label's level field,
 /// as on a `STREAM_BYTES` label).
 pub const KIND_LINE: u64 = 3;
 /// Chunk kind in `word(0)`: one history record (`word(1)` = badge, `word(2)`
-/// = receipt microseconds, `word(3)` = byte length, the record's payload
+/// = stamp microseconds, `word(3)` = byte length, the record's payload
 /// (`ipc::log_record`) from word [`RECORD_BYTES_WORD`]; the record's level
 /// rides the reply label's level field, as on a `STREAM_RECORD` label).
 pub const KIND_RECORD: u64 = 4;
@@ -220,13 +220,13 @@ pub enum Chunk<'a>
         /// The instance number init-logd gave the name.
         instance: u32,
     },
-    /// One history line: its sender badge, receipt microseconds, level, and
+    /// One history line: its sender badge, stamp microseconds, level, and
     /// bytes.
     Line
     {
         /// Sender badge at receipt time.
         badge: u64,
-        /// Receipt time in microseconds since boot.
+        /// The stamp in microseconds since boot (the history entry's).
         us: u64,
         /// The line's level, an `ipc::stream_labels::LEVEL_*` code
         /// (`level_of` the reply label).
@@ -234,14 +234,14 @@ pub enum Chunk<'a>
         /// Line bytes (no trailing `\n`), clipped to the carried payload.
         bytes: &'a [u8],
     },
-    /// One history record: its sender badge, receipt microseconds, level, and
+    /// One history record: its sender badge, stamp microseconds, level, and
     /// payload. The payload is the peer's: the receiver checks it with
     /// `ipc::log_record::Record::decode` before it stores it.
     Record
     {
         /// Sender badge at receipt time.
         badge: u64,
-        /// Receipt time in microseconds since boot.
+        /// The stamp in microseconds since boot (the history entry's).
         us: u64,
         /// The record's level, an `ipc::stream_labels::LEVEL_*` code
         /// (`level_of` the reply label).

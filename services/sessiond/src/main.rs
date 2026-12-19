@@ -56,7 +56,7 @@
 //!
 //! [`SERVICE_THREADS`] service threads wait on one wait set over the service
 //! endpoint, the bootstrap endpoint, the death queues procmgr posts each
-//! leader's stops and end to, vfsd's owners Notification, and each
+//! leader's end to, vfsd's owners Notification, and each
 //! interface's end queue, each wait bounded by the earliest armed deadline, a
 //! leader's rounds' or a hangup's, after which the thread ends the sessions
 //! whose deadline passed; the main thread is the stop thread, the stop

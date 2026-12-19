@@ -859,7 +859,6 @@ pub(crate) fn take_list<'a>(
         | ErrorKind::SelfClient
         | ErrorKind::EndpointsNotServer
         | ErrorKind::EndpointsAppLeader
-        | ErrorKind::SeedsAppLeader
         | ErrorKind::WithoutAdmit => Fault::Profile(kind),
     })
 }

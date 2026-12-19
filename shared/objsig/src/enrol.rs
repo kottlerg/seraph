@@ -3379,6 +3379,10 @@ mod proofs
     /// take over shorter blobs, is not unrolled over this one, and each magic
     /// is its own proof, which keeps each within the solver's memory. No loop
     /// of its own: the lists are cut by length.
+    // The blob's symbolic bytes make some 5 million variables and 40 million
+    // clauses. CaDiCaL, Kani's default, took 11.4 GiB of resident memory and
+    // 111 s on them, at the edge of the run's 12 GiB; MiniSat 5.3 GiB and 55 s.
+    #[kani::solver(minisat)]
     #[kani::proof]
     #[kani::unwind(9)]
     fn every_store_of_version_1_lays_out_as_its_header_says()
@@ -3389,6 +3393,9 @@ mod proofs
     /// Every request of version 1 of at most 2,055 bytes holds the layout's
     /// contract, as the store of version 1 above does; the anchors of a
     /// request of version 2 are cut by the same arithmetic.
+    // Some 3 million variables and 23 million clauses: CaDiCaL took 6.9 GiB of
+    // resident memory and 55 s on them, MiniSat 3.2 GiB and 33 s.
+    #[kani::solver(minisat)]
     #[kani::proof]
     #[kani::unwind(9)]
     fn every_request_of_version_1_lays_out_as_its_header_says()

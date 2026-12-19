@@ -185,9 +185,9 @@ cell. See
 
 ## Summarized By
 
+[apps/fb-charset/README.md](../../apps/fb-charset/README.md),
+[apps/shell/README.md](../../apps/shell/README.md),
 [Architecture Overview](../../docs/architecture.md), [Console Model](../../docs/console-model.md),
 [Testing](../../docs/testing.md),
-[programs/fb-charset/README.md](../../programs/fb-charset/README.md),
-[programs/shell/README.md](../../programs/shell/README.md),
 [services/drivers/framebuffer/README.md](../../services/drivers/framebuffer/README.md),
 [shared/ansi/README.md](../../shared/ansi/README.md), [xtask/README.md](../../xtask/README.md)

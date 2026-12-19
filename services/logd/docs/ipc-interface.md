@@ -1206,7 +1206,7 @@ reader's registration follows it, and no thread waits for it (§ Owner thread).
 
 ## Summarized By
 
-[programs/log/README.md](../../../programs/log/README.md),
+[apps/log/README.md](../../../apps/log/README.md),
 [runtime/ruststd/README.md](../../../runtime/ruststd/README.md),
 [Crash Block Format](../../crashd/docs/block-format.md),
 [services/logd/README.md](../README.md),

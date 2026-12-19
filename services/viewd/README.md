@@ -199,7 +199,7 @@ the service through sessiond, which creates it for every session; svctest's sess
 session's `/temp`, `/runtime` and `/scratch`, and usertest, the leader of the test profile's
 session, keeps files apart in them and binds, connects and pipes through `/runtime`, reads the
 library app's files under `/apps`, and finds the file each broken copy of it breaks refused or
-absent ([programs/usertest/README.md](../../programs/usertest/README.md) § Session view); it then
+absent ([apps/usertest/README.md](../../apps/usertest/README.md) § Session view); it then
 launches each of the programs set's launch apps through a job badge, whose child checks what its
 launch view lists, absent and read-only, its `/self`, its declared storage, a passed tree and its
 working directory, finds each refusal a boot can reach, and, as the leader, refuses a referred

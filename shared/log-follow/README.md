@@ -72,7 +72,7 @@ shared/log-follow/
 |---|---|
 | [services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) | The query labels, the slot table, and subscriptions |
 | [services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) | External sinks: what a follower reads and how it resolves a sender |
-| [programs/log/README.md](../../programs/log/README.md) | `log`, which shows and follows the history |
+| [apps/log/README.md](../../apps/log/README.md) | `log`, which shows and follows the history |
 
 ---
 

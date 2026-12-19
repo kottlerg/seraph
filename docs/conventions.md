@@ -172,7 +172,7 @@ harness, which lived at `base/usertest/`. The `base/`→`programs/` and
 `usertest`→`svctest` rename relocated that harness to `services/svctest/`
 (log prefix `[svctest]`), freeing the `usertest` name. The reclaimed name now
 identifies the programs-surface orchestrator at `programs/usertest/` (log
-prefix `[usertest]`) — see [testing.md](testing.md) for the current
+name `usertest`) — see [testing.md](testing.md) for the current
 tier taxonomy and conventions. References to `usertest` predating the rename
 (commit messages, PR descriptions, closed Issues) refer to the historical
 services-tier harness, not the current programs-surface one; open Issues

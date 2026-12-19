@@ -103,8 +103,9 @@ only interface through which a person starts a program:
   `trust` rule names the machine scope is given the machine roots of the statement under
   `/data/machine/config/`, and its view service composes the machine set after the profile's sets
   (§ The machine scope).
-- The shell starts each external command with std `Command`: a job of the session, whose process
-  handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
+- The shell launches each command in a job of the session it starts on its view service's
+  resolver, through std `Command` with the job's badge, and holds the child's launcher handle
+  ([programs/shell/README.md](../programs/shell/README.md)).
 - An interface's death ends its sessions at once (§ Session end). pwrmgr's shutdown step posts
   the terminate code to every session's leader and waits up to the grace of its profile.
 -  sessiond is the one stop source of the program class in the default image, and serves oomd's list
@@ -609,8 +610,8 @@ the one class, and sessiond its one source.
 
 | Profile | Preset | Interface | Leader | Issue |
 |---|---|---|---|---|
-| Console | interactive | terminal | shell, by path until it is an app | #2151 |
-| Recovery console | interactive | terminal, in place of the console while `/data/owners` is absent | shell, by path until it is an app | #2151 |
+| Console | interactive | terminal | the shell, the entry `shell` of the base app `seraph.shell` | none |
+| Recovery console | interactive | terminal, in place of the console while `/data/owners` is absent | the shell, as the console's | none |
 | Test profile, test images only | interactive, with no interface | none: sessiond starts it | usertest | none |
 | Server | server | none | an app, possibly a hidden entry | #2157 |
 | Sessions over a PTY | interactive | one interface per seat or console, each with its own sessions | shell | #1235 (v0.3.0) |

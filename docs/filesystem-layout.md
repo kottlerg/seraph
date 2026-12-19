@@ -52,8 +52,9 @@ the table names the Issue that builds each part, and the PR that builds it remov
 ## Today
 
 The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services`
-(with `drivers/` and `fs/`), `apps` (the image store, empty), `config` (with the image set,
-`apps.set`, of no app) and `tests`, `/programs`, and `/data/machine`, as the image
+(with `drivers/` and `fs/`), `apps` (the image store, the base apps the image packs from its
+programs), `config` (with the image set, `apps.set`, of the base apps) and `tests`, `/programs`,
+and `/data/machine`, as the image
 stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
 `/esp` and the boot disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and
 `/data/owners` is an empty directory, never the root filesystem's, when the partition is absent

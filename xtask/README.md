@@ -332,8 +332,15 @@ The pack signs each set with the configuration role under its install path, and 
 sub-listings beside it as `<set>.0` onwards. The pack rewrites each store whole, so it holds exactly
 the directories of its set's rows.
 
-The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold no app, since
-no program of the image is one yet. The test sets (`src/apps/test_sets.rs`) are written when the
+The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold the base apps
+(`src/apps/base.rs`): `seraph.commands`, whose entries are the command-line tools, `seraph.hello`,
+`seraph.log` and `seraph.shell`, each entry's executable the body of the program the build installs
+at `/programs/<name>`, presenting `terminal` to any caller, its manifest asking `namespace:read`
+for a tool that reads the files its operands name, `namespace` for one that writes them or for the
+shell, and `logd.control logd.query` for `log`. An app is packed when the sysroot installs every
+program it holds, so a build of some components alone packs fewer, and none is packed on a sysroot
+that stages a services-layer harness, whose image holds no program. The test sets
+(`src/apps/test_sets.rs`) are written when the
 sysroot installs both `/system/tests/fixtures/programs/program-modes`, whose body is each test app's
 program (its `app` mode is what svctest's procmgr phases run), and
 `/system/tests/fixtures/programs/leader`, the leader app's executable, and only at install paths
@@ -1209,7 +1216,12 @@ first; the keyboard round counts a prompt seen before the READY line. After the
 keyboard round passes, the transcript is cleared and the same
 sequence is written to the guest UART over QEMU's bidirectional `-serial stdio`,
 with the same echo, prompt, and `shell built-ins:` assertions (the serial RX
-round, #291). It then kills the virtio-input driver through the stub, moving its
+round, #291). On the serial line it then writes `hello`, `absent` and `commands`, each on a
+cleared transcript once the one before shows its output, and asserts `hello from seraph
+userspace`, `shell: command not found: absent`, and the listing line `hello: seraph.hello
+hello, system root` (the app round: the shell launches a base app's command through the view
+service, refuses a name `/commands` does not hold, and lists the commands with their roots). It
+then kills the virtio-input driver through the stub, moving its
 main thread to program counter 0, waits for the terminal's
 `[terminal] input driver at ordinal 1` line once devmgr has restarted it, and
 injects the key sequence again on a cleared transcript, with the echo and

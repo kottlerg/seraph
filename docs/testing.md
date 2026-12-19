@@ -686,7 +686,11 @@ sources and a restart of the input driver in one boot (command reference:
 2. **Serial RX round** — on a cleared transcript, write the same sequence to the
    guest UART receive path via QEMU's bidirectional `-serial stdio` (host stdin
    reaches the guest serial RX), assert the same echo + child round-trip.
-3. **Input restart round** — the host kills the virtio-input driver through the
+3. **App round** — on the serial line, one line at a time: `hello`, which the shell launches as
+   the command of the base app `seraph.hello` through the session's view service; `absent`,
+   which `/commands` does not hold; and `commands`, whose listing names `hello`'s app under the
+   system root. Each line's output is asserted before the next is written.
+4. **Input restart round** — the host kills the virtio-input driver through the
    GDB stub, which the test stages on that driver and attaches over the debug
    port; devmgr restarts it at the class's next ordinal
    ([Driver Restart](../services/devmgr/docs/responsibilities.md#driver-restart)).
@@ -706,7 +710,7 @@ Unlike the other harnesses the verdict is computed by the host (the terminal
 cannot know the expected sequence), and the host kills QEMU on success. The
 driver carries no test hooks — injection happens at the hardware boundary, so
 the whole stack (device → decode/IRQ → IPC → terminal → child → output) is
-exercised as in production. All three rounds run on both arches.
+exercised as in production. All four rounds run on both arches.
 
 The terminal autostarts on a normal boot, and the test stages the GDB stub itself
 and removes it again, so no recipe staging is needed; just build, repack, and run

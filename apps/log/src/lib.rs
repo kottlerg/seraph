@@ -23,8 +23,8 @@ use ipc::log_control::{
 };
 use ipc::log_query::{
     ENTRY_RECORD, HistoryEntries, HistoryEntryView, HistoryRequest, QUERY_DENIED, QUERY_FULL,
-    QUERY_INVALID, QUERY_NO_SINK, QUERY_STALE, QUERY_VERSION_MISMATCH, SLOT_LIVE, SlotIdentity,
-    Walk, reply_more, slot_identity_request,
+    QUERY_INVALID, QUERY_NO_SINK, QUERY_STALE, QUERY_VERSION_MISMATCH, SLOT_LIVE, SLOT_PREVIOUS,
+    SlotIdentity, Walk, reply_more, slot_identity_request,
 };
 use ipc::log_record::Record;
 /// The IPC call on one of `log`'s authorities, and the slot table that names
@@ -587,7 +587,8 @@ pub fn sink_line(sink: &SinkView<'_>) -> String
 
 /// The line `log senders` writes for the slot `slot` whose app identity
 /// `QUERY_SLOT_IDENTITY` answered `identity`: its label as a line shows it
-/// (`[profile:name#n]`), its badge in hex, `live` or `retired`, then
+/// (`[profile:name#n]`), its badge in hex, `live`, `retired`, or `previous`
+/// for a slot of the previous boot that logd's persistent store holds, then
 /// its identity: the app's identifier, the entry's name, the scope the
 /// sender's tree gave the app's root and the root's label, last as it may
 /// hold spaces; `none` for a sender not created from an app, `pending`
@@ -603,13 +604,11 @@ pub fn sender_line(slot: &Slot, identity: Option<SlotIdentity<'_>>) -> String
         slot.instance,
         &mut |b| label.push(b),
     );
-    let state = if slot.state == SLOT_LIVE
+    let state = match slot.state
     {
-        "live"
-    }
-    else
-    {
-        "retired"
+        SLOT_LIVE => "live",
+        SLOT_PREVIOUS => "previous",
+        _ => "retired",
     };
     let identity = match identity
     {
@@ -1129,6 +1128,12 @@ mod tests
             profile: None,
         };
         assert_eq!(sender_line(&slot, None), "[gone] 2a live -");
+        // A slot of the previous boot is no retired slot of this one.
+        let previous = Slot {
+            state: SLOT_PREVIOUS,
+            ..slot
+        };
+        assert_eq!(sender_line(&previous, None), "[gone] 2a previous -");
         logd.deny = true;
         assert_eq!(
             list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m))),

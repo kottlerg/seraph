@@ -26,14 +26,15 @@ log sink <name> <key> <value>
   A sender no slot matches is reported on stderr, and the history shown is empty.
 - `-n <count>` shows only the last `count` entries that pass the filters.
 - `-f` follows: after the history, `log` writes each entry logd retains, until it is killed.
-- `log senders` writes one line per slot logd keeps, live and retired, in slot serial order: its
-  label as a line shows it (`[name#n]`, `[profile:name#n]` for a session's sender), its badge in
-  hex, `live` or `retired`, and the app identity logd learned of procmgr for it
+- `log senders` writes one line per slot logd keeps, live and retired, and the previous boot's
+  its persistent store holds, in slot serial order: its label as a line shows it (`[name#n]`,
+  `[profile:name#n]` for a session's sender), its badge in hex, `live`, `retired` or `previous`,
+  and the app identity logd learned of procmgr for it
   ([sinks.md](../../services/logd/docs/sinks.md) § Sender identity): the app's identifier, the
   entry's name, the scope the sender's tree gave the app's root (`system`, `machine`, `owner`, or
   `none`) and the root's label, last since it may hold spaces; `none` for a sender not created
   from an app, `pending` while logd still asks procmgr, and `-` for one logd could not learn. A
-  slot logd drops between the reads shows `-`.
+  slot logd drops between the reads, and a previous boot's, shows `-`.
 - `log sinks` writes one line per device sink: its name, its state (`served`, `unserved`,
   `stalled`), its cursor, the entries it dropped, and its settings in the recipe's syntax.
 - `log sink <name> <key> <value>` sets one key of a sink's settings, any key of the recipe syntax

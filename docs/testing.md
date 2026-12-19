@@ -3499,9 +3499,12 @@ decides the program's size (a harness that validates UTF-8 made a program five t
 runner than in an incremental local build). A harness the limit ends in CI is made to fit as one
 it ends locally is. A run that the limit ends (an allocation failure, or a
 process killed) or that does not finish MUST be made to fit before the harness is pushed, by smaller
-bounds that still cover the property or by the induction form of the parser proofs below. Beside the
-memory limit, each harness has a time limit: the command stops a harness's CBMC after 10 minutes of
-wall-clock time (`HARNESS_TIME_LIMIT_SECS`) and fails it as over budget. The limit is a backstop set
+bounds that still cover the property, by the induction form of the parser proofs below, or by the
+solver the harness names (`#[kani::solver]`) when another solver holds the same problem in less
+memory, a comment at the attribute stating each solver's measured peak resident memory and
+verification time. Beside the memory limit, each harness has a time limit: the command stops a
+harness's CBMC after 10 minutes of wall-clock time (`HARNESS_TIME_LIMIT_SECS`) and fails it as
+over budget. The limit is a backstop set
 from the measured full run on CI's runner below, not a bound a harness is sized to: a harness over
 it is a defect of the harness, made to fit the same way, by a narrower bound or a split into
 harnesses that together cover the property. A failed, undetermined or unwinding-incomplete check is

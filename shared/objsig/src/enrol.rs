@@ -3381,6 +3381,10 @@ mod proofs
     /// of its own: the lists are cut by length.
     #[kani::proof]
     #[kani::unwind(9)]
+    // The blob's symbolic bytes make some 5 million variables and 40 million
+    // clauses. CaDiCaL, Kani's default, took 11.4 GiB of resident memory and
+    // 111 s on them, at the edge of the run's 12 GiB; MiniSat 5.3 GiB and 55 s.
+    #[kani::solver(minisat)]
     fn every_store_of_version_1_lays_out_as_its_header_says()
     {
         version_1_laid_out(STORE_MAGIC);
@@ -3391,6 +3395,9 @@ mod proofs
     /// request of version 2 are cut by the same arithmetic.
     #[kani::proof]
     #[kani::unwind(9)]
+    // Some 3 million variables and 23 million clauses: CaDiCaL took 6.9 GiB of
+    // resident memory and 55 s on them, MiniSat 3.2 GiB and 33 s.
+    #[kani::solver(minisat)]
     fn every_request_of_version_1_lays_out_as_its_header_says()
     {
         version_1_laid_out(REQUEST_MAGIC);

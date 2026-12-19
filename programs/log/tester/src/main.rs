@@ -3,13 +3,12 @@
 
 // programs/log/tester/src/main.rs
 
-//! Per-program tester for `/programs/log`. Takes the two seeds usertest's
-//! recipe declares for it, `logd.query` and `logd.control`, logs two lines of
-//! its own, and drives `log` with copies of them as its bootstrap caps: it
-//! shows and filters the tester's lines in logd's console format, lists the
-//! sinks and sets serial's level, is refused a sink setting without
-//! `logd.control` and any run without an authority, and follows a line the
-//! tester logs after it started. See programs/log/README.md § Tester and
+//! Per-program tester for `/commands/log`. Finds the two named capabilities
+//! its entry asks for, `logd.query` and `logd.control`, logs two lines of its
+//! own, and launches `log` in its job, whose grants give `log` both: it shows
+//! and filters the tester's lines in logd's console format, lists the sinks
+//! and sets serial's level, and follows a line the tester logs after it
+//! started. The tester reads serial's level itself on `logd.control`. See programs/log/README.md § Tester and
 //! [docs/testing.md](../../../docs/testing.md) for the protocol.
 
 #![expect(
@@ -20,7 +19,6 @@
 )]
 
 use std::io::{BufRead, BufReader, Read};
-use std::os::seraph::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -29,7 +27,7 @@ use ipc::IpcMessage;
 use ipc::log_control::{SetRequest, decode_list_reply, list_request};
 use ipc::log_query::{QUERY_OK, reply_status};
 
-const LOG: &str = "/programs/log";
+const LOG: &str = "/commands/log";
 
 /// The display name the tester's lines carry, which `--sender` names.
 const NAME: &str = "log-tester";
@@ -48,17 +46,14 @@ const FOLLOW_WAIT: Duration = Duration::from_secs(2);
 
 fn main()
 {
-    // The seeds are taken before the first write to stdout or stderr
-    // (docs/testing.md § Per-program tester protocol).
-    let (query, control) = seeds();
+    let control = authorities();
     std::os::seraph::log::register_name(NAME.as_bytes());
     std::os::seraph::log!(warn: "{WARN_LINE}");
     std::os::seraph::log!(info: "{INFO_LINE}");
 
-    check_show(query);
-    check_sinks(query, control);
-    check_no_authority();
-    check_follow(query);
+    check_show();
+    check_sinks(control);
+    check_follow();
 
     println!("[log-tester] PASS");
 }
@@ -70,53 +65,40 @@ fn fail(code: i32, what: &str) -> !
     std::process::exit(code);
 }
 
-/// The two declared seeds, `logd.query` and `logd.control`.
-fn seeds() -> (u64, u64)
+/// `logd.control`, after checking the tester holds both named capabilities
+/// its entry asks for, `logd.query` and `logd.control`; `log`, launched in
+/// the tester's job, gets both by the same grant. Defect guarded: an ask of a
+/// tester's entry that its grant line grants not reaching the tester.
+fn authorities() -> u64
 {
-    let info = std::os::seraph::startup_info();
-    if info.creator_endpoint == 0
+    let named = std::os::seraph::bootstrap_cap;
+    match (named("logd.query"), named("logd.control"))
     {
-        fail(3, "no creator endpoint for the declared seeds");
-    }
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    match unsafe { ipc::bootstrap::request_slots::<2>(info.creator_endpoint, ipc_buf) }
-    {
-        Ok([query, control]) if query != 0 && control != 0 => (query, control),
-        other => fail(4, &format!("declared seeds not delivered: {other:?}")),
+        (Some(_), Some(control)) => control,
+        other => fail(
+            4,
+            &format!("logd.query and logd.control not received: {other:?}"),
+        ),
     }
 }
 
-/// A copy of `cap` for one spawn of `log`, which takes ownership of it; 0
-/// for an absent slot.
-fn copy(cap: u64) -> u64
+/// `log` with `args`, launched in the tester's job; whether it exited 0,
+/// and its stdout.
+fn run(args: &[&str]) -> (bool, String)
 {
-    if cap == 0
-    {
-        return 0;
-    }
-    syscall::cap_derive(cap, syscall::RIGHTS_ALL).expect("derive a seed copy")
-}
-
-/// `log` with `args`, given copies of `caps` as its bootstrap slots, or
-/// no creator endpoint for `None`; whether it exited 0, and its stdout.
-fn run(caps: Option<[u64; 2]>, args: &[&str]) -> (bool, String)
-{
-    let mut command = Command::new(LOG);
-    command.args(args).stdout(Stdio::piped());
-    if let Some(caps) = caps
-    {
-        command.bootstrap_caps(&caps.map(copy));
-    }
-    let mut child = command.spawn().expect("spawn /programs/log");
+    let mut child = Command::new(LOG)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn /commands/log");
     let mut bytes = Vec::new();
     child
         .stdout
         .take()
         .expect("piped stdout")
         .read_to_end(&mut bytes)
-        .expect("read /programs/log stdout");
-    let status = child.wait().expect("wait /programs/log");
+        .expect("read /commands/log stdout");
+    let status = child.wait().expect("wait /commands/log");
     (
         status.success(),
         String::from_utf8_lossy(&bytes).into_owned(),
@@ -141,9 +123,9 @@ fn find_line<'a>(out: &'a str, tag: &str, message: &str) -> Option<&'a str>
 /// `--level warn` only the warning. Defect guarded: history that does not
 /// reach `log`, lines not in logd's console format, `-n` not bounding the
 /// lines, or a filter that passes what it should not.
-fn check_show(query: u64)
+fn check_show()
 {
-    let (ok, out) = run(Some([query, 0]), &["--sender", NAME, "-n", "5"]);
+    let (ok, out) = run(&["--sender", NAME, "-n", "5"]);
     if !ok || out.lines().count() > 5
     {
         fail(
@@ -155,10 +137,7 @@ fn check_show(query: u64)
     {
         fail(11, &format!("the tester's lines missing from {out:?}"));
     }
-    let (ok, out) = run(
-        Some([query, 0]),
-        &["--level", "warn", "--sender", NAME, "-n", "5"],
-    );
+    let (ok, out) = run(&["--level", "warn", "--sender", NAME, "-n", "5"]);
     if !ok || find_line(&out, "WARN", WARN_LINE).is_none() || out.contains(INFO_LINE)
     {
         fail(12, &format!("log --level warn exited {ok} with {out:?}"));
@@ -223,15 +202,15 @@ fn set_serial_level(control: u64, level: &str)
     }
 }
 
-/// `log sinks` lists serial; `log sink serial level warn` is refused
-/// without `logd.control` and sets serial's level with it. serial's level
-/// is set back to what it was before either run is judged, since serial does
-/// not show the info lines usertest forwards while it is at warn. Defect
-/// guarded: a listing that misses a sink, a setting that does not reach logd,
-/// or one made without the control authority.
-fn check_sinks(query: u64, control: u64)
+/// `log sinks` lists serial; `log sink serial level warn` sets serial's
+/// level. serial's level is set back to what it was before the run is
+/// judged, since serial does not show the info lines usertest forwards while
+/// it is at warn. Defect guarded: a listing that misses a sink, or a setting
+/// that does not reach logd. The refusal of a setting without
+/// `logd.control` is the host test of `log_cli::authority`.
+fn check_sinks(control: u64)
 {
-    let (ok, out) = run(Some([0, control]), &["sinks"]);
+    let (ok, out) = run(&["sinks"]);
     if !ok
         || !out
             .lines()
@@ -241,18 +220,9 @@ fn check_sinks(query: u64, control: u64)
     }
     let before = serial_level(control);
     let target = if before == "warn" { "error" } else { "warn" };
-    let (refused_ok, _) = run(Some([query, 0]), &["sink", "serial", "level", target]);
-    let refused_level = serial_level(control);
-    let (set_ok, _) = run(Some([0, control]), &["sink", "serial", "level", target]);
+    let (set_ok, _) = run(&["sink", "serial", "level", target]);
     let set_level = serial_level(control);
     set_serial_level(control, &before);
-    if refused_ok || refused_level != before
-    {
-        fail(
-            24,
-            &format!("log sink without logd.control exited {refused_ok}, level {refused_level}"),
-        );
-    }
     if !set_ok || set_level != target
     {
         fail(
@@ -262,28 +232,16 @@ fn check_sinks(query: u64, control: u64)
     }
 }
 
-/// `log` spawned with no authority exits non-zero. Defect guarded: a `log`
-/// that succeeds, showing nothing, when it cannot read the log.
-fn check_no_authority()
-{
-    let (ok, out) = run(None, &["-n", "1"]);
-    if ok
-    {
-        fail(30, &format!("log with no authority exited 0 with {out:?}"));
-    }
-}
-
 /// `log -f -n 1` shows the tester's last line, then a line the tester logs
 /// after it. Defect guarded: a follower that ends after the history, or that
 /// misses the entries logd retains after it subscribed.
-fn check_follow(query: u64)
+fn check_follow()
 {
     let mut child = Command::new(LOG)
         .args(["-f", "-n", "1", "--sender", NAME])
         .stdout(Stdio::piped())
-        .bootstrap_caps(&[copy(query), 0])
         .spawn()
-        .expect("spawn /programs/log -f");
+        .expect("spawn /commands/log -f");
     let stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -317,8 +275,8 @@ fn check_follow(query: u64)
             }
         }
     });
-    child.kill().expect("kill /programs/log -f");
-    child.wait().expect("wait /programs/log -f");
+    child.kill().expect("kill /commands/log -f");
+    child.wait().expect("wait /commands/log -f");
     reader.join().expect("join the reader");
     match (shown, followed.flatten())
     {

@@ -3,7 +3,7 @@
 
 // programs/grep/tester/src/main.rs
 
-//! Per-program tester for `/programs/grep` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/grep` (docs/testing.md § Per-program
 //! tester protocol): a plain match, `-i` with `-n` over several files, `-v`,
 //! `-c`, no match exiting 1, a missing operand exiting 2 while the files after
 //! it are still searched, and a missing file operand refused.

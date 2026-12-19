@@ -3,7 +3,7 @@
 
 // programs/pwd/tester/src/main.rs
 
-//! Per-program tester for `/programs/pwd` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/pwd` (docs/testing.md § Per-program
 //! tester protocol): the fixture directory's path, a subdirectory's path, the
 //! root, and an argument refused.
 

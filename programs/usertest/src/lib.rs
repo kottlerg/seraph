@@ -12,20 +12,15 @@
 //! each tester's run in `TESTER_BOUND_MS` ([`parse_bound`], [`supervise`]), and
 //! the whole run of the testers in `TESTER_RUN_BOUND_MS` ([`tester_bound`]).
 //!
-//! usertest is the leader of a session whose creator serves the authorities its
-//! testers need as named capabilities. The plan file declares, under
-//! `TESTER_SEEDS`, which tester takes which:
-//! `<tester>:<name>[,<name>...]`, one entry per tester, entries joined by `;`.
-//! A name is a capability usertest finds by name at bootstrap; the tester's
-//! bootstrap slot `k` is the `k`-th name its entry names.
+//! usertest is an app leading its session, and the plan file is a file of its
+//! own app, read through its bundle. Its testers are hidden entries of the same
+//! app; each receives the named capabilities its manifest asks for and the
+//! test profile's image grants grant, so the plan file declares none.
 
 use std::time::Duration;
 
 /// The plan file usertest reads its declarations from.
-pub const PLAN_PATH: &str = "/system/tests/usertest.conf";
-
-/// The plan key that carries the seed declaration.
-pub const TESTER_SEEDS: &str = "TESTER_SEEDS";
+pub const PLAN_PATH: &str = "/self/bundle/usertest.conf";
 
 /// The plan key that names the apps of the test profile's sets, each by its
 /// identifier, joined by `;`: those `/apps` lists, and `/settings` beside
@@ -37,11 +32,10 @@ pub const APPS: &str = "APPS";
 pub const APP_FILES: &str = "APP_FILES";
 
 /// The keys a plan file may set.
-const PLAN_KEYS: [&str; 6] = [
+const PLAN_KEYS: [&str; 5] = [
     TESTERS,
     TESTER_BOUND_MS,
     TESTER_RUN_BOUND_MS,
-    TESTER_SEEDS,
     APPS,
     APP_FILES,
 ];
@@ -240,95 +234,6 @@ impl Plan
     }
 }
 
-/// Why a declaration was refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SeedsError
-{
-    /// An entry without the `:` between the tester and its names, or with
-    /// an empty tester name.
-    Entry(String),
-    /// An empty capability name, which no capability has.
-    Name(String),
-    /// A tester named by two entries.
-    Repeated(String),
-}
-
-/// The parsed declaration: each tester's capability names, in the order its
-/// bootstrap slots take them.
-#[derive(Debug, Default)]
-pub struct SeedPlan
-{
-    entries: Vec<(String, Vec<String>)>,
-}
-
-impl SeedPlan
-{
-    /// Parse `decl`, the value of [`TESTER_SEEDS`]. An empty value declares
-    /// nothing.
-    ///
-    /// # Errors
-    /// The first entry or name that does not hold, as [`SeedsError`] says.
-    pub fn parse(decl: &str) -> Result<SeedPlan, SeedsError>
-    {
-        let mut plan = SeedPlan::default();
-        for entry in decl.split(';').filter(|e| !e.is_empty())
-        {
-            let (tester, names) = entry
-                .split_once(':')
-                .filter(|(tester, _)| !tester.is_empty())
-                .ok_or_else(|| SeedsError::Entry(entry.to_string()))?;
-            if plan.entries.iter().any(|(t, _)| t == tester)
-            {
-                return Err(SeedsError::Repeated(tester.to_string()));
-            }
-            let names = names
-                .split(',')
-                .map(|n| {
-                    if n.is_empty()
-                    {
-                        Err(SeedsError::Name(n.to_string()))
-                    }
-                    else
-                    {
-                        Ok(n.to_string())
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            plan.entries.push((tester.to_string(), names));
-        }
-        Ok(plan)
-    }
-
-    /// The capability names declared for `tester`, empty when it has no entry.
-    #[must_use]
-    pub fn names_for(&self, tester: &str) -> &[String]
-    {
-        self.entries
-            .iter()
-            .find(|(t, _)| t == tester)
-            .map_or(&[], |(_, names)| names.as_slice())
-    }
-
-    /// The testers the declaration has an entry for.
-    pub fn testers(&self) -> impl Iterator<Item = &str>
-    {
-        self.entries.iter().map(|(t, _)| t.as_str())
-    }
-
-    /// The first declared name, with its tester, for which `held` is false:
-    /// a capability usertest did not receive, which fails the run before any
-    /// tester starts. `None` when `held` holds for every name.
-    pub fn first_unheld(&self, held: impl Fn(&str) -> bool) -> Option<(&str, &str)>
-    {
-        self.entries.iter().find_map(|(tester, names)| {
-            names
-                .iter()
-                .find(|name| !held(name))
-                .map(|name| (tester.as_str(), name.as_str()))
-        })
-    }
-}
-
 /// The plan key that names the testers the image holds.
 pub const TESTERS: &str = "TESTERS";
 
@@ -419,14 +324,6 @@ impl TesterList
             return Err(TestersError::Empty);
         }
         Ok(TesterList { names })
-    }
-
-    /// The first tester `plan` declares seeds for that this list does not name: a declaration
-    /// for a tester that never runs.
-    #[must_use]
-    pub fn unlisted_seed_entry<'a>(&self, plan: &'a SeedPlan) -> Option<&'a str>
-    {
-        plan.testers().find(|t| !self.names.iter().any(|n| n == t))
     }
 
     /// Compare the list with `found`, the testers the directory holds: the named ones present
@@ -707,44 +604,6 @@ mod tests
     }
 
     #[test]
-    fn a_declared_name_usertest_did_not_receive_is_found()
-    {
-        // Defect caught: a name usertest did not receive found only when its
-        // tester is spawned, after the testers before it ran, rather than
-        // before any tester starts.
-        let plan = SeedPlan::parse("hello:pwrmgr.deny;log:logd.query,logd.control").unwrap();
-        let held = |received: &'static [&'static str]| move |name: &str| received.contains(&name);
-        assert_eq!(
-            plan.first_unheld(held(&["pwrmgr.deny", "logd.query", "logd.control"])),
-            None
-        );
-        assert_eq!(
-            plan.first_unheld(held(&["pwrmgr.deny", "logd.query"])),
-            Some(("log", "logd.control"))
-        );
-        assert_eq!(plan.first_unheld(held(&[])), Some(("hello", "pwrmgr.deny")));
-        assert_eq!(SeedPlan::parse("").unwrap().first_unheld(held(&[])), None);
-    }
-
-    #[test]
-    fn a_seed_entry_for_a_tester_the_list_does_not_name_is_found()
-    {
-        let plan = SeedPlan::parse("hello:a;crashme:b").unwrap();
-        assert_eq!(
-            TesterList::parse("hello")
-                .unwrap()
-                .unlisted_seed_entry(&plan),
-            Some("crashme")
-        );
-        assert_eq!(
-            TesterList::parse("crashme;hello")
-                .unwrap()
-                .unlisted_seed_entry(&plan),
-            None
-        );
-    }
-
-    #[test]
     fn the_bound_is_a_positive_count_of_milliseconds()
     {
         assert_eq!(parse_bound("120000"), Some(Duration::from_secs(120)));
@@ -923,65 +782,6 @@ mod tests
         assert_eq!(run.killed_at, Some(Duration::ZERO));
     }
 
-    // The defect caught: a tester handed the capabilities of another entry, or in an order other
-    // than its entry's, which fixes the bootstrap slot each lands in.
-    #[test]
-    fn each_tester_takes_the_names_its_entry_lists_in_order()
-    {
-        let plan = SeedPlan::parse("hello:pwrmgr.deny;log:logd.query,logd.control").unwrap();
-        assert_eq!(plan.names_for("hello"), names(&["pwrmgr.deny"]));
-        assert_eq!(
-            plan.names_for("log"),
-            names(&["logd.query", "logd.control"])
-        );
-    }
-
-    // The defect caught: a tester without an entry handed a capability it never declared.
-    #[test]
-    fn a_tester_without_an_entry_and_an_empty_declaration_take_nothing()
-    {
-        let plan = SeedPlan::parse("hello:pwrmgr.deny").unwrap();
-        assert_eq!(plan.names_for("deadline"), &[] as &[String]);
-        assert_eq!(
-            SeedPlan::parse("").unwrap().names_for("hello"),
-            &[] as &[String]
-        );
-    }
-
-    // The defect caught: a tester declared an empty name, which no capability
-    // has, taken instead of failing the run.
-    #[test]
-    fn an_empty_name_is_refused()
-    {
-        assert_eq!(
-            SeedPlan::parse("hello:").unwrap_err(),
-            SeedsError::Name(String::new())
-        );
-        assert_eq!(
-            SeedPlan::parse("hello:a,,b").unwrap_err(),
-            SeedsError::Name(String::new())
-        );
-    }
-
-    // The defect caught: an entry with no tester or no separator, or a tester named twice,
-    // accepted and its names given to the wrong tester.
-    #[test]
-    fn malformed_entries_and_repeated_testers_are_refused()
-    {
-        assert_eq!(
-            SeedPlan::parse("hello").unwrap_err(),
-            SeedsError::Entry("hello".to_string())
-        );
-        assert_eq!(
-            SeedPlan::parse(":a").unwrap_err(),
-            SeedsError::Entry(":a".to_string())
-        );
-        assert_eq!(
-            SeedPlan::parse("hello:a;hello:b").unwrap_err(),
-            SeedsError::Repeated("hello".to_string())
-        );
-    }
-
     // The defect caught: a plan file read with its comments, blank lines or padding taken as
     // part of a value.
     #[test]
@@ -989,13 +789,13 @@ mod tests
     {
         let plan = Plan::parse(
             "# the testers\n\n  TESTERS = hello;shell  \nTESTER_BOUND_MS=2000\n\
-             TESTER_RUN_BOUND_MS\t=\t60000\n  # note\nTESTER_SEEDS = hello:pwrmgr.deny\n",
+             TESTER_RUN_BOUND_MS\t=\t60000\n  # note\nAPPS = a.b;c.d\n",
         )
         .unwrap();
         assert_eq!(plan.get(TESTERS), "hello;shell");
         assert_eq!(plan.get(TESTER_BOUND_MS), "2000");
         assert_eq!(plan.get(TESTER_RUN_BOUND_MS), "60000");
-        assert_eq!(plan.get(TESTER_SEEDS), "hello:pwrmgr.deny");
+        assert_eq!(plan.get(APPS), "a.b;c.d");
     }
 
     // The defect caught: a key the file does not set reading as something other than empty,
@@ -1004,7 +804,7 @@ mod tests
     fn a_key_the_file_lacks_reads_empty()
     {
         let plan = Plan::parse("TESTERS = hello\n").unwrap();
-        assert_eq!(plan.get(TESTER_SEEDS), "");
+        assert_eq!(plan.get(APPS), "");
         assert_eq!(Plan::parse("").unwrap().get(TESTERS), "");
     }
 

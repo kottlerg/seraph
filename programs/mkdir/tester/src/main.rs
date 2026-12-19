@@ -3,7 +3,7 @@
 
 // programs/mkdir/tester/src/main.rs
 
-//! Per-program tester for `/programs/mkdir` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/mkdir` (docs/testing.md § Per-program
 //! tester protocol): a directory made, an existing one refused, `-p` making
 //! parents and accepting an existing directory, a missing parent refused
 //! without `-p`, and an unknown flag refused.

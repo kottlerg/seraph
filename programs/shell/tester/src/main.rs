@@ -3,17 +3,20 @@
 
 // programs/shell/tester/src/main.rs
 
-//! Per-program tester for `/programs/shell`. Drives one shell over piped
+//! Per-program tester for `/commands/shell`. Drives one shell over piped
 //! stdin and stdout, a command at a time, and checks its built-ins, the
-//! programs it runs in its working directory, stdin forwarding to a child,
-//! and its error lines. See [docs/testing.md](../../../../docs/testing.md)
-//! § Per-program tester protocol.
+//! commands it launches in its working directory, stdin forwarding to a
+//! child, its refusals, and its error lines. See
+//! [docs/testing.md](../../../../docs/testing.md) § Per-program tester
+//! protocol.
 //!
-//! The shell it starts is a file's child, which holds neither a view
-//! service's resolver nor a job's `viewd.job`, so it launches no command of
-//! `/commands`: each program runs by its path under `/programs`, and a bare
-//! name is checked only for the error line of a name `/commands` does not
-//! hold.
+//! The shell runs in the tester's job, launched on its `viewd.job` with the
+//! whole namespace its entry asks for, and launches its commands into the same
+//! job, whose `/scratch` every one of them holds: the tester's fixture file
+//! lies there, and the turns that run a command on a path stay in it. A
+//! command launched by the shell takes the rules folded along the job's
+//! path, under which `namespace:read` is withheld (#2502), so no turn lists a
+//! directory outside `/scratch`.
 //!
 //! Each turn writes one command line and reads the shell's stdout up to its
 //! next `$ ` prompt, which the shell writes only once the command is done
@@ -37,6 +40,22 @@ use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
 
+/// The fixture file the tester writes in its job's scratch, which the
+/// shell's commands read.
+const FIXTURE: &str = "/scratch/test.txt";
+
+/// The fixture file's contents.
+const FIXTURE_TEXT: &str = "shell-tester-marker\n";
+
+/// A directory of the session's `/files`, which the shell's view holds and
+/// the view of an entry that asks nothing does not.
+const FILES_DIR: &str = "/files/usertest-shell";
+
+/// The directory of the executables of the test app whose entries are the
+/// shell's refusal targets: `display`, which presents `display`, and
+/// `plain`, which asks nothing.
+const TARGETS: &str = "/apps/test.seraph.shell.targets/bin";
+
 /// The shell's prompt, which ends each turn's output.
 const PROMPT: &[u8] = b"$ ";
 
@@ -51,15 +70,15 @@ struct Shell
 
 impl Shell
 {
-    /// Spawn `/programs/shell` and read up to its first prompt.
+    /// Launch `/commands/shell` and read up to its first prompt.
     fn start() -> Self
     {
-        let mut child = Command::new("/programs/shell")
+        let mut child = Command::new("/commands/shell")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn /programs/shell");
+            .expect("spawn /commands/shell");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
         // Drained on its own thread, so a full stderr pipe cannot stall the
@@ -127,7 +146,7 @@ impl Shell
         self.stdout
             .read_to_end(&mut rest)
             .expect("read shell stdout");
-        let status = self.child.wait().expect("wait /programs/shell");
+        let status = self.child.wait().expect("wait /commands/shell");
         let errors = self.stderr.join().expect("join the stderr reader");
         (errors, status.success())
     }
@@ -151,83 +170,94 @@ fn expect_line(out: &str, line: &str, msg: &str)
 
 fn main()
 {
+    std::fs::write(FIXTURE, FIXTURE_TEXT).expect("write the fixture file");
+    if std::fs::metadata(FILES_DIR).is_err()
+    {
+        std::fs::create_dir(FILES_DIR).expect("create the /files directory");
+    }
     let mut sh = Shell::start();
+    check_paths(&mut sh);
+    check_launches(&mut sh);
+    check_refusals(&mut sh);
+    check_failed_commands(&mut sh);
+    let (err, ok) = sh.finish();
+    check_error_lines(&err);
+    if !ok
+    {
+        fail("the shell exited non-zero at end-of-input", &err);
+    }
+    std::fs::remove_file(FIXTURE).expect("remove the fixture file");
+    std::fs::remove_dir(FILES_DIR).expect("remove the /files directory");
 
-    // Defect guarded: a command line not run as the program its path names,
-    // or its arguments not passed.
-    let out = sh.turn("/programs/echo hello-shell\n");
+    println!("[shell-tester] PASS");
+}
+
+/// The turns that run a command on a path: the working directory a child
+/// learns, a relative `cd`, and operands resolved through the path.
+fn check_paths(sh: &mut Shell)
+{
+    // Defect guarded: a bare name not launched as the command `/commands`
+    // names, or its arguments not passed.
+    let out = sh.turn("echo hello-shell\n");
     expect_line(&out, "hello-shell", "echo output missing");
 
     // Defect guarded: a child that does not learn its working directory's
     // path (the spawner's PWD entry), so pwd fails in every child. The
     // shell starts at the root, a path with no components.
-    let out = sh.turn("/programs/pwd\n");
+    let out = sh.turn("pwd\n");
     expect_line(&out, "/", "pwd in a child is not the root `/`");
-
-    // `ls /` lists the session view's entries: the read-only `programs` the
-    // test profile's leader adds and the owner's `files`.
-    let out = sh.turn("/programs/ls /\n");
-    expect_line(&out, "programs", "ls / did not list `programs`");
-    expect_line(&out, "files", "ls / did not list `files`");
-
-    // Defect guarded: a relative `cd` not followed by the child's working
-    // directory.
-    let out = sh.turn("cd programs\n");
-    if !out.is_empty()
-    {
-        fail("cd programs wrote output", &out);
-    }
-    let out = sh.turn("/programs/pwd\n");
-    expect_line(
-        &out,
-        "/programs",
-        "pwd after relative `cd programs` is not /programs",
-    );
-
-    // Defect guarded: `..` not returning to the root, or a relative operand
-    // of a child not opened in the shell's working directory.
-    sh.turn("cd ..\n");
-    let out = sh.turn("/programs/ls programs\n");
-    expect_line(
-        &out,
-        "shell",
-        "relative `ls programs` after `cd ..` did not list `shell`",
-    );
-    expect_line(
-        &out,
-        "ls",
-        "relative `ls programs` after `cd ..` did not list `ls`",
-    );
 
     // Defect guarded: a child given the shell's working directory as a
     // capability but not as a path: `ls` with no operand, a relative file
     // operand and a `..` operand all resolve through the path.
-    sh.turn("cd /system/tests/data\n");
-    let out = sh.turn("/programs/ls\n");
+    let out = sh.turn("cd /scratch\n");
+    if !out.is_empty()
+    {
+        fail("cd /scratch wrote output", &out);
+    }
+    let out = sh.turn("pwd\n");
+    expect_line(&out, "/scratch", "pwd after `cd /scratch` is not /scratch");
+    let out = sh.turn("ls\n");
     expect_line(
         &out,
         "test.txt",
-        "no-operand `ls` in /system/tests/data did not list `test.txt`",
+        "no-operand `ls` in /scratch did not list `test.txt`",
     );
-    let out = sh.turn("/programs/cat test.txt\n");
+    let out = sh.turn("cat test.txt\n");
     expect_line(
         &out,
-        "srv-test-marker",
+        "shell-tester-marker",
         "relative `cat test.txt` content missing",
     );
-    let out = sh.turn("/programs/ls ..\n");
-    expect_line(&out, "fixtures", "`ls ..` missed /system/tests");
+    let out = sh.turn("ls ..\n");
+    expect_line(&out, "scratch", "`ls ..` from /scratch missed `scratch`");
 
-    let out = sh.turn("/programs/hello\n");
+    // Defect guarded: a relative `cd` not followed by the child's working
+    // directory.
+    sh.turn("cd ..\n");
+    sh.turn("cd scratch\n");
+    let out = sh.turn("pwd\n");
+    expect_line(
+        &out,
+        "/scratch",
+        "pwd after relative `cd scratch` is not /scratch",
+    );
+}
+
+/// The turns that launch a command, an app's entry by its path with its
+/// stdin forwarded, and `commands`.
+fn check_launches(sh: &mut Shell)
+{
+    let out = sh.turn("hello\n");
     if !out.contains("hello from seraph userspace")
     {
-        fail("external /programs/hello output missing", &out);
+        fail("hello's output missing", &out);
     }
 
     // Defect guarded: input lines not forwarded to a running child. The
-    // command is given as a path, which proves a path runs; stdiotest
-    // uppercases the line it reads.
-    let out = sh.turn("/system/tests/fixtures/programs/stdiotest\nhello-stdio\n");
+    // command is an app's entry given by its path, which proves such a path
+    // launches; stdiotest uppercases the line it reads.
+    let out = sh.turn("/apps/test.seraph.stdiotest/bin/stdiotest\nhello-stdio\n");
     if !out.contains("shouted: HELLO-STDIO")
     {
         fail(
@@ -240,45 +270,109 @@ fn main()
         fail("stdiotest PASS marker missing", &out);
     }
 
+    // Defect guarded: `commands` not naming each command's app, entry and
+    // root, or the shell holding no resolve on its job.
+    let out = sh.turn("commands\n");
+    if !out
+        .lines()
+        .any(|l| l.starts_with("hello: seraph.hello hello, system root "))
+    {
+        fail("`commands` did not name hello's app and system root", &out);
+    }
+}
+
+/// The turns the shell refuses before a child starts: an entry that
+/// presents `display`, and a launch whose working directory the child's
+/// view does not hold. Their error lines are [`check_error_lines`]'s.
+fn check_refusals(sh: &mut Shell)
+{
+    // Defect guarded: an entry that presents `display` started from a
+    // terminal shell.
+    let display = format!("{TARGETS}/display");
+    let out = sh.turn(&format!("{display}\n"));
+    if out.lines().any(|l| !l.starts_with("shell: running "))
+    {
+        fail("a display entry wrote output", &out);
+    }
+
+    // Defect guarded: a launch whose working directory the child's view does
+    // not hold started anyway, or its refusal not reported. `plain` asks
+    // nothing, so its view holds no `/files`.
+    let plain = format!("{TARGETS}/plain");
+    sh.turn(&format!("cd {FILES_DIR}\n"));
+    let out = sh.turn(&format!("{plain} view\n"));
+    if out.lines().any(|l| !l.starts_with("shell: running "))
+    {
+        fail(
+            "a launch with its working directory absent wrote output",
+            &out,
+        );
+    }
+    sh.turn("cd /scratch\n");
+}
+
+/// The turns of a command that fails, each followed by one the shell must
+/// still read.
+fn check_failed_commands(sh: &mut Shell)
+{
     // Defect guarded: a command naming no program, a bare name `/commands`
     // does not hold, or a file that is no program, that ends the shell or
     // writes no error line.
+    let absent = format!("{TARGETS}/absent");
     for (command, after) in [
-        (
-            "/system/tests/fixtures/programs/absent",
-            "after-missing-path",
-        ),
+        (absent.as_str(), "after-missing-path"),
         ("absent", "after-missing-name"),
-        ("/system/tests/data/test.txt", "after-not-a-program"),
+        (FIXTURE, "after-not-a-program"),
     ]
     {
         sh.turn(&format!("{command}\n"));
-        let out = sh.turn(&format!("/programs/echo {after}\n"));
+        let out = sh.turn(&format!("echo {after}\n"));
         expect_line(
             &out,
             after,
             "the shell did not read on after a failed command",
         );
     }
+}
 
-    let (err, ok) = sh.finish();
+/// The shell's stderr `err` holds an error line for each failed or refused
+/// command, and no line of a refused launch's program.
+fn check_error_lines(err: &str)
+{
+    let display = format!("{TARGETS}/display");
+    let plain = format!("{TARGETS}/plain");
+    let absent = format!("{TARGETS}/absent");
     for line in [
-        "shell: command not found: absent",
-        "shell: command not found: /system/tests/fixtures/programs/absent",
+        "shell: command not found: absent".to_owned(),
+        format!("shell: command not found: {absent}"),
     ]
     {
-        expect_line(&err, line, "an error line for a missing program is missing");
+        expect_line(err, &line, "an error line for a missing program is missing");
     }
-    if !err
-        .lines()
-        .any(|l| l.starts_with("shell: ") && l.contains("/system/tests/data/test.txt"))
+    let error_of = |cmd: &str, holds: &dyn Fn(&str) -> bool| {
+        err.lines().any(|l| {
+            l.strip_prefix("shell: ")
+                .and_then(|l| l.strip_prefix(cmd))
+                .is_some_and(holds)
+        })
+    };
+    if !error_of(FIXTURE, &|_| true)
     {
-        fail("no error line for a file that is no program", &err);
+        fail("no error line for a file that is no program", err);
     }
-    if !ok
+    if !error_of(&display, &|rest| rest.contains("presents display"))
     {
-        fail("the shell exited non-zero at end-of-input", &err);
+        fail("no refusal line for an entry that presents display", err);
     }
-
-    println!("[shell-tester] PASS");
+    if !error_of(&plain, &|rest| rest.contains("CWD_ABSENT"))
+    {
+        fail(
+            "no CWD_ABSENT line for a launch with its working directory absent",
+            err,
+        );
+    }
+    if err.lines().any(|l| l.starts_with("program-modes"))
+    {
+        fail("a refused launch started its program", err);
+    }
 }

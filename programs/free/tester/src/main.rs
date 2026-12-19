@@ -3,7 +3,7 @@
 
 // programs/free/tester/src/main.rs
 
-//! Per-program tester for `/programs/free` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/free` (docs/testing.md § Per-program
 //! tester protocol): the header line, a `Mem:` line of four KiB counts with
 //! a non-zero total that holds the free count, and an argument refused.
 

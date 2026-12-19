@@ -3,11 +3,12 @@
 
 // programs/ls/tester/src/main.rs
 
-//! Per-program tester for `/programs/ls` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/ls` (docs/testing.md § Per-program
 //! tester protocol): the working directory listed sorted, a directory, a
 //! file, a file and a directory under their headers, a missing operand
 //! reported while the operands after it are still listed, an unknown flag
-//! refused, and `..` resolved through the working directory's path.
+//! refused, `..` resolved through the working directory's path, and `/`
+//! listing the view its launch gives it, `files` and `commands` among it.
 
 use cli_tester::Tester;
 
@@ -78,6 +79,18 @@ fn main()
     t.check(
         run.out_is(&["a.txt", "b.txt", "sub"]),
         "`..` does not resolve through the working directory",
+        &run,
+    );
+
+    // Defect guarded: a launch view without the names its entry's
+    // namespace:read grant gives, or one `ls /` cannot read.
+    let run = t.run(&["/"]);
+    t.check(
+        run.code == Some(0)
+            && ["files", "commands"]
+                .iter()
+                .all(|n| run.out.lines().any(|l| l == *n)),
+        "`ls /` does not list files and commands",
         &run,
     );
 

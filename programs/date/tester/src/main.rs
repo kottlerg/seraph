@@ -3,7 +3,7 @@
 
 // programs/date/tester/src/main.rs
 
-//! Per-program tester for `/programs/date` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/date` (docs/testing.md § Per-program
 //! tester protocol): one 28-character line in the POSIX default format, and
 //! an argument refused.
 

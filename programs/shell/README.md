@@ -100,7 +100,7 @@ the child's stdin until the exit edge arrives.
 
 The reader/waiter split is what lets the shell forward stdin without wedging: a
 blocked stdin read cannot be cancelled, so a child that never reads stdin (e.g.
-`/programs/hello`) would otherwise hang the shell until the next input line.
+`hello`) would otherwise hang the shell until the next input line.
 
 ### Placement relative to a real shell
 
@@ -136,16 +136,22 @@ shell holds no capabilities but those its session gives its leader.
 ## Testing
 
 Per-program tester at `tester/` (crate `shell-tester`), installed to
-`/system/tests/programs/shell` and run by the `usertest` orchestrator. It drives one
-shell over piped stdio a command at a time, reading to each next prompt before it
-writes the next line: `echo`, `pwd`, `ls` and `cat` run as programs in the
-shell's working directory after absolute and relative `cd`s, with relative and
-`..` operands, each named by its `/programs` path, since the tester's shell holds no view
-service and spawns files only; an external `/programs/hello` spawn;
-`/system/tests/fixtures/programs/stdiotest`, a command given as a path, fed one line to
-prove stdin forwarding; and a missing path, a missing bare name and a file that is
-no program, each of which fails with an error line while the shell reads on. It
-exits non-zero on any mismatch. The terminal interactive
+`/system/tests/programs/shell` and run by the `usertest` orchestrator. It writes
+`/scratch/test.txt` (`shell-tester-marker`) and makes `/files/usertest-shell`, launches
+`/commands/shell` in its job over piped stdio, and drives it a command at a time, reading to each
+next prompt before it writes the next line: `echo hello-shell`; `pwd` (`/`); `cd /scratch`, then
+`pwd`, `ls` (`test.txt`), `cat test.txt` and `ls ..` (`scratch`); `cd ..` and `cd scratch`
+relative, then `pwd`; `hello`; `/apps/test.seraph.stdiotest/bin/stdiotest`, fed one line to prove
+stdin forwarding (`shouted: HELLO-STDIO`, `PASS`); `commands`, whose output holds a line starting
+`hello: seraph.hello hello, system root `; `/apps/test.seraph.shell.targets/bin/display`, refused
+with a stderr line saying it presents display; `cd /files/usertest-shell`, then
+`/apps/test.seraph.shell.targets/bin/plain`, refused `CWD_ABSENT` since `plain` asks nothing, so its
+view holds no `/files`, and nothing started; and an absent path
+(`/apps/test.seraph.shell.targets/bin/absent`), an absent bare name (`absent`) and a file that is no
+program (`/scratch/test.txt`), each of which fails with an error line while the shell reads on. The
+shell exits cleanly at end-of-input. No turn lists outside `/scratch`: a command the shell launches
+takes the rules folded along the job's path, under which `namespace:read` is withheld from a
+`namespace` grant. It exits non-zero on any mismatch. The terminal interactive
 path (the `$ ` prompt rendered via the terminal) and the leader's launches (`hello` through
 `/commands`, a name `/commands` does not hold, and `commands`) are covered by
 `cargo xtask test terminal`. The pure parts (the command path, the app path and its manifest,

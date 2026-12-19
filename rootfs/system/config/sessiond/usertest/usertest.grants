@@ -13,6 +13,29 @@
 # the profile hands its view pwrmgr.deny alone, so it holds that one;
 # test.seraph.asks.ungranted, which asks pwrmgr.deny, is granted nothing, so
 # it holds none.
+#
+# Each tester entry of test.seraph.usertest is granted what its entry asks:
+# what its subject's entry asks, so the rules folded along the tester's job
+# pass its subject the grant below, and pwrmgr.deny for hello's tester. The
+# base apps' entries are granted as the console profile grants them, and
+# seraph.log both of logd's authorities, which the log tester's subject and
+# usertest's own reads of logd's history use. An xtask host test checks the
+# tester lines against the testers' asks.
+grant = seraph.commands cat namespace:read
+grant = seraph.commands cp namespace
+grant = seraph.commands grep namespace:read
+grant = seraph.commands head namespace:read
+grant = seraph.commands ls namespace:read
+grant = seraph.commands mkdir namespace
+grant = seraph.commands mv namespace
+grant = seraph.commands pwd namespace:read
+grant = seraph.commands rm namespace
+grant = seraph.commands stat namespace:read
+grant = seraph.commands tail namespace:read
+grant = seraph.commands touch namespace
+grant = seraph.commands wc namespace:read
+grant = seraph.log log logd.control logd.query
+grant = seraph.shell shell namespace
 grant = test.seraph.asks.beyond beyond files
 grant = test.seraph.asks.capability capability pwrmgr.deny pwrmgr.shutdown
 grant = test.seraph.asks.files files files
@@ -21,3 +44,19 @@ grant = test.seraph.asks.namespace-read namespace-read namespace:read
 grant = test.seraph.asks.volume volume volume:media volume:wedged
 grant = test.seraph.nested nested volume:wedged
 grant = test.seraph.nested.files nested-files files
+grant = test.seraph.usertest cat namespace:read
+grant = test.seraph.usertest cp namespace
+grant = test.seraph.usertest grep namespace:read
+grant = test.seraph.usertest head namespace:read
+grant = test.seraph.usertest hello pwrmgr.deny
+grant = test.seraph.usertest log logd.control logd.query
+grant = test.seraph.usertest ls namespace:read
+grant = test.seraph.usertest mkdir namespace
+grant = test.seraph.usertest mv namespace
+grant = test.seraph.usertest pwd namespace:read
+grant = test.seraph.usertest rm namespace
+grant = test.seraph.usertest shell namespace
+grant = test.seraph.usertest stat namespace:read
+grant = test.seraph.usertest tail namespace:read
+grant = test.seraph.usertest touch namespace
+grant = test.seraph.usertest wc namespace:read

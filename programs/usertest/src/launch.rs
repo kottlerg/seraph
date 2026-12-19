@@ -20,7 +20,7 @@ use ipc::{
     IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels,
     procmgr_process_state, viewd_errors,
 };
-use std::os::seraph::process::{ArgvEnvCap, ChildExt};
+use std::os::seraph::process::{ArgvEnvCap, CommandExt};
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -969,7 +969,6 @@ fn check_refusals(resolver: u64) -> usize
     {
         failed = failed.saturating_add(report(refusal.what, refused(resolver, job, refusal)));
     }
-    failed = failed.saturating_add(report("launch refused: not an app", not_an_app(job)));
     failed = failed.saturating_add(report(
         "launch refused: a launcher no server answers",
         unanswered(job),
@@ -994,25 +993,6 @@ fn refused(resolver: u64, job: u64, refusal: &Refusal) -> Result<(), String>
     let verdict =
         launch_view(job, (&paths, refusal.cwd), handle).and_then(|code| expect(code, refusal.code));
     destroy(handle);
-    verdict
-}
-
-/// Launch `/programs/echo`, a program of no app, into `job`: the view
-/// service refuses it `NOT_ADMITTED`.
-fn not_an_app(job: u64) -> Result<(), String>
-{
-    let mut child = Command::new("/programs/echo")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("/programs/echo not spawned: {e}"))?;
-    let verdict = paths_of(&[]).and_then(|paths| {
-        launch_view(job, (&paths, None), child.process_handle())
-            .and_then(|code| expect(code, viewd_errors::NOT_ADMITTED))
-    });
-    child
-        .wait()
-        .map_err(|e| format!("/programs/echo not waited for: {e}"))?;
     verdict
 }
 
@@ -1311,9 +1291,10 @@ fn beyond_grant(resolver: u64) -> Result<(), String>
             return Err(reason);
         }
         run(handle)?;
-        logged(&format!(
-            "{BEYOND_APP} beyond: ask home beyond its image grant, withheld"
-        ))
+        logged(
+            resolver,
+            &format!("{BEYOND_APP} beyond: ask home beyond its image grant, withheld"),
+        )
     })();
     let _ = syscall::cap_delete(job);
     outcome
@@ -1380,48 +1361,33 @@ fn launch_asks(job: u64, handle: u64) -> Result<IpcMessage, String>
     Ok(reply)
 }
 
-/// Whether logd's history holds an entry holding `text`, read newest first
-/// on the `logd.query` seed usertest holds, within [`LOG_WAIT`].
-fn logged(text: &str) -> Result<(), String>
-{
-    use ipc::log_query::{
-        HistoryEntries, HistoryRequest, QUERY_OK, Walk, reply_more, reply_status,
-    };
+/// The command that reads logd's history: `log`, whose entry asks
+/// `logd.query`, which the test profile's image grants grant it.
+const LOG_COMMAND: &str = "/commands/log";
 
-    let query = std::os::seraph::bootstrap_cap("logd.query")
-        .ok_or_else(|| "usertest holds no logd.query".to_string())?;
+/// Whether the view service's last [`LOG_LINES`] lines in logd's history hold
+/// one holding `text`, within [`LOG_WAIT`]. usertest, an app leading its
+/// session, holds no named capability of its own, so each read runs
+/// [`LOG_COMMAND`] on a job of its own and searches what it shows.
+fn logged(resolver: u64, text: &str) -> Result<(), String>
+{
     let started = Instant::now();
     loop
     {
-        let mut request = HistoryRequest::default();
-        let found = 'walk: loop
+        let job = job_badge(resolver, &paths_of(&[])?)?
+            .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+        let output = Command::new(LOG_COMMAND)
+            .args(["--sender", "viewd", "-n", LOG_LINES])
+            .job_badge(job)
+            .stderr(Stdio::null())
+            .output();
+        let _ = syscall::cap_delete(job);
+        let output = output.map_err(|e| format!("{LOG_COMMAND} not spawned: {e}"))?;
+        if !output.status.success()
         {
-            let reply = ipc_call(query, &request.message(), "QUERY_HISTORY")?;
-            if reply_status(reply.label) != QUERY_OK
-            {
-                return Err(format!("QUERY_HISTORY replied {:#x}", reply.label));
-            }
-            let mut read = false;
-            for entry in HistoryEntries::new(&reply)
-            {
-                if entry
-                    .bytes
-                    .windows(text.len())
-                    .any(|w| w == text.as_bytes())
-                {
-                    break 'walk true;
-                }
-                read = true;
-                request.walk = Walk::Down {
-                    before: Some(entry.seq),
-                };
-            }
-            if !reply_more(reply.label) || !read
-            {
-                break false;
-            }
-        };
-        if found
+            return Err(format!("{LOG_COMMAND} exited {}", output.status));
+        }
+        if String::from_utf8_lossy(&output.stdout).contains(text)
         {
             return Ok(());
         }
@@ -1429,9 +1395,12 @@ fn logged(text: &str) -> Result<(), String>
         {
             return Err(format!("logd's history holds no {text:?}"));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
+
+/// How many of the view service's last lines [`logged`] reads.
+const LOG_LINES: &str = "64";
 
 /// Send `REFERRALS` `request` on `resolver`: the code the view service
 /// answers.

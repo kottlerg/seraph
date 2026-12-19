@@ -33,6 +33,7 @@ The `ls-tester` crate (`programs/ls/tester`) installs at `/system/tests/programs
 - a missing operand exits `1`, is named on stderr, and the later operand is still listed
 - an unknown flag exits `2`
 - `..` resolves through the working directory's path
+- `ls /` lists `files` and `commands`
 
 ---
 

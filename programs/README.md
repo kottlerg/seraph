@@ -34,7 +34,7 @@ fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtur
 | [`tail/`](tail/README.md) | Writes the last lines of files |
 | [`touch/`](touch/README.md) | Creates empty files |
 | [`uptime/`](uptime/README.md) | Writes the time since the kernel timer started |
-| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/system/tests/usertest` |
+| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, the hidden entry `usertest` of the app `test.seraph.usertest`, installed as `/system/tests/usertest` |
 | [`wc/`](wc/README.md) | Counts the lines, words and bytes of files |
 
 ---

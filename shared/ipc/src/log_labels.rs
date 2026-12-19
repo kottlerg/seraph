@@ -798,6 +798,32 @@ mod tests
         }
     }
 
+    // Defect caught: a label logd serves that the gate property does not
+    // define (QUERY_ORIGIN), which the ipc fuzz target and the gate's proof
+    // report as a panic.
+    #[test]
+    fn every_label_logd_serves_is_one_the_property_defines()
+    {
+        for rights in [
+            Rights::NONE,
+            LOG_QUERY_AUTHORITY,
+            LOG_FOLLOW_AUTHORITY,
+            LOG_CONTROL_AUTHORITY,
+            LOG_FLUSH_AUTHORITY,
+        ]
+        {
+            let badge = authority_badge(rights);
+            for label in 0..64
+            {
+                crate::property::log_gate_holds(label, badge, 0);
+            }
+        }
+        assert!(served_on(
+            QUERY_ORIGIN,
+            authority_badge(LOG_QUERY_AUTHORITY)
+        ));
+    }
+
     // Defect caught: a minter label served on a client badge (logd.query), or
     // a master label taken for a minter label.
     #[test]

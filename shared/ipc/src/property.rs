@@ -2585,7 +2585,10 @@ pub(crate) fn log_gate_holds(label_id: u64, raw: u64, more: u16)
         stream_labels::STREAM_BYTES
         | stream_labels::STREAM_RECORD
         | stream_labels::STREAM_REGISTER_NAME => true,
-        log_labels::QUERY_SLOTS | log_labels::QUERY_HISTORY | log_labels::LOG_SUBSCRIBE =>
+        log_labels::QUERY_SLOTS
+        | log_labels::QUERY_HISTORY
+        | log_labels::QUERY_ORIGIN
+        | log_labels::LOG_SUBSCRIBE =>
         {
             assert!(
                 rights.contains(log_labels::LOG_QUERY_AUTHORITY)

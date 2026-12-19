@@ -1982,14 +1982,17 @@ pub fn decode_spaces(admitted: &Admitted<'_, ViewOp>)
 }
 
 /// The window of a named round of [`NAMED_CAPS`] or [`SPACES`], as
-/// [`decode_named_caps`] states.
+/// [`decode_named_caps`] states: the one read of both decoders, and of
+/// `property::viewd_requests_hold_on`.
 #[expect(
     clippy::large_stack_frames,
     reason = "the request's `BootstrapRound` copy (568 B) and the `NamedWindow` read from it \
               (300 B), with their moves; on the view service's request thread's stack or a host \
               test's"
 )]
-fn named_window(admitted: &Admitted<'_, ViewOp>) -> Result<crate::bootstrap::NamedWindow, u64>
+pub(crate) fn named_window(
+    admitted: &Admitted<'_, ViewOp>,
+) -> Result<crate::bootstrap::NamedWindow, u64>
 {
     let invalid = viewd_errors::INVALID_ARGUMENT;
     let caps = admitted.caps();
@@ -2624,13 +2627,13 @@ mod proofs
     }
 
     /// Any request of up to three words, on any label and badge, that
-    /// [`NAMED`] admits, as [`super::TABLE`] does, a `NAMED_CAPS` or a
-    /// `SPACES`, is read in place or refused with `INVALID_ARGUMENT`: three
-    /// words reach the length word and 16 bytes of names, so up to four caps
-    /// each named, a name repeated, and every refusal. The longest loop is the
-    /// walk of the names' 16 bytes, longer than the length word's 8 and the
-    /// search of the two rows, so an
-    /// unwind bound of 18 covers it.
+    /// [`NAMED`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: three words reach the length word and
+    /// 16 bytes of names, so up to four caps each named, a name repeated, and
+    /// every refusal, `NAMED_CAPS` and `SPACES` alike, which
+    /// `decode_named_caps` and `decode_spaces` read the one way. The longest
+    /// loop is the walk of the names' 16 bytes, longer than the length word's
+    /// 8 and the search of the two rows, so an unwind bound of 18 covers it.
     #[kani::proof]
     #[kani::unwind(18)]
     fn every_named_caps_request_is_read_in_place()

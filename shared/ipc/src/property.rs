@@ -3070,8 +3070,8 @@ pub(crate) fn viewd_requests_hold_on(
 {
     use crate::viewd_labels::{
         COMMAND_NAME_MAX, INSTANCE_MAX, Paths, VOLUME_NAME_MAX, ViewOp, decode_add_volume,
-        decode_adopt, decode_inherit, decode_init, decode_launch, decode_named_caps, decode_paths,
-        decode_referrals, decode_resolve, decode_resolve_app, decode_spaces, decode_ticket,
+        decode_adopt, decode_inherit, decode_init, decode_launch, decode_paths, decode_referrals,
+        decode_resolve, decode_resolve_app, decode_ticket, named_window,
     };
     let sent = IpcMessage { badge, ..*msg };
     let placed_paths = |paths: &Paths<'_>, count: u64| view_paths_placed(&sent, paths, count);
@@ -3134,13 +3134,11 @@ pub(crate) fn viewd_requests_hold_on(
         {
             decode_inherit(&admitted).map(|cwd| view_inherit_placed(&sent, cwd))
         }
-        ViewOp::NamedCaps if named =>
+        // One read for both labels, as `decode_named_caps` and
+        // `decode_spaces` each make it: a proof unrolls it once.
+        ViewOp::NamedCaps | ViewOp::Spaces if named =>
         {
-            decode_named_caps(&admitted).map(|window| view_named_placed(&sent, &window))
-        }
-        ViewOp::Spaces if named =>
-        {
-            decode_spaces(&admitted).map(|window| view_named_placed(&sent, &window))
+            named_window(&admitted).map(|window| view_named_placed(&sent, &window))
         }
         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
         ViewOp::Init

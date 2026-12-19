@@ -879,10 +879,12 @@ validation, `bound-boot` (a boot profile image policy binds to an interface),
 with no finite `memory_max`, which would leave the view service bounded by nothing below the
 session's own node), and started the boot session of `required`
 before that of `dependent`, which requires it though its file is read after. It also fails unless
-no owner registry is present at `/data/machine/state/sessiond/owners`, and sessiond logged the
-registry absent and the owner of `operator` that svctest derives from the pin of the root that
-verified `operator`'s profile and the profile's name
-([sessiond](../sessiond/README.md)).
+the owner registry at `/data/machine/state/sessiond/owners` is the one the image calls for, and
+sessiond logged it so: in an image whose build wrote the test statement, the build's registry
+(`svctest_fixtures::statements::REGISTRY_RECORDS`, one record and one damaged record), logged
+`owner registry read, records=1 damaged=1`; in any other, none, logged absent. In both, sessiond
+must have logged the owner of `operator` that svctest derives from the pin of the root that verified
+`operator`'s profile and the profile's name ([sessiond](../sessiond/README.md)).
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and no

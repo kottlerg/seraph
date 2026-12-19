@@ -279,8 +279,9 @@ waits for a profile it requires once that profile's session has started. The ses
 demand, by storage made outside its lock, with at most `SESSIONS_PER_INTERFACE` sessions an
 interface and `CONSOLE_RESERVE` slots kept for the local console; the interface table holds
 `INTERFACE_MAX` (docs/limits.md). No thread holds the tables' lock across a call, and the stop
-thread takes no other lock and calls only procmgr and memmgr, so a request on the service endpoint,
-however slow, delays a stop by at most one section under that lock. Each session's entry keeps its
+thread takes no other lock but the configuration reader's, which the read holds only to set or clear
+the running reader, and calls only procmgr and memmgr, so a request on the service endpoint, however
+slow, delays a stop by at most one section under either lock. Each session's entry keeps its
 capabilities for the session's life, so sessiond holds its CSpace above a low-water mark of free
 slots (`src/headroom.rs`, docs/limits.md) and makes no session whose top-up memmgr refuses. The list
 and stop paths allocate nothing, and the stack they use is touched at start, so sessiond answers
@@ -461,8 +462,10 @@ replay of the seeds under `config/fuzz/sessiond-records/seeds/` on every `cargo 
 Bounded verification). xtask's host tests decode every profile and image policy the repository ships
 as sessiond does. svctest's `sessiond_profiles` phase reads from sessiond's log that it refused the
 services layer's three profiles validation refuses and started `required` at boot before
-`dependent`, which requires it, and that it found the owner of `operator`, which svctest derives
-itself, with no owner registry present. svctest's `sessiond_operator` phase drives sessiond as an
+`dependent`, which requires it, that it found the owner registry the image holds (the build's, of
+one record and one damaged record, in an image with the test statement, and none in any other), and
+that it found the owner of `operator`, which svctest derives itself. svctest's `sessiond_operator`
+phase drives sessiond as an
 interface, through its `sessiond.operator` seed, and as a stop-authority holder: the opens image
 policy refuses, a boot server's session stopped, restarted after its backoff and, its one restart
 spent, stopped for good, `dependent`'s restart waiting for the session of `required`, stopped before

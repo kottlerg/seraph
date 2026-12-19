@@ -259,10 +259,11 @@ service executes as built, since procmgr verified it.
   ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
-  lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr
-  and memmgr, so no client of its service endpoint can delay a stop. An interface holds at most
-  `SESSIONS_PER_INTERFACE` sessions, and the slots the console reserve keeps are taken only by an
-  interface whose badge carries the console right, so no interface can take every slot from the
+  lock but that of sessiond's tables, which no thread holds across a call, and that of its
+  configuration reader, which the read holds only to set or clear the running reader, and calls only
+  procmgr and memmgr, so no client of its service endpoint can delay a stop. An interface holds at
+  most `SESSIONS_PER_INTERFACE` sessions, and the slots the console reserve keeps are taken only by
+  an interface whose badge carries the console right, so no interface can take every slot from the
   console. A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
   while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
   `services/sessiond`, `shared/ipc/src/stop_labels.rs`).

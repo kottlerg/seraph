@@ -82,12 +82,15 @@
 //!   calls on a capability slot another thread deleted.
 //! - [`Sessiond::deaths`] holds the death queues and the wait set. Only the
 //!   service threads take it, and never with the tables' lock held.
-//! - The stop thread takes no lock but the tables', and waits otherwise only
-//!   in its calls to procmgr and memmgr, which never call sessiond. A request
-//!   on the service endpoint, however slow, delays a stop by at most one
-//!   section under the tables' lock. The stop path allocates nothing: its
+//! - The stop thread takes no lock but the tables' and the configuration
+//!   reader's (`statement::Reader::running`), and waits otherwise only in its
+//!   calls to procmgr and memmgr, which never call sessiond. It holds the
+//!   reader's lock across its calls on the reader; the read holds it only to
+//!   set or clear the running reader, across no call. A request on the service
+//!   endpoint, however slow, delays a stop by at most one section under the
+//!   tables' lock or one such set or clear. The stop path allocates nothing: its
 //!   reply is built in a fixed array, its stack is touched at start, and the
-//!   thread parks once at start, so the notification its lock waits on is made
+//!   thread parks once at start, so the notification its locks wait on is made
 //!   before memory runs short.
 
 mod calls;

@@ -384,9 +384,12 @@ configuration reader reads: `machine-owned`, whose owner the registry records; `
 which sets a key image policy's `machine-config.profile-fields` does not name; `operator`, an image
 profile's name; and `machine-damaged`; and `machine-owned`'s machine grants under `grants/`
 (`MACHINE_GRANTS`), one line the grants ceiling the sign writes bounds and one it bounds in neither
-scope. Beside the statement the pack writes the owner registry,
-`/data/machine/state/sessiond/owners` (`write_registry`), with one record of `machine-owned`'s
-owner and one record of `machine-damaged` whose checksum is broken.
+scope; and its spaces file, `spaces.conf` (`fixture::STATEMENT_SPACES`): `machine-files` and
+`machine-image` granted to `machine-owned`, the second a name the image's spaces file defines, and
+`machine-unheld` granted to `machine-damaged`. Beside the statement the pack writes the owner
+registry, `/data/machine/state/sessiond/owners` (`write_registry`), with one record of
+`machine-owned`'s owner, one of `machine-files`' owner, and one record of `machine-damaged` whose
+checksum is broken.
 The pack writes it only when the sysroot installs both programs. It writes the same machine set
 signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
 `machine-unadmitted`, `machine-excluded` and `system-trust` profiles name. Under
@@ -981,9 +984,11 @@ writes into that image policy, before it signs the configuration trees, the line
 test statement when the pack writes it (§ Apps and sets): `machine-config = admit` and the pin of
 the build's root, which signs the statement, and `machine-config.trust = 1`
 (`svctest_stage::write_machine_admit`), and beside it image policy's grants ceiling,
-`/system/config/sessiond/machine.grants`, which bounds the test statement's machine grants; the
-policy in the tree carries neither line, since the pin is the build identity's, and a sign whose
-pack writes no statement drops them and the ceiling.
+`/system/config/sessiond/machine.grants`, which bounds the test statement's machine grants, and
+the image's spaces file, `/system/config/sessiond/spaces.conf` (`fixture::IMAGE_SPACES`,
+`machine-image` granted to `operator`); the policy in the tree carries neither line, since the pin
+is the build identity's, and a sign whose pack writes no statement drops them, the ceiling and the
+spaces file.
 
 Example — stage `svctest` as the canonical cells do and run it (`--repack-only` keeps the staging;
 a plain repack would restore the removed recipes):

@@ -11,7 +11,7 @@ use app_manifest::Ask;
 
 use super::*;
 use crate::launch::{
-    Access, Entry, Grants, Holdings, Launched, Launcher, ROOT_PATH, Session, ceiling, grant,
+    Access, Entry, Grants, Holdings, Launched, Launcher, Placed, ROOT_PATH, Session, ceiling, grant,
 };
 
 /// The pin of the root that verified the grants file.
@@ -114,7 +114,7 @@ const EVERY_ASK: [Ask<'static>; 12] = [
 ];
 
 // Defect caught: a grant of `namespace` withholding an ask for a part of the
-// namespace it holds, such as `namespace:read`, `files` or a volume, or a
+// namespace it holds, such as `namespace:read`, `files`, a volume or a space, or a
 // grant covering an ask it holds no part of, or one it holds only read-only.
 #[test]
 fn a_grant_covers_each_ask_for_a_part_it_holds()
@@ -132,11 +132,17 @@ fn a_grant_covers_each_ask_for_a_part_it_holds()
     {
         assert_eq!(wide.rule(&ask), Rule::Granted, "{ask:?}");
     }
-    assert_eq!(wide.rule(&Ask::Space(b"shared")), Rule::Withheld);
+    assert_eq!(wide.rule(&Ask::Space(b"shared")), Rule::Granted);
+    assert_eq!(wide.rule(&Ask::Space(b"photos")), Rule::Granted);
     assert_eq!(wide.rule(&Ask::Capability(b"logd.query")), Rule::Withheld);
     let read = Rules::granting([Ask::NamespaceRead]);
     let entry = Rules::granting([Ask::Files, Ask::Volume(b"media")]);
-    for ask in [Ask::Namespace, Ask::Home, Ask::Volume(b"card")]
+    for ask in [
+        Ask::Namespace,
+        Ask::Home,
+        Ask::Volume(b"card"),
+        Ask::Space(b"shared"),
+    ]
     {
         assert_eq!(read.rule(&ask), Rule::Withheld, "{ask:?}");
         assert_eq!(entry.rule(&ask), Rule::Withheld, "{ask:?}");
@@ -147,6 +153,11 @@ fn a_grant_covers_each_ask_for_a_part_it_holds()
         Rules::granting([Ask::Volume(b"media"), Ask::Namespace]),
         wide,
         "a volume the grant covers is no exception"
+    );
+    assert_eq!(
+        Rules::granting([Ask::Space(b"shared"), Ask::Namespace]),
+        wide,
+        "a space the grant covers is no exception"
     );
 }
 
@@ -160,13 +171,24 @@ fn a_fold_over_a_granted_namespace_grants_the_asks_it_covers()
     let shell = Rules::granting([Ask::Namespace]);
     let ls = Rules::granting([Ask::NamespaceRead]);
     assert_eq!(ls.stricter(&shell).rule(&Ask::NamespaceRead), Rule::Granted);
-    let child = Rules::granting([Ask::Files, Ask::Home, Ask::Volume(b"media")]);
+    let child = Rules::granting([
+        Ask::Files,
+        Ask::Home,
+        Ask::Volume(b"media"),
+        Ask::Space(b"shared"),
+    ]);
     let folded = child.stricter(&shell);
-    for ask in [Ask::Files, Ask::Home, Ask::Volume(b"media")]
+    for ask in [
+        Ask::Files,
+        Ask::Home,
+        Ask::Volume(b"media"),
+        Ask::Space(b"shared"),
+    ]
     {
         assert_eq!(folded.rule(&ask), Rule::Granted, "{ask:?}");
     }
     assert_eq!(folded.rule(&Ask::Volume(b"card")), Rule::Withheld);
+    assert_eq!(folded.rule(&Ask::Space(b"photos")), Rule::Withheld);
     assert_eq!(folded.rule(&Ask::NamespaceRead), Rule::Withheld);
     let writer = Rules::granting([Ask::Namespace, Ask::Files]);
     let under_read = writer.stricter(&ls);
@@ -197,6 +219,7 @@ fn a_covered_ask_holds_nothing_the_covering_ask_does_not()
             assert!(!by_narrower.is_empty(), "{narrower:?}");
             assert!(by_narrower.whole() <= by_wider.whole(), "{narrower:?}");
             assert!(by_narrower.volume(0) <= by_wider.volume(0), "{narrower:?}");
+            assert!(by_narrower.space(0) <= by_wider.space(0), "{narrower:?}");
             for entry in Entry::ALL
             {
                 assert!(
@@ -213,6 +236,7 @@ const OWNED: Session = Session {
     owner: true,
     system: true,
     programs: false,
+    spaces: 1,
 };
 
 /// The session's one volume, `media`, at index 0.
@@ -221,18 +245,34 @@ fn placed(name: &[u8]) -> Option<usize>
     (name == b"media").then_some(0)
 }
 
+/// The session's one space, `shared`, at index 0.
+fn placed_space(name: &[u8]) -> Option<usize>
+{
+    (name == b"shared").then_some(0)
+}
+
+/// The session's volumes and spaces by name.
+fn at() -> Placed<'static>
+{
+    Placed {
+        volume: &placed,
+        space: &placed_space,
+    }
+}
+
 /// What an entry asking `asks` under `rules` is granted and referred,
 /// launched by the leader with its own path asks in a job of the whole
 /// namespace.
 fn launched(asks: &[Ask<'_>], rules: &Rules) -> (Holdings, Holdings)
 {
     let leader = Holdings::session(OWNED);
-    let whole = ceiling([ROOT_PATH], &leader, &placed).unwrap();
+    let whole = ceiling([ROOT_PATH], &leader, at()).unwrap();
     let launcher = Launcher {
         session: OWNED,
         holdings: &leader,
         holds_app: &|_| false,
         volume: &placed,
+        space: &placed_space,
         ceiling: &whole,
         rules,
     };
@@ -276,13 +316,14 @@ fn within_the_ceiling_a_grant_is_held_a_consent_referred_and_a_withheld_ask_abse
 fn a_named_path_only_a_withheld_ask_covers_is_not_asked()
 {
     let leader = Holdings::session(OWNED);
-    let whole = ceiling([ROOT_PATH], &leader, &placed).unwrap();
+    let whole = ceiling([ROOT_PATH], &leader, at()).unwrap();
     let rules = Rules::granting([Ask::Temp]);
     let launcher = Launcher {
         session: OWNED,
         holdings: &leader,
         holds_app: &|_| false,
         volume: &placed,
+        space: &placed_space,
         ceiling: &whole,
         rules: &rules,
     };
@@ -525,15 +566,15 @@ fn a_grants_path_takes_a_label_and_an_ask_reads_as_written()
 
 // Defect caught: the machine line and the ceiling's line intersected by the
 // asks they name alone, so a ceiling's `namespace` refuses a machine line's
-// `files` it holds, and a machine line's `namespace` gains nothing under a
+// `files` or a space it holds, and a machine line's `namespace` gains nothing under a
 // ceiling's `files`, or gains `namespace` itself.
 #[test]
 fn a_covering_ask_on_either_side_of_the_ceiling_admits_what_it_covers()
 {
     let ceiling = b"grant = org.example.app main namespace
-    grant = org.example.tool main files volume:media
+    grant = org.example.tool main files space:shared volume:media
 ";
-    let machine = b"grant = org.example.app main files volume:media
+    let machine = b"grant = org.example.app main files space:shared volume:media
     grant = org.example.tool main namespace
 ";
     let grants =
@@ -542,6 +583,7 @@ fn a_covering_ask_on_either_side_of_the_ceiling_admits_what_it_covers()
     let app = rules.rules(&IMAGE, b"org.example.app", b"main");
     assert_eq!(app.rule(&Ask::Files), Rule::Granted);
     assert_eq!(app.rule(&Ask::Volume(b"media")), Rule::Granted);
+    assert_eq!(app.rule(&Ask::Space(b"shared")), Rule::Granted);
     assert_eq!(app.rule(&Ask::Home), Rule::Withheld);
     assert_eq!(app.rule(&Ask::Namespace), Rule::Withheld);
     assert_eq!(
@@ -554,6 +596,8 @@ fn a_covering_ask_on_either_side_of_the_ceiling_admits_what_it_covers()
     assert_eq!(tool.rule(&Ask::Files), Rule::Granted);
     assert_eq!(tool.rule(&Ask::Volume(b"media")), Rule::Granted);
     assert_eq!(tool.rule(&Ask::Volume(b"other")), Rule::Withheld);
+    assert_eq!(tool.rule(&Ask::Space(b"shared")), Rule::Granted);
+    assert_eq!(tool.rule(&Ask::Space(b"other")), Rule::Withheld);
     assert_eq!(tool.rule(&Ask::Home), Rule::Withheld);
     assert_eq!(tool.rule(&Ask::Namespace), Rule::Withheld);
     assert_eq!(

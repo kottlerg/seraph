@@ -81,6 +81,8 @@ set's, are composed only under a root the tree holds.
 | `/runtime` | forwarded | read and write | the rendezvous tree, a tree of the tmpfs backend beside `/temp` |
 | `/volumes` | the view's | read and write | the session's volumes, in the order they were placed |
 | `/volumes/<name>` | forwarded | read and write | the root placed at the name (§ Volumes) |
+| `/spaces` | the view's | read and write | the session's spaces, in the order `SPACES` named them |
+| `/spaces/<name>` | forwarded | read and write at most, and the root's own | `files/` of the root `SPACES` handed over for the name (§ Spaces) |
 | `/scratch` | forwarded | read and write | the leader's job scratch, a tree of the tmpfs backend; a launch view's is its job's ([tmpfs.md](tmpfs.md) § A job's scratch) |
 | `/self` | the view's | read and write | the view's own app's entries at a second name |
 | `/self/bundle`, `/self/settings`, `/self/state`, `/self/cache` | forwarded | as at their session paths | `/apps/<own identifier>`, `/settings/<own identifier>`, and `/containers/<own identifier>/state` and `/cache`, on the same caps |
@@ -88,7 +90,8 @@ set's, are composed only under a root the tree holds.
 The root lists `apps`, `commands`, then `files` and `settings` when the session holds owner storage,
 on disk or in memory, then `containers` and `groups` when the leader's entry declares `storage`,
 then `system` and `programs` when their flags are set, then `temp`, `runtime`, `volumes`, listed
-whether or not a volume is placed, and `scratch`, then `self` for an app leader. An entry the view
+whether or not a volume is placed, then `spaces` when the session holds at least one space, and
+`scratch`, then `self` for an app leader. An entry the view
 does not hold is absent: not listed, and a lookup of it answers `NotFound`. No entry hides behind a
 right, so every directory lists exactly what it holds. A `/settings` directory, a container with
 its `state` and `cache`, and a group are made in the owner's storage, each component of its path,
@@ -164,8 +167,9 @@ reply is the holding server's.
   call that still names it.
 
 The view service holds at most one cap per forwarded entry: `5 × APPS_MAX + GROUPS_HELD_MAX + 7 +
-VOLUMES_MAX` caps for a session at its bounds (an app's tree, settings, container, `state` and
-`cache`, each group, the seven entries of their own, and each volume's root).
+VOLUMES_MAX + SPACES_MAX` caps for a session at its bounds (an app's tree, settings, container,
+`state` and `cache`, each group, the seven entries of their own, and each volume's and each space's
+root).
 
 ---
 
@@ -199,6 +203,37 @@ most `VOLUMES_MAX` (16) volumes, and a name once.
 The session view holds every volume read-write. A launch view holds the volumes its grant names,
 each by its `volume:<name>` ask or `namespace`, `namespace:read` read-only, and lists `/volumes`
 only when its grant holds one or the whole namespace ([launch.md](launch.md) § The grant).
+
+---
+
+## Spaces
+
+`/spaces` holds the session's spaces: storage with an owner of its own
+([Filesystem Layout](../../../docs/filesystem-layout.md) § Owners), granted to the session's profile
+by name. sessiond hands the view service one root for each space, an endpoint capability with Send
+and Grant on the space owner's directory, in `SPACES` requests before `INIT`
+([ipc-interface.md](ipc-interface.md) § Label 13), each named by the space's name, one component of
+the entry-name form. A session holds at most `SPACES_MAX` (8) spaces, and a name once: a request
+that names one twice, names a bad name, passes the bound or sends a cap that is not a node root is
+refused whole. Once `INIT` has composed the view a `SPACES` is refused, so a session's spaces are
+fixed when it is opened.
+
+- **Placement.** Each root is held in a table of its own (`viewd_compose::spaces`) at the index its
+  request gave it, in the order the requests named them, for the session's life.
+- **Listing.** The session view's root lists `spaces` only when the session holds at least one
+  space; `/spaces` lists each space by its name. A space the session does not hold is not listed,
+  and a lookup of it answers `NotFound`.
+- **Forwarding.** A walk below `/spaces/<name>` is forwarded, as § Forwarded walks says, to the
+  `files/` directory of the root: the space's storage is the owner directory's `files/`, and its
+  other entries (the `settings/` that vfsd makes in every owner directory) are not reached.
+- **Rights.** `SPACES` carries no access: the entry is forwarded at read and write at most, and a
+  root vfsd made read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`) bounds every walk through it, so
+  a space granted read alone is never writable from the view.
+- **Held by a launch view.** The session view holds every space read-write. A launch view holds a
+  space by its `space:<name>` ask, or by `namespace`, `namespace:read` read-only, and lists
+  `/spaces` only when it holds one ([launch.md](launch.md) § The grant). A launch's referral names
+  each space by a bit (`REFERRED_SPACES_SHIFT` plus its index, [ipc-interface.md](ipc-interface.md)
+  § Label 7).
 
 ---
 

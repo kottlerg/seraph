@@ -183,10 +183,49 @@ services_share = 8M
 view_system = yes
 ";
 
+/// The test statement's spaces file, in its index
+/// (`sessiond_config::STATEMENT_SPACES_NAME`).
+pub const SPACES_NAME: &str = "spaces.conf";
+
+/// The test statement's space that sessiond takes, granted to
+/// [`OWNED_PROFILE`] for read and write: its session's view holds it at
+/// `/spaces/<name>`.
+pub const SPACE: &str = "machine-files";
+
+/// The owner the build's owner registry records for [`SPACE`] under the
+/// build's root, which verifies the test statement.
+pub const SPACE_OWNER: [u8; 16] = *b"svctest-space-01";
+
+/// The test statement's space that the image's spaces file
+/// ([`IMAGE_SPACES`]) also defines: sessiond refuses the statement's, and
+/// no view holds it.
+pub const IMAGE_SPACE: &str = "machine-image";
+
+/// The test statement's space granted only to [`DAMAGED_PROFILE`], which
+/// sessiond refuses: no profile taken holds it, and no view holds it.
+pub const UNHELD_SPACE: &str = "machine-unheld";
+
+/// The test statement's spaces file: [`SPACE`], [`IMAGE_SPACE`] and
+/// [`UNHELD_SPACE`].
+pub const STATEMENT_SPACES: &str = "space = machine-files machine-owned
+space = machine-image machine-owned
+space = machine-unheld machine-damaged
+";
+
+/// The image's spaces file (`sessiond_config::SPACES_PATH`), which the build
+/// writes beside the lines that admit the test statement: [`IMAGE_SPACE`],
+/// granted to the services layer's image profile `operator`. No record of
+/// the build's owner registry names it, which also holds a damaged record,
+/// so sessiond refuses it for want of an owner; its name stays the image's,
+/// and the statement's space of that name is refused.
+pub const IMAGE_SPACES: &str = "space = machine-image operator
+";
+
 /// The owner registry the build writes beside the test statement
 /// (`sessiond_owners::PATH`): a record of [`OWNED_OWNER`] for
-/// [`OWNED_PROFILE`], then one damaged record.
-pub const REGISTRY_RECORDS: usize = 2;
+/// [`OWNED_PROFILE`], a record of [`SPACE_OWNER`] for [`SPACE`], then one
+/// damaged record.
+pub const REGISTRY_RECORDS: usize = 3;
 
 /// The test statement of [`OLDER_SEQUENCE`]: its files, signed as the test
 /// statement's are, under their install paths in [`CONFIG_DIR`], so svctest

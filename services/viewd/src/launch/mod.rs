@@ -795,7 +795,12 @@ fn job_ceiling(viewd: &Viewd, admitted: &Admitted<'_, ViewOp>) -> Result<Holding
 {
     let paths = vl::decode_paths(admitted)?;
     let volume = |name: &[u8]| viewd.volume_index(name);
-    compose::ceiling(paths.iter(), &viewd.session_holdings(), &volume).map_err(|r| refusal_code(&r))
+    let space = |name: &[u8]| viewd.space_index(name);
+    let placed = compose::Placed {
+        volume: &volume,
+        space: &space,
+    };
+    compose::ceiling(paths.iter(), &viewd.session_holdings(), placed).map_err(|r| refusal_code(&r))
 }
 
 /// Answer the `ADOPT_LEADER` `admitted` on `viewd`'s view: keep its
@@ -1180,11 +1185,13 @@ fn composed<'a>(
     };
     let holds_app = |identifier: &[u8]| caller.holds_app(viewd, identifier);
     let volume = |name: &[u8]| viewd.volume_index(name);
+    let space = |name: &[u8]| viewd.space_index(name);
     let from = Launcher {
         session: viewd.session(),
         holdings: &caller.holdings,
         holds_app: &holds_app,
         volume: &volume,
+        space: &space,
         ceiling: &caller.ceiling,
         rules,
     };
@@ -1561,7 +1568,9 @@ fn is_signal(cap: u64) -> bool
 
 /// The read-write and read-only `REFERRED_*` masks of `referred`, of a
 /// session holding `placed` volumes: a volume's bit is
-/// `REFERRED_VOLUMES_SHIFT` above its index, set only for one placed.
+/// `REFERRED_VOLUMES_SHIFT` above its index, set only for one placed, and a
+/// space's `REFERRED_SPACES_SHIFT` above its, which a launch refers only
+/// for a space the session holds, at most `SPACES_MAX`.
 fn masks(referred: &Holdings, placed: usize) -> (u64, u64)
 {
     let mut masks = (0, 0);
@@ -1582,11 +1591,17 @@ fn masks(referred: &Holdings, placed: usize) -> (u64, u64)
     let (read_write, read_only) = referred.volumes();
     masks.0 |= (read_write & held) << vl::REFERRED_VOLUMES_SHIFT;
     masks.1 |= (read_only & held) << vl::REFERRED_VOLUMES_SHIFT;
+    let spaces = (1u64 << vl::SPACES_MAX) - 1;
+    let (read_write, read_only) = referred.spaces();
+    masks.0 |= (read_write & spaces) << vl::REFERRED_SPACES_SHIFT;
+    masks.1 |= (read_only & spaces) << vl::REFERRED_SPACES_SHIFT;
     masks
 }
 
 // A volume's `REFERRED_*` bit lies within the mask `Holdings` keeps it in.
 const _: () = assert!(vl::VOLUMES_MAX <= compose::VOLUMES_HELD_MAX);
+// A space's `REFERRED_*` bit lies within the mask `Holdings` keeps it in.
+const _: () = assert!(vl::SPACES_MAX <= compose::SPACES_HELD_MAX);
 
 /// The `REFERRED_*` bit of `entry`.
 const fn referred_bit(entry: Entry) -> u64

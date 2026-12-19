@@ -30,7 +30,7 @@
 use sessiond_config::launch;
 use sessiond_config::policy::{self, MachineConfig, Policy};
 use sessiond_config::profile::{self, Leader, Profile};
-use sessiond_config::record::{self, BUFFER_SIZE, RECORD_SIZE};
+use sessiond_config::record::{self, BUFFER_SIZE, RECORD_SIZE, SPACES_AT};
 use sessiond_config::set;
 use sessiond_owners::{
     Attached, Key, Kind, Label, OWNER_ID_LEN, Origin, OwnerId, PIN_LEN, Registry, Source,
@@ -44,7 +44,7 @@ pub struct Judged
 {
     /// The machine profiles taken.
     pub machine: Machine,
-    /// How many records the reader wrote that were refused.
+    /// How many profile records the reader wrote that were refused.
     pub refused: usize,
 }
 
@@ -60,7 +60,8 @@ pub enum Unjudged
 
 /// Judge the records of `buffer`, a private copy of the reader's, of the
 /// statement of `sequence` verified under the root `pin`, beside the image
-/// profiles of `loaded`, each new owner recorded in `registry`.
+/// profiles of `loaded`, each new owner recorded in `registry`: its profile
+/// records, then its space records (`crate::spaces::statement`).
 ///
 /// # Errors
 /// [`Unjudged`]; a refused profile is logged and counted instead.
@@ -74,7 +75,8 @@ pub fn judge(
     let (header, rest) = buffer
         .split_first_chunk::<RECORD_SIZE>()
         .ok_or(Unjudged::Header(record::Fault::Magic))?;
-    let count = record::decode_header(header).map_err(Unjudged::Header)?;
+    let counts = record::decode_header(header).map_err(Unjudged::Header)?;
+    let count = counts.profiles;
     let policy = policy::decode(&loaded.texts.policy).map_err(|_| Unjudged::NoTexts)?;
     let Some(machine) = policy.machine
     else
@@ -91,17 +93,21 @@ pub fn judge(
     {
         return Err(Unjudged::NoTexts);
     }
-    let none = |refused| {
-        Ok(Judged {
-            machine: Machine {
-                records: Vec::new(),
-                order: Vec::new(),
-                sequence,
-            },
-            refused,
-        })
+    let source = Source {
+        origin: Origin::Machine,
+        pin: *pin,
     };
-    if !machine.admits_section("profiles")
+    let (records, order) = if machine.admits_section("profiles")
+    {
+        judge_profiles(
+            loaded,
+            (&image, &policy, &machine),
+            (rest, count),
+            source,
+            registry,
+        )
+    }
+    else
     {
         if count != 0
         {
@@ -109,21 +115,55 @@ pub fn judge(
                 warn: "image policy admits no machine profile: the statement's {count} are refused"
             );
         }
-        return none(count);
-    }
+        (Vec::new(), Vec::new())
+    };
+    let refused = count.saturating_sub(records.len());
+    let slots = buffer
+        .get(SPACES_AT..)
+        .unwrap_or_default()
+        .as_chunks::<RECORD_SIZE>()
+        .0;
+    let judged = crate::spaces::Statement {
+        loaded,
+        machine: &records,
+        admitted: machine.admits_section("spaces"),
+        source,
+    };
+    let (spaces, _) = crate::spaces::statement(&judged, (slots, counts.spaces), registry);
+    Ok(Judged {
+        machine: Machine {
+            records,
+            order,
+            sequence,
+            spaces,
+        },
+        refused,
+    })
+}
+
+/// Judge the first `count` profile records of `rest`, the buffer past its
+/// header, beside the image profiles `image` of `loaded`, under image
+/// policy `policy` and its `machine` admission, each new owner keyed by
+/// `source` and recorded in `registry`: the records taken, and the indices
+/// of the machine boot profiles in start order.
+fn judge_profiles(
+    loaded: &Loaded,
+    (image, policy, machine): (&[Profile<'_>], &Policy<'_>, &MachineConfig<'_>),
+    (rest, count): (&[u8], usize),
+    source: Source,
+    registry: &mut Registry,
+) -> (Vec<Record>, Vec<usize>)
+{
     let labels: Vec<Label> = loaded
         .records
         .iter()
         .filter_map(|record| Label::new(record.name.as_bytes()))
         .collect();
     let judge = Judge {
-        policy: &policy,
-        machine: &machine,
+        policy,
+        machine,
         labels: &labels,
-        source: Source {
-            origin: Origin::Machine,
-            pin: *pin,
-        },
+        source,
     };
     let mut taken: Vec<(Profile<'_>, OwnerId)> = Vec::new();
     for (index, chunk) in rest
@@ -139,16 +179,7 @@ pub fn judge(
             taken.push(admitted);
         }
     }
-    let (records, order) = judge_set(loaded, &image, &taken, &policy);
-    let refused = count.saturating_sub(records.len());
-    Ok(Judged {
-        machine: Machine {
-            records,
-            order,
-            sequence,
-        },
-        refused,
-    })
+    judge_set(loaded, image, &taken, policy)
 }
 
 /// What one record is judged against.
@@ -230,15 +261,7 @@ impl Judge<'_>
             label,
             source: self.source,
         };
-        let Some(fresh) = draw_owner()
-        else
-        {
-            refuse(format_args!("no owner identifier was drawn"));
-            return None;
-        };
-        match registry.attach(key, fresh, |file| {
-            crate::state::write(sessiond_owners::PATH, file)
-        })
+        match owner(registry, key)
         {
             Ok(Attached::Recorded(owner)) => Some((profile, owner)),
             Ok(Attached::Made(owner)) =>
@@ -250,15 +273,50 @@ impl Judge<'_>
                 );
                 Some((profile, owner))
             }
-            Err(refusal) =>
+            Err(unowned) =>
             {
-                refuse(format_args!(
-                    "the owner registry gives no owner: {refusal:?}"
-                ));
+                refuse(format_args!("{unowned}"));
                 None
             }
         }
     }
+}
+
+/// Why [`owner`] gives no owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unowned
+{
+    /// No owner identifier was drawn.
+    NoDraw,
+    /// The owner registry gives no owner.
+    Registry(sessiond_owners::Refusal),
+}
+
+impl core::fmt::Display for Unowned
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match self
+        {
+            Self::NoDraw => f.write_str("no owner identifier was drawn"),
+            Self::Registry(refusal) => write!(f, "the owner registry gives no owner: {refusal:?}"),
+        }
+    }
+}
+
+/// The owner of `key` that `registry` records, or a new one drawn at
+/// random that it records, writing its file.
+///
+/// # Errors
+/// [`Unowned`].
+pub fn owner(registry: &mut Registry, key: Key) -> Result<Attached, Unowned>
+{
+    let fresh = draw_owner().ok_or(Unowned::NoDraw)?;
+    registry
+        .attach(key, fresh, |file| {
+            crate::state::write(sessiond_owners::PATH, file)
+        })
+        .map_err(Unowned::Registry)
 }
 
 /// A new owner's identifier, drawn from the kernel's random source; `None`

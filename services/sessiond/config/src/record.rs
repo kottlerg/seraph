@@ -13,12 +13,15 @@
 //! [`crate::profile`] judge as they judge a profile's line.
 //!
 //! The reader's buffer is [`BUFFER_SIZE`] bytes: a header of [`RECORD_SIZE`]
-//! bytes ([`encode_header`], [`decode_header`]), then up to [`PROFILES_MAX`]
-//! records of [`RECORD_SIZE`] bytes each ([`encode`], [`decode`]). Integers are
-//! little-endian. The form is canonical: every byte the format holds at zero is
-//! zero, a key the profile does not set has every byte of its field zero, and a
-//! list's words are joined by one space, so an accepted record is the one
-//! encoding of its profile. services/sessiond/docs/configuration.md § Machine
+//! bytes ([`encode_header`], [`decode_header`]), then [`PROFILES_MAX`] slots of
+//! [`RECORD_SIZE`] bytes for the profiles' records ([`encode`], [`decode`]),
+//! then [`SPACES_MAX`] slots of [`RECORD_SIZE`] bytes for the records of the
+//! statement's spaces ([`encode_space`], [`decode_space`]), each kind's records
+//! in its slots' order from the first. Integers are little-endian. The form is
+//! canonical: every byte the format holds at zero is zero, a key the profile
+//! does not set has every byte of its field zero, and a list's words, and a
+//! space line's, are joined by one space, so an accepted record is the one
+//! encoding of its profile or its space. services/sessiond/docs/configuration.md § Machine
 //! profiles states the layout and is the authority for it.
 
 use core::ops::Range;
@@ -33,15 +36,31 @@ pub const RECORD_SIZE: usize = 4096;
 /// The most machine profiles one statement gives (docs/limits.md).
 pub const PROFILES_MAX: usize = 16;
 
+/// The most spaces one statement defines: the spaces file's bound
+/// (`spaces::SPACES_MAX`).
+pub const SPACES_MAX: usize = crate::spaces::SPACES_MAX;
+
 /// The bytes of the reader's buffer: the header, then [`PROFILES_MAX`]
-/// records.
-pub const BUFFER_SIZE: usize = RECORD_SIZE * (PROFILES_MAX + 1);
+/// profile records, then [`SPACES_MAX`] space records.
+pub const BUFFER_SIZE: usize = RECORD_SIZE * (1 + PROFILES_MAX + SPACES_MAX);
+
+/// The offset of the first space record's slot in the reader's buffer.
+pub const SPACES_AT: usize = RECORD_SIZE * (1 + PROFILES_MAX);
+
+/// The field of a space record's line, in bytes: the longest line a spaces
+/// file takes, its words joined by one space, the space's name then
+/// `spaces::GRANTS_MAX` grants of the longest profile name with `:read`.
+pub const SPACE_FIELD: usize = crate::spaces::NAME_MAX
+    + crate::spaces::GRANTS_MAX * (1 + NAME_MAX + crate::spaces::READ_SUFFIX.len());
 
 /// The header's magic.
 pub const HEADER_MAGIC: [u8; 8] = *b"SRPHSTMT";
 
 /// A machine profile record's magic.
 pub const PROFILE_MAGIC: [u8; 8] = *b"SRPHMPRF";
+
+/// A space record's magic.
+pub const SPACE_MAGIC: [u8; 8] = *b"SRPHSPCE";
 
 /// The version of the header and of each record.
 pub const VERSION: u16 = 1;
@@ -73,8 +92,16 @@ pub(crate) mod at
 
     pub const MAGIC: Range<usize> = 0..8;
     pub const VERSION: Range<usize> = 8..10;
-    /// A header's record count.
+    /// A header's count of profile records.
     pub const COUNT: Range<usize> = 10..12;
+    /// A header's count of space records.
+    pub const SPACE_COUNT: Range<usize> = 12..14;
+    /// A space record's line length.
+    pub const LINE_LEN: Range<usize> = 10..12;
+    /// The bytes a space record holds at zero after its line length.
+    pub const LINE_ZERO: Range<usize> = 12..16;
+    /// A space record's line.
+    pub const LINE: Range<usize> = 16..16 + super::SPACE_FIELD;
     pub const NAME_LEN: Range<usize> = 10..11;
     pub const KEYS: Range<usize> = 12..16;
     pub const NAME: Range<usize> = 16..80;
@@ -127,6 +154,9 @@ pub enum Unfit
     List(&'static str),
     /// The profile sets no leader, or one longer than its field.
     Leader,
+    /// A space's line, its words joined by one space, is longer than
+    /// [`SPACE_FIELD`].
+    Space,
 }
 
 /// Why the configuration reader writes no record of a profile's file.
@@ -179,6 +209,9 @@ pub enum Fault
     /// a list naming the profile, or a rule that spans keys
     /// (`profile::finish`).
     Profile(ErrorKind),
+    /// A space record's line breaks a rule of the spaces format
+    /// (`spaces::line`).
+    Space(ErrorKind),
 }
 
 /// A record's profile, and the keys it sets.
@@ -217,40 +250,53 @@ pub(crate) fn holds(keys: u32, index: usize) -> bool
 /// The mask of every key of [`KEYS`].
 pub(crate) const ALL_KEYS: u32 = (1 << KEYS.len()) - 1;
 
-/// Write the buffer's header for `count` records into `out`; a count past
-/// [`PROFILES_MAX`] is written as [`PROFILES_MAX`].
-pub fn encode_header(count: usize, out: &mut [u8; RECORD_SIZE])
+/// The records a buffer's header counts: its profile records and its space
+/// records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts
+{
+    /// The profile records, 0 to [`PROFILES_MAX`].
+    pub profiles: usize,
+    /// The space records, 0 to [`SPACES_MAX`].
+    pub spaces: usize,
+}
+
+/// Write the buffer's header for `counts` into `out`; a count past its bound
+/// ([`PROFILES_MAX`], [`SPACES_MAX`]) is written as the bound.
+pub fn encode_header(counts: Counts, out: &mut [u8; RECORD_SIZE])
 {
     out.fill(0);
     put(out, at::MAGIC, &HEADER_MAGIC);
     put(out, at::VERSION, &VERSION.to_le_bytes());
-    let count = u16::try_from(count.min(PROFILES_MAX)).unwrap_or(0);
-    put(out, at::COUNT, &count.to_le_bytes());
+    let profiles = u16::try_from(counts.profiles.min(PROFILES_MAX)).unwrap_or(0);
+    put(out, at::COUNT, &profiles.to_le_bytes());
+    let spaces = u16::try_from(counts.spaces.min(SPACES_MAX)).unwrap_or(0);
+    put(out, at::SPACE_COUNT, &spaces.to_le_bytes());
 }
 
-/// The count of records the header `header` gives, 0 to [`PROFILES_MAX`].
+/// The counts of records the header `header` gives.
 ///
 /// # Errors
 /// [`Fault::Magic`], [`Fault::Version`], [`Fault::Count`] for a count past
-/// [`PROFILES_MAX`], and [`Fault::Reserved`] for a byte past the count that is
-/// not zero.
-pub fn decode_header(header: &[u8; RECORD_SIZE]) -> Result<usize, Fault>
+/// its bound, and [`Fault::Reserved`] for a byte past the counts that is not
+/// zero.
+pub fn decode_header(header: &[u8; RECORD_SIZE]) -> Result<Counts, Fault>
 {
-    let count = decode_header_fields(header.get(..at::COUNT.end).unwrap_or_default())?;
-    if !zero(header, at::COUNT.end..RECORD_SIZE)
+    let counts = decode_header_fields(header.get(..at::SPACE_COUNT.end).unwrap_or_default())?;
+    if !zero(header, at::SPACE_COUNT.end..RECORD_SIZE)
     {
         return Err(Fault::Reserved);
     }
-    Ok(count)
+    Ok(counts)
 }
 
-/// The count the header's fields `fields` give, the header's bytes before
+/// The counts the header's fields `fields` give, the header's bytes before
 /// those it holds at zero: [`decode_header`] before its walk of the bytes
 /// held at zero.
 ///
 /// # Errors
 /// [`Fault::Magic`], [`Fault::Version`], [`Fault::Count`].
-pub(crate) fn decode_header_fields(fields: &[u8]) -> Result<usize, Fault>
+pub(crate) fn decode_header_fields(fields: &[u8]) -> Result<Counts, Fault>
 {
     if fields.get(at::MAGIC) != Some(&HEADER_MAGIC[..])
     {
@@ -260,12 +306,127 @@ pub(crate) fn decode_header_fields(fields: &[u8]) -> Result<usize, Fault>
     {
         return Err(Fault::Version);
     }
-    let count = usize::from(word16(fields, at::COUNT));
-    if count > PROFILES_MAX
+    let profiles = usize::from(word16(fields, at::COUNT));
+    let spaces = usize::from(word16(fields, at::SPACE_COUNT));
+    if profiles > PROFILES_MAX || spaces > SPACES_MAX
     {
         return Err(Fault::Count);
     }
-    Ok(count)
+    Ok(Counts { profiles, spaces })
+}
+
+/// Write the space `space`, a line `spaces::line` took, as a record into
+/// `out`: its words joined by one space.
+///
+/// # Errors
+/// [`Unfit::Space`] when the joined line is longer than [`SPACE_FIELD`],
+/// which no line `spaces::line` takes is.
+pub fn encode_space(
+    space: &crate::spaces::Space<'_>,
+    out: &mut [u8; RECORD_SIZE],
+) -> Result<(), Unfit>
+{
+    out.fill(0);
+    put(out, at::MAGIC, &SPACE_MAGIC);
+    put(out, at::VERSION, &VERSION.to_le_bytes());
+    let line = out.get_mut(at::LINE).ok_or(Unfit::Space)?;
+    let mut len = 0usize;
+    for word in space.words()
+    {
+        let sep = usize::from(len != 0);
+        let end = len
+            .checked_add(sep)
+            .and_then(|start| start.checked_add(word.len()))
+            .filter(|&end| end <= line.len())
+            .ok_or(Unfit::Space)?;
+        if sep == 1
+        {
+            *line.get_mut(len).ok_or(Unfit::Space)? = b' ';
+        }
+        line.get_mut(len.saturating_add(sep)..end)
+            .ok_or(Unfit::Space)?
+            .copy_from_slice(word.as_bytes());
+        len = end;
+    }
+    let len = u16::try_from(len).map_err(|_| Unfit::Space)?;
+    put(out, at::LINE_LEN, &len.to_le_bytes());
+    Ok(())
+}
+
+/// The space a space record holds, read under the parser rule: its head
+/// ([`decode_space_head`]), the bytes held at zero past its line, then its
+/// line, one line of text whose words are joined by one space, read as a
+/// spaces file's line is (`spaces::line`).
+///
+/// # Errors
+/// [`decode_space_head`]'s; [`Fault::Reserved`] for a byte past the line
+/// that is not zero; [`Fault::Field`] of `space` for a line that is not
+/// joined text; [`Fault::Space`] for a line `spaces::line` refuses.
+pub fn decode_space(record: &[u8; RECORD_SIZE]) -> Result<crate::spaces::Space<'_>, Fault>
+{
+    let len = decode_space_head(record.get(..at::LINE.start).unwrap_or_default())?;
+    let end = at::LINE.start.saturating_add(len);
+    if !zero(record, end..RECORD_SIZE)
+    {
+        return Err(Fault::Reserved);
+    }
+    let text = record
+        .get(at::LINE.start..end)
+        .ok_or(Fault::Field(crate::spaces::SPACE_KEY))?;
+    space_line(text)
+}
+
+/// The line length a space record's head `head`, its bytes before the line,
+/// gives: [`decode_space`] before its walk of the bytes held at zero.
+///
+/// # Errors
+/// [`Fault::Magic`], [`Fault::Version`], [`Fault::Reserved`] for a byte
+/// held at zero after the length that is not, [`Fault::Field`] of `space`
+/// for a length of 0 or past [`SPACE_FIELD`].
+pub(crate) fn decode_space_head(head: &[u8]) -> Result<usize, Fault>
+{
+    if head.get(at::MAGIC) != Some(&SPACE_MAGIC[..])
+    {
+        return Err(Fault::Magic);
+    }
+    if word16(head, at::VERSION) != VERSION
+    {
+        return Err(Fault::Version);
+    }
+    if !zero(head, at::LINE_ZERO)
+    {
+        return Err(Fault::Reserved);
+    }
+    let len = usize::from(word16(head, at::LINE_LEN));
+    if len == 0 || len > SPACE_FIELD
+    {
+        return Err(Fault::Field(crate::spaces::SPACE_KEY));
+    }
+    Ok(len)
+}
+
+/// The space the line `text` of a space record reads as: one line of text,
+/// its words joined by one space, that `spaces::line` takes.
+///
+/// # Errors
+/// [`Fault::Field`] of `space` for text that is not one joined line;
+/// [`Fault::Space`] with `spaces::line`'s refusal.
+pub(crate) fn space_line(text: &[u8]) -> Result<crate::spaces::Space<'_>, Fault>
+{
+    let refusal = Fault::Field(crate::spaces::SPACE_KEY);
+    if !one_line(text)
+    {
+        return Err(refusal);
+    }
+    let joined = text.iter().try_fold(b' ', |previous, &byte| {
+        joined_step(previous, byte).then_some(byte)
+    });
+    if joined.is_none_or(|last| last == b' ')
+    {
+        return Err(refusal);
+    }
+    let text = core::str::from_utf8(text).map_err(|_| refusal)?;
+    crate::spaces::line(crate::spaces::SPACE_KEY, text).map_err(Fault::Space)
 }
 
 /// Write the machine profile `name` whose lines set `fields`, which
@@ -859,7 +1020,8 @@ pub(crate) fn take_list<'a>(
         | ErrorKind::SelfClient
         | ErrorKind::EndpointsNotServer
         | ErrorKind::EndpointsAppLeader
-        | ErrorKind::WithoutAdmit => Fault::Profile(kind),
+        | ErrorKind::WithoutAdmit
+        | ErrorKind::TooMany => Fault::Profile(kind),
     })
 }
 
@@ -965,14 +1127,29 @@ mod proofs
     use crate::property;
 
     /// Every header's fields are judged as their layout reads: the magic, the
-    /// version and the count, 12 bytes, any. No loop but the comparison of
-    /// the magic's 8 bytes.
+    /// version and the two counts, 14 bytes, any. No loop but the comparison
+    /// of the magic's 8 bytes.
     #[kani::proof]
     #[kani::unwind(9)]
     fn every_header_is_judged()
     {
-        let fields: [u8; at::COUNT.end] = kani::any();
+        let fields: [u8; at::SPACE_COUNT.end] = kani::any();
         property::records::header_fields_holds(&fields);
+    }
+
+    /// Every space record's head is judged as its layout reads: the magic,
+    /// the version, the line's length and the bytes held at zero after it, 16
+    /// bytes, any. The length reaches 0, each length to past
+    /// [`super::SPACE_FIELD`]. No loop but the comparison of the magic's 8
+    /// bytes and the walk of the 4 bytes held at zero. The line is
+    /// [`super::joined_step`], proved below, then `spaces::line`, proved in
+    /// `crate::spaces`.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_space_head_is_judged()
+    {
+        let head: [u8; at::LINE.start] = kani::any();
+        property::records::space_head_holds(&head);
     }
 
     /// Every record's head is judged as its layout reads: the magic, the
@@ -1410,19 +1587,86 @@ mod tests
     }
 
     #[test]
-    fn the_header_gives_its_count()
+    fn the_header_gives_its_counts()
     {
         let mut header = [0u8; RECORD_SIZE];
-        encode_header(3, &mut header);
-        assert_eq!(decode_header(&header), Ok(3));
-        encode_header(PROFILES_MAX + 5, &mut header);
-        assert_eq!(decode_header(&header), Ok(PROFILES_MAX));
+        let counts = |profiles, spaces| Counts { profiles, spaces };
+        encode_header(counts(3, 2), &mut header);
+        assert_eq!(decode_header(&header), Ok(counts(3, 2)));
+        encode_header(counts(PROFILES_MAX + 5, SPACES_MAX + 1), &mut header);
+        assert_eq!(decode_header(&header), Ok(counts(PROFILES_MAX, SPACES_MAX)));
         header[at::COUNT.start] = 17;
         assert_eq!(decode_header(&header), Err(Fault::Count));
         header[at::COUNT.start] = 1;
+        header[at::SPACE_COUNT.start] = 9;
+        assert_eq!(decode_header(&header), Err(Fault::Count));
+        header[at::SPACE_COUNT.start] = 0;
         header[100] = 1;
         assert_eq!(decode_header(&header), Err(Fault::Reserved));
         header[0] = 0;
         assert_eq!(decode_header(&header), Err(Fault::Magic));
+    }
+
+    #[test]
+    fn a_space_record_holds_its_line_joined_by_one_space()
+    {
+        let text = b"space = media base\tfamily:read  operator\n";
+        let spaces = crate::spaces::decode(text).unwrap();
+        let space = spaces.spaces().next().unwrap();
+        let mut out = [0u8; RECORD_SIZE];
+        encode_space(&space, &mut out).unwrap();
+        let line = b"media base family:read operator";
+        assert_eq!(&out[at::LINE][..line.len()], line);
+        let back = decode_space(&out).unwrap();
+        assert_eq!(back.name, "media");
+        assert!(
+            back.words()
+                .eq(["media", "base", "family:read", "operator"])
+        );
+        assert_eq!(back.grant_to("family").map(|g| g.read_only), Some(true));
+    }
+
+    #[test]
+    fn a_space_record_out_of_form_is_refused()
+    {
+        let space = crate::spaces::line("space", "media base").unwrap();
+        let mut good = [0u8; RECORD_SIZE];
+        encode_space(&space, &mut good).unwrap();
+        let refused = |at: usize, byte: u8| {
+            let mut bytes = good;
+            bytes[at] = byte;
+            decode_space(&bytes).map(|space| space.name.len())
+        };
+        let field = Err(Fault::Field("space"));
+        assert_eq!(refused(0, b'X'), Err(Fault::Magic));
+        assert_eq!(refused(8, 2), Err(Fault::Version));
+        assert_eq!(refused(13, 1), Err(Fault::Reserved));
+        assert_eq!(refused(at::LINE_LEN.start, 0), field);
+        assert_eq!(refused(at::LINE.start + 20, 1), Err(Fault::Reserved));
+        // "media  ase": two spaces; "media\tbase": a tab; "media base " is
+        // past the length's 10 bytes, so the length 11 reads a trailing space.
+        assert_eq!(refused(at::LINE.start + 6, b' '), field);
+        assert_eq!(refused(at::LINE.start + 5, b'\t'), field);
+        let mut long = good;
+        long[at::LINE.start + 10] = b' ';
+        long[at::LINE_LEN.start] = 11;
+        assert_eq!(decode_space(&long).map(|_| 0), field);
+        // "media Base": a grant that is no profile name.
+        assert_eq!(
+            refused(at::LINE.start + 6, b'B'),
+            Err(Fault::Space(ErrorKind::Value("space")))
+        );
+        // "media" alone: no grant.
+        let mut bare = good;
+        bare[at::LINE.start + 5..at::LINE.start + 10].fill(0);
+        bare[at::LINE_LEN.start] = 5;
+        assert_eq!(
+            decode_space(&bare),
+            Err(Fault::Space(ErrorKind::Value("space")))
+        );
+        let mut over = good;
+        over[at::LINE_LEN.start..at::LINE_LEN.end]
+            .copy_from_slice(&u16::try_from(SPACE_FIELD + 1).unwrap().to_le_bytes());
+        assert_eq!(decode_space(&over).map(|_| 0), field);
     }
 }

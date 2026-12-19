@@ -98,7 +98,8 @@ const DEFAULTS: [Rule; NAMED] = [
 /// `narrower`'s access or wider, so granting `narrower` too grants nothing
 /// `wider` does not (`crate::launch`). `namespace` covers each ask for a
 /// part of the namespace: `namespace:read`, `files`, `home`, `commands`,
-/// `temp`, `runtime` and every `volume:<name>`, whatever its name. No other
+/// `temp`, `runtime`, every `volume:<name>` and every `space:<name>`,
+/// whatever its name. No other
 /// ask covers another: `namespace:read` holds each part read-only, and every
 /// other ask for a part, a single entry.
 const fn covers(wider: &Ask<'_>, narrower: &Ask<'_>) -> bool
@@ -113,6 +114,7 @@ const fn covers(wider: &Ask<'_>, narrower: &Ask<'_>) -> bool
                 | Ask::Temp
                 | Ask::Runtime
                 | Ask::Volume(_)
+                | Ask::Space(_)
         )
 }
 
@@ -164,17 +166,19 @@ impl Param
 }
 
 /// The rule of each ask for one identity, or folded over a job's creation
-/// path: one rule per one-word ask, a rule for every volume, a rule for every
-/// other ask with a name, and the asks with a name whose rule differs from
-/// the one for their kind.
+/// path: one rule per one-word ask, a rule for every volume, one for every
+/// space, one for every named capability, and the asks with a name whose
+/// rule differs from the one for their kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rules
 {
     named: [Rule; NAMED],
     /// The rule of a volume that [`Self::exceptions`] does not list.
     volumes: Rule,
-    /// The rule of a space or a named capability that
-    /// [`Self::exceptions`] does not list.
+    /// The rule of a space that [`Self::exceptions`] does not list.
+    spaces: Rule,
+    /// The rule of a named capability that [`Self::exceptions`] does not
+    /// list.
     otherwise: Rule,
     /// Asks with a name, each with its rule, none at the rule for its kind
     /// ([`Self::base`]).
@@ -191,6 +195,7 @@ impl Rules
         Self {
             named: DEFAULTS,
             volumes: Rule::OnConsent,
+            spaces: Rule::OnConsent,
             otherwise: Rule::OnConsent,
             exceptions: Vec::new(),
         }
@@ -209,6 +214,7 @@ impl Rules
                 Rule::OnConsent | Rule::Withheld => Rule::Withheld,
             }),
             volumes: Rule::Withheld,
+            spaces: Rule::Withheld,
             otherwise: Rule::Withheld,
             exceptions: Vec::new(),
         };
@@ -232,16 +238,21 @@ impl Rules
                     *slot = Rule::Granted;
                 }
             }
-            // A volume's name does not enter whether an ask covers it.
+            // A volume's or a space's name does not enter whether an ask
+            // covers it.
             if covers(&ask, &Ask::Volume(&[]))
             {
                 rules.volumes = Rule::Granted;
             }
+            if covers(&ask, &Ask::Space(&[]))
+            {
+                rules.spaces = Rule::Granted;
+            }
         }
-        let (volumes, otherwise) = (rules.volumes, rules.otherwise);
+        let bases = (rules.volumes, rules.spaces, rules.otherwise);
         rules
             .exceptions
-            .retain(|(param, rule)| *rule != base_of(param, volumes, otherwise));
+            .retain(|(param, rule)| *rule != base_of(param, bases));
         rules
     }
 
@@ -253,13 +264,20 @@ impl Rules
         {
             return self.named.get(index).copied().unwrap_or(Rule::Withheld);
         }
-        let base = if matches!(ask, Ask::Volume(_))
+        let base = match ask
         {
-            self.volumes
-        }
-        else
-        {
-            self.otherwise
+            Ask::Volume(_) => self.volumes,
+            Ask::Space(_) => self.spaces,
+            Ask::Capability(_)
+            | Ask::Designated
+            | Ask::Files
+            | Ask::Namespace
+            | Ask::NamespaceRead
+            | Ask::Home
+            | Ask::Commands
+            | Ask::Temp
+            | Ask::Runtime
+            | Ask::Pty => self.otherwise,
         };
         self.exceptions
             .iter()
@@ -278,6 +296,7 @@ impl Rules
             *rule = (*rule).max(theirs);
         }
         let volumes = self.volumes.max(other.volumes);
+        let spaces = self.spaces.max(other.spaces);
         let otherwise = self.otherwise.max(other.otherwise);
         let mut exceptions: Vec<(Param, Rule)> = Vec::new();
         for (param, _) in self.exceptions.iter().chain(&other.exceptions)
@@ -287,7 +306,7 @@ impl Rules
                 continue;
             }
             let rule = self.param_rule(param).max(other.param_rule(param));
-            if rule != base_of(param, volumes, otherwise)
+            if rule != base_of(param, (volumes, spaces, otherwise))
             {
                 exceptions.push((param.clone(), rule));
             }
@@ -295,6 +314,7 @@ impl Rules
         Self {
             named,
             volumes,
+            spaces,
             otherwise,
             exceptions,
         }
@@ -313,7 +333,7 @@ impl Rules
     /// [`Self::exceptions`] does not list.
     fn base(&self, param: &Param) -> Rule
     {
-        base_of(param, self.volumes, self.otherwise)
+        base_of(param, (self.volumes, self.spaces, self.otherwise))
     }
 
     /// The asks of `asks` these rules withhold, in order: what a launch
@@ -325,14 +345,16 @@ impl Rules
     }
 }
 
-/// The rule for `param`'s kind: `volumes` for a volume, `otherwise` for a
-/// space or a named capability.
-const fn base_of(param: &Param, volumes: Rule, otherwise: Rule) -> Rule
+/// The rule for `param`'s kind, of the rules (`volumes`, `spaces`,
+/// `otherwise`): `volumes` for a volume, `spaces` for a space and
+/// `otherwise` for a named capability.
+const fn base_of(param: &Param, (volumes, spaces, otherwise): (Rule, Rule, Rule)) -> Rule
 {
     match param
     {
         Param::Volume(_) => volumes,
-        Param::Space(_) | Param::Capability(_) => otherwise,
+        Param::Space(_) => spaces,
+        Param::Capability(_) => otherwise,
     }
 }
 

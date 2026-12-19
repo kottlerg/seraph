@@ -63,7 +63,7 @@ pub(crate) fn add_volume(viewd: &Viewd, admitted: &Admitted<'_, ViewOp>) -> Resu
 /// Whether `cap` can be a node cap a namespace server minted: a SEND with
 /// GRANT on an endpoint, the rights a forward of a request carrying a cap
 /// needs. Which server it reaches is the placer's to answer for.
-fn is_node_root(cap: u64) -> bool
+pub(crate) fn is_node_root(cap: u64) -> bool
 {
     syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok_and(|info| {
         info >> 32 == u64::from(syscall::CAP_TAG_ENDPOINT)

@@ -5,8 +5,9 @@
 
 //! The decoders of sessiond's image inputs: the image profiles
 //! ([`profile`]) and image policy ([`policy`])
-//! (docs/session-supervision.md § Profiles), and image grants ([`grants`])
-//! (docs/application-model.md § Grants); the rules that span the set of
+//! (docs/session-supervision.md § Profiles), image grants ([`grants`])
+//! (docs/application-model.md § Grants), and spaces ([`spaces`])
+//! (docs/filesystem-layout.md § Owners); the rules that span the set of
 //! profiles ([`set`]); and what a profile asks of a session's start, its
 //! budget nodes and its leader's create ([`launch`]). Each is signed with the image
 //! in the configuration role and read by sessiond through procmgr's verified
@@ -37,6 +38,7 @@ pub mod profile;
 pub mod property;
 pub mod record;
 pub mod set;
+pub mod spaces;
 pub mod value;
 
 /// The directory of the image profiles, under its signed index: one file
@@ -68,6 +70,17 @@ pub const GRANTS_SUFFIX: &str = ".grants";
 /// members: one file per profile, its name the profile's then
 /// [`GRANTS_SUFFIX`], under the statement's index.
 pub const STATEMENT_GRANTS_DIR: &str = "grants";
+
+/// The install path of the image's spaces: the spaces the image's
+/// configuration defines, each granted to image profiles
+/// (`spaces::decode`); one file, read alone, with no index. With no file the
+/// image defines no space.
+pub const SPACES_PATH: &str = "/system/config/sessiond/spaces.conf";
+
+/// The name of a provisioning statement's spaces file, among its members,
+/// under the statement's index; read only when image policy's
+/// `machine-config.sections` names `spaces`.
+pub const STATEMENT_SPACES_NAME: &str = "spaces.conf";
 
 /// The longest file, in bytes: one verified read
 /// (`procmgr_labels::READ_VERIFIED_MAX`), through which sessiond reads each
@@ -144,6 +157,8 @@ pub enum ErrorKind
     /// `machine-config.sections` or `machine-config.profile-fields` with no
     /// `machine-config` line, which admits no statement to count or bound.
     WithoutAdmit,
+    /// The line is past the most lines of its key the format takes.
+    TooMany,
 }
 
 impl core::fmt::Display for Error
@@ -183,6 +198,7 @@ impl core::fmt::Display for Error
             {
                 f.write_str("a trust count or a ceiling with no machine-config line")
             }
+            ErrorKind::TooMany => f.write_str("more lines than the format takes"),
         }
     }
 }

@@ -25,6 +25,7 @@
 use svc_grammar::{Entry, MissingEquals};
 
 pub(crate) mod records;
+pub(crate) mod spaces;
 pub use records::sessiond_records_holds;
 
 use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_MAX};
@@ -43,9 +44,9 @@ const NAMES: [&str; 5] = ["console", "test", "base", "p", "Console"];
 
 /// Check the decoders' contract on `input`: its first byte picks the profile
 /// name ([`NAMES`]); the rest, split at its NUL bytes, is read as that
-/// profile, as image policy and as that profile's image grants and as image
-/// policy's grants ceiling, the first, second and third parts (the whole rest
-/// for a part the rest lacks); each
+/// profile, as image policy and as that profile's image grants, as image
+/// policy's grants ceiling and as a spaces file, the first, second and third
+/// parts (the whole rest for a part the rest lacks); each
 /// line of the rest is read by every value reader; and a profile and a policy
 /// both taken are judged together.
 ///
@@ -81,6 +82,7 @@ pub fn sessiond_config_holds(input: &[u8])
         grants::CEILING_NAME.as_bytes(),
         grants_bytes,
     );
+    spaces::spaces_holds(grants_bytes);
     let taken = profile_holds(name.as_bytes(), profile_bytes);
     let decoded = policy_holds(policy_bytes);
     if let (Some(profile), Some(policy)) = (taken, decoded)
@@ -2637,6 +2639,23 @@ mod tests
     // a line of each scope for one entry, or a machine-grant line a grants
     // file refuses, so the search starts from no input that reads the
     // ceiling's second key.
+    // Defect caught: seeds that no longer reach a spaces file taken, so the
+    // fuzz target starts the spaces decoder from refusals alone.
+    #[test]
+    fn the_seeds_reach_a_spaces_file_taken()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        assert!(seeds.iter().any(|seed| {
+            let third = seed
+                .get(1..)
+                .unwrap_or_default()
+                .split(|&b| b == 0)
+                .nth(2)
+                .unwrap_or_default();
+            crate::spaces::decode(third).is_ok_and(|spaces| spaces.spaces().count() > 1)
+        }));
+    }
+
     #[test]
     fn the_seeds_reach_a_ceiling_of_both_scopes()
     {

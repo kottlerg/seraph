@@ -1260,9 +1260,20 @@ configuration role ([signing.md](signing.md)).
   [sessiond configuration](../services/sessiond/docs/configuration.md) § Image policy).
 - A session's owner comes from its profile, never from a request: derived for an image profile,
   recorded for a machine profile, and never a profile field; vfsd mints on the session's
-  endpoint only that owner's directory and the spaces granted to it (`services/sessiond`,
-  `services/vfsd`; [#2141](https://github.com/kottlerg/seraph/issues/2141); spaces, design intent:
-  [#2156](https://github.com/kottlerg/seraph/issues/2156)).
+  endpoint only that owner's directory and the spaces granted to it, a read-only grant at
+  `LOOKUP|READDIR|STAT|READ` alone (`services/sessiond`, `services/vfsd`;
+  [#2141](https://github.com/kottlerg/seraph/issues/2141); [sessiond
+  configuration](../services/sessiond/docs/configuration.md) § Spaces).
+- A space has an owner of its own, recorded in the owner registry, and reaches only the profiles
+  its spaces file grants it to, by name: the image's file, signed in the configuration role, keeps
+  a name it defines against a provisioning statement's space of that name, which sessiond refuses
+  and logs, and a statement's spaces are judged only when image policy's `machine-config.sections`
+  names `spaces`. A session that uses no owner storage holds none, and a session holds the spaces
+  its profile was granted when it opened. The view service refuses a `SPACES` request that names
+  one name twice or arrives after `INIT`, and places each root at `/spaces/<name>` of the
+  session's view, which lists only a space the session holds. A statement's space granted to an
+  image profile gives the provisioner storage it controls in that session's view, and nothing
+  else.
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
   admits another, and each client's badge identity is drawn per (client, endpoint) pair under a key
   only sessiond holds, so two servers cannot correlate a client, as built for the image's admission
@@ -1292,8 +1303,8 @@ configuration role ([signing.md](signing.md)).
   `services/sessiond/owners/src/lib.rs` and `services/sessiond/owners/src/registry.rs` prove the
   record decoder over every record, the CRC-32C by its step, the walk of the file and the lookup.
   CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs. sessiond reads the
-  registry at start for its damage, and finds and makes owners in it when it loads machine profiles;
-  space owners are design intent ([#2156](https://github.com/kottlerg/seraph/issues/2156)). The
+  registry at start for its damage, and finds and makes owners in it when it loads machine profiles
+  and spaces. The
   property also drives the sequence record (`sessiond_owners::sequence`) on the input and on each
   of its 32-byte chunks, from the seeds `sequence-record` and `sequence-version-2`, and the
   `every_sequence_record_is_judged_by_its_fields` harness proves its decoder over every record.

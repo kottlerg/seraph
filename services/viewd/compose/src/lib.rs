@@ -561,6 +561,7 @@ pub mod named;
 pub mod referral;
 pub mod resolve;
 pub mod rules;
+pub mod spaces;
 
 #[cfg(test)]
 mod tests;

@@ -76,7 +76,7 @@ fn grants_file(profile: &str) -> String
 const MACHINE_GRANTS: [(&str, &str); 1] = [(fixture::OWNED_PROFILE, fixture::OWNED_GRANTS)];
 
 /// The names of the test statement's files in its index: [`CONFIG_FILES`],
-/// each machine profile's and each machine grants file's.
+/// each machine profile's, each machine grants file's, and its spaces file.
 fn config_files() -> Vec<String>
 {
     CONFIG_FILES
@@ -92,6 +92,7 @@ fn config_files() -> Vec<String>
                 .iter()
                 .map(|(profile, _)| grants_file(profile)),
         )
+        .chain(std::iter::once(fixture::SPACES_NAME.to_owned()))
         .collect()
 }
 
@@ -213,6 +214,14 @@ pub fn write_statements(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<b
             .iter()
             .map(|(profile, text)| (grants_file(profile), text.as_bytes().to_vec())),
     );
+    ensure!(
+        fixture::SPACES_NAME == sessiond_config::STATEMENT_SPACES_NAME,
+        "the test statement's spaces file is not the one the reader reads"
+    );
+    files.push((
+        fixture::SPACES_NAME.to_owned(),
+        fixture::STATEMENT_SPACES.as_bytes().to_vec(),
+    ));
     let statement = Statement {
         files,
         index: IndexSignature::Signed,
@@ -228,7 +237,8 @@ pub fn write_statements(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<b
 /// Write the owner registry beside the test statement
 /// (`fixture::REGISTRY_RECORDS`): a record of `fixture::OWNED_OWNER` for
 /// the machine profile `fixture::OWNED_PROFILE` of a statement the root
-/// pinned by `pin` verified, then a record of
+/// pinned by `pin` verified, a record of `fixture::SPACE_OWNER` for that
+/// statement's space `fixture::SPACE`, then a record of
 /// `fixture::DAMAGED_PROFILE` whose checksum is broken.
 ///
 /// # Errors
@@ -237,13 +247,13 @@ pub fn write_statements(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<b
 fn write_registry(sysroot: &Path, pin: &[u8; 64]) -> Result<()>
 {
     use sessiond_owners::{Key, Kind, Label, Origin, OwnerId, Record, Source, decode, encode};
-    let record = |profile: &str, owner: [u8; 16]| -> Result<_> {
+    let record = |kind: Kind, profile: &str, owner: [u8; 16]| -> Result<_> {
         let label = Label::new(profile.as_bytes())
             .with_context(|| format!("{profile} is no owner registry label"))?;
         Ok(encode(&Record {
             owner: OwnerId::from_bytes(owner),
             key: Key {
-                kind: Kind::MachineProfile,
+                kind,
                 label,
                 source: Source {
                     origin: Origin::Machine,
@@ -252,8 +262,13 @@ fn write_registry(sysroot: &Path, pin: &[u8; 64]) -> Result<()>
             },
         }))
     };
-    let owned = record(fixture::OWNED_PROFILE, fixture::OWNED_OWNER)?;
-    let mut damaged = record(fixture::DAMAGED_PROFILE, [0x5a; 16])?;
+    let owned = record(
+        Kind::MachineProfile,
+        fixture::OWNED_PROFILE,
+        fixture::OWNED_OWNER,
+    )?;
+    let space = record(Kind::Space, fixture::SPACE, fixture::SPACE_OWNER)?;
+    let mut damaged = record(Kind::MachineProfile, fixture::DAMAGED_PROFILE, [0x5a; 16])?;
     let last = damaged
         .last_mut()
         .context("an owner registry record has no bytes")?;
@@ -267,7 +282,7 @@ fn write_registry(sysroot: &Path, pin: &[u8; 64]) -> Result<()>
     {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let file = [owned, damaged].concat();
+    let file = [owned, space, damaged].concat();
     ensure!(
         file.len() == fixture::REGISTRY_RECORDS * sessiond_owners::RECORD_SIZE,
         "the owner registry holds other than its records"

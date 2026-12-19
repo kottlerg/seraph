@@ -133,8 +133,8 @@ granted when, checked in this order:
 - the launcher's view holds it, or `NOT_IN_VIEW`;
 - an ask of the launched entry that the launch's rules do not withhold (§ The rules) covers it, or
   `NOT_ASKED`: an entry's own ask (`files`, `commands`, `home` for `/settings/common`, `temp`,
-  `runtime`, `volume:<name>` for `/volumes/<name>`) read-write, `namespace` every entry
-  read-write, `namespace:read` every entry read-only;
+  `runtime`, `volume:<name>` for `/volumes/<name>`, `space:<name>` for `/spaces/<name>`)
+  read-write, `namespace` every entry read-write, `namespace:read` every entry read-only;
 - an ask the rules grant covers it and the job's ceiling holds it, or it is referred to the leader
   (§ Referrals).
 
@@ -143,7 +143,9 @@ Each entry is granted at the narrowest of the launcher's access, the ask's and t
 referred at the narrower of the launcher's access and the ask's, and `/` beyond it refers the whole
 namespace and every entry the launcher holds. A volume is held by its placement index: a ceiling and
 a grant hold each of the session's volumes apart, `/` all of them, and a referral names each by
-its bit (`REFERRED_VOLUMES_SHIFT` plus its index, [ipc-interface.md](ipc-interface.md) § Label 7).
+its bit (`REFERRED_VOLUMES_SHIFT` plus its index, [ipc-interface.md](ipc-interface.md) § Label 7). A
+space is held likewise by its index in the order `SPACES` named them, a referral naming it by
+`REFERRED_SPACES_SHIFT` plus its index.
 A refusal of any path the launch names comes before its referral, so a referred launch is one the
 leader's consent alone would let through. A path an ask on consent alone covers is referred, within
 the ceiling or beyond it. `/tmp` is held when
@@ -151,20 +153,20 @@ the ceiling or beyond it. `/tmp` is held when
 `/scratch`, read and write, which no ask names and no grant withholds.
 
 A launch with `LAUNCH_ASKS` grants, beside the paths it names, each part of the namespace that an
-ask of the launched entry names: `files`, `commands`, `home`, `temp`, `runtime` and
-`volume:<name>` their entries, `namespace` the whole namespace read-write and `namespace:read`
+ask of the launched entry names: `files`, `commands`, `home`, `temp`, `runtime` and `volume:<name>`
+and `space:<name>` their entries, `namespace` the whole namespace read-write and `namespace:read`
 read-only (`viewd_compose::launch::Grants`). A launcher that does not read the launched app's
 manifest so gives the child the view its entry asks for, as far as the launcher's own view reaches.
 Each part the launcher's view holds is placed as a named path of it is: under an ask the rules
 grant, within the ceiling at the narrowest of the three accesses, beyond it referred to the leader;
 under an ask on consent, referred. A part the launcher's view does not hold, a part only an ask the
-rules withhold names, and a volume the session has not placed, is left out of the grant: neither
-refused nor granted from anywhere else, so the flag never widens a launch past its launcher's view.
-The named paths keep every check above, and a refusal of one refuses the launch whatever the asks
-would grant; with the asks, a named path adds only what it names beyond them, which the holdings
-take at the wider of the two accesses. Asks for no part of the namespace (`designated`, `pty`, a
-space, a named capability) grant nothing here; a launch grants a named capability apart, with the
-flag or without it (§ Named capabilities).
+rules withhold names, a volume the session has not placed and a space it does not hold, is left out
+of the grant: neither refused nor granted from anywhere else, so the flag never widens a launch past
+its launcher's view. The named paths keep every check above, and a refusal of one refuses the launch
+whatever the asks would grant; with the asks, a named path adds only what it names beyond them,
+which the holdings take at the wider of the two accesses. Asks for no part of the namespace
+(`designated`, `pty`, a named capability) grant nothing here; a launch grants a named capability
+apart, with the flag or without it (§ Named capabilities).
 
 `/apps/<identifier>` passes that app's tree down the job, read-only, whatever the ceiling, when the
 launcher's view holds it, or the launch is refused `NOT_IN_VIEW`: the child's `/apps` then lists
@@ -183,24 +185,23 @@ or withheld, in that order of strictness. The defaults grant `designated`, `comm
 `runtime` and `pty`, and leave every other ask to consent
 ([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
 declarations). The launched app's identity has a grant when a line of the session's image grants
-names its identifier and entry under the root pin that verified the file, or a line of the
-session's machine grants names them and the grants ceiling's line of the scope the session's tree
-gives the app's root admits them (a system or a machine root; never an owner root). Its grant is
-the asks of its image line joined with the asks its machine line and the ceiling's line both hold:
-each ask of the machine line the ceiling's line names or covers, and each ask of the ceiling's line
-the machine line covers. The grant is that identity's ceiling: the asks it names are granted, with
-each ask one of them covers, and every other ask the defaults leave to consent is withheld. An ask
-covers another when it holds every part of the namespace the other names at the other's access or
-wider (§ The grant), so the covered ask grants nothing the covering one does not: `namespace`
-covers `namespace:read`, `files`, `home`, `commands`, `temp`, `runtime` and every
-`volume:<name>`, and no other ask covers another. A launcher granted `namespace` so passes a
-child's `namespace:read` down the fold below; a machine line's `files` under a ceiling line's
-`namespace` is granted, and a machine line's `namespace` under a ceiling line's `files` grants
-`files` alone. The view service logs each ask of the entry's manifest so withheld, and never refers
-one: a named path only a withheld ask covers is refused `NOT_ASKED`. It logs each ask of the entry's
-machine line that the ceiling's line neither names nor covers, which is not granted. The view
-service keeps the scope procmgr gave each root while it composed the view (`QUERY_ROOT`), by which a
-launch finds its app's.
+names its identifier and entry under the root pin that verified the file, or a line of the session's
+machine grants names them and the grants ceiling's line of the scope the session's tree gives the
+app's root admits them (a system or a machine root; never an owner root). Its grant is the asks of
+its image line joined with the asks its machine line and the ceiling's line both hold: each ask of
+the machine line the ceiling's line names or covers, and each ask of the ceiling's line the machine
+line covers. The grant is that identity's ceiling: the asks it names are granted, with each ask one
+of them covers, and every other ask the defaults leave to consent is withheld. An ask covers another
+when it holds every part of the namespace the other names at the other's access or wider (§ The
+grant), so the covered ask grants nothing the covering one does not: `namespace` covers
+`namespace:read`, `files`, `home`, `commands`, `temp`, `runtime`, every `volume:<name>` and every
+`space:<name>`, and no other ask covers another. A launcher granted `namespace` so passes a child's
+`namespace:read` down the fold below; a machine line's `files` under a ceiling line's `namespace` is
+granted, and a machine line's `namespace` under a ceiling line's `files` grants `files` alone. The
+view service logs each ask of the entry's manifest so withheld, and never refers one: a named path
+only a withheld ask covers is refused `NOT_ASKED`. It logs each ask of the entry's machine line that
+the ceiling's line neither names nor covers, which is not granted. The view service keeps the scope
+procmgr gave each root while it composed the view (`QUERY_ROOT`), by which a launch finds its app's.
 
 A launch takes, ask by ask, the stricter of the child's rules and the rules its launcher's launch
 view keeps, so no child turns a refusal of an identity on its job's creation path into consent. Each
@@ -250,9 +251,9 @@ launch from granting one its launcher's identity is not granted. The defaults le
 capability to consent, so a launch grants one only under a grant that names it: a line of the
 session's image grants, or of its machine grants within the ceiling. An ask the rules leave to
 consent or withhold, and one the view does not hold, is left out and logged with the child's
-identifier, entry and name: neither refused nor referred, since a referral names paths and volumes
-alone. Every install, a launch's or a same-app child's (`INHERIT_VIEW`), first carries a copy of
-each floor entry the table holds (`timed`), whatever the entry asks: no manifest can ask a floor
+identifier, entry and name: neither refused nor referred, since a referral names paths, volumes and
+spaces alone. Every install, a launch's or a same-app child's (`INHERIT_VIEW`), first carries a copy
+of each floor entry the table holds (`timed`), whatever the entry asks: no manifest can ask a floor
 name, which is not of the capability form. A launch grants `GRANTED_PER_LAUNCH` (15) at most, the
 child's granted table less the job badge's entry and the floor entries held; each ask past them is
 left out the same way.
@@ -339,6 +340,9 @@ its nodes are those of the session view at the same paths, under the view's seri
   namespace, and lists the volumes granted in the session view's order: a whole-namespace grant
   holds every volume the session places, and lists `/volumes` empty until one is placed. It is
   absent otherwise.
+- **`/spaces`.** It is held when the grant holds a space, by `space:<name>`, or the whole
+  namespace, and lists the spaces granted in the session view's order, each at the access its grant
+  holds ([view.md](view.md) § Spaces). It is absent otherwise.
 - **`/tmp`.** It is `/temp` at a second name.
 - **`/scratch`.** It is its job's, shared by every process of the job, empty when the job starts
   and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch). Once the job's tree has ended, a

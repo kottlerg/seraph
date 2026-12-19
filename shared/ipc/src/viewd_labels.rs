@@ -383,6 +383,23 @@ pub const INHERIT_VIEW: u64 = 11;
 /// service keeps the caps on `SUCCESS` and deletes them on every other path.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `NAMED_CAPS`.
 pub const NAMED_CAPS: u64 = 12;
+/// Hand the view the session's spaces, before [`INIT`], from sessiond's
+/// SEND ([`SESSIOND`]): the view serves each at `/spaces/<name>`
+/// (`services/viewd/docs/view.md` § Spaces).
+///
+/// Request: 1 to `MSG_CAP_SLOTS_MAX` roots, each named, in order, by its
+/// space's name in the request's words, as for [`NAMED_CAPS`]
+/// ([`decode_spaces`]). Reply `SUCCESS` with no word and no cap: the view
+/// holds each root under its name for the session's life. It may be sent
+/// more than once before `INIT`. `INVALID_ARGUMENT` for a request
+/// [`decode_spaces`] refuses, a name not of the entry-name form
+/// (`objsig::app::ident::is_entry_name`), a root that is not an endpoint cap
+/// with Send and Grant, or a name an earlier `SPACES` carried; `LIMIT` past
+/// [`SPACES_MAX`] spaces in all; `ALREADY_INIT` after [`INIT`]; and
+/// `OUT_OF_MEMORY`. A refused request adds none of its spaces. The view
+/// service keeps the roots on `SUCCESS` and deletes them on every other
+/// path. Specified in `services/viewd/docs/ipc-interface.md` § `SPACES`.
+pub const SPACES: u64 = 13;
 
 /// [`REFERRALS`] verb: read the first pending referral after a ticket.
 pub const REFERRAL_NEXT: u64 = 0;
@@ -415,8 +432,14 @@ pub const REFERRED_WHOLE: u64 = 1 << 8;
 pub const REFERRED_VOLUMES_SHIFT: u32 = 32;
 /// Every [`ReferralAnswer`] volume bit.
 pub const REFERRED_VOLUMES: u64 = ((1 << VOLUMES_MAX) - 1) << REFERRED_VOLUMES_SHIFT;
+/// The [`ReferralAnswer`] bit of `/spaces/<name>` at index `i` of the
+/// session's spaces, in the order [`SPACES`] named them, is this many bits
+/// above bit `i`.
+pub const REFERRED_SPACES_SHIFT: u32 = 16;
+/// Every [`ReferralAnswer`] space bit.
+pub const REFERRED_SPACES: u64 = ((1 << SPACES_MAX) - 1) << REFERRED_SPACES_SHIFT;
 /// Every [`ReferralAnswer`] bit.
-pub const REFERRED_ALL: u64 = ((1 << 9) - 1) | REFERRED_VOLUMES;
+pub const REFERRED_ALL: u64 = ((1 << 9) - 1) | REFERRED_SPACES | REFERRED_VOLUMES;
 
 /// The most volumes a session holds: an [`ADD_VOLUME`] past it is refused
 /// `LIMIT` (`docs/limits.md`).
@@ -424,6 +447,11 @@ pub const VOLUMES_MAX: usize = 16;
 /// The longest volume name an [`ADD_VOLUME`] names: an entry name's, the
 /// form of the `volume:<name>` ask.
 pub const VOLUME_NAME_MAX: usize = CREATE_APP_ENTRY_MAX;
+
+/// The most spaces a session's view holds ([`SPACES`]), each a root of
+/// vfsd's session endpoint, an anchor of the session's, beside the owner
+/// root, within vfsd's 16 anchors per session.
+pub const SPACES_MAX: usize = 8;
 
 /// The most tickets one job holds, pending or ended and unread: a
 /// [`LAUNCH_VIEW`] that would be referred past it is refused
@@ -608,6 +636,8 @@ const _: () = core::assert!(
         && ADOPT_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && ADD_VOLUME_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && VOLUMES_MAX + REFERRED_VOLUMES_SHIFT as usize <= 64
+        && 9 <= REFERRED_SPACES_SHIFT
+        && SPACES_MAX + REFERRED_SPACES_SHIFT as usize <= REFERRED_VOLUMES_SHIFT as usize
         && CWD_PATH_MAX >= SESSION_PATH_MAX
         && 2 + CREATE_APP_IDENTIFIER_MAX.div_ceil(8) + CREATE_APP_ENTRY_MAX.div_ceil(8)
             <= MSG_DATA_WORDS_MAX
@@ -686,6 +716,8 @@ pub enum ViewOp
     ResolveAppInJob,
     /// [`NAMED_CAPS`].
     NamedCaps,
+    /// [`SPACES`].
+    Spaces,
 }
 
 impl ViewOp
@@ -711,7 +743,8 @@ impl ViewOp
             | Self::Referrals
             | Self::VolumePlacer
             | Self::AddVolume
-            | Self::NamedCaps => matches!(endpoint, Endpoint::Request),
+            | Self::NamedCaps
+            | Self::Spaces => matches!(endpoint, Endpoint::Request),
             Self::LaunchView
             | Self::Ticket
             | Self::InheritView
@@ -748,7 +781,7 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 /// [`RESOLVE_COMMAND`] and [`RESOLVE_APP`] have a row for each of two
 /// kinds: the leader's resolver's, in the session view, and a job badge's,
 /// in the view the badge names.
-const ROWS: [Row<ViewOp>; 18] = [
+const ROWS: [Row<ViewOp>; 19] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -894,6 +927,15 @@ const ROWS: [Row<ViewOp>; 18] = [
         words: Count::between(2, crate::bootstrap::NAMED_ROUND_WORDS as u8),
         caps: Count::between(1, crate::MSG_CAP_SLOTS_MAX as u8),
     },
+    Row {
+        op: ViewOp::Spaces,
+        opcode: SPACES,
+        mask: WHOLE_LABEL,
+        kind: SESSIOND,
+        rights: Need::Nothing,
+        words: Count::between(2, crate::bootstrap::NAMED_ROUND_WORDS as u8),
+        caps: Count::between(1, crate::MSG_CAP_SLOTS_MAX as u8),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -901,7 +943,7 @@ const ROWS: [Row<ViewOp>; 18] = [
 pub const TABLE: Table<ViewOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label of [`TABLE`].
-pub const LABELS: [u64; 16] = [
+pub const LABELS: [u64; 17] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
@@ -918,6 +960,7 @@ pub const LABELS: [u64; 16] = [
     ADD_VOLUME,
     INHERIT_VIEW,
     NAMED_CAPS,
+    SPACES,
 ];
 
 const _: () = core::assert!(
@@ -1916,13 +1959,38 @@ pub fn add_volume_message(name: &[u8], root: u64) -> Option<IpcMessage>
 /// Whether a name is of a named capability's form or the floor's, and
 /// whether an earlier request carried it, is the view service's to check. The caller deletes the
 /// request's caps on a refusal.
+pub fn decode_named_caps(
+    admitted: &Admitted<'_, ViewOp>,
+) -> Result<crate::bootstrap::NamedWindow, u64>
+{
+    named_window(admitted)
+}
+
+/// The roots of a [`SPACES`] request, each with its space's name, in the
+/// request's order, read as [`decode_named_caps`] reads its caps.
+///
+/// # Errors
+///
+/// As [`decode_named_caps`]. Whether a name is of the entry-name form, a
+/// root an endpoint cap with Send and Grant, and whether an earlier request
+/// carried the name, is the view service's to check. The caller deletes the
+/// request's caps on a refusal.
+pub fn decode_spaces(admitted: &Admitted<'_, ViewOp>)
+-> Result<crate::bootstrap::NamedWindow, u64>
+{
+    named_window(admitted)
+}
+
+/// The window of a named round of [`NAMED_CAPS`] or [`SPACES`], as
+/// [`decode_named_caps`] states: the one read of both decoders, and of
+/// `property::viewd_requests_hold_on`.
 #[expect(
     clippy::large_stack_frames,
     reason = "the request's `BootstrapRound` copy (568 B) and the `NamedWindow` read from it \
               (300 B), with their moves; on the view service's request thread's stack or a host \
               test's"
 )]
-pub fn decode_named_caps(
+pub(crate) fn named_window(
     admitted: &Admitted<'_, ViewOp>,
 ) -> Result<crate::bootstrap::NamedWindow, u64>
 {
@@ -1975,22 +2043,35 @@ pub fn decode_named_caps(
 /// when `caps` is empty, or `crate::bootstrap::pack_named` packs no round of
 /// them.
 #[must_use]
+pub fn named_caps_message(names: &[&[u8]], caps: &[u64]) -> Option<IpcMessage>
+{
+    named_message(NAMED_CAPS, names, caps)
+}
+
+/// The message of a [`SPACES`] handing over the roots `roots`, `names[i]`
+/// naming `roots[i]`: [`decode_spaces`] reads it back as those pairs.
+/// `None` as for [`named_caps_message`].
+#[must_use]
+pub fn spaces_message(names: &[&[u8]], roots: &[u64]) -> Option<IpcMessage>
+{
+    named_message(SPACES, names, roots)
+}
+
+/// The named round of `caps` under `names` as a request of `label`.
 #[expect(
     clippy::large_stack_frames,
     reason = "the packed `NamedRound` and `pack_named`'s name buffer, the message builder, its \
               copies and the built `msg` (an `IpcMessage`, 568 B each); on its caller's stack, \
               a sessiond thread's or a host test's"
 )]
-pub fn named_caps_message(names: &[&[u8]], caps: &[u64]) -> Option<IpcMessage>
+fn named_message(label: u64, names: &[&[u8]], caps: &[u64]) -> Option<IpcMessage>
 {
     if caps.is_empty()
     {
         return None;
     }
     let round = crate::bootstrap::pack_named(names, caps)?;
-    let mut msg = IpcMessage::builder(NAMED_CAPS)
-        .words(0, round.data())
-        .build();
+    let mut msg = IpcMessage::builder(label).words(0, round.data()).build();
     msg.replace_caps(round.caps());
     Some(msg)
 }
@@ -2296,7 +2377,8 @@ mod proofs
     const JOB_RESOLVES: Table<ViewOp, BadgeLayout> =
         Table::new(ROWS.split_at(JOB_RESOLVE_ROWS).1.split_at(2).0);
 
-    /// The `NAMED_CAPS` row of [`super::TABLE`], its last.
+    /// The named-round rows of [`super::TABLE`], its last two:
+    /// `NAMED_CAPS` and `SPACES`.
     const NAMED: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(NAMED_ROW).1);
 
     /// The index of [`super::TABLE`]'s first job row.
@@ -2337,10 +2419,12 @@ mod proofs
             && ROWS[JOB_RESOLVE_ROWS + 1].kind.code() == super::JOB.code()
     );
 
-    /// The index of [`super::TABLE`]'s `NAMED_CAPS` row, its last.
+    /// The index of [`super::TABLE`]'s `NAMED_CAPS` row, before its last,
+    /// `SPACES`.
     const NAMED_ROW: usize = JOB_RESOLVE_ROWS + 2;
     const _: () = assert!(ROWS[NAMED_ROW].opcode == super::NAMED_CAPS);
-    const _: () = assert!(ROWS.len() == NAMED_ROW + 1);
+    const _: () = assert!(ROWS[NAMED_ROW + 1].opcode == super::SPACES);
+    const _: () = assert!(ROWS.len() == NAMED_ROW + 2);
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by [`super::TABLE`]'s first check that fails, its badge
@@ -2348,7 +2432,7 @@ mod proofs
     /// its reply the refusal's (`property::request_gate_holds`). The longest
     /// loop is the byte compare of the admitted request's 6 data words with
     /// the message's, 48 bytes, so an unwind bound of 50 covers it and the
-    /// search of the 18 rows and the walks of the capabilities.
+    /// search of the 19 rows and the walks of the capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_request_is_decided_by_the_first_failing_check()
@@ -2546,9 +2630,10 @@ mod proofs
     /// [`NAMED`] admits, as [`super::TABLE`] does, is read in place or
     /// refused with `INVALID_ARGUMENT`: three words reach the length word and
     /// 16 bytes of names, so up to four caps each named, a name repeated, and
-    /// every refusal. The longest loop is the walk of the names' 16 bytes,
-    /// longer than the length word's 8 and the search of the one row, so an
-    /// unwind bound of 18 covers it.
+    /// every refusal, `NAMED_CAPS` and `SPACES` alike, which
+    /// `decode_named_caps` and `decode_spaces` read the one way. The longest
+    /// loop is the walk of the names' 16 bytes, longer than the length word's
+    /// 8 and the search of the two rows, so an unwind bound of 18 covers it.
     #[kani::proof]
     #[kani::unwind(18)]
     fn every_named_caps_request_is_read_in_place()
@@ -3795,7 +3880,9 @@ mod tests
     {
         let answer = ReferralAnswer {
             ticket: 5,
-            read_write: REFERRED_FILES | (1 << (REFERRED_VOLUMES_SHIFT + 2)),
+            read_write: REFERRED_FILES
+                | (1 << (REFERRED_VOLUMES_SHIFT + 2))
+                | (1 << REFERRED_SPACES_SHIFT),
             read_only: REFERRED_WHOLE | REFERRED_TEMP | (1 << REFERRED_VOLUMES_SHIFT),
             identifier: b"org.example.app",
             entry: b"main",
@@ -3822,6 +3909,10 @@ mod tests
             },
             ReferralAnswer {
                 read_only: 1 << (REFERRED_VOLUMES_SHIFT as usize + VOLUMES_MAX),
+                ..answer
+            },
+            ReferralAnswer {
+                read_only: 1 << (REFERRED_SPACES_SHIFT as usize + SPACES_MAX),
                 ..answer
             },
             ReferralAnswer {

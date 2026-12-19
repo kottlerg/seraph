@@ -19,7 +19,9 @@
 //! sessiond may hand it named capabilities in `NAMED_CAPS` requests, which
 //! it holds in one table (`viewd_compose::named`) that `INIT` seals: a launch
 //! grants a child a copy of each its entry asks for under an ask the launch's
-//! rules grant (`launch`). `INIT` names the
+//! rules grant (`launch`); and the roots of the session's spaces in `SPACES`
+//! requests, which it holds in one table (`viewd_compose::spaces`) that
+//! `INIT` seals and places under `/spaces` (`tree`). `INIT` names the
 //! session's sets, its view flags, the charge-only handles of the
 //! session-scratch node and the jobs node, its owner root, and, when the
 //! session's tree holds the machine's statement, a verified-index handle on
@@ -49,7 +51,8 @@
 //! `launch`). The view is read-only after `INIT`
 //! apart from two tables, each behind its own lock, held for a lookup or an
 //! insert in it, never across a call and never with the other: the
-//! forwarded entries' caps and the session's volumes (`tree::Viewd`). Each thread calls on its own IPC
+//! forwarded entries' caps and the session's volumes (`tree::Viewd`); the spaces
+//! `SPACES` handed over are sealed with it. Each thread calls on its own IPC
 //! buffer.
 
 mod apps;
@@ -163,7 +166,7 @@ struct Endpoints
 }
 
 /// Serve the request endpoint `request` for viewd's lifetime: `NAMED_CAPS`
-/// before `INIT`, `INIT` once, then `RESOLVE_COMMAND`, `RESOLVE_APP`, `ADOPT_LEADER`, `JOB_BADGE`,
+/// and `SPACES` before `INIT`, `INIT` once, then `RESOLVE_COMMAND`, `RESOLVE_APP`, `ADOPT_LEADER`, `JOB_BADGE`,
 /// `LAUNCH_VIEW`, `REFERRALS`, `TICKET`, `VOLUME_PLACER` and `ADD_VOLUME`. A receive that keeps failing exits viewd
 /// (`ipc::recv_guard`), and sessiond ends the session.
 fn serve_requests(request: u64, endpoints: Endpoints) -> !
@@ -172,7 +175,7 @@ fn serve_requests(request: u64, endpoints: Endpoints) -> !
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     let mut viewd: Option<&'static Viewd> = None;
-    let mut named = viewd_compose::named::Table::new();
+    let mut pending = Pending::default();
     loop
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
@@ -190,7 +193,7 @@ fn serve_requests(request: u64, endpoints: Endpoints) -> !
         {
             Ok(admitted) => answer(
                 &admitted,
-                (&mut viewd, &mut named),
+                (&mut viewd, &mut pending),
                 endpoints,
                 ipc_buf,
                 &mut reply,
@@ -200,16 +203,24 @@ fn serve_requests(request: u64, endpoints: Endpoints) -> !
     }
 }
 
+/// What sessiond hands the view service before `INIT`, which `INIT` moves
+/// into the view: the named capabilities (`NAMED_CAPS`) and the spaces'
+/// roots (`SPACES`).
+#[derive(Default)]
+struct Pending
+{
+    named: viewd_compose::named::Table,
+    spaces: viewd_compose::spaces::Table,
+}
+
 /// Answer the request `admitted` on the request endpoint into `reply`:
-/// `NAMED_CAPS` adds to `named` before `INIT`, and `INIT` moves `named`
-/// into the view, sets `viewd` and starts the threads of `endpoints`.
+/// `NAMED_CAPS` and `SPACES` add to `pending` before `INIT`, and `INIT`
+/// moves `pending` into the view, sets `viewd` and starts the threads of
+/// `endpoints`.
 #[inline(never)]
 fn answer(
     admitted: &Admitted<'_, ViewOp>,
-    (viewd, named): (
-        &mut Option<&'static Viewd>,
-        &mut viewd_compose::named::Table,
-    ),
+    (viewd, pending): (&mut Option<&'static Viewd>, &mut Pending),
     endpoints: Endpoints,
     ipc_buf: *mut u64,
     reply: &mut Reply,
@@ -223,13 +234,14 @@ fn answer(
     }
     match (admitted.op(), *viewd)
     {
-        (ViewOp::Init | ViewOp::NamedCaps, Some(_)) =>
+        (ViewOp::Init | ViewOp::NamedCaps | ViewOp::Spaces, Some(_)) =>
         {
             delete_caps(admitted.caps());
             reply.set_status(viewd_errors::ALREADY_INIT);
         }
-        (ViewOp::Init, None) => init_into(admitted, (viewd, named), endpoints, reply),
-        (ViewOp::NamedCaps, None) => named_into(admitted, named, reply),
+        (ViewOp::Init, None) => init_into(admitted, (viewd, pending), endpoints, reply),
+        (ViewOp::NamedCaps, None) => named_into(admitted, &mut pending.named, reply),
+        (ViewOp::Spaces, None) => spaces_into(admitted, &mut pending.spaces, reply),
         (
             ViewOp::Resolve | ViewOp::ResolveApp | ViewOp::ResolveInJob | ViewOp::ResolveAppInJob,
             None,
@@ -334,6 +346,7 @@ fn answer_job(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, ipc_buf: *mut u64,
         | ViewOp::VolumePlacer
         | ViewOp::AddVolume
         | ViewOp::NamedCaps
+        | ViewOp::Spaces
         | ViewOp::Lookup
         | ViewOp::Stat
         | ViewOp::Readdir
@@ -346,19 +359,17 @@ fn answer_job(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, ipc_buf: *mut u64,
 }
 
 /// Answer the first `INIT` `admitted` into `reply`: on success, move
-/// `named` into the view, set `viewd` and start the threads of `endpoints`.
+/// `pending` into the view, set `viewd` and start the threads of
+/// `endpoints`.
 fn init_into(
     admitted: &Admitted<'_, ViewOp>,
-    (viewd, named): (
-        &mut Option<&'static Viewd>,
-        &mut viewd_compose::named::Table,
-    ),
+    (viewd, pending): (&mut Option<&'static Viewd>, &mut Pending),
     endpoints: Endpoints,
     reply: &mut Reply,
 )
 {
     let decoded = vl::decode_init(admitted);
-    match decoded.and_then(|init| init_view(&init, endpoints, named))
+    match decoded.and_then(|init| init_view(&init, endpoints, pending))
     {
         Ok((started, answer)) =>
         {
@@ -400,6 +411,38 @@ fn named_into(
     let added = vl::decode_named_caps(admitted).and_then(|window| {
         let pairs: Vec<(&[u8], u64)> = window.entries().collect();
         named.add(&pairs).map_err(|refused| match refused
+        {
+            Refused::Invalid => viewd_errors::INVALID_ARGUMENT,
+            Refused::Limit => viewd_errors::LIMIT,
+            Refused::Memory => viewd_errors::OUT_OF_MEMORY,
+        })
+    });
+    if added.is_err()
+    {
+        delete_caps(admitted.caps());
+    }
+    reply.set_status(added.err().unwrap_or(viewd_errors::SUCCESS));
+}
+
+/// Answer the `SPACES` `admitted` into `reply`, adding its roots to
+/// `spaces` under their spaces' names, all or none: the table keeps them on
+/// success, and every other path deletes them. A root must be a node cap
+/// (`volumes::is_node_root`).
+#[inline(never)]
+fn spaces_into(
+    admitted: &Admitted<'_, ViewOp>,
+    spaces: &mut viewd_compose::spaces::Table,
+    reply: &mut Reply,
+)
+{
+    use viewd_compose::spaces::Refused;
+    let added = vl::decode_spaces(admitted).and_then(|window| {
+        let pairs: Vec<(&[u8], u64)> = window.entries().collect();
+        if !pairs.iter().all(|&(_, root)| volumes::is_node_root(root))
+        {
+            return Err(viewd_errors::INVALID_ARGUMENT);
+        }
+        spaces.add(&pairs).map_err(|refused| match refused
         {
             Refused::Invalid => viewd_errors::INVALID_ARGUMENT,
             Refused::Limit => viewd_errors::LIMIT,
@@ -492,12 +535,12 @@ fn resolve_into(
 /// endpoint and its app trees on the apps endpoint, and mint the leader's root on the namespace endpoint: the view,
 /// kept for viewd's lifetime, and the `INIT` reply; the error code
 /// otherwise. The view keeps `init`'s owner root, the trees its charge
-/// handles, and the named capabilities of `named`, which a view it makes
-/// takes; the caller deletes its machine set's handle.
+/// handles, and the named capabilities and the spaces of `pending`, which a
+/// view it makes takes; the caller deletes its machine set's handle.
 fn init_view(
     init: &vl::InitRequest<'_>,
     endpoints: Endpoints,
-    named: &mut viewd_compose::named::Table,
+    pending: &mut Pending,
 ) -> Result<(&'static Viewd, IpcMessage), u64>
 {
     let namespace = endpoints.namespace;
@@ -582,7 +625,8 @@ fn init_view(
         init.flags,
         (owner, tmpfs, apps),
         namespace,
-        (rules, core::mem::take(named)),
+        (rules, core::mem::take(&mut pending.named)),
+        core::mem::take(&mut pending.spaces),
     );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
 }

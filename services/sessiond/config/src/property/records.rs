@@ -15,8 +15,10 @@
 //! services/sessiond/docs/configuration.md § Machine profiles, never through
 //! the code it checks: the header ([`header_reading`]), a record's head
 //! ([`head_reading`]), its scalars ([`scalars_reading`]), its leader
-//! ([`leader_reading`]) and each list ([`list_reading`]), and the encoder's
-//! refusals ([`unfit_reading`]). A list's value and the rules that span keys
+//! ([`leader_reading`]) and each list ([`list_reading`]), the encoder's
+//! refusals ([`unfit_reading`]), and a space record ([`space_reading`]),
+//! whose line is read by the spaces format's own reading
+//! (`super::spaces::space_line_reading`). A list's value and the rules that span keys
 //! are read by the profile format's own readings
 //! (`super::profile_step_reading`, `super::profile_finish_reading`), and the
 //! name form is `objsig`'s, proved in its crate.
@@ -25,8 +27,8 @@ use svc_grammar::Entry;
 
 use crate::profile::{self, Fields, KEYS, Leader, Profile, RESTART_LIMIT_MAX, key};
 use crate::record::{
-    self, Decoded, Fault, HEADER_MAGIC, LEADER_FIELD, LIST_FIELDS, NAME_MAX, PROFILE_MAGIC,
-    PROFILES_MAX, RECORD_SIZE, Refusal, Unfit, VERSION,
+    self, Counts, Decoded, Fault, HEADER_MAGIC, LEADER_FIELD, LIST_FIELDS, NAME_MAX, PROFILE_MAGIC,
+    PROFILES_MAX, RECORD_SIZE, Refusal, SPACE_FIELD, SPACE_MAGIC, SPACES_MAX, Unfit, VERSION,
 };
 use crate::value::TIME_MAX_MS;
 use crate::{Error, ErrorKind};
@@ -45,8 +47,10 @@ const LIST_AT: [(usize, usize); 4] = [(452, 460), (454, 1036), (456, 1324), (458
 
 /// Check the record codec's contract on `input`: its first byte picks the
 /// profile name ([`NAMES`]); the rest's first [`RECORD_SIZE`] bytes, zero
-/// past its end, are read as a header and as a record, and the whole rest as
-/// that profile's file, written as a record and decoded back.
+/// past its end, are read as a header, as a record and as a space record,
+/// and the whole rest as that profile's file, written as a record and decoded
+/// back, and as a spaces file, each space written as a space record and
+/// decoded back.
 ///
 /// # Panics
 ///
@@ -65,7 +69,9 @@ pub fn sessiond_records_holds(input: &[u8])
     }
     header_holds(&bytes);
     record_holds(&bytes);
+    space_holds(&bytes);
     file_holds(name.as_bytes(), rest, &mut bytes);
+    spaces_file_holds(rest, &mut bytes);
 }
 
 /// The little-endian integer of `N` bytes at `offset`, zero past the end.
@@ -104,9 +110,10 @@ fn field(index: usize) -> Fault
     Fault::Field(KEYS.get(index).copied().unwrap_or_default())
 }
 
-/// The header's first 12 bytes `fields` by the layout: the magic, the
-/// version, and a count of at most [`PROFILES_MAX`].
-fn header_fields_reading(fields: &[u8]) -> Result<usize, Fault>
+/// The header's first 14 bytes `fields` by the layout: the magic, the
+/// version, a profile count of at most [`PROFILES_MAX`], and a space count of
+/// at most [`SPACES_MAX`].
+fn header_fields_reading(fields: &[u8]) -> Result<Counts, Fault>
 {
     if fields.get(..8) != Some(&HEADER_MAGIC[..])
     {
@@ -116,24 +123,25 @@ fn header_fields_reading(fields: &[u8]) -> Result<usize, Fault>
     {
         return Err(Fault::Version);
     }
-    let count = usize::try_from(le(fields, 10, 2)).unwrap_or(usize::MAX);
-    if count > PROFILES_MAX
+    let profiles = usize::try_from(le(fields, 10, 2)).unwrap_or(usize::MAX);
+    let spaces = usize::try_from(le(fields, 12, 2)).unwrap_or(usize::MAX);
+    if profiles > PROFILES_MAX || spaces > SPACES_MAX
     {
         return Err(Fault::Count);
     }
-    Ok(count)
+    Ok(Counts { profiles, spaces })
 }
 
-/// The header `bytes` by the layout: its first 12 bytes
-/// ([`header_fields_reading`]), and every byte past the count zero.
-fn header_reading(bytes: &[u8; RECORD_SIZE]) -> Result<usize, Fault>
+/// The header `bytes` by the layout: its first 14 bytes
+/// ([`header_fields_reading`]), and every byte past the counts zero.
+fn header_reading(bytes: &[u8; RECORD_SIZE]) -> Result<Counts, Fault>
 {
-    let count = header_fields_reading(bytes.get(..12).unwrap_or_default())?;
-    if !zeros(bytes, 12, RECORD_SIZE)
+    let counts = header_fields_reading(bytes.get(..14).unwrap_or_default())?;
+    if !zeros(bytes, 14, RECORD_SIZE)
     {
         return Err(Fault::Reserved);
     }
-    Ok(count)
+    Ok(counts)
 }
 
 /// [`record::decode_header_fields`] reads the header's fields `fields` as
@@ -155,11 +163,126 @@ pub(crate) fn header_holds(bytes: &[u8; RECORD_SIZE])
 {
     let read = header_reading(bytes);
     assert_eq!(record::decode_header(bytes), read, "a header misjudged");
-    if let Ok(count) = read
+    if let Ok(counts) = read
     {
         let mut out = [0u8; RECORD_SIZE];
-        record::encode_header(count, &mut out);
-        assert!(out == *bytes, "a header taken is not its count's encoding");
+        record::encode_header(counts, &mut out);
+        assert!(out == *bytes, "a header taken is not its counts' encoding");
+    }
+}
+
+/// A space record's first 16 bytes `head` by the layout: the magic, the
+/// version, a line length of 1 to [`SPACE_FIELD`], and zero at bytes 12 to
+/// 15.
+fn space_head_reading(head: &[u8]) -> Result<usize, Fault>
+{
+    if head.get(..8) != Some(&SPACE_MAGIC[..])
+    {
+        return Err(Fault::Magic);
+    }
+    if le(head, 8, 2) != u64::from(VERSION)
+    {
+        return Err(Fault::Version);
+    }
+    if !zeros(head, 12, 16)
+    {
+        return Err(Fault::Reserved);
+    }
+    let len = usize::try_from(le(head, 10, 2)).unwrap_or(usize::MAX);
+    if len == 0 || len > SPACE_FIELD
+    {
+        return Err(Fault::Field("space"));
+    }
+    Ok(len)
+}
+
+/// [`record::decode_space_head`] reads a space record's head `head` as
+/// [`space_head_reading`] does.
+#[cfg(kani)]
+pub(crate) fn space_head_holds(head: &[u8])
+{
+    assert_eq!(
+        record::decode_space_head(head),
+        space_head_reading(head),
+        "a space record's head misjudged"
+    );
+}
+
+/// A space record `bytes` by the layout: its head ([`space_head_reading`]),
+/// zero past its line, and a line of printable ASCII and spaces, no tab, no
+/// space first, last or after a space, that a spaces file's line reads as
+/// (`super::spaces::space_line_reading`): the line's text.
+fn space_reading(bytes: &[u8; RECORD_SIZE]) -> Result<&str, Fault>
+{
+    let len = space_head_reading(bytes.get(..16).unwrap_or_default())?;
+    let end = 16usize.saturating_add(len);
+    if !zeros(bytes, end, RECORD_SIZE)
+    {
+        return Err(Fault::Reserved);
+    }
+    let refusal = Fault::Field("space");
+    let text = bytes.get(16..end).ok_or(refusal)?;
+    let printable = text.iter().all(|&b| (0x20..0x7f).contains(&b));
+    let joined =
+        !text.starts_with(b" ") && !text.ends_with(b" ") && !text.windows(2).any(|w| w == b"  ");
+    if !printable || !joined
+    {
+        return Err(refusal);
+    }
+    let text = core::str::from_utf8(text).map_err(|_| refusal)?;
+    super::spaces::space_line_reading("space", text).map_err(Fault::Space)?;
+    Ok(text)
+}
+
+/// [`record::decode_space`] reads the space record `bytes` as
+/// [`space_reading`] does, and a space it takes is written back by
+/// [`record::encode_space`] as `bytes`.
+pub(crate) fn space_holds(bytes: &[u8; RECORD_SIZE])
+{
+    let read = space_reading(bytes);
+    let decoded = record::decode_space(bytes);
+    assert_eq!(
+        decoded.map(|space| space.name),
+        read.map(|text| text.split(' ').next().unwrap_or_default()),
+        "a space record misjudged"
+    );
+    if let Ok(space) = decoded
+    {
+        assert!(
+            space.words().eq(read.unwrap_or_default().split(' ')),
+            "a space record's line misread"
+        );
+        let mut out = [0u8; RECORD_SIZE];
+        assert_eq!(record::encode_space(&space, &mut out), Ok(()));
+        assert!(
+            out == *bytes,
+            "a space record taken is not its space's encoding"
+        );
+    }
+}
+
+/// Each space of the spaces file `text`, when it decodes, is written as a
+/// space record into `out` and decoded back to the same space.
+pub(crate) fn spaces_file_holds(text: &[u8], out: &mut [u8; RECORD_SIZE])
+{
+    let Ok(spaces) = crate::spaces::decode(text)
+    else
+    {
+        return;
+    };
+    for space in spaces.spaces()
+    {
+        assert_eq!(
+            record::encode_space(&space, out),
+            Ok(()),
+            "a space taken is unfit"
+        );
+        let back = record::decode_space(out);
+        assert!(
+            back.is_ok_and(|back| back.words().eq(space.words())),
+            "a space record written does not decode to its space: {back:?}"
+        );
+        space_holds(out);
     }
 }
 
@@ -826,6 +949,38 @@ mod tests
         }
     }
 
+    // Defect caught: seeds that no longer reach a space record taken, a
+    // header taken that counts spaces, and a spaces file whose spaces are
+    // written, so the fuzz target starts from refusals alone on those paths.
+    #[test]
+    fn the_seeds_reach_a_space_record_a_header_of_spaces_and_a_spaces_file()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        let record = |seed: &Vec<u8>| {
+            let mut bytes = [0u8; RECORD_SIZE];
+            for (to, from) in bytes.iter_mut().zip(seed.iter().skip(1))
+            {
+                *to = *from;
+            }
+            bytes
+        };
+        let records: Vec<_> = seeds.iter().map(record).collect();
+        assert!(
+            records
+                .iter()
+                .any(|bytes| record::decode_space(bytes).is_ok())
+        );
+        assert!(
+            records
+                .iter()
+                .any(|bytes| record::decode_header(bytes).is_ok_and(|n| n.spaces > 0))
+        );
+        assert!(seeds.iter().any(|seed| {
+            crate::spaces::decode(seed.get(1..).unwrap_or_default())
+                .is_ok_and(|spaces| spaces.spaces().count() > 1)
+        }));
+    }
+
     // Defect caught: seeds that no longer reach a taken header, a taken
     // record of each leader form with every list, and a profile file the
     // encoder writes, so the fuzz target starts from refusals alone.
@@ -844,7 +999,7 @@ mod tests
         assert!(
             seeds
                 .iter()
-                .any(|seed| record::decode_header(&record(seed)).is_ok_and(|n| n > 0))
+                .any(|seed| record::decode_header(&record(seed)).is_ok_and(|n| n.profiles > 0))
         );
         let records: Vec<_> = seeds.iter().map(record).collect();
         let taken: Vec<_> = records

@@ -14,7 +14,7 @@
 //! under an ask the launch's rules grant (`crate::rules`), the stricter of
 //! the child's image grant and the rules of its job's creation path, when the
 //! table holds it. An ask the rules leave to consent, or withhold, is left
-//! out, never referred: a referral names paths and volumes alone.
+//! out, never referred: a referral names paths, volumes and spaces alone.
 //!
 //! The floor's names (`process_abi::FLOOR_NAMES`), `timed` among them, are
 //! held besides: names of no named capability's form, so no entry can ask

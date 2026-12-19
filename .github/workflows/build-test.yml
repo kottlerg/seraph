@@ -50,8 +50,8 @@ permissions:
 
 jobs:
   select:
-    # The cells the change owes (`cargo xtask cells`, xtask/README.md): its
-    # base is the newest commit of the first-parent history before this one
+    # The cells the change owes (`cargo xtask cells`, xtask/README.md), and
+    # whether the kani jobs are owed: its base is the newest commit of the first-parent history before this one
     # whose build-test run on a push to master passed, or on a pull request
     # passed or has not finished below no red or cancelled run, so a cell a
     # red or cancelled master run left unproven stays owed and one a master
@@ -70,6 +70,7 @@ jobs:
       bench-owed: ${{ steps.cells.outputs.bench-owed }}
       ktest-bench: ${{ steps.cells.outputs.ktest-bench }}
       fuzz-owed: ${{ steps.cells.outputs.fuzz-owed }}
+      kani-owed: ${{ steps.cells.outputs.kani-owed }}
       base: ${{ steps.cells.outputs.base }}
     steps:
       - uses: actions/checkout@v6
@@ -169,13 +170,18 @@ jobs:
   kani:
     # The bounded proofs of the crates the change can affect, one job per
     # crate or shard (.github/workflows/kani.yml; docs/testing.md § Bounded
-    # verification); burnin.yml proves every crate. On a pull request or a
-    # push, from the base the select job found, so a proof a red or
-    # cancelled master run left unproven stays owed; on a dispatch from its
-    # input. None proves every crate. A job whose pass a run of this
-    # repository stored is not run again unless the dispatch's kani-prove-all
-    # asks; reading the stored passes needs `actions: read`.
+    # verification); burnin.yml proves every crate. Run when the select job
+    # owes them: on every push to master and every dispatch, and on a pull
+    # request only when its base lies below master's tip, a red or cancelled
+    # master run having left a proof unproven; a pull request whose base is
+    # the tip leaves its change to master's push run of its merge
+    # (docs/conventions.md § CI Gating). From the base the select job found,
+    # so a proof a red or cancelled master run left unproven stays owed; on a
+    # dispatch from its input. None proves every crate. A job whose pass a
+    # run of this repository stored is not run again unless the dispatch's
+    # kani-prove-all asks; reading the stored passes needs `actions: read`.
     needs: select
+    if: needs.select.outputs.kani-owed == 'true'
     permissions:
       contents: read
       actions: read
@@ -902,6 +908,7 @@ jobs:
           BUILD_OWED: ${{ needs.select.outputs.build-owed }}
           BENCH_OWED: ${{ needs.select.outputs.bench-owed }}
           FUZZ_OWED: ${{ needs.select.outputs.fuzz-owed }}
+          KANI_OWED: ${{ needs.select.outputs.kani-owed }}
         run: |
           failed=0
           for job in $(jq -r 'keys[]' <<<"$NEEDS"); do
@@ -911,6 +918,7 @@ jobs:
               build) owed=$BUILD_OWED ;;
               bench) owed=$BENCH_OWED ;;
               fuzz) owed=$FUZZ_OWED ;;
+              kani) owed=$KANI_OWED ;;
               *) owed=true ;;
             esac
             if [ "$result" = success ] || { [ "$result" = skipped ] && [ "$owed" != true ]; }; then

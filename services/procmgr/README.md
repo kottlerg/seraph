@@ -206,8 +206,12 @@ procmgr/
 - **Process registry** — maintain a table of running processes; answer
   queries from svcmgr and other services.
 - **Per-child log cap seeding** — derive a badged SEND cap on the
-  master log endpoint at every spawn (badge = the child's process
-  badge) and install the slot at `ProcessInfo.log_send_cap`. The
+  log endpoint of the child's tree at every spawn (badge = the child's
+  process badge): the master log endpoint, or the session's log endpoint
+  sessiond states for a session's leader and services with
+  `CONFIGURE_TREE`'s `TREE_LOG_SOURCE` round, which every child of
+  theirs inherits; install the slot at `ProcessInfo.log_send_cap`, at
+  `START` for a process created on a session creator or a tree creator. The
   un-badged source cap arrives in procmgr's bootstrap round from
   init. Children call `seraph::log!` directly through the seeded
   cap; no `GET_LOG_CAP` discovery roundtrip. See

@@ -127,6 +127,9 @@ The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`.
 it holds `timed`'s endpoint by name (`process_abi::TIMED_NAME`), as a session's leader does,
 and that the wall clock reads past the Unix epoch, logged as `floor clock`.
 
+That its session's lines carry the session's origin is the log tester's check, since the tester
+holds `logd.query` and usertest none ([programs/log/README.md](../log/README.md) § Tester).
+
 ---
 
 ## Launch views

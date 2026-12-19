@@ -157,5 +157,12 @@ pub const NOT_IN_INDEX: u64 = 33;
 /// flags or label break their rules), or its root has a boot-store root's key
 /// id under another key (docs/signing.md § Anchor Sets). No set was built.
 pub const TRUST_REFUSED: u64 = 34;
+/// `procmgr_labels::START_PROCESS`, or a launcher's start, of a process
+/// created on a session creator or a tree creator before its
+/// `procmgr_labels::CONFIGURE_TREE` committed a log source
+/// (`procmgr_labels::TREE_LOG_SOURCE`): procmgr gives no such process a
+/// `log_send_cap` by default, so none of its lines takes an origin its
+/// creator did not state. Nothing was started.
+pub const LOG_SOURCE_UNSET: u64 = 35;
 /// Unknown opcode on procmgr endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFFFF;

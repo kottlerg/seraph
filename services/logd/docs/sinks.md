@@ -24,7 +24,9 @@ names ([ipc-interface.md](ipc-interface.md) § Levels, § Output sinks, § Hold 
 barrier, § Queries, § Subscriptions, § Sink control), the disk sink, an external sink of
 § External sinks, as the service logdisk ([services/logdisk/README.md](../../logdisk/README.md)),
 and the persistent-store sink, its ring, the previous boot's entries and the orderly end
-(§ Persistent store).
+(§ Persistent store), and the session origin: each session's log endpoint, the origin a slot takes
+from the endpoint it sends on, the label `[profile:name]` of a session's sender, its name refusal,
+and `QUERY_ORIGIN` (§ Session origin).
 
 Everything else this document states is design intent, not yet implemented, unless a sentence names
 it as built. Each section names the Issue that builds it. Until an Issue lands,
@@ -436,7 +438,8 @@ The default console line, the same on serial and the framebuffer:
 - **Level.** Every line shows its level, informational included: `EMERG`, `ALERT`, `CRIT`, `ERROR`,
   `WARN`, `NOTICE`, `INFO`, `DEBUG` (`logd_codec::level::tag`).
 - **Name.** `[name]` for a sender's first instance, `[name#n]` for its n-th, `[?]` for a sender that
-  registered none (§ Display names).
+  registered none (§ Display names); a sender of a session's origin shows its session's profile name
+  first, `[profile:name]`, and `[profile:?]` before it registers a name (§ Session origin).
 - **Message.** A text line's bytes, or a record rendered as `message key=value ...` on one line
   ([ipc-interface.md](ipc-interface.md) § `stream_labels::STREAM_RECORD`). A text line longer than
   `LINE_BUF_SIZE` is retained as several entries, so each part is its own line with the full prefix
@@ -483,6 +486,42 @@ line reaches the screen rarely.
   § `log_labels::QUERY_SLOTS` (16)), so a reader tells one instance from another.
 - The rfc5424 format's APP-NAME is the name without its number (§ The rfc5424 format).
 - A restarted logd numbers afresh; its restart line marks the boundary.
+
+## Session origin
+
+*Built, but for the identity of an app sender, which is design intent (#2159).*
+
+Every line carries its sender's origin, which logd takes from the endpoint the sender's capability
+names, not from anything the sender writes:
+
+- **The system's origin.** A sender on the master log endpoint: init, the services svcmgr
+  launches, and every process procmgr gives a SEND on it. Its lines render as they always have,
+  `[name]`.
+- **A session's origin.** A sender on a session's log endpoint, which sessiond opens on logd's
+  session minter for each session (`OPEN_SESSION`, [ipc-interface.md](ipc-interface.md)
+  § Session minter) and states as the log source of the session's view service and leader, from
+  which procmgr mints each of the session's processes' capabilities
+  ([process-lifecycle.md](../../../docs/process-lifecycle.md) § Tree Attributes). The origin holds
+  the session's class (interactive, or a server session no one logged in to), its owner's id, its
+  profile name and logd's id of the session. A sender of the session's view service holds a badge
+  of the session-service kind, and `QUERY_SLOTS` marks its slot a service of the session.
+- **The label.** A line of a session's origin renders as `[profile:name]`, the session's profile
+  name, a `:`, and the instance of the sender's name (§ Display names), or `[profile:?]` while the
+  sender has registered none. Every label of a session's origin carries the prefix, so a session's
+  program cannot render as a system service, whatever name it registers. Both formats show
+  the label: the rfc5424 APP-NAME is the label without its number.
+- **The name refusal.** A sender of a session's origin that registers a name a sender of the
+  system's origin registered in this logd instance is refused (`NAME_REFUSED`,
+  [ipc-interface.md](ipc-interface.md) § `stream_labels::STREAM_REGISTER_NAME` (11)) and keeps the
+  name it had. logd keeps the system's names up to `NAME_COUNTERS` (256), as many as it numbers.
+- **A slot's origin** is the one of the endpoint its first message arrived on, keyed by its badge's
+  identity, and a message of its badge from another origin is dropped. A session's origin outlives
+  the session while a slot of it is live or retired, so the lines a session left keep their label
+  after its end. `QUERY_SLOTS` gives each slot's session reference, 0 for the system's origin, and
+  `QUERY_ORIGIN` reads the origin a reference names
+  ([ipc-interface.md](ipc-interface.md) § `log_labels::QUERY_ORIGIN` (22)).
+- **The previous boot.** The persistent store keeps no origin, so a `previous` entry renders
+  under its sender's name alone (§ Persistent store).
 
 ---
 

@@ -230,8 +230,8 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     [`log_sink`](../../svcmgr/docs/service-definitions.md#log_sink); and the
     `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY`
     caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and the
-    `log_labels::SESSION_MINTER_BADGE` cap it publishes seed-only without `GRANT` as
-    `logd.sessions`), and
+    `log_labels::SESSION_MINTER_BADGE` and `SESSION_MINTER_TEST_BADGE` caps it publishes
+    seed-only, their seeds keeping `GRANT`, as `logd.sessions` and `logd.sessions.test`), and
     `procmgr_death_auth_source`, a badge-0
     `RIGHTS_EP_SEND_GRANT` derive of procmgr's service endpoint (svcmgr
     mints real-logd's `DEATH_EQ_AUTHORITY` `SEND|GRANT` cap from it for per-sender
@@ -326,7 +326,8 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     sources](../../../docs/device-management.md#driver-binary-sources)). Best-effort: a failure
     leaves the system without a wallclock — timed degrades to `WALL_CLOCK_UNAVAILABLE` (see
     [timed](../../timed/README.md)). All four `devmgr.*` names, the four `vfsd.*` names,
-    `logd.query`, `logd.follow`, `logd.control`, `logd.flush` and `logd.sessions` are seed-only:
+    `logd.query`, `logd.follow`, `logd.control`, `logd.flush` and the two `logd.sessions*` names are
+    seed-only:
     svcmgr's
     `QUERY_ENDPOINT` refuses them, so each badge reaches only the recipes that seed the name
     ([svcmgr IPC interface § Label 4](../../svcmgr/docs/ipc-interface.md#label-4-query_endpoint)).

@@ -142,6 +142,8 @@ mod tests
                     serial: badge.wrapping_add(1),
                     generation: 0,
                     instance: 0,
+                    session: 0,
+                    service: false,
                     name,
                 })
         };
@@ -199,6 +201,8 @@ mod tests
                 serial,
                 generation: 0,
                 instance: 0,
+                session: 0,
+                service: false,
                 name: b"p",
             })
         };
@@ -260,6 +264,8 @@ mod tests
                     serial: badge.wrapping_add(1),
                     generation: 0,
                     instance: 0,
+                    session: 0,
+                    service: false,
                     name,
                 })
         };

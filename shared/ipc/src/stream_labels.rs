@@ -279,8 +279,14 @@ pub const WINDOW_FULL: u64 = 3;
 /// later one, and store a `#` in a registered name as `_`
 /// (`services/logd/docs/sinks.md` § Display names;
 /// `services/logd/docs/ipc-interface.md`
-/// § `stream_labels::STREAM_REGISTER_NAME`).
+/// § `stream_labels::STREAM_REGISTER_NAME`). logd replies 0, or
+/// [`NAME_REFUSED`].
 pub const STREAM_REGISTER_NAME: u64 = 11;
+/// [`STREAM_REGISTER_NAME`] reply label: the sender is of a session's origin
+/// and the name is one a sender of the system's origin registered in this
+/// logd instance, so the slot keeps the name it had
+/// (`services/logd/docs/sinks.md` § Display names).
+pub const NAME_REFUSED: u64 = 4;
 
 /// One log record: a message and its fields, framed apart
 /// ([`crate::log_record`]). Payload: the record via `.bytes(0, record)`,

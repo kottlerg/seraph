@@ -779,6 +779,12 @@ pub struct ChildSched
     /// (`process_table::ProcessTable::reserve_badge_with`); `None` for a
     /// create on any other badge.
     pub trust_set: Option<u64>,
+    /// Slot in procmgr's `CSpace` of the child's copy of its creator's log
+    /// source (`process_table::ProcessEntry::log_source`), which the child's
+    /// entry takes at its insert; `0` for the master log endpoint, and for a
+    /// child created on a session creator, whose source its tree
+    /// configuration states (`procmgr_labels::TREE_LOG_SOURCE`).
+    pub log_source: u64,
 }
 
 /// What memmgr's `REGISTER_PROCESS` reply gave procmgr for a child
@@ -2565,6 +2571,7 @@ fn finalize_creation(
         memmgr_send_cap,
         memmgr_badge,
         namespace_override: 0,
+        log_source: sched.log_source,
         cwd_override: 0,
         band_max: sched.band_max,
         reserve: sched.budget.reserve,
@@ -2604,16 +2611,15 @@ fn finalize_creation(
         end_note: None,
         tree: process_table::jobs::TreePlace::asked(sched.private_image),
     });
-    if let Err(e) = inserted
-    {
+    inserted.map_err(|e| {
         // The badge was reserved when it was minted, so no other entry holds
         // it: the heap is exhausted, or the creator ended. Drop the caps we
         // minted for the caller; the caller's guards still own the child
         // kernel objects and per-child memory caps and will release them when
         // finalize returns an error.
         crate::release_caps(&[thread_for_caller, process_handle]);
-        return Err(insert_refusal(e));
-    }
+        insert_refusal(e)
+    })?;
 
     Ok(CreateResult {
         process_handle,
@@ -4945,6 +4951,13 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
     {
         let _ = syscall::cap_delete(entry.cwd_override);
     }
+    // The child's log source: its copy of its creator's, or the endpoint its
+    // tree configuration stated. A session's end may have revoked it, whose
+    // stale handle the delete then refuses.
+    if entry.log_source != 0
+    {
+        let _ = syscall::cap_delete(entry.log_source);
+    }
     // The caps of a view staged for the child and never delivered.
     if let Some(view) = state.table.take_view(entry.badge)
     {
@@ -5083,7 +5096,10 @@ impl TeardownTail
 /// Patches the child's `ProcessInfo.system_root_cap` slot from the
 /// per-process namespace cap installed via `CONFIGURE_NAMESPACE`. If
 /// no cap was installed, the slot stays zero — the child runs without
-/// namespace authority. Writes `numbers`, the start's number of the child
+/// namespace authority. Patches `ProcessInfo.log_send_cap` of a process
+/// created on a session creator or a tree creator from the log source its
+/// tree configuration committed ([`start_log_source`]), which its create
+/// left zero. Writes `numbers`, the start's number of the child
 /// and of its spawner, into `ProcessInfo.number` and `parent_number`,
 /// unchecked and kept nowhere else; a start without them leaves both zero. `finalize_creation` already bound the child's
 /// main thread to one of procmgr's death queues, so this just configures
@@ -5095,10 +5111,13 @@ impl TeardownTail
 /// - `procmgr_errors::INVALID_BADGE` (4) — no process in `table` carries
 ///   `badge`, or a destroy of it has begun.
 /// - `procmgr_errors::ALREADY_STARTED` (5) — the process was started before.
+/// - `procmgr_errors::LOG_SOURCE_UNSET` (35) — the process was created on a
+///   session creator or a tree creator and its tree configuration has not
+///   committed a log source (`procmgr_labels::TREE_LOG_SOURCE`).
 /// - `procmgr_errors::OUT_OF_MEMORY` (2) — a namespace or cwd override is
-///   pending or the start carries numbers, and either the scratch mapping of
-///   the child's `ProcessInfo` page or the `cap_copy` of an override cap
-///   into the child's `CSpace` failed.
+///   pending, the start carries numbers, or it installs the log cap, and the
+///   scratch mapping of the child's `ProcessInfo` page, the mint of the log
+///   cap, or the `cap_copy` of a cap into the child's `CSpace` failed.
 /// - `procmgr_errors::THREAD_CONFIGURE_FAILED` (3) —
 ///   `thread_configure_with_tls` of the child's main thread failed.
 /// - `procmgr_errors::THREAD_START_FAILED` (6) — `thread_start` of the
@@ -5108,7 +5127,7 @@ pub fn start_process(
     badge: u64,
     numbers: Option<(u32, u32)>,
     table: &mut ProcessTable,
-    self_aspace: u64,
+    (self_aspace, log_ep): (u64, u64),
 ) -> Result<(), u64>
 {
     let view_ready = table.view_ready(badge);
@@ -5128,8 +5147,12 @@ pub fn start_process(
     {
         return Err(procmgr_errors::VIEW_PENDING);
     }
+    let log = start_log_source(entry, badge, log_ep)?;
 
-    if numbers.is_some() || entry.namespace_override != 0 || entry.cwd_override != 0
+    if numbers.is_some()
+        || entry.namespace_override != 0
+        || entry.cwd_override != 0
+        || log.is_some()
     {
         let pi_memory = entry.pi_memory_cap;
         let child_cspace = entry.cspace_cap;
@@ -5143,6 +5166,10 @@ pub fn start_process(
         {
             pi.number = number;
             pi.parent_number = parent_number;
+        }
+        if let Some(log) = log
+        {
+            install_log_cap(&mut pi.log_send_cap, log, child_cspace)?;
         }
         // The copies keep the endpoint rights of the caps the spawner
         // installed, `RIGHTS_EP_GRANT` among them when they carry it: a
@@ -5217,6 +5244,69 @@ pub fn start_process(
     entry.started = true;
     let _ = table.take_view(badge);
     Ok(())
+}
+
+/// Mint the `log_send_cap` of `(source, badge)` into the child's `CSpace`
+/// `child_cspace` and write its slot to `slot`, its `ProcessInfo` field,
+/// unless an earlier start that failed past it wrote one.
+///
+/// # Errors
+/// `OUT_OF_MEMORY` when the mint or the copy fails.
+fn install_log_cap(
+    slot: &mut u64,
+    (source, badge): (u64, u64),
+    child_cspace: u64,
+) -> Result<(), u64>
+{
+    if *slot != 0
+    {
+        return Ok(());
+    }
+    let minted = CapGuard::new(
+        syscall::cap_derive_badge(source, syscall::RIGHTS_EP_SEND, badge)
+            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?,
+    );
+    *slot = syscall::cap_copy(minted.cap(), child_cspace, syscall::RIGHTS_EP_SEND)
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    Ok(())
+}
+
+/// The source and the badge of the `log_send_cap` the start of `entry`, the
+/// process `badge`, installs, `log_ep` being procmgr's master log source:
+/// `None` for a process whose create installed it, and for a session root
+/// whose stated source is the master's while procmgr has no log endpoint.
+/// A session root's source is the one its committed tree configuration
+/// states (`process_table::jobs::TreePlace::log_at_start`), its badge the
+/// process's own, or of logd's session-service kind over its identity for a
+/// service of the session.
+///
+/// # Errors
+/// `LOG_SOURCE_UNSET` for a session root whose configuration stated no log
+/// source; `INVALID_BADGE` for a badge the service kind cannot carry.
+fn start_log_source(
+    entry: &ProcessEntry,
+    badge: u64,
+    log_ep: u64,
+) -> Result<Option<(u64, u64)>, u64>
+{
+    use process_table::jobs::LogStart;
+    let (source, log_badge) = match entry.tree.log_at_start()?
+    {
+        LogStart::AtCreate => return Ok(None),
+        LogStart::System => (log_ep, badge),
+        LogStart::Session => (entry.log_source, badge),
+        LogStart::Service => (
+            entry.log_source,
+            ipc::badge::Badge::new(
+                ipc::log_labels::SESSION_SERVICE,
+                ipc::badge::Rights::NONE,
+                ipc::badge::Badge::from_raw(badge).identity(),
+            )
+            .ok_or(procmgr_errors::INVALID_BADGE)?
+            .raw(),
+        ),
+    };
+    Ok((source != 0).then_some((source, log_badge)))
 }
 
 /// Copy the committed view of the process `badge` into it, all or none: its

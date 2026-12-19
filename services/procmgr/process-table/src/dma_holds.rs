@@ -222,6 +222,7 @@ mod tests
             memmgr_send_cap: 41,
             memmgr_badge: badge ^ 0xFF,
             namespace_override: 0,
+            log_source: 0,
             cwd_override: 0,
             band_max: 0,
             reserve: false,

@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/logd/src/sessions.rs
+
+//! The sessions' log endpoints (`services/logd/docs/ipc-interface.md`
+//! § Session minter and § Session endpoints; `services/logd/docs/sinks.md`
+//! § Session origin).
+//!
+//! A session minter's requests arrive on the master log endpoint, are checked
+//! against `log_labels::MINTER_TABLE` and read by `log_labels::decode_minter`
+//! before the owner serves them ([`serve_minter`]). An opened session's
+//! receive side joins the session wait set, made at logd's start, whose one
+//! thread, the session thread, serves every session endpoint ([`spawn`]): it
+//! checks each message against `log_labels::SESSION_TABLE`, and hands it to
+//! the owner through the lent buffer `internal::SESSION_MESSAGE` and an
+//! `internal::SESSION_LINE` call, so the owner stays the one holder of
+//! logd's state; an `END_SESSION` ends the session through an
+//! `internal::SESSION_END` call. The thread calls nothing but the owner.
+//!
+//! The session thread reads a session's receive side from [`RECEIVES`], by
+//! the slot its wait-set token names, outside the owner's state. The owner
+//! deletes a session's caps only where the thread cannot be using them: in
+//! the thread's own `SESSION_LINE` and `SESSION_END` calls, or after a
+//! `RESET_SESSIONS` once [`SERVING`] shows the thread out of its read and
+//! receive on that slot ([`Sessions::reap`]). The thread announces the slot
+//! in [`SERVING`] before it reads the receive side, and the owner clears the
+//! receive side before it reads [`SERVING`], both sequentially consistent:
+//! so either the owner sees the thread at the slot and leaves the caps for
+//! later, or the thread reads 0 and receives nothing.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use ipc::IpcMessage;
+use ipc::badge::Badge;
+use ipc::gate::gate;
+use ipc::log_labels::{
+    LOG_SESSIONS_MAX, MINTER_TABLE, Minter, MinterRequest, Open, SESSION_FULL, SESSION_NO_MEMORY,
+    SESSION_OK, SESSION_SERVICE, SESSION_TABLE, SessionId, SessionOp, decode_minter,
+};
+use ipc::log_query::OriginEntry;
+use ipc::serve::Reply;
+use logd_slot_table::{SlotOrigin, SlotTable};
+
+use crate::internal;
+
+/// [`SERVING`] while the session thread is at no slot.
+const NOT_SERVING: u64 = u64::MAX;
+
+/// Each slot's receive side, which the session thread receives on; 0 for a
+/// slot with no open session. The owner stores a session's at its open,
+/// before its receive side joins the wait set, and clears it when the
+/// session leaves the set.
+static RECEIVES: [AtomicU64; LOG_SESSIONS_MAX] = [const { AtomicU64::new(0) }; LOG_SESSIONS_MAX];
+
+/// The slot whose receive side the session thread reads and receives on, or
+/// whose message it serves; [`NOT_SERVING`] while it waits.
+static SERVING: AtomicU64 = AtomicU64::new(NOT_SERVING);
+
+/// The session table at logd's start, on end queue `end_queue`: the session
+/// wait set made and the session thread spawned. The thread calls the owner
+/// only for a session the owner opened, after the gate. Without either the
+/// table has no slot, and every `OPEN_SESSION` is refused
+/// `SESSION_NO_MEMORY`.
+pub fn start(end_queue: u64) -> Sessions
+{
+    let set = create_set();
+    if set != 0 && spawn(set)
+    {
+        return Sessions::new(set, end_queue);
+    }
+    crate::self_log("sessions: wait set or session thread start failed; serving none");
+    Sessions::new(0, end_queue)
+}
+
+/// Make the session wait set, of `LOG_SESSIONS_MAX` members; 0 when it
+/// cannot be made.
+fn create_set() -> u64
+{
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`LOG_SESSIONS_MAX` is 1024, which a `u32` holds"
+    )]
+    const MEMBERS: u32 = LOG_SESSIONS_MAX as u32;
+    const _: () = assert!(MEMBERS <= syscall_abi::WAIT_SET_MAX_MEMBERS);
+    std::os::seraph::object_slab_retype(
+        std::os::seraph::wait_set_retype_bytes(u64::from(MEMBERS)),
+        |slab| syscall::wait_set_create(slab, MEMBERS).ok(),
+    )
+    .unwrap_or(0)
+}
+
+/// Spawn the session thread on `set`; `false` when it cannot be spawned.
+fn spawn(set: u64) -> bool
+{
+    std::thread::Builder::new()
+        .name("logd-sessions".into())
+        .spawn(move || {
+            let ipc_buf = std::os::seraph::current_ipc_buf();
+            if !ipc_buf.is_null()
+            {
+                serve(set, ipc_buf);
+            }
+        })
+        .is_ok()
+}
+
+/// The session thread's loop: wait for a session's receive side, receive its
+/// message, serve it, and send the reply alone before the next wait.
+fn serve(set: u64, ipc_buf: *mut u64) -> !
+{
+    let mut reply = Reply::in_wait_set();
+    loop
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page; the
+        // slot sends alone, so the endpoint is not read.
+        unsafe { reply.flush(0, ipc_buf) };
+        SERVING.store(NOT_SERVING, Ordering::SeqCst);
+        let Ok(token) = syscall::wait_set_wait(set)
+        else
+        {
+            continue;
+        };
+        let Some((slot, receive)) = u16::try_from(token).ok().and_then(|slot| {
+            SERVING.store(u64::from(slot), Ordering::SeqCst);
+            let receive = RECEIVES.get(usize::from(slot))?.load(Ordering::SeqCst);
+            (receive != 0).then_some((slot, receive))
+        })
+        else
+        {
+            continue;
+        };
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let Ok(msg) = (unsafe { ipc::ipc_try_recv(receive, ipc_buf) })
+        else
+        {
+            continue;
+        };
+        serve_message(slot, &msg, &mut reply);
+    }
+}
+
+/// Serve `msg`, received on slot `slot`'s endpoint, leaving its reply in
+/// `reply`: a refusal of the session table's, the owner's answer to a stream
+/// message, or `SESSION_OK` once an `END_SESSION` has ended the session.
+fn serve_message(slot: u16, msg: &IpcMessage, reply: &mut Reply)
+{
+    // A refusal deletes the caps the message moved.
+    let op = match gate(&SESSION_TABLE, msg)
+    {
+        Ok(admitted) => admitted.op(),
+        Err(refused) =>
+        {
+            reply.set(refused.reply());
+            return;
+        }
+    };
+    if op == SessionOp::End
+    {
+        let _ = internal::call_words(internal::SESSION_END, &[u64::from(slot)]);
+        reply.set_status(SESSION_OK);
+        return;
+    }
+    *internal::SESSION_MESSAGE.lender() = (slot, *msg);
+    let answer = internal::call(&IpcMessage::new(internal::SESSION_LINE));
+    reply.set(answer.unwrap_or(IpcMessage::new(0)));
+}
+
+/// Delete each of `caps` from logd's capability space.
+fn delete_caps(caps: &[u64])
+{
+    for &cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// The caps logd holds for a session: its receive side, the SEND and the
+/// charge-only handle its `OPEN_SESSION` moved.
+#[derive(Clone, Copy)]
+struct Caps
+{
+    receive: u64,
+    send: u64,
+    charge: u64,
+}
+
+impl Caps
+{
+    fn delete(self)
+    {
+        delete_caps(&[self.receive, self.send, self.charge]);
+    }
+}
+
+/// What a slot of the session table holds.
+enum State
+{
+    Free,
+    /// An open session: its minter, its caps and its origin's session
+    /// reference in the slot table.
+    Open
+    {
+        minter: Minter,
+        caps: Caps,
+        origin: u32,
+    },
+    /// A session a `RESET_SESSIONS` ended while the session thread was at
+    /// its slot: its caps, left for [`Sessions::reap`].
+    Dropping(Caps),
+}
+
+/// One slot of the session table, with the generation of its last session.
+struct Slot
+{
+    generation: u32,
+    state: State,
+}
+
+/// The owner's session table: a slot per session logd can serve, the
+/// session wait set, and logd's end queue.
+pub struct Sessions
+{
+    slots: Vec<Slot>,
+    /// The session wait set; 0 when it could not be made.
+    set: u64,
+    /// RECV on logd's end queue, which procmgr posts logd's end to
+    /// (`procmgr_labels::REGISTER_END_QUEUE`); 0 when it is not registered.
+    end_queue: u64,
+    /// The slots in [`State::Dropping`].
+    dropping: usize,
+}
+
+impl Sessions
+{
+    /// An empty table on wait set `set` and end queue `end_queue`; with no
+    /// slot when `set` is 0, and no session opens.
+    pub fn new(set: u64, end_queue: u64) -> Self
+    {
+        let slots = if set == 0 { 0 } else { LOG_SESSIONS_MAX };
+        Self {
+            slots: (0..slots)
+                .map(|_| Slot {
+                    generation: 0,
+                    state: State::Free,
+                })
+                .collect(),
+            set,
+            end_queue,
+            dropping: 0,
+        }
+    }
+
+    /// Open a session of `minter` from `open`, its origin kept in `table`:
+    /// its id, or the refusal code, the caps then left to the caller.
+    fn open(&mut self, table: &mut SlotTable, minter: Minter, open: &Open)
+    -> Result<SessionId, u64>
+    {
+        if self.set == 0
+        {
+            return Err(SESSION_NO_MEMORY);
+        }
+        let (index, slot) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| matches!(slot.state, State::Free))
+            .ok_or(SESSION_FULL)?;
+        let id = SessionId {
+            slot: u16::try_from(index).map_err(|_| SESSION_FULL)?,
+            generation: slot.generation.wrapping_add(1).max(1),
+        };
+        let origin = table
+            .open_session(OriginEntry {
+                class: open.class,
+                ended: false,
+                owner: open.owner,
+                id,
+                profile: open.profile,
+            })
+            .ok_or(SESSION_FULL)?;
+        let receive = RECEIVES.get(index).ok_or(SESSION_FULL)?;
+        receive.store(open.receive, Ordering::SeqCst);
+        if syscall::wait_set_add(self.set, open.receive, u64::from(id.slot)).is_err()
+        {
+            receive.store(0, Ordering::SeqCst);
+            table.end_session(origin);
+            return Err(SESSION_NO_MEMORY);
+        }
+        slot.generation = id.generation;
+        slot.state = State::Open {
+            minter,
+            caps: Caps {
+                receive: open.receive,
+                send: open.send,
+                charge: open.charge,
+            },
+            origin,
+        };
+        Ok(id)
+    }
+
+    /// The origin's session reference of slot `slot`'s open session; `None`
+    /// for a slot with none, whose message logd drops.
+    pub fn origin_of(&self, slot: u16) -> Option<u32>
+    {
+        match self.slots.get(usize::from(slot))?.state
+        {
+            State::Open { origin, .. } => Some(origin),
+            State::Free | State::Dropping(_) => None,
+        }
+    }
+
+    /// Take slot `index`'s session out of the wait set and clear its receive
+    /// side, its origin ended in `table`; its caps, or `None` for a slot
+    /// with no open session.
+    fn leave(&mut self, table: &mut SlotTable, index: usize) -> Option<Caps>
+    {
+        let slot = self.slots.get_mut(index)?;
+        let State::Open { caps, origin, .. } = slot.state
+        else
+        {
+            return None;
+        };
+        slot.state = State::Free;
+        let _ = syscall::wait_set_remove(self.set, caps.receive);
+        if let Some(receive) = RECEIVES.get(index)
+        {
+            receive.store(0, Ordering::SeqCst);
+        }
+        table.end_session(origin);
+        Some(caps)
+    }
+
+    /// End slot `slot`'s session on its `END_SESSION`, inside the session
+    /// thread's `SESSION_END` call: by the endpoint's order every message
+    /// queued before it has been served. Its caps are deleted, so a SEND to
+    /// it is dead once its minter deletes its own.
+    pub fn end(&mut self, table: &mut SlotTable, slot: u64)
+    {
+        if let Some(caps) = usize::try_from(slot)
+            .ok()
+            .and_then(|index| self.leave(table, index))
+        {
+            caps.delete();
+        }
+    }
+
+    /// End every session of `minter` (its `RESET_SESSIONS`): each leaves the
+    /// wait set, and its caps are deleted, or left for [`Self::reap`] when the
+    /// session thread is at its slot. The sessions ended.
+    fn reset(&mut self, table: &mut SlotTable, minter: Minter) -> u64
+    {
+        let mut ended = 0u64;
+        for index in 0..self.slots.len()
+        {
+            let ours = self.slots.get(index).is_some_and(
+                |slot| matches!(slot.state, State::Open { minter: m, .. } if m == minter),
+            );
+            if !ours
+            {
+                continue;
+            }
+            let Some(caps) = self.leave(table, index)
+            else
+            {
+                continue;
+            };
+            ended = ended.saturating_add(1);
+            if SERVING.load(Ordering::SeqCst) == index as u64
+                && let Some(slot) = self.slots.get_mut(index)
+            {
+                slot.state = State::Dropping(caps);
+                self.dropping = self.dropping.saturating_add(1);
+            }
+            else
+            {
+                caps.delete();
+            }
+        }
+        ended
+    }
+
+    /// Delete the caps a reset left, and free their slots, for each slot the
+    /// session thread is no longer at.
+    pub fn reap(&mut self)
+    {
+        let serving = SERVING.load(Ordering::SeqCst);
+        self.reap_where(|index| serving != index as u64);
+    }
+
+    /// Delete every cap a reset left, and free their slots, from inside a
+    /// call of the session thread's, made past its receive.
+    pub fn reap_in_call(&mut self)
+    {
+        self.reap_where(|_| true);
+    }
+
+    /// Delete the caps a reset left of each slot `free` takes, and free it.
+    fn reap_where(&mut self, free: impl Fn(usize) -> bool)
+    {
+        if self.dropping == 0
+        {
+            return;
+        }
+        for (index, slot) in self.slots.iter_mut().enumerate()
+        {
+            if let State::Dropping(caps) = slot.state
+                && free(index)
+            {
+                caps.delete();
+                slot.state = State::Free;
+                self.dropping = self.dropping.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// The origin of a message slot `slot`'s endpoint delivered under `badge`,
+/// with the badge its slot is keyed by: the badge's identity, so procmgr's
+/// death post, which names the process badge, evicts the slot of a session
+/// service's badge too. `None` for a slot with no open session.
+pub fn sender(sessions: &Sessions, slot: u16, badge: u64) -> Option<(u64, SlotOrigin)>
+{
+    let session = sessions.origin_of(slot)?;
+    let badge = Badge::from_raw(badge);
+    Some((
+        badge.identity(),
+        SlotOrigin {
+            session,
+            service: badge.kind() == SESSION_SERVICE,
+        },
+    ))
+}
+
+/// Serve a session minter's request `msg` on the master log endpoint,
+/// leaving its reply in `reply`: `OPEN_SESSION` opens a session from the
+/// caps it moved, kept on success; `RESET_SESSIONS` ends every session of its
+/// minter, its reply to sessiond's minter carrying a RECV copy of logd's end
+/// queue. A refused request's caps are deleted.
+pub fn serve_minter(
+    sessions: &mut Sessions,
+    table: &mut SlotTable,
+    msg: &IpcMessage,
+    reply: &mut Reply,
+)
+{
+    // A refusal of the table's deletes the caps the request moved.
+    let admitted = match gate(&MINTER_TABLE, msg)
+    {
+        Ok(admitted) => admitted,
+        Err(refused) =>
+        {
+            reply.set(refused.reply());
+            return;
+        }
+    };
+    match decode_minter(&admitted)
+    {
+        Ok((minter, MinterRequest::Open(open))) => match sessions.open(table, minter, &open)
+        {
+            Ok(id) => reply.set(IpcMessage::builder(SESSION_OK).word(0, id.word()).build()),
+            Err(code) =>
+            {
+                delete_caps(msg.caps());
+                reply.set_status(code);
+            }
+        },
+        Ok((minter, MinterRequest::Reset)) =>
+        {
+            let ended = sessions.reset(table, minter);
+            let copy = (minter == Minter::Sessiond && sessions.end_queue != 0)
+                .then(|| syscall::cap_derive(sessions.end_queue, syscall::RIGHTS_EQ_RECV).ok())
+                .flatten();
+            match copy
+            {
+                Some(copy) =>
+                {
+                    reply.set_or_delete_caps(
+                        IpcMessage::builder(SESSION_OK)
+                            .word(0, ended)
+                            .cap(copy)
+                            .build(),
+                    );
+                }
+                None => reply.set(IpcMessage::builder(SESSION_OK).word(0, ended).build()),
+            }
+        }
+        Err(code) =>
+        {
+            delete_caps(msg.caps());
+            reply.set_status(code);
+        }
+    }
+}
+
+/// Create logd's end queue, of one entry, and register it on logd with
+/// procmgr through `procmgr_ep`, logd's own procmgr cap
+/// (`procmgr_labels::REGISTER_END_QUEUE`): procmgr posts logd's end to it,
+/// and sessiond, holding a RECV copy from its `RESET_SESSIONS`, opens its
+/// sessions again on the logd that follows. The queue's RECV; 0 when it
+/// cannot be made or registered, and sessiond's reset carries no copy.
+pub fn register_end_queue(procmgr_ep: u64, ipc_buf: *mut u64) -> u64
+{
+    let slab_bytes = std::os::seraph::event_queue_retype_bytes(1, 0);
+    let Some(queue) = std::os::seraph::object_slab_retype(slab_bytes, |slab| {
+        syscall::event_queue_create(slab, 1).ok()
+    })
+    else
+    {
+        return 0;
+    };
+    let Ok(post) = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
+    else
+    {
+        let _ = syscall::cap_delete(queue);
+        return 0;
+    };
+    let msg = IpcMessage::builder(ipc::procmgr_labels::REGISTER_END_QUEUE)
+        .word(0, 0)
+        .cap(post)
+        .build();
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page; the
+    // call moves `post` into procmgr's capability space.
+    let reply = unsafe { ipc::ipc_call(procmgr_ep, &msg, ipc_buf) };
+    // The copy is gone whatever the outcome, as for REGISTER_DEATH_EQ's.
+    let _ = syscall::cap_delete(post);
+    if reply.is_ok_and(|reply| reply.label == ipc::procmgr_errors::SUCCESS)
+    {
+        queue
+    }
+    else
+    {
+        let _ = syscall::cap_delete(queue);
+        0
+    }
+}

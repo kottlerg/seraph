@@ -7,7 +7,8 @@ level, and `build_record`, which stages a log record (`ipc::log_record`); a proc
 (`install_badged_cap`, `ensure_badged_cap`) for the pre-installed badged log cap, beside which
 `register_name` keeps the name the process registers on that cap, so its stream messages there
 carry `ipc::stream_labels::SENDER_NAMED` and a log call sends the name again, then resends its
-message once, when the receiver answers `NAME_UNKNOWN`, as a restarted logd does
+message once, when the receiver answers `NAME_UNKNOWN`, as a restarted logd does, and keeps no name
+the receiver refuses (`NAME_REFUSED`)
 ([logd IPC interface](../../services/logd/docs/ipc-interface.md)
 § `stream_labels::STREAM_REGISTER_NAME`); and the
 process-global level filter (`set_max_level`, `max_level`, `enabled`, `parse_level`,

@@ -13,6 +13,10 @@
 //! layout (`crate::badge`): a sender's is a client badge, its identity the
 //! sender's, and the query, flush, control and follow authorities are rights
 //! of a client badge ([`CLIENT_RIGHTS`]); [`served_on`] is the gate.
+//! logd's session minter, `logd.sessions`, is a kind of its own on the
+//! master endpoint ([`SESSION_MINTER`]), whose labels are rows of the
+//! request gate's [`MINTER_TABLE`] (`crate::gate`); a session's log endpoint
+//! is served by [`SESSION_TABLE`] (§ Session minter).
 //!
 //! Every process receives a pre-installed badged SEND cap in
 //! `ProcessInfo.log_send_cap` (init derives its own) and never calls
@@ -23,7 +27,12 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use syscall_abi::MSG_DATA_WORDS_MAX;
+
+use crate::IpcMessage;
 use crate::badge::{Badge, Kind, Rights};
+use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, SHARED_LABELS, Table, WHOLE_LABEL};
+pub use crate::session_minter::{Minter, OwnerId, SessionId};
 use crate::stream_labels::{STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME};
 
 /// Legacy discovery label, reserved and not served.
@@ -118,6 +127,14 @@ pub const QUERY_SLOTS: u64 = 16;
 /// `services/logd/docs/ipc-interface.md` § Queries.
 pub const QUERY_HISTORY: u64 = 17;
 
+/// Read a session origin logd keeps, named by the session reference a
+/// [`QUERY_SLOTS`] entry carries: its class, its owner's id, its profile
+/// name, logd's id of the session and whether it ended. Served only on a
+/// badge carrying [`LOG_QUERY_AUTHORITY`] or [`LOG_FOLLOW_AUTHORITY`]. Wire
+/// format: [`crate::log_query`]; specified in
+/// `services/logd/docs/ipc-interface.md` § Queries.
+pub const QUERY_ORIGIN: u64 = 22;
+
 /// Right of a client badge on the master log endpoint, right 1 of kind 0,
 /// that authorises [`LOG_FLUSH`]. svcmgr mints it over identity 0 from its
 /// master-log source and publishes it seed-only as
@@ -186,19 +203,34 @@ pub const CLIENT_RIGHTS: Rights = LOG_QUERY_AUTHORITY
     .union(LOG_CONTROL_AUTHORITY)
     .union(LOG_FOLLOW_AUTHORITY);
 
-/// Kind of logd's session minter on the master log endpoint, kind 1 with no
-/// rights: the seed-only `logd.sessions` capability
-/// ([`crate::published_names::LOGD_SESSIONS`]), which svcmgr mints over
-/// identity 0 from its master-log source as [`SESSION_MINTER_BADGE`] and
-/// which sessiond's recipes and, in an svctest image, svctest's seed. No
-/// label is served on it, so [`served_on`] refuses it every label; minting a
-/// per-session log endpoint through it is design intent; not yet implemented.
+/// Kind of logd's session minter, kind 1 with no rights: on the master log
+/// endpoint the seed-only `logd.sessions` capability
+/// ([`crate::published_names::LOGD_SESSIONS`]), which svcmgr mints from its
+/// master-log source as [`SESSION_MINTER_BADGE`] for sessiond's recipes and
+/// as [`SESSION_MINTER_TEST_BADGE`] for svctest's
+/// ([`crate::published_names::LOGD_SESSIONS_TEST`]); on a session's log
+/// endpoint the badge sessiond sends [`END_SESSION`] with
+/// ([`END_BADGE`]). The badge's identity names the [`Minter`] on the master
+/// endpoint. [`served_on`] refuses it every label; its labels are
+/// [`MINTER_TABLE`]'s and [`SESSION_TABLE`]'s.
 pub const SESSION_MINTER: Kind = Kind::new::<1>();
 
+/// Kind of a service of a session on a session's log endpoint, kind 2 with no
+/// rights: the `log_send_cap` procmgr mints at the start of a process whose
+/// tree configuration states the session's endpoint as a service's
+/// (`crate::procmgr_labels::LOG_SOURCE_SERVICE`), over the process's badge's
+/// identity. logd shows its slot as a service of the session.
+pub const SESSION_SERVICE: Kind = Kind::new::<2>();
+
 /// The badge svcmgr mints logd's session minter with: [`SESSION_MINTER`] with
-/// no rights over identity 0.
+/// no rights over identity 0 ([`Minter::Sessiond`]).
 pub const SESSION_MINTER_BADGE: u64 =
     Badge::with_identity_bits(SESSION_MINTER, Rights::NONE, 0).raw();
+
+/// The badge svcmgr mints svctest's session minter with in a test image:
+/// [`SESSION_MINTER`] with no rights over identity 1 ([`Minter::Test`]).
+pub const SESSION_MINTER_TEST_BADGE: u64 =
+    Badge::with_identity_bits(SESSION_MINTER, Rights::NONE, 1).raw();
 
 /// The badge of a client badge on the master log endpoint carrying `rights`
 /// over identity 0: the badge svcmgr mints each of logd's authority names with.
@@ -212,12 +244,14 @@ pub const fn authority_badge(rights: Rights) -> u64
 /// request badged `badge`, by the badge's kind and rights: the stream labels
 /// (`STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME`) on any client
 /// badge, whatever its rights, since a sender's badge is the key of its slot;
-/// [`QUERY_SLOTS`], [`QUERY_HISTORY`] and [`LOG_SUBSCRIBE`] on a client
-/// badge carrying [`LOG_QUERY_AUTHORITY`] or [`LOG_FOLLOW_AUTHORITY`];
+/// [`QUERY_SLOTS`], [`QUERY_HISTORY`], [`QUERY_ORIGIN`] and [`LOG_SUBSCRIBE`]
+/// on a client badge carrying [`LOG_QUERY_AUTHORITY`] or
+/// [`LOG_FOLLOW_AUTHORITY`];
 /// [`SINK_LIST`] and [`SINK_SET`] on one carrying [`LOG_CONTROL_AUTHORITY`];
 /// and [`LOG_FLUSH`] on one carrying [`LOG_FLUSH_AUTHORITY`]. Every label on
 /// a badge of another kind, [`SESSION_MINTER`] among them, and every other
-/// label, is served nothing. Specified in
+/// label, the session-minter labels among them ([`MINTER_TABLE`]), is served
+/// nothing. Specified in
 /// `services/logd/docs/ipc-interface.md` § Endpoint.
 #[must_use]
 pub const fn served_on(label_id: u64, badge: u64) -> bool
@@ -229,7 +263,7 @@ pub const fn served_on(label_id: u64, badge: u64) -> bool
         {
             badge.grants(Kind::CLIENT, Rights::NONE)
         }
-        QUERY_SLOTS | QUERY_HISTORY | LOG_SUBSCRIBE =>
+        QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN | LOG_SUBSCRIBE =>
         {
             badge.grants(Kind::CLIENT, LOG_QUERY_AUTHORITY)
                 || badge.grants(Kind::CLIENT, LOG_FOLLOW_AUTHORITY)
@@ -248,6 +282,433 @@ pub const fn follows(badge: u64) -> bool
 {
     Badge::from_raw(badge).grants(Kind::CLIENT, LOG_FOLLOW_AUTHORITY)
 }
+
+// ── Session minter ─────────────────────────────────────────────────────────
+
+/// Open a session's log endpoint, on `logd.sessions`: `caps[0]` the
+/// endpoint's receive side, `caps[1]` an un-badged SEND with GRANT on it,
+/// `caps[2]` a charge-only handle to the node the session's services are
+/// charged to; `data[0]` the origin class ([`Class`]) in bits 0 to 7 and the
+/// profile name's length in bits 8 to 15, `data[1]` and `data[2]` the
+/// owner's id ([`OwnerId`]), and the profile name ([`ProfileName`]) from
+/// `data[3]` on. logd serves the endpoint from here: each line on it carries
+/// the session's origin (`services/logd/docs/sinks.md` § Session origin). The
+/// minter keeps the endpoint's original, from which it sends [`END_SESSION`],
+/// and the SEND's parent, whose revoke ends every capability on the endpoint
+/// but logd's (docs/capability-model.md § Per-session endpoint pattern).
+/// Replies [`SESSION_OK`] with `data[0]` the session's id ([`SessionId`]);
+/// [`SESSION_INVALID`] when the request carries fewer than three caps, a
+/// class but 0 or 1, or a profile name that is not of the name form or
+/// longer than its words; [`SESSION_FULL`] when logd holds
+/// [`LOG_SESSIONS_MAX`] sessions; [`SESSION_NO_MEMORY`] when the receive
+/// side does not join logd's session wait set. A refused request's caps are
+/// deleted.
+pub const OPEN_SESSION: u64 = 24;
+
+/// Drop every session of the calling minter, as [`END_SESSION`] drops one,
+/// without the drain: a restarted minter's first request, and the minter's
+/// first request to a restarted logd, since the sessions an earlier instance
+/// of either made are not the minter's now. No data word and no cap. Replies
+/// [`SESSION_OK`] with `data[0]` the sessions dropped and, to
+/// [`Minter::Sessiond`], `caps[0]` a receive copy of logd's end queue, an
+/// `EventQueue` procmgr posts logd's end to once
+/// (`crate::procmgr_labels::REGISTER_END_QUEUE`): sessiond opens every live
+/// session again on the next logd after it posts.
+pub const RESET_SESSIONS: u64 = 25;
+
+/// End the session whose log endpoint carries it, sent in-band on the
+/// endpoint by its minter with [`END_BADGE`], after it revoked the SEND's
+/// parent: logd serves every line queued on the endpoint before it, then
+/// takes the receive side out of its session wait set and deletes it with
+/// the session's other caps, and replies [`SESSION_OK`]. The session's
+/// origin stays while a retained line refers to it. No data word and no cap.
+pub const END_SESSION: u64 = 26;
+
+/// [`OPEN_SESSION`] and [`RESET_SESSIONS`] done; [`END_SESSION`] served.
+pub const SESSION_OK: u64 = 0;
+/// [`OPEN_SESSION`]: a cap is missing, or a word is malformed.
+pub const SESSION_INVALID: u64 = 1;
+/// [`OPEN_SESSION`]: logd holds [`LOG_SESSIONS_MAX`] sessions.
+pub const SESSION_FULL: u64 = 2;
+/// [`OPEN_SESSION`]: the receive side did not join logd's session wait set.
+pub const SESSION_NO_MEMORY: u64 = 3;
+/// A minter label on a session-minter badge whose identity names no
+/// [`Minter`].
+pub const SESSION_UNAUTHORIZED: u64 = 4;
+/// [`OPEN_SESSION`] and [`RESET_SESSIONS`]: init-logd answered, before the
+/// handover, so no logd serves the minter yet; the minter asks again.
+pub const SESSION_NOT_SERVED: u64 = 5;
+
+/// The most sessions logd serves at once, across every minter: one wait set
+/// of logd's holds every receive side, and a wait set holds at most
+/// `syscall_abi::WAIT_SET_MAX_MEMBERS` members (docs/limits.md § logd).
+pub const LOG_SESSIONS_MAX: usize = 1024;
+const _: () = core::assert!(LOG_SESSIONS_MAX <= syscall_abi::WAIT_SET_MAX_MEMBERS as usize);
+
+/// The longest profile name [`OPEN_SESSION`] carries, in bytes: sessiond's
+/// name form (`sessiond_config::value::is_name`), at most
+/// `objsig::app::ident::ENTRY_NAME_MAX` bytes.
+pub const PROFILE_NAME_MAX: usize = 64;
+
+/// The badge sessiond mints on a session's log endpoint's original to send
+/// [`END_SESSION`]: [`SESSION_MINTER`] with no rights over identity 0. No
+/// other holder of the endpoint holds an un-badged SEND on it, so no other
+/// sender can end a session.
+pub const END_BADGE: u64 = Badge::with_identity_bits(SESSION_MINTER, Rights::NONE, 0).raw();
+
+/// A session's origin class, which logd shows and keeps with its lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class
+{
+    /// A session someone logged in to: class 0.
+    Interactive,
+    /// A server session no one logged in to: class 1.
+    Server,
+}
+
+impl Class
+{
+    /// The class's code.
+    #[must_use]
+    pub const fn code(self) -> u64
+    {
+        match self
+        {
+            Self::Interactive => 0,
+            Self::Server => 1,
+        }
+    }
+
+    /// The class a code names, or `None` for any code but 0 and 1.
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self>
+    {
+        match code
+        {
+            0 => Some(Self::Interactive),
+            1 => Some(Self::Server),
+            _ => None,
+        }
+    }
+}
+
+/// A session's profile name, as [`OPEN_SESSION`] carries it: 1 to
+/// [`PROFILE_NAME_MAX`] bytes of `a` to `z`, `0` to `9`, `.`, `_`, `+` and
+/// `-`, the first a letter or a digit, sessiond's name form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileName
+{
+    bytes: [u8; PROFILE_NAME_MAX],
+    len: u8,
+}
+
+impl ProfileName
+{
+    /// The name `name`, or `None` when it is not of the name form.
+    #[must_use]
+    pub fn new(name: &[u8]) -> Option<Self>
+    {
+        let (&first, rest) = name.split_first()?;
+        let named = name.len() <= PROFILE_NAME_MAX
+            && (first.is_ascii_lowercase() || first.is_ascii_digit())
+            && rest.iter().all(|&byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'_' | b'+' | b'-')
+            });
+        if !named
+        {
+            return None;
+        }
+        let mut bytes = [0u8; PROFILE_NAME_MAX];
+        bytes.get_mut(..name.len())?.copy_from_slice(name);
+        Some(Self {
+            bytes,
+            len: u8::try_from(name.len()).ok()?,
+        })
+    }
+
+    /// The name of `len` bytes the data words `words` carry, each
+    /// little-endian, or `None` when it is longer than the words or not of
+    /// the name form.
+    #[must_use]
+    pub fn from_words(words: &[u64], len: usize) -> Option<Self>
+    {
+        if len > PROFILE_NAME_MAX || len > words.len().saturating_mul(8)
+        {
+            return None;
+        }
+        let mut bytes = [0u8; PROFILE_NAME_MAX];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words)
+        {
+            *chunk = word.to_le_bytes();
+        }
+        Self::new(bytes.get(..len)?)
+    }
+
+    /// The name's bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8]
+    {
+        self.bytes.get(..usize::from(self.len)).unwrap_or_default()
+    }
+}
+
+/// The operations of the session-minter kind on the master log endpoint,
+/// one per label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinterOp
+{
+    /// [`OPEN_SESSION`].
+    Open,
+    /// [`RESET_SESSIONS`].
+    Reset,
+}
+
+/// The data words of the longest [`OPEN_SESSION`]: three, then the profile
+/// name's.
+const OPEN_MAX_WORDS: u8 = 11;
+const _: () = core::assert!(3 + PROFILE_NAME_MAX.div_ceil(8) == OPEN_MAX_WORDS as usize);
+
+/// The session-minter rows. [`OPEN_SESSION`] admits fewer caps than it
+/// takes, since the kernel delivers a request whose transfer failed after the
+/// sender was committed with none (docs/ipc-design.md § Receive-Failure
+/// Policy): [`decode_minter`] then refuses it [`SESSION_INVALID`].
+const MINTER_ROWS: [Row<MinterOp>; 2] = [
+    Row {
+        op: MinterOp::Open,
+        opcode: OPEN_SESSION,
+        mask: WHOLE_LABEL,
+        kind: SESSION_MINTER,
+        rights: Need::Nothing,
+        words: Count::between(4, OPEN_MAX_WORDS),
+        caps: Count::between(0, 3),
+    },
+    Row {
+        op: MinterOp::Reset,
+        opcode: RESET_SESSIONS,
+        mask: WHOLE_LABEL,
+        kind: SESSION_MINTER,
+        rights: Need::Nothing,
+        words: Count::exactly(0),
+        caps: Count::exactly(0),
+    },
+];
+
+/// The table logd checks every session-minter label against, on the master
+/// log endpoint: a minter label on a badge of any other kind is refused
+/// `crate::gate::Refusal::WrongKind`.
+pub const MINTER_TABLE: Table<MinterOp, BadgeLayout> = Table::new(&MINTER_ROWS);
+
+/// Every session-minter label.
+pub const MINTER_LABELS: [u64; 2] = [OPEN_SESSION, RESET_SESSIONS];
+
+const _: () = core::assert!(
+    MINTER_TABLE.serves_labels(&MINTER_LABELS),
+    "a session-minter label has no row, or a row no label"
+);
+
+/// Whether the label `label` is a session-minter label, which logd checks
+/// against [`MINTER_TABLE`] rather than [`served_on`].
+#[must_use]
+pub const fn is_minter_label(label: u64) -> bool
+{
+    label == OPEN_SESSION || label == RESET_SESSIONS
+}
+
+const _: () = core::assert!(
+    !is_minter_label(GET_LOG_CAP)
+        && !is_minter_label(HANDOVER_PULL)
+        && !is_minter_label(HANDOVER_RELEASE)
+        && !is_minter_label(QUERY_SLOTS)
+        && !is_minter_label(QUERY_HISTORY)
+        && !is_minter_label(QUERY_ORIGIN)
+        && !is_minter_label(LOG_FLUSH)
+        && !is_minter_label(LOG_SUBSCRIBE)
+        && !is_minter_label(SINK_LIST)
+        && !is_minter_label(SINK_SET)
+        && !is_minter_label(STREAM_BYTES)
+        && !is_minter_label(STREAM_RECORD)
+        && !is_minter_label(STREAM_REGISTER_NAME),
+    "a session-minter label is a master-endpoint label"
+);
+
+/// What an [`OPEN_SESSION`] carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Open
+{
+    /// The endpoint's receive side.
+    pub receive: u64,
+    /// The un-badged SEND with GRANT on the endpoint.
+    pub send: u64,
+    /// The charge-only handle to the session's services' node.
+    pub charge: u64,
+    /// The session's origin class.
+    pub class: Class,
+    /// The session's owner.
+    pub owner: OwnerId,
+    /// The session's profile name.
+    pub profile: ProfileName,
+}
+
+/// A session-minter request, as [`decode_minter`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinterRequest
+{
+    /// [`OPEN_SESSION`].
+    Open(Open),
+    /// [`RESET_SESSIONS`].
+    Reset,
+}
+
+/// Read a request [`MINTER_TABLE`] admitted: its minter, from the badge's
+/// identity, and the request.
+///
+/// # Errors
+/// [`SESSION_UNAUTHORIZED`] when the identity names no [`Minter`];
+/// [`SESSION_INVALID`] for an [`OPEN_SESSION`] with fewer than three caps,
+/// a class but 0 or 1, or a profile name that is not of the name form or
+/// longer than its words. The caller deletes the request's caps on an error.
+pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, MinterRequest), u64>
+{
+    let minter = Minter::from_identity(admitted.identity()).ok_or(SESSION_UNAUTHORIZED)?;
+    let request = match admitted.op()
+    {
+        MinterOp::Open =>
+        {
+            let &[receive, send, charge] = admitted.caps()
+            else
+            {
+                return Err(SESSION_INVALID);
+            };
+            let head = admitted.word(0);
+            if head >> 16 != 0
+            {
+                return Err(SESSION_INVALID);
+            }
+            let class = Class::from_code(head & 0xFF).ok_or(SESSION_INVALID)?;
+            let len = usize::try_from((head >> 8) & 0xFF).map_err(|_| SESSION_INVALID)?;
+            let profile = admitted
+                .words()
+                .get(3..)
+                .and_then(|words| ProfileName::from_words(words, len))
+                .ok_or(SESSION_INVALID)?;
+            MinterRequest::Open(Open {
+                receive,
+                send,
+                charge,
+                class,
+                owner: OwnerId::from_words(admitted.word(1), admitted.word(2)),
+                profile,
+            })
+        }
+        MinterOp::Reset => MinterRequest::Reset,
+    };
+    Ok((minter, request))
+}
+
+/// The message of `request`, which [`decode_minter`] reads back as it.
+#[must_use]
+pub fn minter_message(request: &MinterRequest) -> IpcMessage
+{
+    match request
+    {
+        MinterRequest::Open(open) =>
+        {
+            let profile = open.profile.as_bytes();
+            let [low, high] = open.owner.words();
+            let mut msg = IpcMessage::builder(OPEN_SESSION)
+                .word(0, open.class.code() | ((profile.len() as u64) << 8))
+                .words(1, &[low, high])
+                .bytes(3, profile)
+                .build();
+            // A name shorter than its last word pads it with zeros.
+            msg.replace_caps(&[open.receive, open.send, open.charge]);
+            msg
+        }
+        MinterRequest::Reset => IpcMessage::new(RESET_SESSIONS),
+    }
+}
+
+// ── A session's log endpoint ───────────────────────────────────────────────
+
+/// The operations of a session's log endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOp
+{
+    /// `STREAM_BYTES` from a process of the session.
+    Bytes,
+    /// `STREAM_RECORD` from a process of the session.
+    Record,
+    /// `STREAM_REGISTER_NAME` from a process of the session.
+    RegisterName,
+    /// [`END_SESSION`] from the minter.
+    End,
+}
+
+/// The mask of a stream row: the label's low 16 bits name the operation, and
+/// no stream label sets a bit of [`SHARED_LABELS`], which the row's opcode
+/// holds clear (`crate::stream_labels`); bits 16 to 47 are the packed length,
+/// level, named flag and age.
+const STREAM_MASK: u64 = 0xFFFF | SHARED_LABELS;
+
+/// The data words a stream message carries: any number a message holds.
+const STREAM_WORDS: Count = Count::between(0, MSG_DATA_WORDS_MAX as u8);
+const _: () = core::assert!(MSG_DATA_WORDS_MAX <= u8::MAX as usize);
+
+/// The row of stream label `opcode` on badges of `kind`.
+const fn stream(op: SessionOp, opcode: u64, kind: Kind) -> Row<SessionOp>
+{
+    Row {
+        op,
+        opcode,
+        mask: STREAM_MASK,
+        kind,
+        rights: Need::Nothing,
+        words: STREAM_WORDS,
+        caps: Count::exactly(0),
+    }
+}
+
+/// The rows of a session's log endpoint: the three stream labels on a
+/// process's client badge and on a session service's badge
+/// ([`SESSION_SERVICE`]), each with no right, and [`END_SESSION`] on the
+/// minter's ([`END_BADGE`]).
+const SESSION_ROWS: [Row<SessionOp>; 7] = [
+    stream(SessionOp::Bytes, STREAM_BYTES, Kind::CLIENT),
+    stream(SessionOp::Record, STREAM_RECORD, Kind::CLIENT),
+    stream(SessionOp::RegisterName, STREAM_REGISTER_NAME, Kind::CLIENT),
+    stream(SessionOp::Bytes, STREAM_BYTES, SESSION_SERVICE),
+    stream(SessionOp::Record, STREAM_RECORD, SESSION_SERVICE),
+    stream(
+        SessionOp::RegisterName,
+        STREAM_REGISTER_NAME,
+        SESSION_SERVICE,
+    ),
+    Row {
+        op: SessionOp::End,
+        opcode: END_SESSION,
+        mask: WHOLE_LABEL,
+        kind: SESSION_MINTER,
+        rights: Need::Nothing,
+        words: Count::exactly(0),
+        caps: Count::exactly(0),
+    },
+];
+
+/// The table logd checks every message on a session's log endpoint against
+/// before it serves it: any other label, kind or shape is refused there.
+pub const SESSION_TABLE: Table<SessionOp, BadgeLayout> = Table::new(&SESSION_ROWS);
+
+const _: () = core::assert!(
+    SESSION_TABLE.serves_labels(&[
+        STREAM_BYTES,
+        STREAM_RECORD,
+        STREAM_REGISTER_NAME,
+        END_SESSION
+    ]),
+    "a session-endpoint label has no row, or a row no label"
+);
 
 #[cfg(kani)]
 mod proofs
@@ -284,7 +745,7 @@ mod tests
         let control = authority_badge(LOG_CONTROL_AUTHORITY);
         let flush = authority_badge(LOG_FLUSH_AUTHORITY);
         let streams = [STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME];
-        let queries = [QUERY_SLOTS, QUERY_HISTORY, LOG_SUBSCRIBE];
+        let queries = [QUERY_SLOTS, QUERY_HISTORY, QUERY_ORIGIN, LOG_SUBSCRIBE];
         let sinks = [SINK_LIST, SINK_SET];
         for op in 0..=0x100
         {
@@ -318,5 +779,187 @@ mod tests
                 .unwrap()
                 .raw()
         ));
+    }
+
+    fn admit(msg: &IpcMessage, badge: u64) -> Result<(Minter, MinterRequest), u64>
+    {
+        let msg = IpcMessage { badge, ..*msg };
+        let admitted = crate::gate::gate_with(&MINTER_TABLE, &msg, |_| {})
+            .map_err(|refused| refused.refusal().code())?;
+        decode_minter(&admitted)
+    }
+
+    fn open() -> Open
+    {
+        Open {
+            receive: 0x31,
+            send: 0x32,
+            charge: 0x33,
+            class: Class::Server,
+            owner: OwnerId([7; 16]),
+            profile: ProfileName::new(b"svc-test.1").unwrap(),
+        }
+    }
+
+    // Defect caught: a label logd serves that the gate property does not
+    // define (QUERY_ORIGIN), which the ipc fuzz target and the gate's proof
+    // report as a panic.
+    #[test]
+    fn every_label_logd_serves_is_one_the_property_defines()
+    {
+        for rights in [
+            Rights::NONE,
+            LOG_QUERY_AUTHORITY,
+            LOG_FOLLOW_AUTHORITY,
+            LOG_CONTROL_AUTHORITY,
+            LOG_FLUSH_AUTHORITY,
+        ]
+        {
+            let badge = authority_badge(rights);
+            for label in 0..64
+            {
+                crate::property::log_gate_holds(label, badge, 0);
+            }
+        }
+        assert!(served_on(
+            QUERY_ORIGIN,
+            authority_badge(LOG_QUERY_AUTHORITY)
+        ));
+    }
+
+    // Defect caught: a minter label served on a client badge (logd.query), or
+    // a master label taken for a minter label.
+    #[test]
+    fn minter_labels_are_served_on_the_minter_kind_alone()
+    {
+        let query = authority_badge(LOG_QUERY_AUTHORITY);
+        for label in MINTER_LABELS
+        {
+            assert!(is_minter_label(label));
+            assert!(!served_on(label, query));
+            assert!(!served_on(label, SESSION_MINTER_BADGE));
+            let msg = minter_message(&MinterRequest::Reset);
+            let msg = IpcMessage { label, ..msg };
+            assert_eq!(
+                admit(&msg, query),
+                Err(crate::gate::Refusal::WrongKind.code()),
+                "label {label}"
+            );
+        }
+        assert!(!is_minter_label(END_SESSION));
+    }
+
+    // Defect caught: an OPEN_SESSION or a RESET_SESSIONS that is not read back
+    // as built, or read as another minter's.
+    #[test]
+    fn minter_requests_read_back_as_built()
+    {
+        let opened = MinterRequest::Open(open());
+        for (badge, minter) in [
+            (SESSION_MINTER_BADGE, Minter::Sessiond),
+            (SESSION_MINTER_TEST_BADGE, Minter::Test),
+        ]
+        {
+            assert_eq!(admit(&minter_message(&opened), badge), Ok((minter, opened)));
+            assert_eq!(
+                admit(&minter_message(&MinterRequest::Reset), badge),
+                Ok((minter, MinterRequest::Reset))
+            );
+        }
+        let longest = [b'a'; PROFILE_NAME_MAX];
+        let long = MinterRequest::Open(Open {
+            profile: ProfileName::new(&longest).unwrap(),
+            ..open()
+        });
+        assert_eq!(
+            admit(&minter_message(&long), SESSION_MINTER_BADGE),
+            Ok((Minter::Sessiond, long))
+        );
+    }
+
+    // Defect caught: an OPEN_SESSION read with an unknown minter, a missing
+    // cap, an unknown class or a name outside the name form.
+    #[test]
+    fn malformed_minter_requests_are_refused()
+    {
+        let good = minter_message(&MinterRequest::Open(open()));
+        let other = Badge::new(SESSION_MINTER, Rights::NONE, 2).unwrap().raw();
+        assert_eq!(admit(&good, other), Err(SESSION_UNAUTHORIZED));
+        let mut two_caps = good;
+        two_caps.replace_caps(&[0x31, 0x32]);
+        assert_eq!(admit(&two_caps, SESSION_MINTER_BADGE), Err(SESSION_INVALID));
+        let with_head = |head: u64| {
+            let mut words = [0u64; 5];
+            words.copy_from_slice(good.words().get(..5).unwrap());
+            words[0] = head;
+            let mut msg = IpcMessage::builder(OPEN_SESSION).words(0, &words).build();
+            msg.replace_caps(good.caps());
+            msg
+        };
+        // Class 2, a name longer than its words, a zero length, a bit past
+        // the length.
+        for head in [2 | (10 << 8), 1 | (17 << 8), 1, 1 | (10 << 8) | (1 << 16)]
+        {
+            assert_eq!(
+                admit(&with_head(head), SESSION_MINTER_BADGE),
+                Err(SESSION_INVALID),
+                "head {head:#x}"
+            );
+        }
+        for name in [
+            &b"Upper"[..],
+            b"-dash",
+            b"sp ace",
+            b"a:b",
+            &[b'a'; PROFILE_NAME_MAX + 1],
+        ]
+        {
+            assert!(ProfileName::new(name).is_none(), "{name:?}");
+        }
+        assert!(Class::from_code(2).is_none());
+    }
+
+    // Defect caught: a session endpoint that serves a stream label on the
+    // minter's badge, END_SESSION on a process's, a stream label with a cap,
+    // or refuses a stream label for its packed length, level or age.
+    #[test]
+    fn a_session_endpoint_serves_streams_and_its_end()
+    {
+        use crate::stream_labels::{LEVEL_WARN, age_bits, length_bits, level_bits};
+        let gate = |label: u64, badge: u64, caps: &[u64]| {
+            let mut msg = IpcMessage::builder(label).word(0, 1).build();
+            msg.replace_caps(caps);
+            let msg = IpcMessage { badge, ..msg };
+            crate::gate::gate_with(&SESSION_TABLE, &msg, |_| {})
+                .ok()
+                .map(|admitted| admitted.op())
+        };
+        let process = Badge::new(Kind::CLIENT, Rights::NONE, 0x40).unwrap().raw();
+        let service = Badge::new(SESSION_SERVICE, Rights::NONE, 0x40)
+            .unwrap()
+            .raw();
+        let packed = STREAM_BYTES | length_bits(8) | level_bits(LEVEL_WARN) | age_bits(1 << 30);
+        for badge in [process, service]
+        {
+            assert_eq!(gate(packed, badge, &[]), Some(SessionOp::Bytes));
+            assert_eq!(gate(STREAM_RECORD, badge, &[]), Some(SessionOp::Record));
+            assert_eq!(
+                gate(STREAM_REGISTER_NAME, badge, &[]),
+                Some(SessionOp::RegisterName)
+            );
+            assert_eq!(gate(packed, badge, &[0x31]), None);
+            assert_eq!(gate(END_SESSION, badge, &[]), None);
+            assert_eq!(gate(STREAM_BYTES | SHARED_LABELS, badge, &[]), None);
+            assert_eq!(gate(QUERY_SLOTS, badge, &[]), None);
+        }
+        assert_eq!(gate(packed, END_BADGE, &[]), None);
+        let end = IpcMessage {
+            badge: END_BADGE,
+            ..IpcMessage::new(END_SESSION)
+        };
+        assert_eq!(
+            crate::gate::gate_with(&SESSION_TABLE, &end, |_| {}).map(|admitted| admitted.op()),
+            Ok(SessionOp::End)
+        );
     }
 }

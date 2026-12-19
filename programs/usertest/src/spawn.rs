@@ -7,8 +7,7 @@
 //! `std::process::Command`, which picks the route by where the path lies
 //! (runtime/ruststd/README.md § Spawning), and checks its compatibility
 //! variables (§ Compatibility variables), its own files and `current_exe`;
-//! then a file's child that spawns from its file with a descriptor, and the
-//! leader's own spawns of an app path, naming no job badge, then on the badges
+//! then the leader's own spawns of an app path, naming no job badge, then on the badges
 //! of jobs it starts (`CommandExt::job_badge`). The
 //! cases follow programs/usertest/README.md § Spawns.
 
@@ -237,10 +236,6 @@ pub fn check(resolver: u64) -> usize
             .saturating_add(extra)
             .saturating_add(report(&what, verdict));
     }
-    failed = failed.saturating_add(report(
-        "spawn: a file's child numbered, with descriptor 3",
-        file_descriptor(),
-    ));
     for path in [
         format!("/apps/{NESTED}/bin/nested"),
         "/commands/nested".to_string(),
@@ -355,7 +350,7 @@ fn badge_once(badge: u64) -> Result<(), String>
     {
         return Err(format!("a second launch on the job's badge ran ({status})"));
     }
-    match std::process::Command::new(PROGRAM_MODES)
+    match std::process::Command::new(FILE_PATH)
         .job_badge(badge)
         .arg("view")
         .status()
@@ -379,28 +374,7 @@ fn leader_unsupported(path: &str) -> Result<(), String>
     }
 }
 
-/// The `program-modes` fixture, a file of no app.
-const PROGRAM_MODES: &str = "/system/tests/fixtures/programs/program-modes";
-
-/// Spawn the `program-modes` file, which usertest numbers, to run its
-/// `descriptor` check on the file route: its children, created from the
-/// same file, each report the number their spawner gave them, its number as
-/// their parent's, and the file's bytes read at `/dev/fd/3`.
-fn file_descriptor() -> Result<(), String>
-{
-    let status = std::process::Command::new(PROGRAM_MODES)
-        .args([
-            "view",
-            &format!("descriptor:{PROGRAM_MODES}:{PROGRAM_MODES}"),
-        ])
-        .status()
-        .map_err(|e| format!("{PROGRAM_MODES} not spawned: {e}"))?;
-    if status.success()
-    {
-        Ok(())
-    }
-    else
-    {
-        Err(format!("{PROGRAM_MODES} exited {status}"))
-    }
-}
+/// A path outside the apps and `/commands`, a file's: `Command::spawn` on a
+/// job badge refuses it by its route alone, before anything is read, so no
+/// file need lie there.
+const FILE_PATH: &str = "/files/usertest-program";

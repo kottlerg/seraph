@@ -16,13 +16,14 @@
 //! the image check refuses a test-role file in any other image and a broken
 //! store entry the catalogue does not name.
 //!
-//! Every program file of a test app is a copy of the body of the installed
-//! `program-modes` fixture, which a test app's argument runs in its `app`
-//! mode: it reports its identity and creates from the apps it names; the
+//! Every program file of a test app but usertest's and stdiotest's is a copy
+//! of the body of the installed `program-modes` fixture, which a test app's
+//! argument runs in its `app` mode: it reports its identity and creates from the apps it names; the
 //! leader app's is the installed `leader` fixture's, which sessiond runs as
 //! the leader of the services layer's `app-leader` profile, and its data file
 //! `svctest_fixtures::apps::LEADER_CHANGED_FILE` has a block its store copy
-//! changes.
+//! changes. usertest's app packs the installed usertest, its plan file and its
+//! testers, and stdiotest's the installed `stdiotest` fixture.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -55,9 +56,31 @@ pub const PROGRAM_SOURCE: &str = "system/tests/fixtures/programs/program-modes";
 /// beside [`PROGRAM_SOURCE`].
 pub const LEADER_SOURCE: &str = "system/tests/fixtures/programs/leader";
 
-/// The installed programs the test apps copy, relative to the sysroot: the
-/// test sets are written only into a sysroot that installs every one.
-pub const SOURCES: [&str; 2] = [PROGRAM_SOURCE, LEADER_SOURCE];
+/// The installed usertest, relative to the sysroot: the executable of the
+/// entry of [`USERTEST_APP`] that leads the test profile's session.
+pub const USERTEST_SOURCE: &str = "system/tests/usertest";
+
+/// usertest's installed plan file, relative to the sysroot: the data file of
+/// [`USERTEST_APP`] that usertest reads through its bundle.
+pub const PLAN_SOURCE: &str = "system/tests/usertest.conf";
+
+/// The directory of the installed per-program testers, relative to the
+/// sysroot: each is the executable of a hidden entry of [`USERTEST_APP`].
+pub const TESTERS_SOURCE: &str = "system/tests/programs";
+
+/// The installed `stdiotest` fixture, relative to the sysroot: the
+/// executable of [`STDIOTEST_APP`]'s entry.
+pub const STDIOTEST_SOURCE: &str = "system/tests/fixtures/programs/stdiotest";
+
+/// The installed files the test apps copy, relative to the sysroot: the test
+/// sets are written only into a sysroot that installs every one.
+pub const SOURCES: [&str; 5] = [
+    PROGRAM_SOURCE,
+    LEADER_SOURCE,
+    USERTEST_SOURCE,
+    PLAN_SOURCE,
+    STDIOTEST_SOURCE,
+];
 
 /// The version every test app's seal carries.
 const VERSION: &str = "1";
@@ -102,6 +125,27 @@ pub const PLACES: [Place; 3] = [
 
 /// The `library` app of [`PROGRAMS`].
 pub const LIBRARY_APP: &str = "test.seraph.library";
+
+/// usertest's app in [`PROGRAMS`]: the hidden entry `usertest`, which leads
+/// the test profile's session, a hidden entry per installed tester, which
+/// usertest launches by its executable `testers/<name>`, and the plan file.
+pub const USERTEST_APP: &str = "test.seraph.usertest";
+
+/// The data file of [`USERTEST_APP`] that is usertest's plan file.
+pub const PLAN_FILE: &str = "usertest.conf";
+
+/// The directory of [`USERTEST_APP`]'s bundle that holds the testers'
+/// executables.
+pub const TESTERS_DIR: &str = "testers";
+
+/// The app of [`PROGRAMS`] whose entry `stdiotest` the shell's tester has
+/// the shell launch by its path, its stdin forwarded.
+pub const STDIOTEST_APP: &str = "test.seraph.stdiotest";
+
+/// The app of [`PROGRAMS`] whose entries the shell's tester has the shell
+/// refuse: `display`, which presents `display`, and `plain`, which asks
+/// nothing, so its view holds no `/files` to start in.
+pub const SHELL_TARGETS_APP: &str = "test.seraph.shell.targets";
 
 /// The library app's data file of less than a block, and its length.
 pub const SMALL_FILE: &str = "share/small";
@@ -405,7 +449,7 @@ impl Signing<'_>
 }
 
 /// Write every test set into the sysroot at `sysroot`, signed by `signer`
-/// for `arch`; returns how many sets were written. Without every program of
+/// for `arch`; returns how many sets were written. Without every file of
 /// [`SOURCES`] installed (a build of some components alone) the test sets
 /// are removed and none is written.
 ///
@@ -437,7 +481,7 @@ pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usi
     };
     let fixtures = fixtures_set(&signing, &body, leader)?;
     let composition = composition_set(&signing, &body, &fixtures)?;
-    let programs = programs_set(&signing, &body)?;
+    let programs = programs_set(&signing, &body, usertest_apps(&signing, sysroot, &body)?)?;
     for (place, packed) in PLACES.into_iter().zip([fixtures, composition, programs])
     {
         write_test_set(signer, sysroot, place, &packed)?;
@@ -947,13 +991,15 @@ fn disagreeing_app(signing: &Signing<'_>, body: &[u8]) -> Result<Packed>
 }
 
 /// The programs set: the `library` app, with a data file of less than a
-/// block, one of several and the 1 MiB file usertest times, its broken copies ([`BROKEN_LIBRARIES`]), and the apps
-/// usertest launches, each asking for or declaring one part of a launch view.
+/// block, one of several and the 1 MiB file usertest times, its broken copies
+/// ([`BROKEN_LIBRARIES`]), the apps usertest launches, each asking for or
+/// declaring one part of a launch view, and `usertest`, the apps of
+/// [`usertest_apps`].
 ///
 /// # Errors
 ///
 /// Those of the packer.
-fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
+fn programs_set(signing: &Signing<'_>, body: &[u8], usertest: Vec<Packed>) -> Result<PackedSet>
 {
     let mut set = PackedSet::new();
     let mut library = library_app(LIBRARY_APP);
@@ -1014,12 +1060,159 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
         disagreeing_app(signing, body).context("the disagreeing app")?,
         signing.pin,
     );
+    for packed in usertest
+    {
+        set.push(packed, signing.pin);
+    }
     Ok(set)
 }
 
+/// The ask every tester's entry makes beside [`tester_asks`]: `/commands`,
+/// through which a tester launches its subject, and which no consent gates,
+/// so no grant line names it.
+pub const TESTER_BASE_ASK: &str = "commands";
+
+/// The consent asks the tester `name`'s entry makes beside
+/// [`TESTER_BASE_ASK`], the asks the test profile's image grants name for it:
+/// those its subject's entry asks for, so the rules folded along a tester's
+/// job pass the subject the grant the test profile gives it, and
+/// `pwrmgr.deny` for hello's, the capability hello's tester checks.
+#[must_use]
+pub fn tester_asks(name: &str) -> Option<&'static str>
+{
+    if name == "hello"
+    {
+        return Some("pwrmgr.deny");
+    }
+    crate::apps::base::BASE_APPS
+        .iter()
+        .flat_map(|app| app.entries)
+        .find(|entry| entry.name == name)
+        .and_then(|entry| entry.asks)
+}
+
+/// The names of the testers the sysroot at `sysroot` installs under
+/// [`TESTERS_SOURCE`], sorted.
+///
+/// # Errors
+///
+/// When the directory cannot be read, or holds a name that is not UTF-8.
+fn installed_testers(sysroot: &Path) -> Result<Vec<String>>
+{
+    let dir = sysroot.join(TESTERS_SOURCE);
+    if !dir.is_dir()
+    {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|name| err!("{}: the tester name {name:?} is not UTF-8", dir.display()))?;
+        names.push(name);
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// The body of the installed, signed program at `source` under `sysroot`.
+///
+/// # Errors
+///
+/// When it cannot be read or is no signed object.
+fn installed_body(sysroot: &Path, source: &str) -> Result<Vec<u8>>
+{
+    let path = sysroot.join(source);
+    let object = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(signing::body_of(&object)
+        .with_context(|| format!("reading {}", path.display()))?
+        .to_vec())
+}
+
+/// The apps of the programs set usertest's run needs, packed: [`USERTEST_APP`]
+/// from the installed usertest, its plan file and each installed tester;
+/// [`STDIOTEST_APP`] from the installed `stdiotest`; and
+/// [`SHELL_TARGETS_APP`], whose two executables copy `body`.
+///
+/// # Errors
+///
+/// When an installed file cannot be read; those of the packer.
+fn usertest_apps(signing: &Signing<'_>, sysroot: &Path, body: &[u8]) -> Result<Vec<Packed>>
+{
+    let exec = "bin/usertest";
+    // As [`app_with_leader`]'s leader: sessiond starts it as the session's
+    // leader, and no other process may, its app's own aside.
+    let mut leader = entry("usertest", exec, Presents::None);
+    leader.entry.hidden = true;
+    let mut entries = vec![leader];
+    let mut files = vec![program(exec, &installed_body(sysroot, USERTEST_SOURCE)?)];
+    for name in installed_testers(sysroot)?
+    {
+        let exec = format!("{TESTERS_DIR}/{name}");
+        let mut tester = entry(&name, &exec, Presents::Terminal);
+        tester.entry.callers = Callers::Leader;
+        tester.entry.hidden = true;
+        let asks = match tester_asks(&name)
+        {
+            Some(asks) => format!("{TESTER_BASE_ASK} {asks}"),
+            None => TESTER_BASE_ASK.to_owned(),
+        };
+        tester.requests = Requests {
+            // Leaked because `Requests` holds the static strings of the app
+            // tables: one short string per installed tester, once per pack, in
+            // a process that exits when the build ends.
+            asks: Some(Box::leak(asks.into_boxed_str())),
+            ..Requests::NONE
+        };
+        entries.push(tester);
+        files.push(program(
+            &exec,
+            &installed_body(sysroot, &format!("{TESTERS_SOURCE}/{name}"))?,
+        ));
+    }
+    let plan = sysroot.join(PLAN_SOURCE);
+    files.push(data(
+        PLAN_FILE,
+        fs::read(&plan).with_context(|| format!("reading {}", plan.display()))?,
+    ));
+    let usertest = test_app(USERTEST_APP, &[], &entries, files);
+
+    let exec = "bin/stdiotest";
+    let stdiotest = test_app(
+        STDIOTEST_APP,
+        &[],
+        &[entry("stdiotest", exec, Presents::Terminal)],
+        vec![program(exec, &installed_body(sysroot, STDIOTEST_SOURCE)?)],
+    );
+
+    let targets = test_app(
+        SHELL_TARGETS_APP,
+        &[],
+        &[
+            entry("display", "bin/display", Presents::Display),
+            entry("plain", "bin/plain", Presents::Terminal),
+        ],
+        vec![program("bin/display", body), program("bin/plain", body)],
+    );
+
+    [usertest, stdiotest, targets]
+        .iter()
+        .map(|spec| {
+            signing
+                .pack_in(spec, Layout::Fit, &super::NoInterpreters)
+                .map(|(packed, _)| packed)
+                .with_context(|| format!("the app {}", spec.identifier))
+        })
+        .collect()
+}
+
 /// The identifiers of the apps of the programs set ([`PROGRAMS`]): the
-/// `library` app, its broken copies and the apps usertest launches, which
-/// usertest's plan file names for its `/apps` and `/settings` checks.
+/// `library` app, its broken copies, the apps usertest launches and
+/// usertest's own, which usertest's plan file names for its `/apps` and
+/// `/settings` checks.
 #[cfg(test)]
 #[must_use]
 pub fn programs_identifiers() -> Vec<&'static str>
@@ -1032,6 +1225,9 @@ pub fn programs_identifiers() -> Vec<&'static str>
             NESTED_FILES_APP.0,
             BROKEN_APP,
             DISAGREEING_APP,
+            USERTEST_APP,
+            STDIOTEST_APP,
+            SHELL_TARGETS_APP,
         ])
         .collect()
 }

@@ -1,14 +1,19 @@
 # usertest
 
-Programs-surface test orchestrator. Checks the per-program tester binaries
-under `/system/tests/programs/` against the testers its plan file names, spawns each,
-and reports a pass/fail verdict from the child's exit status, per the
-harness model in [docs/testing.md](../../docs/testing.md).
+Programs-surface test orchestrator. Checks the per-program tester binaries of its app under
+`/self/bundle/testers/` against the testers its plan file names, launches each, and reports a
+pass/fail verdict from the child's exit status, per the harness model in
+[docs/testing.md](../../docs/testing.md).
 
-usertest is the leader of the test profile's session
-(`rootfs/system/config/sessiond/usertest/usertest.profile`), which sessiond starts at boot in the
-usertest image (`cargo xtask mkdisk --usertest`). It reads its plan file,
-`/system/tests/usertest.conf`, through the profile's read-only `/system`, prints its marker and
+usertest is the hidden entry `usertest` (executable `bin/usertest`) of the app
+`test.seraph.usertest` in the programs layer's test set
+(`/system/tests/apps/programs/usertest.set`), and leads the test profile's session as an app
+(`leader = app test.seraph.usertest usertest` in
+`rootfs/system/config/sessiond/usertest/usertest.profile`), which sessiond starts at boot in the
+usertest image (`cargo xtask mkdisk --usertest`). Its view holds no `/system` and no `/programs`;
+`/self/bundle` is its app's tree. It reads its plan file, the app's data file `usertest.conf`, at
+`/self/bundle/usertest.conf` (source `rootfs/system/tests/usertest.conf`, installed at
+`/system/tests/usertest.conf`, from which the pack copies it into the app), prints its marker and
 exits; sessiond, on the profile's `on_exit = shutdown`, then powers the system off with its own
 `pwrmgr.shutdown` seed, which usertest never holds.
 
@@ -25,23 +30,30 @@ The plan file's key `TESTERS` names the testers the image holds, entries joined 
 (`rootfs/system/tests/usertest.conf`); a new tester is added to it. The list is written
 by hand rather than derived from the build, so a build or a staging that drops or renames a tester
 fails the run instead of shrinking it. Before any tester starts, `usertest` compares the files under
-`/system/tests/programs/` with the list: each tester named and absent, and each present and unnamed,
-is a FAIL line of its own (`<tester>: FAIL, not in /system/tests/programs`,
-`<tester>: FAIL, not named in TESTERS`), and an unnamed one is not run. An empty or missing list, a
-tester named twice, and a `TESTER_SEEDS` entry for a tester the list does not name fail the run
-before any tester starts.
+`/self/bundle/testers` with the list: each tester named and absent, and each present and unnamed,
+is a FAIL line of its own (`<tester>: FAIL, not in /self/bundle/testers`,
+`<tester>: FAIL, not named in TESTERS`), and an unnamed one is not run. An empty or missing list
+and a tester named twice fail the run before any tester starts.
 
-The key `TESTER_BOUND_MS` bounds each tester's run, from its spawn to its exit and the end of
-both its output streams. A tester still running at the bound is killed and reported as
+Each installed tester `/system/tests/programs/<name>` is a hidden entry `<name>` of
+`test.seraph.usertest`, which only the leader may launch, with the executable `testers/<name>`.
+usertest launches it with `Command::job_badge` on a job of its own whose ceiling is `/` (`JOB_BADGE`
+on its `viewd.resolver`), by the path `/apps/test.seraph.usertest/testers/<name>`, and deletes the
+badge after the run. The tester's entry asks `commands`, through which it launches its subject,
+and what its subject's entry asks, so the rules folded along the job pass the subject its grant;
+the test profile's image grants (`rootfs/system/config/sessiond/usertest/usertest.grants`) grant
+each tester entry exactly its consent asks.
+
+The key `TESTER_BOUND_MS` bounds each tester's run, from its spawn to its exit and the end of both
+its output streams. A tester still running at the bound is killed and reported as
 `<tester>: FAIL, no exit within <ms> ms`, and the testers after it run. A tester that exits while a
-process it started holds its output open fails at the bound too, with nothing to kill, and a seeded
-tester that has not taken its bootstrap caps by the bound fails its spawn, which ends the tester.
-After a kill, the run waits five seconds more for the tester's end and its streams' close, and goes
-on without them, the reason naming what stayed open. The bound detects a hung tester and does not
-judge a tester's speed, so it is sized from the time the CI cells' budgets leave a hang, not from a
-tester's pass. It is 20000 ms: six times the slowest tester's pass on a loaded host (cp, 3.3 s on
-riscv64 debug at a host load of about 10). A missing, zero or non-numeric bound fails the run before
-any tester starts.
+process it started holds its output open fails at the bound too, with nothing to kill. After a kill,
+the run waits five seconds more for the tester's end and its streams' close, and goes on without
+them, the reason naming what stayed open. The bound detects a hung tester and does not judge a
+tester's speed, so it is sized from the time the CI cells' budgets leave a hang, not from a tester's
+pass. It is 20000 ms: six times the slowest tester's pass on a loaded host (cp, 3.3 s on riscv64
+debug at a host load of about 10). A missing, zero or non-numeric bound fails the run before any
+tester starts.
 
 The key `TESTER_RUN_BOUND_MS` bounds the whole run of the testers, from the first tester's
 spawn. Each tester's bound is the lesser of `TESTER_BOUND_MS` and the time the whole run has left,
@@ -58,21 +70,18 @@ the run before any tester starts.
 
 ---
 
-## Seeds
+## Named capabilities
 
-usertest takes the capabilities its testers need by name, with `bootstrap_cap`, among those the
-test profile's `seeds` key gives it through sessiond's named rounds. It holds no
-`pwrmgr.shutdown`. The plan file's key `TESTER_SEEDS` declares, per tester, the names usertest
-hands it (`<tester>:<name>[,<name>...]`, entries joined by `;`), and usertest gives that tester a
-copy of each as its bootstrap caps
-([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Bootstrap caps), the tester's slot
-`k` being the `k`-th name its entry lists. A tester with no entry gets no creator endpoint. A
-declaration that names a capability usertest did not receive, a tester twice, or a tester
-`TESTERS` does not name, or that does not parse, fails the run before any tester starts. The plan
-file declares `hello:pwrmgr.deny`: the hello tester takes `pwrmgr.deny` and checks that pwrmgr
-refuses it ([programs/hello/README.md](../hello/README.md) § Tester). It declares
-`log:logd.query,logd.control`: the log tester takes `logd.query` and `logd.control` and hands
-copies to `/programs/log` ([programs/log/README.md](../log/README.md) § Tester).
+usertest, an app leader, receives no named capability for its testers and holds no
+`pwrmgr.shutdown`. The test profile's `seeds` key names the capabilities the session's view service
+grants to launches. A tester receives the named capabilities its entry asks for that the image
+grants grant it, and finds each by name with `std::os::seraph::bootstrap_cap`
+([docs/testing.md](../../docs/testing.md) § Per-program tester protocol). The hello tester's entry
+asks `pwrmgr.deny`, which the tester checks pwrmgr refuses
+([programs/hello/README.md](../hello/README.md) § Tester). The log tester's entry asks `logd.query`
+and `logd.control`, which `/commands/log` launched in its job receives by the same grant
+([programs/log/README.md](../log/README.md) § Tester). The entries of the command-line testers ask
+none, and those testers fail when they hold one.
 
 ---
 
@@ -99,8 +108,9 @@ breaks or whose tree file it breaks, is found refused at its open; a file marked
 `block-refused:<n>`, the one the changed copy changes a block of, opens and serves its block 0, and
 its block n is found refused at its read, since each block is checked alone when it is read; a file
 marked `absent`, one in a copy's store directory that its seal does not name, is not found. The view
-holds a read-only `/system` (`view_system = yes`) and, as a program leader's, a read-only
-`/programs`. The command-line testers make their fixture directories under `/files/usertest`.
+holds no `/system` and no `/programs`, and `/self/bundle` and `/apps/test.seraph.usertest` list the
+same, the plan file reading the same through both. The command-line testers make their fixture
+directories in their job's `/scratch`.
 
 ---
 
@@ -196,26 +206,25 @@ view, then the entry's asks, are checked before the ceiling; of `test.seraph.ask
 does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working directory
 `/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`, `INVALID_ARGUMENT`;
 of `test.seraph.asks.beyond` with `/settings/common`, whose `home` ask its image grant withholds,
-`NOT_ASKED`;
-of `test.seraph.asks.none` in `/self/bundle`, and in `/scratch` and `/scratch/d` on the leader's
-badge, whose `/scratch` is not the job's, `CWD_REFUSED`; of `test.seraph.disagrees`, whose
-manifest disagrees with the seal's entry table, `MANIFEST_REFUSED`; of `/programs/echo`, a program
-of no app, `NOT_ADMITTED`; of an endpoint usertest made and never answers, in place of a launcher
-handle, `NOT_ADMITTED` within 5 s, under the 10 s the view service's call on it would wait; of
-`test.seraph.asks.none` on a copy of its launcher handle with Send alone, `NOT_ADMITTED`. A
-`JOB_BADGE` of `/nowhere` is refused `INVALID_ARGUMENT` and mints no badge. A session with no
-`viewd.resolver` fails the one case `launch: no viewd.resolver`.
+`NOT_ASKED`; of `test.seraph.asks.none` in `/self/bundle`, and in `/scratch` and `/scratch/d` on the
+leader's badge, whose `/scratch` is not the job's, `CWD_REFUSED`; of `test.seraph.disagrees`, whose
+manifest disagrees with the seal's entry table, `MANIFEST_REFUSED`; of an endpoint usertest made and
+never answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under the 10 s the view
+service's call on it would wait; of `test.seraph.asks.none` on a copy of its launcher handle with
+Send alone, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused `INVALID_ARGUMENT` and mints no
+badge. A session with no `viewd.resolver` fails the one case `launch: no viewd.resolver`.
 
 Then the rules. `test.seraph.asks.beyond` asks `files` and `home`, and the test profile's image
 grants grant it `files` alone: launched with its own asks (`LAUNCH_ASKS`), naming no path, in a job
 whose ceiling is `/files` and `/settings/common`, it is not referred, its `/` lists `apps` and
-`files`, `/files` takes a file and `/settings` is absent, and logd's history, read on usertest's
-`logd.query`, holds the view service's line that its `home` ask is withheld beyond its image grant.
-`test.seraph.asks.consent` asks `files`, which no grant names: launched with its own asks in a job
-whose ceiling is `/files`, the launch answers `PENDING` with a ticket though the ceiling holds
-`/files`, `REFERRAL_NEXT` reads it with `/files` read-write, the app's identifier and its entry,
-the leader refuses it and `TICKET` answers `REFERRAL_REFUSED`; launched again naming no path, its
-`/` lists `apps` alone and `/files` is absent.
+`files`, `/files` takes a file and `/settings` is absent, and logd's history, which usertest reads
+by running `/commands/log --sender viewd -n 64` on a job of its own and searching its stdout within
+`LOG_WAIT` since it holds no `logd.query`, holds the view service's line that its `home` ask is
+withheld beyond its image grant. `test.seraph.asks.consent` asks `files`, which no grant names:
+launched with its own asks in a job whose ceiling is `/files`, the launch answers `PENDING` with a
+ticket though the ceiling holds `/files`, `REFERRAL_NEXT` reads it with `/files` read-write, the
+app's identifier and its entry, the leader refuses it and `TICKET` answers `REFERRAL_REFUSED`;
+launched again naming no path, its `/` lists `apps` alone and `/files` is absent.
 
 The referrals share a second job whose ceiling is `/temp`; usertest, the leader, answers them on its
 resolver, and each child it creates is destroyed unstarted at the end. It hands over its signal
@@ -385,20 +394,17 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
 - `test.seraph.declares.settings`, no path: `XDG_CONFIG_HOME` is `/self/settings`, and with no
   container `HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` are `/scratch`.
 
-usertest then spawns the file `/system/tests/fixtures/programs/program-modes` with the same
-`descriptor` check on the file's route: the child, numbered by usertest, spawns the file twice with
-descriptor 3 naming it, and checks each child's report as above. usertest, a leader that holds no
-`viewd.job`, then spawns `/apps/test.seraph.nested/bin/nested` and `/commands/nested` itself, naming
-no job badge, each refused `Unsupported`. It then starts a job whose ceiling holds `/files` and
-`/temp` and spawns `/commands/temp`, the command of `test.seraph.asks.temp`, naming that job's badge
-(`CommandExt::job_badge`, [runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Spawning):
-the child's view lists `apps`, `temp`, `scratch` and `self`, `/temp` writable, and holds neither
-`/files`, which the ceiling holds and the entry does not ask, nor `/commands`. On a second job,
-whose ceiling is `/temp`, a spawn of the command in `/files`, which the child's view does not hold,
-fails `NotFound` and starts nothing, the next spawn on the same badge launches the job's first
-process, a third is refused, and a spawn of the `program-modes` file on the badge is refused
-`InvalidInput`, since a job launches no file. Its testers, programs under `/system/tests/programs`,
-spawn by path from their files as before (§ Testers).
+usertest, a leader that holds no `viewd.job`, spawns `/apps/test.seraph.nested/bin/nested` and
+`/commands/nested` itself, naming no job badge, each refused `Unsupported`. It then starts a job
+whose ceiling holds `/files` and `/temp` and spawns `/commands/temp`, the command of
+`test.seraph.asks.temp`, naming that job's badge (`CommandExt::job_badge`,
+[runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Spawning): the child's view lists
+`apps`, `temp`, `scratch` and `self`, `/temp` writable, and holds neither `/files`, which the
+ceiling holds and the entry does not ask, nor `/commands`. On a second job, whose ceiling is
+`/temp`, a spawn of the command in `/files`, which the child's view does not hold, fails `NotFound`
+and starts nothing, the next spawn on the same badge launches the job's first process, a third is
+refused, and a spawn of a file (`/files/usertest-program`) on the badge is refused `InvalidInput`,
+since a job launches no file.
 
 ---
 
@@ -412,14 +418,15 @@ programs/usertest/
     ├── lib.rs    # plan file parsers, tester reconciliation, run bound (host-tested)
     ├── inherit.rs # nested launches and INHERIT_VIEW, from a launch view's process
     ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals, referrals and rules
-    ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
+    ├── main.rs   # discovery + tester launches + summary marker
     ├── spawn.rs  # spawns from a launch view's process and the compatibility variables
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```
 
 `usertest` ships no per-program testers itself. Each program under `programs/<name>/` may ship a
 tester at `programs/<name>/tester/`; the tester binary lands at `/system/tests/programs/<name>`, is
-named in the plan file's `TESTERS` (§ Testers), and is discovered at runtime, per [docs/testing.md §
+packed as the hidden entry `<name>` of usertest's app, is named in the plan file's `TESTERS`
+(§ Testers), and is discovered at runtime under `/self/bundle/testers`, per [docs/testing.md §
 Per-program tester protocol](../../docs/testing.md#per-program-tester-protocol).
 
 ---

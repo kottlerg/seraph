@@ -3,7 +3,7 @@
 
 // programs/echo/tester/src/main.rs
 
-//! Per-program tester for `/programs/echo` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/echo` (docs/testing.md § Per-program
 //! tester protocol): arguments joined by single spaces, `-n` dropping the
 //! newline, no arguments, and other option-like arguments written as given.
 

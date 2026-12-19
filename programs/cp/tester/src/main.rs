@@ -3,7 +3,7 @@
 
 // programs/cp/tester/src/main.rs
 
-//! Per-program tester for `/programs/cp` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/cp` (docs/testing.md § Per-program
 //! tester protocol): a file copied and its source left alone, an existing
 //! target overwritten, several sources into a directory, a directory source
 //! refused, a missing operand count a usage error, a file onto itself

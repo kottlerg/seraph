@@ -4,13 +4,14 @@
 // programs/cli-tester/src/lib.rs
 
 //! What the per-program testers of the command-line tools share: a fixture
-//! directory of the tester's own under `/files/usertest`, in the test session's
-//! owner storage, a run of the tool under test in it, and the tester's verdict lines (docs/testing.md § Per-program
-//! tester protocol).
+//! directory of the tester's own under `/scratch`, its job's scratch, which
+//! every process of the job shares, a run of the tool under test in it, and the
+//! tester's verdict lines (docs/testing.md § Per-program tester protocol).
 //!
-//! Each run starts `/programs/<tool>` with `Command::current_dir` naming the
-//! fixture directory, so the tool's working directory is a walked one whose
-//! path `std::env::current_dir` reports, and relative operands resolve in it.
+//! Each run launches `/commands/<tool>` in the tester's job, with
+//! `Command::current_dir` naming the fixture directory, so the tool's working
+//! directory is one whose path `std::env::current_dir` reports, and relative
+//! operands resolve in it.
 
 #![expect(
     clippy::expect_used,
@@ -22,8 +23,28 @@
 
 use std::process::Command;
 
-/// The directory under which each tester makes its fixture directory.
-const FIXTURE_ROOT: &str = "/files/usertest";
+/// The directory under which each tester makes its fixture directory: its
+/// job's scratch, which the tool under test's launch view holds too.
+const FIXTURE_ROOT: &str = "/scratch";
+
+/// The named capabilities only the hello and log testers' entries ask for,
+/// which no tester of a command-line tool receives.
+const OTHERS_CAPS: [&str; 3] = ["pwrmgr.deny", "logd.query", "logd.control"];
+
+/// Whether the tester holds the named capability `name`.
+#[cfg(target_os = "seraph")]
+fn holds(name: &str) -> bool
+{
+    std::os::seraph::bootstrap_cap(name).is_some()
+}
+
+/// The host, which only compiles the support (its workspace's host check),
+/// holds no named capability.
+#[cfg(not(target_os = "seraph"))]
+fn holds(_: &str) -> bool
+{
+    false
+}
 
 /// One tool's tester: the tool's name and its fixture directory.
 pub struct Tester
@@ -55,9 +76,10 @@ impl Run
 
 impl Tester
 {
-    /// The tester of `/programs/<tool>`, with an empty fixture directory
-    /// `/files/usertest/<tool>-t`, under a root made when absent; one a
-    /// failed earlier run left is removed first.
+    /// The tester of `/commands/<tool>`, with an empty fixture directory
+    /// `/scratch/<tool>-t`; one a failed earlier run left is removed first.
+    /// A tester that holds a named capability of another tester's entry
+    /// fails: its grant gives it more than its entry asks.
     ///
     /// # Panics
     ///
@@ -66,13 +88,20 @@ impl Tester
     pub fn new(tool: &'static str) -> Self
     {
         let dir = format!("{FIXTURE_ROOT}/{tool}-t");
-        if std::fs::metadata(&dir).is_ok()
+        let tester = Self { tool, dir };
+        for name in OTHERS_CAPS
         {
-            std::fs::remove_dir_all(&dir).expect("remove the fixture directory a run left");
+            tester.check_state(
+                !holds(name),
+                &format!("the tester holds {name}, which its entry does not ask"),
+            );
         }
-        std::fs::create_dir_all(FIXTURE_ROOT).expect("create the fixtures' root");
-        std::fs::create_dir(&dir).expect("create the fixture directory");
-        Self { tool, dir }
+        if std::fs::metadata(&tester.dir).is_ok()
+        {
+            std::fs::remove_dir_all(&tester.dir).expect("remove the fixture directory a run left");
+        }
+        std::fs::create_dir(&tester.dir).expect("create the fixture directory");
+        tester
     }
 
     /// The fixture directory's absolute path.
@@ -114,7 +143,7 @@ impl Tester
     #[must_use]
     pub fn run_in(&self, dir: &str, args: &[&str]) -> Run
     {
-        let output = Command::new(format!("/programs/{}", self.tool))
+        let output = Command::new(format!("/commands/{}", self.tool))
             .args(args)
             .current_dir(dir)
             .output()

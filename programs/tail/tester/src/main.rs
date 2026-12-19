@@ -3,7 +3,7 @@
 
 // programs/tail/tester/src/main.rs
 
-//! Per-program tester for `/programs/tail` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/tail` (docs/testing.md § Per-program
 //! tester protocol): the last ten lines by default, `-n` in both its
 //! spellings, the headers of a run over several files, a missing operand
 //! reported while the files after it are still written, and a malformed

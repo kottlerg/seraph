@@ -37,7 +37,7 @@ It does not take the POSIX options `-m` and `-L`, and counts bytes, not characte
 
 The `wc-tester` crate, `programs/wc/tester`, installs at `/system/tests/programs/wc`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It writes its
-fixtures in a directory of its own, runs `/programs/wc` there, and checks:
+fixtures in a directory of its own under `/scratch`, runs `/commands/wc` there, and checks:
 
 - the three counts of one file in their columns
 - `-l` alone, and `-wc` over two files with the `total` line

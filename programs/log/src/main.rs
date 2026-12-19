@@ -4,17 +4,18 @@
 // programs/log/src/main.rs
 
 //! `log`: shows and follows logd's history in logd's console format, and
-//! lists and sets logd's sinks (programs/log/README.md). It takes its two
-//! authorities from its spawner over the bootstrap protocol, slot 0
-//! `logd.query` and slot 1 `logd.control`, either absent.
+//! lists and sets logd's sinks (programs/log/README.md). It finds its two
+//! authorities by name, `logd.query` and `logd.control`, the named
+//! capabilities its entry asks for, either absent where the session's image
+//! grants do not grant it.
 
 use std::io::Write;
 use std::process::ExitCode;
 
 use ipc::IpcMessage;
 use log_cli::{
-    Command, Error, Filter, Follow, Show, Slots, USAGE, last, list_sinks, parse_args, read_up,
-    set_sink,
+    Command, Error, Filter, Follow, Show, Slots, USAGE, authority, last, list_sinks, parse_args,
+    read_up, set_sink,
 };
 use log_follow::Follower;
 use syscall_abi::SyscallError;
@@ -41,24 +42,18 @@ fn main() -> ExitCode
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let [query, control] = authorities();
-    let (cap, name) = match command
+    let named = |name: &str| std::os::seraph::bootstrap_cap(name);
+    let found = authority(&command, |name| named(name).is_some())
+        .and_then(|name| named(name).ok_or_else(|| format!("no {name} authority")));
+    let cap = match found
     {
-        Command::Show(_) => (query, "logd.query"),
-        Command::Sinks | Command::SinkSet { .. } | Command::Help => (control, "logd.control"),
+        Ok(cap) => cap,
+        Err(refusal) =>
+        {
+            eprintln!("log: {refusal}");
+            return ExitCode::from(FAILED);
+        }
     };
-    if cap == 0
-    {
-        if query == 0 && control == 0
-        {
-            eprintln!("log: no log authority");
-        }
-        else
-        {
-            eprintln!("log: no {name} authority");
-        }
-        return ExitCode::from(FAILED);
-    }
     let mut call = |msg: &IpcMessage| call_on(cap, msg);
     let outcome = match command
     {
@@ -86,21 +81,6 @@ fn main() -> ExitCode
             ExitCode::from(FAILED)
         }
     }
-}
-
-/// The two bootstrap slots, slot 0 `logd.query` and slot 1 `logd.control`,
-/// `0` for an absent one; both `0` for a process
-/// spawned with no creator endpoint, or whose bootstrap fails.
-fn authorities() -> [u64; 2]
-{
-    let creator = std::os::seraph::startup_info().creator_endpoint;
-    if creator == 0
-    {
-        return [0, 0];
-    }
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::bootstrap::request_slots::<2>(creator, ipc_buf) }.unwrap_or([0, 0])
 }
 
 /// The IPC call of `msg` on `cap`.

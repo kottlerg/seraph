@@ -7,23 +7,23 @@ the shell on a services-layer image.
 
 ## Role
 
-sessiond starts a session's leader as its profile's `leader` line names it and passes it no
+sessiond starts a session's leader as its profile's `leader` line names it, an app, and passes it no
 argument. A services-layer image holds no program, so every profile of the services layer
-(`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) names this fixture
-as a program, `leader = program /system/tests/fixtures/programs/leader`, but `app-leader` and the
-two `machine-` profiles, which name a hidden entry `leader` whose executable is this fixture's (the
-fixtures set's app `test.seraph.leader`, `xtask/src/apps/test_sets.rs`, whose entry declares
-`storage` and `settings`, so its session view holds its `/self`, its container and its group; and
-the test statement's app `test.seraph.machine`), and `job-leader`, which names the hidden entry of
-the fixtures set's app `test.seraph.hidden`, a program-modes binary
-([services/fixtures/program-modes/README.md](../program-modes/README.md) § job leader); it speaks
-the protocol svctest's `sessiond_operator` and `oom_policy` phases drive. It is its own binary
-because the services layer has no `/programs/shell`. It installs at
-`/system/tests/fixtures/programs/leader`.
+(`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) names a hidden
+entry `leader` whose executable is this fixture's: `leader = app test.seraph.leader leader`, the
+fixtures set's app (`xtask/src/apps/test_sets.rs`, whose entry declares `storage` and `settings`, so
+its session view holds its `/self`, its container and its group), and, in the two `machine-`
+profiles, the test statement's app `test.seraph.machine`. `job-leader` names the hidden entry of the
+fixtures set's app `test.seraph.hidden`, a program-modes binary
+([services/fixtures/program-modes/README.md](../program-modes/README.md) § job leader). The leader
+speaks the protocol svctest's `sessiond_operator` and `oom_policy` phases drive, and finds every
+named capability in its granted table. It is its own binary because the services layer has no
+shell. Its executable is `/apps/test.seraph.leader/bin/leader` in its view, packed from
+the program the build installs at `/system/tests/fixtures/programs/leader`.
 
 A leader given no stdin, that of a session sessiond starts at boot, which no interface hands
 streams, parks for good: its session lasts until sessiond or a stop source ends it. A leader whose
-named rounds gave it the receive side of an endpoint named `echo`, as the services layer's
+granted table holds the receive side of an endpoint named `echo`, as the services layer's
 `echo-server` profile declares, serves it on a thread of its own, with stdin or without
 (§ Behaviour).
 
@@ -37,6 +37,7 @@ leader/
 ├── README.md
 └── src/
     ├── main.rs            # Reader thread, command loop, job runner, output pumps, `caps`
+    ├── job.rs             # The job badges jobs launch on, and the node they are charged to
     ├── bundle.rs          # `bundle`, block reads through an app leader's bundle
     ├── endpoint.rs        # The `echo` endpoint it serves, `call`, `give` and `probe`
     └── files.rs           # `write`, `read`, `rm` and `ls`, through `std::fs` on its view
@@ -51,8 +52,8 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | Command | Effect |
 |---|---|
 | `echo <args>` | Prints the arguments, separated by single spaces, and a newline to stdout |
-| `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its named rounds gave under it, or else its granted table holds under it, as an app's process (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
-| `call <name>` | Calls the endpoint its named rounds gave a SEND on under `<name>` and prints `<name> identity=<hex> rights=<hex> kind=<n>`, the badge the server saw, or `<name> missing` when no SEND came under the name |
+| `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its granted table holds under it (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
+| `call <name>` | Calls the endpoint its granted table holds a SEND on under `<name>` and prints `<name> identity=<hex> rights=<hex> kind=<n>`, the badge the server saw, or `<name> missing` when no SEND came under the name |
 | `give <name>` | Gives the server of that endpoint a copy of its SEND under `<name>`, which the server keeps, and prints `<name> kept=<index>`, its index among those the server kept |
 | `probe <name> <index>` | Asks the server of that endpoint whether the capability it kept at `<index>` still names an object, and prints `<name> kept <index> alive` or `... dead` |
 | `look <path>` | Prints `look <path>: found`, or `look <path>: ` and the kind of the error a lookup of the path answered, such as `NotFound` |
@@ -64,7 +65,7 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | `ls <dir>` | Prints `ls <dir>: <names>`, the names the directory lists, in name order, separated by single spaces |
 | `bundle <path> <block>` | Opens the file at `<path>` in its bundle (`ProcessInfo.bundle_cap`, an app leader's app tree) and reads the start of its block 0 and of block `<block>` (`FS_OPEN`, `FS_READ`); prints `bundle <path>: block 0 <outcome>, block <block> <outcome>`, each outcome `read` or `refused <code>`, or `bundle <path>: ` and what failed before the reads |
 | `exit` | Ends the leader with status `0` |
-| a word containing `/` | Starts the image at that path as a job, with the rest of the line as its arguments; its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed start prints `leader: <path>: <error>` to stderr |
+| a word containing `/` | Starts the app executable at that path (`/apps/<identifier>/bin/<exec>`, such as `/apps/test.seraph.crashme/bin/crashme`) as a job, with the rest of the line as its arguments, launched as the shell launches a command: the leader mints a job badge on its resolver (`viewd.resolver`) with the ceiling `/`, charged to a sub-node of its own memory node made on first use, for each job, and spawns on it. Its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed mint or start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
 
 The endpoint `echo` it serves under `:echo` answers three requests, which only this fixture speaks:
@@ -85,23 +86,20 @@ The `sessiond_operator` phase of svctest (`services/svctest/src/phases/sessiond.
 sessions through sessiond's operator interface and drives their leader. It asserts that:
 
 - the leader echoes `sessiond-echo-ok` for `echo sessiond-echo-ok`;
-- a job started by path (`/system/tests/fixtures/programs/crashme oom-hold 16`) prints `holding 16`,
+- a job started by path (`/apps/test.seraph.crashme/bin/crashme oom-hold 16`) prints `holding 16`,
   and the session is listed as a stop candidate, and so is the job, named by that path and with at
   least 16 pages;
 - after the job is stopped, the leader prompts `$ `, echoes again, and exits with status `0` on
   `exit`, which ends the session;
 - `caps` finds the Notification and the `EventQueue` the services layer's sessiond serves every
-  leader by name, and reports `creator=gone`: sessiond revoked its creator endpoint when its rounds
-  ended;
-- a leader of an `app-leader` session, created from its app, lists `system` and no `programs` at
-  `/` (`ls`), finds `/programs` absent (`look`), and `caps` finds sessiond's two capabilities and
-  its view service's resolver in its granted table, no vfsd root, and `creator=gone`: its
-  `CREATE_FROM_APP` carries no creator endpoint, since an app leader takes no rounds; and `bundle`
-  reads block 0 of its app's file whose block 1 the app's store changes and is refused block 1:
-  its bundle is the app tree the view service serves, which checks each block against the seal;
-- a leader of the silent interface (`SILENT_NONCE`), which takes no named rounds, still echoes, and
-  sessiond ends it once `LEADER_ROUND_DEADLINE_MS` has passed;
-- a job of a `no-opt-out` session (`/system/tests/fixtures/programs/crashme declare`) is refused
+  leader by name in its granted table, and reports `creator=gone`: its `CREATE_FROM_APP` carries no
+  creator endpoint, since procmgr serves an app's launcher handle no `CONFIGURE_CREATOR`;
+- a leader of an `app-leader` session lists neither `system` nor `programs` at `/` (`ls`), finds
+  `/programs` absent (`look`), and `caps` finds sessiond's two capabilities and its view service's
+  resolver in its granted table and `creator=gone`; and `bundle` reads block 0 of its app's file
+  whose block 1 the app's store changes and is refused block 1: its bundle is the app tree the view
+  service serves, which checks each block against the seal;
+- a job of a `no-opt-out` session (`/apps/test.seraph.crashme/bin/crashme declare`) is refused
   both declarations, and one of an operator session is not;
 - a write to the page `text` names succeeds for the leader of a `private` session and for this
   fixture started by it as a job, and is refused for an operator session's, which share their text;

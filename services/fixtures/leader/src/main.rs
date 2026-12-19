@@ -11,20 +11,19 @@
 //! It reads `\n`-terminated lines from stdin and prints the prompt
 //! [`PROMPT`] before each command. `echo <args...>` prints its arguments
 //! separated by single spaces, `caps <names...>` prints what sessiond gave it
-//! under each name, in its named rounds or, as an app leader, in its granted
-//! table, and whether it still holds its creator endpoint, `look <path>`
-//! prints how a lookup of the path answers, `text` prints the address of a
-//! page of its own text it has run, `call`, `give` and `probe` speak to an
-//! endpoint its rounds gave it a SEND on (`endpoint`), `write`, `read`,
+//! under each name in its granted table, and whether it still holds its
+//! creator endpoint, `look <path>` prints how a lookup of the path answers,
+//! `text` prints the address of a page of its own text it has run, `call`,
+//! `give` and `probe` speak to an endpoint its granted table holds a SEND on (`endpoint`), `write`, `read`,
 //! `rm` and `ls` act on files of its own view through `std::fs` (`files`),
 //! `bundle` reads blocks of a file of an app leader's bundle (`bundle`),
 //! `identity` prints the app procmgr records it was created from, with the
 //! scope its tree gives the app's root and the root's label, `exit` ends it
-//! with status 0, and a command
-//! holding a `/` starts the image at that path as a job, with the rest of
-//! the line as its arguments: the job's stdout and stderr are copied to the
-//! leader's, and each later line is forwarded to the job's stdin until the
-//! job ends, after which the leader prompts again. Any other command prints
+//! with status 0, and a command holding a `/` starts the app executable at
+//! that path as a job on a job badge minted on its resolver (`job`), with the
+//! rest of the line as its arguments: the job's stdout and stderr are copied
+//! to the leader's, and each later line is forwarded to the job's stdin until
+//! the job ends, after which the leader prompts again. Any other command prints
 //! `leader: command not found: <cmd>` to stderr. End of input ends it.
 //!
 //! The stdin lock is owned by a reader thread that feeds the main loop over
@@ -38,6 +37,7 @@
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write};
+use std::os::seraph::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
@@ -45,6 +45,7 @@ use std::thread;
 mod bundle;
 mod endpoint;
 mod files;
+mod job;
 
 /// The prompt printed before each command.
 const PROMPT: &[u8] = b"$ ";
@@ -110,6 +111,7 @@ fn read_lines(tx: &Sender<Event>)
 fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
 {
     let mut out = std::io::stdout();
+    let mut jobs = job::Jobs::new();
     loop
     {
         if out.write_all(PROMPT).is_err() || out.flush().is_err()
@@ -173,7 +175,7 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
             }
             path if path.contains('/') =>
             {
-                if run_job(path, &args, rx, tx)
+                if run_job(&mut jobs, path, &args, rx, tx)
                 {
                     return;
                 }
@@ -184,7 +186,7 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
 }
 
 /// `<name>=<kind>` for each of `names`, the kind of the capability the
-/// named rounds gave under it, or else the granted table holds under it
+/// granted table holds under it
 /// (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then
 /// `creator=held` or `creator=gone`: whether the slot of the creator
 /// endpoint still names a capability.
@@ -198,8 +200,7 @@ fn caps_line(names: &[&str]) -> String
     let mut line = String::new();
     for name in names
     {
-        let cap = std::os::seraph::bootstrap_cap(name).or_else(|| granted(name));
-        let kind = match cap.and_then(tag)
+        let kind = match granted(name).and_then(tag)
         {
             None => "missing",
             Some(syscall_abi::CAP_TAG_NOTIFICATION) => "notification",
@@ -215,8 +216,8 @@ fn caps_line(names: &[&str]) -> String
     line
 }
 
-/// The capability the granted table of an app's process holds under
-/// `name`, which its view's installer staged.
+/// The capability the granted table of the leader's process holds under
+/// `name`.
 fn granted(name: &str) -> Option<u64>
 {
     // SAFETY: `process_info_va` is the address of this process's
@@ -322,17 +323,36 @@ fn eprint_line(msg: &str)
     let _ = err.flush();
 }
 
-/// Start the image at `path` as a job, copy its output to the leader's, and
-/// forward each later line to its stdin until it ends. Returns `true` when
-/// the input ended while the job ran.
-fn run_job(path: &str, args: &[&str], rx: &Receiver<Event>, tx: &Sender<Event>) -> bool
+/// Start the app executable at `path` as a job on a job badge minted for it,
+/// copy its output to the leader's, and forward each later line to its stdin
+/// until it ends. Returns `true` when the input ended while the job ran.
+fn run_job(
+    jobs: &mut job::Jobs,
+    path: &str,
+    args: &[&str],
+    rx: &Receiver<Event>,
+    tx: &Sender<Event>,
+) -> bool
 {
-    let mut child = match Command::new(path)
+    let badge = match jobs.mint()
+    {
+        Ok(badge) => badge,
+        Err(e) =>
+        {
+            eprint_line(&format!("leader: {path}: {e}"));
+            return false;
+        }
+    };
+    let spawned = Command::new(path)
         .args(args)
+        .job_badge(badge)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn();
+    // A badge is spent by one launch, whatever its outcome.
+    let _ = syscall::cap_delete(badge);
+    let mut child = match spawned
     {
         Ok(child) => child,
         Err(e) =>

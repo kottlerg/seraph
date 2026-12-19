@@ -12,6 +12,7 @@
 //! a binary of its own would.
 
 mod crasher;
+mod fault;
 mod memhog;
 mod stopsrc;
 
@@ -25,6 +26,7 @@ fn main()
     match mode.as_deref()
     {
         Some("crasher") => crasher::main(),
+        Some("fault") => fault::main(),
         Some("memhog") => memhog::main(),
         Some("stopsrc") => stopsrc::main(),
         _ =>

@@ -539,12 +539,13 @@ impl Viewd
     }
 
     /// What the session holds beyond what every session holds.
-    pub(crate) const fn session(&self) -> Session
+    pub(crate) fn session(&self) -> Session
     {
         Session {
             owner: self.owner.is_some(),
             system: self.flags & vl::VIEW_SYSTEM != 0,
             programs: self.flags & vl::VIEW_PROGRAMS != 0,
+            spaces: self.spaces.len(),
         }
     }
 

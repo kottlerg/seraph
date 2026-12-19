@@ -123,7 +123,11 @@ pub fn image(loaded: &mut Loaded, registry: &mut Registry)
         {
             names.push(String::from(space.name));
         }
-        let grants = grants(&space, |name| loaded.records.iter().any(|r| r.name == name));
+        let grants = grants(
+            &space,
+            |name| loaded.records.iter().any(|r| r.name == name),
+            |name| held(taken.iter(), name),
+        );
         if let Some(space) = take(space.name, grants, source, registry)
             && taken.try_reserve(1).is_ok()
         {
@@ -199,7 +203,9 @@ pub fn statement(
             std::os::seraph::log!(warn: "space {name} of the statement refused: another space has its name");
             continue;
         }
-        let grants = grants(&space, profile_taken);
+        let grants = grants(&space, profile_taken, |profile| {
+            held(statement.loaded.spaces.iter().chain(&taken), profile)
+        });
         if let Some(space) = take(name, grants, statement.source, registry)
             && taken.try_reserve(1).is_ok()
         {
@@ -210,25 +216,47 @@ pub fn statement(
     (taken, refused)
 }
 
-/// The grants of `space` whose profile `taken` admits, each as its profile's
-/// name and whether for read alone; each other is logged.
+/// How many of `spaces` are granted to the profile `profile`.
+fn held<'s>(spaces: impl Iterator<Item = &'s Space>, profile: &str) -> usize
+{
+    spaces
+        .filter(|space| space.grants.iter().any(|(name, _)| name == profile))
+        .count()
+}
+
+/// The grants of `space` that `judge_grant` keeps, `taken` saying whether
+/// a profile of the grant's name was taken and `held` how many spaces are
+/// granted to it already, each as its profile's name and whether for read
+/// alone; each other is logged.
 fn grants(
     space: &sessiond_config::spaces::Space<'_>,
     taken: impl Fn(&str) -> bool,
+    held: impl Fn(&str) -> usize,
 ) -> Vec<(String, bool)>
 {
+    use sessiond_config::spaces::{SPACES_MAX, Unheld, judge_grant};
     let mut kept = Vec::new();
     for grant in space.grants()
     {
-        if !taken(grant.profile)
+        let (name, profile) = (space.name, grant.profile);
+        match judge_grant(taken(profile).then(|| held(profile)))
         {
-            std::os::seraph::log!(
-                warn: "space {}: its grant to {} refused: no profile {} was taken",
-                space.name,
-                grant.profile,
-                grant.profile
-            );
-            continue;
+            Ok(()) =>
+            {}
+            Err(Unheld::NoProfile) =>
+            {
+                std::os::seraph::log!(
+                    warn: "space {name}: its grant to {profile} refused: no profile {profile} was taken"
+                );
+                continue;
+            }
+            Err(Unheld::Full) =>
+            {
+                std::os::seraph::log!(
+                    warn: "space {name}: its grant to {profile} refused: {profile} holds {SPACES_MAX} spaces already"
+                );
+                continue;
+            }
         }
         if kept.try_reserve(1).is_ok()
         {

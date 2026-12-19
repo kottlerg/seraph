@@ -302,8 +302,10 @@ logs each refusal:
   `machine-config.sections` names `spaces`. A grant must name an image profile or a machine
   profile taken. A statement's space whose name the image's file defines, taken or not, is refused:
   the image keeps the name.
-- **Grants.** A grant that names no profile taken is refused, and a space left with no grant is
-  refused, so it is not taken.
+- **Grants.** A grant that names no profile taken is refused, as is a grant to a profile granted
+  `SPACES_MAX` spaces already, the image's and the statement's together, the image's judged
+  first (`spaces::judge_grant`), so no profile is granted more spaces than its session's
+  view holds; a space left with no grant is refused, so it is not taken.
 
 A space taken has the owner the owner registry records for its key: kind space, its name, and the
 source, the origin (the image or a statement) and the pin of the root that verified the file; a key

@@ -186,6 +186,9 @@ pub struct Session
     pub system: bool,
     /// `/programs` (`viewd_labels::VIEW_PROGRAMS`).
     pub programs: bool,
+    /// The count of spaces the session holds (`viewd_labels::SPACES`), each
+    /// at its index below it.
+    pub spaces: usize,
 }
 
 /// The launched entry, as its manifest states it: its app's identifier, its
@@ -439,9 +442,10 @@ impl Masks
 impl Holdings
 {
     /// The session view of `session`, the leader's: the whole namespace,
-    /// every entry the session holds, and every volume it places and space it
-    /// holds, read-write; a space's own root bounds it further
-    /// (`services/viewd/docs/view.md` § Spaces).
+    /// every entry the session holds, every volume it places, and each space
+    /// it holds and no other, read-write; a space's own root bounds it further
+    /// (`services/viewd/docs/view.md` § Spaces). Volumes are placed after
+    /// `INIT`, so every volume bit is held; the spaces are fixed at `INIT`.
     #[must_use]
     pub fn session(session: Session) -> Self
     {
@@ -449,14 +453,19 @@ impl Holdings
             owner,
             system,
             programs,
+            spaces,
         } = session;
+        let spaces = u32::try_from(spaces)
+            .ok()
+            .and_then(|count| 1u64.checked_shl(count))
+            .map_or(u64::MAX, |bit| bit.wrapping_sub(1));
         let mut held = Self {
             whole: Some(Access::ReadWrite),
             held: [None; ENTRIES],
             volumes_read_write: u64::MAX,
             volumes_read_only: 0,
             spaces: Masks {
-                read_write: u64::MAX,
+                read_write: spaces,
                 read_only: 0,
             },
         };

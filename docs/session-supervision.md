@@ -434,17 +434,17 @@ sessiond reads and a reader that is killed mid-write leaves no header to accept.
 **Judging and applying.** sessiond decodes the copy under the parser rule
 (`sessiond_config::record::decode`), then judges each profile as an image profile is judged, and by
 image policy's ceiling: `machine-config.sections` must name `profiles`, every key the record sets
-must be among `machine-config.profile-fields`, and a name an image profile has is refused. A
-profile refused is logged and left out, and the statement's other profiles are taken. The
-statement's space records are judged only when `machine-config.sections` names `spaces`: a grant
-must name an image or machine profile taken, a space whose name the image's spaces file defines is
-refused and logged, since the image keeps the name, and a grant that names no profile taken, or a
-space left with none, is refused and logged ([sessiond
-configuration](../services/sessiond/docs/configuration.md) § Spaces). The first
-accepted read of a sessiond start applies: sessiond enters the machine profiles' restarts in its
-tables, makes their endpoints, records the statement as loaded and the machine trust, then starts
-each boot profile among them. A later read judges and replies and applies nothing; it can still
-attach a registry record for a name not yet recorded (**Owners** below).
+must be among `machine-config.profile-fields`, and a name an image profile has is refused. A profile
+refused is logged and left out, and the statement's other profiles are taken. The statement's space
+records are judged only when `machine-config.sections` names `spaces`: a grant must name an image or
+machine profile taken, a space whose name the image's spaces file defines is refused and logged,
+since the image keeps the name, and a grant that names no profile taken or a profile granted
+`SPACES_MAX` spaces already, or a space left with none, is refused and logged ([sessiond
+configuration](../services/sessiond/docs/configuration.md) § Spaces). The first accepted read of a
+sessiond start applies: sessiond enters the machine profiles' restarts in its tables, makes their
+endpoints, records the statement as loaded and the machine trust, then starts each boot profile
+among them. A later read judges and replies and applies nothing; it can still attach a registry
+record for a name not yet recorded (**Owners** below).
 
 **Owners.** At a read, sessiond finds each machine profile's owner in the owner registry by its key
 (machine profile, its name, origin machine, the statement's verifying pin), and each space's by its

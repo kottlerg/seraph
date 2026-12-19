@@ -236,6 +236,7 @@ const OWNED: Session = Session {
     owner: true,
     system: true,
     programs: false,
+    spaces: 1,
 };
 
 /// The session's one volume, `media`, at index 0.

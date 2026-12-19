@@ -16,6 +16,7 @@ fn leader() -> Holdings
         owner: true,
         system: true,
         programs: false,
+        spaces: 2,
     })
 }
 
@@ -24,6 +25,7 @@ const OWNED: Session = Session {
     owner: true,
     system: true,
     programs: false,
+    spaces: 2,
 };
 
 fn all(leader: &Holdings) -> Holdings
@@ -930,7 +932,8 @@ fn a_ceiling_holds_the_spaces_it_names()
     );
     let whole = all(&leader);
     assert_eq!(whole.space(0), Some(Access::ReadWrite));
-    assert_eq!(whole.space(SPACES_HELD_MAX - 1), Some(Access::ReadWrite));
+    assert_eq!(whole.space(1), Some(Access::ReadWrite));
+    assert_eq!(whole.space(2), None);
     assert_eq!(whole.space(SPACES_HELD_MAX), None);
     assert!(
         !ceiling([&b"/temp"[..]], &leader, at())
@@ -1001,7 +1004,8 @@ fn a_space_is_granted_by_its_ask_within_the_ceiling()
 
 // Defect caught: a space beyond the ceiling granted or refused instead of
 // referred, or referred wider than the caller holds it; a `/` beyond the
-// ceiling that refers no space.
+// ceiling that refers no space, or refers a space the session does not hold,
+// so `REFERRALS` names a space with no name behind it.
 #[test]
 fn a_space_beyond_the_ceiling_is_referred()
 {
@@ -1019,7 +1023,26 @@ fn a_space_beyond_the_ceiling_is_referred()
     assert_eq!(refer.space(1), None);
     let (_, whole) = referred(&[Ask::NamespaceRead], [ROOT_PATH], &leader, &ceiling_temp).unwrap();
     assert_eq!(whole.space(1), Some(Access::ReadOnly));
-    assert_eq!(whole.spaces(), (0, u64::MAX));
+    assert_eq!(whole.spaces(), (0, 0b11));
+}
+
+// Defect caught: a session view holding a space past the count the session
+// holds, so a `/` ceiling or referral names a space `SPACES` never handed
+// over.
+#[test]
+fn a_session_view_holds_only_the_spaces_handed_over()
+{
+    for (count, held) in [(0, 0), (1, 0b1), (2, 0b11), (SPACES_HELD_MAX, u64::MAX)]
+    {
+        let session = Holdings::session(Session {
+            spaces: count,
+            ..OWNED
+        });
+        assert_eq!(session.spaces(), (held, 0), "{count}");
+        assert_eq!(all(&session).spaces(), (held, 0), "{count}");
+    }
+    let none = Holdings::session(Session::default());
+    assert!(!none.holds_spaces());
 }
 
 /// What a launch of an entry asking `asks`, naming `paths` with

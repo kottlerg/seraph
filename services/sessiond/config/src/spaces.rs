@@ -28,7 +28,8 @@ pub const SPACE_KEY: &str = "space";
 /// The suffix of a read-only grant, after the profile's name.
 pub const READ_SUFFIX: &str = ":read";
 
-/// The most spaces a file defines, and the most a session is granted:
+/// The most spaces a file defines, and the most a profile is granted from
+/// the image's file and a statement's together ([`judge_grant`]):
 /// `viewd_labels::SPACES_MAX`, the view's bound.
 pub const SPACES_MAX: usize = ipc::viewd_labels::SPACES_MAX;
 
@@ -93,6 +94,35 @@ impl<'a> Space<'a>
     pub fn grant_to(&self, profile: &str) -> Option<Grant<'a>>
     {
         self.grants().find(|grant| grant.profile == profile)
+    }
+}
+
+/// Why sessiond refuses a grant of a space it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unheld
+{
+    /// No profile of the grant's name was taken.
+    NoProfile,
+    /// The profile is granted [`SPACES_MAX`] spaces already, the most its
+    /// session's view holds.
+    Full,
+}
+
+/// Judge a grant of a space to a profile, `held` the count of spaces
+/// granted to that profile already, the image's and the statement's
+/// together, or `None` when no profile of its name was taken.
+///
+/// # Errors
+///
+/// [`Unheld::NoProfile`] for `None`, and [`Unheld::Full`] for a count of
+/// [`SPACES_MAX`] or more.
+pub const fn judge_grant(held: Option<usize>) -> Result<(), Unheld>
+{
+    match held
+    {
+        None => Err(Unheld::NoProfile),
+        Some(held) if held >= SPACES_MAX => Err(Unheld::Full),
+        Some(_) => Ok(()),
     }
 }
 
@@ -226,8 +256,22 @@ mod tests
 {
     use core::fmt::Write;
 
-    use super::{GRANTS_MAX, Grant, SPACES_MAX, decode, line};
+    use super::{GRANTS_MAX, Grant, SPACES_MAX, Unheld, decode, judge_grant, line};
     use crate::ErrorKind;
+
+    // Defect caught: a profile granted more spaces, from the image's file and
+    // a statement's together, than its session's view holds, so viewd
+    // refuses the session's `SPACES` and the session does not open; a grant
+    // to a profile not taken kept.
+    #[test]
+    fn a_grant_past_the_view_bound_or_to_no_profile_is_refused()
+    {
+        assert_eq!(judge_grant(Some(0)), Ok(()));
+        assert_eq!(judge_grant(Some(SPACES_MAX - 1)), Ok(()));
+        assert_eq!(judge_grant(Some(SPACES_MAX)), Err(Unheld::Full));
+        assert_eq!(judge_grant(Some(usize::MAX)), Err(Unheld::Full));
+        assert_eq!(judge_grant(None), Err(Unheld::NoProfile));
+    }
 
     #[test]
     fn a_space_names_its_grants_and_their_rights()

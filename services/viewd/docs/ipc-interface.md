@@ -18,7 +18,7 @@ the session's life, and serves the view service a cap on each in its named round
 - **The request endpoint**, `viewd.request`, whose one receiver is the view service's main thread,
   which serves sessiond and the leader alone; the view service holds RECV, SEND and GRANT on it, and
   mints the leader's job badges on it. sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for
-  `NAMED_CAPS`, `INIT` and `ADOPT_LEADER`; the leader holds one with Grant, badged
+  `NAMED_CAPS`, `SPACES`, `INIT` and `ADOPT_LEADER`; the leader holds one with Grant, badged
   `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`), its `viewd.resolver`, for
   `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, and sessiond a
   copy of it for the leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`, `TICKET`,
@@ -43,16 +43,16 @@ the session's life, and serves the view service a cap on each in its named round
 The request, jobs and namespace endpoints check each request against one table,
 `viewd_labels::TABLE`, before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the
 refusal's code in `data[0]`. The table's node rows serve kind 0, `INIT`'s, `ADOPT_LEADER`'s and
-`NAMED_CAPS`' kind 1, `RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s, `REFERRALS`' and
-`VOLUME_PLACER`'s kind 2, `LAUNCH_VIEW`'s, `TICKET`'s and `INHERIT_VIEW`'s kind 3, a second row of
-each of `RESOLVE_COMMAND` and `RESOLVE_APP` kind 3, and `ADD_VOLUME`'s kind 4, so a request on a
-badge of the wrong kind is refused `WrongKind` by the gate, and a `JOB_BADGE`, a `REFERRALS` or a
-`VOLUME_PLACER` on a resolver without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW`, a `TICKET`, an
-`INHERIT_VIEW`, a `RESOLVE_COMMAND` or a `RESOLVE_APP` on a job badge without `JOB_RIGHT_LAUNCH`, or
-an `ADD_VOLUME` on a kind-4 badge without `VOLUME_RIGHT_ADD`, is refused `MissingRights`. A request
-the gate admits on the endpoint that does not serve its operation (`ViewOp::served_on`), such as a
-namespace label sent on the request endpoint by the endpoint's unbadged original, is refused
-`WrongKind` the same way.
+`NAMED_CAPS`' and `SPACES`' kind 1, `RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s,
+`REFERRALS`' and `VOLUME_PLACER`'s kind 2, `LAUNCH_VIEW`'s, `TICKET`'s and `INHERIT_VIEW`'s kind 3,
+a second row of each of `RESOLVE_COMMAND` and `RESOLVE_APP` kind 3, and `ADD_VOLUME`'s kind 4, so a
+request on a badge of the wrong kind is refused `WrongKind` by the gate, and a `JOB_BADGE`, a
+`REFERRALS` or a `VOLUME_PLACER` on a resolver without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW`, a
+`TICKET`, an `INHERIT_VIEW`, a `RESOLVE_COMMAND` or a `RESOLVE_APP` on a job badge without
+`JOB_RIGHT_LAUNCH`, or an `ADD_VOLUME` on a kind-4 badge without `VOLUME_RIGHT_ADD`, is refused
+`MissingRights`. A request the gate admits on the endpoint that does not serve its operation
+(`ViewOp::served_on`), such as a namespace label sent on the request endpoint by the endpoint's
+unbadged original, is refused `WrongKind` the same way.
 
 | Row | Kind | Data words | Caps |
 |---|---|---|---|
@@ -74,6 +74,7 @@ namespace label sent on the request endpoint by the endpoint's unbadged original
 | `RESOLVE_COMMAND` (2) | 3, `JOB_RIGHT_LAUNCH` | 2 to `RESOLVE_MAX_WORDS` | 0 |
 | `RESOLVE_APP` (3) | 3, `JOB_RIGHT_LAUNCH` | 4 to `RESOLVE_APP_MAX_WORDS` | 0 |
 | `NAMED_CAPS` (12) | 1 | 2 to `bootstrap::NAMED_ROUND_WORDS` | 1 to 4 |
+| `SPACES` (13) | 1 | 2 to `bootstrap::NAMED_ROUND_WORDS` | 1 to 4 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -184,6 +185,34 @@ the session's life, and copies it into each launch that grants it.
 
 A refused `NAMED_CAPS`'s caps are deleted, and the table is as it was before it.
 
+---
+
+## Label 13: `SPACES`
+
+Hand the view service the session's spaces ([view.md](view.md) § Spaces). Sent by sessiond on its
+`SESSIOND_BADGE` before `INIT`, once for each window of up to `MSG_CAP_SLOTS_MAX` (4) roots, as many
+times as the session's spaces need; after `INIT` succeeded it is refused `ALREADY_INIT`, so a
+session's spaces are fixed when it is composed. The words are a named round's, as `NAMED_CAPS`'
+(`viewd_labels::decode_spaces`, `spaces_message`): each cap is a space's root, named by the space's
+name, in the caps' order. SPACES carries no access: each root is held at its own rights.
+
+| Word | Content |
+|---|---|
+| `data[0]` | The names' lengths, one byte each, in the caps' order |
+| `data[1]` on | The names' bytes, one after the other, zero-padded to a whole word |
+| `caps[0]` to `caps[3]` | The roots, `caps[i]` the root of the space named by the `i`-th name |
+
+Reply `SUCCESS` with no word and no cap: the view service holds each root under its name for the
+session's life and serves it at `/spaces/<name>`.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | A cap of 0, words that do not read as a named round of the caps, a name that is not of the entry-name form (`objsig::app::ident::is_entry_name`), a cap that is not an endpoint capability with Send and Grant (a node root), or a name an earlier cap of this request or an earlier `SPACES` carried |
+| `LIMIT` | The view service would then hold more than `SPACES_MAX` (8) spaces |
+| `ALREADY_INIT` | The view is composed already |
+| `OUT_OF_MEMORY` | The table's memory could not be had |
+
+A refused `SPACES`' roots are deleted, and the table is as it was before it.
 ---
 
 ## Label 2: `RESOLVE_COMMAND`
@@ -301,11 +330,12 @@ grant, and takes the job's badge, with which it launches the job's first process
 | `data[1]` on | One name block per path: its length, 1 to `SESSION_PATH_MAX` (261) bytes, then its bytes, zero-padded to a whole word; no word after the last. The blocks together fit the message (`PATHS_MAX_WORDS`) |
 | `cap[0]` | A charge-only handle of the memory node the leader charges the job to (`NODE_CHARGE_HANDLE`), which the job's `/scratch` is charged to; the view service holds it until the job ends and deletes it then, and deletes it at once on a refusal |
 
-A path is `/`, the whole view, or one of the root entries a launch grants: `/apps`,
-`/commands`, `/files`, `/settings/common`, `/temp` and `/runtime`, or a
-volume, `/volumes/<name>` (`/volumes` alone is none). Each must be held by the leader's view, a
-volume by its placement. An app's tree and an app's own storage are no part of a
-ceiling: a tree passes down a job whatever its ceiling, and own storage is held by declaration.
+A path is `/`, the whole view, or one of the root entries a launch grants: `/apps`, `/commands`,
+`/files`, `/settings/common`, `/temp` and `/runtime`, or a volume, `/volumes/<name>`, or a space,
+`/spaces/<name>` (`/volumes` and `/spaces` alone are none). Each must be held by the leader's view,
+a volume by its placement and a space by `SPACES`. An app's tree and an app's own storage are no
+part of a ceiling: a tree passes down a job whatever its ceiling, and own storage is held by
+declaration.
 
 Reply `SUCCESS` with no word and cap[0] the job badge: a SEND on the request endpoint of kind
 `JOB` (3) carrying `JOB_RIGHT_LAUNCH` and `JOB_RIGHT_LEADER`, whose identity names the job and
@@ -317,7 +347,7 @@ and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch).
 |---|---|
 | `INVALID_ARGUMENT` | The paths do not decode, a path names no root entry a launch grants, or memmgr refuses `cap[0]` as a node handle |
 | `NOT_INIT` | No `INIT` has composed the view |
-| `NOT_IN_VIEW` | The leader's view does not hold a path, a volume the session has not placed among them |
+| `NOT_IN_VIEW` | The leader's view does not hold a path, a volume the session has not placed or a space it does not hold among them |
 | `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, the session has spent its job serials, or no job tree id is free |
 | `IO_ERROR` | The call to memmgr for the `/scratch` root's page failed |
 | `OUT_OF_MEMORY` | The badge could not be minted, or the node gave no page for the `/scratch` root |
@@ -448,7 +478,9 @@ Before the verb is answered, every pending ticket past its timeout ends timed ou
   order (`ReferralAnswer`): `data[0]` the ticket, `data[1]` and `data[2]` the entries referred
   read-write and read-only, as masks of the `REFERRED_*` bits (`/apps` to `/runtime` in bits 0 to
   7 in the order of `JOB_BADGE`'s list, `/` bit 8, and the session's volume at index `i`, in the
-  order the volumes were placed, bit `REFERRED_VOLUMES_SHIFT` (32) plus `i`), then the launched
+  order the volumes were placed, bit `REFERRED_VOLUMES_SHIFT` (32) plus `i`, and `/spaces/<name>` at
+  index `i` of the session's spaces, in the order `SPACES` named them, bit `REFERRED_SPACES_SHIFT`
+  (16) plus `i`, `SPACES_MAX` bits in `REFERRED_SPACES`, within `REFERRED_ALL`), then the launched
   app's identifier and its entry's name, one name block each.
 - `REFERRAL_REFUSE` ends the ticket refused and sends its launcher's signal, if one is kept; reply
   `SUCCESS` with no word.

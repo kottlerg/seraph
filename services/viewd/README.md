@@ -31,21 +31,23 @@ revokes every capability minted on them
   namespace root, and the machine set's `sequence` it accepted. Before `INIT`, sessiond's
   `NAMED_CAPS` hands it the session's named capabilities, which a launch grants a child whose entry
   asks for one under an ask the rules grant ([docs/launch.md](docs/launch.md#named-capabilities) §
-  Named capabilities). A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block
-  `CREATE_FROM_APP` takes and the app's store directory, and `RESOLVE_APP` an app's identifier and
-  an entry's name or executable to the same answer, which sessiond takes for the leader; on a job
-  badge, each resolves only within the view the badge names, answered with the view service's own
-  trees of the apps ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it
-  (`JOB_BADGE`), and a job badge (the leader's, minted on this endpoint, whose main thread serves
-  sessiond and the leader alone; each launch view's, minted on the jobs endpoint the view service
-  creates at `INIT` beneath its copy of this endpoint, served by its own threads) composes and
-  installs the launch view of a child `CREATE_FROM_APP` made (`LAUNCH_VIEW`), or installs its own
-  launch view on a same-app child of its holder (`INHERIT_VIEW`), with the view installer over the
-  leader sessiond hands over (`ADOPT_LEADER`); a launch naming a path beyond its job's ceiling, or
-  one only an ask the rules leave to consent covers, is referred to the leader instead, which reads
-  and refuses the referrals (`REFERRALS`), and its launcher reads the end on its job badge
-  (`TICKET`) ([docs/launch.md](docs/launch.md)). The leader mints a volume placer on it
-  (`VOLUME_PLACER`), a badge that only places a root under the session's `/volumes` (`ADD_VOLUME`)
+  Named capabilities), and `SPACES` the roots of the session's spaces, each under the space's name,
+  which it serves at `/spaces/<name>` ([docs/view.md](docs/view.md) § Spaces). A launcher's
+  `RESOLVE_COMMAND` resolves a name of `/commands` to the block `CREATE_FROM_APP` takes and the
+  app's store directory, and `RESOLVE_APP` an app's identifier and an entry's name or executable to
+  the same answer, which sessiond takes for the leader; on a job badge, each resolves only within
+  the view the badge names, answered with the view service's own trees of the apps
+  ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`), and
+  a job badge (the leader's, minted on this endpoint, whose main thread serves sessiond and the
+  leader alone; each launch view's, minted on the jobs endpoint the view service creates at `INIT`
+  beneath its copy of this endpoint, served by its own threads) composes and installs the launch
+  view of a child `CREATE_FROM_APP` made (`LAUNCH_VIEW`), or installs its own launch view on a
+  same-app child of its holder (`INHERIT_VIEW`), with the view installer over the leader sessiond
+  hands over (`ADOPT_LEADER`); a launch naming a path beyond its job's ceiling, or one only an ask
+  the rules leave to consent covers, is referred to the leader instead, which reads and refuses the
+  referrals (`REFERRALS`), and its launcher reads the end on its job badge (`TICKET`)
+  ([docs/launch.md](docs/launch.md)). The leader mints a volume placer on it (`VOLUME_PLACER`), a
+  badge that only places a root under the session's `/volumes` (`ADD_VOLUME`)
   ([docs/view.md](docs/view.md) § Volumes).
 - **The namespace endpoint.** Every node cap of the view, and of each launch view, is minted on it,
   and a walk that reaches an entry held in another server is forwarded there
@@ -67,12 +69,13 @@ the wrong kind. Every request on the tmpfs and apps endpoints passes the request
 fs-driver protocol's table, `namespace_protocol::driver::TABLE`.
 
 The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime`, `/volumes`, the
-roots placed in the session, and `/scratch`, and the leader's `/self` and the container and groups
-its entry declares. The composition rules, the tree, its storage mapping and the forwarded walks are
-[docs/view.md](docs/view.md)'s; the jobs, the launch views composed from the view, their install,
-the referrals and their lifetimes are [docs/launch.md](docs/launch.md)'s; the in-memory trees, their
-charging and their bounds are [docs/tmpfs.md](docs/tmpfs.md)'s; the app trees, their block checks
-and their bounds are [docs/apps.md](docs/apps.md)'s.
+roots placed in the session, `/spaces`, the session's spaces, and `/scratch`, and the leader's
+`/self` and the container and groups its entry declares. The composition rules, the tree, its
+storage mapping and the forwarded walks are [docs/view.md](docs/view.md)'s; the jobs, the launch
+views composed from the view, their install, the referrals and their lifetimes are
+[docs/launch.md](docs/launch.md)'s; the in-memory trees, their charging and their bounds are
+[docs/tmpfs.md](docs/tmpfs.md)'s; the app trees, their block checks and their bounds are
+[docs/apps.md](docs/apps.md)'s.
 
 ---
 
@@ -99,6 +102,7 @@ viewd/
 │       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
 │       ├── launch/        # A launch view's holdings: a job's ceiling and a launch's grant
 │       ├── referral/      # The tickets of the launches referred to the leader, their ends
+│       ├── spaces/        # The roots SPACES hands over, each under its space's name
 │       └── tests.rs       # The composition rules and the storage mapping
 ├── docs/
 │   ├── apps.md            # The app trees, their block checks, charging, bounds and requests
@@ -106,7 +110,7 @@ viewd/
 │   ├── launch.md          # Jobs, launch views, their grant, referrals, install, tree and lifetimes
 │   ├── tmpfs.md           # The in-memory trees, their charging, bounds and requests
 │   └── view.md            # The composition, the tree, the storage mapping, forwarded walks,
-│                          # the volumes
+│                          # the volumes, the spaces
 ├── src/
 │   ├── apps/              # The apps backend: the apps endpoint's loop and handlers
 │   │   ├── mod.rs         # Apps, its start, the loop, the gate, the dispatch, the undo of a reply
@@ -161,6 +165,7 @@ viewd/
 | (`ADOPT_LEADER` cap[1]) | The leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |
 | (`REFERRALS` cap[0]) | The leader's signal, a Notification capability with the notify right alone: sent when a referral is queued, kept for the session's life |
 | (`TICKET` cap[0]) | A launcher's signal, a Notification capability with the notify right alone: sent and deleted when its ticket ends |
+| (`SPACES` caps) | The roots of the session's spaces, each under its space's name, kept for the session's life: `/spaces/<name>` is forwarded to the `files/` directory of each |
 | (`ADD_VOLUME` cap[0]) | A volume's root, an endpoint capability with Send and Grant: `/volumes/<name>` is forwarded to it, kept for the session's life |
 
 ---

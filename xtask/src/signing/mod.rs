@@ -134,11 +134,14 @@ const DRIVER_TREES: &[&str] = &["system/services/drivers", "system/tests/drivers
 /// (`sessiond_config::POLICY_PATH`), whose removal binds no profile to any
 /// interface, and image policy's grants ceiling
 /// (`sessiond_config::MACHINE_GRANTS_PATH`), whose removal leaves a machine
-/// grant no ask. [`sign_sysroot`] signs each the sysroot holds.
+/// grant no ask, and the image's spaces file (`sessiond_config::SPACES_PATH`),
+/// whose removal defines no image space. [`sign_sysroot`] signs each the
+/// sysroot holds.
 const CONFIG_FILES: &[&str] = &[
     storage_statement::PATH,
     sessiond_config::POLICY_PATH,
     sessiond_config::MACHINE_GRANTS_PATH,
+    sessiond_config::SPACES_PATH,
 ];
 
 /// The index file name, [`objsig::INDEX_NAME`], as text.

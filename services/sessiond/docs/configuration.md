@@ -2,9 +2,11 @@
 
 The formats of sessiond's image inputs: the image profiles under `/system/config/profiles/`, image
 policy, `/system/config/sessiond/policy.conf`
-([docs/session-supervision.md](../../../docs/session-supervision.md#profiles) § Profiles), and the
+([docs/session-supervision.md](../../../docs/session-supervision.md#profiles) § Profiles), the
 image grants under `/system/config/grants/`
-([docs/application-model.md](../../../docs/application-model.md#grants) § Grants). This
+([docs/application-model.md](../../../docs/application-model.md#grants) § Grants), and the spaces,
+`/system/config/sessiond/spaces.conf`
+([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Owners). This
 document states each format's keys, values, defaults and refusals, and is the authority for them.
 The crate `sessiond-config`, under `services/sessiond/config/`, decodes them; what each field
 does to a session is sessiond's ([services/sessiond/README.md](../README.md)).
@@ -262,6 +264,62 @@ view service logs each machine line the ceiling bounds in neither scope when it 
 and at a launch each ask of the launched entry's machine line beyond the ceiling's line of its
 root's scope ([docs/application-model.md](../../../docs/application-model.md#grants) § Grants).
 
+### Spaces
+
+A space is storage with an owner of its own
+([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Owners), granted to profiles by
+name. Two files define spaces, in one grammar: the image's, `/system/config/sessiond/spaces.conf`
+(`sessiond_config::SPACES_PATH`), optional, signed in the configuration role and read alone, as
+image policy is, and a provisioning statement's member `spaces.conf`
+(`sessiond_config::STATEMENT_SPACES_NAME`). The decoder is `sessiond_config::spaces`, and a file
+that holds no line defines no space.
+
+| Key | Value | Meaning |
+|---|---|---|
+| `space` | `<name> <grant> ...`: a name, an entry name (`objsig::app::ident::is_entry_name`), then 1 to `spaces::GRANTS_MAX` (8) grants, each `<profile>` or `<profile>:read`, a profile's name, strictly ascending by the profile's name | the space `<name>`, granted to the profiles named: `<profile>` for read and write, `<profile>:read` for read alone |
+
+The lines are strictly ascending by space name, so each space is defined once, and a file holds at
+most `spaces::SPACES_MAX` (8, `ipc::viewd_labels::SPACES_MAX`) of them. Beside the refusals of the
+format, a file is refused:
+
+- for a key other than `space` (`ErrorKind::UnknownKey`);
+- for a value that is not a name and one to `GRANTS_MAX` grants of their form, at that line
+  (`ErrorKind::Value("space")`);
+- for grants whose profiles are not strictly ascending, at that line (`ErrorKind::Order`), and for
+  a line whose name is not above the line's before it, at that line;
+- for more than `SPACES_MAX` lines (`ErrorKind::TooMany`).
+
+The decoder judges the file alone. sessiond judges the grants against the profiles it took, and
+logs each refusal:
+
+- **The image's file.** sessiond reads it at start, through procmgr's verified read alone, and
+  refuses, and logs, a file that does not decode. A grant must name an image profile taken: a grant
+  that names none is refused.
+- **A statement's file.** The configuration reader reads `spaces.conf` only when the statement's
+  index names it, decodes it as the image's file is decoded, and writes each space as a record
+  (§ Machine profiles). sessiond judges the records only when image policy's
+  `machine-config.sections` names `spaces`. A grant must name an image profile or a machine
+  profile taken. A statement's space whose name the image's file defines, taken or not, is refused:
+  the image keeps the name.
+- **Grants.** A grant that names no profile taken is refused, as is a grant to a profile granted
+  `SPACES_MAX` spaces already, the image's and the statement's together, the image's judged
+  first (`spaces::judge_grant`), so no profile is granted more spaces than its session's
+  view holds; a space left with no grant is refused, so it is not taken.
+
+A space taken has the owner the owner registry records for its key: kind space, its name, and the
+source, the origin (the image or a statement) and the pin of the root that verified the file; a key
+with none is given a new random owner, which sessiond records
+([owner-registry.md](owner-registry.md) § Rules).
+
+Spaces are fixed when a session opens, and a space reaches only a session whose profile has owner
+storage (`persist` other than `none`; a session of a `persist = none` profile holds none). For
+each space granted to the session's profile, sessiond asks vfsd for the space owner's directory
+(`OWNER_ROOT`) at the grant's rights: `LOOKUP`, `READDIR`, `STAT` and `READ` for `:read`, every
+right otherwise. It hands a copy of each root to the session's view service in `SPACES` requests
+before `INIT`, and deletes its own; each root ends with the session's vfsd session. A root vfsd
+refuses is logged, and the session opens without that space. A session opened before a statement
+applied holds none of the statement's spaces ([viewd](../../viewd/README.md)).
+
 ### Machine profiles
 
 A machine profile is a file `profiles/<name>.profile` of the provisioning statement
@@ -277,7 +335,7 @@ refuse it. The rules that span the set (§ The set of profiles) judge the machin
 with the image profiles taken, so a machine profile may require an image profile and use its
 endpoints. A file that does not decode as an image profile's does, or that no record holds, is
 logged and skipped by the reader, and a statement holds at most `record::PROFILES_MAX` (16) machine
-profiles.
+profiles. The statement's spaces (§ Spaces) are records of the same buffer, after the profiles'.
 
 sessiond decodes no text of the statement. The configuration reader decodes each profile file and
 writes it as a fixed-form record into a buffer; sessiond decodes the records alone, under the
@@ -287,18 +345,20 @@ words its key takes joined by one space, and judges them by the value readers of
 judges a line of an image profile. The layout below is the authority for the record
 (`sessiond_config::record`); integers are little-endian.
 
-The buffer is `record::BUFFER_SIZE` (17 pages, 69632 bytes): a header page, then up to
-`PROFILES_MAX` record pages, a record each `record::RECORD_SIZE` (4096) bytes. The reader writes the
-header last.
+The buffer is `record::BUFFER_SIZE` (25 pages, 102400 bytes), `RECORD_SIZE` (4096) bytes times
+`1 + PROFILES_MAX + SPACES_MAX`: a header page, then up to `PROFILES_MAX` profile record pages, then
+`record::SPACES_MAX` (8) space record pages, from `record::SPACES_AT`, a record each `RECORD_SIZE`
+bytes. The reader writes the header last.
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Magic, the bytes `SRPHSTMT` |
 | 8 | 2 | Version, 2 |
-| 10 | 2 | The count of records, 0 to 16 |
-| 12 | 4084 | Zero |
+| 10 | 2 | The count of profile records, 0 to 16 |
+| 12 | 2 | The count of space records, 0 to `record::SPACES_MAX` (8) |
+| 14 | 4082 | Zero |
 
-A record is one page:
+A profile record is one page:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -351,6 +411,21 @@ version, key mask, name, bytes held at zero, a field, or a rule that spans keys
 (`profile::finish`) is out of its form, logs it by its index, and goes on to the next; a header out
 of its form refuses every record.
 
+A space record is one page, in the slot of its index from `SPACES_AT`:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | Magic, the bytes `SRPHSPCE` |
+| 8 | 2 | Version, 2 |
+| 10 | 2 | The line's length, 1 to `record::SPACE_FIELD` (624) |
+| 12 | 4 | Zero |
+| 16 | 624 | The line: the space's words, its name then its grants as the file gives them, joined by one space, zero past its length |
+| 640 | 3456 | Zero |
+
+`record::decode_space` reads the head, checks the bytes held at zero, takes the line as one joined
+line, and judges it by `spaces::line`, as the decoder of a spaces file judges a line. A reader
+that cannot decode a spaces file logs it and writes no space record.
+
 ---
 
 ## Relevant Design Documents
@@ -359,7 +434,8 @@ of its form refuses every record.
 |---|---|
 | [docs/session-supervision.md](../../../docs/session-supervision.md) | § Profiles: the files, their roles and validation at load; § Session end: the shutdown grace |
 | [docs/application-model.md](../../../docs/application-model.md) | § Grants: the sources of a grant, image grants among them |
-| [docs/limits.md](../../../docs/limits.md) | § Other services: `TIME_MAX_MS` and `RESTART_LIMIT_MAX` |
+| [docs/filesystem-layout.md](../../../docs/filesystem-layout.md) | § Owners: spaces and their owners |
+| [docs/limits.md](../../../docs/limits.md) | § Other services: `TIME_MAX_MS`, `RESTART_LIMIT_MAX`, `SPACES_MAX` and `GRANTS_MAX` |
 | [docs/testing.md](../../../docs/testing.md) | § Fuzzing and § Bounded verification: the parser rule the decoders meet |
 
 ---

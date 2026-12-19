@@ -245,10 +245,22 @@ impl Vfsd
     /// the call failed).
     pub fn owner_root(&self, session: u64, owner: [u8; 16]) -> Result<u64, u64>
     {
+        self.owner_root_at(session, owner, NamespaceRights::ALL)
+    }
+
+    /// [`Self::owner_root`] at the rights `rights`: a space's root, at the
+    /// rights of its grant (`crate::spaces`).
+    pub fn owner_root_at(
+        &self,
+        session: u64,
+        owner: [u8; 16],
+        rights: NamespaceRights,
+    ) -> Result<u64, u64>
+    {
         let session = SessionId::from_word(session).ok_or(0u64)?;
         self.root_of(&MinterRequest::OwnerRoot {
             session,
-            rights: NamespaceRights::ALL.raw(),
+            rights: rights.raw(),
             owner: vl::OwnerId(owner),
         })
     }

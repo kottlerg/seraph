@@ -49,7 +49,6 @@ the PR that builds a part removes its row.
 
 | Part | Issue |
 |---|---|
-| Spaces, and the owners of spaces in the owner registry (§ The configuration reader, § Profiles) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | An app sender's identity in its lines' origin (§ Per-session endpoints) | #2159 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
@@ -133,6 +132,18 @@ the authority for them, on `shared/svc-grammar`'s line grammar; each field's mea
   ([Filesystem Layout](filesystem-layout.md) § Owners). An image profile's owner is derived from the
   profile, so the console needs no stored state; a machine profile's is recorded in sessiond's owner
   registry. `owner` is never a profile field.
+- **Spaces.** A space is storage with an owner of its own ([Filesystem Layout](filesystem-layout.md)
+  § Owners), recorded in the same registry and granted to profiles by name, each grant for read and
+  write or for read alone. The image defines spaces in `/system/config/sessiond/spaces.conf`,
+  optional and read alone, signed with the image in the configuration role; a provisioning statement
+  defines them in its `spaces.conf`, when image policy's `machine-config.sections` names
+  `spaces`, and a space of a name the image defines is refused. For each space granted to the
+  profile of a session that uses owner storage, sessiond asks vfsd for the space owner's directory
+  at the grant's rights and hands the root to the session's view service before `INIT`; a session
+  with `persist = none` holds none, and spaces are fixed when a session opens
+  ([sessiond configuration](../services/sessiond/docs/configuration.md) § Spaces). A statement's
+  space granted to an image profile gives the provisioner storage it controls in that session's
+  view, and nothing else.
 - **The image's profiles.** The console profile, led by the shell for the terminal; the recovery
   console, a profile with `persist = none` led by the shell, which sessiond opens for the terminal
   in place of the console profile while `/data/owners` is absent (§ Session end); and, in images
@@ -334,8 +345,9 @@ at all under the services-layer hold, so the console never waits for it.
 **Lifecycle and budget.** sessiond makes a node of `READER_PAGES_MAX` (1024) pages under its own
 and creates the reader on the session-creator capability, charged to that node ([Limits](limits.md)
 states how the bound is sized). sessiond opens the statement's verified index (`OPEN_INDEX`) and
-allocates the record buffer, `BUFFER_SIZE` bytes (a header page and one page for each of up to
-`PROFILES_MAX` (16) profiles), charged to the reader's node. It hands the reader two caps on two
+allocates the record buffer, `BUFFER_SIZE` bytes (25 pages: a header page, one page for each of up
+to `PROFILES_MAX` (16) profiles and one for each of up to `SPACES_MAX` (8) spaces), charged to the
+reader's node. It hands the reader two caps on two
 named rounds of a round endpoint of the reader's run: a copy of the verified-index handle
 (`READER_INDEX_NAME`) and the buffer's cap with map and write rights (`READER_RECORDS_NAME`). The
 reader exits 0 once its header is written; any other exit, a crash, the deadline
@@ -346,8 +358,10 @@ sessiond deletes its buffer cap and releases the reader's node.
 lists under `profiles/` with the suffix `.profile`, in index order, up to `PROFILES_MAX`, through
 `READ_MEMBER` of the same handle. It decodes each by every rule an image profile's file is decoded
 by and writes it as one fixed-form record of 4096 bytes (`sessiond_config::record`); a file that
-does not decode, or that no record holds, is logged and skipped. The header, with the count, is
-written last.
+does not decode, or that no record holds, is logged and skipped. It reads the statement's
+`spaces.conf` only when the index names it, decodes it as the image's spaces file is decoded, and
+writes each space as a record of its own, after the profiles' pages; a file that does not decode is
+logged and gives no space. The header, with the counts of both, is written last.
 
 **No writer at decode.** The buffer's writable cap is held only by the reader, whose CSpace dies
 with it. sessiond keeps the allocation cap, revokes every cap derived from it
@@ -358,16 +372,23 @@ sessiond reads and a reader that is killed mid-write leaves no header to accept.
 **Judging and applying.** sessiond decodes the copy under the parser rule
 (`sessiond_config::record::decode`), then judges each profile as an image profile is judged, and by
 image policy's ceiling: `machine-config.sections` must name `profiles`, every key the record sets
-must be among `machine-config.profile-fields`, and a name an image profile has is refused. A
-profile refused is logged and left out, and the statement's other profiles are taken. The first
-accepted read of a sessiond start applies: sessiond enters the machine profiles' restarts in its
-tables, makes their endpoints, records the statement as loaded and the machine trust, then starts
-each boot profile among them. A later read judges and replies and applies nothing; it can still
-attach a registry record for a name not yet recorded (**Owners** below).
+must be among `machine-config.profile-fields`, and a name an image profile has is refused. A profile
+refused is logged and left out, and the statement's other profiles are taken. The statement's space
+records are judged only when `machine-config.sections` names `spaces`: a grant must name an image or
+machine profile taken, a space whose name the image's spaces file defines is refused and logged,
+since the image keeps the name, and a grant that names no profile taken or a profile granted
+`SPACES_MAX` spaces already, or a space left with none, is refused and logged ([sessiond
+configuration](../services/sessiond/docs/configuration.md) § Spaces). The first accepted read of a
+sessiond start applies: sessiond enters the machine profiles' restarts in its tables, makes their
+endpoints, records the statement as loaded and the machine trust, then starts each boot profile
+among them. A later read judges and replies and applies nothing; it can still attach a registry
+record for a name not yet recorded (**Owners** below).
 
 **Owners.** At a read, sessiond finds each machine profile's owner in the owner registry by its key
-(machine profile, its name, origin machine, the statement's verifying pin), or attaches one with a
-new random identifier and writes it to the registry file, after the records the file holds. With a
+(machine profile, its name, origin machine, the statement's verifying pin), and each space's by its
+key (space, its name, its origin, image or machine, and the pin of the root that verified its
+file), or attaches one with a new random identifier and writes it to the registry file, after the
+records the file holds. With a
 damaged record in the registry, every new key is refused and that profile with it; a recorded key
 still finds its owner ([sessiond Owner Registry](../services/sessiond/docs/owner-registry.md)).
 

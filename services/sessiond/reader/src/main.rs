@@ -16,14 +16,18 @@
 //! handle, which compares the file with its index line. It decodes each file
 //! by every rule an image profile's file is decoded by, and writes the profile
 //! as a fixed-form record (`sessiond_config::record`); a file that does not
-//! decode, or that no record holds, is logged and skipped. The header goes
+//! decode, or that no record holds, is logged and skipped. When the index
+//! names the spaces file (`sessiond_config::STATEMENT_SPACES_NAME`), it reads
+//! that file the same way, decodes it by every rule the image's spaces file
+//! is decoded by (`sessiond_config::spaces`), and writes each space as a
+//! space record; a file that does not decode is logged and gives no space. The header goes
 //! last, so a reader that dies before it leaves a buffer sessiond refuses.
 //! It exits 0 once the header is written, and with one of the codes below
 //! otherwise; sessiond reads the buffer only after an exit of 0.
 
 use ipc::sessiond_labels as sl;
 use objsig::index::Statement;
-use sessiond_config::record::{self, BUFFER_SIZE, PROFILES_MAX, RECORD_SIZE};
+use sessiond_config::record::{self, BUFFER_SIZE, Counts, PROFILES_MAX, RECORD_SIZE, SPACES_AT};
 
 /// The directory of a statement's machine profiles.
 const PROFILES_DIR: &[u8] = b"profiles/";
@@ -74,6 +78,7 @@ fn read() -> Result<(), i32>
         NO_STATEMENT
     })?;
     let (header, records) = out.split_at_mut(RECORD_SIZE);
+    let (records, spaces) = records.split_at_mut(SPACES_AT.saturating_sub(RECORD_SIZE));
     let mut count = 0usize;
     for name in statement.index.names()
     {
@@ -100,9 +105,71 @@ fn read() -> Result<(), i32>
     {
         return Err(UNMAPPED);
     };
-    record::encode_header(count, header);
-    std::os::seraph::log!("{count} records written, {} pages charged", charged_pages());
+    let spaces = if statement
+        .index
+        .contains(sessiond_config::STATEMENT_SPACES_NAME.as_bytes())
+    {
+        write_spaces(handle, spaces)
+    }
+    else
+    {
+        0
+    };
+    record::encode_header(
+        Counts {
+            profiles: count,
+            spaces,
+        },
+        header,
+    );
+    std::os::seraph::log!(
+        "{count} profile records and {spaces} space records written, {} pages charged",
+        charged_pages()
+    );
     Ok(())
+}
+
+/// Read the statement's spaces file through `handle` and write each of its
+/// spaces as a record into the slots `slots`: the count written, 0, logged,
+/// when the file is not read or does not decode.
+fn write_spaces(handle: u64, slots: &mut [u8]) -> usize
+{
+    let name = sessiond_config::STATEMENT_SPACES_NAME;
+    let file = match std::os::seraph::read_member(handle, name)
+    {
+        Ok(file) => file,
+        Err(error) =>
+        {
+            std::os::seraph::log!(warn: "{name}: read refused ({error}), no space written");
+            return 0;
+        }
+    };
+    let spaces = match sessiond_config::spaces::decode(file.bytes())
+    {
+        Ok(spaces) => spaces,
+        Err(error) =>
+        {
+            std::os::seraph::log!(
+                warn: "{name} refused at line {}: {:?}, no space written",
+                error.line,
+                error.kind
+            );
+            return 0;
+        }
+    };
+    let mut count = 0usize;
+    // The decoder holds the file within SPACES_MAX lines, the slots' count.
+    for (space, slot) in spaces.spaces().zip(slots.as_chunks_mut::<RECORD_SIZE>().0)
+    {
+        if let Err(unfit) = record::encode_space(&space, slot)
+        {
+            slot.fill(0);
+            std::os::seraph::log!(warn: "{name}: space {} unfit ({unfit:?}), skipped", space.name);
+            continue;
+        }
+        count = count.saturating_add(1);
+    }
+    count
 }
 
 /// The pages charged to this process's budget node, the buffer's included,

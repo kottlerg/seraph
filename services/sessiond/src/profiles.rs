@@ -183,6 +183,24 @@ pub struct Loaded
     /// statement's grants of its profile and take the ceiling at this
     /// digest (`viewd_labels::VIEW_MACHINE_GRANTS`).
     pub ceiling: Option<[u8; 64]>,
+    /// The image's spaces taken, ascending by name (`crate::spaces`).
+    pub spaces: Vec<Space>,
+    /// The name of every space the image's spaces file defines, taken or
+    /// refused: a statement's space of one of them is refused
+    /// (`crate::spaces`).
+    pub image_space_names: Vec<String>,
+}
+
+/// A space sessiond took (docs/filesystem-layout.md § Owners): its name, its
+/// owner, and the profiles it is granted to.
+pub struct Space
+{
+    /// The space's name, which places it at `/spaces/<name>`.
+    pub name: String,
+    /// The space's owner, which the owner registry records.
+    pub owner: OwnerId,
+    /// Each grant: the name of a profile taken, and whether for read alone.
+    pub grants: Vec<(String, bool)>,
 }
 
 /// The texts a statement's machine profiles are judged beside, each kept as
@@ -207,6 +225,9 @@ pub struct Machine
     pub order: Vec<usize>,
     /// The `sequence` of the statement they came from.
     pub sequence: u64,
+    /// The statement's spaces taken, ascending by name: none shares a name
+    /// with an image space (`crate::spaces`).
+    pub spaces: Vec<Space>,
 }
 
 impl Loaded
@@ -230,6 +251,23 @@ impl Loaded
             .get()
             .map_or(&[][..], |m| m.records.as_slice());
         self.records.iter().chain(machine)
+    }
+
+    /// Each space granted to the profile named `profile`, the image's then
+    /// the statement's, with whether for read alone.
+    pub fn spaces_of<'a, 'p>(
+        &'a self,
+        profile: &'p str,
+    ) -> impl Iterator<Item = (&'a Space, bool)> + use<'a, 'p>
+    {
+        let machine = self
+            .statement
+            .get()
+            .map_or(&[][..], |m| m.spaces.as_slice());
+        self.spaces.iter().chain(machine).filter_map(move |space| {
+            let (_, read_only) = space.grants.iter().find(|(name, _)| name == profile)?;
+            Some((space, *read_only))
+        })
     }
 
     /// The index of the profile named `name`.
@@ -833,7 +871,7 @@ fn read_in(dir: &str, name: &str) -> io::Result<VerifiedData>
 
 /// Read the file at `path` through procmgr's verified read in the
 /// configuration role, which refuses one signed in another.
-fn read(path: &str) -> io::Result<VerifiedData>
+pub(crate) fn read(path: &str) -> io::Result<VerifiedData>
 {
     let (cap, size) = namespace_lookup_file(std::os::seraph::root_dir_cap(), path)?;
     read_verified(cap, size, path, VerifiedRole::Configuration)

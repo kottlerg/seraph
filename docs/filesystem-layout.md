@@ -37,7 +37,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| Spaces, and space owners found and recorded in the owner registry (§ Owners) | #2156 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
 | Accounts as owners (§ Owners) | #2170 (v0.5.0) |
 | An owner's `trust/`, store and set (§ Owners) | #2172 (v0.5.0) |
@@ -154,8 +153,7 @@ belongs to its session's owner, and an owner holds nothing outside its directory
   [sessiond Owner Registry](../services/sessiond/docs/owner-registry.md)'s. A record that fails to
   decode refuses its owner's sessions and no other owner's. No record holds an image profile's
   owner: one that does is refused for its key, and no new owner is drawn as one. `owner` is never a
-  profile field. Machine-profile owners are found and recorded; space owners are design
-  intent (#2156).
+  profile field. Machine-profile owners and space owners are found and recorded.
 - **Accounts** are owners from v0.5.0 (#2170).
 
 **The owner directory**, `/data/owners/<owner id>/`:
@@ -174,9 +172,15 @@ belongs to its session's owner, and an owner holds nothing outside its directory
 - vfsd creates an owner's directory, with `files/` and `settings/`, when `OWNER_ROOT` first asks
   for it, on the owner's first session;
   the view service creates `containers/` and `groups/` entries on first use.
-- **Spaces.** A space is storage with an owner of its own, created by the image's configuration or a
-  provisioning statement and granted to named owners at named rights. A granted owner's sessions
-  reach it at `/spaces/<name>`.
+- **Spaces.** A space is storage with an owner of its own, defined by the image's spaces file,
+  `/system/config/sessiond/spaces.conf`, or a provisioning statement's `spaces.conf`, and granted
+  to profiles by name, each grant for read and write or for read alone
+  ([sessiond configuration](../services/sessiond/docs/configuration.md) § Spaces). A space's
+  storage is `files/` of its owner's directory, and vfsd makes the owner directory as for any
+  owner, so it also makes the space owner's `settings/`, which nothing uses. A session of a
+  profile that uses owner storage reaches each space granted to its profile at `/spaces/<name>`,
+  fixed when the session opens, and a session of a `persist = none` profile holds none. A name
+  the image defines is the image's: a statement's space of that name is refused.
 - **Loss of owners' storage.** When `/data/owners` is absent at boot, or torn down while the system
   runs, vfsd leaves the node empty, and sessiond hangs up every session that holds owner storage,
   ends it after its grace, and starts no profile that uses owner storage until the partition
@@ -211,7 +215,7 @@ is absent from it: not listed, and a lookup of it answers not found
 | `/temp` | the session's scratch | memory, charged to the session-scratch node under the jobs node |
 | `/runtime` | rendezvous nodes: sockets and FIFOs; its own tree, beside `/temp` | memory, charged to the session-scratch node |
 | `/volumes/<name>` | a removable medium's or an unlocked volume's root, placed in the session | the root vfsd minted |
-| `/spaces/<name>` | a space granted to the session's owner, listed only to a holder | the space's storage |
+| `/spaces/<name>` | a space granted to the session's profile, at its grant's rights, listed, with `/spaces` itself, only to a session that holds one | `files/` of the space owner's directory |
 | `/unattended` | the account's linger delegation; no session holds it before v0.5.0 (#2171) | `unattended/` |
 | `/self/` | the process's own entries at a second name (§ Launch view) | the same nodes |
 

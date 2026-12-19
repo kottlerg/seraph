@@ -17,7 +17,9 @@
 //! floor's capabilities sessiond holds, `timed`'s endpoint, which every
 //! install it makes carries, and of each test seed the profile's `seeds`
 //! names, which a launch grants an entry its image grant grants it to
-//! (`NAMED_CAPS`); and initialises the view
+//! (`NAMED_CAPS`); hands it a copy of the root of each space granted to the
+//! profile, named by the space's name (`SPACES`, `crate::spaces`), which the
+//! view places at `/spaces/<name>`; and initialises the view
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
 //! the session-scratch node and the jobs node, a copy of the owner root, and,
 //! when the session's tree holds the machine's statement, a copy of the
@@ -34,7 +36,7 @@
 //! endpoint of its own ([`ViewRounds`]): the opening thread holds its
 //! caller's pending reply, and a receive of its own would release that
 //! caller (docs/ipc-design.md § The Call/Reply Model), so it only calls. Its
-//! first call, a `NAMED_CAPS` or the `INIT`, waits for the view service to
+//! first call, a `NAMED_CAPS`, a `SPACES` or the `INIT`, waits for the view service to
 //! have taken its round and to receive, and its calls together are bounded by
 //! [`INIT_TIMEOUT_MS`]: the view service is a process of
 //! the session, so no wait on it is unbounded, and the round thread answers
@@ -303,7 +305,8 @@ impl Sessiond
     /// the session's vfsd root `vfsd_root`, and initialise its view with
     /// the profile's sets and view flags, charge handles to a session-scratch
     /// node it makes under the jobs node `jobs` and to `jobs`, a copy of
-    /// the owner root `owner_root` (0 for none), and the machine set of
+    /// the owner root `owner_root` (0 for none), a copy of each of `spaces`,
+    /// the roots of the session's spaces by name, and the machine set of
     /// `machine`, the statement open for the session's tree when it holds
     /// one; its log source the session's log endpoint, of the service kind,
     /// from the parent `log`; create it on `creator`, the session's tree creator or the
@@ -315,7 +318,7 @@ impl Sessiond
         key: u64,
         record: &Record,
         (services, jobs): (u64, u64),
-        (vfsd_root, owner_root, log): (u64, u64, u64),
+        roots: ((u64, u64, u64), NamedCaps<'_>),
         (creator, machine): (u64, Option<&Opened<'_>>),
     ) -> Result<ViewCaps, u64>
     {
@@ -324,7 +327,7 @@ impl Sessiond
             key,
             record,
             (services, jobs),
-            (vfsd_root, owner_root, log),
+            roots,
             (creator, machine),
             &mut view,
         );
@@ -343,7 +346,7 @@ impl Sessiond
         key: u64,
         record: &Record,
         (node, jobs): (u64, u64),
-        (vfsd_root, owner_root, log): (u64, u64, u64),
+        ((vfsd_root, owner_root, log), spaces): ((u64, u64, u64), NamedCaps<'_>),
         (creator, machine): (u64, Option<&Opened<'_>>),
         view: &mut ViewCaps,
     ) -> Result<(), u64>
@@ -396,7 +399,13 @@ impl Sessiond
                     .floor()
                     .chain(self.named.test_seeds(record.seeds))
                     .collect();
-                init(view.request, record, (charges, &seeds), owner_root, machine)
+                init(
+                    view.request,
+                    record,
+                    (charges, &seeds, spaces),
+                    owner_root,
+                    machine,
+                )
             });
         self.view_rounds.settle(identity, send);
         let (root, sequence) = initialised?;
@@ -592,7 +601,8 @@ type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64, Option<&'a [u8; 64]>)>;
 /// Send the view service, on a SEND of sessiond's kind on its request
 /// endpoint `request`, a copy of each of `seeds`, the floor's entries
 /// sessiond holds and the test seeds `record` names, in `NAMED_CAPS`
-/// requests ([`hand_seeds`]), then `INIT`: the sets
+/// requests, and a copy of each of `spaces`, the roots of the session's
+/// spaces by name, in `SPACES` requests ([`hand_named`]), then `INIT`: the sets
 /// and view flags of `record`, the charge-only handles `charges`, which the
 /// request moves, a copy of `owner_root` (0 for
 /// none), and of `machine`, a copy of the statement's handle and the mark
@@ -605,7 +615,7 @@ type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64, Option<&'a [u8; 64]>)>;
 fn init(
     request: u64,
     record: &Record,
-    (charges, seeds): ([u64; 2], &[(&str, u64)]),
+    (charges, seeds, spaces): ([u64; 2], NamedCaps<'_>, NamedCaps<'_>),
     owner_root: u64,
     machine: Machine<'_, '_>,
 ) -> Result<(u64, u64), u64>
@@ -626,7 +636,9 @@ fn init(
     let now = std::time::Instant::now();
     let bound = std::time::Duration::from_millis(u64::from(INIT_TIMEOUT_MS));
     let until = now.checked_add(bound).unwrap_or(now);
-    let initialised = match hand_seeds(send, seeds, until)
+    let handed = hand_named(send, seeds, until, NAMED_CAPS)
+        .and_then(|()| hand_named(send, spaces, until, SPACES));
+    let initialised = match handed
     {
         Ok(()) => init_on(send, record, charges, owner_root, (machine, until)),
         Err(code) =>
@@ -650,22 +662,40 @@ fn left_ms(until: std::time::Instant) -> u32
     u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1)
 }
 
+/// Caps each under a name, as [`hand_named`] hands them.
+type NamedCaps<'a> = &'a [(&'a str, u64)];
+
+/// A request of the named-round form [`hand_named`] sends: its message's
+/// builder and its label's name, for the log.
+type Named = (fn(&[&[u8]], &[u64]) -> Option<IpcMessage>, &'static str);
+
+/// `NAMED_CAPS`: the floor's entries sessiond holds, each under its
+/// `process_abi::FLOOR_NAMES` name, and the test seeds, each under its
+/// `sessiond_labels::TEST_SEEDS` name.
+const NAMED_CAPS: Named = (vl::named_caps_message, "NAMED_CAPS");
+
+/// `SPACES`: the roots of the session's spaces, each under its space's name.
+const SPACES: Named = (vl::spaces_message, "SPACES");
+
 /// Hand the view service, on sessiond's SEND `send`, a copy of each of
-/// `seeds`, each under its name: a floor entry under its
-/// `process_abi::FLOOR_NAMES` name, a test seed under its
-/// `sessiond_labels::TEST_SEEDS` name, in
-/// `NAMED_CAPS` requests of up to `MSG_CAP_SLOTS_MAX`, each call bounded by
-/// what remains to `until`. A request moves its copies, and the view service
-/// deletes those it refuses; a copy not sent is deleted here.
+/// `caps`, each under its name, in requests of the form `request` of up
+/// to `MSG_CAP_SLOTS_MAX`, each call bounded by what remains to `until`. A
+/// request moves its copies, and the view service deletes those it refuses;
+/// a copy not sent is deleted here.
 ///
 /// # Errors
 ///
 /// 0, the code of a step of sessiond's own, when a copy or a request cannot
 /// be made or a call failed or ran out; the view service's code when it
 /// refuses a request.
-fn hand_seeds(send: u64, seeds: &[(&str, u64)], until: std::time::Instant) -> Result<(), u64>
+fn hand_named(
+    send: u64,
+    caps: &[(&str, u64)],
+    until: std::time::Instant,
+    (message, label): Named,
+) -> Result<(), u64>
 {
-    for window in seeds.chunks(syscall_abi::MSG_CAP_SLOTS_MAX)
+    for window in caps.chunks(syscall_abi::MSG_CAP_SLOTS_MAX)
     {
         let mut names: Vec<&[u8]> = Vec::with_capacity(window.len());
         let mut copies: Vec<u64> = Vec::with_capacity(window.len());
@@ -675,9 +705,9 @@ fn hand_seeds(send: u64, seeds: &[(&str, u64)], until: std::time::Instant) -> Re
                 let _ = syscall::cap_delete(copy);
             }
         };
-        for &(name, seed) in window
+        for &(name, cap) in window
         {
-            let Ok(copy) = syscall::cap_derive(seed, syscall::RIGHTS_ALL)
+            let Ok(copy) = syscall::cap_derive(cap, syscall::RIGHTS_ALL)
             else
             {
                 delete(&copies);
@@ -686,11 +716,11 @@ fn hand_seeds(send: u64, seeds: &[(&str, u64)], until: std::time::Instant) -> Re
             names.push(name.as_bytes());
             copies.push(copy);
         }
-        let Some(msg) = vl::named_caps_message(&names, &copies)
+        let Some(msg) = message(&names, &copies)
         else
         {
             delete(&copies);
-            return Err(failed("its NAMED_CAPS request"));
+            return Err(failed(label));
         };
         // SAFETY: current_ipc_buf is the calling thread's registered IPC
         // buffer page (`calls::call`).
@@ -710,8 +740,9 @@ fn hand_seeds(send: u64, seeds: &[(&str, u64)], until: std::time::Instant) -> Re
                 // As for INIT's: a call that ran out may have delivered the
                 // request and moved the copies, so they are not deleted here;
                 // each descends from a seed of sessiond's, which no session
-                // reaches past this failed start.
-                std::os::seraph::log!(warn: "a view service's NAMED_CAPS not answered: {e:?}");
+                // reaches past this failed start, or from a space's root,
+                // which ends with the session's vfsd session.
+                std::os::seraph::log!(warn: "a view service's {label} not answered: {e:?}");
                 return Err(0);
             }
         };
@@ -722,7 +753,7 @@ fn hand_seeds(send: u64, seeds: &[(&str, u64)], until: std::time::Instant) -> Re
         if reply.label != ipc::viewd_errors::SUCCESS
         {
             std::os::seraph::log!(
-                warn: "a view service refused NAMED_CAPS, code {:#x}",
+                warn: "a view service refused {label}, code {:#x}",
                 reply.label
             );
             return Err(reply.label);

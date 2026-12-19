@@ -15,9 +15,11 @@ name, the origin of a provisioning statement and the pin of the root that verifi
 a recorded key gives its recorded owner, and a key with none is given a new identifier drawn at
 random, which sessiond records by writing the registry's file again with the new record after
 the others (`machine.rs`, § Rules). With a damaged record in the registry every new key is
-refused and its machine profile with it, and a recorded key still finds its owner. sessiond loads
-no space yet, so it finds and makes no owner of a space (design intent; not yet implemented,
-[#2156](https://github.com/kottlerg/seraph/issues/2156)). Each sessiond recipe carries
+refused and its machine profile with it, and a recorded key still finds its owner. A space is
+found and made the same way, by the key of kind space, the space's name, the origin (the image's
+spaces file or a provisioning statement's) and the pin of the root that verified its file
+([configuration.md](configuration.md) § Spaces); a damaged record refuses a new space owner
+(`Refusal::Damaged`) and the space with it. Each sessiond recipe carries
 `state = yes`, so svcmgr makes `/data/machine/state/sessiond`, which holds the registry and the
 sequence record (§ The sequence record).
 

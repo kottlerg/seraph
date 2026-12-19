@@ -106,14 +106,21 @@ vfsd mint the session's root of its tree at `/` on the endpoint (`PATH_ROOT`), w
 service takes as its namespace root and no leader receives. For a profile that uses owner storage it
 also has vfsd mint the root of the profile's owner's directory under `/data/owners` on the endpoint
 (`OWNER_ROOT`), which vfsd makes on the owner's first session; sessiond holds that root, which marks
-the session as one that holds owner storage, and gives it to no process. vfsd's `NO_MOUNT` there
-refuses the open `OWNERS_ABSENT`, as does a loss of the mount that sessiond reads after the root is
-minted and before the session's entry holds it, since the loss's hangup may have passed the entry.
-On `NO_MOUNT` sessiond reads vfsd's state of the mount at once: when it shows the mount gone or a
-loss since, a boot start refused so is held for the mount's return, its restart not charged; when it
-shows the mount there, as while its driver restarts, the end is charged to the profile's restarts.
-Every capability vfsd mints for the session descends from the parent, so the revoke of the parent at
-the session's end kills each of them wherever it went. sessiond opens no session that uses owner
+the session as one that holds owner storage, and gives it to no process. For each space granted to
+the profile of such a session, it also has vfsd mint the root of the space owner's directory on the
+endpoint (`OWNER_ROOT`) at the grant's rights, `LOOKUP|READDIR|STAT|READ` for a grant of `:read` and
+every right otherwise; it gives a copy of each root to the session's view service before `INIT`,
+deletes its own, and each root ends with the session's vfsd session. A root vfsd refuses is logged
+and the session opens without that space; a session of a profile with `persist = none` holds no
+space, and spaces are fixed when a session opens ([docs/configuration.md](docs/configuration.md) §
+Spaces). vfsd's `NO_MOUNT` there refuses the open `OWNERS_ABSENT`, as does a loss of the mount that
+sessiond reads after the root is minted and before the session's entry holds it, since the loss's
+hangup may have passed the entry. On `NO_MOUNT` sessiond reads vfsd's state of the mount at once:
+when it shows the mount gone or a loss since, a boot start refused so is held for the mount's
+return, its restart not charged; when it shows the mount there, as while its driver restarts, the
+end is charged to the profile's restarts. Every capability vfsd mints for the session descends from
+the parent, so the revoke of the parent at the session's end kills each of them wherever it went.
+sessiond opens no session that uses owner
 storage, as every profile but one with `persist = none` does, while no mount is at `/data/owners`:
 it watches the mount on a Notification of its own (`WATCH_OWNERS`), reads vfsd's state of it
 (`OWNERS_STATE`) at start and at each notice, opens the interface's recovery console in place of
@@ -143,12 +150,13 @@ read runs on a thread of its own at boot, after the image's boot profiles start,
 under the services layer's `HOLD_ARG`, where `READ_STATEMENT` makes it; one reader runs at a time
 (`src/statement.rs`). sessiond creates the reader on the session creator, suspended and contained,
 in a budget node of `READER_PAGES_MAX` (1024) pages under its own, with a buffer of
-`record::BUFFER_SIZE` (17 pages) charged to that node. The reader's named rounds give it a copy of
+`record::BUFFER_SIZE` (25 pages) charged to that node. The reader's named rounds give it a copy of
 the index handle sessiond opened (`READER_INDEX_NAME`; `src/trust.rs` refuses an index below the
 sequence floor) and the buffer's capability with map and write rights (`READER_RECORDS_NAME`). It
 reads the index and each file under `profiles/` with the suffix `.profile`, in index order, decodes
-each as an image profile's file is decoded, writes it as a fixed-form record, and exits 0 once the
-header is written. A crash, another exit code, `READER_DEADLINE_MS` (10000) past, or a stop by oomd
+each as an image profile's file is decoded, writes it as a fixed-form record, does the same for the
+statement's `spaces.conf` when the index names it, one record a space, and exits 0 once the header
+is written. A crash, another exit code, `READER_DEADLINE_MS` (10000) past, or a stop by oomd
 (the reader is a stop candidate under `READER_KEY`, at the job rank, listed first) destroys the
 reader and refuses the statement, logged. Only after the reader's exit of 0 does sessiond revoke
 every capability derived from its allocation, map the buffer read-only, copy it once into its own
@@ -176,18 +184,19 @@ it sends `INIT`, sessiond makes the session-scratch node under the jobs node, wi
 with the session's other nodes. The opening thread first hands the view service a copy of the
 floor's capabilities it holds (`timed`) and then of each test seed the profile's `seeds` names, each
 under its name, in `NAMED_CAPS` requests, which its launches grant ([viewd Launch
-Views](../viewd/docs/launch.md#named-capabilities) § Named capabilities), then sends `INIT`, with
-the profile's sets and view flags, charge-only handles of the session-scratch node and the jobs
-node, and a copy of the owner root, or, for a profile with `persist = none`, no owner root and
-`VIEW_OWNER_IN_MEMORY`, and, when the session holds the machine scope, `VIEW_MACHINE_SET` with a
-copy of the statement's verified-index handle and the machine-set mark, and with the grants
-ceiling's digest `VIEW_MACHINE_GRANTS`, its calls together bounded by `INIT_TIMEOUT_MS` from the
-view service's start: the root its answer carries is the leader's namespace root, and a SEND with
-Grant on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
-`RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`. A view service not made or not answering
-refuses the open `CREATE_FAILED`, and is destroyed. sessiond observes it under the session's
-bootstrap identity, which no session key is, so its death queue tells its end from the leader's; its
-end hangs up the session.
+Views](../viewd/docs/launch.md#named-capabilities) § Named capabilities), and a copy of each space
+root (above) in `SPACES` requests (`src/view.rs`), then sends `INIT`, with the profile's sets and
+view flags, charge-only handles of the session-scratch node and the jobs node, and a copy of the
+owner root, or, for a profile with `persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, and,
+when the session holds the machine scope, `VIEW_MACHINE_SET` with a copy of the statement's
+verified-index handle and the machine-set mark, and with the grants ceiling's digest
+`VIEW_MACHINE_GRANTS`, its calls together bounded by `INIT_TIMEOUT_MS` from the view service's
+start: the root its answer carries is the leader's namespace root, and a SEND with Grant on the
+request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying `RESOLVER_RIGHT_JOBS`), is
+the leader's `viewd.resolver`. A view service not made or not answering refuses the open
+`CREATE_FAILED`, and is destroyed. sessiond observes it under the session's bootstrap identity,
+which no session key is, so its death queue tells its end from the leader's; its end hangs up the
+session.
 
 The leader is created once the view is composed, from the view's own answer. sessiond sends the view
 service `RESOLVE_APP` with the profile's identifier and entry on the resolver, bounded by
@@ -284,9 +293,8 @@ profile's file and the profile's name
 ([docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Owners), and sessiond logs it. At
 start it reads the owner registry, which the `owners/` crate decodes, and logs each damaged record;
 an absent registry is one with no owner. When it applies a provisioning statement it finds or makes
-the owner of each machine profile in the registry (`src/machine.rs`); it loads no space, so it
-finds and makes no owner of one (design intent; not yet implemented,
-[#2156](https://github.com/kottlerg/seraph/issues/2156)). The registry's format and rules are
+the owner of each machine profile and each space in the registry (`src/machine.rs`,
+`src/spaces.rs`). The registry's format and rules are
 [docs/owner-registry.md](docs/owner-registry.md)'s.
 
 ---
@@ -396,12 +404,13 @@ sessiond/
 │       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order
 │       ├── launch.rs      # A session's budget nodes and its leader's create options
-│       ├── record.rs      # The fixed-form records of machine profiles
+│       ├── record.rs      # The fixed-form records of machine profiles and spaces
+│       ├── spaces.rs      # The spaces decoder: the image's and a statement's spaces file
 │       └── property/      # The decoders' properties (test, kani and fuzzing builds only)
 │           ├── mod.rs     # The decoders' property
 │           └── records.rs # The records codec's property, sessiond_records_holds
 ├── docs/
-│   ├── configuration.md   # The formats of image profiles, image policy and image grants
+│   ├── configuration.md   # The formats of image profiles, image policy, image grants and spaces
 │   ├── ipc-interface.md   # The service and stop labels, the open sequence, the replies
 │   └── owner-registry.md  # Owners' keys, the owner registry's format, its checksum, its rules
 ├── owners/                # Owner identifiers and the owner registry (host-tested, fuzzed, proved)
@@ -427,6 +436,7 @@ sessiond/
 │   ├── logd.rs            # logd's session minter: each session's log endpoint, its end, restarts
 │   ├── machine.rs         # The machine profiles: the records judged and their owners found or made
 │   ├── named.rs           # Each leader's named entries; the view services' floor and test seeds
+│   ├── spaces.rs          # The spaces: the image's file and the statement's records judged, owners
 │   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── scratch.rs         # The session-scratch node under the jobs node, its charge handles
 │   ├── service.rs         # The sessions' open, boot and restart paths, shutdown, deaths, owners

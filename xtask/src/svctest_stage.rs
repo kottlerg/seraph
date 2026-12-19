@@ -505,10 +505,10 @@ fn stage_profiles(sysroot: &Path) -> Result<()>
 const MACHINE_TRUST: u64 = 1;
 
 /// The lines after `machine-config.trust` that let the test statement set
-/// machine profiles (`svctest_fixtures::statements::PROFILE_FIELDS`) and
-/// machine grants.
+/// machine profiles (`svctest_fixtures::statements::PROFILE_FIELDS`),
+/// machine grants and spaces.
 const MACHINE_LINES: &str = concat!(
-    "machine-config.sections = grants profiles\n",
+    "machine-config.sections = grants profiles spaces\n",
     "machine-config.profile-fields = leader memory_max services_share sets\n"
 );
 
@@ -538,12 +538,13 @@ fn is_admit_line(line: &str) -> bool
 /// (`crate::apps::statements::writes_statements`): `machine-config = admit`
 /// the pin of the build's root (`Signer::root_pin`), which signs the
 /// statement, `machine-config.trust` [`MACHINE_TRUST`], and the
-/// `grants` and `profiles` sections with the profile fields its machine
-/// profiles may set ([`MACHINE_LINES`]); and beside it image policy's grants
-/// ceiling (`svctest_fixtures::statements::GRANTS_CEILING`) at
-/// [`CEILING`]. Lines of those keys an earlier sign wrote are dropped
-/// first, and the ceiling removed, so a sysroot whose pack writes no
-/// statement admits none. Called by the sign before it signs the
+/// `grants`, `profiles` and `spaces` sections with the profile fields its
+/// machine profiles may set ([`MACHINE_LINES`]); and beside it image
+/// policy's grants ceiling (`svctest_fixtures::statements::GRANTS_CEILING`)
+/// at [`CEILING`] and the image's spaces file
+/// (`svctest_fixtures::statements::IMAGE_SPACES`) at [`SPACES`]. Lines of
+/// those keys an earlier sign wrote are dropped first, and the two files
+/// removed, so a sysroot whose pack writes no statement admits none. Called by the sign before it signs the
 /// configuration trees; a policy whose body already holds those lines, or a
 /// ceiling whose body is the text, is left as it is. The services layer's
 /// policy in the tree carries no such line, since the pin is the build
@@ -588,9 +589,15 @@ pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
     {
         fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     }
-    write_ceiling(
+    write_beside(
         sysroot,
+        CEILING,
         admits.then_some(svctest_fixtures::statements::GRANTS_CEILING),
+    )?;
+    write_beside(
+        sysroot,
+        SPACES,
+        admits.then_some(svctest_fixtures::statements::IMAGE_SPACES),
     )
 }
 
@@ -598,16 +605,20 @@ pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
 /// (`sessiond_config::MACHINE_GRANTS_PATH`).
 const CEILING: &str = "system/config/sessiond/machine.grants";
 
-/// Write the grants ceiling `text` at [`CEILING`] in the sysroot at
-/// `sysroot`, unless the ceiling's body already is `text`; with no text,
-/// remove the ceiling.
+/// The sysroot-relative path of the image's spaces file
+/// (`sessiond_config::SPACES_PATH`).
+const SPACES: &str = "system/config/sessiond/spaces.conf";
+
+/// Write the configuration file `text` at the sysroot-relative path `file`
+/// in the sysroot at `sysroot`, unless the file's body already is `text`;
+/// with no text, remove the file.
 ///
 /// # Errors
 ///
-/// When the ceiling cannot be read, written or removed.
-fn write_ceiling(sysroot: &Path, text: Option<&str>) -> Result<()>
+/// When the file cannot be read, written or removed.
+fn write_beside(sysroot: &Path, file: &str, text: Option<&str>) -> Result<()>
 {
-    let path = sysroot.join(CEILING);
+    let path = sysroot.join(file);
     let Some(text) = text
     else
     {
@@ -1702,6 +1713,36 @@ mod tests
         }
     }
 
+    // Defect caught: spaces files that no longer define the spaces the
+    // machine_config phase looks for, or an image spaces file the pack writes
+    // where sessiond does not read it.
+    #[test]
+    fn the_test_spaces_files_define_the_spaces_machine_config_expects()
+    {
+        use svctest_fixtures::statements as fixture;
+
+        assert_eq!(format!("/{SPACES}"), sessiond_config::SPACES_PATH);
+        assert_eq!(fixture::SPACES_NAME, sessiond_config::STATEMENT_SPACES_NAME);
+        let image = sessiond_config::spaces::decode(fixture::IMAGE_SPACES.as_bytes()).unwrap();
+        let image: Vec<_> = image.spaces().map(|space| space.name).collect();
+        assert_eq!(image, [fixture::IMAGE_SPACE]);
+        let statement =
+            sessiond_config::spaces::decode(fixture::STATEMENT_SPACES.as_bytes()).unwrap();
+        let held: Vec<_> = statement
+            .granted(fixture::OWNED_PROFILE)
+            .map(|(space, grant)| (space.name, grant.read_only))
+            .collect();
+        assert_eq!(
+            held,
+            [(fixture::SPACE, false), (fixture::IMAGE_SPACE, false)]
+        );
+        let unheld: Vec<_> = statement
+            .granted(fixture::DAMAGED_PROFILE)
+            .map(|(space, _)| space.name)
+            .collect();
+        assert_eq!(unheld, [fixture::UNHELD_SPACE]);
+    }
+
     // Defect caught: the svctest image's policy not admitting the root that signs the test
     // statement, so no session's tree is given the machine root; an admit line left in a
     // sysroot whose pack writes no statement, or written into the policy of an image that
@@ -1733,11 +1774,17 @@ mod tests
         fs::write(&policy, format!("{base}machine-config = admit 00\n")).unwrap();
         let ceiling = sysroot.join(CEILING);
         fs::write(&ceiling, "stale").unwrap();
+        let spaces = sysroot.join(SPACES);
+        fs::write(&spaces, "stale").unwrap();
         write_machine_admit(&sysroot, &signer).unwrap();
         assert_eq!(read(), base, "a sysroot whose pack writes no statement");
         assert!(
             !ceiling.exists(),
             "a ceiling beside a policy that admits no statement"
+        );
+        assert!(
+            !spaces.exists(),
+            "a spaces file beside a policy that admits no statement"
         );
         for source in [PROGRAM_SOURCE, LEADER_SOURCE]
         {
@@ -1762,7 +1809,11 @@ mod tests
         let (pins, count) = machine.pins();
         assert_eq!(count, 1);
         assert_eq!(pins[0], signer.root_pin().unwrap());
-        assert!(machine.admits_section(sessiond_config::policy::SECTIONS[0]));
+        for section in sessiond_config::policy::SECTIONS
+        {
+            assert!(machine.admits_section(section), "{section}");
+        }
+        assert_eq!(fs::read_to_string(&spaces).unwrap(), fixture::IMAGE_SPACES);
         // The ceiling bounds the leader fixture's app in the system scope and
         // the machine app's hidden entry in the machine scope; of the test
         // statement's machine grants it bounds the first line and not the

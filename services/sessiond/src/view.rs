@@ -13,9 +13,11 @@
 //! made from them; gives it the RECV of the request endpoint, the namespace
 //! endpoint, the tmpfs endpoint and the apps endpoint in the one named
 //! bootstrap round it serves it; installs the session's vfsd root as its root and starts it; makes the
-//! session-scratch node (`crate::scratch`); hands it a copy of each test
-//! seed the profile's `seeds` names (`NAMED_CAPS`), which a launch grants an
-//! entry its image grant grants it to; and initialises the view
+//! session-scratch node (`crate::scratch`); hands it a copy of each of the
+//! floor's capabilities sessiond holds, `timed`'s endpoint, which every
+//! install it makes carries, and of each test seed the profile's `seeds`
+//! names, which a launch grants an entry its image grant grants it to
+//! (`NAMED_CAPS`); and initialises the view
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
 //! the session-scratch node and the jobs node, a copy of the owner root, and,
 //! when the session's tree holds the machine's statement, a copy of the
@@ -385,7 +387,11 @@ impl Sessiond
             .and_then(|()| scratch::charges(view.scratch, jobs))
             .and_then(|charges| {
                 let machine = machine.map(|opened| (opened, self.trust.mark()));
-                let seeds: Vec<_> = self.named.test_seeds(record.seeds).collect();
+                let seeds: Vec<_> = self
+                    .named
+                    .floor()
+                    .chain(self.named.test_seeds(record.seeds))
+                    .collect();
                 init(view.request, record, (charges, &seeds), owner_root, machine)
             });
         self.view_rounds.settle(identity, send);
@@ -590,8 +596,9 @@ pub fn app_tree(root: u64, identifier: &str) -> Result<u64, u64>
 type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64)>;
 
 /// Send the view service, on a SEND of sessiond's kind on its request
-/// endpoint `request`, a copy of each of `seeds`, the test seeds `record`
-/// names, in `NAMED_CAPS` requests ([`hand_seeds`]), then `INIT`: the sets
+/// endpoint `request`, a copy of each of `seeds`, the floor's entries
+/// sessiond holds and the test seeds `record` names, in `NAMED_CAPS`
+/// requests ([`hand_seeds`]), then `INIT`: the sets
 /// and view flags of `record`, the charge-only handles `charges`, which the
 /// request moves, a copy of `owner_root` (0 for
 /// none), and of `machine`, a copy of the statement's handle and the mark
@@ -649,7 +656,9 @@ fn left_ms(until: std::time::Instant) -> u32
 }
 
 /// Hand the view service, on sessiond's SEND `send`, a copy of each of
-/// `seeds`, each test seed under its `sessiond_labels::TEST_SEEDS` name, in
+/// `seeds`, each under its name: a floor entry under its
+/// `process_abi::FLOOR_NAMES` name, a test seed under its
+/// `sessiond_labels::TEST_SEEDS` name, in
 /// `NAMED_CAPS` requests of up to `MSG_CAP_SLOTS_MAX`, each call bounded by
 /// what remains to `until`. A request moves its copies, and the view service
 /// deletes those it refuses; a copy not sent is deleted here.
@@ -677,7 +686,7 @@ fn hand_seeds(send: u64, seeds: &[(&str, u64)], until: std::time::Instant) -> Re
             else
             {
                 delete(&copies);
-                return Err(failed("a test seed's copy"));
+                return Err(failed("a named capability's copy"));
             };
             names.push(name.as_bytes());
             copies.push(copy);

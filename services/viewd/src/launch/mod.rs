@@ -941,7 +941,7 @@ pub(crate) fn inherit_view(
 }
 
 /// The install of the launch view `admitted`'s job badge names on
-/// `launcher`'s child.
+/// `launcher`'s child, with the floor's entries the view holds.
 fn inherit(
     viewd: &Viewd,
     admitted: &Admitted<'_, ViewOp>,
@@ -971,6 +971,9 @@ fn inherit(
         return Err(viewd_errors::NOT_INHERITABLE);
     }
     let job_badge = records.join(job, serial)?;
+    // The child holds the floor as its launcher does, and nothing else of
+    // the session's named capabilities.
+    let floor: Vec<(&[u8], u64)> = viewd.named().floor().collect();
     install(
         viewd,
         (installer, launcher),
@@ -980,7 +983,7 @@ fn inherit(
             job_badge,
             app,
         ),
-        (cwd, Some(job), &[]),
+        (cwd, Some(job), &floor),
         ipc_buf,
     )
     .map_err(|failed| {
@@ -1223,9 +1226,10 @@ fn launch_rules(
 }
 
 /// The named capabilities a launch of the child `identity` under `rules`
-/// grants of those `asks`, its entry's, ask for: each name with the view's
-/// original, which the install copies (`viewd_compose::named::granted`).
-/// Each left out is logged.
+/// installs: the floor's entries the view holds (`Table::floor`), then
+/// those it grants of the ones `asks`, its entry's, ask for, each name with
+/// the view's original, which the install copies
+/// (`viewd_compose::named::granted`). Each ask left out is logged.
 fn named_grants<'a>(
     viewd: &Viewd,
     identity: &calls::Identity,
@@ -1233,7 +1237,7 @@ fn named_grants<'a>(
     rules: &Rules,
 ) -> Vec<(&'a [u8], u64)>
 {
-    let mut given = Vec::new();
+    let mut given: Vec<(&'a [u8], u64)> = viewd.named().floor().collect();
     for (name, outcome) in named::granted(viewd.named(), asks, rules)
     {
         let why = match outcome

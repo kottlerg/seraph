@@ -184,7 +184,7 @@ const LAUNCHES: [Launch; 15] = [
         ceiling: &[],
         paths: &[],
         cwd: None,
-        checks: &["lacks:pwrmgr.deny"],
+        checks: &["lacks:pwrmgr.deny", "clock:timed"],
         again: false,
     },
     Launch {

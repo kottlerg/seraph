@@ -1,7 +1,8 @@
 # operator: the session svctest opens through sessiond.operator
 #
-# Its leader is the leader fixture, which runs each line svctest writes.
-leader = program /system/tests/fixtures/programs/leader
+# Its leader is the leader fixture's app, test.seraph.leader, created from the
+# fixtures set and running each line svctest writes.
+leader = app test.seraph.leader leader
+sets = /system/tests/apps/fixtures.set
 memory_max = 128M
 services_share = 8M
-view_system = yes

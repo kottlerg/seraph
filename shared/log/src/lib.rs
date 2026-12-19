@@ -73,10 +73,10 @@ use ipc::{
     log_query::SLOT_NAME_MAX,
     log_record::RecordWriter,
     stream_labels::{
-        AGE_MASK, AGE_SHIFT, LEVEL_ALERT, LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_EMERGENCY,
-        LEVEL_ERROR, LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_UNKNOWN, SENDER_NAMED,
-        STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, age_bits, level_bits,
-        level_or_info,
+        LEVEL_ALERT, LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_EMERGENCY, LEVEL_ERROR, LEVEL_INFO,
+        LEVEL_NOTICE, LEVEL_WARN, NAME_UNKNOWN, SENDER_NAMED, STREAM_BYTES, STREAM_RECORD,
+        STREAM_REGISTER_NAME, WINDOW_FULL, length_bits, length_of, level_bits, level_or_info,
+        with_age, with_length,
     },
 };
 use syscall_abi::{MSG_DATA_WORDS_MAX, SyscallError};
@@ -373,7 +373,7 @@ fn lines_of(msg: &IpcMessage) -> u64
     {
         return 1;
     }
-    let len = usize::try_from((msg.label >> 16) & 0xFFFF).unwrap_or(0);
+    let len = length_of(msg.label);
     let bytes = msg.data_bytes();
     let newlines = bytes
         .get(..len)
@@ -600,7 +600,7 @@ impl TextLine
 /// Whether the text message `msg`'s last byte is a newline.
 fn ends_line(msg: &IpcMessage) -> bool
 {
-    let len = usize::try_from((msg.label >> 16) & 0xFFFF).unwrap_or(0);
+    let len = length_of(msg.label);
     len.checked_sub(1)
         .and_then(|last| msg.data_bytes().get(last))
         .is_some_and(|&b| b == b'\n')
@@ -616,10 +616,10 @@ fn line_end(msg: &IpcMessage) -> IpcMessage
 }
 
 /// The label of the lone newline that ends a cut line, for the text message
-/// labelled `label`: its own label, its length field (bits 16..32) set to 1.
+/// labelled `label`: its own label, its length field set to 1.
 const fn line_end_label(label: u64) -> u64
 {
-    (label & !0xFFFF_0000) | (1 << 16)
+    with_length(label, 1)
 }
 
 /// Whether `msg`, whose delivery ended in `outcome`, was answered; a message
@@ -763,8 +763,8 @@ pub const HELD_BYTES: usize = 4096;
 pub const SENDER_BYTES: usize = 4 * HELD_BYTES;
 
 /// Bytes of a queued message's header in a [`MessageQueue`]: its label, whose
-/// bits 16-31 give its payload's length, and the time it was emitted, in
-/// microseconds since boot.
+/// length field gives its payload's length (`ipc::stream_labels::length_of`),
+/// and the time it was emitted, in microseconds since boot.
 const QUEUE_HEADER: usize = 16;
 
 /// Bytes of the label in a [`QUEUE_HEADER`].
@@ -1122,23 +1122,20 @@ impl<const BYTES: usize> Drop for MessageQueue<BYTES>
     }
 }
 
-/// The length of the payload a message labelled `label` carries: bits 16-31
-/// of a stream message's label, at most [`CHUNK_SIZE`].
+/// The length of the payload a message labelled `label` carries: a stream
+/// message's length field ([`length_of`]), at most [`CHUNK_SIZE`].
 fn payload_len(label: u64) -> usize
 {
-    usize::try_from((label >> 16) & 0xFFFF)
-        .unwrap_or(CHUNK_SIZE)
-        .min(CHUNK_SIZE)
+    length_of(label).min(CHUNK_SIZE)
 }
 
 /// `msg`, emitted at `emitted_us`, as it is sent at `now_us`: its label's age
-/// field set to the time between ([`ipc::stream_labels::age_bits`]), so the
+/// field set to the time between ([`ipc::stream_labels::with_age`]), so the
 /// receiver stamps its line with its emit time.
 fn aged(msg: &IpcMessage, emitted_us: u64, now_us: u64) -> IpcMessage
 {
     let mut aged = *msg;
-    aged.label =
-        (aged.label & !(AGE_MASK << AGE_SHIFT)) | age_bits(now_us.saturating_sub(emitted_us));
+    aged.label = with_age(aged.label, now_us.saturating_sub(emitted_us));
     aged
 }
 
@@ -1561,7 +1558,7 @@ static REGISTERED_NAME: NameCell = NameCell::new();
 fn name_message(name: &[u8]) -> IpcMessage
 {
     let name = name.get(..CHUNK_SIZE).unwrap_or(name);
-    let label = STREAM_REGISTER_NAME | ((name.len() as u64 & 0xFFFF) << 16);
+    let label = STREAM_REGISTER_NAME | length_bits(name.len());
     IpcMessage::builder(label).bytes(0, name).build()
 }
 
@@ -1742,11 +1739,12 @@ fn record_label(len: usize, level: u64) -> u64
     labelled(STREAM_RECORD, len, level)
 }
 
-/// `id` with a payload length in bits 16-31 and `level` in the level field
-/// (`ipc::stream_labels::level_bits`).
+/// `id` with a payload length of `len` bytes in the length field and
+/// `level` in the level field (`ipc::stream_labels::length_bits`,
+/// `level_bits`).
 fn labelled(id: u64, len: usize, level: u64) -> u64
 {
-    id | ((len as u64 & 0xFFFF) << 16) | level_bits(level)
+    id | length_bits(len) | level_bits(level)
 }
 
 /// Send `bytes` at `level` (an `ipc::stream_labels::LEVEL_*` code) as one or
@@ -2343,7 +2341,7 @@ mod tests
         use ipc::stream_labels::{LEVEL_ERROR, level_of};
         let label = record_label(37, LEVEL_ERROR);
         assert_eq!(label & 0xFFFF, STREAM_RECORD);
-        assert_eq!((label >> 16) & 0xFFFF, 37);
+        assert_eq!(length_of(label), 37);
         assert_eq!(level_of(label), LEVEL_ERROR);
     }
 
@@ -2390,7 +2388,7 @@ mod tests
         use ipc::stream_labels::{LEVEL_SHIFT, level_of};
         let label = stream_label(CHUNK_SIZE, LEVEL_WARN);
         assert_eq!(label & 0xFFFF, STREAM_BYTES);
-        assert_eq!((label >> 16) & 0xFFFF, CHUNK_SIZE as u64);
+        assert_eq!(length_of(label), CHUNK_SIZE);
         assert_eq!(level_of(label), LEVEL_WARN);
         // A code past the eight is sent as none, read as info, and cannot
         // reach the bits above the level field.
@@ -2612,7 +2610,7 @@ mod tests
         assert_eq!(notice.label & 0xFFFF, STREAM_RECORD);
         assert_eq!(ipc::stream_labels::level_of(notice.label), LEVEL_NOTICE);
         assert_eq!(notice.label & SENDER_NAMED, SENDER_NAMED);
-        let len = usize::try_from((notice.label >> 16) & 0xFFFF).unwrap();
+        let len = length_of(notice.label);
         let record =
             ipc::log_record::Record::decode(&notice.data_bytes()[..len]).expect("a record");
         assert_eq!(record.message(), b"log: 37 lines dropped");
@@ -2653,7 +2651,7 @@ mod tests
     fn a_line_is_one_message_with_its_newline_cut_to_fit()
     {
         let text = |m: &IpcMessage| {
-            let len = usize::try_from((m.label >> 16) & 0xFFFF).unwrap();
+            let len = length_of(m.label);
             m.data_bytes()[..len].to_vec()
         };
         let short = line_message("frame.7=0x1", LEVEL_NOTICE, SENDER_NAMED);
@@ -2676,7 +2674,7 @@ mod tests
     /// The label of the `STREAM_REGISTER_NAME` message carrying `name`.
     fn register_label(name: &[u8]) -> u64
     {
-        STREAM_REGISTER_NAME | ((name.len() as u64) << 16)
+        STREAM_REGISTER_NAME | length_bits(name.len())
     }
 
     // Defect caught: a refused line dropped, sent without the name first, or
@@ -2999,16 +2997,18 @@ mod tests
     #[test]
     fn a_message_is_sent_with_the_time_since_its_emit_as_its_age()
     {
-        use ipc::stream_labels::{age_of, level_of};
+        use ipc::stream_labels::{AGE_MAX_US, age_of, level_of};
         let msg = text(b"line\n");
-        let label = aged(&msg, 1_000, 6_000).label;
-        assert_eq!(age_of(label), 5_000);
+        let label = aged(&msg, 1_000, 6_120).label;
+        assert_eq!(age_of(label), 5_120);
         assert_eq!(level_of(label), LEVEL_INFO);
-        assert_eq!(label & 0xFFFF_FFFF, msg.label & 0xFFFF_FFFF);
-        let again = aged(&IpcMessage::builder(label).build(), 6_000, 6_010).label;
-        assert_eq!(age_of(again), 10, "a later send replaces the age");
+        assert_eq!(with_age(label, 0), with_age(msg.label, 0));
+        let again = aged(&IpcMessage::builder(label).build(), 6_000, 8_048).label;
+        assert_eq!(age_of(again), 2_048, "a later send replaces the age");
+        // A part unit is left out, so the stamp is never before the emit.
+        assert_eq!(age_of(aged(&msg, 1_000, 3_047).label), 1_024);
         assert_eq!(age_of(aged(&msg, 9_000, 6_000).label), 0);
-        assert_eq!(age_of(aged(&msg, 0, u64::MAX).label), AGE_MASK);
+        assert_eq!(age_of(aged(&msg, 0, u64::MAX).label), AGE_MAX_US);
     }
 
     // Defect caught: a queued message's age taken once, before a resend
@@ -3030,7 +3030,7 @@ mod tests
             &msg,
             || None,
             |m| {
-                clock += 2_000;
+                clock += 2_048;
                 ages.push(age_of(attempt(m, kind, Some(1_000), clock).label));
                 let reply = if ages.len() == 1 { WINDOW_FULL } else { 0 };
                 Some((reply, 1))
@@ -3038,7 +3038,7 @@ mod tests
             |_| true,
         );
         assert_eq!(outcome, Outcome::Answered);
-        assert_eq!(ages, vec![2_000, 4_000]);
+        assert_eq!(ages, vec![2_048, 4_096]);
         let name = IpcMessage::builder(msg.label + 1).build();
         assert_eq!(attempt(&name, kind, Some(1_000), 9_000).label, name.label);
         assert_eq!(attempt(&msg, kind, None, 9_000).label, msg.label);

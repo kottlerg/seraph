@@ -121,7 +121,7 @@ use std::time::{Duration, Instant};
 use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::log_flush::{FLUSH_DENIED, FLUSH_VERSION_MISMATCH, FlushAnswer};
 use ipc::stream_labels::{
-    LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, level_bits,
+    LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, length_bits, level_bits,
 };
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use logd_codec::sink::SINK_STALL_MS;
@@ -425,7 +425,7 @@ fn send_line(text: &[u8], level: u64, case: &str, i: usize) -> Result<Answer, St
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut line = text.to_vec();
     line.push(b'\n');
-    let label = STREAM_BYTES | ((line.len() as u64) << 16) | level_bits(level);
+    let label = STREAM_BYTES | length_bits(line.len()) | level_bits(level);
     let msg = IpcMessage::builder(label).bytes(0, &line).build();
     let bound = u32::try_from(LOG_CALL_BOUND.as_millis()).unwrap_or(u32::MAX);
     let start_at = Instant::now();

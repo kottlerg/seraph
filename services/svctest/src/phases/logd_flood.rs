@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 use ipc::IpcMessage;
 use ipc::log_control::{SINK_SERVED, decode_list_reply, list_request};
 use ipc::log_flush::FlushAnswer;
-use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, level_bits};
+use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, length_bits, level_bits};
 use logd_codec::settings::text_holds;
 use logd_slot_table::HOLD_WINDOW;
 
@@ -483,7 +483,7 @@ fn probe(caps: &Caps, first: usize, gap: Duration) -> Result<Probe, String>
             .map(|i| char::from(b'a'.saturating_add(u8::try_from(i % 26).unwrap_or(0))))
             .collect();
         let line = format!("{TAG} t=0 n={n} len={len} {payload}\n");
-        let label = STREAM_BYTES | ((line.len() as u64) << 16) | level_bits(LEVEL_INFO);
+        let label = STREAM_BYTES | length_bits(line.len()) | level_bits(LEVEL_INFO);
         let msg = IpcMessage::builder(label).bytes(0, line.as_bytes()).build();
         loop
         {
@@ -597,7 +597,7 @@ fn resender_main() -> !
     while flooding()
     {
         let line = format!("resend {sent}\n");
-        let label = STREAM_BYTES | ((line.len() as u64) << 16) | level_bits(LEVEL_INFO);
+        let label = STREAM_BYTES | length_bits(line.len()) | level_bits(LEVEL_INFO);
         let msg = IpcMessage::builder(label).bytes(0, line.as_bytes()).build();
         loop
         {

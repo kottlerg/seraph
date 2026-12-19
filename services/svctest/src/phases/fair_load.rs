@@ -179,7 +179,7 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime};
 
 use ipc::IpcMessage;
-use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, level_bits};
+use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, length_bits, level_bits};
 use svctest_fair_judge::{
     CallRules, CallVerdict, LateTick, Rate, Run, SlowCause, Span, TimedRules, TimedVerdict,
     WitnessedCall, quantile,
@@ -942,7 +942,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
     // The first read resolves timed's capability; every later one is one call.
     let _ = SystemTime::now();
     let line = b"fair_load probe\n";
-    let label = STREAM_BYTES | ((line.len() as u64) << 16) | level_bits(LEVEL_INFO);
+    let label = STREAM_BYTES | length_bits(line.len()) | level_bits(LEVEL_INFO);
     let msg = IpcMessage::builder(label).bytes(0, line).build();
     for n in 0..PROBE_ROUNDS
     {
@@ -1044,7 +1044,7 @@ fn call_logd(started: Instant) -> u64
     let cap = std::os::seraph::log::acquire();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let line = b"fair_load flood\n";
-    let label = STREAM_BYTES | ((line.len() as u64) << 16) | level_bits(LEVEL_INFO);
+    let label = STREAM_BYTES | length_bits(line.len()) | level_bits(LEVEL_INFO);
     let msg = IpcMessage::builder(label).bytes(0, line).build();
     let mut calls = 0u64;
     while started.elapsed() < LOAD_FOR

@@ -19,8 +19,9 @@
 //!    shell launches `hello`, a base app's command, through the session's
 //!    view service, refuses `absent`, which `/commands` does not hold, and
 //!    lists the commands with their apps' identities (`commands`); each line is
-//!    written once the one before has shown its output and the shell's prompt
-//!    has come after it, so it reaches the shell and not the command.
+//!    written once the one before has shown its output, and after `hello`, a
+//!    child, once the shell's prompt has come after it too, so the line reaches
+//!    the shell and not the child.
 //! 4. **Input restart round** — the host kills the virtio-input driver
 //!    through the GDB stub (`debug_stub::kill_held`), devmgr restarts it at the
 //!    class's next ordinal, and the terminal must log that it holds the new
@@ -126,14 +127,24 @@ const PROMPT: &str = "$ ";
 /// line discipline erases the `x` before sending and translates CR→LF.
 const SERIAL_INPUT: &[u8] = b"helpx\x7f\r";
 
-/// The app round's turns: each line written to the guest UART and the serial
-/// output that shows the shell ran it. `hello` is the command of the base
-/// app `seraph.hello`, which prints its greeting; `absent` names no command;
-/// `commands` lists `hello` with its app's identity, under the image's root.
-const APP_TURNS: &[(&[u8], &str)] = &[
-    (b"hello\r", "hello from seraph userspace"),
-    (b"absent\r", "shell: command not found: absent"),
-    (b"commands\r", "hello: seraph.hello hello, system root"),
+/// The app round's turns: each line written to the guest UART, the serial
+/// output that shows the shell ran it, and whether the line starts a child,
+/// so the next line waits for the shell's prompt after the output: the
+/// prompt shows the shell has reaped the child and reads its own input
+/// again, and both travel on the shell's stdout, in order. A turn that starts
+/// no child ends on its output alone, since its line comes on the shell's
+/// stderr and the prompt on its stdout, in either order. `hello` is the
+/// command of the base app `seraph.hello`, which prints its greeting;
+/// `absent` names no command; `commands` lists `hello` with its app's
+/// identity, under the image's root.
+const APP_TURNS: &[(&[u8], &str, bool)] = &[
+    (b"hello\r", "hello from seraph userspace", true),
+    (b"absent\r", "shell: command not found: absent", false),
+    (
+        b"commands\r",
+        "hello: seraph.hello hello, system root",
+        false,
+    ),
 ];
 
 /// The virtio-input driver's process name, which the GDB stub is staged on:
@@ -332,8 +343,8 @@ struct Test<'a>
     early_prompt: bool,
     /// The connection to the GDB stub, once it has attached.
     stub: Option<Stub>,
-    /// Whether the current app round's turn has shown its output; its
-    /// next prompt then ends the turn.
+    /// Whether the current app round's turn, one that starts a child, has
+    /// shown its output; its next prompt then ends the turn.
     turn_shown: bool,
 }
 
@@ -352,7 +363,7 @@ impl Test<'_>
         let saw_echo = is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
         if let Round::Apps(turn) = self.round
         {
-            let (input, want) = APP_TURNS.get(turn).copied().unwrap_or((b"", ""));
+            let (input, want, _) = APP_TURNS.get(turn).copied().unwrap_or((b"", "", false));
             bail!(
                 "terminal interactive test: incomplete within {}s (failed at {}: wrote {:?}, \
                  never saw {want:?})",
@@ -442,12 +453,20 @@ impl Test<'_>
                     .context("serial RX injection failed")?;
             }
             Round::SerialRx if round_done => self.app_turn(0)?,
-            Round::Apps(turn)
-                if APP_TURNS
-                    .get(turn)
-                    .is_some_and(|&(_, want)| self.transcript.contains(want)) =>
+            Round::Apps(turn) =>
             {
-                self.turn_shown = true;
+                if let Some(&(_, want, starts_child)) = APP_TURNS.get(turn)
+                    && self.transcript.contains(want)
+                {
+                    if starts_child
+                    {
+                        self.turn_shown = true;
+                    }
+                    else
+                    {
+                        self.end_turn(turn)?;
+                    }
+                }
             }
             Round::Killed if line.contains(INPUT_REPLACED) =>
             {
@@ -465,7 +484,6 @@ impl Test<'_>
             Round::Boot
             | Round::Keyboard
             | Round::SerialRx
-            | Round::Apps(_)
             | Round::Killed
             | Round::Restarted
             | Round::Passed =>
@@ -475,20 +493,23 @@ impl Test<'_>
     }
 
     /// Act on the shell's prompt, which ends no line: in the app round, a
-    /// prompt after the turn's output means the shell has reaped the command
-    /// and reads its own input again, so the next line reaches the shell and
-    /// not the command; after the last turn, kill the input driver.
+    /// prompt after the output of a turn that starts a child means the shell
+    /// has reaped the child and reads its own input again, so the next line
+    /// reaches the shell and not the child.
     fn prompted(&mut self) -> Result<()>
     {
-        let Round::Apps(turn) = self.round
-        else
+        if let Round::Apps(turn) = self.round
+            && self.turn_shown
         {
-            return Ok(());
-        };
-        if !self.turn_shown
-        {
-            return Ok(());
+            return self.end_turn(turn);
         }
+        Ok(())
+    }
+
+    /// End the app round's turn `turn`: write the next turn, or after the
+    /// last, kill the input driver.
+    fn end_turn(&mut self, turn: usize) -> Result<()>
+    {
         if turn.saturating_add(1) < APP_TURNS.len()
         {
             return self.app_turn(turn.saturating_add(1));
@@ -511,7 +532,7 @@ impl Test<'_>
     /// transcript: write its line to the guest UART.
     fn app_turn(&mut self, turn: usize) -> Result<()>
     {
-        let (input, _) = APP_TURNS
+        let (input, ..) = APP_TURNS
             .get(turn)
             .context("the app round has no such turn")?;
         self.next(Round::Apps(turn));

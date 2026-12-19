@@ -3499,9 +3499,12 @@ decides the program's size (a harness that validates UTF-8 made a program five t
 runner than in an incremental local build). A harness the limit ends in CI is made to fit as one
 it ends locally is. A run that the limit ends (an allocation failure, or a
 process killed) or that does not finish MUST be made to fit before the harness is pushed, by smaller
-bounds that still cover the property or by the induction form of the parser proofs below. Beside the
-memory limit, each harness has a time limit: the command stops a harness's CBMC after 10 minutes of
-wall-clock time (`HARNESS_TIME_LIMIT_SECS`) and fails it as over budget. The limit is a backstop set
+bounds that still cover the property, by the induction form of the parser proofs below, or by the
+solver the harness names (`#[kani::solver]`) when another solver holds the same problem in less
+memory, a comment at the attribute stating each solver's measured peak resident memory and
+verification time. Beside the memory limit, each harness has a time limit: the command stops a
+harness's CBMC after 10 minutes of wall-clock time (`HARNESS_TIME_LIMIT_SECS`) and fails it as
+over budget. The limit is a backstop set
 from the measured full run on CI's runner below, not a bound a harness is sized to: a harness over
 it is a defect of the harness, made to fit the same way, by a narrower bound or a split into
 harnesses that together cover the property. A failed, undetermined or unwinding-incomplete check is
@@ -3522,13 +3525,14 @@ descriptor proof at 386 s and ipc's
 `procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
 it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
 `prove` job holds at most 417 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782, run 50071300516 for sessiond-config, and run 50116663585 for devmgr-firmware,
-fatfs-parse and ipc, but run 50422228113 for five of ipc's harnesses): app-manifest's 1441 s in four
-shards of 345 to 392 s, boot-firmware's 1380 s in four of 311 to 365 s, devmgr-firmware's 1988 s in
-five of 379 to 417 s, elf's 911 s in three of 281 to 325 s, fatfs-parse's 1176 s in three of 384 to
-406 s, ipc's 6881 s by its weights in eighteen of 377 to 387 s, objsig's 2362 s in seven of 313 to
-396 s, and sessiond-config's 2725 s in eight of 303 to 371 s. Each job adds about 1.5 minutes of
-setup and build. The whole set runs as 69 jobs side by
+run 49823436782, run 50071300516 for sessiond-config, run 50116663585 for devmgr-firmware,
+fatfs-parse and ipc, run 50425469333 for objsig's two layout proofs of version 1, and run
+50422228113 for five of ipc's harnesses): app-manifest's 1441 s in four shards of 345 to 392 s,
+boot-firmware's 1380 s in four of 311 to 365 s, devmgr-firmware's 1988 s in five of 379 to 417 s,
+elf's 911 s in three of 281 to 325 s, fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 6881 s by
+its weights in eighteen of 377 to 387 s, objsig's 2279 s in six of 361 to 409 s, and
+sessiond-config's 2725 s in eight of 303 to 371 s. Each job adds about 1.5 minutes of setup and
+build. The whole set runs as 68 jobs side by
 side. In the matrix's measured run
 `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
 as runners came free beside the rest of the run, which ended a minute later.

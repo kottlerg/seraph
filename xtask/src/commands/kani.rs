@@ -112,10 +112,9 @@ const SHARDS: &[(&str, usize)] = &[
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
 /// no harness of the tree. The times of every split crate are those of
 /// `build-test` run 49823436782, but for sessiond-config's, whose times are
-/// those of run 50071300516, devmgr-firmware's, fatfs-parse's and ipc's,
-/// whose times are those of run 50116663585, and ipc's
-/// `viewd_labels::proofs::every_named_caps_request_is_read_in_place`, whose
-/// time is that of run 50422228113.
+/// those of run 50071300516, and devmgr-firmware's, fatfs-parse's and ipc's,
+/// whose times are those of run 50116663585, but for the five ipc entries
+/// whose comment names run 50422228113, whose times are that run's.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -321,6 +320,12 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     ("fatfs-parse", "proofs::every_short_name_is_encoded", 71),
     (
+        // build-test run 50422228113
+        "ipc",
+        "bootstrap::proofs::every_round_is_read_exactly",
+        67,
+    ),
+    (
         "ipc",
         "log_query::proofs::every_slot_entry_is_read_exactly",
         234,
@@ -339,6 +344,12 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "ipc",
         "memmgr_capture::proofs::every_destination_is_split_exactly",
         143,
+    ),
+    (
+        // build-test run 50422228113
+        "ipc",
+        "procmgr_labels::proofs::every_app_entry_is_read_back_as_it_was_built",
+        74,
     ),
     (
         "ipc",
@@ -411,9 +422,10 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         208,
     ),
     (
+        // build-test run 50422228113
         "ipc",
         "procmgr_snapshot::proofs::every_region_entry_is_decoded_exactly",
-        86,
+        214,
     ),
     (
         "ipc",
@@ -439,6 +451,12 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "ipc",
         "stop_labels::proofs::every_candidate_round_trips",
         107,
+    ),
+    (
+        // build-test run 50422228113
+        "ipc",
+        "svcmgr_labels::proofs::every_name_is_read_exactly",
+        65,
     ),
     ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 98),
     (
@@ -467,6 +485,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         153,
     ),
     (
+        // build-test run 50422228113
         "ipc",
         "viewd_labels::proofs::every_named_caps_request_is_read_in_place",
         217,

@@ -29,6 +29,10 @@
 //!   every boot not under it; a timing grant holds every build not under it
 //!   too, and `orch grant set --timing` waits for the host to be quiet
 //!   ([`wait_quiet`]).
+//!
+//! A `cargo xtask kani` run is a build that also holds memory: every process
+//! of it is held to the run's address-space limit, so the kani runs admitted
+//! side by side are bounded by the host's RAM ([`Request::Kani`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
@@ -122,6 +126,17 @@ pub enum Request
         grant: Option<String>,
         lineage: Vec<u32>,
     },
+    /// A `cargo xtask kani` run, each process of which is held to
+    /// `memory_gib` GiB of address space: a build, admitted on the build rules,
+    /// and also only while the limits of the kani runs that hold the host,
+    /// with its own, fit in the host's RAM ([`Probe::memory`]). One run is
+    /// admitted when none holds the host, whatever the RAM.
+    Kani
+    {
+        memory_gib: u64,
+        grant: Option<String>,
+        lineage: Vec<u32>,
+    },
     /// A boot of `qemus` QEMUs side by side, each with `vcpus` vCPUs, under
     /// the grant of `grant` when it names one.
     Boot
@@ -146,8 +161,11 @@ pub struct Holder
     pub exclusive: bool,
     /// A timing-sensitive measurement.
     pub timing: bool,
-    /// A build, which starts no QEMU.
+    /// A build, which starts no QEMU; a kani run is one too.
     pub build: bool,
+    /// The address space, in GiB, each process of a kani run may map; 0 for
+    /// any other command.
+    pub kani_gib: u64,
     /// The grant the command passed (`--grant`), if any.
     pub grant: Option<String>,
 }
@@ -181,6 +199,9 @@ pub struct Probe
     pub qemus: Vec<u32>,
     /// The host kernel's clocksource ([`clocksource`]), when it reports one.
     pub clocksource: Option<String>,
+    /// The host's RAM in bytes (`MemTotal`, [`mem_total`]), when it reports
+    /// it. Swap is not counted.
+    pub memory: Option<u64>,
 }
 
 /// Whether one boot of `vcpus` vCPUs and `qemus` QEMUs in `mode` needs the
@@ -250,6 +271,13 @@ fn describe(holder: &Holder) -> String
         .grant
         .as_deref()
         .map_or_default(|grant| format!(", grant {grant}"));
+    if holder.build && holder.kani_gib > 0
+    {
+        return format!(
+            "pid {} (kani run, {} GiB{under}) in {}: {}",
+            holder.pid, holder.kani_gib, holder.checkout, holder.command
+        );
+    }
     if holder.build
     {
         return format!(
@@ -284,29 +312,15 @@ pub fn decide(
         Request::Build {
             grant: ours,
             lineage,
+        } => decide_build(ours.as_deref(), lineage, holders, probe, grant),
+        Request::Kani {
+            memory_gib,
+            grant: ours,
+            lineage,
         } =>
         {
-            let admitted_ancestor = holders.iter().any(|h| lineage.contains(&h.pid));
-            if let Some(grant) = grant.filter(|g| {
-                g.kind == GrantKind::Timing
-                    && ours.as_deref() != Some(g.holder.as_str())
-                    && !admitted_ancestor
-            })
-            {
-                let holder = &grant.holder;
-                return Err(format!(
-                    "the timing grant is held by {holder}; a command under it passes --grant \
-                     {holder}"
-                ));
-            }
-            if let Some(timing) = holders.iter().find(|h| h.timing)
-            {
-                return Err(format!(
-                    "a timing-sensitive measurement holds the host: {}",
-                    describe(timing)
-                ));
-            }
-            check_load(probe.load, BUILD_LOAD_MAX, "BUILD_LOAD_MAX", "a build")
+            decide_build(ours.as_deref(), lineage, holders, probe, grant)?;
+            check_kani_memory(*memory_gib, holders, probe.memory)
         }
         Request::Boot {
             vcpus,
@@ -323,6 +337,91 @@ pub fn decide(
             grant.map(|g| g.holder.as_str()),
         ),
     }
+}
+
+/// The build rules: no timing grant the build is not under (unless a command
+/// the host admitted started it), no timing measurement running, and the
+/// load under [`BUILD_LOAD_MAX`].
+fn decide_build(
+    ours: Option<&str>,
+    lineage: &[u32],
+    holders: &[Holder],
+    probe: &Probe,
+    grant: Option<&Grant>,
+) -> Result<(), String>
+{
+    let admitted_ancestor = holders.iter().any(|h| lineage.contains(&h.pid));
+    if let Some(grant) = grant.filter(|g| {
+        g.kind == GrantKind::Timing && ours != Some(g.holder.as_str()) && !admitted_ancestor
+    })
+    {
+        let holder = &grant.holder;
+        return Err(format!(
+            "the timing grant is held by {holder}; a command under it passes --grant {holder}"
+        ));
+    }
+    if let Some(timing) = holders.iter().find(|h| h.timing)
+    {
+        return Err(format!(
+            "a timing-sensitive measurement holds the host: {}",
+            describe(timing)
+        ));
+    }
+    check_load(probe.load, BUILD_LOAD_MAX, "BUILD_LOAD_MAX", "a build")
+}
+
+/// Refuse a kani run of `memory_gib` GiB when the kani runs among `holders`
+/// hold the host and their limits with its own would pass `memory`, the
+/// host's RAM in bytes; a host that reports none runs one at a time. The
+/// bound counts each run's address-space limit, not what it uses, once per
+/// run: the limit holds each process of the run apart, and the one that holds
+/// the most is the CBMC of the harness being verified, which Kani runs one at
+/// a time; the run's other processes (`cargo`, the Kani compilers of its
+/// build) have limits of their own that the sum does not count. It counts
+/// kani runs only: a boot or a build beside them is not counted, and is not
+/// refused by them.
+fn check_kani_memory(memory_gib: u64, holders: &[Holder], memory: Option<u64>)
+-> Result<(), String>
+{
+    let runs: Vec<&Holder> = holders.iter().filter(|h| h.kani_gib > 0).collect();
+    if runs.is_empty()
+    {
+        return Ok(());
+    }
+    let held = runs.iter().map(|h| h.kani_gib).fold(0, u64::saturating_add);
+    let named = runs
+        .iter()
+        .map(|h| describe(h))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let Some(memory) = memory
+    else
+    {
+        return Err(format!(
+            "this host reports no RAM (MemTotal), so kani runs one at a time: {named}"
+        ));
+    };
+    if held.saturating_add(memory_gib).saturating_mul(1 << 30) <= memory
+    {
+        return Ok(());
+    }
+    let gib = gib_text(memory);
+    Err(format!(
+        "{} kani run(s) hold {held} GiB of the host's {gib} GiB of RAM (MemTotal); another \
+         {memory_gib} GiB (MEMORY_LIMIT_GIB) would pass it: {named}",
+        runs.len()
+    ))
+}
+
+/// `bytes` in GiB, to one decimal, for the text a person reads.
+fn gib_text(bytes: u64) -> String
+{
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a size printed to one decimal of a GiB; the lost low bits are far below it"
+    )]
+    let gib = bytes as f64 / f64::from(1u32 << 30);
+    format!("{gib:.1}")
 }
 
 fn decide_boot(
@@ -503,6 +602,31 @@ pub fn probe_host() -> Probe
         load: load_average(),
         qemus: running_qemus(),
         clocksource: clocksource(),
+        memory: mem_total(),
+    }
+}
+
+/// Where the host kernel reports its memory.
+const MEMINFO_FILE: &str = "/proc/meminfo";
+
+/// The host's RAM in bytes, from [`MEMINFO_FILE`], or `None` on a host that
+/// reports none.
+pub fn mem_total() -> Option<u64>
+{
+    parse_mem_total(&fs::read_to_string(MEMINFO_FILE).ok()?)
+}
+
+/// The `MemTotal` line of a `/proc/meminfo` text, in bytes (the file states
+/// it in kB, which are KiB).
+fn parse_mem_total(meminfo: &str) -> Option<u64>
+{
+    let line = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    let mut words = line.split_whitespace();
+    let kib: u64 = words.next()?.parse().ok()?;
+    match words.next()
+    {
+        Some("kB") => kib.checked_mul(1024),
+        _ => None,
     }
 }
 
@@ -649,6 +773,7 @@ fn parse_holder(raw: &str) -> Option<Holder>
         exclusive: flag("exclusive")?,
         timing: flag("timing")?,
         build: flag("build").unwrap_or(false),
+        kani_gib: value.get("kani").and_then(Value::as_u64).unwrap_or(0),
         grant: text("grant"),
     })
 }
@@ -729,6 +854,7 @@ fn live_holders(dir: &Path, dead: DeadRecords) -> Vec<Holder>
             exclusive: true,
             timing: false,
             build: false,
+            kani_gib: 0,
             grant: None,
         }));
     }
@@ -846,18 +972,23 @@ impl From<crate::error::Error> for Attempt
 /// Write `request`'s holder record into `dir` and lock it: called under the
 /// admission lock, so no reader that removes dead records sees it unlocked.
 /// A build's record states no QEMU, so the boot rules count it as none; an
-/// older xtask reads it as a boot of no QEMU, which refuses nothing.
+/// older xtask reads it as a boot of no QEMU, which refuses nothing. A kani
+/// run's is a build's with its memory limit (`kani`), which an older xtask
+/// reads as a build.
 fn register(dir: &Path, request: &Request, claim: &Claim) -> Result<Admission>
 {
-    let (vcpus, qemus, mode, grant, build) = match request
+    let (vcpus, qemus, mode, grant, build, kani) = match request
     {
-        Request::Build { grant, .. } => (0, 0, BootMode::Shared, grant, true),
+        Request::Build { grant, .. } => (0, 0, BootMode::Shared, grant, true, 0),
+        Request::Kani {
+            memory_gib, grant, ..
+        } => (0, 0, BootMode::Shared, grant, true, *memory_gib),
         Request::Boot {
             vcpus,
             qemus,
             mode,
             grant,
-        } => (*vcpus, *qemus, *mode, grant, false),
+        } => (*vcpus, *qemus, *mode, grant, false, 0),
     };
     let holders = dir.join(HOLDERS_DIR);
     fs::create_dir_all(&holders).with_context(|| format!("creating {}", holders.display()))?;
@@ -882,6 +1013,7 @@ fn register(dir: &Path, request: &Request, claim: &Claim) -> Result<Admission>
         "exclusive": !build && needs_host_alone(vcpus, qemus, mode),
         "timing": mode == BootMode::Timing,
         "build": build,
+        "kani": kani,
         "grant": grant,
         "override": claim.overridden == Override::Yes,
         "started": unix_secs(),
@@ -1064,6 +1196,26 @@ pub fn admit_build(ctx: &Context, host: &HostArgs) -> Result<Admission>
     admit_command(ctx, host, &request)
 }
 
+/// Admit a `cargo xtask kani` run each process of which is held to
+/// `memory_gib` GiB of address space ([`Request::Kani`]), and share its
+/// record with the processes it starts: a CBMC that outlives the command (the
+/// command killed mid-run) holds its memory, so it keeps the record live. The
+/// returned admission is held until the last of them has exited. The run
+/// starts `cargo kani` with no compiler wrapper (`KANI_ENV` in
+/// `commands/kani.rs`), so no compiler cache server, which would outlive the
+/// run, inherits the record.
+pub fn admit_kani(ctx: &Context, host: &HostArgs, memory_gib: u64) -> Result<Admission>
+{
+    let request = Request::Kani {
+        memory_gib,
+        grant: host.grant.clone(),
+        lineage: process_lineage(),
+    };
+    let admission = admit_command(ctx, host, &request)?;
+    admission.share_with_children()?;
+    Ok(admission)
+}
+
 /// Admit a boot of `qemus` QEMUs side by side, each of `vcpus` vCPUs, and
 /// share its record with the QEMUs it starts. The returned admission is held
 /// until the command's last QEMU has exited.
@@ -1111,6 +1263,18 @@ pub fn print_status(ctx: &Context) -> Result<()>
         None => println!("exclusive grant: none"),
     }
     let holders = live_holders(&dir, DeadRecords::Keep);
+    let kani: u64 = holders
+        .iter()
+        .map(|h| h.kani_gib)
+        .fold(0, u64::saturating_add);
+    match probe.memory
+    {
+        Some(memory) => println!(
+            "RAM (MemTotal): {} GiB; kani runs' limits held: {kani} GiB",
+            gib_text(memory)
+        ),
+        None => println!("RAM: not reported by this host (kani runs one at a time)"),
+    }
     println!("holders: {}", holders.len());
     for holder in &holders
     {
@@ -1238,6 +1402,7 @@ mod tests
             exclusive: needs_host_alone(vcpus, qemus, mode),
             timing: mode == BootMode::Timing,
             build: false,
+            kani_gib: 0,
             grant: None,
         }
     }
@@ -1264,6 +1429,7 @@ mod tests
             load: Some(1.0),
             qemus: Vec::new(),
             clocksource: None,
+            memory: None,
         }
     }
 
@@ -1273,6 +1439,7 @@ mod tests
             load: Some(load),
             qemus: Vec::new(),
             clocksource: None,
+            memory: None,
         }
     }
 
@@ -1333,6 +1500,7 @@ mod tests
             load: Some(1.0),
             qemus: vec![4, 2, 1],
             clocksource: None,
+            memory: None,
         };
         assert!(decide(&small, &[], &observed, None).is_err());
         // A `run --runs` wave takes as many places as it starts QEMUs.
@@ -1357,6 +1525,7 @@ mod tests
             load: Some(1.0),
             qemus: vec![2],
             clocksource: None,
+            memory: None,
         };
         assert!(decide(&large, &[], &unregistered, None).is_err());
 
@@ -1369,6 +1538,7 @@ mod tests
             load: Some(1.0),
             qemus: vec![16],
             clocksource: None,
+            memory: None,
         };
         assert!(decide(&boot(1, 1, BootMode::Shared), &[], &observed_large, None).is_err());
     }
@@ -1917,6 +2087,7 @@ mod tests
             load: Some(1.0),
             qemus: vec![4, 2],
             clocksource: None,
+            memory: None,
         };
         let err = wait_quiet(
             &dir,
@@ -2032,5 +2203,147 @@ mod tests
         };
         decide(&boot(4, 1, BootMode::Timing), &[], &on, None).unwrap();
         decide(&boot(4, 1, BootMode::Timing), &[], &quiet(), None).unwrap();
+    }
+
+    fn kani(memory_gib: u64) -> Request
+    {
+        Request::Kani {
+            memory_gib,
+            grant: None,
+            lineage: Vec::new(),
+        }
+    }
+
+    fn kani_holder(pid: u32) -> Holder
+    {
+        Holder {
+            pid,
+            command: "cargo xtask kani --component cpu-mask".into(),
+            build: true,
+            kani_gib: 12,
+            ..holder(0, 0, BootMode::Shared)
+        }
+    }
+
+    /// A quiet host with `memory` bytes of RAM.
+    fn with_ram(memory: u64) -> Probe
+    {
+        Probe {
+            memory: Some(memory),
+            ..quiet()
+        }
+    }
+
+    /// The development host's `MemTotal` (24534256 kB, 23.4 GiB).
+    const HOST_RAM: u64 = 24_534_256 * 1024;
+
+    // Defect caught: four kani runs admitted as builds side by side, whose
+    // CBMCs together exhausted the host's RAM and swap until the OOM killer
+    // ended the session that held them (#2492).
+    #[test]
+    fn a_kani_run_is_admitted_only_while_every_runs_limit_fits_the_hosts_ram()
+    {
+        let host = with_ram(HOST_RAM);
+        decide(&kani(12), &[], &host, None).unwrap();
+        let refusal = decide(&kani(12), &[kani_holder(41)], &host, None).unwrap_err();
+        for part in [
+            "1 kani run(s) hold 12 GiB",
+            "23.4 GiB of RAM",
+            "MEMORY_LIMIT_GIB",
+            "pid 41 (kani run, 12 GiB)",
+            "cargo xtask kani --component cpu-mask",
+        ]
+        {
+            assert!(refusal.contains(part), "{part}: {refusal}");
+        }
+        // A host with room for four limits runs four, and refuses a fifth.
+        let large = with_ram(48 << 30);
+        let three: Vec<Holder> = (1..=3).map(kani_holder).collect();
+        decide(&kani(12), &three, &large, None).unwrap();
+        let four: Vec<Holder> = (1..=4).map(kani_holder).collect();
+        assert!(decide(&kani(12), &four, &large, None).is_err());
+        // One run is admitted when none holds the host, whatever the RAM.
+        decide(&kani(12), &[], &with_ram(8 << 30), None).unwrap();
+        // A host that reports no RAM runs one at a time.
+        decide(&kani(12), &[], &quiet(), None).unwrap();
+        let refusal = decide(&kani(12), &[kani_holder(41)], &quiet(), None).unwrap_err();
+        assert!(refusal.contains("one at a time"), "{refusal}");
+    }
+
+    #[test]
+    fn a_kani_run_meets_the_build_rules_and_holds_no_boot_or_build()
+    {
+        let host = with_ram(HOST_RAM);
+        let refusal =
+            decide(&kani(12), &[], &host, Some(&grant("W3", GrantKind::Timing))).unwrap_err();
+        assert!(refusal.contains("timing grant is held by W3"), "{refusal}");
+        let busy = Probe {
+            load: Some(BUILD_LOAD_MAX),
+            ..host.clone()
+        };
+        assert!(
+            decide(&kani(12), &[], &busy, None)
+                .unwrap_err()
+                .contains("BUILD_LOAD_MAX")
+        );
+        let held = [kani_holder(41)];
+        decide(&build(), &held, &host, None).unwrap();
+        decide(&boot(4, 1, BootMode::Shared), &held, &host, None).unwrap();
+        // Builds and boots are not counted against the kani bound.
+        let others = [
+            Holder {
+                build: true,
+                ..holder(0, 0, BootMode::Shared)
+            },
+            holder(4, 1, BootMode::Shared),
+        ];
+        decide(&kani(12), &others, &host, None).unwrap();
+    }
+
+    /// The acceptance case of #2492 in one process: two kani runs started
+    /// together on one host's lock, the second refused naming the first, and
+    /// admitted once the first ends.
+    #[test]
+    fn of_two_kani_runs_on_one_lock_the_second_waits_for_the_first()
+    {
+        let dir = scratch("kani");
+        let host = || with_ram(HOST_RAM);
+        let first = try_admit(&dir, &kani(12), &claim(), &host).unwrap();
+        let holders = live_holders(&dir, DeadRecords::Keep);
+        assert_eq!(holders.len(), 1);
+        assert!(holders[0].build);
+        assert_eq!(holders[0].kani_gib, 12);
+        assert!(describe(&holders[0]).contains("kani run, 12 GiB"));
+        match try_admit(&dir, &kani(12), &claim(), &host)
+        {
+            Err(Attempt::Refused(refusal)) =>
+            {
+                assert!(refusal.contains("kani run(s) hold 12 GiB"), "{refusal}");
+            }
+            other => panic!("the second kani run was not refused: {other:?}"),
+        }
+        drop(first);
+        let second = admit_after_release(&dir, &kani(12)).unwrap();
+        drop(second);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_without_the_kani_key_is_no_kani_run()
+    {
+        let raw = r#"{"pid":5,"command":"cargo xtask build","checkout":"/w","vcpus":0,"qemus":0,"exclusive":false,"timing":false,"build":true}"#;
+        let holder = parse_holder(raw).unwrap();
+        assert!(holder.build);
+        assert_eq!(holder.kani_gib, 0);
+    }
+
+    #[test]
+    fn the_hosts_ram_is_read_from_memtotal_in_kib()
+    {
+        let meminfo = "MemTotal:       24534256 kB\nMemFree:          123 kB\n";
+        assert_eq!(parse_mem_total(meminfo), Some(HOST_RAM));
+        assert_eq!(parse_mem_total("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_mem_total("MemTotal: 12\n"), None);
+        assert_eq!(parse_mem_total("MemTotal: x kB\n"), None);
     }
 }

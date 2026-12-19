@@ -567,14 +567,22 @@ fn init_view(
         .collect();
     let [scratch, _] = init.charges;
     let apps = apps::Apps::start(endpoints.apps, scratch, places)?;
-    let grants = init.grants.as_ref().and_then(sets::read_grants);
+    let rules = viewd_compose::rules::SessionRules {
+        image: init.grants.as_ref().and_then(sets::read_grants),
+        machine: init
+            .grants
+            .as_ref()
+            .zip(init.machine)
+            .and_then(|(grants, machine)| machine::read_grants(grants, machine.handle)),
+        roots: composed.roots,
+    };
     let viewd = Viewd::new(
         view,
         composed.stores,
         init.flags,
         (owner, tmpfs, apps),
         namespace,
-        (grants, core::mem::take(named)),
+        (rules, core::mem::take(named)),
     );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
 }

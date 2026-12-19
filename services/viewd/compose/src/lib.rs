@@ -161,12 +161,27 @@ pub enum Notice
     },
 }
 
-/// The roots asked about while a view is composed, each with whether the
-/// session's tree trusts it, so each root is asked about once.
+/// The scope the session's tree gives a root (docs/signing.md § Scopes), as
+/// procmgr's `QUERY_ROOT` answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootScope
+{
+    /// A boot-store root.
+    System,
+    /// A root of the machine's trust directory.
+    Machine,
+    /// A root the owner enrolled.
+    Owner,
+}
+
+/// The roots asked about while a view is composed, each with the scope the
+/// session's tree gives it, `None` for no scope, so each root is asked about
+/// once. Kept for the session's life: the scope of an app's root bounds the
+/// machine grants that reach it (`rules::SessionRules`).
 #[derive(Clone, Debug, Default)]
 pub struct Roots
 {
-    asked: Vec<(Pin, bool)>,
+    asked: Vec<(Pin, Option<RootScope>)>,
 }
 
 impl Roots
@@ -178,17 +193,28 @@ impl Roots
         Self { asked: Vec::new() }
     }
 
-    /// Whether the session's tree trusts the root `pin` pins: the answer
-    /// given before for that root, or `ask`'s, kept.
-    pub fn trusts(&mut self, pin: &Pin, ask: impl FnOnce(&Pin) -> bool) -> bool
+    /// Whether the session's tree trusts the root `pin` pins, giving it a
+    /// scope: the answer given before for that root, or `ask`'s, kept.
+    pub fn trusts(&mut self, pin: &Pin, ask: impl FnOnce(&Pin) -> Option<RootScope>) -> bool
     {
-        if let Some(&(_, trusted)) = self.asked.iter().find(|(asked, _)| asked == pin)
+        if let Some(&(_, scope)) = self.asked.iter().find(|(asked, _)| asked == pin)
         {
-            return trusted;
+            return scope.is_some();
         }
-        let trusted = ask(pin);
-        self.asked.push((*pin, trusted));
-        trusted
+        let scope = ask(pin);
+        self.asked.push((*pin, scope));
+        scope.is_some()
+    }
+
+    /// The scope the session's tree gives the root `pin` pins, as asked;
+    /// `None` for a root of no scope or one not asked about.
+    #[must_use]
+    pub fn scope(&self, pin: &Pin) -> Option<RootScope>
+    {
+        self.asked
+            .iter()
+            .find(|(asked, _)| asked == pin)
+            .and_then(|&(_, scope)| scope)
     }
 }
 

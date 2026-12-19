@@ -39,7 +39,11 @@ grants ceiling, `/system/config/sessiond/machine.grants`, and the image grants u
 profile it took, it keeps the SHA-512 of the image grants body it accepted, and its sessions'
 `INIT` names the profile and that digest to the session's view service (`VIEW_GRANTS`), which reads
 the file again, takes it only at that digest, and applies it at each launch
-([services/viewd/docs/launch.md](../viewd/docs/launch.md#the-rules) § The rules). A file procmgr or
+([services/viewd/docs/launch.md](../viewd/docs/launch.md#the-rules) § The rules). When image policy
+admits a statement whose sections name `grants` and the grants ceiling decoded, it keeps the
+ceiling's SHA-512 too, and the `INIT` of each session holding the machine scope names it
+(`VIEW_MACHINE_GRANTS`): the view service reads the statement's machine grants of the profile and
+takes them under the ceiling at that digest; sessiond decodes no machine grant. A file procmgr or
 its decoder refuses is logged naming its path and changes nothing; so is a profile image policy
 refuses, one the set of profiles refuses (a `requires` naming no boot profile, or a cycle), and a
 profile whose leader is an app but that names no set to create it from. Image policy that cannot be
@@ -186,7 +190,8 @@ requests, which its launches grant
 the session-scratch node and the jobs node, and a copy of the owner root, or, for a profile with
 `persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, and, when the session holds the machine
 scope, `VIEW_MACHINE_SET` with a copy of the statement's verified-index handle and the machine-set
-mark, its calls together bounded by `INIT_TIMEOUT_MS`
+mark, and with the grants ceiling's digest `VIEW_MACHINE_GRANTS`, its calls together bounded by
+`INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
 SEND with Grant on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
 `RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`, which a program leader's rounds carry
@@ -353,7 +358,7 @@ sessiond/
 │       ├── value.rs       # The value forms: name, list, decimal, size, time, yes or no
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
 │       ├── policy.rs      # Image policy decoder: check_profile, grace, machine-config, ceiling
-│       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
+│       ├── grants.rs      # The grants decoder of grants files and the ceiling: Grants, a line step
 │       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order
 │       ├── launch.rs      # A session's budget nodes and its leader's create options

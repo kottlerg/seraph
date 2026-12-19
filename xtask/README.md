@@ -380,7 +380,9 @@ labelled `machine test root`, for the app role; the machine set, of `sequence` 2
 The index also names four machine profiles under `profiles/` (`MACHINE_PROFILES`), which sessiond's
 configuration reader reads: `machine-owned`, whose owner the registry records; `machine-ceiling`,
 which sets a key image policy's `machine-config.profile-fields` does not name; `operator`, an image
-profile's name; and `machine-damaged`. Beside the statement the pack writes the owner registry,
+profile's name; and `machine-damaged`; and `machine-owned`'s machine grants under `grants/`
+(`MACHINE_GRANTS`), one line the grants ceiling the sign writes bounds and one it bounds in neither
+scope. Beside the statement the pack writes the owner registry,
 `/data/machine/state/sessiond/owners` (`write_registry`), with one record of `machine-owned`'s
 owner and one record of `machine-damaged` whose checksum is broken.
 The pack writes it only when the sysroot installs both programs. It writes the same machine set
@@ -976,8 +978,10 @@ composition and the boot runs no program. In a sysroot that stages the svctest b
 writes into that image policy, before it signs the configuration trees, the lines that admit the
 test statement when the pack writes it (§ Apps and sets): `machine-config = admit` and the pin of
 the build's root, which signs the statement, and `machine-config.trust = 1`
-(`svctest_stage::write_machine_admit`); the policy in the tree carries neither, since the pin is the
-build identity's, and a sign whose pack writes no statement drops them.
+(`svctest_stage::write_machine_admit`), and beside it image policy's grants ceiling,
+`/system/config/sessiond/machine.grants`, which bounds the test statement's machine grants; the
+policy in the tree carries neither line, since the pin is the build identity's, and a sign whose
+pack writes no statement drops them and the ceiling.
 
 Example — stage `svctest` as the canonical cells do and run it (`--repack-only` keeps the staging;
 a plain repack would restore the removed recipes):

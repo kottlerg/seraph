@@ -119,16 +119,19 @@ pub const JOB_NAME: &str = "viewd.job";
 /// [`VIEW_MACHINE_SET`], `data[2]` the machine-set mark, the highest
 /// machine-set `sequence` a view service reported this boot; then one name
 /// block (`crate::with_name_block`) per set, in the profile's order, each a
-/// set's install path of 1 to [`SET_PATH_MAX`] bytes; with [`VIEW_GRANTS`],
-/// the profile's name block of 1 to [`PROFILE_NAME_MAX`] bytes and the
-/// [`GRANTS_DIGEST_WORDS`] words of its grants' digest ([`ImageGrants`]);
-/// and nothing after them. cap[0] and cap[1]: charge-only handles to the
+/// set's install path of 1 to [`SET_PATH_MAX`] bytes; with [`VIEW_GRANTS`] or
+/// [`VIEW_MACHINE_GRANTS`], the profile's name block of 1 to
+/// [`PROFILE_NAME_MAX`] bytes ([`Grants`]), then with [`VIEW_GRANTS`] the
+/// [`GRANTS_DIGEST_WORDS`] words of its image grants' digest, and with
+/// [`VIEW_MACHINE_GRANTS`] those of the grants ceiling's; and nothing after
+/// them. At its longest the request fills a message ([`INIT_MAX_WORDS`]). cap[0] and cap[1]: charge-only handles to the
 /// session-scratch node and to the jobs node, which the view's in-memory
 /// trees are charged through ([`InitRequest::charges`]). Then, when the session holds owner storage,
 /// its owner root, never beside [`VIEW_OWNER_IN_MEMORY`]; and with
 /// [`VIEW_MACHINE_SET`], last, a verified-index handle on the machine's
 /// provisioning statement (`procmgr_labels::VERIFIED_INDEX`), through
-/// which the view reads the machine set. Reply `SUCCESS` with the leader's
+/// which the view reads the machine set and, with [`VIEW_MACHINE_GRANTS`],
+/// the statement's grants of the profile. Reply `SUCCESS` with the leader's
 /// root, the view's root node at every right, in cap[0], and the counts and
 /// the accepted machine-set `sequence` [`InitAnswer`] reads in its data
 /// words.
@@ -494,24 +497,39 @@ pub const VIEW_OWNER_IN_MEMORY: u64 = 1 << 2;
 /// the profile's sets.
 pub const VIEW_MACHINE_SET: u64 = 1 << 3;
 /// [`INIT`] flag: the request names the profile's image grants
-/// ([`ImageGrants`]), its name block after the sets' and the SHA-512 of the
-/// grants file's body that sessiond accepted in the
+/// ([`Grants::image`]), the profile's name block after the sets' and the
+/// SHA-512 of the grants file's body that sessiond accepted in the
 /// [`GRANTS_DIGEST_WORDS`] words after it; the view reads
 /// `/system/config/grants/<profile>.grants` and takes only that body.
 pub const VIEW_GRANTS: u64 = 1 << 4;
+/// [`INIT`] flag, only beside [`VIEW_MACHINE_SET`]: the request names the
+/// statement's grants of the profile under image policy's grants ceiling
+/// ([`Grants::ceiling`]), the profile's name block after the sets' and the
+/// SHA-512 of the ceiling's body that sessiond accepted in the
+/// [`GRANTS_DIGEST_WORDS`] words after the image grants' digest, if any;
+/// the view reads the statement's `grants/<profile>.grants` through the
+/// machine set's handle and `/system/config/sessiond/machine.grants`, and
+/// takes the ceiling only at that body.
+pub const VIEW_MACHINE_GRANTS: u64 = 1 << 5;
 /// Every [`INIT`] flag; a request setting any other bit is refused.
-pub const VIEW_FLAGS: u64 =
-    VIEW_SYSTEM | VIEW_PROGRAMS | VIEW_OWNER_IN_MEMORY | VIEW_MACHINE_SET | VIEW_GRANTS;
+pub const VIEW_FLAGS: u64 = VIEW_SYSTEM
+    | VIEW_PROGRAMS
+    | VIEW_OWNER_IN_MEMORY
+    | VIEW_MACHINE_SET
+    | VIEW_GRANTS
+    | VIEW_MACHINE_GRANTS;
 
 /// The most sets one [`INIT`] names (`docs/limits.md`).
 pub const SETS_MAX: usize = 4;
 /// The longest install path of a set [`INIT`] names, in bytes.
 pub const SET_PATH_MAX: usize = 64;
-/// The longest profile name an [`INIT`] with [`VIEW_GRANTS`] carries, in
+/// The longest profile name an [`INIT`] with [`VIEW_GRANTS`] or
+/// [`VIEW_MACHINE_GRANTS`] carries, in
 /// bytes: a profile's name is a label of sessiond's owners, which sessiond
 /// asserts no longer.
 pub const PROFILE_NAME_MAX: usize = 64;
-/// The data words of the grants digest an [`INIT`] with [`VIEW_GRANTS`]
+/// The data words of each grants digest an [`INIT`] with [`VIEW_GRANTS`] or
+/// [`VIEW_MACHINE_GRANTS`]
 /// carries: a SHA-512, its bytes in order, as an app digest's
 /// (`procmgr_labels::APP_DIGEST_WORDS`).
 pub const GRANTS_DIGEST_WORDS: usize = crate::procmgr_labels::APP_DIGEST_WORDS;
@@ -549,12 +567,14 @@ pub const ADOPT_DEADLINE_MS: u32 = 50_000;
 
 /// The most data words of an [`INIT`]: the flags, the count, the mark, each set's
 /// name block at its longest, and the grants' profile name block at its longest and
-/// digest.
+/// both digests. It is a whole message's, [`MSG_DATA_WORDS_MAX`]: `INIT` is
+/// full, so a block a later change adds goes in a request of its own before
+/// `INIT`, as [`NAMED_CAPS`] does, or takes its words from a smaller bound.
 pub const INIT_MAX_WORDS: usize = 3
     + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8))
     + 1
     + PROFILE_NAME_MAX.div_ceil(8)
-    + GRANTS_DIGEST_WORDS;
+    + 2 * GRANTS_DIGEST_WORDS;
 /// The most data words of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`]: a whole
 /// message's, which bounds the paths' blocks together ([`Paths::new`]).
 pub const PATHS_MAX_WORDS: usize = MSG_DATA_WORDS_MAX;
@@ -955,15 +975,21 @@ pub struct MachineSet
     pub mark: u64,
 }
 
-/// The image grants an [`INIT`] names with [`VIEW_GRANTS`].
+/// The grants an [`INIT`] names with [`VIEW_GRANTS`], [`VIEW_MACHINE_GRANTS`]
+/// or both: at least one digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageGrants<'a>
+pub struct Grants<'a>
 {
-    /// The profile's name, whose grants file the view reads.
+    /// The profile's name, whose grants files the view reads.
     pub profile: &'a [u8],
-    /// The SHA-512 of the grants file's body that sessiond accepted under
-    /// the directory's signed index: the view takes no other body.
-    pub digest: &'a [u8; 8 * GRANTS_DIGEST_WORDS],
+    /// With [`VIEW_GRANTS`], the SHA-512 of the image grants file's body
+    /// that sessiond accepted under the directory's signed index: the view
+    /// takes no other body.
+    pub image: Option<&'a [u8; 8 * GRANTS_DIGEST_WORDS]>,
+    /// With [`VIEW_MACHINE_GRANTS`], the SHA-512 of image policy's grants
+    /// ceiling's body that sessiond accepted: the view takes the statement's
+    /// grants of the profile only under that body.
+    pub ceiling: Option<&'a [u8; 8 * GRANTS_DIGEST_WORDS]>,
 }
 
 /// An [`INIT`] request, as [`decode_init`] reads it in place.
@@ -980,8 +1006,8 @@ pub struct InitRequest<'a>
     pub owner_root: Option<u64>,
     /// The machine set, with [`VIEW_MACHINE_SET`].
     pub machine: Option<MachineSet>,
-    /// The profile's image grants, with [`VIEW_GRANTS`].
-    pub grants: Option<ImageGrants<'a>>,
+    /// The profile's grants, with [`VIEW_GRANTS`] or [`VIEW_MACHINE_GRANTS`].
+    pub grants: Option<Grants<'a>>,
     sets: [&'a [u8]; SETS_MAX],
     set_count: usize,
 }
@@ -993,9 +1019,12 @@ impl<'a> InitRequest<'a>
     /// flag is not of [`VIEW_FLAGS`], an owner root comes with
     /// [`VIEW_OWNER_IN_MEMORY`], [`VIEW_MACHINE_SET`] is set without a
     /// machine set or a machine set comes without it, [`VIEW_GRANTS`] is set
-    /// without grants or grants come without it, there are more than
-    /// [`SETS_MAX`] sets, a path is empty or longer than [`SET_PATH_MAX`], or
-    /// the grants' profile name is empty or longer than [`PROFILE_NAME_MAX`].
+    /// without an image grants digest or one comes without it,
+    /// [`VIEW_MACHINE_GRANTS`] likewise for a ceiling digest or is set
+    /// without [`VIEW_MACHINE_SET`], grants come with neither digest, there
+    /// are more than [`SETS_MAX`] sets, a path is empty or longer than
+    /// [`SET_PATH_MAX`], or the grants' profile name is empty or longer than
+    /// [`PROFILE_NAME_MAX`].
     #[must_use]
     pub fn new(
         flags: u64,
@@ -1003,15 +1032,21 @@ impl<'a> InitRequest<'a>
         charges: [u64; 2],
         owner_root: Option<u64>,
         machine: Option<MachineSet>,
-        grants: Option<ImageGrants<'a>>,
+        grants: Option<Grants<'a>>,
     ) -> Option<Self>
     {
         if flags & !VIEW_FLAGS != 0
             || sets.len() > SETS_MAX
             || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
             || (flags & VIEW_MACHINE_SET != 0) != machine.is_some()
-            || (flags & VIEW_GRANTS != 0) != grants.is_some()
-            || grants.is_some_and(|g| g.profile.is_empty() || g.profile.len() > PROFILE_NAME_MAX)
+            || (flags & VIEW_GRANTS != 0) != grants.is_some_and(|g| g.image.is_some())
+            || (flags & VIEW_MACHINE_GRANTS != 0) != grants.is_some_and(|g| g.ceiling.is_some())
+            || (flags & VIEW_MACHINE_GRANTS != 0 && flags & VIEW_MACHINE_SET == 0)
+            || grants.is_some_and(|g| {
+                g.profile.is_empty()
+                    || g.profile.len() > PROFILE_NAME_MAX
+                    || (g.image.is_none() && g.ceiling.is_none())
+            })
         {
             return None;
         }
@@ -1048,9 +1083,10 @@ impl<'a> InitRequest<'a>
 ///
 /// `viewd_errors::INVALID_ARGUMENT` for a flag outside [`VIEW_FLAGS`], an
 /// owner root beside [`VIEW_OWNER_IN_MEMORY`], [`VIEW_MACHINE_SET`]
-/// without a third cap or a fourth cap without it, a set count past
-/// [`SETS_MAX`], a set path that is not a name block of 1 to
-/// [`SET_PATH_MAX`] bytes, with [`VIEW_GRANTS`] a profile name that is not a
+/// without a third cap or a fourth cap without it, [`VIEW_MACHINE_GRANTS`]
+/// without [`VIEW_MACHINE_SET`], a set count past [`SETS_MAX`], a set path
+/// that is not a name block of 1 to [`SET_PATH_MAX`] bytes, with
+/// [`VIEW_GRANTS`] or [`VIEW_MACHINE_GRANTS`] a profile name that is not a
 /// name block of 1 to [`PROFILE_NAME_MAX`] bytes or a digest past the words,
 /// or a word after the last block. The caller deletes the request's caps on
 /// a refusal.
@@ -1074,6 +1110,7 @@ pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest
     if flags & !VIEW_FLAGS != 0
         || count > SETS_MAX
         || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
+        || (flags & VIEW_MACHINE_GRANTS != 0 && !machine_set)
     {
         return Err(invalid);
     }
@@ -1103,17 +1140,33 @@ pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest
         *slot = path;
         at = next;
     }
-    if flags & VIEW_GRANTS != 0
+    if flags & (VIEW_GRANTS | VIEW_MACHINE_GRANTS) != 0
     {
         let (profile, next) = block_at(admitted, at, PROFILE_NAME_MAX).ok_or(invalid)?;
-        let end = next.checked_add(GRANTS_DIGEST_WORDS).ok_or(invalid)?;
-        let digest = admitted
-            .data_bytes()
-            .get(next.checked_mul(8).ok_or(invalid)?..end.checked_mul(8).ok_or(invalid)?)
-            .and_then(|bytes| <&[u8; 8 * GRANTS_DIGEST_WORDS]>::try_from(bytes).ok())
-            .ok_or(invalid)?;
-        request.grants = Some(ImageGrants { profile, digest });
-        at = end;
+        at = next;
+        // Each digest present, the image grants' first, in the words after
+        // the block.
+        let mut digest = |flag: u64| -> Result<Option<&'a [u8; 8 * GRANTS_DIGEST_WORDS]>, u64> {
+            if flags & flag == 0
+            {
+                return Ok(None);
+            }
+            let end = at.checked_add(GRANTS_DIGEST_WORDS).ok_or(invalid)?;
+            let bytes = admitted
+                .data_bytes()
+                .get(at.checked_mul(8).ok_or(invalid)?..end.checked_mul(8).ok_or(invalid)?)
+                .and_then(|bytes| <&[u8; 8 * GRANTS_DIGEST_WORDS]>::try_from(bytes).ok())
+                .ok_or(invalid)?;
+            at = end;
+            Ok(Some(bytes))
+        };
+        let image = digest(VIEW_GRANTS)?;
+        let ceiling = digest(VIEW_MACHINE_GRANTS)?;
+        request.grants = Some(Grants {
+            profile,
+            image,
+            ceiling,
+        });
     }
     if at != admitted.words().len()
     {
@@ -1125,6 +1178,10 @@ pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest
 /// The message of `request`, as sessiond sends it: [`decode_init`] reads it
 /// back as `request`.
 #[must_use]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the request's words at their longest (512 B) and the builder's moves, which hold               several copies of the message (568 B each) at once; on the sessiond thread that               starts a session's view service, or a host test's"
+)]
 pub fn init_message(request: &InitRequest<'_>) -> IpcMessage
 {
     let mut words = [0u64; INIT_MAX_WORDS];
@@ -1146,13 +1203,17 @@ pub fn init_message(request: &InitRequest<'_>) -> IpcMessage
     if let Some(grants) = request.grants
     {
         // The name is 1 to PROFILE_NAME_MAX bytes (`InitRequest::new`) and the
-        // words hold its block and the digest after the sets' at their longest.
+        // words hold its block and both digests after the sets' at their
+        // longest.
         at =
             crate::procmgr_labels::put_name_block(&mut words, at, grants.profile, PROFILE_NAME_MAX)
                 .unwrap_or(at);
-        if crate::procmgr_labels::put_digest(&mut words, at, grants.digest).is_some()
+        for digest in [grants.image, grants.ceiling].into_iter().flatten()
         {
-            at = at.saturating_add(GRANTS_DIGEST_WORDS);
+            if crate::procmgr_labels::put_digest(&mut words, at, digest).is_some()
+            {
+                at = at.saturating_add(GRANTS_DIGEST_WORDS);
+            }
         }
     }
     let mut msg = IpcMessage::builder(INIT)
@@ -2321,23 +2382,33 @@ mod proofs
         );
     }
 
-    /// Any `INIT` of up to twelve words on sessiond's badge that sets
-    /// [`super::VIEW_GRANTS`] and names no set, with any other flags and
-    /// caps, is read in place or refused with `INVALID_ARGUMENT`
-    /// (`property::viewd_requests_hold_on`): twelve words reach the
-    /// profile's name block of up to one word and the digest's eight words,
-    /// a block or a digest past the words, and a word after the digest,
-    /// which the eight-word harness above cannot. The longest loop is the
-    /// harness's fill of the 12 words, so an unwind bound of 13 covers it.
+    /// Any `INIT` of up to thirteen words on sessiond's badge that sets
+    /// [`super::VIEW_GRANTS`] or [`super::VIEW_MACHINE_GRANTS`] and names no
+    /// set, with any other flags and caps, is read in place or refused with
+    /// `INVALID_ARGUMENT` (`property::viewd_requests_hold_on`): thirteen
+    /// words reach the machine-set mark, the profile's name block of up to
+    /// one word and either digest's eight words, a block or a digest past the
+    /// words, and a word after the digest, which the eight-word harness above
+    /// cannot. The second digest of a request that sets both flags lies past
+    /// the words, which reaches its refusal; its read is the first's, at the
+    /// next word. The longest loop is the harness's fill of the 13 words, so
+    /// an unwind bound of 14 covers it.
     #[kani::proof]
-    #[kani::unwind(13)]
+    #[kani::unwind(14)]
     fn every_grants_init_is_read_in_place()
     {
-        let mut words: [u64; 12] = kani::any();
-        words[0] |= super::VIEW_GRANTS;
+        let mut words: [u64; 13] = kani::any();
+        words[0] |= if kani::any()
+        {
+            super::VIEW_GRANTS
+        }
+        else
+        {
+            super::VIEW_MACHINE_GRANTS
+        };
         words[1] = 0;
         let len: usize = kani::any();
-        kani::assume((2..=12).contains(&len));
+        kani::assume((2..=13).contains(&len));
         let caps: [u64; crate::MSG_CAP_SLOTS_MAX] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= crate::MSG_CAP_SLOTS_MAX);
@@ -2650,10 +2721,22 @@ mod tests
             mark: 7,
         };
         let digest: [u8; 8 * GRANTS_DIGEST_WORDS] = core::array::from_fn(|i| i as u8);
-        let grants = ImageGrants {
+        let ceiling: [u8; 8 * GRANTS_DIGEST_WORDS] = core::array::from_fn(|i| !(i as u8));
+        let grants = Grants {
             profile: &[b'p'; PROFILE_NAME_MAX],
-            digest: &digest,
+            image: Some(&digest),
+            ceiling: None,
         };
+        let machine_grants = Grants {
+            image: None,
+            ceiling: Some(&ceiling),
+            ..grants
+        };
+        let both = Grants {
+            ceiling: Some(&ceiling),
+            ..grants
+        };
+        let long_sets: [&[u8]; SETS_MAX] = [&[b'/'; SET_PATH_MAX]; SETS_MAX];
         for (flags, owner, machine, grants) in [
             (VIEW_SYSTEM | VIEW_PROGRAMS, None, None, None),
             (VIEW_SYSTEM | VIEW_PROGRAMS, Some(41), None, None),
@@ -2678,6 +2761,18 @@ mod tests
                 Some(machine),
                 Some(grants),
             ),
+            (
+                VIEW_MACHINE_GRANTS | VIEW_MACHINE_SET,
+                None,
+                Some(machine),
+                Some(machine_grants),
+            ),
+            (
+                VIEW_GRANTS | VIEW_MACHINE_GRANTS | VIEW_MACHINE_SET,
+                Some(41),
+                Some(machine),
+                Some(both),
+            ),
         ]
         {
             let request = InitRequest::new(flags, &sets, CHARGES, owner, machine, grants).unwrap();
@@ -2691,6 +2786,24 @@ mod tests
             });
             assert_eq!(read, Some(Ok(true)));
         }
+        // Every block at its longest fills the message's words exactly.
+        let flags = VIEW_GRANTS | VIEW_MACHINE_GRANTS | VIEW_MACHINE_SET;
+        let request = InitRequest::new(
+            flags,
+            &long_sets,
+            CHARGES,
+            Some(41),
+            Some(machine),
+            Some(both),
+        )
+        .unwrap();
+        let built = init_message(&request);
+        assert_eq!(built.word_count(), INIT_MAX_WORDS);
+        assert_eq!(INIT_MAX_WORDS, crate::MSG_DATA_WORDS_MAX);
+        let read = decode(&built, SESSIOND_BADGE, |read| {
+            read == request && read.sets().eq(long_sets.iter().copied())
+        });
+        assert_eq!(read, Some(Ok(true)));
     }
 
     /// `msg`'s `NAMED_CAPS` decode on sessiond's badge, when the gate admits
@@ -2769,15 +2882,14 @@ mod tests
 
     // Defect caught: an INIT with an unknown flag, too many sets, a block
     // past its words, a padding byte that is not zero, a word after the last
-    // block, a charge handle missing, an owner root beside in-memory owner
-    // storage, or grants without their profile name or whole digest taken as
-    // a view.
+    // block, a charge handle missing, or an owner root beside in-memory owner
+    // storage taken as a view.
     #[test]
     fn an_ill_formed_init_is_refused()
     {
         let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
         let decode = |msg: &IpcMessage| decode(msg, SESSIOND_BADGE, |_| ());
-        assert_eq!(decode(&init_with(&[1 << 5, 0], &CHARGES)), invalid);
+        assert_eq!(decode(&init_with(&[1 << 6, 0], &CHARGES)), invalid);
         assert_eq!(
             decode(&init_with(&[0, SETS_MAX as u64 + 1], &CHARGES)),
             invalid
@@ -2805,7 +2917,7 @@ mod tests
         assert!(
             InitRequest::new(VIEW_OWNER_IN_MEMORY, &[], CHARGES, Some(41), None, None).is_none()
         );
-        assert!(InitRequest::new(1 << 5, &[], CHARGES, None, None, None).is_none());
+        assert!(InitRequest::new(1 << 6, &[], CHARGES, None, None, None).is_none());
         let machine = Some(MachineSet {
             handle: 43,
             mark: 7,
@@ -2846,15 +2958,82 @@ mod tests
             )
             .is_none()
         );
-        // The grants' name block follows the sets', its digest the block.
+    }
+
+    // Defect caught: an INIT whose grants come without their profile name or
+    // a whole digest, name neither digest, or name the ceiling without the
+    // machine set, taken as a view.
+    #[test]
+    fn an_ill_formed_grants_init_is_refused()
+    {
+        let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
+        let decode = |msg: &IpcMessage| decode(msg, SESSIOND_BADGE, |_| ());
+        let machine = Some(MachineSet {
+            handle: 43,
+            mark: 7,
+        });
+        // The grants' name block follows the sets', its digests the block.
         let digest = [7u8; 8 * GRANTS_DIGEST_WORDS];
         let grants = |profile| {
-            Some(ImageGrants {
+            Some(Grants {
                 profile,
-                digest: &digest,
+                image: Some(&digest),
+                ceiling: None,
+            })
+        };
+        let ceiling = |image| {
+            Some(Grants {
+                profile: b"p",
+                image,
+                ceiling: Some(&digest),
             })
         };
         assert!(InitRequest::new(VIEW_GRANTS, &[], CHARGES, None, None, None).is_none());
+        let neither = Some(Grants {
+            profile: b"p",
+            image: None,
+            ceiling: None,
+        });
+        assert!(InitRequest::new(0, &[], CHARGES, None, None, neither).is_none());
+        assert!(InitRequest::new(VIEW_GRANTS, &[], CHARGES, None, None, ceiling(None)).is_none());
+        // The ceiling only beside the machine set, and named by its own flag.
+        let set_and = |flags| flags | VIEW_MACHINE_SET;
+        assert!(
+            InitRequest::new(VIEW_MACHINE_GRANTS, &[], CHARGES, None, None, ceiling(None))
+                .is_none()
+        );
+        assert!(InitRequest::new(set_and(0), &[], CHARGES, None, machine, ceiling(None)).is_none());
+        assert!(
+            InitRequest::new(
+                set_and(VIEW_MACHINE_GRANTS),
+                &[],
+                CHARGES,
+                None,
+                machine,
+                grants(b"p")
+            )
+            .is_none()
+        );
+        let request = InitRequest::new(
+            set_and(VIEW_MACHINE_GRANTS),
+            &[],
+            CHARGES,
+            None,
+            machine,
+            ceiling(None),
+        )
+        .unwrap();
+        let built = init_message(&request);
+        assert_eq!(decode(&init_with(built.words(), &[5, 6, 43])), Some(Ok(())));
+        // Without the machine set's flag and handle, the same words are refused.
+        let mut unset = built.words().to_vec();
+        unset[0] = VIEW_MACHINE_GRANTS;
+        assert_eq!(decode(&init_with(&unset, &CHARGES)), invalid);
+        let words = built.words();
+        assert_eq!(
+            decode(&init_with(&words[..words.len() - 1], &[5, 6, 43])),
+            invalid
+        );
         assert!(InitRequest::new(0, &[], CHARGES, None, None, grants(b"p")).is_none());
         assert!(InitRequest::new(VIEW_GRANTS, &[], CHARGES, None, None, grants(b"")).is_none());
         let long = [b'p'; PROFILE_NAME_MAX + 1];

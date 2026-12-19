@@ -90,7 +90,7 @@ use viewd_compose::launch::{
 };
 use viewd_compose::named;
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
-use viewd_compose::rules::{self, AskText, Rule, Rules};
+use viewd_compose::rules::{AskText, Rule, Rules};
 
 use crate::tmpfs::pages::JobScratch;
 use crate::tree::Viewd;
@@ -1192,10 +1192,11 @@ fn composed<'a>(
 }
 
 /// The rules a launch of the child `identity` by `caller` applies: the
-/// child's own (`rules::rules_of`, its image grant's or the defaults),
-/// made stricter by the rules of the launcher view's creation path. Each of
-/// `asks`, the child's entry's, that its own rules withhold, beyond its
-/// grant, is logged: it is taken as not made.
+/// child's own (`rules::SessionRules::rules`, its grant's or the defaults),
+/// made stricter by the rules of the launcher view's creation path. Each ask
+/// of its machine grant beyond the grants ceiling's line for its root's scope
+/// is logged, as is each of `asks`, the child's entry's, that its own rules
+/// withhold, beyond its grant: it is taken as not made.
 fn launch_rules(
     viewd: &Viewd,
     caller: &Caller,
@@ -1203,18 +1204,24 @@ fn launch_rules(
     asks: &[Ask<'_>],
 ) -> Rules
 {
-    let own = rules::rules_of(
-        viewd.grants(),
-        &identity.pin,
-        &identity.identifier,
-        &identity.entry,
-    );
+    let session = viewd.rules();
+    let (identifier, entry) = (&identity.identifier, &identity.entry);
+    let own = session.rules(&identity.pin, identifier, entry);
+    for ask in session.beyond_ceiling(&identity.pin, identifier, entry)
+    {
+        std::os::seraph::log!(
+            warn: "{} {}: machine grant's ask {} beyond the ceiling, not granted",
+            String::from_utf8_lossy(identifier),
+            String::from_utf8_lossy(entry),
+            AskText(&ask)
+        );
+    }
     for ask in own.withheld(asks)
     {
         std::os::seraph::log!(
-            warn: "{} {}: ask {} beyond its image grant, withheld",
-            String::from_utf8_lossy(&identity.identifier),
-            String::from_utf8_lossy(&identity.entry),
+            warn: "{} {}: ask {} beyond its grant, withheld",
+            String::from_utf8_lossy(identifier),
+            String::from_utf8_lossy(entry),
             AskText(ask)
         );
     }

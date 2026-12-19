@@ -386,7 +386,8 @@ impl Sessiond
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
             .and_then(|()| scratch::charges(view.scratch, jobs))
             .and_then(|charges| {
-                let machine = machine.map(|opened| (opened, self.trust.mark()));
+                let machine =
+                    machine.map(|opened| (opened, self.trust.mark(), self.loaded.ceiling.as_ref()));
                 let seeds: Vec<_> = self
                     .named
                     .floor()
@@ -592,8 +593,10 @@ pub fn app_tree(root: u64, identifier: &str) -> Result<u64, u64>
 }
 
 /// The statement open for a session's tree and the machine-set mark, which an
-/// `INIT` carries as its machine set.
-type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64)>;
+/// `INIT` carries as its machine set, and the digest of image policy's grants
+/// ceiling when the statement's grants reach the session
+/// (`profiles::Loaded::ceiling`).
+type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64, Option<&'a [u8; 64]>)>;
 
 /// Send the view service, on a SEND of sessiond's kind on its request
 /// endpoint `request`, a copy of each of `seeds`, the floor's entries
@@ -602,7 +605,8 @@ type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64)>;
 /// and view flags of `record`, the charge-only handles `charges`, which the
 /// request moves, a copy of `owner_root` (0 for
 /// none), and of `machine`, a copy of the statement's handle and the mark
-/// (`viewd_labels::VIEW_MACHINE_SET`). A profile whose sessions keep no owner
+/// (`viewd_labels::VIEW_MACHINE_SET`), and with a ceiling the digest it is
+/// taken at (`viewd_labels::VIEW_MACHINE_GRANTS`). A profile whose sessions keep no owner
 /// storage has the view keep it in memory
 /// (`viewd_labels::VIEW_OWNER_IN_MEMORY`). The leader's root and the
 /// machine set's sequence the reply carries, or the reply's label (0 when the
@@ -762,12 +766,15 @@ fn init_on(
             syscall::cap_derive(root, syscall::RIGHTS_ALL).map_err(|_| failed("its owner root"))?,
         ),
     };
-    // A handle that cannot be copied leaves the view on the image's sets.
-    let machine = machine.and_then(|(opened, mark)| {
-        opened
-            .handle_copy()
-            .map(|handle| vl::MachineSet { handle, mark })
-    });
+    // A handle that cannot be copied leaves the view on the image's sets
+    // and grants.
+    let (machine, ceiling) = machine
+        .and_then(|(opened, mark, ceiling)| {
+            opened
+                .handle_copy()
+                .map(|handle| (vl::MachineSet { handle, mark }, ceiling))
+        })
+        .map_or((None, None), |(machine, ceiling)| (Some(machine), ceiling));
     let delete_given = || {
         let handle = machine.map(|machine| machine.handle);
         for cap in charges.into_iter().chain(owner).chain(handle)
@@ -787,16 +794,23 @@ fn init_on(
     {
         flags |= vl::VIEW_MACHINE_SET;
     }
-    // The view reads the profile's grants file and takes it only at the
-    // digest sessiond accepted under the directory's signed index.
-    let grants = record.grants.as_ref().map(|digest| vl::ImageGrants {
-        profile: record.name.as_bytes(),
-        digest,
-    });
-    if grants.is_some()
+    // The view reads the profile's image grants and takes them only at the
+    // digest sessiond accepted under the directory's signed index, and the
+    // statement's grants of the profile under the ceiling, which it takes
+    // only at the digest sessiond accepted.
+    if record.grants.is_some()
     {
         flags |= vl::VIEW_GRANTS;
     }
+    if ceiling.is_some()
+    {
+        flags |= vl::VIEW_MACHINE_GRANTS;
+    }
+    let grants = (record.grants.is_some() || ceiling.is_some()).then_some(vl::Grants {
+        profile: record.name.as_bytes(),
+        image: record.grants.as_ref(),
+        ceiling,
+    });
     let Some(request) = vl::InitRequest::new(
         flags,
         sets.get(..count).unwrap_or_default(),

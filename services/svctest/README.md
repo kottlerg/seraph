@@ -294,8 +294,10 @@ services/svctest/
         │                      #   reader (`READ_STATEMENT`): a read refused as image policy
         │                      #   admitting none, the crashing reader, a wrong-role index, the
         │                      #   machine profiles taken and refused, a session of the owned
-        │                      #   profile in its registry owner's directory, an older statement
-        │                      #   refused below the floor, a second read applying nothing
+        │                      #   profile in its registry owner's directory, its machine
+        │                      #   grants taken and a line beyond the ceiling logged, an
+        │                      #   older statement refused below the floor, a second read
+        │                      #   applying nothing
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
         ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed started

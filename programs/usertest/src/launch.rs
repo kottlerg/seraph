@@ -1293,7 +1293,7 @@ fn beyond_grant(resolver: u64) -> Result<(), String>
         run(handle)?;
         logged(
             resolver,
-            &format!("{BEYOND_APP} beyond: ask home beyond its image grant, withheld"),
+            &format!("{BEYOND_APP} beyond: ask home beyond its grant, withheld"),
         )
     })();
     let _ = syscall::cap_delete(job);

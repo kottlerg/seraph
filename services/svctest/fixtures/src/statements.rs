@@ -32,7 +32,11 @@
 //! statement records for it, [`OWNED_OWNER`]; [`DAMAGED_PROFILE`], which
 //! the registry's damaged record refuses; [`CEILING_PROFILE`], which sets a
 //! key image policy's `machine-config.profile-fields` does not name; and
-//! [`IMAGE_NAMED_PROFILE`], an image profile's name.
+//! [`IMAGE_NAMED_PROFILE`], an image profile's name. And it sets the
+//! section `grants`: the machine grants of [`OWNED_PROFILE`], a file
+//! [`GRANTS_DIR`]`/<name>.grants` ([`OWNED_GRANTS`]), which the view
+//! service of a session of that profile takes under the grants ceiling the
+//! build writes beside image policy ([`GRANTS_CEILING`]).
 
 /// The test statement's directory, the machine's provisioning statement's.
 pub const CONFIG_DIR: &str = "/data/machine/config";
@@ -131,6 +135,33 @@ pub const CEILING_PROFILE: &str = "machine-ceiling";
 /// The test statement's machine profile named as one of the services layer's
 /// image profiles: sessiond refuses it.
 pub const IMAGE_NAMED_PROFILE: &str = "operator";
+
+/// The directory of the test statement's machine grants, in its index
+/// (`sessiond_config::STATEMENT_GRANTS_DIR`).
+pub const GRANTS_DIR: &str = "grants";
+
+/// The machine grants of [`OWNED_PROFILE`]: a line for the leader fixture's
+/// app, which [`GRANTS_CEILING`] bounds in the system scope, and a line for
+/// [`MACHINE_APP`]'s entry [`MACHINE_ENTRY`], which it bounds in neither
+/// scope, so the view service logs it as giving no ask
+/// ([`UNBOUNDED_GRANT`]).
+pub const OWNED_GRANTS: &str = "grant = test.seraph.leader leader files
+grant = test.seraph.machine machine files
+";
+
+/// The identifier and entry of the line of [`OWNED_GRANTS`] that
+/// [`GRANTS_CEILING`] bounds in neither scope, as the view service's log
+/// names them.
+pub const UNBOUNDED_GRANT: &str = "test.seraph.machine machine";
+
+/// Image policy's grants ceiling (`sessiond_config::MACHINE_GRANTS_PATH`),
+/// which the build writes beside the lines that admit the test statement: a
+/// `grant` line bounding the leader fixture's app in the system scope and a
+/// `machine-grant` line bounding [`MACHINE_APP`]'s hidden entry
+/// [`MACHINE_LEADER_ENTRY`] in the machine scope.
+pub const GRANTS_CEILING: &str = "grant = test.seraph.leader leader files
+machine-grant = test.seraph.machine leader pty
+";
 
 /// The keys image policy's `machine-config.profile-fields` admits, in its
 /// order.

@@ -465,43 +465,91 @@ mod proofs
         property::ask_step_holds(None, "devmgr.audio");
     }
 
-    /// Every line form with each outcome, in a grants file and in the
-    /// ceiling: taken with one ask and with two; refused for another key, an
+    /// Every line form of a grants file with each outcome: taken with one ask
+    /// and with two; refused for another key, `machine-grant` among them, an
     /// empty value, a missing entry, no ask, an identifier and an entry out
-    /// of their forms, an ask out of the vocabulary, and asks out of order;
-    /// `machine-grant` taken in the ceiling alone, and refused there for an
-    /// ask out of the vocabulary. The bound covers the longest value, 17
-    /// bytes, and the longest key, 13.
+    /// of their forms, an ask out of the vocabulary, and asks out of order.
+    /// The bound covers the longest value, 17 bytes, and the longest key, 13.
     #[kani::proof]
     #[kani::unwind(19)]
     fn grant_line_holds_on_every_line_form()
     {
-        for kind in [Kind::Grants, Kind::Ceiling]
-        {
-            property::grant_line_holds(kind, "grant", "a.b c files");
-            property::grant_line_holds(kind, "grant", "a.b c files home");
-            property::grant_line_holds(kind, "grants", "a.b c files");
-            property::grant_line_holds(kind, "grant", "");
-            property::grant_line_holds(kind, "grant", "a.b");
-            property::grant_line_holds(kind, "grant", "a.b c");
-            property::grant_line_holds(kind, "grant", "a c files");
-            property::grant_line_holds(kind, "grant", "a.b C files");
-            property::grant_line_holds(kind, "grant", "a.b c nothing");
-            property::grant_line_holds(kind, "grant", "a.b c home files");
-            property::grant_line_holds(kind, "machine-grant", "a.b c files");
-        }
-        property::grant_line_holds(Kind::Ceiling, "machine-grant", "a.b c nothing");
+        let line = |key, value| property::grant_line_holds(Kind::Grants, key, value);
+        line("grant", "a.b c files");
+        line("grant", "a.b c files home");
+        line("grants", "a.b c files");
+        line("machine-grant", "a.b c files");
+        line("grant", "");
+        line("grant", "a.b");
+        line("grant", "a.b c");
+        line("grant", "a c files");
+        line("grant", "a.b C files");
+        line("grant", "a.b c nothing");
+        line("grant", "a.b c home files");
     }
 
-    /// One line of a grants file or the ceiling from any state, the last
-    /// line's identifier, entry and scope `a.b c` of the system scope or the
-    /// machine scope, `a.b d` of the system scope, or none: a line above,
-    /// below and equal to it in each of the identifier, the entry and the
-    /// scope, and a line refused. The bound is
+    /// Every line form of the ceiling with each outcome: `grant` taken, and
+    /// another key refused; `machine-grant` taken with one ask and with two,
+    /// and refused for an empty value, a missing entry, no ask, an identifier
+    /// and an entry out of their forms, an ask out of the vocabulary, and
+    /// asks out of order. The bound is
+    /// [`grant_line_holds_on_every_line_form`]'s.
+    #[kani::proof]
+    #[kani::unwind(19)]
+    fn ceiling_line_holds_on_every_line_form()
+    {
+        let line = |key, value| property::grant_line_holds(Kind::Ceiling, key, value);
+        line("grant", "a.b c files");
+        line("grants", "a.b c files");
+        line("machine-grant", "a.b c files");
+        line("machine-grant", "a.b c files home");
+        line("machine-grant", "");
+        line("machine-grant", "a.b");
+        line("machine-grant", "a.b c");
+        line("machine-grant", "a c files");
+        line("machine-grant", "a.b C files");
+        line("machine-grant", "a.b c nothing");
+        line("machine-grant", "a.b c home files");
+    }
+
+    /// One line of a grants file from any state, the last line's identifier
+    /// and entry `a.b c`, `a.b d` or none, all of the system scope, the one
+    /// a grants file's lines take: a line above, below and equal to it in
+    /// each of the identifier and the entry, a `machine-grant` line, and a
+    /// line refused. The bound is
     /// [`grant_line_holds_on_every_line_form`]'s.
     #[kani::proof]
     #[kani::unwind(19)]
     fn grants_step_holds_from_any_state()
+    {
+        let seen = Seen {
+            last: match kani::any::<u8>()
+            {
+                0 => Some(("a.b", "c", Scope::System)),
+                1 => Some(("a.b", "d", Scope::System)),
+                _ => None,
+            },
+        };
+        let line = kani::any();
+        let step = |key, value| {
+            property::grants_step_holds(Kind::Grants, &seen, Entry { line, key, value });
+        };
+        step("grant", "a.b c files");
+        step("machine-grant", "a.b c files");
+        step("grant", "a.b d files");
+        step("grant", "a.c a files");
+        step("grant", "a.a z files");
+        step("grant", "a.b c");
+    }
+
+    /// One line of the ceiling from any state, the last line's identifier,
+    /// entry and scope `a.b c` of the system scope or the machine scope,
+    /// `a.b d` of the system scope, or none: a line above, below and equal
+    /// to it in each of the identifier, the entry and the scope, and a line
+    /// refused. The bound is [`grant_line_holds_on_every_line_form`]'s.
+    #[kani::proof]
+    #[kani::unwind(19)]
+    fn ceiling_step_holds_from_any_state()
     {
         let seen = Seen {
             last: match kani::any::<u8>()
@@ -512,17 +560,9 @@ mod proofs
                 _ => None,
             },
         };
-        let kind = if kani::any()
-        {
-            Kind::Ceiling
-        }
-        else
-        {
-            Kind::Grants
-        };
         let line = kani::any();
         let step = |key, value| {
-            property::grants_step_holds(kind, &seen, Entry { line, key, value });
+            property::grants_step_holds(Kind::Ceiling, &seen, Entry { line, key, value });
         };
         step("grant", "a.b c files");
         step("machine-grant", "a.b c files");

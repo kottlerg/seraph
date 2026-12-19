@@ -623,6 +623,16 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "sessiond-config",
+        "grants::proofs::ceiling_line_holds_on_every_line_form",
+        94,
+    ),
+    (
+        "sessiond-config",
+        "grants::proofs::ceiling_step_holds_from_any_state",
+        104,
+    ),
+    (
+        "sessiond-config",
         "policy::proofs::policy_line_holds_on_the_ceiling_lists",
         83,
     ),

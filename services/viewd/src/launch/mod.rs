@@ -90,7 +90,7 @@ use viewd_compose::launch::{
 };
 use viewd_compose::named;
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
-use viewd_compose::rules::{self, AskText, Rule, Rules};
+use viewd_compose::rules::{AskText, Rule, Rules};
 
 use crate::tmpfs::pages::JobScratch;
 use crate::tree::Viewd;

@@ -797,7 +797,7 @@ fn init_on(
     {
         flags |= vl::VIEW_MACHINE_GRANTS;
     }
-    let grants = (record.grants.is_some() || ceiling.is_some()).then(|| vl::Grants {
+    let grants = (record.grants.is_some() || ceiling.is_some()).then_some(vl::Grants {
         profile: record.name.as_bytes(),
         image: record.grants.as_ref(),
         ceiling,

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use ipc::badge::Rights;
 use ipc::gate::Admitted;
-use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
+use ipc::procmgr_labels::{LogSource, OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
 use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
@@ -799,7 +799,12 @@ impl Sessiond
         let bootstrap = self.leader_bootstrap(&record.leader, key);
         // Each create of the leader starts a job of its own, which the
         // job-root capability lists and destroys (§ Stop Sources).
-        let marked = calls::mark_job_root(self.session_creator, handle, record.opt_out());
+        let marked = calls::mark_job_root(
+            self.session_creator,
+            handle,
+            record.opt_out(),
+            LogSource::System,
+        );
         let jobs = *marked.as_ref().unwrap_or(&0);
         let made = Session {
             handle,

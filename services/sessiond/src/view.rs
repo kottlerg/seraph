@@ -45,6 +45,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::gate::gate;
+use ipc::procmgr_labels::LogSource;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels as vl};
 use sessiond_config::launch::LeaderCreate;
@@ -381,6 +382,7 @@ impl Sessiond
             .and_then(|copy| {
                 calls::configure_creator(handle, copy, process_abi::CREATOR_ROUNDS_NAMED)
             })
+            .and_then(|()| calls::state_log_source(self.session_creator, handle, LogSource::System))
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
             .and_then(|()| scratch::charges(view.scratch, jobs))
             .and_then(|charges| {

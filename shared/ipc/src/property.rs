@@ -5275,32 +5275,44 @@ pub(crate) fn install_round_read_holds(req: &IpcMessage)
 }
 
 /// [`TreeRound::decode`] takes a request exactly when it carries one data
-/// word, `TREE_JOB_ROOT`, `TREE_COMMIT` or `TREE_NO_OPT_OUT`, and one cap, the handle naming
-/// the process; what it reads, built again by `tree_round` over that cap,
-/// carries the request's word and cap, and is read back the same.
+/// word, `TREE_JOB_ROOT`, `TREE_COMMIT` or `TREE_NO_OPT_OUT`, and one cap,
+/// the handle naming the process; or the two words `TREE_LOG_SOURCE` and
+/// `LOG_SOURCE_SYSTEM` and that one cap; or `TREE_LOG_SOURCE` and
+/// `LOG_SOURCE_SESSION` or `LOG_SOURCE_SERVICE` and two caps, the handle and
+/// the session's endpoint. What it reads, built again by `tree_round` over
+/// the handle, carries the request's words and caps, and is read back the
+/// same.
 ///
 /// [`TreeRound::decode`]: crate::procmgr_labels::TreeRound::decode
 pub(crate) fn tree_round_holds(req: &IpcMessage)
 {
     use crate::procmgr_labels::{
-        TREE_COMMIT, TREE_JOB_ROOT, TREE_NO_OPT_OUT, TreeRound, tree_round,
+        LOG_SOURCE_SERVICE, LOG_SOURCE_SESSION, LOG_SOURCE_SYSTEM, TREE_COMMIT, TREE_JOB_ROOT,
+        TREE_LOG_SOURCE, TREE_NO_OPT_OUT, TreeRound, tree_round,
     };
-    let expected = req.caps().len() == 1
-        && matches!(
-            req.words(),
+    let expected = matches!(
+        (req.words(), req.caps().len()),
+        (
             &[TREE_JOB_ROOT | TREE_COMMIT | TREE_NO_OPT_OUT]
-        );
+                | &[TREE_LOG_SOURCE, LOG_SOURCE_SYSTEM],
+            1
+        ) | (
+            &[TREE_LOG_SOURCE, LOG_SOURCE_SESSION | LOG_SOURCE_SERVICE],
+            2
+        )
+    );
     let decoded = TreeRound::decode(req);
     assert_eq!(
         decoded.is_some(),
         expected,
         "a CONFIGURE_TREE round was judged otherwise"
     );
-    if let (Some(round), &[handle], &[word]) = (decoded, req.caps(), req.words())
+    if let (Some(round), Some(&handle)) = (decoded, req.caps().first())
     {
         let again = tree_round(handle, round);
         assert!(
-            matches!((again.words(), again.caps()), (&[w], &[c]) if w == word && c == handle)
+            again.words() == req.words()
+                && again.caps() == req.caps()
                 && TreeRound::decode(&again) == Some(round),
             "a CONFIGURE_TREE round was not read back as it was built"
         );
@@ -7099,7 +7111,7 @@ mod tests
     fn the_seeds_reach_the_job_rows_and_decoders()
     {
         use crate::procmgr_labels::{
-            HANDLE_TABLE, HandleOp, OBSERVE_CAUSE_JOB_ENDED, ObserverEvent, TreeRound,
+            HANDLE_TABLE, HandleOp, LogSource, OBSERVE_CAUSE_JOB_ENDED, ObserverEvent, TreeRound,
             list_jobs_after, unpack_job_entry,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
@@ -7129,6 +7141,29 @@ mod tests
         {
             assert!(seeds.iter().any(|m| TreeRound::decode(m) == Some(round)));
         }
+        assert!(
+            seeds
+                .iter()
+                .any(|m| { TreeRound::decode(m) == Some(TreeRound::LogSource(LogSource::System)) })
+        );
+        assert!(seeds.iter().any(|m| {
+            matches!(
+                TreeRound::decode(m),
+                Some(TreeRound::LogSource(LogSource::Session {
+                    service: false,
+                    ..
+                }))
+            )
+        }));
+        assert!(seeds.iter().any(|m| {
+            matches!(
+                TreeRound::decode(m),
+                Some(TreeRound::LogSource(LogSource::Session {
+                    service: true,
+                    ..
+                }))
+            )
+        }));
         assert!(
             seeds
                 .iter()

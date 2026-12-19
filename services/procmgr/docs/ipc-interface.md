@@ -162,7 +162,7 @@ request gate serves `CREATE_PROCESS` and `CREATE_FROM_FILE` on the kind against 
 (`procmgr_labels::HANDLE_TABLE`), each with no right, 1 to 64 data words and 1 to 4 caps,
 `MINT_VIEW_INSTALLER` against the same table, with `SESSION_RIGHT_VIEW_INSTALLER`, no data word and
 one cap (§ Label 49), `CONFIGURE_TREE` against it too, with `SESSION_RIGHT_CONFIGURE_TREE`, one
-data word and one cap (§ Label 51), `TRUST_EXTEND` against it too, with
+or two data words and one or two caps (§ Label 51), `TRUST_EXTEND` against it too, with
 `SESSION_RIGHT_TRUST_EXTEND`, one data word and two caps (§ Label 57), and `CREATE_FROM_APP` against
 the app table (`procmgr_labels::APP_TABLE`), with no right, as on the process's own badge
 (§ Label 39, step 1). It
@@ -177,7 +177,7 @@ on it may not ask for another session creator, since the process it names is not
 |---|---|---|
 | `SESSION_RIGHT_VIEW_INSTALLER` | 0 | `MINT_VIEW_INSTALLER` (§ Label 49): no data word, one cap |
 | `SESSION_RIGHT_HIDDEN_ENTRY` | 1 | `CREATE_FROM_APP` of an app's hidden entry (§ Label 39, step 6) |
-| `SESSION_RIGHT_CONFIGURE_TREE` | 2 | `CONFIGURE_TREE` (§ Label 51) of a process created on it: one data word, one cap |
+| `SESSION_RIGHT_CONFIGURE_TREE` | 2 | `CONFIGURE_TREE` (§ Label 51) of a process created on it: one or two data words, one or two caps |
 | `SESSION_RIGHT_TRUST_EXTEND` | 3 | `TRUST_EXTEND` (§ Label 57): building the anchor set of the process tree it creates and minting its tree creator: one data word, two caps |
 
 ### Verified-index handle
@@ -652,7 +652,7 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (704 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+entry (712 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
 and 24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
 for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
@@ -835,6 +835,7 @@ which changes nothing.
 | 5 | `ALREADY_STARTED` | Process was already started |
 | 6 | `THREAD_START_FAILED` | `thread_start` failed with an error other than `Interrupted`, which procmgr retries |
 | 7 | `INVALID_ARGUMENT` | The data words are not none or two numbers that each fit a `u32` (**Numbers** above) |
+| 35 | `LOG_SOURCE_UNSET` | The process was created on a session creator or a tree creator, and its `CONFIGURE_TREE` has not committed a log source (§ Label 51); nothing was started |
 | 30 | `VIEW_PENDING` | `CREATE_FROM_APP` made the process, and no view installer has committed its view (§ Label 50) |
 
 ### Label 3: `RELEASE_HOLD`
@@ -2756,22 +2757,41 @@ view service, the one installer of a boot, makes none of them.
 
 Configure the tree attributes of a process created on a session creator, before it starts, in
 rounds: each round stages one attribute, and a `TREE_COMMIT` round applies what the rounds staged
-(docs/process-lifecycle.md § Tree Attributes). Two attributes are configured so: the job-root mark,
-under which a process is a job root, each create of which starts a job (§ Jobs); and the
+(docs/process-lifecycle.md § Tree Attributes). Three attributes are configured so: the job-root
+mark, under which a process is a job root, each create of which starts a job (§ Jobs); the
 no-opt-out mark, which every process later created below the marked one inherits at its insert,
 under which procmgr refuses the process `DECLARE_NO_DEBUG` (§ Label 21) and `DECLARE_NO_CORE`
 (§ Label 26) `UNAUTHORIZED`, and refuses a create from it that restores a checkpoint carrying
-either declaration.
+either declaration; and the log source, the endpoint the process's `log_send_cap` and those of
+the processes created below it name.
+
+A process created on a session creator or a tree creator gets no `log_send_cap` at its create:
+procmgr refuses its start (§ Label 2) `LOG_SOURCE_UNSET` until a commit has applied a log source,
+and installs its `log_send_cap` at the start, minted from that source over the process's badge,
+as it installs the system root (`ProcessInfo` is patched before the thread runs). The source is
+`LOG_SOURCE_SYSTEM` (0), the master log endpoint every process outside a session logs to, or a
+session's log endpoint, `LOG_SOURCE_SESSION` (1) for a client badge or `LOG_SOURCE_SERVICE` (2)
+for a badge of logd's session-service kind, so logd shows the process as a service of the session
+([services/logd/docs/ipc-interface.md](../../logd/docs/ipc-interface.md) § Session endpoints).
+procmgr keeps the session endpoint's SEND in the process's entry, one capability slot, deleted at
+its teardown; a process it creates takes a copy of its creator's source at the create and its
+`log_send_cap` a client badge minted from it, so the whole tree below a session's leader logs to
+the session's endpoint, and the revoke of the SEND's parent, which the endpoint's maker holds, ends
+every one of them.
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::CONFIGURE_TREE` (51) |
 | caller's cap | A session creator carrying `SESSION_RIGHT_CONFIGURE_TREE` (§ Session creator) |
 | cap[0] | A handle naming the process: a process, launcher or job-control handle, with any rights |
-| `data[0]` | The round: `TREE_JOB_ROOT` (1) stages the job-root mark, `TREE_NO_OPT_OUT` (3) the no-opt-out mark, `TREE_COMMIT` (2) applies what is staged |
+| cap[1] | With `TREE_LOG_SOURCE` and a session source: an un-badged SEND on the session's log endpoint, which procmgr keeps |
+| `data[0]` | The round: `TREE_JOB_ROOT` (1) stages the job-root mark, `TREE_NO_OPT_OUT` (3) the no-opt-out mark, `TREE_LOG_SOURCE` (4) the log source, `TREE_COMMIT` (2) applies what is staged |
+| `data[1]` | With `TREE_LOG_SOURCE`: the source, `LOG_SOURCE_SYSTEM` (0) with no cap[1], or `LOG_SOURCE_SESSION` (1) or `LOG_SOURCE_SERVICE` (2) with cap[1] |
 
-The request gate admits it on a session creator with the right, one data word and one cap, and
-`procmgr_labels::TreeRound::decode` reads the round. procmgr deletes cap[0] whatever the outcome.
+The request gate admits it on a session creator with the right, one or two data words and one or
+two caps, and `procmgr_labels::TreeRound::decode` reads the round: one word and one cap, or, for
+`TREE_LOG_SOURCE`, two words with one cap for the system's source and two for a session's.
+procmgr deletes cap[0] whatever the outcome, and cap[1] on a refusal.
 The holder configures only a process its own session creator created: the process's parent is the
 holder, the process badge the creator's identity names, and the create was made on the creator. A
 start ends the configuration: what the rounds staged without a commit is dropped, and no round
@@ -2792,12 +2812,14 @@ staged, carries no cap.
 | 13 | `UNAUTHORIZED` | The holder's session creator did not create the process |
 | 5 | `ALREADY_STARTED` | The process has started |
 | 31 | `COMMITTED` | The configuration is committed |
-| 7 | `INVALID_ARGUMENT` | A `TREE_JOB_ROOT` or `TREE_NO_OPT_OUT` round with its mark staged already |
+| 7 | `INVALID_ARGUMENT` | A `TREE_JOB_ROOT`, `TREE_NO_OPT_OUT` or `TREE_LOG_SOURCE` round with its attribute staged already |
 | 2 | `OUT_OF_MEMORY` | The commit's mint of the job root failed |
 
 sessiond marks each session's leader a job root after its create and keeps the job root in the
 session, and marks it no-opt-out when its profile sets `debug_opt_out = no`
-([services/sessiond/README.md](../../sessiond/README.md)); svctest's `sessiond_operator` phase
+([services/sessiond/README.md](../../sessiond/README.md)), and states the log source of each
+session's leader and view service, the session's log endpoint, and of its configuration reader,
+the system's; svctest's `sessiond_operator` phase
 shows a job of such a session refused both declarations. The refusals of a round on a started
 leader (`ALREADY_STARTED`), one after the commit (`COMMITTED`), the mark staged twice
 (`INVALID_ARGUMENT`) and a round on a process its creator did not create (`UNAUTHORIZED`) are host

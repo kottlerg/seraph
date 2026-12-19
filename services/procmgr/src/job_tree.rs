@@ -14,16 +14,19 @@ use crate::ProcmgrCtx;
 use crate::process::CapGuard;
 use ipc::badge::Badge;
 use ipc::procmgr_labels::{
-    JOB_CONTROL_HANDLE, JOB_ROOT, JOB_ROOT_RIGHTS, LAUNCHER_HANDLE, PROCESS_HANDLE, TreeRound,
+    JOB_CONTROL_HANDLE, JOB_ROOT, JOB_ROOT_RIGHTS, LAUNCHER_HANDLE, LogSource, PROCESS_HANDLE,
+    TreeRound,
 };
 use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 
 /// Serve `CONFIGURE_TREE`, admitted by `procmgr_labels::HANDLE_TABLE`: a
 /// session creator with `SESSION_RIGHT_CONFIGURE_TREE`, whose holder is
-/// `req.badge` (`process_table::request_badge`), one word and one cap.
-/// cap[0] names the process: a process, launcher or job-control handle on it,
-/// with any rights; it is deleted whatever the outcome. A commit that applies
+/// `req.badge` (`process_table::request_badge`), one or two words and one
+/// or two caps. cap[0] names the process: a process, launcher or job-control
+/// handle on it, with any rights; it is deleted whatever the outcome. cap[1],
+/// a `TREE_LOG_SOURCE` round's session endpoint, is the entry's log source
+/// once the round is staged, and deleted on every other outcome. A commit that applies
 /// the job-root mark replies the job root: a SEND of kind `JOB_ROOT` with
 /// every right of `JOB_ROOT_RIGHTS` whose identity is the process's badge,
 /// minted under the table lock before the commit, so a failed mint leaves the
@@ -37,8 +40,18 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 pub fn handle_configure_tree(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let handle = CapGuard::new(req.caps().first().copied().unwrap_or(0));
+    let endpoint = CapGuard::new(req.caps().get(1).copied().unwrap_or(0));
     let configured = configure(req, ctx, handle.cap());
     drop(handle);
+    if configured.is_ok()
+        && matches!(
+            TreeRound::decode(req),
+            Some(TreeRound::LogSource(LogSource::Session { .. }))
+        )
+    {
+        // The entry keeps the staged endpoint (`ProcessEntry::log_source`).
+        let _ = endpoint.disarm();
+    }
     match configured
     {
         Ok(Some(root)) => reply.set_or_delete_caps(

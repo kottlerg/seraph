@@ -171,6 +171,13 @@ pub struct ProcessEntry
     /// slot) or the entry is torn down (`teardown_entry` deletes the
     /// slot if still present).
     pub namespace_override: u64,
+    /// Slot in procmgr's `CSpace` of the un-badged SEND on a session's log
+    /// endpoint the process's `log_send_cap` is minted from, and each of its
+    /// children's: a copy of its creator's, made at its create, or for a
+    /// session root the endpoint its `TREE_LOG_SOURCE` round stated
+    /// ([`jobs::TreePlace::log_at_start`]); zero for the system's master log
+    /// endpoint, which procmgr holds once. Its teardown deletes it.
+    pub log_source: u64,
     /// Per-process cwd cap installed by `configure_namespace`. Zero means
     /// the child has no cwd cap (`ProcessInfo.current_dir_cap` stays zero;
     /// relative paths return `Unsupported` until installed). Same lifetime
@@ -2821,6 +2828,7 @@ mod tests
             memmgr_send_cap: 0,
             memmgr_badge: 0,
             namespace_override: 0,
+            log_source: 0,
             cwd_override: 0,
             band_max: 0,
             reserve: false,
@@ -4542,7 +4550,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 704);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 712);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

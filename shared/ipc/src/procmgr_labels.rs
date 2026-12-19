@@ -42,7 +42,9 @@ pub const CREATE_PROCESS: u64 = 1;
 /// numbers are the spawner's word: procmgr checks their form alone, keeps no
 /// copy, and grants nothing on them; a start without them leaves both zero.
 /// Replies `SUCCESS`; `INVALID_ARGUMENT` for one data word or a number past
-/// `u32::MAX`; and the codes of
+/// `u32::MAX`; `LOG_SOURCE_UNSET` for a process created on a session
+/// creator or a tree creator whose [`CONFIGURE_TREE`] has not committed a
+/// log source ([`TREE_LOG_SOURCE`]); and the codes of
 /// `services/procmgr/docs/ipc-interface.md` § Label 2: `START_PROCESS`.
 pub const START_PROCESS: u64 = 2;
 
@@ -3133,8 +3135,13 @@ pub fn install_step(child: u64, round: u64) -> crate::IpcMessage
 /// handle naming the process (any kind whose identity is a process badge,
 /// whatever its rights), `data[0]` the round ([`TreeRound`]):
 /// [`TREE_JOB_ROOT`] stages the job-root mark, [`TREE_NO_OPT_OUT`] the
-/// no-opt-out mark, [`TREE_COMMIT`] applies what the rounds staged. procmgr
-/// deletes the handle. A commit that applies the
+/// no-opt-out mark, [`TREE_LOG_SOURCE`] the process's log source,
+/// [`TREE_COMMIT`] applies what the rounds staged. procmgr deletes the
+/// handle, and a log source's endpoint on a refusal. A process created on a
+/// session creator or a tree creator gets no `log_send_cap` at its create:
+/// procmgr installs it at [`START_PROCESS`] from the log source the
+/// committed configuration states, and refuses the start
+/// (`LOG_SOURCE_UNSET`) before a commit that states one. A commit that applies the
 /// mark replies cap[0], the process's job root: a SEND of kind [`JOB_ROOT`]
 /// with every right of [`JOB_ROOT_RIGHTS`], whose identity is the process's
 /// badge; from then on each create of the process starts a job of its own.
@@ -3159,6 +3166,41 @@ pub const TREE_COMMIT: u64 = 2;
 /// [`CONFIGURE_TREE`] round: stage the no-opt-out mark, which the tree
 /// inherits: no process of it may declare itself undebuggable or core-less.
 pub const TREE_NO_OPT_OUT: u64 = 3;
+/// [`CONFIGURE_TREE`] round: stage the process's log source, `data[1]`
+/// [`LOG_SOURCE_SYSTEM`] with no further cap, or [`LOG_SOURCE_SESSION`] or
+/// [`LOG_SOURCE_SERVICE`] with `caps[1]` an un-badged SEND on the session's
+/// log endpoint, which procmgr keeps. At [`START_PROCESS`] procmgr mints the
+/// process's `log_send_cap` from it, over the process's badge, and each
+/// child the process creates gets its own from it (docs/process-lifecycle.md
+/// § Tree Attributes).
+pub const TREE_LOG_SOURCE: u64 = 4;
+
+/// [`TREE_LOG_SOURCE`] source: the system's master log endpoint, as every
+/// process outside a session logs to.
+pub const LOG_SOURCE_SYSTEM: u64 = 0;
+/// [`TREE_LOG_SOURCE`] source: the session's log endpoint, the process's
+/// `log_send_cap` a client badge over its process badge.
+pub const LOG_SOURCE_SESSION: u64 = 1;
+/// [`TREE_LOG_SOURCE`] source: the session's log endpoint, the process's
+/// `log_send_cap` a badge of logd's session-service kind
+/// (`crate::log_labels::SESSION_SERVICE`) over its process badge, so logd
+/// shows the process as a service of the session; its children's are client
+/// badges.
+pub const LOG_SOURCE_SERVICE: u64 = 2;
+
+/// A log source a [`TREE_LOG_SOURCE`] round states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogSource
+{
+    /// [`LOG_SOURCE_SYSTEM`].
+    System,
+    /// [`LOG_SOURCE_SESSION`] or, when `service` is set,
+    /// [`LOG_SOURCE_SERVICE`], on the un-badged SEND `endpoint`.
+    Session
+    {
+        endpoint: u64, service: bool
+    },
+}
 
 /// One [`CONFIGURE_TREE`] round, as [`TreeRound::decode`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3170,32 +3212,45 @@ pub enum TreeRound
     Commit,
     /// [`TREE_NO_OPT_OUT`].
     NoOptOut,
+    /// [`TREE_LOG_SOURCE`].
+    LogSource(LogSource),
 }
 
 impl TreeRound
 {
     /// The round `req` carries, or `None`, which procmgr refuses
-    /// `INVALID_ARGUMENT`: exactly one data word, [`TREE_JOB_ROOT`],
-    /// [`TREE_COMMIT`] or [`TREE_NO_OPT_OUT`], and exactly one cap, the handle
-    /// naming the process.
+    /// `INVALID_ARGUMENT`: one data word, [`TREE_JOB_ROOT`],
+    /// [`TREE_COMMIT`] or [`TREE_NO_OPT_OUT`], and one cap, the handle
+    /// naming the process; or two data words, [`TREE_LOG_SOURCE`] and
+    /// [`LOG_SOURCE_SYSTEM`] with that one cap, or [`LOG_SOURCE_SESSION`] or
+    /// [`LOG_SOURCE_SERVICE`] with the handle and the endpoint.
     #[must_use]
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
-        let (&[round], &[_]) = (req.words(), req.caps())
-        else
+        match (req.words(), req.caps())
         {
-            return None;
-        };
-        match round
-        {
-            TREE_JOB_ROOT => Some(Self::JobRoot),
-            TREE_COMMIT => Some(Self::Commit),
-            TREE_NO_OPT_OUT => Some(Self::NoOptOut),
+            (&[TREE_JOB_ROOT], &[_]) => Some(Self::JobRoot),
+            (&[TREE_COMMIT], &[_]) => Some(Self::Commit),
+            (&[TREE_NO_OPT_OUT], &[_]) => Some(Self::NoOptOut),
+            (&[TREE_LOG_SOURCE, LOG_SOURCE_SYSTEM], &[_]) =>
+            {
+                Some(Self::LogSource(LogSource::System))
+            }
+            (
+                &[
+                    TREE_LOG_SOURCE,
+                    source @ (LOG_SOURCE_SESSION | LOG_SOURCE_SERVICE),
+                ],
+                &[_, endpoint],
+            ) => Some(Self::LogSource(LogSource::Session {
+                endpoint,
+                service: source == LOG_SOURCE_SERVICE,
+            })),
             _ => None,
         }
     }
 
-    /// The round's word.
+    /// The round's word, `data[0]`.
     #[must_use]
     pub const fn word(self) -> u64
     {
@@ -3204,19 +3259,41 @@ impl TreeRound
             Self::JobRoot => TREE_JOB_ROOT,
             Self::Commit => TREE_COMMIT,
             Self::NoOptOut => TREE_NO_OPT_OUT,
+            Self::LogSource(_) => TREE_LOG_SOURCE,
         }
     }
 }
 
 /// The [`CONFIGURE_TREE`] request of `round` for the process the handle
-/// `process` names.
+/// `process` names: a [`TREE_LOG_SOURCE`] round carries its source in
+/// `data[1]` and a session's endpoint as `caps[1]`.
 #[must_use]
 pub fn tree_round(process: u64, round: TreeRound) -> crate::IpcMessage
 {
-    crate::IpcMessage::builder(CONFIGURE_TREE)
-        .cap(process)
-        .word(0, round.word())
-        .build()
+    let (words, caps): (&[u64], &[u64]) = match round
+    {
+        TreeRound::LogSource(LogSource::System) =>
+        {
+            (&[TREE_LOG_SOURCE, LOG_SOURCE_SYSTEM], &[process])
+        }
+        TreeRound::LogSource(LogSource::Session {
+            endpoint,
+            service: false,
+        }) => (&[TREE_LOG_SOURCE, LOG_SOURCE_SESSION], &[process, endpoint]),
+        TreeRound::LogSource(LogSource::Session {
+            endpoint,
+            service: true,
+        }) => (&[TREE_LOG_SOURCE, LOG_SOURCE_SERVICE], &[process, endpoint]),
+        TreeRound::JobRoot | TreeRound::Commit | TreeRound::NoOptOut =>
+        {
+            (&[round.word()], &[process])
+        }
+    };
+    let mut msg = crate::IpcMessage::builder(CONFIGURE_TREE)
+        .words(0, words)
+        .build();
+    msg.replace_caps(caps);
+    msg
 }
 
 /// List the jobs of a job root, one page per call: sent on a job root
@@ -4332,8 +4409,8 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 37] = {
             CONFIGURE_TREE,
             SESSION_CREATOR,
             Need::Every(SESSION_RIGHT_CONFIGURE_TREE),
-            Count::exactly(1),
-            Count::exactly(1),
+            Count::between(1, 2),
+            Count::between(1, 2),
         ),
         handle_row(
             HandleOp::ListJobs,
@@ -4904,17 +4981,17 @@ mod proofs
         property::install_round_read_holds(&property::any_message::<3>());
     }
 
-    /// Every request of up to 2 data words is read as a `CONFIGURE_TREE`
-    /// round exactly when it carries one round word and one cap, and read
-    /// back as it was built (`property::tree_round_holds`); 2 words reach a
-    /// request one word too long. The longest loop is the builder's walk of
-    /// the message's caps, up to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound
-    /// of 5 covers it.
+    /// Every request of up to 3 data words is read as a `CONFIGURE_TREE`
+    /// round exactly when it carries a mark or commit word and one cap, or a
+    /// log source's two words and its caps, and read back as it was built
+    /// (`property::tree_round_holds`); 3 words reach a request one word too
+    /// long. The longest loop is the builder's walk of the message's caps, up
+    /// to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound of 5 covers it.
     #[kani::proof]
     #[kani::unwind(5)]
     fn every_tree_round_is_decoded_exactly()
     {
-        property::tree_round_holds(&property::any_message::<2>());
+        property::tree_round_holds(&property::any_message::<3>());
     }
 
     /// Every request of up to 3 data words is read as a `LIST_JOBS` request

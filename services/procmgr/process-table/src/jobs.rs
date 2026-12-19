@@ -21,7 +21,7 @@
 use alloc::vec::Vec;
 
 use ipc::procmgr_errors;
-use ipc::procmgr_labels::TreeRound;
+use ipc::procmgr_labels::{LogSource, TreeRound};
 
 use crate::names::ProcessName;
 use crate::observers::{Observer, Observers};
@@ -198,8 +198,74 @@ pub struct TreeConfig
     job_root: bool,
     /// A `TREE_NO_OPT_OUT` round staged the no-opt-out mark.
     no_opt_out: bool,
+    /// The log source a `TREE_LOG_SOURCE` round staged; the endpoint of a
+    /// session's is the entry's `ProcessEntry::log_source`.
+    log: LogConfig,
     /// A `TREE_COMMIT` round applied the configuration; no round follows.
     committed: bool,
+}
+
+/// The log source a session root's configuration states
+/// (`procmgr_labels::TREE_LOG_SOURCE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogConfig
+{
+    /// No `TREE_LOG_SOURCE` round yet.
+    #[default]
+    Unset,
+    /// The system's master log endpoint.
+    System,
+    /// The session's log endpoint, the process a client of it.
+    Session,
+    /// The session's log endpoint, the process a service of the session.
+    Service,
+}
+
+/// The `log_send_cap` procmgr installs at a process's start
+/// ([`TreePlace::log_at_start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogStart
+{
+    /// None at the start: the create installed it, from its creator's
+    /// source.
+    AtCreate,
+    /// A client badge over the process's badge on the master log endpoint.
+    System,
+    /// A client badge over the process's badge on the session's endpoint,
+    /// `ProcessEntry::log_source`.
+    Session,
+    /// A session-service badge (`log_labels::SESSION_SERVICE`) over the
+    /// process's badge on the session's endpoint.
+    Service,
+}
+
+impl TreePlace
+{
+    /// What the start of the process installs as its `log_send_cap`: a
+    /// session root's from the log source its committed configuration
+    /// states, nothing for any other process, whose create installed it.
+    ///
+    /// # Errors
+    /// `LOG_SOURCE_UNSET` for a session root whose configuration is not
+    /// committed or states no log source: procmgr gives it none by default.
+    pub fn log_at_start(&self) -> Result<LogStart, u64>
+    {
+        if !self.session_root
+        {
+            return Ok(LogStart::AtCreate);
+        }
+        if !self.config.committed
+        {
+            return Err(procmgr_errors::LOG_SOURCE_UNSET);
+        }
+        match self.config.log
+        {
+            LogConfig::Unset => Err(procmgr_errors::LOG_SOURCE_UNSET),
+            LogConfig::System => Ok(LogStart::System),
+            LogConfig::Session => Ok(LogStart::Session),
+            LogConfig::Service => Ok(LogStart::Service),
+        }
+    }
 }
 
 impl ProcessTable
@@ -550,8 +616,11 @@ impl ProcessTable
     /// Serve one `CONFIGURE_TREE` round from the session creator held by
     /// `holder` for the process `target`. A commit that applies the
     /// job-root mark first calls `mint`, which mints the job root the reply
-    /// carries; its refusal is the round's, with nothing changed. Returns
-    /// whether the commit applied the mark (and `mint` made the cap).
+    /// carries; its refusal is the round's, with nothing changed. A
+    /// `TREE_LOG_SOURCE` round of a session's source keeps its endpoint as
+    /// the entry's `ProcessEntry::log_source`, which the entry's teardown
+    /// deletes; on a refusal the caller deletes it. Returns whether the commit
+    /// applied the mark (and `mint` made the cap).
     ///
     /// # Errors
     /// In the order checked: `INVALID_BADGE` when `target` names no live
@@ -602,6 +671,30 @@ impl ProcessTable
             TreeRound::NoOptOut =>
             {
                 entry.tree.config.no_opt_out = true;
+                Ok(false)
+            }
+            TreeRound::LogSource(_) if entry.tree.config.log != LogConfig::Unset =>
+            {
+                Err(procmgr_errors::INVALID_ARGUMENT)
+            }
+            TreeRound::LogSource(source) =>
+            {
+                entry.tree.config.log = match source
+                {
+                    LogSource::System => LogConfig::System,
+                    LogSource::Session { endpoint, service } =>
+                    {
+                        entry.log_source = endpoint;
+                        if service
+                        {
+                            LogConfig::Service
+                        }
+                        else
+                        {
+                            LogConfig::Session
+                        }
+                    }
+                };
                 Ok(false)
             }
             TreeRound::Commit =>
@@ -755,6 +848,67 @@ mod tests
         create(&mut table, 0x40, HOLDER, CreateOn::SessionCreator);
         assert_eq!(table.opt_out(0x40), Ok(()));
         assert_eq!(table.opt_out(0x99), Err(procmgr_errors::INVALID_BADGE));
+    }
+
+    // Defect caught: a session root started with no log source stated, so
+    // its lines take an origin its creator never chose; a source staged
+    // twice, or one staged after the commit; a session source's endpoint not
+    // kept for the start's mint and the children's; a process off a session
+    // creator refused its start, though its create installed its cap.
+    #[test]
+    fn a_session_root_starts_only_on_a_committed_log_source()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        create(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        let at_start = |t: &ProcessTable, b| t.find_by_badge(b).map(|e| e.tree.log_at_start());
+        let unset = Some(Err(procmgr_errors::LOG_SOURCE_UNSET));
+        assert_eq!(at_start(&table, LEADER), unset, "nothing stated");
+        let round = |t: &mut ProcessTable, b, r| t.configure_tree(HOLDER, b, r, || Ok(()));
+        let session = TreeRound::LogSource(LogSource::Session {
+            endpoint: 0x77,
+            service: false,
+        });
+        assert_eq!(round(&mut table, LEADER, session), Ok(false));
+        assert_eq!(at_start(&table, LEADER), unset, "staged, not committed");
+        assert_eq!(
+            round(&mut table, LEADER, TreeRound::LogSource(LogSource::System)),
+            Err(procmgr_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(round(&mut table, LEADER, TreeRound::Commit), Ok(false));
+        assert_eq!(at_start(&table, LEADER), Some(Ok(LogStart::Session)));
+        assert_eq!(
+            table.find_by_badge(LEADER).map(|e| e.log_source),
+            Some(0x77)
+        );
+        // The view service: a service of the session.
+        create(&mut table, 0x40, HOLDER, CreateOn::SessionCreator);
+        let service = TreeRound::LogSource(LogSource::Session {
+            endpoint: 0x78,
+            service: true,
+        });
+        assert_eq!(round(&mut table, 0x40, service), Ok(false));
+        assert_eq!(round(&mut table, 0x40, TreeRound::Commit), Ok(false));
+        assert_eq!(at_start(&table, 0x40), Some(Ok(LogStart::Service)));
+        // The configuration reader: the system's source, no endpoint kept.
+        create(&mut table, 0x50, HOLDER, CreateOn::SessionCreator);
+        let system = TreeRound::LogSource(LogSource::System);
+        assert_eq!(round(&mut table, 0x50, system), Ok(false));
+        assert_eq!(round(&mut table, 0x50, TreeRound::Commit), Ok(false));
+        assert_eq!(at_start(&table, 0x50), Some(Ok(LogStart::System)));
+        assert_eq!(table.find_by_badge(0x50).map(|e| e.log_source), Some(0));
+        assert_eq!(
+            round(&mut table, 0x50, system),
+            Err(procmgr_errors::COMMITTED)
+        );
+        // A commit that states no source leaves the process unstartable.
+        create(&mut table, 0x60, HOLDER, CreateOn::SessionCreator);
+        assert_eq!(round(&mut table, 0x60, TreeRound::Commit), Ok(false));
+        assert_eq!(at_start(&table, 0x60), unset);
+        // Off a session creator the create installed the cap.
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        assert_eq!(at_start(&table, 0x30), Some(Ok(LogStart::AtCreate)));
+        assert_eq!(at_start(&table, HOLDER), Some(Ok(LogStart::AtCreate)));
     }
 
     // Defect caught: a create whose creator ends before its insert taking its

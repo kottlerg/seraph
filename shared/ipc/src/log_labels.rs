@@ -195,6 +195,13 @@ pub const CLIENT_RIGHTS: Rights = LOG_QUERY_AUTHORITY
 /// per-session log endpoint through it is design intent; not yet implemented.
 pub const SESSION_MINTER: Kind = Kind::new::<1>();
 
+/// Kind of a service of a session on a session's log endpoint, kind 2 with no
+/// rights: the `log_send_cap` procmgr mints at the start of a process whose
+/// tree configuration states the session's endpoint as a service's
+/// (`crate::procmgr_labels::LOG_SOURCE_SERVICE`), over the process's badge's
+/// identity. logd shows its slot as a service of the session.
+pub const SESSION_SERVICE: Kind = Kind::new::<2>();
+
 /// The badge svcmgr mints logd's session minter with: [`SESSION_MINTER`] with
 /// no rights over identity 0.
 pub const SESSION_MINTER_BADGE: u64 =

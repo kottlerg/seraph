@@ -7077,6 +7077,29 @@ mod tests
         }));
     }
 
+    // Defect caught: seeds that no longer reach a coarse pool-status reply
+    // that reads back, or a register flags word minting the pool-status
+    // right, so the search starts from neither past the form checks.
+    #[test]
+    fn the_seeds_reach_a_coarse_reply_and_the_pool_status_flag()
+    {
+        use crate::memmgr_labels::{POOL_STATUS, decode_pressure, register_rights};
+        let messages: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| decode_pressure(m.words()).is_some_and(|p| p.draw_open))
+        );
+        assert!(
+            messages.iter().any(|m| {
+                register_rights(word_of(m, 0)).is_some_and(|r| r.contains(POOL_STATUS))
+            })
+        );
+    }
+
     // Defect caught: seeds that no longer reach the launcher's
     // START_PROCESS row with the two words of a spawner's numbers, so the
     // search starts from no numbered start the row admits.

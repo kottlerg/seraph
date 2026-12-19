@@ -1783,7 +1783,7 @@ pub fn memmgr_pool_free_bytes() -> Option<u64> {
 
 /// memmgr's memory-pressure level: how close its free pool is to the growth
 /// floor, the system reserve and, while chunks are swapped, the restore
-/// headroom memmgr keeps above it (`QUERY_POOL_STATUS` `data[11]`;
+/// headroom memmgr keeps above it (`QUERY_PRESSURE` `data[0]`;
 /// `services/memmgr/docs/memory-pool.md` § Memory pressure). The
 /// level is advisory: a process that holds memory it can give back, such as
 /// a cache, releases some on `Low` and more on `Critical`.

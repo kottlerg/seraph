@@ -1479,6 +1479,7 @@ name = "usertest"
 version = "0.1.6"
 dependencies = [
  "ipc",
+ "process-abi",
  "shmem",
  "syscall",
  "syscall-abi",

@@ -34,7 +34,8 @@ sessiond serves five endpoints, each with a gate table of its own:
   (`sessiond_table::bootstrap_identity`), and the copy of each that procmgr installs as the creator
   endpoint of the session's program leader (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`).
   On it a program leader takes its named rounds (`ipc::bootstrap`, named rounds): each request is
-  answered at once with the next window of up to `MSG_CAP_SLOTS_MAX` of sessiond's named entries,
+  answered at once with the next window of up to `MSG_CAP_SLOTS_MAX` of sessiond's named entries
+  (timed's endpoint among them, under `process_abi::TIMED_NAME`, when sessiond holds it),
   then the session's vfsd root (`VFSD_ROOT_NAME`, § Opening a session) and a SEND on its view
   service's request endpoint badged as a resolver (`viewd_labels::RESOLVER_NAME`), and, last, the
   session's capabilities on server-session endpoints: the receive side of each endpoint its profile

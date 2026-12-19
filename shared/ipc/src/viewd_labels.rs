@@ -347,7 +347,9 @@ pub const ADD_VOLUME: u64 = 10;
 /// nothing after ([`decode_inherit`]); cap[0] the child's launcher handle,
 /// as for [`LAUNCH_VIEW`], which the view service deletes on every path.
 /// Reply `SUCCESS` with no word and no cap: the badge's view is installed
-/// on the child, with a job badge naming it, and the child may start.
+/// on the child, with a job badge naming it and a copy of each of the floor's
+/// named capabilities the view holds (`process_abi::FLOOR_NAMES`), and the
+/// child may start.
 /// `INVALID_ARGUMENT` for a request [`decode_inherit`] refuses,
 /// `NOT_INIT` before [`INIT`], `NOT_ADOPTED` before [`ADOPT_LEADER`],
 /// `NOT_INHERITABLE` on the leader's job badge, which names the session
@@ -363,7 +365,8 @@ pub const ADD_VOLUME: u64 = 10;
 pub const INHERIT_VIEW: u64 = 11;
 /// Hand the view named capabilities, before [`INIT`], from sessiond's SEND
 /// ([`SESSIOND`]): a launch grants each to a child whose entry asks for it
-/// under an ask the launch's rules grant
+/// under an ask the launch's rules grant, and every install, a launch's or an
+/// inherit's, carries each of the floor's (`process_abi::FLOOR_NAMES`)
 /// (`services/viewd/docs/launch.md` § Named capabilities).
 ///
 /// Request: 1 to `MSG_CAP_SLOTS_MAX` caps, each named, in order, by the
@@ -371,8 +374,9 @@ pub const INHERIT_VIEW: u64 = 11;
 /// ([`decode_named_caps`]). Reply `SUCCESS` with no word and no cap: the
 /// view holds each cap under its name for the session's life. It may be sent
 /// more than once before `INIT`. `INVALID_ARGUMENT` for a request
-/// [`decode_named_caps`] refuses, a name not of a named capability's form
-/// (`app_manifest::is_capability`), or a name an earlier `NAMED_CAPS`
+/// [`decode_named_caps`] refuses, a name neither of a named capability's
+/// form (`app_manifest::is_capability`) nor one of the floor's
+/// (`process_abi::FLOOR_NAMES`), or a name an earlier `NAMED_CAPS`
 /// carried; `LIMIT` past `process_abi::GRANTED_MAX` names in all, a child's
 /// granted table's entries; `ALREADY_INIT` after [`INIT`]; and
 /// `OUT_OF_MEMORY`. A refused request adds none of its names. The view
@@ -1909,8 +1913,8 @@ pub fn add_volume_message(name: &[u8], root: u64) -> Option<IpcMessage>
 /// `MSG_CAP_SLOTS_MAX`, a cap of `0`, the handle the kernel delivers for a
 /// cap a revoke freed in transfer, which no builder writes, words
 /// `unpack_named` refuses, or a name an earlier cap of the request carries.
-/// Whether a name is of a named capability's form, and whether an earlier
-/// request carried it, is the view service's to check. The caller deletes the
+/// Whether a name is of a named capability's form or the floor's, and
+/// whether an earlier request carried it, is the view service's to check. The caller deletes the
 /// request's caps on a refusal.
 #[expect(
     clippy::large_stack_frames,

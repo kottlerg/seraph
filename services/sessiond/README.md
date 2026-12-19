@@ -23,7 +23,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `restart` | `on_failure` | A restart ends every session; each interface opens a new one |
 | `critical` | `no` | Without sessiond the system runs with no operator session |
 | `namespace` | `universal` | sessiond reads its configuration and resolves each leader's binary through it, and hands each leader a copy of its root |
-| `seed` | `vfsd.sessions logd.sessions` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, `vfsd.sessions` with `GRANT` and `logd.sessions` without; vfsd serves its session-minter labels on the first, on which sessiond opens every session's vfsd endpoint, and logd serves no label on the second (design intent; not yet implemented) |
+| `seed` | `vfsd.sessions logd.sessions timed` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, `vfsd.sessions` with `GRANT` and `logd.sessions` without; vfsd serves its session-minter labels on the first, on which sessiond opens every session's vfsd endpoint, and logd serves no label on the second (design intent; not yet implemented); and timed's endpoint, which sessiond gives each session's leader and view service by name, for every process the view service installs |
 | `provides` | `sessiond.operator:client+operator+remote:grant` | The operator authority of an interface that is not the local console, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it: it opens the profiles image policy binds to `remote` |
 | | `sessiond.console:client+operator+console:grant` | The operator authority of the local console, the terminal's seed: it opens the profiles image policy binds to `console`, and its opens may take the slots reserved for local-console logins |
 | | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, and `RESUME_SESSIONS` after an act that did not take effect, seeded only to pwrmgr |
@@ -182,8 +182,9 @@ own, the view round endpoint, by a thread of its own, since the opening thread h
 reply and a receive of its own would release that caller. Before it sends `INIT`, sessiond makes the
 session-scratch node under the jobs node, with a max of `sessiond_config::launch::scratch_quota`
 of the jobs node's (`src/scratch.rs`), which it releases with the session's other nodes. The
-opening thread first hands the view service a copy of each test seed the profile's `seeds` names,
-under its name, in `NAMED_CAPS` requests, which its launches grant
+opening thread first hands the view service a copy of the floor's capabilities it holds (`timed`)
+and then of each test seed the profile's `seeds` names, each under its name, in `NAMED_CAPS`
+requests, which its launches grant
 ([viewd Launch Views](../viewd/docs/launch.md#named-capabilities) § Named capabilities), then sends
 `INIT`, with the profile's sets and view flags, charge-only handles of
 the session-scratch node and the jobs node, and a copy of the owner root, or, for a profile with
@@ -418,23 +419,25 @@ sessiond/
 | `caps[0]` | The service endpoint's RECV, which svcmgr delivers to the provider |
 | `caps[1]` | `vfsd.sessions`, vfsd's session-minter SEND |
 | `caps[2]` | `logd.sessions`, logd's session-minter SEND |
-| `caps[3]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader and view service on it, or on the session's tree creator `TRUST_EXTEND` on it mints |
-| `caps[4]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
+| `caps[3]` | `timed`, timed's service endpoint SEND, which sessiond gives each session's leader and view service under `process_abi::TIMED_NAME`; absent when svcmgr did not resolve it |
+| `caps[4]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader and view service on it, or on the session's tree creator `TRUST_EXTEND` on it mints |
+| `caps[5]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
 
 In the usertest image, whose recipe (`tests/usertest/sessiond.svc`, `argv` `test-seeds`) seeds
 sessiond the four test seeds of `sessiond_labels::TEST_SEEDS` (`pwrmgr.shutdown`, `pwrmgr.deny`,
-`logd.query` and `logd.control`) after `logd.sessions`, the table grows by four: the test seeds are
-`caps[3]` to `caps[6]`, the session creator `caps[7]` and the stop endpoint `caps[8]`. A profile's
+`logd.query` and `logd.control`) after `timed`, the table grows by four: the test seeds are
+`caps[4]` to `caps[7]`, the session creator `caps[8]` and the stop endpoint `caps[9]`. A profile's
 `seeds` key hands the session's view service the test seeds it names, by name, for its launches to
 grant, and a program leader each in its named rounds, while an app leader receives none itself;
 its `on_exit = shutdown` has
 sessiond call pwrmgr `SHUTDOWN` with `pwrmgr.shutdown` when the leader exits
 ([configuration.md](docs/configuration.md) § Image profiles).
 
-sessiond requests its slots at start (the five above, nine in the usertest image), opens every
+sessiond requests its slots at start (the six above, ten in the usertest image), opens every
 session's vfsd endpoint on vfsd's minter, and holds logd's in its CSpace unused. It logs an error
 and exits when an endpoint, a minter or the session creator is missing, or when vfsd refuses the
-start of its side of the minter (`RESET_SESSIONS`, `WATCH_OWNERS`).
+start of its side of the minter (`RESET_SESSIONS`, `WATCH_OWNERS`). It starts without `timed`'s
+endpoint, logs a warning, and its sessions then have no wall clock.
 
 memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in through
 `ProcessInfo`, so they are not part of the bootstrap round.

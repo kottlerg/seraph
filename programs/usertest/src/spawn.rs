@@ -55,6 +55,7 @@ const SPAWNS: [Launch; 9] = [
             ";",
             "spawn:ok:-:/self/bundle/bin/none",
             "view",
+            "clock:timed",
             "descriptor:/self/bundle/bin/none:/self/bundle/bin/none",
         ],
         again: false,

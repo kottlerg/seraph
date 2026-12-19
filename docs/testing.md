@@ -357,8 +357,10 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   service grants it to the tester's launch. The tester finds it by name, with
   `std::os::seraph::bootstrap_cap`. usertest holds none, and no capability reaches a tester through
   usertest.
-- A tester whose entry asks for no named capability holds none, and the testers of the command-line
-  tools fail when they hold one (`programs/cli-tester`).
+- A tester whose entry asks for no named capability holds only the floor's `timed`, which every
+  launch's install carries ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
+  § Named capabilities), and the testers of the command-line tools fail when they hold one of the
+  test seeds `pwrmgr.deny`, `logd.query` or `logd.control` (`programs/cli-tester`).
 
 ---
 

@@ -30,6 +30,9 @@
 //! - `holds:<name>`: this process was given a capability named `<name>`, in
 //!   its granted table (services/viewd/docs/launch.md § Named capabilities);
 //!   `lacks:<name>`, that it was given none of that name.
+//! - `clock:<name>`: this process was given a capability named `<name>`, and
+//!   `std::time::SystemTime::now`, which looks for `timed` by name first,
+//!   reads past the Unix epoch.
 //! - `env:<key>=<value>`: the environment holds `<key>` at `<value>`;
 //!   `env:<key>`, with no `=`, that it does not hold `<key>`.
 //! - `late:<key>=<value>`: a read of the environment under a call deadline
@@ -236,6 +239,7 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         "readonly" => readonly(operand),
         "holds" => holds(operand),
         "lacks" => lacks(operand),
+        "clock" => clock(operand),
         "descriptor" =>
         {
             let Some((path, file)) = operand.split_once(':')
@@ -381,6 +385,21 @@ fn lacks(name: &str) -> Result<(), String>
         None => Ok(()),
         Some(_) => Err(format!("a capability named {name}")),
     }
+}
+
+/// Check this process was given a capability under `name` and the wall clock
+/// reads past the Unix epoch (`std::time::SystemTime::now`).
+fn clock(name: &str) -> Result<(), String>
+{
+    holds(name)?;
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    if since.is_zero()
+    {
+        return Err(format!("the wall clock reads the Unix epoch, {name} held"));
+    }
+    Ok(())
 }
 
 /// Check `path` reads whole and holds a byte.

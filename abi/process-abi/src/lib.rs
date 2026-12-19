@@ -140,6 +140,21 @@ pub const EXEC_PATH_MAX: usize = 255;
 /// installer grants one process at most.
 pub const GRANTED_MAX: usize = 16;
 
+/// The name under which a process of a session finds `timed`'s service
+/// endpoint, a SEND for `ipc::timed_labels`, the floor's wall clock
+/// ([`FLOOR_NAMES`]).
+pub const TIMED_NAME: &str = "timed";
+
+/// The floor's named capabilities: those a session's leader and every process
+/// its view service installs hold by name, whatever its entry asks: a program
+/// leader in its named rounds, an app leader and every launch view's or
+/// same-app child's process in [`ProcessInfo::granted`]. A child a program
+/// spawns from a file (`CREATE_FROM_FILE`) is given none. Each is of no named
+/// capability's form, so no manifest asks one and a granted table holds each
+/// at most once. A process whose session's supervisor does not hold one runs
+/// without it (README § `ProcessInfo`).
+pub const FLOOR_NAMES: [&str; 1] = [TIMED_NAME];
+
 /// The longest name of a [`GrantedCap`], in bytes: the bound of every name a
 /// named capability carries (`ipc::bootstrap::NAME_MAX`), which procmgr
 /// asserts equal.

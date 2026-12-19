@@ -118,7 +118,14 @@ handle):
   view installer committed and procmgr copies at the start; `ProcessInfo::granted_cap` finds an
   entry by its whole name. The view's root and working directory arrive in the **Namespace**
   fields. Zero and empty in any other process
-  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 50).
+  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 50). A
+  session's leader and every process its view service installs hold the floor's named
+  capabilities (`FLOOR_NAMES`: `timed`'s endpoint, the wall clock) whatever its entry asks: a
+  program leader in its named rounds, an app leader and every launch view's or same-app child's
+  process in this table
+  ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities). A
+  child a program spawns from a file (`CREATE_FROM_FILE`) is given none, and finds `timed` through
+  the service registry.
 - **Executable name** (v29) — `exec_identifier_len`, `exec_path_len`, `exec_identifier`,
   `exec_path`: in a process an app's entry made, the executable procmgr loaded, named by the
   identifier of the app whose seal lists it (the interpreter's for an interpreted entry, the

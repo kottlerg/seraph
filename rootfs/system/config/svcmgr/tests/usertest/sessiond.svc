@@ -3,9 +3,9 @@
 # `cargo xtask mkdisk --usertest` (docs/testing.md § Gating).
 #
 # The argument `test-seeds` (ipc::sessiond_labels::TEST_SEEDS_ARG) makes
-# sessiond take, after vfsd.sessions and logd.sessions, the four test seeds
-# of ipc::sessiond_labels::TEST_SEEDS, in that order: pwrmgr.shutdown,
-# pwrmgr.deny, logd.query and logd.control. sessiond takes seeds by
+# sessiond take, after vfsd.sessions, logd.sessions and timed, the four
+# test seeds of ipc::sessiond_labels::TEST_SEEDS, in that order:
+# pwrmgr.shutdown, pwrmgr.deny, logd.query and logd.control. sessiond takes seeds by
 # position, so the seed line lists exactly these, which an xtask host test
 # checks against the table. The test profile
 # (/system/config/sessiond/usertest/usertest.profile, staged into
@@ -24,7 +24,7 @@ argv        = sessiond test-seeds
 restart     = on_failure
 critical    = no
 namespace   = universal
-seed        = vfsd.sessions logd.sessions pwrmgr.shutdown pwrmgr.deny logd.query logd.control
+seed        = vfsd.sessions logd.sessions timed pwrmgr.shutdown pwrmgr.deny logd.query logd.control
 provides    = sessiond.operator:client+operator+remote:grant sessiond.console:client+operator+console:grant sessiond.shutdown:client+shutdown
 stop_source = program
 stop_endpoint = yes

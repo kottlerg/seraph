@@ -177,7 +177,7 @@ the session's life, and copies it into each launch that grants it.
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | A cap of 0, words that do not read as a named round of the caps, a name that is not a named capability's `<service>.<name>` (`app_manifest::forms::is_capability`), or a name an earlier cap of this request or an earlier `NAMED_CAPS` carried |
+| `INVALID_ARGUMENT` | A cap of 0, words that do not read as a named round of the caps, a name that is neither a named capability's `<service>.<name>` (`app_manifest::forms::is_capability`) nor one of the floor's (`process_abi::FLOOR_NAMES`: `timed`), or a name an earlier cap of this request or an earlier `NAMED_CAPS` carried |
 | `LIMIT` | The view service would then hold more than `NAMED_MAX` (16, `process_abi::GRANTED_MAX`) named capabilities |
 | `ALREADY_INIT` | The view is composed already |
 | `OUT_OF_MEMORY` | The table's memory could not be had |
@@ -355,7 +355,8 @@ launcher's view holds, passed down the job; and the app's own storage its entry 
 path may name only as the child's own. It walks the working directory, when the launch names one, in
 the child's composed view. It installs the view on the child through the view installer sessiond
 handed it (`INSTALL_VIEW`): the launch view's root, the app's tree as the bundle, the working
-directory, and a job badge naming the new view, minted on the jobs endpoint and without
+directory, a copy of each floor entry its named table holds (`timed`), before what the launch
+grants, and a job badge naming the new view, minted on the jobs endpoint and without
 `JOB_RIGHT_LEADER`, as the granted entry `viewd.job`; and it observes the child, or for a job's
 first process its job, so the view, and at the job's end its badges, are freed.
 
@@ -553,9 +554,9 @@ for the child's identity (`QUERY_IDENTITY`): the child is admitted only when pro
 as a program of its creator's own app (`IDENTITY_OWN_PROGRAM`) and the app the record names, mapped
 by a set row of the session, is the badge's view's own. It reads no manifest and composes nothing:
 the child runs under the badge's view. It walks the working directory, when the request names one,
-in that view, and installs the view on the child as `LAUNCH_VIEW` does, with a job badge naming
-the same view as `viewd.job`, and observes the child, so the view lives while any process it is
-installed on runs.
+in that view, and installs the view on the child as `LAUNCH_VIEW` does, with a copy of each floor
+entry its named table holds (`timed`) and a job badge naming the same view as `viewd.job`, and
+observes the child, so the view lives while any process it is installed on runs.
 
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
 

@@ -176,3 +176,45 @@ fn a_launch_grants_no_more_than_the_granted_table_holds()
         }
     }
 }
+
+// Defect caught: a table that refuses the floor's `timed`, so no session
+// process is given the wall clock, or that takes another bare name as a
+// floor name, or reports an entry as the floor's that is not.
+#[test]
+fn a_table_admits_the_floor_names_and_no_other_bare_name()
+{
+    let mut table = held();
+    assert_eq!(table.floor().count(), 0);
+    assert_eq!(table.add(&[(b"timed", 5)]), Ok(()));
+    assert_eq!(table.get(b"timed"), Some(5));
+    assert_eq!(table.floor().collect::<Vec<_>>(), [(&b"timed"[..], 5)]);
+    assert_eq!(table.add(&[(b"timed", 6)]), Err(Refused::Invalid));
+    assert_eq!(table.add(&[(b"timer", 6)]), Err(Refused::Invalid));
+    assert_eq!(table.len(), 3);
+}
+
+// Defect caught: a launch that grants as many asked capabilities as with no
+// floor entry, so the install's floor copy overflows the child's granted
+// table and procmgr refuses it; or a floor entry granted as an ask.
+#[test]
+fn a_floor_entry_takes_a_place_of_what_a_launch_grants()
+{
+    let all = names(NAMED_MAX - 1);
+    let mut table = Table::new();
+    table.add(&[(b"timed", 5)]).unwrap();
+    table.add(&window(&all)).unwrap();
+    let mut asks: Vec<Ask<'_>> = all.iter().map(|name| Ask::Capability(name)).collect();
+    asks.push(Ask::Capability(b"timed"));
+    let rules = Rules::granting(asks.iter().copied());
+    let decided = granted(&table, &asks, &rules);
+    let given = decided
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::Given(_)))
+        .count();
+    assert_eq!(given, GRANTED_PER_LAUNCH - 1);
+    assert_eq!(given + table.floor().count(), GRANTED_PER_LAUNCH);
+    assert!(
+        decided.iter().all(|&(name, _)| name != b"timed"),
+        "{decided:?}"
+    );
+}

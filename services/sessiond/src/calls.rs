@@ -95,6 +95,11 @@ pub fn create_process(
     create_file(creator, (path, &[]), node, relay, options)
 }
 
+/// Slots [`create_file`] holds at once during the create call: the argv cap,
+/// its map-only transfer copy, the file's cap and the charge copy of the node.
+/// The thread cap the create replies is the caller's to count.
+pub const CREATE_FILE_SLOTS: u64 = 4;
+
 /// Create the executable at `path` as [`create_process`] creates the view
 /// service, its argv `path` then `args`: the configuration reader, or under the services
 /// layer's hold the crash fixture in its place (`crate::statement`).

@@ -299,7 +299,8 @@ pub fn end(view: &ViewCaps)
 }
 
 /// Slots a view service's start takes beyond what the session keeps of it
-/// (`Sessiond::start_view`): its main thread's cap, a bind of its
+/// (`Sessiond::start_view`): its create's ([`calls::CREATE_FILE_SLOTS`]),
+/// its main thread's cap, a bind of its
 /// observation ([`calls::OBSERVE_SLOTS`]), its round's SEND and the four
 /// endpoint copies the round holds until the view service takes it, the copy
 /// of the SEND its creator endpoint moves, the log source and a round's copy
@@ -308,7 +309,8 @@ pub fn end(view: &ViewCaps)
 /// two charge handles, the SEND it is initialised on, a `NAMED_CAPS` or
 /// `SPACES` request's copies, up to a message's caps, and the owner root's
 /// and the statement handle's copies `INIT` moves.
-pub const START_SLOTS: u64 = 1
+pub const START_SLOTS: u64 = calls::CREATE_FILE_SLOTS
+    + 1
     + calls::OBSERVE_SLOTS
     + 6
     + calls::CONFIGURE_TREE_SLOTS

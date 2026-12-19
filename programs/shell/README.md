@@ -71,8 +71,9 @@ shell/
     under `/commands` or `/apps` in a job of its own (`JOB_BADGE`), whose ceiling is the root,
     the leader's whole view, and whose `/scratch` is charged to a sub-node of the shell's memory
     node. The shell keeps one job no launch has used for the next command, since a job the view
-    service installed no view for never ends, and retries a launch that such a kept job refused
-    once on a fresh one.
+    service installed no view for never ends. A job whose badge the view service refused
+    (`JOB_LAUNCHED`, `STALE_JOB`) is dropped, and the launch made once more on a fresh job when
+    the job was kept from an earlier command; any other refusal keeps the job.
   - As a job's process, as when a command started from a leader's shell runs another shell, it
     holds `viewd.job`, which its launches take.
   - Holding neither, it spawns files only.

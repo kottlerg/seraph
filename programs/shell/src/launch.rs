@@ -26,7 +26,10 @@ use std::process::{Child, Command};
 use ipc::procmgr_labels::{self, QueryRootRequest, RootScope};
 use ipc::viewd_labels::{self, Paths, ReferralAnswer, ReferralsRequest, ResolveAnswer};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, viewd_errors};
-use shell_path::{Identity, app_path, command_name, is_launched};
+use shell_path::{
+    Identity, JobAfterRefusal, JobOrigin, Refusal, app_path, command_name, is_launched,
+    job_after_refusal,
+};
 
 /// The ceiling of every job the shell starts: the root, the leader's whole
 /// view.
@@ -100,11 +103,12 @@ impl Launcher
     }
 
     /// Spawn `command`, built for the absolute path `path`. A leader
-    /// launches a command or an app's file on a job of its own, and a reused
-    /// job that a launch the view service did not report to the shell used
-    /// up (`JOB_LAUNCHED`, `STALE_JOB`, which std reports as
-    /// `ErrorKind::Other`) is dropped and the launch made once more on a new
-    /// one. Every other spawn is std's alone.
+    /// launches a command or an app's file on a job of its own. A job whose
+    /// badge the view service refused (`JOB_LAUNCHED`, `STALE_JOB`, which
+    /// std reports as `ErrorKind::StaleNetworkFileHandle`) is dropped, and
+    /// the launch made once more on a new one when the job was kept from an
+    /// earlier command; after any other refusal the job is kept
+    /// ([`job_after_refusal`]). Every other spawn is std's alone.
     ///
     /// # Errors
     ///
@@ -122,26 +126,50 @@ impl Launcher
             // A badge launches no file: a file is std's to spawn, or refuse.
             return command.spawn();
         }
-        let reused = jobs.unlaunched.is_some();
+        let origin = if jobs.unlaunched.is_some()
+        {
+            JobOrigin::Kept
+        }
+        else
+        {
+            JobOrigin::New
+        };
         let spawned = command.job_badge(jobs.job()?).spawn();
-        match spawned
+        let e = match spawned
         {
             Ok(child) =>
             {
                 jobs.launched();
-                Ok(child)
+                return Ok(child);
             }
-            Err(e) if reused && e.kind() == io::ErrorKind::Other =>
+            Err(e) => e,
+        };
+        let refusal = if is_spent(&e)
+        {
+            Refusal::SpentJob
+        }
+        else
+        {
+            Refusal::Other
+        };
+        match job_after_refusal(origin, refusal)
+        {
+            JobAfterRefusal::Keep => Err(e),
+            JobAfterRefusal::Drop =>
+            {
+                jobs.launched();
+                Err(e)
+            }
+            JobAfterRefusal::Retry =>
             {
                 jobs.launched();
                 let again = command.job_badge(jobs.job()?).spawn();
-                if again.is_ok()
+                if again.as_ref().map_or_else(is_spent, |_| true)
                 {
                     jobs.launched();
                 }
                 again
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -190,6 +218,14 @@ impl Launcher
     }
 }
 
+/// Whether `e` is the view service's refusal of a job badge that launches
+/// nothing more: std maps `JOB_LAUNCHED` and `STALE_JOB`, and no other
+/// refusal, to `ErrorKind::StaleNetworkFileHandle`.
+fn is_spent(e: &io::Error) -> bool
+{
+    e.kind() == io::ErrorKind::StaleNetworkFileHandle
+}
+
 impl Jobs
 {
     /// The kept unlaunched job, or a new one.
@@ -221,8 +257,8 @@ impl Jobs
         }
     }
 
-    /// Forget the kept job, which a launch used: the shell holds no badge of
-    /// a launched job.
+    /// Forget the kept job, which a launch used or the view service refused:
+    /// the shell holds no badge of a launched job.
     fn launched(&mut self)
     {
         if let Some(job) = self.unlaunched.take()

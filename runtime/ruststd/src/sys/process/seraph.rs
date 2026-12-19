@@ -2599,6 +2599,12 @@ fn map_viewd_error(code: u64) -> io::Error {
         viewd_errors::EXEC_AMBIGUOUS => (K::InvalidInput, "EXEC_AMBIGUOUS"),
         viewd_errors::MANIFEST_REFUSED => (K::InvalidData, "MANIFEST_REFUSED"),
         viewd_errors::OUT_OF_MEMORY => (K::OutOfMemory, "OUT_OF_MEMORY"),
+        // A job badge that launches nothing more: its job ended, or its
+        // first process was launched. A leader that keeps an unlaunched job
+        // for its next spawn starts a new one on this kind alone, since a job
+        // no launch used holds its place in the session until the end.
+        viewd_errors::STALE_JOB => (K::StaleNetworkFileHandle, "STALE_JOB"),
+        viewd_errors::JOB_LAUNCHED => (K::StaleNetworkFileHandle, "JOB_LAUNCHED"),
         other => return io::Error::other(format!("view service error {other}")),
     };
     io::Error::new(kind, name)

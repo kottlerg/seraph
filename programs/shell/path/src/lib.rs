@@ -4,7 +4,8 @@
 // programs/shell/path/src/lib.rs
 
 //! The shell's pure logic: lexical path resolution, the path a command runs,
-//! the refusal of a `display` entry read from its app's manifest, and the text
+//! the refusal of a `display` entry read from its app's manifest, what a
+//! leader does with a job a launch was refused on, and the text
 //! of the lines that show an app's identity with its root's scope and label,
 //! all without namespace I/O or IPC, so it is host-reachable, per
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
@@ -31,6 +32,59 @@ pub const APPS_DIR: &str = "/apps";
 
 /// The manifest's name in an app's directory (`objsig::app::store::MANIFEST`).
 pub const MANIFEST: &str = "manifest";
+
+/// What a leader does with its job after a launch on it was refused
+/// ([`job_after_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobAfterRefusal
+{
+    /// Keep the job for the next launch: the view service installed no view
+    /// on it.
+    Keep,
+    /// Drop the job, which launches nothing more, and report the refusal.
+    Drop,
+    /// Drop the job and make the launch once more on a new one.
+    Retry,
+}
+
+/// What refused a leader's launch on a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal
+{
+    /// The view service refused the job's badge, which launches nothing
+    /// more (`JOB_LAUNCHED`, `STALE_JOB`).
+    SpentJob,
+    /// Any other refusal or failure.
+    Other,
+}
+
+/// Where a leader's job for a launch came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOrigin
+{
+    /// Kept from an earlier command, which no launch reported to the shell
+    /// used.
+    Kept,
+    /// Made by `JOB_BADGE` for this launch.
+    New,
+}
+
+/// What a leader does with its `origin` job after a launch on it was
+/// refused by `refusal`.
+/// Only a spent job is dropped, since a job no launch used holds its place
+/// in the session until the session ends, and only a kept one is retried,
+/// since a launch the view service did not report to the shell may have used
+/// it.
+#[must_use]
+pub fn job_after_refusal(origin: JobOrigin, refusal: Refusal) -> JobAfterRefusal
+{
+    match (refusal, origin)
+    {
+        (Refusal::Other, _) => JobAfterRefusal::Keep,
+        (Refusal::SpentJob, JobOrigin::New) => JobAfterRefusal::Drop,
+        (Refusal::SpentJob, JobOrigin::Kept) => JobAfterRefusal::Retry,
+    }
+}
 
 /// The absolute path the external command `cmd` runs, typed with the
 /// working directory `cwd`.
@@ -245,6 +299,30 @@ pub fn resolve_path(cwd: &str, arg: &str) -> String
 mod tests
 {
     use super::*;
+
+    // Defect caught: the shell dropping its kept job, and retrying, on any
+    // refusal std reports as `ErrorKind::Other`, so each failed install
+    // leaks a job no launch used until `JOB_BADGE` answers `LIMIT`.
+    #[test]
+    fn only_a_spent_job_is_dropped_and_only_a_kept_one_retried()
+    {
+        assert_eq!(
+            job_after_refusal(JobOrigin::New, Refusal::Other),
+            JobAfterRefusal::Keep
+        );
+        assert_eq!(
+            job_after_refusal(JobOrigin::Kept, Refusal::Other),
+            JobAfterRefusal::Keep
+        );
+        assert_eq!(
+            job_after_refusal(JobOrigin::New, Refusal::SpentJob),
+            JobAfterRefusal::Drop
+        );
+        assert_eq!(
+            job_after_refusal(JobOrigin::Kept, Refusal::SpentJob),
+            JobAfterRefusal::Retry
+        );
+    }
 
     #[test]
     fn absolute_input_is_normalized_from_root()

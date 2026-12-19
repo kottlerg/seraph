@@ -2510,7 +2510,6 @@ fn finalize_creation(
     // (docs/checkpoint-restore.md § Restore creation).
     let declarations = restored.map_or(0, |c| c.declarations);
     let no_debug = declarations & CHECKPOINT_NO_DEBUG != 0;
-    let image_bias = image.load_bias;
     let pi_memory_cap = info_caps.pi_memory.cap();
     // The node handle stays with the caller's `MemmgrSendGuard`, which hands
     // it to the result once the creation is complete.
@@ -2636,7 +2635,7 @@ fn finalize_creation(
         badge,
         memory_max,
         node_handle: 0,
-        image_bias,
+        image_bias: image.load_bias,
         name: info_caps.name,
     })
 }

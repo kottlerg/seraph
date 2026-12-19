@@ -329,7 +329,13 @@ impl StoredIdentity
         {
             return None;
         }
-        let len = root.label.len() + identifier.len() + entry.len();
+        // Each is bounded above, so the sum is at most
+        // `STORED_IDENTITY_MAX_BYTES`.
+        let len = root
+            .label
+            .len()
+            .saturating_add(identifier.len())
+            .saturating_add(entry.len());
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).ok()?;
         bytes.extend_from_slice(root.label);

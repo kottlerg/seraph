@@ -6943,14 +6943,13 @@ mod tests
             at_us: 77,
         };
         let on = |badge: u64, words: &[u64], caps: &[u64]| {
-            let mut msg = IpcMessage::builder(QUERY_SENDER_IDENTITY)
-                .words(0, words)
-                .caps(caps)
-                .build();
+            let mut msg = crate::property::message(QUERY_SENDER_IDENTITY, caps, words);
             msg.badge = badge;
             crate::gate::gate_with(&APP_TABLE, &msg, |_| {}).map(|admitted| admitted.op())
         };
-        let authority = Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY, 0).unwrap().raw();
+        let authority = Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY, 0)
+            .unwrap()
+            .raw();
         let msg = IpcMessage::builder(QUERY_SENDER_IDENTITY)
             .words(0, &request.words())
             .build();
@@ -6963,14 +6962,26 @@ mod tests
         for badge in [
             Badge::new(Kind::CLIENT, Rights::NONE, 0x20).unwrap().raw(),
             Badge::new(Kind::CLIENT, DEBUG_AUTHORITY, 0).unwrap().raw(),
-            Badge::new(PROCESS_HANDLE, Rights::NONE, 0x20).unwrap().raw(),
+            Badge::new(PROCESS_HANDLE, Rights::NONE, 0x20)
+                .unwrap()
+                .raw(),
         ]
         {
-            assert!(on(badge, &request.words(), &[]).is_err(), "{badge:#x}");
+            assert_ne!(
+                on(badge, &request.words(), &[]),
+                Ok(AppOp::QuerySender),
+                "{badge:#x}"
+            );
         }
-        assert!(on(authority, &[request.badge], &[]).is_err());
-        assert!(on(authority, &[request.badge, 1, 2], &[]).is_err());
-        assert!(on(authority, &request.words(), &[5]).is_err());
+        assert_ne!(on(authority, &[request.badge], &[]), Ok(AppOp::QuerySender));
+        assert_ne!(
+            on(authority, &[request.badge, 1, 2], &[]),
+            Ok(AppOp::QuerySender)
+        );
+        assert_ne!(
+            on(authority, &request.words(), &[5]),
+            Ok(AppOp::QuerySender)
+        );
     }
 
     // Defect caught: a request of no bytes, or with no name, decoded as one

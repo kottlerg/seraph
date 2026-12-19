@@ -293,6 +293,15 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T>
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Microseconds since boot, the clock logd stamps its sender slots by, so a
+/// process's span ([`process_table::ProcessEntry::created_us`]) compares
+/// with the moment `QUERY_SENDER_IDENTITY` names; `None` when the kernel
+/// does not answer.
+pub(crate) fn uptime_us() -> Option<u64>
+{
+    syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).ok()
+}
+
 /// Monotonic time since the first call, in nanoseconds, for the
 /// recent-exits retention window and the init-reap probe budget. Saturates
 /// rather than wraps (a `u64` of nanoseconds covers about 584 years).
@@ -987,6 +996,13 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::QUERY_ROOT =>
         {
             app_create::handle_query_root(&req, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::QUERY_SENDER_IDENTITY =>
+        {
+            // Admitted by `procmgr_labels::APP_TABLE`: a client badge
+            // carrying `DEATH_EQ_AUTHORITY`, two words, no cap.
+            app_create::handle_query_sender_identity(&req, ctx, reply);
         }
 
         procmgr_labels::SNAPSHOT =>

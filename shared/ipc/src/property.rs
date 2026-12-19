@@ -130,11 +130,11 @@ use crate::procmgr_labels::{
     IDENTITY_RECORDED, IDENTITY_REPLY_MAX_WORDS, IDENTITY_TARGET_WORD, INTERRUPT_WORDS,
     IdentityAnswer, InterruptRequest, LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE,
     LIST_PROCESSES_WORDS_PER_ENTRY, NARROW_WORDS, NarrowRequest, QUERY_ROOT_WORDS,
-    QueryRootRequest, SENDER_IDENTITY_WORDS, SenderIdentityRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
+    QueryRootRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
     READ_VERIFIED_REPLY_WORDS, ROOT_SCOPE_WORDS, ReadAppFileRequest, ReadVerifiedReply,
-    ReadVerifiedRequest, RootScope, TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM,
-    TakenEvents, create_name, pack_child_entry, pack_list_entry, read_verified_name,
-    unpack_child_entry, unpack_list_entry,
+    ReadVerifiedRequest, RootScope, SENDER_IDENTITY_WORDS, SenderIdentityRequest,
+    TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM, TakenEvents, create_name,
+    pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_labels::{
     INDEX_ADMIT_MAX, OPEN_INDEX_MAX_WORDS, OPEN_INDEX_REPLY_WORDS, OpenIndexReply,

@@ -154,6 +154,10 @@ pub struct TableState
 {
     pub table: ProcessTable,
     pub recent: RecentExits,
+    /// The identities of the last ended processes created from an app, which
+    /// `QUERY_SENDER_IDENTITY` answers from once a sender has ended; each is
+    /// recorded as its entry is torn down ([`teardown_entry`]).
+    pub ended_identities: process_table::app_create::EndedIdentities,
     /// The teardown tails still running ([`TeardownTail`]).
     pub teardowns: Teardowns,
 }
@@ -168,6 +172,7 @@ impl Tables
             state: Mutex::new(TableState {
                 table: ProcessTable::new(),
                 recent: RecentExits::new(),
+                ended_identities: process_table::app_create::EndedIdentities::new(),
                 teardowns: Teardowns::new(),
             }),
             ended: Condvar::new(),
@@ -2605,6 +2610,10 @@ fn finalize_creation(
         image_key,
         quiesce: process_table::quiesce::Quiesce::for_child(paged, sched.budget.phys),
         app: None,
+        // Read before the child first runs, so no call of the child's
+        // precedes it. A failed read names no moment: QUERY_SENDER_IDENTITY
+        // then names the process for none.
+        created_us: crate::uptime_us().unwrap_or(u64::MAX),
         holds: process_table::holds::SpaceHolds::default(),
         observers: process_table::observers::Observers::default(),
         events: process_table::events::Events::default(),
@@ -4917,6 +4926,16 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
     let _ = syscall::cap_delete(entry.cspace_cap);
     let _ = syscall::cap_revoke_all(entry.aspace_cap);
     let _ = syscall::cap_delete(entry.aspace_cap);
+    // Its life ends here for QUERY_SENDER_IDENTITY: its threads and its
+    // address space are gone, so no call of its reaches logd after this
+    // moment. A failed read records an end at 0, a span that names no moment.
+    if let Some(identity) = entry.app.take()
+    {
+        let ended_us = crate::uptime_us().unwrap_or(0);
+        state
+            .ended_identities
+            .record(entry.badge, entry.created_us, ended_us, identity);
+    }
     let _ = syscall::cap_revoke_all(entry.pi_memory_cap);
     let _ = syscall::cap_delete(entry.pi_memory_cap);
     if entry.argv_env_memory_cap != 0

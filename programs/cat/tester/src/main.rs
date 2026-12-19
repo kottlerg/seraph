@@ -3,7 +3,7 @@
 
 // programs/cat/tester/src/main.rs
 
-//! Per-program tester for `/programs/cat` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/cat` (docs/testing.md § Per-program
 //! tester protocol): files written in the order named, a relative operand
 //! read from the working directory, a missing operand reported while the
 //! files after it are still written, and a command line with no operand

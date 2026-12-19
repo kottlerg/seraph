@@ -37,13 +37,14 @@ log sink <name> <key> <value>
 
 ## Authorities
 
-`log` takes two bootstrap caps from its spawner with `ipc::bootstrap::request_slots` on its
-`creator_endpoint`: slot 0 the query authority (`logd.query`), slot 1 the control authority
-(`logd.control`), either absent ([sinks.md](../../services/logd/docs/sinks.md) § Authority to read
-and steer). Showing and following need the query authority, `log sinks` and `log sink` the
-control authority. A command whose authority is absent writes `log: no logd.query authority` or
-`log: no logd.control authority` on stderr, or `log: no log authority` when both are, and exits
-`1`. A process spawned with no creator endpoint holds neither.
+`log` finds its two authorities by name, with `std::os::seraph::bootstrap_cap("logd.query")` and
+`bootstrap_cap("logd.control")`, the named capabilities its entry asks for, either absent
+([sinks.md](../../services/logd/docs/sinks.md) § Authority to read and steer). `log_cli::authority`
+picks the one a command runs on: the query authority for showing and following, the control
+authority for `log sinks` and `log sink`. A command whose authority is absent writes
+`log: no logd.query authority` or `log: no logd.control authority` on stderr, or
+`log: no log authority` when both are, and exits `1`. A process whose launch grants neither named
+capability holds neither.
 
 ---
 
@@ -101,11 +102,11 @@ programs/log/
 ├── src/
 │   ├── lib.rs            # Command line, sender selector, history walks, rendering,
 │   │                     # sink lines (host-tested)
-│   └── main.rs           # Bootstrap caps, the IPC calls, the follow loop
+│   └── main.rs           # The named capabilities, the IPC calls, the follow loop
 └── tester/
     ├── Cargo.toml        # Crate log-tester
     └── src/
-        └── main.rs       # Drives /programs/log with its seeds; see § Tester
+        └── main.rs       # Drives /commands/log in its job; see § Tester
 ```
 
 ---
@@ -113,20 +114,19 @@ programs/log/
 ## Tester
 
 The `log-tester` crate installs at `/system/tests/programs/log`, per the [per-program tester
-protocol](../../docs/testing.md#per-program-tester-protocol). usertest's recipe declares
-`log:2,3`, `logd.query` and `logd.control` ([programs/usertest/README.md](../usertest/README.md)
-§ Seeds), which the tester takes before any write. It registers the name `log-tester`, logs a
-warning and an informational line, and spawns `/programs/log` with copies of the seeds as its
-bootstrap caps:
+protocol](../../docs/testing.md#per-program-tester-protocol). The tester's entry asks
+`logd.query` and `logd.control` ([programs/usertest/README.md](../usertest/README.md)
+§ Named capabilities), which it finds by name (exit `4` if not). It registers the name
+`log-tester`, logs a warning and an informational line, and launches `/commands/log` in its job,
+which gets both authorities by its grant:
 
 | Check | On failure |
 |---|---|
-| The tester has a creator endpoint, and both its slots hold a cap | Prints `[log-tester] FAIL …`; exits `3` or `4` |
-| `log --sender log-tester -n 5`, with only the query authority, exits `0` with at most five lines, among them both of the tester's in the console format | exits `10` or `11` |
+| `logd.query` and `logd.control` are both found by name | Prints `[log-tester] FAIL …`; exits `4` |
+| `log --sender log-tester -n 5` exits `0` with at most five lines, among them both of the tester's in the console format | exits `10` or `11` |
 | `log --level warn --sender log-tester -n 5` shows the warning and not the informational line | exits `12` |
-| `log sinks`, with only the control authority, lists `serial` with its `level` | exits `23` (`20`, `21`: `SINK_LIST` names no serial level) |
-| `log sink serial level <l>` with only the query authority exits non-zero and leaves serial's level; with the control authority it exits `0` and `SINK_LIST` reports the level | exits `24` or `25` |
-| `log -n 1` spawned with no authority exits non-zero | exits `30` |
+| `log sinks` lists `serial` with its `level` | exits `23` (`20`, `21`: `SINK_LIST` names no serial level) |
+| `log sink serial level <l>` exits `0` and `SINK_LIST` reports the level | exits `25` |
 | `log -f -n 1 --sender log-tester` shows a line, then the line the tester logs after it | exits `40` or `41` |
 
 The level set is `warn`, or `error` when serial is at `warn`. The tester sets serial's level back
@@ -134,6 +134,10 @@ to the one `SINK_LIST` reported before, with its own `SINK_SET`, before it judge
 serial does not show the informational lines usertest forwards while it is above `info`; a failed
 `SINK_SET` exits `22`. A failed spawn, read or wait panics through `expect`, and the panic's
 non-zero exit is the verdict. When every check passes it prints `[log-tester] PASS` and exits `0`.
+
+A command given one authority only is the host test
+`tests::each_command_runs_on_its_own_authority_by_name` of `log-cli`, and one given neither is
+checked by the hello tester ([programs/hello/README.md](../hello/README.md) § Tester).
 
 ---
 

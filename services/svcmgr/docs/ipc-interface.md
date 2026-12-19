@@ -272,9 +272,9 @@ carries `GRANT` (today `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`, `sessi
 `sessiond.console`, `sessiond.shutdown` and `crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no
 authority but are seed-only too: they are svctest's test twins, reached only through svctest's
 recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the session-minter kind of vfsd and logd;
-sessiond's recipes seed both, and svctest's seeds `vfsd.sessions.test` and `logd.sessions.test`.
-vfsd and logd serve their session-minter labels on their minter kinds ([vfsd's IPC
-interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter; [logd's IPC
+sessiond's recipes seed both, and `timed` besides, and svctest's seeds `vfsd.sessions.test` and
+`logd.sessions.test`. vfsd and logd serve their session-minter labels on their minter kinds
+([vfsd's IPC interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter; [logd's IPC
 interface](../../logd/docs/ipc-interface.md) § Session minter), on which sessiond opens every
 session's vfsd endpoint and log endpoint. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own service
 endpoint under the published `svcmgr` badge, through which svctest sends requests that carry caps,

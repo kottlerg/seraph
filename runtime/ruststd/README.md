@@ -837,9 +837,7 @@ takes the last, and a spawn after it is refused `QuotaExceeded` with nothing cre
 `std::os::seraph::process::CommandExt::bootstrap_caps` hands a spawned child capabilities over the
 bootstrap protocol (`ipc::bootstrap`), as svcmgr hands a service its recipe's seeds: a list of
 positional caps, `0` for an absent slot, whose ownership moves to the `Command`. The child takes
-them with `ipc::bootstrap::request_slots` on its `creator_endpoint`. usertest hands each tester
-the capabilities its plan file declares for it this way
-([docs/testing.md](../../docs/testing.md) § Per-program tester protocol).
+them with `ipc::bootstrap::request_slots` on its `creator_endpoint`.
 
 `spawn` then creates an endpoint of its own and sends a badged SEND on it at cap[1] of
 `CREATE_FROM_FILE`, which procmgr installs as the child's `creator_endpoint_cap`
@@ -869,6 +867,10 @@ of `BOOTSTRAP_NAMES_MAX` entries in std's data, so they are found from `main`'s 
 `std::os::seraph::bootstrap_cap(name)`. A name no round gave is looked up in the granted table
 the view service's `INSTALL_VIEW` wrote to `ProcessInfo` (`ProcessInfo::granted_cap`), where an
 app's process finds `viewd.job` (§ Spawning); no capability is inherited from a leader by default.
+`std::time::SystemTime::now` finds timed's endpoint with `bootstrap_cap`, under the floor's name
+`timed` (`process_abi::TIMED_NAME`), which a session's leader and every process its view service
+installs hold, and through the service registry only when no name holds it, as in a child spawned
+from a file, which takes no named round unless its spawner serves one.
 An entry past the table's room, or under a name it holds already, is deleted on arrival. A failed
 round deletes every cap the rounds gave, and is logged; `main` runs without them. The capabilities
 stay the table's: a caller that deletes or moves one leaves its name naming an empty slot. The
@@ -1407,12 +1409,16 @@ reached memmgr. A failure leaves the process unregistered, and nothing else depe
 pressure):
 
 - `memory_pressure()` reads the level (`MemoryPressure::Normal`, `Low` or `Critical`) from
-  `QUERY_POOL_STATUS`.
-- `commit_draw_room()` reads memmgr's draw room, the free bytes a fault on a committed page may
-  take, and whether memmgr evicts for a committed draw found short since the room last opened, from
-  one `QUERY_POOL_STATUS` reply; the room is open at a demand chunk's bytes or more
+  `QUERY_PRESSURE`, which memmgr serves every process.
+- `commit_draw_room()` reads whether memmgr's draw room is open, room for a demand chunk's bytes
+  that a fault on a committed page may take, and whether memmgr evicts for a committed draw found
+  short since the room last opened, from one `QUERY_PRESSURE` reply, which carries no size
   ([services/memmgr/docs/memory-pool.md](../../services/memmgr/docs/memory-pool.md#commit) § Commit,
   Overcommit).
+- `memmgr_pool_free_bytes()` reads the free pool's bytes from `QUERY_POOL_STATUS`, which memmgr
+  serves only a process outside every session's tree; in a session it returns `None`
+  ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Badge
+  Discipline).
 - `memory_pressure_notification()` is the registered Notification, with every right, which memmgr
   sends `MEMORY_PRESSURE_BIT` on at each change of level, and `COMMIT_DRAW_ROOM_BIT` at each
   opening of the draw room, not at its closing; a server adds it to its wait set. Sends coalesce,

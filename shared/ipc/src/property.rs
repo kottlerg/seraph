@@ -112,8 +112,10 @@ use crate::log_record::{
 use crate::memmgr_capture::{Chunk, DESCRIPTOR_WORDS, Descriptor, Region, RegionClass, dest_spans};
 use crate::memmgr_labels::{
     NODE_CHARGE_HANDLE, NODE_CHARGE_ONLY, NODE_HANDLE_RIGHTS, NODE_QUERY_USAGE, NODE_REGISTER,
-    NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM, OBJECT_RELEASE, is_node_label, is_object_label,
-    node_label_right, served_on,
+    NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM, OBJECT_RELEASE, PHYS_CLASS, POOL_STATUS,
+    PRESSURE_CRITICAL, PRESSURE_WORDS, Pressure, QUERY_POOL_STATUS, QUERY_PRESSURE, REGISTER_FLAGS,
+    REGISTER_PHYS_CLASS, REGISTER_POOL_STATUS, decode_pressure, is_node_label, is_object_label,
+    node_label_right, pressure_reply, register_rights, served_on,
 };
 use crate::procmgr_busy::{self, Step};
 use crate::procmgr_debug_client::{
@@ -357,6 +359,8 @@ fn messages_hold(words: &[u64], shape: u64)
     // word, and each data word as a word of its own.
     grant_layout_holds(&msg);
     memmgr_label_holds(at(0));
+    memmgr_register_holds(at(META_WORDS));
+    memmgr_pressure_holds(data);
     gates_hold(at(0), at(META_WORDS), shape);
     request_gates_hold(&msg, at(META_WORDS), shape);
     stream_label_holds(at(0));
@@ -2487,6 +2491,10 @@ pub(crate) fn memmgr_gate_holds(opcode: u64, raw: u64, more: u16)
             Kind::CLIENT
         };
         assert!(badge.kind() == kind, "a label was served on another kind");
+        assert!(
+            opcode != QUERY_POOL_STATUS || badge.rights().contains(POOL_STATUS),
+            "the full pool status was served without its right"
+        );
         let Some(more) = Rights::from_raw(more)
         else
         {
@@ -2497,6 +2505,85 @@ pub(crate) fn memmgr_gate_holds(opcode: u64, raw: u64, more: u16)
         assert!(
             served_on(opcode, wider.raw()),
             "a badge with more rights was refused a label"
+        );
+    }
+}
+
+/// [`register_rights`] mints [`PHYS_CLASS`] for [`REGISTER_PHYS_CLASS`] and
+/// [`POOL_STATUS`] for [`REGISTER_POOL_STATUS`] and no other right, and
+/// refuses a flags word setting a bit outside [`REGISTER_FLAGS`]; and every
+/// badge it gives rights for is served the coarse status, the full one only
+/// with [`REGISTER_POOL_STATUS`] (`services/memmgr/docs/ipc-interface.md`
+/// § Label 3).
+pub(crate) fn memmgr_register_holds(flags: u64)
+{
+    let rights = register_rights(flags);
+    assert_eq!(
+        rights.is_some(),
+        flags & !REGISTER_FLAGS == 0,
+        "an unknown register flag was judged wrongly"
+    );
+    let Some(rights) = rights
+    else
+    {
+        return;
+    };
+    let mut want = Rights::NONE;
+    if flags & REGISTER_PHYS_CLASS != 0
+    {
+        want = want.union(PHYS_CLASS);
+    }
+    if flags & REGISTER_POOL_STATUS != 0
+    {
+        want = want.union(POOL_STATUS);
+    }
+    assert!(
+        rights == want,
+        "a register flag minted a right it does not name"
+    );
+    let badge = Badge::with_identity_bits(Kind::CLIENT, rights, 0x40).raw();
+    assert!(
+        served_on(QUERY_PRESSURE, badge),
+        "a registered process was refused the coarse status"
+    );
+    assert_eq!(
+        served_on(QUERY_POOL_STATUS, badge),
+        flags & REGISTER_POOL_STATUS != 0,
+        "the full pool status was served against its flag"
+    );
+}
+
+/// [`pressure_reply`] writes a level and two flags, every word bounded by
+/// [`PRESSURE_CRITICAL`], so no reply carries a size, a count or a total,
+/// whatever status it is given; [`decode_pressure`] reads back what it
+/// wrote, and accepts only words of that form
+/// (`services/memmgr/docs/ipc-interface.md` § Label 40).
+pub(crate) fn memmgr_pressure_holds(words: &[u64])
+{
+    let word = |i: usize| words.get(i).copied().unwrap_or(0);
+    let status = Pressure {
+        level: word(0),
+        draw_open: word(1) & 1 != 0,
+        draw_short: word(2) & 1 != 0,
+    };
+    let reply = pressure_reply(status);
+    assert!(
+        reply.iter().all(|&w| w <= PRESSURE_CRITICAL),
+        "a coarse reply word carries a quantity"
+    );
+    assert!(
+        decode_pressure(&reply)
+            == Some(Pressure {
+                level: status.level.min(PRESSURE_CRITICAL),
+                ..status
+            }),
+        "a coarse reply did not read back"
+    );
+    if let Some(read) = decode_pressure(words)
+    {
+        assert!(
+            words.get(..PRESSURE_WORDS) == Some(&pressure_reply(read)[..]),
+            "a coarse reply was read from words of another form"
         );
     }
 }
@@ -2884,12 +2971,21 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
                 mark: msg.word(1),
             }
         }),
-        (flags & crate::viewd_labels::VIEW_GRANTS != 0).then(|| crate::viewd_labels::ImageGrants {
-            profile: second,
-            digest: bytes
-                .first_chunk()
-                .unwrap_or(&[0; 8 * crate::viewd_labels::GRANTS_DIGEST_WORDS]),
-        }),
+        (flags & (crate::viewd_labels::VIEW_GRANTS | crate::viewd_labels::VIEW_MACHINE_GRANTS)
+            != 0)
+            .then(|| crate::viewd_labels::Grants {
+                profile: second,
+                image: (flags & crate::viewd_labels::VIEW_GRANTS != 0).then(|| {
+                    bytes
+                        .first_chunk()
+                        .unwrap_or(&[0; 8 * crate::viewd_labels::GRANTS_DIGEST_WORDS])
+                }),
+                ceiling: (flags & crate::viewd_labels::VIEW_MACHINE_GRANTS != 0).then(|| {
+                    bytes
+                        .last_chunk()
+                        .unwrap_or(&[0; 8 * crate::viewd_labels::GRANTS_DIGEST_WORDS])
+                }),
+            }),
     );
     viewd_paths_round_trip_holds(
         paths
@@ -3110,13 +3206,13 @@ fn view_named_placed(sent: &IpcMessage, window: &crate::bootstrap::NamedWindow) 
 /// its flags and set count in words 0 and 1, with the machine set its mark
 /// in word 2 and its handle the last cap, the owner root, if any, the cap
 /// before it, its set names the blocks after, and with the grants their
-/// profile name the block after the sets' and their digest the words after
-/// it.
+/// profile name the block after the sets' and each digest they carry, the
+/// image grants' first, in the words after it.
 fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitRequest<'_>) -> bool
 {
     use crate::viewd_labels::{
         GRANTS_DIGEST_WORDS, PROFILE_NAME_MAX, SET_PATH_MAX, VIEW_FLAGS, VIEW_GRANTS,
-        VIEW_MACHINE_SET, VIEW_OWNER_IN_MEMORY,
+        VIEW_MACHINE_GRANTS, VIEW_MACHINE_SET, VIEW_OWNER_IN_MEMORY,
     };
     // With the machine set, its mark is word 2 and its handle the
     // last cap; the owner root, if any, the cap before it.
@@ -3140,8 +3236,8 @@ fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitReques
         at = block.map_or(at, |(_, next)| next);
         count = count.saturating_add(1);
     }
-    // With the grants, the profile's name block after the sets' and the
-    // digest's words after it.
+    // With the grants, the profile's name block after the sets' and each
+    // digest's words after it, the image grants' first.
     let grants_read = match request.grants
     {
         Some(grants) =>
@@ -3149,18 +3245,26 @@ fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitReques
             let block = view_block_at(sent, at, PROFILE_NAME_MAX);
             let named = block.is_some_and(|(name, _)| same(name, grants.profile));
             at = block.map_or(at, |(_, next)| next);
-            let end = at.saturating_add(GRANTS_DIGEST_WORDS);
-            let digest = sent
-                .data_bytes()
-                .get(at.saturating_mul(WORD)..end.saturating_mul(WORD));
-            at = end;
-            named && digest.is_some_and(|digest| same(digest, grants.digest))
+            let mut digests = true;
+            for digest in [grants.image, grants.ceiling].into_iter().flatten()
+            {
+                let end = at.saturating_add(GRANTS_DIGEST_WORDS);
+                let read = sent
+                    .data_bytes()
+                    .get(at.saturating_mul(WORD)..end.saturating_mul(WORD));
+                at = end;
+                digests &= read.is_some_and(|read| same(read, digest));
+            }
+            named && digests && (grants.image.is_some() || grants.ceiling.is_some())
         }
         None => true,
     };
     placed
         && grants_read
-        && (request.flags & VIEW_GRANTS != 0) == request.grants.is_some()
+        && (request.flags & VIEW_GRANTS != 0) == request.grants.is_some_and(|g| g.image.is_some())
+        && (request.flags & VIEW_MACHINE_GRANTS != 0)
+            == request.grants.is_some_and(|g| g.ceiling.is_some())
+        && (request.flags & VIEW_MACHINE_GRANTS == 0 || machine_set)
         && request.flags == sent.word(0)
         && request.flags & !VIEW_FLAGS == 0
         && count == sent.word(1)
@@ -3520,7 +3624,7 @@ pub(crate) fn viewd_init_round_trip_holds(
     charges: [u64; 2],
     owner_root: Option<u64>,
     machine: Option<crate::viewd_labels::MachineSet>,
-    grants: Option<crate::viewd_labels::ImageGrants<'_>>,
+    grants: Option<crate::viewd_labels::Grants<'_>>,
 )
 {
     use crate::viewd_labels::{InitRequest, SESSIOND_BADGE, TABLE, decode_init, init_message};
@@ -3540,8 +3644,10 @@ pub(crate) fn viewd_init_round_trip_holds(
                     && read.charges == charges
                     && read.owner_root == owner_root
                     && read.machine == machine
-                    && read.grants.map(|g| (g.profile, *g.digest))
-                        == grants.map(|g| (g.profile, *g.digest))
+                    && read
+                        .grants
+                        .map(|g| (g.profile, g.image.copied(), g.ceiling.copied()))
+                        == grants.map(|g| (g.profile, g.image.copied(), g.ceiling.copied()))
                     && read.sets().count() == sets.len()
                     && read
                         .sets()
@@ -7269,6 +7375,29 @@ mod tests
         }));
     }
 
+    // Defect caught: seeds that no longer reach a coarse pool-status reply
+    // that reads back, or a register flags word minting the pool-status
+    // right, so the search starts from neither past the form checks.
+    #[test]
+    fn the_seeds_reach_a_coarse_reply_and_the_pool_status_flag()
+    {
+        use crate::memmgr_labels::{POOL_STATUS, decode_pressure, register_rights};
+        let messages: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| decode_pressure(m.words()).is_some_and(|p| p.draw_open))
+        );
+        assert!(
+            messages.iter().any(|m| {
+                register_rights(word_of(m, 0)).is_some_and(|r| r.contains(POOL_STATUS))
+            })
+        );
+    }
+
     // Defect caught: seeds that no longer reach the launcher's
     // START_PROCESS row with the two words of a spawner's numbers, so the
     // search starts from no numbered start the row admits.
@@ -7530,6 +7659,33 @@ mod tests
             named_seeds()
                 .iter()
                 .any(|(_, bytes)| reads_grants(&input_message(bytes)))
+        );
+    }
+
+    // Defect caught: no seed reaching an INIT that names both the image
+    // grants and the machine grants' ceiling, so the search starts from no
+    // input that reads the second digest.
+    #[test]
+    fn the_seeds_reach_an_init_with_machine_grants()
+    {
+        use crate::viewd_labels::{SESSIOND_BADGE, TABLE, decode_init};
+        let reads_both = |m: &IpcMessage| {
+            let m = IpcMessage {
+                badge: SESSIOND_BADGE,
+                ..*m
+            };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                decode_init(&admitted).is_ok_and(|request| {
+                    request
+                        .grants
+                        .is_some_and(|g| g.image.is_some() && g.ceiling.is_some())
+                })
+            })
+        };
+        assert!(
+            named_seeds()
+                .iter()
+                .any(|(_, bytes)| reads_both(&input_message(bytes)))
         );
     }
 

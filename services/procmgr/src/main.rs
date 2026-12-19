@@ -3747,6 +3747,15 @@ fn create_child(
     // record (PROCESS_DIED, which returns every page already billed to the
     // child) and drops the slot, except after an argv/env copy window that
     // would not unmap, whose record `settle_failed_argv_env` withholds.
+    // A child outside every session tree may read the full pool status
+    // (`memmgr_labels::POOL_STATUS`); one in a session reads the coarse
+    // status alone. The creator's tree attributes never change once it is
+    // inserted, so the reservation below records the same tree.
+    sched.budget.pool_status = !ctx
+        .tables
+        .lock()
+        .table
+        .creates_in_session(sched.creator, sched.on);
     let registration = register_with_memmgr(ctx.memmgr_ep, &sched.budget, ipc_buf);
     let mms = process::MemmgrSendGuard::new(registration, ctx.memmgr_ep, ipc_buf);
     if mms.cap() == 0
@@ -3809,17 +3818,7 @@ fn create_child(
         creator,
         relay: request.relay,
         argv_env,
-        // A checkpoint of a private image restores private, and a creator
-        // that carries the private-image tree attribute creates private.
-        sharing: if source.as_ref().is_some_and(restore::Source::private_image)
-            || ctx.tables.lock().table.creates_private(sched.creator)
-        {
-            process::Sharing::Private
-        }
-        else
-        {
-            process::Sharing::of_label(request.label)
-        },
+        sharing: child_sharing(ctx, request.label, source.as_ref(), sched.creator),
         source: source.as_ref(),
         ipc_buf,
     };
@@ -3862,6 +3861,28 @@ fn create_child(
         return Err(code);
     }
     result
+}
+
+/// How a create of label `label` below the creator `creator` shares its
+/// image: a checkpoint `source` of a private image restores private, and a
+/// creator that carries the private-image tree attribute creates private;
+/// otherwise as the label asks.
+fn child_sharing(
+    ctx: &ProcmgrCtx,
+    label: u64,
+    source: Option<&restore::Source>,
+    creator: u64,
+) -> process::Sharing
+{
+    if source.is_some_and(restore::Source::private_image)
+        || ctx.tables.lock().table.creates_private(creator)
+    {
+        process::Sharing::Private
+    }
+    else
+    {
+        process::Sharing::of_label(label)
+    }
 }
 
 /// The log source of the child of the create `sched` places: the source its

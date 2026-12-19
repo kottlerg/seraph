@@ -629,6 +629,42 @@ pub fn set_sink(name: &str, key: &str, value: &str, call: &mut Call<'_>) -> Resu
     Ok(())
 }
 
+/// The name of `log`'s authority over logd's history, a named capability its
+/// entry asks for.
+pub const QUERY: &str = "logd.query";
+
+/// The name of `log`'s authority over logd's sinks, a named capability its
+/// entry asks for.
+pub const CONTROL: &str = "logd.control";
+
+/// The name of the authority `command` runs on, [`QUERY`] for a show and
+/// [`CONTROL`] for the sinks, when `held` says the process holds it.
+///
+/// # Errors
+///
+/// The refusal `log` writes when it does not: no log authority when it
+/// holds neither, and otherwise the one it lacks.
+pub fn authority(command: &Command, held: impl Fn(&str) -> bool) -> Result<&'static str, String>
+{
+    let name = match command
+    {
+        Command::Show(_) => QUERY,
+        Command::Sinks | Command::SinkSet { .. } | Command::Help => CONTROL,
+    };
+    if held(name)
+    {
+        Ok(name)
+    }
+    else if !held(QUERY) && !held(CONTROL)
+    {
+        Err("no log authority".to_owned())
+    }
+    else
+    {
+        Err(format!("no {name} authority"))
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -941,5 +977,32 @@ mod tests
             Err(Error::TooLong)
         );
         assert_eq!(logd.sinks[1].1, "level=warn");
+    }
+    // Defect caught: a show run on the control authority or a sink setting on
+    // the query one, or a run that lacks its authority not refused, so a
+    // grant of one authority alone would act on the other.
+    #[test]
+    fn each_command_runs_on_its_own_authority_by_name()
+    {
+        let show = parse_args(["-n", "1"].map(String::from)).unwrap();
+        let set = parse_args(["sink", "serial", "level", "warn"].map(String::from)).unwrap();
+        let sinks = parse_args(["sinks"].map(String::from)).unwrap();
+        let both = |_: &str| true;
+        let query = |name: &str| name == QUERY;
+        let control = |name: &str| name == CONTROL;
+        let none = |_: &str| false;
+        assert_eq!(authority(&show, both), Ok(QUERY));
+        assert_eq!(authority(&show, query), Ok(QUERY));
+        assert_eq!(authority(&sinks, control), Ok(CONTROL));
+        assert_eq!(authority(&set, both), Ok(CONTROL));
+        assert_eq!(
+            authority(&set, query),
+            Err("no logd.control authority".to_owned())
+        );
+        assert_eq!(
+            authority(&show, control),
+            Err("no logd.query authority".to_owned())
+        );
+        assert_eq!(authority(&show, none), Err("no log authority".to_owned()));
     }
 }

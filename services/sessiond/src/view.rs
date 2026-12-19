@@ -13,9 +13,11 @@
 //! made from them; gives it the RECV of the request endpoint, the namespace
 //! endpoint, the tmpfs endpoint and the apps endpoint in the one named
 //! bootstrap round it serves it; installs the session's vfsd root as its root and starts it; makes the
-//! session-scratch node (`crate::scratch`); hands it a copy of each test
-//! seed the profile's `seeds` names (`NAMED_CAPS`), which a launch grants an
-//! entry its image grant grants it to; and initialises the view
+//! session-scratch node (`crate::scratch`); hands it a copy of each of the
+//! floor's capabilities sessiond holds, `timed`'s endpoint, which every
+//! install it makes carries, and of each test seed the profile's `seeds`
+//! names, which a launch grants an entry its image grant grants it to
+//! (`NAMED_CAPS`); and initialises the view
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
 //! the session-scratch node and the jobs node, a copy of the owner root, and,
 //! when the session's tree holds the machine's statement, a copy of the
@@ -387,8 +389,13 @@ impl Sessiond
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
             .and_then(|()| scratch::charges(view.scratch, jobs))
             .and_then(|charges| {
-                let machine = machine.map(|opened| (opened, self.trust.mark()));
-                let seeds: Vec<_> = self.named.test_seeds(record.seeds).collect();
+                let machine =
+                    machine.map(|opened| (opened, self.trust.mark(), self.loaded.ceiling.as_ref()));
+                let seeds: Vec<_> = self
+                    .named
+                    .floor()
+                    .chain(self.named.test_seeds(record.seeds))
+                    .collect();
                 init(view.request, record, (charges, &seeds), owner_root, machine)
             });
         self.view_rounds.settle(identity, send);
@@ -589,16 +596,20 @@ pub fn app_tree(root: u64, identifier: &str) -> Result<u64, u64>
 }
 
 /// The statement open for a session's tree and the machine-set mark, which an
-/// `INIT` carries as its machine set.
-type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64)>;
+/// `INIT` carries as its machine set, and the digest of image policy's grants
+/// ceiling when the statement's grants reach the session
+/// (`profiles::Loaded::ceiling`).
+type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64, Option<&'a [u8; 64]>)>;
 
 /// Send the view service, on a SEND of sessiond's kind on its request
-/// endpoint `request`, a copy of each of `seeds`, the test seeds `record`
-/// names, in `NAMED_CAPS` requests ([`hand_seeds`]), then `INIT`: the sets
+/// endpoint `request`, a copy of each of `seeds`, the floor's entries
+/// sessiond holds and the test seeds `record` names, in `NAMED_CAPS`
+/// requests ([`hand_seeds`]), then `INIT`: the sets
 /// and view flags of `record`, the charge-only handles `charges`, which the
 /// request moves, a copy of `owner_root` (0 for
 /// none), and of `machine`, a copy of the statement's handle and the mark
-/// (`viewd_labels::VIEW_MACHINE_SET`). A profile whose sessions keep no owner
+/// (`viewd_labels::VIEW_MACHINE_SET`), and with a ceiling the digest it is
+/// taken at (`viewd_labels::VIEW_MACHINE_GRANTS`). A profile whose sessions keep no owner
 /// storage has the view keep it in memory
 /// (`viewd_labels::VIEW_OWNER_IN_MEMORY`). The leader's root and the
 /// machine set's sequence the reply carries, or the reply's label (0 when the
@@ -652,7 +663,9 @@ fn left_ms(until: std::time::Instant) -> u32
 }
 
 /// Hand the view service, on sessiond's SEND `send`, a copy of each of
-/// `seeds`, each test seed under its `sessiond_labels::TEST_SEEDS` name, in
+/// `seeds`, each under its name: a floor entry under its
+/// `process_abi::FLOOR_NAMES` name, a test seed under its
+/// `sessiond_labels::TEST_SEEDS` name, in
 /// `NAMED_CAPS` requests of up to `MSG_CAP_SLOTS_MAX`, each call bounded by
 /// what remains to `until`. A request moves its copies, and the view service
 /// deletes those it refuses; a copy not sent is deleted here.
@@ -680,7 +693,7 @@ fn hand_seeds(send: u64, seeds: &[(&str, u64)], until: std::time::Instant) -> Re
             else
             {
                 delete(&copies);
-                return Err(failed("a test seed's copy"));
+                return Err(failed("a named capability's copy"));
             };
             names.push(name.as_bytes());
             copies.push(copy);
@@ -756,12 +769,15 @@ fn init_on(
             syscall::cap_derive(root, syscall::RIGHTS_ALL).map_err(|_| failed("its owner root"))?,
         ),
     };
-    // A handle that cannot be copied leaves the view on the image's sets.
-    let machine = machine.and_then(|(opened, mark)| {
-        opened
-            .handle_copy()
-            .map(|handle| vl::MachineSet { handle, mark })
-    });
+    // A handle that cannot be copied leaves the view on the image's sets
+    // and grants.
+    let (machine, ceiling) = machine
+        .and_then(|(opened, mark, ceiling)| {
+            opened
+                .handle_copy()
+                .map(|handle| (vl::MachineSet { handle, mark }, ceiling))
+        })
+        .map_or((None, None), |(machine, ceiling)| (Some(machine), ceiling));
     let delete_given = || {
         let handle = machine.map(|machine| machine.handle);
         for cap in charges.into_iter().chain(owner).chain(handle)
@@ -781,16 +797,23 @@ fn init_on(
     {
         flags |= vl::VIEW_MACHINE_SET;
     }
-    // The view reads the profile's grants file and takes it only at the
-    // digest sessiond accepted under the directory's signed index.
-    let grants = record.grants.as_ref().map(|digest| vl::ImageGrants {
-        profile: record.name.as_bytes(),
-        digest,
-    });
-    if grants.is_some()
+    // The view reads the profile's image grants and takes them only at the
+    // digest sessiond accepted under the directory's signed index, and the
+    // statement's grants of the profile under the ceiling, which it takes
+    // only at the digest sessiond accepted.
+    if record.grants.is_some()
     {
         flags |= vl::VIEW_GRANTS;
     }
+    if ceiling.is_some()
+    {
+        flags |= vl::VIEW_MACHINE_GRANTS;
+    }
+    let grants = (record.grants.is_some() || ceiling.is_some()).then_some(vl::Grants {
+        profile: record.name.as_bytes(),
+        image: record.grants.as_ref(),
+        ceiling,
+    });
     let Some(request) = vl::InitRequest::new(
         flags,
         sets.get(..count).unwrap_or_default(),

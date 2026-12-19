@@ -18,7 +18,7 @@ test = false
 [dependencies]
 # Flags, operand resolution, error lines and exit status, shared by the tools.
 cli-support = { path = "../cli-support" }
-# The QUERY_POOL_STATUS call to memmgr and its reply words.
+# The QUERY_PRESSURE call to memmgr and the reading of its reply.
 ipc = { path = "../../shared/ipc" }
 
 [lints]

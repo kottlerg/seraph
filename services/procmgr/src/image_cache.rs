@@ -49,6 +49,7 @@ pub fn register_store(memmgr_ep: u64, ipc_buf: *mut u64)
         max: None,
         node_handle: false,
         charge: 0,
+        pool_status: false,
     };
     let store = crate::register_with_memmgr(memmgr_ep, &budget, ipc_buf);
     if store.cap == 0

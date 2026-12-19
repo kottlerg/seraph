@@ -57,7 +57,7 @@ use syscall_abi::SyscallError;
 use viewd_compose::forwards::{self, Forwards};
 use viewd_compose::launch::{Access, Entry, Holdings, Session};
 use viewd_compose::named::Table as NamedTable;
-use viewd_compose::rules::SessionGrants;
+use viewd_compose::rules::SessionRules;
 use viewd_compose::{SETTINGS_COMMON, View};
 
 use crate::apps::Apps;
@@ -419,9 +419,10 @@ pub(crate) struct Viewd
     volumes: Mutex<Vec<Volume>>,
     /// The jobs and launch views.
     launches: Launches,
-    /// The session's image grants, when `INIT` named them and they were
-    /// taken: the rules of the entries they name (`viewd_compose::rules`).
-    grants: Option<SessionGrants>,
+    /// The session's image and machine grants, each when `INIT` named them
+    /// and they were taken, and the scope of each root its view composed:
+    /// the rules of its launches (`viewd_compose::rules`).
+    rules: SessionRules,
     /// The session's named capabilities, which `NAMED_CAPS` handed over
     /// before `INIT`: a launch grants copies of them
     /// (`viewd_compose::named`).
@@ -433,15 +434,14 @@ impl Viewd
     /// The view `view` of sets whose store directories are `stores`, with
     /// `flags` and the owner root `owner`, served on `namespace`, its
     /// in-memory trees `tmpfs`'s and its app trees `apps`'s, its launches
-    /// ruled by the image grants `grants` and granting of the named
-    /// capabilities `named`.
+    /// ruled by `rules` and granting of the named capabilities `named`.
     pub(crate) fn new(
         view: View,
         stores: Vec<Vec<u8>>,
         flags: u64,
         (owner, tmpfs, apps): (Option<u64>, &'static Tmpfs, &'static Apps),
         namespace: u64,
-        (grants, named): (Option<SessionGrants>, NamedTable),
+        (rules, named): (SessionRules, NamedTable),
     ) -> Self
     {
         Self {
@@ -456,7 +456,7 @@ impl Viewd
             admissions: Mutex::new(Forwards::new()),
             volumes: Mutex::new(Vec::new()),
             launches: Launches::new(),
-            grants,
+            rules,
             named,
         }
     }
@@ -467,10 +467,10 @@ impl Viewd
         &self.named
     }
 
-    /// The session's image grants, when it took them.
-    pub(crate) const fn grants(&self) -> Option<&SessionGrants>
+    /// What rules the session's launches: its grants and its roots' scopes.
+    pub(crate) const fn rules(&self) -> &SessionRules
     {
-        self.grants.as_ref()
+        &self.rules
     }
 
     /// The jobs and launch views.

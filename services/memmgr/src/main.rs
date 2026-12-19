@@ -1768,15 +1768,16 @@ fn insert_run(l: &mut MemLedger, run: FreeRun)
     }
 }
 
-/// Mint a fresh memmgr-minted process-identity badge: a client badge (kind
-/// 0) carrying `rights` (`memmgr_labels::PHYS_CLASS` for a phys-class
-/// process, none for every other) over 48 bits drawn from the kernel entropy
-/// pool, so no process badge is a node or object handle, redrawn off every key
-/// in use and off identity 0, which the swap authority's badge carries. The
-/// reserved records `MEMMGR_SELF_BADGE` and `INIT_SELF_BADGE` are of kind 15,
-/// which no draw produces. Random rather than monotonic so the
-/// process-registration count it would otherwise leak across the
-/// `REGISTER_PROCESS` boundary stays unguessable. Returns `None` if the
+/// Mint a fresh memmgr-minted process-identity badge: a client badge (kind 0)
+/// carrying `rights` (`memmgr_labels::PHYS_CLASS` for a phys-class process and
+/// `memmgr_labels::POOL_STATUS` for one registered with
+/// `memmgr_labels::REGISTER_POOL_STATUS`, no other right) over 48 bits drawn
+/// from the kernel entropy pool, so no process badge is a node or object
+/// handle, redrawn off every key in use and off identity 0, which the swap
+/// authority's badge carries. The reserved records `MEMMGR_SELF_BADGE` and
+/// `INIT_SELF_BADGE` are of kind 15, which no draw produces. Random rather than
+/// monotonic so the process-registration count it would otherwise leak across
+/// the `REGISTER_PROCESS` boundary stays unguessable. Returns `None` if the
 /// entropy draw fails (a kernel-contract violation). The 48-bit identity field
 /// (`ipc::badge`) holds far more badges than live records, so a draw that
 /// aliases a live badge is redrawn.
@@ -2564,16 +2565,14 @@ fn handle_register_process(
         return;
     }
     let flags = req.word(1);
-    let known = memmgr_labels::REGISTER_PHYS_CLASS
-        | memmgr_labels::REGISTER_RESERVE
-        | memmgr_labels::REGISTER_MAX
-        | memmgr_labels::REGISTER_NODE_HANDLE
-        | memmgr_labels::REGISTER_CHARGE_NODE;
-    if flags & !known != 0
+    // The badge's rights, PHYS_CLASS and POOL_STATUS by their flags; a flag
+    // memmgr does not know is refused.
+    let Some(rights) = memmgr_labels::register_rights(flags)
+    else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
-    }
+    };
 
     // The new process's budget node: under the node of the process whose
     // memmgr badge `data[2]` names, or top-level for 0, or with
@@ -2612,15 +2611,7 @@ fn handle_register_process(
         },
         reserve: flags & memmgr_labels::REGISTER_RESERVE != 0,
     };
-    let class = if flags & memmgr_labels::REGISTER_PHYS_CLASS == 0
-    {
-        Rights::NONE
-    }
-    else
-    {
-        memmgr_labels::PHYS_CLASS
-    };
-    let Some(new_badge) = mint_process_badge(l, class)
+    let Some(new_badge) = mint_process_badge(l, rights)
     else
     {
         // Unreachable: the entropy pool is seeded before any userspace runs.
@@ -3108,6 +3099,24 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         l.pool.window_counts().1,
         l.pool.stranded_pages().saturating_mul(PAGE_SIZE),
     ];
+    let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
+        .words(0, &words)
+        .build();
+    answer.set(reply);
+}
+
+/// Reply with the coarse pool status (services/memmgr/docs/ipc-interface.md
+/// § Label 40): the level `QUERY_POOL_STATUS` `data[7]` reports, whether the
+/// draw room is open (its `data[16]` at a demand chunk or more,
+/// [`free_pool::Ledger::draw_open`]), and its `data[22]`, each a level or a
+/// flag ([`memmgr_labels::pressure_reply`]). Read-only, on any client badge.
+fn handle_query_pressure(l: &MemLedger, answer: &mut Answer)
+{
+    let words = memmgr_labels::pressure_reply(memmgr_labels::Pressure {
+        level: pressure_wire(current_pressure()),
+        draw_open: l.draw_open(pool_total_pages()),
+        draw_short: l.draw_short(),
+    });
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .words(0, &words)
         .build();
@@ -8271,6 +8280,10 @@ fn route(
         memmgr_labels::QUERY_POOL_STATUS =>
         {
             handle_query_pool_status(held, answer, boot);
+        }
+        memmgr_labels::QUERY_PRESSURE =>
+        {
+            handle_query_pressure(held, answer);
         }
         memmgr_labels::REGISTER_REGION =>
         {

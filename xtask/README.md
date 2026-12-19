@@ -335,23 +335,26 @@ the directories of its set's rows.
 The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold the base apps
 (`src/apps/base.rs`): `seraph.commands`, whose entries are the command-line tools, `seraph.hello`,
 `seraph.log` and `seraph.shell`, each entry's executable the body of the program the build installs
-at `/programs/<name>`, presenting `terminal` to any caller, its manifest asking `namespace:read`
-for a tool that reads the files its operands name, `namespace` for one that writes them or for the
+at `/programs/<name>`, presenting `terminal` to any caller, its manifest asking `namespace:read` for
+a tool that reads the files its operands name, `namespace` for one that writes them or for the
 shell, and `logd.control logd.query` for `log`. An app is packed when the sysroot installs every
 program it holds, so a build of some components alone packs fewer, and none is packed on a sysroot
 that stages a services-layer harness, whose image holds no program. The test sets
-(`src/apps/test_sets.rs`) are written when the
-sysroot installs both `/system/tests/fixtures/programs/program-modes`, whose body is each test app's
-program (its `app` mode is what svctest's procmgr phases run), and
-`/system/tests/fixtures/programs/leader`, the leader app's executable, and only at install paths
-whose install row carries the test role (`src/layers.rs`), so no image without the test features
-holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § Sysroot layout):
+(`src/apps/test_sets.rs`) are written each when the sysroot installs every file its apps copy (its
+`Place::sources`), and a set whose files are not all installed is removed: the services layer's two
+sets copy `/system/tests/fixtures/programs/program-modes`, whose body is each test app's program
+(its `app` mode is what svctest's procmgr phases run), and `/system/tests/fixtures/programs/leader`,
+the leader app's executable; the programs layer's set copies `program-modes`,
+`/system/tests/usertest`, `/system/tests/usertest.conf` and
+`/system/tests/fixtures/programs/stdiotest`. They lie only at install paths whose install row
+carries the test role (`src/layers.rs`), so no image without the test features holds them
+([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § Sysroot layout):
 
 | Set | Store | Layer | Apps |
 |---|---|---|---|
 | `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose entry declares `storage` and `settings` and whose app names the group `test.seraph.leader.shared` (`LEADER_GROUP`), whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file, whose seal lists its files in sub-listings; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin: the machine test root's when the identity holds one, else a pin no store holds |
-| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; the broken-data app (`BROKEN_APP`), whose bundle holds a file with a block changed, one a byte short and one its seal does not name, which usertest reads through `/self/bundle` and the image check finds broken as listed; the app whose manifest disagrees with its seal's entry table (`DISAGREEING_APP`), the one app the packer seals without checking the manifest, which the view service refuses at `LAUNCH_VIEW`; one app for each ask and declaration usertest's launches exercise; and the two apps any caller may launch (`NESTED_APP`, and `NESTED_FILES_APP`, which asks `files`), which a launch view's process launches or spawns |
+| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; the broken-data app (`BROKEN_APP`), whose bundle holds a file with a block changed, one a byte short and one its seal does not name, which usertest reads through `/self/bundle` and the image check finds broken as listed; the app whose manifest disagrees with its seal's entry table (`DISAGREEING_APP`), the one app the packer seals without checking the manifest, which the view service refuses at `LAUNCH_VIEW`; one app for each ask and declaration usertest's launches exercise; and the two apps any caller may launch (`NESTED_APP`, and `NESTED_FILES_APP`, which asks `files`), which a launch view's process launches or spawns; usertest's app (`USERTEST_APP`, `test.seraph.usertest`, `usertest_apps`), whose hidden entry `usertest` (executable `bin/usertest`, the installed usertest) leads the test profile's session, whose data file `usertest.conf` is the installed plan file, and which holds each installed tester `/system/tests/programs/<name>` as a hidden entry `<name>` (callers leader, executable `testers/<name>`) that asks `commands` and what its subject's entry asks; the app `test.seraph.stdiotest` (entry `stdiotest`, callers any, from the installed `stdiotest`); and `test.seraph.shell.targets` (entries `display`, which presents `display`, and `plain`), which the shell tester's shell launches |
 
 The svctest fixtures crate holds the catalogue the boot and the image check share
 (`svctest_fixtures::apps`): the sets' paths, the fixture apps' identifiers and entries, and
@@ -379,7 +382,9 @@ labelled `machine test root`, for the app role; the machine set, of `sequence` 2
 The index also names four machine profiles under `profiles/` (`MACHINE_PROFILES`), which sessiond's
 configuration reader reads: `machine-owned`, whose owner the registry records; `machine-ceiling`,
 which sets a key image policy's `machine-config.profile-fields` does not name; `operator`, an image
-profile's name; and `machine-damaged`. Beside the statement the pack writes the owner registry,
+profile's name; and `machine-damaged`; and `machine-owned`'s machine grants under `grants/`
+(`MACHINE_GRANTS`), one line the grants ceiling the sign writes bounds and one it bounds in neither
+scope. Beside the statement the pack writes the owner registry,
 `/data/machine/state/sessiond/owners` (`write_registry`), with one record of `machine-owned`'s
 owner and one record of `machine-damaged` whose checksum is broken.
 The pack writes it only when the sysroot installs both programs. It writes the same machine set
@@ -872,7 +877,7 @@ judged otherwise, with its judgement.
 
 It then reads the stores and sets on the root partition (`src/apps/check.rs`): the image set and the
 image store in every image that holds the services layer (the ktest image holds none of it), and
-each test set the image's kind holds, when the image installs both `program-modes` and `leader` or
+each test set the image's kind holds, when the image installs every file the set's apps copy or
 holds the set; a test set in an image whose kind does not hold it fails the check. Each set must
 parse, its sub-listings open under its references, and each row's directory, named by its seal hash,
 agree with its seal: the seal parses, its body's SHA-512 is the row's seal hash and its identifier
@@ -975,8 +980,10 @@ composition and the boot runs no program. In a sysroot that stages the svctest b
 writes into that image policy, before it signs the configuration trees, the lines that admit the
 test statement when the pack writes it (§ Apps and sets): `machine-config = admit` and the pin of
 the build's root, which signs the statement, and `machine-config.trust = 1`
-(`svctest_stage::write_machine_admit`); the policy in the tree carries neither, since the pin is the
-build identity's, and a sign whose pack writes no statement drops them.
+(`svctest_stage::write_machine_admit`), and beside it image policy's grants ceiling,
+`/system/config/sessiond/machine.grants`, which bounds the test statement's machine grants; the
+policy in the tree carries neither line, since the pin is the build identity's, and a sign whose
+pack writes no statement drops them and the ceiling.
 
 Example — stage `svctest` as the canonical cells do and run it (`--repack-only` keeps the staging;
 a plain repack would restore the removed recipes):
@@ -2393,9 +2400,11 @@ naming each crate that failed.
 
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with
 `--github-output`, and with `--skip-passed` unless a dispatch's `kani-prove-all` input asks for
-every job: in `build-test.yml`, `--since` the base its `select` job found, with `cargo xtask cells
---since-covered` on a pull request and `--since-green` on a push to `master`, or a dispatch's
-`kani-since` input, and with no `--since` when there is none; in `burnin.yml` with no `--since`.
+every job: in `build-test.yml`, when its `select` job owes the jobs (`kani-owed`, § `cargo xtask
+cells`: on every push to `master` and dispatch, and on a pull request only while its base lies below
+`master`'s tip), `--since` the base that job found, with `cargo xtask cells --since-covered` on a
+pull request and `--since-green` on a push to `master`, or a dispatch's `kani-since` input, and
+with no `--since` when there is none; in `burnin.yml` with no `--since`.
 When the plan holds no job it says so in a notice on the run and no `prove` job runs; otherwise each
 `prove` job installs the release `--pin` prints, runs `--component <package> --shard <K/N>
 --pass-record`, with `--reuse-parts` when the plan ran with `--skip-passed`, writes the counts
@@ -2423,7 +2432,7 @@ host fails at once naming it, or with `--wait-host` waits for it, printing what 
 
 Print the CI cells a change owes ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
 Gating), which `build-test.yml`'s `select` job runs to build its `validate` and `bench`
-matrices.
+matrices, and whether the run owes the `kani` jobs.
 
 ```
 cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV>]
@@ -2435,7 +2444,7 @@ cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV
 | `--since <COMMIT>` | no base | The change from the merge base of this commit and `HEAD` to the working tree |
 | `--since-green <REV>` | no base | The change from the newest commit of `REV`'s first-parent history, 200 commits at most, whose `build-test` run on a push to `master` passed (`gh run list`, the 200 newest runs); every cell, after a `WARNING:` line, when there is none or the runs cannot be read. A push to `master` takes this base, so `master`'s own runs prove every commit, and a cell a red or cancelled run left unproven stays owed |
 | `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and a merge on a running tip joins its batch under the merge gate's rule (`gate-base-green`) |
-| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `fuzz-owed`, whether the `fuzz` job is; `base`, the base commit the selection measured from, empty when there is none |
+| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `fuzz-owed`, whether the `fuzz` job is; `kani-owed`, whether the `kani` jobs are; `base`, the base commit the selection measured from, empty when there is none |
 
 Without a base, every cell is owed. With one, the command places each changed file (`git diff
 --name-only` from the merge base of the base and `HEAD` to the working tree, a rename as both its
@@ -2473,6 +2482,14 @@ The `fuzz` job is owed apart from the cells: by a change to an input of every bu
 workflows, to an input of the build of `xtask/fuzz/targets`, whose closure holds the engine and
 every crate a target fuzzes, or to an input of the build of xtask, which drives it, its own
 sources and manifest and every crate it links; and without a base.
+
+The `kani` jobs, which prove from the same base, are owed by every run but a pull request's whose
+`--since-covered` base is `REV` itself, `master`'s tip, whose run passed or is proving its change:
+`master`'s push run of the merge proves the pull request's change, as a run proves the change no
+other run proves or is proving ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
+Gating). A base below the tip, which a red or cancelled `master` run leaves, owes them, so the head
+that merges onto a red tip has proved the tip's proofs again; so does a `--since` or
+`--since-green` base, and no base. The command prints `==> kani jobs owed:` with the reason.
 
 ---
 

@@ -38,7 +38,11 @@
 # `logd.sessions`), on which sessiond opens each session's namespace and log
 # endpoints; of the shipped recipes only sessiond's seed them, and svctest's
 # seeds the two test minters in their place. sessiond takes both at start and
-# holds them, and does not start without them.
+# holds them, and does not start without them. Then timed's endpoint
+# (`timed`), which a session's leader and every process its view service
+# installs are given by name, the floor's wall clock
+# (abi/process-abi/README.md § ProcessInfo); sessiond starts without it, its
+# sessions then without a wall clock.
 #
 # `reserve = yes` makes sessiond's own node a system-reserve node, so it lists
 # and stops while the free pool outside the reserve is spent; each session's
@@ -62,7 +66,7 @@ argv        = sessiond
 restart     = on_failure
 critical    = no
 namespace   = universal
-seed        = vfsd.sessions logd.sessions
+seed        = vfsd.sessions logd.sessions timed
 provides    = sessiond.operator:client+operator+remote:grant sessiond.console:client+operator+console:grant sessiond.shutdown:client+shutdown
 stop_source = program
 stop_endpoint = yes

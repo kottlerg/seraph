@@ -18,7 +18,7 @@ fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtur
 | [`date/`](date/README.md) | Writes the wall clock in UTC |
 | [`echo/`](echo/README.md) | Writes its arguments |
 | [`fb-charset/`](fb-charset/README.md) | Framebuffer character-set demo program |
-| [`free/`](free/README.md) | Writes memmgr's view of the system's memory |
+| [`free/`](free/README.md) | Writes memmgr's memory-pressure level and draw-room state |
 | [`grep/`](grep/README.md) | Writes the lines of files that contain a fixed string |
 | [`head/`](head/README.md) | Writes the first lines of files |
 | [`hello/`](hello/README.md) | Hello-world program; std-only, no Seraph cap awareness |
@@ -34,7 +34,7 @@ fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtur
 | [`tail/`](tail/README.md) | Writes the last lines of files |
 | [`touch/`](touch/README.md) | Creates empty files |
 | [`uptime/`](uptime/README.md) | Writes the time since the kernel timer started |
-| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, installed as `/system/tests/usertest` |
+| [`usertest/`](usertest/README.md) | Programs-surface test orchestrator, the hidden entry `usertest` of the app `test.seraph.usertest`, installed as `/system/tests/usertest` |
 | [`wc/`](wc/README.md) | Counts the lines, words and bytes of files |
 
 ---

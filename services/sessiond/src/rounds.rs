@@ -18,7 +18,8 @@
 //! endpoint once its rounds end. A started leader whose rounds have not ended
 //! by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` is ended with its session.
 //!
-//! The rounds carry sessiond's named entries, then the session's own: its
+//! The rounds carry sessiond's named entries, `timed`'s endpoint among
+//! them (`process_abi::TIMED_NAME`, the floor's), then the session's own: its
 //! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, and a launcher's SEND on
 //! its view service's request endpoint, as `viewd_labels::RESOLVER_NAME`,
 //! then, in the usertest image, a copy of each of sessiond's test seeds its
@@ -43,8 +44,11 @@ use crate::Sessiond;
 
 /// The capabilities every leader's named rounds give it, each under its name:
 /// originals sessiond holds for its lifetime, of which each leader receives a
-/// derived copy. Empty but under `sessiond_labels::HOLD_ARG`, where they are
-/// a Notification and an `EventQueue` the leader fixture finds by name.
+/// derived copy. `timed`'s endpoint, under `process_abi::TIMED_NAME`, when
+/// svcmgr resolved sessiond's `timed` seed: the floor's wall clock, which
+/// the view service is handed too ([`Named::floor`]). Under
+/// `sessiond_labels::HOLD_ARG` besides, a Notification and an `EventQueue`
+/// the leader fixture finds by name.
 pub struct Named
 {
     entries: Vec<(&'static str, u64)>,
@@ -75,6 +79,35 @@ impl Named
             test_seeds: seeds,
             ..self
         }
+    }
+
+    /// These entries with `timed`'s endpoint `timed` under
+    /// `process_abi::TIMED_NAME`, unchanged when `timed` is 0; `None`,
+    /// logged, when the entry's memory cannot be had.
+    pub fn with_timed(mut self, timed: u64) -> Option<Self>
+    {
+        if timed == 0
+        {
+            return Some(self);
+        }
+        if self.entries.try_reserve(1).is_err()
+        {
+            std::os::seraph::log!(error: "the timed entry was not made");
+            return None;
+        }
+        self.entries.push((process_abi::TIMED_NAME, timed));
+        Some(self)
+    }
+
+    /// The floor's entries held (`process_abi::FLOOR_NAMES`), each name with
+    /// sessiond's original: what the session's view service is handed in
+    /// `NAMED_CAPS` (`crate::view`), which every install it makes carries.
+    pub fn floor(&self) -> impl Iterator<Item = (&'static str, u64)> + '_
+    {
+        self.entries
+            .iter()
+            .copied()
+            .filter(|&(name, _)| process_abi::FLOOR_NAMES.contains(&name))
     }
 
     /// The test seeds held, bit `i` for `sessiond_labels::TEST_SEEDS[i]`.

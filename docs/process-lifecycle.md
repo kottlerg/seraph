@@ -675,11 +675,12 @@ hidden-entry right and its view-installer right, and so is the view installer it
 interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Label 49:
 `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`), and so are `CONFIGURE_TREE`'s rounds and commit
 with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), the
-private-image attribute (`CREATE_PRIVATE_IMAGE`), and the anchor set, which procmgr builds on
+private-image attribute (`CREATE_PRIVATE_IMAGE`), the session mark and the full pool status it
+withholds, and the anchor set, which procmgr builds on
 `TRUST_EXTEND` and sessiond asks for each session's tree whose profile's `trust` rule names the
 machine scope (§ Label 57: `TRUST_EXTEND`;
 [Session Supervision](session-supervision.md) § The machine scope). Design intent, not yet
-implemented: the session mark by
+implemented: the session mark's withholding of the service registry by
 [#2154](https://github.com/kottlerg/seraph/issues/2154), the unsealed flag by
 [#2158](https://github.com/kottlerg/seraph/issues/2158) and the origin token by
 [#2161](https://github.com/kottlerg/seraph/issues/2161).
@@ -695,8 +696,14 @@ sessiond); its rights are minting a view installer, starting a profile's hidden 
 
 - **At the create**, the attributes that must hold from the process's first instruction: the anchor
   set, given through `TRUST_EXTEND` at `CREATE_FROM_APP` so that procmgr verifies the leader against
-  the boot store and that set; the session mark, which procmgr passes to memmgr at registration and
-  which withholds memmgr's full pool-status right; and the private-image attribute
+  the boot store and that set; the session mark, which procmgr sets on every process created on the
+  session-creator capability, or on a tree creator, which is served as it, and which every process
+  of the tree inherits (`TreeAttrs::session`): procmgr registers each process without the mark
+  with memmgr's full pool-status right (`REGISTER_POOL_STATUS`) and each with it without, so a
+  session's processes read the level and the draw room's state (`QUERY_PRESSURE`) and not the
+  machine's memory shape (`QUERY_POOL_STATUS`;
+  [memmgr IPC interface](../services/memmgr/docs/ipc-interface.md) § Label 40); and the
+  private-image attribute
   (`CREATE_PRIVATE_IMAGE`), under which no process of the tree attaches a shared image of its text.
   The private-image attribute is a create flag because the create loads the process's image: the
   choice between the image object's shared text and a private copy is made when the text is

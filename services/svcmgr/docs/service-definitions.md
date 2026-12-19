@@ -294,9 +294,9 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `sessiond.shutdown` | svcmgr (`sessiond.svc` provider) | client-kind SEND on sessiond's service endpoint carrying `SHUTDOWN_AUTHORITY`, gating `END_SESSIONS`, which ends every session before a power-off or reset, and `RESUME_SESSIONS`, which admits opens again when the act did not take effect (seeded by pwrmgr only) | no |
 | `swapd.restore` | svcmgr (`swapd.svc` provider) | client-kind SEND on swapd's endpoint carrying `REDIRECT_AUTHORITY` over identity 1, which swapd's gate refuses: it admits the right over identity 0 alone (`swapd_labels::REDIRECT_BADGE`, which swapd mints for memmgr) (seeded by no recipe) | no |
 | `crashd.core` | svcmgr (`crashd.svc` provider) | client-kind `SEND\|GRANT` carrying `LIVE_CORE_AUTHORITY` on crashd's live-core endpoint, the authority to ask for a live core, whose request moves the account the capture is charged to (seeded by svctest only) | no |
-| `logd.query` | svcmgr (minted from the reserved master-log source) | client-kind `SEND\|GRANT` carrying the query right (`log_labels::authority_badge`) over identity 0 on the master log endpoint: logd's `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT`, since `LOG_SUBSCRIBE` moves a signal to logd (seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
+| `logd.query` | svcmgr (minted from the reserved master-log source) | client-kind `SEND\|GRANT` carrying the query right (`log_labels::authority_badge`) over identity 0 on the master log endpoint: logd's `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT`, since `LOG_SUBSCRIBE` moves a signal to logd (seeded by svctest, and by sessiond's usertest-image recipe for the test profile's view service, which grants it to the log tester's launch and to `log`'s in its job) | no |
 | `logd.follow` | svcmgr (minted from the reserved master-log source) | client-kind `SEND\|GRANT` carrying the follow right over identity 0 on the master log endpoint, for external sinks: the same reads and `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT` (seeded by logdisk's recipe and svctest's) | no |
-| `logd.control` | svcmgr (minted from the reserved master-log source) | client-kind SEND carrying the control right over identity 0 on the master log endpoint: logd's `SINK_LIST` and `SINK_SET` ([logd IPC interface](../../logd/docs/ipc-interface.md) § Sink control; seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
+| `logd.control` | svcmgr (minted from the reserved master-log source) | client-kind SEND carrying the control right over identity 0 on the master log endpoint: logd's `SINK_LIST` and `SINK_SET` ([logd IPC interface](../../logd/docs/ipc-interface.md) § Sink control; seeded by svctest, and by sessiond's usertest-image recipe for the test profile's view service, which grants it to the log tester's launch and to `log`'s in its job) | no |
 | `logd.flush` | svcmgr (minted from the reserved master-log source) | client-kind SEND carrying the flush right over identity 0 on the master log endpoint: logd's `LOG_FLUSH` barrier ([logd IPC interface](../../logd/docs/ipc-interface.md) § Flush barrier; seeded by pwrmgr, which waits on it before a power-off or reset, acpid, which waits on it before the register write of one, crashd, which waits on it before it declines a fault, and svctest) | no |
 | `vfsd.sessions` | svcmgr (endowed session-minter SEND, CAPS slot `VFSD_SESSIONS`) | `vfsd_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 0) on vfsd's service endpoint, published seed-only, its seeds keeping `GRANT` (`OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd) (seeded by sessiond's recipes, which open every session's vfsd endpoint on it) | no |
 | `vfsd.sessions.test` | svcmgr (endowed session-minter SEND, CAPS slot `VFSD_SESSIONS_TEST`) | `vfsd_labels::SESSION_MINTER`-kind SEND (kind 1, no rights, identity 1) on vfsd's service endpoint, published seed-only, its seeds keeping `GRANT`, whose sessions vfsd keeps apart from sessiond's (seeded by svctest's recipe) | no |
@@ -587,7 +587,7 @@ Interface](../../procmgr/docs/ipc-interface.md) § Session creator). A create ma
 instance's own create, and one that starts an app's hidden entry is admitted whatever the
 instance's identity. svcmgr delivers it in the bootstrap slot after the `seed` caps, after any
 debug-, stop-, entropy- and PMU-authority slots and the shutdown actuator's core-death slot, and
-before the [`stop_endpoint`](#stop_endpoint) slot (`cap[3]` for sessiond, after its two seeds). A
+before the [`stop_endpoint`](#stop_endpoint) slot (`cap[4]` for sessiond, after its three seeds). A
 launch that fails after the create deletes it with the rest of the round; svcmgr keeps no copy, so
 a restart's create mints the next instance its own, and the old one names a process that is gone.
 
@@ -650,11 +650,11 @@ Stop Sources](../../../docs/session-supervision.md#stop-sources)). svcmgr create
 the service's first launch and holds its original for the service's life, as it holds the provided
 endpoint, so a SEND on it that is still held reaches the next instance. On every launch it serves
 the instance a derivation of it carrying the receive right alone, in the bootstrap slot after the
-`seed` caps and after any authority slots, the last slot (`cap[4]` for sessiond, after its two seeds
-and its session creator), and `LIST_STOP_SOURCES` hands a stop-authority holder the stop-badged SEND
-on this endpoint in place of one on the service endpoint. svcmgr publishes no name on it, so the
-only SENDs on it are those the stop-source list hands out. A create or derive that fails fails the
-launch.
+`seed` caps and after any authority slots, the last slot (`cap[5]` for sessiond, after its three
+seeds and its session creator), and `LIST_STOP_SOURCES` hands a stop-authority holder the
+stop-badged SEND on this endpoint in place of one on the service endpoint. svcmgr publishes no name
+on it, so the only SENDs on it are those the stop-source list hands out. A create or derive that
+fails fails the launch.
 
 The parser rejects `yes` on a recipe without `stop_source`, since only a stop source is listed.
 sessiond's recipe sets it: its stop thread is the stop endpoint's one receiver

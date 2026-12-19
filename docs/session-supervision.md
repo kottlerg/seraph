@@ -51,7 +51,7 @@ part removes its row.
 
 | Part | Issue |
 |---|---|
-| Machine grants, spaces, and the owners of spaces in the owner registry (§ The configuration reader, § Profiles) | #2156 |
+| Spaces, and the owners of spaces in the owner registry (§ The configuration reader, § Profiles) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | An app sender's identity in its lines' origin (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
@@ -277,7 +277,7 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   `pwrmgr.shutdown` when the leader exits, and sessiond honours the key only while it holds that
   seed, otherwise refusing the profile at load and logging the refusal; the profile's `seeds` key
   names the test seeds (`pwrmgr.deny`, `logd.query`, `logd.control`) that sessiond takes from its
-  own seeds and hands the session's view service, which grants each to a launch whose image grant
+  own seeds and hands the session's view service, which grants each to a launch whose grant
   names it ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#named-capabilities)
   § Named capabilities), and a program leader as named capabilities in its bootstrap rounds; an
   app leader holds none itself. The leader never holds `pwrmgr.shutdown`.
@@ -459,8 +459,10 @@ profiles taken and refused and whether the read applied, or the cause of the ref
 the read on a thread of its own, since the read receives on its rounds endpoint and the service
 thread holds the hook's pending reply.
 
-Machine grants, which image policy's ceiling bounds, are design intent (#2156; [Application
-Model](application-model.md) § Grants).
+The statement's machine grants, files `grants/<profile>.grants`, are not the reader's: the view
+service of each session that opens the statement reads its profile's through the verified-index
+handle and applies them within image policy's grants ceiling
+([Application Model](application-model.md) § Grants).
 
 ---
 

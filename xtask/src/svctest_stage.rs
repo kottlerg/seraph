@@ -505,9 +505,10 @@ fn stage_profiles(sysroot: &Path) -> Result<()>
 const MACHINE_TRUST: u64 = 1;
 
 /// The lines after `machine-config.trust` that let the test statement set
-/// machine profiles (`svctest_fixtures::statements::PROFILE_FIELDS`).
+/// machine profiles (`svctest_fixtures::statements::PROFILE_FIELDS`) and
+/// machine grants.
 const MACHINE_LINES: &str = concat!(
-    "machine-config.sections = profiles\n",
+    "machine-config.sections = grants profiles\n",
     "machine-config.profile-fields = leader memory_max services_share sets\n"
 );
 
@@ -537,13 +538,16 @@ fn is_admit_line(line: &str) -> bool
 /// (`crate::apps::statements::writes_statements`): `machine-config = admit`
 /// the pin of the build's root (`Signer::root_pin`), which signs the
 /// statement, `machine-config.trust` [`MACHINE_TRUST`], and the
-/// `profiles` section with the profile fields its machine profiles may set
-/// ([`MACHINE_LINES`]). Lines of those
-/// keys an earlier sign wrote are dropped first, so a sysroot whose pack
-/// writes no statement admits none. Called by the sign before it signs the
-/// configuration trees; a policy whose body already holds those lines is
-/// left as it is. The services layer's policy in the tree carries no such
-/// line, since the pin is the build identity's.
+/// `grants` and `profiles` sections with the profile fields its machine
+/// profiles may set ([`MACHINE_LINES`]); and beside it image policy's grants
+/// ceiling (`svctest_fixtures::statements::GRANTS_CEILING`) at
+/// [`CEILING`]. Lines of those keys an earlier sign wrote are dropped
+/// first, and the ceiling removed, so a sysroot whose pack writes no
+/// statement admits none. Called by the sign before it signs the
+/// configuration trees; a policy whose body already holds those lines, or a
+/// ceiling whose body is the text, is left as it is. The services layer's
+/// policy in the tree carries no such line, since the pin is the build
+/// identity's.
 ///
 /// # Errors
 ///
@@ -571,7 +575,8 @@ pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
         .filter(|line| !is_admit_line(line))
         .flat_map(|line| [line, "\n"])
         .collect();
-    if crate::apps::statements::writes_statements(signer, sysroot)
+    let admits = crate::apps::statements::writes_statements(signer, sysroot);
+    if admits
     {
         let pin = crate::signing::store::hex(&signer.root_pin()?);
         let _ = write!(
@@ -580,6 +585,46 @@ pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
         );
     }
     if text.as_bytes() != body
+    {
+        fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    }
+    write_ceiling(
+        sysroot,
+        admits.then_some(svctest_fixtures::statements::GRANTS_CEILING),
+    )
+}
+
+/// The sysroot-relative path of image policy's grants ceiling
+/// (`sessiond_config::MACHINE_GRANTS_PATH`).
+const CEILING: &str = "system/config/sessiond/machine.grants";
+
+/// Write the grants ceiling `text` at [`CEILING`] in the sysroot at
+/// `sysroot`, unless the ceiling's body already is `text`; with no text,
+/// remove the ceiling.
+///
+/// # Errors
+///
+/// When the ceiling cannot be read, written or removed.
+fn write_ceiling(sysroot: &Path, text: Option<&str>) -> Result<()>
+{
+    let path = sysroot.join(CEILING);
+    let Some(text) = text
+    else
+    {
+        return match fs::remove_file(&path)
+        {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+        };
+    };
+    let held = match fs::read(&path)
+    {
+        Ok(object) => body_of(&object)?.to_vec(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if held != text.as_bytes()
     {
         fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     }
@@ -1272,8 +1317,8 @@ mod tests
     }
 
     // Defect caught: sessiond's usertest recipe drifting from the table of
-    // test seeds, which sessiond takes by position, so a seed reaches the
-    // wrong name.
+    // test seeds, or from timed's place before them, which sessiond takes by
+    // position, so a seed reaches the wrong name.
     #[test]
     fn the_usertest_sessiond_recipe_seeds_the_test_seeds_in_order()
     {
@@ -1293,7 +1338,13 @@ mod tests
                 })
                 .unwrap_or_else(|| panic!("{} has no {key} line", path.display()))
         };
-        let mut want = vec!["vfsd.sessions".to_owned(), "logd.sessions".to_owned()];
+        // timed's endpoint follows the minters, as in the default recipe
+        // (sessiond's `TIMED_SLOT`), and the test seeds follow it.
+        let mut want = vec![
+            "vfsd.sessions".to_owned(),
+            "logd.sessions".to_owned(),
+            process_abi::TIMED_NAME.to_owned(),
+        ];
         want.extend(
             ipc::sessiond_labels::TEST_SEEDS
                 .iter()
@@ -1652,10 +1703,15 @@ mod tests
     // Defect caught: the svctest image's policy not admitting the root that signs the test
     // statement, so no session's tree is given the machine root; an admit line left in a
     // sysroot whose pack writes no statement, or written into the policy of an image that
-    // stages no svctest; or a line the policy decoder refuses.
+    // stages no svctest; or a line the policy decoder refuses; or a grants ceiling left beside a
+    // policy that admits no statement, or one that does not bound the test statement's machine
+    // grants as the machine_config phase expects.
     #[test]
     fn the_svctest_policy_admits_the_test_statement_when_the_pack_writes_it()
     {
+        use sessiond_config::grants::{Scope, decode, decode_ceiling};
+        use svctest_fixtures::statements as fixture;
+
         use crate::apps::test_sets::{LEADER_SOURCE, PROGRAM_SOURCE};
 
         let root = scratch("machine-admit");
@@ -1673,8 +1729,14 @@ mod tests
         fs::create_dir_all(recipe.parent().unwrap()).unwrap();
         fs::write(&recipe, "").unwrap();
         fs::write(&policy, format!("{base}machine-config = admit 00\n")).unwrap();
+        let ceiling = sysroot.join(CEILING);
+        fs::write(&ceiling, "stale").unwrap();
         write_machine_admit(&sysroot, &signer).unwrap();
         assert_eq!(read(), base, "a sysroot whose pack writes no statement");
+        assert!(
+            !ceiling.exists(),
+            "a ceiling beside a policy that admits no statement"
+        );
         for source in [PROGRAM_SOURCE, LEADER_SOURCE]
         {
             let path = sysroot.join(source);
@@ -1699,6 +1761,46 @@ mod tests
         let (pins, count) = machine.pins();
         assert_eq!(count, 1);
         assert_eq!(pins[0], signer.root_pin().unwrap());
+        assert!(machine.admits_section(sessiond_config::policy::SECTIONS[0]));
+        // The ceiling bounds the leader fixture's app in the system scope and
+        // the machine app's hidden entry in the machine scope; of the test
+        // statement's machine grants it bounds the first line and not the
+        // second.
+        assert_eq!(
+            fs::read_to_string(&ceiling).unwrap(),
+            fixture::GRANTS_CEILING
+        );
+        let bound = decode_ceiling(fixture::GRANTS_CEILING.as_bytes()).unwrap();
+        assert!(
+            bound
+                .bound(Scope::System, "test.seraph.leader", "leader")
+                .is_some()
+        );
+        assert!(
+            bound
+                .bound(
+                    Scope::Machine,
+                    fixture::MACHINE_APP,
+                    fixture::MACHINE_LEADER_ENTRY
+                )
+                .is_some()
+        );
+        assert_eq!(fixture::GRANTS_DIR, sessiond_config::STATEMENT_GRANTS_DIR);
+        let owned = decode(
+            fixture::OWNED_PROFILE.as_bytes(),
+            fixture::OWNED_GRANTS.as_bytes(),
+        )
+        .unwrap();
+        let unbounded: Vec<String> = owned
+            .lines()
+            .filter(|line| {
+                [Scope::System, Scope::Machine]
+                    .iter()
+                    .all(|&scope| bound.bound(scope, line.identifier, line.entry).is_none())
+            })
+            .map(|line| format!("{} {}", line.identifier, line.entry))
+            .collect();
+        assert_eq!(unbounded, [fixture::UNBOUNDED_GRANT]);
         write_machine_admit(&sysroot, &signer).unwrap();
         assert_eq!(read(), admitted, "a second sign");
         let _ = fs::remove_dir_all(&root);

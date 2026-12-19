@@ -871,7 +871,7 @@ number of rights it defines:
 |---|---|---|---|
 | procmgr main | client (2: death event queue, debug); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4); job root (2: list jobs, destroy a job) | 8 | 11 |
 | procmgr crash endpoint | process binding (0); thread crash binding (0); debugger binding (0) | 3 | 0 |
-| memmgr | client (2: phys class, swap); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
+| memmgr | client (3: phys class, swap, pool status); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
 | sessiond service endpoint | client (4: operator, shutdown, console, remote) | 1 | 4 |
 | sessiond stop endpoint (a stop source) | client (0); stop (0) | 2 | 0 |

@@ -3,7 +3,7 @@
 
 // programs/wc/tester/src/main.rs
 
-//! Per-program tester for `/programs/wc` (docs/testing.md § Per-program
+//! Per-program tester for `/commands/wc` (docs/testing.md § Per-program
 //! tester protocol): the three counts of a file, a flag narrowing them, the
 //! total over several files, a missing operand reported while the files
 //! after it are still counted, and a missing operand list refused.

@@ -198,12 +198,12 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
     (
         "rootfs/system/config/sessiond/usertest/",
         Class::Layer(Layer::Programs),
-        "the test profile, whose session's leader is usertest, and its image grants",
+        "the test profile, whose session's leader is usertest's app, and its image grants",
     ),
     (
         "rootfs/system/tests/usertest.conf",
         Class::Layer(Layer::Programs),
-        "usertest's plan file: its testers, their bounds and the capabilities each takes",
+        "usertest's plan file: its testers, their bounds and the apps and files it checks",
     ),
     (
         "rootfs/data/machine/",
@@ -548,6 +548,12 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         Layer::Programs,
         Role::System,
         "the recovery profile, whose leader is the shell, a base app",
+    ),
+    (
+        "system/config/profiles/usertest.profile",
+        Layer::Programs,
+        Role::Test,
+        "the test profile as `mkdisk --usertest` stages it, whose leader is usertest's app",
     ),
     (
         "system/config/svcmgr/tests/",

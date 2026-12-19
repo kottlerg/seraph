@@ -21,34 +21,32 @@ revokes every capability minted on them
 - **The request endpoint.** sessiond's `INIT` names the session's sets, the profile's view flags,
   the charge-only handles of the session-scratch node and the jobs node, the owner root, and, where
   image policy admits the machine's provisioning statement and the profile's `trust` rule names the
-  machine scope, a verified-index handle on it with the machine-set mark, and the profile's name and
-  the digest of its image grants sessiond took; the view service reads and takes those grants
-  ([docs/launch.md](docs/launch.md#the-rules) § The rules), makes its
-  in-memory trees, reads and composes the sets, the machine set last, each row only under a root the
-  session's process tree holds (procmgr's
-  `QUERY_ROOT`), and answers with the leader's root, a node cap on the root of the view, which
-  sessiond installs as the leader's namespace root, and the machine set's `sequence` it accepted.
-  Before `INIT`, sessiond's `NAMED_CAPS` hands it the session's named capabilities, which a launch
-  grants a child whose entry asks for one under an ask the rules grant
-  ([docs/launch.md](docs/launch.md#named-capabilities) § Named capabilities).
-  A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block `CREATE_FROM_APP`
-  takes and the app's store directory, and `RESOLVE_APP` an app's identifier and an entry's name
-  or executable to the same answer, which sessiond takes for an app leader; on a job badge, each
-  resolves only within the view the badge names, answered with the view service's own trees of
-  the apps
-  ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`),
-  and a job badge (the leader's, minted on this endpoint, whose main thread serves sessiond and the
-  leader alone; each launch view's, minted on the jobs endpoint the view service creates at `INIT`
-  beneath its copy of this endpoint, served by its own threads) composes and installs the launch
-  view of a child `CREATE_FROM_APP` made
-  (`LAUNCH_VIEW`), or installs its own launch view on a same-app child of its holder
-  (`INHERIT_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
-  a launch naming a path beyond its job's ceiling, or one only an ask the rules leave to consent
-  covers, is referred to the leader instead, which reads
+  machine scope, a verified-index handle on it with the machine-set mark, and the profile's name,
+  the digest of its image grants sessiond took and, beside the handle, the digest of image policy's
+  grants ceiling sessiond took; the view service reads and takes those grants, the statement's
+  machine grants of the profile through the handle ([docs/launch.md](docs/launch.md#the-rules) § The
+  rules), makes its in-memory trees, reads and composes the sets, the machine set last, each row
+  only under a root the session's process tree holds (procmgr's `QUERY_ROOT`), and answers with the
+  leader's root, a node cap on the root of the view, which sessiond installs as the leader's
+  namespace root, and the machine set's `sequence` it accepted. Before `INIT`, sessiond's
+  `NAMED_CAPS` hands it the session's named capabilities, which a launch grants a child whose entry
+  asks for one under an ask the rules grant ([docs/launch.md](docs/launch.md#named-capabilities) §
+  Named capabilities). A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block
+  `CREATE_FROM_APP` takes and the app's store directory, and `RESOLVE_APP` an app's identifier and
+  an entry's name or executable to the same answer, which sessiond takes for an app leader; on a job
+  badge, each resolves only within the view the badge names, answered with the view service's own
+  trees of the apps ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it
+  (`JOB_BADGE`), and a job badge (the leader's, minted on this endpoint, whose main thread serves
+  sessiond and the leader alone; each launch view's, minted on the jobs endpoint the view service
+  creates at `INIT` beneath its copy of this endpoint, served by its own threads) composes and
+  installs the launch view of a child `CREATE_FROM_APP` made (`LAUNCH_VIEW`), or installs its own
+  launch view on a same-app child of its holder (`INHERIT_VIEW`), with the view installer over the
+  leader sessiond hands over (`ADOPT_LEADER`); a launch naming a path beyond its job's ceiling, or
+  one only an ask the rules leave to consent covers, is referred to the leader instead, which reads
   and refuses the referrals (`REFERRALS`), and its launcher reads the end on its job badge
   (`TICKET`) ([docs/launch.md](docs/launch.md)). The leader mints a volume placer on it
-  (`VOLUME_PLACER`), a badge that only places a root under the session's `/volumes`
-  (`ADD_VOLUME`) ([docs/view.md](docs/view.md) § Volumes).
+  (`VOLUME_PLACER`), a badge that only places a root under the session's `/volumes` (`ADD_VOLUME`)
+  ([docs/view.md](docs/view.md) § Volumes).
 - **The namespace endpoint.** Every node cap of the view, and of each launch view, is minted on it,
   and a walk that reaches an entry held in another server is forwarded there
   ([docs/view.md](docs/view.md)).
@@ -121,7 +119,7 @@ viewd/
 │   │   ├── mod.rs         # Launches, the badges, the launch, the referrals, the event drain
 │   │   └── calls.rs       # QUERY_IDENTITY, the manifest's READ_APP_FILE, INSTALL_VIEW, OBSERVE
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace/jobs threads
-│   ├── machine.rs         # The machine set read through the statement's verified-index handle
+│   ├── machine.rs         # The machine set and machine grants read through the statement's handle
 │   ├── resolve.rs         # RESOLVE_COMMAND, RESOLVE_APP: the seal read and checked, the reply
 │   ├── sets.rs            # The sets read through procmgr's verified read, the notices logged
 │   ├── tmpfs/             # The tmpfs backend: the tmpfs endpoint's loop and handlers
@@ -158,7 +156,7 @@ viewd/
 | (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
 | (`INIT` cap[1]) | A charge-only handle to the jobs node: the leader's `/scratch` |
 | (`JOB_BADGE` cap[0]) | A charge-only handle to the node the leader charges a job to: the job's `/scratch`, held until the job ends |
-| (`NAMED_CAPS` caps) | The session's named capabilities, each under its name, kept for the session's life: a launch grants copies of them |
+| (`NAMED_CAPS` caps) | The session's named capabilities, each under its name, kept for the session's life: a launch grants copies of them, and every install carries the floor's (`timed`) |
 | (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files`, `/settings`, the containers and the groups |
 | (`ADOPT_LEADER` cap[0]) | The view installer over the leader: every launch view is installed through it |
 | (`ADOPT_LEADER` cap[1]) | An app leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |
@@ -177,7 +175,10 @@ mapping of `/settings/<identifier>`, a container and a group under the root pin 
 and a launch's holdings (a job's ceiling, a launch's grant in its order of refusals, `/`, read-only
 asks, `/tmp`, the trees passed down a job, the own storage its entry declares, the working
 directory's refusals, the session's table of groups and its bound, and the entries a launch beyond
-the ceiling refers), and the referral tickets (the quota, the timeout seen without a thread, the
+the ceiling refers), the rules (the defaults, a grant as its identity's ceiling, the image and
+machine grants each taken only at the digest sessiond accepted, a machine grant applied only within
+the ceiling's line of its app's root's scope and never to an owner root's app), and the referral
+tickets (the quota, the timeout seen without a thread, the
 ends, the release of a ticket and of its signal on every path). `tmpfs/` is host-tested: a
 tree's operations, its bounds, its refusals that change nothing, and a random walk of operations
 against a model, with Kani proofs of the page map and the node references. `apps/` is host-tested: a

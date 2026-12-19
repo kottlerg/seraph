@@ -114,9 +114,10 @@ unsealed agent's admission joins ([#2158](https://github.com/kottlerg/seraph/iss
 leader's badge names the session view, and is refused `NOT_INHERITABLE` too: a leader runs a
 program of its own app as a job, which gets a launch view.
 
-Nothing is composed: no manifest is read, and the child holds what the view holds, and no named
-capability: one reaches a process only through a launch of its own entry (§ Named capabilities),
-and a same-app child is granted none of its creator's. The working
+Nothing is composed: no manifest is read, and the child holds what the view holds, and of the named
+capabilities only a copy of each floor entry the session's view holds (`process_abi::FLOOR_NAMES`)
+and its job badge: an asked one reaches a process only through a launch of its own entry
+(§ Named capabilities), and a same-app child is granted none of its creator's. The working
 directory, when the request names one, is walked in the view as a launch's is (§ The launch,
 step 5), and the view is installed as a launch installs it (step 6), with a job badge naming the
 same view, so the child may launch, and start same-app children of its own, from it.
@@ -181,11 +182,25 @@ Each ask a launch weighs is under one of three rules (`viewd_compose::rules`): g
 or withheld, in that order of strictness. The defaults grant `designated`, `commands`, `temp`,
 `runtime` and `pty`, and leave every other ask to consent
 ([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
-declarations). A line of the session's image grants for the launched app's identifier and entry,
-under the root pin that verified the file, is that identity's ceiling: the asks it names are
-granted, and every other ask the defaults leave to consent is withheld. The view service logs each
-ask of the entry's manifest so withheld, and never refers one: a named path only a withheld ask
-covers is refused `NOT_ASKED`.
+declarations). The launched app's identity has a grant when a line of the session's image grants
+names its identifier and entry under the root pin that verified the file, or a line of the
+session's machine grants names them and the grants ceiling's line of the scope the session's tree
+gives the app's root admits them (a system or a machine root; never an owner root). Its grant is
+the asks of its image line joined with the asks its machine line and the ceiling's line both hold:
+each ask of the machine line the ceiling's line names or covers, and each ask of the ceiling's line
+the machine line covers. The grant is that identity's ceiling: the asks it names are granted, with
+each ask one of them covers, and every other ask the defaults leave to consent is withheld. An ask
+covers another when it holds every part of the namespace the other names at the other's access or
+wider (§ The grant), so the covered ask grants nothing the covering one does not: `namespace`
+covers `namespace:read`, `files`, `home`, `commands`, `temp`, `runtime` and every
+`volume:<name>`, and no other ask covers another. A launcher granted `namespace` so passes a
+child's `namespace:read` down the fold below; a machine line's `files` under a ceiling line's
+`namespace` is granted, and a machine line's `namespace` under a ceiling line's `files` grants
+`files` alone. The view service logs each ask of the entry's manifest so withheld, and never refers
+one: a named path only a withheld ask covers is refused `NOT_ASKED`. It logs each ask of the entry's
+machine line that the ceiling's line neither names nor covers, which is not granted. The view
+service keeps the scope procmgr gave each root while it composed the view (`QUERY_ROOT`), by which a
+launch finds its app's.
 
 A launch takes, ask by ask, the stricter of the child's rules and the rules its launcher's launch
 view keeps, so no child turns a refusal of an identity on its job's creation path into consent. Each
@@ -198,8 +213,21 @@ and the SHA-512 of the body sessiond accepted under the grants directory's index
 [ipc-interface.md](ipc-interface.md) § Label 1). The view service reads
 `/system/config/grants/<profile>.grants` through procmgr's verified read in the configuration
 role, takes it only when its body has that digest and it decodes, under the root pin, and logs
-either outcome; a session whose grants are not taken applies the defaults alone, which grants
-nothing the defaults do not.
+either outcome; a session whose image grants are not taken applies its machine grants within the
+ceiling, when it took them, and otherwise the defaults alone, which grant nothing the defaults do
+not.
+
+The machine grants are those of the session's profile in the machine's provisioning statement,
+under image policy's grants ceiling
+([sessiond Configuration Formats](../../sessiond/docs/configuration.md#machine-grants) § Machine
+grants): `INIT` names the profile and the SHA-512 of the ceiling's body sessiond accepted
+(`VIEW_MACHINE_GRANTS`), only beside the statement's verified-index handle. The view service reads
+`grants/<profile>.grants` through the handle (procmgr's `READ_MEMBER`) and
+`/system/config/sessiond/machine.grants` through procmgr's verified read in the configuration
+role, takes them only when the ceiling's body has that digest and both decode, and logs either
+outcome and each machine line the ceiling bounds in neither scope; a statement that holds no file
+for the profile grants nothing, and a session whose machine grants are not taken applies its image
+grants alone.
 
 ### Named capabilities
 
@@ -207,23 +235,27 @@ A named capability is a capability of a service under a `<service>.<name>` name,
 registry names them (`logd.query`, `pwrmgr.deny`), which an entry asks for by that name
 ([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
 declarations). The session's view holds those sessiond hands it before `INIT` (`NAMED_CAPS`,
-[ipc-interface.md](ipc-interface.md) § Label 12), each under its name: the test seeds its profile's
-`seeds` names ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)).
+[ipc-interface.md](ipc-interface.md) § Label 12), each under its name: the floor's capabilities
+sessiond holds (`timed`, `process_abi::FLOOR_NAMES`), then the test seeds its profile's `seeds`
+names ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)).
 The table is complete once `INIT` is answered, and no launch sees it before that.
 
-A launch grants the child a copy of each named capability its entry asks for that the launch's
-rules grant (§ The rules) and the session's view holds (`viewd_compose::named`), at every right the
-view's original carries, in the child's granted table, where `std::os::seraph::bootstrap_cap`
-finds it by name. A named capability is no part of the namespace, so neither the job's ceiling nor
-the launcher's view bounds it, and `LAUNCH_ASKS` does not speak of it; the image grant of the
-launched identity is its authority, and the fold of the rules along the job's creation path keeps a
-nested launch from granting one its launcher's identity is not granted. The defaults leave every
-named capability to consent, so a launch grants one only under a line of the session's image
-grants that names it. An ask the rules leave to consent or withhold, and one the view does not
-hold, is left out and logged with the child's identifier, entry and name: neither refused nor
-referred, since a referral names paths and volumes alone. A launch grants `GRANTED_PER_LAUNCH`
-(15) at most, the child's granted table less the job badge's entry; each ask past them is left out
-the same way.
+A launch grants the child a copy of each named capability its entry asks for that the launch's rules
+grant (§ The rules) and the session's view holds (`viewd_compose::named`), at every right the view's
+original carries, in the child's granted table, where `std::os::seraph::bootstrap_cap` finds it by
+name. A named capability is no part of the namespace, so neither the job's ceiling nor the
+launcher's view bounds it, and `LAUNCH_ASKS` does not speak of it; the grant of the launched
+identity is its authority, and the fold of the rules along the job's creation path keeps a nested
+launch from granting one its launcher's identity is not granted. The defaults leave every named
+capability to consent, so a launch grants one only under a grant that names it: a line of the
+session's image grants, or of its machine grants within the ceiling. An ask the rules leave to
+consent or withhold, and one the view does not hold, is left out and logged with the child's
+identifier, entry and name: neither refused nor referred, since a referral names paths and volumes
+alone. Every install, a launch's or a same-app child's (`INHERIT_VIEW`), first carries a copy of
+each floor entry the table holds (`timed`), whatever the entry asks: no manifest can ask a floor
+name, which is not of the capability form. A launch grants `GRANTED_PER_LAUNCH` (15) at most, the
+child's granted table less the job badge's entry and the floor entries held; each ask past them is
+left out the same way.
 
 ---
 
@@ -360,7 +392,7 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `PROCESSES_MAX` | 96 processes observed at once, each launched or same-app child under a launch view | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 | `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
 | `NAMED_MAX` | 16 named capabilities the session's view holds, `process_abi::GRANTED_MAX` (§ Named capabilities) | `NAMED_CAPS` refused `LIMIT` |
-| `GRANTED_PER_LAUNCH` | 15 named capabilities a launch grants, `GRANTED_MAX` less the job badge's entry | each further one left out and logged |
+| `GRANTED_PER_LAUNCH` | 15 named capabilities a launch grants, `GRANTED_MAX` less the job badge's entry, counting the floor entries held, which every install carries first | each further ask left out and logged |
 | Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
 | `REFERRALS_PER_JOB` | 4 tickets a job holds at once, pending or ended and unread; 64 a session (`JOBS_MAX` jobs) | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |

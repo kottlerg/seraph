@@ -5,15 +5,17 @@
 
 //! `Instant` reads the kernel's microsecond-granularity elapsed counter via
 //! `SYS_SYSTEM_INFO(SystemInfoType::ElapsedUs)` (see `abi/syscall/src/lib.rs`).
-//! `SystemTime::now()` discovers the `timed` service via the per-process
-//! `service_registry_cap` (installed by `_start` from `ProcessInfo` into
-//! `registry_client::REGISTRY_CAP`), calls `timed_labels::GET_WALL_TIME`,
-//! and returns the reply as a Duration since the Unix epoch. The discovered
-//! cap is cached for the rest of the process lifetime in a process-global
-//! atomic; subsequent calls skip the lookup. On registry-miss (no `timed`
-//! registered) or any IPC failure, `now()` returns `UNIX_EPOCH` — the
-//! documented degraded-mode behaviour matching
-//! `timed_errors::WALL_CLOCK_UNAVAILABLE`.
+//! `SystemTime::now()` finds the `timed` service by name first, the
+//! floor's `process_abi::TIMED_NAME` that a session's leader and every
+//! process its view service installs are given
+//! (`std::os::seraph::bootstrap_cap`: its named rounds or its granted table), and otherwise through the per-process `service_registry_cap`
+//! (installed by `_start` from `ProcessInfo` into
+//! `registry_client::REGISTRY_CAP`); it calls `timed_labels::GET_WALL_TIME`
+//! and returns the reply as a Duration since the Unix epoch. The cap found is
+//! cached for the rest of the process lifetime in a process-global atomic;
+//! subsequent calls skip the lookup. When neither names `timed`, or on any
+//! IPC failure, `now()` returns `UNIX_EPOCH` — the documented
+//! degraded-mode behaviour matching `timed_errors::WALL_CLOCK_UNAVAILABLE`.
 
 use crate::time::Duration;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -32,7 +34,7 @@ pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
 /// Cached SEND cap on `timed`'s service endpoint. Zero means "not yet
 /// resolved or resolution failed"; any non-zero value is a valid slot in
 /// this process's CSpace for the rest of its lifetime, or until a restore
-/// ([`rebind_timed`]).
+/// ([`rebind_timed`]): the runtime's named entry, or the registry's answer.
 // restore: rebound
 static TIMED_CAP: AtomicU64 = AtomicU64::new(0);
 
@@ -70,8 +72,17 @@ fn elapsed_us() -> u64
     syscall::system_info(SystemInfoType::ElapsedUs as u64).unwrap_or(u64::MAX)
 }
 
+/// The floor's `timed` capability this process was given by name
+/// (`std::os::seraph::bootstrap_cap`), which stays the runtime's entry and is
+/// never deleted here; `None` when no round and no granted table named it.
+fn named_timed() -> Option<u64>
+{
+    crate::os::seraph::bootstrap_cap(process_abi::TIMED_NAME).filter(|&cap| cap != 0)
+}
+
 /// Resolve `timed` exactly once per process, even under concurrent
-/// `SystemTime::now()` calls. Returns zero on failure.
+/// `SystemTime::now()` calls: by name ([`named_timed`]), else through the
+/// registry. Returns zero on failure.
 ///
 /// Liveness: the gate is designed to survive a resolver that panics
 /// or is killed mid-lookup — a single hung `SystemTime::now()` must
@@ -101,6 +112,12 @@ fn timed_cap_once(ipc_buf: *mut u64) -> u64
             Ok(_) =>
             {
                 // We claimed the resolution duty.
+                if let Some(cap) = named_timed()
+                {
+                    TIMED_CAP.store(cap, Ordering::Release);
+                    TIMED_RESOLVED.store(2, Ordering::Release);
+                    return cap;
+                }
                 let left = crate::os::seraph::call_time_left();
                 // SAFETY: ipc_buf is the registered IPC buffer page.
                 let resolved = match unsafe { registry_client::lookup_within(b"timed", ipc_buf, left) }
@@ -132,6 +149,21 @@ fn timed_cap_once(ipc_buf: *mut u64) -> u64
                 let now = elapsed_us();
                 if now >= *deadline.get_or_insert(now.saturating_add(RESOLVE_WAIT_US))
                 {
+                    // A named entry needs no lookup, and is the runtime's:
+                    // it is never deleted as a straggler's lookup is.
+                    if let Some(cap) = named_timed()
+                    {
+                        return match TIMED_CAP.compare_exchange(
+                            0,
+                            cap,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        {
+                            Ok(_) => cap,
+                            Err(installed) => installed,
+                        };
+                    }
                     let left = crate::os::seraph::call_time_left();
                     // SAFETY: ipc_buf is the registered IPC buffer page.
                     let fallback =

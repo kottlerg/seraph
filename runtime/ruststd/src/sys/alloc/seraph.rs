@@ -52,8 +52,9 @@ use crate::ptr::{NonNull, null_mut};
 use crate::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use ipc::memmgr_labels::{
-    DEMAND_CHUNK_BYTES, DISCARD_RANGE, EXTEND_REGION, QUERY_POOL_STATUS, REGION_COMMIT,
-    REGISTER_PRESSURE, REGISTER_REGION, RELEASE_MEMORY_CAPS, REQUEST_MEMORY_CAPS, SHRINK_REGION,
+    DEMAND_CHUNK_BYTES, DISCARD_RANGE, EXTEND_REGION, Pressure, QUERY_POOL_STATUS, QUERY_PRESSURE,
+    REGION_COMMIT, REGISTER_PRESSURE, REGISTER_REGION, RELEASE_MEMORY_CAPS, REQUEST_MEMORY_CAPS,
+    SHRINK_REGION,
 };
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE};
 
@@ -1635,9 +1636,11 @@ pub fn object_slab_acquire_fresh(min_bytes: u64) -> Option<SlabGrant> {
 }
 
 /// memmgr's current free-pool size in bytes (`QUERY_POOL_STATUS`, reply
-/// `data[3]`). `None` if memmgr is unreachable. A read-only aggregate query,
-/// made again for as long as the call is interrupted; used by the threadchurn
-/// regression to assert a bounded pool footprint.
+/// `data[3]`). `None` if memmgr is unreachable or refuses the query, as it
+/// does for a process in a session tree, whose badge lacks
+/// `memmgr_labels::POOL_STATUS`. A read-only aggregate query, made again for
+/// as long as the call is interrupted; used by the threadchurn regression to
+/// assert a bounded pool footprint.
 pub fn memmgr_query_free_bytes() -> Option<u64> {
     let ep = SLAB_MEMMGR_EP.load(Ordering::Acquire);
     if ep == 0 {
@@ -1656,37 +1659,26 @@ pub fn memmgr_query_free_bytes() -> Option<u64> {
     Some(reply.word(3))
 }
 
-/// memmgr's memory-pressure level (`QUERY_POOL_STATUS`, reply `data[7]`, one
-/// of `memmgr_labels::PRESSURE_*`). `None` if memmgr is unreachable. Made
-/// again for as long as the call is interrupted, as a read-only query may be.
-pub fn memmgr_query_pressure() -> Option<u64> {
+/// memmgr's coarse pool status (`QUERY_PRESSURE`), which every process may
+/// read: the pressure level (one of `memmgr_labels::PRESSURE_*`), whether
+/// the draw room is open, room for what a committed page's fault may take
+/// from the free pool now, and whether memmgr evicts for a committed draw it
+/// found short since the room last opened, from one reply. `None` if memmgr
+/// is unreachable or its reply is malformed. Made again for as long as the
+/// call is interrupted, as a read-only query may be.
+pub fn memmgr_query_pressure() -> Option<Pressure> {
     let ep = SLAB_MEMMGR_EP.load(Ordering::Acquire);
     let ipc_buf = current_ipc_buf();
     if ep == 0 || ipc_buf.is_null() {
         return None;
     }
-    let msg = ipc::IpcMessage::builder(QUERY_POOL_STATUS).build();
+    let msg = ipc::IpcMessage::builder(QUERY_PRESSURE).build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
     let reply = unsafe { memmgr_call_until_answered(ep, &msg, ipc_buf) }.ok()?;
-    (reply.label == 0).then(|| reply.word(7))
-}
-
-/// memmgr's draw room in bytes (`QUERY_POOL_STATUS`, reply `data[16]`), what
-/// a committed page's fault may take from the free pool now, and whether
-/// memmgr evicts for a committed draw it found short since the room last
-/// opened (`data[22]`), from one reply. `None` if memmgr is unreachable.
-/// Made again for as long as the call is interrupted, as a read-only query
-/// may be.
-pub fn memmgr_query_draw_room() -> Option<(u64, bool)> {
-    let ep = SLAB_MEMMGR_EP.load(Ordering::Acquire);
-    let ipc_buf = current_ipc_buf();
-    if ep == 0 || ipc_buf.is_null() {
+    if reply.label != 0 {
         return None;
     }
-    let msg = ipc::IpcMessage::builder(QUERY_POOL_STATUS).build();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let reply = unsafe { memmgr_call_until_answered(ep, &msg, ipc_buf) }.ok()?;
-    (reply.label == 0).then(|| (reply.word(16), reply.word(22) != 0))
+    ipc::memmgr_labels::decode_pressure(reply.words())
 }
 
 /// The bit memmgr sends on [`pressure_notification`] when the pressure level
@@ -1694,7 +1686,7 @@ pub fn memmgr_query_draw_room() -> Option<(u64, bool)> {
 pub const PRESSURE_BIT: u64 = 1;
 
 /// The bit memmgr sends on [`pressure_notification`] when its draw room
-/// opens ([`memmgr_query_draw_room`]).
+/// opens ([`memmgr_query_pressure`]).
 pub const DRAW_ROOM_BIT: u64 = 2;
 
 /// The Notification [`register_pressure`] registered with memmgr, with every

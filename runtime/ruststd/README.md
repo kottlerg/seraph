@@ -761,8 +761,9 @@ to `PermissionDenied`; `LIMIT` and `REFERRALS_FULL` to `QuotaExceeded`; `CWD_BUS
 sent the request again for as long as it may (§ Working directory), to `ResourceBusy`;
 `INVALID_ARGUMENT`, `CWD_REFUSED` and `EXEC_AMBIGUOUS` to `InvalidInput`; `MANIFEST_REFUSED` to
 `InvalidData`; `OUT_OF_MEMORY` to `OutOfMemory`; `STALE_JOB` and `JOB_LAUNCHED`, a job badge that
-launches nothing more, to `StaleNetworkFileHandle`. A refusal after the create destroys the created
-child, which never starts.
+launches nothing more, to `StaleNetworkFileHandle`, as is a call on a job badge whose slot holds no
+capability, a job that ended, whose badges the view service revoked. A refusal after the create
+destroys the created child, which never starts.
 
 ### Working directory
 

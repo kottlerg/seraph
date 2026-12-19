@@ -104,8 +104,9 @@ impl Launcher
 
     /// Spawn `command`, built for the absolute path `path`. A leader
     /// launches a command or an app's file on a job of its own. A job whose
-    /// badge the view service refused (`JOB_LAUNCHED`, `STALE_JOB`, which
-    /// std reports as `ErrorKind::StaleNetworkFileHandle`) is dropped, and
+    /// badge launches nothing more (`JOB_LAUNCHED`, `STALE_JOB`, or a badge
+    /// revoked when its job ended, which std reports as
+    /// `ErrorKind::StaleNetworkFileHandle`) is dropped, and
     /// the launch made once more on a new one when the job was kept from an
     /// earlier command; after any other refusal the job is kept
     /// ([`job_after_refusal`]). Every other spawn is std's alone.
@@ -218,9 +219,10 @@ impl Launcher
     }
 }
 
-/// Whether `e` is the view service's refusal of a job badge that launches
-/// nothing more: std maps `JOB_LAUNCHED` and `STALE_JOB`, and no other
-/// refusal, to `ErrorKind::StaleNetworkFileHandle`.
+/// Whether `e` is the refusal of a job badge that launches nothing more:
+/// std maps `JOB_LAUNCHED`, `STALE_JOB` and a call on a revoked badge, a
+/// job that ended, and no other refusal, to
+/// `ErrorKind::StaleNetworkFileHandle`.
 fn is_spent(e: &io::Error) -> bool
 {
     e.kind() == io::ErrorKind::StaleNetworkFileHandle
@@ -273,20 +275,20 @@ impl Jobs
     /// use.
     fn charge(&mut self) -> io::Result<u64>
     {
-        let node = match self.node
+        let node = if let Some(node) = self.node
         {
-            Some(node) => node,
-            None =>
-            {
-                let msg = IpcMessage::builder(memmgr_labels::CREATE_SUB_NODE)
-                    .word(0, u64::MAX)
-                    .word(1, 0)
-                    .build();
-                let memmgr = std::os::seraph::startup_info().memmgr_endpoint;
-                let node = one_cap(&call(memmgr, &msg, "CREATE_SUB_NODE")?, "CREATE_SUB_NODE")?;
-                self.node = Some(node);
-                node
-            }
+            node
+        }
+        else
+        {
+            let msg = IpcMessage::builder(memmgr_labels::CREATE_SUB_NODE)
+                .word(0, u64::MAX)
+                .word(1, 0)
+                .build();
+            let memmgr = std::os::seraph::startup_info().memmgr_endpoint;
+            let node = one_cap(&call(memmgr, &msg, "CREATE_SUB_NODE")?, "CREATE_SUB_NODE")?;
+            self.node = Some(node);
+            node
         };
         let msg = IpcMessage::new(memmgr_labels::NODE_CHARGE_HANDLE);
         one_cap(
@@ -424,15 +426,15 @@ pub fn identities(resolver: u64, names: &[String]) -> io::Result<Vec<Option<Show
             shown.push(None);
             continue;
         };
-        let (scope, label) = match roots.get(&entry.pin)
+        let (scope, label) = if let Some(root) = roots.get(&entry.pin)
         {
-            Some(root) => root.clone(),
-            None =>
-            {
-                let root = root_scope(&entry.pin)?;
-                roots.insert(entry.pin, root.clone());
-                root
-            }
+            root.clone()
+        }
+        else
+        {
+            let root = root_scope(&entry.pin)?;
+            roots.insert(entry.pin, root.clone());
+            root
         };
         shown.push(Some(Shown {
             entry,

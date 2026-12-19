@@ -246,10 +246,14 @@ fn commands(launcher: &Launcher, out: &mut std::io::Stdout)
     let mut text = String::new();
     for (name, shown) in names.iter().zip(&shown)
     {
-        match shown
+        if let Some(shown) = shown
         {
-            Some(shown) => text.push_str(&listing_line(name.as_bytes(), &shown.identity())),
-            None => text.push_str(&format!("{name}: not resolved")),
+            text.push_str(&listing_line(name.as_bytes(), &shown.identity()));
+        }
+        else
+        {
+            text.push_str(name);
+            text.push_str(": not resolved");
         }
         text.push('\n');
     }

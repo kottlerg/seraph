@@ -51,8 +51,8 @@ pub enum JobAfterRefusal
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal
 {
-    /// The view service refused the job's badge, which launches nothing
-    /// more (`JOB_LAUNCHED`, `STALE_JOB`).
+    /// The job's badge launches nothing more: the view service refused it
+    /// (`JOB_LAUNCHED`, `STALE_JOB`), or revoked it when the job ended.
     SpentJob,
     /// Any other refusal or failure.
     Other,
@@ -300,9 +300,12 @@ mod tests
 {
     use super::*;
 
-    // Defect caught: the shell dropping its kept job, and retrying, on any
+    // Defects caught: the shell dropping its kept job, and retrying, on any
     // refusal std reports as `ErrorKind::Other`, so each failed install
-    // leaks a job no launch used until `JOB_BADGE` answers `LIMIT`.
+    // leaks a job no launch used until `JOB_BADGE` answers `LIMIT`; and the
+    // shell keeping a kept job whose badge was revoked, as when a spawn
+    // failed after its view was installed and its job ended, so every later
+    // launch fails (std reports the revoked badge as a spent one).
     #[test]
     fn only_a_spent_job_is_dropped_and_only_a_kept_one_retried()
     {

@@ -68,12 +68,13 @@ shell/
   ([docs/signing.md](../../docs/signing.md)).
 - **Launching**: what the shell holds decides how it starts a command:
   - As a session's leader it holds its view service's `viewd.resolver`, and starts each command
-    under `/commands` or `/apps` in a job of its own (`JOB_BADGE`), whose ceiling is the root,
-    the leader's whole view, and whose `/scratch` is charged to a sub-node of the shell's memory
-    node. The shell keeps one job no launch has used for the next command, since a job the view
-    service installed no view for never ends. A job whose badge the view service refused
-    (`JOB_LAUNCHED`, `STALE_JOB`) is dropped, and the launch made once more on a fresh job when
-    the job was kept from an earlier command; any other refusal keeps the job.
+    under `/commands` or `/apps` in a job of its own (`JOB_BADGE`), whose ceiling is the root, the
+    leader's whole view, and whose `/scratch` is charged to a sub-node of the shell's memory node.
+    The shell keeps one job no launch has used for the next command, since a job the view service
+    installed no view for never ends. A job whose badge launches nothing more (the view service
+    refused it, `JOB_LAUNCHED` or `STALE_JOB`, or revoked it when the job ended) is dropped, and the
+    launch made once more on a fresh job when the job was kept from an earlier command; any other
+    refusal keeps the job.
   - As a job's process, as when a command started from a leader's shell runs another shell, it
     holds `viewd.job`, which its launches take.
   - Holding neither, it spawns files only.

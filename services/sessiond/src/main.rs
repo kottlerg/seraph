@@ -363,21 +363,23 @@ fn spawn_end_threads(sessiond: &'static Sessiond)
 {
     // Without the end thread no session's end reaches vfsd, which then holds
     // every ended session until sessiond's next instance resets them.
-    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.vfsd.serve_ends())
+    if let Err(e) = headroom::spawn(headroom::Thread::End, move || sessiond.vfsd.serve_ends())
     {
         std::os::seraph::log!(error: "end thread not started: {e}");
         syscall::thread_exit();
     }
     // Without the log end thread no session's end reaches logd, which then
     // serves every ended session until sessiond's next instance resets them.
-    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.logd.serve_ends())
+    if let Err(e) = headroom::spawn(headroom::Thread::LogEnd, move || sessiond.logd.serve_ends())
     {
         std::os::seraph::log!(error: "log end thread not started: {e}");
         syscall::thread_exit();
     }
     // Without the restart thread the sessions' log endpoints go unserved
     // once logd restarts, and their processes' lines are kept nowhere.
-    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.logd.serve_restarts())
+    if let Err(e) = headroom::spawn(headroom::Thread::LogdRestart, move || {
+        sessiond.logd.serve_restarts()
+    })
     {
         std::os::seraph::log!(error: "logd restart thread not started: {e}");
         syscall::thread_exit();
@@ -462,8 +464,7 @@ fn main() -> !
     };
     let spawned = (0..SERVICE_THREADS)
         .filter(|_| {
-            std::thread::Builder::new()
-                .spawn(move || sessiond.serve())
+            headroom::spawn(headroom::Thread::Service, move || sessiond.serve())
                 .inspect_err(|e| std::os::seraph::log!(warn: "service thread not started: {e}"))
                 .is_ok()
         })
@@ -475,13 +476,15 @@ fn main() -> !
     }
     spawn_end_threads(sessiond);
     // Without the view round thread no view service starts, so no session.
-    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.view_rounds.serve())
+    if let Err(e) = headroom::spawn(headroom::Thread::ViewRound, move || {
+        sessiond.view_rounds.serve()
+    })
     {
         std::os::seraph::log!(error: "view round thread not started: {e}");
         syscall::thread_exit();
     }
     // The boot sessions' leaders take their rounds from the service threads.
-    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.run_boot())
+    if let Err(e) = headroom::spawn(headroom::Thread::Boot, move || sessiond.run_boot())
     {
         std::os::seraph::log!(error: "boot thread not started, no session starts at boot: {e}");
     }

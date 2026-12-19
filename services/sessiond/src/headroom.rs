@@ -8,32 +8,150 @@
 //! § `CSpace` slot headroom): each session's entry keeps its capabilities for
 //! the session's life, so sessiond's slots grow with the sessions it holds.
 
-use sessiond_table::held::{SERVED_MAX, USED_MAX};
+use sessiond_table::Session;
 use std::os::seraph::{CSpaceHeadroom, startup_info};
+use syscall_abi::MSG_CAP_SLOTS_MAX;
 
-/// Threads that can take slots at once: the service threads, the stop
-/// thread, the end thread, the boot thread and the view round thread.
-const THREADS: u64 = crate::SERVICE_THREADS as u64 + 4;
+use crate::{Sessiond, calls, logd, trust, vfsd, view};
 
-/// Slots one session's making takes at most: the 35 its entry keeps (its
-/// three nodes, its leader's handle and thread, the job root, its four vfsd
-/// capabilities, its owner root, its view service's handle, four endpoints,
-/// root and resolver, its session-scratch node, and its parents on
-/// server-session endpoints, up to [`SERVED_MAX`] and [`USED_MAX`]), the
-/// copies made on the way (the view service's thread, its round's SEND and
-/// four copies, the two charge handles and the owner root's copy `INIT`
-/// moves, and the probe of a held parent before the leader's install), and an
-/// install round's window and a received message's caps.
-const REQUEST_SLOTS: u64 =
-    19 + (SERVED_MAX + USED_MAX) as u64 + 10 + 2 * syscall_abi::MSG_CAP_SLOTS_MAX as u64;
+/// A kind of sessiond thread, each of which takes slots of sessiond's
+/// `CSpace`: each thread but the main one, the stop thread, is spawned
+/// through [`spawn`], naming its kind, and [`THREADS`] counts every kind
+/// in [`Thread::ALL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thread
+{
+    /// A service thread, [`crate::SERVICE_THREADS`] of them; a
+    /// `READ_STATEMENT` reads on a thread of its own while its service
+    /// thread waits, so the two count as one.
+    Service,
+    /// The stop thread, sessiond's main thread.
+    Stop,
+    /// The end thread (`vfsd::Vfsd::serve_ends`).
+    End,
+    /// The log end thread (`logd::Logd::serve_ends`).
+    LogEnd,
+    /// The logd restart thread (`logd::Logd::serve_restarts`).
+    LogdRestart,
+    /// The view round thread (`view::ViewRounds::serve`).
+    ViewRound,
+    /// The boot thread (`Sessiond::run_boot`).
+    Boot,
+    /// The statement thread, which reads the statement at boot
+    /// (`Sessiond::read_at_boot`).
+    Statement,
+}
+
+impl Thread
+{
+    /// Every kind.
+    pub const ALL: [Self; 8] = [
+        Self::Service,
+        Self::Stop,
+        Self::End,
+        Self::LogEnd,
+        Self::LogdRestart,
+        Self::ViewRound,
+        Self::Boot,
+        Self::Statement,
+    ];
+
+    /// The kind's name, which its threads are given, so a panic names it.
+    const fn name(self) -> &'static str
+    {
+        match self
+        {
+            Self::Service => "service",
+            Self::Stop => "main",
+            Self::End => "end",
+            Self::LogEnd => "log end",
+            Self::LogdRestart => "logd restart",
+            Self::ViewRound => "view round",
+            Self::Boot => "boot",
+            Self::Statement => "statement",
+        }
+    }
+
+    /// How many threads of the kind run at once.
+    const fn count(self) -> usize
+    {
+        match self
+        {
+            Self::Service => crate::SERVICE_THREADS,
+            Self::Stop
+            | Self::End
+            | Self::LogEnd
+            | Self::LogdRestart
+            | Self::ViewRound
+            | Self::Boot
+            | Self::Statement => 1,
+        }
+    }
+}
+
+/// Spawn a thread of the kind `kind`, named by it, running `f`, detached.
+///
+/// # Errors
+///
+/// The spawn's error.
+pub fn spawn<F, T>(kind: Thread, f: F) -> std::io::Result<()>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(kind.name().into())
+        .spawn(f)
+        .map(drop)
+}
+
+/// Threads that can take slots at once: every kind's count.
+const THREADS: u64 = {
+    let mut threads = 0usize;
+    let mut rest: &[Thread] = &Thread::ALL;
+    while let [kind, tail @ ..] = rest
+    {
+        threads = threads.saturating_add(kind.count());
+        rest = tail;
+    }
+    threads as u64
+};
+
+/// Slots one session's making takes at most, each term the named count of
+/// a step's slots, summed whether or not the step gives its slots back before
+/// the next: every capability the entry keeps ([`Session::CAPS`]) and
+/// those sessiond keeps for it on logd's side, then those taken on the way,
+/// the vfsd and logd opens', the statement's, the space roots, up to
+/// [`sessiond_config::spaces::SPACES_MAX`], held through the view service's
+/// start, its start's, the app leader's create, view install, tree
+/// configuration and observation, and its adoption by the view service; and
+/// the caps of the request that asked for the session and of a reply. Each
+/// other kind of [`Thread`] takes fewer slots at once than a session's
+/// making: a logd restart's three copies of a session's at a time, an end's
+/// badged SEND, a round's reply, or the statement reader's process, its
+/// rounds and its handle.
+const REQUEST_SLOTS: u64 = Session::CAPS as u64
+    + logd::Logd::KEPT_SLOTS
+    + vfsd::Vfsd::OPEN_SLOTS
+    + logd::Logd::OPEN_SLOTS
+    + trust::Trust::OPEN_SLOTS
+    + sessiond_config::spaces::SPACES_MAX as u64
+    + view::START_SLOTS
+    + Sessiond::APP_LEADER_SLOTS
+    + calls::CREATE_FROM_APP_SLOTS
+    + calls::INSTALL_VIEW_SLOTS
+    + calls::CONFIGURE_TREE_SLOTS
+    + calls::OBSERVE_SLOTS
+    + view::ADOPT_SLOTS
+    + 2 * MSG_CAP_SLOTS_MAX as u64;
 
 /// General-allocation headroom of sessiond's `CSpace` below which it tops
 /// the pool up: a session's making for each thread that can take slots
-/// while one tops up. About 380 slots.
+/// while one tops up. About 1100 slots.
 const CSPACE_LOW_WATER: u64 = THREADS * REQUEST_SLOTS;
 
-/// Headroom a top-up funds: twice the mark, about 14 slot pages, so a top-up
-/// comes only after about 20 more sessions.
+/// Headroom a top-up funds: twice the mark, about 40 slot pages, so a top-up
+/// comes only after about 30 more sessions.
 const CSPACE_TOPUP_SLOTS: u64 = 2 * CSPACE_LOW_WATER;
 
 /// sessiond's `CSpace` headroom, shared by every sessiond thread.

@@ -298,6 +298,24 @@ pub fn end(view: &ViewCaps)
     scratch::release(view.scratch);
 }
 
+/// Slots a view service's start takes beyond what the session keeps of it
+/// (`Sessiond::start_view`): its main thread's cap, a bind of its
+/// observation ([`calls::OBSERVE_SLOTS`]), its round's SEND and the four
+/// endpoint copies the round holds until the view service takes it, the copy
+/// of the SEND its creator endpoint moves, the log source and a round's copy
+/// of its handle that stating the log source moves
+/// ([`calls::CONFIGURE_TREE_SLOTS`]), the root copy its start moves, the
+/// two charge handles, the SEND it is initialised on, a `NAMED_CAPS` or
+/// `SPACES` request's copies, up to a message's caps, and the owner root's
+/// and the statement handle's copies `INIT` moves.
+pub const START_SLOTS: u64 = 1
+    + calls::OBSERVE_SLOTS
+    + 6
+    + calls::CONFIGURE_TREE_SLOTS
+    + 4
+    + syscall_abi::MSG_CAP_SLOTS_MAX as u64
+    + 2;
+
 impl Sessiond
 {
     /// Start the view service of the session `key` names, of the profile
@@ -502,6 +520,10 @@ pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resol
         }
     }
 }
+
+/// Slots [`adopt_leader`] takes: the launcher handle it narrows, the
+/// installer and the handle's copy its mint moves, and the SEND it calls on.
+pub const ADOPT_SLOTS: u64 = 4;
 
 /// Hand the view service on the request endpoint `request` a view installer
 /// over the leader `handle` names, minted on the session creator `creator`

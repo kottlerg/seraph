@@ -160,6 +160,14 @@ impl Logd
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Slots sessiond keeps for each session on its side of logd, beyond its
+    /// entry's: the charge handle each open's copy is derived from.
+    pub const KEPT_SLOTS: u64 = 1;
+
+    /// Slots [`Self::open`] takes beyond what it keeps: the receive copy, the
+    /// `SEND|GRANT` and the charge handle's copy `OPEN_SESSION` moves.
+    pub const OPEN_SLOTS: u64 = 3;
+
     /// Open a session's log endpoint with logd, of origin class `class`, the
     /// owner `owner` and the profile `profile`, logd's memory for it charged
     /// to the node `node`: make the endpoint and keep the original, derive the

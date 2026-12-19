@@ -576,7 +576,9 @@ impl Sessiond
         // reader's run delays no restart; under the services layer's hold
         // only `READ_STATEMENT` reads it.
         if !self.hold
-            && let Err(e) = std::thread::Builder::new().spawn(move || self.read_at_boot())
+            && let Err(e) = crate::headroom::spawn(crate::headroom::Thread::Statement, move || {
+                self.read_at_boot();
+            })
         {
             std::os::seraph::log!(warn: "statement thread not started, no statement is read: {e}");
         }
@@ -1116,6 +1118,12 @@ impl Sessiond
         }
         made_leader
     }
+
+    /// Slots [`Self::create_app_leader`] holds itself, beyond those of the
+    /// calls it makes: the store directory and the interpreter's directory
+    /// `RESOLVE_APP` replies, the app tree it walks to, and the probe of a held
+    /// parent ([`Self::leader_grants`]).
+    pub(crate) const APP_LEADER_SLOTS: u64 = 4;
 
     /// [`Self::make_leader`]'s steps: resolve the leader's entry on the
     /// session's view service (`RESOLVE_APP`), whose answer is the row of

@@ -133,7 +133,10 @@ of tickets ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) §
 reaches the session view at `/volumes/<name>` only through a volume placer the leader mints, a badge
 that places a root and does nothing else, and a launch holds it by its `volume:<name>` ask, granted
 within the job's ceiling, or by a whole-namespace grant
-([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes). An entry not granted is
+([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes). A space reaches it at
+`/spaces/<name>` only from sessiond, before `INIT`, and a launch holds it by its `space:<name>` ask
+or by a whole-namespace grant
+([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Spaces). An entry not granted is
 absent. The child holds its app's own storage as its entry declares it (§ Asks and declarations),
 `/self`, its job's `/scratch`, the `/apps` trees its launcher passes from its own view, and the
 working directory the launch names when its view holds it, one under `/scratch` only from within the
@@ -357,8 +360,8 @@ they name none of their own:
 | `<service>.<name>` | the named capability `<name>` of the service `<service>` | on consent | on consent |
 
 - On consent, an ask for a part of the namespace is referred to the leader (§ Grants); a named
-  capability on consent is left out of the launch and logged, since a referral names paths and
-  volumes alone, so only a grant reaches one. The asks that reach the owner's
+  capability on consent is left out of the launch and logged, since a referral names paths,
+  volumes and spaces alone, so only a grant reaches one. The asks that reach the owner's
   persistent data wait for consent in both kinds of session: running a command does not consent to
   handing it the owner's files. The image's own programs receive them from image grants that name
   their identities and entries (§ Grants). Asks that reach only the session's scratch, its
@@ -489,10 +492,10 @@ ceiling.
   applies it only at that digest; one it does not take leaves the session with its machine grants
   within the ceiling, when it took them, and otherwise with the defaults alone.
   A grant line is its identity's ceiling: the asks it names are granted, with each ask one of them
-  covers (`namespace` covers `namespace:read`, `files`, `home`, `commands`, `temp`, `runtime`
-  and every `volume:<name>`), and every other ask the defaults leave to consent is withheld,
-  logged, never referred ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
-  § The rules).
+  covers (`namespace` covers `namespace:read`, `files`, `home`, `commands`, `temp`, `runtime`,
+  every `volume:<name>` and every `space:<name>`), and every other ask the defaults leave to
+  consent is withheld, logged, never referred
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The rules).
 - Image policy bounds machine grants: its `machine-config` lines name the sections and the profile
   fields a provisioning statement may set, and its grants ceiling,
   `/system/config/sessiond/machine.grants`, the most a machine grant may give an identifier and

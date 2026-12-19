@@ -102,6 +102,7 @@ mod profiles;
 mod rounds;
 mod scratch;
 mod service;
+mod spaces;
 mod state;
 mod statement;
 mod stop;
@@ -385,8 +386,9 @@ fn main() -> !
     }
     .map(|named| named.with_test_seeds(seeds));
     let held_seeds = named.as_ref().map_or(0, rounds::Named::test_seeds_held);
-    let loaded = profiles::load(held_seeds);
-    let registry = owners::report(&loaded);
+    let mut loaded = profiles::load(held_seeds);
+    let mut registry = owners::report(&loaded);
+    spaces::image(&mut loaded, &mut registry);
     let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
     else
     {

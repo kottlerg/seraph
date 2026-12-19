@@ -2979,7 +2979,7 @@ pub(crate) const VIEW_READS_INHERIT: u16 = 64;
 /// [`VIEW_READS_SESSION`] for `RESOLVE_COMMAND` and `RESOLVE_APP` on a job
 /// badge.
 pub(crate) const VIEW_READS_JOB_RESOLVE: u16 = 128;
-/// [`VIEW_READS_SESSION`] for `NAMED_CAPS`.
+/// [`VIEW_READS_SESSION`] for `NAMED_CAPS` and `SPACES`.
 pub(crate) const VIEW_READS_NAMED: u16 = 256;
 /// Every request [`viewd_requests_hold_on`] can read back.
 pub(crate) const VIEW_READS_ALL: u16 = VIEW_READS_SESSION
@@ -3013,7 +3013,7 @@ pub(crate) fn viewd_requests_hold_on(
     use crate::viewd_labels::{
         COMMAND_NAME_MAX, INSTANCE_MAX, Paths, VOLUME_NAME_MAX, ViewOp, decode_add_volume,
         decode_adopt, decode_inherit, decode_init, decode_launch, decode_named_caps, decode_paths,
-        decode_referrals, decode_resolve, decode_resolve_app, decode_ticket,
+        decode_referrals, decode_resolve, decode_resolve_app, decode_spaces, decode_ticket,
     };
     let sent = IpcMessage { badge, ..*msg };
     let placed_paths = |paths: &Paths<'_>, count: u64| view_paths_placed(&sent, paths, count);
@@ -3080,6 +3080,10 @@ pub(crate) fn viewd_requests_hold_on(
         {
             decode_named_caps(&admitted).map(|window| view_named_placed(&sent, &window))
         }
+        ViewOp::Spaces if named =>
+        {
+            decode_spaces(&admitted).map(|window| view_named_placed(&sent, &window))
+        }
         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
         ViewOp::Init
         | ViewOp::Resolve
@@ -3094,7 +3098,8 @@ pub(crate) fn viewd_requests_hold_on(
         | ViewOp::InheritView
         | ViewOp::ResolveInJob
         | ViewOp::ResolveAppInJob
-        | ViewOp::NamedCaps => Ok(false),
+        | ViewOp::NamedCaps
+        | ViewOp::Spaces => Ok(false),
     };
     match read
     {
@@ -7434,7 +7439,7 @@ mod tests
             InitAnswer, LEADER_RESOLVER_BADGE, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE,
             TABLE, VOLUME_PLACER_BADGE, ViewOp, decode_add_volume, decode_adopt, decode_inherit,
             decode_init, decode_launch, decode_named_caps, decode_paths, decode_referrals,
-            decode_resolve, decode_resolve_app, decode_ticket,
+            decode_resolve, decode_resolve_app, decode_spaces, decode_ticket,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -7460,6 +7465,7 @@ mod tests
                         ViewOp::Ticket => decode_ticket(&admitted).signal.is_some(),
                         ViewOp::AddVolume => decode_add_volume(&admitted).is_ok(),
                         ViewOp::NamedCaps => decode_named_caps(&admitted).is_ok(),
+                        ViewOp::Spaces => decode_spaces(&admitted).is_ok(),
                         ViewOp::VolumePlacer
                         | ViewOp::Lookup
                         | ViewOp::Stat
@@ -7468,31 +7474,20 @@ mod tests
                     }
             })
         };
-        assert!(
-            seeds
-                .iter()
-                .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::Init))
-        );
-        assert!(
-            seeds
-                .iter()
-                .any(|m| admitted(m, RESOLVER_BADGE, ViewOp::Resolve))
-        );
-        assert!(
-            seeds
-                .iter()
-                .any(|m| admitted(m, RESOLVER_BADGE, ViewOp::ResolveApp))
-        );
-        assert!(
-            seeds
-                .iter()
-                .any(|m| admitted(m, LEADER_RESOLVER_BADGE, ViewOp::JobBadge))
-        );
-        assert!(seeds.iter().any(|m| admitted(
-            m,
-            crate::property::viewd_job_badge(),
-            ViewOp::LaunchView
-        )));
+        for (badge, op) in [
+            (SESSIOND_BADGE, ViewOp::Init),
+            (RESOLVER_BADGE, ViewOp::Resolve),
+            (RESOLVER_BADGE, ViewOp::ResolveApp),
+            (LEADER_RESOLVER_BADGE, ViewOp::JobBadge),
+            (crate::property::viewd_job_badge(), ViewOp::LaunchView),
+            (SESSIOND_BADGE, ViewOp::AdoptLeader),
+            (LEADER_RESOLVER_BADGE, ViewOp::VolumePlacer),
+            (VOLUME_PLACER_BADGE, ViewOp::AddVolume),
+            (SESSIOND_BADGE, ViewOp::Spaces),
+        ]
+        {
+            assert!(seeds.iter().any(|m| admitted(m, badge, op)), "{op:?}");
+        }
         // A launch naming a working directory.
         assert!(seeds.iter().any(|m| {
             let m = IpcMessage {
@@ -7504,21 +7499,6 @@ mod tests
                     && decode_launch(&admitted).is_ok_and(|launch| launch.cwd.is_some())
             })
         }));
-        assert!(
-            seeds
-                .iter()
-                .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::AdoptLeader))
-        );
-        assert!(
-            seeds
-                .iter()
-                .any(|m| admitted(m, LEADER_RESOLVER_BADGE, ViewOp::VolumePlacer))
-        );
-        assert!(
-            seeds
-                .iter()
-                .any(|m| admitted(m, VOLUME_PLACER_BADGE, ViewOp::AddVolume))
-        );
         // `request_gates_hold` reads the badge from `data[0]`.
         assert!(
             seeds

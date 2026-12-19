@@ -8,7 +8,8 @@
 //! entries' caps (services/viewd/docs/view.md).
 //!
 //! viewd's own nodes are the root, `/apps`, `/commands` with a file per
-//! name, `/settings`, `/containers`, `/groups` and `/self`. Every other
+//! name, `/settings`, `/containers`, `/groups`, `/self`, `/volumes` and
+//! `/spaces`. Every other
 //! entry is forwarded: `/system` and `/programs` from the session's vfsd
 //! root, `/files`, the settings directories, the containers with their
 //! `state` and `cache`, and the groups from the owner root, each made on
@@ -16,7 +17,8 @@
 //! `/runtime` and `/scratch` to the roots of the tmpfs trees
 //! (`crate::tmpfs`), an app's entry to the root of its app tree, served
 //! from its store directory (`crate::apps`), and a volume of `/volumes` to
-//! the root placed for it (`crate::volumes`). An entry's cap is walked to
+//! the root placed for it (`crate::volumes`), and a space of `/spaces` to
+//! the `files` directory below its root (`SPACES`). An entry's cap is walked to
 //! when a walk first reaches it, outside every lock, and held until a
 //! forward to it fails as stale, when it is dropped and walked to again. A
 //! volume's root is held from its placement for the session's life: no walk
@@ -28,7 +30,8 @@
 //! each entry at its session path and on the same node or forwarded cap as
 //! in the session view, its rights narrowed to read-only where the grant
 //! holds it so; `/volumes` is listed when the grant holds a volume, and
-//! lists those it holds; `/apps` lists the child's own apps unless `/apps`
+//! lists those it holds, and `/spaces` so for the spaces, which the session
+//! view lists when the session holds any; `/apps` lists the child's own apps unless `/apps`
 //! is granted, `/settings` lists `common` when granted and the app's own when
 //! its entry declares `settings`, and `/tmp` is `/temp` at a second name.
 //! A view's own app (`crate::launch::Owned`, the leader's in the session
@@ -58,6 +61,7 @@ use viewd_compose::forwards::{self, Forwards};
 use viewd_compose::launch::{Access, Entry, Holdings, Session};
 use viewd_compose::named::Table as NamedTable;
 use viewd_compose::rules::SessionRules;
+use viewd_compose::spaces::Table as SpacesTable;
 use viewd_compose::{SETTINGS_COMMON, View};
 
 use crate::apps::Apps;
@@ -96,6 +100,8 @@ const GROUPS: u64 = 5;
 const SELF: u64 = 6;
 /// The node of `/volumes`.
 const VOLUMES: u64 = 7;
+/// The node of `/spaces`.
+const SPACES: u64 = 8;
 /// The node of the first name of `/commands`; name `j` is node
 /// `COMMAND_BASE + j`.
 const COMMAND_BASE: u64 = 0x1000;
@@ -154,6 +160,9 @@ enum Target
     /// `/volumes/<name>` of the session's volume at this index, whose root
     /// the session's table of volumes holds.
     Volume(usize),
+    /// `/spaces/<name>` of the session's space at this index: the `files`
+    /// directory below the space's root.
+    Space(usize),
 }
 
 impl Target
@@ -185,6 +194,8 @@ enum Root
     Runtime,
     /// `/volumes`, the session's volumes.
     Volumes,
+    /// `/spaces`, the session's spaces.
+    Spaces,
     Scratch,
     /// `/tmp`, `/temp` at a second name, in a launch view alone.
     Tmp,
@@ -195,7 +206,7 @@ enum Root
 }
 
 /// The names of a view's root, in the order it lists them.
-const ROOTS: [(&[u8], Root); 14] = [
+const ROOTS: [(&[u8], Root); 15] = [
     (b"apps", Root::Apps),
     (b"commands", Root::Commands),
     (b"files", Root::Files),
@@ -207,6 +218,7 @@ const ROOTS: [(&[u8], Root); 14] = [
     (b"temp", Root::Temp),
     (b"runtime", Root::Runtime),
     (b"volumes", Root::Volumes),
+    (b"spaces", Root::Spaces),
     (b"scratch", Root::Scratch),
     (b"tmp", Root::Tmp),
     (b"self", Root::OwnSelf),
@@ -303,15 +315,23 @@ impl Scope<'_>
                     Root::Runtime => holdings.access(Entry::Runtime),
                     Root::Scratch => Some(Access::ReadWrite),
                     Root::Tmp if served.grant.tmp => holdings.access(Entry::Temp),
-                    Root::Volumes => match holdings.volumes()
-                    {
-                        (0, 0) => None,
-                        (0, _) => Some(Access::ReadOnly),
-                        _ => Some(Access::ReadWrite),
-                    },
+                    Root::Volumes => listed(holdings.volumes()),
+                    Root::Spaces => listed(holdings.spaces()),
                     Root::Tmp | Root::Containers | Root::Groups | Root::OwnSelf => None,
                 }
             }
+        }
+    }
+
+    /// How the view holds the session's space at `index`: the session view
+    /// holds every space, read-write, its root bounding what a walk in it
+    /// reaches.
+    fn space(&self, index: usize) -> Option<Access>
+    {
+        match self
+        {
+            Self::Session(_) => Some(Access::ReadWrite),
+            Self::Launch(served) => served.grant.holdings.space(index),
         }
     }
 
@@ -350,6 +370,19 @@ impl Scope<'_>
             b"state" | b"cache" => self.holds_storage(),
             _ => self.owned().is_some(),
         })
+    }
+}
+
+/// How a view holds the directory that lists the parts of one kind it holds,
+/// `masks` (read-write, read-only): read-write when it holds any read-write,
+/// read-only when it holds only read-only ones, and `None` when it holds none.
+const fn listed(masks: (u64, u64)) -> Option<Access>
+{
+    match masks
+    {
+        (0, 0) => None,
+        (0, _) => Some(Access::ReadOnly),
+        _ => Some(Access::ReadWrite),
     }
 }
 
@@ -427,6 +460,9 @@ pub(crate) struct Viewd
     /// before `INIT`: a launch grants copies of them
     /// (`viewd_compose::named`).
     named: NamedTable,
+    /// The session's spaces, the roots `SPACES` handed over before `INIT`,
+    /// each held for the session's life.
+    spaces: SpacesTable,
 }
 
 impl Viewd
@@ -434,7 +470,8 @@ impl Viewd
     /// The view `view` of sets whose store directories are `stores`, with
     /// `flags` and the owner root `owner`, served on `namespace`, its
     /// in-memory trees `tmpfs`'s and its app trees `apps`'s, its launches
-    /// ruled by `rules` and granting of the named capabilities `named`.
+    /// ruled by `rules` and granting of the named capabilities `named`, and
+    /// holding the spaces `spaces`.
     pub(crate) fn new(
         view: View,
         stores: Vec<Vec<u8>>,
@@ -442,6 +479,7 @@ impl Viewd
         (owner, tmpfs, apps): (Option<u64>, &'static Tmpfs, &'static Apps),
         namespace: u64,
         (rules, named): (SessionRules, NamedTable),
+        spaces: SpacesTable,
     ) -> Self
     {
         Self {
@@ -458,6 +496,7 @@ impl Viewd
             launches: Launches::new(),
             rules,
             named,
+            spaces,
         }
     }
 
@@ -523,6 +562,23 @@ impl Viewd
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .position(|volume| volume.name == name)
+    }
+
+    /// The index of the session's space `name`, when it holds one.
+    pub(crate) fn space_index(&self, name: &[u8]) -> Option<usize>
+    {
+        self.spaces.index(name)
+    }
+
+    /// The name of the `nth` space the view `scope` holds, in the order
+    /// `SPACES` named them.
+    fn space_listed(&self, scope: &Scope<'_>, nth: usize) -> Option<&[u8]>
+    {
+        (0..self.spaces.len())
+            .filter(|&index| scope.space(index).is_some())
+            .nth(nth)
+            .and_then(|index| self.spaces.get(index))
+            .map(|(name, _)| name)
     }
 
     /// How many volumes the session holds.
@@ -669,6 +725,7 @@ impl Viewd
                 | Root::Groups
                 | Root::OwnSelf => true,
                 Root::Tmp => !matches!(scope, Scope::Session(_)),
+                Root::Spaces => !self.spaces.is_empty(),
             };
             let access = scope.access(root).filter(|_| in_session)?;
             Some((name, root, access))
@@ -739,6 +796,11 @@ impl Viewd
                 .ok_or(Unreached::Absent),
             Target::App(index) => self.apps.root(index, READ_ONLY).ok_or(Unreached::Absent),
             Target::Volume(_) => Err(Unreached::Absent),
+            Target::Space(index) =>
+            {
+                let (_, root) = self.spaces.get(index).ok_or(Unreached::Absent)?;
+                walk::directory(root, FILES_PATH, READ_WRITE, ipc_buf)
+            }
             Target::System => walk::directory(root, SYSTEM_PATH, READ_ONLY, ipc_buf),
             Target::Programs => walk::directory(root, PROGRAMS_PATH, READ_ONLY, ipc_buf),
             Target::Files =>
@@ -1018,8 +1080,8 @@ impl Tree<'_>
             return Err(NsError::NotFound);
         };
         // A walk narrows each step by its parent's rights, so `/apps`,
-        // `/settings`, `/containers`, `/groups`, `/self` and `/volumes`
-        // carry their entries' rights. The request gate admits
+        // `/settings`, `/containers`, `/groups`, `/self`, `/volumes` and
+        // `/spaces` carry their entries' rights. The request gate admits
         // only walks, stats and listings, so the rights past those reach
         // nothing on viewd's own nodes.
         let rights = |base| narrowed(base, access);
@@ -1037,6 +1099,7 @@ impl Tree<'_>
             Root::Temp | Root::Tmp => self.forwarded(Target::Temp, rights(READ_WRITE)),
             Root::Runtime => self.forwarded(Target::Runtime, rights(READ_WRITE)),
             Root::Volumes => Self::local(view, VOLUMES, NodeKind::Dir, rights(READ_WRITE)),
+            Root::Spaces => Self::local(view, SPACES, NodeKind::Dir, rights(READ_WRITE)),
             Root::Scratch => match scope
             {
                 Scope::Session(_) => self.forwarded(Target::Scratch, READ_WRITE),
@@ -1061,6 +1124,7 @@ impl Tree<'_>
             GROUPS => Root::Groups,
             SELF => Root::OwnSelf,
             VOLUMES => Root::Volumes,
+            SPACES => Root::Spaces,
             _ => return false,
         };
         self.viewd
@@ -1183,6 +1247,12 @@ impl NamespaceBackend for Tree<'_>
                 let access = scope.volume(index).ok_or(NsError::NotFound)?;
                 self.forwarded(Target::Volume(index), narrowed(READ_WRITE, access))
             }
+            SPACES =>
+            {
+                let index = viewd.space_index(name).ok_or(NsError::NotFound)?;
+                let access = scope.space(index).ok_or(NsError::NotFound)?;
+                self.forwarded(Target::Space(index), narrowed(READ_WRITE, access))
+            }
             SELF =>
             {
                 let app = scope.owned().ok_or(NsError::NotFound)?.app;
@@ -1280,6 +1350,10 @@ impl NamespaceBackend for Tree<'_>
                 viewd.volume_listed(&scope, index).map(Cow::Owned),
                 NodeKind::Dir,
             ),
+            SPACES => (
+                viewd.space_listed(&scope, index).map(Cow::Borrowed),
+                NodeKind::Dir,
+            ),
             _ => return Err(NsError::NotADirectory),
         };
         match name
@@ -1301,7 +1375,7 @@ impl NamespaceBackend for Tree<'_>
         let (scope, node) = self.viewd.scope(node).ok_or(NsError::NotFound)?;
         let kind = match node
         {
-            0 | APPS | COMMANDS | SETTINGS | CONTAINERS | GROUPS | SELF | VOLUMES
+            0 | APPS | COMMANDS | SETTINGS | CONTAINERS | GROUPS | SELF | VOLUMES | SPACES
                 if self.holds_dir(&scope, node) =>
             {
                 NodeKind::Dir

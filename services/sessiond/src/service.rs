@@ -1059,17 +1059,30 @@ impl Sessiond
     {
         let roots = (made.vfsd_root, made.owner_root);
         let nodes = (made.services_node, made.jobs_node);
-        self.start_view(key, record, nodes, roots, (self.creator(made), machine))
-            .map_err(|code| {
-                if relay != 0
-                {
-                    let _ = syscall::cap_delete(relay);
-                }
-                self.finish(made);
-                self.end_session(key, "its view service was not started");
-                self.release_session(slot);
-                Unmade::Failed(code)
-            })
+        let spaces = crate::spaces::roots(&self.vfsd, &self.loaded, made.vfsd_session, record);
+        let started = self.start_view(
+            key,
+            record,
+            nodes,
+            (roots, &spaces),
+            (self.creator(made), machine),
+        );
+        // The view service holds copies; each root ends with the session's
+        // vfsd session wherever it went (`vfsd::Vfsd::close`).
+        for &(_, root) in &spaces
+        {
+            let _ = syscall::cap_delete(root);
+        }
+        started.map_err(|code| {
+            if relay != 0
+            {
+                let _ = syscall::cap_delete(relay);
+            }
+            self.finish(made);
+            self.end_session(key, "its view service was not started");
+            self.release_session(slot);
+            Unmade::Failed(code)
+        })
     }
 
     /// The creator the session `made` holds so far creates its processes on:

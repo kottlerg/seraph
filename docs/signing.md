@@ -1349,7 +1349,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/config/boot/policy.conf`, the boot-time policy | devmgr, from its boot module | configuration or boot-configuration, verified by the bootloader (below) |
 | `/system/services/drivers/index` and, in a services-layer image or a test image, `/system/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
 | `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
-| Image profiles, image grants, image policy (`/system/config/sessiond/policy.conf`) and its grants ceiling (`/system/config/sessiond/machine.grants`) | sessiond, through procmgr's verified read; each session's view service reads its profile's image grants again, at the digest sessiond accepted, and, beside the statement's machine grants, the grants ceiling, at the digest sessiond accepted | configuration; the profiles and grants with their directories' indexes, image policy and its grants ceiling alone, since their removal binds no profile and lets a machine grant give no ask |
+| Image profiles, image grants, image policy (`/system/config/sessiond/policy.conf`), its grants ceiling (`/system/config/sessiond/machine.grants`) and the image's spaces (`/system/config/sessiond/spaces.conf`) | sessiond, through procmgr's verified read; each session's view service reads its profile's image grants again, at the digest sessiond accepted, and, beside the statement's machine grants, the grants ceiling, at the digest sessiond accepted | configuration; the profiles and grants with their directories' indexes, image policy, its grants ceiling and the spaces file alone, since their removal binds no profile and lets a machine grant give no ask, and the spaces file's removal takes the image's spaces away and gives no one their storage, a space's owner being keyed by its origin and root |
 | The image set, `/system/config/apps.set` | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
 | The provisioning statement under `/data/machine/config/` | sessiond's configuration reader, the view service for the machine set, and procmgr for its index and trust files | machine-configuration, through the verified-index handle (§ Scopes); svctest's `procmgr_trust` phase opens the test statement a test image carries, and its `machine_config` phase has sessiond's reader read it |
 | The per-machine storage statement, `/data/machine/boot/storage.conf`; design intent (#1416) | vfsd, through procmgr's verified read | boot-configuration, under its install path; vfsd accepts the role for that path alone |
@@ -1591,8 +1591,9 @@ the directory then holds and their bodies, and signs it the same way (§ Configu
 subdirectory, or a file of another suffix, fails the pack. Every single configuration file a guest
 reads through the verified read (`CONFIG_FILES` in `xtask/src/signing/mod.rs`:
 `/system/config/vfsd/storage.conf`, the storage statement, image policy,
-`/system/config/sessiond/policy.conf`, and its grants ceiling,
-`/system/config/sessiond/machine.grants`, each when staged) is signed with the configuration role
+`/system/config/sessiond/policy.conf`, its grants ceiling,
+`/system/config/sessiond/machine.grants`, and the image's spaces,
+`/system/config/sessiond/spaces.conf`, each when staged) is signed with the configuration role
 under its install path, with no index. The pack writes the index of each drivers directory
 (`DRIVER_TREES` in `xtask/src/signing/mod.rs`: `/system/services/drivers/` and
 `/system/tests/drivers/`) whose index the image it composes holds, naming each driver image of the

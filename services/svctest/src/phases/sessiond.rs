@@ -196,7 +196,7 @@ fn profiles_phase(caps: &Caps)
 /// verified the profile's file and the profile's name. The owner registry
 /// holds no image profile's owner: an image whose build wrote the test
 /// statement holds the build's registry
-/// (`svctest_fixtures::statements::REGISTRY_RECORDS`), of one record and one
+/// (`svctest_fixtures::statements::REGISTRY_RECORDS`), of two records and one
 /// damaged record, which sessiond logged read; any other holds none, and
 /// sessiond logged it absent.
 fn image_owner_derived(history: &[(u8, Vec<u8>)], phase: &str)
@@ -212,7 +212,7 @@ fn image_owner_derived(history: &[(u8, Vec<u8>)], phase: &str)
             registry.is_ok(),
             "{phase}: no owner registry is at {PATH} beside the test statement"
         );
-        "owner registry read, records=1 damaged=1"
+        "owner registry read, records=2 damaged=1"
     }
     else
     {

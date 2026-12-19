@@ -14,8 +14,8 @@
 //! under an ask the launch's rules grant (`crate::rules`), the stricter of
 //! the child's image grant and the rules of its job's creation path, when the
 //! table holds it. An ask the rules leave to consent, or withhold, is left
-//! out, never referred: a referral names paths and volumes alone. Nothing
-//! here makes a syscall.
+//! out, never referred: a referral names paths, volumes and spaces alone.
+//! Nothing here makes a syscall.
 
 use alloc::vec::Vec;
 

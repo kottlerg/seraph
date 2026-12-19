@@ -20,8 +20,9 @@
 use ipc::{IpcMessage, sessiond_labels as sl};
 use sessiond_owners::OwnerId;
 use svctest_fixtures::statements::{
-    CEILING_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, GRANTS_DIR, IMAGE_NAMED_PROFILE, OLDER,
-    OLDER_SEQUENCE, OWNED_OWNER, OWNED_PROFILE, SEQUENCE, UNBOUNDED_GRANT, WRONG_ROLE,
+    CEILING_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, GRANTS_DIR, IMAGE_NAMED_PROFILE, IMAGE_SPACE,
+    OLDER, OLDER_SEQUENCE, OWNED_OWNER, OWNED_PROFILE, SEQUENCE, SPACE, SPACE_OWNER,
+    UNBOUNDED_GRANT, UNHELD_SPACE, WRONG_ROLE,
 };
 
 use super::session_trust::{STATEMENT_FILES, Swapped, logged};
@@ -59,8 +60,15 @@ pub fn phases() -> &'static [Phase]
 ///    `machine-config.profile-fields` does not name; `operator`, an image
 ///    profile's name; and `machine-damaged`, which no record of the owner
 ///    registry names while a damaged record may be its own.
+///    Of the statement's spaces, `machine-image` is refused, logged, since
+///    the image's spaces file defines a space of its name, and
+///    `machine-unheld` is refused, logged, since no profile taken holds it.
 /// 5. A session of `machine-owned` starts, and its owner root is the
-///    directory of the owner the registry records for it. Its view service
+///    directory of the owner the registry records for it. Its view lists
+///    `/spaces` holding `machine-files` alone, the directory `files/` of
+///    the owner the registry records for that space, in which the phase
+///    makes a file through the view; `machine-image` and `machine-unheld`
+///    are not found there. Its view service
 ///    takes the statement's machine grants of the profile under image
 ///    policy's grants ceiling, and logs the one line the ceiling bounds in
 ///    neither scope.
@@ -114,25 +122,7 @@ fn machine_config_phase(caps: &Caps)
         );
     }
     read(operator, 1);
-    for (profile, why) in [
-        (
-            CEILING_PROFILE,
-            "image policy admits no machine profile setting view_system",
-        ),
-        (IMAGE_NAMED_PROFILE, "another profile has its name"),
-        (
-            DAMAGED_PROFILE,
-            "the owner registry gives no owner: Damaged",
-        ),
-    ]
-    {
-        logged(
-            PHASE,
-            query,
-            &format!("machine profile {profile} refused: {why}"),
-            "the plain read",
-        );
-    }
+    plain_read_logged(query);
     owned_session(operator);
     let grants = format!("machine grants {GRANTS_DIR}/{OWNED_PROFILE}.grants");
     logged(
@@ -169,6 +159,50 @@ fn machine_config_phase(caps: &Caps)
         Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
         {}
         Err(e) => panic!("{PHASE}: removing {path}: {e}"),
+    }
+}
+
+/// Step 4's refusals, each logged: of the machine profiles, `machine-ceiling`,
+/// `operator` and `machine-damaged`; of the spaces, `machine-image` and
+/// `machine-unheld`.
+fn plain_read_logged(query: u64)
+{
+    for (profile, why) in [
+        (
+            CEILING_PROFILE,
+            "image policy admits no machine profile setting view_system",
+        ),
+        (IMAGE_NAMED_PROFILE, "another profile has its name"),
+        (
+            DAMAGED_PROFILE,
+            "the owner registry gives no owner: Damaged",
+        ),
+    ]
+    {
+        logged(
+            PHASE,
+            query,
+            &format!("machine profile {profile} refused: {why}"),
+            "the plain read",
+        );
+    }
+    for (space, why) in [
+        (
+            IMAGE_SPACE,
+            "space machine-image of the statement refused: an image space has its name",
+        ),
+        (
+            UNHELD_SPACE,
+            "space machine-unheld refused: no profile taken holds it",
+        ),
+    ]
+    {
+        logged(
+            PHASE,
+            query,
+            why,
+            &format!("the plain read's space {space}"),
+        );
     }
 }
 
@@ -240,6 +274,7 @@ fn owned_session(operator: u64)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let rights = u64::from(namespace_protocol::rights::STAT);
     let found = crate::ipc_util::ns::ns_lookup(owner, MARK.as_bytes(), rights, ipc_buf);
+    spaces_held(view);
     for cap in [vfsd, owner, view, resolver]
     {
         let _ = syscall::cap_delete(cap);
@@ -250,4 +285,53 @@ fn owned_session(operator: u64)
     });
     let _ = syscall::cap_delete(entry);
     session.close(PHASE);
+}
+
+/// Step 5's spaces: the view whose root is `view` lists `/spaces` holding
+/// [`SPACE`] alone, which serves the directory `files/` of [`SPACE_OWNER`]:
+/// a file the phase makes there through the view is in that directory.
+/// [`IMAGE_SPACE`] and [`UNHELD_SPACE`] are not found under `/spaces`.
+fn spaces_held(view: u64)
+{
+    use crate::ipc_util::{fs, ns};
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let all = u64::from(namespace_protocol::rights::DEFINED_MASK);
+    let (spaces, _, _) = ns::ns_lookup(view, b"spaces", all, ipc_buf)
+        .unwrap_or_else(|e| panic!("{PHASE}: the {OWNED_PROFILE} view has no /spaces: {e:#x}"));
+    let mut listed = Vec::new();
+    while let Some((_, name)) = ns::ns_readdir(spaces, listed.len() as u64, ipc_buf)
+        .unwrap_or_else(|e| panic!("{PHASE}: /spaces not listed: {e:#x}"))
+    {
+        listed.push(name);
+    }
+    assert_eq!(
+        listed,
+        [SPACE.as_bytes().to_vec()],
+        "{PHASE}: /spaces lists other than {SPACE}"
+    );
+    for absent in [IMAGE_SPACE, UNHELD_SPACE]
+    {
+        let found = ns::ns_lookup(spaces, absent.as_bytes(), all, ipc_buf);
+        assert_eq!(
+            found.map(|(cap, _, _)| cap).err(),
+            Some(namespace_protocol::NsError::NotFound.as_label()),
+            "{PHASE}: /spaces/{absent} is not absent"
+        );
+    }
+    let (space, _, _) = ns::ns_lookup(spaces, SPACE.as_bytes(), all, ipc_buf)
+        .unwrap_or_else(|e| panic!("{PHASE}: /spaces/{SPACE} not found: {e:#x}"));
+    let made = fs::fs_create(space, MARK.as_bytes(), ipc_buf);
+    let _ = syscall::cap_delete(space);
+    let _ = syscall::cap_delete(spaces);
+    let (file, _) =
+        made.unwrap_or_else(|e| panic!("{PHASE}: no file made in /spaces/{SPACE}: {e:#x}"));
+    let _ = syscall::cap_delete(file);
+    let hex = OwnerId::from_bytes(SPACE_OWNER).hex();
+    let path = format!(
+        "/data/owners/{}/files/{MARK}",
+        std::str::from_utf8(&hex).unwrap_or_default()
+    );
+    std::fs::metadata(&path)
+        .unwrap_or_else(|e| panic!("{PHASE}: the file made in /spaces/{SPACE} is not {path}: {e}"));
+    let _ = std::fs::remove_file(&path);
 }

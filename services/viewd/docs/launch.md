@@ -185,13 +185,21 @@ declarations). The launched app's identity has a grant when a line of the sessio
 names its identifier and entry under the root pin that verified the file, or a line of the
 session's machine grants names them and the grants ceiling's line of the scope the session's tree
 gives the app's root admits them (a system or a machine root; never an owner root). Its grant is
-the asks of its image line joined with those of its machine line that the ceiling's line names
-too, and it is that identity's ceiling: the asks it names are granted, and every other ask the
-defaults leave to consent is withheld. The view service logs each ask of the entry's manifest so
-withheld, and never refers one: a named path only a withheld ask covers is refused `NOT_ASKED`. It
-logs each ask of the entry's machine line beyond the ceiling's line too, which is not granted. The
-view service keeps the scope procmgr gave each root while it composed the view (`QUERY_ROOT`), by
-which a launch finds its app's.
+the asks of its image line joined with the asks its machine line and the ceiling's line both hold:
+each ask of the machine line the ceiling's line names or covers, and each ask of the ceiling's line
+the machine line covers. The grant is that identity's ceiling: the asks it names are granted, with
+each ask one of them covers, and every other ask the defaults leave to consent is withheld. An ask
+covers another when it holds every part of the namespace the other names at the other's access or
+wider (§ The grant), so the covered ask grants nothing the covering one does not: `namespace`
+covers `namespace:read`, `files`, `home`, `commands`, `temp`, `runtime` and every
+`volume:<name>`, and no other ask covers another. A launcher granted `namespace` so passes a
+child's `namespace:read` down the fold below; a machine line's `files` under a ceiling line's
+`namespace` is granted, and a machine line's `namespace` under a ceiling line's `files` grants
+`files` alone. The view service logs each ask of the entry's manifest so withheld, and never refers
+one: a named path only a withheld ask covers is refused `NOT_ASKED`. It logs each ask of the entry's
+machine line that the ceiling's line neither names nor covers, which is not granted. The view
+service keeps the scope procmgr gave each root while it composed the view (`QUERY_ROOT`), by which a
+launch finds its app's.
 
 A launch takes, ask by ask, the stricter of the child's rules and the rules its launcher's launch
 view keeps, so no child turns a refusal of an identity on its job's creation path into consent. Each

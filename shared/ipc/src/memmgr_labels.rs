@@ -49,7 +49,7 @@ pub const RELEASE_MEMORY_CAPS: u64 = 2;
 /// [`REGISTER_CHARGE_NODE`] the request's `caps[0]` is a node handle whose
 /// node is the parent in place of `data[2]`'s. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 3:
-/// `REGISTER_PROCESS`.
+/// `REGISTER_PROCESS`. [`register_rights`] reads the flags.
 pub const REGISTER_PROCESS: u64 = 3;
 /// [`REGISTER_PROCESS`] flag (`data[1]` bit 0): register the process
 /// phys-class, so its grants keep `RIGHTS_MEM_PHYS`. procmgr sets it only
@@ -75,6 +75,50 @@ pub const REGISTER_NODE_HANDLE: u64 = 1 << 3;
 /// handle's badge with `SYS_ENDPOINT_BADGE` and refuses a cap that is not
 /// a SEND on its endpoint carrying a live node handle's key.
 pub const REGISTER_CHARGE_NODE: u64 = 1 << 4;
+/// [`REGISTER_PROCESS`] flag (`data[1]` bit 5): the process's badge carries
+/// [`POOL_STATUS`], so it may read the full pool status
+/// ([`QUERY_POOL_STATUS`]). procmgr sets it for every process outside a
+/// session's tree and for none inside one.
+pub const REGISTER_POOL_STATUS: u64 = 1 << 5;
+/// Every [`REGISTER_PROCESS`] flag; memmgr refuses a request setting another
+/// bit of `data[1]` with `INVALID_ARGUMENT`.
+pub const REGISTER_FLAGS: u64 = REGISTER_PHYS_CLASS
+    | REGISTER_RESERVE
+    | REGISTER_MAX
+    | REGISTER_NODE_HANDLE
+    | REGISTER_CHARGE_NODE
+    | REGISTER_POOL_STATUS;
+
+/// The rights of the process badge memmgr mints for a [`REGISTER_PROCESS`]
+/// whose flags word is `flags`: [`PHYS_CLASS`] with
+/// [`REGISTER_PHYS_CLASS`] and [`POOL_STATUS`] with
+/// [`REGISTER_POOL_STATUS`], and no other; `None` when `flags` sets a bit
+/// outside [`REGISTER_FLAGS`]. No process badge carries [`SWAP_AUTHORITY`].
+#[must_use]
+pub const fn register_rights(flags: u64) -> Option<Rights>
+{
+    if flags & !REGISTER_FLAGS != 0
+    {
+        return None;
+    }
+    let phys = if flags & REGISTER_PHYS_CLASS == 0
+    {
+        Rights::NONE
+    }
+    else
+    {
+        PHYS_CLASS
+    };
+    let pool = if flags & REGISTER_POOL_STATUS == 0
+    {
+        Rights::NONE
+    }
+    else
+    {
+        POOL_STATUS
+    };
+    Some(phys.union(pool))
+}
 /// Right of a client badge on memmgr's endpoint, right 0 of kind 0, that
 /// marks a phys-class process ([`REGISTER_PHYS_CLASS`]): its grants keep
 /// `RIGHTS_MEM_PHYS`. memmgr mints each process badge of kind 0 over 48
@@ -90,10 +134,20 @@ pub const PHYS_CLASS: Rights = Rights::bit::<0>();
 /// them with `UNAUTHORIZED` otherwise. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
 pub const SWAP_AUTHORITY: Rights = Rights::bit::<1>();
-/// Every right a client badge on memmgr's endpoint may carry: [`PHYS_CLASS`]
-/// and [`SWAP_AUTHORITY`] (docs/capability-model.md § Kind and rights
-/// pattern).
-pub const CLIENT_RIGHTS: Rights = PHYS_CLASS.union(SWAP_AUTHORITY);
+/// Right of a client badge on memmgr's endpoint, right 2 of kind 0: the
+/// authority to read the full pool status ([`QUERY_POOL_STATUS`]), the
+/// machine's memory shape. memmgr mints it into the badge of a process
+/// registered with [`REGISTER_POOL_STATUS`], which procmgr asks for every
+/// process outside a session's tree; init mints procmgr's badge without it.
+/// memmgr serves `QUERY_POOL_STATUS` only on a client badge carrying it, and
+/// refuses it with `UNAUTHORIZED` otherwise; every client badge may read the
+/// coarse status ([`QUERY_PRESSURE`]). Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
+pub const POOL_STATUS: Rights = Rights::bit::<2>();
+/// Every right a client badge on memmgr's endpoint may carry: [`PHYS_CLASS`],
+/// [`SWAP_AUTHORITY`] and [`POOL_STATUS`] (docs/capability-model.md § Kind
+/// and rights pattern).
+pub const CLIENT_RIGHTS: Rights = PHYS_CLASS.union(SWAP_AUTHORITY).union(POOL_STATUS);
 
 /// Kind of a node handle on memmgr's endpoint, kind 1: a SEND whose
 /// identity is a random key naming one budget node, and whose rights are the
@@ -206,9 +260,11 @@ pub const TEARDOWN_WAIT: u64 = 2;
 /// `services/memmgr/docs/ipc-interface.md` § Label 5:
 /// `DONATE_MEMORY_CAPS`.
 pub const DONATE_MEMORY_CAPS: u64 = 5;
-/// Read-only query of the all-RAM-accounted identity. Callable from any
-/// badged cap but a node handle, the swap authority or an object handle;
-/// returns aggregate counts only — no caps, no state change.
+/// Read-only query of the all-RAM-accounted identity, the machine's memory
+/// shape. Served only on a client badge carrying [`POOL_STATUS`], refused
+/// `UNAUTHORIZED` on any other; returns aggregate counts only — no caps, no
+/// state change. A process without the right reads the level and the draw
+/// room's state from [`QUERY_PRESSURE`].
 ///
 /// Wire format: request carries no words. Reply (`SUCCESS`):
 ///
@@ -480,8 +536,8 @@ pub const QUERY_MEMORY_USAGE: u64 = 10;
 ///
 /// memmgr sends the level bits on the cap on every change of the pressure
 /// level and the draw-room bits on every opening of the draw room, without
-/// blocking; the receiver reads the level from [`QUERY_POOL_STATUS`]
-/// `data[7]` and the draw room from `data[16]`. A process holds one registration: a
+/// blocking; the receiver reads the level and whether the draw room is open
+/// from [`QUERY_PRESSURE`]. A process holds one registration: a
 /// second replaces the first, and `PROCESS_DIED` drops it. The std runtime
 /// registers every process at start.
 ///
@@ -904,13 +960,16 @@ pub const NODE_WEIGHT_MAX: u32 = 10_000;
 /// node, so this bounds a spawn chain as well as nested sub-nodes.
 pub const MAX_NODE_DEPTH: u32 = 256;
 
-/// [`QUERY_POOL_STATUS`] `data[7]`: the free pages no committed region is
-/// promised are at or above the low threshold.
+/// [`QUERY_POOL_STATUS`] `data[7]` and [`QUERY_PRESSURE`]
+/// [`PRESSURE_LEVEL`]: the free pages no committed region is promised are at
+/// or above the low threshold.
 pub const PRESSURE_NORMAL: u64 = 0;
-/// [`QUERY_POOL_STATUS`] `data[7]`: the free pages no committed region is
-/// promised are below the low threshold.
+/// [`QUERY_POOL_STATUS`] `data[7]` and [`QUERY_PRESSURE`]
+/// [`PRESSURE_LEVEL`]: the free pages no committed region is promised are
+/// below the low threshold.
 pub const PRESSURE_LOW: u64 = 1;
-/// [`QUERY_POOL_STATUS`] `data[7]`: the free pages no committed region is
+/// [`QUERY_POOL_STATUS`] `data[7]` and [`QUERY_PRESSURE`]
+/// [`PRESSURE_LEVEL`]: the free pages no committed region is
 /// promised are at or below the growth floor (the system reserve and, while
 /// chunks are swapped, the restore headroom), so a grant charged to a budget
 /// node outside the reserve is refused.
@@ -1130,6 +1189,94 @@ pub const RESIDENCY_ON_NODE: usize = 10;
 /// Words of a [`QUERY_RESIDENCY`] reply.
 pub const RESIDENCY_WORDS: usize = 11;
 
+/// Read the coarse pool status: the memory-pressure level and whether the
+/// draw room is open. Served on every client badge, whatever its rights; the
+/// pressure signal's receivers ([`REGISTER_PRESSURE`]) and every process
+/// without [`POOL_STATUS`] read the level here. Read-only; no caps.
+///
+/// Wire format: the request carries no words. Reply (`SUCCESS`), each word a
+/// level or a flag, none a size, count or total ([`pressure_reply`]):
+///
+/// * [`PRESSURE_LEVEL`] — the level: [`PRESSURE_NORMAL`], [`PRESSURE_LOW`]
+///   or [`PRESSURE_CRITICAL`], [`QUERY_POOL_STATUS`] `data[7]`.
+/// * [`PRESSURE_DRAW_OPEN`] — 1 while the draw room is open, the free pages a
+///   fault on a committed page of a process outside the system reserve may
+///   take ([`QUERY_POOL_STATUS`] `data[16]`) being [`DEMAND_CHUNK_BYTES`] or
+///   more, room for any one committed draw; else 0.
+/// * [`PRESSURE_DRAW_SHORT`] — 1 while a committed draw has found too few
+///   free pages since the draw room last opened, so memmgr evicts for frames
+///   until it opens again ([`QUERY_POOL_STATUS`] `data[22]`); else 0.
+///
+/// The three are read at one instant. Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Label 40: `QUERY_PRESSURE`.
+pub const QUERY_PRESSURE: u64 = 40;
+/// [`QUERY_PRESSURE`] reply word: the memory-pressure level.
+pub const PRESSURE_LEVEL: usize = 0;
+/// [`QUERY_PRESSURE`] reply word: whether the draw room is open, 1 or 0.
+pub const PRESSURE_DRAW_OPEN: usize = 1;
+/// [`QUERY_PRESSURE`] reply word: whether a committed draw found the free
+/// pages short since the draw room last opened, 1 or 0.
+pub const PRESSURE_DRAW_SHORT: usize = 2;
+/// Words of a [`QUERY_PRESSURE`] reply.
+pub const PRESSURE_WORDS: usize = 3;
+
+/// The coarse pool status a [`QUERY_PRESSURE`] reply carries, which
+/// [`pressure_reply`] writes and [`decode_pressure`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pressure
+{
+    /// The level: [`PRESSURE_NORMAL`], [`PRESSURE_LOW`] or
+    /// [`PRESSURE_CRITICAL`].
+    pub level: u64,
+    /// Whether the draw room is open.
+    pub draw_open: bool,
+    /// Whether a committed draw found the free pages short since the draw
+    /// room last opened.
+    pub draw_short: bool,
+}
+
+/// The words of a [`QUERY_PRESSURE`] reply for `status`: its level, at most
+/// [`PRESSURE_CRITICAL`] (a level past it reads as critical), and its two
+/// flags as 1 or 0. No word can carry a size, a count or a total.
+#[must_use]
+pub const fn pressure_reply(status: Pressure) -> [u64; PRESSURE_WORDS]
+{
+    let level = if status.level > PRESSURE_CRITICAL
+    {
+        PRESSURE_CRITICAL
+    }
+    else
+    {
+        status.level
+    };
+    [level, status.draw_open as u64, status.draw_short as u64]
+}
+
+/// Read a [`QUERY_PRESSURE`] reply's words `words`: `None` unless it holds
+/// [`PRESSURE_WORDS`] words, the level one of the three levels and each flag
+/// 1 or 0, the forms [`pressure_reply`] writes.
+#[must_use]
+pub fn decode_pressure(words: &[u64]) -> Option<Pressure>
+{
+    let &[level, draw_open, draw_short] = words.get(..PRESSURE_WORDS)?
+    else
+    {
+        return None;
+    };
+    let flag = |word: u64| match word
+    {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    (level <= PRESSURE_CRITICAL).then_some(())?;
+    Some(Pressure {
+        level,
+        draw_open: flag(draw_open)?,
+        draw_short: flag(draw_short)?,
+    })
+}
+
 /// Whether `opcode` is an object label, served only over an object handle
 /// ([`OBJECT_HANDLE`]): [`OBJECT_RELEASE`] alone. The labels that
 /// answer about an object (`OBJECT_READ`, `FILL_REGION`) take its handle
@@ -1152,9 +1299,10 @@ pub const fn is_swap_label(opcode: u64) -> bool
 /// Whether memmgr's request gate serves label `opcode` on a request badged
 /// `badge`, by the badge's kind and rights: a node label on a node handle
 /// ([`NODE_HANDLE`]) carrying its right ([`node_label_right`]), a swap label
-/// on a client badge carrying [`SWAP_AUTHORITY`], the object label on an
-/// object handle ([`OBJECT_HANDLE`]), and every other label on a client badge
-/// (kind 0), whatever its rights. A badge of any other kind is served nothing.
+/// on a client badge carrying [`SWAP_AUTHORITY`], [`QUERY_POOL_STATUS`] on a
+/// client badge carrying [`POOL_STATUS`], the object label on an object
+/// handle ([`OBJECT_HANDLE`]), and every other label on a client badge (kind
+/// 0), whatever its rights. A badge of any other kind is served nothing.
 /// The gate refuses the rest `UNAUTHORIZED`; a served label still looks the
 /// badge's record or state up. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
@@ -1169,6 +1317,10 @@ pub const fn served_on(opcode: u64, badge: u64) -> bool
     else if is_swap_label(opcode)
     {
         badge.grants(Kind::CLIENT, SWAP_AUTHORITY)
+    }
+    else if opcode == QUERY_POOL_STATUS
+    {
+        badge.grants(Kind::CLIENT, POOL_STATUS)
     }
     else if is_object_label(opcode)
     {
@@ -1202,6 +1354,23 @@ mod proofs
     {
         property::memmgr_gate_holds(kani::any(), kani::any(), kani::any());
     }
+
+    /// Each register flag mints its own right alone, an unknown flag is
+    /// refused, and the full pool status follows its flag. No loop.
+    #[kani::proof]
+    fn register_flags_mint_their_rights_alone()
+    {
+        property::memmgr_register_holds(kani::any());
+    }
+
+    /// No coarse reply word carries a quantity, and a coarse reply reads back
+    /// as written. No loop.
+    #[kani::proof]
+    fn the_coarse_reply_carries_no_quantity()
+    {
+        let words: [u64; 4] = kani::any();
+        property::memmgr_pressure_holds(&words);
+    }
 }
 
 #[cfg(test)]
@@ -1225,13 +1394,16 @@ mod tests
         let object = badge(OBJECT_HANDLE, Rights::NONE);
         let swap = badge(Kind::CLIENT, SWAP_AUTHORITY);
         let phys = badge(Kind::CLIENT, PHYS_CLASS);
+        let pool = badge(Kind::CLIENT, POOL_STATUS);
+        let client = badge(Kind::CLIENT, CLIENT_RIGHTS);
         let other_kind = badge(Kind::new::<3>(), Rights::NONE);
-        for op in 0..=MARK_CHECKPOINT
+        for op in 0..=QUERY_PRESSURE
         {
             let node = is_node_label(op);
             let swap_label = is_swap_label(op);
             let object_label = is_object_label(op);
-            let universal = !node && !swap_label && !object_label;
+            let pool_label = op == QUERY_POOL_STATUS;
+            let universal = !node && !swap_label && !object_label && !pool_label;
             assert_eq!(served_on(op, full), node, "label {op}");
             assert_eq!(
                 served_on(op, charge_only),
@@ -1241,6 +1413,12 @@ mod tests
             assert_eq!(served_on(op, object), object_label, "label {op}");
             assert_eq!(served_on(op, swap), swap_label || universal, "label {op}");
             assert_eq!(served_on(op, phys), universal, "label {op}");
+            assert_eq!(served_on(op, pool), pool_label || universal, "label {op}");
+            assert_eq!(
+                served_on(op, client),
+                pool_label || swap_label || universal,
+                "label {op}"
+            );
             assert_eq!(served_on(op, 0), universal, "label {op}");
             assert!(!served_on(op, other_kind), "label {op}");
         }
@@ -1300,7 +1478,7 @@ mod tests
     #[test]
     fn a_charge_only_handle_is_served_node_query_usage_and_node_charge_handle_alone()
     {
-        for op in 0..=MARK_CHECKPOINT
+        for op in 0..=QUERY_PRESSURE
         {
             let served = op == NODE_QUERY_USAGE || op == NODE_CHARGE_HANDLE;
             let charge_only = node_label_right(op).is_some_and(|r| NODE_CHARGE_ONLY.contains(r));
@@ -1320,7 +1498,7 @@ mod tests
     fn each_node_label_needs_a_right_of_its_own()
     {
         let mut seen = Rights::NONE;
-        for op in 0..=MARK_CHECKPOINT
+        for op in 0..=QUERY_PRESSURE
         {
             if let Some(right) = node_label_right(op)
             {
@@ -1330,5 +1508,107 @@ mod tests
             }
         }
         assert_eq!(seen.union(NODE_REGISTER), NODE_HANDLE_RIGHTS);
+    }
+
+    // Defect caught: a process without the pool-status right served the
+    // machine's memory shape, or one refused the coarse status it needs to
+    // follow the pressure signal.
+    #[test]
+    fn only_the_pool_status_right_reads_the_full_status_and_every_client_the_coarse()
+    {
+        for rights in 0..=CLIENT_RIGHTS.raw()
+        {
+            let rights = Rights::from_raw(rights).unwrap();
+            let b = badge(Kind::CLIENT, rights);
+            assert_eq!(
+                served_on(QUERY_POOL_STATUS, b),
+                rights.contains(POOL_STATUS)
+            );
+            assert!(served_on(QUERY_PRESSURE, b));
+        }
+        for kind in [NODE_HANDLE, OBJECT_HANDLE]
+        {
+            assert!(!served_on(QUERY_PRESSURE, badge(kind, Rights::NONE)));
+        }
+    }
+
+    // Defect caught: a register flag minting a right it does not name, an
+    // unknown flag registered rather than refused, or a process badge minted
+    // with the swap authority.
+    #[test]
+    fn register_flags_mint_their_rights_alone()
+    {
+        assert_eq!(register_rights(0), Some(Rights::NONE));
+        assert_eq!(register_rights(REGISTER_PHYS_CLASS), Some(PHYS_CLASS));
+        assert_eq!(register_rights(REGISTER_POOL_STATUS), Some(POOL_STATUS));
+        assert_eq!(
+            register_rights(REGISTER_FLAGS),
+            Some(PHYS_CLASS.union(POOL_STATUS))
+        );
+        for flag in [
+            REGISTER_RESERVE,
+            REGISTER_MAX,
+            REGISTER_NODE_HANDLE,
+            REGISTER_CHARGE_NODE,
+        ]
+        {
+            assert_eq!(register_rights(flag), Some(Rights::NONE), "flag {flag:#x}");
+        }
+        for bit in 0..u64::BITS
+        {
+            let flag = 1u64 << bit;
+            let rights = register_rights(flag);
+            assert_eq!(rights.is_some(), REGISTER_FLAGS & flag != 0, "bit {bit}");
+            assert!(!rights.unwrap_or(Rights::NONE).contains(SWAP_AUTHORITY));
+        }
+    }
+
+    // Defect caught: a coarse reply carrying a size, a count or a total (the
+    // draw room's bytes, a page count), which would give every session
+    // process the machine's memory shape: every word of every reply is a
+    // level or a flag, whatever the pool holds.
+    #[test]
+    fn no_word_of_the_coarse_reply_carries_a_quantity()
+    {
+        for level in [0, 1, 2, 3, 64, 1 << 20, u64::MAX]
+        {
+            for draw_open in [false, true]
+            {
+                for draw_short in [false, true]
+                {
+                    let status = Pressure {
+                        level,
+                        draw_open,
+                        draw_short,
+                    };
+                    let words = pressure_reply(status);
+                    assert!(words[PRESSURE_LEVEL] <= PRESSURE_CRITICAL);
+                    assert!(words[PRESSURE_DRAW_OPEN] <= 1);
+                    assert!(words[PRESSURE_DRAW_SHORT] <= 1);
+                    let read = decode_pressure(&words).unwrap();
+                    assert_eq!(read.level, level.min(PRESSURE_CRITICAL));
+                    assert_eq!((read.draw_open, read.draw_short), (draw_open, draw_short));
+                }
+            }
+        }
+    }
+
+    // Defect caught: a reader taking a malformed or short reply (a word
+    // past its range, a refusal's zero tail) as a status.
+    #[test]
+    fn a_malformed_coarse_reply_is_refused()
+    {
+        assert_eq!(decode_pressure(&[0, 0]), None);
+        assert_eq!(decode_pressure(&[PRESSURE_CRITICAL + 1, 0, 0]), None);
+        assert_eq!(decode_pressure(&[0, 2, 0]), None);
+        assert_eq!(decode_pressure(&[0, 0, 4096]), None);
+        assert_eq!(
+            decode_pressure(&[PRESSURE_LOW, 1, 0, 99]),
+            Some(Pressure {
+                level: PRESSURE_LOW,
+                draw_open: true,
+                draw_short: false,
+            })
+        );
     }
 }

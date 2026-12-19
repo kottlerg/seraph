@@ -3386,11 +3386,12 @@ harness at a wall-clock time limit, so a harness that runs past it fails, named 
 and it closes with every harness's verdict and verification time, then the ten slowest.
 
 **Where the proofs run.** In CI's `kani` jobs (`.github/workflows/kani.yml`), which `build-test.yml`
-calls on every pull request, every push to `master` and a manual dispatch, and `burnin.yml` on each
-tag push and manual dispatch ([build-system.md](build-system.md#continuous-integration) § Continuous
-Integration). A `plan` job selects the crates (`cargo xtask kani --plan`). On a pull request it
-takes the crates the change can affect, `--since` the base the `select` job found, the newest commit
-before the run's whose `master` run passed, or has not finished with no newer red or cancelled one
+calls on every push to `master`, a manual dispatch, and a pull request whose base lies below
+`master`'s tip, and `burnin.yml` on each tag push and manual dispatch
+([build-system.md](build-system.md#continuous-integration) § Continuous Integration). A `plan` job
+selects the crates (`cargo xtask kani --plan`). On a push to `master` it takes the crates the change
+can affect, `--since` the base the `select` job found, the newest commit whose `master` run passed,
+so a harness a red or cancelled `master` run left unproven stays owed until a run proves it
 ([conventions.md](conventions.md#ci-gating) § CI Gating): a crate that holds a harness and whose own
 package, a workspace package in its dependency closure (Markdown aside), or a file those read, the
 change touches, and every such crate when the change touches an input of every proof (Cargo's
@@ -3401,19 +3402,23 @@ selects the crates whose share it changes (a lock entry their builds resolve, or
 manifest other than its member lists), and the crates a source of whose closure reads the file
 (`include!`, `include_str!`, `include_bytes!` or `#[path]`), which take it whole, and no other. A
 change to `build-test.yml`, which calls the jobs, also selects the crate with the fewest harnesses,
-whose jobs run past any stored pass, so the call is exercised. On a push to `master` the plan runs
-the same selection from the newest commit whose `master` run passed, so a harness a red or cancelled
-`master` run left unproven stays owed until a run proves it. A dispatch of `build-test.yml` selects
+whose jobs run past any stored pass, so the call is exercised. A pull request's run calls the jobs
+only when its base, the newest commit before the run's whose `master` run passed or has not finished
+with no newer red or cancelled one, lies below `master`'s tip, and then runs the same selection from
+it, its own change included; with the tip as its base it calls none, and `master`'s push run of its
+merge proves its change (`kani-owed`, [xtask/README.md](../xtask/README.md#cargo-xtask-cells)
+§ `cargo xtask cells`). A dispatch of `build-test.yml` selects
 from its `kani-since` input, and `burnin.yml` and a dispatch without that input select every crate.
 The plan gives one `prove` job to each crate it selects, or to each shard of a crate split below,
 and none to a crate it does not select: a run that selects none runs no `prove` job and says so in a
-notice. The `kani-result` job runs in every run and judges them: it fails when the plan failed, or a
-`prove` job failed, ran past its timeout or was cancelled, so it can be a required check, which a
-matrix job that runs only when owed cannot be. A pull request is gated on the proofs of the crates
-its change can affect. Burn-in runs every job of the whole set that no stored pass covers, and the
-release host runs prove the whole set past every stored pass (§ Coverage tiers;
-[conventions.md](conventions.md#release-production) § Release Production), so a change the selection
-or a key missed is found before a tag.
+notice. The `kani-result` job runs in every run that calls them and judges them: it fails when the
+plan failed, or a `prove` job failed, ran past its timeout or was cancelled; `build-test.yml`'s
+`summary` job judges the call, and passes a skipped one only when the `select` job owed no proof.
+`master`'s push run is gated on the proofs of the crates its change can affect, and a pull request
+on the local run of each harness it adds or changes (Local sizing, below). Burn-in runs every job of
+the whole set that no stored pass covers, and the release host runs prove the whole set past every
+stored pass (§ Coverage tiers; [conventions.md](conventions.md#release-production) § Release
+Production), so a change the selection or a key missed is found before a tag.
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under 450 s by
@@ -3439,12 +3444,15 @@ run closes with each harness's time and each crate's sum, a shard job's labelled
 (`<package> k/n`), so a split crate's sum is the total over its shard jobs, and names each harness
 of a split crate whose time lies past twice its weight or under half of it, by at least 30 s
 (`WEIGHT_SLACK_SECS`), or that took 60 s or more with no weight. The sums and those names keep the
-tables. A run that shows a shard past the 10 minutes updates the weights of the harnesses it names,
-from its own times, and moves the crate's count only when the deal by the new weights would leave a
-shard past 450 s. A run that shows a whole crate past them splits it, with a weight for each of its
-harnesses that reaches the threshold. A split crate that one shard fewer would deal with no shard
-past 450 s moves its count down. Each `prove` job has a `timeout-minutes` of 40, the backstop beside
-the time limit below.
+tables. The runs that prove are `master`'s push runs, burn-in, dispatches, and a pull request's run
+whose base lies below `master`'s tip (Where the proofs run, above), so a change to the tables takes
+its times from the newest of those that proved each shard of the crate, or from a dispatch of
+`build-test.yml` with `kani-prove-all` on its branch. A run that shows a shard past the 10 minutes
+updates the weights of the harnesses it names, from its own times, and moves the crate's count only
+when the deal by the new weights would leave a shard past 450 s. A run that shows a whole crate past
+them splits it, with a weight for each of its harnesses that reaches the threshold. A split crate
+that one shard fewer would deal with no shard past 450 s moves its count down. Each `prove` job has
+a `timeout-minutes` of 40, the backstop beside the time limit below.
 
 **Stored passes.** A job whose harnesses all passed stores its pass, and a later job with the same
 key runs no `prove` job: a harness's verdict depends only on its inputs, so a pass keyed on every
@@ -3468,8 +3476,9 @@ was cancelled stores no pass, and one that judged other harnesses than its shard
 pass only from one that has not expired and that a run of this repository made, its head repository
 the repository itself: a fork's run, which can upload an artifact of any name, never counts. A job a
 pass covers runs no `prove` job, and the plan's log names its pass and the run that proved it. A
-pass is found by its name from any run, so every CI run respects the stored passes: a pull
-request's, a push to `master`, burn-in on a tag, and a dispatch. The `kani-prove-all` input of a
+pass is found by its name from any run, so every CI run that proves respects the stored passes, and
+stores the passes it proves: a push to `master`, burn-in on a tag, a dispatch, and a pull request's
+run while its base lies below `master`'s tip. The `kani-prove-all` input of a
 dispatch of `build-test.yml` or `burnin.yml` proves every job the plan selects, stored passes or
 not. The jobs of the crate a change to `build-test.yml` selects for having the fewest harnesses
 (above) run whatever passes are stored, since that workflow is no input of the key.

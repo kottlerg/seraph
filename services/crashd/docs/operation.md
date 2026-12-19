@@ -137,7 +137,7 @@ the Notification has signalled since its last read, and the draw room again for 
 7 or 11 that reaches it and each held commit overrun that reaches its slot, since memmgr signals
 the draw room's opening and not its closing. The draw room's read carries, in the same reply,
 whether memmgr evicts for a committed draw found short since the room last opened
-(`QUERY_POOL_STATUS` `data[22]`), which it takes as so while memmgr does not answer. It takes
+(`QUERY_PRESSURE` `data[2]`), which it takes as so while memmgr does not answer. It takes
 the level as `CRITICAL`, and the draw room as short, while memmgr does not answer. Every receive it
 makes, from the crash endpoint, the live-core endpoint and the slots' endpoints, goes through one
 receive guard ([docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy): a
@@ -152,10 +152,11 @@ grow) or 8 (the region's chunk table cannot record the run)
 10, a budget node's max, is the process's own limit, and a holdable fault is never one of an
 exception class; crashd handles each such fault at once. A fault of code 6 or 8 waits on the
 level: its memory is short while the level reads `CRITICAL`. A commit overrun waits on memmgr's
-draw room, the free frames a fault on a committed page may take (`QUERY_POOL_STATUS` `data[16]`;
-[memmgr Memory Pool](../../memmgr/docs/memory-pool.md#commit) § Commit, Overcommit): its memory
-is short while the draw room is below a demand chunk's 64 KiB, the most one committed draw takes,
-and the draw room opens at that, which memmgr signals. Write-out to swap brings the draw room back
+draw room, the free frames a fault on a committed page may take
+([memmgr Memory Pool](../../memmgr/docs/memory-pool.md#commit) § Commit, Overcommit): its memory
+is short while the draw room is closed (`QUERY_PRESSURE` `data[1]` 0), and the room opens, the
+flag 1, once it holds a demand chunk's 64 KiB, the most one committed draw takes, which memmgr
+signals. Write-out to swap brings the draw room back
 while the level stays `CRITICAL`, so a commit overrun waits on the draw room and not on the level.
 A fault of code 7 waits on either, its memory short while both are: the code is a demand page no
 free page outside `promised` and the growth floor can back, which the level tracks, or the restore

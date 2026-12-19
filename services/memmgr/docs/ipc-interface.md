@@ -42,10 +42,10 @@ Two privilege classes:
   identifies this cap by badge and rejects procmgr-only calls received over
   any other badged cap, replying `UNAUTHORIZED`.
 - **Universal** labels (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`,
-  `QUERY_POOL_STATUS`, `REGISTER_REGION`, `UNREGISTER_REGION`,
+  `REGISTER_REGION`, `UNREGISTER_REGION`,
   `QUERY_MEMORY_USAGE`, `REGISTER_PRESSURE`, `EXTEND_REGION`, `SHRINK_REGION`,
   `CREATE_SUB_NODE`, `DISCARD_RANGE`, `SEAL_OBJECT`, `ATTACH_OBJECT`,
-  `REGISTER_DONATION_END`, `FILL_REGION`, `OBJECT_READ`) are callable over any
+  `REGISTER_DONATION_END`, `FILL_REGION`, `OBJECT_READ`, `QUERY_PRESSURE`) are callable over any
   client badge, whatever its rights, those memmgr returned from
   `REGISTER_PROCESS` included, and over no node handle or object handle. `REGISTER_REGION`,
   `UNREGISTER_REGION`, `QUERY_MEMORY_USAGE`, `REGISTER_PRESSURE`,
@@ -64,24 +64,31 @@ Two privilege classes:
   to 26).
 - The **object** label (`OBJECT_RELEASE`) is callable only over an object
   handle, and acts on the memory object it names (§ Object Handles).
+- The **pool-status** label (`QUERY_POOL_STATUS`), the machine's memory shape, is callable only over
+  a client badge carrying `POOL_STATUS` (right 2): the badge of a process procmgr registered with
+  `REGISTER_POOL_STATUS`, every process outside a session's tree (§ Label 3). A process in a session
+  reads the level and the draw room's state from `QUERY_PRESSURE` (§ Label 40).
 
 memmgr tells the classes apart by the kind and rights of the badge, the pattern of
 [docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern. A client
-badge (kind 0) carries two rights, `memmgr_labels::PHYS_CLASS` (right 0) and
-`memmgr_labels::SWAP_AUTHORITY` (right 1). A node handle is a badge of kind
-`memmgr_labels::NODE_HANDLE` (kind 1) with one right per node label
+badge (kind 0) carries three rights, `memmgr_labels::PHYS_CLASS` (right 0),
+`memmgr_labels::SWAP_AUTHORITY` (right 1) and `memmgr_labels::POOL_STATUS` (right 2). A node
+handle is a badge of kind `memmgr_labels::NODE_HANDLE` (kind 1) with one right per node label
 (`memmgr_labels::node_label_right`) and `memmgr_labels::NODE_REGISTER`, and an object handle a badge
 of kind `memmgr_labels::OBJECT_HANDLE` (kind 2) with no rights. memmgr (`memmgr_labels::served_on`)
 serves a node label only on a `NODE_HANDLE` badge that carries its right, a swap label only on a
-client badge that carries `SWAP_AUTHORITY`, the object label only on an `OBJECT_HANDLE` badge, and
-every other label on any client badge whatever its rights. A badge of any other kind is served
+client badge that carries `SWAP_AUTHORITY`, `QUERY_POOL_STATUS` only on a client badge that carries
+`POOL_STATUS`, the object label only on an `OBJECT_HANDLE` badge, and every other label on any
+client badge whatever its rights. A badge of any other kind is served
 nothing, and memmgr replies `UNAUTHORIZED` where it refuses, deleting any cap the message carries.
-The swap authority's badge, a client badge, passes the gate for every label that is not a node or
-object label, and is served as one that names no process (its identity is 0): a label that looks up
-the sender's record refuses it `INVALID_ARGUMENT`, a procmgr-only label `UNAUTHORIZED`, and
-`QUERY_POOL_STATUS` and `OBJECT_READ`, which read no record, serve it as they serve any client.
-memmgr draws a process badge as a client badge over 48 random bits of nonzero identity, carrying
-`PHYS_CLASS` for a phys-class process and no right otherwise, a node handle's key and an object
+The swap authority's badge, a client badge without `POOL_STATUS`, passes the gate for every label
+that is not a node, object or pool-status label, and is served as one that names no process (its
+identity is 0): a label that looks up the sender's record refuses it `INVALID_ARGUMENT`, a
+procmgr-only label `UNAUTHORIZED`, and `QUERY_PRESSURE` and `OBJECT_READ`, which read no record,
+serve it as they serve any client. memmgr draws a process badge as a client badge over 48 random
+bits of nonzero identity, carrying `PHYS_CLASS` for a phys-class process and `POOL_STATUS` for a
+process registered with `REGISTER_POOL_STATUS`, and no other right
+(`memmgr_labels::register_rights`), a node handle's key and an object
 handle's key over 48 random bits, and init mints procmgr's badge on memmgr's endpoint as a client
 badge with no rights over 48 random bits of nonzero identity.
 
@@ -408,7 +415,7 @@ Sharing); memmgr treats it as any record.
 |---|---|
 | label | 3 |
 | data[0] | Caller's `MEMMGR_LABELS_VERSION` |
-| data[1] | Flags: bit 0 `REGISTER_PHYS_CLASS` registers the process phys-class; bit 1 `REGISTER_RESERVE` makes its budget node a reserve node; bit 2 `REGISTER_MAX` gives the node the max in `data[3]`; bit 3 `REGISTER_NODE_HANDLE` returns a handle to the node in `cap[1]`; bit 4 `REGISTER_CHARGE_NODE` puts the node under the node of the handle in `cap[0]`; other bits reserved, zero |
+| data[1] | Flags: bit 0 `REGISTER_PHYS_CLASS` registers the process phys-class; bit 1 `REGISTER_RESERVE` makes its budget node a reserve node; bit 2 `REGISTER_MAX` gives the node the max in `data[3]`; bit 3 `REGISTER_NODE_HANDLE` returns a handle to the node in `cap[1]`; bit 4 `REGISTER_CHARGE_NODE` puts the node under the node of the handle in `cap[0]`; bit 5 `REGISTER_POOL_STATUS` gives the process's badge `POOL_STATUS` (§ Badge Discipline); other bits reserved, zero |
 | data[2] | Memmgr-side badge of the process whose budget node is the new node's parent, or 0 for a top-level node; ignored with `REGISTER_CHARGE_NODE` |
 | data[3] | With `REGISTER_MAX`: the node's max in pages, `u64::MAX` for none; ignored otherwise |
 | cap[0] | With `REGISTER_CHARGE_NODE`: a node handle (§ Node Handles), which procmgr took from the creator's `CREATE_CHARGE_NODE` request; ownership transfers to memmgr, which deletes it on every path. Absent otherwise; a cap sent without the flag is deleted |
@@ -434,9 +441,13 @@ The badge of the requesting endpoint identifies procmgr; memmgr verifies
 this and rejects the call otherwise. memmgr mints a fresh badge for the
 new process internally — procmgr does not supply it: a client badge (kind 0) over
 48 random bits of nonzero identity, carrying `PHYS_CLASS` for a phys-class process
-and no right for every other (§ Badge Discipline). A phys-class process's grants keep
+and `POOL_STATUS` with `REGISTER_POOL_STATUS`, and no other right (§ Badge Discipline).
+procmgr sets `REGISTER_POOL_STATUS` for every child outside a session's tree and for none in one:
+a child created on a session creator roots a session's tree, and every process it and its
+descendants create is in it ([docs/process-lifecycle.md](../../../docs/process-lifecycle.md)
+§ Tree Attributes). A phys-class process's grants keep
 `RIGHTS_MEM_PHYS` ([Label 1](#label-1-request_memory_caps)); the kernel stamps the badge on the
-process's SEND cap, so no process can claim the class. procmgr sets the flag
+process's SEND cap, so no process can claim the class. procmgr sets `REGISTER_PHYS_CLASS`
 only for a child created with `CREATE_PHYS_ACCESS`, which it accepts only from
 an un-badged or phys-class creator: init creates devmgr with it and devmgr the
 IOMMU driver (see the
@@ -630,7 +641,10 @@ only when that reserve is already spent and the arena cannot grow (see
 
 Read-only query of the all-RAM-accounted identity plus the current free,
 deferred, largest-run and promised totals and the memory-pressure level. Privilege:
-universal — returns aggregate counts only, no caps and no state change.
+a client badge carrying `POOL_STATUS` (§ Badge Discipline): the machine's memory shape is given to
+the processes outside every session's tree alone. Returns aggregate counts only, no caps and no
+state change. A process without the right reads the level and the draw room's state from
+`QUERY_PRESSURE` (§ Label 40).
 
 **Request:** label 6, no words, no caps.
 
@@ -762,6 +776,12 @@ the time elapsed. memmgr times every hold, so each hold of a kind costs the
 same two counter reads and the means are exact.
 `data[3]` to `data[48]` are appended after the identity terms;
 readers needing only the identity may ignore them.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 5 | `UNAUTHORIZED` | The badge is not a client badge carrying `POOL_STATUS` |
 
 ### Label 7: `REGISTER_REGION`
 
@@ -980,8 +1000,8 @@ to a Notification ORs the bits in and never waits, and bits not yet taken
 coalesce. So with the two masks
 apart, a wake that carries `bits` says that the level changed at least once
 since the last, perhaps back to where it was, and one that carries
-`draw_room_bits` that the draw room opened; the level is read from
-`QUERY_POOL_STATUS` `data[7]`, and the draw room from `data[16]`. A send
+`draw_room_bits` that the draw room opened; the level and whether the draw room is open are read
+from `QUERY_PRESSURE` (§ Label 40), which every registrant may send. A send
 that fails, for a cap the client revoked, is dropped.
 
 **Reply (success):** label 0, no words, no caps.
@@ -2136,6 +2156,37 @@ for no node. `memmgr_labels::RESIDENCY_STOP` to `memmgr_labels::RESIDENCY_ON_NOD
 | 4 | `INVALID_ARGUMENT` | Unknown badge, a `va` or a length off a page, a zero length, a range past the address space, or a node at or past the kernel's node count (`SystemInfoType::NodeCount`) |
 | 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
+### Label 40: `QUERY_PRESSURE`
+
+Read the coarse pool status: the memory-pressure level, whether the draw room is open, and whether
+memmgr evicts for a short committed draw. Privilege: universal, on any client badge whatever its
+rights (§ Badge Discipline): it is the floor every process holds, a session's included, where
+`QUERY_POOL_STATUS` is not served. It reads no record and changes nothing, and its reply carries no
+size, count or total: each word is a level or a flag, so it gives no process the machine's memory
+shape (`memmgr_labels::pressure_reply`).
+
+**Request:** label 40, no words, no caps.
+
+**Reply (success):**
+
+| Field | Value |
+|---|---|
+| label | 0 (success) |
+| data[0] | the level, `QUERY_POOL_STATUS` `data[7]`: 0 `PRESSURE_NORMAL`, 1 `PRESSURE_LOW`, 2 `PRESSURE_CRITICAL` |
+| data[1] | 1 while the draw room is open, `QUERY_POOL_STATUS` `data[16]` being `DEMAND_CHUNK_BYTES` or more, room for any one committed draw ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); 0 otherwise |
+| data[2] | `QUERY_POOL_STATUS` `data[22]`: 1 while a committed draw has found too few free pages since the draw room last opened, 0 otherwise |
+
+The three words are read at one instant, under the ledger lock. `memmgr_labels::PRESSURE_LEVEL`,
+`PRESSURE_DRAW_OPEN` and `PRESSURE_DRAW_SHORT` name them, and `memmgr_labels::decode_pressure`
+reads a reply, refusing one whose words are not of that form. A `REGISTER_PRESSURE` registrant
+woken by a bit reads here the level or the opening the bit announced, or a later state (§ Label 11).
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 5 | `UNAUTHORIZED` | The badge is not a client badge (a node handle or an object handle) |
+
 ### Kernel-origin fault message (`FAULT_LABEL`)
 
 Not a callable label. When a demand-paged process's thread takes a page fault the kernel cannot
@@ -2236,7 +2287,7 @@ not executable, is declined with code 4.
 | 8 | The run cannot be recorded on its chunk in the region's chunk table |
 | 9 | The kernel's zero of the run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the kernel's write of its content (an attachment's object page, a restored chunk's pages), or a map of the run into the process failed, after the page-table funding above when the pool was exhausted; memmgr unmaps whatever part of the run the failed map left mapped |
 | 10 | In an uncommitted region, the faulting page, or the faulting page and the least page-table funding its map needs, would take the subtree of the process's budget node, or of an ancestor, over its max; in a committed region, the least page-table funding would, once the region's page-table reservation no longer holds it (§ Committed fault declines); for a fault on a chunk memmgr is evicting, holds raw or evicted, in either kind of region, the page-table funding the map of the chunk's runs needs would, past what a committed region's page-table reservation still holds; a longer run is shortened before the fault is declined ([`memory-pool.md`](memory-pool.md) § Client page-table funding) |
-| 11 | A commit overrun: the faulting page lies in a committed region, or its chunk is an evicted chunk of one or a lent chunk ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks), and the free pool has no page for it (above the committed draws' floor, for a process outside the system reserve, while a swap service has registered swap slots) even after memmgr evicted victims in its turn; no chunk of a process marked no-lend (§ Label 38) is lent; only registered swap slots, or memmgr's own metadata taking free pages without admission, make it reachable ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit). crashd holds it until the draw room opens (`QUERY_POOL_STATUS` `data[16]`), and re-asks it while the room reads short and `data[22]` 0 |
+| 11 | A commit overrun: the faulting page lies in a committed region, or its chunk is an evicted chunk of one or a lent chunk ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks), and the free pool has no page for it (above the committed draws' floor, for a process outside the system reserve, while a swap service has registered swap slots) even after memmgr evicted victims in its turn; no chunk of a process marked no-lend (§ Label 38) is lent; only registered swap slots, or memmgr's own metadata taking free pages without admission, make it reachable ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit). crashd holds it until the draw room opens (`QUERY_PRESSURE` `data[1]`), and re-asks it while the room reads short and `data[2]` 0 |
 | 12 | The faulting page's chunk is on disk: detail 0 when no swap service is registered to restore it, detail 1 when its slot's bytes failed authentication and the chunk is lost, detail 2 when the swap service could not read the chunk's slot (swapd forwards a held fault with it) and the chunk stays on disk, detail 3 when memmgr's own `CSpace` had no slot for the copy of the swap service's endpoint a redirect names ([`memory-pool.md`](memory-pool.md#receive-loop) § Receive loop) and the chunk stays on disk; memmgr itself produces details 0, 1 and 3 |
 
 Each demand run is recorded on its chunk in the region's chunk table, so

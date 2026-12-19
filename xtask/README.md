@@ -2397,9 +2397,11 @@ naming each crate that failed.
 
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with
 `--github-output`, and with `--skip-passed` unless a dispatch's `kani-prove-all` input asks for
-every job: in `build-test.yml`, `--since` the base its `select` job found, with `cargo xtask cells
---since-covered` on a pull request and `--since-green` on a push to `master`, or a dispatch's
-`kani-since` input, and with no `--since` when there is none; in `burnin.yml` with no `--since`.
+every job: in `build-test.yml`, when its `select` job owes the jobs (`kani-owed`, § `cargo xtask
+cells`: on every push to `master` and dispatch, and on a pull request only while its base lies below
+`master`'s tip), `--since` the base that job found, with `cargo xtask cells --since-covered` on a
+pull request and `--since-green` on a push to `master`, or a dispatch's `kani-since` input, and
+with no `--since` when there is none; in `burnin.yml` with no `--since`.
 When the plan holds no job it says so in a notice on the run and no `prove` job runs; otherwise each
 `prove` job installs the release `--pin` prints, runs `--component <package> --shard <K/N>
 --pass-record`, with `--reuse-parts` when the plan ran with `--skip-passed`, writes the counts
@@ -2427,7 +2429,7 @@ host fails at once naming it, or with `--wait-host` waits for it, printing what 
 
 Print the CI cells a change owes ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
 Gating), which `build-test.yml`'s `select` job runs to build its `validate` and `bench`
-matrices.
+matrices, and whether the run owes the `kani` jobs.
 
 ```
 cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV>]
@@ -2439,7 +2441,7 @@ cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV
 | `--since <COMMIT>` | no base | The change from the merge base of this commit and `HEAD` to the working tree |
 | `--since-green <REV>` | no base | The change from the newest commit of `REV`'s first-parent history, 200 commits at most, whose `build-test` run on a push to `master` passed (`gh run list`, the 200 newest runs); every cell, after a `WARNING:` line, when there is none or the runs cannot be read. A push to `master` takes this base, so `master`'s own runs prove every commit, and a cell a red or cancelled run left unproven stays owed |
 | `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and a merge on a running tip joins its batch under the merge gate's rule (`gate-base-green`) |
-| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `fuzz-owed`, whether the `fuzz` job is; `base`, the base commit the selection measured from, empty when there is none |
+| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `fuzz-owed`, whether the `fuzz` job is; `kani-owed`, whether the `kani` jobs are; `base`, the base commit the selection measured from, empty when there is none |
 
 Without a base, every cell is owed. With one, the command places each changed file (`git diff
 --name-only` from the merge base of the base and `HEAD` to the working tree, a rename as both its
@@ -2477,6 +2479,14 @@ The `fuzz` job is owed apart from the cells: by a change to an input of every bu
 workflows, to an input of the build of `xtask/fuzz/targets`, whose closure holds the engine and
 every crate a target fuzzes, or to an input of the build of xtask, which drives it, its own
 sources and manifest and every crate it links; and without a base.
+
+The `kani` jobs, which prove from the same base, are owed by every run but a pull request's whose
+`--since-covered` base is `REV` itself, `master`'s tip, whose run passed or is proving its change:
+`master`'s push run of the merge proves the pull request's change, as a run proves the change no
+other run proves or is proving ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
+Gating). A base below the tip, which a red or cancelled `master` run leaves, owes them, so the head
+that merges onto a red tip has proved the tip's proofs again; so does a `--since` or
+`--since-green` base, and no base. The command prints `==> kani jobs owed:` with the reason.
 
 ---
 

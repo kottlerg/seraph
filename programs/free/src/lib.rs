@@ -3,77 +3,81 @@
 
 // programs/free/src/lib.rs
 
-//! What `free` writes: the system's memory in KiB from memmgr's
-//! `QUERY_POOL_STATUS` reply (`shared/ipc/src/memmgr_labels.rs`).
+//! What `free` writes: memmgr's coarse pool status from its `QUERY_PRESSURE`
+//! reply (`shared/ipc/src/memmgr_labels.rs`), which every process may read.
 
-/// The `QUERY_POOL_STATUS` words `free` reads, in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Pool
-{
-    /// `data[0]`, `system_ram_bytes`: the RAM the kernel found at boot.
-    pub total: u64,
-    /// `data[3]`, `free_bytes`: memmgr's free runs, grantable now.
-    pub free: u64,
-    /// `data[4]`, `deferred_bytes`: pages reclaimed but held out of the
-    /// free runs while another process can still reach them.
-    pub deferred: u64,
-}
+use ipc::memmgr_labels::{PRESSURE_LOW, PRESSURE_NORMAL, Pressure};
 
-/// The header line `free` writes.
-pub const HEADER: &str = "            total        used        free    deferred";
+/// The start of the line that names the pressure level.
+pub const PRESSURE: &str = "pressure: ";
+/// The start of the line that says whether the draw room is open.
+pub const DRAW_ROOM: &str = "draw room: ";
+/// The start of the line that says whether memmgr evicts for a short
+/// committed draw.
+pub const EVICTING: &str = "evicting: ";
 
-/// The two lines `free` writes for `pool`: [`HEADER`], then `Mem:` and the
-/// total, used, free and deferred KiB, each right-aligned in 12 columns.
-/// Used is the total less the free and the deferred: the kernel's fixed
-/// reserve and every page lent to a process.
+/// The name `free` writes for each level, `PRESSURE_NORMAL` first.
+pub const LEVELS: [&str; 3] = ["normal", "low", "critical"];
+
+/// The three lines `free` writes for `status`: the level ([`LEVELS`]),
+/// the draw room `open` or `short`, and `yes` or `no` for whether memmgr
+/// evicts for a committed draw it found short.
 #[must_use]
-pub fn render(pool: Pool) -> String
+pub fn render(status: Pressure) -> String
 {
-    let used = pool
-        .total
-        .saturating_sub(pool.free)
-        .saturating_sub(pool.deferred);
-    format!(
-        "{HEADER}\nMem:{:>12}{:>12}{:>12}{:>12}\n",
-        pool.total / 1024,
-        used / 1024,
-        pool.free / 1024,
-        pool.deferred / 1024
-    )
+    let level = match status.level
+    {
+        PRESSURE_NORMAL => LEVELS[0],
+        PRESSURE_LOW => LEVELS[1],
+        // A level past it is read as critical (`memmgr_labels::pressure_reply`).
+        _ => LEVELS[2],
+    };
+    let room = if status.draw_open { "open" } else { "short" };
+    let evicting = if status.draw_short { "yes" } else { "no" };
+    format!("{PRESSURE}{level}\n{DRAW_ROOM}{room}\n{EVICTING}{evicting}\n")
 }
 
 #[cfg(test)]
 mod tests
 {
+    use ipc::memmgr_labels::PRESSURE_CRITICAL;
+
     use super::*;
 
-    // Defect guarded: the columns written in another order than the header
-    // names them, or bytes written as KiB.
+    // Defect guarded: a level written under another level's name, or the
+    // lines in another order than the tester and the README name them.
     #[test]
-    fn the_columns_follow_the_header_in_kib()
+    fn each_level_is_written_by_its_name()
     {
-        let pool = Pool {
-            total: 1024 * 1000,
-            free: 1024 * 300,
-            deferred: 1024 * 100,
-        };
-        assert_eq!(
-            render(pool),
-            format!("{HEADER}\nMem:        1000         600         300         100\n")
-        );
+        for (level, name) in [PRESSURE_NORMAL, PRESSURE_LOW, PRESSURE_CRITICAL]
+            .into_iter()
+            .zip(LEVELS)
+        {
+            let status = Pressure {
+                level,
+                draw_open: true,
+                draw_short: false,
+            };
+            assert_eq!(
+                render(status),
+                format!("pressure: {name}\ndraw room: open\nevicting: no\n")
+            );
+        }
     }
 
-    // Defect guarded: a reply whose free and deferred exceed the total
-    // (memmgr's words are read at different moments of its accounting)
-    // wrapping used to a huge value.
+    // Defect guarded: the two flags swapped, or one written for the other's
+    // value.
     #[test]
-    fn used_does_not_wrap_below_zero()
+    fn the_flags_are_written_each_on_its_line()
     {
-        let pool = Pool {
-            total: 1024,
-            free: 2048,
-            deferred: 0,
+        let status = Pressure {
+            level: PRESSURE_CRITICAL,
+            draw_open: false,
+            draw_short: true,
         };
-        assert!(render(pool).ends_with("           1           0           2           0\n"));
+        assert_eq!(
+            render(status),
+            "pressure: critical\ndraw room: short\nevicting: yes\n"
+        );
     }
 }

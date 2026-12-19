@@ -1146,6 +1146,7 @@ impl ProcessTable
                 private_image: pending.attrs.private_image
                     || (pending.session_root && entry.tree.attrs.private_image),
                 no_opt_out: pending.attrs.no_opt_out,
+                session: pending.attrs.session || pending.session_root,
             };
             entry.tree.id = pending.tree;
             entry.tree.trust_set = pending.trust_set;
@@ -1189,6 +1190,22 @@ impl ProcessTable
             thread_cap: entry.thread_cap,
             debugger: core::mem::take(&mut entry.debugger),
         })
+    }
+
+    /// Whether a child of `creator` created on `on` is in a session tree: it
+    /// roots one (a create on a session creator, or on a tree creator, which
+    /// is served as one), or its creator carries the session tree attribute
+    /// ([`jobs::TreeAttrs::session`]), which never changes once its entry is
+    /// inserted. A child in a session tree registers with memmgr without
+    /// `memmgr_labels::REGISTER_POOL_STATUS` ([`ChildBudget::pool_status`]);
+    /// the un-badged creator, and a badge no entry holds, create outside one.
+    #[must_use]
+    pub fn creates_in_session(&self, creator: u64, on: CreateOn) -> bool
+    {
+        on == CreateOn::SessionCreator
+            || self
+                .find_by_badge(creator)
+                .is_some_and(|c| c.tree.attrs.session)
     }
 
     /// Whether each create from `creator` is loaded private, whatever its label
@@ -1724,6 +1741,10 @@ impl Creator
 /// How a child registers with memmgr (`memmgr_labels::REGISTER_PROCESS`):
 /// its class, its budget node's parent, reserve membership, and max.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent REGISTER_PROCESS flag (register_flags), not a state"
+)]
 pub struct ChildBudget
 {
     /// A phys-class child (`REGISTER_PHYS_CLASS`).
@@ -1745,6 +1766,12 @@ pub struct ChildBudget
     /// (`REGISTER_CHARGE_NODE`); `0` for none. [`child_budget`] leaves it
     /// `0`, and the create handler sets it from the request's caps.
     pub charge: u64,
+    /// The child may read the full pool status (`REGISTER_POOL_STATUS`): it
+    /// is outside every session tree
+    /// ([`ProcessTable::creates_in_session`]). [`child_budget`] leaves it
+    /// `false`, and the create sets it once it knows the badge the create
+    /// came on.
+    pub pool_status: bool,
 }
 
 impl ChildBudget
@@ -1755,7 +1782,7 @@ impl ChildBudget
     {
         use ipc::memmgr_labels::{
             REGISTER_CHARGE_NODE, REGISTER_MAX, REGISTER_NODE_HANDLE, REGISTER_PHYS_CLASS,
-            REGISTER_RESERVE,
+            REGISTER_POOL_STATUS, REGISTER_RESERVE,
         };
         let mut flags = 0;
         if self.phys
@@ -1777,6 +1804,10 @@ impl ChildBudget
         if self.charge != 0
         {
             flags |= REGISTER_CHARGE_NODE;
+        }
+        if self.pool_status
+        {
+            flags |= REGISTER_POOL_STATUS;
         }
         flags
     }
@@ -1923,6 +1954,7 @@ pub fn child_budget(
         max,
         node_handle: label & CREATE_NODE_HANDLE != 0,
         charge: 0,
+        pool_status: false,
     })
 }
 
@@ -4713,6 +4745,7 @@ mod tests
                     max: None,
                     node_handle: false,
                     charge: 0,
+                    pool_status: false,
                 })
             );
         }
@@ -4744,6 +4777,7 @@ mod tests
                 max: Some(9),
                 node_handle: false,
                 charge: 0,
+                pool_status: false,
             })
         );
         // Any creator may ask for its child's node handle.
@@ -4785,11 +4819,11 @@ mod tests
     }
 
     #[test]
-    fn register_flags_name_the_class_the_reserve_the_max_and_the_handle()
+    fn register_flags_name_the_class_the_reserve_the_max_the_handle_and_the_pool_status()
     {
         use ipc::memmgr_labels::{
             REGISTER_CHARGE_NODE, REGISTER_MAX, REGISTER_NODE_HANDLE, REGISTER_PHYS_CLASS,
-            REGISTER_RESERVE,
+            REGISTER_POOL_STATUS, REGISTER_RESERVE,
         };
         let budget = ChildBudget {
             phys: false,
@@ -4798,6 +4832,7 @@ mod tests
             max: None,
             node_handle: false,
             charge: 0,
+            pool_status: false,
         };
         assert_eq!(budget.register_flags(), 0);
         let full = ChildBudget {
@@ -4807,6 +4842,7 @@ mod tests
             max: Some(0),
             node_handle: true,
             charge: 5,
+            pool_status: true,
         };
         assert_eq!(
             full.register_flags(),
@@ -4815,6 +4851,7 @@ mod tests
                 | REGISTER_MAX
                 | REGISTER_NODE_HANDLE
                 | REGISTER_CHARGE_NODE
+                | REGISTER_POOL_STATUS
         );
     }
 

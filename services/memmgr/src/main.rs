@@ -1768,15 +1768,16 @@ fn insert_run(l: &mut MemLedger, run: FreeRun)
     }
 }
 
-/// Mint a fresh memmgr-minted process-identity badge: a client badge (kind
-/// 0) carrying `rights` (`memmgr_labels::PHYS_CLASS` for a phys-class
-/// process, none for every other) over 48 bits drawn from the kernel entropy
-/// pool, so no process badge is a node or object handle, redrawn off every key
-/// in use and off identity 0, which the swap authority's badge carries. The
-/// reserved records `MEMMGR_SELF_BADGE` and `INIT_SELF_BADGE` are of kind 15,
-/// which no draw produces. Random rather than monotonic so the
-/// process-registration count it would otherwise leak across the
-/// `REGISTER_PROCESS` boundary stays unguessable. Returns `None` if the
+/// Mint a fresh memmgr-minted process-identity badge: a client badge (kind 0)
+/// carrying `rights` (`memmgr_labels::PHYS_CLASS` for a phys-class process and
+/// `memmgr_labels::POOL_STATUS` for one registered with
+/// `memmgr_labels::REGISTER_POOL_STATUS`, no other right) over 48 bits drawn
+/// from the kernel entropy pool, so no process badge is a node or object
+/// handle, redrawn off every key in use and off identity 0, which the swap
+/// authority's badge carries. The reserved records `MEMMGR_SELF_BADGE` and
+/// `INIT_SELF_BADGE` are of kind 15, which no draw produces. Random rather than
+/// monotonic so the process-registration count it would otherwise leak across
+/// the `REGISTER_PROCESS` boundary stays unguessable. Returns `None` if the
 /// entropy draw fails (a kernel-contract violation). The 48-bit identity field
 /// (`ipc::badge`) holds far more badges than live records, so a draw that
 /// aliases a live badge is redrawn.

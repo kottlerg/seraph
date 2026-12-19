@@ -344,8 +344,9 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   fixtures in its job's `/scratch`, which every process of the job holds, names no `/data` and no
   `/system`, and starts its subject through `/commands` or an app's path, never by a file's path.
   A subject a tester launches takes the stricter of its own rules and those folded along the job's
-  path, under which a grant of `namespace` withholds `namespace:read` until #2502
-  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#the-rules) § The rules).
+  path, under which a granted ask grants the asks it covers, `namespace` a reader's
+  `namespace:read` ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md#the-rules)
+  § The rules).
 
 ### Named capabilities
 

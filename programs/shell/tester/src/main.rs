@@ -15,8 +15,8 @@
 //! job, whose `/scratch` every one of them holds: the tester's fixture file
 //! lies there, and the turns that run a command on a path stay in it. A
 //! command launched by the shell takes the rules folded along the job's
-//! path, under which `namespace:read` is withheld (#2502), so no turn lists a
-//! directory outside `/scratch`.
+//! path, under which the shell's `namespace` grant covers the
+//! `namespace:read` a reader asks, so `ls /` lists the namespace.
 //!
 //! Each turn writes one command line and reads the shell's stdout up to its
 //! next `$ ` prompt, which the shell writes only once the command is done
@@ -242,6 +242,12 @@ fn check_paths(sh: &mut Shell)
         "/scratch",
         "pwd after relative `cd scratch` is not /scratch",
     );
+
+    // Defect guarded: a command the shell launches withheld the
+    // `namespace:read` its grant line's `namespace` covers, so it reads
+    // nothing outside its job's `/scratch`.
+    let out = sh.turn("ls /\n");
+    expect_line(&out, "files", "`ls /` from the shell does not list files");
 }
 
 /// The turns that launch a command, an app's entry by its path with its

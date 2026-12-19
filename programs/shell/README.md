@@ -149,9 +149,9 @@ with a stderr line saying it presents display; `cd /files/usertest-shell`, then
 view holds no `/files`, and nothing started; and an absent path
 (`/apps/test.seraph.shell.targets/bin/absent`), an absent bare name (`absent`) and a file that is no
 program (`/scratch/test.txt`), each of which fails with an error line while the shell reads on. The
-shell exits cleanly at end-of-input. No turn lists outside `/scratch`: a command the shell launches
-takes the rules folded along the job's path, under which `namespace:read` is withheld from a
-`namespace` grant. It exits non-zero on any mismatch. The terminal interactive
+shell exits cleanly at end-of-input. `ls /` lists `files`: a command the shell launches takes the
+rules folded along the job's path, under which the shell's `namespace` grant covers a reader's
+`namespace:read`. It exits non-zero on any mismatch. The terminal interactive
 path (the `$ ` prompt rendered via the terminal) and the leader's launches (`hello` through
 `/commands`, a name `/commands` does not hold, and `commands`) are covered by
 `cargo xtask test terminal`. The pure parts (the command path, the app path and its manifest,

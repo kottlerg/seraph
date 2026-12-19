@@ -80,7 +80,8 @@ terminal/
   profile through its `sessiond.console` seed, hands over the pipes, and
   starts it
   ([sessiond IPC Interface](../../services/sessiond/docs/ipc-interface.md)).
-  sessiond creates the leader, the shell the profile names, so the terminal
+  sessiond creates the leader, the shell the profile names (the entry `shell`
+  of the base app `seraph.shell`), so the terminal
   holds no process handle and no namespace. While no mount is at `/data/owners`,
   sessiond opens the console's recovery console in place of the `console`
   profile, its leader the shell too, and says so in its reply
@@ -148,11 +149,14 @@ socket and the GDB stub staged on the virtio-input driver, waits for the
 `terminal: READY for injection` marker, then exercises both input sources and a
 restart of the input driver in one boot: a keyboard round (key sequence
 injected through the real virtio-input driver over QMP), a serial round (the same
-sequence written to the guest UART via QEMU's bidirectional `-serial stdio`), and
-an input restart round (the host kills the virtio-input driver through the stub,
-the terminal must hold devmgr's restarted instance at ordinal 1, and the key
-sequence is injected again). Each round asserts the echoed input and the relayed
-leader output appear on the serial stream. It runs as a boot in the `usertest` cell. See
+sequence written to the guest UART via QEMU's bidirectional `-serial stdio`), an
+app round (lines on the serial line that launch a base app's command, name one
+`/commands` does not hold, and list the commands), and an input restart round
+(the host kills the virtio-input driver through the stub, the terminal must hold
+devmgr's restarted instance at ordinal 1, and the key sequence is injected
+again). Each round asserts the leader's output on the serial stream, and the
+keyboard, serial and restart rounds the echoed input too. It runs as a boot in the `usertest`
+cell. See
 [xtask/README.md](../../xtask/README.md#the-terminal-case) for the command and
 [docs/testing.md](../../docs/testing.md#interactive-input-terminal-case) for the test.
 

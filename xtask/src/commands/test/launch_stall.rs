@@ -82,9 +82,9 @@ const STALL_BPS: u64 = 1;
 /// The throttle's rate that lifts the limit.
 const NO_LIMIT: u64 = 0;
 
-/// The command that stalls the root filesystem: runs `/programs/fb-charset`,
-/// a program of every image that no boot runs, so procmgr's reads of its
-/// binary reach the disk.
+/// The command that stalls the root filesystem: launches `fb-charset`, a
+/// command of the base app `seraph.commands` that every image holds and no
+/// boot runs, so procmgr's reads of its executable reach the disk.
 const STALL_COMMAND: &str = "fb-charset";
 
 /// The virtio-blk driver's line for a request still in flight 5 s after its

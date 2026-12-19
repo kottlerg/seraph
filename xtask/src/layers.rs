@@ -176,6 +176,11 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
          stages its own",
     ),
     (
+        "rootfs/system/config/grants/",
+        Class::Layer(Layer::Programs),
+        "the image profiles' image grants, which grant the base apps their asks",
+    ),
+    (
         "rootfs/system/config/sessiond/policy.conf",
         Class::Layer(Layer::Services),
         "image policy, which names no program; the services layer stages its own over it",
@@ -519,6 +524,30 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         Layer::Services,
         Role::Test,
         "the test device classes",
+    ),
+    (
+        "system/config/grants/console.grants",
+        Layer::Programs,
+        Role::System,
+        "the console profile's image grants, which grant the base apps their asks",
+    ),
+    (
+        "system/config/grants/recovery.grants",
+        Layer::Programs,
+        Role::System,
+        "the recovery profile's image grants, which grant the base apps their asks",
+    ),
+    (
+        "system/config/profiles/console.profile",
+        Layer::Programs,
+        Role::System,
+        "the console profile, whose leader is the shell, a base app",
+    ),
+    (
+        "system/config/profiles/recovery.profile",
+        Layer::Programs,
+        Role::System,
+        "the recovery profile, whose leader is the shell, a base app",
     ),
     (
         "system/config/svcmgr/tests/",
@@ -1452,6 +1481,18 @@ mod tests
             ("system/tests/usertest", Some((programs, test))),
             ("system/apps/0a/seal", Some((services, system))),
             ("system/config/apps.set", Some((services, system))),
+            (
+                "system/config/grants/console.grants",
+                Some((programs, system)),
+            ),
+            (
+                "system/config/profiles/recovery.profile",
+                Some((programs, system)),
+            ),
+            (
+                "system/config/profiles/server.profile",
+                Some((services, system)),
+            ),
             ("system/tests/apps/fixtures.set", Some((services, test))),
             (
                 "system/tests/apps/fixtures/0a/bin/x",
@@ -1563,7 +1604,7 @@ mod tests
     {
         let judged = |text: &'static str| {
             let install =
-                installed("system/config/profiles/console.profile", || Ok(text.into())).unwrap();
+                installed("system/config/profiles/server.profile", || Ok(text.into())).unwrap();
             (install.layer, install.role)
         };
         assert_eq!(
@@ -1588,11 +1629,23 @@ leader = app a.b c
             ),
             (Layer::Services, Role::System)
         );
-        // The repository's default profile is led by the shell.
+        // The repository's default profile is led by the shell, an app the
+        // packer makes of a program, which names no install path: its own row
+        // places it in the programs layer.
         let rootfs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs");
-        let console = rootfs.join("system/config/profiles/console.profile");
-        let text = std::fs::read_to_string(&console).unwrap();
-        assert_eq!(recipe(&text).layer, Layer::Programs);
+        for profile in ["console", "recovery"]
+        {
+            let path = format!("system/config/profiles/{profile}.profile");
+            let install = installed(&path, || {
+                std::fs::read(rootfs.join(&path)).context("reading")
+            })
+            .unwrap();
+            assert_eq!(
+                (install.layer, install.role),
+                (Layer::Programs, Role::System),
+                "{path}"
+            );
+        }
     }
 
     // Defect caught: a recipe outside the test recipes seeding vfsd's test

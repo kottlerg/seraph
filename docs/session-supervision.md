@@ -69,14 +69,14 @@ only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its profile
   names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default image holds
-  two profiles: `console`, which image policy binds to the console and whose leader is the shell by
-  path, and `recovery`, the console's recovery console, led by the shell too, with `persist = none`
-  (§ Session end). The terminal opens a session of it through its `sessiond.console` seed, and
-  sessiond creates the leader on its session-creator capability, or on the tree creator it mints for
-  a session with the machine scope (§ The machine scope), contained and charged to the session's
-  jobs node. The leader's root is its session's view (below). The terminal holds no
-  process handle and no namespace; svcmgr supervises it (`restart = on_failure`), and when the
-  leader ends it opens a new session
+  two profiles: `console`, which image policy binds to the console and whose leader is the entry
+  `shell` of the base app `seraph.shell`, under the image set, and `recovery`, the console's
+  recovery console, led by the same entry, with `persist = none` (§ Session end). The terminal opens
+  a session of it through its `sessiond.console` seed, and sessiond creates the leader on its
+  session-creator capability, or on the tree creator it mints for a session with the machine scope
+  (§ The machine scope), contained and charged to the session's jobs node. The leader's root is its
+  session's view (below). The terminal holds no process handle and no namespace; svcmgr supervises
+  it (`restart = on_failure`), and when the leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
 - Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, and
   a program leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on
@@ -104,8 +104,9 @@ only interface through which a person starts a program:
   `trust` rule names the machine scope is given the machine roots of the statement under
   `/data/machine/config/`, and its view service composes the machine set after the profile's sets
   (§ The machine scope).
-- The shell starts each external command with std `Command`: a job of the session, whose process
-  handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
+- The shell launches each command in a job of the session it starts on its view service's
+  resolver, through std `Command` with the job's badge, and holds the child's launcher handle
+  ([programs/shell/README.md](../programs/shell/README.md)).
 - An interface's death ends its sessions at once (§ Session end). pwrmgr's shutdown step posts
   the terminate code to every session's leader and waits up to the grace of its profile.
 -  sessiond is the one stop source of the program class in the default image, and serves oomd's list
@@ -676,8 +677,8 @@ the one class, and sessiond its one source.
 
 | Profile | Preset | Interface | Leader | Issue |
 |---|---|---|---|---|
-| Console | interactive | terminal | shell, by path until it is an app | #2151 |
-| Recovery console | interactive | terminal, in place of the console while `/data/owners` is absent | shell, by path until it is an app | #2151 |
+| Console | interactive | terminal | the shell, the entry `shell` of the base app `seraph.shell` | none |
+| Recovery console | interactive | terminal, in place of the console while `/data/owners` is absent | the shell, as the console's | none |
 | Test profile, test images only | interactive, with no interface | none: sessiond starts it | usertest | none |
 | Server | server | none | an app, possibly a hidden entry | #2157 |
 | Sessions over a PTY | interactive | one interface per seat or console, each with its own sessions | shell | #1235 (v0.3.0) |

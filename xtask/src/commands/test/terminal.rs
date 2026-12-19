@@ -6,7 +6,7 @@
 //! Terminal interactive test (#111, #291). Launches QEMU (headless) with a QMP
 //! control socket and the debug port, with the GDB stub staged on the
 //! virtio-input driver. Waits for the guest `terminal` to print its READY
-//! marker on the serial log, then runs three rounds in one boot:
+//! marker on the serial log, then runs four rounds in one boot:
 //!
 //! 1. **Keyboard round** — inject a known key sequence through the virtio-input
 //!    driver over QMP, assert the terminal's local echo and the child's relayed
@@ -15,7 +15,14 @@
 //!    the guest UART receive path (QEMU's `-serial stdio` is bidirectional, so
 //!    host stdin reaches the guest serial RX), assert the same echo + child
 //!    round-trip. This proves the serial-input source (#291).
-//! 3. **Input restart round** — the host kills the virtio-input driver
+//! 3. **App round** — on the serial receive path, one line at a time, the
+//!    shell launches `hello`, a base app's command, through the session's
+//!    view service, refuses `absent`, which `/commands` does not hold, and
+//!    lists the commands with their apps' identities (`commands`); each line is
+//!    written once the one before has shown its output, and after `hello`, a
+//!    child, once the shell's prompt has come after it too, so the line reaches
+//!    the shell and not the child.
+//! 4. **Input restart round** — the host kills the virtio-input driver
 //!    through the GDB stub (`debug_stub::kill_held`), devmgr restarts it at the
 //!    class's next ordinal, and the terminal must log that it holds the new
 //!    instance; on a cleared transcript the keyboard sequence is injected again,
@@ -29,7 +36,8 @@
 //!
 //! The verdict is computed here, not emitted by the guest: the terminal cannot
 //! know the expected sequence, so the host scans the post-READY serial
-//! transcript. The child is `programs/shell` (#112); the injected `help`
+//! transcript. The child is the shell, the entry `shell` of the base app
+//! `seraph.shell` that leads the console session; the injected `help`
 //! exercises a built-in whose output and the shell's `$ ` prompt are asserted
 //! on serial.
 //!
@@ -45,7 +53,7 @@
 //! and `mkdisk` suffice; the CI cell re-stages to drop other harness recipes
 //! before this boot.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc;
@@ -119,6 +127,26 @@ const PROMPT: &str = "$ ";
 /// line discipline erases the `x` before sending and translates CR→LF.
 const SERIAL_INPUT: &[u8] = b"helpx\x7f\r";
 
+/// The app round's turns: each line written to the guest UART, the serial
+/// output that shows the shell ran it, and whether the line starts a child,
+/// so the next line waits for the shell's prompt after the output: the
+/// prompt shows the shell has reaped the child and reads its own input
+/// again, and both travel on the shell's stdout, in order. A turn that starts
+/// no child ends on its output alone, since its line comes on the shell's
+/// stderr and the prompt on its stdout, in either order. `hello` is the
+/// command of the base app `seraph.hello`, which prints its greeting;
+/// `absent` names no command; `commands` lists `hello` with its app's
+/// identity, under the image's root.
+const APP_TURNS: &[(&[u8], &str, bool)] = &[
+    (b"hello\r", "hello from seraph userspace", true),
+    (b"absent\r", "shell: command not found: absent", false),
+    (
+        b"commands\r",
+        "hello: seraph.hello hello, system root",
+        false,
+    ),
+];
+
 /// The virtio-input driver's process name, which the GDB stub is staged on:
 /// its install path, which devmgr creates it with as its `argv[0]`.
 const INPUT_DRIVER: &str = "/system/services/drivers/virtio-input";
@@ -135,7 +163,7 @@ const FIRST_ANSWER_TIMEOUT: Duration = Duration::from_mins(2);
 /// Budget for any later answer of the stub.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Overall wall-clock budget for boot, the three rounds, and the restart.
+/// Overall wall-clock budget for boot, the four rounds, and the restart.
 const TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Where the test stands.
@@ -146,6 +174,9 @@ enum Round
     Boot,
     Keyboard,
     SerialRx,
+    /// The turn of [`APP_TURNS`] at the index is written; waiting for its
+    /// output.
+    Apps(usize),
     /// The input driver is killed; waiting for the terminal to hold the
     /// restarted one.
     Killed,
@@ -164,6 +195,7 @@ impl Round
             Self::Boot => "boot (READY marker never seen)",
             Self::Keyboard => "keyboard round",
             Self::SerialRx => "serial round",
+            Self::Apps(_) => "app round",
             Self::Killed => "input restart (the terminal never held the restarted driver)",
             Self::Restarted => "input restart round",
             Self::Passed => "none",
@@ -250,22 +282,8 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
 
     // Read serial on a worker thread so the main thread can enforce the overall
     // timeout via recv_timeout (std pipes have no read deadline).
-    let (tx, rx) = mpsc::channel::<String>();
-    let reader = thread::spawn(move || {
-        let buf = BufReader::new(stdout);
-        for line in buf.lines()
-        {
-            let Ok(l) = line
-            else
-            {
-                break;
-            };
-            if tx.send(l).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let (tx, rx) = mpsc::channel::<Serial>();
+    let reader = thread::spawn(move || read_serial(stdout, &tx));
 
     let mut test = Test {
         arch: args.arch,
@@ -276,6 +294,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         transcript: String::new(),
         log: String::new(),
         early_prompt: false,
+        turn_shown: false,
         stub: None,
     };
     let driven = test
@@ -298,7 +317,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
     let _ = reader.join();
 
     driven?;
-    step("terminal interactive test: PASS (keyboard + serial input, input driver restart)");
+    step("terminal interactive test: PASS (keyboard + serial input, apps, input restart)");
     Ok(())
 }
 
@@ -324,6 +343,9 @@ struct Test<'a>
     early_prompt: bool,
     /// The connection to the GDB stub, once it has attached.
     stub: Option<Stub>,
+    /// Whether the current app round's turn, one that starts a child, has
+    /// shown its output; its next prompt then ends the turn.
+    turn_shown: bool,
 }
 
 impl Test<'_>
@@ -339,6 +361,17 @@ impl Test<'_>
         let saw_child = self.transcript.contains(CHILD_LINE);
         let saw_prompt = self.saw_prompt();
         let saw_echo = is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
+        if let Round::Apps(turn) = self.round
+        {
+            let (input, want, _) = APP_TURNS.get(turn).copied().unwrap_or((b"", "", false));
+            bail!(
+                "terminal interactive test: incomplete within {}s (failed at {}: wrote {:?}, \
+                 never saw {want:?})",
+                TIMEOUT.as_secs(),
+                self.round.name(),
+                String::from_utf8_lossy(input)
+            );
+        }
         bail!(
             "terminal interactive test: incomplete within {}s (failed at {}; \
              prompt={saw_prompt}, child output={saw_child}, local echo={saw_echo})",
@@ -349,17 +382,22 @@ impl Test<'_>
 
     /// Take serial lines from `rx` until the rounds pass, the stream ends, or
     /// [`TIMEOUT`] passes. An error is a failed injection or stub request.
-    fn drive(&mut self, rx: &mpsc::Receiver<String>) -> Result<()>
+    fn drive(&mut self, rx: &mpsc::Receiver<Serial>) -> Result<()>
     {
         let start = Instant::now();
         let attached = format!("{}{INPUT_DRIVER}", debug_stub::ATTACHED_MARKER);
         while self.round != Round::Passed
         {
             let remaining = TIMEOUT.saturating_sub(start.elapsed());
-            let Ok(line) = rx.recv_timeout(remaining)
-            else
+            let line = match rx.recv_timeout(remaining)
             {
-                return Ok(());
+                Ok(Serial::Line(line)) => line,
+                Ok(Serial::Prompt) =>
+                {
+                    self.prompted()?;
+                    continue;
+                }
+                Err(_) => return Ok(()),
             };
             println!("{line}");
             if self.stub.is_none() && line.contains(&attached)
@@ -414,20 +452,21 @@ impl Test<'_>
                     .and_then(|()| self.qemu_stdin.flush())
                     .context("serial RX injection failed")?;
             }
-            Round::SerialRx if round_done =>
+            Round::SerialRx if round_done => self.app_turn(0)?,
+            Round::Apps(turn) =>
             {
-                let stub = self
-                    .stub
-                    .as_mut()
-                    .context("the GDB stub never attached to the input driver")?;
-                // The stub attaches again, holding the driver, for the kill.
-                stub.request(b"qSupported")?;
-                let (pc, _) = debug_stub::kill_held(stub, self.arch, INPUT_DRIVER)?;
-                step(&format!(
-                    "terminal interactive test: moved the input driver's main thread \
-                     from {pc:#x} to 0"
-                ));
-                self.next(Round::Killed);
+                if let Some(&(_, want, starts_child)) = APP_TURNS.get(turn)
+                    && self.transcript.contains(want)
+                {
+                    if starts_child
+                    {
+                        self.turn_shown = true;
+                    }
+                    else
+                    {
+                        self.end_turn(turn)?;
+                    }
+                }
             }
             Round::Killed if line.contains(INPUT_REPLACED) =>
             {
@@ -453,6 +492,57 @@ impl Test<'_>
         Ok(())
     }
 
+    /// Act on the shell's prompt, which ends no line: in the app round, a
+    /// prompt after the output of a turn that starts a child means the shell
+    /// has reaped the child and reads its own input again, so the next line
+    /// reaches the shell and not the child.
+    fn prompted(&mut self) -> Result<()>
+    {
+        if let Round::Apps(turn) = self.round
+            && self.turn_shown
+        {
+            return self.end_turn(turn);
+        }
+        Ok(())
+    }
+
+    /// End the app round's turn `turn`: write the next turn, or after the
+    /// last, kill the input driver.
+    fn end_turn(&mut self, turn: usize) -> Result<()>
+    {
+        if turn.saturating_add(1) < APP_TURNS.len()
+        {
+            return self.app_turn(turn.saturating_add(1));
+        }
+        let stub = self
+            .stub
+            .as_mut()
+            .context("the GDB stub never attached to the input driver")?;
+        // The stub attaches again, holding the driver, for the kill.
+        stub.request(b"qSupported")?;
+        let (pc, _) = debug_stub::kill_held(stub, self.arch, INPUT_DRIVER)?;
+        step(&format!(
+            "terminal interactive test: moved the input driver's main thread from {pc:#x} to 0"
+        ));
+        self.next(Round::Killed);
+        Ok(())
+    }
+
+    /// Start the app round's turn `turn` of [`APP_TURNS`] on a cleared
+    /// transcript: write its line to the guest UART.
+    fn app_turn(&mut self, turn: usize) -> Result<()>
+    {
+        let (input, ..) = APP_TURNS
+            .get(turn)
+            .context("the app round has no such turn")?;
+        self.next(Round::Apps(turn));
+        self.turn_shown = false;
+        self.qemu_stdin
+            .write_all(input)
+            .and_then(|()| self.qemu_stdin.flush())
+            .context("serial RX injection failed")
+    }
+
     /// Whether the current round has seen the shell's prompt: in its
     /// transcript, or, in the keyboard round, before the terminal's
     /// [`READY_MARKER`] ([`Self::early_prompt`]).
@@ -467,6 +557,59 @@ impl Test<'_>
     {
         self.round = round;
         self.transcript.clear();
+    }
+}
+
+/// What the serial reader hands the test.
+enum Serial
+{
+    /// A whole line, its line end removed.
+    Line(String),
+    /// The shell's prompt, which ends no line, ending the unfinished one.
+    Prompt,
+}
+
+/// Read QEMU's serial `stdout` into `tx`: each whole line, and
+/// [`Serial::Prompt`] once for an unfinished line that ends in the shell's
+/// [`PROMPT`], since the prompt ends no line and a line reader would hold it
+/// until the next output. Ends with the stream or the receiver.
+fn read_serial(mut stdout: impl Read, tx: &mpsc::Sender<Serial>)
+{
+    let mut pending: Vec<u8> = Vec::new();
+    let mut prompted = false;
+    let mut chunk = [0u8; 4096];
+    loop
+    {
+        let read = match stdout.read(&mut chunk)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        pending.extend_from_slice(chunk.get(..read).unwrap_or_default());
+        while let Some(end) = pending.iter().position(|&byte| byte == b'\n')
+        {
+            let mut line: Vec<u8> = pending.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\r')
+            {
+                line.pop();
+            }
+            prompted = false;
+            if tx
+                .send(Serial::Line(String::from_utf8_lossy(&line).into_owned()))
+                .is_err()
+            {
+                return;
+            }
+        }
+        if !prompted && pending.ends_with(PROMPT.as_bytes())
+        {
+            prompted = true;
+            if tx.send(Serial::Prompt).is_err()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -488,4 +631,66 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests
+{
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    use super::{Serial, read_serial};
+
+    /// A reader that hands out one chunk per read, as a pipe does.
+    struct Chunks(VecDeque<&'static [u8]>);
+
+    impl Read for Chunks
+    {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>
+        {
+            let Some(chunk) = self.0.pop_front()
+            else
+            {
+                return Ok(0);
+            };
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    /// What `read_serial` hands over for `chunks`, a prompt as `<prompt>`.
+    fn events(chunks: &[&'static [u8]]) -> Vec<String>
+    {
+        let (tx, rx) = mpsc::channel();
+        read_serial(Chunks(chunks.iter().copied().collect()), &tx);
+        drop(tx);
+        rx.iter()
+            .map(|event| match event
+            {
+                Serial::Line(line) => line,
+                Serial::Prompt => "<prompt>".to_owned(),
+            })
+            .collect()
+    }
+
+    // Defect caught: the app round writing its next line on the command's
+    // output alone, before the shell's prompt shows it has reaped the
+    // command, so the line goes to the command's stdin; a reader of whole
+    // lines never sees the prompt, which ends no line, until later output.
+    #[test]
+    fn the_reader_hands_the_prompt_that_ends_no_line()
+    {
+        assert_eq!(
+            events(&[b"boot\r\nhello from seraph userspace\n$ "]),
+            ["boot", "hello from seraph userspace", "<prompt>"]
+        );
+        // The prompt is handed once, and its line again when it ends.
+        assert_eq!(
+            events(&[b"$ ", b"ab", b"sent\n", b"$ "]),
+            ["<prompt>", "$ absent", "<prompt>"]
+        );
+        // Output that ends in the prompt's text inside a line is no prompt.
+        assert_eq!(events(&[b"cost: $ 5\n"]), ["cost: $ 5"]);
+    }
 }

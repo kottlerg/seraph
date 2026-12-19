@@ -1319,12 +1319,12 @@ mod tests
         );
     }
 
-    // Defect caught: usertest's plan file naming other apps than the
-    // programs layer's test set holds, so usertest's /apps and /settings
-    // checks fail a view that lists the test profile's sets as composed, or
-    // pass one that leaves an app out.
+    // Defect caught: usertest's plan file naming other apps than the image
+    // set's base apps and the programs layer's test set hold, so usertest's
+    // /apps and /settings checks fail a view that lists the test profile's
+    // sets as composed, or pass one that leaves an app out.
     #[test]
-    fn the_usertest_plan_names_the_apps_of_the_programs_test_set()
+    fn the_usertest_plan_names_the_apps_of_the_image_and_programs_test_sets()
     {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/system/tests/usertest.conf");
@@ -1337,7 +1337,11 @@ mod tests
                     .map(|(_, value)| value.trim().split(';').collect())
             })
             .unwrap_or_else(|| panic!("{} has no APPS line", path.display()));
-        let mut held = crate::apps::test_sets::programs_identifiers();
+        let mut held: Vec<&str> = crate::apps::base::BASE_APPS
+            .iter()
+            .map(|app| app.identifier)
+            .chain(crate::apps::test_sets::programs_identifiers())
+            .collect();
         named.sort_unstable();
         held.sort_unstable();
         assert_eq!(named, held);

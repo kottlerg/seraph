@@ -2250,7 +2250,7 @@ mod tests
         fs::create_dir_all(&profiles).unwrap();
         fs::write(
             profiles.join("console.profile"),
-            "leader = program /programs/shell\n",
+            include_str!("../../rootfs/system/config/profiles/console.profile"),
         )
         .unwrap();
         assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Default);

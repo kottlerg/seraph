@@ -691,7 +691,13 @@ sources and a restart of the input driver in one boot (command reference:
 2. **Serial RX round** — on a cleared transcript, write the same sequence to the
    guest UART receive path via QEMU's bidirectional `-serial stdio` (host stdin
    reaches the guest serial RX), assert the same echo + child round-trip.
-3. **Input restart round** — the host kills the virtio-input driver through the
+3. **App round** — on the serial line, one line at a time: `hello`, which the shell launches as
+   the command of the base app `seraph.hello` through the session's view service; `absent`,
+   which `/commands` does not hold; and `commands`, whose listing names `hello`'s app under the
+   system root. Each line is written once the one before has shown its output, and after
+   `hello`, which starts a child, once the shell's prompt has come after it too, so the line
+   reaches the shell and not the child.
+4. **Input restart round** — the host kills the virtio-input driver through the
    GDB stub, which the test stages on that driver and attaches over the debug
    port; devmgr restarts it at the class's next ordinal
    ([Driver Restart](../services/devmgr/docs/responsibilities.md#driver-restart)).
@@ -711,7 +717,7 @@ Unlike the other harnesses the verdict is computed by the host (the terminal
 cannot know the expected sequence), and the host kills QEMU on success. The
 driver carries no test hooks — injection happens at the hardware boundary, so
 the whole stack (device → decode/IRQ → IPC → terminal → child → output) is
-exercised as in production. All three rounds run on both arches.
+exercised as in production. All four rounds run on both arches.
 
 The terminal autostarts on a normal boot, and the test stages the GDB stub itself
 and removes it again, so no recipe staging is needed; just build, repack, and run
@@ -1372,12 +1378,12 @@ the fault is terminal. Two more causes, memmgr-loop and memmgr-deadlock, wedge m
   shell over the serial line, whose spawn and reap run it: `memmgr::admit` (a memmgr receive thread
   other than the main one, in an allocation's admission; the kill takes only a stop whose stack
   pointer lies in memmgr's receive-thread zone, which holds every receive thread's stack but the
-  main one's, so the boot has at least 2 CPUs, and the shell runs `/programs/hello` up to 8 times
-  until such a stop), `procmgr::handle_create` (a procmgr request worker, in the create), and
-  `procmgr::process::reap_dead` (procmgr's reaper, a thread other than its main thread, in the
-  reap). On each stop it checks that the program counter is the function's and the code there is the
-  binary's, since another process can run code at the same address, moves that CPU's program
-  counter, removes the breakpoint, and resumes the VM.
+  main one's, so the boot has at least 2 CPUs, and the shell runs `hello` up to 8 times until such
+  a stop), `procmgr::app_create::handle_create_from_app` (a procmgr request worker, in the create
+  from the command's app), and `procmgr::process::reap_dead` (procmgr's reaper, a thread other than
+  its main thread, in the reap). On each stop it checks that the program counter is the function's
+  and the code there is the binary's, since another process can run code at the same address, moves
+  that CPU's program counter, removes the breakpoint, and resumes the VM.
 
 A memmgr that is alive and serves nothing is system death too, which the run limit on each of its
 threads detects ([supervision.md § Core Set and System
@@ -1914,8 +1920,8 @@ that took a second or more with the cause it found, and checks the used ring onc
 request is in flight, so a completion whose interrupt never arrives is found
 ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Slow requests
 names the lines). `cargo xtask test blk-stall [--arch]` (both arches) boots the default boot set
-once and, in each of two rounds, types at the shell the name of a program every image holds and no
-boot runs, so procmgr's reads of its binary reach the disk:
+once and, in each of two rounds, types at the shell the name of a command every image holds and no
+boot runs, so procmgr's reads of its executable reach the disk:
 
 1. Limit the boot disk to one byte a second (QMP `block_set_io_throttle`), a device that completes
    late: the driver logs `request in flight: `, and the stall record the host takes then reads

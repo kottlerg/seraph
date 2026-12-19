@@ -29,8 +29,9 @@
 //!   syscalls, so no debugger can attach to them): once the default boot is
 //!   up, the host sets a hardware breakpoint on a function of the target's
 //!   binary, at the image bias init logs for it plus the function's address
-//!   in the symbol table, and has the terminal's shell run `/programs/hello`
-//!   over the serial line, whose spawn and reap run the function. On the stop
+//!   in the symbol table, and has the terminal's shell run `hello`, the
+//!   command of the base app `seraph.hello`, over the serial line, whose
+//!   launch and reap run the function. On the stop
 //!   it checks that the code at the stopped program counter is the
 //!   function's, since another process can map the same address, moves that
 //!   CPU's program counter, removes the breakpoint, and resumes the VM.
@@ -91,8 +92,9 @@ use crate::util::{require_tool, step};
 /// `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
-/// What the host types at the shell: a program whose spawn runs procmgr's
-/// create and memmgr's allocation, and whose exit runs procmgr's reap.
+/// What the host types at the shell: a command whose launch runs procmgr's
+/// create from its app and memmgr's allocation, and whose exit runs
+/// procmgr's reap.
 const SERIAL_INPUT: &[u8] = b"hello\r";
 
 /// The `SHUTDOWN` event's reason for a guest power-off.
@@ -368,11 +370,12 @@ fn route(target: Target) -> Route
             take: breakpoint_kill::Take::Any,
             deed: Deed::DrawTicket(MEMMGR_LEDGER_LOCK),
         }),
-        // A request worker (the main thread is one), in the spawn's create.
+        // A request worker (the main thread is one), in the launch's create
+        // from the command's app.
         Target::Procmgr => Route::Hardware(Breakpoint {
             binary: "system/services/procmgr",
             bias_line: PROCMGR_BIAS,
-            function: "procmgr::handle_create",
+            function: "procmgr::app_create::handle_create_from_app",
             take: breakpoint_kill::Take::Any,
             deed: Deed::Kill,
         }),

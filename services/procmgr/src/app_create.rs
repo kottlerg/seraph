@@ -140,6 +140,11 @@ impl LoadedApp
 /// (`crate::handle_create`); every cap of a refused request is deleted here,
 /// but those of a `BUSY` refusal, which carries them back
 /// ([`ClientWait::admit`]).
+///
+/// Kept out of line, so its symbol stays in the binary: the core-death
+/// shutdown case breaks on it by name, the create an app's launch takes
+/// (`xtask/src/commands/test/shutdown/core_death.rs`).
+#[inline(never)]
 pub fn handle_create_from_app(
     req: &IpcMessage,
     sender: u64,

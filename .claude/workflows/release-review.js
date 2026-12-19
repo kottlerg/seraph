@@ -378,7 +378,10 @@ if (digest(['seraph', '', 'é→1']) !== 'cd2f6e72302ab053') {
 
 // The fields each object is digested over, in the command's order.
 const file_fields = (f) => [f.path, f.changed, f.at_head, f.kind]
-const unit_fields = (u) => [u.sha, u.pr, u.title, u.files.length, ...u.files]
+const unit_fields = (u) => [
+    u.sha, u.pr, u.title, u.files.length, ...u.files,
+    u.own_paths.length, ...u.own_paths.flat(),
+]
 const issue_fields = (i) => [i.number, i.title]
 const list_digest = (name, items, fields) => digest([name, ...items.flatMap(fields)])
 const summary_digest = (s) =>
@@ -510,7 +513,8 @@ const range = FROM + ' (' + summary.from_sha + ')..' + summary.head
 // A short, empty, or altered list is an error: each list must hold the
 // summary's count and digest to the summary's digest of the whole list, which
 // the command computed from git and gh. The units are the range's first-parent
-// commits, in their order, each with every file its own diff names.
+// commits, in their order, each with every file its own diff names as its path
+// at the head, and the path in the unit of each file a later unit renamed.
 const unit_entry_count = units.reduce((n, u) => n + u.files.length, 0)
 if (
     units.length !== summary.unit_count ||
@@ -754,6 +758,13 @@ const ledger_note = (paths) =>
     '<file>`); the workflow lists it and does not count it. Report it with `ledger` false when ' +
     'that hunk changed, or when `<run>` does not resolve.'
 
+// A PR that changed a file under a name a later PR renamed: the name its own
+// diff holds, which the shard's reviewer reads that PR's change under.
+const own_path_note = (u, path) => {
+    const pair = u.own_paths.find(([at_head]) => at_head === path)
+    return pair ? ' as ' + pair[1] : ''
+}
+
 function shard_prompt(shard) {
     const units = []
     for (const f of shard.files) for (const u of f.units) if (!units.includes(u)) units.push(u)
@@ -770,10 +781,11 @@ function shard_prompt(shard) {
             'earlier one\'s invariant or documented contract untrue, definitions in conflict, ' +
             'and a lock, ordering, or state rule two changes apply differently. Report every ' +
             'other defect in the file too, and name in `prs` the PRs whose changes make up ' +
-            'each one.',
+            'each one. A PR listed `as <path>` made its change under that earlier name of the ' +
+            'file, the name its own diff holds.',
         bullets(shard.files, (f) =>
             '- ' + f.path + ' (' + f.changed + ' changed lines in the range; ' +
-                f.units.map(unit_label).join(', ') + ')'),
+                f.units.map((u) => unit_label(u) + own_path_note(u, f.path)).join(', ') + ')'),
         '',
         'PRs of these files:',
         bullets(units, unit_line),

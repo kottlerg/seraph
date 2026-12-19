@@ -759,7 +759,8 @@ against `log_labels::MINTER_TABLE`; the wire format is `ipc::log_labels`'s `mint
   its post sends `RESET_SESSIONS` to the next logd and opens each of its sessions again there
   ([services/sessiond/README.md](../../sessiond/README.md) § Session log endpoints), so the
   sessions' endpoints, which sessiond holds, are served across a restart of logd, and the lines
-  queued on them while no logd ran are served by the next.
+  queued on them while no logd ran are served by the next, apart from those of the session whose
+  `END_SESSION` was in flight.
 
 The session's minter keeps the endpoint's original and the parent of every other SEND on it; the
 SEND logd holds descends from the original, so the parent's revoke at the session's end ends every

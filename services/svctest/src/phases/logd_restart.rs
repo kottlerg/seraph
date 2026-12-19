@@ -31,8 +31,9 @@
 //!
 //! sessiond opens its sessions again on the new instance: within the restart bound, the
 //! history must hold sessiond's line `logd ended: <opened> of <held> sessions opened again on the
-//! next logd` with the two counts equal, so every session sessiond held at logd's end has its
-//! endpoint served by the next instance ([`await_sessions_reopened`]).
+//! next logd` with the two counts equal, so every session sessiond held at logd's end, apart from
+//! one whose `END_SESSION` was in flight, has its endpoint served by the next instance
+//! ([`await_sessions_reopened`]).
 //!
 //! The new instance reads the wall clock again: within the restart bound, its
 //! history must hold its notice

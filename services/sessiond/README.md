@@ -336,12 +336,14 @@ procmgr posts once when logd ends. The log restart thread waits on it, and on it
 session it keeps again, logging how many of them the next logd took
 (`logd ended: <opened> of <kept> sessions opened again`), while it holds the sessions' lock, so no
 open or end of a session passes it. The lines the session's processes sent while no logd ran wait
-on the endpoint and are served by the next logd; an `END_SESSION` sent to a logd that ended waits
-on its original until the session is opened again, and is then served after them. A session the
-next logd refuses is logged and kept unserved until a later logd takes it: its processes' lines wait
-out their senders' bounds unserved, its end sends no `END_SESSION`, and an `END_SESSION` the log end
-thread had already sent is answered by the restart thread, which receives on the endpoint, dropping
-the lines queued before it, so the end thread goes on to the next session's end.
+on the endpoint and are served by the next logd. The session whose `END_SESSION` is in flight is
+the exception, and is not counted in `<kept>`: whether the logd that ended took that
+`END_SESSION` is not known, and a next logd that opened the session after it had would keep it
+with nothing to end it. The restart thread opens it on no next logd and answers its
+`END_SESSION` itself, receiving on the endpoint and dropping the lines queued before it that the
+logd that ended had not received. A session the next logd refuses is logged and kept unserved
+until a later logd takes it: its processes' lines wait out their senders' bounds unserved, and its
+end sends no `END_SESSION`.
 
 ---
 

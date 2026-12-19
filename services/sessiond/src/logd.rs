@@ -16,11 +16,11 @@
 //! it ([`Logd::serve_ends`]). The restart thread waits on logd's end queue
 //! and, on logd's end, opens every session sessiond holds open, those whose
 //! end is queued included, on the logd that follows
-//! ([`Logd::serve_restarts`]): an `END_SESSION` sent to a logd that ended is
-//! served by the next one, after the lines queued while none ran. Only these
-//! two threads and a session's open call logd, which never calls sessiond.
+//! ([`Logd::serve_restarts`]), apart from the one whose `END_SESSION` is in
+//! flight, which it answers itself ([`answer_end`]). Only these two threads
+//! and a session's open call logd, which never calls sessiond.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::IpcMessage;
@@ -65,7 +65,8 @@ struct Session
     owner: OwnerId,
     profile: ProfileName,
     /// Whether the current logd took the session's last open; `false` once
-    /// a next logd refused it, until a later one takes it.
+    /// a next logd refused it, until a later one takes it, and once a restart
+    /// found its `END_SESSION` in flight.
     served: bool,
 }
 
@@ -89,10 +90,18 @@ pub struct Logd
     sessions: Mutex<Vec<Session>>,
     /// The original of the endpoint whose `END_SESSION` the log end thread
     /// sends and waits on; 0 while it sends none. Stored under the sessions'
-    /// lock before the call and cleared after its answer, so the restart
-    /// thread, holding the lock, sees whether a refused session's
-    /// `END_SESSION` is still owed an answer ([`answer_end`]).
+    /// lock before the call and cleared under it after the call returns, with
+    /// the session forgotten in that hold, so the restart thread, holding the
+    /// lock, sees which session's `END_SESSION` is in flight: whether the
+    /// logd that ended took it is not known, so that session is opened on no
+    /// next logd, and the restart thread answers its `END_SESSION`
+    /// ([`answer_end`]).
     ending: AtomicU64,
+    /// Whether the `END_SESSION` on `ending` has returned, answered or
+    /// failed: cleared when `ending` is stored, and set when the call returns,
+    /// before the end thread takes the lock again, which ends
+    /// [`answer_end`]'s wait.
+    end_returned: AtomicBool,
 }
 
 impl Logd
@@ -121,6 +130,7 @@ impl Logd
             restart_queue: AtomicU64::new(restart_queue),
             sessions: Mutex::new(Vec::new()),
             ending: AtomicU64::new(0),
+            end_returned: AtomicBool::new(false),
         })
     }
 
@@ -220,10 +230,10 @@ impl Logd
     /// `END_SESSION` on its endpoint, on a SEND of `log_labels::END_BADGE`
     /// minted from the original, which logd answers once it has served every
     /// line queued before it; then forget the session and delete its
-    /// original and its charge handle. A session no logd serves, since the
-    /// next logd refused it, is forgotten with no call; one whose refusal
-    /// comes after this thread took its end has its `END_SESSION` answered by
-    /// the restart thread ([`answer_end`]). Never returns.
+    /// original and its charge handle. A session no logd serves, since a
+    /// next logd refused it, is forgotten with no call. The restart thread
+    /// answers the `END_SESSION` in flight when logd ends ([`answer_end`]).
+    /// Never returns.
     pub fn serve_ends(&self) -> !
     {
         loop
@@ -242,41 +252,57 @@ impl Logd
             let endpoint = entry.payload;
             // A session no logd serves is forgotten with no call: its
             // `END_SESSION` would wait unanswered.
-            if self.take_end(endpoint)
-            {
-                Self::send_end(endpoint);
-                self.ending.store(0, Ordering::SeqCst);
-            }
-            let charge = {
-                let mut sessions = self.sessions();
-                sessions
-                    .iter()
-                    .position(|s| s.endpoint == endpoint)
-                    .map_or(0, |at| sessions.swap_remove(at).charge)
-            };
+            let charge = self
+                .take_end(endpoint)
+                .unwrap_or_else(|| self.end_served(endpoint));
             delete(charge);
             delete(endpoint);
         }
     }
 
-    /// Take the end of the session whose endpoint's original is `endpoint`:
-    /// whether its `END_SESSION` is sent, as it is for a session the current
-    /// logd serves, whose endpoint is stored in `ending` under the lock, so
-    /// a refusal of it by a next logd answers that `END_SESSION`
-    /// ([`answer_end`]).
-    fn take_end(&self, endpoint: u64) -> bool
+    /// Take the end of the session whose endpoint's original is `endpoint`,
+    /// under the sessions' lock. A session no logd serves leaves the list in
+    /// that hold, so no restart opens it again, and its charge handle is
+    /// returned for the caller to delete with no `END_SESSION`. `None` for a
+    /// session the current logd serves, whose `END_SESSION` the caller sends:
+    /// its endpoint is stored in `ending` in that hold, so a restart of logd
+    /// before the session is forgotten answers that `END_SESSION`
+    /// ([`answer_end`]) rather than open the session again.
+    fn take_end(&self, endpoint: u64) -> Option<u64>
     {
         let mut sessions = self.sessions();
-        match sessions.iter_mut().find(|s| s.endpoint == endpoint)
+        match sessions.iter().position(|s| s.endpoint == endpoint)
         {
-            Some(session) if !session.served => false,
-            Some(_) =>
+            Some(at) if !sessions.get(at).is_some_and(|s| s.served) =>
             {
-                self.ending.store(endpoint, Ordering::SeqCst);
-                true
+                Some(sessions.swap_remove(at).charge)
             }
-            None => true,
+            _ =>
+            {
+                self.end_returned.store(false, Ordering::SeqCst);
+                self.ending.store(endpoint, Ordering::SeqCst);
+                None
+            }
         }
+    }
+
+    /// End the session whose endpoint's original is `endpoint`, which the
+    /// current logd serves and whose end [`Self::take_end`] stored in
+    /// `ending`: send its `END_SESSION`, then forget it and clear `ending` in
+    /// one hold of the sessions' lock. Its charge handle, for the caller to
+    /// delete.
+    fn end_served(&self, endpoint: u64) -> u64
+    {
+        Self::send_end(endpoint);
+        self.end_returned.store(true, Ordering::SeqCst);
+        let mut sessions = self.sessions();
+        let charge = sessions
+            .iter()
+            .position(|s| s.endpoint == endpoint)
+            .map_or(0, |at| sessions.swap_remove(at).charge);
+        self.ending.store(0, Ordering::SeqCst);
+        drop(sessions);
+        charge
     }
 
     /// Send `END_SESSION` on the endpoint whose original is `endpoint`, on a
@@ -309,7 +335,10 @@ impl Logd
     /// what an earlier logd left on the next (`RESET_SESSIONS`, retried until
     /// it is answered), keep the receive copy of the next logd's end queue
     /// it replies, and open every session sessiond holds again on it, with a
-    /// new receive copy, SEND and charge handle each. Ends the thread when
+    /// new receive copy, SEND and charge handle each, apart from the one
+    /// whose `END_SESSION` is in flight, which it answers ([`answer_end`]):
+    /// the logd that ended may have taken that `END_SESSION`, and a next logd
+    /// would then keep the session with none to end it. Ends the thread when
     /// logd gave no end queue: no session then outlives logd.
     pub fn serve_restarts(&self) -> !
     {
@@ -344,8 +373,17 @@ impl Logd
             delete(queue);
             self.restart_queue.store(next, Ordering::Relaxed);
             let mut opened = 0usize;
+            let ending = self.ending.load(Ordering::SeqCst);
+            let mut held = 0usize;
             for session in sessions.iter_mut()
             {
+                if session.endpoint == ending
+                {
+                    session.served = false;
+                    answer_end(session.endpoint, &self.end_returned);
+                    continue;
+                }
+                held = held.saturating_add(1);
                 session.served = match send_open(self.minter, session)
                 {
                     Ok(_) => true,
@@ -359,12 +397,7 @@ impl Logd
                 {
                     opened = opened.saturating_add(1);
                 }
-                else if self.ending.load(Ordering::SeqCst) == session.endpoint
-                {
-                    answer_end(session.endpoint, &self.ending);
-                }
             }
-            let held = sessions.len();
             drop(sessions);
             std::os::seraph::log!(
                 "logd ended: {opened} of {held} sessions opened again on the next logd"
@@ -403,18 +436,20 @@ fn derive_source(parent: u64) -> Result<u64, u64>
     syscall::cap_derive(parent, syscall::RIGHTS_EP_SEND).map_err(|_| 0)
 }
 
-/// Answer the `END_SESSION` the log end thread owes on the endpoint whose
-/// original is `endpoint`, of a session no logd serves, while `ending` names
-/// it: receive on the endpoint, answering and dropping each line the
-/// session's processes queued before its end revoked their capabilities,
-/// until that `END_SESSION` (`log_labels::END_BADGE`) arrives and is
-/// answered too, or until `ending` moves off it, as it does when an earlier
-/// logd answered or failed the call. The caller holds the sessions' lock, so
-/// no other end starts meanwhile.
-fn answer_end(endpoint: u64, ending: &AtomicU64)
+/// Answer the `END_SESSION` the log end thread sends on the endpoint whose
+/// original is `endpoint`, in flight when logd ended: receive on the
+/// endpoint, answering and dropping each line the session's processes
+/// queued before its end revoked their capabilities that the logd that
+/// ended had not received, until that `END_SESSION`
+/// (`log_labels::END_BADGE`) arrives and is answered too, or until
+/// `end_returned` shows the call returned, as it does when the logd that
+/// ended answered it, or ended holding it. The caller holds the sessions'
+/// lock, so no other end starts meanwhile, and the end thread, past its
+/// call, waits on that lock with `end_returned` set.
+fn answer_end(endpoint: u64, end_returned: &AtomicBool)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    while ending.load(Ordering::SeqCst) == endpoint
+    while !end_returned.load(Ordering::SeqCst)
     {
         // SAFETY: current_ipc_buf is the calling thread's registered IPC
         // buffer page.

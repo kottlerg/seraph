@@ -3044,6 +3044,47 @@ mod tests
         }
     }
 
+    // Defect caught: seeds that no longer reach the plan's own refusal, of a
+    // TLS template and of a RELRO span outside the load span, so the fuzz
+    // target starts from images every parser passes and the plan accepts.
+    #[test]
+    fn the_seeds_reach_each_range_the_plan_refuses()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        // Whether some seed every parser passes is refused by the plan, its
+        // TLS template inside its span or not, its RELRO span inside or not.
+        let refused_past_span = |tls_in: bool, relro_in: bool| {
+            seeds.iter().any(|img| {
+                let Ok((ehdr, ElfKind::Dyn)) = validate_executable(img, EM_X86_64)
+                else
+                {
+                    return false;
+                };
+                let (Ok((min, end)), Ok(Some(tls)), Ok(Some((relro, size)))) = (
+                    load_span(&ehdr, img),
+                    tls_segment(&ehdr, img),
+                    relro_span(&ehdr, img),
+                )
+                else
+                {
+                    return false;
+                };
+                let inside = |vaddr: u64, size: u64| vaddr >= min && vaddr + size <= end;
+                inside(tls.vaddr, tls.memsz) == tls_in
+                    && inside(relro, size) == relro_in
+                    && matches!(plan(img, EM_X86_64), Err(ElfError::SegmentOverflow))
+            })
+        };
+        assert!(
+            refused_past_span(false, true),
+            "no seed holds a TLS template past its span"
+        );
+        assert!(
+            refused_past_span(true, false),
+            "no seed holds a RELRO span past its span"
+        );
+    }
+
     // Defect caught: a plan that loads an image one of its parsers refuses,
     // reads an `ET_EXEC` image's vestigial table, or counts other records
     // than the table holds.

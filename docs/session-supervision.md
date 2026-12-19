@@ -538,7 +538,7 @@ What procmgr records and guarantees. The labels and their wire format are
   scope), at the create or through `CONFIGURE_TREE` before the leader starts: the job-root mark,
   which is the leader's alone and makes each process it creates the first of a new job, and,
   inherited by every process the leader starts, the anchor set, the session mark that withholds
-  memmgr's full pool-status right, the private-image attribute, the unsealed flag, and the log
+  memmgr's full pool-status right, the private-image attribute, the unsealed mark, and the log
   source from which procmgr mints each descendant's log capability ([Process
   Lifecycle](process-lifecycle.md) § Tree Attributes). No attribute names the session.
 

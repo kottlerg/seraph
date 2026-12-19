@@ -43,15 +43,30 @@ pub fn write(us: u64, level: u64, name: &[u8], instance: u32, mut out: impl FnMu
     write_tag(level, &mut out);
     pad_tag(level, &mut out);
     out(b' ');
-    write_name(name, instance, &mut out);
+    write_name(None, name, instance, &mut out);
     out(b' ');
 }
 
 /// Write the label of the instance `instance` of `name` in brackets
-/// (`[name]`, `[name#2]`; [`write_label`]), `[?]` for an empty `name`.
-pub(crate) fn write_name(name: &[u8], instance: u32, out: &mut impl FnMut(u8))
+/// (`[name]`, `[name#2]`; [`write_label`]), `?` for an empty `name`, after
+/// the session's `profile` name and a `:` for a sender of a session's
+/// origin (`[profile:name#2]`, `[profile:?]`).
+pub(crate) fn write_name(
+    profile: Option<&[u8]>,
+    name: &[u8],
+    instance: u32,
+    out: &mut impl FnMut(u8),
+)
 {
     out(b'[');
+    if let Some(profile) = profile
+    {
+        for &b in profile
+        {
+            out(b);
+        }
+        out(b':');
+    }
     if name.is_empty()
     {
         write_label(UNNAMED.as_bytes(), 0, out);

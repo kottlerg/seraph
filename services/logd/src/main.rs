@@ -3330,11 +3330,13 @@ struct Taken
     record: bool,
     bytes: [u8; ENTRY_MAX_BYTES],
     len: usize,
-    /// The sender's label: its name, after its session's profile name and a
-    /// `:` for a sender of a session's origin, whose label shows `?` for a
-    /// name it has not registered (`services/logd/docs/sinks.md` § Session origin).
-    name: [u8; LABEL_MAX],
+    /// The sender's name.
+    name: [u8; MAX_NAME_LEN],
     name_len: usize,
+    /// The profile name of the sender's session, empty for a sender of the
+    /// system's origin (`services/logd/docs/sinks.md` § Session origin).
+    profile: [u8; PROFILE_NAME_MAX],
+    profile_len: usize,
     instance: u32,
     settings: SinkSettings,
     /// Whether the entry is the previous boot's, whose `us` is that boot's
@@ -3354,8 +3356,10 @@ impl Taken
             previous: false,
             bytes: [0; ENTRY_MAX_BYTES],
             len: 0,
-            name: [0; LABEL_MAX],
+            name: [0; MAX_NAME_LEN],
             name_len: 0,
+            profile: [0; PROFILE_NAME_MAX],
+            profile_len: 0,
             instance: 0,
             settings: SinkKind::Serial.defaults(),
         }
@@ -3367,29 +3371,17 @@ impl Taken
     fn copy(&mut self, entry: &HistoryEntry, table: &SlotTable, settings: SinkSettings)
     {
         let (name, instance) = table.name_of_entry(entry);
-        let profile = table.profile(table.session_of_entry(entry));
-        let len = if profile.is_empty()
-        {
-            copy_into(&mut self.name, name)
-        }
-        else
-        {
-            let name: &[u8] = if name.is_empty() { b"?" } else { name };
-            [profile, b":", name].iter().fold(0usize, |len, part| {
-                len.saturating_add(
-                    self.name
-                        .get_mut(len..)
-                        .map_or(0, |rest| copy_into(rest, part)),
-                )
-            })
-        };
+        self.profile_len = copy_into(
+            &mut self.profile,
+            table.profile(table.session_of_entry(entry)),
+        );
         self.us = entry.us;
         self.level = entry.level;
         self.badge = entry.badge;
         self.record = matches!(entry.kind, logd_slot_table::EntryKind::Record { .. });
         self.previous = entry.origin == Origin::Previous;
         self.len = copy_into(&mut self.bytes, &entry.bytes);
-        self.name_len = len;
+        self.name_len = copy_into(&mut self.name, name);
         self.instance = instance;
         self.settings = settings;
     }
@@ -3414,6 +3406,10 @@ impl Taken
             name: self.name.get(..self.name_len).unwrap_or_default(),
             instance: self.instance,
             host: HOST.get().map(HostName::as_bytes),
+            profile: self
+                .profile
+                .get(..self.profile_len)
+                .filter(|profile| !profile.is_empty()),
         };
         let bytes = self.bytes.get(..self.len).unwrap_or_default();
         let body = if self.record
@@ -3482,23 +3478,14 @@ enum Body<'a>
 
 impl Body<'_>
 {
-    /// Write the message: a text line's bytes with each `\n` written `\r\n`,
-    /// or a record's rendering (`logd_codec::record::render`).
+    /// Write the message: a text line's bytes, which hold no `\n` (each ends
+    /// a line, [`consume_stream`]), or a record's rendering
+    /// (`logd_codec::record::render`).
     fn write(self, out: &mut dyn FnMut(u8))
     {
         match self
         {
-            Self::Text(bytes) =>
-            {
-                for &b in bytes
-                {
-                    if b == b'\n'
-                    {
-                        out(b'\r');
-                    }
-                    out(b);
-                }
-            }
+            Self::Text(bytes) => bytes.iter().for_each(|&b| out(b)),
             Self::Record(bytes) =>
             {
                 // A record is retained only once it decodes.
@@ -3564,9 +3551,6 @@ fn render_line(
     span.filter(|_| settings.colour == Colour::On && colour != logd_codec::level::DEFAULT_COLOUR)
         .map(|(start, end)| Tag { start, end, colour })
 }
-
-/// The longest label [`Taken`] holds: a profile name, its `:` and a name.
-const LABEL_MAX: usize = PROFILE_NAME_MAX + 1 + MAX_NAME_LEN;
 
 /// Copy as much of `src` as fits into `dst`; the bytes copied.
 fn copy_into(dst: &mut [u8], src: &[u8]) -> usize
@@ -4253,6 +4237,7 @@ fn drop_line(
         name: b"logd",
         instance,
         host: HOST.get().map(HostName::as_bytes),
+        profile: None,
     };
     render_line(settings, &entry, Body::Text(text.as_str().as_bytes()), line)
 }
@@ -4620,10 +4605,11 @@ else
 } + 2;
 
 /// Bytes of a [`LineBuf`]: the frame of any logd line with its longest
-/// message, a rendered record ([`RENDERED_MAX_BYTES`]), which is longer than
-/// any text line, its `\n`s written `\r\n` or each of its bytes escaped
-/// `\xNN` in the rfc5424 format (four times `LINE_BUF_SIZE`), so no line is
-/// cut.
+/// message, a rendered record ([`RENDERED_MAX_BYTES`]), which is no shorter
+/// than any text line with each of its bytes escaped `\xNN` (four times
+/// `LINE_BUF_SIZE`), so no line is cut. Each byte of a record's rendering
+/// that either format escapes is a byte of its payload the renderer passed on
+/// as it is, so the escaped rendering stays within four bytes per payload byte.
 const LINE_OUT_BYTES: usize = LINE_FRAME_MAX + RENDERED_MAX_BYTES;
 
 const _: () = assert!(RENDERED_MAX_BYTES >= 4 * LINE_BUF_SIZE);

@@ -7,8 +7,11 @@
 //! settings name, in their order, one space between two fields
 //! ([sinks.md](../../docs/sinks.md) § The console format).
 
+use ipc::log_labels::PROFILE_NAME_MAX;
+
 use crate::level::TAG_WIDTH;
 use crate::prefix::{NAME_FIELD_MAX, STAMP_MAX, pad_tag, write_name, write_stamp, write_tag};
+use crate::rfc5424::Utf8Escape;
 use crate::settings::{Field, Fields, HOSTNAME_MAX, Time};
 use crate::wall::{Precision, RFC3339_US_LEN, write_rfc3339};
 
@@ -26,10 +29,14 @@ else
     RFC3339_US_LEN + 2
 };
 
+/// Bytes of the longest `name` field: the `[label]` of the longest name
+/// with its instance number, after the longest profile name and its `:`.
+pub const LABEL_FIELD_MAX: usize = NAME_FIELD_MAX + PROFILE_NAME_MAX + 1;
+
 /// The bytes the console format writes around the message, at most: every
 /// field but `msg` at its longest and a space after each.
 pub const FRAME_MAX: usize =
-    TIME_FIELD_MAX + HOSTNAME_MAX + TAG_WIDTH + NAME_FIELD_MAX + PROCID_MAX + 5;
+    TIME_FIELD_MAX + HOSTNAME_MAX + TAG_WIDTH + LABEL_FIELD_MAX + PROCID_MAX + 5;
 
 /// What the fields of a line show of its entry.
 #[derive(Clone, Copy)]
@@ -51,6 +58,11 @@ pub struct Entry<'a>
     /// The instance number of the sender's name, which the `name` field shows
     /// with it ([`crate::instance::write_label`]); 0 for a sender with no name.
     pub instance: u32,
+    /// The profile name of the sender's session, which the `name` field
+    /// shows before the name, `[profile:name]`; `None` for a sender of the
+    /// system's origin, or of an origin an external sink could not resolve
+    /// ([sinks.md](../../docs/sinks.md) § Session origin).
+    pub profile: Option<&'a [u8]>,
     /// The host name, `None` while none is set.
     pub host: Option<&'a [u8]>,
 }
@@ -72,7 +84,9 @@ impl<F: FnMut(u8)> Counter<'_, F>
 }
 
 /// Write `entry`'s line in `fields` through `out`, its message written by
-/// `msg`, without the line's end. The `time` field shows what `time` names:
+/// `msg` with each control character and each byte that is not part of
+/// valid UTF-8 written `\xNN` ([`Utf8Escape::console`]), without the line's
+/// end. The `time` field shows what `time` names:
 /// the uptime, or for [`Time::Wall`] the entry's wall time in brackets,
 /// `[2026-11-25T09:01:11.123456Z]`, while it is known and RFC 3339 can show
 /// it, the uptime otherwise. The level tag is padded to [`TAG_WIDTH`]
@@ -115,7 +129,10 @@ pub fn write(
                     pad_tag(entry.level, &mut |b| c.put(b));
                 }
             }
-            Field::Name => write_name(entry.name, entry.instance, &mut |b| c.put(b)),
+            Field::Name =>
+            {
+                write_name(entry.profile, entry.name, entry.instance, &mut |b| c.put(b));
+            }
             Field::Procid => match entry.badge
             {
                 Some(badge) => write_hex(badge, &mut |b| c.put(b)),
@@ -125,7 +142,9 @@ pub fn write(
             {
                 if let Some(msg) = msg.take()
                 {
-                    msg(&mut |b| c.put(b));
+                    let mut escape = Utf8Escape::console();
+                    msg(&mut |b| escape.push(b, &mut |e| c.put(e)));
+                    escape.finish(&mut |e| c.put(e));
                 }
             }
         }
@@ -199,6 +218,7 @@ mod tests
         name: b"svcmgr",
         instance: 1,
         host: None,
+        profile: None,
     };
 
     // Defect caught: the default line differing from the prefix init-logd
@@ -339,5 +359,87 @@ mod tests
         assert_eq!(hex(0x10), "10");
         assert_eq!(hex(u64::MAX), "ffffffffffffffff");
         assert_eq!(hex(u64::MAX).len(), PROCID_MAX);
+    }
+
+    fn escaped(fields: &Fields, entry: &Entry<'_>, text: &[u8]) -> String
+    {
+        let mut bytes = Vec::new();
+        write(fields, Time::Uptime, entry, &mut |b| bytes.push(b), |out| {
+            text.iter().copied().for_each(out);
+        });
+        String::from_utf8(bytes).unwrap()
+    }
+
+    // Defect caught: a message's control character reaching the terminal as
+    // it is, so a sender moves the cursor, ends its line early or starts an
+    // escape sequence (C0, ESC, DEL, and C1 whether written as a character or
+    // as a lone byte), or a valid character whose bytes hold 0x80 to 0x9F
+    // (`€` is E2 82 AC) escaped as though it were a C1 control.
+    #[test]
+    fn a_messages_control_characters_are_escaped_and_other_characters_kept()
+    {
+        let msg = fields("msg");
+        let line = |text: &[u8]| escaped(&msg, &ENTRY, text);
+        assert_eq!(
+            line(b"a\x00b\x07c\x08d\te\rf\ng"),
+            r"a\x00b\x07c\x08d\x09e\x0df\x0ag"
+        );
+        assert_eq!(line(b"\x1b[2J\x1b]0;t\x07"), r"\x1b[2J\x1b]0;t\x07");
+        assert_eq!(line(b"x\x7fy"), r"x\x7fy");
+        // U+009B, the C1 control sequence introducer, and U+0085, NEL.
+        assert_eq!(line(b"\xc2\x9b2J \xc2\x85"), r"\xc2\x9b2J \xc2\x85");
+        assert_eq!(line(b"\x9b2J \x80\xff"), r"\x9b2J \x80\xff");
+        // A lead byte cut short, and one left open at the message's end.
+        assert_eq!(line(b"\xe2\x82x\xe2"), r"\xe2\x82x\xe2");
+        assert_eq!(line("€ é \u{a0} ok".as_bytes()), "€ é \u{a0} ok");
+        // The fields around the message are written as they are.
+        assert_eq!(
+            escaped(&fields("level:msg"), &ENTRY, b"\x1b"),
+            r"NOTICE \x1b"
+        );
+    }
+
+    // Defect caught: a session sender's line without its profile, so a
+    // session's program renders as the system service whose name it took, or
+    // the longest label written past the frame the sinks size their lines by.
+    #[test]
+    fn a_session_senders_label_carries_its_profile_within_the_frame()
+    {
+        let session = Entry {
+            profile: Some(b"svc-test.1"),
+            name: b"shell",
+            ..ENTRY
+        };
+        assert_eq!(
+            line(&fields("name:msg"), &session, "m").0,
+            "[svc-test.1:shell] m"
+        );
+        let nameless = Entry {
+            name: b"",
+            instance: 0,
+            ..session
+        };
+        assert_eq!(
+            line(&fields("name:msg"), &nameless, "m").0,
+            "[svc-test.1:?] m"
+        );
+        let profile = [b'p'; PROFILE_NAME_MAX];
+        let name = [b'n'; crate::MAX_NAME_LEN];
+        let host = [b'h'; HOSTNAME_MAX];
+        let longest = Entry {
+            us: u64::MAX,
+            wall: Some(crate::wall::WALL_MAX_US),
+            badge: Some(u64::MAX),
+            name: &name,
+            instance: u32::MAX,
+            host: Some(&host),
+            profile: Some(&profile),
+            ..ENTRY
+        };
+        let all = fields("time:host:level:name:procid:msg");
+        assert!(escaped(&all, &longest, b"").len() <= FRAME_MAX);
+        let mut bytes = Vec::new();
+        write(&all, Time::Wall, &longest, &mut |b| bytes.push(b), |_| {});
+        assert!(bytes.len() <= FRAME_MAX);
     }
 }

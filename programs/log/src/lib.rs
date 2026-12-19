@@ -416,6 +416,7 @@ pub fn render(entry: &HistoryEntryView<'_>, slot: Option<&Slot>, out: &mut Vec<u
         name: slot.map_or(&[][..], |s| s.name.as_slice()),
         instance: slot.map_or(0, |s| s.instance),
         host: None,
+        profile: slot.and_then(|s| s.profile.as_deref()),
     };
     let record = entry.kind == ENTRY_RECORD;
     console::write(
@@ -780,6 +781,7 @@ mod tests
             name: name.as_bytes().to_vec(),
             instance,
             generation: 1,
+            profile: None,
         }
     }
 

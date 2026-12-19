@@ -256,8 +256,9 @@ is logged, and the session's launches apply its image grants alone.
 A machine line names an app by its identifier and no root. It applies to the app of that identifier
 in the session only where the ceiling's line of the scope the session's tree gives the app's root
 admits it: a `grant` line for a system root, a `machine-grant` line for a machine root, none for
-an owner root. Its grant is the asks it names that the ceiling's line names too, joined with the
-entry's image grant, if any ([viewd Launch](../../viewd/docs/launch.md#the-grant) § The grant). The
+an owner root. Its grant is the asks it and the ceiling's line both hold, each line read with the
+asks its own asks cover (`namespace` covers `files`, for one), joined with the entry's image grant,
+if any ([viewd Launch](../../viewd/docs/launch.md#the-rules) § The rules). The
 view service logs each machine line the ceiling bounds in neither scope when it takes the grants,
 and at a launch each ask of the launched entry's machine line beyond the ceiling's line of its
 root's scope ([docs/application-model.md](../../../docs/application-model.md#grants) § Grants).

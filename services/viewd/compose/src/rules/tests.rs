@@ -522,3 +522,44 @@ fn a_grants_path_takes_a_label_and_an_ask_reads_as_written()
     assert_eq!(text(Ask::Space(b"org.example")), "space:org.example");
     assert_eq!(text(Ask::Capability(b"netd.socket")), "netd.socket");
 }
+
+// Defect caught: the machine line and the ceiling's line intersected by the
+// asks they name alone, so a ceiling's `namespace` refuses a machine line's
+// `files` it holds, and a machine line's `namespace` gains nothing under a
+// ceiling's `files`, or gains `namespace` itself.
+#[test]
+fn a_covering_ask_on_either_side_of_the_ceiling_admits_what_it_covers()
+{
+    let ceiling = b"grant = org.example.app main namespace
+    grant = org.example.tool main files volume:media
+";
+    let machine = b"grant = org.example.app main files volume:media
+    grant = org.example.tool main namespace
+";
+    let grants =
+        MachineGrants::take(b"usertest", machine, ceiling, (&ACCEPTED, &ACCEPTED)).unwrap();
+    let rules = session(None, Some(grants));
+    let app = rules.rules(&IMAGE, b"org.example.app", b"main");
+    assert_eq!(app.rule(&Ask::Files), Rule::Granted);
+    assert_eq!(app.rule(&Ask::Volume(b"media")), Rule::Granted);
+    assert_eq!(app.rule(&Ask::Home), Rule::Withheld);
+    assert_eq!(app.rule(&Ask::Namespace), Rule::Withheld);
+    assert_eq!(
+        rules
+            .beyond_ceiling(&IMAGE, b"org.example.app", b"main")
+            .count(),
+        0
+    );
+    let tool = rules.rules(&IMAGE, b"org.example.tool", b"main");
+    assert_eq!(tool.rule(&Ask::Files), Rule::Granted);
+    assert_eq!(tool.rule(&Ask::Volume(b"media")), Rule::Granted);
+    assert_eq!(tool.rule(&Ask::Volume(b"other")), Rule::Withheld);
+    assert_eq!(tool.rule(&Ask::Home), Rule::Withheld);
+    assert_eq!(tool.rule(&Ask::Namespace), Rule::Withheld);
+    assert_eq!(
+        rules
+            .beyond_ceiling(&IMAGE, b"org.example.tool", b"main")
+            .collect::<Vec<_>>(),
+        [Ask::Namespace]
+    );
+}

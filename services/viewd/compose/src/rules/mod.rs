@@ -566,10 +566,12 @@ impl MachineGrants
         (line, bound)
     }
 
-    /// The asks of the machine line of the entry `entry` of the app
-    /// `identifier` that the ceiling's line of `scope` for it names too;
-    /// `None` when either line is absent, so the machine grant does not
-    /// apply.
+    /// The asks the machine line of the entry `entry` of the app
+    /// `identifier` and the ceiling's line of `scope` for it both hold: each
+    /// ask of the machine line the ceiling's line names or covers
+    /// (`covers`), then each ask of the ceiling's line the machine line covers
+    /// and does not name. `None` when either line is absent, so the machine
+    /// grant does not apply.
     fn admitted<'s>(
         &'s self,
         scope: Scope,
@@ -584,13 +586,17 @@ impl MachineGrants
         };
         Some(
             line.asks()
-                .filter(move |ask| bound.asks().any(|held| held == *ask)),
+                .filter(move |ask| bounds(&bound, ask))
+                .chain(bound.asks().filter(move |held| {
+                    line.asks().all(|ask| ask != *held) && line.asks().any(|ask| covers(&ask, held))
+                })),
         )
     }
 
     /// The asks of the machine line of the entry `entry` of the app
-    /// `identifier` that the ceiling's line of `scope` for it does not name,
-    /// in order: every ask of the line when the ceiling has none for it.
+    /// `identifier` that the ceiling's line of `scope` for it neither names
+    /// nor covers, in order: every ask of the line when the ceiling has none
+    /// for it.
     fn beyond<'s>(
         &'s self,
         scope: Scope,
@@ -601,7 +607,7 @@ impl MachineGrants
         let (line, bound) = self.lines(scope, identifier, entry);
         line.into_iter()
             .flat_map(|line| line.asks())
-            .filter(move |ask| !bound.is_some_and(|bound| bound.asks().any(|held| held == *ask)))
+            .filter(move |ask| !bound.is_some_and(|bound| bounds(&bound, ask)))
     }
 
     /// The identifier and entry of each machine line the ceiling bounds in
@@ -623,6 +629,13 @@ impl MachineGrants
             })
             .map(|line| (line.identifier, line.entry))
     }
+}
+
+/// Whether the ceiling's line `bound` names the ask `ask` or an ask that
+/// covers it (`covers`).
+fn bounds(bound: &grants::Grant<'_>, ask: &Ask<'_>) -> bool
+{
+    bound.asks().any(|held| held == *ask || covers(&held, ask))
 }
 
 /// What rules a session's launches: its image grants and its machine grants,

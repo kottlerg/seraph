@@ -8,8 +8,11 @@
 //! (runtime/ruststd/README.md § Spawning), and checks its compatibility
 //! variables (§ Compatibility variables), its own files and `current_exe`;
 //! then a file's child that spawns from its file with a descriptor, and the
-//! leader's own spawns of an app path, which it holds no job badge for. The
+//! leader's own spawns of an app path, naming no job badge, then on the badges
+//! of jobs it starts (`CommandExt::job_badge`). The
 //! cases follow programs/usertest/README.md § Spawns.
+
+use std::os::seraph::process::CommandExt;
 
 use crate::launch::{Launch, succeeds};
 use crate::report;
@@ -249,12 +252,123 @@ pub fn check(resolver: u64) -> usize
             verdict,
         ));
     }
-    failed
+    failed = failed.saturating_add(report(
+        "spawn: the leader's spawn of /commands/temp on a job badge, ceiling /files,/temp",
+        leader_on_badge(resolver),
+    ));
+    failed.saturating_add(report(
+        "spawn: the leader's badge, a refused launch, then one launch",
+        leader_badge_once(resolver),
+    ))
 }
 
-/// usertest, a leader, holds no job badge: its spawn of the app path `path`
-/// is refused `Unsupported` and starts nothing, since a leader chooses each
-/// job's ceiling through the view service itself.
+/// The command of `test.seraph.asks.temp`, whose entry asks `temp` alone.
+const TEMP_COMMAND: &str = "/commands/temp";
+
+/// Start a job whose ceiling is `ceiling`, its `/scratch` charged to
+/// usertest's jobs node: the job badge, which the caller deletes.
+fn job(resolver: u64, ceiling: &[&[u8]]) -> Result<u64, String>
+{
+    let paths = ipc::viewd_labels::Paths::new(ceiling)
+        .ok_or_else(|| format!("the ceiling {ceiling:?} does not encode"))?;
+    crate::launch::job_badge(resolver, &paths)?
+        .map_err(|code| format!("JOB_BADGE replied {code:#x}"))
+}
+
+/// Spawn `TEMP_COMMAND` on `badge` with the `program-modes view` checks
+/// `checks`, in the working directory `cwd` when given: the child's exit
+/// status, or the spawn's error.
+fn spawn_on(
+    badge: u64,
+    cwd: Option<&str>,
+    checks: &[&str],
+) -> std::io::Result<std::process::ExitStatus>
+{
+    let mut command = std::process::Command::new(TEMP_COMMAND);
+    command.job_badge(badge).arg("view").args(checks);
+    if let Some(cwd) = cwd
+    {
+        command.current_dir(cwd);
+    }
+    command.status()
+}
+
+/// usertest, the leader, starts a job whose ceiling holds `/files` and
+/// `/temp` and spawns `TEMP_COMMAND` on its badge with
+/// `std::process::Command`: the child's launch view holds its entry's one
+/// ask, `/temp`, writable, and not `/files`, which the ceiling holds and
+/// the entry does not ask, nor `/commands`.
+fn leader_on_badge(resolver: u64) -> Result<(), String>
+{
+    let badge = job(resolver, &[b"/files", b"/temp"])?;
+    let outcome = spawn_on(
+        badge,
+        None,
+        &[
+            "lists:/:apps,temp,scratch,self",
+            "writable:/temp",
+            "absent:/files",
+            "absent:/commands",
+        ],
+    );
+    let _ = syscall::cap_delete(badge);
+    match outcome
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{TEMP_COMMAND} exited {status}")),
+        Err(e) => Err(format!("{TEMP_COMMAND} not spawned: {e}")),
+    }
+}
+
+/// On a job whose ceiling is `/temp`, a spawn of `TEMP_COMMAND` in
+/// `/files`, which the child's view does not hold, fails `NotFound` and
+/// starts nothing, and leaves the job unlaunched: the next spawn on the same
+/// badge launches the job's first process, and a third on it is refused. A
+/// file's path on the badge is refused `InvalidInput` before anything is
+/// created.
+fn leader_badge_once(resolver: u64) -> Result<(), String>
+{
+    let badge = job(resolver, &[b"/temp"])?;
+    let outcome = badge_once(badge);
+    let _ = syscall::cap_delete(badge);
+    outcome
+}
+
+/// The spawns of [`leader_badge_once`] on the job badge `badge`.
+fn badge_once(badge: u64) -> Result<(), String>
+{
+    match spawn_on(badge, Some("/files"), &[])
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+        {}
+        Err(e) => return Err(format!("the spawn in /files refused {e}, not NotFound")),
+        Ok(status) => return Err(format!("the spawn in /files ran ({status})")),
+    }
+    match spawn_on(badge, None, &["lists:/:apps,temp,scratch,self"])
+    {
+        Ok(status) if status.success() =>
+        {}
+        Ok(status) => return Err(format!("the second spawn exited {status}")),
+        Err(e) => return Err(format!("the second spawn not spawned: {e}")),
+    }
+    if let Ok(status) = spawn_on(badge, None, &[])
+    {
+        return Err(format!("a second launch on the job's badge ran ({status})"));
+    }
+    match std::process::Command::new(PROGRAM_MODES)
+        .job_badge(badge)
+        .arg("view")
+        .status()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(format!("a file on the badge refused {e}, not InvalidInput")),
+        Ok(status) => Err(format!("a file on the badge ran ({status})")),
+    }
+}
+
+/// usertest, a leader, holds no `viewd.job`: its spawn of the app path
+/// `path`, naming no job badge, is refused `Unsupported` and starts nothing,
+/// since a leader chooses each job's ceiling and names the job's badge.
 fn leader_unsupported(path: &str) -> Result<(), String>
 {
     match std::process::Command::new(path).arg("view").status()

@@ -14,11 +14,12 @@
 //! Wire-up:
 //!   * Create: ipc_call(procmgr_endpoint, CREATE_FROM_FILE, ...).
 //!             Reply caps: [process_handle, thread_for_caller]. For a path of
-//!             an app or `/commands`: RESOLVE on `viewd.job` (none for an
-//!             own program), then CREATE_FROM_APP; reply caps:
+//!             an app or `/commands`: RESOLVE on `viewd.job`, or on the job
+//!             badge `CommandExt::job_badge` names (none for an own
+//!             program), then CREATE_FROM_APP; reply caps:
 //!             [launcher_handle], which stands for the process handle.
 //!   * View (an app's child): INHERIT_VIEW (an own program) or LAUNCH_VIEW
-//!             with LAUNCH_ASKS on `viewd.job`, naming the working
+//!             with LAUNCH_ASKS on that badge, naming the working
 //!             directory, in place of CONFIGURE_NAMESPACE.
 //!   * Pipe (per piped direction): allocate (memory, data_sig, space_sig)
 //!             via Pipe::create_for_child; ipc_call(process_handle,
@@ -203,6 +204,10 @@ pub struct Command {
     /// `fd.<number>` among its named caps. Set via `CommandExt::descriptor`;
     /// empty (the default) passes none.
     descriptors: Descriptors,
+    /// The job badge an app's entry or a command is resolved and launched
+    /// on, borrowed: the caller keeps it. Zero (the default) takes the
+    /// process's own `viewd.job`. Set via `CommandExt::job_badge`.
+    job: u64,
     /// Counted while `namespace_cap` or `cwd_dir_cap` holds a cap this
     /// `Command` owns, which a quiesce point refuses
     /// (docs/checkpoint-restore.md § Quiesce point); a spawn ends it once it
@@ -229,6 +234,7 @@ impl Command {
             sched_max: 0,
             bootstrap: BootstrapCaps::new(Vec::new()),
             descriptors: Descriptors::new(),
+            job: 0,
             overrides_held: None,
         }
     }
@@ -297,6 +303,13 @@ impl Command {
     /// call passed under `number` is deleted.
     pub fn set_descriptor(&mut self, number: u32, cap: u64) {
         self.descriptors.set(number, cap);
+    }
+
+    /// Resolve and launch an app's entry or a command on the job badge
+    /// `badge`, which stays the caller's, or on the process's own
+    /// `viewd.job` for `0`. Called by `CommandExt::job_badge`.
+    pub fn set_job_badge(&mut self, badge: u64) {
+        self.job = badge;
     }
 
     pub fn arg(&mut self, arg: &OsStr) {
@@ -523,14 +536,17 @@ impl Command {
     }
 
     /// The target of the program `program` for a spawner whose own app is
-    /// `own` ([`Target::of`]): a path as it is, and a bare name, one holding
-    /// no `/`, searched in the directories of `PATH` in order
-    /// (`argv_env::app::path_dirs`), the `Command`'s own `PATH` when it sets
-    /// one, else the spawner's. A directory that does not hold the name is
-    /// passed over; any other error ends the search.
+    /// `own` ([`Target::of`]), on the `Command`'s job badge when it names
+    /// one: a path as it is, and a bare name, one holding no `/`, searched in
+    /// the directories of `PATH` in order (`argv_env::app::path_dirs`), the
+    /// `Command`'s own `PATH` when it sets one, else the spawner's. A
+    /// directory that does not hold the name is passed over, and so is one
+    /// outside the apps and `/commands` when the `Command` names a job badge,
+    /// which launches no file; any other error ends the search.
     fn target(&self, program: &str, own: Option<&str>, ipc_ptr: *mut u64) -> io::Result<Target> {
+        let job = (self.job != 0).then_some(self.job);
         if program.contains('/') {
-            return Target::of(program, own, ipc_ptr);
+            return Target::of(program, own, job, ipc_ptr);
         }
         let key = OsStr::new("PATH");
         let search = match self.env.iter().find(|(k, _)| *k == key) {
@@ -541,7 +557,12 @@ impl Command {
         let search = search.and_then(|value| value.into_string().ok()).unwrap_or_default();
         for dir in argv_env::app::path_dirs(&search) {
             let candidate = crate::format!("{}/{program}", dir.trim_end_matches('/'));
-            match Target::of(&candidate, own, ipc_ptr) {
+            if job.is_some()
+                && argv_env::app::classify(&candidate, own) == argv_env::app::SpawnPath::File
+            {
+                continue;
+            }
+            match Target::of(&candidate, own, job, ipc_ptr) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 found => return found,
             }
@@ -2178,18 +2199,30 @@ impl Target {
     /// The target of the program at `path` for a spawner whose own app is
     /// `own`: a file walked from `root` as today for a path outside
     /// `/apps`, `/self/bundle` and `/commands`, and otherwise an app's,
-    /// resolved through the job badge the spawner's table holds as
-    /// `viewd.job`.
+    /// resolved through the job badge `job` the `Command` names, or else
+    /// the one the spawner's table holds as `viewd.job`. On a named badge a
+    /// program of the spawner's own app is launched as an entry
+    /// (`argv_env::app::on_job_badge`): a leader runs one as a job, and its
+    /// badge installs no same-app child.
     ///
     /// # Errors
     ///
-    /// `Unsupported` for a path of an app or `/commands` in a process that
-    /// holds no `viewd.job` (a session's leader, a service), or an own
-    /// program in one that holds no bundle; the walk's error for a file; the
-    /// view service's, mapped, for a resolve it refuses.
-    fn of(path: &str, own: Option<&str>, ipc_ptr: *mut u64) -> io::Result<Target> {
+    /// `InvalidInput` for a file's path on a named badge, which launches
+    /// only an app's entry or a command; `Unsupported` for a path of an app
+    /// or `/commands` in a process that holds no `viewd.job` and names no
+    /// badge (a session's leader, a service), or an own program in one that
+    /// holds no bundle; the walk's error for a file; the view service's,
+    /// mapped, for a resolve it refuses.
+    fn of(path: &str, own: Option<&str>, job: Option<u64>, ipc_ptr: *mut u64) -> io::Result<Target> {
         use argv_env::app::SpawnPath;
         let kind = argv_env::app::classify(path, own);
+        let kind = if job.is_some() { argv_env::app::on_job_badge(kind, own) } else { kind };
+        if kind == SpawnPath::File && job.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Command::spawn: a job badge launches an app's entry or a command, not a file",
+            ));
+        }
         if kind == SpawnPath::File {
             let root = crate::os::seraph::root_dir_cap();
             if root == 0 {
@@ -2207,7 +2240,7 @@ impl Target {
                 interpreter: 0,
             });
         }
-        let job = crate::os::seraph::bootstrap_cap(viewd_labels::JOB_NAME).ok_or_else(|| {
+        let job = job.or_else(|| crate::os::seraph::bootstrap_cap(viewd_labels::JOB_NAME)).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Command::spawn: an app or a command is spawned through a viewd.job this process does not hold",

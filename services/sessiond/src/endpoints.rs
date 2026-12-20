@@ -34,9 +34,11 @@
 //! (`crate::resolve`) hands out a copy of the entry's resolved parent, made
 //! from the current original with an identity drawn for it by the first
 //! resolve after each renewal: the renewal's revoke ends the parent, the next
-//! derive from it fails, and the resolve makes another. A derive from an
-//! original a renewal has deleted fails on the handle's generation, and the
-//! resolve reads the current one again.
+//! derive from it fails, and the resolve makes another. Every derive from an
+//! original reads it again afterwards and derives anew when a renewal
+//! replaced it meanwhile (`derived`), so no capability survives on an
+//! endpoint a renewal revoked; a renewal runs under the lock that makes the
+//! server's restart due, so its next session opens on the new originals.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -172,13 +174,7 @@ impl Endpoints
         {
             for (declared, parent) in own.declared.iter().zip(held.served.iter_mut())
             {
-                let original = declared.original.load(Ordering::SeqCst);
-                if original == 0
-                {
-                    continue;
-                }
-                let made = syscall::cap_derive(original, syscall::RIGHTS_EP_RECEIVE);
-                *parent = kept(own, made.ok());
+                *parent = derived(own, declared, syscall::RIGHTS_EP_RECEIVE, None).unwrap_or(0);
             }
         }
         for (index, (used, parent)) in record.uses.iter().zip(held.used.iter_mut()).enumerate()
@@ -200,18 +196,19 @@ impl Endpoints
                 }
                 continue;
             }
-            let original = server
+            let Some(declared) = server
                 .declared
                 .get(used.endpoint)
-                .map_or(0, |d| d.original.load(Ordering::SeqCst));
-            if original == 0 || server.closed.load(Ordering::SeqCst)
+                .filter(|d| d.original.load(Ordering::SeqCst) != 0)
+                .filter(|_| !server.closed.load(Ordering::SeqCst))
+            else
             {
                 std::os::seraph::log!(
                     warn: "session {slot}: {} not served, its server is closed",
                     used.name
                 );
                 continue;
-            }
+            };
             let badge = self
                 .identities
                 .draw()
@@ -222,9 +219,13 @@ impl Endpoints
                 std::os::seraph::log!(error: "session {slot}: no identity left for {}", used.name);
                 continue;
             };
-            let made =
-                syscall::cap_derive_badge(original, syscall::RIGHTS_EP_SEND_GRANT, badge.raw());
-            *parent = kept(server, made.ok());
+            *parent = derived(
+                server,
+                declared,
+                syscall::RIGHTS_EP_SEND_GRANT,
+                Some(badge.raw()),
+            )
+            .unwrap_or(0);
             if *parent == 0
             {
                 std::os::seraph::log!(warn: "session {slot}: its SEND on {} was not made", used.name);
@@ -260,8 +261,7 @@ impl Endpoints
     /// A new resolved parent for the `uses` entry `used`, whose server's
     /// profile renews its endpoints: a `SEND|GRANT` on the endpoint's current
     /// original, badged with the client kind, the entry's rights and an
-    /// identity drawn for it. A derive from an original a renewal deleted
-    /// meanwhile reads the current one again, once.
+    /// identity drawn for it ([`derived`]).
     ///
     /// # Errors
     /// `ENDPOINT_CLOSED` when the server's profile is closed or the endpoint
@@ -281,25 +281,12 @@ impl Endpoints
             .draw()
             .and_then(|identity| Badge::new(Kind::CLIENT, used.rights, identity))
             .ok_or(ipc::sessiond_labels::CREATE_FAILED)?;
-        for _ in 0..2
-        {
-            let original = declared.original.load(Ordering::SeqCst);
-            if original == 0 || server.closed.load(Ordering::SeqCst)
-            {
-                return Err(ipc::sessiond_labels::ENDPOINT_CLOSED);
-            }
-            let made =
-                syscall::cap_derive_badge(original, syscall::RIGHTS_EP_SEND_GRANT, badge.raw());
-            if let Ok(parent) = made
-            {
-                return match kept(server, Some(parent))
-                {
-                    0 => Err(ipc::sessiond_labels::ENDPOINT_CLOSED),
-                    parent => Ok(parent),
-                };
-            }
-        }
-        Err(ipc::sessiond_labels::CREATE_FAILED)
+        derived(
+            server,
+            declared,
+            syscall::RIGHTS_EP_SEND_GRANT,
+            Some(badge.raw()),
+        )
     }
 
     /// The name of the held capability `side` of a session of the profile
@@ -428,6 +415,62 @@ pub fn draw_key() -> Option<[u8; KEY_LEN]>
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     Some(key)
+}
+
+/// How many times [`derived`] derives again from an original a renewal
+/// replaced across its derive before it gives up: a renewal runs once for
+/// each end of the server's session, so two in a row are already rare.
+const DERIVE_TRIES: usize = 4;
+
+/// A capability with `rights`, and `badge` when given, derived from
+/// `declared`'s current original, of the profile `owner`. The original is
+/// read again after the derive: when a renewal or the close replaced it
+/// meanwhile, the derived capability may hang off an endpoint the renewal
+/// has revoked, or escape the revoke by the delete that follows it, so it is
+/// released and the derive made again from the current original. Read
+/// unchanged after the derive, the original was replaced, if at all, after
+/// it, and the revoke that follows the replacement ends the capability.
+///
+/// # Errors
+/// `ENDPOINT_CLOSED` when the profile is closed or the endpoint not made,
+/// `CREATE_FAILED` when the derive fails, or the original keeps changing.
+fn derived(
+    owner: &Profile,
+    declared: &Declared,
+    rights: u64,
+    badge: Option<u64>,
+) -> Result<u64, u64>
+{
+    for _ in 0..DERIVE_TRIES
+    {
+        let original = declared.original.load(Ordering::SeqCst);
+        if original == 0 || owner.closed.load(Ordering::SeqCst)
+        {
+            return Err(ipc::sessiond_labels::ENDPOINT_CLOSED);
+        }
+        let made = match badge
+        {
+            Some(badge) => syscall::cap_derive_badge(original, rights, badge),
+            None => syscall::cap_derive(original, rights),
+        };
+        let current = declared.original.load(Ordering::SeqCst);
+        match made
+        {
+            Ok(cap) if current == original =>
+            {
+                return match kept(owner, Some(cap))
+                {
+                    0 => Err(ipc::sessiond_labels::ENDPOINT_CLOSED),
+                    cap => Ok(cap),
+                };
+            }
+            Ok(cap) => release(cap),
+            Err(_) if current == original => return Err(ipc::sessiond_labels::CREATE_FAILED),
+            Err(_) =>
+            {}
+        }
+    }
+    Err(ipc::sessiond_labels::CREATE_FAILED)
 }
 
 /// `made`, a parent derived from an original of `profile`, kept when

@@ -664,7 +664,8 @@ impl Sessiond
     /// Charge the end of a session of the profile `profile` to its
     /// restarts, logged when a restart is now due, and renew its endpoints
     /// when it restarts and its `endpoint_restart` is `revoke`
-    /// (`endpoints::Endpoints::renew`). An end of a session of a profile that
+    /// (`endpoints::Endpoints::renew`), under the lock that makes the restart
+    /// due or holds its start, so no session of it opens before the renewal. An end of a session of a profile that
     /// uses owner storage, hung up for the loss of `/data/owners`
     /// (`HangUp::OwnersLost`) or ended while no mount is there, is charged to no
     /// restart: its start is held for the mount's return
@@ -692,17 +693,24 @@ impl Sessiond
                 let mut tables = self.tables();
                 let held = !tables.is_closing()
                     && (hung_up == HangUp::OwnersLost || !tables.owners_present());
+                let renewed = held && self.endpoints.renew(profile, record);
                 if held
                 {
                     tables.hold_start(profile);
                 }
                 let left = held.then(|| tables.restarts.get(profile).map_or(0, |r| r.left));
                 drop(tables);
-                left
+                left.map(|left| (left, renewed))
             };
-            if let Some(left) = held
+            if let Some((left, renewed)) = held
             {
-                self.renew_endpoints(profile, record);
+                if renewed
+                {
+                    std::os::seraph::log!(
+                        "profile {}'s endpoints renewed: its clients resolve them again",
+                        record.name
+                    );
+                }
                 std::os::seraph::log!(
                     "profile {} restarts once /data/owners is mounted again, uncharged ({left} restarts left)",
                     record.name
@@ -711,11 +719,15 @@ impl Sessiond
             }
         }
         let now = crate::deadline::now_ms(self.epoch);
-        let (left, spent) = {
+        let (left, spent, renewed) = {
             let mut tables = self.tables();
             let charged = tables.charge_restart(profile, now, restart.backoff_ms);
+            // The renewal runs under the lock that made the restart due, so the
+            // boot thread, which takes a due restart under it, opens the next
+            // session on the new originals, never on ones the renewal revokes.
+            let renewed = charged && self.endpoints.renew(profile, record);
             let left = charged.then(|| tables.restarts.get(profile).map_or(0, |r| r.left));
-            (left, !charged && tables.restarts_spent(profile))
+            (left, !charged && tables.restarts_spent(profile), renewed)
         };
         if spent
         {
@@ -723,25 +735,17 @@ impl Sessiond
         }
         if let Some(left) = left
         {
-            self.renew_endpoints(profile, record);
+            if renewed
+            {
+                std::os::seraph::log!(
+                    "profile {}'s endpoints renewed: its clients resolve them again",
+                    record.name
+                );
+            }
             std::os::seraph::log!(
                 "profile {} restarts in {} ms ({left} restarts left)",
                 record.name,
                 restart.backoff_ms
-            );
-        }
-    }
-
-    /// Renew the endpoints of the profile `profile`, whose record is
-    /// `record`, as its restart's `endpoint_restart = revoke` asks, logged
-    /// when it declares any.
-    fn renew_endpoints(&self, profile: usize, record: &crate::profiles::Record)
-    {
-        if self.endpoints.renew(profile, record)
-        {
-            std::os::seraph::log!(
-                "profile {}'s endpoints renewed: its clients resolve them again",
-                record.name
             );
         }
     }

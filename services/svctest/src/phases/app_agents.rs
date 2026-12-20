@@ -15,7 +15,9 @@
 //! lists, walked from svctest's own namespace. procmgr records the child as
 //! an agent of the host's app. The view service refuses the host's launch
 //! of it (`LAUNCH_VIEW`, `NOT_ADMITTED`), since the record names the host's
-//! entry, and installs the host's own launch view on it (`INHERIT_VIEW`);
+//! entry, and the identity app's host's install of its view on it
+//! (`INHERIT_VIEW`, `NOT_INHERITABLE`), a view of another app, and installs
+//! the host's own launch view on it;
 //! the agent checks its own identity and the path its `ProcessInfo` names
 //! (services/fixtures/program-modes/README.md § app). The same create is
 //! refused from a creator the rule does not admit: svctest, which has no
@@ -68,7 +70,8 @@ const AGENT_ARGS: [&str; 6] = [
 
 /// The agents of the phase: through `leader`, a host of the agents app
 /// creates an agent, which svctest reads the identity of, has the view
-/// service refuse to launch and install the host's view on, and runs; the
+/// service refuse to launch and to install `identity_host`'s view on,
+/// install the host's view on, and runs; the
 /// create is refused from svctest, from `identity_host`, from `leader`
 /// itself, and on a launcher handle, and a size past procmgr's bound is
 /// refused. `set` is the fixtures set.
@@ -107,6 +110,12 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
         launched,
         ipc::viewd_errors::NOT_ADMITTED,
         "{PHASE}: the view service answered the launch of the agent {launched:#x}"
+    );
+    let foreign = identity_host.inherit(handle, "the agent", PHASE);
+    assert_eq!(
+        foreign,
+        ipc::viewd_errors::NOT_INHERITABLE,
+        "{PHASE}: the identity app's host installed its view on the agents app's agent, code {foreign:#x}"
     );
     let inherited = host.inherit(handle, "the agent", PHASE);
     assert_eq!(

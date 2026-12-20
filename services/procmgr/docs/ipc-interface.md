@@ -3335,15 +3335,15 @@ creator, and the child starts only once a view installer has committed its view 
 
 svctest's `procmgr_app_create` phase has a process of a fixture entry carrying `runs-unsealed`, run
 in a job of a session whose profile sets `unsealed = yes`, create an agent from a file, reads the
-agent's identity on its launcher (the creator's app, flagged `IDENTITY_AGENT`), has the view
-service refuse the process's launch of it `NOT_ADMITTED` and answer its `INHERIT_VIEW` `SUCCESS`,
-starts it, and has the agent read the path its `ProcessInfo` names; it is refused the create from
-an entry without the attribute, from the session's leader, whose entry carries it, from the same
-entry in a session whose profile leaves its tree unmarked, from svctest, which has no identity, on
-a launcher handle, and for a size of no bytes or past the bound
-([services/svctest/README.md](../../svctest/README.md)). procmgr's table tests show the rule's
-other cases: an unmarked tree, a program of an app, and an agent creating an agent
-(`process_table`).
+agent's identity on its launcher (the creator's app, flagged `IDENTITY_AGENT`), has the view service
+refuse the process's launch of it `NOT_ADMITTED` and a process of another app's `INHERIT_VIEW` of it
+`NOT_INHERITABLE`, and answer the creator's `INHERIT_VIEW` `SUCCESS`, starts it, and has the agent
+read the path its `ProcessInfo` names; it is refused the create from an entry without the attribute,
+from the session's leader, whose entry carries it, from the same entry in a session whose profile
+leaves its tree unmarked, from svctest, which has no identity, on a launcher handle, and for a size
+of no bytes or past the bound ([services/svctest/README.md](../../svctest/README.md)). procmgr's
+table tests show the rule's other cases: an unmarked tree, a program of an app, and an agent
+creating an agent (`process_table`).
 
 ### Label 32: `MAKE_PRIVATE`
 

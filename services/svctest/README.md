@@ -1103,140 +1103,135 @@ Phases spawn these fixtures from `/system/tests/fixtures/programs/`
 ([services/fixtures/README.md](../fixtures/README.md)): `spawn-target` (procmgr, pipes and the other
 spawning phases: whatever its arguments it prints `spawn-target ran` and exits 0), the release
 fixtures `release-absent`, `release-malformed`, `release-newer` and `release-older` (copies of
-`spawn-target` whose release note the build breaks, `svctest_fixtures::RELEASE_FIXTURES`, which
-the `procmgr_release_refusals` phase creates from a file and from a grant and procmgr must refuse
-with `RELEASE_NOT_SERVED`), `stdiotest`
-(pipes, procmgr), `program-modes`
-([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md)), one image run
-in a mode per phase: `narrow` (procmgr: it tries to start `/system/tests/fixtures/service-modes` and
-exits 0 only when refused `PermissionDenied`), `pipefault` (pipes), `stackoverflow` and
-`relrofault` (process faults and console whole lines), `capexhaust` (recv guard and console whole
-lines), `demandpaged` and `faultstorm` (pager), `threadchurn`,
-`threadstack`, `deadline` and `pipestress` (their own phases), `fsbench` (FS IPC), and `crashme`
-(`oom-hold <pages>`, run by its job path `/apps/test.seraph.crashme/bin/crashme` through a session's
-leader by the `sessiond_operator` and
+`spawn-target` whose release note the build breaks, `svctest_fixtures::RELEASE_FIXTURES`, which the
+`procmgr_release_refusals` phase creates from a file and from a grant and procmgr must refuse with
+`RELEASE_NOT_SERVED`), `stdiotest` (pipes, procmgr), `program-modes`
+([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md)), one image run in
+a mode per phase: `narrow` (procmgr: it tries to start `/system/tests/fixtures/service-modes` and
+exits 0 only when refused `PermissionDenied`), `pipefault` (pipes), `stackoverflow` and `relrofault`
+(process faults and console whole lines), `capexhaust` (recv guard and console whole lines),
+`demandpaged` and `faultstorm` (pager), `threadchurn`, `threadstack`, `deadline` and `pipestress`
+(their own phases), `fsbench` (FS IPC), and `crashme` (`oom-hold <pages>`, run by its job path
+`/apps/test.seraph.crashme/bin/crashme` through a session's leader by the `sessiond_operator` and
 `oom_policy` phases: it touches that many heap pages, prints `holding <pages>` and waits to be
 destroyed; `declare`, run so by the `sessiond_operator` phase: it sends `DECLARE_NO_DEBUG` and
 `DECLARE_NO_CORE` and prints procmgr's two answers; and the crash endpoint: svctest, its recipe
-granting `debug_authority`, registers as the
-crash service and takes a `crashme` child's forwarded page fault, and the faults of two `registry-*`
-children, whose attach lists their live registered threads and none that exited or was joined, and
-whose spawned thread's crash badge names it; on the first of those it acts as a debugger, finding
-the child with `LIST_PROCESSES` and having procmgr restore a registered thread it rebound, by
-`DETACH_PROCESS` and then by an attach's watch thread exiting; acts as the debugger of a
-`debugger-tag` child, whose thread registering with a gone debugger's binding is bound back to the
-crash endpoint and whose declaration, with svctest attached and watched, unbinds svctest's bindings
-and leaves no watch to bind it back; has procmgr unbind a debugger's binding from a thread of its
-own whose registration it refuses, svctest having declared itself undebuggable; then gives the
-endpoint back and sees a second child declined by procmgr; and, for the `oom_policy` phase, an
-`oom-touch` child whose write crashd holds while memory is critical). The devmgr on-demand-bind
-phase registers a `WATCH_CLASS` watch on `caps[10]`, then sends `BIND_DRIVERS` on `caps[3]` over
-`/system/tests/drivers/`, which no drivers-directory pass at boot reads, so devmgr binds the
-[`test-fault`](../drivers/test-fault/README.md) driver to the QEMU `pci-testdev` functions that
-`--test-devices` attaches, one instance each. The phase asks `caps[10]` for the fixtures: the two
-serving instances hold instance ordinals 0 and 1, and ordinal 2 answers `NO_DEVICE`;
-`QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the `pci-testdev` functions `0000:00:15.0` and
-`0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and logd's history (`caps[6]`) holds devmgr's
-line for the death of the instance devmgr binds between them, which exits before its next bootstrap
-request, so devmgr abandoned that bind and went on binding; `FAULT_EXIT` on ordinal 0 makes the next
-`QUERY_DEVICE` and the next `QUERY_DEVICE_LOCATION` on it answer `WITHDRAWN`; `FAULT_WORKER` on
-ordinal 1, whose worker thread then faults, returns a call queued on it and makes the next query on
-it answer `WITHDRAWN`; the free pool then returns to its size before the bind, so the instance that
-never reports ready and the instance that fails its bootstrap's terminal round were destroyed; and a
-second `BIND_DRIVERS` over the directory binds nothing. The watch, registered at ordinal count 0, is
-signalled when the bind serves the fixtures and again at each withdrawal. With that watch held, the
-phase fills the class to `MAX_CLASS_WATCHERS` (8): the next registration is refused `WATCHERS_FULL`,
-and once it deletes one watch a new registration is admitted. The DMA confinement phase waits on a
-`WATCH_CLASS` watch on `caps[9]` (bounded by `DEVICE_WAIT_MS`) until devmgr serves the
-[`test-dma`](../drivers/test-dma/README.md) fixture, which devmgr binds to QEMU's `edu` device
-(attached by `--test-devices` on both architectures) by its declaration at `SET_DRIVERS_DIR`, and
-asserts it is served; it then asks the driver to probe: a copy through a mapped page must arrive,
-and where an IOMMU confines the device a copy to the page's device address after its unmap must not
-reach the page, and devmgr must have taken an IOMMU fault for the device at that address. The
-probe's reply carries, from devmgr's `DMA_FAULTS`, the confinement flag, the count of faults devmgr
-took for the device, and the latest faulting address, which must be the page of the unmapped
-address. Without an IOMMU it checks the mapped copies only and requires no fault. The MSI delivery
-phase queries the same fixture the same way and asks it to have the `edu` device raise its interrupt
-(`INTERRUPT_PROBE`): the fixture must hold the device's MSI vector, which devmgr gives a declaration
-that asks for MSI and DMA, not its wired line, and the message must reach the fixture's notification
-within `INTERRUPT_WAIT_MS`, with or without an IOMMU. The MSI forge phase (`devmgr_msi_forge`) asks
-the fixture for `MSI_FORGE`: where an IOMMU confines the device and the fixture holds an MSI vector,
-the device's DMA engine writes the fixture's own message (read with `SYS_CAP_INFO`) to its own
-address, which must reach the fixture's notification, then to a forged address, which must not. On
-riscv64 the forged address is the interrupt file page beside the target's, which the device's domain
-does not map, and devmgr must count an IOMMU fault for the device at that page. On x86_64 the own
-message is remappable and the forged address is a remappable message naming handle `0xFFFF`, which
-no remapping table entry holds; QEMU records no requester id for a fault the DMA engine's write
-raises, so devmgr cannot attribute it and the check is non-delivery, not an attributed fault. An
-unconfined device makes no forged write. The MSI churn phase asks the fixture for `INTERRUPT_CHURN`:
-while a thread of the fixture has the device raise its MSI in a loop, the fixture deletes the
-`Interrupt` cap bound to it, and then the bound notification's last cap and the binding's cap; after
-each case a spare copy it binds to a new notification must receive the device's interrupt, the
-fixture must hold MSI, and the loop must have raised. The IOMMU driver restart phase
-(`devmgr_iommu_restart`) has the fixture start a DMA stream (`DMA_STREAM_START`): a page of its
-memory stays mapped for the device while a thread of the fixture copies through it in a loop. Where
-an IOMMU confines the device, the phase waits for at least eight rounds, kills the IOMMU driver
-through the debug authority, and waits for a new instance of it and for the line devmgr logs when it
-restarted the driver, read from logd's history, which must report at least one mapping installed
-again and one hold released. The stream must then make further rounds with none failed, at the same
-device address, and with the device's fault count unchanged; the fixture's DMA probe and interrupt
-probe must pass as in the phases above, and a read of the bootstrap bundle's header from the root
-filesystem must succeed. Without an IOMMU confining the device the phase is skipped. The MSI release
-phase sends `FIXTURE_EXIT`, after which the fixture leaves its interrupt raised and exits; the phase
-polls `caps[9]` until devmgr answers `WITHDRAWN` and asserts
-`system_ram == kernel_reserved + pool_total`. devmgr releases the device, which frees the
-message-signaled target it minted for it, on its control thread right after the class answers
+granting `debug_authority`, registers as the crash service and takes a `crashme` child's forwarded
+page fault, and the faults of two `registry-*` children, whose attach lists their live registered
+threads and none that exited or was joined, and whose spawned thread's crash badge names it; on the
+first of those it acts as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
+restore a registered thread it rebound, by `DETACH_PROCESS` and then by an attach's watch thread
+exiting; acts as the debugger of a `debugger-tag` child, whose thread registering with a gone
+debugger's binding is bound back to the crash endpoint and whose declaration, with svctest attached
+and watched, unbinds svctest's bindings and leaves no watch to bind it back; has procmgr unbind a
+debugger's binding from a thread of its own whose registration it refuses, svctest having declared
+itself undebuggable; then gives the endpoint back and sees a second child declined by procmgr; and,
+for the `oom_policy` phase, an `oom-touch` child whose write crashd holds while memory is critical).
+The devmgr on-demand-bind phase registers a `WATCH_CLASS` watch on `caps[10]`, then sends
+`BIND_DRIVERS` on `caps[3]` over `/system/tests/drivers/`, which no drivers-directory pass at boot
+reads, so devmgr binds the [`test-fault`](../drivers/test-fault/README.md) driver to the QEMU
+`pci-testdev` functions that `--test-devices` attaches, one instance each. The phase asks `caps[10]`
+for the fixtures: the two serving instances hold instance ordinals 0 and 1, and ordinal 2 answers
+`NO_DEVICE`; `QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the `pci-testdev` functions
+`0000:00:15.0` and `0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and logd's history
+(`caps[6]`) holds devmgr's line for the death of the instance devmgr binds between them, which exits
+before its next bootstrap request, so devmgr abandoned that bind and went on binding; `FAULT_EXIT`
+on ordinal 0 makes the next `QUERY_DEVICE` and the next `QUERY_DEVICE_LOCATION` on it answer
+`WITHDRAWN`; `FAULT_WORKER` on ordinal 1, whose worker thread then faults, returns a call queued on
+it and makes the next query on it answer `WITHDRAWN`; the free pool then returns to its size before
+the bind, so the instance that never reports ready and the instance that fails its bootstrap's
+terminal round were destroyed; and a second `BIND_DRIVERS` over the directory binds nothing. The
+watch, registered at ordinal count 0, is signalled when the bind serves the fixtures and again at
+each withdrawal. With that watch held, the phase fills the class to `MAX_CLASS_WATCHERS` (8): the
+next registration is refused `WATCHERS_FULL`, and once it deletes one watch a new registration is
+admitted. The DMA confinement phase waits on a `WATCH_CLASS` watch on `caps[9]` (bounded by
+`DEVICE_WAIT_MS`) until devmgr serves the [`test-dma`](../drivers/test-dma/README.md) fixture, which
+devmgr binds to QEMU's `edu` device (attached by `--test-devices` on both architectures) by its
+declaration at `SET_DRIVERS_DIR`, and asserts it is served; it then asks the driver to probe: a copy
+through a mapped page must arrive, and where an IOMMU confines the device a copy to the page's
+device address after its unmap must not reach the page, and devmgr must have taken an IOMMU fault
+for the device at that address. The probe's reply carries, from devmgr's `DMA_FAULTS`, the
+confinement flag, the count of faults devmgr took for the device, and the latest faulting address,
+which must be the page of the unmapped address. Without an IOMMU it checks the mapped copies only
+and requires no fault. The MSI delivery phase queries the same fixture the same way and asks it to
+have the `edu` device raise its interrupt (`INTERRUPT_PROBE`): the fixture must hold the device's
+MSI vector, which devmgr gives a declaration that asks for MSI and DMA, not its wired line, and the
+message must reach the fixture's notification within `INTERRUPT_WAIT_MS`, with or without an IOMMU.
+The MSI forge phase (`devmgr_msi_forge`) asks the fixture for `MSI_FORGE`: where an IOMMU confines
+the device and the fixture holds an MSI vector, the device's DMA engine writes the fixture's own
+message (read with `SYS_CAP_INFO`) to its own address, which must reach the fixture's notification,
+then to a forged address, which must not. On riscv64 the forged address is the interrupt file page
+beside the target's, which the device's domain does not map, and devmgr must count an IOMMU fault
+for the device at that page. On x86_64 the own message is remappable and the forged address is a
+remappable message naming handle `0xFFFF`, which no remapping table entry holds; QEMU records no
+requester id for a fault the DMA engine's write raises, so devmgr cannot attribute it and the check
+is non-delivery, not an attributed fault. An unconfined device makes no forged write. The MSI churn
+phase asks the fixture for `INTERRUPT_CHURN`: while a thread of the fixture has the device raise its
+MSI in a loop, the fixture deletes the `Interrupt` cap bound to it, and then the bound
+notification's last cap and the binding's cap; after each case a spare copy it binds to a new
+notification must receive the device's interrupt, the fixture must hold MSI, and the loop must have
+raised. The IOMMU driver restart phase (`devmgr_iommu_restart`) has the fixture start a DMA stream
+(`DMA_STREAM_START`): a page of its memory stays mapped for the device while a thread of the fixture
+copies through it in a loop. Where an IOMMU confines the device, the phase waits for at least eight
+rounds, kills the IOMMU driver through the debug authority, and waits for a new instance of it and
+for the line devmgr logs when it restarted the driver, read from logd's history, which must report
+at least one mapping installed again and one hold released. The stream must then make further rounds
+with none failed, at the same device address, and with the device's fault count unchanged; the
+fixture's DMA probe and interrupt probe must pass as in the phases above, and a read of the
+bootstrap bundle's header from the root filesystem must succeed. Without an IOMMU confining the
+device the phase is skipped. The MSI release phase sends `FIXTURE_EXIT`, after which the fixture
+leaves its interrupt raised and exits; the phase polls `caps[9]` until devmgr answers `WITHDRAWN`
+and asserts `system_ram == kernel_reserved + pool_total`. devmgr releases the device, which frees
+the message-signaled target it minted for it, on its control thread right after the class answers
 `WITHDRAWN`, and no request svctest makes observes the release end, so the `ram_accounted_identity`
 phase that ends the run asserts the identity again after it. The release phase runs last of the
 phases that use the fixture, since no fixture serves the class again in that boot. The
 `fs_block_faults` phase spawns a fatfs of its own from `/system/services/fs/fatfs` through procmgr,
 delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume, and tears it down
 with `DESTROY_PROCESS`. Its first case checks from the block server's log of writes that a 4 KiB
-`FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that
-a run write the server drops fails the write and leaves the run's cached sectors as they were. A
-later case mounts a second driver on a volume the first one wrote and fails the read of a
-directory's sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`, `FS_RENAME`
-and an `FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end of the
-listing, or a new entry. Its
-last cases end their driver themselves, each observed through an event queue bound to the driver's
-main thread: the block server revokes every capability derived from its endpoint, two more drivers,
-each on a volume of its own, take `FS_UNMOUNT`, and a fourth loses its service endpoint as vfsd ends
-a driver it cannot use and must exit at its next receive; a fifth's mount, on a device that refuses
-its region registrations at its region bound (`REGION_LIMIT`), fails with `LIMIT`. A sixth,
-spawned with a node handle to its budget node (`CREATE_NODE_HANDLE`), as every driver of the phase
-is, has its max set below its usage, so memmgr refuses the driver's own memory: its first
-`FS_SESSION`, whose session index cannot have its first page, must be refused `TOO_MANY_OPEN` (a
-bound of the driver, however the index would be funded) with the driver still serving, and the
-same request must succeed once the max is lifted. A last case, on a partition whose length is no
-multiple of a cache page's sectors, reads a file on the volume's last clusters through
+`FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that a run
+write the server drops fails the write and leaves the run's cached sectors as they were. A later
+case mounts a second driver on a volume the first one wrote and fails the read of a directory's
+sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`, `FS_RENAME` and an
+`FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end of the listing, or
+a new entry. Its last cases end their driver themselves, each observed through an event queue bound
+to the driver's main thread: the block server revokes every capability derived from its endpoint,
+two more drivers, each on a volume of its own, take `FS_UNMOUNT`, and a fourth loses its service
+endpoint as vfsd ends a driver it cannot use and must exit at its next receive; a fifth's mount, on
+a device that refuses its region registrations at its region bound (`REGION_LIMIT`), fails with
+`LIMIT`. A sixth, spawned with a node handle to its budget node (`CREATE_NODE_HANDLE`), as every
+driver of the phase is, has its max set below its usage, so memmgr refuses the driver's own memory:
+its first `FS_SESSION`, whose session index cannot have its first page, must be refused
+`TOO_MANY_OPEN` (a bound of the driver, however the index would be funded) with the driver still
+serving, and the same request must succeed once the max is lifted. A last case, on a partition whose
+length is no multiple of a cache page's sectors, reads a file on the volume's last clusters through
 `FS_READ_MEMORY` and inline and writes its last sector: from the block server's log of reads, each
 fill of the page holding those sectors reads up to the partition's end, past which the server
-refuses a request. The `fs_pressure_release` phase before it
-starts a fatfs the same way, reads a file twice, drives memmgr's level to `Low` and back as
-`memmgr_pressure` does, and checks from the block server's log of reads that the driver gave back
-every idle cache page but the one svctest still maps and the few it keeps, with its children's
-charge falling to match and memmgr's pool total unchanged. The `fs_run_fill` phase after it starts
-fatfs the same way four times on one volume: from the block server's log of reads, a sequential
-`FS_READ_MEMORY` scan of a file fills runs of more than a page and at most `fat_parse::RUN_PAGES`
-pages, and a read off the sequence fills one page; a scan whose first run read the device fails is
-served by its page's own fill (a run of one page through the run buffer's region), and later misses
-of the scan fill runs again; then an open whose chain cursor stands deep in the file reads the
-file's new bytes after a truncate and rewrite give the file the same first cluster and different
-later links. The FS, namespace, and procmgr phases read `/system/tests/data/test.txt` on the
-root volume; the FS phases also read the build-synthesised `/data/owners/svctest/large.bin`, which
-the `fs_eviction_routes_release_to_its_open` phase also holds open, and write their scratch files
-under `/data/owners/svctest/`; `fsbench`, spawned by the `fs_crossover_bench` phase, reads the
-build-synthesised `/system/tests/data/bench.bin` and creates, rewrites and removes the scratch file
-`/data/owners/svctest/fsbench-write.bin`. svctest's cwd is `/data/owners`. The vfsd unmount
-phases hold `/data/owners/svctest/large.bin` open twice across an unforced and a forced unmount of
-`/data/owners`, and a `stale-map-child` maps a cache page of it. While the data partition is
-unmounted, `/data/owners` is vfsd's empty synthetic directory: `/data/owners/svctest` is not
-found, though the root volume of the services image carries a decoy copy of it, no spelling of the
-file's path that the root volume's FAT driver would match (another case, a trailing dot) resolves,
-and `/data` lists `machine` beside `owners`. A `MOUNT` of the free data partition at `/data`,
-`/data/machine` and `/data/machine/log` is refused `TABLE_FULL`. The phases then mount the data
-partition over `/system/config/svcmgr/tests`, the root filesystem's directory of svctest's own
-recipe, read `svctest/large.bin` there, and after unmounting it read
+refuses a request. The `fs_pressure_release` phase before it starts a fatfs the same way, reads a
+file twice, drives memmgr's level to `Low` and back as `memmgr_pressure` does, and checks from the
+block server's log of reads that the driver gave back every idle cache page but the one svctest
+still maps and the few it keeps, with its children's charge falling to match and memmgr's pool total
+unchanged. The `fs_run_fill` phase after it starts fatfs the same way four times on one volume: from
+the block server's log of reads, a sequential `FS_READ_MEMORY` scan of a file fills runs of more
+than a page and at most `fat_parse::RUN_PAGES` pages, and a read off the sequence fills one page; a
+scan whose first run read the device fails is served by its page's own fill (a run of one page
+through the run buffer's region), and later misses of the scan fill runs again; then an open whose
+chain cursor stands deep in the file reads the file's new bytes after a truncate and rewrite give
+the file the same first cluster and different later links. The FS, namespace, and procmgr phases
+read `/system/tests/data/test.txt` on the root volume; the FS phases also read the build-synthesised
+`/data/owners/svctest/large.bin`, which the `fs_eviction_routes_release_to_its_open` phase also
+holds open, and write their scratch files under `/data/owners/svctest/`; `fsbench`, spawned by the
+`fs_crossover_bench` phase, reads the build-synthesised `/system/tests/data/bench.bin` and creates,
+rewrites and removes the scratch file `/data/owners/svctest/fsbench-write.bin`. svctest's cwd is
+`/data/owners`. The vfsd unmount phases hold `/data/owners/svctest/large.bin` open twice across an
+unforced and a forced unmount of `/data/owners`, and a `stale-map-child` maps a cache page of it.
+While the data partition is unmounted, `/data/owners` is vfsd's empty synthetic directory:
+`/data/owners/svctest` is not found, though the root volume of the services image carries a decoy
+copy of it, no spelling of the file's path that the root volume's FAT driver would match (another
+case, a trailing dot) resolves, and `/data` lists `machine` beside `owners`. A `MOUNT` of the free
+data partition at `/data`, `/data/machine` and `/data/machine/log` is refused `TABLE_FULL`. The
+phases then mount the data partition over `/system/config/svcmgr/tests`, the root filesystem's
+directory of svctest's own recipe, read `svctest/large.bin` there, and after unmounting it read
 `/system/config/svcmgr/tests/svctest.svc` through the fall-through again. The `vfsd_driver_death`
 phase holds `/data/owners/svctest/large.bin` open and kills the data mount's fs driver (found by its
 name `fatfs:/data/owners`) through a debug attach `RESTART_BURST` times; the first time a worker
@@ -1244,55 +1239,53 @@ thread ends the driver with exit code 43 and its main thread then exits with 44
 (`phases/thread_exits.rs`), and vfsd's line about the death must carry the reason of code 43, the
 process's, which procmgr's relay gives. Each time vfsd restarts the driver, a new
 `fatfs:/data/owners` is listed, the file reads again by its path and is never not found, and the
-open file is stale. A session of the `operator` profile, opened before the first kill, finds
-`files` through its view's root after the first restart, a directory on which `system` does not
-resolve, so its view service walked to the owner's storage again through the session's vfsd root.
-One more kill finds the restart budget spent: vfsd tears the mount down,
-`/data/owners` is its empty synthetic directory again, with `/data/owners/svctest` not found and no
-decoy spelling resolving, and a fresh `MOUNT` at `/data/owners` succeeds on the same disk. They
-mount `/data/owners` again and set svctest's cwd to it before they end. The
-`vfsd_namespace_stray_caps` phase after them mounts the data partition over
-`/system/config/svcmgr/tests` in place of `/data/owners`, sends requests carrying caps through
-vfsd's synthetic `/system/config`, and mounts `/data/owners` again and sets the cwd to it before
-it ends. The `vfsd_undelivered_lookup_caps` phase spawns a child whose `CSpace` cannot take a cap,
-which makes more fall-through lookups on the system root than vfsd's `CSpace` has free slots, each
-reply failing its transfer, and then requires vfsd to answer svctest's own fall-through lookup with
-a node cap. When a storage statement is staged (`mkdisk --split-data`, which names the data
-partition on the disk at the second disk's slot for `/data/owners`), the data role at any other
-path resolves on the boot disk, which carries none: the unmount phases make neither the refused
-mounts nor the mount over `/system/config/svcmgr/tests`, the `vfsd_namespace_stray_caps` phase is
-skipped, and the mounted-partition phase expects `NO_MOUNT` where it otherwise expects `TABLE_FULL`.
-The procmgr app phases, `procmgr_app_read` (`READ_APP_FILE`) and `procmgr_app_create`
-(`CREATE_FROM_APP` and `QUERY_IDENTITY`), take the apps of the fixtures test set from
-`/system/tests/apps` (`svctest_fixtures::apps`; [xtask/README.md](../../xtask/README.md) § Apps
-and sets), each named by its row in the set, whose program is `program-modes` in its `app` mode
+open file is stale. A session of the `operator` profile, opened before the first kill, finds `files`
+through its view's root after the first restart, a directory on which `system` does not resolve, so
+its view service walked to the owner's storage again through the session's vfsd root. One more kill
+finds the restart budget spent: vfsd tears the mount down, `/data/owners` is its empty synthetic
+directory again, with `/data/owners/svctest` not found and no decoy spelling resolving, and a fresh
+`MOUNT` at `/data/owners` succeeds on the same disk. They mount `/data/owners` again and set
+svctest's cwd to it before they end. The `vfsd_namespace_stray_caps` phase after them mounts the
+data partition over `/system/config/svcmgr/tests` in place of `/data/owners`, sends requests
+carrying caps through vfsd's synthetic `/system/config`, and mounts `/data/owners` again and sets
+the cwd to it before it ends. The `vfsd_undelivered_lookup_caps` phase spawns a child whose `CSpace`
+cannot take a cap, which makes more fall-through lookups on the system root than vfsd's `CSpace` has
+free slots, each reply failing its transfer, and then requires vfsd to answer svctest's own
+fall-through lookup with a node cap. When a storage statement is staged (`mkdisk --split-data`,
+which names the data partition on the disk at the second disk's slot for `/data/owners`), the data
+role at any other path resolves on the boot disk, which carries none: the unmount phases make
+neither the refused mounts nor the mount over `/system/config/svcmgr/tests`, the
+`vfsd_namespace_stray_caps` phase is skipped, and the mounted-partition phase expects `NO_MOUNT`
+where it otherwise expects `TABLE_FULL`. The procmgr app phases, `procmgr_app_read`
+(`READ_APP_FILE`) and `procmgr_app_create` (`CREATE_FROM_APP` and `QUERY_IDENTITY`), take the apps
+of the fixtures test set from `/system/tests/apps` (`svctest_fixtures::apps`;
+[xtask/README.md](../../xtask/README.md) § Apps and sets), each named by its row in the set, whose
+program is `program-modes` in its `app` mode
 ([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md) § app): the
 identity, interpreter, script, hidden, second, agents and prefixed apps, and the refusal fixtures
 (`svctest_fixtures::apps::APP_FIXTURES`). Each phase creates or reads every refusal fixture and
 checks procmgr's answer: `test.seraph.refuse.below-floor`, a seal below the system floor, loads and
-reports its identity; `test.seraph.refuse.changed`, `.missing` and `.length`, a changed, missing
-or longer file, and `test.seraph.refuse.sub-listing`, a sub-listing that differs from its
-reference, are refused `FILE_MISMATCH`; `test.seraph.refuse.wrong-seal-hash` `SEAL_MISMATCH`;
-`test.seraph.refuse.wrong-pin`, `.wrong-identifier` and `.line-role`, a seal under another root,
-of another identifier or with a line of another role, and `test.seraph.outside`,
+reports its identity; `test.seraph.refuse.changed`, `.missing` and `.length`, a changed, missing or
+longer file, and `test.seraph.refuse.sub-listing`, a sub-listing that differs from its reference,
+are refused `FILE_MISMATCH`; `test.seraph.refuse.wrong-seal-hash` `SEAL_MISMATCH`;
+`test.seraph.refuse.wrong-pin`, `.wrong-identifier` and `.line-role`, a seal under another root, of
+another identifier or with a line of another role, and `test.seraph.outside`,
 `test.seraph.prefixed.group` and `test.seraph.elsewhere.key`, an identifier, a group or a signing
 key's prefix outside the prefix of the intermediate that signed the seal, `SIGNATURE_REFUSED`; and
 `test.seraph.refuse.interp-unnamed` and `.interp-unmarked`, an interpreter triple the set does not
-name and one naming an entry its seal does not mark `interpreter`, are refused
-`INTERPRETER_REFUSED` at the create, which reads the interpreter, and read back by
-`READ_APP_FILE`, which does not. A build identity without the fixture chain's keys packs none of
-the apps that chain signs, and the phases log each one skipped by name. Each record
-`QUERY_IDENTITY` answers in `procmgr_app_create` carries the system scope and a nonempty label, the
-boot store holding the fixtures set's root.
-`procmgr_app_create` also checks procmgr's session creator (§ Session creator of
-[procmgr's IPC interface](../procmgr/docs/ipc-interface.md)): `CREATE_FROM_APP` with the
-session-creator flag, and `CREATE_FROM_FILE` and `CREATE_PROCESS` with it from svctest, a badged
-creator, are refused `INVALID_ARGUMENT`; a `CREATE_PROCESS` of the `spawn-target` program from a
-memory grant, sent through the relay of a `job-leader` session, is refused `SIGNATURE_REFUSED` and
-makes no child (`phases/job_leader.rs`); the leader of a `job-leader` session, the hidden
-app's hidden entry, which procmgr refuses from svctest and sessiond starts on its session creator,
-reports that identity.
-A process an app's entry made starts only once its view is committed (§ Label 50 of procmgr's IPC
+name and one naming an entry its seal does not mark `interpreter`, are refused `INTERPRETER_REFUSED`
+at the create, which reads the interpreter, and read back by `READ_APP_FILE`, which does not. A
+build identity without the fixture chain's keys packs none of the apps that chain signs, and the
+phases log each one skipped by name. Each record `QUERY_IDENTITY` answers in `procmgr_app_create`
+carries the system scope and a nonempty label, the boot store holding the fixtures set's root.
+`procmgr_app_create` also checks procmgr's session creator (§ Session creator of [procmgr's IPC
+interface](../procmgr/docs/ipc-interface.md)): `CREATE_FROM_APP` with the session-creator flag, and
+`CREATE_FROM_FILE` and `CREATE_PROCESS` with it from svctest, a badged creator, are refused
+`INVALID_ARGUMENT`; a `CREATE_PROCESS` of the `spawn-target` program from a memory grant, sent
+through the relay of a `job-leader` session, is refused `SIGNATURE_REFUSED` and makes no child
+(`phases/job_leader.rs`); the leader of a `job-leader` session, the hidden app's hidden entry, which
+procmgr refuses from svctest and sessiond starts on its session creator, reports that identity. A
+process an app's entry made starts only once its view is committed (§ Label 50 of procmgr's IPC
 interface), which only the session creator's holder reaches, so the app phases start every app child
 in a session, as an app starts (`src/phases/job_leader.rs`). Each opens a session of the services
 layer's `job-leader` profile (`rootfs/system/config/sessiond/tests/job-leader.profile`), whose
@@ -1304,45 +1297,43 @@ the leader makes each as its own and has the session's view service launch the c
 before it answers (`JOB_BADGE`, `LAUNCH_VIEW`;
 [services/viewd/docs/launch.md](../viewd/docs/launch.md)), so svctest starts the child through its
 launcher handle. Each create of the leader starts a job, sessiond marking the leader a job root; a
-child that is to be one process alone is created through
-a host, a job's first process the leader launched running the `app` mode's `host` operation,
-which relays in the same way and launches each child into its job. A child runs in its launch view:
-its app's tree as its bundle and its job badge as the granted entry `viewd.job`, through which a
-child that creates apps launches its own children; it calls svctest, its creator, for the store
-directories it creates from, and creates a program of its own app from its bundle, once svctest
-has had procmgr verify other apps' seals until its seal cache holds no root of the app's seal
-(`app_read::evict_seal_cache`). The second app's entry, whose seal lists its files in
-sub-listings, and the interpreted entry are created too from the apps' trees in the session's view
-(`/apps/<identifier>`), with the cache cycled the same way, so that procmgr reads each seal from
-the view service's tree; the interpreted entry's create is made while svctest's own create holds
-the other of procmgr's places for the senders other than the fatal services (a file server of
-svctest's holding procmgr's `FS_SESSION` for 2 s), so the view service's verification of each
-seal at its tree's first reach is refused `BUSY` until the hold ends, and the create must succeed
-after it. `procmgr_app_create` then checks that a start before the commit is refused
+child that is to be one process alone is created through a host, a job's first process the leader
+launched running the `app` mode's `host` operation, which relays in the same way and launches each
+child into its job. A child runs in its launch view: its app's tree as its bundle and its job badge
+as the granted entry `viewd.job`, through which a child that creates apps launches its own children;
+it calls svctest, its creator, for the store directories it creates from, and creates a program of
+its own app from its bundle, once svctest has had procmgr verify other apps' seals until its seal
+cache holds no root of the app's seal (`app_read::evict_seal_cache`). The second app's entry, whose
+seal lists its files in sub-listings, and the interpreted entry are created too from the apps' trees
+in the session's view (`/apps/<identifier>`), with the cache cycled the same way, so that procmgr
+reads each seal from the view service's tree; the interpreted entry's create is made while svctest's
+own create holds the other of procmgr's places for the senders other than the fatal services (a file
+server of svctest's holding procmgr's `FS_SESSION` for 2 s), so the view service's verification of
+each seal at its tree's first reach is refused `BUSY` until the hold ends, and the create must
+succeed after it. `procmgr_app_create` then checks that a start before the commit is refused
 `VIEW_PENDING`. The view service refuses the host's launch of svctest's own child, of a child
-launched already and of a started child `NOT_ADMITTED`. Last, a child run with `granted
-viewd.job` finds its job badge in its own granted table, which svctest never held, has the view
-service answer it, and reads its app's manifest through its bundle.
-The `job-leader` profile sets `unsealed = yes`, so sessiond marks the session's tree unsealed
-(`TREE_UNSEALED`). `procmgr_app_create` starts a second host from the agents app, whose entry
-carries `runs-unsealed`, and relays through it a `CREATE_UNSEALED` of the `program-modes` file,
-which no seal lists (§ Label 61 of procmgr's IPC interface; `src/phases/app_agents.rs`): procmgr
-answers the agent's identity on its launcher as the agents app's, flagged `IDENTITY_AGENT`, the view
-service refuses the host's launch of it `NOT_ADMITTED`, the host installs its own launch view on it
-through the relay's `RELAY_INHERIT` order (`INHERIT_VIEW` on its `viewd.job`), which the view
-service answers `SUCCESS`, svctest starts it, and the agent, running `identity ... agent`, finds
-that identity and the path its creator walked in its `ProcessInfo`. The create is refused
-`UNAUTHORIZED` from svctest, from the identity app's host, whose entry does not carry the
-attribute, from the leader, a job root whose entry carries it, and from a host of the agents app in
-a session of the `job-leader-sealed` profile, the same session with its tree left unmarked; on the
-agent's launcher handle by the request gate; and for a size of no bytes or past
-`READ_VERIFIED_IMAGE_MAX`, `INVALID_ARGUMENT`.
-`procmgr_interrupt` (`INTERRUPT`, `TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the
-`spin` and `job` operations of the same mode through a `job-leader` session's host, with
-`procmgr_app_create`'s launcher and job-control handles, and checks each default on a process with
-no handler, a handler's upcall and its queued events, an interrupt across a stop, the queue's
-overrun, a stated end, and the gate's refusals.
-`procmgr_jobs` has a `job-leader` session's leader create two jobs, each a `first`
+launched already and of a started child `NOT_ADMITTED`. Last, a child run with `granted viewd.job`
+finds its job badge in its own granted table, which svctest never held, has the view service answer
+it, and reads its app's manifest through its bundle. The `job-leader` profile sets `unsealed = yes`,
+so sessiond marks the session's tree unsealed (`TREE_UNSEALED`). `procmgr_app_create` starts a
+second host from the agents app, whose entry carries `runs-unsealed`, and relays through it a
+`CREATE_UNSEALED` of the `program-modes` file, which no seal lists (§ Label 61 of procmgr's IPC
+interface; `src/phases/app_agents.rs`): procmgr answers the agent's identity on its launcher as the
+agents app's, flagged `IDENTITY_AGENT`, the view service refuses the host's launch of it
+`NOT_ADMITTED` and the identity app's host's install of its own view on it `NOT_INHERITABLE`, the
+host installs its own launch view on it through the relay's `RELAY_INHERIT` order (`INHERIT_VIEW` on
+its `viewd.job`), which the view service answers `SUCCESS`, svctest starts it, and the agent,
+running `identity ... agent`, finds that identity and the path its creator walked in its
+`ProcessInfo`. The create is refused `UNAUTHORIZED` from svctest, from the identity app's host,
+whose entry does not carry the attribute, from the leader, a job root whose entry carries it, and
+from a host of the agents app in a session of the `job-leader-sealed` profile, the same session with
+its tree left unmarked; on the agent's launcher handle by the request gate; and for a size of no
+bytes or past `READ_VERIFIED_IMAGE_MAX`, `INVALID_ARGUMENT`. `procmgr_interrupt` (`INTERRUPT`,
+`TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the `spin` and `job` operations of the
+same mode through a `job-leader` session's host, with `procmgr_app_create`'s launcher and
+job-control handles, and checks each default on a process with no handler, a handler's upcall and
+its queued events, an interrupt across a stop, the queue's overrun, a stated end, and the gate's
+refusals. `procmgr_jobs` has a `job-leader` session's leader create two jobs, each a `first`
 operation that creates a program of its own app and the identity app's entry, and checks that
 sessiond's stop endpoint lists the two jobs of the session under two keys (`LIST_CANDIDATES`), that
 a `STOP` or a `CONTINUE` on one job reaches its processes and its observer and nothing of the other
@@ -1351,19 +1342,17 @@ ends a job, its observer posted the job's end, and its observer bound without `O
 on a queue of one entry posted that end alone past the verbs before it, and answers the ended job's
 key and a key of an earlier listing `NO_CANDIDATE`, that `DESTROY_PROCESS` on a handle naming the
 other job ends it, and that the request gate refuses `LIST_JOBS` on the launcher of each job's first
-process.
-`procmgr_trust` (`OPEN_INDEX`, `READ_MEMBER` and `CLOSE_INDEX`; § Label 54 to § Label 56 of
+process. `procmgr_trust` (`OPEN_INDEX`, `READ_MEMBER` and `CLOSE_INDEX`; § Label 54 to § Label 56 of
 procmgr's IPC interface) opens the test statement under `/data/machine/config/`
-(`svctest_fixtures::statements`;
-[xtask/README.md](../../xtask/README.md) § Apps and sets) under the build root's pin among another,
-checks the `sequence` and the pin the reply carries, reads the machine set back through the handle,
-and checks the refusals of a name the index does not hold (`NOT_IN_INDEX`), of a name that is not a
-relative path (`INVALID_ARGUMENT`), of the statement under another pin alone (`NOT_ADMITTED`), of
-the unsigned statement under `/system/tests/statements/` (`SIGNATURE_REFUSED`), and of a third
-handle (`LIMIT`). The statement's machine app, sealed by the machine root alone, is refused
-`SIGNATURE_REFUSED` on svctest's own procmgr cap. A closed handle is refused `INVALID_BADGE`. An
-image without the test statement, whose identity holds no machine test root, skips the phase.
-The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
+(`svctest_fixtures::statements`; [xtask/README.md](../../xtask/README.md) § Apps and sets) under the
+build root's pin among another, checks the `sequence` and the pin the reply carries, reads the
+machine set back through the handle, and checks the refusals of a name the index does not hold
+(`NOT_IN_INDEX`), of a name that is not a relative path (`INVALID_ARGUMENT`), of the statement under
+another pin alone (`NOT_ADMITTED`), of the unsigned statement under `/system/tests/statements/`
+(`SIGNATURE_REFUSED`), and of a third handle (`LIMIT`). The statement's machine app, sealed by the
+machine root alone, is refused `SIGNATURE_REFUSED` on svctest's own procmgr cap. A closed handle is
+refused `INVALID_BADGE`. An image without the test statement, whose identity holds no machine test
+root, skips the phase. The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
 layout](../../docs/testing.md#sysroot-layout).
 
 ---

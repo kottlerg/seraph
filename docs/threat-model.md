@@ -692,8 +692,8 @@ loader reached only through such an image is a defect, not an attack.
   exception). It runs under its creator's view (`INHERIT_VIEW`) and holds nothing more, since the
   view service refuses its `LAUNCH_VIEW`. In the image set the shell's entry and the runner's,
   `seraph.run`'s, carry `runs-unsealed`, as an interpreter's would, and no profile the image ships
-  flags a tree, so in a shipped session procmgr parses no agent's ELF; the test profile alone flags
-  usertest's tree.
+  flags a tree, so in a shipped session procmgr parses no agent's ELF; test profiles alone flag a
+  tree: usertest's, and svctest's `job-leader` session's.
 
 **Fuzz targets and proof harnesses.**
 

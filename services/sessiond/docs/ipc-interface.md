@@ -1,8 +1,9 @@
 # sessiond IPC Interface
 
 IPC interface specification for sessiond: the operator labels an interface registers itself and
-opens sessions with, the label pwrmgr ends every session with before the machine goes down, and the
-stop labels a stop-authority holder lists and stops a session's programs with. The label values, the
+opens sessions with, the label pwrmgr ends every session with before the machine goes down, the
+stop labels a stop-authority holder lists and stops a session's programs with, and the label a
+client session resolves a server's endpoint with. The label values, the
 reply codes and their documentation are `shared/ipc/src/sessiond_labels.rs`; the stop labels are
 `shared/ipc/src/stop_labels.rs`, shared with every stop source.
 
@@ -10,7 +11,8 @@ reply codes and their documentation are `shared/ipc/src/sessiond_labels.rs`; the
 
 ## Endpoints
 
-sessiond serves four endpoints, each with a gate table of its own:
+sessiond serves four endpoints, and a fifth when it holds its identity key, each with a gate table
+of its own:
 
 - **The service endpoint**, the one its recipe provides, served by sessiond's service threads.
   svcmgr publishes three SENDs on it, each of the client kind, and seeds each only to the recipes
@@ -47,6 +49,14 @@ sessiond serves four endpoints, each with a gate table of its own:
   is answered with a copy of the verified-index handle (`READER_INDEX_NAME`) and the record
   buffer's cap with map and write rights (`READER_RECORDS_NAME`), its one round, marked `DONE`; a
   request of another identity, or after the round, is answered `bootstrap_errors::NO_CHILD`.
+- **The resolve endpoint**, which sessiond creates at start when it holds the key it draws clients'
+  identities under, and the resolve thread, its one receiver, serves. Its only SENDs are the
+  resolvers sessiond derives for a client session of a server whose profile sets
+  `endpoint_restart = revoke`, one for each such `uses` entry, in place of a SEND on the server's
+  endpoint: of the client kind, its one right the entry's index in the profile's `uses` and its
+  identity the session's bootstrap identity, held in the session's entry and copied into its
+  leader's granted table under the endpoint's `<profile>:<endpoint>` name. sessiond revokes each
+  at the session's end. § Label 13 states the one request.
 
 On the service endpoint, the `GRANT` lets an
 interface move its end queue, relay and stdio caps to sessiond, and so lets it send any cap:
@@ -56,14 +66,14 @@ keep. Both endpoints persist across sessiond's restarts, so a SEND that is held 
 instance.
 
 sessiond checks every request against its endpoint's gate table, `sessiond_labels::SERVICE_TABLE` on
-the service endpoint, `STOP_TABLE` on the stop endpoint and `BOOTSTRAP_TABLE` on the view round and
-reader round endpoints, before any handler runs, through the request gate of `shared/ipc` ([IPC
-Design](../../../docs/ipc-design.md) § Request Contract). Each row admits one label on one badge
-kind with the data words and caps below; the gate refuses any other request with `REQUEST_REFUSED`
-and its reason in `data[0]`, deletes its caps, and changes nothing, so a gate refusal at any step of
-§ Opening a session leaves the session as it was. A label of one endpoint sent on the other is
-refused as a label that endpoint does not serve. The reply codes of each label below answer the
-refusals sessiond makes on a request's content.
+the service endpoint, `STOP_TABLE` on the stop endpoint, `BOOTSTRAP_TABLE` on the view round and
+reader round endpoints and `RESOLVE_TABLE` on the resolve endpoint, before any handler runs, through
+the request gate of `shared/ipc` ([IPC Design](../../../docs/ipc-design.md) § Request Contract).
+Each row admits one label on one badge kind with the data words and caps below; the gate refuses any
+other request with `REQUEST_REFUSED` and its reason in `data[0]`, deletes its caps, and changes
+nothing, so a gate refusal at any step of § Opening a session leaves the session as it was. A label
+of one endpoint sent on the other is refused as a label that endpoint does not serve. The reply
+codes of each label below answer the refusals sessiond makes on a request's content.
 
 | Endpoint | Label | Badge | Data words | Caps |
 |---|---|---|---|---|
@@ -78,6 +88,7 @@ refusals sessiond makes on a request's content.
 | Stop | `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
 | Stop | `LIST_CANDIDATES` (6) | The stop kind | 1 | 0 |
 | View round, reader round | `ipc::bootstrap::REQUEST` (1) | Client kind, no right | 0 | 0 |
+| Resolve | `RESOLVE_ENDPOINT` (13) | Client kind, any right | 0 | 0 |
 
 `SESSION_STDIO` admits fewer than its three caps because the kernel delivers a request whose cap
 transfer failed after the sender was committed with none ([IPC Design](../../../docs/ipc-design.md)
@@ -365,6 +376,29 @@ while the service thread holds the pending reply. Without the argument every req
 | `SUCCESS` (0) | The statement was read: `data[0]` its `sequence`, `data[1]` the machine profiles taken, `data[2]` those refused, each logged, and `data[3]` 1 when this read applied the statement, else 0 |
 | `STATEMENT_REFUSED` (12) | The statement was refused as a whole, logged: `data[0]` the cause and `data[1]` its code. Causes: `REFUSED_POLICY` (1), image policy admits no statement; `REFUSED_INDEX` (2), procmgr refused the statement's index, or none is at `/data/machine/config`, the code procmgr's; `REFUSED_SEQUENCE` (3), the index's `sequence` is below the one sessiond recorded, or the record of it is damaged; `REFUSED_READER` (4), the reader crashed, exited other than 0, was interrupted or destroyed (a stop by oomd included), or outlived its deadline; `REFUSED_RECORDS` (5), the reader's records did not decode; `REFUSED_UNMADE` (6), sessiond could not make the reader, its node, its buffer or its rounds. The code is procmgr's for `REFUSED_INDEX`, the index's `sequence` for `REFUSED_SEQUENCE`, the `procmgr_labels::ObserverEvent` word of the reader's end for `REFUSED_READER` (its cause and code, as procmgr posted them; 0 only for its deadline), the failed call's code for `REFUSED_UNMADE`, and 0 otherwise |
 | `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG`, or `data[0]` names no mode |
+
+---
+
+## Label 13: `RESOLVE_ENDPOINT`
+
+A client session's request, on a resolver its leader holds (§ Endpoints, the resolve endpoint),
+for a SEND on the endpoint of a server whose profile sets `endpoint_restart = revoke`. Such a
+server's originals are revoked at each end of its session that a restart follows, and fresh ones
+made, so a SEND a client took before the restart is dead and the client resolves again. sessiond
+hands out a copy of the session's resolved parent for the `uses` entry the badge's right names,
+making the parent from the current original, with an identity drawn for the session after the
+server's last restart, when it holds none or the renewal revoked it. The parent is revoked at the
+client's end and at the server's next renewal, and the copy with it.
+
+No data word and no cap.
+
+| Reply | When |
+|---|---|
+| `SUCCESS` (0) | One cap: a `SEND|GRANT` on the endpoint, badged with the client kind, the rights of the session's `uses` entry and the identity drawn for it |
+| `NO_SESSION` (7) | The badge names no live session, or a `uses` entry the session holds no resolver for |
+| `ENDPOINT_CLOSED` (13) | The server's profile is closed, its restarts spent, or the endpoint was not made; no SEND on it is handed out again in this instance's life |
+| `CREATE_FAILED` (6) | The parent was not made |
+| `INVALID_ARGUMENT` (5) | The badge carries other than one right |
 
 ---
 

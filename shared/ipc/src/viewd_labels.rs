@@ -540,9 +540,16 @@ pub const VIEW_GRANTS: u64 = 1 << 4;
 /// machine set's handle and `/system/config/sessiond/machine.grants`, and
 /// takes the ceiling only at that body.
 pub const VIEW_MACHINE_GRANTS: u64 = 1 << 5;
+/// [`INIT`] flag: the session is a server's (a `preset = server` profile,
+/// `docs/application-model.md` § Server preset): the session view holds no
+/// more than its leader's entry is composed to at [`ADOPT_LEADER`], as a
+/// launch with [`LAUNCH_ASKS`] from the whole session composes a child's,
+/// with every ask the session's grants leave to consent withheld, and
+/// nothing before it.
+pub const VIEW_SERVER: u64 = 1 << 6;
 /// Every [`INIT`] flag; a request setting any other bit is refused.
 pub const VIEW_FLAGS: u64 =
-    VIEW_OWNER_IN_MEMORY | VIEW_MACHINE_SET | VIEW_GRANTS | VIEW_MACHINE_GRANTS;
+    VIEW_OWNER_IN_MEMORY | VIEW_MACHINE_SET | VIEW_GRANTS | VIEW_MACHINE_GRANTS | VIEW_SERVER;
 
 /// The most sets one [`INIT`] names (`docs/limits.md`).
 pub const SETS_MAX: usize = 4;
@@ -2957,7 +2964,7 @@ mod tests
     {
         let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
         let decode = |msg: &IpcMessage| decode(msg, SESSIOND_BADGE, |_| ());
-        assert_eq!(decode(&init_with(&[1 << 6, 0], &CHARGES)), invalid);
+        assert_eq!(decode(&init_with(&[1 << 7, 0], &CHARGES)), invalid);
         assert_eq!(
             decode(&init_with(&[0, SETS_MAX as u64 + 1], &CHARGES)),
             invalid
@@ -2985,7 +2992,7 @@ mod tests
         assert!(
             InitRequest::new(VIEW_OWNER_IN_MEMORY, &[], CHARGES, Some(41), None, None).is_none()
         );
-        assert!(InitRequest::new(1 << 6, &[], CHARGES, None, None, None).is_none());
+        assert!(InitRequest::new(1 << 7, &[], CHARGES, None, None, None).is_none());
         let machine = Some(MachineSet {
             handle: 43,
             mark: 7,

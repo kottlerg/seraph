@@ -272,12 +272,24 @@ fn release_pages(pages: Vec<(Grant, u32)>, window: &mut PageWindow)
 }
 
 /// Write `bytes` into `page`'s words from its start, little-endian.
+///
+/// The whole words are converted as 8-byte arrays, which compiles to one copy
+/// in both profiles; only a last partial word is assembled a byte at a time.
 fn fill(page: &mut fs_session::page::Page, bytes: &[u8])
 {
-    for (word, chunk) in page.0.iter_mut().zip(bytes.chunks(8))
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (word, chunk) in page.0.iter_mut().zip(words)
+    {
+        *word = u64::from_le_bytes(*chunk);
+    }
+    if tail.is_empty()
+    {
+        return;
+    }
+    if let Some(word) = page.0.get_mut(words.len())
     {
         let mut le = [0u8; 8];
-        for (dst, src) in le.iter_mut().zip(chunk)
+        for (dst, src) in le.iter_mut().zip(tail)
         {
             *dst = *src;
         }
@@ -286,14 +298,20 @@ fn fill(page: &mut fs_session::page::Page, bytes: &[u8])
 }
 
 /// A buffer of two blocks: a block read, then a node of its path.
+///
+/// The zeros are copied in a block at a time rather than written by
+/// `Vec::resize`, whose loop writes a byte at a time with the debug profile's
+/// pointer checks on each byte, so that it never becomes a `memset`; every
+/// block read takes a new buffer.
 fn block_buffer() -> Result<Vec<u8>, u64>
 {
-    let len = BLOCK_LEN.saturating_mul(2);
+    static ZERO_BLOCK: [u8; BLOCK_LEN] = [0; BLOCK_LEN];
     let mut buffer = Vec::new();
     buffer
-        .try_reserve_exact(len)
+        .try_reserve_exact(BLOCK_LEN.saturating_mul(2))
         .map_err(|_| ipc::fs_errors::OUT_OF_MEMORY)?;
-    buffer.resize(len, 0);
+    buffer.extend_from_slice(&ZERO_BLOCK);
+    buffer.extend_from_slice(&ZERO_BLOCK);
     Ok(buffer)
 }
 

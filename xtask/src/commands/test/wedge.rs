@@ -245,14 +245,16 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 }
 
 /// How QEMU runs the spin boots of `arch`: riscv64 under icount, where the
-/// cycle counter and its overflow agree; `x86_64` on the host's accelerator,
-/// since TCG offers no PMU, so the boot arms only under KVM with a virtual PMU
-/// and otherwise skips (docs/testing.md § Interrupts-off wedge).
+/// cycle counter and its overflow agree, at the coarse shift, at which the
+/// detector reports in at most a quarter of the instructions shift 0 takes
+/// ([`Execution::CoarseIcount`]); `x86_64` on the host's accelerator, since
+/// TCG offers no PMU, so the boot arms only under KVM with a virtual PMU and
+/// otherwise skips (docs/testing.md § Interrupts-off wedge).
 fn spin_execution(arch: Arch) -> Execution
 {
     match arch
     {
-        Arch::Riscv64 => Execution::Icount,
+        Arch::Riscv64 => Execution::CoarseIcount,
         Arch::X86_64 => Execution::Standard,
     }
 }
@@ -262,7 +264,7 @@ fn boot_timeout(execution: Execution) -> Duration
 {
     match execution
     {
-        Execution::Icount => ICOUNT_BOOT_TIMEOUT,
+        Execution::Icount | Execution::CoarseIcount => ICOUNT_BOOT_TIMEOUT,
         Execution::Standard => BOOT_TIMEOUT,
     }
 }

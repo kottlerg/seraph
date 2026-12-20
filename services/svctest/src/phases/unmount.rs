@@ -423,11 +423,19 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
     );
 
     let owned = super::sessiond::open_owner_session(caps, "vfsd_unmount_busy_then_forced");
+    let left = super::session_servers::owner_server_charged(caps, "vfsd_unmount_busy_then_forced");
+    let forced_us = super::oom::elapsed_us();
     std::os::seraph::log!("{UNMOUNT_MARK}");
     force_unmount_data(caps);
     assert_unmount_line(caps);
     super::sessiond::assert_recovery_console(caps, "vfsd_unmount_busy_then_forced");
     super::sessiond::assert_hung_up(owned, "vfsd_unmount_busy_then_forced");
+    super::session_servers::owner_server_held(
+        caps,
+        left,
+        forced_us,
+        "vfsd_unmount_busy_then_forced",
+    );
     small.seek(SeekFrom::Start(0)).expect("seek the data file");
     let mut inline = [0u8; 8];
     assert_stale(
@@ -579,6 +587,7 @@ fn unmount_remount_phase(caps: &Caps)
 {
     mount_data(caps, OWNERS);
     super::sessiond::assert_owners_returned(caps, "vfsd_unmount_remount");
+    super::session_servers::owner_server_restarts(caps, "vfsd_unmount_remount");
     let text = std::fs::read(DATA_FILE).expect("read the data file after the remount");
     assert!(!text.is_empty(), "{DATA_FILE} is empty after the remount");
     assert_decoy_unreachable("with the data partition mounted again");

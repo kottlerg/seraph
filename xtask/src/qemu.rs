@@ -832,7 +832,8 @@ crate::argparse::value_enum! {
 ///
 /// Not a field of [`QemuLaunchSpec`]: it changes how QEMU runs the machine,
 /// not what the machine is. `cargo xtask run --icount` and
-/// `cargo xtask path-account trace` choose [`Execution::Icount`]
+/// `cargo xtask path-account trace` choose [`Execution::Icount`], the
+/// wedge case's riscv64 spin boots [`Execution::CoarseIcount`]
 /// ([`build_qemu_argv_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Execution
@@ -860,6 +861,21 @@ pub enum Execution
     /// x2APIC, since QEMU aborts with `Bad icount read` once the kernel arms
     /// its x2APIC timer; the kernel then runs its xAPIC paths.
     Icount,
+    /// Instruction counting as [`Execution::Icount`] does, at eight
+    /// nanoseconds of the guest's clock per retired instruction
+    /// (`-icount shift=3,sleep=on,align=off`), for a launch that waits on a
+    /// span of guest time while its vCPUs run and counts nothing: the
+    /// interrupts-off wedge case's riscv64 spin boots, which wait for the
+    /// hardlockup detector to see a heartbeat at least 16 s of guest time old.
+    /// QEMU's riscv64 cycle counter reads the guest's clock in nanoseconds,
+    /// but QEMU schedules a counter's overflow at its count of ticks scaled by
+    /// `2^shift` nanoseconds, so at shift 3 the detector's 2 s period lasts
+    /// 16 s of guest time. The detector reports at the first overflow after
+    /// the heartbeat's age passes 16 s, which a longer period only delays:
+    /// the report comes once the age is between 16 and 32 s, which is 2 to
+    /// 4 billion instructions at shift 3, where shift 0 needs at least 16
+    /// billion.
+    CoarseIcount,
 }
 
 /// The `-icount` options of [`Execution::Icount`]: one tick of the guest's
@@ -867,6 +883,23 @@ pub enum Execution
 /// time while every vCPU idles (`sleep=on`), and no pacing of a running vCPU
 /// to the host's time (`align=off`).
 const ICOUNT_OPTIONS: &str = "shift=0,sleep=on,align=off";
+
+/// The `-icount` options of [`Execution::CoarseIcount`]: those of
+/// [`ICOUNT_OPTIONS`] at eight ticks of the guest's clock per retired
+/// instruction (`shift=3`).
+const COARSE_ICOUNT_OPTIONS: &str = "shift=3,sleep=on,align=off";
+
+/// The TCG arguments of an instruction-counting execution with the
+/// `-icount` options `options`: single-threaded, which icount requires.
+fn icount_tcg_args(options: &str) -> Vec<String>
+{
+    vec![
+        "-accel".into(),
+        "tcg,thread=single".into(),
+        "-icount".into(),
+        options.into(),
+    ]
+}
 
 impl Execution
 {
@@ -877,7 +910,7 @@ impl Execution
         match self
         {
             Self::Standard => accel::detect_for_arch(arch),
-            Self::Icount => Accel::Tcg,
+            Self::Icount | Self::CoarseIcount => Accel::Tcg,
         }
     }
 
@@ -887,12 +920,8 @@ impl Execution
         match self
         {
             Self::Standard => vec!["-accel".into(), "tcg,thread=multi".into()],
-            Self::Icount => vec![
-                "-accel".into(),
-                "tcg,thread=single".into(),
-                "-icount".into(),
-                ICOUNT_OPTIONS.into(),
-            ],
+            Self::Icount => icount_tcg_args(ICOUNT_OPTIONS),
+            Self::CoarseIcount => icount_tcg_args(COARSE_ICOUNT_OPTIONS),
         }
     }
 
@@ -902,7 +931,7 @@ impl Execution
         match self
         {
             Self::Standard => "",
-            Self::Icount => ",-x2apic",
+            Self::Icount | Self::CoarseIcount => ",-x2apic",
         }
     }
 }
@@ -3512,6 +3541,12 @@ mod tests
                 has_pair(&argv, "-icount", "shift=0,sleep=on,align=off"),
                 "{argv:?}"
             );
+            let argv = build_qemu_argv_for(&spec, Execution::CoarseIcount).unwrap();
+            assert!(has_pair(&argv, "-accel", "tcg,thread=single"), "{argv:?}");
+            assert!(
+                has_pair(&argv, "-icount", "shift=3,sleep=on,align=off"),
+                "{argv:?}"
+            );
             assert!(
                 !argv
                     .iter()
@@ -3536,14 +3571,17 @@ mod tests
     {
         for spec in [riscv_spec(1, 512), x86_spec(X86Paging::Four)]
         {
-            let argv = build_qemu_argv_for(&spec, Execution::Icount).unwrap();
-            let options = argv
-                .iter()
-                .position(|a| a == "-icount")
-                .and_then(|i| argv.get(i + 1))
-                .expect("an icount launch passes -icount");
-            assert!(options.split(',').any(|o| o == "sleep=on"), "{options}");
-            assert!(!options.split(',').any(|o| o == "sleep=off"), "{options}");
+            for execution in [Execution::Icount, Execution::CoarseIcount]
+            {
+                let argv = build_qemu_argv_for(&spec, execution).unwrap();
+                let options = argv
+                    .iter()
+                    .position(|a| a == "-icount")
+                    .and_then(|i| argv.get(i + 1))
+                    .expect("an icount launch passes -icount");
+                assert!(options.split(',').any(|o| o == "sleep=on"), "{options}");
+                assert!(!options.split(',').any(|o| o == "sleep=off"), "{options}");
+            }
         }
     }
 

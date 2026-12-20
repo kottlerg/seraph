@@ -869,13 +869,12 @@ impl PageCache
         };
         // The run's bytes before the write, put back if the device refuses
         // it, and the VA of each of its sectors.
-        let mut previous = Vec::new();
+        let mut previous = crate::bpb::zeroed(data.len())?;
         let mut vas = Vec::new();
-        if previous.try_reserve_exact(data.len()).is_err() || vas.try_reserve_exact(count).is_err()
+        if vas.try_reserve_exact(count).is_err()
         {
             return Err(FatError::NoMemory);
         }
-        previous.resize(data.len(), 0);
         let Some(held) = self.acquire_run_pages(lba, count, ipc_buf)
         else
         {

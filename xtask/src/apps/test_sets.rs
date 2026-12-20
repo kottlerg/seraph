@@ -603,9 +603,30 @@ fn leader_app(leader: &[u8]) -> AppSpec
     )
 }
 
+/// The server app of the fixtures set: its hidden entry `server`, whose
+/// executable is the leader fixture's body `leader`, asking `files`, `home` and
+/// `temp`, and presenting none.
+fn server_app(leader: &[u8]) -> AppSpec
+{
+    let exec = format!("bin/{}", catalogue::SERVER_ENTRY);
+    let mut server_entry = entry(catalogue::SERVER_ENTRY, &exec, Presents::None);
+    server_entry.entry.hidden = true;
+    server_entry.requests = Requests {
+        asks: Some("files home temp"),
+        ..Requests::NONE
+    };
+    test_app(
+        catalogue::SERVER_APP,
+        &[],
+        &[server_entry],
+        vec![program(&exec, leader)],
+    )
+}
+
 /// The fixtures set: the apps svctest's procmgr phases launch, the leader
 /// app ([`leader_app`]), whose executable is `leader` and whose
-/// [`catalogue::LEADER_CHANGED_FILE`] its store copy changes, the agents app,
+/// [`catalogue::LEADER_CHANGED_FILE`] its store copy changes, the server app
+/// ([`server_app`]), whose executable is `leader` too, the agents app,
 /// whose one entry carries `runs-unsealed`, the crashme app,
 /// whose one shown entry's executable is `crashme`, then the refusal
 /// fixtures.
@@ -671,6 +692,7 @@ fn fixtures_set(
             vec![program("bin/hidden", body)],
         ),
         leader_app(leader),
+        server_app(leader),
         test_app(
             catalogue::SECOND_APP,
             &[],

@@ -96,7 +96,7 @@ succeeded is refused `ALREADY_INIT`; one that failed leaves the view service uni
 
 | Word | Content |
 |---|---|
-| `data[0]` | The view flags: `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set, `VIEW_GRANTS` (bit 4) names the session's image grants, `VIEW_MACHINE_GRANTS` (bit 5), only with `VIEW_MACHINE_SET`, names the session's machine grants |
+| `data[0]` | The view flags: `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set, `VIEW_GRANTS` (bit 4) names the session's image grants, `VIEW_MACHINE_GRANTS` (bit 5), only with `VIEW_MACHINE_SET`, names the session's machine grants, `VIEW_SERVER` (bit 6) marks the session a server's, whose view holds only what its leader's entry is given ([view.md](view.md) § The tree) |
 | `data[1]` | The number of sets, at most `SETS_MAX` (4) |
 | `data[2]` | With `VIEW_MACHINE_SET` only: the machine-set mark, the highest machine-set `sequence` a view service reported this boot |
 | next words | One name block per set, in the profile's order: a word holding the path's length, 1 to `SET_PATH_MAX` (64) bytes, then the path's bytes, zero-padded to a whole word |
@@ -218,9 +218,10 @@ A refused `SPACES`' roots are deleted, and the table is as it was before it.
 ## Label 2: `RESOLVE_COMMAND`
 
 Resolve a name of `/commands` to its app and entry, for a launcher to create it with
-`CREATE_FROM_APP` ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md)
-§ Label 39). On the leader's resolver it resolves in the session view; on a job badge, in the view
-the badge names (§ Resolving on a job badge).
+`CREATE_FROM_APP` ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
+Label 39). On the leader's resolver it resolves in the session view, a server session's as its view
+holds `/commands` once `ADOPT_LEADER` composed it ([view.md](view.md) § The tree); on a job badge,
+in the view the badge names (§ Resolving on a job badge).
 
 | Word | Content |
 |---|---|
@@ -287,7 +288,8 @@ entries it resolves, besides the apps its `/apps` lists.
 Resolve an entry of an app of the view, named by the app's identifier and the entry's name or the
 path of the executable it runs, for its creator to create it with `CREATE_FROM_APP`. sessiond
 resolves the leader's entry with it before it creates the leader. On the leader's resolver it
-resolves in the session view; on a job badge, in the view the badge names, as `RESOLVE_COMMAND`
+resolves in the session view, a server session's within the apps its `/apps` lists once
+`ADOPT_LEADER` composed it; on a job badge, in the view the badge names, as `RESOLVE_COMMAND`
 does (§ Resolving on a job badge).
 
 | Word | Content |
@@ -441,7 +443,9 @@ A request with any other cap count is refused by the gate. On cap[1] the view se
 procmgr's record of the leader's app (`QUERY_IDENTITY`), never sessiond's word, maps it to an app of
 the view as a launch does, and reads the entry's manifest under the recorded seal: the session view
 then serves the leader its app's own storage as its entry declares it ([view.md](view.md) § The
-tree).
+tree). With `INIT`'s `VIEW_SERVER`, the view service also composes here the holdings the server's
+session view holds from then on, the leader's entry's asks granted by the session's rules within
+the whole session ([view.md](view.md) § The tree).
 
 The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer: each call
 it makes is bounded by what remains of it, and a call the deadline ends fails the request

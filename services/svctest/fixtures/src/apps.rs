@@ -132,6 +132,15 @@ pub const LEADER_APP: &str = "test.seraph.leader";
 /// container and its groups.
 pub const LEADER_ENTRY: &str = "leader";
 
+/// The app whose one entry, [`SERVER_ENTRY`], hidden, runs the `leader`
+/// fixture and asks `files`, `home` and `temp`: the leader of the services
+/// layer's `app-server` profile, which sessiond creates from the app's row of
+/// [`TestSet::Fixtures`].
+pub const SERVER_APP: &str = "test.seraph.server";
+
+/// The hidden entry of [`SERVER_APP`].
+pub const SERVER_ENTRY: &str = "server";
+
 /// The group [`LEADER_APP`] names, which the session view serves its app
 /// leader at `/groups/<group>`.
 pub const LEADER_GROUP: &str = "test.seraph.leader.shared";
@@ -412,6 +421,7 @@ mod tests
             SCRIPT_APP,
             HIDDEN_APP,
             LEADER_APP,
+            SERVER_APP,
             SECOND_APP,
             CRASHME_APP,
         ]

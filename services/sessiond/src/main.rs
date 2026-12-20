@@ -57,8 +57,9 @@
 //!
 //! Every request passes the request gate (`ipc::gate`) on its endpoint's
 //! table before a handler sees it: `sessiond_labels::SERVICE_TABLE` or
-//! `STOP_TABLE`, and `BOOTSTRAP_TABLE` on the endpoints the view services'
-//! and the configuration reader's named rounds are served on.
+//! `STOP_TABLE`, `BOOTSTRAP_TABLE` on the endpoints the view services'
+//! and the configuration reader's named rounds are served on, and
+//! `RESOLVE_TABLE` on the resolve endpoint.
 //!
 //! # Threads and locks
 //!
@@ -71,7 +72,10 @@
 //! (`vfsd::Vfsd::serve_ends`), so no other thread waits on vfsd at a
 //! session's end; the log end thread tells logd (`logd::Logd::serve_ends`),
 //! and the restart thread opens the sessions' log endpoints again on a logd
-//! that follows one that ended (`logd::Logd::serve_restarts`). A thread that arms a deadline waits next with it
+//! that follows one that ended (`logd::Logd::serve_restarts`). The resolve
+//! thread is the resolve endpoint's one receiver (`resolve`), and takes
+//! the tables' lock only to pin and release a session and to keep a resolved
+//! parent. A thread that arms a deadline waits next with it
 //! in view, so a deadline is acted on by its time, or once that thread's
 //! request in hand is done. Each thread calls on its own IPC buffer
 //! ([`calls::call`]) and sends each reply before it waits again. The boot
@@ -111,6 +115,7 @@ mod machine;
 mod named;
 mod owners;
 mod profiles;
+mod resolve;
 mod scratch;
 mod service;
 mod spaces;
@@ -128,7 +133,7 @@ use death_set::DeathSet;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, sessiond_labels as sl};
-use sessiond_table::{Limits, Session, Storage, Tables};
+use sessiond_table::{HangUp, Limits, Session, Storage, Tables};
 use syscall_abi::SyscallError;
 
 /// Interfaces sessiond holds at once (docs/limits.md): the room of the
@@ -386,6 +391,21 @@ fn spawn_end_threads(sessiond: &'static Sessiond)
     }
 }
 
+/// Start the thread that serves the resolve endpoint, when sessiond made
+/// one: without it a client of a revoke-shaped endpoint takes no SEND on it,
+/// and every other session runs.
+fn spawn_resolve(sessiond: &'static Sessiond)
+{
+    let resolve = sessiond.endpoints.resolve_endpoint();
+    if resolve != 0
+        && let Err(e) = headroom::spawn(headroom::Thread::Resolve, move || {
+            sessiond.serve_resolves(resolve)
+        })
+    {
+        std::os::seraph::log!(error: "resolve thread not started: {e}");
+    }
+}
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"sessiond");
@@ -483,6 +503,7 @@ fn main() -> !
         std::os::seraph::log!(error: "view round thread not started: {e}");
         syscall::thread_exit();
     }
+    spawn_resolve(sessiond);
     // The boot sessions' leaders take their rounds from the service threads.
     if let Err(e) = headroom::spawn(headroom::Thread::Boot, move || sessiond.run_boot())
     {
@@ -825,8 +846,13 @@ impl Sessiond
     /// caps are deleted by the last pin's holder ([`finish`]).
     fn end_retired(&self, slot: usize, why: &str)
     {
+        let hung_up = self
+            .tables()
+            .sessions
+            .at(slot)
+            .map_or(HangUp::Other, |s| s.hung_up);
         let profile = self.close_retired(slot, why);
-        self.charge_restart(profile);
+        self.charge_restart(profile, hung_up);
         self.changed.notify_all();
     }
 

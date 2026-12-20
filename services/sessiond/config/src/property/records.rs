@@ -38,12 +38,25 @@ use crate::{Error, ErrorKind};
 const NAMES: [&str; 4] = ["machine", "operator", "p", "Machine"];
 
 /// The keys of the lists, in the order of [`LIST_FIELDS`].
-const LIST_KEYS: [usize; 4] = [key::REQUIRES, key::SETS, key::ENDPOINTS, key::USES];
+const LIST_KEYS: [usize; 5] = [
+    key::REQUIRES,
+    key::SETS,
+    key::ENDPOINTS,
+    key::USES,
+    key::CLIENTS,
+];
 
 /// The offset of each list's length, then of its field, in the order of
-/// [`LIST_FIELDS`], by the layout: the four lengths from byte 452, then the
-/// fields one after another from byte 460.
-const LIST_AT: [(usize, usize); 4] = [(452, 460), (454, 1036), (456, 1324), (458, 2092)];
+/// [`LIST_FIELDS`], by the layout: the first four lengths from byte 452, then
+/// their fields one after another from byte 460; the fifth's length at byte
+/// 3372, then its field from byte 3374.
+const LIST_AT: [(usize, usize); 5] = [
+    (452, 460),
+    (454, 1036),
+    (456, 1324),
+    (458, 2092),
+    (3372, 3374),
+];
 
 /// Check the record codec's contract on `input`: its first byte picks the
 /// profile name ([`NAMES`]); the rest's first [`RECORD_SIZE`] bytes, zero
@@ -330,12 +343,12 @@ fn head_fields_reading(head: &[u8]) -> Result<(u32, &str), Fault>
 }
 
 /// A record's head by the layout: its first 80 bytes
-/// ([`head_fields_reading`]), and zero at bytes 92 to 95, at byte 128 and
-/// from 3372 to the end.
+/// ([`head_fields_reading`]), and zero at bytes 92 to 95 and from 3950 to the
+/// end.
 pub(crate) fn head_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
 {
     let (keys, name) = head_fields_reading(bytes.get(..80).unwrap_or_default())?;
-    if !(zeros(bytes, 92, 96) && zeros(bytes, 128, 129) && zeros(bytes, 3372, RECORD_SIZE))
+    if !(zeros(bytes, 92, 96) && zeros(bytes, 3950, RECORD_SIZE))
     {
         return Err(Fault::Reserved);
     }
@@ -397,7 +410,8 @@ fn scalar_word(
 
 /// The scalars of the record `bytes` whose mask is `keys`, by the layout,
 /// in the order of their offsets: each enum a byte of 1 or 2 at bytes 80 to
-/// 83 (`preset`, `start`, `persist`, `on_exit`, the second variant 2),
+/// 83 and 128 (`preset`, `start`, `persist`, `on_exit`, `endpoint_restart`, the
+/// second variant 2),
 /// each yes or no a byte of 0 or 1 at 84, 85 and 87 (`private_image`,
 /// `debug_opt_out`, `unsealed`), `trust` a byte of 0 to 3 at 86 (bit 0
 /// `machine`, bit 1 `owner`), `restart_limit` a word of 1 to
@@ -426,6 +440,10 @@ pub(crate) fn scalars_reading(
     if scalar_byte(bytes, keys, key::ON_EXIT, 83, two)? == 2
     {
         fields.on_exit = profile::OnExit::Shutdown;
+    }
+    if scalar_byte(bytes, keys, key::ENDPOINT_RESTART, 128, two)? == 2
+    {
+        fields.endpoint_restart = profile::EndpointRestart::Revoke;
     }
     let yes = (0, 1);
     fields.private_image = scalar_byte(bytes, keys, key::PRIVATE_IMAGE, 84, yes)? == 1;
@@ -565,6 +583,7 @@ fn list<'a>(fields: &Fields<'a>, index: usize) -> &'a str
         key::SETS => fields.sets,
         key::ENDPOINTS => fields.endpoints,
         key::USES => fields.uses,
+        key::CLIENTS => fields.clients,
         _ => "",
     }
 }
@@ -745,7 +764,8 @@ fn fields_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(&str, Fields<'_>, u32), 
             key::REQUIRES => fields.requires = value,
             key::SETS => fields.sets = value,
             key::ENDPOINTS => fields.endpoints = value,
-            _ => fields.uses = value,
+            key::USES => fields.uses = value,
+            _ => fields.clients = value,
         }
     }
     Ok((name, fields, keys))
@@ -848,6 +868,7 @@ fn bare<'a>(p: &Profile<'a>) -> Profile<'a>
         sets: "",
         endpoints: "",
         uses: "",
+        clients: "",
         ..*p
     }
 }
@@ -861,6 +882,7 @@ fn same_profile(a: &Profile<'_>, b: &Profile<'_>) -> bool
         && words(a.sets).eq(words(b.sets))
         && words(a.endpoints).eq(words(b.endpoints))
         && words(a.uses).eq(words(b.uses))
+        && words(a.clients).eq(words(b.clients))
 }
 
 /// [`record::encode_file`] on the profile file `text` named `name`
@@ -977,6 +999,47 @@ mod tests
             crate::spaces::decode(seed.get(1..).unwrap_or_default())
                 .is_ok_and(|spaces| spaces.spaces().count() > 1)
         }));
+    }
+
+    // Defect caught: seeds that no longer reach a taken record that sets
+    // `endpoint_restart` as revoke and `clients`, a profile file that sets
+    // them and is written, and each refusal of theirs, so the fuzz target
+    // starts from the older keys alone.
+    #[test]
+    fn the_seeds_reach_endpoint_restart_and_clients()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        let record = |seed: &Vec<u8>| {
+            let mut bytes = [0u8; RECORD_SIZE];
+            for (to, from) in bytes.iter_mut().zip(seed.iter().skip(1))
+            {
+                *to = *from;
+            }
+            bytes
+        };
+        assert!(seeds.iter().any(|seed| {
+            record::decode(&record(seed)).is_ok_and(|d| {
+                d.profile.endpoint_restart == profile::EndpointRestart::Revoke
+                    && d.profile.clients().count() > 0
+            })
+        }));
+        let file = |seed: &Vec<u8>| {
+            let (selector, rest) = seed.split_first().unwrap();
+            let name = NAMES[usize::from(*selector) % NAMES.len()];
+            record::encode_file(name.as_bytes(), rest, &mut [0; RECORD_SIZE])
+        };
+        assert!(seeds.iter().any(|seed| file(seed).is_ok()
+            && String::from_utf8_lossy(seed).contains("endpoint_restart = revoke")));
+        for kind in [
+            ErrorKind::ShapeWithoutEndpoints,
+            ErrorKind::ClientsWithoutEndpoints,
+        ]
+        {
+            assert!(seeds.iter().any(|seed| matches!(
+                file(seed),
+                Err(Refusal::Profile(Error { kind: got, .. })) if got == kind
+            )));
+        }
     }
 
     // Defect caught: seeds that no longer reach a taken header, a taken

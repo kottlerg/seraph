@@ -95,19 +95,6 @@ tests: it logs result lines, and passes when every benchmark ran
 
 ### Harnesses in sessions
 
-Implementation status: design intent; not yet implemented, apart from the test apps and test sets,
-which the pack writes, svctest's procmgr phases on the fixture apps, the job-leader fixture app's
-session, and usertest leading the test-profile session, with the test-image exception. This
-subsection states how the harnesses test a system whose programs are apps ([Application
-Model](application-model.md)), each part under the Issue that builds it. The PR that builds a part
-removes its row and its marks, here and in § Reporting marker, § Per-program tester protocol, §
-Sysroot layout, § One shutdown-invoking harness per boot and § Cross-harness conventions, and states
-as fact what its part makes so.
-
-| Part | Issue |
-|---|---|
-| svctest's server-session fixture app | [#2157](https://github.com/kottlerg/seraph/issues/2157) |
-
 A harness reaches an app the way the system runs one: created from a set through
 `CREATE_FROM_APP`, in a session a profile names, in a view the session's view service composes. A
 path the system no longer uses to start a program is never a harness's path to it. The layers, their
@@ -178,8 +165,9 @@ images and the layer rules above are unchanged.
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check), and what only a
   second holder would reach, procmgr's refusals on the kind, is a host test of procmgr's deciding
   logic.
-  svctest's server-session phases run a server fixture app of the services layer's test sets
-  (#2157). Every file these sessions use is a test feature of the services layer.
+  svctest's server-session phases run a server fixture app of the services layer's test sets,
+  `test.seraph.server`, whose hidden entry `server` leads a server session. Every file these
+  sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test
   images carry: sessiond starts the session at boot and launches usertest, the hidden entry
   `usertest` of the app `test.seraph.usertest`, as its leader (`leader = app test.seraph.usertest
@@ -1802,22 +1790,30 @@ unmade; any other reason, an AP's `not armed` line, or no line at all fails it. 
 boots run on the host's accelerator: QEMU's TCG emulates no PMU, so they arm only under KVM with a
 virtual PMU and otherwise skip with `no-counter`.
 
-The riscv64 spin boots run under icount (`cargo xtask run --icount`) because of a property of the
-emulator. QEMU (the lines are 10.2's, CI's) counts the riscv64 cycle event in host
-time-stamp-counter ticks (`target/riscv/csr.c:1239-1267`, `riscv_pmu_ctr_get_fixed_counters_val`,
-which reads `cpu_get_host_ticks()`) but schedules its overflow as if the counter ran at the 10 MHz
-timebase (`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`, called from
-`riscv_pmu_setup_timer` at 532-563). By that reading, a period the kernel measured at a few GHz of
-host ticks overflows some 600 s after it is armed, not 2 s, on the spinning harts these boots check.
-Under icount both count instructions and agree; on hardware the counter and its overflow are one. A
-hart halted in `wfi` does not follow that reading: the halt boots' wedged hart takes its checks
-within about a period in CI. On a plain TCG boot, the halt boots' and every other cell's, the
-detector arms and fires no earlier than on hardware: a fire needs the interrupted context in kernel
-mode with interrupts masked and the CPU's own heartbeat older than twice `heartbeat_stall_ticks`,
-read when the check runs, and the overflow's timing decides only when that is. So the halt boots'
-wedged hart is reported by its detector too, after the heartbeat check's report, which the case
-requires: the second grace, not the overflow's timing, puts the observer's report first (detector 4
-of [scheduling-internals.md § Softlockup
+The riscv64 spin boots run under icount, at `-icount shift=3,sleep=on,align=off` (eight nanoseconds
+of the guest's clock per retired instruction, where `cargo xtask run --icount` runs at `shift=0`),
+because of a property of the emulator. QEMU (the lines are 10.2's, CI's) counts the riscv64 cycle
+event in host time-stamp-counter ticks (`target/riscv/csr.c:1239-1267`,
+`riscv_pmu_ctr_get_fixed_counters_val`, which reads `cpu_get_host_ticks()`) but schedules its
+overflow as if the counter ran at the 10 MHz timebase (`target/riscv/pmu.c:366-377`,
+`pmu_icount_ticks_to_ns`, called from `riscv_pmu_setup_timer` at 532-563). By that reading, a period
+the kernel measured at a few GHz of host ticks overflows some 600 s after it is armed, not 2 s, on
+the spinning harts these boots check. Under icount the counter reads the guest's clock in
+nanoseconds (`icount_get()`, at `target/riscv/csr.c:1264-1265`) and the overflow is scheduled at its
+count of ticks converted to nanoseconds by the shift (`icount_to_ns`, at `target/riscv/pmu.c:371`
+and 562), so at `shift=0` both count instructions and agree, and at `shift=3` a period lasts eight
+times its count: the kernel's 2 s period lasts 16 s of guest time. The detector reports at the first
+check after the CPU's heartbeat is more than 16 s old (twice `heartbeat_stall_ticks`), so the longer
+period only places the report between 16 and 32 s of the heartbeat's age, 2 to 4 billion
+instructions at `shift=3`, where `shift=0` takes at least 16 billion. On hardware the counter and
+its overflow are one. A hart halted in `wfi` does not follow that reading: the halt boots' wedged
+hart takes its checks within about a period in CI. On a plain TCG boot, the halt boots' and every
+other cell's, the detector arms and fires no earlier than on hardware: a fire needs the interrupted
+context in kernel mode with interrupts masked and the CPU's own heartbeat older than twice
+`heartbeat_stall_ticks`, read when the check runs, and the overflow's timing decides only when that
+is. So the halt boots' wedged hart is reported by its detector too, after the heartbeat check's
+report, which the case requires: the second grace, not the overflow's timing, puts the observer's
+report first (detector 4 of [scheduling-internals.md § Softlockup
 Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)). A CPU that is not
 wedged, unmasked or with a fresh heartbeat, is not reported whenever the check runs. The boot log
 names whether the detector armed.
@@ -1828,9 +1824,10 @@ the case. The host computes the verdict and kills QEMU, as for the `terminal` ca
 
 In CI it runs inside each `usertest` cell (both arches, both profiles), on the default boot the
 cell's `cargo xtask mkdisk` restored: the halt boots and the spin boots on both arches, the x86_64
-spin boots skipping where the runner's guest has no PMU. The spin boots add about two minutes to
-each riscv64 cell, a minute each, measured on a host whose two halt boots took the 54 s the riscv64
-debug cell's take (56 s).
+spin boots skipping where the runner's guest has no PMU. The spin boots take about 80 s of each
+riscv64 cell in CI, about 40 s each, in both profiles; at `shift=0` they took 284 s of the riscv64
+debug cell. On a 16-core host the whole wedge case took 109 s at `shift=3` and 204 s at `shift=0`
+in the release profile.
 
 ### CET shadow stacks (`cet` case)
 

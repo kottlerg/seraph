@@ -170,11 +170,11 @@ service executes as built, since procmgr verified it.
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
   through the request gate of `shared/ipc` (`ipc::gate`; `sessiond_labels::SERVICE_TABLE` on its
-  service endpoint, `STOP_TABLE` on its stop endpoint, `BOOTSTRAP_TABLE` on the round endpoints of
-  its view services and its configuration reader): a request whose label, badge kind, rights, word
-  count or capability count no row admits is refused with one reply, and its capabilities deleted,
-  so a label of one endpoint sent on the other is refused as one it does not serve
-  ([ipc-design.md](ipc-design.md) § Request Contract).
+  service endpoint, `STOP_TABLE` on its stop endpoint, `RESOLVE_TABLE` on its resolve endpoint,
+  `BOOTSTRAP_TABLE` on the round endpoints of its view services and its configuration reader): a
+  request whose label, badge kind, rights, word count or capability count no row admits is refused
+  with one reply, and its capabilities deleted, so a label of one endpoint sent on the other is
+  refused as one it does not serve ([ipc-design.md](ipc-design.md) § Request Contract).
 - `READ_STATEMENT`, which has sessiond make one read of the provisioning statement, is a test hook:
   sessiond serves it only under the services-layer hold and refuses it `INVALID_ARGUMENT` in any
   other image, so no session of a default image can ask for a read (`services/sessiond`;
@@ -1315,9 +1315,9 @@ configuration role ([signing.md](signing.md)).
   else.
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
   admits another, and each client's badge identity is drawn per (client, endpoint) pair under a key
-  only sessiond holds, so two servers cannot correlate a client, as built for the image's admission
-  (image policy's `clients.<profile>`; `services/sessiond`); a statement's admission is
-  [#2157](https://github.com/kottlerg/seraph/issues/2157).
+  only sessiond holds, so two servers cannot correlate a client, as built (image policy's
+  `clients.<profile>`, and the `clients` list of the server's image or machine profile;
+  `services/sessiond`).
 - A profile that sets `private_image` keeps its session's text out of the image shared across
   owners, so another owner cannot time its starts through that image, as built (`services/procmgr`,
   `services/sessiond`; [process-lifecycle.md](process-lifecycle.md) § Tree Attributes).

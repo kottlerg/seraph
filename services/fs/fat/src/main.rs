@@ -2299,10 +2299,7 @@ fn write_file_bytes(
     // (`PageCache::write_run`). Heap-allocated to keep the write-path frame
     // within the default 32 KiB stack envelope when release LTO inlines the
     // nested helpers.
-    let mut run = Vec::new();
-    run.try_reserve_exact(PAGE_BYTES)
-        .map_err(|_| FatError::NoMemory)?;
-    run.resize(PAGE_BYTES, 0);
+    let mut run = bpb::zeroed(PAGE_BYTES)?;
     let geometry = fat_parse::file_write::Geometry {
         sectors_per_cluster: state.sectors_per_cluster,
         bytes_per_sector: state.bytes_per_sector,
@@ -2575,13 +2572,12 @@ fn handle_write_memory(
     // FS_WRITE_MEMORY path past the default 32 KiB stack envelope
     // once it cascades into `write_file_bytes → insert_entry → …`. A heap
     // that cannot hold it is the driver's want of memory.
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(byte_count).is_err()
+    let Ok(mut buf) = bpb::zeroed(byte_count)
+    else
     {
         reply_with(ipc::fs_errors::OUT_OF_MEMORY, reply);
         return;
-    }
-    buf.resize(byte_count, 0);
+    };
     let Ok(restricted_cap) = syscall::cap_derive(src_cap, RIGHTS_MEM_MAP)
     else
     {

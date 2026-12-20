@@ -1683,7 +1683,7 @@ fn trailer_line(saved: &SavedRun, outcome: &RunOutcome) -> String
         match saved.execution
         {
             Execution::Standard => "off",
-            Execution::Icount => "on",
+            Execution::Icount | Execution::CoarseIcount => "on",
         },
         saved.run,
         outcome.status.label().replace(' ', "_"),

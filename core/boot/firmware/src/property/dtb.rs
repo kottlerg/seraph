@@ -272,6 +272,9 @@ fn node_reading<'a>(
 /// past them only after an opening resets it, which the check asserts, so a
 /// step's write there changes no answer, and comparing all `D` levels at each
 /// step would make the check's cost grow with `D` rather than with the tree.
+/// The loop runs over the `D` levels and leaves past the live ones, so its
+/// bound is the constant `D`: a bound that depends on the symbolic `depth`
+/// leaves a bounded proof's unwinding undecided.
 #[expect(
     clippy::too_many_arguments,
     reason = "the check judges one step of any of three walks, each argument a part of the step               it judges"
@@ -292,9 +295,12 @@ fn nesting_holds<
     recorded: impl Fn(&S) -> S,
 )
 {
-    let live = depth.saturating_add(1);
-    for (i, (b, a)) in before.iter().zip(after.iter()).take(live).enumerate()
+    for (i, (b, a)) in before.iter().zip(after.iter()).enumerate()
     {
+        if i > depth
+        {
+            break;
+        }
         let expected = match event
         {
             FdtEvent::BeginNode { .. } if i == depth => empty,

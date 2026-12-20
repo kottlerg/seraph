@@ -463,7 +463,10 @@ sender logging without pause does not push a quieter or a dead sender's last lin
 sender's lines below every `hold` sink's level, which no window paces, do not push out its own lines
 a sink has still to write. The kernel's slot and logd's own are the exception: no window paces them
 (§ Hold window), so a further entry of theirs drops their oldest entry no `hold` sink shows and has
-not written, and keeps the others, which the byte bound alone then limits. An entry dropped before a
+not written, and keeps the others, which the byte bound alone then limits. A crash report's slot
+(§ Crash reports) keeps at least `crash_report::MAX_LINES` (82) entries, the longest crash block
+([services/crashd/docs/block-format.md](../../crashd/docs/block-format.md)), whatever the per-slot
+bound, so the one block written in it is held whole within the byte bound. An entry dropped before a
 sink reached it is counted as that sink's drop. The bound holds whatever the number of senders, so a
 logd restarted while memory is critical, to which every live sender is new, holds no more history
 than any other ([README](../README.md) § Role, Reserve service).
@@ -960,6 +963,7 @@ crash report:
   and its word 0 is the whole badge. A reader that trusts a crash block trusts it only from a
   flagged slot: the block was written by a holder of the debug authority through procmgr, about the
   process the badge's identity names.
+- **The history.** The slot keeps a whole crash block past the per-slot bound (§ History).
 - **The eviction.** A death of the process evicts the crash report's slot with the process's, when
   it is live (§ Death-notification cascade), and a resync evicts it with its process
   (§ Death-queue resync). A crash report written after its process's death makes a slot that the

@@ -150,6 +150,7 @@ dependencies = [
  "crashd-core-file",
  "crashd-oom-hold",
  "ipc",
+ "log",
  "recv-pool",
  "syscall",
  "syscall-abi",
@@ -171,6 +172,7 @@ version = "0.1.6"
 name = "crashme"
 version = "0.1.6"
 dependencies = [
+ "crash-report",
  "ipc",
  "mem-fill",
  "syscall",
@@ -419,6 +421,7 @@ dependencies = [
  "app-manifest",
  "boot-firmware",
  "boot-protocol",
+ "crashd-core-file",
  "devmgr-firmware",
  "driver-binding",
  "elf",
@@ -740,6 +743,7 @@ dependencies = [
 name = "logd-slot-table"
 version = "0.1.6"
 dependencies = [
+ "crash-report",
  "death-set",
  "ipc",
  "logd-codec",
@@ -1296,6 +1300,7 @@ version = "0.1.6"
 dependencies = [
  "bench",
  "byte-size",
+ "crashd-core-file",
  "driver-binding",
  "elf",
  "fatfs-parse",

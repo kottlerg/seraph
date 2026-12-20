@@ -364,6 +364,9 @@ services/svctest/
         │                      #   process's, under the process's origin, read by its owner's
         │                      #   reader alone; `CRASH_ORIGIN`; procmgr's `CRASH_REPORTER` for a
         │                      #   system process and an operator session's leader, and its refusals
+        ├── crash_origin.rs    # crashd's blocks and cores by origin: a session job's block in a
+        │                      #   flagged slot of its session, read whole; a forged block in none;
+        │                      #   eviction by owner against `core_file::store::evict`; `INTERRUPT`
         ├── vfsd_sessions.rs   # vfsd's session-minter labels on `vfsd.sessions.test`: a session's
         │                      #   open and end, the dead caps of an ended session, its roots (a
         │                      #   synthetic node, an anchor, an owner directory's first and
@@ -434,8 +437,8 @@ the `logd_flood`, `logd_sinks` and `logd_flush` phases (`caps[22]` and `caps[24]
 `rtc_create_retry` phase (`caps[19]`), the vfsd swap-partition phase (`caps[14]`), the `blk_regions`
 phase (`caps[25]`), the `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases (`caps[18]`), the
 `sessiond_operator` phase and the `oom_policy` phase's session case (`caps[15]` and `caps[29]`), the
-`crash_report_badges` phase (`caps[6]`, `caps[15]`, `caps[27]` and `caps[28]`), the
-`logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase (`caps[15]`, `caps[28]`
+`crash_report_badges` phase (`caps[6]`, `caps[15]`, `caps[27]` and `caps[28]`), the `crash_origin`
+phase (`caps[6]` and `caps[15]`), the `logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase (`caps[15]`, `caps[28]`
 and `caps[29]`), the `vfsd_unmount_remount` phase's `owner-server` case (`caps[29]`), the
 `crash_endpoint`, `logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`, `memmgr_swap`,
 `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
@@ -474,7 +477,7 @@ zero.
 | `caps[3]` | `devmgr.bind`     | devmgr class-deny, bind-deny, and on-demand-bind phases: the `SEND\|GRANT` registry cap `BIND_DRIVERS` needs |
 | `caps[4]` | `vfsd.mount`      | vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
 | `caps[5]` | `vfsd.deny`       | vfsd `MOUNT` deny phase; `UNMOUNT` deny case |
-| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED`; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter |
+| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED`; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter; `crash_origin` phase: the crash-report and job slots of an operator session's jobs, their origin, and their history |
 | `caps[7]` | `devmgr.class.serial` | device-location and drivers stray-cap phases, and the `serial_transmit` phase: the `serial` class SEND |
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers stray-cap phases: the `input` class SEND |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
@@ -483,7 +486,7 @@ zero.
 | `caps[12]` | `devmgr.class.input-deny` | drivers deny phase: an `input` class SEND without the driver's rights |
 | `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers stray-cap phase: the SEND its framebuffer case floods |
 | `caps[14]` | `vfsd.swap`      | vfsd `GET_SWAP_PARTITION` phase: the stale-version refusal only, swapd holding the partition |
-| `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `oom_policy` phase: opens the operator session whose leader runs the large job; `logd_restart` phase: opens the operator session whose leader logs a line to each logd instance; `crash_report_badges` phase: opens the operator session whose leader's crash report it checks |
+| `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `oom_policy` phase: opens the operator session whose leader runs the large job; `logd_restart` phase: opens the operator session whose leader logs a line to each logd instance; `crash_report_badges` phase: opens the operator session whose leader's crash report it checks; `crash_origin` phase: opens the operator session whose jobs fault, and the job-leader session whose app it interrupts |
 | `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and stray-cap phases: the `hwrng` class SEND |
 | `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's rights |
 | `caps[18]` | `memmgr.swap` (`SEND\|GRANT`) | `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases: memmgr's swap labels, as a second swap client beside swapd, registering nothing, over a RAM slot store |
@@ -698,6 +701,18 @@ owner `QUERY_ORIGIN` reads of its slot's session, with the operator profile, and
 evicted by the leader's death once the session ends. `CRASH_REPORTER` on svctest's own procmgr
 SEND must be refused by procmgr's request gate, and for a badge no process carries
 `INVALID_BADGE`. The
+`crash_origin` phase ([`crash_origin.rs`](src/phases/crash_origin.rs)), with crashd's test recipe
+staged, opens an operator session through `caps[15]` and requires: a fault of its job
+(`crashme vm`) to leave one new slot flagged and named `crash-report`, keyed by the crash-report
+badge over the job's identity, under the session's origin (operator profile, class `interactive`),
+whose history read through `caps[6]` holds the block from `CRASH-BEGIN` to `CRASH-END`, and one new
+core whose name carries the session's owner; a complete block its job writes on its own log cap
+(`crashme forge`) to sit only in unflagged slots; faults of its jobs, under the recipe's
+`CORE_DIR_BYTES`, to leave after each dump the listing before it less what
+`core_file::store::evict` chooses, until a system core and then a core of the session's owner have
+been evicted, the system keeping a core throughout; and crashme in its `oom-hold` mode, created by
+a job-leader session's host and ended by `INTERRUPT` with the destroy default, to leave no new core
+and no new flagged slot. The
 svcmgr stray-cap phase floods svcmgr, through `caps[20]`, with 512 calls of each of seven cases,
 every call carrying `MSG_CAP_SLOTS_MAX` caps: an unknown label (`UNKNOWN_OPCODE`),
 `HANDOVER_COMPLETE`, `PUBLISH_ENDPOINT`, `STOP_CANDIDATE`, `LIST_CANDIDATES`, and

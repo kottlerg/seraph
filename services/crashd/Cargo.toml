@@ -20,6 +20,9 @@ core-file = { package = "crashd-core-file", path = "core-file" }
 # The report block's emitter and the stack walk, host-tested there.
 crash-report = { path = "../../shared/crash-report" }
 ipc = { path = "../../shared/ipc" }
+# A crash block's lines on the crash report's SEND, each reported taken or
+# not (`emit_line_on`).
+log = { path = "../../shared/log" }
 # Which faults crashd holds for want of memory, and how each hold ends,
 # host-tested there.
 oom-hold = { package = "crashd-oom-hold", path = "oom-hold" }

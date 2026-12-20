@@ -7,8 +7,10 @@
 //!
 //! A block's lines may sit among other lines, and among the lines of other
 //! blocks: each line is found by its tag wherever it starts on a log line
-//! (logd prefixes it with `[crashd] `), and a field line joins the open block
-//! whose id it carries.
+//! (logd prefixes it with its slot's name: `[crash-report#<n>] `, or
+//! `[<profile>:crash-report#<n>] ` for a process of a session, or `[crashd] `
+//! for a line crashd sends on its own log cap), and a field line joins the open
+//! block whose id it carries.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

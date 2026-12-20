@@ -141,6 +141,13 @@ pub(super) fn crashd_stall(phase: &str) -> Option<u64>
     })
 }
 
+/// The value the staged crashd recipe's `env` line gives `key`; `None`
+/// when the recipe is not staged or sets no such key.
+pub(super) fn crashd_env(key: &str, phase: &str) -> Option<String>
+{
+    recipe_text(CRASHD_RECIPE, phase).and_then(|recipe| env_value(&recipe, key).map(str::to_owned))
+}
+
 /// The text of the recipe at `path`, read as svcmgr reads it: through
 /// procmgr's verified read in the configuration role, so the body is the
 /// signed recipe less its trailer (docs/signing.md § Configuration); `None`

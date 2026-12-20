@@ -80,8 +80,9 @@ const EXIT_FAULT_BASE: u64 = 0x1000;
 const EXIT_KILLED: u64 = 0x2000;
 
 /// The directory the crash service writes cores to.
-const CORE_DIR: &str = "/data/machine/crash";
-/// The suffix of a complete core's name, after its `<seq>-<name>` stem.
+pub(super) const CORE_DIR: &str = "/data/machine/crash";
+/// The suffix of a complete core's name, after its `<seq>-<owner>-<name>`
+/// stem.
 const CORE_SUFFIX: &str = "-crashme.core";
 
 /// ELF constants the check reads (the ELF and Linux core formats).

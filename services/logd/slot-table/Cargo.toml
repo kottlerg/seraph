@@ -16,6 +16,8 @@ publish.workspace = true
 ipc = { path = "../../../shared/ipc" }
 # `LINE_BUF_SIZE`, `MAX_NAME_LEN`, the longest entry and the query rows.
 logd-codec = { path = "../codec" }
+# `MAX_LINES`: a crash report's slot keeps one whole block.
+crash-report = { path = "../../../shared/crash-report" }
 
 [dev-dependencies]
 # The overflow watch of logd's death drain and the model of the kernel's death

@@ -7,10 +7,22 @@ symbolizer and `cargo xtask run --crash-reports` read.
 
 ## Lines
 
-A crash report is one block of lines in the system log, every line of it logged at notice. logd
-prefixes each with crashd's log name, so on the serial console a line reads
-`[<seconds>] NOTICE [crashd] <line>`; a reader finds a line by its tag wherever it starts on a log
-line, whatever its level. Three kinds of line make a block, each carrying the block's `id`,
+A crash report is one block of lines in the system log, every line of it logged at notice. crashd
+sends them on the crash report's `SEND` procmgr mints from the faulting process's log source
+([operation.md](operation.md) § Per Fault), so logd keeps them in the crash report's slot, under the
+process's origin, flagged `crash_report` and named `crash-report`
+([logd IPC interface](../../logd/docs/ipc-interface.md#crash-reports) § Crash reports), and prefixes
+each with that name, so on the serial console a line reads
+`[<seconds>] NOTICE [crash-report] <line>`, or `[<profile>:crash-report]` for a process of a
+session. Without that `SEND` crashd sends them on its own log cap, under `[crashd]`. A reader finds
+a line by its tag wherever it starts on a log line, whatever its level and prefix.
+
+The console text proves no origin: any process may log a line shaped as a block's, under its own
+prefix, and its text may carry any bracket after that prefix. What proves a block was written by a
+holder of the debug authority through procmgr is the slot logd keeps it in, flagged `crash_report`
+in a `QUERY_SLOTS` row, which only the crash report's `SEND` writes. logd keeps a crash report's
+slot at least `crash_report::MAX_LINES` entries long, the longest block, so its history holds the
+block whole ([logd IPC interface](../../logd/docs/ipc-interface.md#history) § History). Three kinds of line make a block, each carrying the block's `id`,
 sixteen lowercase hexadecimal digits:
 
 ```

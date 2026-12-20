@@ -1003,8 +1003,9 @@ took within the report's bound, the rest following the decline, and before the d
 `CORE_DUMP` entry of its recipe's environment names the process (`no`, the default, names none),
 it stops the process's other threads, reads their registers and extended state and
 the mapped pages, and writes an ELF core that host `gdb` reads to `/data/machine/crash` on the root
-filesystem, under a bound of its own and within a per-core and a directory byte budget, the oldest
-core deleted first ([crashd Operation § Core Dump](../services/crashd/docs/operation.md#core-dump),
+filesystem, under a bound of its own and within a per-core and a directory byte budget, named by the
+owner of the process's origin, the oldest core of the owner holding the most bytes deleted first
+([crashd Operation § Core Dump](../services/crashd/docs/operation.md#core-dump),
 [Core Format](../services/crashd/docs/core-format.md)). A process a dump waits on, vfsd, the FAT
 driver, the block driver, devmgr and the IOMMU driver, through which the core is written, and logd,
 which the dump's outcome line and every process's log output wait on, declares itself so to

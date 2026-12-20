@@ -12,7 +12,8 @@
 //! The capture stops every listed thread but the faulting one, reads each
 //! held thread's registers and extended state, lists the space's pages,
 //! lays the core out within its byte budget, makes room in the directory by
-//! deleting the oldest cores, and writes the file under a `.part` name,
+//! deleting cores by owner, the oldest of the owner holding the most bytes
+//! first, and writes the file under a `.part` name,
 //! renamed once complete. The dump runs under a call deadline of its bound
 //! (`std::os::seraph::with_call_deadline`): each request it makes, its own
 //! and those the runtime makes for it (a file's write, its close as it is
@@ -22,12 +23,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use core_file::layout::{self, Run};
 use core_file::notes::{self, Auxv, Cause, Process, Thread};
 use core_file::policy::Policy;
-use core_file::store::{self, Entry, StoreError};
+use core_file::store::{self, Kind, Owner, StoreError};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, svcmgr_labels};
 use syscall_abi::{MAX_PAGE_RUNS, MAX_THREAD_MEM_COPY, PAGE_SIZE, PageRun, SyscallError};
 
@@ -45,9 +47,14 @@ pub const DUMP_BOUND: Duration = Duration::from_secs(60);
 /// it keeps, sized to what [`DUMP_BOUND`] writes.
 pub const CORE_BYTES_MAX: u64 = 2 << 20;
 
-/// Most bytes of the cores the directory holds together; the oldest are
-/// deleted until a new core fits.
+/// Most bytes of the cores the directory holds together, and the budget
+/// when crashd's `CORE_DIR_BYTES` setting gives none; cores leave by
+/// owner until a new core fits ([`store::evict`]).
 pub const CORE_DIR_BYTES_MAX: u64 = 64 << 20;
+
+/// The core directory's budget: [`CORE_DIR_BYTES_MAX`], or less when
+/// crashd's `CORE_DIR_BYTES` setting gives less (`crate::core_dir_bytes`).
+pub static CORE_DIR_BYTES: AtomicU64 = AtomicU64::new(CORE_DIR_BYTES_MAX);
 
 /// Most threads a core records: the faulting thread, then the others in
 /// list order. Each listed thread is stopped whether or not it is recorded.
@@ -83,6 +90,8 @@ pub struct Target
     pub no_core: bool,
     /// Whether a core may be written at all.
     pub dump: crate::Dump,
+    /// The owner the core is filed under.
+    pub owner: Owner,
 }
 
 /// How a dump ended, for its log line.
@@ -247,7 +256,7 @@ fn capture(
         authority,
         ipc_buf,
     };
-    write_core(&core, &name, |file| {
+    write_core(&core, &name, target.owner, |file| {
         write_loads(file, &core, &source, &mut bound)
     })
 }
@@ -497,21 +506,22 @@ fn list_runs(reader: u64) -> Result<Vec<Run>, Outcome>
     }
 }
 
-/// Write `core` for the process named `name`, its loads' bytes written by
-/// `write_loads` after the head: make room for it, write it under its
-/// `.part` name, and rename it once complete.
+/// Write `core` for the process named `name`, filed under `owner`, its
+/// loads' bytes written by `write_loads` after the head: make room for it,
+/// write it under its `.part` name, and rename it once complete.
 pub fn write_core(
     core: &layout::Core,
     name: &[u8],
+    owner: Owner,
     write_loads: impl FnOnce(&mut File) -> Result<(), Outcome>,
 ) -> Outcome
 {
-    let seq = match make_room(core.size)
+    let seq = match make_room(core.size, owner)
     {
         Ok(seq) => seq,
         Err(outcome) => return outcome,
     };
-    let (core_name, partial_name) = store::names(seq, name);
+    let (core_name, partial_name) = store::names(seq, owner, name);
     let partial = format!("{CORE_DIR}{partial_name}");
     if expired()
     {
@@ -549,10 +559,10 @@ pub fn write_core(
     }
 }
 
-/// Delete the `.part` files earlier dumps left and the oldest cores until a
-/// core of `size` bytes fits [`CORE_DIR_BYTES_MAX`]; the new core's sequence
-/// number.
-fn make_room(size: u64) -> Result<u64, Outcome>
+/// Delete the `.part` files earlier dumps left, and the cores
+/// [`store::evict`] chooses, until a core of `size` bytes of `owner` fits
+/// [`CORE_DIR_BYTES`]; the new core's sequence number.
+fn make_room(size: u64, owner: Owner) -> Result<u64, Outcome>
 {
     if expired()
     {
@@ -584,21 +594,29 @@ fn make_room(size: u64) -> Result<u64, Outcome>
         };
         entries.push(entry);
         let path = format!("{CORE_DIR}{}", file.to_string_lossy());
-        match entry
+        match entry.kind
         {
-            Entry::Partial(_) =>
+            Kind::Partial =>
             {
                 let _ = fs::remove_file(&path);
             }
-            Entry::Core(seq) =>
+            Kind::Core =>
             {
                 let bytes = item.metadata().map_or(0, |m| m.len());
-                cores.push((seq, bytes, path));
+                cores.push((
+                    store::Held {
+                        seq: entry.seq,
+                        owner: entry.owner,
+                        bytes,
+                    },
+                    path,
+                ));
             }
         }
     }
-    let sizes: Vec<(u64, u64)> = cores.iter().map(|(seq, bytes, _)| (*seq, *bytes)).collect();
-    let evicted = match store::evict(&sizes, size, CORE_DIR_BYTES_MAX)
+    let held: Vec<store::Held> = cores.iter().map(|(core, _)| *core).collect();
+    let budget = CORE_DIR_BYTES.load(Ordering::Relaxed);
+    let evicted = match store::evict(&held, owner, size, budget)
     {
         Ok(evicted) => evicted,
         Err(StoreError::TooLarge) =>
@@ -606,18 +624,15 @@ fn make_room(size: u64) -> Result<u64, Outcome>
             return Err(Outcome::Failed("the core exceeds the directory budget"));
         }
     };
-    for (seq, _, path) in &cores
+    for (_, path) in evicted.iter().filter_map(|&index| cores.get(index))
     {
-        if evicted.contains(seq)
+        if expired()
         {
-            if expired()
-            {
-                return Err(Outcome::Cancelled);
-            }
-            if fs::remove_file(path).is_err()
-            {
-                return Err(Outcome::Failed("an older core was not deleted"));
-            }
+            return Err(Outcome::Cancelled);
+        }
+        if fs::remove_file(path).is_err()
+        {
+            return Err(Outcome::Failed("an older core was not deleted"));
         }
     }
     Ok(store::next_seq(&entries))

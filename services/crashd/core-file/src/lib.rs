@@ -12,8 +12,9 @@
 //!   fit the per-core byte budget.
 //! - [`snapshot`]: a procmgr `SNAPSHOT` object's layout, checked, as the
 //!   source of a live process's core.
-//! - [`store`]: the core directory's file names and which older cores leave
-//!   it so a new one fits its byte budget.
+//! - [`store`]: the core directory's file names, the owner each core is
+//!   filed under, and which older cores leave it so a new one fits its byte
+//!   budget.
 //!
 //! Everything here is computation on bytes and numbers the caller read, so it
 //! is host-tested; crashd does the reading and the writing.
@@ -25,6 +26,8 @@ extern crate alloc;
 pub mod layout;
 pub mod notes;
 pub mod policy;
+#[cfg(any(test, kani, fuzzing))]
+pub mod property;
 pub mod snapshot;
 pub mod store;
 

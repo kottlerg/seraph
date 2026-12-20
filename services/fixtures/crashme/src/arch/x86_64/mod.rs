@@ -3,7 +3,14 @@
 
 // services/fixtures/crashme/src/arch/x86_64/mod.rs
 
-//! x86-64: the illegal instruction the `exception` mode executes.
+//! x86-64: the illegal instruction the `exception` mode executes, and the
+//! architecture and register-file size of the block the `forge` mode writes.
+
+/// The architecture a block names.
+pub const ARCH: crash_report::Arch = crash_report::Arch::X86_64;
+
+/// Words of the register file a block carries.
+pub const REGS_WORDS: usize = syscall_abi::REGS_X86_64_SIZE / 8;
 
 /// Execute `ud2`, which raises `#UD`; the thread never returns from it.
 pub fn illegal_instruction() -> !

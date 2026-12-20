@@ -3,7 +3,14 @@
 
 // services/fixtures/crashme/src/arch/riscv64/mod.rs
 
-//! riscv64: the illegal instruction the `exception` mode executes.
+//! riscv64: the illegal instruction the `exception` mode executes, and the
+//! architecture and register-file size of the block the `forge` mode writes.
+
+/// The architecture a block names.
+pub const ARCH: crash_report::Arch = crash_report::Arch::Riscv64;
+
+/// Words of the register file a block carries.
+pub const REGS_WORDS: usize = syscall_abi::REGS_RISCV64_SIZE / 8;
 
 /// Execute `unimp`, which raises an illegal-instruction exception; the thread
 /// never returns from it.

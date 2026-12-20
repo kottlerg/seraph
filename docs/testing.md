@@ -601,7 +601,8 @@ of logdisk leaves the earlier file in place. The ubench staging removes logdisk'
 writes would run beside the measurements, and each profile that starts its session at boot, whose
 view service and leader would too. The `ci`, `burn-in` and `none` sets stage crashd's test
 recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
-crashd writes a core of each `crashme` death, and `CRASHD_OOM_STALL_MS=5000`, which svctest's
+crashd writes a core of each `crashme` death, `CORE_DIR_BYTES=4194304`, a core directory svctest's
+`crash_origin` phase fills past one owner's share, and `CRASHD_OOM_STALL_MS=5000`, which svctest's
 `crashd_oom_hold` phase reads as the least time a fault memmgr declined for want of memory is held
 before the hold times out, still longer than oomd's grace and cooldown together (3000 ms); svctest's
 `crashd_*` phases check them ([Crash reports](#crash-reports)), and its `crashd.core` seed is the
@@ -1201,6 +1202,16 @@ and has the fixture write a page it has not touched, reading the stall from the 
 recipe: once the filler gives the memory back within the stall, and the write completes after the
 hold; once the filler keeps it until the fixture has died, and the fixture dies of the fault at
 least the stall after its write, with no core written.
+
+The `crash_origin` phase checks blocks and cores by their process's origin: a fault of a job of an
+operator session leaves its block in one new slot logd flags as a crash report's, under the
+session's origin, read whole from the history from `CRASH-BEGIN` to `CRASH-END`, and a core whose
+name carries the session's owner; a complete block a job writes on its own log cap (`crashme
+forge`) is that job's lines, in no flagged slot; faults of the session past its share of the
+4 MiB directory delete, at each dump, what `core_file::store::evict` chooses from the names and
+sizes alone, the system's cores first and then the session owner's, the system keeping a core
+throughout; and a process ended by `INTERRUPT` leaves no core and no flagged slot
+([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md) § Eviction).
 
 In CI the svctest cell's `ci` boot passes `--crash-reports reports` to `cargo xtask run --runs 1`,
 its `crash-endpoint` boot and the usertest cell's boot pass `--crash-reports none`. Each makes the

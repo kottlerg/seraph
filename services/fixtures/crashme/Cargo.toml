@@ -10,6 +10,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# `forge` writes a block of the form the crash service writes.
+crash-report = { path = "../../../shared/crash-report" }
 # `worker` binds a thread's exception class and holds its fault itself.
 ipc = { path = "../../../shared/ipc" }
 # `oom-fill` fills memmgr's pool up to the system reserve.

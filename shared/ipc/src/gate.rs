@@ -1104,11 +1104,13 @@ mod proofs
     /// `OPEN_SESSION` whose profile name is at most 8 bytes and whose read
     /// scope names no owner; the longer names, the scopes' owners, and the
     /// read-back of each request as it was built, the fuzz target and
-    /// the host tests reach. The longest loop is the name's check, at most 8
-    /// bytes, and the byte copy of its word, so an unwind bound of 40 covers
-    /// them and the search of the 12 rows.
+    /// the host tests reach. The longest loop is the search of the session
+    /// table's 12 rows; the name's check (at most 8 bytes), the copy of its
+    /// word, and the read of the scope's owners (at most 8) are shorter. An
+    /// unwind bound of 13 covers them and no more, since each loop of a
+    /// symbolic bound is unrolled to the bound.
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(13)]
     fn every_log_minter_request_is_read_as_its_minters()
     {
         let msg = property::any_message::<4>();

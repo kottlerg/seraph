@@ -104,9 +104,13 @@ jobs:
     # 600 s limit, so 40 minutes is a backstop (docs/testing.md § Bounded
     # verification). Run only when the plan owes a job, since a job of an
     # empty matrix fails. Reading the stored parts, artifacts of other runs,
-    # needs `actions: read`. At most four run side by side, so a run that
-    # proves every crate leaves the rest of the repository's concurrent
-    # hosted jobs to the build-test runs that gate merges.
+    # needs `actions: read`. At most four run side by side: a build-test run
+    # takes about 15 of the account's 20 concurrent hosted jobs, so four is
+    # the largest bound that never starves a gating run, and nothing waits
+    # on a full proof run. A run that proves every job, 71 of them at about
+    # 6.9 minutes each (run 50601983086), takes about 2 hours 5 minutes at
+    # this bound; a push run proves only the jobs whose keys its change
+    # moved.
     needs: plan
     if: needs.plan.outputs.owed == 'true'
     name: prove (${{ matrix.package }} ${{ matrix.shard }})

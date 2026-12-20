@@ -10,7 +10,9 @@
 # merge gate reads build-test.yml's run of master's tip alone, and a failure
 # here is a defect of master, recorded and fixed before the release
 # (docs/conventions.md § CI Gating). A pull request owes a local run of each
-# harness and fuzz target its change touches instead.
+# harness and fuzz target its change touches instead. A run that proves every
+# job takes about 2 hours 5 minutes (71 prove jobs, four side by side,
+# .github/workflows/kani.yml; run 50601983086), the fuzz job about 9 minutes.
 
 name: kani-fuzz
 

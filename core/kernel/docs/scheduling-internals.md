@@ -2796,8 +2796,10 @@ overflows some 600 s after it is armed rather than 2 s; the wedge case's spin bo
 for that reason. A hart halted in `wfi` does not follow that reading: the wedge case's halt boots
 leave one, and in CI it takes its checks within about a period, so its detector reports it after
 the heartbeat check's report. That order rests on `hardlockup::stall_ticks` alone, never on when
-the overflow comes. Under icount (`cargo xtask run --icount`) the counter and its overflow agree,
-since both count instructions, and on hardware they are one: the mismatch is the emulator's. It
+the overflow comes. Under icount at `shift=0` (`cargo xtask run --icount`) the counter and its
+overflow agree, since both count instructions, and on hardware they are one: the mismatch is the
+emulator's. The wedge case's spin boots run at `shift=3`, where the overflow comes after eight
+times the period's count, which delays the check and leaves its verdict as it is. It
 moves only the time of the check, never its verdict, which reads the interrupted mode, the
 interrupt mask and the CPU's own heartbeat at the moment the check runs: a late check sees a wedge
 that is still there late, and a CPU that recovered, or never stalled, unmasked or with a fresh

@@ -1339,7 +1339,7 @@ agent holds.
   creator's (§ Showing scope). Its `ProcessInfo` names the path it was created from, which std
   answers as its own executable (`current_exe`).
 - **No leader creates one.** procmgr refuses the create from a job root, a session's leader. A
-  leader's spawn of a file on a job badge launches the image's runner, the hidden entry `run` of
+  leader's spawn of a file on a job badge launches the image's runner, the entry `run` of
   `seraph.run`, as that job, and the runner creates the agent, which holds the runner's grants and
   not the leader's ([apps/run/README.md](../apps/run/README.md)).
 - **Who carries the attribute.** In the image set, the shell's entry and the runner's carry

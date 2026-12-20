@@ -337,7 +337,7 @@ The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, 
 (`src/apps/base.rs`): `seraph.commands`, whose entries are the command-line tools, `seraph.hello`,
 `seraph.log`, `seraph.run` and `seraph.shell`, each entry's executable the body of the program the
 build installs at `programs/<name>` in the sysroot (the sign leaves it unsigned, and no image holds
-it), presenting `terminal` to any caller but the runner's, which is hidden and admits a leader
+it), presenting `terminal` to any caller but the runner's, which admits a leader
 alone, its manifest asking `namespace:read` for a tool that reads the files its operands name,
 `namespace` for one that writes them or for the shell, `logd.control logd.query` for `log`, and
 `commands files runtime temp` for the runner. The shell's entry and the runner's carry

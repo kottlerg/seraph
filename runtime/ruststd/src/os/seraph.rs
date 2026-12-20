@@ -4638,10 +4638,12 @@ pub mod process {
         /// child's named caps hold; descriptors beside bootstrap caps or a
         /// restore; and descriptors for another app's entry or a command,
         /// whose view is built from what its job holds and never from its
-        /// spawner's (docs/application-model.md § Principles). A file's child
-        /// and a program of the spawner's own app, which runs in the spawner's
-        /// view, take them; on a badge [`Self::job_badge`] names, the own
-        /// program is launched as its app's entry and refused as one.
+        /// spawner's (docs/application-model.md § Principles). A file's child,
+        /// an agent included, and a program of the spawner's own app, which
+        /// runs in the spawner's view, take them; on a badge
+        /// [`Self::job_badge`] names, the own program is launched as its
+        /// app's entry and a file by the runner entry, each refused as an
+        /// entry.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn descriptor(&mut self, number: u32, cap: u64) -> &mut Self;
 
@@ -4657,9 +4659,10 @@ pub mod process {
         /// a leader runs its own app as a job; without one, the default `0`,
         /// the spawn takes the process's own `viewd.job`, and a leader's,
         /// which holds none, is refused `Unsupported`. A path outside the
-        /// apps and `/commands` is refused `InvalidInput` on a badge, which
-        /// launches no file, and a bare name's `PATH` search passes over the
-        /// directories outside them.
+        /// apps and `/commands` launches the runner, the entry `run` of the
+        /// base app `seraph.run`, in that job, which creates the file as its
+        /// agent; a bare name's `PATH` search passes over the directories
+        /// outside them.
         ///
         /// The leader's badge launches its job's first process once: a launch
         /// it installs a view for marks the job launched, and a later launch on

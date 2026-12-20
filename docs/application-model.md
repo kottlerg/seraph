@@ -469,7 +469,7 @@ built: procmgr's create of an agent, its record and sessiond's flag of a tree
   `LAUNCH_VIEW`), so it holds exactly what that view holds, the creator's container and `/self`
   names included, and nothing more.
 - A leader never creates an agent. A leader's spawn of a file on a job badge launches the image's
-  runner, the hidden entry `run` of `seraph.run`, as that job, and the runner creates the agent,
+  runner, the entry `run` of `seraph.run`, as that job, and the runner creates the agent,
   which holds the runner's grants, not the leader's.
 
 ---

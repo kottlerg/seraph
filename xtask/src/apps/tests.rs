@@ -692,7 +692,6 @@ fn the_base_apps_pack_into_the_image_set_and_pass_the_image_check()
                 app.identifier.as_bytes(),
                 app.entries
                     .iter()
-                    .filter(|entry| !entry.hidden)
                     .map(|entry| entry.name.as_bytes())
                     .collect(),
             )

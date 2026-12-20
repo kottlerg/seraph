@@ -9,7 +9,9 @@ file with `std::process::Command`, which creates it as the runner's agent: an ag
 `seraph.run run`, under the runner's launch view, with the runner's standard streams and
 environment. It waits for the agent and exits with its status.
 
-The entry is hidden, so `/commands` holds no `run`; it admits a `leader` caller alone, presents
+The entry is not hidden, since procmgr creates a hidden entry only for a creator of its own app, so
+`/commands` holds `run`, and a leader's shell runs `run <file>` as it runs `<file>`; it admits a
+`leader` caller alone, presents
 `terminal`, carries `runs-unsealed`, and asks `commands files runtime temp`, of which the console
 and recovery profiles' image grants grant `files`, the one ask the default rules leave to consent.
 In a tree whose profile leaves `unsealed` at `no`, every shipped profile's, procmgr refuses the

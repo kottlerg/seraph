@@ -4,10 +4,11 @@
 // runtime/ruststd/src/sys/process/seraph.rs
 
 //! `std::process::Command` for Seraph: spawns the target binary via
-//! `CREATE_FROM_FILE` to procmgr, or an app's entry or program via
-//! `CREATE_FROM_APP` given its view by the job badge, by where its path lies
-//! (runtime/ruststd/README.md § Spawning), optionally installs shmem-backed stdio
-//! pipes via `CONFIGURE_PIPE`, hands procmgr a death relay on a per-child
+//! `CREATE_FROM_FILE` to procmgr, or as the spawner's agent via
+//! `CREATE_UNSEALED`, or an app's entry or program via `CREATE_FROM_APP` given
+//! its view by the job badge, by where its path lies
+//! (runtime/ruststd/README.md § Spawning), optionally installs shmem-backed
+//! stdio pipes via `CONFIGURE_PIPE`, hands procmgr a death relay on a per-child
 //! `EventQueue`, starts the child, and surfaces `Child::wait` /
 //! `Child::kill` on top of the resulting caps.
 //!

@@ -731,7 +731,7 @@ ceiling, so it starts a job itself (`JOB_BADGE` on its `viewd.resolver`, launch.
 badges) and names the job's badge, which stays the caller's, to the spawn. On a named badge a
 program of the spawner's own app is launched as that app's entry (`argv_env::app::on_job_badge`),
 since a leader runs its own app as a job and its badge installs no same-app child, and a path
-outside the apps and `/commands` launches the runner, the hidden entry `run` of `seraph.run`
+outside the apps and `/commands` launches the runner, the entry `run` of `seraph.run`
 (`argv_env::app::RUNNER_PATH`), since a leader creates no agent: the runner's argv is its own path,
 the file's path as the `Command` names it, and the `Command`'s arguments, and the runner walks the
 file and creates it as its own agent ([apps/run/README.md](../../apps/run/README.md)), so std does
@@ -912,10 +912,10 @@ the child's `creator_rounds` `CREATOR_ROUNDS_NAMED`, and once the child has star
 descriptors in named rounds (`ipc::bootstrap::pack_named`) as § Bootstrap caps serves positional
 ones, under the same call deadline and death watch; the caps no round moved are deleted.
 
-A file's child and a program of the spawner's own app take descriptors: the own program runs in its
-spawner's view (§ Spawning), so a descriptor stays in the sandbox it came from. On a job badge the
-`Command` names (`CommandExt::job_badge`), the own program is launched as its app's entry and
-refused as one. Another app's entry
+A file's child and a program of the spawner's own app take descriptors: the own program and an agent
+run in their spawner's view (§ Spawning), so a descriptor stays in the sandbox it came from. On a
+job badge the `Command` names (`CommandExt::job_badge`), the own program is launched as its app's
+entry and a file by the runner entry, and each is refused as an entry. Another app's entry
 and a command are refused `InvalidInput` with nothing created. Their view is built from what the
 job holds and never from their spawner's
 ([docs/application-model.md](../../docs/application-model.md) § Principles), and every capability

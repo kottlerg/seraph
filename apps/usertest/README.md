@@ -63,8 +63,9 @@ spawn. Each tester's bound is the lesser of `TESTER_BOUND_MS` and the time the w
 and a tester not started when the whole run's bound passes is a FAIL line of its own
 (`<tester>: FAIL, not started: the run's bound of <ms> ms passed`). So hung testers hold a boot at
 most the whole run's bound and one drain, however many testers the image holds. It is 75000 ms:
-three times the whole run of the 21 testers on a loaded host (24.4 s on riscv64 debug, the slowest
-canonical cell, at a host load of about 10), so a passing run does not reach it. With the drain the
+three times the whole run of 21 testers on a loaded host (24.4 s on riscv64 debug, the slowest
+canonical cell, at a host load of about 10), which the 22nd, the runner's tester, lengthens by one
+agent's run, so a passing run does not reach it. With the drain the
 testers hold a boot at most 80 s, below the 100 s added bound the CI cells' budgets are derived with
 ([docs/build-system.md](../../docs/build-system.md) § Continuous Integration), so every FAIL line
 reaches the log before the cell's budget ends the boot; a change to either bound or the drain that

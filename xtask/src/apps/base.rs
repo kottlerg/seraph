@@ -16,8 +16,8 @@
 //!
 //! Every entry presents `terminal`. Every entry but the runner's admits `any`
 //! caller: a leader's job and a job's own process both start them. The
-//! runner's entry admits a `leader` alone, is hidden from `/commands`, and
-//! carries `runs-unsealed`, as does the shell's: each runs a file a person
+//! runner's entry admits a `leader` alone and carries `runs-unsealed`, as
+//! does the shell's: each runs a file a person
 //! names as its agent (docs/signing.md § Code with no signer). The image key's
 //! chain holds no identifier prefix, so every identifier here lies under it.
 
@@ -49,8 +49,6 @@ pub struct BaseEntry
     pub asks: Option<&'static str>,
     /// Who may launch the entry.
     pub callers: Callers,
-    /// Whether the entry is hidden from `/commands`.
-    pub hidden: bool,
     /// Whether the entry's seal carries `runs-unsealed`: its process may
     /// create agents in a tree its profile flags.
     pub runs_unsealed: bool,
@@ -67,7 +65,7 @@ pub struct BaseApp
 }
 
 /// An entry of `program` under its own name asking `asks`, which any
-/// caller may launch, shown in `/commands`, creating no agent.
+/// caller may launch, creating no agent.
 const fn entry(program: &'static str, asks: Option<&'static str>) -> BaseEntry
 {
     BaseEntry {
@@ -75,7 +73,6 @@ const fn entry(program: &'static str, asks: Option<&'static str>) -> BaseEntry
         program,
         asks,
         callers: Callers::Any,
-        hidden: false,
         runs_unsealed: false,
     }
 }
@@ -90,10 +87,12 @@ const SHELL: BaseEntry = BaseEntry {
 
 /// The runner's entry, which std launches for a file a session's leader
 /// names on a job badge (runtime/ruststd/README.md § Spawning): a leader
-/// creates no agent, so the runner creates it, with the runner's asks.
+/// creates no agent, so the runner creates it, with the runner's asks. It
+/// is not hidden, since procmgr creates a hidden entry only for a creator of
+/// its own app, and a leader of another app launches it: `/commands` holds
+/// `run`, which only a leader may launch.
 const RUNNER: BaseEntry = BaseEntry {
     callers: Callers::Leader,
-    hidden: true,
     runs_unsealed: true,
     ..entry("run", Some("commands files runtime temp"))
 };
@@ -187,7 +186,7 @@ pub fn specs(sysroot: &Path) -> Result<Vec<AppSpec>>
                     exec,
                     presents: Presents::Terminal,
                     callers: base.callers,
-                    hidden: base.hidden,
+                    hidden: false,
                     interpreter: false,
                     runs_unsealed: base.runs_unsealed,
                     interpreted: None,

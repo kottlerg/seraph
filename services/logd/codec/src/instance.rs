@@ -41,13 +41,26 @@ const OVERFLOW_FIRST: u32 = 2;
 // A stored name's length fits a `NameCount`'s length byte.
 const _: () = assert!(MAX_NAME_LEN <= u8::MAX as usize);
 
+/// The name a sender that registers `ipc::log_labels::CRASH_REPORT_NAME`, the
+/// name logd gives a crash report's slot, is stored under, so no process
+/// writes lines that read as a crash report.
+pub const CRASH_REPORT_NAME_TAKEN: &[u8] = b"crash-report_";
+
 /// Write into `out` the stored form of the name a sender requested, and
 /// return its length: its first [`MAX_NAME_LEN`] bytes, `kernel` taken as
-/// `kernel_` ([`crate::kernel::stored_name`]), and each `#` written `_`.
+/// `kernel_` ([`crate::kernel::stored_name`]), `crash-report` as
+/// [`CRASH_REPORT_NAME_TAKEN`], and each `#` written `_`.
 pub fn stored_name(requested: &[u8], out: &mut [u8; MAX_NAME_LEN]) -> usize
 {
     let requested = requested.get(..MAX_NAME_LEN).unwrap_or(requested);
-    let requested = crate::kernel::stored_name(requested);
+    let requested = if requested == ipc::log_labels::CRASH_REPORT_NAME
+    {
+        CRASH_REPORT_NAME_TAKEN
+    }
+    else
+    {
+        crate::kernel::stored_name(requested)
+    };
     let mut len = 0usize;
     for (dst, &b) in out.iter_mut().zip(requested)
     {
@@ -289,12 +302,15 @@ mod tests
 
     // Defect caught: a `#` kept in a stored name, so `a#2` (a name) reads as
     // the second instance of `a`, or a name with `#` counted apart from the
-    // name it shows as, so two instances share a label.
+    // name it shows as, so two instances share a label; or a process stored
+    // under the kernel's name or a crash report's.
     #[test]
     fn a_hash_is_stored_as_an_underscore_and_shares_that_names_count()
     {
         assert_eq!(stored(b"a#2"), b"a_2");
         assert_eq!(stored(b"kernel"), b"kernel_");
+        assert_eq!(stored(b"crash-report"), CRASH_REPORT_NAME_TAKEN);
+        assert_eq!(stored(b"crash-report#2"), b"crash-report_2");
         assert_eq!(stored(&[b'n'; MAX_NAME_LEN + 3]), [b'n'; MAX_NAME_LEN]);
         let mut c = counters::<4>();
         assert_eq!(c.next(&stored(b"a_2")), 1);

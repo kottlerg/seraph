@@ -245,6 +245,58 @@ pub const SESSION_SERVICE: Kind = Kind::new::<2>();
 /// [`SESSION_TABLE`]'s.
 pub const SESSION_READER: Kind = Kind::new::<3>();
 
+/// Kind of a crash report's sender, kind 4 with no rights, on the master log
+/// endpoint and on a session's log endpoint: the SEND procmgr mints on a
+/// process's log source for a holder of its debug authority
+/// (`crate::procmgr_labels::CRASH_REPORTER`), over the process's badge's
+/// identity ([`crash_report_badge`]). Its lines land under the endpoint's
+/// origin, the process's own, in a slot of their own apart from the
+/// process's: logd keys the slot by the whole badge, names it
+/// [`CRASH_REPORT_NAME`] itself, and flags it in [`QUERY_SLOTS`]
+/// (`crate::log_query::SlotEntry::crash_report`). A process holds only a
+/// badged SEND, from which no badge is derived, so no process writes a line
+/// in such a slot; procmgr, svcmgr and a session endpoint's minter, which
+/// hold an un-badged SEND, are trusted not to mint the kind for another
+/// sender. logd serves the stream labels and [`CRASH_ORIGIN`] on it, and no
+/// other label.
+pub const CRASH_REPORT: Kind = Kind::new::<4>();
+
+/// The name logd gives the slot of a crash report's sender ([`CRASH_REPORT`]),
+/// numbered as any name's instances are; no sender registers it
+/// (`logd_codec::instance::stored_name` stores a request for it with a `_`
+/// appended), so no other slot shows under it.
+pub const CRASH_REPORT_NAME: &[u8] = b"crash-report";
+
+/// The badge of a crash report's sender for the process badged
+/// `process_badge`: [`CRASH_REPORT`] with no rights over the badge's
+/// identity.
+#[must_use]
+pub const fn crash_report_badge(process_badge: u64) -> u64
+{
+    Badge::with_identity_bits(CRASH_REPORT, Rights::NONE, process_badge).raw()
+}
+
+/// Whether `badge` is a crash report's sender's ([`CRASH_REPORT`]), whatever
+/// its rights and identity.
+#[must_use]
+pub const fn is_crash_report(badge: u64) -> bool
+{
+    Badge::from_raw(badge).kind().code() == CRASH_REPORT.code()
+}
+
+/// Ask the origin a crash report's lines land under, on a crash report's
+/// badge ([`CRASH_REPORT`]) alone: `data[0]` the version, no cap
+/// (`crate::log_query::crash_origin_request`). logd replies `QUERY_OK` with
+/// the origin of the endpoint the request arrives on
+/// (`crate::log_query::crash_origin_reply`): the system's on the master log
+/// endpoint, and the session's class and owner on a session's log endpoint;
+/// `QUERY_VERSION_MISMATCH` for another version, and `QUERY_DENIED` on a
+/// session's endpoint whose session logd no longer serves. The crash service
+/// asks it to file a process's core under the owner its crash report's lines
+/// are kept under. Specified in `services/logd/docs/ipc-interface.md`
+/// § `CRASH_ORIGIN`.
+pub const CRASH_ORIGIN: u64 = 27;
+
 /// The badge svcmgr mints logd's session minter with: [`SESSION_MINTER`] with
 /// no rights over identity 0 ([`Minter::Sessiond`]).
 pub const SESSION_MINTER_BADGE: u64 =
@@ -266,15 +318,17 @@ pub const fn authority_badge(rights: Rights) -> u64
 /// Whether logd serves label `label_id` (the label's low 16 bits) on a
 /// request badged `badge`, by the badge's kind and rights: the stream labels
 /// (`STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME`) on any client
-/// badge, whatever its rights, since a sender's badge is the key of its slot;
+/// badge, whatever its rights, since a sender's badge is the key of its slot,
+/// and on a crash report's badge ([`CRASH_REPORT`]), which [`CRASH_ORIGIN`]
+/// is served on alone;
 /// [`QUERY_SLOTS`], [`QUERY_HISTORY`], [`QUERY_ORIGIN`], [`QUERY_SLOT_IDENTITY`]
 /// and [`LOG_SUBSCRIBE`] on a client badge carrying [`LOG_QUERY_AUTHORITY`] or
 /// [`LOG_FOLLOW_AUTHORITY`];
 /// [`SINK_LIST`] and [`SINK_SET`] on one carrying [`LOG_CONTROL_AUTHORITY`];
-/// and [`LOG_FLUSH`] on one carrying [`LOG_FLUSH_AUTHORITY`]. Every label on
-/// a badge of another kind, [`SESSION_MINTER`] among them, and every other
-/// label, the session-minter labels among them ([`MINTER_TABLE`]), is served
-/// nothing. Specified in
+/// and [`LOG_FLUSH`] on one carrying [`LOG_FLUSH_AUTHORITY`]. Every other
+/// label on a crash report's badge, every label on a badge of another kind
+/// ([`SESSION_MINTER`] among them), and every label not named here (the
+/// session-minter labels among them, [`MINTER_TABLE`]) is served nothing. Specified in
 /// `services/logd/docs/ipc-interface.md` § Endpoint.
 #[must_use]
 pub const fn served_on(label_id: u64, badge: u64) -> bool
@@ -284,8 +338,9 @@ pub const fn served_on(label_id: u64, badge: u64) -> bool
     {
         STREAM_BYTES | STREAM_RECORD | STREAM_REGISTER_NAME =>
         {
-            badge.grants(Kind::CLIENT, Rights::NONE)
+            badge.grants(Kind::CLIENT, Rights::NONE) || badge.grants(CRASH_REPORT, Rights::NONE)
         }
+        CRASH_ORIGIN => badge.grants(CRASH_REPORT, Rights::NONE),
         QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN | QUERY_SLOT_IDENTITY | LOG_SUBSCRIBE =>
         {
             badge.grants(Kind::CLIENT, LOG_QUERY_AUTHORITY)
@@ -836,6 +891,8 @@ pub enum SessionOp
     SlotIdentity,
     /// [`LOG_SUBSCRIBE`] from the session's reader.
     Subscribe,
+    /// [`CRASH_ORIGIN`] from a crash report's sender.
+    CrashOrigin,
 }
 
 impl SessionOp
@@ -892,14 +949,16 @@ const fn reader(op: SessionOp, opcode: u64, words: Count, caps: Count) -> Row<Se
 }
 
 /// The rows of a session's log endpoint: the three stream labels on a
-/// process's client badge and on a session service's badge
-/// ([`SESSION_SERVICE`]), each with no right, [`END_SESSION`] on the
-/// minter's ([`END_BADGE`]), and the reader's requests on its badge
+/// process's client badge, on a session service's badge
+/// ([`SESSION_SERVICE`]) and on a crash report's ([`CRASH_REPORT`]), each
+/// with no right, [`CRASH_ORIGIN`] on a crash report's with its version word,
+/// [`END_SESSION`] on the minter's ([`END_BADGE`]), and the reader's requests
+/// on its badge
 /// ([`READER_BADGE`]), each with the words its request carries at most, as
 /// `crate::log_query` builds it. [`LOG_SUBSCRIBE`] admits no cap too, since
 /// the kernel delivers a request whose transfer failed with none, which
 /// `crate::log_query::decode_subscribe_request` then refuses.
-const SESSION_ROWS: [Row<SessionOp>; 12] = [
+const SESSION_ROWS: [Row<SessionOp>; 16] = [
     stream(SessionOp::Bytes, STREAM_BYTES, Kind::CLIENT),
     stream(SessionOp::Record, STREAM_RECORD, Kind::CLIENT),
     stream(SessionOp::RegisterName, STREAM_REGISTER_NAME, Kind::CLIENT),
@@ -910,6 +969,18 @@ const SESSION_ROWS: [Row<SessionOp>; 12] = [
         STREAM_REGISTER_NAME,
         SESSION_SERVICE,
     ),
+    stream(SessionOp::Bytes, STREAM_BYTES, CRASH_REPORT),
+    stream(SessionOp::Record, STREAM_RECORD, CRASH_REPORT),
+    stream(SessionOp::RegisterName, STREAM_REGISTER_NAME, CRASH_REPORT),
+    Row {
+        op: SessionOp::CrashOrigin,
+        opcode: CRASH_ORIGIN,
+        mask: WHOLE_LABEL,
+        kind: CRASH_REPORT,
+        rights: Need::Nothing,
+        words: Count::exactly(1),
+        caps: Count::exactly(0),
+    },
     Row {
         op: SessionOp::End,
         opcode: END_SESSION,
@@ -965,7 +1036,8 @@ const _: () = core::assert!(
         QUERY_HISTORY,
         QUERY_ORIGIN,
         QUERY_SLOT_IDENTITY,
-        LOG_SUBSCRIBE
+        LOG_SUBSCRIBE,
+        CRASH_ORIGIN
     ]),
     "a session-endpoint label has no row, or a row no label"
 );
@@ -1004,6 +1076,7 @@ mod tests
         let follow = authority_badge(LOG_FOLLOW_AUTHORITY);
         let control = authority_badge(LOG_CONTROL_AUTHORITY);
         let flush = authority_badge(LOG_FLUSH_AUTHORITY);
+        let crash = crash_report_badge(0x40);
         let streams = [STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME];
         let queries = [
             QUERY_SLOTS,
@@ -1019,6 +1092,11 @@ mod tests
             let read = queries.contains(&op);
             let sink = sinks.contains(&op);
             assert_eq!(served_on(op, sender), stream, "label {op}");
+            assert_eq!(
+                served_on(op, crash),
+                stream || op == CRASH_ORIGIN,
+                "label {op}"
+            );
             assert_eq!(served_on(op, query), stream || read, "label {op}");
             assert_eq!(served_on(op, follow), stream || read, "label {op}");
             assert_eq!(served_on(op, control), stream || sink, "label {op}");
@@ -1087,6 +1165,10 @@ mod tests
             {
                 crate::property::log_gate_holds(label, badge, 0);
             }
+        }
+        for label in 0..64
+        {
+            crate::property::log_gate_holds(label, crash_report_badge(0x40), 0);
         }
         assert!(served_on(
             QUERY_ORIGIN,
@@ -1330,6 +1412,59 @@ mod tests
         {
             assert!(!op.reads(), "{op:?}");
         }
+    }
+
+    // Defect caught: a crash report's badge not told from a process's, or
+    // carried over another identity than its process's; a session endpoint
+    // that refuses a crash report its stream or CRASH_ORIGIN, serves
+    // CRASH_ORIGIN on a process's, a service's, the reader's or the minter's
+    // badge, or serves a reader's request on a crash report's.
+    #[test]
+    fn a_crash_reports_badge_is_served_its_stream_and_its_origin_alone()
+    {
+        let process = Badge::new(Kind::CLIENT, Rights::NONE, 0x40).unwrap().raw();
+        let crash = crash_report_badge(process);
+        assert!(is_crash_report(crash));
+        assert!(!is_crash_report(process));
+        assert_eq!(Badge::from_raw(crash).identity(), 0x40);
+        assert_eq!(crash_report_badge(crash), crash);
+        let gate = |label: u64, badge: u64, words: usize| {
+            let msg = IpcMessage::builder(label)
+                .words(0, &[1u64; 4][..words])
+                .build();
+            let msg = IpcMessage { badge, ..msg };
+            crate::gate::gate_with(&SESSION_TABLE, &msg, |_| {})
+                .ok()
+                .map(|admitted| admitted.op())
+        };
+        assert_eq!(gate(STREAM_BYTES, crash, 1), Some(SessionOp::Bytes));
+        assert_eq!(gate(STREAM_RECORD, crash, 1), Some(SessionOp::Record));
+        assert_eq!(
+            gate(STREAM_REGISTER_NAME, crash, 1),
+            Some(SessionOp::RegisterName)
+        );
+        assert_eq!(gate(CRASH_ORIGIN, crash, 1), Some(SessionOp::CrashOrigin));
+        assert_eq!(gate(CRASH_ORIGIN, crash, 0), None);
+        assert_eq!(gate(CRASH_ORIGIN, crash, 2), None);
+        let service = Badge::new(SESSION_SERVICE, Rights::NONE, 0x40)
+            .unwrap()
+            .raw();
+        for badge in [process, service, READER_BADGE, END_BADGE]
+        {
+            assert_eq!(gate(CRASH_ORIGIN, badge, 1), None, "badge {badge:#x}");
+        }
+        for label in [
+            QUERY_SLOTS,
+            QUERY_HISTORY,
+            QUERY_ORIGIN,
+            QUERY_SLOT_IDENTITY,
+            LOG_SUBSCRIBE,
+            END_SESSION,
+        ]
+        {
+            assert_eq!(gate(label, crash, 1), None, "label {label}");
+        }
+        assert!(!SessionOp::CrashOrigin.reads());
     }
 
     // Defect caught: a session endpoint that serves a stream label on the

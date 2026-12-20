@@ -46,6 +46,13 @@ under its sender's name, the first after the restart included
   sessiond keeps the endpoints, so they are served again by a logd that follows one that ended (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Session minter and § Session endpoints, and
   [`docs/sinks.md`](docs/sinks.md) § Session origin).
+* **Crash reports.** A crash report about a process is written on a SEND of logd's crash-report
+  kind that procmgr mints on the process's log source for a holder of the debug authority
+  (`CRASH_REPORTER`). logd keeps its lines under the process's origin, in a slot apart from the
+  process's that it names `crash-report` and flags in `QUERY_SLOTS`, evicts that slot with the
+  process, and answers the origin's class and owner on it (`CRASH_ORIGIN`; see
+  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Crash reports, and
+  [`docs/sinks.md`](docs/sinks.md) § Crash reports).
 * **Sender identity.** For each sender slot it makes, logd learns which app the sender was created
   from: the owner queues an ask, and an asker thread calls procmgr's `QUERY_SENDER_IDENTITY` on the
   `DEATH_EQ_AUTHORITY` SEND and hands the answer back, so the owner never waits on procmgr.
@@ -180,9 +187,9 @@ under its sender's name, the first after the restart included
   kernel, is the source of logd's death events, and the EQ needs no
   death-observer nodes (see
   [`services/procmgr/docs/ipc-interface.md`](../procmgr/docs/ipc-interface.md)
-  § `REGISTER_DEATH_EQ`). logd evicts the slot of exactly that badge from
-  its hash-keyed badge table and logs a `reclaim:` line, a record, naming
-  the badge, the exit reason, and the slot's registered name (see
+  § `REGISTER_DEATH_EQ`). logd evicts the slot of exactly that badge, and the live
+  slot of its crash report, from its hash-keyed badge table and logs a `reclaim:` line, a
+  record, naming the badge, the exit reason, and the slot's registered name (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Death-notification
   cascade). The EQ has a fixed
   tuning capacity. A death posted to a full EQ is dropped, so a drain that

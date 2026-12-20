@@ -7,9 +7,11 @@
 //! [`QUERY_SLOTS`](crate::log_labels::QUERY_SLOTS),
 //! [`QUERY_HISTORY`](crate::log_labels::QUERY_HISTORY),
 //! [`QUERY_ORIGIN`](crate::log_labels::QUERY_ORIGIN),
-//! [`QUERY_SLOT_IDENTITY`](crate::log_labels::QUERY_SLOT_IDENTITY) and
-//! [`LOG_SUBSCRIBE`](crate::log_labels::LOG_SUBSCRIBE)
-//! (`services/logd/docs/ipc-interface.md` § Queries, § Subscriptions).
+//! [`QUERY_SLOT_IDENTITY`](crate::log_labels::QUERY_SLOT_IDENTITY),
+//! [`LOG_SUBSCRIBE`](crate::log_labels::LOG_SUBSCRIBE) and
+//! [`CRASH_ORIGIN`](crate::log_labels::CRASH_ORIGIN)
+//! (`services/logd/docs/ipc-interface.md` § Queries, § Subscriptions,
+//! § `CRASH_ORIGIN`).
 //!
 //! A request carries [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION) in
 //! `data[0]` and a resume point after it. A reply's label carries its status,
@@ -28,8 +30,8 @@ use core::prelude::rust_2024::*;
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 use crate::log_labels::{
-    Class, LOG_SUBSCRIBE, OwnerId, PROFILE_NAME_MAX, ProfileName, QUERY_HISTORY, QUERY_ORIGIN,
-    QUERY_SLOT_IDENTITY, QUERY_SLOTS, SessionId,
+    CRASH_ORIGIN, Class, LOG_SUBSCRIBE, OwnerId, PROFILE_NAME_MAX, ProfileName, QUERY_HISTORY,
+    QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS, SessionId,
 };
 use crate::log_record::RECORD_MAX_BYTES;
 use crate::procmgr_labels::{
@@ -398,6 +400,11 @@ pub struct SlotEntry
     /// `session` 0 all the same (`services/logd/docs/sinks.md`
     /// § Persistent store).
     pub unowned: bool,
+    /// Whether the slot is a crash report's: its badge of the crash-report
+    /// kind (`crate::log_labels::CRASH_REPORT`), which only procmgr mints,
+    /// for a holder of its debug authority, so its lines are none of the
+    /// process's own (`services/logd/docs/sinks.md` § Crash reports).
+    pub crash_report: bool,
     name: [u8; SLOT_NAME_MAX],
     name_len: usize,
 }
@@ -450,6 +457,8 @@ pub struct SlotFields<'a>
     pub service: bool,
     /// Whether the slot has no origin ([`SlotEntry::unowned`]).
     pub unowned: bool,
+    /// Whether the slot is a crash report's ([`SlotEntry::crash_report`]).
+    pub crash_report: bool,
     /// Truncated to [`SLOT_NAME_MAX`] bytes.
     pub name: &'a [u8],
 }
@@ -513,6 +522,7 @@ impl SlotPage
             | ((name.len() as u64) << 8)
             | (u64::from(slot.service) << 16)
             | (u64::from(slot.unowned) << 17)
+            | (u64::from(slot.crash_report) << 18)
             | (u64::from(slot.instance) << 32);
         *reason_word = slot.exit_reason;
         pack_bytes(name_words, name);
@@ -582,6 +592,7 @@ pub fn slot_entry(reply: &IpcMessage, index: usize) -> Option<SlotEntry>
         session: (*generation >> 32) as u32,
         service: state_word & (1 << 16) != 0,
         unowned: state_word & (1 << 17) != 0,
+        crash_report: state_word & (1 << 18) != 0,
         name,
         name_len,
     })
@@ -734,6 +745,88 @@ pub fn origin_entry(reply: &IpcMessage) -> Option<OriginEntry>
         owner: OwnerId::from_words(reply.word(1), reply.word(2)),
         session,
     })
+}
+
+/// The origin a crash report's lines land under, as a [`CRASH_ORIGIN`]
+/// reply carries it: the system's, or a session's class and owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashOrigin
+{
+    /// The system's origin: the crash report's badge is on the master log
+    /// endpoint.
+    System,
+    /// A session's origin: the crash report's badge is on the session's log
+    /// endpoint.
+    Session
+    {
+        /// The session's origin class.
+        class: Class,
+        /// The session's owner.
+        owner: OwnerId,
+    },
+}
+
+/// A [`CRASH_ORIGIN`] request: `data[0]` the version.
+#[must_use]
+pub fn crash_origin_request() -> IpcMessage
+{
+    IpcMessage::builder(CRASH_ORIGIN)
+        .word(0, u64::from(LOG_LABELS_VERSION))
+        .build()
+}
+
+/// Read a [`CRASH_ORIGIN`] request.
+///
+/// # Errors
+/// [`QUERY_VERSION_MISMATCH`] for another version.
+pub fn decode_crash_origin_request(msg: &IpcMessage) -> Result<(), u64>
+{
+    if msg.word(0) == u64::from(LOG_LABELS_VERSION)
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(QUERY_VERSION_MISMATCH)
+    }
+}
+
+/// The [`CRASH_ORIGIN`] reply of `origin`: [`QUERY_OK`] with one entry,
+/// `data[0]` 0 for the system's origin and 1 more than the class's code
+/// (`Class::code`) for a session's, and `data[1]` and `data[2]` the
+/// session's owner's id, both 0 for the system's origin.
+#[must_use]
+pub fn crash_origin_reply(origin: &CrashOrigin) -> IpcMessage
+{
+    let (head, [low, high]) = match origin
+    {
+        CrashOrigin::System => (0, [0, 0]),
+        CrashOrigin::Session { class, owner } => (class.code().saturating_add(1), owner.words()),
+    };
+    IpcMessage::builder(reply_label(QUERY_OK, 1, false))
+        .words(0, &[head, low, high])
+        .build()
+}
+
+/// The origin a [`CRASH_ORIGIN`] reply carries. `None` for a refusal, a
+/// reply of another count, a `data[0]` past a session class's, or the
+/// system's origin with an owner word set.
+#[must_use]
+pub fn crash_origin(reply: &IpcMessage) -> Option<CrashOrigin>
+{
+    if reply_status(reply.label) != QUERY_OK || reply_count(reply.label) != 1
+    {
+        return None;
+    }
+    let (low, high) = (reply.word(1), reply.word(2));
+    match reply.word(0)
+    {
+        0 => (low == 0 && high == 0).then_some(CrashOrigin::System),
+        head => Some(CrashOrigin::Session {
+            class: Class::from_code(head.checked_sub(1)?)?,
+            owner: OwnerId::from_words(low, high),
+        }),
+    }
 }
 
 /// [`QUERY_SLOT_IDENTITY`] answer state: logd is asking procmgr.
@@ -1396,6 +1489,7 @@ mod tests
                 session: if i == 2 { u32::MAX } else { 3 * i as u32 },
                 service: i % 2 == 0,
                 unowned: i % 3 == 1,
+                crash_report: i % 4 == 3,
                 name,
             }));
         }
@@ -1410,6 +1504,7 @@ mod tests
             session: 0,
             service: false,
             unowned: false,
+            crash_report: false,
             name: b"over",
         }));
         let reply = page.reply(true);
@@ -1432,6 +1527,9 @@ mod tests
         assert_eq!((e.session, e.service), (3, false));
         let e = slot_entry(&reply, 2).expect("entry 2");
         assert_eq!((e.generation, e.session, e.service), (2, u32::MAX, true));
+        assert!(!e.crash_report);
+        let e = slot_entry(&reply, 3).expect("entry 3");
+        assert!(e.crash_report && !e.service && !e.unowned);
         let e = slot_entry(&reply, SLOTS_PAGE - 1).expect("last entry");
         assert_eq!(e.badge, 100 + SLOTS_PAGE as u64 - 1);
         assert_eq!(e.name(), b"svc x=1");
@@ -1781,6 +1879,61 @@ mod tests
         let read: Vec<_> = HistoryEntries::new(&reply).collect();
         assert_eq!(read, entries);
     }
+
+    // Defect caught: a crash origin read as another (a session's class off by
+    // one, the system's taken with an owner, an unknown class taken), or a
+    // request of another version taken.
+    #[test]
+    fn a_crash_origin_reads_back_as_built()
+    {
+        let owner = OwnerId([7; 16]);
+        for origin in [
+            CrashOrigin::System,
+            CrashOrigin::Session {
+                class: Class::Interactive,
+                owner,
+            },
+            CrashOrigin::Session {
+                class: Class::Server,
+                owner,
+            },
+        ]
+        {
+            assert_eq!(crash_origin(&crash_origin_reply(&origin)), Some(origin));
+        }
+        let reply = |words: &[u64]| {
+            IpcMessage::builder(reply_label(QUERY_OK, 1, false))
+                .words(0, words)
+                .build()
+        };
+        assert_eq!(
+            crash_origin(&reply(&[1, 5, 6])),
+            Some(CrashOrigin::Session {
+                class: Class::Interactive,
+                owner: OwnerId::from_words(5, 6),
+            })
+        );
+        assert_eq!(crash_origin(&reply(&[0, 1, 0])), None);
+        assert_eq!(crash_origin(&reply(&[0, 0, 1])), None);
+        assert_eq!(crash_origin(&reply(&[3, 0, 0])), None);
+        assert_eq!(crash_origin(&refusal(QUERY_DENIED)), None);
+        assert_eq!(
+            crash_origin(
+                &IpcMessage::builder(reply_label(QUERY_OK, 2, false))
+                    .words(0, &[0, 0, 0])
+                    .build()
+            ),
+            None
+        );
+        assert_eq!(decode_crash_origin_request(&crash_origin_request()), Ok(()));
+        let old = IpcMessage::builder(CRASH_ORIGIN)
+            .word(0, u64::from(LOG_LABELS_VERSION) - 1)
+            .build();
+        assert_eq!(
+            decode_crash_origin_request(&old),
+            Err(QUERY_VERSION_MISMATCH)
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -1876,6 +2029,16 @@ mod proofs
         property::subscribe_request_holds(&any_message::<REQUEST_WORDS>());
     }
 
+    /// Every `CRASH_ORIGIN` request is read by its version alone, and every
+    /// reply, of which the decoder reads the first three data words, is read
+    /// exactly and round-trips. Unwind bound as for the slots request.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_crash_origin_is_read_exactly()
+    {
+        property::crash_origin_wire_holds(&any_message::<REQUEST_WORDS>());
+    }
+
     /// Every `QUERY_SUBSCRIBE` reply is read exactly and round-trips; it
     /// reads its first four data words. Unwind bound as for the slots
     /// request.
@@ -1923,6 +2086,7 @@ mod proofs
             session: kani::any(),
             service: kani::any(),
             unowned: kani::any(),
+            crash_report: kani::any(),
             name: &name[..len],
         });
     }

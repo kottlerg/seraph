@@ -18,6 +18,8 @@
 //! table holds a SEND or a resolver on (`endpoint`), `write`, `read`,
 //! `rm` and `ls` act on files of its own view through `std::fs` (`files`),
 //! `bundle` reads blocks of a file of an app leader's bundle (`bundle`),
+//! `peek <name> <path>` prints the first bytes of a file under the namespace
+//! root its granted table holds under the name (`named`),
 //! `identity` prints the app procmgr records it was created from, with the
 //! scope its tree gives the app's root and the root's label, `log <args...>`
 //! writes its arguments as one line to its log capability, the session's log
@@ -49,6 +51,7 @@ mod bundle;
 mod endpoint;
 mod files;
 mod job;
+mod named;
 
 /// The prompt printed before each command.
 const PROMPT: &[u8] = b"$ ";
@@ -175,6 +178,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
             "bundle" =>
             {
                 let _ = writeln!(out, "{}", bundle::line(&args));
+                let _ = out.flush();
+            }
+            "peek" =>
+            {
+                let _ = writeln!(out, "{}", named::line(&args));
                 let _ = out.flush();
             }
             "write" | "read" | "rm" | "ls" =>

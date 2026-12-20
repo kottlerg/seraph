@@ -290,6 +290,8 @@ services/svctest/
         │                      #   interface: profile bindings, restarts, the opt-out, private
         │                      #   images, gate and registration refusals, a session's leader,
         │                      #   listed jobs, stopped whole
+        ├── session_crash.rs   # The crash-read capability: an administrator session's job
+        │                      #   reads a core, one without the grant or the key holds none
         ├── session_servers.rs # An app-led server's endpoint kept over its restart: a client's
         │                      #   identity, the owner-storage server's held restart
         ├── session_restart.rs # sessiond killed through an attach and restarted: the boot
@@ -489,7 +491,7 @@ zero.
 | `caps[20]` | `svcmgr.grant` | svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps |
 | `caps[21]` | `crashd.core` (`SEND\|GRANT`) | `crashd_live_core` phase: `LIVE_CORE` of `crashme live`, `crashme live-no-core` and `crashme live-declare`; zero in a boot that stages no crashd |
 | `caps[22]` | `logd.flush`      | `logd_flush` phase: checks logd's flush barrier; `logd_sinks` phase: waits on it before its framebuffer cases, before its serial case and after it; `logd_flood` phase: its probe waits on it for room in its hold window, beside `SINK_LIST` on `caps[24]`; svcmgr seed-only check |
-| `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription again once a token is deleted; svcmgr seed-only check |
+| `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription accepted once logd has ended one whose token was deleted; svcmgr seed-only check |
 | `caps[24]` | `logd.control` (`SEND`) | `logd_control` phase: `SINK_LIST` and `SINK_SET`, which sets the framebuffer sink's level and back and turns it off and on again; `logd_follow` phase: `LOG_SUBSCRIBE` on it must refuse `QUERY_DENIED`; `logd_flood` phase: `SINK_LIST`, to read whether the `hold` sinks are served; `logd_sinks` and `logd_flush` phases: `SINK_LIST`, to log the burst before each flush of their running case only while the `hold` sinks are served; svcmgr seed-only check |
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap |
 | `caps[26]` | `vfsd.sessions.test` | `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it replies `UNAUTHORIZED`; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_reset` and `vfsd_owners_watch` phases: the session-minter labels; svcmgr seed-only check |
@@ -596,11 +598,12 @@ The `logd_follow` and `logd_control` phases ([`logd_follow.rs`](src/phases/logd_
 their cases) run right after `logd_sinks`'s phases. `logd_follow` subscribes through `caps[6]`,
 reads the signalled lines oldest first with and without the severity filter, requires `QUERY_STALE`
 on another epoch, fills the `caps[23]` pool and requires one more subscription refused `QUERY_FULL`
-and one accepted once a token is deleted. `logd_control` requires `SINK_LIST` and `SINK_SET` on
-`caps[6]` refused `QUERY_DENIED`, lists the sinks through `caps[24]`, and sets the framebuffer
-sink's level and back, and turns it `off` and on again, which must start its cursor past a line
-logged while it was off. `logd_follow` also requires a subscription whose signal lacks the notify
-right, or whose request moves two capabilities, refused `QUERY_INVALID` with logd keeping neither.
+and one accepted once logd has ended a subscription whose token was deleted. `logd_control` requires
+`SINK_LIST` and `SINK_SET` on `caps[6]` refused `QUERY_DENIED`, lists the sinks through
+`caps[24]`, and sets the framebuffer sink's level and back, and turns it `off` and on again, which
+must start its cursor past a line logged while it was off. `logd_follow` also requires a
+subscription whose signal lacks the notify right, or whose request moves two capabilities, refused
+`QUERY_INVALID` with logd keeping neither.
 
 The `logdisk` phase ([`logdisk.rs`](src/phases/logdisk.rs) states its cases) runs right after
 `logd_follow`, whose pool count holds logdisk's subscription. It sends 320 numbered lines at debug,
@@ -918,13 +921,17 @@ in turn during the fill, and crashd logs the write memmgr declines held, then re
 starting stopsrc's job and before the fill, the phase sets stopsrc's gate, which oomd stops after
 every job and session and before every service and fails to stop while it is set, so oomd stops
 nothing past it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no
-candidate, the phase sends the child its `go`, then waits, allocating nothing, for crashd's `held`
-line for the child's badge, and withdraws the gate: oomd's next act stops memhog, and crashd resumes
-the write. The pages oomd's last stop freed lie above the reserve until memhog's next top-up takes
-them back, and the child's writes spend them, so one write is always declined, however late it
-comes. The phase first checks that crashd's stall outlasts what oomd takes from the gate's
-withdrawal to memhog's stop: a cooldown. With crashd staged but `stopsrc` not, the phase skips the
-held write and logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
+candidate and memmgr can promise a process outside the reserve nothing more, with the level
+`CRITICAL` (`mem_fill::available`), the phase sends the child its `go`, then waits, allocating
+nothing, for crashd's `held` line for the child's badge, failing at once if the child exits first,
+and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write. The pages a stop
+frees lie above the reserve until memhog's next top-up takes them back, and a session's stop frees
+more than the child writes, so the `go` waits for that top-up; the child's writes then spend only
+what another process frees before the next one, and one write is always declined. The phase first
+checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: the
+longer of its grace and its cooldown, the grace when the level fell below `CRITICAL` after the last
+stop. With crashd staged but `stopsrc` not, the phase skips the held write and logs
+`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
 it checks that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and
 2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
 one is open, and no stop, and then stops memhog itself through `caps[29]`, by the key svcmgr listed
@@ -1039,7 +1046,13 @@ they grant, is found. A session of `revoke-client` resolves a SEND on `revoke-se
 again is answered under a new identity (`src/phases/session_servers.rs`). sessiond logs the refusal
 of `unadmitted`, a client no profile admits, at load, and, of `other-hidden`, whose leader names an
 entry its app does not hold, that it is not started; `app-server`'s view service logs that it took
-`app-server.grants`.
+`app-server.grants`. In a session of `administrator`, whose profile sets `administration = machine`
+and whose image grants name `crashd.read`, a job of the reader app (`test.seraph.reader`, the leader
+fixture under an entry that asks `crashd.read` and `logd.read`) reads the ELF magic of a core
+crashme left in `/data/machine/crash` through its `crashd.read`; in a session of
+`administrator-ungranted`, whose grants name `logd.read` alone, and of `unadministered`, whose
+profile sets no `administration` and whose grants name both, the job holds `logd.read` and no
+`crashd.read`, and finds `/data/machine/crash` absent (`src/phases/session_crash.rs`).
 
 The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the restart of
 `owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held

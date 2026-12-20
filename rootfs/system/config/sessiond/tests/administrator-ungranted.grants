@@ -1,0 +1,4 @@
+# administrator-ungranted: the image grants of the services layer's profile
+# administrator-ungranted, which grant the reader app the session's read
+# capability and not the crash-read capability.
+grant = test.seraph.reader reader logd.read

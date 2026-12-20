@@ -77,6 +77,7 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 | `seeds` | one or more names among `sessiond_labels::TEST_SEEDS` but `pwrmgr.shutdown` (`pwrmgr.deny`, `logd.query`, `logd.control`), separated by spaces or tabs, strictly ascending | none | the test seeds the session's view service receives before `INIT` (`NAMED_CAPS`), which it grants to each launch whose image grant names them ([services/viewd/docs/launch.md](../../viewd/docs/launch.md#named-capabilities) § Named capabilities), and which no leader receives itself; the usertest image's test profile alone sets it ([docs/testing.md](../../../docs/testing.md) § Test-image exception) |
 | `on_exit` | `end` or `shutdown` | `end` | what sessiond does when the leader exits: the session ends, or sessiond also calls pwrmgr `SHUTDOWN` with its `pwrmgr.shutdown` seed |
 | `trust` | one or more of `system`, `machine` and `owner`, separated by spaces or tabs, in that order, none twice, `system` first and always | `system machine owner` for `interactive`, `system machine` for `server` | the trust scopes the session's launches accept ([docs/signing.md](../../../docs/signing.md) § Showing scope): sessiond gives the session's tree the machine scope only when it is named ([docs/session-supervision.md](../../../docs/session-supervision.md) § The machine scope), and the view composes no app of a root the tree does not hold. The system scope cannot be left out: the boot store verifies every process of every tree, so a rule without it would be enforced by the view service alone. No tree holds an owner's root yet (#2172) |
+| `administration` | `none` or `machine` | `none` | what of the machine the profile's sessions administer, an interim gate until administrator accounts are designed: `machine` has sessiond hand the session's view the crash-read capability, a read-only root on the whole of `/data/machine/crash`, every owner's cores, as the named capability `crashd.read`, which a launch grants an entry only under a grant that names it; a root vfsd refuses is logged and the session opens without it ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
 
 A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
 states neither. Beside the refusals of the format, a profile is refused:
@@ -380,7 +381,7 @@ A profile record is one page:
 | 8 | 2 | Version, 2 |
 | 10 | 1 | The name's length, 1 to 64 |
 | 11 | 1 | Zero |
-| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`, `unsealed`, `endpoint_restart`, `clients`, `log_scope`; a bit past the last key, or the bit of `seeds`, is refused |
+| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`, `unsealed`, `endpoint_restart`, `clients`, `log_scope`, `administration`; a bit past the last key, or the bit of `seeds`, is refused |
 | 16 | 64 | The name, zero past its length |
 | 80 | 1 | `preset`: 1 `interactive`, 2 `server` |
 | 81 | 1 | `start`: 1 `open`, 2 `boot` |
@@ -391,7 +392,8 @@ A profile record is one page:
 | 86 | 1 | `trust`: bit 0 `machine`, bit 1 `owner`; `system` is always held and is not stored |
 | 87 | 1 | `unsealed`: 0 `no`, 1 `yes` |
 | 88 | 4 | `restart_limit`, a `u32`, 1 to `profile::RESTART_LIMIT_MAX` |
-| 92 | 4 | Zero |
+| 92 | 1 | `administration`: 1 `none`, 2 `machine` |
+| 93 | 3 | Zero |
 | 96 | 8 | `memory_max`, a `u64` in bytes, a whole number of MiB, 0 for `none` |
 | 104 | 8 | `services_share`, as `memory_max` |
 | 112 | 8 | `restart_backoff`, a `u64` in milliseconds, 1 to `value::TIME_MAX_MS` |

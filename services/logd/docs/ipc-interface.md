@@ -722,8 +722,10 @@ everything after its cursor on each wake. A `STREAM_BYTES` message that
 completes no line retains no entry and signals no one.
 
 **The subscriber's end.** logd makes one token Notification per subscription
-index at start, so the owner makes no object to answer, and keeps its own
-capability to each. For a subscription it derives the subscriber's copy, then
+index with the index's pool, the `logd.query` and `logd.follow` pools' at start
+and a session readers' chunk's when the session thread makes the chunk, so the
+owner makes no object to answer, and keeps its own capability to each. For a
+subscription it derives the subscriber's copy, then
 binds a sole-reference observer
 (`SYS_CAP_BIND_SOLE_REFERENCE`,
 [core/kernel/docs/capability-internals.md](../../../core/kernel/docs/capability-internals.md)
@@ -734,8 +736,11 @@ deletes its token, or dies and its capabilities go, the token falls to logd's
 one reference: the kernel posts on the deleting CPU's next drain, at the latest
 after its next timer tick, and logd's main thread wakes, ends the subscription,
 deletes its signal and frees the index, whose token the next subscription there
-takes. A subscriber ends its subscription by deleting its token, and a reply
-that does not reach it deletes the copy and ends the subscription the same way.
+takes. Until then the subscription counts against its pool and its session's quota, so a
+subscription asked for at once may be refused `QUERY_FULL`; a subscriber that kept its own
+capability to the signal sees the end when that capability is the Notification's one reference
+(`SYS_CAP_INFO`'s `CAP_INFO_SOLE_REFERENCE`). A subscriber ends its subscription by deleting its
+token, and a reply that does not reach it deletes the copy and ends the subscription the same way.
 logd makes the token, rather than taking one from the subscriber, so no other
 reference to it exists: a capability a subscriber moved could share its object
 with the signal or with another subscription's token, which would hold logd at

@@ -190,9 +190,11 @@ impl Fill
 
 /// What memmgr can still grant a process outside the reserve, in pages: its
 /// free pages outside `promised` less the growth floor (`QUERY_POOL_STATUS`'s
-/// `data[17]` and `data[11]`); `None` when memmgr does not answer or
-/// refuses. Allocates nothing.
-fn available() -> Option<u64>
+/// `data[17]` and `data[11]`), which [`Fill::top_up`] takes; `None` when
+/// memmgr does not answer or refuses. 0 once a fill holding memory critical
+/// has taken back what other processes freed. Allocates nothing.
+#[must_use]
+pub fn available() -> Option<u64>
 {
     let req = IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS);
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.

@@ -346,11 +346,11 @@ fn head_fields_reading(head: &[u8]) -> Result<(u32, &str), Fault>
 }
 
 /// A record's head by the layout: its first 80 bytes
-/// ([`head_fields_reading`]), and zero at bytes 92 to 95.
+/// ([`head_fields_reading`]), and zero at bytes 93 to 95.
 pub(crate) fn head_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
 {
     let (keys, name) = head_fields_reading(bytes.get(..80).unwrap_or_default())?;
-    if !zeros(bytes, 92, 96)
+    if !zeros(bytes, 93, 96)
     {
         return Err(Fault::Reserved);
     }
@@ -411,9 +411,9 @@ fn scalar_word(
 }
 
 /// The scalars of the record `bytes` whose mask is `keys`, by the layout,
-/// in the order of their offsets: each enum a byte of 1 or 2 at bytes 80 to
-/// 83 and 128 (`preset`, `start`, `persist`, `on_exit`, `endpoint_restart`, the
-/// second variant 2),
+/// in this order: each enum a byte of 1 or 2 at bytes 80 to 83, 128 and 92
+/// (`preset`, `start`, `persist`, `on_exit`, `endpoint_restart`,
+/// `administration`, the second variant 2),
 /// each yes or no a byte of 0 or 1 at 84, 85 and 87 (`private_image`,
 /// `debug_opt_out`, `unsealed`), `trust` a byte of 0 to 3 at 86 (bit 0
 /// `machine`, bit 1 `owner`), `restart_limit` a word of 1 to
@@ -446,6 +446,10 @@ pub(crate) fn scalars_reading(
     if scalar_byte(bytes, keys, key::ENDPOINT_RESTART, 128, two)? == 2
     {
         fields.endpoint_restart = profile::EndpointRestart::Revoke;
+    }
+    if scalar_byte(bytes, keys, key::ADMINISTRATION, 92, two)? == 2
+    {
+        fields.administration = profile::Administration::Machine;
     }
     let yes = (0, 1);
     fields.private_image = scalar_byte(bytes, keys, key::PRIVATE_IMAGE, 84, yes)? == 1;
@@ -1050,6 +1054,34 @@ mod tests
                 Err(Refusal::Profile(Error { kind: got, .. })) if got == kind
             )));
         }
+    }
+
+    // Defect caught: seeds that no longer reach a taken record that sets
+    // `administration` to machine and a profile file that sets it and is
+    // written, so the fuzz target never reaches the key's byte.
+    #[test]
+    fn the_seeds_reach_administration()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        let record = |seed: &Vec<u8>| {
+            let mut bytes = [0u8; RECORD_SIZE];
+            for (to, from) in bytes.iter_mut().zip(seed.iter().skip(1))
+            {
+                *to = *from;
+            }
+            bytes
+        };
+        assert!(seeds.iter().any(|seed| {
+            record::decode(&record(seed))
+                .is_ok_and(|d| d.profile.administration == profile::Administration::Machine)
+        }));
+        let file = |seed: &Vec<u8>| {
+            let (selector, rest) = seed.split_first().unwrap();
+            let name = NAMES[usize::from(*selector) % NAMES.len()];
+            record::encode_file(name.as_bytes(), rest, &mut [0; RECORD_SIZE])
+        };
+        assert!(seeds.iter().any(|seed| file(seed).is_ok()
+            && String::from_utf8_lossy(seed).contains("administration = machine")));
     }
 
     // Defect caught: seeds that no longer reach a taken header, a taken

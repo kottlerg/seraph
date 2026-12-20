@@ -86,12 +86,13 @@ Authority). crashd:
    (`LIST_PROCESSES`, asked every 2 ms, `TEARDOWN_POLL`), for at most 1 s (`TEARDOWN_BOUND`),
    before it logs anything more. procmgr unlists a process and tears its threads down under one
    hold of its process table, so once the process is unlisted none of its threads runs;
-9. logs the lines of the block logd did not take in step 4, from the first on, on the crash
-   report's `SEND` and, from the first logd does not take there, on its own log cap, so the block
-   reaches the log whole, short of a line logd does not take within that log call's bound
-   ([block-format.md](block-format.md#delivery) § Delivery), then deletes the `SEND`. The process
-   has died by then, so the lines on the `SEND` make a second crash report's slot, which logd's
-   next resync evicts ([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash reports).
+9. logs the lines of the block logd did not take in step 4, from the first on, on its own log cap,
+   under `[crashd]`, so the block reaches the log whole, short of a line logd does not take within
+   that log call's bound ([block-format.md](block-format.md#delivery) § Delivery), then deletes the
+   `SEND`. The process has died by then, and logd retires the crash report's slot at the death,
+   after which it drops a line on the `SEND` and answers it as taken
+   ([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash reports), so these lines are
+   kept outside the flagged slot.
 
 The block's lines logd takes in step 4 and the dump's line are logged before the decline, so the
 kernel's diagnostic of the kill does not land among them on the serial console; the lines of step 9

@@ -12,8 +12,9 @@ sends them on the crash report's `SEND` procmgr mints from the faulting process'
 ([operation.md](operation.md) § Per Fault), so logd keeps them in the crash report's slot, under the
 process's origin, flagged `crash_report` and named `crash-report` ([logd IPC
 interface](../../logd/docs/ipc-interface.md#crash-reports) § Crash reports), and prefixes each with
-that name, so on the serial console a line reads `[<seconds>] NOTICE [crash-report#<n>] <line>`, or
-`[<profile>:crash-report#<n>]` for a process of a session, `<n>` the slot's instance. Without that
+that name, so on the serial console a line reads `[<seconds>] NOTICE [crash-report] <line>`, or
+`[<profile>:crash-report]` for a process of a session, with `#<n>` after the name from its second
+instance on ([logd sinks](../../logd/docs/sinks.md) § Display names). Without that
 `SEND` crashd sends them on its own log cap, under `[crashd]`. A reader finds a line by its tag
 wherever it starts on a log line, whatever its level and prefix.
 
@@ -24,7 +25,7 @@ in a `QUERY_SLOTS` row, which only the crash report's `SEND` writes. logd keeps 
 slot at least `crash_report::MAX_LINES` entries long, the longest block, so its history holds whole
 the lines crashd sends within the report's bound ([logd IPC
 interface](../../logd/docs/ipc-interface.md#history) § History); the lines that follow the decline
-sit in a second crash report's slot (§ Delivery). Three kinds
+go on crashd's own log cap, under `[crashd]`, outside the flagged slot (§ Delivery). Three kinds
 of line make a block, each carrying the block's `id`, sixteen lowercase hexadecimal digits:
 
 ```
@@ -71,11 +72,10 @@ decline ([operation.md](operation.md) § Bounds), and the dump's line, when a du
 them. logd so takes every line of a block, in order, the end marker after every field line it
 counts, unless it does not take one of the lines after the decline within that call's bound, the
 last case below; a line whose failed call had landed arrives twice and is read once. The lines after
-the decline go on the crash report's `SEND` until logd does not take one, and from that one on, on
-crashd's own log cap, so no line in a flagged slot follows a missing one. The process has died by
-then, so logd keeps them in a second crash report's slot, flagged and named as the first, which its
-next resync evicts ([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash reports); a
-reader takes the block from both by its `id`.
+the decline go on crashd's own log cap: the process has died by then, and logd retires the crash
+report's slot at the death, after which it would drop a line on the `SEND` while answering it
+([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash reports). A reader takes such a
+block from the flagged slot and crashd's own by its `id`.
 
 A sink gets of that what logd's sink contract gives it ([logd sinks](../../logd/docs/sinks.md#pace)
 § Pace). A `hold` sink that shows notice, serial by default, writes every line of the block, unless

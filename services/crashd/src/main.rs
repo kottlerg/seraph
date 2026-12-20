@@ -520,8 +520,9 @@ enum Dump
 /// within the deadline: its call failed, or logd refused it past crashd's
 /// window with less of the deadline left than the wait for room. That line and
 /// the ones after it follow the teardown wait, when nothing can wait on the
-/// faulting thread any more, so the block reaches the log whole, short of a
-/// line the log does not take within that log call's own bound
+/// faulting thread any more, on crashd's own log cap, so the block reaches the
+/// log whole, short of a line the log does not take within that log call's own
+/// bound
 /// (services/crashd/docs/block-format.md § Delivery). A report that passes its
 /// deadline ends there: the thread is declined at once,
 /// with no dump. The decline goes through `slot` and is sent at once, before
@@ -620,17 +621,13 @@ fn handle_fault(
     }
 
     // The lines the log did not take within the bound, from the first on,
-    // on the crash report's SEND and, from the first it does not take, on
-    // crashd's own, so no line on the SEND follows one that is not there; a
-    // reader counts once a line whose failed call had landed.
-    let mut on = reporter;
+    // on crashd's own log cap: the process has died, and logd retires the
+    // crash report's slot at the death, after which it drops a line on the
+    // SEND and answers it as taken. A reader counts once a line whose failed
+    // call had landed.
     for line in lines.owed()
     {
-        if !on.is_some_and(|cap| report_line(Some(cap), line))
-        {
-            on = None;
-            std::os::seraph::log!(notice: "{line}");
-        }
+        std::os::seraph::log!(notice: "{line}");
     }
     delete_caps(&[reporter.unwrap_or(0)]);
 }

@@ -476,7 +476,7 @@ fn session_line(query: u64, session: &mut super::sessiond::Session, line: &str, 
         )
     });
     assert_eq!(
-        origin.profile.as_bytes(),
+        origin.profile(),
         super::sessiond::OPERATOR_PROFILE,
         "{phase}: the leader's slot is of another session's origin"
     );

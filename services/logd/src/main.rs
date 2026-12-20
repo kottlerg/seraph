@@ -62,6 +62,7 @@ use ipc::stream_labels::{
 use ipc::{IpcMessage, memmgr_labels, procmgr_errors, procmgr_labels};
 use logd_codec::history::ENTRY_MAX_BYTES;
 use logd_codec::kernel::{Accept, KERNEL_NAME, KernelLine};
+use logd_codec::origin::OwnerKey;
 use logd_codec::reclaim::{Cause, ReclaimLine};
 use logd_codec::record::RENDERED_MAX_BYTES;
 use logd_codec::settings::{
@@ -3341,6 +3342,8 @@ struct Taken
     /// Whether the entry is the previous boot's, whose `us` is that boot's
     /// clock: it shows its uptime, never this boot's wall time.
     previous: bool,
+    /// The owner the entry was retained under.
+    owner: OwnerKey,
 }
 
 impl Taken
@@ -3359,6 +3362,7 @@ impl Taken
             name_len: 0,
             profile: [0; PROFILE_NAME_MAX],
             profile_len: 0,
+            owner: OwnerKey::SYSTEM,
             instance: 0,
             settings: SinkKind::Serial.defaults(),
         }
@@ -3370,15 +3374,13 @@ impl Taken
     fn copy(&mut self, entry: &HistoryEntry, table: &SlotTable, settings: SinkSettings)
     {
         let (name, instance) = table.name_of_entry(entry);
-        self.profile_len = copy_into(
-            &mut self.profile,
-            table.profile(table.session_of_entry(entry)),
-        );
+        self.profile_len = copy_into(&mut self.profile, table.profile(entry.session));
         self.us = entry.us;
         self.level = entry.level;
         self.badge = entry.badge;
         self.record = matches!(entry.kind, logd_slot_table::EntryKind::Record { .. });
         self.previous = entry.origin == Origin::Previous;
+        self.owner = entry.owner;
         self.len = copy_into(&mut self.bytes, &entry.bytes);
         self.name_len = copy_into(&mut self.name, name);
         self.instance = instance;
@@ -3409,6 +3411,7 @@ impl Taken
                 .profile
                 .get(..self.profile_len)
                 .filter(|profile| !profile.is_empty()),
+            origin: Some(self.owner),
         };
         let bytes = self.bytes.get(..self.len).unwrap_or_default();
         let body = if self.record
@@ -4237,6 +4240,7 @@ fn drop_line(
         instance,
         host: HOST.get().map(HostName::as_bytes),
         profile: None,
+        origin: Some(OwnerKey::SYSTEM),
     };
     render_line(settings, &entry, Body::Text(text.as_str().as_bytes()), line)
 }

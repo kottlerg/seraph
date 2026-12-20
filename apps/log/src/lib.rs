@@ -422,6 +422,7 @@ pub fn render(entry: &HistoryEntryView<'_>, slot: Option<&Slot>, out: &mut Vec<u
         instance: slot.map_or(0, |s| s.instance),
         host: None,
         profile: slot.and_then(|s| s.profile.as_deref()),
+        origin: slot.and_then(|s| s.owner),
     };
     let record = entry.kind == ENTRY_RECORD;
     console::write(
@@ -875,6 +876,7 @@ mod tests
             generation: 1,
             state: ipc::log_query::SLOT_LIVE,
             profile: None,
+            owner: Some(logd_codec::origin::OwnerKey::SYSTEM),
         }
     }
 
@@ -1126,6 +1128,7 @@ mod tests
             generation: 1,
             state: SLOT_LIVE,
             profile: None,
+            owner: Some(logd_codec::origin::OwnerKey::SYSTEM),
         };
         assert_eq!(sender_line(&slot, None), "[gone] 2a live -");
         // A slot of the previous boot is no retired slot of this one.

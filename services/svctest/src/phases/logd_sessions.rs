@@ -421,12 +421,12 @@ fn logd_sessions_phase(caps: &Caps)
     let live = origin(query, session, "of the open session", phase);
     assert_eq!(live.class, Class::Server, "{phase}: the origin's class");
     assert_eq!(live.owner, OWNER, "{phase}: the origin's owner");
+    assert_eq!(live.profile(), PROFILE, "{phase}: the origin's profile");
     assert_eq!(
-        live.profile.as_bytes(),
-        PROFILE,
-        "{phase}: the origin's profile"
+        live.session.map(|s| s.id),
+        Some(id),
+        "{phase}: the origin's session id"
     );
-    assert_eq!(live.id, id, "{phase}: the origin's session id");
     assert!(
         !live.ended,
         "{phase}: the open session's origin reads ended"
@@ -738,7 +738,11 @@ fn check_end(query: u64, fresh: &Fresh, senders: &Senders, session: u32, id: Ses
         closed.ended,
         "{phase}: the ended session's origin reads open"
     );
-    assert_eq!(closed.id, id, "{phase}: the ended origin's session id");
+    assert_eq!(
+        closed.session.map(|s| s.id),
+        Some(id),
+        "{phase}: the ended origin's session id"
+    );
 }
 
 /// The entries of logd's history, read through `query`, that hold a line

@@ -328,6 +328,7 @@ fn install_previous(table: &mut SlotTable, ring: &[u8], header: &Header, boots_a
             badge: entry.badge,
             name: entry.name,
             instance: entry.instance,
+            owner: entry.owner,
         };
         let level = u64::from(entry.level);
         if entry.kind == ENTRY_TEXT
@@ -406,6 +407,7 @@ fn record_of<'a>(
             ENTRY_TEXT
         },
         origin: entry.origin,
+        owner: entry.owner,
         name,
         bytes: &entry.bytes,
     })

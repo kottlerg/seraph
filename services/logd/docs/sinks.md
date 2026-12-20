@@ -84,6 +84,7 @@ logd's history entry is the record. Every sink renders from it, and the query in
 | `kind` | `Text` or `Record`, with a record's field table ([ipc-interface.md](ipc-interface.md) § History) |
 | `bytes` | the line's bytes or the record's payload |
 | `origin` | `live` (retained by this logd instance), `relayed` (installed from init-logd's handover), or `previous` (installed from the previous boot's persistent-store ring, § Persistent store) |
+| `owner` | the owner the entry is retained under, fixed then: the system's, or its slot's session's class and owner id, or none for a `previous` entry whose record carries none (§ Session origin). The history's byte bound drops by it ([ipc-interface.md](ipc-interface.md) § History); a reader outside logd reaches it through the entry's slot: the slot's session reference and `QUERY_ORIGIN`, the system's for reference 0, none for a slot marked `unowned` |
 
 - **Slot serial.** logd gives every slot it creates a 64-bit serial, counting up from 1 over the
   life of the logd instance and never reused within it. An entry names its sender by it, not by its
@@ -333,7 +334,9 @@ An external sink:
    it has not seen or whose kept name generation is below the entry's; a serial no longer in the
    table is rendered as the unnamed sender `?`, with no badge; for a slot of a session's origin it
    reads the profile with `QUERY_ORIGIN` once per session reference and renders `[profile:name]`,
-   `[?:name]` for an origin logd no longer keeps (§ Session origin);
+   `[?:name]` for an origin logd no longer keeps (§ Session origin); the same read gives the
+   entry's owner for the `origin` field, `sys` for reference 0, `-` for a slot marked `unowned`,
+   and `?` for an origin logd no longer keeps or a serial no longer in the table;
 4. renders each entry in its format and writes it;
 5. waits on its Notification and its event queue together (§ Subscriptions), and on a signal goes
    back to 2.
@@ -373,7 +376,7 @@ reads its entry from its own recipe (§ External sinks): `DISK` from logdisk's.
 |---|---|---|
 | `level` | one of the eight keywords, or `off` | least severe level shown; `off` shows none |
 | `format` | `console`, `rfc5424` | the output format |
-| `fields` | a `:`-separated list of `time`, `host`, `level`, `name`, `procid`, `msg` | the console format's fields, in the order given |
+| `fields` | a `:`-separated list of `time`, `host`, `level`, `name`, `procid`, `origin`, `msg` | the console format's fields, in the order given |
 | `time` | `uptime`, `wall` | what the console format's `time` field shows (default `uptime`) |
 | `pace` | `hold`, `skip` | § Pace |
 | `backlog` | 0 to 256 | § Device sinks |
@@ -431,7 +434,11 @@ The default console line, the same on serial and the framebuffer:
 
 - **Fields.** The default is `time:level:name:msg`: `[sec.usfrac]`, the level tag, `[name]`, the
   message. `host` shows the host name and `procid` the sender's badge in hex, `?` when an external
-  sink cannot resolve the entry's slot (§ External sinks). The fields are
+  sink cannot resolve the entry's slot (§ External sinks). `origin` shows the owner the entry was
+  retained under (§ Session origin): `sys` for the system's origin, `int:` or `srv:` and the owner
+  id in 32 lower-case hex digits for an interactive or a server session's, `-` for a `previous`
+  entry whose record carries no origin, and `?` when an external sink cannot resolve the entry's
+  slot or its origin. The fields are
   separated by one space, and the tag is padded to six columns, so every line's name starts in one
   column while the seconds are below 100000.
 - **Time.** Uptime: the seconds right-aligned to five columns, as Linux's `dmesg` writes them, wider
@@ -536,8 +543,16 @@ names, not from anything the sender writes:
   after its end. `QUERY_SLOTS` gives each slot's session reference, 0 for the system's origin, and
   `QUERY_ORIGIN` reads the origin a reference names
   ([ipc-interface.md](ipc-interface.md) § `log_labels::QUERY_ORIGIN` (22)).
-- **The previous boot.** The persistent store keeps no origin, so a `previous` entry renders
-  under its sender's name alone (§ Persistent store).
+- **The owner.** Each entry is retained under its slot's owner: the system's, or its session's class
+  and owner id, fixed when the entry is retained, so it outlasts the session's origin. The history
+  counts its bytes by owner and drops the entries of the owner that holds the most first
+  ([ipc-interface.md](ipc-interface.md) § History); the persistent store keeps it with each record
+  (§ The ring), and the console format's `origin` field shows it (§ The console format).
+- **The previous boot.** The persistent store keeps each record's origin class and owner id, not
+  its profile name or session, so a `previous` entry renders under its sender's name alone, and its
+  owner in the `origin` field. A previous slot of a session's class names a previous origin,
+  which `QUERY_ORIGIN` answers with the class and owner and no profile; a record of the layout
+  before owners carries none, and its previous slot is of no origin (§ The next boot).
 
 ## Sender identity
 
@@ -606,6 +621,13 @@ timed sets its offset once, from the RTC, and synchronises to no external source
 ([services/timed/README.md](../../timed/README.md)), so every message with a TIMESTAMP carries
 `timeQuality` today (`logd_codec::rfc5424::TIME_QUALITY`). A
 message longer than the transport carries is cut at a character boundary of MSG.
+
+The format carries no origin class and no owner id (§ Session origin): RFC 5424 has no header
+field for them, and a structured-data element of the project's own needs an IANA enterprise number
+for its SD-ID (RFC 5424 §6.3.2, §7.2.2), which the project does not have (§ Standards). A message
+of a session's origin names its session's profile in APP-NAME, and a reader that needs the owner
+reads the console format, whose `origin` field shows it; logdisk's default format is the console
+format with that field ([logdisk](../../logdisk/README.md) § Configuration).
 
 ---
 
@@ -686,7 +708,7 @@ Every word below is little-endian. The ring's header is 64 bytes:
 | Offset | Bytes | Field |
 |---|---|---|
 | 0 | 8 | magic, `SRPSRING` (`RING_MAGIC`) |
-| 8 | 8 | layout version, 1 (`RING_VERSION`), the upper 4 bytes zero |
+| 8 | 8 | layout version, 2 (`RING_VERSION`), the upper 4 bytes zero; a ring of version 1 (`RING_VERSION_NO_ORIGIN`), the layout before owners, is read, not written (§ The next boot) |
 | 16 | 8 | boot: the kernel's count of boots when the ring was opened |
 | 24 | 8 | `tail`: the position of the oldest record |
 | 32 | 8 | `head`: the position after the newest record |
@@ -695,7 +717,7 @@ Every word below is little-endian. The ring's header is 64 bytes:
 The data area follows, the rest of the ring to a multiple of 8 bytes: 61 376 bytes in the 64 KiB
 region. `tail` and `head` are positions that only grow, each a multiple of 8, `head` at most the
 data area's length past `tail`; a record's offset in the data area is its position modulo that
-length, so a record may wrap the area's end. Each record is a 56-byte header, the sender's name and
+length, so a record may wrap the area's end. Each record is an 80-byte header, the sender's name and
 the entry's bytes, padded with zeros to a multiple of 8:
 
 | Offset | Bytes | Field |
@@ -714,10 +736,15 @@ the entry's bytes, padded with zeros to a multiple of 8:
 | 40 | 8 | the sender's badge in the writing boot |
 | 48 | 4 | the name's instance number (§ Display names) |
 | 52 | 4 | zero |
+| 56 | 1 | origin class of the owner the entry was retained under (`logd_codec::origin::OriginClass`): 0 none, 1 the system's, 2 interactive, 3 server |
+| 57 | 7 | zero |
+| 64 | 16 | the owner's id; zero for the system's origin and for none |
 
 A record holds the entry, not a rendered line, so each sink of the next boot renders it in its own
-format. The longest is 584 bytes (`RECORD_BYTES_MAX`): the header, a 48-byte name and a 480-byte
-record payload. The data area holds some 480 lines of 60 characters from senders with short names.
+format. The longest is 608 bytes (`RECORD_BYTES_MAX`): the header, a 48-byte name and a 480-byte
+record payload. The data area holds some 400 lines of 60 characters from senders with short names.
+A record of a version 1 ring has the header's first 56 bytes alone
+(`RECORD_HEADER_BYTES_NO_ORIGIN`), and carries no origin.
 
 ### Writing
 
@@ -739,9 +766,9 @@ record payload. The data area holds some 480 lines of 60 characters from senders
   holds, are counted in the sink's drop count, which `SINK_LIST` reports; the sink writes no drop
   line.
 - **A restarted logd.** logd reads the ring at its start against the kernel's count of this boot.
-  A ring this boot opened, written by an earlier logd instance, is appended to when every byte of
-  it between `tail` and `head` reads as a record, from the first entry after the handover's, and
-  opened afresh otherwise; its records are not shown again.
+  A ring this boot opened, written by an earlier logd instance, is appended to when it is of this
+  layout and every byte of it between `tail` and `head` reads as a record, from the first entry
+  after the handover's, and opened afresh otherwise; its records are not shown again.
 
 ### The orderly end
 
@@ -771,24 +798,29 @@ past any record that fails, and counts what it skipped. Its contract is
 
 - **A ring of an earlier boot.** logd installs its records in its history as `previous` entries,
   between two notices of its own, and then opens the ring afresh. A ring with no record, which an
-  orderly end leaves, shows nothing.
+  orderly end leaves, shows nothing. A ring of version 1, which the boot before an upgrade leaves,
+  is read the same, each of its entries of no origin.
 - **No ring, or another layout.** A region the kernel zeroed (`PSTORE_FRESH`) holds no ring and
-  shows nothing. A header with the magic that is not this layout's is said in one notice,
+  shows nothing. A header with the magic whose version is neither 2 nor 1, or a version 1 ring
+  that names this boot, which no logd of this layout opened, is said in one notice,
   `previous boot: ring header invalid`, and the ring is opened afresh.
 - **Bytes that held no record.** Their count is said in a notice before the entries,
   `previous boot: <n> bytes unreadable`, a record payload that does not decode among them.
 
-For each distinct badge, name and instance number among the records, logd creates one previous
-slot: a slot with a new slot serial, that name and instance number, the previous boot's badge, the
-state `SLOT_PREVIOUS` and name generation 0. Each `previous` entry carries the serial of its slot,
-so every sink, external ones through `QUERY_SLOTS` (§ Queries, follow and control), names it as it
-names any entry, and the rfc5424 PROCID, the previous boot's badge, tells that boot's instances of
-one name apart. Previous slots are kept beside the retired slots, outside their `RETIRED_SLOTS`
-FIFO and their one-slot-per-badge rule ([ipc-interface.md](ipc-interface.md) § Retired slots).
-Their entries take no per-slot bound, since the ring holds the end of the previous boot and one
-sender may fill it, and are bounded by the history's byte bound. A previous slot is listed while it
-holds an entry. A `previous` entry's `us` is the previous boot's clock and is never read as this
-boot's.
+For each distinct badge, name, instance number and owner among the records, logd creates one
+previous slot: a slot with a new slot serial, that name and instance number, the previous boot's
+badge, the state `SLOT_PREVIOUS` and name generation 0. A slot whose owner is of a session's class
+carries the session reference of its owner's previous origin, one per owner
+([ipc-interface.md](ipc-interface.md) § `log_labels::QUERY_ORIGIN` (22)); one of the system's origin
+carries 0, and one of no origin carries 0 and is marked `unowned`. Each `previous` entry carries the
+serial of its slot, so every sink, external ones through `QUERY_SLOTS` (§ Queries, follow and
+control), names it as it names any entry, and the rfc5424 PROCID, the previous boot's badge, tells
+that boot's instances of one name apart. Previous slots are kept beside the retired slots, outside
+their `RETIRED_SLOTS` FIFO and their one-slot-per-badge rule ([ipc-interface.md](ipc-interface.md)
+§ Retired slots). Their entries take no per-slot bound, since the ring holds the end of the previous
+boot and one sender may fill it, and are bounded by the history's byte bound. A previous slot is
+listed while it holds an entry. A `previous` entry's `us` is the previous boot's clock and is never
+read as this boot's.
 
 Serial shows the `previous` entries at its level, which no console of this boot has shown,
 between the two notices; the framebuffer and the pstore sink pass them:

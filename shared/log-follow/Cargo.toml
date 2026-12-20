@@ -21,22 +21,20 @@ doctest = false
 ipc = { path = "../ipc" }
 # `SyscallError::Interrupted`, the code of a call logd's death woke.
 syscall-abi = { path = "../../abi/syscall" }
-# logd's own page builders, which the fake logd answers with.
-logd-codec = { path = "../../services/logd/codec", optional = true }
+# The owner key a slot's origin names (`logd_codec::origin`), and logd's own
+# page builders, which the fake logd answers with.
+logd-codec = { path = "../../services/logd/codec" }
 
 [target.'cfg(target_os = "seraph")'.dependencies]
 # The follower's Notification, event queue and wait set, and the token's
 # observer.
 syscall = { path = "../syscall" }
 
-[dev-dependencies]
-logd-codec = { path = "../../services/logd/codec" }
-
 [features]
 # A fake logd that answers the query and sink-control labels with logd's own
 # page builders (`log_follow::fake`), for the host tests of the crates that
 # follow the log; no image build enables it.
-fake = ["dep:logd-codec"]
+fake = []
 
 [lints]
 workspace = true

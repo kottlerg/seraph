@@ -144,6 +144,7 @@ mod tests
                     instance: 0,
                     session: 0,
                     service: false,
+                    unowned: false,
                     name,
                 })
         };
@@ -203,6 +204,7 @@ mod tests
                 instance: 0,
                 session: 0,
                 service: false,
+                unowned: false,
                 name: b"p",
             })
         };
@@ -266,6 +268,7 @@ mod tests
                     instance: 0,
                     session: 0,
                     service: false,
+                    unowned: false,
                     name,
                 })
         };

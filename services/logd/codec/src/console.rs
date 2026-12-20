@@ -10,6 +10,7 @@
 use ipc::log_labels::PROFILE_NAME_MAX;
 
 use crate::level::TAG_WIDTH;
+use crate::origin::OwnerKey;
 use crate::prefix::{NAME_FIELD_MAX, STAMP_MAX, pad_tag, write_name, write_stamp, write_tag};
 use crate::rfc5424::Utf8Escape;
 use crate::settings::{Field, Fields, HOSTNAME_MAX, Time};
@@ -33,10 +34,14 @@ else
 /// with its instance number, after the longest profile name and its `:`.
 pub const LABEL_FIELD_MAX: usize = NAME_FIELD_MAX + PROFILE_NAME_MAX + 1;
 
+/// Bytes of the longest `origin` field: a session's class tag, `int:` or
+/// `srv:`, and its owner in 32 hex digits.
+pub const ORIGIN_FIELD_MAX: usize = 4 + 32;
+
 /// The bytes the console format writes around the message, at most: every
 /// field but `msg` at its longest and a space after each.
 pub const FRAME_MAX: usize =
-    TIME_FIELD_MAX + HOSTNAME_MAX + TAG_WIDTH + LABEL_FIELD_MAX + PROCID_MAX + 5;
+    TIME_FIELD_MAX + HOSTNAME_MAX + TAG_WIDTH + LABEL_FIELD_MAX + PROCID_MAX + ORIGIN_FIELD_MAX + 6;
 
 /// What the fields of a line show of its entry.
 #[derive(Clone, Copy)]
@@ -63,6 +68,10 @@ pub struct Entry<'a>
     /// system's origin, or of an origin an external sink could not resolve
     /// ([sinks.md](../../docs/sinks.md) § Session origin).
     pub profile: Option<&'a [u8]>,
+    /// The owner the entry was retained under, which the `origin` field
+    /// shows ([`OwnerKey::write_field`]); `None` for an entry whose origin
+    /// an external sink could not resolve, which the field shows as `?`.
+    pub origin: Option<OwnerKey>,
     /// The host name, `None` while none is set.
     pub host: Option<&'a [u8]>,
 }
@@ -164,6 +173,11 @@ pub fn write(
                 Some(badge) => write_hex(badge, &mut |b| c.put(b)),
                 None => c.put(b'?'),
             },
+            Field::Origin => match entry.origin
+            {
+                Some(owner) => owner.write_field(&mut |bytes| bytes.iter().for_each(|&b| c.put(b))),
+                None => c.put(b'?'),
+            },
             Field::Msg =>
             {
                 if let Some(msg) = msg.take()
@@ -245,6 +259,7 @@ mod tests
         instance: 1,
         host: None,
         profile: None,
+        origin: Some(OwnerKey::SYSTEM),
     };
 
     // Defect caught: the default line differing from the prefix init-logd
@@ -504,9 +519,13 @@ mod tests
             instance: u32::MAX,
             host: Some(&host),
             profile: Some(&profile),
+            origin: Some(OwnerKey {
+                class: crate::origin::OriginClass::Interactive,
+                owner: [0xFF; 16],
+            }),
             ..ENTRY
         };
-        let all = fields("time:host:level:name:procid:msg");
+        let all = fields("time:host:level:name:procid:origin:msg");
         assert!(escaped(&all, &longest, b"").len() <= FRAME_MAX);
         let mut bytes = Vec::new();
         write(&all, Time::Wall, &longest, &mut |b| bytes.push(b), |_| {});

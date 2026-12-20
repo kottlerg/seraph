@@ -30,6 +30,8 @@ every `TICK_MS` (10 ms) until nothing is left and the pressure level has read `C
 `SETTLE_MS` (500 ms), which lets a file system give back its cache and the fill take that too, and
 fails when memmgr does not answer or the level does not settle within `TIMEOUT_MS` (30 s). A caller
 holding memory critical calls `top_up` every `TICK_MS` after, taking back what other processes free.
+`available` returns what `top_up` would take, 0 once it has taken it all back, which svctest's
+`oom_policy` phase waits for before its `oom-touch` write.
 The process's death gives everything back.
 
 The crate calls memmgr through the runtime (`std::os::seraph`), so it builds only for Seraph and

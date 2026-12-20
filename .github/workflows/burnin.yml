@@ -115,7 +115,7 @@ jobs:
         # oom_policy phase has fill memory until oomd stops it. The set stages
         # crashd's svctest recipe, as build-test.yml's `ci` set does, so the phase's
         # child writes the pages of a demand region once oomd has stopped every
-        # program, spending the pages the last stop freed; crashd holds the
+        # program and memhog has taken back what the stops freed; crashd holds the
         # write memmgr declines and resumes it when oomd's stop of memhog, a
         # cooldown later and inside crashd's stall, frees memory
         # (services/crashd/docs/operation.md § Hold). It also co-stages

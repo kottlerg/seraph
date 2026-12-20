@@ -625,7 +625,10 @@ fn init_view(
         (owner, tmpfs, apps),
         namespace,
         (rules, core::mem::take(&mut pending.named)),
-        core::mem::take(&mut pending.spaces),
+        (
+            core::mem::take(&mut pending.spaces),
+            init.flags & vl::VIEW_SERVER != 0,
+        ),
     );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
 }

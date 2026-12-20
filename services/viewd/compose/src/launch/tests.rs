@@ -1227,3 +1227,64 @@ fn the_observers_held_never_pass_the_queues_entries()
     assert_eq!(observers.received(None), Freed::Nothing);
     assert_eq!(observers.held(), 0);
 }
+
+// Defect caught: a server session's view granting an ask the rules leave to
+// consent, which no person stands behind a server session to give, or
+// holding `/files` its grant does not name.
+#[test]
+fn a_server_view_withholds_what_is_left_to_consent()
+{
+    let asks = [Ask::Files, Ask::Runtime, Ask::Temp, Ask::Volume(b"media")];
+    let view = server_view(entry(&asks, Tmp::No, NONE), OWNED, &Rules::defaults(), at());
+    assert_eq!(view.holdings.access(Entry::Files), None);
+    assert_eq!(view.holdings.volume(0), None);
+    assert_eq!(
+        view.holdings.access(Entry::Runtime),
+        Some(Access::ReadWrite)
+    );
+    assert_eq!(view.holdings.access(Entry::Temp), Some(Access::ReadWrite));
+    assert_eq!(view.holdings.access(Entry::Commands), None);
+    assert_eq!(view.holdings.access(Entry::SettingsCommon), None);
+    assert_eq!(view.volumes, Vec::<Vec<u8>>::new());
+}
+
+// Defect caught: a server session's view missing what its grant names, a
+// volume its grant names refused once placed after the view was composed,
+// or a volume it does not ask for held.
+#[test]
+fn a_server_view_holds_what_its_grant_names()
+{
+    let asks = [
+        Ask::Files,
+        Ask::Volume(b"card"),
+        Ask::Volume(b"later"),
+        Ask::Volume(b"other"),
+    ];
+    let rules = Rules::granting([Ask::Files, Ask::Volume(b"card"), Ask::Volume(b"later")]);
+    let mut view = server_view(entry(&asks, Tmp::No, NONE), OWNED, &rules, at());
+    assert_eq!(view.holdings.access(Entry::Files), Some(Access::ReadWrite));
+    assert_eq!(view.holdings.volume(0), None);
+    assert_eq!(view.holdings.volume(1), Some(Access::ReadWrite));
+    assert_eq!(view.holdings.access(Entry::Commands), None);
+    assert!(view.place(2, b"later"));
+    assert_eq!(view.holdings.volume(2), Some(Access::ReadWrite));
+    assert!(!view.place(3, b"other"));
+    assert_eq!(view.holdings.volume(3), None);
+}
+
+// Defect caught: a server whose grant names `namespace` not holding a
+// volume placed after its view was composed, as the session view does.
+#[test]
+fn a_server_view_granted_the_namespace_holds_every_volume()
+{
+    let asks = [Ask::Namespace];
+    let view = server_view(
+        entry(&asks, Tmp::No, NONE),
+        OWNED,
+        &Rules::granting(asks.iter().copied()),
+        at(),
+    );
+    assert_eq!(view.holdings.access(Entry::Files), Some(Access::ReadWrite));
+    assert_eq!(view.holdings.volume(5), Some(Access::ReadWrite));
+    assert_eq!(view.holdings.space(1), Some(Access::ReadWrite));
+}

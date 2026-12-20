@@ -88,7 +88,7 @@ use objsig::app::seal::{Callers, Seal};
 use viewd_compose::forwards::LaunchWalks;
 use viewd_compose::launch::{
     self as compose, Access, Bind, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
-    Launched, LaunchedBy, Launcher, Lifetime, Observers, Own, Posted, Refusal,
+    Launched, LaunchedBy, Launcher, Lifetime, Observers, Own, Posted, Refusal, ServerView,
 };
 use viewd_compose::named;
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
@@ -230,6 +230,9 @@ struct State
     /// The observers bound on the event queue, or held for a bind, whose
     /// end has not been received.
     observers: Observers,
+    /// In a server session (`viewd_labels::VIEW_SERVER`), what its view
+    /// holds, once `ADOPT_LEADER` composed it from the leader's entry.
+    server: Option<ServerView>,
 }
 
 impl State
@@ -290,6 +293,7 @@ impl Launches
                 next_view: 1,
                 referrals: Referrals::new(),
                 observers: Observers::new(EVENTS),
+                server: None,
             }),
             events: OnceLock::new(),
             adopted: OnceLock::new(),
@@ -311,6 +315,23 @@ impl Launches
     pub(crate) fn leader(&self) -> Option<&Owned>
     {
         self.adopted.get().map(|adopted| &adopted.leader)
+    }
+
+    /// What a server session's view holds, once `ADOPT_LEADER` composed it;
+    /// `None` before, and in any other session.
+    pub(crate) fn server_holdings(&self) -> Option<Holdings>
+    {
+        self.state().server.as_ref().map(|server| server.holdings)
+    }
+
+    /// Hold the volume `name` the session placed at `index` in a server
+    /// session's view, when its leader's entry asks for it.
+    pub(crate) fn place_server_volume(&self, index: usize, name: &[u8])
+    {
+        if let Some(server) = self.state().server.as_mut()
+        {
+            server.place(index, name);
+        }
     }
 
     /// The root pin and the name of the group at `index` in the session's
@@ -362,14 +383,18 @@ impl Launches
         self.state().installer.is_some()
     }
 
-    /// Keep `installer`, the view installer over the leader, and what
-    /// `adopted` states.
+    /// Keep `installer`, the view installer over the leader, what
+    /// `adopted` states, and in a server session what its view holds.
     ///
     /// # Errors
     ///
     /// `ALREADY_ADOPTED` when an installer is kept already; the caller
     /// deletes it.
-    fn adopt(&self, installer: u64, adopted: Adopted) -> Result<(), u64>
+    fn adopt(
+        &self,
+        installer: u64,
+        (adopted, server): (Adopted, Option<ServerView>),
+    ) -> Result<(), u64>
     {
         let mut state = self.state();
         if state.installer.is_some() || self.adopted.set(adopted).is_err()
@@ -377,6 +402,7 @@ impl Launches
             return Err(viewd_errors::ALREADY_ADOPTED);
         }
         state.installer = Some(installer);
+        state.server = server;
         drop(state);
         Ok(())
     }
@@ -835,13 +861,15 @@ pub(crate) fn adopt_leader(
 
 /// What the `ADOPT_LEADER` `admitted` hands over beside its installer:
 /// its instance, and the leader's own app, read on the launcher handle
-/// `query` its request carries.
+/// `query` its request carries; in a server session, what its view holds,
+/// composed from the leader's entry before the leader runs
+/// (`viewd_compose::launch::server_view`).
 fn adopted(
     viewd: &Viewd,
     admitted: &Admitted<'_, ViewOp>,
     query: u64,
     ipc_buf: *mut u64,
-) -> Result<Adopted, u64>
+) -> Result<(Adopted, Option<ServerView>), u64>
 {
     let instance = vl::decode_adopt(admitted)?;
     if !viewd_compose::is_instance(instance)
@@ -860,10 +888,27 @@ fn adopted(
     let (manifest, object) = sealed(viewd, app, &identity, calls::Order::First, ipc_buf)?;
     let stated = stated(viewd, &manifest, &object, &identity.entry)?;
     let leader = owned(viewd, app, stated.declares, &stated.groups)?;
-    Ok(Adopted {
+    let server = viewd.is_server().then(|| {
+        let rules = entry_rules(viewd, &identity, &stated.asks);
+        let asked = Launched {
+            identifier: &identity.identifier,
+            asks: &stated.asks,
+            declares: stated.declares,
+            tmp: stated.tmp,
+        };
+        let volume = |name: &[u8]| viewd.volume_index(name);
+        let space = |name: &[u8]| viewd.space_index(name);
+        let placed = compose::Placed {
+            volume: &volume,
+            space: &space,
+        };
+        compose::server_view(asked, viewd.session(), &rules, placed)
+    });
+    let adopted = Adopted {
         instance: instance.to_vec(),
         leader,
-    })
+    };
+    Ok((adopted, server))
 }
 
 /// What a view of the app at `app`, whose entry declares `declares`,
@@ -1206,6 +1251,19 @@ fn launch_rules(
     asks: &[Ask<'_>],
 ) -> Rules
 {
+    let own = entry_rules(viewd, identity, asks);
+    match &caller.path
+    {
+        Some(path) => own.stricter(path),
+        None => own,
+    }
+}
+
+/// The rules the session's grants set over the entry `identity` names,
+/// whose asks are `asks`; each machine grant's ask beyond the ceiling and
+/// each ask beyond the entry's grant is logged.
+fn entry_rules(viewd: &Viewd, identity: &calls::Identity, asks: &[Ask<'_>]) -> Rules
+{
     let session = viewd.rules();
     let (identifier, entry) = (&identity.identifier, &identity.entry);
     let own = session.rules(&identity.pin, identifier, entry);
@@ -1227,11 +1285,7 @@ fn launch_rules(
             AskText(ask)
         );
     }
-    match &caller.path
-    {
-        Some(path) => own.stricter(path),
-        None => own,
-    }
+    own
 }
 
 /// The named capabilities a launch of the child `identity` under `rules`

@@ -234,8 +234,10 @@ const SELF_NAMES: [&[u8]; 4] = [b"bundle", b"settings", b"state", b"cache"];
 enum Scope<'v>
 {
     /// The session view, the leader's, with the leader's own app once
-    /// `ADOPT_LEADER` read it.
-    Session(Option<&'v Owned>),
+    /// `ADOPT_LEADER` read it; in a server session, with the holdings the
+    /// leader's entry was composed to (`Viewd::session_holdings`), which
+    /// bound it as a launch view's grant bounds its view.
+    Session(Option<&'v Owned>, Option<Holdings>),
     /// A launch view.
     Launch(Arc<Served>),
 }
@@ -247,7 +249,7 @@ impl Scope<'_>
     {
         match self
         {
-            Self::Session(owned) => *owned,
+            Self::Session(owned, _) => *owned,
             Self::Launch(served) => Some(&served.owned),
         }
     }
@@ -266,13 +268,23 @@ impl Scope<'_>
     }
 
     /// How the view holds `/settings/common`, which the session view holds
-    /// when it lists `/settings`.
+    /// when it lists `/settings`, and a server session's as its holdings do.
     fn common(&self) -> Option<Access>
+    {
+        self.holdings().map_or(Some(Access::ReadWrite), |held| {
+            held.access(Entry::SettingsCommon)
+        })
+    }
+
+    /// The holdings that bound the view: a launch view's grant's, and a
+    /// server session's; `None` for the session view of any other session,
+    /// which holds the whole session.
+    fn holdings(&self) -> Option<&Holdings>
     {
         match self
         {
-            Self::Session(_) => Some(Access::ReadWrite),
-            Self::Launch(served) => served.grant.holdings.access(Entry::SettingsCommon),
+            Self::Session(_, held) => held.as_ref(),
+            Self::Launch(served) => Some(&served.grant.holdings),
         }
     }
 
@@ -285,7 +297,19 @@ impl Scope<'_>
         {
             (_, Root::Containers | Root::Groups) => own(self.holds_storage()),
             (_, Root::OwnSelf) => own(self.owned().is_some()),
-            (Self::Session(_), _) => Some(Access::ReadWrite),
+            (Self::Session(_, None), _) => Some(Access::ReadWrite),
+            (Self::Session(_, Some(holdings)), _) => match root
+            {
+                Root::Apps | Root::Scratch => Some(Access::ReadWrite),
+                Root::Commands => holdings.access(Entry::Commands),
+                Root::Files => holdings.access(Entry::Files),
+                Root::Settings => self.common().max(own(self.holds_settings())),
+                Root::Temp => holdings.access(Entry::Temp),
+                Root::Runtime => holdings.access(Entry::Runtime),
+                Root::Volumes => listed(holdings.volumes()),
+                Root::Spaces => listed(holdings.spaces()),
+                Root::Tmp | Root::Containers | Root::Groups | Root::OwnSelf => None,
+            },
             (Self::Launch(served), _) =>
             {
                 let holdings = &served.grant.holdings;
@@ -309,25 +333,20 @@ impl Scope<'_>
 
     /// How the view holds the session's space at `index`: the session view
     /// holds every space, read-write, its root bounding what a walk in it
-    /// reaches.
+    /// reaches, but a server session's as its holdings do.
     fn space(&self, index: usize) -> Option<Access>
     {
-        match self
-        {
-            Self::Session(_) => Some(Access::ReadWrite),
-            Self::Launch(served) => served.grant.holdings.space(index),
-        }
+        self.holdings()
+            .map_or(Some(Access::ReadWrite), |held| held.space(index))
     }
 
     /// How the view holds the session's volume at `index`: the session
-    /// view holds every volume, read-write.
+    /// view holds every volume, read-write, but a server session's as its
+    /// holdings do.
     fn volume(&self, index: usize) -> Option<Access>
     {
-        match self
-        {
-            Self::Session(_) => Some(Access::ReadWrite),
-            Self::Launch(served) => served.grant.holdings.volume(index),
-        }
+        self.holdings()
+            .map_or(Some(Access::ReadWrite), |held| held.volume(index))
     }
 
     /// The indexes in the session view of the apps `/apps` lists, in
@@ -340,7 +359,7 @@ impl Scope<'_>
             {
                 Some(&served.apps)
             }
-            Self::Session(_) | Self::Launch(_) => None,
+            Self::Session(..) | Self::Launch(_) => None,
         }
     }
 
@@ -445,6 +464,9 @@ pub(crate) struct Viewd
     /// The session's spaces, the roots `SPACES` handed over before `INIT`,
     /// each held for the session's life.
     spaces: SpacesTable,
+    /// Whether the session is a server's (`viewd_labels::VIEW_SERVER`), whose
+    /// session view holds only what the leader's entry is composed to.
+    server: bool,
 }
 
 impl Viewd
@@ -460,7 +482,7 @@ impl Viewd
         (owner, tmpfs, apps): (Option<u64>, &'static Tmpfs, &'static Apps),
         namespace: u64,
         (rules, named): (SessionRules, NamedTable),
-        spaces: SpacesTable,
+        (spaces, server): (SpacesTable, bool),
     ) -> Self
     {
         Self {
@@ -477,6 +499,7 @@ impl Viewd
             rules,
             named,
             spaces,
+            server,
         }
     }
 
@@ -527,10 +550,23 @@ impl Viewd
         }
     }
 
-    /// The root entries the session view holds, the leader's.
+    /// The root entries the session view holds, the leader's: the whole
+    /// session's, but in a server session (`viewd_labels::VIEW_SERVER`) those
+    /// the leader's entry was composed to at `ADOPT_LEADER`, and none before
+    /// it, so the view is restricted before the leader runs.
     pub(crate) fn session_holdings(&self) -> Holdings
     {
+        if self.server
+        {
+            return self.launches.server_holdings().unwrap_or_default();
+        }
         Holdings::session(self.session())
+    }
+
+    /// Whether the session is a server's (`viewd_labels::VIEW_SERVER`).
+    pub(crate) const fn is_server(&self) -> bool
+    {
+        self.server
     }
 
     /// The index of the session's volume `name`, when one is placed.
@@ -593,14 +629,23 @@ impl Viewd
                 name: name.to_vec(),
                 root: Arc::new(Held { target, cap: root }),
             });
-            Ok(())
+            Ok(volumes.len().wrapping_sub(1))
         };
         drop(volumes);
-        if placed.is_err()
+        match placed
         {
-            let _ = syscall::cap_delete(root);
+            // The launches' lock, taken after the volumes' is released.
+            Ok(index) =>
+            {
+                self.launches.place_server_volume(index, name);
+                Ok(())
+            }
+            Err(code) =>
+            {
+                let _ = syscall::cap_delete(root);
+                Err(code)
+            }
         }
-        placed
     }
 
     /// The root of the session's volume at `index`, when one is placed.
@@ -656,7 +701,10 @@ impl Viewd
         let serial = u32::try_from(raw >> NODE_BITS).ok()?;
         let scope = if serial == 0
         {
-            Scope::Session(self.launches.leader())
+            Scope::Session(
+                self.launches.leader(),
+                self.server.then(|| self.session_holdings()),
+            )
         }
         else
         {
@@ -701,7 +749,7 @@ impl Viewd
                 | Root::Containers
                 | Root::Groups
                 | Root::OwnSelf => true,
-                Root::Tmp => !matches!(scope, Scope::Session(_)),
+                Root::Tmp => !matches!(scope, Scope::Session(..)),
                 Root::Spaces => !self.spaces.is_empty(),
             };
             let access = scope.access(root).filter(|_| in_session)?;
@@ -1074,7 +1122,7 @@ impl Tree<'_>
             Root::Spaces => Self::local(view, SPACES, NodeKind::Dir, rights(READ_WRITE)),
             Root::Scratch => match scope
             {
-                Scope::Session(_) => self.forwarded(Target::Scratch, READ_WRITE),
+                Scope::Session(..) => self.forwarded(Target::Scratch, READ_WRITE),
                 Scope::Launch(served) =>
                 {
                     self.forwarded(Target::JobScratch(served.scratch), READ_WRITE)
@@ -1148,7 +1196,7 @@ impl NamespaceBackend for Tree<'_>
         // working directory comes before (`Launches::counts`).
         self.job = match &scope
         {
-            Scope::Session(_) => None,
+            Scope::Session(..) => None,
             Scope::Launch(served) =>
             {
                 Some(served.job).filter(|&job| self.viewd.launches.counts(job))
@@ -1157,7 +1205,9 @@ impl NamespaceBackend for Tree<'_>
         let viewd = self.viewd;
         let view = &viewd.view;
         let serial = dir.raw() >> NODE_BITS;
-        let launched = matches!(scope, Scope::Launch(_));
+        // A launch view, and a server session's view, holds its own app's
+        // settings alone.
+        let launched = scope.holdings().is_some();
         match node
         {
             0 => self.root_entry(&scope, serial, name),
@@ -1285,12 +1335,12 @@ impl NamespaceBackend for Tree<'_>
             SETTINGS => (
                 match &scope
                 {
-                    Scope::Session(_) => match index.checked_sub(1)
+                    Scope::Session(_, None) => match index.checked_sub(1)
                     {
                         None => Some(b"common".as_slice()),
                         Some(app) => app_name(app),
                     },
-                    Scope::Launch(_) =>
+                    Scope::Session(_, Some(_)) | Scope::Launch(_) =>
                     {
                         let common = scope.common().map(|_| b"common".as_slice());
                         let own = own_name().filter(|_| scope.holds_settings());

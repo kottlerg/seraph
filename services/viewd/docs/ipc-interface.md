@@ -96,7 +96,7 @@ succeeded is refused `ALREADY_INIT`; one that failed leaves the view service uni
 
 | Word | Content |
 |---|---|
-| `data[0]` | The view flags: `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set, `VIEW_GRANTS` (bit 4) names the session's image grants, `VIEW_MACHINE_GRANTS` (bit 5), only with `VIEW_MACHINE_SET`, names the session's machine grants |
+| `data[0]` | The view flags: `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set, `VIEW_GRANTS` (bit 4) names the session's image grants, `VIEW_MACHINE_GRANTS` (bit 5), only with `VIEW_MACHINE_SET`, names the session's machine grants, `VIEW_SERVER` (bit 6) marks the session a server's, whose view holds only what its leader's entry is given ([view.md](view.md) § The tree) |
 | `data[1]` | The number of sets, at most `SETS_MAX` (4) |
 | `data[2]` | With `VIEW_MACHINE_SET` only: the machine-set mark, the highest machine-set `sequence` a view service reported this boot |
 | next words | One name block per set, in the profile's order: a word holding the path's length, 1 to `SET_PATH_MAX` (64) bytes, then the path's bytes, zero-padded to a whole word |
@@ -441,7 +441,9 @@ A request with any other cap count is refused by the gate. On cap[1] the view se
 procmgr's record of the leader's app (`QUERY_IDENTITY`), never sessiond's word, maps it to an app of
 the view as a launch does, and reads the entry's manifest under the recorded seal: the session view
 then serves the leader its app's own storage as its entry declares it ([view.md](view.md) § The
-tree).
+tree). With `INIT`'s `VIEW_SERVER`, the view service also composes here the holdings the server's
+session view holds from then on, the leader's entry's asks granted by the session's rules within
+the whole session ([view.md](view.md) § The tree).
 
 The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer: each call
 it makes is bounded by what remains of it, and a call the deadline ends fails the request

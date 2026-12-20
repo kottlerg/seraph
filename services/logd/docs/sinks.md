@@ -883,17 +883,36 @@ capability space.
   svcmgr mints with `GRANT` for it, or a session's `logd.read`, which sessiond mints with `GRANT`:
   a signal capability of a Notification the subscriber made. logd checks its type and rights and
   deletes what it does not keep, since any holder of the name can move it any capability. The
-  reply moves the subscriber a token, a capability with no rights to a Notification logd made at
-  start for the subscription's index, which nobody signals or waits on. logd makes the token so
+  reply moves the subscriber a token, a capability with no rights to a Notification logd made
+  for the subscription's index, which nobody signals or waits on. logd makes the token so
   that no other reference to it exists: one the subscriber chose could share its object with the
   signal or another subscription's token, and hold the subscription past its subscriber.
 - Subscriptions come from three pools, each a [docs/limits.md](../../../docs/limits.md) row, kept
   apart by the badge of the SEND they arrive on: `SUBSCRIBERS_MAX` (8) for `logd.query`,
   `SINK_SUBSCRIBERS_MAX` (4) for `logd.follow` (`LOG_FOLLOW_AUTHORITY`), which only a recipe seeds,
-  so whole-history followers cannot take an external sink's place, and `READER_SUBSCRIBERS_MAX` (16)
-  for the sessions' readers (§ Authority to read and steer), of which one session holds at most
-  `SESSION_SUBSCRIBERS_QUOTA` (2), so no session's followers take another's. A full pool, or a
-  session's spent quota, refuses one more with `QUERY_FULL`. The reply carries
+  so whole-history followers cannot take an external sink's place, and `READER_SUBSCRIBERS_MAX`
+  (2048) for the sessions' readers (§ Authority to read and steer), of which one session holds at
+  most `SESSION_SUBSCRIBERS_QUOTA` (2), so no session's followers take another's. Each pool is
+  bounded by its holders' quotas: every holder of `logd.query`, and every holder of
+  `logd.follow`, carries that name's one badge, so each of those pools is one holder's quota, and
+  the readers' pool is every open session's (`SESSION_SUBSCRIBERS_QUOTA` × `LOG_SESSIONS_MAX`).
+  A full pool, or a session's spent quota, refuses one more with `QUERY_FULL`.
+- **The pools' growth.** logd makes the `logd.query` and `logd.follow` pools at start. Made up
+  front, the readers' pool would cost every boot about 240 KiB of token Notifications and observer
+  nodes for a bound a few sessions approach, so it starts empty and grows by chunks: the first of
+  `READER_CHUNK_FIRST` (16) indices, each later one doubling the pool, `READER_CHUNKS` (8) of
+  them at the bound. Each chunk is its indices' token Notifications and an event queue of as many
+  observer nodes, a member of the main thread's wait set, and stays for logd's life. A reader's
+  `LOG_SUBSCRIBE` reaches the owner through the session thread (§ Authority to read and steer);
+  when it finds no free index within its session's quota, the owner names the next chunk, the
+  session thread makes it and lends it to the owner, and the owner installs it and takes the
+  subscription, so the owner makes no object and a reader within its quota is refused only when
+  logd cannot make the chunk ([ipc-interface.md](ipc-interface.md) § Session readers).
+- **A session's end.** When a session ends, logd revokes the subscriber's copies of the token of
+  each subscription its readers hold, so the subscription ends as on a subscriber's own end (below)
+  and its index is free for the open sessions; the subscriber's binding posts as on logd's end
+  (below). Without that, a subscriber that outlived its session would hold an index the pool's
+  bound counts for an open session's quota. The reply carries
   the subscription's index, the instance epoch (the monotonic time logd started, which no other
   instance shares), the oldest `seq` held and the `seq` the next entry takes.
 - logd signals every subscriber's Notification when it retains an entry, a session reader's only

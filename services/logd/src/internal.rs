@@ -66,8 +66,10 @@ pub const SESSION_LINE: u64 = 13;
 pub const SESSION_END: u64 = 14;
 /// Answer the session reader's request the session thread lends in
 /// [`SESSION_MESSAGE`], with the slot of the session endpoint it arrived on,
-/// through that session's scope: the owner leaves the answer in the buffer
-/// in place of the request, and answers [`READ_ANSWERED`].
+/// through that session's scope: the owner first installs a chunk of the
+/// session readers' pool lent in [`GROWN`], then leaves the answer in the
+/// buffer in place of the request, and answers [`READ_ANSWERED`], or
+/// [`READ_GROW`] when the pool must grow first.
 pub const SESSION_READ: u64 = 17;
 /// Move the queued identity asks into the asker's lent [`ASKS`]
 /// (`crate::Asks`).
@@ -78,6 +80,11 @@ pub const IDENTITY_ANSWER: u64 = 16;
 
 /// [`SESSION_READ`]: the lent buffer holds the answer.
 pub const READ_ANSWERED: u64 = 1;
+/// [`SESSION_READ`]: the request is a `LOG_SUBSCRIBE` that found the
+/// session readers' pool with no free index, and stays in the lent buffer:
+/// make the pool's chunk word 0 of word 1's indices, lend it in [`GROWN`],
+/// and call again (`crate::grow_reader_pool`).
+pub const READ_GROW: u64 = 2;
 
 /// [`WRITER_NEXT`]: nothing is left above the cursor.
 pub const NEXT_IDLE: u64 = 0;
@@ -241,6 +248,12 @@ pub static ANSWER: Lent<(Ask, Option<IpcMessage>)> = Lent::new((
     },
     None,
 ));
+
+/// A chunk of the session readers' subscription pool, by its number, which
+/// the session thread made and lends the owner for its next
+/// [`SESSION_READ`] call; still there after the call when the owner did not
+/// install it, for the thread to delete.
+pub static GROWN: Lent<Option<(usize, logd_slot_table::subscriptions::Chunk)>> = Lent::new(None);
 
 /// The message the session thread received, with the slot of the session
 /// endpoint it arrived on, which the thread lends the owner for its

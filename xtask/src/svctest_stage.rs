@@ -2026,8 +2026,9 @@ mod tests
 
     // Defect caught: a profile of the services layer led by another app than
     // the test apps that run svctest (the fixtures set's leader app, the test
-    // statement's machine app, and the hidden app's hidden entry, which leads the job-leader
-    // session); a services layer with no image policy of its own; or
+    // statement's machine app, the hidden app's hidden entry, which leads the job-leader
+    // session, and the server app's entry, which leads app-server, and its
+    // missing entry, which other-hidden names); a services layer with no image policy of its own; or
     // either sessiond recipe naming a leader in its argv again, so the two
     // would lead sessions differently.
     #[test]
@@ -2069,8 +2070,22 @@ mod tests
                 svctest_fixtures::apps::HIDDEN_APP,
                 svctest_fixtures::apps::HIDDEN_ENTRY
             );
+            let server = format!(
+                "app {} {}",
+                svctest_fixtures::apps::SERVER_APP,
+                svctest_fixtures::apps::SERVER_ENTRY
+            );
+            let other_hidden = format!(
+                "app {} {}",
+                svctest_fixtures::apps::SERVER_APP,
+                svctest_fixtures::apps::LEADER_ENTRY
+            );
             assert!(
-                leaders == [app] || leaders == [machine] || leaders == [job_leader],
+                leaders == [app]
+                    || leaders == [machine]
+                    || leaders == [job_leader]
+                    || leaders == [server]
+                    || leaders == [other_hidden],
                 "{}: {leaders:?}",
                 path.display()
             );

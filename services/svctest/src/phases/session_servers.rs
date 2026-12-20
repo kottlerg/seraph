@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/svctest/src/phases/session_servers.rs
+
+//! sessiond's server sessions that are led by an app, a step of the
+//! `sessiond_operator` phase (services/sessiond/README.md § Server endpoints).
+//!
+//! The services layer's `app-server` profile is a server started at boot,
+//! restarted once, whose leader is the server fixture's app
+//! (`test.seraph.server`) and which admits `keep-client` to its endpoint
+//! `echo` by its own `clients`; `keep-client` uses it with right 0
+//! (`rootfs/system/config/sessiond/tests/`). Its endpoint originals are kept
+//! over a restart, so a client's SEND reaches the next session.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use ipc::stop_labels;
+
+use super::session_endpoints::identity;
+use super::sessiond::Session;
+use crate::bootstrap::Caps;
+
+/// `app-server`'s rank in the services layer's image policy, by which its
+/// session is found among the stop candidates.
+const SERVER_RANK: u32 = 10;
+
+/// The profile of the client svctest opens.
+const CLIENT_PROFILE: &[u8] = b"keep-client";
+
+/// The name the client's SEND on `echo` arrives under.
+const USED: &str = "app-server:echo";
+
+/// How long sessiond may take to start the server's session again after a
+/// stop.
+const RESTART_WAIT: Duration = Duration::from_secs(5);
+
+/// How long sessiond may take to start `owner-server`'s session again after
+/// a stop: its 10 s backoff and the start.
+const OWNER_RESTART_WAIT: Duration = Duration::from_secs(20);
+
+/// The identity `keep-client`'s call of `app-server:echo` was answered with,
+/// which the `sessiond_restart` phase compares a later instance's with.
+static KEEP_IDENTITY: AtomicU64 = AtomicU64::new(0);
+
+/// The identity [`keep_across_restart`] recorded; 0 when it has not run.
+pub(super) fn keep_identity() -> u64
+{
+    KEEP_IDENTITY.load(Ordering::Relaxed)
+}
+
+/// `owner-server`'s rank in the services layer's image policy.
+const OWNER_RANK: u32 = 12;
+
+/// How long sessiond may take to log a charge or a hold, or to start a held
+/// restart once `/data/owners` is mounted again.
+const OWNERS_WAIT: Duration = Duration::from_secs(10);
+
+/// What sessiond logs when a stop of `owner-server`'s session is charged to
+/// its restarts, before `(<n> restarts left)`.
+const OWNER_CHARGED: &str = "profile owner-server restarts in ";
+
+/// What sessiond logs when `owner-server`'s session ended with the loss of
+/// `/data/owners`, before `(<n> restarts left)`: its restart is held, not
+/// charged.
+const OWNER_HELD: &str =
+    "profile owner-server restarts once /data/owners is mounted again, uncharged ";
+
+/// A client of `app-server` calls `echo`; a stop of the server's session,
+/// which has restarts left and keeps its endpoint originals, is followed by a
+/// session under a new key, and the same client's SEND, called again, is
+/// answered with the same identity.
+pub(super) fn keep_across_restart(operator: u64, send: u64, phase: &str)
+{
+    let mut client = Session::open_profile(operator, CLIENT_PROFILE, phase);
+    let before = identity(&mut client, USED, phase);
+    let first = server_key(send, phase)
+        .unwrap_or_else(|| panic!("{phase}: no session of profile app-server"));
+    let label = super::svcmgr::stop_candidate(send, first);
+    assert_eq!(
+        label,
+        stop_labels::SUCCESS,
+        "{phase}: STOP_CANDIDATE(app-server) replied {label:#x}"
+    );
+    let started = Instant::now();
+    while server_key(send, phase).is_none_or(|key| key == first)
+    {
+        assert!(
+            started.elapsed() < RESTART_WAIT,
+            "{phase}: app-server's session did not start again in {RESTART_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let after = identity(&mut client, USED, phase);
+    assert_eq!(
+        after, before,
+        "{phase}: the client's identity changed across the server's restart"
+    );
+    KEEP_IDENTITY.store(after, Ordering::Relaxed);
+    client.close(phase);
+}
+
+/// The key of `app-server`'s session, if one is listed.
+fn server_key(send: u64, phase: &str) -> Option<u64>
+{
+    server_key_of(send, SERVER_RANK, phase)
+}
+
+/// The key of the session of rank `rank`, if one is listed through `send`.
+fn server_key_of(send: u64, rank: u32, phase: &str) -> Option<u64>
+{
+    super::svcmgr::list_candidates(send, phase)
+        .into_iter()
+        .find(|c| c.rank == stop_labels::rank_session(rank))
+        .map(|c| c.key)
+}
+
+/// The restarts left that the newest line of logd's history holding `prefix`
+/// and stamped at or after `after_us` states, read every 100 ms until one is
+/// there, within [`OWNERS_WAIT`].
+fn restarts_left(caps: &Caps, prefix: &str, after_us: u64, phase: &str) -> u32
+{
+    let started = Instant::now();
+    loop
+    {
+        let found = super::procmgr::logd_history_with(caps.logd_query, None, |entry| {
+            (entry.us >= after_us)
+                .then(|| left_of(entry.bytes, prefix.as_bytes()))
+                .flatten()
+        })
+        .into_iter()
+        .flatten()
+        .next();
+        if let Some(left) = found
+        {
+            return left;
+        }
+        assert!(
+            started.elapsed() < OWNERS_WAIT,
+            "{phase}: sessiond logged no {prefix:?} line in {OWNERS_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The `<n>` of `... (<n> restarts left)` in `line`, when it holds `prefix`.
+fn left_of(line: &[u8], prefix: &[u8]) -> Option<u32>
+{
+    let at = line.windows(prefix.len()).position(|w| w == prefix)?;
+    let rest = line.get(at.checked_add(prefix.len())?..)?;
+    let open = rest.iter().position(|&b| b == b'(')?;
+    let digits = rest.get(open.checked_add(1)?..)?;
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    let tail = digits.get(end..)?;
+    if !tail.starts_with(b" restarts left)")
+    {
+        return None;
+    }
+    std::str::from_utf8(digits.get(..end)?).ok()?.parse().ok()
+}
+
+/// Stop `owner-server`'s session, a stop charged to its restarts, and wait
+/// for the next; the restarts left that sessiond logged for the stop.
+pub(super) fn owner_server_charged(caps: &Caps, phase: &str) -> u32
+{
+    let send = super::sessiond::stop_send(caps, phase);
+    let first = server_key_of(send, OWNER_RANK, phase)
+        .unwrap_or_else(|| panic!("{phase}: no session of profile owner-server"));
+    let stopped_us = super::oom::elapsed_us();
+    let label = super::svcmgr::stop_candidate(send, first);
+    assert_eq!(
+        label,
+        stop_labels::SUCCESS,
+        "{phase}: STOP_CANDIDATE(owner-server) replied {label:#x}"
+    );
+    let left = restarts_left(caps, OWNER_CHARGED, stopped_us, phase);
+    let started = Instant::now();
+    while server_key_of(send, OWNER_RANK, phase).is_none_or(|key| key == first)
+    {
+        assert!(
+            started.elapsed() < OWNER_RESTART_WAIT,
+            "{phase}: owner-server's session did not start again in {OWNER_RESTART_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = syscall::cap_delete(send);
+    left
+}
+
+/// After the forced unmount that ended `owner-server`'s session, sessiond's
+/// line that its restart is held until `/data/owners` is mounted again,
+/// uncharged: the restarts left are `left`, those of its last charged stop
+/// ([`owner_server_charged`]), stamped at or after `after_us`.
+pub(super) fn owner_server_held(caps: &Caps, left: u32, after_us: u64, phase: &str)
+{
+    let held = restarts_left(caps, OWNER_HELD, after_us, phase);
+    assert_eq!(
+        held, left,
+        "{phase}: owner-server's restart held at the loss of /data/owners was charged"
+    );
+}
+
+/// After `/data/owners` is mounted again, `owner-server`'s held restart
+/// starts a session, listed under the profile's rank.
+pub(super) fn owner_server_restarts(caps: &Caps, phase: &str)
+{
+    let send = super::sessiond::stop_send(caps, phase);
+    let started = Instant::now();
+    while server_key_of(send, OWNER_RANK, phase).is_none()
+    {
+        assert!(
+            started.elapsed() < OWNER_RESTART_WAIT,
+            "{phase}: no session of profile owner-server in {OWNER_RESTART_WAIT:?} once \
+             /data/owners was mounted again"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = syscall::cap_delete(send);
+}

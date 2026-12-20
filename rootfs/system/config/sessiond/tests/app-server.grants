@@ -1,0 +1,3 @@
+# app-server: the image grants of the server fixture's app, which sessiond
+# takes and passes to the session's view service for the entry's asks.
+grant = test.seraph.server server home temp

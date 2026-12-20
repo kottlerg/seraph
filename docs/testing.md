@@ -95,19 +95,6 @@ tests: it logs result lines, and passes when every benchmark ran
 
 ### Harnesses in sessions
 
-Implementation status: design intent; not yet implemented, apart from the test apps and test sets,
-which the pack writes, svctest's procmgr phases on the fixture apps, the job-leader fixture app's
-session, and usertest leading the test-profile session, with the test-image exception. This
-subsection states how the harnesses test a system whose programs are apps ([Application
-Model](application-model.md)), each part under the Issue that builds it. The PR that builds a part
-removes its row and its marks, here and in § Reporting marker, § Per-program tester protocol, §
-Sysroot layout, § One shutdown-invoking harness per boot and § Cross-harness conventions, and states
-as fact what its part makes so.
-
-| Part | Issue |
-|---|---|
-| svctest's server-session fixture app | [#2157](https://github.com/kottlerg/seraph/issues/2157) |
-
 A harness reaches an app the way the system runs one: created from a set through
 `CREATE_FROM_APP`, in a session a profile names, in a view the session's view service composes. A
 path the system no longer uses to start a program is never a harness's path to it. The layers, their
@@ -178,8 +165,9 @@ images and the layer rules above are unchanged.
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check), and what only a
   second holder would reach, procmgr's refusals on the kind, is a host test of procmgr's deciding
   logic.
-  svctest's server-session phases run a server fixture app of the services layer's test sets
-  (#2157). Every file these sessions use is a test feature of the services layer.
+  svctest's server-session phases run a server fixture app of the services layer's test sets,
+  `test.seraph.server`, whose hidden entry `server` leads a server session. Every file these
+  sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test
   images carry: sessiond starts the session at boot and launches usertest, the hidden entry
   `usertest` of the app `test.seraph.usertest`, as its leader (`leader = app test.seraph.usertest

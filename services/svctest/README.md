@@ -290,6 +290,10 @@ services/svctest/
         │                      #   interface: profile bindings, restarts, the opt-out, private
         │                      #   images, gate and registration refusals, a session's leader,
         │                      #   listed jobs, stopped whole
+        ├── session_servers.rs # An app-led server's endpoint kept over its restart: a client's
+        │                      #   identity, the owner-storage server's held restart
+        ├── session_restart.rs # sessiond killed through an attach and restarted: the boot
+        │                      #   servers started again, an older session's key gone
         ├── session_trust.rs   # The machine scope of a session's tree: the machine set
         │                      #   composed, an older one refused, an unsigned statement's
         │                      #   session and one whose trust rule excludes the machine
@@ -400,19 +404,17 @@ hook, so it logs neither marker; svcmgr then logs `service died: svctest`, which
 reads, before the pass marker, as a FAIL, and ends the boot at its fail grace window
 ([xtask/README.md § `cargo xtask run`](../../xtask/README.md#cargo-xtask-run)). The `ns` phase
 (`caps[0]`) and the pwrmgr cap-deny phase (the queried `pwrmgr.deny` cap) log the skip and return
-when their cap is zero; the devmgr class-deny
-phase (`caps[2]` and `caps[3]`), the bind-deny phase (`caps[2]`), the input-ordinal phase
-(`caps[8]`), the device-location phase (`caps[7]` and `caps[8]`), the on-demand-bind phase
-(`caps[3]`, `caps[8]`, and `caps[10]`), the DMA confinement
-and MSI delivery, forge, churn, and release phases (`caps[9]`), the drivers stray-cap phases
-(`caps[7]`, `caps[8]`, `caps[13]`, `caps[16]`, and `caps[19]`), the drivers hwrng read phase
-(`caps[16]`), the drivers hwrng restart phase (`caps[16]` and `caps[28]`), the drivers deny phase
-(`caps[11]` to `caps[13]` and `caps[17]`), the `logd_sinks` phase's framebuffer-killed and
-framebuffer-restarted cases (`caps[13]`), the svcmgr seed-only phase (every seed-only seed, plus the
-public `svcmgr`, `pwrmgr.deny`, `acpid.deny` and `sessiond.deny` names it resolves), the svcmgr
-second-seed-round phase (`caps[4]` and `caps[5]`), the svcmgr stray-cap phase (`caps[20]`), the vfsd
-and vfsd unmount phases (`caps[4]`, `caps[5]`), the `vfsd_namespace_stray_caps` phase
-(`caps[4]`), the
+when their cap is zero; the devmgr class-deny phase (`caps[2]` and `caps[3]`), the bind-deny phase
+(`caps[2]`), the input-ordinal phase (`caps[8]`), the device-location phase (`caps[7]` and
+`caps[8]`), the on-demand-bind phase (`caps[3]`, `caps[8]`, and `caps[10]`), the DMA confinement and
+MSI delivery, forge, churn, and release phases (`caps[9]`), the drivers stray-cap phases (`caps[7]`,
+`caps[8]`, `caps[13]`, `caps[16]`, and `caps[19]`), the drivers hwrng read phase (`caps[16]`), the
+drivers hwrng restart phase (`caps[16]` and `caps[28]`), the drivers deny phase (`caps[11]` to
+`caps[13]` and `caps[17]`), the `logd_sinks` phase's framebuffer-killed and framebuffer-restarted
+cases (`caps[13]`), the svcmgr seed-only phase (every seed-only seed, plus the public `svcmgr`,
+`pwrmgr.deny`, `acpid.deny` and `sessiond.deny` names it resolves), the svcmgr second-seed-round
+phase (`caps[4]` and `caps[5]`), the svcmgr stray-cap phase (`caps[20]`), the vfsd and vfsd unmount
+phases (`caps[4]`, `caps[5]`), the `vfsd_namespace_stray_caps` phase (`caps[4]`), the
 `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`,
 `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`,
 `oom_policy`, `memmgr_swap_commit` and `memmgr_commit_lend` phases (`caps[6]`), the `logd_follow`
@@ -421,17 +423,17 @@ the `logd_flood`, `logd_sinks` and `logd_flush` phases (`caps[22]` and `caps[24]
 `rtc_create_retry` phase (`caps[19]`), the vfsd swap-partition phase (`caps[14]`), the `blk_regions`
 phase (`caps[25]`), the `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases (`caps[18]`), the
 `sessiond_operator` phase and the `oom_policy` phase's session case (`caps[15]` and `caps[29]`), the
-`logd_restart` phase's session (`caps[15]`), the
+`logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase (`caps[15]`, `caps[28]`
+and `caps[29]`), the `vfsd_unmount_remount` phase's `owner-server` case (`caps[29]`), the
 `crash_endpoint`, `logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`, `memmgr_swap`,
 `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
-`vfsd_driver_death`,
-`rtc_create_retry`, `procmgr_snapshot`, and `timed_rtc_restart` and `logdisk` phases, and the
-drivers hwrng restart phase (`caps[28]`), the `svcmgr_stop_service` phase (`caps[29]`, and
-`caps[28]` with `stopsrc` staged), and the no-stop cases of the `oom_policy`, `logd_reserve` and
-`rtc_create_retry` phases (`caps[29]`), and the `pmu_authority` phase (`caps[30]`), instead fail
-their assertions. The seed-only phase thus fails the run on a zero `caps[1]` before the terminal
-pwrmgr shutdown phase, so that phase's own zero-cap skip is not reached; the panic hook's `SHUTDOWN`
-is then skipped for the same zero cap, and the run ends idle.
+`vfsd_driver_death`, `rtc_create_retry`, `procmgr_snapshot`, and `timed_rtc_restart` and `logdisk`
+phases, and the drivers hwrng restart phase (`caps[28]`), the `svcmgr_stop_service` phase
+(`caps[29]`, and `caps[28]` with `stopsrc` staged), and the no-stop cases of the `oom_policy`,
+`logd_reserve` and `rtc_create_retry` phases (`caps[29]`), and the `pmu_authority` phase
+(`caps[30]`), instead fail their assertions. The seed-only phase thus fails the run on a zero
+`caps[1]` before the terminal pwrmgr shutdown phase, so that phase's own zero-cap skip is not
+reached; the panic hook's `SHUTDOWN` is then skipped for the same zero cap, and the run ends idle.
 
 The startup phases assert the recipe's launch surface: argv is exactly `svctest run`, walked from
 the front, from the back, and from both ends at once, and env carries `SERAPH_TEST=1` and
@@ -899,8 +901,8 @@ it under before the fill. In every case memhog's next instance answers `PROBE` w
 
 The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
 phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start as soon as sessiond
-has logged its last line, `serving sessions of`, and fails unless sessiond logged the three refusals
-of profile validation, `bound-boot` (a boot profile image policy binds to an interface),
+has logged its last line, `serving sessions of`, and fails unless sessiond logged the refusals of
+profile validation, `bound-boot` (a boot profile image policy binds to an interface),
 `restart-unbounded` (a restart limit with no backoff) and `memory-unbounded` (a `services_share`
 with no finite `memory_max`, which would leave the view service bounded by nothing below the
 session's own node), and the refusals of the `server` and `bound-boot` image grants files. It also
@@ -935,68 +937,85 @@ cap of the wrong type or rights replies `INVALID_ARGUMENT`: a POST cap as `REGIS
 queue, a RECV cap as `OPEN_SESSION`'s relay, and a notification as `SESSION_STDIO`'s memory cap,
 which also ends the session, whose relay is then posted. A session runs the
 [`leader`](../fixtures/leader/README.md) fixture (`echo`), lists with `RANK_SESSION` (2^32) under
-its key and its job (`/apps/test.seraph.crashme/bin/crashme oom-hold 16`) with `RANK_JOB` (0)
-under `/apps/test.seraph.crashme/bin/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job
-leaves the leader answering. The leader's exit gives status 0 on the relay and its key
-`NO_CANDIDATE` once sessiond no longer lists it; a second session stopped whole gives `EXIT_KILLED`
+its key and its job (`/apps/test.seraph.crashme/bin/crashme oom-hold 16`) with `RANK_JOB` (0) under
+`/apps/test.seraph.crashme/bin/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job leaves
+the leader answering. The leader's exit gives status 0 on the relay and its key `NO_CANDIDATE` once
+sessiond no longer lists it; a second session stopped whole gives `EXIT_KILLED`
 ([sessiond](../sessiond/README.md)). The phase shows the stop endpoint answering `LIST_CANDIDATES`
 while a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_NONCE` is held (the services-layer recipe
 gives sessiond `argv[2]` `hold`, under which such a registration waits until svctest posts the end
 queue it carries), and 20 sessions (`MANY_SESSIONS`, more than the 16 a fixed table held) run at
 once, each ending on its leader's exit. A leader's `caps` finds by name, in its granted table, the
-Notification and the
-`EventQueue` the services-layer sessiond gives every leader (`HOLD_NOTIFICATION_NAME`,
-`HOLD_QUEUE_NAME`) and its
-view service's resolver (`viewd_labels::RESOLVER_NAME`) endpoint, and reports its creator endpoint
-gone. A copy of a session's vfsd root that sessiond's `HOLD_ROOTS` gives serves vfsd's root
-directory, and `system` resolves on it; the copy of its owner root it gives beside it serves a
-directory on which `system` does not resolve. The copy of the session's view root it gives third
-lists `apps`, `commands`, `files`, `settings`, `containers`, `groups`, `temp`, `runtime`,
-`volumes`, `scratch` and `self`, the operator profile's view with its leader app's storage; `files`
-on it is the owner's directory, and
+Notification and the `EventQueue` the services-layer sessiond gives every leader
+(`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`) and its view service's resolver
+(`viewd_labels::RESOLVER_NAME`) endpoint, and reports its creator endpoint gone. A copy of a
+session's vfsd root that sessiond's `HOLD_ROOTS` gives serves vfsd's root directory, and `system`
+resolves on it; the copy of its owner root it gives beside it serves a directory on which `system`
+does not resolve. The copy of the session's view root it gives third lists `apps`, `commands`,
+`files`, `settings`, `containers`, `groups`, `temp`, `runtime`, `volumes`, `scratch` and `self`, the
+operator profile's view with its leader app's storage; `files` on it is the owner's directory, and
 `data`, which the session does not hold, is not found; a namespace request on the copy of the
-resolver it gives
-fourth, and `RESOLVE_COMMAND` on the view's root, are each refused `REQUEST_REFUSED` with
-`Refusal::WrongKind`. Once the leader's exit has ended the session, none of the four copies nor the
-node reached through the first answers `NS_STAT` within 5 s, and `HOLD_ROOTS` of the ended key
-replies `NO_SESSION`. A session of the `composed` profile, whose sets are the image set and both of
-the services layer's test sets, has the view service log the clash of the command name `identity`,
-which the fixtures set's identity app and the composition set's twin both export, and the
-composition set's row of the identity app under another root refused, read through `caps[6]` within
-5 s: as a second root when the test statement is staged, since the row's pin is then the machine
-test root's, which the session's tree trusts, and as of a root the session does not trust
-otherwise; its `/commands` lists `test.seraph.identity:identity` and
+resolver it gives fourth, and `RESOLVE_COMMAND` on the view's root, are each refused
+`REQUEST_REFUSED` with `Refusal::WrongKind`. Once the leader's exit has ended the session, none of
+the four copies nor the node reached through the first answers `NS_STAT` within 5 s, and
+`HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the `composed` profile, whose sets
+are the image set and both of the services layer's test sets, has the view service log the clash of
+the command name `identity`, which the fixtures set's identity app and the composition set's twin
+both export, and the composition set's row of the identity app under another root refused, read
+through `caps[6]` within 5 s: as a second root when the test statement is staged, since the row's
+pin is then the machine test root's, which the session's tree trusts, and as of a root the session
+does not trust otherwise; its `/commands` lists `test.seraph.identity:identity` and
 `test.seraph.composition.twin:identity` and not `identity`, and a lookup of
 `/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of `/settings/test.seraph.identity`
 asking `WRITE` alone, is answered. A session of the `app-leader` profile is led by the hidden entry
-`leader` of the fixtures set's app `test.seraph.leader`, whose executable is the `leader`
-fixture's: its `ls /` lists neither `system` nor `programs`, its `look` of that directory answers
-`NotFound`, and its `caps` finds sessiond's two test capabilities and the resolver in its granted
-table, and no creator endpoint; its `bundle share/changed 1` reads block 0 of the
-leader app's file whose block 1 the app's store changes and is refused block 1 `IO_ERROR`, since its
-bundle is the view's `/apps/test.seraph.leader`, whose blocks the view service checks against the
-seal; its entry declares `storage` and `settings`, so its `ls /self` lists `bundle cache settings
-state`, its `ls /containers/test.seraph.leader` lists `cache state`, its `ls /groups` the app's
-group `test.seraph.leader.shared`, and a file it writes through `/self/state` reads back through
-the container; the session's resolver, which `HOLD_ROOTS`
-gives, answers `RESOLVE_APP` of that entry `SUCCESS` with one cap, and of an identifier or an entry
-no set names `NOT_FOUND`. A session of the `jobs-max` profile, whose jobs node holds 16
-MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies, and its leader still
-echoes and its view still serves. Two sessions of `echo-client`, whose profile uses the
-endpoint `echo` that the boot server `echo-server` declares and image policy admits it to, each call
-it and are answered with a badge of the client kind, right 0 alone and an identity of each its own;
-an operator session holds no SEND on it and no receive side; a copy of a client's SEND that it gave
-the server is alive while the client runs and dead once its session has ended; and a stop of
-`echo-server`, which has no restart, closes the endpoint: the other client's SEND is gone, a client
-opened before and started after holds no SEND, and a client opened after holds
-none ([sessiond](../sessiond/README.md) § Server endpoints; `src/phases/session_endpoints.rs`). An
-operator session's leader writes a file in `/temp`, in `/scratch` and in `/runtime` through its
-`write`, reads each back, and each tree lists its own file alone; the `/temp` file removed reads as
-missing. The roots of the three trees, walked to from the view's root, serve a directory while the
-session runs and none answers `NS_STAT` within 5 s of its end. A session of the `scratch` profile,
-`persist = none`, writes and reads back `/files/kept`, and a second session of it reads it as
-missing: its owner storage is its view's, in memory ([viewd](../viewd/docs/tmpfs.md);
-`src/phases/session_scratch.rs`).
+`leader` of the fixtures set's app `test.seraph.leader`, whose executable is the `leader` fixture's:
+its `ls /` lists neither `system` nor `programs`, its `look` of that directory answers `NotFound`,
+and its `caps` finds sessiond's two test capabilities and the resolver in its granted table, and no
+creator endpoint; its `bundle share/changed 1` reads block 0 of the leader app's file whose block 1
+the app's store changes and is refused block 1 `IO_ERROR`, since its bundle is the view's
+`/apps/test.seraph.leader`, whose blocks the view service checks against the seal; its entry
+declares `storage` and `settings`, so its `ls /self` lists `bundle cache settings state`, its `ls
+/containers/test.seraph.leader` lists `cache state`, its `ls /groups` the app's group
+`test.seraph.leader.shared`, and a file it writes through `/self/state` reads back through the
+container; the session's resolver, which `HOLD_ROOTS` gives, answers `RESOLVE_APP` of that entry
+`SUCCESS` with one cap, and of an identifier or an entry no set names `NOT_FOUND`. A session of the
+`jobs-max` profile, whose jobs node holds 16 MiB, runs `crashme oom-hold 8192`, which reaches the
+node's max and dies, and its leader still echoes and its view still serves. Two sessions of
+`echo-client`, whose profile uses the endpoint `echo` that the boot server `echo-server` declares
+and image policy admits it to, each call it and are answered with a badge of the client kind, right
+0 alone and an identity of each its own; an operator session holds no SEND on it and no receive
+side; a copy of a client's SEND that it gave the server is alive while the client runs and dead once
+its session has ended; and a stop of `echo-server`, which has no restart, closes the endpoint: the
+other client's SEND is gone, a client opened before and started after holds no SEND, and a client
+opened after holds none ([sessiond](../sessiond/README.md) § Server endpoints;
+`src/phases/session_endpoints.rs`). An operator session's leader writes a file in `/temp`, in
+`/scratch` and in `/runtime` through its `write`, reads each back, and each tree lists its own file
+alone; the `/temp` file removed reads as missing. The roots of the three trees, walked to from the
+view's root, serve a directory while the session runs and none answers `NS_STAT` within 5 s of its
+end. A session of the `scratch` profile, `persist = none`, writes and reads back `/files/kept`, and
+a second session of it reads it as missing: its owner storage is its view's, in memory
+([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`). A session of `keep-client`,
+whose profile uses the endpoint `echo` of `app-server` (an app-led server, `leader = app
+test.seraph.server server`, which admits it by its own `clients`, restarted once, its endpoint
+originals kept), calls it; a stop of `app-server`'s session, found by its rank `rank_session(10)`,
+is followed within 5 s by a session under a new key, and the same client's call is answered with the
+same identity (`src/phases/session_servers.rs`). sessiond logs the refusal of `unadmitted`, a client
+no profile admits, at load, and, of `other-hidden`, whose leader names an entry its app does not
+hold, that it is not started; `app-server`'s view service logs that it took `app-server.grants`.
+
+The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the restart of
+`owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held
+while `/data/owners` is unmounted and not charged: a stop of its session just before the forced
+unmount is charged, sessiond logging the restarts left, its session ended by the unmount is held
+with the same restarts left, and after the remount its session is listed (`rank_session(12)`) within
+10 s.
+
+The `sessiond_restart` phase (`phases/session_restart.rs`, after the unmount and vfsd phases)
+records the keys of the sessions sessiond lists, kills sessiond through `caps[28]`, and waits for
+svcmgr's restart and for sessiond's `started at boot` lines of `app-server`, `revoke-server` and
+`owner-server`, `app-server` among them though the first instance had closed it; no older key is
+listed, and a new `keep-client` session's call is answered with another identity than the one the
+`sessiond_operator` phase recorded.
 
 The phase's sessions are of the services layer's profiles, which svctest's interface opens by name
 as the interface `remote` of its image policy, its sessions of the `operator` profile unless a step

@@ -3308,6 +3308,78 @@ mod tests
         assert!(owner_a.shown_by(&own_a) && !owner_b.shown_by(&own_a));
     }
 
+    // Defect caught: a scope that reads a row or an entry it does not name, or
+    // misses one it does: another owner's, the system's without `own+system`,
+    // a previous boot's under another owner or class than it was retained
+    // under, or one of no origin under any scope but `all`.
+    #[test]
+    fn each_scope_reads_exactly_its_rows_previous_boot_entries_included()
+    {
+        let mut table = SlotTable::with_bounds(Bounds {
+            bytes: usize::MAX,
+            per_slot: usize::MAX,
+        });
+        let key = |class, owner: u8| OwnerKey::of_session(class, OwnerId([owner; 16]));
+        let previous = |table: &mut SlotTable, badge, owner, us, line: &[u8]| {
+            table.install_previous_line(
+                PreviousSender {
+                    owner,
+                    ..sender(badge, b"prev", 1)
+                },
+                us,
+                INFO,
+                line,
+            )
+        };
+        let p_a = previous(&mut table, 10, key(Class::Server, 0xA), 1, b"prev-a");
+        let p_c = previous(&mut table, 11, key(Class::Interactive, 0xC), 2, b"prev-c");
+        let p_none = previous(&mut table, 12, OwnerKey::NONE, 3, b"prev-none");
+        let p_sys = previous(&mut table, 13, OwnerKey::SYSTEM, 4, b"prev-sys");
+        let a = table
+            .open_session(owned_origin(b"a", Class::Interactive, 0xA))
+            .unwrap();
+        let b = table
+            .open_session(owned_origin(b"b", Class::Interactive, 0xB))
+            .unwrap();
+        let system = push(&mut table, 1, INFO, b"system");
+        let live_a = push_of(&mut table, 2, of_session(a), b"live-a");
+        let live_b = push_of(&mut table, 3, of_session(b), b"live-b");
+        let read = |table: &SlotTable, scope: &Scope| {
+            let seqs: Vec<u64> = table
+                .history_up(0)
+                .filter(|r| r.owner.shown_by(scope))
+                .map(|r| r.entry.seq)
+                .collect();
+            let mut badges: Vec<u64> = table
+                .owned_slot_rows()
+                .filter(|(owner, _)| owner.shown_by(scope))
+                .map(|(_, row)| row.badge)
+                .collect();
+            badges.sort_unstable();
+            (seqs, badges)
+        };
+        let owner = |byte: u8| OwnerId([byte; 16]);
+        let own = Scope::new(&[owner(0xA)]).unwrap();
+        let own_system = Scope::new(&[owner(0xB)]).unwrap().with_system();
+        let sessions = Scope::new(&[owner(0xA), owner(0xC)]).unwrap();
+        assert_eq!(read(&table, &own), (vec![p_a, live_a], vec![2, 10]));
+        assert_eq!(
+            read(&table, &own_system),
+            (vec![p_sys, system, live_b], vec![1, 3, 13])
+        );
+        assert_eq!(
+            read(&table, &sessions),
+            (vec![p_a, p_c, live_a], vec![2, 10, 11])
+        );
+        assert_eq!(
+            read(&table, &Scope::ALL),
+            (
+                vec![p_a, p_c, p_none, p_sys, system, live_a, live_b],
+                vec![1, 2, 3, 10, 11, 12, 13]
+            )
+        );
+    }
+
     // Defect caught: a session that fills the history pushing out another
     // session's or the system's entries, or its own dropped newest first.
     #[test]

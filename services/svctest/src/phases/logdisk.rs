@@ -16,12 +16,15 @@
 //! the files, so the lines outrun neither svctest's share of logd's history
 //! nor logdisk. It then reads the files in their numbers' order and requires:
 //!
-//! - their numbers consecutive, at most [`FILES`] of them;
+//! - their numbers consecutive, at most [`FILES`] of them; each the running
+//!   logdisk wrote opening with its layout line, [`LAYOUT_LINE`], which the
+//!   checks below read past, as they do a layout line of any version;
 //! - each within [`FILE_BYTES`] unless it holds one line; and each the
 //!   running logdisk wrote, but the newest, a run of whole lines left only
 //!   for a line that would take it past the bound, or at a failed write
 //!   (svctest's memory phases can fail one), whose file may end in a cut
-//!   line and whose lines the next file's opening drop line counts;
+//!   line and whose lines the drop line opening the next file after its
+//!   layout line counts;
 //! - the phase's lines in the order logged, each one missing after a drop
 //!   line, and the first and the last in different files: a rotation at the
 //!   size bound within them.
@@ -31,7 +34,7 @@
 //! on_failure`). A start line is written to the files alone, never through
 //! logd, so the first file past the killed logdisk's start file (past the
 //! oldest file held, once the count kept has deleted that one) that opens
-//! with one is the restarted logdisk's: the file before it is the newest the
+//! with one after its layout line is the restarted logdisk's: the file before it is the newest the
 //! killed one left, and stays as it was, unless the count kept has since
 //! deleted it, while a line the phase sends after the restart reaches the
 //! files.
@@ -66,6 +69,11 @@ const BATCH: usize = 16;
 const NAME: &[u8] = b"logdisk";
 /// The message of logdisk's start line.
 const START: &str = "disk: started";
+/// The line logdisk opens each console-format file with, the layout of the
+/// lines after it (services/logdisk/README.md § Files).
+const LAYOUT_LINE: &str = "# logdisk layout 2\n";
+/// The start of a layout line of any version.
+const LAYOUT: &str = "# logdisk layout ";
 /// The end of the message of logdisk's drop line, `disk: <n> lines dropped`.
 const DROPPED: &str = " lines dropped";
 /// How long the phase waits, at most, for a line to reach the files, and for
@@ -159,10 +167,24 @@ fn send(text: &str)
     unsafe { log::write_bytes(cap, ipc_buf, LEVEL_DEBUG, &line) };
 }
 
-/// Whether `text` opens with a start line of logdisk's.
+/// The lines of `text` after its layout line, when it opens with one.
+fn content(text: &str) -> &str
+{
+    match text.split_inclusive('\n').next()
+    {
+        Some(first) if first.starts_with(LAYOUT) => text.get(first.len()..).unwrap_or_default(),
+        _ => text,
+    }
+}
+
+/// Whether `text` opens with a start line of logdisk's, after its layout
+/// line.
 fn opens_with_start(text: &str) -> bool
 {
-    text.lines().next().is_some_and(|l| l.contains(START))
+    content(text)
+        .lines()
+        .next()
+        .is_some_and(|l| l.contains(START))
 }
 
 /// Whether `line`, its newline stripped, is a drop line of logdisk's.
@@ -171,11 +193,11 @@ fn is_drop(line: &str) -> bool
     line.contains("disk: ") && line.ends_with(DROPPED)
 }
 
-/// Whether `text` opens with a drop line: the file before it was left at a
-/// failed write.
+/// Whether `text` opens with a drop line after its layout line: the file
+/// before it was left at a failed write.
 fn opens_with_drop(text: &str) -> bool
 {
-    text.lines().next().is_some_and(is_drop)
+    content(text).lines().next().is_some_and(is_drop)
 }
 
 /// The phase's line `index` of the run `run`, about 100 bytes.
@@ -208,7 +230,7 @@ fn check_files(held: &[(u64, String)])
     for (n, text) in held
     {
         assert!(
-            text.len() <= FILE_BYTES || text.split_inclusive('\n').count() == 1,
+            text.len() <= FILE_BYTES || content(text).split_inclusive('\n').count() == 1,
             "logdisk: {n}.log holds {} bytes, past the {FILE_BYTES}-byte bound",
             text.len()
         );
@@ -221,6 +243,13 @@ fn check_files(held: &[(u64, String)])
         .and_then(|start| held.get(start..))
         .unwrap_or(held);
     let newest = numbers.last().copied();
+    for (n, text) in current
+    {
+        assert!(
+            text.is_empty() || text.starts_with(LAYOUT_LINE),
+            "logdisk: {n}.log does not open with {LAYOUT_LINE:?}"
+        );
+    }
     for (i, (n, text)) in current.iter().enumerate()
     {
         let failed = current
@@ -238,7 +267,7 @@ fn check_files(held: &[(u64, String)])
         {
             continue;
         };
-        let Some(first) = next
+        let Some(first) = content(next)
             .split_inclusive('\n')
             .next()
             .filter(|l| l.ends_with('\n'))

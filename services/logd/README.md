@@ -127,8 +127,9 @@ under its sender's name, the first after the restart included
   it drops
   entries of the owner holding the most bytes, the system's counted less its reserve of a quarter
   of the bound, from that owner's busiest session, its oldest entry no `hold` sink (serial by
-  default) shows and has not written, else the oldest of its badge with the most entries. A sender
-  keeps at most its last `PER_SLOT_HISTORY_MIN` (32)
+  default) shows and has not written, the next session and owner in that order when it holds none,
+  and the oldest of the busiest session's badge with the most entries once every entry is kept. A
+  sender keeps at most its last `PER_SLOT_HISTORY_MIN` (32)
   entries, scaled by the byte bound's ratio to the floor, a further one dropping its oldest entry no
   `hold` sink shows and has not written, else its oldest; the kernel's slot and logd's own, which no
   window paces, also keep past it the entries a `hold` sink shows and has not written, within the

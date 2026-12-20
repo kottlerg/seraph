@@ -154,9 +154,9 @@ rendering in each format.
 
 svctest's `logdisk` phase runs logdisk under its test recipe
 (`rootfs/system/config/svcmgr/tests/logdisk.svc`, files of 32 KiB, 64 kept): it logs numbered lines
-and requires them in the files in the order logged, the files within their bound and rotated at it,
-and, after it kills logdisk, the restarted one's start line in a new file with the old file kept
-([services/svctest/README.md](../svctest/README.md)).
+and requires them in the files in the order logged, each file opening with its layout line, the
+files within their bound and rotated at it, and, after it kills logdisk, the restarted one's start
+line in a new file with the old file kept ([services/svctest/README.md](../svctest/README.md)).
 
 ---
 

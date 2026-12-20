@@ -117,6 +117,14 @@ impl OwnerKey
         owner: [0; 16],
     };
 
+    /// Whether the key is one an entry can have: a session's class with any
+    /// owner, or the system's origin or no origin with an owner of all zeros.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool
+    {
+        self.class.session().is_some() || self.owner == [0; 16]
+    }
+
     /// The key of a session of `class` and `owner`.
     #[must_use]
     pub const fn of_session(class: Class, owner: OwnerId) -> Self

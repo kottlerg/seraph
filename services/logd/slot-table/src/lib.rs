@@ -854,22 +854,32 @@ impl History
     }
 
     /// The entry [`Bounds::bytes`] drops next
-    /// (`services/logd/docs/ipc-interface.md` § History): of the owner
-    /// holding the most bytes, the system's origin counted at its bytes less
-    /// its reserve ([`Bounds::system_reserved`]) and a session's owner taken
-    /// over the system at equal bytes, the session holding the most, the
-    /// lower reference at equal bytes; of that session's entries, the oldest
-    /// no `hold` sink keeps ([`Self::kept`]), or, when the sinks keep every
-    /// one, the oldest of its badge with the most entries, so the sender that
-    /// fills the session's share loses its own. An owner
-    /// that fills the history so drops its own entries, the oldest of its
-    /// busiest session first, and never another's while it holds more; the
-    /// entries of a previous boot's owner are one session of it.
+    /// (`services/logd/docs/ipc-interface.md` § History). The owners rank by
+    /// the bytes they hold, the system's origin counted at its bytes less its
+    /// reserve ([`Bounds::system_reserved`]), any other owner ranked over the
+    /// system at equal bytes, and among the others the owner of the newest
+    /// entry first, so two owners at equal bytes drop by turns as they log;
+    /// and each owner's sessions by the bytes they
+    /// hold, the lower reference at equal bytes. The entry dropped is the
+    /// oldest no `hold` sink keeps ([`Self::kept`]) of the first session in
+    /// that order holding one, so a kept entry goes only once none is left
+    /// unkept; then it is the oldest of the first session's badge with the
+    /// most entries, so the sender that fills the session's share loses its
+    /// own. An owner that fills the history so drops its own entries, those
+    /// of its busiest session first, and never another's while it holds more
+    /// and one of its own is unkept; the entries of a previous boot's owner
+    /// are one session of it.
     fn victim(&self) -> Option<u64>
     {
         let reserved = self.bounds.system_reserved();
-        let (&owner, _) = self.owners.iter().max_by_key(|&(key, &bytes)| {
-            let system = *key == OwnerKey::SYSTEM;
+        let newest = self.entries.last_key_value().map(|(_, entry)| entry.owner);
+        let mut owners: Vec<(OwnerKey, usize)> = self
+            .owners
+            .iter()
+            .map(|(&key, &bytes)| (key, bytes))
+            .collect();
+        owners.sort_by_key(|&(key, bytes)| {
+            let system = key == OwnerKey::SYSTEM;
             let counted = if system
             {
                 bytes.saturating_sub(reserved)
@@ -878,25 +888,52 @@ impl History
             {
                 bytes
             };
-            (counted, !system)
-        })?;
-        let (&(_, session), _) = self
-            .sessions
-            .range((owner, 0)..=(owner, u32::MAX))
-            .max_by_key(|&(&(_, session), &bytes)| (bytes, core::cmp::Reverse(session)))?;
+            core::cmp::Reverse((counted, !system, Some(key) == newest))
+        });
+        let mut order: Vec<(OwnerKey, u32)> = Vec::with_capacity(self.sessions.len());
+        for &(owner, _) in &owners
+        {
+            let mut sessions: Vec<(u32, usize)> = self
+                .sessions
+                .range((owner, 0)..=(owner, u32::MAX))
+                .map(|(&(_, session), &bytes)| (session, bytes))
+                .collect();
+            sessions.sort_by_key(|&(session, bytes)| (core::cmp::Reverse(bytes), session));
+            order.extend(sessions.into_iter().map(|(session, _)| (owner, session)));
+        }
+        let first = *order.first()?;
+        let rank: HashMap<(OwnerKey, u32), usize> =
+            order.iter().enumerate().map(|(i, &key)| (key, i)).collect();
+        // One pass in `seq` order: the oldest unkept entry of the best-ranked
+        // session holding one, stopping once the first session's is found,
+        // and the badge counts of the first session for when none is.
+        let mut best: Option<(usize, u64)> = None;
         let mut counts: HashMap<u64, (usize, u64)> = HashMap::new();
         for (&seq, entry) in &self.entries
         {
-            if entry.owner != owner || entry.session != session
+            let key = (entry.owner, entry.session);
+            let Some(&at) = rank.get(&key)
+            else
             {
                 continue;
-            }
-            if !self.kept(seq, entry)
+            };
+            if best.is_none_or(|(b, _)| at < b) && !self.kept(seq, entry)
             {
-                return Some(seq);
+                best = Some((at, seq));
+                if at == 0
+                {
+                    break;
+                }
             }
-            let count = counts.entry(entry.badge).or_insert((0, seq));
-            count.0 = count.0.saturating_add(1);
+            if key == first
+            {
+                let count = counts.entry(entry.badge).or_insert((0, seq));
+                count.0 = count.0.saturating_add(1);
+            }
+        }
+        if let Some((_, seq)) = best
+        {
+            return Some(seq);
         }
         counts
             .values()
@@ -3204,6 +3241,37 @@ mod tests
         );
         assert!(sa.abs_diff(sb) <= line_charge(line.len()), "{sa} {sb}");
         assert_eq!(seqs_of(&table, 1), system);
+        assert_eq!(table.history().bytes(), recount(&table));
+    }
+
+    // Defect caught: an entry a `hold` sink has not written dropped because
+    // its owner holds the most while another owner's written entry is left
+    // (services/logd/docs/sinks.md § Pace).
+    #[test]
+    fn a_kept_entry_goes_only_once_no_unkept_one_is_left()
+    {
+        let line = [b'k'; 64];
+        let bounds = Bounds {
+            bytes: 40 * line_charge(line.len()),
+            per_slot: usize::MAX,
+        };
+        let mut table = SlotTable::with_bounds(bounds);
+        let s = table
+            .open_session(owned_origin(b"s", Class::Server, 9))
+            .unwrap();
+        let theirs: Vec<u64> = (0..6)
+            .map(|_| push_of(&mut table, 2, of_session(s), &line))
+            .collect();
+        // The serial sink has written the session's lines and none of the
+        // system's flood, which then holds the most.
+        table.history.set_mark(0, Some(hold(theirs[5] + 1)));
+        let ours: Vec<u64> = (0..200).map(|_| push(&mut table, 1, INFO, &line)).collect();
+        assert_eq!(
+            seqs_of(&table, 2),
+            [0u64; 0],
+            "the written entries go first"
+        );
+        assert_eq!(seqs_of(&table, 1), ours[200 - 40..]);
         assert_eq!(table.history().bytes(), recount(&table));
     }
 

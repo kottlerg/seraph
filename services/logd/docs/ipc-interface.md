@@ -427,22 +427,26 @@ retired slot's entries within a byte bound fixed when logd starts: the machine's
 RAM read from memmgr's `QUERY_POOL_STATUS` and the floor when memmgr does not answer
 (`Bounds::for_ram`). Each entry is charged its bytes, its field table, and its key and value in the
 history map, and counted by its `owner`, and within an owner by its `session`. Retaining an entry
-past the bound drops entries until the new one fits, each chosen in three steps
+past the bound drops entries until the new one fits, each chosen from one order of the sessions
 (`History::victim`):
 
-1. the owner whose entries are charged the most bytes, the system's counted at its bytes less its
-   reserve, a quarter of the bound (`SYSTEM_RESERVED_DIVISOR`), and any other owner taken
-   before the system's at equal bytes;
-2. that owner's session whose entries are charged the most, the lower reference at equal bytes;
-   a previous boot's entries of the owner form one session of it, under its previous origin's
-   reference;
-3. that session's oldest entry no `hold` sink (serial by default) shows and has not written, or,
-   when a `hold` sink keeps every one, the oldest entry of its badge with the most entries.
+1. the owners, by the bytes their entries are charged, most first, the system's counted at its
+   bytes less its reserve, a quarter of the bound (`SYSTEM_RESERVED_DIVISOR`), any other owner
+   taken before the system's at equal bytes, and among the others the owner of the newest entry
+   first;
+2. within each owner, its sessions by the bytes their entries are charged, most first, the lower
+   reference at equal bytes; a previous boot's entries of the owner form one session of it, under
+   its previous origin's reference;
+3. the entry dropped is the oldest entry no `hold` sink (serial by default) shows and has not
+   written of the first session in that order holding one, so an entry a `hold` sink still owes
+   goes only once none other is left ([sinks.md](sinks.md) § Pace); when a `hold` sink keeps every
+   entry, it is the oldest entry of the first session's badge with the most entries.
 
 An owner that fills the history so drops its own entries, those of its busiest session first,
-and never another owner's while it holds more; the system's entries are dropped only while the
-system holds more than its reserve, and more past it than any session's owner holds, so a session
-logging without pause cannot push the system's diagnostics out. A slot keeps at most its last
+and never another owner's while it holds more, unless a `hold` sink still owes every entry it
+holds; the system's entries are dropped so only while the system holds more than its reserve, and
+more past it than any session's owner holds, so a session logging without pause cannot push the
+system's diagnostics out. A slot keeps at most its last
 `PER_SLOT_HISTORY_MIN` (32) entries, scaled by the byte bound's ratio to the floor, a further entry
 dropping its own oldest entry no `hold` sink shows and has not written, else its oldest, so one
 sender logging without pause does not push a quieter or a dead sender's last lines out alone, and a

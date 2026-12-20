@@ -172,6 +172,7 @@ pub(crate) fn encode_in(
         || entry.origin == Origin::Previous
         || (version != RING_VERSION && version != RING_VERSION_NO_ORIGIN)
         || (version == RING_VERSION_NO_ORIGIN && entry.owner != OwnerKey::NONE)
+        || !entry.owner.is_well_formed()
     {
         return None;
     }
@@ -513,7 +514,8 @@ fn record_at(
 
 /// The entry of the record `buf` holds in the layout of `version`, whose
 /// length and name length [`record_at`] checked; `None` for a level, kind,
-/// origin or origin class no entry has.
+/// origin or origin class no entry has, or an owner id beside the system's
+/// class or no origin, whose id is zero ([`OwnerKey::is_well_formed`]).
 fn entry_of(buf: &[u8; RECORD_BYTES_MAX], version: u32) -> Option<Entry<'_>>
 {
     let header = header_bytes(version);
@@ -528,6 +530,10 @@ fn entry_of(buf: &[u8; RECORD_BYTES_MAX], version: u32) -> Option<Entry<'_>>
     {
         OwnerKey::NONE
     };
+    if !owner.is_well_formed()
+    {
+        return None;
+    }
     let len = usize::from(u16::from_le_bytes(le::<2>(buf, 4)));
     let name_len = usize::from(*buf.get(6)?);
     let level = *buf.get(7)?;
@@ -1313,11 +1319,19 @@ mod tests
     }
 
     // Defect caught: an origin class the reader does not know read as one
-    // it does, or a byte between the class and the owner taken.
+    // it does, a byte between the class and the owner taken, or an owner id
+    // beside the system's class (the record `text` writes) taken as a key no
+    // writer makes.
     #[test]
     fn a_record_of_an_unknown_class_is_skipped()
     {
-        for (at, value) in [(AT_CLASS, 4u8), (AT_CLASS + 1, 1), (AT_OWNER - 1, 1)]
+        for (at, value) in [
+            (AT_CLASS, 4u8),
+            (AT_CLASS + 1, 1),
+            (AT_OWNER - 1, 1),
+            (AT_OWNER, 1),
+            (AT_OWNER + 15, 1),
+        ]
         {
             let mut mem = Mem::new(RING);
             let mut writer = Writer::open(&mut mem, 1).unwrap();
@@ -1396,6 +1410,13 @@ mod tests
             },
             Entry {
                 bytes: &[0; ENTRY_MAX_BYTES + 1],
+                ..ok
+            },
+            Entry {
+                owner: OwnerKey {
+                    class: crate::origin::OriginClass::System,
+                    owner: [1; 16],
+                },
                 ..ok
             },
         ]

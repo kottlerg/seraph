@@ -890,7 +890,7 @@ capability space.
 - Subscriptions come from three pools, each a [docs/limits.md](../../../docs/limits.md) row, kept
   apart by the badge of the SEND they arrive on: `SUBSCRIBERS_MAX` (8) for `logd.query`,
   `SINK_SUBSCRIBERS_MAX` (4) for `logd.follow` (`LOG_FOLLOW_AUTHORITY`), which only a recipe seeds,
-  so interactive followers cannot take an external sink's place, and `READER_SUBSCRIBERS_MAX` (16)
+  so whole-history followers cannot take an external sink's place, and `READER_SUBSCRIBERS_MAX` (16)
   for the sessions' readers (§ Authority to read and steer), of which one session holds at most
   `SESSION_SUBSCRIBERS_QUOTA` (2), so no session's followers take another's. A full pool, or a
   session's spent quota, refuses one more with `QUERY_FULL`. The reply carries

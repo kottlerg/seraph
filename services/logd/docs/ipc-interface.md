@@ -683,11 +683,11 @@ SEND the request arrives on, each a [docs/limits.md](../../../docs/limits.md) ro
 
 | Pool | Badge | Subscriptions |
 |---|---|---|
-| interactive followers | `LOG_QUERY_AUTHORITY` (`logd.query`) | `SUBSCRIBERS_MAX` (8), indices 0 to 7 |
+| whole-history followers | `LOG_QUERY_AUTHORITY` (`logd.query`) | `SUBSCRIBERS_MAX` (8), indices 0 to 7 |
 | external sinks | `LOG_FOLLOW_AUTHORITY` (`logd.follow`), which only a recipe seeds | `SINK_SUBSCRIBERS_MAX` (4), indices 8 to 11 |
 | session readers | `log_labels::READER_BADGE` on a session's endpoint (`logd.read`) | `READER_SUBSCRIBERS_MAX` (16), indices 12 to 27, of which one session holds at most `SESSION_SUBSCRIBERS_QUOTA` (2) |
 
-so interactive followers cannot take an external sink's place, and no session's readers take
+so whole-history followers cannot take an external sink's place, and no session's readers take
 another pool's, nor more than their session's quota of their own: a reader past either is refused
 `QUERY_FULL`. The `QUERY_OK`
 reply carries no entries, and one capability:
@@ -897,9 +897,9 @@ The session thread hands each admitted reader request to the owner by a call wit
   `SESSION_SUBSCRIBERS_QUOTA` (2) of a session at a time, and its subscriber is signalled only
   for an entry the scope shows.
 
-A reader badge serves no other label: a stream label on it makes no slot, as on any badge of
-another kind (§ Badge kinds), and a sink or flush label is refused by the request gate. A process
-or service badge of the session serves none of the reader labels.
+A reader badge serves no other label: the request gate refuses every label but those five on it, a
+stream label with `WrongKind`, and the refused message makes no slot. A process or service badge
+of the session serves none of the reader labels.
 
 ## Owner thread
 

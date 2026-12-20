@@ -93,7 +93,7 @@ const WS_BADGE_WATCHES: [u64; 2] = [3, 4];
 const WS_BADGE_SUBSCRIPTIONS: u64 = 5;
 
 /// Subscriptions on `logd.query` (`LOG_QUERY_AUTHORITY`) at once: the
-/// interactive followers' pool (`services/logd/docs/sinks.md`
+/// whole-history followers' pool (`services/logd/docs/sinks.md`
 /// § Subscriptions). A capacity: one more is refused `QUERY_FULL`.
 const SUBSCRIBERS_MAX: usize = 8;
 /// Subscriptions on `logd.follow` (`LOG_FOLLOW_AUTHORITY`) at once: the

@@ -677,24 +677,30 @@ logd answers `QUERY_DENIED` on a badge with neither `LOG_QUERY_AUTHORITY` nor
 `LOG_FOLLOW_AUTHORITY`, nor a session's reader badge (§ Session readers),
 `QUERY_INVALID` for a request with other than one capability or a signal that is
 not a Notification or lacks the notify right, and `QUERY_FULL` when the badge's
-pool has no free subscription. A refused request leaves logd holding none of its
-capabilities. Subscriptions come from three pools, kept apart by the badge of the
-SEND the request arrives on, each a [docs/limits.md](../../../docs/limits.md) row:
+pool has no free subscription or a session's readers hold their quota. A refused request
+leaves logd holding none of its capabilities. Subscriptions come from three pools, kept apart
+by the badge of the SEND the request arrives on, each a
+[docs/limits.md](../../../docs/limits.md) row:
 
 | Pool | Badge | Subscriptions |
 |---|---|---|
 | whole-history followers | `LOG_QUERY_AUTHORITY` (`logd.query`) | `SUBSCRIBERS_MAX` (8), indices 0 to 7 |
 | external sinks | `LOG_FOLLOW_AUTHORITY` (`logd.follow`), which only a recipe seeds | `SINK_SUBSCRIBERS_MAX` (4), indices 8 to 11 |
-| session readers | `log_labels::READER_BADGE` on a session's endpoint (`logd.read`) | `READER_SUBSCRIBERS_MAX` (16), indices 12 to 27, of which one session holds at most `SESSION_SUBSCRIBERS_QUOTA` (2) |
+| session readers | `log_labels::READER_BADGE` on a session's endpoint (`logd.read`) | `READER_SUBSCRIBERS_MAX` (2048), indices 12 on, of which one session holds at most `SESSION_SUBSCRIBERS_QUOTA` (2) |
 
 so whole-history followers cannot take an external sink's place, and no session's readers take
-another pool's, nor more than their session's quota of their own: a reader past either is refused
-`QUERY_FULL`. The `QUERY_OK`
-reply carries no entries, and one capability:
+another pool's, nor more than their session's quota of their own: a reader past its quota is
+refused `QUERY_FULL`. Every holder of `logd.query`, and every holder of `logd.follow`, carries
+that name's one badge, so its pool is its holder's quota; both are made at start. The session
+readers' pool holds every open session's quota (`SESSION_SUBSCRIBERS_QUOTA` × `LOG_SESSIONS_MAX`)
+and starts empty: it grows by chunks, the first of 16 indices and each later one doubling it, when
+a reader within its quota finds no free index, and a chunk stays for logd's life
+([sinks.md](sinks.md) § Subscriptions). A session's subscriptions end with it (§ Session
+readers). The `QUERY_OK` reply carries no entries, and one capability:
 
 | Reply | Content |
 |---|---|
-| capability 0 | the token: a capability, with no rights, to the subscription index's Notification, which logd made at start and nobody signals or waits on; deleting it ends the subscription (below) |
+| capability 0 | the token: a capability, with no rights, to the subscription index's Notification, which logd made with the index's pool and nobody signals or waits on; deleting it ends the subscription (below) |
 | `data[0]` | the subscription's index |
 | `data[1]` | the instance epoch: the monotonic time, in microseconds since boot, this logd started; never 0, and no other instance shares it |
 | `data[2]` | the `seq` of the oldest entry the history holds, or `data[3]` when it holds none |
@@ -895,7 +901,16 @@ The session thread hands each admitted reader request to the owner by a call wit
   longer holds, so a reader does not learn that a hidden session or sender exists.
 - `LOG_SUBSCRIBE` draws from the session readers' pool (§ Subscriptions), at most
   `SESSION_SUBSCRIBERS_QUOTA` (2) of a session at a time, and its subscriber is signalled only
-  for an entry the scope shows.
+  for an entry the scope shows. When the pool has no free index for a reader within its quota,
+  the owner answers the call `internal::READ_GROW` with the pool's next chunk, which the session
+  thread makes (its token Notifications and its event queue, which joins the main thread's wait
+  set, § Wait-set), lends the owner in `internal::GROWN`, and calls again, so the owner makes no
+  object. A chunk that cannot be made refuses the request `QUERY_FULL`.
+- A session's end ends its readers' subscriptions: after `END_SESSION`, and after
+  `RESET_SESSIONS`, the owner revokes the subscriber's copies of each token an ended session's
+  reader holds, so the token falls to logd's reference and its binding's post ends the
+  subscription and frees its index (§ Subscriptions). The subscriber's own observer on its copy
+  goes with the copy.
 
 A reader badge serves no other label: the request gate refuses every label but those five on it, a
 stream label with `WrongKind`, and the refused message makes no slot. A process or service badge
@@ -939,20 +954,19 @@ a client's request. The owner receives on its own IPC buffer page and keeps
   wake after the reply, which links a caller pinned off the owner's CPU at the tail of its CPU's
   fair queue. The lock serialises such a pool already, so one owner costs it only its parallel IPC
   copies.
-- **No call out.** The owner's IPC on its endpoint is the receive and the reply. Everything else
-  it does is a non-blocking syscall (a notification send, a non-blocking receive on the death and
-  subscriptions queues, a kernel log read, the derive, bind and delete of a subscription) or the
-  runtime heap's work. It calls no thread of logd's and waits on no notification. The one lock it
-  takes is the heap's, as it allocates a retained line's bytes and frees an evicted entry's, and
-  the heap's growth and its return of pages call memmgr under that lock
-  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and
-  calls no logd thread, so every chain of calls among logd's threads ends at the owner or at
-  memmgr, and none can deadlock. logd's other threads take the heap lock only to start and in a
-  death-queue resync (its helper thread, the helper's list of live processes and the channel that
-  returns it, § Death-queue resync), so outside a resync the owner is its only taker; a resync's
-  holder that waits for a CPU while it holds the lock is the one wait of the request path on
-  another thread. A debug build asserts that the owner makes none of the calls of logd's own
-  threads.
+- **No call out.** The owner's IPC on its endpoint is the receive and the reply. Everything else it
+  does is a non-blocking syscall (a notification send, a non-blocking receive on the death and
+  subscriptions queues, a kernel log read, the derive, bind and delete of a subscription, the revoke
+  of an ended session's tokens) or the runtime heap's work. It calls no thread of logd's and waits
+  on no notification. The one lock it takes is the heap's, as it allocates a retained line's bytes
+  and frees an evicted entry's, and the heap's growth and its return of pages call memmgr under that
+  lock ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and
+  calls no logd thread, so every chain of calls among logd's threads ends at the owner or at memmgr,
+  and none can deadlock. logd's other threads take the heap lock only to start and in a death-queue
+  resync (its helper thread, the helper's list of live processes and the channel that returns it,
+  § Death-queue resync), so outside a resync the owner is its only taker; a resync's holder that
+  waits for a CPU while it holds the lock is the one wait of the request path on another thread. A
+  debug build asserts that the owner makes none of the calls of logd's own threads.
 - **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
   init-logd still serves the endpoint. The main thread owns the state until
   the release is acknowledged, then hands it to the owner, which receives from then on (the gate,
@@ -966,7 +980,9 @@ a client's request. The owner receives on its own IPC buffer page and keeps
   reader wait on their notifications until the gate, and the calls to the owner start only then.
 - **The session thread** calls the owner for each stream message and each `END_SESSION` a
   session's endpoint carries (§ Session endpoints), on a lent buffer of its own, and waits on
-  nothing else of logd's.
+  nothing else of logd's. It makes each chunk of the session readers' subscription pool, on the
+  reader request that finds the pool full (§ Session readers), with the runtime's object slab,
+  whose growth calls memmgr.
 - **The asker thread** asks procmgr each sender slot's app identity ([sinks.md](sinks.md)
   § Sender identity). The owner queues an ask as it makes a slot, at most `IDENTITY_ASKS` (64),
   and signals the asker's notification, a non-blocking syscall. On the signal the asker calls the
@@ -1197,17 +1213,18 @@ both are decisions, not defects:
 
 ## Wait-set
 
-logd's main thread waits on a `WaitSet` of up to 5 members:
+logd's main thread waits on a `WaitSet` of up to 13 members (`WS_MEMBERS`):
 
 | Badge | Source | Purpose |
 |---|---|---|
 | `WS_BADGE_DEATH` (1) | RECV on logd's death-notification `EventQueue` | drained on the wake |
 | `WS_BADGE_RESYNC` (2) | logd's resync `Notification` | bit `RESYNC_WALK_DONE` (1): the resync helper thread's walk has ended; bit `RESYNC_REQUESTED` (2): a drain asks for a resync (§ Death-queue resync) |
 | `WS_BADGE_WATCHES` (3, 4) | the serial and the framebuffer class watch `Notification`s, each when devmgr registered it, at start or, for one devmgr did not answer within `DRIVER_RESOLVE_MS`, once the gate is open ([handover protocol](handover-protocol.md#startup-ordering) § Startup ordering) | the class's driver changed; the sink's driver is resolved again (§ Output sinks) |
-| `WS_BADGE_SUBSCRIPTIONS` (5) | RECV on the subscriptions' `EventQueue`, of `SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX` (12) entries and observer nodes, when logd could make it | drained on the wake: each post whose correlator names a subscription's index and current generation ends it (§ Subscriptions) |
+| `WS_BADGE_SUBSCRIPTIONS` (5) | RECV on the `EventQueue` of the `logd.query` and `logd.follow` pools, of `SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX` (12) entries and observer nodes, when logd could make it | drained on the wake: each post whose correlator names a subscription's index and current generation ends it (§ Subscriptions) |
+| `WS_BADGE_SUBSCRIPTIONS` + n (6 to 13) | RECV on the `EventQueue` of chunk n of the session readers' pool, of as many entries and observer nodes as the chunk has indices, from when the session thread makes it (§ Session readers) | drained as the queue above |
 
-logd serves on without the subscriptions' queue, and then refuses every
-`LOG_SUBSCRIBE` `QUERY_FULL`.
+logd serves on without the first of those queues, and then refuses every `LOG_SUBSCRIBE` on
+`logd.query` and `logd.follow` `QUERY_FULL`.
 
 The owner drains the death queue before it serves a client's request, and when the main thread finds
 the queue ready and calls it to, so deaths no request follows are drained too. Each take from the

@@ -25,7 +25,9 @@
 //!   A reader holds two subscriptions, the third answers `QUERY_FULL`, and a
 //!   subscription is accepted again once the others end. Each session ends in
 //!   sessiond's order (revoke the parent, then `END_SESSION`, answered
-//!   `SESSION_OK`), after which a reader minted before is dead.
+//!   `SESSION_OK`), after which a reader minted before is dead, and a
+//!   subscription A's reader held across the end has ended: logd revoked the
+//!   subscriber's copy of its token and deleted its signal.
 
 use std::time::{Duration, Instant};
 
@@ -509,9 +511,16 @@ fn check_quota(members: &[Member; 3], phase: &str)
 }
 
 /// Step 8: end each session in sessiond's order, after which its reader is
-/// dead, and delete what the phase holds.
+/// dead, and a subscription its reader held has ended, and delete what the
+/// phase holds.
 fn end_members(members: &[Member; 3], phase: &str)
 {
+    let [a, _, _] = members;
+    let kept = subscribed(
+        a.reader,
+        "step 8: a subscription held across END_SESSION",
+        phase,
+    );
     for (n, member) in members.iter().enumerate()
     {
         syscall::cap_revoke_all(member.fresh.parent)
@@ -526,7 +535,12 @@ fn end_members(members: &[Member; 3], phase: &str)
             reader_dead(member.reader),
             "{phase}: step 8: session {n}'s reader still reaches logd after the revoke"
         );
+        if n == 0
+        {
+            check_ended_with_session(&kept, phase);
+        }
     }
+    kept.end();
     for member in members
     {
         for cap in [member.reader, member.process, member.ender]
@@ -535,6 +549,29 @@ fn end_members(members: &[Member; 3], phase: &str)
         }
         member.fresh.delete();
     }
+}
+
+/// Step 8: the subscription `kept` of session A's reader ends with A: logd
+/// revokes the subscriber's copy of the token, so the token falls to logd's
+/// reference, and on its binding's post deletes its copy of the signal.
+fn check_ended_with_session(kept: &Subscriber, phase: &str)
+{
+    let deadline = Instant::now()
+        .checked_add(ENDED_WAIT)
+        .expect("logd_readers: deadline overflowed");
+    while !kept.signal_sole()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "{phase}: step 8: logd still holds the signal of A's subscription {ENDED_WAIT:?} \
+             after END_SESSION"
+        );
+        std::thread::sleep(POLL);
+    }
+    assert!(
+        syscall::cap_info(kept.token, syscall::CAP_INFO_SOLE_REFERENCE).is_err(),
+        "{phase}: step 8: the subscriber's copy of the token outlived A's END_SESSION"
+    );
 }
 
 /// Whether a `QUERY_SLOTS` on `reader` goes unanswered.

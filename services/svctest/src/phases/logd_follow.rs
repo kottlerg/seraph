@@ -130,7 +130,7 @@ impl Subscriber
     }
 
     /// Whether the signal is at this one reference: logd holds no copy of it.
-    fn signal_sole(&self) -> bool
+    pub(super) fn signal_sole(&self) -> bool
     {
         syscall::cap_info(self.signal, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1)
     }

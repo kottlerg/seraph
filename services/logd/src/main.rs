@@ -75,6 +75,9 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use syscall::RIGHTS_EQ_POST;
 
+use logd_slot_table::subscriptions::{
+    Chunk, FIXED, Pool, READER_CHUNKS, Reader, Refused, Subscription, Subscriptions, chunk_of,
+};
 use logd_slot_table::{
     Admit, Bounds, Eviction, History, HistoryEntry, LINE_BUF_SIZE, MARKS, MAX_NAME_LEN, Mark,
     Origin, SenderIdentity, Slot, SlotOrigin, SlotTable, StoredIdentity, admit, lines_completed,
@@ -88,33 +91,19 @@ const WS_BADGE_RESYNC: u64 = 2;
 /// `WaitSet` badges for the serial and framebuffer class watches
 /// ([`OutputDriver`]), in [`resolve_output_drivers`]'s order.
 const WS_BADGE_WATCHES: [u64; 2] = [3, 4];
-/// `WaitSet` badge for the subscriptions' event queue, which each token's
-/// sole-reference observer posts to ([`end_subscriptions`]).
+/// `WaitSet` badge for the event queue of subscription chunk 0, the
+/// `logd.query` and `logd.follow` pools', which each token's sole-reference
+/// observer posts to ([`end_subscriptions`]); chunk `n` of the session
+/// readers' pool posts to its own queue, under badge
+/// `WS_BADGE_SUBSCRIPTIONS + n` ([`grow_reader_pool`]).
 const WS_BADGE_SUBSCRIPTIONS: u64 = 5;
+/// `WaitSet` badge for the event queue of the session readers' last chunk.
+const WS_BADGE_READER_CHUNK_LAST: u64 = WS_BADGE_SUBSCRIPTIONS + READER_CHUNKS as u64;
 
-/// Subscriptions on `logd.query` (`LOG_QUERY_AUTHORITY`) at once: the
-/// whole-history followers' pool (`services/logd/docs/sinks.md`
-/// § Subscriptions). A capacity: one more is refused `QUERY_FULL`.
-const SUBSCRIBERS_MAX: usize = 8;
-/// Subscriptions on `logd.follow` (`LOG_FOLLOW_AUTHORITY`) at once: the
-/// external sinks' pool, which no interactive follower can fill.
-const SINK_SUBSCRIBERS_MAX: usize = 4;
-/// Subscriptions on the sessions' read capabilities (`logd.read`,
-/// `log_labels::READER_BADGE`) at once: the session readers' pool, which
-/// no holder of `logd.query` or `logd.follow` draws from, nor they from it.
-/// A capacity: one more is refused `QUERY_FULL`.
-const READER_SUBSCRIBERS_MAX: usize = 16;
-/// Subscriptions one session's readers hold at once in the session readers'
-/// pool, so no session takes the others' share: one more is refused
-/// `QUERY_FULL`.
-const SESSION_SUBSCRIBERS_QUOTA: usize = 2;
-/// Every subscription, the `logd.query` pool's first, then the
-/// `logd.follow` pool's, then the session readers'.
-const SUBSCRIPTIONS: usize = SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX + READER_SUBSCRIBERS_MAX;
-/// The `logd.follow` pool's indices.
-const SINK_POOL: core::ops::Range<usize> = SUBSCRIBERS_MAX..SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX;
-/// The session readers' pool's indices.
-const READER_POOL: core::ops::Range<usize> = SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX..SUBSCRIPTIONS;
+/// The main thread's wait set, which a session reader's chunk's event queue
+/// joins when the session thread makes the chunk ([`grow_reader_pool`]); 0
+/// until logd makes the set.
+static MAIN_WAIT_SET: AtomicU64 = AtomicU64::new(0);
 /// The bit logd signals a subscriber's Notification with.
 const SUBSCRIPTION_BIT: u64 = 1;
 
@@ -315,16 +304,19 @@ fn main() -> !
         fatal("FATAL: resync notification create failed; halting");
         syscall::thread_exit();
     };
+    let subscriptions_eq = create_subscriptions_eq();
     let logd: &'static Logd = Box::leak(Box::new(Logd {
         death_eq,
         resync_note,
-        subscriptions_eq: create_subscriptions_eq(),
-        subscription_tokens: create_subscription_tokens(),
+        subscriptions_eq,
     }));
+    let fixed = Chunk::new(subscriptions_eq, &create_subscription_tokens());
+    let _ = owned(|st| st.subs.install(0, fixed));
     let ws_cap = create_wait_set(logd, starts.map(|start| start.watch)).unwrap_or_else(|| {
         fatal("FATAL: wait_set create failed; halting");
         syscall::thread_exit()
     });
+    MAIN_WAIT_SET.store(ws_cap, Ordering::Release);
 
     // Spawn the owner thread now, while init-logd still serves the log
     // endpoint: its start in the runtime waits on procmgr, which may be
@@ -455,16 +447,11 @@ struct Logd
     death_eq: u64,
     /// The resync notification ([`RESYNC_WALK_DONE`], [`RESYNC_REQUESTED`]).
     resync_note: u64,
-    /// The subscriptions' event queue ([`answer_subscribe`],
+    /// The event queue of subscription chunk 0 ([`answer_subscribe`],
     /// [`end_subscriptions`]); 0 when it could not be made, and every
-    /// `LOG_SUBSCRIBE` is refused `QUERY_FULL`.
+    /// `LOG_SUBSCRIBE` on `logd.query` or `logd.follow` is refused
+    /// `QUERY_FULL`.
     subscriptions_eq: u64,
-    /// Each subscription index's token, a Notification of logd's that nobody
-    /// signals or waits on: a subscription's reply moves its subscriber a
-    /// copy, and the subscription ends when logd's is the token's one
-    /// reference again ([`answer_subscribe`]). 0 for an index whose token
-    /// could not be made, which no subscription takes.
-    subscription_tokens: [u64; SUBSCRIPTIONS],
 }
 
 thread_local! {
@@ -518,6 +505,9 @@ struct LogdState
     epoch: u64,
     /// The subscriptions ([`answer_subscribe`]).
     subs: Subscriptions,
+    /// The `seq` the subscribers were last signalled up to
+    /// ([`signal_subscribers`]).
+    signalled: u64,
     /// Each sink whose writer was last told there is nothing to write, in
     /// [`SINKS`]' order: the next retention wakes it ([`Self::retained`]).
     idle: [bool; MARKS],
@@ -559,11 +549,8 @@ impl LogdState
             settings: SINKS.map(|sink| sink.kind.defaults()),
             open: false,
             epoch: elapsed_us().max(1),
-            subs: Subscriptions {
-                slots: [None; SUBSCRIPTIONS],
-                generations: [0; SUBSCRIPTIONS],
-                signalled: 0,
-            },
+            subs: Subscriptions::new(),
+            signalled: 0,
             idle: [false; MARKS],
             klog: None,
             klog_waits: false,
@@ -832,18 +819,23 @@ fn create_resync_note() -> Option<u64>
 /// Build the main thread's wait set: the death event queue
 /// (`WS_BADGE_DEATH`), the resync notification (`WS_BADGE_RESYNC`), each
 /// class watch registered (`WS_BADGE_WATCHES`; 0 for one that is not), and
-/// the subscriptions' event queue (`WS_BADGE_SUBSCRIPTIONS`; 0 when there is
-/// none). The log endpoint is the owner thread's, outside the set.
+/// subscription chunk 0's event queue (`WS_BADGE_SUBSCRIPTIONS`; 0 when there
+/// is none), with room for each session reader's chunk's queue, which joins
+/// when the chunk is made ([`grow_reader_pool`]). The log endpoint is the
+/// owner thread's, outside the set.
 fn create_wait_set(logd: &Logd, watches: [u64; 2]) -> Option<u64>
 {
-    // The set's member capacity: the members above.
-    const WS_MEMBERS: u32 = 5;
+    // The set's member capacity: the members above and the reader chunks'
+    // queues.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`READER_CHUNKS` is 8, which a `u32` holds"
+    )]
+    const WS_MEMBERS: u32 = 5 + READER_CHUNKS as u32;
     let Logd {
         death_eq,
         resync_note,
         subscriptions_eq,
-        // The tokens are no member: nothing waits on them.
-        ..
     } = *logd;
     let Some(ws) = std::os::seraph::object_slab_retype(
         std::os::seraph::wait_set_retype_bytes(u64::from(WS_MEMBERS)),
@@ -894,13 +886,13 @@ fn create_wait_set(logd: &Logd, watches: [u64; 2]) -> Option<u64>
     Some(ws)
 }
 
-/// Create each subscription index's token ([`Logd::subscription_tokens`]),
-/// at start, so the owner makes no object and calls no service to answer
-/// `LOG_SUBSCRIBE`. An index whose token cannot be made is logged and
-/// takes no subscription.
-fn create_subscription_tokens() -> [u64; SUBSCRIPTIONS]
+/// Create the token of each index of subscription chunk 0, the `logd.query`
+/// and `logd.follow` pools', at start, so the owner makes no object and calls
+/// no service to answer `LOG_SUBSCRIBE`. An index whose token cannot be made
+/// is logged and takes no subscription.
+fn create_subscription_tokens() -> [u64; FIXED]
 {
-    let tokens = [(); SUBSCRIPTIONS].map(|()| {
+    let tokens = [(); FIXED].map(|()| {
         std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
             syscall::cap_create_notification(slab).ok()
         })
@@ -916,25 +908,33 @@ fn create_subscription_tokens() -> [u64; SUBSCRIPTIONS]
     tokens
 }
 
-/// Allocate the slab and create the subscriptions' event queue: one observer
-/// node, and room for one post, per subscription, since each holds one
-/// sole-reference binding on its token until the binding posts and the
-/// subscription ends ([`answer_subscribe`]). 0, logged, when it cannot be
-/// made: logd serves on, and refuses every subscription.
+/// Allocate the slab and create subscription chunk 0's event queue: one
+/// observer node, and room for one post, per index of the `logd.query` and
+/// `logd.follow` pools, since each subscription holds one sole-reference
+/// binding on its token until the binding posts and the subscription ends
+/// ([`answer_subscribe`]). 0, logged, when it cannot be made: logd serves
+/// on, and refuses every subscription of those pools.
 fn create_subscriptions_eq() -> u64
 {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "`SUBSCRIPTIONS` is 28, which a `u32` holds"
+        reason = "`FIXED` is 12, which a `u32` holds"
     )]
-    const NODES: u32 = SUBSCRIPTIONS as u32;
-    let slab_bytes = std::os::seraph::event_queue_retype_bytes(u64::from(NODES), u64::from(NODES));
-    std::os::seraph::object_slab_retype(slab_bytes, |slab| {
-        syscall::event_queue_create_observed(slab, NODES, NODES).ok()
-    })
-    .unwrap_or_else(|| {
+    const NODES: u32 = FIXED as u32;
+    create_chunk_queue(NODES).unwrap_or_else(|| {
         retain_own(LEVEL_WARN, b"subscriptions: event queue create failed");
         0
+    })
+}
+
+/// Allocate the slab and create a subscription chunk's event queue of
+/// `nodes` observer nodes and as many entries; `None` when it cannot be
+/// made.
+fn create_chunk_queue(nodes: u32) -> Option<u64>
+{
+    let slab_bytes = std::os::seraph::event_queue_retype_bytes(u64::from(nodes), u64::from(nodes));
+    std::os::seraph::object_slab_retype(slab_bytes, |slab| {
+        syscall::event_queue_create_observed(slab, nodes, nodes).ok()
     })
 }
 
@@ -1021,9 +1021,10 @@ fn control_loop(
             {
                 let _ = internal::call(&IpcMessage::new(internal::DRAIN_DEATHS));
             }
-            WS_BADGE_SUBSCRIPTIONS =>
+            WS_BADGE_SUBSCRIPTIONS..=WS_BADGE_READER_CHUNK_LAST =>
             {
-                let _ = internal::call(&IpcMessage::new(internal::END_SUBSCRIPTIONS));
+                let chunk = badge.saturating_sub(WS_BADGE_SUBSCRIPTIONS);
+                let _ = internal::call_words(internal::END_SUBSCRIPTIONS, &[chunk]);
             }
             WS_BADGE_RESYNC =>
             {
@@ -1700,6 +1701,7 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
         // The minter keeps the caps an opened session moved, and deletes
         // those of a refused request itself.
         sessions::serve_minter(&mut st.sessions, &mut st.table, msg, reply);
+        revoke_ended_readers(st);
         return;
     }
     let stream =
@@ -1734,7 +1736,7 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     }
     else if label_id == LOG_SUBSCRIBE
     {
-        if answer_subscribe(st, logd, msg, reply)
+        if answer_subscribe(st, msg, reply)
         {
             return;
         }
@@ -1835,18 +1837,34 @@ fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
 /// Serve the session thread's [`internal::SESSION_READ`] call: the session
 /// reader's request it lent, with the slot of the session endpoint it arrived
 /// on, answered through that session's scope (`ipc::log_labels::Scope`), the
-/// answer left in the lent buffer. A request of a session logd holds no scope
-/// for, one that ended meanwhile, is refused `QUERY_DENIED`, never answered
-/// through another scope. Only an accepted `LOG_SUBSCRIBE` keeps the caps
-/// the request moved. Answers [`internal::READ_ANSWERED`], or 0 when the
-/// buffer is held, which it is only outside the call.
-fn serve_session_read(st: &mut LogdState, logd: &Logd) -> u64
+/// answer left in the lent buffer and [`internal::READ_ANSWERED`] in `reply`.
+/// A request of a session logd holds no scope for, one that ended meanwhile,
+/// is refused `QUERY_DENIED`, never answered through another scope. Only an
+/// accepted `LOG_SUBSCRIBE` keeps the caps the request moved. A
+/// `LOG_SUBSCRIBE` that finds the readers' pool with no free index leaves
+/// the request in the buffer and answers [`internal::READ_GROW`] with the
+/// chunk to make; the session thread lends the chunk in
+/// [`internal::GROWN`], which this call installs before it serves the
+/// request again. Answers 0 when the buffer is held, which it is only outside
+/// the call.
+fn serve_session_read(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
 {
     st.sessions.reap_in_call();
+    if let Some(mut grown) = internal::GROWN.owner()
+        && let Some((number, chunk)) = grown.take()
+    {
+        // A chunk the table does not take stays lent, for the session thread
+        // to delete.
+        if let Err(chunk) = st.subs.install(number, chunk)
+        {
+            *grown = Some((number, chunk));
+        }
+    }
     let Some(mut lent) = internal::SESSION_MESSAGE.owner()
     else
     {
-        return 0;
+        reply.set_status(0);
+        return;
     };
     let (slot, msg) = *lent;
     drain_deaths(st, logd);
@@ -1866,9 +1884,26 @@ fn serve_session_read(st: &mut LogdState, logd: &Logd) -> u64
                 QUERY_SLOT_IDENTITY => slot_identity_answer(st, &msg, &shows),
                 LOG_SUBSCRIBE =>
                 {
-                    let answer = subscribe(st, logd, &msg, READER_POOL, Some((slot, generation)));
-                    kept = answer.is_ok();
-                    answer.unwrap_or_else(refusal)
+                    let reader = Reader { slot, generation };
+                    match subscribe(st, &msg, Pool::Reader, Some(reader))
+                    {
+                        Ok(answer) =>
+                        {
+                            kept = true;
+                            answer
+                        }
+                        Err(NotSubscribed::Refused(code)) => refusal(code),
+                        Err(NotSubscribed::Grow { chunk, len }) =>
+                        {
+                            reply.set(
+                                IpcMessage::builder(internal::READ_GROW)
+                                    .word(0, chunk as u64)
+                                    .word(1, len as u64)
+                                    .build(),
+                            );
+                            return;
+                        }
+                    }
                 }
                 _ => refusal(QUERY_DENIED),
             }
@@ -1882,7 +1917,7 @@ fn serve_session_read(st: &mut LogdState, logd: &Logd) -> u64
         }
     }
     lent.1 = answer;
-    internal::READ_ANSWERED
+    reply.set_status(internal::READ_ANSWERED);
 }
 
 /// Serve a call of one of logd's own threads ([`internal`]), leaving its
@@ -1908,7 +1943,7 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
         }
         (internal::END_SUBSCRIPTIONS, _) =>
         {
-            end_subscriptions(st, logd.subscriptions_eq);
+            end_subscriptions(st, msg.word(0));
             0
         }
         (internal::RESYNC_SNAPSHOT, _) => u64::from(!take_snapshot(st)),
@@ -1947,11 +1982,16 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             serve_session_line(st, logd, reply);
             return;
         }
-        (internal::SESSION_READ, _) => serve_session_read(st, logd),
+        (internal::SESSION_READ, _) =>
+        {
+            serve_session_read(st, logd, reply);
+            return;
+        }
         (internal::SESSION_END, _) =>
         {
             st.sessions.reap_in_call();
             st.sessions.end(&mut st.table, msg.word(0));
+            revoke_ended_readers(st);
             0
         }
         (internal::WRITER_NEXT, Some(sink)) =>
@@ -2137,40 +2177,11 @@ fn query_answer(st: &LogdState, msg: &IpcMessage, shows: &dyn Fn(&OwnerKey) -> b
     }
 }
 
-/// One subscription: the subscriber's signal, in logd's capability space,
-/// and for a session reader's the session, by its slot and generation in the
-/// session table, whose scope chooses the entries it is signalled for. Its
-/// token is its index's ([`Logd::subscription_tokens`]).
-#[derive(Clone, Copy)]
-struct Subscription
-{
-    signal: u64,
-    reader: Option<(u16, u32)>,
-}
-
-/// The subscriptions, by index, the `logd.query` pool's first
-/// (`SUBSCRIBERS_MAX`), then the `logd.follow` pool's
-/// (`SINK_SUBSCRIBERS_MAX`), then the session readers'
-/// (`READER_SUBSCRIBERS_MAX`), with each index's generation, which the
-/// correlator of its index's token's binding carries, and the `seq` the
-/// subscribers were last signalled up to. Part of the owner's state
-/// ([`LogdState::subs`]).
-struct Subscriptions
-{
-    slots: [Option<Subscription>; SUBSCRIPTIONS],
-    generations: [u32; SUBSCRIPTIONS],
-    signalled: u64,
-}
-
-/// The correlator of subscription `index`'s binding in its `generation`.
-const fn correlator(index: usize, generation: u32) -> u64
-{
-    ((index as u64) << 32) | generation as u64
-}
-
-/// The indices of the pool a `LOG_SUBSCRIBE` on `badge` draws from; `None`
-/// for a badge logd does not serve the label on (`log_labels::served_on`).
-fn subscription_pool(badge: u64) -> Option<core::ops::Range<usize>>
+/// The pool a `LOG_SUBSCRIBE` on `badge` draws from; `None` for a badge
+/// logd does not serve the label on (`log_labels::served_on`). A session
+/// reader's arrives through the session thread, and draws from the readers'
+/// pool ([`serve_session_read`]).
+fn subscription_pool(badge: u64) -> Option<Pool>
 {
     if !served_on(LOG_SUBSCRIBE, badge)
     {
@@ -2178,11 +2189,11 @@ fn subscription_pool(badge: u64) -> Option<core::ops::Range<usize>>
     }
     else if follows(badge)
     {
-        Some(SINK_POOL)
+        Some(Pool::Follow)
     }
     else
     {
-        Some(0..SUBSCRIBERS_MAX)
+        Some(Pool::Query)
     }
 }
 
@@ -2194,31 +2205,16 @@ fn is_notification(cap: u64, rights: u64) -> bool
     })
 }
 
-impl Subscriptions
-{
-    /// Take the subscription a binding's post with correlator `posted` ends:
-    /// the one at its index, when its generation is the correlator's.
-    fn end(&mut self, posted: u64) -> Option<Subscription>
-    {
-        let index = usize::try_from(posted >> 32).ok()?;
-        let generation = *self.generations.get(index)?;
-        if correlator(index, generation) != posted
-        {
-            return None;
-        }
-        self.slots.get_mut(index)?.take()
-    }
-}
-
 /// Answer a `LOG_SUBSCRIBE` request (`services/logd/docs/ipc-interface.md`
-/// § Subscriptions): take the request's signal into a free index of the pool
-/// its badge draws from ([`take_subscription`]), and answer a copy of the
-/// index's token, the index, the epoch, and the oldest and next `seq`. The
-/// signal must be a Notification with the notify right. Leaves the answer in
-/// `reply`, and returns whether the request's signal is kept; a refusal keeps
-/// none. A reply that does not reach the subscriber deletes the token's copy,
-/// which ends the subscription.
-fn answer_subscribe(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut Reply) -> bool
+/// § Subscriptions) on `logd.query` or `logd.follow`: take the request's
+/// signal into a free index of the pool its badge draws from
+/// ([`take_subscription`]), and answer a copy of the index's token, the
+/// index, the epoch, and the oldest and next `seq`. The signal must be a
+/// Notification with the notify right. Leaves the answer in `reply`, and
+/// returns whether the request's signal is kept; a refusal keeps none. A
+/// reply that does not reach the subscriber deletes the token's copy, which
+/// ends the subscription.
+fn answer_subscribe(st: &mut LogdState, msg: &IpcMessage, reply: &mut Reply) -> bool
 {
     let Some(pool) = subscription_pool(msg.badge)
     else
@@ -2226,54 +2222,69 @@ fn answer_subscribe(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &m
         reply.set(refusal(QUERY_DENIED));
         return false;
     };
-    match subscribe(st, logd, msg, pool, None)
+    match subscribe(st, msg, pool, None)
     {
         Ok(answer) =>
         {
             reply.set_or_delete_caps(answer);
             true
         }
-        Err(code) =>
+        // These pools are made at start and never grow.
+        Err(NotSubscribed::Refused(code)) =>
         {
             reply.set(refusal(code));
+            false
+        }
+        Err(NotSubscribed::Grow { .. }) =>
+        {
+            reply.set(refusal(QUERY_FULL));
             false
         }
     }
 }
 
+/// Why a `LOG_SUBSCRIBE` took no subscription.
+enum NotSubscribed
+{
+    /// Refused with this code.
+    Refused(u64),
+    /// The session readers' pool has no free index: the session thread makes
+    /// chunk `chunk` of `len` indices and asks again
+    /// ([`grow_reader_pool`]).
+    Grow
+    {
+        chunk: usize, len: usize
+    },
+}
+
 /// Answer the `LOG_SUBSCRIBE` request `msg` from `pool`, as
 /// [`answer_subscribe`] does once the pool is chosen, for the session reader
-/// of `reader`, its slot and generation, when there is one: such a session
-/// holding `SESSION_SUBSCRIBERS_QUOTA` subscriptions is refused `QUERY_FULL`.
-/// The answer, which carries the token's copy and keeps the request's
-/// signal, or the refusal's code, which keeps neither.
+/// `reader` when there is one: such a session holding
+/// `SESSION_SUBSCRIBERS_QUOTA` subscriptions is refused `QUERY_FULL`, and
+/// a readers' pool with no free index asks to grow. The answer, which carries
+/// the token's copy and keeps the request's signal, or why there is none,
+/// which keeps neither.
 fn subscribe(
     st: &mut LogdState,
-    logd: &Logd,
     msg: &IpcMessage,
-    pool: core::ops::Range<usize>,
-    reader: Option<(u16, u32)>,
-) -> Result<IpcMessage, u64>
+    pool: Pool,
+    reader: Option<Reader>,
+) -> Result<IpcMessage, NotSubscribed>
 {
-    let signal = decode_subscribe_request(msg)?;
+    let signal = decode_subscribe_request(msg).map_err(NotSubscribed::Refused)?;
     if !is_notification(signal, syscall::RIGHTS_NTF_NOTIFY)
     {
-        return Err(QUERY_INVALID);
+        return Err(NotSubscribed::Refused(QUERY_INVALID));
     }
-    if reader.is_some()
-        && st
-            .subs
-            .slots
-            .iter()
-            .flatten()
-            .filter(|sub| sub.reader == reader)
-            .count()
-            >= SESSION_SUBSCRIBERS_QUOTA
+    let (index, token) = match st.subs.vacancy(pool, reader)
     {
-        return Err(QUERY_FULL);
-    }
-    let held = Subscription { signal, reader };
-    let (index, token) = take_subscription(&mut st.subs, logd, pool, held)?;
+        Ok(free) => free,
+        Err(Refused::Grow { chunk, len }) => return Err(NotSubscribed::Grow { chunk, len }),
+        Err(Refused::Quota | Refused::Full) => return Err(NotSubscribed::Refused(QUERY_FULL)),
+    };
+    let held = Subscription::new(signal, reader);
+    let token =
+        take_subscription(&mut st.subs, index, token, held).map_err(NotSubscribed::Refused)?;
     let next = st.table.history().next_seq();
     let answer = Subscribed {
         token,
@@ -2285,59 +2296,112 @@ fn subscribe(
     Ok(answer.reply())
 }
 
-/// Take a free index of `pool` in `subs` whose token exists for `signal`:
-/// derive the subscriber's copy of the index's token, with no rights, and
-/// bind a sole-reference observer on logd's to the subscriptions' event
-/// queue, so the subscription ends when no copy is left. Returns the index
-/// and the copy; `QUERY_FULL` when no index is free or the bind fails.
+/// Hold the free index `index` of `subs`, whose token is `token`, for
+/// `held`: derive the subscriber's copy of the token, with no rights, and
+/// bind a sole-reference observer on logd's to its chunk's event queue, so
+/// the subscription ends when no copy is left. Returns the copy;
+/// `QUERY_FULL` when the index is held, or the copy or the bind fails,
+/// which leaves the index free.
 fn take_subscription(
     subs: &mut Subscriptions,
-    logd: &Logd,
-    pool: core::ops::Range<usize>,
+    index: usize,
+    token: u64,
     held: Subscription,
-) -> Result<(usize, u64), u64>
+) -> Result<u64, u64>
 {
-    let eq = logd.subscriptions_eq;
-    if eq == 0
+    let queue = chunk_of(index).map_or(0, |(chunk, _)| subs.queue(chunk));
+    if queue == 0
     {
         return Err(QUERY_FULL);
     }
-    let Subscriptions {
-        slots, generations, ..
-    } = subs;
-    let free = pool.clone().find(|&i| {
-        slots.get(i).is_some_and(Option::is_none)
-            && logd
-                .subscription_tokens
-                .get(i)
-                .is_some_and(|&token| token != 0)
-    });
-    let (Some(index), Some(&token)) = (free, free.and_then(|i| logd.subscription_tokens.get(i)))
+    let Some(correlator) = subs.next_generation(index)
     else
     {
         return Err(QUERY_FULL);
     };
-    let (Some(slot), Some(generation)) = (slots.get_mut(index), generations.get_mut(index))
-    else
+    if !subs.hold(index, held)
     {
         return Err(QUERY_FULL);
-    };
+    }
     // The copy is made before the bind, so the bind finds the token at two
     // references: a free index's token is at logd's one, since its last
-    // subscription ended only when no copy was left.
-    let copy = syscall::cap_derive(token, 0).map_err(|_| QUERY_FULL)?;
-    *generation = generation.wrapping_add(1);
-    // A post of the binding is drained by the owner too
-    // ([`end_subscriptions`]), so it finds the subscription. The pool's
-    // observer nodes match its indices, and each returns with its binding's
-    // post, before the index is free again.
-    if syscall::cap_bind_sole_reference(token, eq, correlator(index, *generation)).is_err()
+    // subscription ended only when no copy was left. A post of the binding is
+    // drained by the owner too ([`end_subscriptions`]), so it finds the
+    // subscription. Each chunk's observer nodes match its indices, and each
+    // returns with its binding's post, before the index is free again.
+    let bound = syscall::cap_derive(token, 0).ok().and_then(|copy| {
+        if syscall::cap_bind_sole_reference(token, queue, correlator).is_ok()
+        {
+            Some(copy)
+        }
+        else
+        {
+            let _ = syscall::cap_delete(copy);
+            None
+        }
+    });
+    bound.ok_or_else(|| {
+        let _ = subs.end(correlator);
+        QUERY_FULL
+    })
+}
+
+/// Make the session readers' chunk `number` of `len` indices, on the
+/// session thread, which every session reader's `LOG_SUBSCRIBE` arrives on,
+/// so the owner makes no object (`services/logd/docs/sinks.md`
+/// § Subscriptions): a token Notification per index and an event queue of
+/// `len` observer nodes, which joins the main thread's wait set under
+/// `WS_BADGE_SUBSCRIPTIONS + number`. `None`, logged, with whatever was
+/// made deleted, when an object cannot be made or the set refuses the queue.
+pub fn grow_reader_pool(number: usize, len: usize) -> Option<Chunk>
+{
+    let set = MAIN_WAIT_SET.load(Ordering::Acquire);
+    let badge = WS_BADGE_SUBSCRIPTIONS.checked_add(u64::try_from(number).ok()?)?;
+    let queue = u32::try_from(len)
+        .ok()
+        .and_then(create_chunk_queue)
+        .unwrap_or(0);
+    let mut tokens = Vec::new();
+    if queue != 0 && tokens.try_reserve_exact(len).is_ok()
     {
-        let _ = syscall::cap_delete(copy);
-        return Err(QUERY_FULL);
+        tokens.extend((0..len).map_while(|_| {
+            std::os::seraph::object_slab_retype(
+                std::os::seraph::NOTIFICATION_RETYPE_BYTES,
+                |slab| syscall::cap_create_notification(slab).ok(),
+            )
+        }));
     }
-    *slot = Some(held);
-    Ok((index, copy))
+    let joined =
+        tokens.len() == len && set != 0 && syscall::wait_set_add(set, queue, badge).is_ok();
+    if joined
+    {
+        return Some(Chunk::new(queue, &tokens));
+    }
+    for cap in tokens.into_iter().chain((queue != 0).then_some(queue))
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let mut line = SerialFmt::new();
+    let _ = write!(
+        line,
+        "subscriptions: reader chunk {number} of {len} not made"
+    );
+    internal::own_line(LEVEL_WARN, line.as_str().as_bytes());
+    None
+}
+
+/// Delete the objects of a session readers' chunk the table did not install:
+/// its tokens and its event queue, which leaves the main thread's wait set
+/// with its deletion.
+pub fn delete_chunk(chunk: &Chunk)
+{
+    for cap in chunk
+        .tokens()
+        .chain(core::iter::once(chunk.queue()))
+        .filter(|&cap| cap != 0)
+    {
+        let _ = syscall::cap_delete(cap);
+    }
 }
 
 /// Signal the subscribers in the state `st`: entries were retained since
@@ -2350,14 +2414,15 @@ fn signal_subscribers(st: &mut LogdState)
         subs,
         table,
         sessions,
+        signalled,
         ..
     } = st;
-    let from = core::mem::replace(&mut subs.signalled, table.history().next_seq());
-    for sub in subs.slots.iter().flatten()
+    let from = core::mem::replace(signalled, table.history().next_seq());
+    for sub in subs.held()
     {
-        let shown = sub.reader.is_none_or(|(slot, generation)| {
+        let shown = sub.reader.is_none_or(|reader| {
             sessions
-                .scope_of(slot, generation)
+                .scope_of(reader.slot, reader.generation)
                 .is_some_and(|scope| table.shows_since(from, scope))
         });
         if shown
@@ -2369,22 +2434,44 @@ fn signal_subscribers(st: &mut LogdState)
     }
 }
 
-/// End each subscription whose token's binding posted to `eq`, the
-/// subscriptions' event queue: the subscriber deleted its copy of the token,
-/// or died, and the token fell to logd's one reference. Deletes its signal;
-/// the token stays its index's, for the next subscription there.
-/// A post for an index since reused, by its generation, is dropped. The
-/// owner's, when the main thread finds the queue ready
-/// ([`internal::END_SUBSCRIPTIONS`]).
-fn end_subscriptions(st: &mut LogdState, eq: u64)
+/// End each subscription whose token's binding posted to subscription chunk
+/// `chunk`'s event queue: the subscriber deleted its copy of the token, or
+/// died, or its session ended ([`revoke_ended_readers`]), and the token fell
+/// to logd's one reference. Deletes its signal; the token stays its index's,
+/// for the next subscription there. A post for an index since reused, by its
+/// generation, is dropped. The owner's, when the main thread finds the queue
+/// ready ([`internal::END_SUBSCRIPTIONS`]).
+fn end_subscriptions(st: &mut LogdState, chunk: u64)
 {
-    while let Ok(post) = syscall::event_recv_entry(eq, u64::MAX)
+    let queue = usize::try_from(chunk).map_or(0, |chunk| st.subs.queue(chunk));
+    if queue == 0
+    {
+        return;
+    }
+    while let Ok(post) = syscall::event_recv_entry(queue, u64::MAX)
     {
         if let Some(sub) = st.subs.end(post.tag)
         {
             let _ = syscall::cap_delete(sub.signal);
         }
     }
+}
+
+/// End the subscriptions of each session reader whose session has ended:
+/// revoke the subscriber's copies of its token, so the token falls to logd's
+/// one reference and its binding's post ends the subscription
+/// ([`end_subscriptions`]). So an ended session holds no index of the
+/// readers' pool, whose bound holds every open session's quota. The owner's,
+/// after each `END_SESSION` and `RESET_SESSIONS`.
+fn revoke_ended_readers(st: &mut LogdState)
+{
+    let LogdState { subs, sessions, .. } = st;
+    let _ = subs.revoke_ended(
+        |reader| sessions.scope_of(reader.slot, reader.generation).is_some(),
+        |token| {
+            let _ = syscall::cap_revoke_all(token);
+        },
+    );
 }
 
 /// Answer a `SINK_LIST` request (`services/logd/docs/ipc-interface.md`

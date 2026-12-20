@@ -19,7 +19,10 @@
 //! `internal::SESSION_READ` call, whose answer the owner leaves in the lent
 //! buffer, and the owner answers it through the scope the session's
 //! `OPEN_SESSION` carried; an `END_SESSION` ends the session through an
-//! `internal::SESSION_END` call. The thread calls nothing but the owner.
+//! `internal::SESSION_END` call. The thread calls nothing but the owner, and
+//! the runtime's object slab to make a chunk of the session readers'
+//! subscription pool when a reader's `LOG_SUBSCRIBE` finds it full
+//! ([`read_through_owner`]), since the owner makes no object.
 //!
 //! The session thread reads a session's receive side from [`RECEIVES`], by
 //! the slot its wait-set token names, outside the owner's state. The owner
@@ -41,7 +44,7 @@ use ipc::log_labels::{
     LOG_SESSIONS_MAX, MINTER_TABLE, Minter, MinterRequest, Open, SESSION_FULL, SESSION_NO_MEMORY,
     SESSION_OK, SESSION_SERVICE, SESSION_TABLE, Scope, SessionId, SessionOp, decode_minter,
 };
-use ipc::log_query::{OriginEntry, OriginSession, QUERY_DENIED, refusal};
+use ipc::log_query::{OriginEntry, OriginSession, QUERY_DENIED, QUERY_FULL, refusal};
 use ipc::serve::Reply;
 use logd_slot_table::{SlotOrigin, SlotTable};
 
@@ -170,23 +173,72 @@ fn serve_message(slot: u16, msg: &IpcMessage, reply: &mut Reply)
     {
         // The owner keeps or deletes the request's caps, and leaves its
         // answer, which a subscription's carries the token's copy in, in the
-        // lent buffer; a call that did not reach it leaves the request there.
-        let answered = internal::call(&IpcMessage::new(internal::SESSION_READ))
-            .is_some_and(|status| status.label == internal::READ_ANSWERED);
-        if answered
+        // lent buffer; a call that did not reach it, or a growth of the
+        // readers' pool that failed, leaves the request there.
+        match read_through_owner()
         {
-            let answer = internal::SESSION_MESSAGE.lender().1;
-            reply.set_or_delete_caps(answer);
-        }
-        else
-        {
-            delete_caps(msg.caps());
-            reply.set(refusal(QUERY_DENIED));
+            Ok(()) =>
+            {
+                let answer = internal::SESSION_MESSAGE.lender().1;
+                reply.set_or_delete_caps(answer);
+            }
+            Err(code) =>
+            {
+                delete_caps(msg.caps());
+                reply.set(refusal(code));
+            }
         }
         return;
     }
     let answer = internal::call(&IpcMessage::new(internal::SESSION_LINE));
     reply.set(answer.unwrap_or(IpcMessage::new(0)));
+}
+
+/// Make the owner's [`internal::SESSION_READ`] call on the lent request:
+/// `Ok` when the owner left its answer in the buffer. A `LOG_SUBSCRIBE` that
+/// finds the session readers' pool with no free index is answered
+/// [`internal::READ_GROW`]: this thread, which every reader's
+/// `LOG_SUBSCRIBE` arrives on and so the pool's one grower, makes the chunk
+/// the owner names (`crate::grow_reader_pool`), lends it in
+/// [`internal::GROWN`] and calls once more, so the owner makes no object.
+///
+/// # Errors
+/// The code the request is refused with: `QUERY_FULL` when the chunk is not
+/// made, or not installed, and `QUERY_DENIED` when a call did not reach the
+/// owner.
+fn read_through_owner() -> Result<(), u64>
+{
+    let call = || internal::call(&IpcMessage::new(internal::SESSION_READ));
+    let status = call().ok_or(QUERY_DENIED)?;
+    if status.label != internal::READ_GROW
+    {
+        return (status.label == internal::READ_ANSWERED)
+            .then_some(())
+            .ok_or(QUERY_DENIED);
+    }
+    let (Ok(number), Ok(len)) = (
+        usize::try_from(status.word(0)),
+        usize::try_from(status.word(1)),
+    )
+    else
+    {
+        return Err(QUERY_FULL);
+    };
+    let chunk = crate::grow_reader_pool(number, len).ok_or(QUERY_FULL)?;
+    *internal::GROWN.lender() = Some((number, chunk));
+    let status = call();
+    let refused = internal::GROWN.lender().take();
+    if let Some((_, refused)) = refused
+    {
+        crate::delete_chunk(&refused);
+        return Err(QUERY_FULL);
+    }
+    match status
+    {
+        Some(status) if status.label == internal::READ_ANSWERED => Ok(()),
+        Some(_) => Err(QUERY_FULL),
+        None => Err(QUERY_DENIED),
+    }
 }
 
 /// Delete each of `caps` from logd's capability space.

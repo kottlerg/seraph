@@ -101,9 +101,9 @@ read afresh; for the same instance it goes on after the last line it wrote. It r
 subscribed, so they are the subscribed instance's, and a page whose senders read the table again is
 written only once the page's request, asked again with the epoch, confirms the instance has not
 ended, since `QUERY_SLOTS` carries no epoch. Idle, it makes no call. A follow takes one of logd's
-`READER_SUBSCRIBERS_MAX` subscriptions, at most `SESSION_SUBSCRIBERS_QUOTA` per session
-([docs/limits.md](../../docs/limits.md)); a full pool is reported as
-`log: logd has no free subscription`.
+session readers' subscriptions, at most `SESSION_SUBSCRIBERS_QUOTA` per session
+([docs/limits.md](../../docs/limits.md)); a session's spent quota, or a pool logd cannot grow, is
+reported as `log: logd has no free subscription`.
 
 ---
 

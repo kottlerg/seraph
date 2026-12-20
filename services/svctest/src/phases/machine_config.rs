@@ -75,15 +75,15 @@ pub fn phases() -> &'static [Phase]
 ///    takes the statement's machine grants of the profile under image
 ///    policy's grants ceiling, and logs the one line the ceiling bounds in
 ///    neither scope.
-/// 5a. A session of `machine-client`, whose owner is not `machine-server`'s,
+/// 6. A session of `machine-client`, whose owner is not `machine-server`'s,
 ///    calls `machine-server:echo`, which the statement admits it to by
 ///    `machine-server`'s own `clients`, and is answered by the server
 ///    session sessiond started when it applied the statement, with an
 ///    identity that is not 0.
-/// 6. With the older statement in place of the test statement, sessiond
+/// 7. With the older statement in place of the test statement, sessiond
 ///    refuses it `REFUSED_SEQUENCE`: its `sequence` is below the one
 ///    step 4 recorded.
-/// 7. A second plain read judges the test statement as step 4 did and
+/// 8. A second plain read judges the test statement as step 4 did and
 ///    applies nothing.
 fn machine_config_phase(caps: &Caps)
 {
@@ -322,7 +322,7 @@ fn owned_session(operator: u64)
     session.close(PHASE);
 }
 
-/// Step 5a: a session of [`CLIENT_PROFILE`] reaches
+/// Step 6: a session of [`CLIENT_PROFILE`] reaches
 /// [`SERVER_PROFILE`](svctest_fixtures::statements::SERVER_PROFILE)'s
 /// endpoint as [`SERVED_NAME`], admitted by the server's own `clients`,
 /// and is answered with an identity other than 0.

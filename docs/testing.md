@@ -1836,10 +1836,10 @@ the case. The host computes the verdict and kills QEMU, as for the `terminal` ca
 
 In CI it runs inside each `usertest` cell (both arches, both profiles), on the default boot the
 cell's `cargo xtask mkdisk` restored: the halt boots and the spin boots on both arches, the x86_64
-spin boots skipping where the runner's guest has no PMU. The spin boots add about 50 s to each
-riscv64 cell, about 25 s each, measured on a 16-core host whose whole wedge case took 109 s at
-`shift=3` and 204 s at `shift=0` in the release profile; at `shift=0` they took 284 s of the
-riscv64 debug cell in CI.
+spin boots skipping where the runner's guest has no PMU. The spin boots take about 80 s of each
+riscv64 cell in CI, about 40 s each, in both profiles; at `shift=0` they took 284 s of the riscv64
+debug cell. On a 16-core host the whole wedge case took 109 s at `shift=3` and 204 s at `shift=0`
+in the release profile.
 
 ### CET shadow stacks (`cet` case)
 

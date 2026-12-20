@@ -14,8 +14,8 @@ use std::process::ExitCode;
 
 use ipc::IpcMessage;
 use log_cli::{
-    Command, Error, Filter, Follow, Show, Slots, USAGE, authority, last, list_sinks, parse_args,
-    read_up, set_sink,
+    Command, Error, Filter, Follow, Show, Slots, USAGE, authority, last, list_senders, list_sinks,
+    parse_args, read_up, set_sink,
 };
 use log_follow::Follower;
 use syscall_abi::SyscallError;
@@ -58,17 +58,8 @@ fn main() -> ExitCode
     let outcome = match command
     {
         Command::Show(show) => run_show(&show, &mut call),
-        Command::Sinks => list_sinks(&mut call).map(|lines| {
-            let mut out = std::io::stdout().lock();
-            for line in lines
-            {
-                // A closed stdout ends the listing; nothing is left to report.
-                if writeln!(out, "{line}").is_err()
-                {
-                    break;
-                }
-            }
-        }),
+        Command::Senders => list_senders(&mut call).map(|lines| print_lines(&lines)),
+        Command::Sinks => list_sinks(&mut call).map(|lines| print_lines(&lines)),
         Command::SinkSet { name, key, value } => set_sink(&name, &key, &value, &mut call),
         Command::Help => Ok(()),
     };
@@ -79,6 +70,20 @@ fn main() -> ExitCode
         {
             eprintln!("log: {e}");
             ExitCode::from(FAILED)
+        }
+    }
+}
+
+/// Write each of `lines` to stdout. A closed stdout ends the listing; nothing
+/// is left to report.
+fn print_lines(lines: &[String])
+{
+    let mut out = std::io::stdout().lock();
+    for line in lines
+    {
+        if writeln!(out, "{line}").is_err()
+        {
+            break;
         }
     }
 }

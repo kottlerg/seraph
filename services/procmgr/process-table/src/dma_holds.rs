@@ -256,6 +256,7 @@ mod tests
             },
             quiesce: crate::quiesce::Quiesce::Idle,
             app: None,
+            created_us: 0,
             holds: crate::holds::SpaceHolds::default(),
             observers: crate::observers::Observers::default(),
             events: crate::events::Events::default(),

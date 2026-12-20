@@ -33,7 +33,11 @@
 //! history must hold sessiond's line `logd ended: <opened> of <held> sessions opened again on the
 //! next logd` with the two counts equal, so every session sessiond held at logd's end, apart from
 //! one whose `END_SESSION` was in flight, has its endpoint served by the next instance
-//! ([`await_sessions_reopened`]).
+//! ([`await_sessions_reopened`]). A session svctest opened before the kill, of the operator
+//! profile, stays live across the restart: its leader, the leader fixture, logs a line before the
+//! kill and one after the new instance serves, and each must reach the history of the instance it
+//! was written to in a slot of the session's origin, with the operator profile and the leader's app
+//! identity (`QUERY_SLOT_IDENTITY`, [`session_line`]).
 //!
 //! The new instance reads the wall clock again: within the restart bound, its
 //! history must hold its notice
@@ -381,6 +385,14 @@ pub fn logd_restart_phase(caps: &Caps)
     assert_ne!(caps.logd_query, 0, "logd_restart: no logd.query seed");
     let killed = super::crash::badge_named(authority, LOGD_NAME)
         .expect("logd_restart: LIST_PROCESSES lists no logd");
+    let operator = super::sessiond::operator(caps, "logd_restart");
+    let mut session = super::sessiond::Session::open(operator, "logd_restart");
+    session_line(
+        caps.logd_query,
+        &mut session,
+        SESSION_LINES[0],
+        "logd_restart",
+    );
     let start = Instant::now();
     let killed_us = super::oom::elapsed_us();
     kill(authority, killed, "logd_restart: logd");
@@ -395,7 +407,117 @@ pub fn logd_restart_phase(caps: &Caps)
     check_wall_clock_notice(caps.logd_query);
     std::os::seraph::log!("logd_restart: the new instance's wall clock notice agrees with timed");
     check_name_probe(caps.logd_query);
+    session_line(
+        caps.logd_query,
+        &mut session,
+        SESSION_LINES[1],
+        "logd_restart",
+    );
+    session.close("logd_restart");
+    std::os::seraph::log!("logd_restart: a live session's lines arrive across the restart");
     super::procmgr::logd_death_forward_phase(caps);
+}
+
+/// The lines the `logd_restart` phase's session leader logs, before the kill
+/// and after the restart.
+const SESSION_LINES: [&str; 2] = [
+    "logd_restart: a session line before the restart",
+    "logd_restart: a session line after the restart",
+];
+
+/// Have `session`'s leader log `line` (the leader fixture's `log`) and
+/// require logd's history, read through `query`, to hold it within
+/// [`RESTART_TIMEOUT`] in a slot of a session's origin whose profile is the
+/// session's, the operator profile, and whose app identity, once logd has
+/// asked procmgr, is the leader fixture's app and entry
+/// (`services/logd/docs/sinks.md` § Session origin, § Sender identity).
+/// After the restart, the slot is the next instance's: sessiond opened the
+/// session's endpoint again on it, and the leader's line reaches it there.
+fn session_line(query: u64, session: &mut super::sessiond::Session, line: &str, phase: &str)
+{
+    session.send(&format!("log {line}"), phase);
+    session.expect("log: sent", phase);
+    let start = Instant::now();
+    let serial = loop
+    {
+        let mut found = None;
+        let read = super::procmgr::try_logd_history_of(query, None, |entry| {
+            if entry.origin == ipc::log_query::ORIGIN_LIVE && contains(entry.bytes, line.as_bytes())
+            {
+                found = Some(entry.serial);
+            }
+            true
+        });
+        if let Some(serial) = found
+        {
+            break serial;
+        }
+        assert!(
+            start.elapsed() < RESTART_TIMEOUT,
+            "{phase}: logd's history holds no session line {line:?}{}",
+            last_failure(read.err().as_deref())
+        );
+        std::thread::sleep(POLL_INTERVAL);
+    };
+    let slot = super::logd_sessions::slots(query, phase)
+        .into_iter()
+        .find(|entry| entry.serial == serial)
+        .unwrap_or_else(|| panic!("{phase}: QUERY_SLOTS lists no slot of serial {serial}"));
+    assert_ne!(
+        slot.session, 0,
+        "{phase}: the session leader's line {line:?} is of the system's origin"
+    );
+    let reply =
+        super::procmgr::logd_query_call(query, &ipc::log_query::origin_request(slot.session));
+    let origin = ipc::log_query::origin_entry(&reply).unwrap_or_else(|| {
+        panic!(
+            "{phase}: QUERY_ORIGIN of the leader's session replied {:#x}",
+            reply.label
+        )
+    });
+    assert_eq!(
+        origin.profile.as_bytes(),
+        super::sessiond::OPERATOR_PROFILE,
+        "{phase}: the leader's slot is of another session's origin"
+    );
+    check_leader_identity(query, serial, phase);
+}
+
+/// Require `QUERY_SLOT_IDENTITY` of the slot `serial`, through `query`, to
+/// answer the leader fixture's app and entry within [`RESTART_TIMEOUT`],
+/// pending until logd's asker has had procmgr's answer.
+fn check_leader_identity(query: u64, serial: u64, phase: &str)
+{
+    use ipc::log_query::{SlotIdentity, slot_identity_request};
+    use svctest_fixtures::apps::{LEADER_APP, LEADER_ENTRY};
+    let start = Instant::now();
+    loop
+    {
+        let reply = super::procmgr::logd_query_call(query, &slot_identity_request(serial));
+        match SlotIdentity::decode(&reply)
+        {
+            Some(SlotIdentity::Pending) if start.elapsed() < RESTART_TIMEOUT =>
+            {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Some(SlotIdentity::Recorded {
+                identifier, entry, ..
+            }) =>
+            {
+                assert_eq!(
+                    (identifier, entry),
+                    (LEADER_APP.as_bytes(), LEADER_ENTRY.as_bytes()),
+                    "{phase}: the leader's slot carries another app's identity"
+                );
+                return;
+            }
+            other => panic!(
+                "{phase}: QUERY_SLOT_IDENTITY of the leader's slot answered {other:?} (label {:#x}), \
+                 not the leader's app",
+                reply.label
+            ),
+        }
+    }
 }
 
 /// The text sessiond's line about the logd it saw end starts with.

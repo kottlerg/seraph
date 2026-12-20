@@ -427,6 +427,7 @@ impl Render
             name: slot.map_or(&[][..], |s| s.name.as_slice()),
             instance: slot.map_or(0, |s| s.instance),
             host: self.host.as_ref().map(HostName::as_bytes),
+            profile: slot.and_then(|s| s.profile.as_deref()),
         };
         let record = entry.kind == ENTRY_RECORD;
         self.line(&line, out, |w| {
@@ -454,6 +455,7 @@ impl Render
             name: OWN_NAME,
             instance: 1,
             host: self.host.as_ref().map(HostName::as_bytes),
+            profile: None,
         };
         self.line(&line, out, |w| text.iter().for_each(|&b| w(b)));
     }
@@ -1167,7 +1169,8 @@ mod tests
 
     // Defect caught: a line whose time, host, sender or procid differs from
     // logd's own rendering of the same entry, a wall time shown while
-    // unknown, or an unresolved sender given another's badge.
+    // unknown, an unresolved sender given another's badge, or a session's
+    // sender shown without its session's profile.
     #[test]
     fn an_entry_renders_in_the_sinks_format()
     {
@@ -1186,6 +1189,8 @@ mod tests
             name: b"vfsd".to_vec(),
             instance: 2,
             generation: 1,
+            state: ipc::log_query::SLOT_LIVE,
+            profile: None,
         };
         let line = |r: &Render, slot| {
             let mut out = Vec::new();
@@ -1208,5 +1213,28 @@ mod tests
         let text = line(&rfc, None);
         assert!(text.starts_with("<28>1 - - - - - - "), "{text}");
         assert!(text.ends_with("mount failed\n"));
+        // A session's sender shows under its session's label, as logd's own
+        // sinks show it (services/logd/docs/sinks.md § Session origin).
+        let shell = Slot {
+            name: b"shell".to_vec(),
+            instance: 1,
+            profile: Some(b"svc-test.1".to_vec()),
+            ..vfsd.clone()
+        };
+        let r = render("level=debug");
+        assert_eq!(
+            line(&r, Some(&shell)),
+            "[    6.308457] - WARN   [svc-test.1:shell] 2a mount failed\n"
+        );
+        let nameless = Slot {
+            name: Vec::new(),
+            ..shell.clone()
+        };
+        assert!(line(&r, Some(&nameless)).contains(" [svc-test.1:?] "));
+        let text = line(&rfc, Some(&shell));
+        assert!(
+            text.starts_with("<28>1 - - svc-test.1:shell 2a - - "),
+            "{text}"
+        );
     }
 }

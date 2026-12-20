@@ -3449,6 +3449,38 @@ pub const QUERY_ROOT: u64 = 59;
 /// `services/procmgr/docs/ipc-interface.md` § Label 60: `READ_INDEX`.
 pub const READ_INDEX: u64 = 60;
 
+/// Ask procmgr which app the process that held a badge at a given moment was
+/// created from: sent on a client badge, kind 0, carrying
+/// [`DEATH_EQ_AUTHORITY`], which logd alone holds, `data[0]` the process
+/// badge and `data[1]` the moment, in microseconds since boot
+/// ([`SenderIdentityRequest`]), no cap. procmgr's request gate
+/// ([`APP_TABLE`]) refuses any other badge, and a request of other than
+/// [`SENDER_IDENTITY_WORDS`] data words or with a cap, with
+/// `gate::REQUEST_REFUSED`. logd asks it of each sender slot it creates, the
+/// moment being the slot's creation, while the sender's first call is still
+/// blocked on logd's reply.
+///
+/// procmgr answers from the live process of the badge, or from the last
+/// [`RECENT_IDENTITIES`] ended processes created from an app, the one whose
+/// life spans the moment: created at or before it and not ended by it. A
+/// process badge is drawn at random and may be drawn again once its process
+/// has ended, so the window, not the badge alone, names the process. Replies
+/// `SUCCESS` with the [`IdentityAnswer`] of [`IDENTITY_OF_APP`] for that
+/// process, its root's scope and label the ones its tree gave the root when
+/// the process was created, which hold for its whole life, so a live and an
+/// ended process are answered alike and no set is read. `INVALID_BADGE` when
+/// no process procmgr knows of held the badge at that moment: one created
+/// after it, one ended before it, or one the ring no longer keeps. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 61:
+/// `QUERY_SENDER_IDENTITY`.
+pub const QUERY_SENDER_IDENTITY: u64 = 61;
+
+/// The ended processes created from an app whose identity procmgr keeps for
+/// [`QUERY_SENDER_IDENTITY`], newest first: a sender that ends right after
+/// its first line is still answered while 63 later ends have not displaced
+/// it.
+pub const RECENT_IDENTITIES: usize = 64;
+
 /// The data words of a [`QUERY_ROOT`] request: the pin.
 pub const QUERY_ROOT_WORDS: usize = APP_DIGEST_WORDS;
 
@@ -3481,6 +3513,42 @@ impl QueryRootRequest
         // The array holds the digest's words, so the write always fits.
         let _ = put_digest(&mut words, 0, &self.pin);
         words
+    }
+}
+
+/// The data words of a [`QUERY_SENDER_IDENTITY`] request: the badge and the
+/// moment.
+pub const SENDER_IDENTITY_WORDS: usize = 2;
+
+/// A [`QUERY_SENDER_IDENTITY`] request's data words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SenderIdentityRequest
+{
+    /// The process badge asked about.
+    pub badge: u64,
+    /// The moment the badge's holder is asked for, in microseconds since
+    /// boot.
+    pub at_us: u64,
+}
+
+impl SenderIdentityRequest
+{
+    /// The request `req` carries: `None` unless it delivers exactly
+    /// [`SENDER_IDENTITY_WORDS`] data words.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        (req.word_count() == SENDER_IDENTITY_WORDS).then(|| Self {
+            badge: req.word(0),
+            at_us: req.word(1),
+        })
+    }
+
+    /// The request's data words.
+    #[must_use]
+    pub const fn words(&self) -> [u64; SENDER_IDENTITY_WORDS]
+    {
+        [self.badge, self.at_us]
     }
 }
 
@@ -4024,6 +4092,9 @@ pub enum AppOp
     QueryIdentity,
     /// [`QUERY_ROOT`], on the sender's own cap.
     QueryRoot,
+    /// [`QUERY_SENDER_IDENTITY`], on a client badge carrying
+    /// [`DEATH_EQ_AUTHORITY`].
+    QuerySender,
 }
 
 /// The gate rows of procmgr's app labels. [`READ_APP_FILE`] and
@@ -4034,10 +4105,11 @@ pub enum AppOp
 /// [`SESSION_RIGHT_HIDDEN_ENTRY`] for a hidden entry; [`QUERY_IDENTITY`] on a client badge, on a process
 /// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`];
 /// [`QUERY_ROOT`] on a client badge with any rights, its handler checking the
-/// sender's signature policy. A row's counts are `u8`s, so the word counts
+/// sender's signature policy; [`QUERY_SENDER_IDENTITY`] on a client badge
+/// carrying [`DEATH_EQ_AUTHORITY`]. A row's counts are `u8`s, so the word counts
 /// are written as numbers, which the assert after [`APP_LABELS`] holds to the
 /// constants.
-const APP_ROWS: [crate::gate::Row<AppOp>; 8] = [
+const APP_ROWS: [crate::gate::Row<AppOp>; 9] = [
     crate::gate::Row {
         op: AppOp::ReadFile,
         opcode: READ_APP_FILE,
@@ -4110,6 +4182,15 @@ const APP_ROWS: [crate::gate::Row<AppOp>; 8] = [
         words: crate::gate::Count::exactly(8),
         caps: crate::gate::Count::exactly(0),
     },
+    crate::gate::Row {
+        op: AppOp::QuerySender,
+        opcode: QUERY_SENDER_IDENTITY,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: crate::gate::Need::Every(DEATH_EQ_AUTHORITY),
+        words: crate::gate::Count::exactly(2),
+        caps: crate::gate::Count::exactly(0),
+    },
 ];
 
 /// The table procmgr checks each request of an app label against
@@ -4120,7 +4201,13 @@ pub const APP_TABLE: crate::gate::Table<AppOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&APP_ROWS);
 
 /// procmgr's app labels, which [`APP_TABLE`] serves.
-pub const APP_LABELS: [u64; 4] = [READ_APP_FILE, CREATE_FROM_APP, QUERY_IDENTITY, QUERY_ROOT];
+pub const APP_LABELS: [u64; 5] = [
+    READ_APP_FILE,
+    CREATE_FROM_APP,
+    QUERY_IDENTITY,
+    QUERY_ROOT,
+    QUERY_SENDER_IDENTITY,
+];
 
 const _: () = core::assert!(
     APP_TABLE.serves_labels(&APP_LABELS)
@@ -4129,6 +4216,7 @@ const _: () = core::assert!(
         && CREATE_FROM_APP_MIN_WORDS == 2
         && CREATE_FROM_APP_MAX_WORDS == 63
         && QUERY_ROOT_WORDS == 8
+        && SENDER_IDENTITY_WORDS == 2
         && crate::MSG_CAP_SLOTS_MAX == 4
 );
 
@@ -4992,6 +5080,18 @@ mod proofs
     fn every_query_root_request_is_decoded_exactly()
     {
         property::query_root_request_holds(&property::any_message::<9>());
+    }
+
+    /// Every request of up to 3 data words is decoded as a
+    /// `QUERY_SENDER_IDENTITY` exactly when it carries 2, and read back as it
+    /// was built (`property::sender_identity_request_holds`). The harness's
+    /// fill of the 3 words is the longest loop, so an unwind bound of 4 covers
+    /// it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_sender_identity_request_is_decoded_exactly()
+    {
+        property::sender_identity_request_holds(&property::any_message::<3>());
     }
 
     /// Every request of up to 3 data words is decoded as a `NARROW` exactly
@@ -6923,6 +7023,64 @@ mod tests
             .words(0, &[0; 9])
             .build();
         assert_eq!(QueryRootRequest::decode(&long), None);
+    }
+
+    // Defect caught: a sender's identity answered to a badge other than
+    // logd's death-queue authority, so any process could learn which app
+    // another process runs; or a request whose moment is dropped, so the
+    // answer names whichever process holds a redrawn badge now.
+    #[test]
+    fn only_the_death_queue_authority_asks_a_senders_identity()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::procmgr_labels::{
+            APP_TABLE, AppOp, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY, PROCESS_HANDLE,
+            QUERY_SENDER_IDENTITY, SenderIdentityRequest,
+        };
+        let request = SenderIdentityRequest {
+            badge: 0x0000_1234_5678_9abc,
+            at_us: 77,
+        };
+        let on = |badge: u64, words: &[u64], caps: &[u64]| {
+            let mut msg = crate::property::message(QUERY_SENDER_IDENTITY, caps, words);
+            msg.badge = badge;
+            crate::gate::gate_with(&APP_TABLE, &msg, |_| {}).map(|admitted| admitted.op())
+        };
+        let authority = Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY, 0)
+            .unwrap()
+            .raw();
+        let msg = IpcMessage::builder(QUERY_SENDER_IDENTITY)
+            .words(0, &request.words())
+            .build();
+        assert_eq!(SenderIdentityRequest::decode(&msg), Some(request));
+        assert_eq!(on(authority, &request.words(), &[]), Ok(AppOp::QuerySender));
+        let both = Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY.union(DEBUG_AUTHORITY), 9)
+            .unwrap()
+            .raw();
+        assert_eq!(on(both, &request.words(), &[]), Ok(AppOp::QuerySender));
+        for badge in [
+            Badge::new(Kind::CLIENT, Rights::NONE, 0x20).unwrap().raw(),
+            Badge::new(Kind::CLIENT, DEBUG_AUTHORITY, 0).unwrap().raw(),
+            Badge::new(PROCESS_HANDLE, Rights::NONE, 0x20)
+                .unwrap()
+                .raw(),
+        ]
+        {
+            assert_ne!(
+                on(badge, &request.words(), &[]),
+                Ok(AppOp::QuerySender),
+                "{badge:#x}"
+            );
+        }
+        assert_ne!(on(authority, &[request.badge], &[]), Ok(AppOp::QuerySender));
+        assert_ne!(
+            on(authority, &[request.badge, 1, 2], &[]),
+            Ok(AppOp::QuerySender)
+        );
+        assert_ne!(
+            on(authority, &request.words(), &[5]),
+            Ok(AppOp::QuerySender)
+        );
     }
 
     // Defect caught: a request of no bytes, or with no name, decoded as one

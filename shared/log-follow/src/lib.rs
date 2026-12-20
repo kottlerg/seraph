@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipc::IpcMessage;
 use ipc::log_query::{
-    HistoryEntries, HistoryEntryView, QUERY_OK, QUERY_STALE, SlotCursor, Walk, reply_more,
-    reply_status, slot_entry, slots_request,
+    HistoryEntries, HistoryEntryView, QUERY_OK, QUERY_STALE, SlotCursor, Walk, origin_entry,
+    origin_request, reply_more, reply_status, slot_entry, slots_request,
 };
 use syscall_abi::SyscallError;
 
@@ -88,7 +88,19 @@ pub struct Slot
     pub instance: u32,
     /// The slot's name generation when it was read.
     pub generation: u32,
+    /// The slot's state when it was read: `ipc::log_query::SLOT_LIVE`, or the
+    /// reason it was retired.
+    pub state: u8,
+    /// The profile name of the slot's session, which its label shows before
+    /// its name (`[profile:name]`); `None` for a slot of the system's origin,
+    /// and [`UNKNOWN_PROFILE`] for a session origin logd no longer kept when
+    /// the table was read (services/logd/docs/sinks.md § Session origin).
+    pub profile: Option<Vec<u8>>,
 }
+
+/// The profile a slot's label shows for a session origin `QUERY_ORIGIN`
+/// answers `QUERY_STALE`: one logd dropped between the reads.
+pub const UNKNOWN_PROFILE: &[u8] = b"?";
 
 /// The slots logd reported, by slot serial, which a history entry names its
 /// sender by. A serial the table lacks, or holds at a generation below an
@@ -105,6 +117,11 @@ pub struct Slots
     absent: BTreeSet<u64>,
     /// Reads of the whole table made, so a walk knows a page caused one.
     reads: u64,
+    /// The profile name of each session reference the slots held name.
+    /// logd never reuses a reference within an instance, so a profile read
+    /// once stays its reference's; each read keeps those its slots name,
+    /// which holds the map within logd's bound on the origins it keeps.
+    profiles: BTreeMap<u32, Vec<u8>>,
 }
 
 impl Slots
@@ -125,10 +142,13 @@ impl Slots
     /// however many senders a long-running reader sees come and go; on a
     /// failure, what is held is kept. A retired slot comes after a live one of
     /// the same badge, and each carries its own serial, so every row is kept.
+    /// A slot of a session's origin takes its session's profile name, read
+    /// with `QUERY_ORIGIN` the first time a read names the reference.
     fn refresh(&mut self, call: &mut Call<'_>) -> Result<(), Error>
     {
         self.reads = self.reads.wrapping_add(1);
         let mut by_serial = BTreeMap::new();
+        let mut profiles = BTreeMap::new();
         let mut after: Option<SlotCursor> = None;
         loop
         {
@@ -136,6 +156,11 @@ impl Slots
             let mut index = 0;
             while let Some(entry) = slot_entry(&reply, index)
             {
+                let profile = match entry.session
+                {
+                    0 => None,
+                    session => Some(self.profile(session, &mut profiles, call)?),
+                };
                 by_serial.insert(
                     entry.serial,
                     Slot {
@@ -143,6 +168,8 @@ impl Slots
                         name: entry.name().to_vec(),
                         instance: entry.instance,
                         generation: entry.generation,
+                        state: entry.state,
+                        profile,
                     },
                 );
                 after = Some(entry.cursor());
@@ -151,10 +178,41 @@ impl Slots
             if !reply_more(reply.label) || index == 0
             {
                 self.by_serial = by_serial;
+                self.profiles = profiles;
                 self.absent.clear();
                 return Ok(());
             }
         }
+    }
+
+    /// The profile name of session reference `session`, as this read
+    /// (`fresh`) or an earlier one holds it, or as `QUERY_ORIGIN` answers it
+    /// ([`UNKNOWN_PROFILE`] for an origin logd no longer keeps), kept in
+    /// `fresh`.
+    fn profile(
+        &self,
+        session: u32,
+        fresh: &mut BTreeMap<u32, Vec<u8>>,
+        call: &mut Call<'_>,
+    ) -> Result<Vec<u8>, Error>
+    {
+        if let Some(profile) = fresh.get(&session).or_else(|| self.profiles.get(&session))
+        {
+            let profile = profile.clone();
+            fresh.insert(session, profile.clone());
+            return Ok(profile);
+        }
+        let profile = match ask(call, &origin_request(session))
+        {
+            Ok(reply) => origin_entry(&reply).map_or_else(
+                || UNKNOWN_PROFILE.to_vec(),
+                |origin| origin.profile.as_bytes().to_vec(),
+            ),
+            Err(Error::Refused(QUERY_STALE)) => UNKNOWN_PROFILE.to_vec(),
+            Err(e) => return Err(e),
+        };
+        fresh.insert(session, profile.clone());
+        Ok(profile)
     }
 
     /// The slot of serial `serial` for an entry retained at name generation
@@ -190,6 +248,12 @@ impl Slots
     pub fn iter(&self) -> impl Iterator<Item = &Slot>
     {
         self.by_serial.values()
+    }
+
+    /// Every slot held with its serial, in ascending serial.
+    pub fn by_serial(&self) -> impl Iterator<Item = (u64, &Slot)>
+    {
+        self.by_serial.iter().map(|(&serial, slot)| (serial, slot))
     }
 }
 
@@ -271,7 +335,7 @@ pub fn read_up(
 mod tests
 {
     use ipc::log_labels::{QUERY_HISTORY, QUERY_SLOTS};
-    use ipc::log_query::{HistoryRequest, SLOT_LIVE};
+    use ipc::log_query::{HistoryRequest, QUERY_DENIED, SLOT_LIVE};
 
     use super::*;
     use crate::fake::{Logd, kept, kept_at, table};
@@ -577,5 +641,44 @@ mod tests
         assert!(Error::Call(SyscallError::Interrupted as i64).ends_instance());
         assert!(!Error::Refused(ipc::log_query::QUERY_DENIED).ends_instance());
         assert!(!Error::Call(SyscallError::OutOfMemory as i64).ends_instance());
+    }
+
+    // Defect caught: a session sender's slot without its session's profile,
+    // a system sender's slot given one, an origin logd no longer keeps taken
+    // for a failed read, or a profile asked again on every read, or once per
+    // slot of the session.
+    #[test]
+    fn a_session_slot_carries_its_profile_read_once()
+    {
+        let mut logd = Logd::new(table(), Vec::new());
+        logd.sessions = vec![(1, 4), (2, 4), (3, 9)];
+        logd.origins = vec![(4, "svc-test.1")];
+        let mut call = |m: &IpcMessage| Ok(logd.reply(m));
+        let mut slots = Slots::read(&mut call).unwrap();
+        let profile = |slots: &Slots, serial: u64| slots.by_serial[&serial].profile.clone();
+        assert_eq!(profile(&slots, 1).as_deref(), Some(&b"svc-test.1"[..]));
+        assert_eq!(profile(&slots, 2).as_deref(), Some(&b"svc-test.1"[..]));
+        assert_eq!(profile(&slots, 3).as_deref(), Some(UNKNOWN_PROFILE));
+        assert_eq!(profile(&slots, 4), None);
+        slots.refresh(&mut call).unwrap();
+        assert_eq!(profile(&slots, 1).as_deref(), Some(&b"svc-test.1"[..]));
+        drop(call);
+        assert_eq!(logd.origin_reads, 2);
+        let mut call = |m: &IpcMessage| {
+            Ok(
+                if m.label == ipc::log_labels::QUERY_ORIGIN
+                {
+                    ipc::log_query::refusal(QUERY_DENIED)
+                }
+                else
+                {
+                    logd.reply(m)
+                },
+            )
+        };
+        assert_eq!(
+            Slots::read(&mut call).map(|_| ()),
+            Err(Error::Refused(QUERY_DENIED))
+        );
     }
 }

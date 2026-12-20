@@ -25,8 +25,10 @@ barrier, § Queries, § Subscriptions, § Sink control), the disk sink, an exter
 § External sinks, as the service logdisk ([services/logdisk/README.md](../../logdisk/README.md)),
 and the persistent-store sink, its ring, the previous boot's entries and the orderly end
 (§ Persistent store), and the session origin: each session's log endpoint, the origin a slot takes
-from the endpoint it sends on, the label `[profile:name]` of a session's sender, its name refusal,
-and `QUERY_ORIGIN` (§ Session origin).
+from the endpoint it sends on, the label `[profile:name]` of a session's sender in every view, its
+name refusal, and `QUERY_ORIGIN` (§ Session origin), the escape of a message's control characters
+(§ The console format), and each sender's app identity, `QUERY_SLOT_IDENTITY` and `log senders`
+(§ Sender identity).
 
 Everything else this document states is design intent, not yet implemented, unless a sentence names
 it as built. Each section names the Issue that builds it. Until an Issue lands,
@@ -329,7 +331,9 @@ An external sink:
    entries it reads is an evicted entry, which it counts as dropped;
 3. names each entry, and learns its badge, from its slot serial, reading `QUERY_SLOTS` for a serial
    it has not seen or whose kept name generation is below the entry's; a serial no longer in the
-   table is rendered as the unnamed sender `?`, with no badge;
+   table is rendered as the unnamed sender `?`, with no badge; for a slot of a session's origin it
+   reads the profile with `QUERY_ORIGIN` once per session reference and renders `[profile:name]`,
+   `[?:name]` for an origin logd no longer keeps (§ Session origin);
 4. renders each entry in its format and writes it;
 5. waits on its Notification and its event queue together (§ Subscriptions), and on a signal goes
    back to 2.
@@ -443,7 +447,16 @@ The default console line, the same on serial and the framebuffer:
 - **Message.** A text line's bytes, or a record rendered as `message key=value ...` on one line
   ([ipc-interface.md](ipc-interface.md) § `stream_labels::STREAM_RECORD`). A text line longer than
   `LINE_BUF_SIZE` is retained as several entries, so each part is its own line with the full prefix
-  and its level.
+  and its level. Each control character of the message is written as `\xNN`, two lowercase hex
+  digits: C0 (0x00 to 0x1f, tab, carriage return, line feed and ESC among them), DEL (0x7f), and a
+  C1 control (U+0080 to U+009F) as each of its two UTF-8 bytes, so no line can move a reader's
+  cursor, clear its screen or start a terminal's control sequence. A byte that is not part of a
+  UTF-8 character, a lone 0x80 to 0x9f byte among them, is written as `\xNN` too, and every other
+  character as it is. The other fields are written as they are. Serial, the framebuffer, logdisk
+  and `log` share the one writer (`logd_codec::console`), and init-logd writes each sender's text
+  line and record and each kernel line on serial before the handover through its
+  `write_message` and `write_record`, so a line written before real-logd serves is escaped the
+  same way.
 - **Kernel lines** take the same shape, with the name `kernel` and the record's severity.
 - **Patterns.** Every pattern xtask or CI matches on a console line changes with the format, in the
   same PR as the line it matches.
@@ -489,7 +502,7 @@ line reaches the screen rarely.
 
 ## Session origin
 
-*Built, but for the identity of an app sender, which is design intent (#2159).*
+*Built (#2159).*
 
 Every line carries its sender's origin, which logd takes from the endpoint the sender's capability
 names, not from anything the sender writes:
@@ -509,7 +522,10 @@ names, not from anything the sender writes:
   name, a `:`, and the instance of the sender's name (§ Display names), or `[profile:?]` while the
   sender has registered none. Every label of a session's origin carries the prefix, so a session's
   program cannot render as a system service, whatever name it registers. Both formats show
-  the label: the rfc5424 APP-NAME is the label without its number.
+  the label: the rfc5424 APP-NAME is the label without its number. Every view shows it: logd's own
+  sinks, and a reader of the history, an external sink or `log`, which reads the profile with
+  `QUERY_ORIGIN` once per session reference and shows `[?:name]` for an origin logd no longer keeps
+  (§ External sinks).
 - **The name refusal.** A sender of a session's origin that registers a name a sender of the
   system's origin registered in this logd instance is refused (`NAME_REFUSED`,
   [ipc-interface.md](ipc-interface.md) § `stream_labels::STREAM_REGISTER_NAME` (11)) and keeps the
@@ -522,6 +538,49 @@ names, not from anything the sender writes:
   ([ipc-interface.md](ipc-interface.md) § `log_labels::QUERY_ORIGIN` (22)).
 - **The previous boot.** The persistent store keeps no origin, so a `previous` entry renders
   under its sender's name alone (§ Persistent store).
+
+## Sender identity
+
+*Built (#2159).*
+
+logd learns, for each sender slot it makes, which app the sender was created from, so a reader can
+tell a session's program from another that took the same name. The identity is the app's
+identifier and entry, the scope the sender's tree gave the app's root and the root's label, and
+procmgr's identity flags ([docs/application-model.md](../../../docs/application-model.md)
+§ Identity). Console lines do not carry it: a reader asks for it by slot, and `log senders` lists it
+([apps/log/README.md](../../../apps/log/README.md)).
+
+- **The ask.** When the owner thread makes a slot for a badge that names a process, it queues an ask
+  of the badge, the slot's serial and the moment, in microseconds since boot, and signals the asker
+  thread. The moment is taken while the owner serves the sender's first message, so the sender is
+  blocked in its call to logd and is the process that holds the badge then. The asker takes the
+  queued asks, calls procmgr's `QUERY_SENDER_IDENTITY` for each on logd's SEND carrying
+  `DEATH_EQ_AUTHORITY`, and hands each answer back to the owner, which stores it on the slot, live
+  or retired, that still waits on that ask ([ipc-interface.md](ipc-interface.md) § Owner thread).
+  The owner never calls procmgr itself, since procmgr logs to logd.
+- **The answer.** procmgr answers for the process whose life spans the moment, live or among the
+  last `RECENT_IDENTITIES` (64) ended processes created from an app, so a sender that ends right
+  after its first line is still answered, and a later process that draws the same badge is never
+  taken for it ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md)
+  § Label 61: `QUERY_SENDER_IDENTITY`).
+- **The states.** `QUERY_SLOT_IDENTITY` reads a slot's identity by its serial
+  ([ipc-interface.md](ipc-interface.md) § `log_labels::QUERY_SLOT_IDENTITY` (23)): pending while
+  the asker has not answered; recorded, with the identity; none for a sender not created from an
+  app, or a badge that names no process (the kernel's and logd's own lines); and unknown, a miss,
+  for a slot no answer names. A miss is its own state, never another app's identity: procmgr no
+  longer knew the process (it ended and left the ring before the asker asked), the ask failed or
+  its record found no memory, the slot came from another logd instance and its sender has sent
+  nothing to this one, or the queue was full when the slot was made.
+- **The bound.** The owner's queue holds `IDENTITY_ASKS` (64) asks. A slot made while it is full
+  is unknown until a `QUERY_SLOT_IDENTITY` of it queues the ask, its moment the one taken when the
+  slot was made, and reads pending from then; the owner never waits for room. Each slot holds its
+  state, and a recorded identity holds one allocation of at most `STORED_IDENTITY_MAX_BYTES` (351)
+  bytes, freed with the slot ([docs/limits.md](../../../docs/limits.md) § init and logd).
+- **A restart.** A restarted logd makes a fresh slot table
+  ([handover-protocol.md](handover-protocol.md)) and asks again for each slot it makes, so a sender
+  that ended before the restart has no slot in the new instance. A slot the handover installed is
+  asked about once its sender sends to the new instance.
+- **The previous boot.** A `previous` slot has no identity to read (§ Persistent store).
 
 ---
 
@@ -753,7 +812,8 @@ its serial console shows them when it has one.
 ## Queries, follow and control
 
 *Built (#1494; [ipc-interface.md](ipc-interface.md) § Queries, § Subscriptions, § Sink control;
-the instance number in `QUERY_SLOTS` rows, #1492; the previous slots, #1498).*
+the instance number in `QUERY_SLOTS` rows, #1492; the previous slots, #1498; `QUERY_SLOT_IDENTITY`,
+#2159).*
 
 All of these are answered by the owner thread from logd's state, with no call
 out, as the queries are today.

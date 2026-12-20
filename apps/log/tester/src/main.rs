@@ -4,12 +4,14 @@
 // apps/log/tester/src/main.rs
 
 //! Per-program tester for `/commands/log`. Finds the two named capabilities
-//! its entry asks for, `logd.query` and `logd.control`, logs two lines of its
-//! own, and launches `log` in its job, whose grants give `log` both: it shows
-//! and filters the tester's lines in logd's console format, lists the sinks
-//! and sets serial's level, and follows a line the tester logs after it
-//! started. The tester reads serial's level itself on `logd.control`, and
-//! reads on `logd.query` the origin of the session it runs in, usertest's. See
+//! its entry asks for, `logd.query` and `logd.control`, logs three lines of
+//! its own, and launches `log` in its job, whose grants give `log` both: it
+//! shows and filters the tester's lines in logd's console format, labelled
+//! with the session's profile and with control characters escaped, lists the
+//! sinks and sets serial's level, follows a line the tester logs after it
+//! started, and lists the senders with the tester's app identity. The tester
+//! reads serial's level itself on `logd.control`, and reads on `logd.query`
+//! the origin of the session it runs in, usertest's. See
 //! apps/log/README.md § Tester and
 //! [docs/testing.md](../../../docs/testing.md) for the protocol.
 
@@ -47,6 +49,19 @@ const INFO_LINE: &str = "an informational line for log to show";
 /// The line logged once `log -f` has shown the history, which it shows next.
 const FOLLOW_LINE: &str = "a line for log to follow";
 
+/// A line of control characters logd's console format escapes: ESC, DEL,
+/// BEL and U+009B, the C1 control sequence introducer.
+const ESCAPE_LINE: &str = "escape \x1b[2J \x7f \u{9b} \x07 end";
+
+/// [`ESCAPE_LINE`] as `log` shows it: each control as `\xNN`, a C1
+/// control's two UTF-8 bytes each.
+const ESCAPED_LINE: &str = r"escape \x1b[2J \x7f \xc2\x9b \x07 end";
+
+/// The app usertest launches the tester from, and the tester's entry, which
+/// `log senders` shows the tester's slot was created from.
+const OWN_APP: &str = "test.seraph.usertest";
+const OWN_ENTRY: &str = "log";
+
 /// How long a follower is given to show a line.
 const FOLLOW_WAIT: Duration = Duration::from_secs(2);
 
@@ -60,11 +75,14 @@ fn main()
     std::os::seraph::log::register_name(NAME.as_bytes());
     std::os::seraph::log!(warn: "{WARN_LINE}");
     std::os::seraph::log!(info: "{INFO_LINE}");
+    std::os::seraph::log!(info: "{ESCAPE_LINE}");
 
     check_show();
+    check_escape();
     check_sinks(control);
     check_follow();
     check_origin(query);
+    check_senders();
 
     println!("[log-tester] PASS");
 }
@@ -117,11 +135,11 @@ fn run(args: &[&str]) -> (bool, String)
 }
 
 /// The console line of the tester's `message` at `tag` in `out`: a stamp
-/// `[sssss.uuuuuu]`, the tag padded to six columns, the tester's label and
-/// the message.
+/// `[sssss.uuuuuu]`, the tag padded to six columns, the tester's label under
+/// its session's profile, usertest's, and the message.
 fn find_line<'a>(out: &'a str, tag: &str, message: &str) -> Option<&'a str>
 {
-    let infix = format!("] {tag:<6} [{NAME}");
+    let infix = format!("] {tag:<6} [{}:{NAME}]", String::from_utf8_lossy(LEADER));
     out.lines().find(|line| {
         line.ends_with(message)
             && line.starts_with('[')
@@ -152,6 +170,19 @@ fn check_show()
     if !ok || find_line(&out, "WARN", WARN_LINE).is_none() || out.contains(INFO_LINE)
     {
         fail(12, &format!("log --level warn exited {ok} with {out:?}"));
+    }
+}
+
+/// `log` shows the tester's line of control characters with each escaped,
+/// and its other characters as they are. Defect guarded: a log line that
+/// carries a terminal's control sequence to the reader's terminal
+/// (services/logd/docs/sinks.md § The console format).
+fn check_escape()
+{
+    let (ok, out) = run(&["--sender", NAME, "-n", "5"]);
+    if !ok || find_line(&out, "INFO", ESCAPED_LINE).is_none() || out.contains('\x1b')
+    {
+        fail(13, &format!("log showed the control line as {out:?}"));
     }
 }
 
@@ -388,5 +419,42 @@ fn check_origin(query: u64)
                 origin.ended
             ),
         );
+    }
+}
+
+/// How long `log senders` is given to show the tester's identity while logd
+/// asks procmgr for it.
+const IDENTITY_WAIT: Duration = Duration::from_secs(2);
+
+/// `log senders` lists the tester's slot under the session's profile, live,
+/// with the app identity procmgr recorded when usertest launched it: the
+/// app's identifier, the entry, and the system scope its root has in the
+/// tester's tree (services/logd/docs/sinks.md § Sender identity). While logd
+/// still asks, the line reads `pending`, and the listing is read again.
+/// Defect guarded: a sender listed without its identity, under another
+/// app's, or under a label other than the one its lines carry.
+fn check_senders()
+{
+    let label = format!("[{}:{NAME}]", String::from_utf8_lossy(LEADER));
+    let end = Instant::now()
+        .checked_add(IDENTITY_WAIT)
+        .expect("an instant past the identity wait");
+    loop
+    {
+        let (ok, out) = run(&["senders"]);
+        let line = out
+            .lines()
+            .find(|line| line.starts_with(&format!("{label} ")) && line.contains(" live "));
+        let fields: Vec<&str> = line.map_or_else(Vec::new, |l| l.split(' ').collect());
+        match fields.as_slice()
+        {
+            [_, _, "live", OWN_APP, OWN_ENTRY, "system", ..] if ok => return,
+            [_, _, "live", "pending"] if ok && Instant::now() < end => (),
+            _ => fail(
+                60,
+                &format!("log senders exited {ok}; the tester's line reads {line:?}"),
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

@@ -94,7 +94,7 @@ pub fn write(
         None => out(b'-'),
     }
     out(b' ');
-    write_app_name(entry.name, out);
+    write_app_name(entry.profile, entry.name, out);
     out(b' ');
     match entry.badge
     {
@@ -121,17 +121,20 @@ pub fn write(
     escape.finish(out);
 }
 
-/// Write APP-NAME for the sender `name`: its first [`APP_NAME_MAX`] bytes,
-/// each outside printable US-ASCII (33 to 126) written `_`; `-` for an
-/// empty name.
-fn write_app_name(name: &[u8], out: &mut impl FnMut(u8))
+/// Write APP-NAME for the sender `name`, after its session's `profile` name
+/// and a `:` for a sender of a session's origin, `?` then standing for an
+/// empty name: the first [`APP_NAME_MAX`] bytes of that label, each outside
+/// printable US-ASCII (33 to 126) written `_`; `-` for an empty name of the
+/// system's origin.
+fn write_app_name(profile: Option<&[u8]>, name: &[u8], out: &mut impl FnMut(u8))
 {
-    if name.is_empty()
+    let label: [&[u8]; 3] = match profile
     {
-        out(b'-');
-        return;
-    }
-    for &b in name.iter().take(APP_NAME_MAX)
+        Some(profile) => [profile, b":", if name.is_empty() { b"?" } else { name }],
+        None if name.is_empty() => [b"-", b"", b""],
+        None => [name, b"", b""],
+    };
+    for &b in label.iter().flat_map(|part| part.iter()).take(APP_NAME_MAX)
     {
         out(if (33..=126).contains(&b) { b } else { b'_' });
     }
@@ -162,7 +165,10 @@ fn write_decimal(value: u64, out: &mut impl FnMut(u8))
 /// A streaming check of a byte sequence against UTF-8: it passes on each
 /// valid character whole and writes each byte that is not part of one as
 /// `\xNN`, lower-case hex, as the record renderer writes a value byte
-/// (`crate::record`).
+/// (`crate::record`). The console's ([`Self::console`]) writes each byte of
+/// a control character that way too: C0 (U+0000 to U+001F, ESC among them),
+/// DEL (U+007F) and C1 (U+0080 to U+009F), so a line on a terminal moves no
+/// cursor, starts no escape sequence and ends where its entry ends.
 pub struct Utf8Escape
 {
     /// The bytes of the character begun and not yet complete.
@@ -171,6 +177,8 @@ pub struct Utf8Escape
     len: usize,
     /// How many bytes the character begun takes in all.
     want: usize,
+    /// Whether a control character is escaped as well.
+    controls: bool,
 }
 
 impl Default for Utf8Escape
@@ -191,6 +199,18 @@ impl Utf8Escape
             held: [0; 4],
             len: 0,
             want: 0,
+            controls: false,
+        }
+    }
+
+    /// A check with no character begun that escapes each control character
+    /// too: the console format's (`crate::console::write`).
+    #[must_use]
+    pub const fn console() -> Self
+    {
+        Self {
+            controls: true,
+            ..Self::new()
         }
     }
 
@@ -208,9 +228,21 @@ impl Utf8Escape
                 self.len = self.len.saturating_add(1);
                 if self.len == self.want
                 {
+                    // A two-byte character led by 0xC2 below 0xC2 0xA0 is a C1
+                    // control.
+                    let c1 = self.len == 2
+                        && self.held.first() == Some(&0xC2)
+                        && self.held.get(1).is_some_and(|&b| b <= 0x9F);
                     for &held in self.held.get(..self.len).unwrap_or_default()
                     {
-                        out(held);
+                        if self.controls && c1
+                        {
+                            hex_escape(held, out);
+                        }
+                        else
+                        {
+                            out(held);
+                        }
                     }
                     self.len = 0;
                 }
@@ -222,6 +254,7 @@ impl Utf8Escape
         }
         match b
         {
+            0x00..=0x1F | 0x7F if self.controls => hex_escape(b, out),
             0x00..=0x7F => out(b),
             0xC2..=0xDF => self.begin(b, 2),
             0xE0..=0xEF => self.begin(b, 3),
@@ -328,6 +361,7 @@ mod tests
             name: b"svcmgr",
             instance: 2,
             host: Some(b"node-1"),
+            profile: None,
         };
         let mut want = b"<30>1 - node-1 svcmgr 2a - - ".to_vec();
         want.extend_from_slice(&BOM);
@@ -365,6 +399,7 @@ mod tests
             name: b"svcmgr",
             instance: 1,
             host: None,
+            profile: None,
         };
         let mut want = b"<30>1 2025-11-25T09:01:11.000042Z - svcmgr 2a - ".to_vec();
         want.extend_from_slice(TIME_QUALITY);
@@ -392,6 +427,7 @@ mod tests
             name: b"kernel",
             instance: 1,
             host: None,
+            profile: None,
         };
         assert!(message(&entry, 3, b"x").starts_with(b"<2>1 - - kernel 3 - - "));
     }
@@ -402,10 +438,10 @@ mod tests
     fn an_app_name_is_printable_ascii_within_48_bytes()
     {
         let mut out = Vec::new();
-        write_app_name(b"a b\x01c", &mut |b| out.push(b));
+        write_app_name(None, b"a b\x01c", &mut |b| out.push(b));
         assert_eq!(out, b"a_b_c");
         out.clear();
-        write_app_name(&[b'n'; 60], &mut |b| out.push(b));
+        write_app_name(None, &[b'n'; 60], &mut |b| out.push(b));
         assert_eq!(out.len(), APP_NAME_MAX);
     }
 
@@ -446,7 +482,30 @@ mod tests
             name: &[b'n'; 60],
             instance: u32::MAX,
             host: Some(&host),
+            profile: None,
         };
         assert!(message(&entry, 23, b"").len() <= HEADER_MAX);
+        let profile = [b'p'; ipc::log_labels::PROFILE_NAME_MAX];
+        let session = Entry {
+            profile: Some(&profile),
+            ..entry
+        };
+        assert!(message(&session, 23, b"").len() <= HEADER_MAX);
+    }
+
+    // Defect caught: a session sender's APP-NAME without its profile, or a
+    // nameless one written `-`, which reads as the system's.
+    #[test]
+    fn a_session_senders_app_name_carries_its_profile()
+    {
+        let app_name = |profile: Option<&[u8]>, name: &[u8]| {
+            let mut out = Vec::new();
+            write_app_name(profile, name, &mut |b| out.push(b));
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(app_name(Some(b"svc-test.1"), b"shell"), "svc-test.1:shell");
+        assert_eq!(app_name(Some(b"svc-test.1"), b""), "svc-test.1:?");
+        assert_eq!(app_name(None, b""), "-");
+        assert_eq!(app_name(None, b"svcmgr"), "svcmgr");
     }
 }

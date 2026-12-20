@@ -67,8 +67,9 @@ services/svctest/
         │                      #   lines in order before a panic's (program-modes senderpanic)
         ├── logd_restart.rs    # logd killed through an attach and restarted: svcmgr's lines,
         │                      #   names restored by refusal, the new instance's wall clock notice,
-        │                      #   a death forward on the new instance; and restarted while memory
-        │                      #   is critical (logd in the reserve)
+        │                      #   a death forward on the new instance, an operator session's
+        │                      #   lines on both instances with its leader's app identity; and
+        │                      #   restarted while memory is critical (logd in the reserve)
         ├── logd_sinks.rs      # logd's sinks: serial and framebuffer drivers attachable; lines
         │                      #   answered with either stopped, and with the framebuffer killed
         │                      #   and restarted; a debug line retained and not on serial; and
@@ -343,7 +344,8 @@ services/svctest/
         │                      #   minter kind, and logd serves no query label on its own
         ├── logd_sessions.rs   # logd's session-minter labels on `logd.sessions.test`: a session's
         │                      #   open and end, its lines' origin in `QUERY_SLOTS` and
-        │                      #   `QUERY_ORIGIN`, the refusals of its endpoint's table, and reset
+        │                      #   `QUERY_ORIGIN`, the refusals of its endpoint's table, the drain
+        │                      #   of its endpoint at its end while a process sends, and reset
         ├── vfsd_sessions.rs   # vfsd's session-minter labels on `vfsd.sessions.test`: a session's
         │                      #   open and end, the dead caps of an ended session, its roots (a
         │                      #   synthetic node, an anchor, an owner directory's first and
@@ -416,6 +418,7 @@ the `logd_flood`, `logd_sinks` and `logd_flush` phases (`caps[22]` and `caps[24]
 `rtc_create_retry` phase (`caps[19]`), the vfsd swap-partition phase (`caps[14]`), the `blk_regions`
 phase (`caps[25]`), the `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases (`caps[18]`), the
 `sessiond_operator` phase and the `oom_policy` phase's session case (`caps[15]` and `caps[29]`), the
+`logd_restart` phase's session (`caps[15]`), the
 `crash_endpoint`, `logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`, `memmgr_swap`,
 `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
 `vfsd_driver_death`,
@@ -454,7 +457,7 @@ zero.
 | `caps[3]` | `devmgr.bind`     | devmgr class-deny, bind-deny, and on-demand-bind phases: the `SEND\|GRANT` registry cap `BIND_DRIVERS` needs |
 | `caps[4]` | `vfsd.mount`      | vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
 | `caps[5]` | `vfsd.deny`       | vfsd `MOUNT` deny phase; `UNMOUNT` deny case |
-| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED` |
+| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED` |
 | `caps[7]` | `devmgr.class.serial` | device-location and drivers stray-cap phases, and the `serial_transmit` phase: the `serial` class SEND |
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers stray-cap phases: the `input` class SEND |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
@@ -463,7 +466,7 @@ zero.
 | `caps[12]` | `devmgr.class.input-deny` | drivers deny phase: an `input` class SEND without the driver's rights |
 | `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers stray-cap phase: the SEND its framebuffer case floods |
 | `caps[14]` | `vfsd.swap`      | vfsd `GET_SWAP_PARTITION` phase: the stale-version refusal only, swapd holding the partition |
-| `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `oom_policy` phase: opens the operator session whose leader runs the large job |
+| `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `oom_policy` phase: opens the operator session whose leader runs the large job; `logd_restart` phase: opens the operator session whose leader logs a line to each logd instance |
 | `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and stray-cap phases: the `hwrng` class SEND |
 | `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's rights |
 | `caps[18]` | `memmgr.swap` (`SEND\|GRANT`) | `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases: memmgr's swap labels, as a second swap client beside swapd, registering nothing, over a RAM slot store |
@@ -628,33 +631,37 @@ and so must a second open beside it and an open of `needs-server`, whose require
 storage too; every other open of a named profile must reply `OPENED_ASKED`; a session of the
 operator profile opened before the forced unmount must be hung up, its relay giving an end its
 leader's `exit` did not; and once the data partition is mounted there again it must open one, whose
-leader echoes, within 10 s
-([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same endpoint badged
-`SWAP_AUTHORITY`; the `vfsd_swap_partition` phase, which runs after the short-path phase, requires
-`UNAUTHORIZED` to `GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and `LABEL_VERSION_MISMATCH` on
-`caps[14]` for a stale version; no hand-out is made, since a hand-out would revoke the partition cap
-swapd holds. The `vfsd.mount` and `vfsd.deny` seeds ride in a second bootstrap round, so every
-svctest boot receives a seed list longer than one round, and the svcmgr second-seed-round phase
-fails the run when either arrives empty. The `vfsd_session_minter` and `logd_session_minter` phases,
-registered right after vfsd's phases ([`session_minters.rs`](src/phases/session_minters.rs)), check
-the session minters, `caps[26]` and `caps[27]`, each a SEND of its server's session-minter kind, on
-which vfsd serves only its session-minter labels (the `vfsd_sessions` phases) and logd only its
-(the `logd_sessions` phase, [`logd_sessions.rs`](src/phases/logd_sessions.rs)). The first requires
-every client label of vfsd's service endpoint through `vfsd.sessions.test` to reply `UNAUTHORIZED`
-with no cap, the `MOUNT` it asks for not made, and a client SEND to reach no label outside its
-rights: `GET_SYSTEM_ROOT_CAP` and `GET_SWAP_PARTITION` through `vfsd.mount`, and
-`MOUNT` through `vfsd.swap`, reply `UNAUTHORIZED` too. The second requires logd's query,
-subscription and sink-control labels through `logd.sessions.test` to reply `QUERY_DENIED`, its flush
-`FLUSH_DENIED` and a well-formed record `RECORD_REJECTED`; the minter is no log sender, so
-`QUERY_SLOTS` through `logd.query` lists no slot under its badge once a name, a line and a record
-are sent through it. The `logd_sessions` phase opens a session through `logd.sessions.test` and
-requires logd to show the lines of a process and a service of the session under its origin,
-`QUERY_ORIGIN` to read its class, owner and profile, ended once the session ends, and the
-endpoint's table to refuse its labels outside their badge's kind. The svcmgr stray-cap phase floods
-svcmgr, through `caps[20]`, with 512 calls of each of seven cases, every call carrying
-`MSG_CAP_SLOTS_MAX` caps: an unknown label (`UNKNOWN_OPCODE`), `HANDOVER_COMPLETE`,
-`PUBLISH_ENDPOINT`, `STOP_CANDIDATE`, `LIST_CANDIDATES`, and `LIST_STOP_SOURCES` (`UNAUTHORIZED`,
-since the badge is a client badge, not a stop one), and
+leader echoes, within 10 s ([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same
+endpoint badged `SWAP_AUTHORITY`; the `vfsd_swap_partition` phase, which runs after the short-path
+phase, requires `UNAUTHORIZED` to `GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and
+`LABEL_VERSION_MISMATCH` on `caps[14]` for a stale version; no hand-out is made, since a hand-out
+would revoke the partition cap swapd holds. The `vfsd.mount` and `vfsd.deny` seeds ride in a second
+bootstrap round, so every svctest boot receives a seed list longer than one round, and the svcmgr
+second-seed-round phase fails the run when either arrives empty. The `vfsd_session_minter` and
+`logd_session_minter` phases, registered right after vfsd's phases
+([`session_minters.rs`](src/phases/session_minters.rs)), check the session minters, `caps[26]` and
+`caps[27]`, each a SEND of its server's session-minter kind, on which vfsd serves only its
+session-minter labels (the `vfsd_sessions` phases) and logd only its (the `logd_sessions` phase,
+[`logd_sessions.rs`](src/phases/logd_sessions.rs)). The first requires every client label of vfsd's
+service endpoint through `vfsd.sessions.test` to reply `UNAUTHORIZED` with no cap, the `MOUNT` it
+asks for not made, and a client SEND to reach no label outside its rights: `GET_SYSTEM_ROOT_CAP` and
+`GET_SWAP_PARTITION` through `vfsd.mount`, and `MOUNT` through `vfsd.swap`, reply `UNAUTHORIZED`
+too. The second requires logd's query, subscription and sink-control labels through
+`logd.sessions.test` to reply `QUERY_DENIED`, its flush `FLUSH_DENIED` and a well-formed record
+`RECORD_REJECTED`; the minter is no log sender, so `QUERY_SLOTS` through `logd.query` lists no slot
+under its badge once a name, a line and a record are sent through it. The `logd_sessions` phase
+opens a session through `logd.sessions.test` and requires logd to show the lines of a process and a
+service of the session under its origin, `QUERY_ORIGIN` to read its class, owner and profile, ended
+once the session ends, and the endpoint's table to refuse its labels outside their badge's kind. It
+then ends a session in sessiond's order while a thread sends lines on the SEND of one of the
+session's processes: once logd has answered four, it revokes every SEND derived from the session's
+parent SEND, then sends `END_SESSION`. The sending thread's last call must fail within the unserved
+bound, every line logd answered must be in the history of the process's badge, and a SEND derived
+from the session's endpoint after the end must go unanswered: the endpoint is drained and dead. The
+svcmgr stray-cap phase floods svcmgr, through `caps[20]`, with 512 calls of each of seven cases,
+every call carrying `MSG_CAP_SLOTS_MAX` caps: an unknown label (`UNKNOWN_OPCODE`),
+`HANDOVER_COMPLETE`, `PUBLISH_ENDPOINT`, `STOP_CANDIDATE`, `LIST_CANDIDATES`, and
+`LIST_STOP_SOURCES` (`UNAUTHORIZED`, since the badge is a client badge, not a stop one), and
 `QUERY_ENDPOINT` of an unpublished name (`UNKNOWN_NAME`). It requires each call's reply, with no
 cap, and each cap to leave svctest's `CSpace`. A svcmgr that kept the caps exhausts its `CSpace`
 within one case, its failing receive ends it, and its death is a system death, so the boot ends
@@ -682,8 +689,13 @@ svctest's log client registered the name again ([logd IPC interface](../logd/doc
 stream messages: it registers an empty name, so its live slot holds none, and requires a line
 without `SENDER_NAMED` accepted, a line and a record with it refused `NAME_UNKNOWN`, and, once it
 has registered a name, a line with it accepted; the phase requires logd's history of the child to
-hold the two accepted lines alone. Last, it runs the `logd_death_forward` check again, against the
-new instance's fresh table and the death queue it registered.
+hold the two accepted lines alone. Before the kill it opens an operator session through `caps[15]`,
+and both before the kill and after the name probe the session's leader logs a line (the leader
+fixture's `log` command): each must reach the history of the instance then serving, in a slot of a
+session origin whose `QUERY_ORIGIN` reads the operator profile, and the slot's `QUERY_SLOT_IDENTITY`
+must read, once logd's ask is answered, the leader's app and entry, so a session's lines still
+arrive after a restart, under their origin and app. Last, it runs the `logd_death_forward` check
+again, against the new instance's fresh table and the death queue it registered.
 
 Every logd query svctest makes through `caps[6]`, and every stream send of the
 `logd-name-probe-child` and `logd-reclaim-child`, is bounded by `LOGD_CALL_BOUND` (5 s): a query

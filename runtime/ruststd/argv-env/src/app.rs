@@ -5,7 +5,8 @@
 
 //! The pure rules an app's process applies when it spawns and when its runtime
 //! starts (runtime/ruststd/README.md § Spawning, § Compatibility variables):
-//! where a spawned path lies ([`classify`], [`on_job_badge`]), the name of a working directory
+//! where a spawned path lies ([`classify`], [`on_job_badge`]) and the runner a leader's file is run
+//! by ([`RUNNER_IDENTIFIER`]), the name of a working directory
 //! under `/self` in the session namespace ([`write_canonical_cwd`]), the
 //! compatibility variables a view's holdings give ([`fixed_value`],
 //! [`write_build_path`]), which of them a spawn across an app boundary drops
@@ -38,7 +39,24 @@ pub enum SpawnPath<'a>
     },
     /// Any other path, a file the spawner walks to.
     File,
+    /// A file on a job badge a leader made ([`on_job_badge`]): the image's
+    /// runner entry, the executable [`RUNNER_EXEC`] of the app
+    /// [`RUNNER_IDENTIFIER`], launched into the job, which creates the file's
+    /// agent, since a leader creates none (docs/signing.md § Code with no
+    /// signer).
+    Runner,
 }
+
+/// The identifier of the app whose entry runs a file a leader names on a job
+/// badge ([`SpawnPath::Runner`]).
+pub const RUNNER_IDENTIFIER: &str = "seraph.run";
+
+/// The runner entry's executable, its seal path in [`RUNNER_IDENTIFIER`].
+pub const RUNNER_EXEC: &str = "bin/run";
+
+/// The runner entry's executable in the session namespace, the first
+/// argument of its argv, before the file's path and the file's arguments.
+pub const RUNNER_PATH: &str = "/apps/seraph.run/bin/run";
 
 /// Where `path` lies for a spawner whose own app is `own` (`None` outside
 /// an app's process, where `/self/bundle` names nothing and every
@@ -90,13 +108,16 @@ pub fn classify<'a>(path: &'a str, own: Option<&str>) -> SpawnPath<'a>
 /// of the spawner's own app is the entry of that app that runs it
 /// ([`SpawnPath::AppEntry`]), since a leader runs a program of its own app
 /// as a job, which gets a launch view, and never as a same-app child under
-/// its own view; every other kind is unchanged.
+/// its own view; a file is the runner's ([`SpawnPath::Runner`]), since a
+/// job launches an entry and a leader creates no agent; every other kind is
+/// unchanged.
 #[must_use]
 pub fn on_job_badge<'a>(kind: SpawnPath<'a>, own: Option<&'a str>) -> SpawnPath<'a>
 {
     match (kind, own)
     {
         (SpawnPath::OwnProgram(exec), Some(identifier)) => SpawnPath::AppEntry { identifier, exec },
+        (SpawnPath::File, _) => SpawnPath::Runner,
         (other, _) => other,
     }
 }
@@ -376,7 +397,8 @@ mod tests
     // Defect guarded: a leader's spawn on a job badge it made that takes a
     // program of its own app as a same-app child, which its badge refuses
     // (`NOT_INHERITABLE`), so the leader could not run its own app as a job;
-    // or that moves any other kind.
+    // a file on the badge not taken to the runner, which a job launches in
+    // the leader's place; or that moves any other kind.
     #[test]
     fn on_a_job_badge_an_own_program_is_launched_as_an_entry()
     {
@@ -398,12 +420,36 @@ mod tests
                 identifier: "org.example.other",
                 exec: "bin/tool",
             },
-            SpawnPath::File,
+            SpawnPath::Runner,
         ]
         {
             assert_eq!(on_job_badge(kind, own), kind);
             assert_eq!(on_job_badge(kind, None), kind);
         }
+        for path in ["/files/a.out", "a.out", "/apps/org.example.own/../a.out"]
+        {
+            assert_eq!(
+                on_job_badge(classify(path, own), own),
+                SpawnPath::Runner,
+                "{path}"
+            );
+            assert_eq!(on_job_badge(classify(path, None), None), SpawnPath::Runner, "{path}");
+        }
+    }
+
+    // Defect guarded: a runner path that names another tree or executable than
+    // the runner entry's, so the runner's argv names a program its launch does
+    // not run.
+    #[test]
+    fn the_runner_path_is_the_runner_entrys_executable()
+    {
+        assert_eq!(
+            classify(RUNNER_PATH, None),
+            SpawnPath::AppEntry {
+                identifier: RUNNER_IDENTIFIER,
+                exec: RUNNER_EXEC
+            }
+        );
     }
 
     // Defect guarded: a malformed path taken into a tree or /commands, where

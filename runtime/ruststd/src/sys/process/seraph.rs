@@ -542,7 +542,8 @@ impl Command {
     /// `Command`'s own `PATH` when it sets one, else the spawner's. A
     /// directory that does not hold the name is passed over, and so is one
     /// outside the apps and `/commands` when the `Command` names a job badge,
-    /// which launches no file; any other error ends the search.
+    /// on which a file is the runner's to walk, so std cannot tell whether
+    /// the directory holds it; any other error ends the search.
     fn target(&self, program: &str, own: Option<&str>, ipc_ptr: *mut u64) -> io::Result<Target> {
         let job = (self.job != 0).then_some(self.job);
         if program.contains('/') {
@@ -679,10 +680,13 @@ impl Command {
 
         // Where the program's path lies decides what the child is created
         // from (runtime/ruststd/README.md § Spawning): a file walked from the
-        // spawner's root, created by `CREATE_FROM_FILE`, or an app's entry or
-        // program, created by `CREATE_FROM_APP` and given its view by the
-        // job badge. A bare name is searched in `PATH`. The target holds the
-        // caps the create sends, which its drop deletes on any return before.
+        // spawner's root, created by `CREATE_UNSEALED` as the agent of a
+        // spawner with a recorded identity and given its view by the job
+        // badge, or by `CREATE_FROM_FILE`; or an app's entry or program,
+        // created by `CREATE_FROM_APP` and given its view by the job badge;
+        // a file on a named badge is run by the runner entry. A bare name is
+        // searched in `PATH`. The target holds the caps the create sends,
+        // which its drop deletes on any return before.
         let own = crate::os::seraph::own_app_identifier();
         let mut target = self.target(path_str, own, ipc_ptr)?;
         let view = target.view();
@@ -707,11 +711,19 @@ impl Command {
             None => None,
         };
 
-        // Pack argv (NUL-terminated UTF-8 concatenation of self.args). The
+        // Pack argv (NUL-terminated UTF-8 concatenation of self.args, after
+        // the runner's own path and the file's for the runner entry). The
         // process ABI defines the blob as UTF-8 strings, so a non-UTF-8
         // argument is refused rather than passed through.
+        let argv: Vec<&OsStr> = match target.runs() {
+            Some(file) => [OsStr::new(argv_env::app::RUNNER_PATH), OsStr::new(file)]
+                .into_iter()
+                .chain(self.args.iter().skip(1).map(OsString::as_os_str))
+                .collect(),
+            None => self.args.iter().map(OsString::as_os_str).collect(),
+        };
         let mut args_blob: Vec<u8> = Vec::new();
-        for arg in &self.args {
+        for arg in &argv {
             let bytes = arg
                 .to_str()
                 .ok_or_else(|| {
@@ -727,7 +739,7 @@ impl Command {
             args_blob.extend_from_slice(bytes);
             args_blob.push(0);
         }
-        let args_count = self.args.len() as u64;
+        let args_count = argv.len() as u64;
 
         // The spawner's cwd cap, copied with its path in one snapshot when the
         // child inherits it, so a concurrent `set_current_dir` cannot give the
@@ -910,7 +922,7 @@ impl Command {
         }
 
         // A file's child comes with its process handle and a thread cap; an
-        // app's with its launcher handle alone, which starts, queries, pipes
+        // app's or an agent's with its launcher handle alone, which starts, queries, pipes
         // and destroys it (services/procmgr/docs/ipc-interface.md § Label 39),
         // and no thread cap.
         let reply_caps = reply.caps();
@@ -2182,8 +2194,16 @@ enum Source {
     Own { path: String, job: u64 },
     /// An entry the job badge `job` resolved, whose app block `answer`
     /// holds (`viewd_labels::ResolveAnswer`): `CREATE_FROM_APP`, the child
-    /// launched into the job (`LAUNCH_VIEW` with `LAUNCH_ASKS`).
-    Entry { answer: ipc::IpcMessage, job: u64 },
+    /// launched into the job (`LAUNCH_VIEW` with `LAUNCH_ASKS`). For the
+    /// runner entry, `runs` is the path of the file it runs, which its argv
+    /// names after the runner's own path (`argv_env::app::RUNNER_PATH`).
+    Entry { answer: ipc::IpcMessage, job: u64, runs: Option<String> },
+    /// A file walked from the spawner's root, of `size` bytes, which a
+    /// spawner with a recorded identity runs as its agent: `CREATE_UNSEALED`
+    /// naming `path`, the path walked, which the agent reads as its
+    /// executable, the child given the spawner's view through `job`
+    /// (`INHERIT_VIEW`).
+    Agent { size: u64, path: Vec<u8>, job: u64 },
 }
 
 /// How a created app's child takes its view: on the job badge `job`, which
@@ -2197,33 +2217,42 @@ struct AppView {
 
 impl Target {
     /// The target of the program at `path` for a spawner whose own app is
-    /// `own`: a file walked from `root` as today for a path outside
-    /// `/apps`, `/self/bundle` and `/commands`, and otherwise an app's,
-    /// resolved through the job badge `job` the `Command` names, or else
-    /// the one the spawner's table holds as `viewd.job`. On a named badge a
-    /// program of the spawner's own app is launched as an entry
-    /// (`argv_env::app::on_job_badge`): a leader runs one as a job, and its
-    /// badge installs no same-app child.
+    /// `own`: for a path outside `/apps`, `/self/bundle` and `/commands`,
+    /// a file walked from the spawner's root, which a spawner with a recorded
+    /// identity (an app's process or an agent) runs as its agent and any
+    /// other process creates from the file; otherwise an app's, resolved
+    /// through the job badge `job` the `Command` names, or else the one the
+    /// spawner's table holds as `viewd.job`. On a named badge a program of
+    /// the spawner's own app is launched as an entry, and a file by the
+    /// runner entry (`argv_env::app::on_job_badge`): a leader runs its own
+    /// app as a job, its badge installs no same-app child, and a leader
+    /// creates no agent.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for a file's path on a named badge, which launches
-    /// only an app's entry or a command; `Unsupported` for a path of an app
-    /// or `/commands` in a process that holds no `viewd.job` and names no
-    /// badge (a session's leader, a service), or an own program in one that
-    /// holds no bundle; the walk's error for a file; the view service's,
-    /// mapped, for a resolve it refuses.
+    /// `Unsupported` for a path of an app or `/commands`, or a file run as
+    /// an agent, in a process that holds no `viewd.job` and names no badge
+    /// (a session's leader, a service), or an own program in one that holds
+    /// no bundle; the walk's error for a file; the view service's, mapped,
+    /// for a resolve it refuses.
     fn of(path: &str, own: Option<&str>, job: Option<u64>, ipc_ptr: *mut u64) -> io::Result<Target> {
         use argv_env::app::SpawnPath;
         let kind = argv_env::app::classify(path, own);
         let kind = if job.is_some() { argv_env::app::on_job_badge(kind, own) } else { kind };
-        if kind == SpawnPath::File && job.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Command::spawn: a job badge launches an app's entry or a command, not a file",
-            ));
-        }
         if kind == SpawnPath::File {
+            // An agent's view is its creator's, installed through the
+            // creator's own `viewd.job`, so the badge is looked up before the
+            // walk, and a process without one creates nothing.
+            let agent_job = if own.is_some() || crate::os::seraph::is_agent() {
+                Some(crate::os::seraph::bootstrap_cap(viewd_labels::JOB_NAME).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Command::spawn: a file is run as an agent through a viewd.job this process does not hold",
+                    )
+                })?)
+            } else {
+                None
+            };
             let root = crate::os::seraph::root_dir_cap();
             if root == 0 {
                 return Err(io::Error::new(
@@ -2234,11 +2263,11 @@ impl Target {
             let walked = crate::sys::fs::walk_path_to_file(root, path, ipc_ptr).map_err(|e| {
                 io::Error::new(e.kind(), crate::format!("Command::spawn: binary lookup failed: {e}"))
             })?;
-            return Ok(Target {
-                from: Source::File { size: walked.size, name: signed_name(path) },
-                first: walked.file_cap,
-                interpreter: 0,
-            });
+            let from = match agent_job {
+                Some(job) => Source::Agent { size: walked.size, path: path.as_bytes().to_vec(), job },
+                None => Source::File { size: walked.size, name: signed_name(path) },
+            };
+            return Ok(Target { from, first: walked.file_cap, interpreter: 0 });
         }
         let job = job.or_else(|| crate::os::seraph::bootstrap_cap(viewd_labels::JOB_NAME)).ok_or_else(|| {
             io::Error::new(
@@ -2269,8 +2298,13 @@ impl Target {
             SpawnPath::AppEntry { identifier, exec } => {
                 viewd_labels::resolve_exec_message(identifier.as_bytes(), exec.as_bytes())
             }
+            SpawnPath::Runner => viewd_labels::resolve_exec_message(
+                argv_env::app::RUNNER_IDENTIFIER.as_bytes(),
+                argv_env::app::RUNNER_EXEC.as_bytes(),
+            ),
             SpawnPath::File => None,
         };
+        let runs = (kind == SpawnPath::Runner).then(|| path.to_owned());
         let request = request.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidFilename, "Command::spawn: name too long to resolve")
         })?;
@@ -2284,7 +2318,7 @@ impl Target {
             (viewd_errors::SUCCESS, Some(interpreted)) => Ok(Target {
                 first: caps.first().copied().unwrap_or(0),
                 interpreter: if interpreted { caps.get(1).copied().unwrap_or(0) } else { 0 },
-                from: Source::Entry { answer, job },
+                from: Source::Entry { answer, job, runs },
             }),
             (label, _) => {
                 for cap in caps {
@@ -2304,8 +2338,19 @@ impl Target {
     fn view(&self) -> Option<AppView> {
         match self.from {
             Source::File { .. } => None,
-            Source::Own { job, .. } => Some(AppView { job, inherit: true }),
+            Source::Own { job, .. } | Source::Agent { job, .. } => {
+                Some(AppView { job, inherit: true })
+            }
             Source::Entry { job, .. } => Some(AppView { job, inherit: false }),
+        }
+    }
+
+    /// The path of the file the runner entry runs, which its argv names
+    /// after the runner's own path; `None` for every other target.
+    fn runs(&self) -> Option<&str> {
+        match &self.from {
+            Source::Entry { runs, .. } => runs.as_deref(),
+            _ => None,
         }
     }
 
@@ -2359,6 +2404,25 @@ impl Target {
                 let builder = procmgr_labels::with_create_name(builder, label, name)
                     .ok_or_else(|| too_long("Command::spawn: binary path too long to verify"))?;
                 (builder, "CREATE_FROM_FILE syscall failed")
+            }
+            Source::Agent { size, path, .. } => {
+                let label = procmgr_labels::CREATE_UNSEALED | flags | with_argv;
+                let builder = ipc::IpcMessage::builder(label).word(0, *size).cap(self.first);
+                let builder = match creator {
+                    Some(creator) => builder.cap(creator),
+                    None => builder,
+                };
+                let builder = match argv_env {
+                    Some(memory) => builder
+                        .words(procmgr_labels::CREATE_FIRST_WORD, &memory.header_words())
+                        .cap(memory.cap()),
+                    None => builder,
+                };
+                // The path walked rides in the name block after the header,
+                // the executable the agent's `ProcessInfo` names.
+                let builder = procmgr_labels::with_unsealed_path(builder, label, path)
+                    .ok_or_else(|| too_long("Command::spawn: binary path too long for an agent"))?;
+                (builder, "CREATE_UNSEALED syscall failed")
             }
             Source::Own { path, .. } => {
                 let target = procmgr_labels::AppTarget::OwnProgram { path: path.as_bytes() };

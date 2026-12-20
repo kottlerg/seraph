@@ -287,16 +287,20 @@ pub fn getcwd() -> io::Result<PathBuf> {
 /// The path of the executable this process runs, in its view: the tree of
 /// the app whose seal lists it and its seal path there,
 /// `/apps/<identifier>/<path>` (`ProcessInfo::exec_name`), the interpreter's
-/// for an interpreted entry. `Unsupported` in a process no app's entry made,
-/// whose creator named no executable.
+/// for an interpreted entry; in an agent, the path its creator walked to the
+/// file it was created from (`ProcessInfo::agent_exec`). `Unsupported` in
+/// any other process, whose creator named no executable.
 pub fn current_exe() -> io::Result<PathBuf> {
     let unknown = || {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "seraph: current_exe is known only in a process an app's entry made",
+            "seraph: current_exe is known only in a process an app's entry made or an agent",
         )
     };
     let info = crate::os::seraph::process_info().ok_or_else(unknown)?;
+    if let Some(path) = info.agent_exec() {
+        return str::from_utf8(path).map(PathBuf::from).map_err(|_| unknown());
+    }
     let (identifier, path) = info.exec_name().ok_or_else(unknown)?;
     let (Ok(identifier), Ok(path)) = (str::from_utf8(identifier), str::from_utf8(path)) else {
         return Err(unknown());

@@ -1000,6 +1000,16 @@ pub(crate) fn own_app_identifier() -> Option<&'static str> {
     own_app().ok().flatten()
 }
 
+/// Whether this process is an agent (`procmgr_labels::CREATE_UNSEALED`),
+/// whose `ProcessInfo` names the path its creator walked to its executable
+/// (`process_abi::ProcessInfo::agent_exec`). An agent holds no bundle, so
+/// [`own_app_identifier`] knows no app of its own for it, though procmgr
+/// records its creator's identity on it: a file it spawns runs as an agent
+/// too (runtime/ruststd/README.md § Spawning).
+pub(crate) fn is_agent() -> bool {
+    process_info().is_some_and(|info| info.agent_exec().is_some())
+}
+
 /// The identifier of the app whose entry made this process, as
 /// [`own_app_identifier`], with the failure that left it unknown. A program
 /// of the process's own app (an own program) is recorded under the app's

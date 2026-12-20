@@ -40,6 +40,7 @@ use crate::affected::{self, Workspace};
 use crate::cli::{CellsArgs, Tester};
 use crate::context::Context as BuildContext;
 use crate::error::{Context as _, Result, bail};
+use crate::fuzz_targets;
 use crate::layers::{self, Class, Layer, Placed, Presence};
 
 /// The architectures every validate and bench cell runs on.
@@ -153,33 +154,6 @@ pub struct Selection
     pub kani: Option<String>,
 }
 
-/// The directory of the fuzz targets' sources, one binary each, which the
-/// selection reads and `cargo xtask fuzz` runs.
-pub(crate) const TARGETS_DIR: &str = "xtask/fuzz/targets/src/bin";
-
-/// The prefix of the planted targets, which only `--self-test` runs.
-const PLANTED_PREFIX: &str = "planted-";
-
-/// Whether `name` is a planted target of the self-test.
-pub(crate) fn is_planted(name: &str) -> bool
-{
-    name.starts_with(PLANTED_PREFIX)
-}
-
-/// The fuzz targets: the stems of the sources in [`TARGETS_DIR`], sorted.
-pub(crate) fn target_names(root: &Path) -> Result<Vec<String>>
-{
-    let dir = root.join(TARGETS_DIR);
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .filter_map(|path| path.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
-        .collect();
-    names.sort();
-    Ok(names)
-}
-
 /// The fuzz targets' package: its binaries, one per target, and its
 /// manifest, which names the crates they fuzz.
 const FUZZ_TARGETS: &str = "xtask/fuzz/targets";
@@ -193,10 +167,12 @@ const FUZZ_SHIM: &str = "xtask/wrapper-shim";
 
 /// The files beside the packages above whose change can change every
 /// target's run: the workflow that defines the fuzz job, the fuzz driver
-/// (`cargo xtask fuzz`), and the code that installs the wrapper shim.
+/// (`cargo xtask fuzz` and the target list it runs), and the code that
+/// installs the wrapper shim.
 const FUZZ_EVERY: &[&str] = &[
     ".github/workflows/build-test.yml",
     "xtask/src/commands/fuzz.rs",
+    "xtask/src/fuzz_targets.rs",
     "xtask/src/rust_src.rs",
 ];
 
@@ -277,13 +253,15 @@ fn fuzz_targets(root: &Path, workspace: &Workspace) -> Result<Vec<FuzzTarget>>
         .with_context(|| format!("reading {}", manifest_path.display()))?;
     let deps = manifest_deps(&manifest);
     let mut targets = Vec::new();
-    for name in target_names(root)?
+    for name in fuzz_targets::target_names(root)?
     {
-        if is_planted(&name)
+        if fuzz_targets::is_planted(&name)
         {
             continue;
         }
-        let path = root.join(TARGETS_DIR).join(format!("{name}.rs"));
+        let path = root
+            .join(fuzz_targets::TARGETS_DIR)
+            .join(format!("{name}.rs"));
         let source = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
         let crates = target_crates(&source, &deps, workspace);
@@ -1671,6 +1649,7 @@ mod tests
             "xtask/fuzz/targets/src/bin/gpt.rs",
             "xtask/fuzz/targets/Cargo.toml",
             "xtask/src/commands/fuzz.rs",
+            "xtask/src/fuzz_targets.rs",
             "xtask/src/rust_src.rs",
             "xtask/wrapper-shim/src/main.rs",
             ".github/workflows/build-test.yml",
@@ -1802,10 +1781,12 @@ mod tests
         assert!(targets.iter().any(|t| t.name == "gpt"), "{targets:?}");
         for target in &targets
         {
-            assert!(!is_planted(&target.name));
-            let source =
-                std::fs::read_to_string(root.join(TARGETS_DIR).join(format!("{}.rs", target.name)))
-                    .unwrap();
+            assert!(!fuzz_targets::is_planted(&target.name));
+            let source = std::fs::read_to_string(
+                root.join(fuzz_targets::TARGETS_DIR)
+                    .join(format!("{}.rs", target.name)),
+            )
+            .unwrap();
             let first = target
                 .crates
                 .first()

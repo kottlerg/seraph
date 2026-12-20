@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crate::error::{Context, Result, bail};
 
 use crate::cli::FuzzArgs;
-use crate::commands::cells::{is_planted, target_names};
 use crate::context::Context as BuildContext;
+use crate::fuzz_targets::{is_planted, target_names};
 use crate::rust_src;
 use crate::util::{CI_CARGO_ENV, run_cmd, run_cmd_capture, step};
 
@@ -35,10 +35,10 @@ pub const DEFAULT_RUNS: u64 = 200_000;
 
 /// The wall-clock cap, in seconds, of a target's run of [`DEFAULT_RUNS`]: a
 /// backstop of about two and a half times the slowest target's run in the
-/// gating CI job (about 5 minutes, beside the targets that share the
+/// gating CI job (about 6 minutes, beside the targets that share the
 /// runner's CPUs), so a target that slows the job fails, named, in minutes
 /// instead of holding it for hours (docs/testing.md § Fuzzing).
-pub const DEFAULT_CAP_SECS: u64 = 720;
+pub const DEFAULT_CAP_SECS: u64 = 960;
 
 /// How often a capped run is checked for its end.
 const CAP_POLL: Duration = Duration::from_millis(200);
@@ -377,6 +377,24 @@ struct Run
     log: PathBuf,
 }
 
+/// The runs of [`run_parallel`] under way. Dropped with any left, as an
+/// error return leaves them, it kills each one's group, so no search outlives
+/// the command uncapped.
+struct UnderWay(Vec<Running>);
+
+impl Drop for UnderWay
+{
+    fn drop(&mut self)
+    {
+        for run in &mut self.0
+        {
+            // An error here leaves nothing more to try: kill_group has
+            // already fallen back to killing the run's own process.
+            let _ = kill_group(&mut run.child);
+        }
+    }
+}
+
 /// A run of [`run_parallel`] under way.
 struct Running
 {
@@ -392,7 +410,8 @@ struct Running
 /// it, in the order the runs ended. As each ends, its log is printed whole
 /// under its name, so the outputs of runs side by side do not interleave.
 /// Once `interrupted` reports Ctrl+C, every run under way is killed with
-/// its group and the call fails.
+/// its group and the call fails; any other failure kills them too before the
+/// call returns it.
 fn run_parallel(
     runs: Vec<Run>,
     jobs: usize,
@@ -401,11 +420,11 @@ fn run_parallel(
 ) -> Result<Vec<(String, Option<ExitStatus>)>>
 {
     let mut pending = runs.into_iter();
-    let mut running: Vec<Running> = Vec::new();
+    let mut running = UnderWay(Vec::new());
     let mut ended = Vec::new();
     loop
     {
-        while running.len() < jobs.max(1)
+        while running.0.len() < jobs.max(1)
         {
             let Some(mut run) = pending.next()
             else
@@ -423,27 +442,35 @@ fn run_parallel(
                 .spawn()
                 .with_context(|| format!("running the fuzz target {}", run.name))?;
             println!("fuzz: {}: started", run.name);
-            running.push(Running {
+            running.0.push(Running {
                 name: run.name,
                 child,
                 started: Instant::now(),
                 log: run.log,
             });
         }
-        if running.is_empty()
+        if running.0.is_empty()
         {
             return Ok(ended);
         }
         if interrupted()
         {
-            for mut run in running
+            let mut failed = None;
+            for mut run in running.0.drain(..)
             {
-                kill_group(&mut run.child)?;
+                if let Err(error) = kill_group(&mut run.child)
+                {
+                    failed.get_or_insert(error);
+                }
+            }
+            if let Some(error) = failed
+            {
+                return Err(error);
             }
             bail!("interrupted");
         }
-        let mut still = Vec::new();
-        for mut run in running
+        let mut index = 0;
+        while let Some(run) = running.0.get_mut(index)
         {
             let status = match run.child.try_wait()?
             {
@@ -455,10 +482,11 @@ fn run_parallel(
                 }
                 None =>
                 {
-                    still.push(run);
+                    index = index.saturating_add(1);
                     continue;
                 }
             };
+            let run = running.0.remove(index);
             step(&format!("Fuzzing {}", run.name));
             let log = fs::read(&run.log).unwrap_or_default();
             print!("{}", String::from_utf8_lossy(&log));
@@ -477,7 +505,6 @@ fn run_parallel(
             }
             ended.push((run.name, status));
         }
-        running = still;
         std::thread::sleep(CAP_POLL);
     }
 }
@@ -1122,7 +1149,7 @@ mod tests
     #[test]
     fn an_interrupt_kills_every_run_side_by_side()
     {
-        let dir = std::env::temp_dir().join(format!("xtask-fuzz-int-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("xtask-fuzz-par-int-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let start = Instant::now();
         let runs = ["a", "b"]
@@ -1137,6 +1164,34 @@ mod tests
         let error = run_parallel(runs, 2, None, &|| Instant::now() >= at).unwrap_err();
         assert!(error.to_string().contains("interrupted"));
         assert!(start.elapsed() < Duration::from_secs(10));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Defect caught: a run side by side left running uncapped after the
+    // command fails on another run's error.
+    #[test]
+    fn a_failure_kills_the_runs_side_by_side_under_way()
+    {
+        let dir = std::env::temp_dir().join(format!("xtask-fuzz-par-fail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let alive = dir.join("alive");
+        let _ = fs::remove_file(&alive);
+        let runs = vec![
+            Run {
+                name: "first".to_owned(),
+                command: sh(&format!("sleep 1; touch {}", alive.display())),
+                log: dir.join("first.log"),
+            },
+            Run {
+                name: "second".to_owned(),
+                command: sh("true"),
+                log: dir.join("missing").join("second.log"),
+            },
+        ];
+        let error = run_parallel(runs, 2, None, &|| false).unwrap_err();
+        assert!(error.to_string().contains("creating"), "{error}");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!alive.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

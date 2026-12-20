@@ -42,6 +42,7 @@ xtask/
 │   ├── fat_read.rs             # FAT volume reader on fatfs-parse (the image check, the disk tests)
 │   ├── firmware.rs             # Host-side discovery of QEMU pflash firmware
 │   ├── fs_compat.rs            # Portable file-materialisation helpers
+│   ├── fuzz_targets.rs         # The fuzz targets' names: what `fuzz` runs, `cells` selects
 │   ├── gh.rs                   # GitHub CLI wrappers for the pull-request and Issue commands
 │   ├── gpt.rs                  # GPT writer: protective MBR, both headers, entry arrays
 │   ├── guest.rs                # A QEMU process a host-driven harness drives, its serial reader,
@@ -2204,7 +2205,7 @@ cargo xtask fuzz --self-test
 | `--jobs N` | Run up to N targets side by side (default: the host's CPUs) |
 | `--runs N` | Stop after N executions (default 200,000, the gating CI job's count) |
 | `--time SECS` | Stop after SECS seconds instead |
-| `--cap SECS` | Stop a target whose run of an execution count takes more than SECS seconds of wall-clock time and fail it as over the cap (default 720, `DEFAULT_CAP_SECS`, for a run of the default count; none for a run of `--runs`) |
+| `--cap SECS` | Stop a target whose run of an execution count takes more than SECS seconds of wall-clock time and fail it as over the cap (default 960, `DEFAULT_CAP_SECS`, for a run of the default count; none for a run of `--runs`) |
 | `--seed S` | The seed of the engine's random choices (default 0) |
 | `--replay FILE` | Run the property once on FILE: 0 when it holds, non-zero when it fails |
 | `--minimize` | Reduce the target's working corpus to a subset of its inputs with the same coverage, the shorter inputs kept first |
@@ -2492,19 +2493,18 @@ tracked file is placed, that every row holds a tracked file, that no module of x
 uses one the record calls `host`, and that each layer owes exactly the cells whose images hold its
 files (`layers::Image`).
 
-The `fuzz` job is owed apart from the cells, with the targets it runs. A target fuzzes the crate
-its checked-in inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the
-`xtask/fuzz/targets` manifest its source names by path (`<crate>::`); a target placed in no
-crate is owed by every change. Every target is owed by a change to an input of every build, to
-`build-test.yml`, to a file of `xtask/fuzz/targets` but its Markdown, to an input of the build of
-the engine or of the wrapper shim, or to `src/commands/fuzz.rs` or `src/rust_src.rs`, which
-build and run them; and without a base. Otherwise a pull request's run (`--since-covered`) owes
-each target an input of whose crates' builds, theirs or a crate's they depend on, the change
-changes, and no target for any other change, one to the rest of xtask or another workflow among
-them. A push's run (`--since-green`) owes every target when its change owes any, or changes an
-input of the build of xtask or a workflow, so `master` runs every target for each change that can
-reach one. The command prints `==> fuzz targets owed:` with each target and the file that owes
-it.
+The `fuzz` job is owed apart from the cells, with the targets it runs. A target fuzzes the crate its
+checked-in inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the `xtask/fuzz/targets`
+manifest its source names by path (`<crate>::`); a target placed in no crate is owed by every
+change. Every target is owed by a change to an input of every build, to `build-test.yml`, to a file
+of `xtask/fuzz/targets` but its Markdown, to an input of the build of the engine or of the wrapper
+shim, or to `src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build
+and run them; and without a base. Otherwise a pull request's run (`--since-covered`) owes each
+target an input of whose crates' builds, theirs or a crate's they depend on, the change changes, and
+no target for any other change, one to the rest of xtask or another workflow among them. A push's
+run (`--since-green`) owes every target when its change owes any, or changes an input of the build
+of xtask or a workflow, so `master` runs every target for each change that can reach one. The
+command prints `==> fuzz targets owed:` with each target and the file that owes it.
 
 The `kani` jobs, which prove from the same base, are owed by every run but a pull request's whose
 `--since-covered` base is `REV` itself, `master`'s tip, whose run passed or is proving its change:

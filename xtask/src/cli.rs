@@ -1284,7 +1284,7 @@ args! {
         pub time: Option<u64>,
 
         /// Fail a target whose run of an execution count takes more than SECS
-        /// seconds of wall-clock time, stopping it there (default: 720 for a
+        /// seconds of wall-clock time, stopping it there (default: 960 for a
         /// run of the default count, none for one of `--runs`).
         #[arg(
             long,

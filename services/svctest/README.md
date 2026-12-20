@@ -895,19 +895,27 @@ it under before the fill. In every case memhog's next instance answers `PROBE` w
 0 pages ([oomd](../oomd/README.md)).
 
 The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
-phases) reads sessiond's log through `caps[6]`, waiting up to 30 s for the boot session of the
-services layer's `dependent` profile, and fails unless sessiond logged the three refusals of profile
-validation, `bound-boot` (a boot profile image policy binds to an interface),
+phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start as soon as sessiond
+has logged its last line, `serving sessions of`, and fails unless sessiond logged the three refusals
+of profile validation, `bound-boot` (a boot profile image policy binds to an interface),
 `restart-unbounded` (a restart limit with no backoff) and `memory-unbounded` (a `services_share`
 with no finite `memory_max`, which would leave the view service bounded by nothing below the
-session's own node), and started the boot session of `required`
-before that of `dependent`, which requires it though its file is read after. It also fails unless
-the owner registry at `/data/machine/state/sessiond/owners` is the one the image calls for, and
-sessiond logged it so: in an image whose build wrote the test statement, the build's registry
-(`svctest_fixtures::statements::REGISTRY_RECORDS`, one record and one damaged record), logged
-`owner registry read, records=1 damaged=1`; in any other, none, logged absent. In both, sessiond
-must have logged the owner of `operator` that svctest derives from the pin of the root that verified
-`operator`'s profile and the profile's name ([sessiond](../sessiond/README.md)).
+session's own node), and the refusals of the `server` and `bound-boot` image grants files. It also
+fails unless the owner registry at `/data/machine/state/sessiond/owners` is the one the image calls
+for, and sessiond logged it so: in an image whose build wrote the test statement, the build's
+registry (`svctest_fixtures::statements::REGISTRY_RECORDS`, two records and one damaged record),
+logged `owner registry read, records=2 damaged=1`; in any other, none, logged absent. In both,
+sessiond must have logged the owner of `operator` that svctest derives from the pin of the root that
+verified `operator`'s profile and the profile's name ([sessiond](../sessiond/README.md)). It then
+reads the log again, waiting up to 30 s from its start for the boot session of the services layer's
+`dependent` profile and `required`'s image grants taken, and fails unless sessiond started the boot
+session of `required` before that of `dependent`, which requires it though its file is read after.
+logd retains a sender's newest entries only, `logd_slot_table::PER_SLOT_HISTORY_MIN` (32) at the
+floor of its per-slot bound, the bound of the 512 MiB CI cells
+([logd](../logd/README.md)), so the first read comes before the boot sessions' lines, one each,
+follow sessiond's start. A start of that many lines or more fails the phase with its count and the
+bound, on every boot, and so does a line missing from sessiond's entries once they reach that count:
+neither fails as a missing line.
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and no

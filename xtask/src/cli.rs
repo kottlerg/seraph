@@ -1272,7 +1272,7 @@ args! {
         #[arg(long, conflicts_with_all = ["runs", "time", "replay", "minimize"])]
         pub self_test: bool,
 
-        /// Stop after N executions (default: the count of the gating CI job,
+        /// Stop after N executions (default: the count of the kani-fuzz.yml run,
         /// 200000). A run from a fixed seed and corpus over a fixed count is
         /// reproducible.
         #[arg(long, value_name = "N", conflicts_with_all = ["time", "replay", "minimize"])]
@@ -1338,7 +1338,7 @@ args! {
         /// command's source, or `.github/workflows/kani.yml`); each crate whose
         /// share of the workspace `Cargo.lock` or `Cargo.toml` the change moves,
         /// or a source of whose closure reads the file; and, when it touches
-        /// `.github/workflows/build-test.yml`, the crate with the fewest
+        /// `.github/workflows/kani-fuzz.yml`, the crate with the fewest
         /// harnesses, whose jobs run whatever passes are stored.
         #[arg(long, value_name = "COMMIT", conflicts_with_all = ["component", "harness"])]
         pub since: Option<String>,

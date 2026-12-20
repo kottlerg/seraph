@@ -142,6 +142,46 @@ pub const OWNED_PROFILE: &str = "machine-owned";
 /// the build's root, which verifies the test statement.
 pub const OWNED_OWNER: [u8; 16] = *b"svctest-machine1";
 
+/// The test statement's machine server: started when the statement is
+/// applied, it declares the endpoint `echo` and admits [`CLIENT_PROFILE`],
+/// of another owner, by its own `clients`, which is the statement's
+/// admission of that client.
+pub const SERVER_PROFILE: &str = "machine-server";
+
+/// The owner the build's owner registry records for [`SERVER_PROFILE`].
+pub const SERVER_OWNER: [u8; 16] = *b"svctest-server01";
+
+/// The test statement's machine client of [`SERVER_PROFILE`]'s endpoint
+/// `echo`, of an owner other than the server's, bound to the services
+/// layer's interface.
+pub const CLIENT_PROFILE: &str = "machine-client";
+
+/// The owner the build's owner registry records for [`CLIENT_PROFILE`].
+pub const CLIENT_OWNER: [u8; 16] = *b"svctest-client01";
+
+/// The name under which [`CLIENT_PROFILE`]'s leader holds its SEND on
+/// [`SERVER_PROFILE`]'s endpoint.
+pub const SERVED_NAME: &str = "machine-server:echo";
+
+/// The body of [`SERVER_PROFILE`].
+pub const SERVER_TEXT: &str = "leader = app test.seraph.leader leader
+sets = /system/tests/apps/fixtures.set
+preset = server
+start = boot
+endpoints = echo:0+1
+clients = machine-client
+memory_max = 128M
+services_share = 8M
+";
+
+/// The body of [`CLIENT_PROFILE`].
+pub const CLIENT_TEXT: &str = "leader = app test.seraph.leader leader
+sets = /system/tests/apps/fixtures.set
+uses = machine-server:echo:0
+memory_max = 128M
+services_share = 8M
+";
+
 /// The test statement's machine profile that no record of the build's owner
 /// registry names, which also holds a damaged record: sessiond refuses it,
 /// since the damaged record may be its own.
@@ -184,7 +224,8 @@ machine-grant = test.seraph.machine leader pty
 
 /// The keys image policy's `machine-config.profile-fields` admits, in its
 /// order.
-pub const PROFILE_FIELDS: &str = "leader memory_max services_share sets";
+pub const PROFILE_FIELDS: &str =
+    "clients endpoints leader memory_max preset services_share sets start uses";
 
 /// The body of each of the test statement's machine profiles but
 /// [`CEILING_PROFILE`]'s.
@@ -242,9 +283,10 @@ pub const IMAGE_SPACES: &str = "space = machine-image operator
 
 /// The owner registry the build writes beside the test statement
 /// (`sessiond_owners::PATH`): a record of [`OWNED_OWNER`] for
-/// [`OWNED_PROFILE`], a record of [`SPACE_OWNER`] for [`SPACE`], then one
-/// damaged record.
-pub const REGISTRY_RECORDS: usize = 3;
+/// [`OWNED_PROFILE`], one of [`SERVER_OWNER`] for [`SERVER_PROFILE`], one
+/// of [`CLIENT_OWNER`] for [`CLIENT_PROFILE`], a record of [`SPACE_OWNER`]
+/// for [`SPACE`], then one damaged record.
+pub const REGISTRY_RECORDS: usize = 5;
 
 /// The test statement of [`OLDER_SEQUENCE`]: its files, signed as the test
 /// statement's are, under their install paths in [`CONFIG_DIR`], so svctest

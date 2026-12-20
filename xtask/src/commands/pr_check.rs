@@ -1819,7 +1819,8 @@ fn list(issues: &[u64]) -> String
 // ── Gate ──────────────────────────────────────────────────────────────────────
 
 /// Check the PR's merge state and its check rollup, as `gh pr view --json
-/// mergeStateStatus,statusCheckRollup` returns them.
+/// mergeStateStatus,statusCheckRollup` returns them; a check of
+/// `UNGATED_WORKFLOW_NAME` is not judged.
 pub fn check_merge_state(pr: &Value) -> Vec<Diag>
 {
     let mut out = Vec::new();
@@ -1844,6 +1845,8 @@ pub fn check_merge_state(pr: &Value) -> Vec<Diag>
         ));
     }
     for check in checks
+        .iter()
+        .filter(|check| check["workflowName"].as_str() != Some(UNGATED_WORKFLOW_NAME))
     {
         let name = check["name"]
             .as_str()
@@ -1904,6 +1907,17 @@ fn check_release_approval(pat: &Patterns, added: &str) -> Vec<Diag>
 /// The workflow whose runs on pushes to the base branch are that branch's
 /// own CI (docs/conventions.md § CI Gating).
 const BASE_WORKFLOW: &str = "build-test.yml";
+
+/// The name of `BASE_WORKFLOW`, as a run's `workflowName` gives it. The
+/// gate reads only runs of that name: `kani-fuzz.yml` runs on the same
+/// pushes to the base branch and gates nothing (docs/conventions.md § CI
+/// Gating), so its run, pending or failed, is not the base branch's CI.
+const BASE_WORKFLOW_NAME: &str = "build-test";
+
+/// The name of the workflow that proves and fuzzes on the base branch, as a
+/// check's `workflowName` gives it. A check of it is not one of the pull
+/// request's checks, whatever commit it ran on.
+const UNGATED_WORKFLOW_NAME: &str = "kani-fuzz";
 
 /// The job of `BASE_WORKFLOW` that finds a run's base and the cells it owes
 /// (`cargo xtask cells`).
@@ -2214,9 +2228,23 @@ impl BaseCi
     }
 }
 
+/// The runs of `runs` (`gh run list`'s, newest first) whose `workflowName`
+/// is `BASE_WORKFLOW_NAME`: a run of another workflow on the same commit,
+/// `kani-fuzz.yml`'s among them, is not the base branch's CI, and a run that
+/// names no workflow is not read as one.
+fn own_runs(runs: &Value) -> Vec<&Value>
+{
+    runs.as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|run| run["workflowName"].as_str() == Some(BASE_WORKFLOW_NAME))
+        .collect()
+}
+
 /// The CI state of a commit from the runs `gh run list --commit <commit>
-/// --json status,conclusion,updatedAt,attempt` returns for it, newest first:
-/// the newest decides, so a re-run that succeeded turns a red commit green.
+/// --json status,conclusion,updatedAt,attempt,workflowName` returns for it,
+/// newest first, of `BASE_WORKFLOW_NAME` alone ([`own_runs`]): the newest
+/// decides, so a re-run that succeeded turns a red commit green.
 ///
 /// A re-run in progress (`attempt` above 1) keeps the verdict of the attempt
 /// before it, `earlier` (that attempt as `gh api
@@ -2227,7 +2255,7 @@ impl BaseCi
 /// earlier attempt could not be read is unread.
 pub fn base_ci(runs: &Value, earlier: Option<&Value>) -> BaseCi
 {
-    let Some(run) = runs.as_array().and_then(|runs| runs.first())
+    let Some(run) = own_runs(runs).first().copied()
     else
     {
         return BaseCi::NoRun;
@@ -2560,8 +2588,8 @@ fn check_contained(batch: Option<&Batch>, head_selected: Option<&str>, base: &st
 /// the batch proves its merges together, and the merge that joins it too.
 /// After the tip's run failed or ended without a verdict, only a head run
 /// that selected its cells after that proved the tip's change with its own:
-/// its base then lies below the tip, so it owed the kani jobs too and proved
-/// the proofs the tip's run left unproven (`cargo xtask cells`).
+/// its base then lies below the tip, so it owed the cells the tip's run left
+/// unproven (`cargo xtask cells`).
 ///
 /// A head that contains the tip passes when the tip's run succeeded, or
 /// ended otherwise before the head's run selected its cells. One that does
@@ -2689,13 +2717,13 @@ fn read_base_ci(root: &Path, branch: &str, tip: &str) -> (BaseCi, Option<u64>)
             "--event",
             "push",
             "--json",
-            "status,conclusion,updatedAt,databaseId,attempt",
+            "status,conclusion,updatedAt,databaseId,attempt,workflowName",
         ],
     )
     {
         Ok(runs) =>
         {
-            let newest = runs.as_array().and_then(|runs| runs.first());
+            let newest = own_runs(&runs).first().copied();
             let id = newest
                 .and_then(|run| run.get("databaseId"))
                 .and_then(Value::as_u64);
@@ -4606,23 +4634,14 @@ mod tests
         assert_eq!(check(None, after), blocked);
     }
 
-    // Defect caught: the fix of a proof that failed on master's push run
-    // refused although its run proved the proof again, or admitted on a run
-    // that selected its cells before the failure and so proved no proof of
-    // the tip's change (a pull request's run proves Kani only from a base
-    // below a red or cancelled tip, docs/conventions.md § CI Gating); or a
-    // pull request's run owing the proofs while the tip's run passed.
+    // Defect caught: the fix of a red master tip refused although its run
+    // selected its cells after the tip's run ended, from a base below the
+    // tip, and so proved the cells the tip's run left unproven; or admitted on
+    // a run that selected before the failure (docs/conventions.md § CI
+    // Gating).
     #[test]
-    fn the_fix_of_a_red_proof_merges_on_a_run_that_proved_it()
+    fn the_fix_of_a_red_tip_merges_on_a_run_that_selected_after_it()
     {
-        let history = ["c2".to_owned(), "c1".to_owned()];
-        let runs = |tip: &str| {
-            json::parse(&format!(
-                r#"[{{"headSha":"c2","status":"completed","conclusion":"{tip}"}},
-                {{"headSha":"c1","status":"completed","conclusion":"success"}}]"#
-            ))
-            .unwrap()
-        };
         let check = |tip: &BaseCi, started: &str| {
             rules(&check_master(
                 &MasterCase::Contained,
@@ -4633,35 +4652,19 @@ mod tests
                 "0123456789",
             ))
         };
-        for (tip, conclusion) in failed_runs().iter().zip(["failure", "cancelled"])
+        for tip in failed_runs()
         {
-            // The fix's run, selected after the tip's run ended, finds the
-            // tip's parent as its base and so owes the proofs from it, the
-            // failed one among them; its green run is admitted.
-            let owed =
-                crate::commands::cells::pull_request_kani("HEAD^1", &history, &runs(conclusion));
-            assert!(
-                owed.is_some_and(|why| why.contains("c1 lies below")),
-                "{conclusion}"
-            );
             assert_eq!(
-                check(tip, "2026-11-24T12:50:00Z"),
+                check(&tip, "2026-11-24T12:50:00Z"),
                 [] as [&str; 0],
-                "{conclusion}"
+                "{tip:?}"
             );
-            // A run that selected before the failure is refused.
             assert_eq!(
-                check(tip, "2026-11-24T12:10:00Z"),
+                check(&tip, "2026-11-24T12:10:00Z"),
                 ["gate-base-green"],
-                "{conclusion}"
+                "{tip:?}"
             );
         }
-        // While the tip's run passed, a pull request's run owes no proof:
-        // master's push run of its merge proves it.
-        assert_eq!(
-            crate::commands::cells::pull_request_kani("HEAD^1", &history, &runs("success")),
-            None
-        );
     }
 
     // Defect caught: a merge refused while the tip's run is pending although
@@ -4852,8 +4855,8 @@ mod tests
         assert_eq!(
             base_ci(
                 &parse(
-                    r#"[{"status":"completed","conclusion":"success"},
-                    {"status":"completed","conclusion":"failure"}]"#
+                    r#"[{"workflowName":"build-test","status":"completed","conclusion":"success"},
+                    {"workflowName":"build-test","status":"completed","conclusion":"failure"}]"#
                 ),
                 None
             ),
@@ -4862,7 +4865,7 @@ mod tests
         assert_eq!(
             base_ci(
                 &parse(
-                    r#"[{"status":"completed","conclusion":"failure","updatedAt":"2026-11-24T12:40:05Z"}]"#
+                    r#"[{"workflowName":"build-test","status":"completed","conclusion":"failure","updatedAt":"2026-11-24T12:40:05Z"}]"#
                 ),
                 None
             ),
@@ -4873,19 +4876,114 @@ mod tests
         );
         assert_eq!(
             base_ci(
-                &parse(r#"[{"status":"in_progress","conclusion":""}]"#),
+                &parse(r#"[{"workflowName":"build-test","status":"in_progress","conclusion":""}]"#),
                 None
             ),
             BaseCi::Pending
         );
         assert!(matches!(
             base_ci(
-                &parse(r#"[{"status":"completed","conclusion":"cancelled"}]"#),
+                &parse(
+                    r#"[{"workflowName":"build-test","status":"completed","conclusion":"cancelled"}]"#
+                ),
                 None
             ),
             BaseCi::Unproven { .. }
         ));
         assert_eq!(base_ci(&parse("[]"), None), BaseCi::NoRun);
+    }
+
+    // Defect caught: the gate reading kani-fuzz.yml's run of master's tip,
+    // which runs on the same push and gates nothing, as master's CI, so a
+    // proof or a fuzz target pending or failed there holds every merge; or a
+    // pull request's rollup judging a check of that workflow.
+    #[test]
+    fn the_gate_reads_the_build_test_run_alone()
+    {
+        let parse = |text: &str| -> Value { json::parse(text).unwrap() };
+        for (status, conclusion) in [
+            ("in_progress", ""),
+            ("queued", ""),
+            ("completed", "failure"),
+            ("completed", "cancelled"),
+        ]
+        {
+            let runs = parse(&format!(
+                r#"[{{"workflowName":"kani-fuzz","status":"{status}","conclusion":"{conclusion}",
+                "updatedAt":"2026-11-24T12:45:00Z","databaseId":9}},
+                {{"workflowName":"build-test","status":"completed","conclusion":"success",
+                "updatedAt":"2026-11-24T12:40:00Z","databaseId":8}}]"#
+            ));
+            assert_eq!(base_ci(&runs, None), BaseCi::Green, "{status} {conclusion}");
+            assert_eq!(
+                own_runs(&runs)
+                    .first()
+                    .and_then(|run| run["databaseId"].as_u64()),
+                Some(8)
+            );
+            let batch = walk_batch(&[("c2".to_owned(), "s".to_owned())], |_| {
+                (base_ci(&runs, None), Some(8))
+            });
+            for case in [
+                MasterCase::Contained,
+                MasterCase::Disjoint {
+                    behind: 1,
+                    files: 1,
+                },
+            ]
+            {
+                assert_eq!(
+                    check_master(
+                        &case,
+                        "MERGEABLE",
+                        Some(&batch),
+                        Some("2026-11-24T12:00:00Z"),
+                        "origin/master",
+                        "0123456789",
+                    ),
+                    [] as [Diag; 0],
+                    "{status} {conclusion} {case:?}"
+                );
+            }
+            // The tip's kani-fuzz run alone reads as no run of its CI.
+            let alone = parse(&format!(
+                r#"[{{"workflowName":"kani-fuzz","status":"{status}","conclusion":"{conclusion}"}}]"#
+            ));
+            assert_eq!(
+                base_ci(&alone, None),
+                BaseCi::NoRun,
+                "{status} {conclusion}"
+            );
+        }
+        // A run that names no workflow is not read as master's CI.
+        assert_eq!(
+            base_ci(
+                &parse(r#"[{"status":"completed","conclusion":"success"}]"#),
+                None
+            ),
+            BaseCi::NoRun
+        );
+        // The PR's rollup leaves out a check of kani-fuzz.yml, failed or
+        // pending.
+        let rollup = parse(
+            r#"{"mergeStateStatus":"CLEAN","statusCheckRollup":[
+                {"name":"summary","workflowName":"build-test","status":"COMPLETED","conclusion":"SUCCESS"},
+                {"name":"kani-result","workflowName":"kani-fuzz","status":"COMPLETED","conclusion":"FAILURE"},
+                {"name":"fuzz","workflowName":"kani-fuzz","status":"IN_PROGRESS","conclusion":""}]}"#,
+        );
+        assert_eq!(check_merge_state(&rollup), [] as [Diag; 0]);
+        // gh is asked for the field the filter reads, of build-test.yml's runs.
+        assert_eq!(BASE_WORKFLOW, "build-test.yml");
+        let workflow = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/build-test.yml"),
+        )
+        .unwrap();
+        assert!(workflow.contains(&format!("\nname: {BASE_WORKFLOW_NAME}\n")));
+        let ungated = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/kani-fuzz.yml"),
+        )
+        .unwrap();
+        assert!(ungated.contains(&format!("\nname: {UNGATED_WORKFLOW_NAME}\n")));
     }
 
     // Defect caught: a re-run of a red or cancelled tip read as pending, so
@@ -4895,7 +4993,9 @@ mod tests
     fn a_re_run_keeps_its_earlier_attempt_s_verdict_until_it_concludes()
     {
         let parse = |text: &str| -> Value { json::parse(text).unwrap() };
-        let rerun = parse(r#"[{"status":"in_progress","conclusion":"","attempt":2}]"#);
+        let rerun = parse(
+            r#"[{"workflowName":"build-test","status":"in_progress","conclusion":"","attempt":2}]"#,
+        );
         let red = parse(
             r#"{"status":"completed","conclusion":"failure","updated_at":"2026-11-24T12:40:05Z"}"#,
         );

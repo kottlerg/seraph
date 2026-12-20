@@ -8,7 +8,8 @@
 //! `CREATE_FROM_APP` block of the app and entry, with the app's directory
 //! and, for an interpreted entry, its interpreter's
 //! (services/viewd/docs/ipc-interface.md). The leader's resolver resolves in
-//! the session view and is answered the store directories; a job badge
+//! the session view, a server session's as it is bounded once adopted, and
+//! is answered the store directories; a job badge
 //! resolves in the view it names and is answered the view service's own
 //! read-only trees of the apps, so no launcher is handed a store directory.
 
@@ -47,9 +48,15 @@ const fn walk_error(unreached: Unreached) -> u64
 /// Who asks a resolve, which decides what it answers from and with.
 pub(crate) enum Asker
 {
-    /// The leader's resolver: the session view, answered with store
-    /// directories.
-    Leader,
+    /// The leader's resolver: the session view, whether it holds
+    /// `/commands` and the apps its `/apps` lists (`None` for every app),
+    /// answered with store directories. Every session view holds them all
+    /// but a server session's once adopted (`Asker::leader`).
+    Leader
+    {
+        commands: bool,
+        apps: Option<Vec<usize>>,
+    },
     /// A job badge: the view it names, whether it holds `/commands` and the
     /// apps its `/apps` lists (`None` for every app), answered with the
     /// view service's trees of the apps.
@@ -62,13 +69,38 @@ pub(crate) enum Asker
 
 impl Asker
 {
+    /// The leader's resolver in `viewd`'s session: bounded, in a server
+    /// session once `ADOPT_LEADER` composed its view, by what that view holds
+    /// (`/commands` as its holdings do, the apps `Launches::server_apps`
+    /// lists); unbounded in any other session, and before `ADOPT_LEADER`,
+    /// when only sessiond resolves on it, for the leader it starts.
+    pub(crate) fn leader(viewd: &Viewd) -> Self
+    {
+        if viewd.is_server() && viewd.launches().leader().is_some()
+        {
+            Self::Leader {
+                commands: viewd
+                    .session_holdings()
+                    .access(viewd_compose::launch::Entry::Commands)
+                    .is_some(),
+                apps: viewd.launches().server_apps().map(<[usize]>::to_vec),
+            }
+        }
+        else
+        {
+            Self::Leader {
+                commands: Resolvable::SESSION.commands,
+                apps: None,
+            }
+        }
+    }
+
     /// What the resolve answers from.
     fn resolvable(&self) -> Resolvable<'_>
     {
         match self
         {
-            Self::Leader => Resolvable::SESSION,
-            Self::Job { commands, apps } => Resolvable {
+            Self::Leader { commands, apps } | Self::Job { commands, apps } => Resolvable {
                 commands: *commands,
                 apps: apps.as_deref(),
             },

@@ -27,7 +27,9 @@
 use core::ops::Range;
 
 use crate::ErrorKind;
-use crate::profile::{self, Fields, KEYS, Leader, OnExit, Persist, Preset, Start, Trust};
+use crate::profile::{
+    self, EndpointRestart, Fields, KEYS, Leader, OnExit, Persist, Preset, Start, Trust,
+};
 use crate::value::tokens;
 
 /// The bytes of the buffer's header and of each record: one page each.
@@ -73,22 +75,25 @@ pub const NAME_MAX: usize = objsig::app::ident::ENTRY_NAME_MAX;
 /// does not exceed.
 pub const LEADER_FIELD: usize = ipc::procmgr_labels::CREATE_NAME_MAX;
 
-/// The field of `log_scope`, in bytes: its longest value, `sessions` and
-/// `profile::LOG_SCOPE_PROFILES_MAX` names of [`NAME_MAX`] bytes, joined by
-/// one space.
-pub const LOG_SCOPE_FIELD: usize =
-    "sessions".len() + profile::LOG_SCOPE_PROFILES_MAX * (1 + NAME_MAX);
+/// The field of `log_scope`, in bytes: what the record holds past the
+/// other fields. It holds `sessions` and two names of [`NAME_MAX`] bytes,
+/// joined by one space; a longer value does not fit, and the profile is
+/// refused ([`Unfit::List`]), as a longer list of another key is.
+pub const LOG_SCOPE_FIELD: usize = RECORD_SIZE - 3952;
+const _: () = assert!(LOG_SCOPE_FIELD >= "sessions".len() + 2 * (1 + NAME_MAX));
 
 /// The fields of the lists, in bytes: `requires`, `sets`, `endpoints`,
-/// `uses` and `log_scope`, each the value's words joined by one space.
-pub const LIST_FIELDS: [usize; 5] = [576, 288, 768, 1280, LOG_SCOPE_FIELD];
+/// `uses`, `clients` and `log_scope`, each the list's words joined by one
+/// space.
+pub const LIST_FIELDS: [usize; 6] = [576, 288, 768, 1280, 576, LOG_SCOPE_FIELD];
 
 /// The keys of the lists, in the order of [`LIST_FIELDS`].
-const LIST_KEYS: [usize; 5] = [
+const LIST_KEYS: [usize; 6] = [
     profile::key::REQUIRES,
     profile::key::SETS,
     profile::key::ENDPOINTS,
     profile::key::USES,
+    profile::key::CLIENTS,
     profile::key::LOG_SCOPE,
 ];
 
@@ -125,28 +130,35 @@ pub(crate) mod at
     pub const SERVICES_SHARE: Range<usize> = 104..112;
     pub const RESTART_BACKOFF: Range<usize> = 112..120;
     pub const HANGUP_GRACE: Range<usize> = 120..128;
+    pub const ENDPOINT_RESTART: usize = 128;
     pub const ENTRY_LEN: Range<usize> = 129..130;
     pub const LEADER_LEN: Range<usize> = 130..132;
     pub const LEADER: Range<usize> = 132..388;
     pub const ENTRY: Range<usize> = 388..452;
     /// The lengths of the lists, one `u16` each, in the order of
-    /// `LIST_FIELDS`: the first four's after the leader's entry, and
-    /// `log_scope`'s before its field, which ends the record.
-    pub const LIST_LENS: [Range<usize>; 5] = [452..454, 454..456, 456..458, 458..460, 3566..3568];
+    /// `LIST_FIELDS`: the first four's after the leader's entry, and each
+    /// later one's before its field.
+    pub const LIST_LENS: [Range<usize>; 6] = [
+        452..454,
+        454..456,
+        456..458,
+        458..460,
+        3372..3374,
+        3950..3952,
+    ];
     /// The fields of the lists, in the order of `LIST_FIELDS`.
-    pub const LISTS: [Range<usize>; 5] = [
+    pub const LISTS: [Range<usize>; 6] = [
         460..1036,
         1036..1324,
         1324..2092,
         2092..3372,
-        3568..super::RECORD_SIZE,
+        3374..3950,
+        3952..super::RECORD_SIZE,
     ];
-    const _: () = assert!(super::RECORD_SIZE - 3568 == super::LOG_SCOPE_FIELD);
     /// The byte held at zero after the name's length.
     pub const HEAD_ZERO: Range<usize> = 11..12;
-    /// The bytes held at zero past the head: after the restart limit, before
-    /// the leader's entry length, and after the last list.
-    pub const RESERVED: [Range<usize>; 3] = [92..96, 128..129, 3372..3566];
+    /// The bytes held at zero past the head: after the restart limit.
+    pub const RESERVED: Range<usize> = 92..96;
 }
 
 /// Why the encoder cannot write a profile as a record.
@@ -489,6 +501,7 @@ fn list_of<'a>(fields: &Fields<'a>, key: usize) -> &'a str
         profile::key::SETS => fields.sets,
         profile::key::ENDPOINTS => fields.endpoints,
         profile::key::USES => fields.uses,
+        profile::key::CLIENTS => fields.clients,
         profile::key::LOG_SCOPE => fields.log_scope,
         _ => "",
     }
@@ -522,6 +535,11 @@ fn encode_scalars(fields: &Fields<'_>, set: &impl Fn(usize) -> bool, out: &mut [
             key::ON_EXIT,
             at::ON_EXIT,
             u8::from(fields.on_exit == OnExit::Shutdown).saturating_add(1),
+        ),
+        (
+            key::ENDPOINT_RESTART,
+            at::ENDPOINT_RESTART,
+            u8::from(fields.endpoint_restart == EndpointRestart::Revoke).saturating_add(1),
         ),
         (
             key::PRIVATE_IMAGE,
@@ -686,9 +704,7 @@ pub(crate) fn decode_fields(record: &[u8; RECORD_SIZE]) -> Result<(&str, Fields<
 pub(crate) fn decode_head(record: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
 {
     let (keys, name) = decode_head_fields(record.get(..at::NAME.end).unwrap_or_default())?;
-    if at::RESERVED
-        .iter()
-        .any(|range| !zero(record, range.clone()))
+    if !zero(record, at::RESERVED)
     {
         return Err(Fault::Reserved);
     }
@@ -791,6 +807,17 @@ pub(crate) fn decode_scalars(
     if byte(record, keys, key::ON_EXIT, at::ON_EXIT, 1, 2)? == 2
     {
         fields.on_exit = OnExit::Shutdown;
+    }
+    if byte(
+        record,
+        keys,
+        key::ENDPOINT_RESTART,
+        at::ENDPOINT_RESTART,
+        1,
+        2,
+    )? == 2
+    {
+        fields.endpoint_restart = EndpointRestart::Revoke;
     }
     fields.private_image = byte(record, keys, key::PRIVATE_IMAGE, at::PRIVATE_IMAGE, 0, 1)? == 1;
     let debug = byte(record, keys, key::DEBUG_OPT_OUT, at::DEBUG_OPT_OUT, 0, 1)?;
@@ -1010,6 +1037,7 @@ pub(crate) fn take_list<'a>(
         | ErrorKind::MissingLeader
         | ErrorKind::OwnerField
         | ErrorKind::SelfRequires
+        | ErrorKind::SelfClients
         | ErrorKind::ShareNotBelowMax
         | ErrorKind::RestartUnbounded
         | ErrorKind::ServerNotAtBoot
@@ -1017,6 +1045,8 @@ pub(crate) fn take_list<'a>(
         | ErrorKind::SelfUses
         | ErrorKind::SelfClient
         | ErrorKind::EndpointsNotServer
+        | ErrorKind::ShapeWithoutEndpoints
+        | ErrorKind::ClientsWithoutEndpoints
         | ErrorKind::LeaderGrantsPastMax
         | ErrorKind::WithoutAdmit
         | ErrorKind::TooMany => Fault::Profile(kind),
@@ -1164,17 +1194,17 @@ mod proofs
         property::records::head_fields_holds(&head);
     }
 
-    /// Every record's scalars, bytes 80 to 127, any, under any mask, are
+    /// Every record's scalars, bytes 80 to 128, any, under any mask, are
     /// read as the layout reads them. No loop but the fixed copies of the
     /// words, of at most 8 bytes, and the comparison of the two readings,
-    /// whose `lines` array is 152 bytes.
+    /// whose `lines` array is 168 bytes.
     #[kani::proof]
-    #[kani::unwind(153)]
+    #[kani::unwind(169)]
     fn every_record_scalar_is_judged()
     {
         let mut bytes = [0u8; RECORD_SIZE];
-        let scalars: [u8; 48] = kani::any();
-        bytes[80..128].copy_from_slice(&scalars);
+        let scalars: [u8; 49] = kani::any();
+        bytes[80..129].copy_from_slice(&scalars);
         property::records::scalars_holds(&bytes, kani::any());
     }
 
@@ -1283,7 +1313,7 @@ mod proofs
     /// `crate::value` and the line's step in `crate::profile`; this proves
     /// the mapping of the step's outcome to the record's. Each text is
     /// constant, so the solver reads it as a constant; the bound covers the
-    /// walk of `KEYS`'s 20 keys.
+    /// walk of `KEYS`'s 22 keys.
     fn list_holds_on(slot: usize, taken: &str)
     {
         property::records::list_value_holds(slot, "p", taken);
@@ -1292,7 +1322,7 @@ mod proofs
 
     /// [`list_holds_on`] on `requires`.
     #[kani::proof]
-    #[kani::unwind(21)]
+    #[kani::unwind(23)]
     fn every_record_requires_is_judged()
     {
         list_holds_on(0, "a b");
@@ -1300,7 +1330,7 @@ mod proofs
 
     /// [`list_holds_on`] on `sets`.
     #[kani::proof]
-    #[kani::unwind(21)]
+    #[kani::unwind(23)]
     fn every_record_sets_is_judged()
     {
         list_holds_on(1, "/a.set");
@@ -1308,7 +1338,7 @@ mod proofs
 
     /// [`list_holds_on`] on `endpoints`.
     #[kani::proof]
-    #[kani::unwind(21)]
+    #[kani::unwind(23)]
     fn every_record_endpoints_is_judged()
     {
         list_holds_on(2, "e:0+1 l");
@@ -1316,10 +1346,26 @@ mod proofs
 
     /// [`list_holds_on`] on `uses`.
     #[kani::proof]
-    #[kani::unwind(21)]
+    #[kani::unwind(23)]
     fn every_record_uses_is_judged()
     {
         list_holds_on(3, "d:s:2");
+    }
+
+    /// [`list_holds_on`] on `clients`.
+    #[kani::proof]
+    #[kani::unwind(23)]
+    fn every_record_clients_is_judged()
+    {
+        list_holds_on(4, "a b");
+    }
+
+    /// [`list_holds_on`] on `log_scope`.
+    #[kani::proof]
+    #[kani::unwind(23)]
+    fn every_record_log_scope_is_judged()
+    {
+        list_holds_on(5, "sessions a b");
     }
 
     /// The walk of a run held at zero: [`zero`] over any range of any 6
@@ -1436,15 +1482,143 @@ mod tests
         );
     }
 
+    // Defect caught: `endpoint_restart` or `clients` dropped by the record, or
+    // read from another field, so a machine profile's restart shape or client
+    // list differs from its text.
+    #[test]
+    fn a_record_carries_endpoint_restart_and_clients()
+    {
+        let text = format!("{SERVER}endpoint_restart = revoke\nclients = a b\n");
+        let record = record("srv", &text);
+        assert_eq!(record[at::ENDPOINT_RESTART], 2);
+        let clients = at::LISTS[4].clone();
+        assert_eq!(&record[clients.start..clients.start + 3], b"a b");
+        assert_eq!(usize::from(word16(&record, at::LIST_LENS[4].clone())), 3);
+        let decoded = decode(&record).expect("its own record");
+        let expected = profile::decode(b"srv", text.as_bytes()).expect("the text");
+        assert_eq!(decoded.profile.endpoint_restart, EndpointRestart::Revoke);
+        assert!(decoded.profile.clients().eq(["a", "b"]));
+        assert!(tokens(decoded.profile.sets).eq(tokens(expected.sets)));
+        let both = (1 << profile::key::ENDPOINT_RESTART) | (1 << profile::key::CLIENTS);
+        assert_eq!(decoded.keys & both, both);
+        let keep = format!("{SERVER}endpoint_restart = keep\n");
+        let kept = record_of(&keep);
+        assert_eq!(kept[at::ENDPOINT_RESTART], 1);
+        assert_eq!(
+            decode(&kept).expect("keep").profile.endpoint_restart,
+            EndpointRestart::Keep
+        );
+        assert_eq!(record_of(SERVER)[at::ENDPOINT_RESTART], 0);
+    }
+
+    /// The record of the profile `text` named `srv`.
+    fn record_of(text: &str) -> [u8; RECORD_SIZE]
+    {
+        record("srv", text)
+    }
+
+    // Defect caught: a byte of `endpoint_restart` outside 1 and 2 taken, or a
+    // byte set for a key the profile does not set, so a record carries a shape
+    // its text never stated.
+    #[test]
+    fn a_bad_endpoint_restart_byte_is_refused()
+    {
+        let text = format!("{SERVER}endpoint_restart = revoke\n");
+        let good = record_of(&text);
+        for byte in [0u8, 3, 255]
+        {
+            let mut bad = good;
+            bad[at::ENDPOINT_RESTART] = byte;
+            assert_eq!(
+                decode(&bad).map(|_| ()),
+                Err(Fault::Field("endpoint_restart")),
+                "byte {byte}"
+            );
+        }
+        let mut unset = record_of(SERVER);
+        unset[at::ENDPOINT_RESTART] = 1;
+        assert_eq!(
+            decode(&unset).map(|_| ()),
+            Err(Fault::Field("endpoint_restart"))
+        );
+    }
+
+    // Defect caught: a record written before `endpoint_restart` and
+    // `clients` were keys, whose byte 128 and `clients` field were reserved
+    // zero bytes, read other than as one stating neither key, so the keys
+    // would need a version of their own.
+    #[test]
+    fn a_record_without_the_new_keys_decodes_as_before()
+    {
+        let record = record_of(SERVER);
+        let clients = at::LISTS[4].clone();
+        assert_eq!(record[at::ENDPOINT_RESTART], 0);
+        assert!(record[clients].iter().all(|&byte| byte == 0));
+        let decoded = decode(&record).expect("a record stating neither key");
+        assert_eq!(decoded.profile.endpoint_restart, EndpointRestart::Keep);
+        assert_eq!(decoded.profile.clients().count(), 0);
+    }
+
+    // Defect caught: a `clients` list past its field written truncated, so a
+    // server admits a client list its text did not state.
+    #[test]
+    fn clients_past_their_field_are_unfit()
+    {
+        let names: Vec<String> = (0..60).map(|i| format!("client-{i:02}-name")).collect();
+        let long = names.join(" ");
+        assert!(long.len() > LIST_FIELDS[4]);
+        let text = format!("{SERVER}clients = {long}\n");
+        let mut out = [0u8; RECORD_SIZE];
+        assert_eq!(
+            encode("srv", &fields("srv", &text), &mut out),
+            Err(Unfit::List("clients"))
+        );
+    }
+
+    // A `log_scope` past its field is refused whole, as a longer list of
+    // another key is, and two names of the longest form fit.
+    #[test]
+    fn log_scope_past_its_field_is_unfit()
+    {
+        let name = |c: char| c.to_string().repeat(NAME_MAX);
+        let fits = format!("sessions {} {}", name('a'), name('b'));
+        let mut out = [0u8; RECORD_SIZE];
+        assert_eq!(
+            encode(
+                "srv",
+                &fields(
+                    "srv",
+                    &format!("leader = app test.seraph.a main\nlog_scope = {fits}\n")
+                ),
+                &mut out
+            ),
+            Ok(())
+        );
+        let long = format!("{fits} {}", name('c'));
+        assert!(long.len() > LIST_FIELDS[5]);
+        let mut out = [0u8; RECORD_SIZE];
+        assert_eq!(
+            encode(
+                "srv",
+                &fields(
+                    "srv",
+                    &format!("leader = app test.seraph.a main\nlog_scope = {long}\n")
+                ),
+                &mut out
+            ),
+            Err(Unfit::List("log_scope"))
+        );
+    }
+
     #[test]
     fn a_log_scope_is_written_and_read_back_with_one_space_between_its_names()
     {
         let bytes = record("srv", SERVER);
-        let field = at::LISTS[4].clone();
+        let field = at::LISTS[5].clone();
         let text = b"sessions base console";
         assert_eq!(&bytes[field.start..field.start + text.len()], text);
         assert_eq!(
-            usize::from(word16(&bytes, at::LIST_LENS[4].clone())),
+            usize::from(word16(&bytes, at::LIST_LENS[5].clone())),
             text.len()
         );
         assert_ne!(
@@ -1480,16 +1654,14 @@ mod tests
     fn a_byte_off_the_canonical_form_is_refused()
     {
         let good = record("srv", SERVER);
-        let cases: [(usize, u8, Fault); 13] = [
+        let cases: [(usize, u8, Fault); 11] = [
             (0, b'X', Fault::Magic),
             (at::VERSION.start, 1, Fault::Version),
             (at::KEYS.start + 3, 0x80, Fault::Keys),
             (at::NAME.start + 10, b'a', Fault::Name),
             (at::HEAD_ZERO.start, 1, Fault::Reserved),
-            (at::RESERVED[0].start, 1, Fault::Reserved),
-            (at::RESERVED[1].start, 1, Fault::Reserved),
-            (at::RESERVED[2].start, 1, Fault::Reserved),
-            (at::RESERVED[2].end - 1, 1, Fault::Reserved),
+            (at::RESERVED.start, 1, Fault::Reserved),
+            (at::RESERVED.end - 1, 1, Fault::Reserved),
             (RECORD_SIZE - 1, 1, Fault::Field("log_scope")),
             (at::PRESET, 3, Fault::Field("preset")),
             (at::LISTS[1].end - 1, b'x', Fault::Field("sets")),
@@ -1513,8 +1685,10 @@ mod tests
             (at::MEMORY_MAX.start + 2, "memory_max"),
             (at::LISTS[0].start, "requires"),
             (at::LIST_LENS[3].start, "uses"),
-            (at::LIST_LENS[4].start, "log_scope"),
-            (at::LISTS[4].start, "log_scope"),
+            (at::LIST_LENS[4].start, "clients"),
+            (at::LISTS[4].start, "clients"),
+            (at::LIST_LENS[5].start, "log_scope"),
+            (at::LISTS[5].start, "log_scope"),
             (RECORD_SIZE - 1, "log_scope"),
         ]
         {

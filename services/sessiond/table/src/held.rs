@@ -10,6 +10,13 @@
 //! its profile's order and 0 where none was made. The leader's granted table
 //! holds a copy of each held one after sessiond's named entries and the
 //! session's resolver, the served ones first.
+//!
+//! On an endpoint whose server profile revokes its originals at each restart
+//! (`endpoint_restart = revoke`), the used parent is the session's resolver
+//! of that endpoint instead, a SEND on sessiond's resolve endpoint, and the
+//! entry holds the parent of the SENDs each `RESOLVE_ENDPOINT` hands out
+//! beside it, made by the first resolve and again by the first resolve after
+//! each restart (services/sessiond/README.md § Server endpoints).
 
 /// The most endpoints one profile declares: `sessiond_config::endpoints::ENDPOINTS_MAX`.
 pub const SERVED_MAX: usize = 8;
@@ -35,8 +42,12 @@ pub struct Held
 {
     /// The receive-only parents, by declared endpoint; 0 for none.
     pub served: [u64; SERVED_MAX],
-    /// The `SEND|GRANT` parents, by `uses` entry; 0 for none.
+    /// The `SEND|GRANT` parents, by `uses` entry, or the resolvers of the
+    /// entries on revoke-shaped endpoints; 0 for none.
     pub used: [u64; USED_MAX],
+    /// The parents of the SENDs resolved on revoke-shaped endpoints, by
+    /// `uses` entry, which no granted entry copies; 0 for none.
+    pub resolved: [u64; USED_MAX],
 }
 
 impl Held
@@ -55,6 +66,15 @@ impl Held
             .enumerate()
             .map(|(index, &cap)| (Side::Used(index), cap));
         served.chain(used).filter(|&(_, cap)| cap != 0)
+    }
+
+    /// Every capability the entry holds, those [`Self::caps`] lists and the
+    /// resolved parents, each revoked at the session's end.
+    pub fn parents(&self) -> impl Iterator<Item = u64> + '_
+    {
+        self.caps()
+            .map(|(_, cap)| cap)
+            .chain(self.resolved.iter().copied().filter(|&cap| cap != 0))
     }
 }
 
@@ -83,5 +103,19 @@ mod tests
                 (Side::Used(3), 23)
             ]
         );
+    }
+
+    // Defect caught: a resolved parent given a granted entry, so a leader
+    // holds the parent of its own resolved SENDs, or left out of the
+    // parents revoked at the session's end, so a resolved SEND outlives its
+    // client session.
+    #[test]
+    fn resolved_parents_are_revoked_but_never_granted()
+    {
+        let mut held = Held::default();
+        held.used[2] = 22;
+        held.resolved[2] = 32;
+        assert_eq!(held.caps().collect::<Vec<_>>(), [(Side::Used(2), 22)]);
+        assert_eq!(held.parents().collect::<Vec<_>>(), [22, 32]);
     }
 }

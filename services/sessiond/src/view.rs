@@ -52,6 +52,7 @@ use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels as vl};
 use sessiond_config::launch::LeaderCreate;
+use sessiond_config::profile::Preset;
 use sessiond_table::{OwnerStorage, ViewCaps};
 use syscall_abi::SyscallError;
 
@@ -875,6 +876,12 @@ fn init_on(
     if ceiling.is_some()
     {
         flags |= vl::VIEW_MACHINE_GRANTS;
+    }
+    // A server session's view holds no more than its leader's entry is
+    // composed to, before the leader runs.
+    if record.preset == Preset::Server
+    {
+        flags |= vl::VIEW_SERVER;
     }
     let grants = (record.grants.is_some() || ceiling.is_some()).then_some(vl::Grants {
         profile: record.name.as_bytes(),

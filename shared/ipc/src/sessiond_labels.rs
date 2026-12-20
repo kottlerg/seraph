@@ -9,7 +9,7 @@
 //! and a stop-authority holder lists and stops the programs of those sessions
 //! (docs/session-supervision.md).
 //!
-//! sessiond serves five endpoints, each through the request gate
+//! sessiond serves six endpoints, each through the request gate
 //! ([`crate::gate`]) and a table of its own. Its service endpoint, the one its
 //! recipe provides, serves the interface labels, [`END_SESSIONS`] and
 //! [`RESUME_SESSIONS`] on client badges, and [`HOLD_ROOTS`] and
@@ -25,7 +25,13 @@
 //! client badge with no right, by [`BOOTSTRAP_TABLE`]: the view services'
 //! and the configuration reader's, whose one process holds a SEND on it whose
 //! badge's identity names its session, and asks it for its named rounds
-//! ([`crate::bootstrap::pack_named`]). Each gate refuses
+//! ([`crate::bootstrap::pack_named`]). Its resolve endpoint, which it creates,
+//! serves [`RESOLVE_ENDPOINT`] on a client badge, by [`RESOLVE_TABLE`]: the
+//! resolvers a client session's leader holds of the endpoints of server
+//! profiles that revoke their endpoints at each restart, each badge's identity
+//! naming the session by its bootstrap identity and its one right naming the
+//! profile's `uses` entry by its index; one thread of sessiond's alone
+//! receives on it. Each gate refuses
 //! every request its table has no row for, the other endpoint's labels among
 //! them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
 //! the reply codes below answer the refusals the handlers make on a request's
@@ -446,6 +452,27 @@ pub const SHUTTING_DOWN: u64 = 8;
 /// asks again after its retry wait, and the open is admitted once vfsd
 /// reports the partition mounted again.
 pub const OWNERS_ABSENT: u64 = 11;
+/// [`RESOLVE_ENDPOINT`]: the endpoint's server profile is closed, its
+/// restarts spent, or the endpoint was not made; no SEND on it is handed out
+/// again in this instance's life.
+pub const ENDPOINT_CLOSED: u64 = 13;
+
+/// Resolve a server session's endpoint again, on the resolver a client
+/// session's leader holds in its granted table under the endpoint's
+/// `<profile>:<endpoint>` name, when the server's profile revokes its
+/// endpoints at each restart (`endpoint_restart = revoke`). No word and no
+/// cap; the reply carries one cap, a `SEND|GRANT` on the endpoint the server's
+/// current session serves, badged with the client kind, the rights of the
+/// session's `uses` entry and an identity drawn for the session after the
+/// server's last restart, and revoked at the session's end and at the
+/// server's next restart. [`NO_SESSION`] when the session has ended,
+/// [`ENDPOINT_CLOSED`], and [`CREATE_FAILED`] when no SEND was made.
+pub const RESOLVE_ENDPOINT: u64 = 13;
+
+/// The rights a resolver's client badge on the resolve endpoint may carry:
+/// one for each `uses` entry a client session's profile may name, of which a
+/// resolver sets the one of its entry's index.
+pub const RESOLVER_RIGHTS: Rights = Rights::first::<8>();
 
 /// The operations of sessiond's service endpoint, one for each label it
 /// serves.
@@ -478,6 +505,14 @@ pub enum StopOp
     Stop,
     /// [`stop_labels::LIST_CANDIDATES`].
     List,
+}
+
+/// The operations of sessiond's resolve endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolveOp
+{
+    /// [`RESOLVE_ENDPOINT`].
+    Resolve,
 }
 
 /// The operations of sessiond's round endpoints.
@@ -614,6 +649,30 @@ pub const BOOTSTRAP_TABLE: Table<BootstrapOp, BadgeLayout> = Table::new(&BOOTSTR
 
 /// Every label the round endpoints serve.
 pub const BOOTSTRAP_LABELS: [u64; 1] = [crate::bootstrap::REQUEST];
+
+/// The resolve endpoint's gate row: a resolver's request, on the client badge
+/// sessiond minted for the session's `uses` entry, whose one right the
+/// handler reads as the entry's index; no word and no cap.
+const RESOLVE_ROWS: [Row<ResolveOp>; 1] = [Row {
+    op: ResolveOp::Resolve,
+    opcode: RESOLVE_ENDPOINT,
+    mask: WHOLE_LABEL,
+    kind: Kind::CLIENT,
+    rights: Need::Nothing,
+    words: Count::exactly(0),
+    caps: Count::exactly(0),
+}];
+
+/// The table sessiond's resolve endpoint checks every request against.
+pub const RESOLVE_TABLE: Table<ResolveOp, BadgeLayout> = Table::new(&RESOLVE_ROWS);
+
+/// Every label the resolve endpoint serves.
+pub const RESOLVE_LABELS: [u64; 1] = [RESOLVE_ENDPOINT];
+
+const _: () = core::assert!(
+    RESOLVE_TABLE.serves_labels(&RESOLVE_LABELS),
+    "RESOLVE_ENDPOINT has no row on sessiond's resolve endpoint, or a row no label"
+);
 
 const _: () = core::assert!(
     BOOTSTRAP_TABLE.serves_labels(&BOOTSTRAP_LABELS),

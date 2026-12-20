@@ -423,6 +423,12 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         kind: Kind::CLIENT,
         rights: Rights::first::<RIGHTS_BITS>(),
     }],
+    // sessiond's resolve endpoint: the client, whose one right names the client
+    // session's `uses` entry by its index.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: sessiond_labels::RESOLVER_RIGHTS,
+    }],
     // The stopsrc fixture's endpoint, a stop source: the client and the stop
     // kind.
     &[
@@ -443,6 +449,26 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         },
         KindRights {
             kind: log_labels::SESSION_MINTER,
+            rights: Rights::NONE,
+        },
+    ],
+    // A session's log endpoint (logd): the client, the session minter, the
+    // session service and the session reader, none with a right.
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: log_labels::SESSION_MINTER,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: log_labels::SESSION_SERVICE,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: log_labels::SESSION_READER,
             rights: Rights::NONE,
         },
     ],

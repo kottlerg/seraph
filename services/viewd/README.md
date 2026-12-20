@@ -100,7 +100,7 @@ viewd/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
-│       ├── launch/        # A launch view's holdings: a job's ceiling and a launch's grant
+│       ├── launch/        # Holdings: a job's ceiling, a launch's grant, a server's view
 │       ├── referral/      # The tickets of the launches referred to the leader, their ends
 │       ├── spaces/        # The roots SPACES hands over, each under its space's name
 │       └── tests.rs       # The composition rules and the storage mapping
@@ -178,33 +178,34 @@ refuses it, a shared command is listed only under qualified names, the bounds) a
 mapping of `/settings/<identifier>`, a container and a group under the root pin and the instance,
 and a launch's holdings (a job's ceiling, a launch's grant in its order of refusals, `/`, read-only
 asks, `/tmp`, the trees passed down a job, the own storage its entry declares, the working
-directory's refusals, the session's table of groups and its bound, and the entries a launch beyond
-the ceiling refers), the rules (the defaults, a grant as its identity's ceiling, the image and
+directory's refusals, the session's table of groups and its bound, the entries a launch beyond the
+ceiling refers, and a server's session view, which withholds a consent-only ask and holds a granted
+volume once placed), the rules (the defaults, a grant as its identity's ceiling, the image and
 machine grants each taken only at the digest sessiond accepted, a machine grant applied only within
 the ceiling's line of its app's root's scope and never to an owner root's app), and the referral
-tickets (the quota, the timeout seen without a thread, the
-ends, the release of a ticket and of its signal on every path). `tmpfs/` is host-tested: a
-tree's operations, its bounds, its refusals that change nothing, and a random walk of operations
-against a model, with Kani proofs of the page map and the node references. `apps/` is host-tested: a
-tree built from a seal's lines and its refusals, each block checked by its path to its line's root
-and a file of one block by its hash, a changed, short or long file and a damaged, missing or short
-tree file refused, and the decision that refuses every change, with a property over a request and a
-tree, its fuzz target's seeds replayed, and Kani proofs that a block is handed over only after its
-path checks to the root, that every change is refused, and that a node id reads back. The request
-decoders and the gate tables are `shared/ipc/src/viewd_labels.rs`'s and
-`shared/namespace-protocol/src/driver.rs`'s, with their properties, the fuzz targets' seeds, the
-replay tests and Kani proofs ([shared/ipc/README.md](../../shared/ipc/README.md),
+tickets (the quota, the timeout seen without a thread, the ends, the release of a ticket and of its
+signal on every path). `tmpfs/` is host-tested: a tree's operations, its bounds, its refusals that
+change nothing, and a random walk of operations against a model, with Kani proofs of the page map
+and the node references. `apps/` is host-tested: a tree built from a seal's lines and its refusals,
+each block checked by its path to its line's root and a file of one block by its hash, a changed,
+short or long file and a damaged, missing or short tree file refused, and the decision that refuses
+every change, with a property over a request and a tree, its fuzz target's seeds replayed, and Kani
+proofs that a block is handed over only after its path checks to the root, that every change is
+refused, and that a node id reads back. The request decoders and the gate tables are
+`shared/ipc/src/viewd_labels.rs`'s and `shared/namespace-protocol/src/driver.rs`'s, with their
+properties, the fuzz targets' seeds, the replay tests and Kani proofs
+([shared/ipc/README.md](../../shared/ipc/README.md),
 [shared/namespace-protocol/README.md](../../shared/namespace-protocol/README.md)). A boot exercises
 the service through sessiond, which creates it for every session; svctest's sessiond phase walks a
 session's `/temp`, `/runtime` and `/scratch`, and usertest, the leader of the test profile's
 session, keeps files apart in them and binds, connects and pipes through `/runtime`, reads the
 library app's files under `/apps`, and finds the file each broken copy of it breaks refused or
-absent ([apps/usertest/README.md](../../apps/usertest/README.md) § Session view); it then
-launches each of the programs set's launch apps through a job badge, whose child checks what its
-launch view lists, absent and read-only, its `/self`, its declared storage, a passed tree and its
-working directory, finds each refusal a boot can reach, and, as the leader, refuses a referred
-launch, lets a second time out and fills a job's ticket quota (§ Launch views); svctest's sessiond
-phase finds the leader's `/self`, container and group in the session view.
+absent ([apps/usertest/README.md](../../apps/usertest/README.md) § Session view); it then launches
+each of the programs set's launch apps through a job badge, whose child checks what its launch view
+lists, absent and read-only, its `/self`, its declared storage, a passed tree and its working
+directory, finds each refusal a boot can reach, and, as the leader, refuses a referred launch, lets
+a second time out and fills a job's ticket quota (§ Launch views); svctest's sessiond phase finds
+the leader's `/self`, container and group in the session view.
 
 ---
 

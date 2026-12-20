@@ -27,7 +27,9 @@ use std::sync::OnceLock;
 
 use objsig::{INDEX_NAME, Index};
 use sessiond_config::launch::{self, Budget};
-use sessiond_config::profile::{self, Leader, OnExit, Persist, Profile, Restart, Start, Trust};
+use sessiond_config::profile::{
+    self, EndpointRestart, Leader, OnExit, Persist, Preset, Profile, Restart, Start, Trust,
+};
 use sessiond_config::{grants, policy, set};
 
 use ipc::badge::Rights;
@@ -49,6 +51,9 @@ pub struct Record
     pub leader: LeaderRecord,
     /// When its sessions start.
     pub start: Start,
+    /// Its preset: a server's session view holds only what its leader's
+    /// entry is composed to (`viewd_labels::VIEW_SERVER`).
+    pub preset: Preset,
     /// The indices of the profiles it requires.
     pub requires: Vec<usize>,
     /// Its sessions' budget nodes.
@@ -97,6 +102,9 @@ pub struct Record
     /// The names of the endpoints its sessions serve, in its `endpoints`
     /// order.
     pub endpoints: Vec<String>,
+    /// Whether each restart keeps its endpoints or renews them, its
+    /// `endpoint_restart` (`crate::endpoints`).
+    pub endpoint_restart: EndpointRestart,
     /// The test seeds its leader receives by name, bit `i` for
     /// `sessiond_labels::TEST_SEEDS[i]`: its `seeds`.
     pub seeds: u8,
@@ -616,6 +624,7 @@ pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>
         owner,
         leader,
         start: profile.start,
+        preset: profile.preset,
         requires: Vec::new(),
         budget: launch::budget(profile.memory_max, profile.services_share),
         restart: profile.restart,
@@ -663,6 +672,7 @@ pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>
             .endpoints()
             .map(|declared| String::from(declared.endpoint))
             .collect(),
+        endpoint_restart: profile.endpoint_restart,
         uses: Vec::new(),
         seeds: profile.seeds,
         on_exit: profile.on_exit,

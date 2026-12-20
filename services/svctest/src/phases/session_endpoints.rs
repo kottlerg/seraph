@@ -49,8 +49,8 @@ pub(super) fn server_endpoints(operator: u64, send: u64, phase: &str)
 {
     let mut first = Session::open_profile(operator, CLIENT_PROFILE, phase);
     let mut second = Session::open_profile(operator, CLIENT_PROFILE, phase);
-    let one = identity(&mut first, phase);
-    let two = identity(&mut second, phase);
+    let one = identity(&mut first, USED, phase);
+    let two = identity(&mut second, USED, phase);
     assert_ne!(
         one, two,
         "{phase}: two clients of {USED} share the identity {one:#x}"
@@ -104,12 +104,12 @@ pub(super) fn server_endpoints(operator: u64, send: u64, phase: &str)
     late.close(phase);
 }
 
-/// The identity of the badge `session`'s leader calls `echo` with, its kind
+/// The identity of the badge `session`'s leader calls `used` with, its kind
 /// and rights checked.
-fn identity(session: &mut Session, phase: &str) -> u64
+pub(super) fn identity(session: &mut Session, used: &str, phase: &str) -> u64
 {
-    session.send(&format!("call {USED}"), phase);
-    let line = session.line_after(&format!("{USED} identity="), phase);
+    session.send(&format!("call {used}"), phase);
+    let line = session.line_after(&format!("{used} identity="), phase);
     let mut words = line.split(' ');
     let identity = words
         .next()

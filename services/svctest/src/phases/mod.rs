@@ -80,6 +80,10 @@
 //! 19. [`logdisk`] after [`logd_follow`], whose pool count holds the
 //!     subscription logdisk keeps: it kills logdisk, whose restart frees that
 //!     subscription and takes it again.
+//! 20. [`session_restart`] after every phase that opens a session of the first
+//!     sessiond instance or reads its stop sources ([`unmount`] and [`vfsd_caps`]
+//!     among them): it kills sessiond, whose next instance starts the boot
+//!     sessions again and holds none of the older ones.
 //!
 //! ### Concurrent group
 //!
@@ -200,7 +204,9 @@ pub mod restore;
 pub mod serial_transmit;
 mod session_endpoints;
 pub mod session_minters;
+mod session_restart;
 mod session_scratch;
+mod session_servers;
 pub mod session_trust;
 pub mod sessiond;
 pub mod setup_failure;
@@ -389,6 +395,9 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(vfsd_sessions::phases());
     out.extend_from_slice(unmount::phases());
     out.extend_from_slice(vfsd_caps::phases());
+    // After every phase that opens a session of the first sessiond instance:
+    // it kills sessiond, whose next instance holds none of their sessions.
+    out.extend_from_slice(session_restart::phases());
     out.extend_from_slice(procmgr::init_reap());
     out.extend_from_slice(memmgr::identity());
     out

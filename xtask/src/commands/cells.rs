@@ -23,15 +23,10 @@
 //! and `HEAD` (`affected::changed_files`). `build-test.yml` builds its
 //! validate, build and bench matrices from `--github-output`.
 //!
-//! The selection also says whether the run owes the kani jobs, which prove
-//! from the same base. A run proves the change no other run proves or is
-//! proving, so a pull request whose base is the revision `--since-covered`
-//! names itself, `master`'s tip, whose own run passed or is proving its
-//! change, owes no proof: `master`'s push run of its merge proves its own
-//! change. While a red or cancelled `master` run leaves a change unproven,
-//! the base lies below the tip and the pull request's run proves from it, so
-//! a head that merges onto a red tip shows the tip's proofs green too
-//! (docs/conventions.md § CI Gating). Every other run owes the kani jobs.
+//! The report also names the fuzz targets the change reaches, each a local
+//! run a pull request owes (docs/testing.md § Fuzzing). No `build-test` run
+//! holds a Kani or a fuzz job: `kani-fuzz.yml` runs them on `master`
+//! (docs/conventions.md § CI Gating).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -147,11 +142,8 @@ pub struct Selection
     pub placed: Vec<(String, Placed)>,
     /// What the change owes.
     pub owed: Owed,
-    /// The fuzz targets the change owes ([`fuzz_owed`]).
+    /// The fuzz targets the change owes a local run of ([`fuzz_owed`]).
     pub fuzz: FuzzOwed,
-    /// Why the run owes the kani jobs; `None` when it does not: a pull
-    /// request whose base is `master`'s tip ([`kani_owed`]).
-    pub kani: Option<String>,
 }
 
 /// The fuzz targets' package: its binaries, one per target, and its
@@ -166,38 +158,13 @@ const FUZZ_ENGINE: &str = "xtask/fuzz/engine";
 const FUZZ_SHIM: &str = "xtask/wrapper-shim";
 
 /// The files beside the packages above whose change can change every
-/// target's run: the workflow that defines the fuzz job, the fuzz driver
-/// (`cargo xtask fuzz` and the target list it runs), and the code that
-/// installs the wrapper shim.
+/// target's run: the fuzz driver (`cargo xtask fuzz` and the target list it
+/// runs) and the code that installs the wrapper shim.
 const FUZZ_EVERY: &[&str] = &[
-    ".github/workflows/build-test.yml",
     "xtask/src/commands/fuzz.rs",
     "xtask/src/fuzz_targets.rs",
     "xtask/src/rust_src.rs",
 ];
-
-/// The package of the rest of xtask, an input of the fuzz job only in
-/// [`FuzzScope::Every`]: on a push to `master` and on a pull request whose
-/// base lies below `master`'s tip.
-const FUZZ_DRIVER: &str = "xtask";
-
-/// The workflows, inputs of the fuzz job only in [`FuzzScope::Every`].
-const FUZZ_WORKFLOWS: &[&str] = &[".github/workflows/"];
-
-/// Which targets a run owes when its change owes the fuzz job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FuzzScope
-{
-    /// Each target the change can affect (a pull request whose base is
-    /// `master`'s tip, a dispatch from a commit).
-    Owed,
-    /// Every target, when the change can affect any target or reaches xtask
-    /// or a workflow (a push to `master`, a pull request whose base lies
-    /// below `master`'s tip, a run with no base): the run that catches a
-    /// target the narrower selection missed, and its repeat after a red or
-    /// cancelled `master` run.
-    Every,
-}
 
 /// The fuzz targets a change owes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -218,12 +185,6 @@ impl FuzzOwed
             every: Some(why.into()),
             targets: Vec::new(),
         }
-    }
-
-    /// Whether the change owes the fuzz job.
-    fn owed(&self) -> bool
-    {
-        self.every.is_some() || !self.targets.is_empty()
     }
 
     /// The arguments of `cargo xtask fuzz` that run the owed targets:
@@ -365,20 +326,15 @@ fn target_crates(source: &str, deps: &[(String, String)], workspace: &Workspace)
     crates
 }
 
-/// The fuzz targets of `targets` the change `changed` owes in `scope`.
+/// The fuzz targets of `targets` the change `changed` owes a local run of.
 /// Every target, when the change is an input of every build, of
 /// [`FUZZ_EVERY`], of the targets' package (Markdown aside), or of the
 /// engine's or the wrapper shim's build. Otherwise each target the change
 /// reaches through an input of the build of a crate it fuzzes, and each
 /// target with no crate known, so a selection that cannot read a target runs
-/// it. In [`FuzzScope::Every`], every target when any is owed, or when the
-/// change reaches xtask's build or a workflow.
-fn fuzz_owed(
-    workspace: &Workspace,
-    targets: &[FuzzTarget],
-    changed: &[String],
-    scope: FuzzScope,
-) -> Result<FuzzOwed>
+/// it.
+fn fuzz_owed(workspace: &Workspace, targets: &[FuzzTarget], changed: &[String])
+-> Result<FuzzOwed>
 {
     let wide = affected::first_under(changed, affected::WORKSPACE_WIDE)
         .or_else(|| affected::first_under(changed, FUZZ_EVERY))
@@ -420,19 +376,6 @@ fn fuzz_owed(
             }
         }
     }
-    if scope == FuzzScope::Every
-    {
-        let why = match owed.first()
-        {
-            Some((name, why)) => Some(format!("{why}, which target {name} fuzzes")),
-            None => match workspace.first_input(FUZZ_DRIVER, changed)?
-            {
-                Some(input) => Some(named(input)),
-                None => affected::first_under(changed, FUZZ_WORKFLOWS).cloned(),
-            },
-        };
-        return Ok(why.map_or_else(FuzzOwed::default, FuzzOwed::every));
-    }
     Ok(FuzzOwed {
         every: None,
         targets: owed,
@@ -442,42 +385,15 @@ fn fuzz_owed(
 /// Entry point for `cargo xtask cells`.
 pub fn run(ctx: &BuildContext, args: &CellsArgs) -> Result<()>
 {
-    // A push to master runs every fuzz target its change can reach any of,
-    // and so does a pull request's run that proves a change a red or
-    // cancelled master run left unproven (covered_scope).
-    let mut scope = if args.since_green.is_some()
+    let base = match (&args.since, &args.since_green, &args.since_covered)
     {
-        FuzzScope::Every
-    }
-    else
-    {
-        FuzzScope::Owed
-    };
-    let (base, kani) = match (&args.since, &args.since_green, &args.since_covered)
-    {
-        (Some(commit), None, None) => (
-            Some((commit.clone(), format!("--since {commit}"))),
-            Some("the base is given".to_owned()),
-        ),
-        (None, Some(rev), None) => (
-            green_base(&ctx.root, rev, Proving::Passed).map(|(commit, how, _)| (commit, how)),
-            Some("a push to master proves every commit since its base".to_owned()),
-        ),
-        (None, None, Some(rev)) =>
-        {
-            let base = green_base(&ctx.root, rev, Proving::PassedOrRunning);
-            let found = base
-                .as_ref()
-                .map(|(commit, _, tip)| (commit.as_str(), *tip));
-            let kani = kani_owed(rev, found);
-            scope = covered_scope(found);
-            (base.map(|(commit, how, _)| (commit, how)), kani)
-        }
-        (None, None, None) => (None, Some("no base".to_owned())),
+        (Some(commit), None, None) => Some((commit.clone(), format!("--since {commit}"))),
+        (None, Some(rev), None) => green_base(&ctx.root, rev, Proving::Passed),
+        (None, None, Some(rev)) => green_base(&ctx.root, rev, Proving::PassedOrRunning),
+        (None, None, None) => None,
         _ => bail!("give one of --since, --since-green and --since-covered"),
     };
-    let mut selection = select(&ctx.root, base, scope)?;
-    selection.kani = kani;
+    let selection = select(&ctx.root, base)?;
     print!("{}", report(&selection));
     if let Some(file) = &args.github_output
     {
@@ -486,9 +402,8 @@ pub fn run(ctx: &BuildContext, args: &CellsArgs) -> Result<()>
     Ok(())
 }
 
-/// The selection from `base` to the working tree of the checkout at `root`,
-/// the fuzz targets in `scope`.
-fn select(root: &Path, base: Option<(String, String)>, scope: FuzzScope) -> Result<Selection>
+/// The selection from `base` to the working tree of the checkout at `root`.
+fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
 {
     let Some((commit, how)) = base
     else
@@ -498,17 +413,11 @@ fn select(root: &Path, base: Option<(String, String)>, scope: FuzzScope) -> Resu
             placed: Vec::new(),
             owed: EVERY_CELL,
             fuzz: FuzzOwed::every("no base"),
-            kani: Some("no base".to_owned()),
         });
     };
     let changed = affected::changed_files(root, &commit)?;
     let workspace = Workspace::load(root)?;
-    let fuzz = fuzz_owed(
-        &workspace,
-        &fuzz_targets(root, &workspace)?,
-        &changed,
-        scope,
-    )?;
+    let fuzz = fuzz_owed(&workspace, &fuzz_targets(root, &workspace)?, &changed)?;
     let (placed, owed) = place_change(&workspace, changed, |file| {
         if root.join(file).exists()
         {
@@ -524,47 +433,7 @@ fn select(root: &Path, base: Option<(String, String)>, scope: FuzzScope) -> Resu
         placed,
         owed,
         fuzz,
-        kani: Some("the base is given".to_owned()),
     })
-}
-
-/// Why a pull request's run owes the kani jobs, `base` being the base
-/// `--since-covered rev` found (the commit, and whether it is `rev`'s own
-/// commit); `None` when it owes none. A base that is `rev` itself, `master`'s
-/// tip, leaves `master`'s change to `master`'s run of it, which passed or is
-/// proving it, and the pull request's own change to `master`'s push run of its
-/// merge. A base below the tip means a red or cancelled `master` run left the
-/// change since it unproven, so the run proves from it, its own change
-/// included. No base owes every proof.
-fn kani_owed(rev: &str, base: Option<(&str, bool)>) -> Option<String>
-{
-    match base
-    {
-        None => Some("no base".to_owned()),
-        Some((_, true)) => None,
-        Some((commit, false)) => Some(format!(
-            "the base {commit} lies below {rev}: a red or cancelled master run left the change \
-             since it unproven"
-        )),
-    }
-}
-
-/// The fuzz scope of a pull request's run, `base` being the base
-/// `--since-covered` found (the commit, and whether it is the tip's own),
-/// as [`kani_owed`] reads it. A base at `master`'s tip leaves `master`'s
-/// change to `master`'s run, which runs every target it owes, so the run
-/// owes the targets its own change reaches. A base below the tip means a red
-/// or cancelled `master` run left the change since it unproven, a fuzz run
-/// that failed on a target the pull request's change does not reach among
-/// what it may have left, so the run owes every target as that push run did;
-/// so does no base.
-fn covered_scope(base: Option<(&str, bool)>) -> FuzzScope
-{
-    match base
-    {
-        Some((_, true)) => FuzzScope::Owed,
-        Some((_, false)) | None => FuzzScope::Every,
-    }
 }
 
 /// Each of `changed` placed in `workspace`'s layer record, `presence` saying
@@ -618,22 +487,20 @@ fn most_demanding(placed: &[(String, Placed)]) -> Option<&(String, Placed)>
 /// The base `--since-green rev` (`proving` [`Proving::Passed`]) or
 /// `--since-covered rev` names: the newest commit of `rev`'s first-parent
 /// history with a `build-test` run on a push to `master` that `proving`
-/// counts, with how it was chosen and whether it is `rev`'s own commit;
-/// `None`, after a warning, when the history or the runs cannot be read or
+/// counts, with how it was chosen; `None`, after a warning, when the history or the runs cannot be read or
 /// hold no such commit, so the change owes every cell.
-fn green_base(root: &Path, rev: &str, proving: Proving) -> Option<(String, String, bool)>
+fn green_base(root: &Path, rev: &str, proving: Proving) -> Option<(String, String)>
 {
     let found = first_parents(root, rev).and_then(|history| {
         let runs = master_runs(root)?;
-        Ok(found_base(&history, &runs, proving))
+        Ok(base_commit(&history, &runs, proving).cloned())
     });
     let how = proving.describe();
     match found
     {
-        Ok(Some((commit, tip))) => Some((
+        Ok(Some(commit)) => Some((
             commit,
             format!("the newest commit of {rev}'s first-parent history whose master run {how}"),
-            tip,
         )),
         Ok(None) =>
         {
@@ -649,30 +516,6 @@ fn green_base(root: &Path, rev: &str, proving: Proving) -> Option<(String, Strin
             None
         }
     }
-}
-
-/// The base of `history` (`rev`'s first-parent history, newest first) that
-/// `proving` counts in `runs` ([`base_commit`]), and whether it is `rev`'s
-/// own commit, the first of `history`.
-fn found_base(history: &[String], runs: &json::Value, proving: Proving) -> Option<(String, bool)>
-{
-    base_commit(history, runs, proving)
-        .map(|commit| (commit.clone(), history.first() == Some(commit)))
-}
-
-/// Why a pull request's run owes the kani jobs, from `history`, the
-/// first-parent history of `rev` (`master`'s tip) newest first, and `runs`,
-/// `gh run list`'s list of `master`'s push runs: [`kani_owed`] of the base
-/// `--since-covered rev` finds in them. `None` when it owes none.
-#[cfg(test)]
-pub(crate) fn pull_request_kani(rev: &str, history: &[String], runs: &json::Value)
--> Option<String>
-{
-    let base = found_base(history, runs, Proving::PassedOrRunning);
-    kani_owed(
-        rev,
-        base.as_ref().map(|(commit, tip)| (commit.as_str(), *tip)),
-    )
 }
 
 /// The first-parent history of `rev`, newest first, `GREEN_SEARCH` long at
@@ -868,31 +711,25 @@ fn report(selection: &Selection) -> String
     {
         Some(why) =>
         {
-            let _ = writeln!(out, "==> fuzz targets owed: every target ({why})");
+            let _ = writeln!(out, "==> local fuzz runs owed: every target ({why})");
         }
         None if fuzz.targets.is_empty() =>
         {
-            let _ = writeln!(out, "==> fuzz targets owed: none");
+            let _ = writeln!(out, "==> local fuzz runs owed: none");
         }
         None =>
         {
-            let _ = writeln!(out, "==> fuzz targets owed: {}", fuzz.targets.len());
+            let _ = writeln!(out, "==> local fuzz runs owed: {}", fuzz.targets.len());
             for (name, why) in &fuzz.targets
             {
                 let _ = writeln!(out, "  {name}: {why}");
             }
         }
     }
-    let _ = writeln!(
-        out,
-        "==> kani jobs owed: {}",
-        selection.kani.as_ref().map_or_else(
-            || "no (the base is master's tip, whose run passed or is proving its change; \
-                master's push run of the merge proves this change)"
-                .to_owned(),
-            |why| format!("yes ({why})")
-        )
-    );
+    if fuzz.every.is_some() || !fuzz.targets.is_empty()
+    {
+        let _ = writeln!(out, "  run: cargo xtask fuzz {}", fuzz.args());
+    }
     out
 }
 
@@ -939,10 +776,8 @@ pub fn build_trees(owed: Owed) -> Vec<(&'static str, &'static str, bool)>
 /// The workflow's outputs (`key=value` lines for `$GITHUB_OUTPUT`): the
 /// validate matrix, the build matrix of the trees its cells and the bench
 /// cell boot, and the bench matrix, as `include` lists, whether each is owed,
-/// whether the bench cell's ktest boots are, whether the fuzz job is and the
-/// arguments of `cargo xtask fuzz` that run its owed targets, whether the
-/// kani jobs are, and the base commit the selection measured from, empty
-/// when there is none.
+/// whether the bench cell's ktest boots are, and the base commit the
+/// selection measured from, empty when there is none.
 fn github_output(selection: &Selection) -> String
 {
     let owed = selection.owed;
@@ -971,8 +806,7 @@ fn github_output(selection: &Selection) -> String
     };
     format!(
         "validate={{\"include\":[{}]}}\nvalidate-owed={}\nbuild={{\"include\":[{}]}}\n\
-         build-owed={}\nbench={{\"include\":[{}]}}\nbench-owed={}\nktest-bench={}\n\
-         fuzz-owed={}\nfuzz-args={}\nkani-owed={}\nbase={}\n",
+         build-owed={}\nbench={{\"include\":[{}]}}\nbench-owed={}\nktest-bench={}\nbase={}\n",
         validate.join(","),
         !validate.is_empty(),
         build.join(","),
@@ -980,9 +814,6 @@ fn github_output(selection: &Selection) -> String
         bench.join(","),
         owed.bench,
         owed.ktest_bench,
-        selection.fuzz.owed(),
-        selection.fuzz.args(),
-        selection.kani.is_some(),
         selection
             .base
             .as_ref()
@@ -1024,7 +855,6 @@ mod tests
             placed: Vec::new(),
             owed,
             fuzz: fuzz.map_or_else(FuzzOwed::default, FuzzOwed::every),
-            kani: None,
         })
     }
 
@@ -1224,13 +1054,10 @@ mod tests
         assert!(upper.contains(r#"{"arch":"riscv64","profile":"release","tester":"usertest"}"#));
         assert!(!upper.contains("ktest\"}"), "{upper}");
         assert!(
-            upper.contains("bench-owed=true\nktest-bench=false\nfuzz-owed=true\n"),
+            upper.ends_with("bench-owed=true\nktest-bench=false\nbase=\n"),
             "{upper}"
         );
-        assert!(
-            none.ends_with("fuzz-owed=false\nfuzz-args=\nkani-owed=false\nbase=\n"),
-            "{none}"
-        );
+        assert!(none.ends_with("ktest-bench=false\nbase=\n"), "{none}");
         let every = output(EVERY_CELL, None);
         assert_eq!(every.matches("\"tester\"").count(), 12, "{every}");
         assert!(every.starts_with(
@@ -1411,130 +1238,72 @@ mod tests
         );
     }
 
-    // Defect caught: the kani jobs measuring their crates from another base
-    // than the cells, so a proof a red or unfinished master run left
-    // unproven is owed by no later run once an unrelated change turns master
-    // green.
+    // Defect caught: a pull request's run or a push run of master holding a
+    // Kani or a fuzz job, which then holds every merge for its length; or the
+    // workflow that runs them on master missing a trigger, holding a schedule
+    // (a run while the project is idle, too seldom while it moves), or
+    // cancelling a tag's or a dispatched run.
     #[test]
-    fn the_kani_jobs_select_from_the_base_of_the_cells()
+    fn no_gating_run_holds_a_kani_or_a_fuzz_job()
     {
-        let with = github_output(&Selection {
-            base: Some(("c2".to_owned(), String::new())),
-            placed: Vec::new(),
-            owed: NO_CELL,
-            fuzz: FuzzOwed::default(),
-            kani: Some(String::new()),
-        });
-        assert!(with.ends_with("\nkani-owed=true\nbase=c2\n"), "{with}");
-        let workflow = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/build-test.yml"),
-        )
-        .unwrap();
-        assert!(workflow.contains("      base: ${{ steps.cells.outputs.base }}\n"));
-        let kani = workflow
-            .split("\n  kani:\n")
-            .nth(1)
-            .and_then(|rest| rest.split("\n  fuzz:\n").next())
-            .unwrap();
-        assert!(kani.contains("\n    needs: select\n"), "{kani}");
-        assert!(
-            kani.contains("uses: ./.github/workflows/kani.yml"),
-            "{kani}"
-        );
-        assert!(kani.contains("needs.select.outputs.base"), "{kani}");
-        assert!(!kani.contains("github.event.before"), "{kani}");
-    }
-
-    // Defect caught: a pull request's run proving master's change while
-    // master's own run passed it or is proving it, or its own change, which
-    // master's push run of its merge proves; or one proving nothing while a
-    // red or cancelled master run left a proof unproven, so a head merged onto
-    // a red tip has not shown the tip's proofs green; or a run with no base
-    // owing no proof.
-    #[test]
-    fn a_pull_request_proves_only_what_a_red_master_run_left_unproven()
-    {
-        assert_eq!(kani_owed("HEAD^1", Some(("c4", true))), None);
-        assert!(
-            kani_owed("HEAD^1", Some(("c1", false)))
-                .is_some_and(|why| why.contains("c1 lies below HEAD^1")),
-        );
-        assert_eq!(kani_owed("HEAD^1", None).as_deref(), Some("no base"));
-        let tip = Selection {
-            base: Some(("c4".to_owned(), String::new())),
-            placed: Vec::new(),
-            owed: NO_CELL,
-            fuzz: FuzzOwed::default(),
-            kani: kani_owed("HEAD^1", Some(("c4", true))),
+        let read = |name: &str| {
+            std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../.github/workflows")
+                    .join(name),
+            )
+            .unwrap()
         };
-        assert!(github_output(&tip).contains("\nkani-owed=false\n"));
+        let every = output(EVERY_CELL, Some("Cargo.lock"));
+        for key in ["fuzz-owed=", "fuzz-args=", "kani-owed="]
+        {
+            assert!(!every.contains(key), "{every}");
+        }
+        let gating = read("build-test.yml");
+        for held in [
+            "\n  kani:\n",
+            "\n  fuzz:\n",
+            "workflows/kani.yml",
+            "cargo xtask fuzz",
+            "outputs.kani-owed",
+            "outputs.fuzz-owed",
+            "outputs.fuzz-args",
+        ]
+        {
+            assert!(!gating.contains(held), "build-test.yml holds {held:?}");
+        }
+        let summary = gating.split("\n  summary:\n").nth(1).unwrap();
         assert!(
-            report(&tip).contains("==> kani jobs owed: no ("),
-            "{}",
-            report(&tip)
-        );
-    }
-
-    // Defect caught: a pull request's run whose base lies below master's tip,
-    // after a red or cancelled master run, owing only the fuzz targets its own
-    // change reaches, so a target that failed on master is not run again
-    // before a head merges onto the red tip; or a run at the tip owing every
-    // target.
-    #[test]
-    fn a_pull_request_below_the_tip_owes_every_fuzz_target_the_push_run_did()
-    {
-        assert_eq!(covered_scope(Some(("c4", true))), FuzzScope::Owed);
-        assert_eq!(covered_scope(Some(("c1", false))), FuzzScope::Every);
-        assert_eq!(covered_scope(None), FuzzScope::Every);
-        let (ws, targets) = fuzz_workspace();
-        let owes = |base: Option<(&str, bool)>, file: &str| {
-            fuzz_owed(&ws, &targets, &[file.to_owned()], covered_scope(base)).unwrap()
-        };
-        assert_eq!(
-            owes(Some(("c4", true)), "xtask/src/commands/pr_check.rs").args(),
-            ""
-        );
-        assert_eq!(
-            owes(Some(("c4", true)), "shared/crc/src/lib.rs").args(),
-            "gpt"
-        );
-        assert_eq!(
-            owes(Some(("c1", false)), "xtask/src/commands/pr_check.rs").args(),
-            "--all"
-        );
-        assert_eq!(
-            owes(Some(("c1", false)), "shared/crc/src/lib.rs").args(),
-            "--all"
-        );
-        assert_eq!(owes(Some(("c1", false)), "docs/testing.md").args(), "");
-    }
-
-    // Defect caught: the kani jobs run on a pull request that owes no proof,
-    // or skipped on a run that owes one; or the summary passing a skipped
-    // kani call the run owed, or failing one it did not owe.
-    #[test]
-    fn the_kani_call_runs_when_the_selection_owes_it()
-    {
-        let workflow = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/build-test.yml"),
-        )
-        .unwrap();
-        assert!(workflow.contains("      kani-owed: ${{ steps.cells.outputs.kani-owed }}\n"));
-        let kani = workflow
-            .split("\n  kani:\n")
-            .nth(1)
-            .and_then(|rest| rest.split("\n  fuzz:\n").next())
-            .unwrap();
-        assert!(
-            kani.contains("\n    if: needs.select.outputs.kani-owed == 'true'\n"),
-            "{kani}"
-        );
-        let summary = workflow.split("\n  summary:\n").nth(1).unwrap();
-        assert!(
-            summary.contains("KANI_OWED: ${{ needs.select.outputs.kani-owed }}\n"),
+            summary.contains("needs: [select, host-tests, qemu-debs, build, validate, bench]\n"),
             "{summary}"
         );
-        assert!(summary.contains("kani) owed=$KANI_OWED ;;\n"), "{summary}");
+        let deep = read("kani-fuzz.yml");
+        let on = deep
+            .split("\non:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\nconcurrency:\n").next())
+            .unwrap();
+        assert!(
+            on.contains("  push:\n    branches: [master]\n    tags: ['v*.*.*']\n"),
+            "{on}"
+        );
+        assert!(on.contains("  workflow_dispatch:\n"), "{on}");
+        assert!(!deep.contains("schedule"), "{on}");
+        assert!(!deep.contains("pull_request"), "{on}");
+        assert!(
+            deep.contains(
+                "  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == \
+                 'refs/heads/master' }}\n"
+            ),
+            "{deep}"
+        );
+        assert!(
+            deep.contains("uses: ./.github/workflows/kani.yml"),
+            "{deep}"
+        );
+        assert!(deep.contains("run: cargo xtask fuzz --all\n"), "{deep}");
+        assert!(read("kani.yml").contains("      max-parallel: 4\n"));
+        assert!(!read("burnin.yml").contains("workflows/kani.yml"));
     }
 
     // Defect caught: a pull request's base found as a push's is, so a run
@@ -1654,8 +1423,7 @@ mod tests
     fn a_pull_request_owes_the_fuzz_targets_its_change_reaches()
     {
         let (ws, targets) = fuzz_workspace();
-        let select_for =
-            |file: &str| fuzz_owed(&ws, &targets, &[file.to_owned()], FuzzScope::Owed).unwrap();
+        let select_for = |file: &str| fuzz_owed(&ws, &targets, &[file.to_owned()]).unwrap();
         let names = |owed: &FuzzOwed| -> Vec<String> {
             assert_eq!(owed.every, None, "{owed:?}");
             owed.targets.iter().map(|(name, _)| name.clone()).collect()
@@ -1681,7 +1449,6 @@ mod tests
                 "services/logd/codec/src/lib.rs".to_owned(),
                 "services/vfsd/gpt/src/lib.rs".to_owned(),
             ],
-            FuzzScope::Owed,
         )
         .unwrap();
         assert_eq!(names(&both), ["gpt", "pstore"]);
@@ -1691,6 +1458,7 @@ mod tests
             "xtask/Cargo.toml",
             "shared/json/src/lib.rs",
             ".github/workflows/fuzz.yml",
+            ".github/workflows/kani-fuzz.yml",
             "xtask/fuzz/targets/README.md",
             "services/vfsd/gpt/README.md",
             "core/kernel/src/lib.rs",
@@ -1699,7 +1467,7 @@ mod tests
         {
             let owed = select_for(file);
             assert_eq!(owed, FuzzOwed::default(), "{file}");
-            assert!(!owed.owed() && owed.args().is_empty(), "{file}");
+            assert!(owed.args().is_empty(), "{file}");
         }
         for file in [
             "xtask/fuzz/engine/src/lib.rs",
@@ -1709,7 +1477,6 @@ mod tests
             "xtask/src/fuzz_targets.rs",
             "xtask/src/rust_src.rs",
             "xtask/wrapper-shim/src/main.rs",
-            ".github/workflows/build-test.yml",
             "Cargo.lock",
             "rust-toolchain.toml",
         ]
@@ -1734,40 +1501,8 @@ mod tests
             name: "lost".to_owned(),
             crates: Vec::new(),
         });
-        let owed = fuzz_owed(&ws, &targets, &["docs/a.md".to_owned()], FuzzScope::Owed).unwrap();
+        let owed = fuzz_owed(&ws, &targets, &["docs/a.md".to_owned()]).unwrap();
         assert_eq!(owed.args(), "lost");
-    }
-
-    // Defect caught: master's push run running fewer than every target for a
-    // change that reaches one, or for a change to xtask or a workflow, the
-    // run that catches what a pull request's narrower selection missed; or
-    // running the fuzz job for a change that reaches none of them.
-    #[test]
-    fn a_push_to_master_owes_every_target_for_a_change_that_reaches_any()
-    {
-        let (ws, targets) = fuzz_workspace();
-        let select_for =
-            |file: &str| fuzz_owed(&ws, &targets, &[file.to_owned()], FuzzScope::Every).unwrap();
-        for file in [
-            "shared/crc/src/lib.rs",
-            "services/logd/codec/src/lib.rs",
-            "xtask/src/commands/pr_check.rs",
-            "shared/json/src/lib.rs",
-            ".github/workflows/fuzz.yml",
-            "xtask/fuzz/engine/src/lib.rs",
-        ]
-        {
-            let owed = select_for(file);
-            assert!(
-                owed.every.as_deref().is_some_and(|why| why.contains(file)),
-                "{file}: {owed:?}"
-            );
-            assert!(owed.targets.is_empty() && owed.args() == "--all", "{file}");
-        }
-        for file in ["core/kernel/src/lib.rs", "docs/testing.md"]
-        {
-            assert_eq!(select_for(file), FuzzOwed::default(), "{file}");
-        }
     }
 
     // Defect caught: a target read as fuzzing a crate it does not, or as not
@@ -1855,10 +1590,10 @@ mod tests
         }
     }
 
-    // Defect caught: the fuzz job given no targets to run while owed, or
-    // targets while not owed.
+    // Defect caught: the report naming none of the local fuzz runs a change
+    // owes, or a command that runs other targets than those it names.
     #[test]
-    fn the_workflow_outputs_name_the_owed_fuzz_targets()
+    fn the_report_names_the_local_fuzz_runs_owed()
     {
         let some = Selection {
             base: None,
@@ -1868,36 +1603,20 @@ mod tests
                 every: None,
                 targets: vec![("elf".to_owned(), String::new())],
             },
-            kani: None,
         };
-        assert!(github_output(&some).contains("\nfuzz-owed=true\nfuzz-args=elf\n"));
-        assert!(report(&some).contains("==> fuzz targets owed: 1\n  elf: \n"));
-        let every = output(NO_CELL, Some("Cargo.lock"));
         assert!(
-            every.contains("\nfuzz-owed=true\nfuzz-args=--all\n"),
-            "{every}"
+            report(&some)
+                .contains("==> local fuzz runs owed: 1\n  elf: \n  run: cargo xtask fuzz elf\n")
         );
-        let workflow = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/build-test.yml"),
-        )
-        .unwrap();
-        assert!(workflow.contains("      fuzz-args: ${{ steps.cells.outputs.fuzz-args }}\n"));
-        let fuzz = workflow.split("\n  fuzz:\n").nth(1).unwrap();
-        assert!(
-            fuzz.contains("TARGETS: ${{ needs.select.outputs.fuzz-args }}\n"),
-            "{fuzz}"
-        );
-        assert!(fuzz.contains("run: cargo xtask fuzz $TARGETS\n"), "{fuzz}");
     }
 
     // Defect caught: a selection with no base owing less than every cell.
     #[test]
     fn no_base_owes_every_cell()
     {
-        let selection = select(Path::new("/nonexistent"), None, FuzzScope::Owed).unwrap();
+        let selection = select(Path::new("/nonexistent"), None).unwrap();
         assert_eq!(selection.owed, EVERY_CELL);
         assert_eq!(selection.fuzz.args(), "--all");
-        assert!(selection.kani.is_some());
         assert!(report(&selection).contains("no base, so every cell is owed"));
     }
 }

@@ -7,9 +7,9 @@
 //! (services/sessiond/docs/configuration.md § The set of profiles): each
 //! profile a `requires` names is one of the set that starts at boot, and the
 //! requirements form no cycle; each endpoint a `uses` names is declared by a
-//! taken profile, with every right the entry asks, to a client its owner or
-//! image policy admits; and the order in which sessiond starts the boot
-//! profiles, each after the ones it requires.
+//! taken profile, with every right the entry asks, to a client its owner,
+//! image policy or the server's own `clients` list admits; and the order in
+//! which sessiond starts the boot profiles, each after the ones it requires.
 //!
 //! The rules judge profiles each decoder took alone, and refuse a profile
 //! whose requirement another rule refused in turn, until the set holds.
@@ -37,6 +37,8 @@ pub struct Member<'a>
     endpoints: &'a str,
     /// Its `uses`, a list its decoder took, or empty.
     uses: &'a str,
+    /// Its `clients`, a names list its decoder took, or empty.
+    clients: &'a str,
 }
 
 impl<'a> Member<'a>
@@ -52,6 +54,7 @@ impl<'a> Member<'a>
             owner,
             endpoints: profile.endpoints,
             uses: profile.uses,
+            clients: profile.clients,
         }
     }
 
@@ -75,7 +78,8 @@ pub enum Fault<'a>
     Cycle,
     /// It uses the named endpoint (`<profile>:<endpoint>`), which no taken
     /// profile declares with every right the entry asks, or whose server
-    /// neither shares its owner nor admits it in image policy.
+    /// neither shares its owner, nor admits it in image policy, nor names it
+    /// in its own `clients`.
     Uses(&'a str),
 }
 
@@ -173,8 +177,9 @@ fn refuse_missing<'a>(members: &[Member<'a>], faults: &mut [Option<Fault<'a>>]) 
 
 /// Whether the taken member `server` serves `client` the endpoint `used`
 /// names: `server` is the profile `used` names, declares the endpoint with
-/// every right `used` asks, and is of `client`'s owner or admits `client`
-/// in `policy` ([`Policy::admits`]).
+/// every right `used` asks, and admits `client`: it is of `client`'s owner,
+/// `policy` admits `client` to it ([`Policy::admits`]), or its own `clients`
+/// names `client`.
 #[must_use]
 pub fn serves(
     server: &Member<'_>,
@@ -187,7 +192,9 @@ pub fn serves(
         && declared_entries(server.endpoints).any(|declared| {
             declared.endpoint == used.endpoint && declared.rights & used.rights == used.rights
         })
-        && (server.owner == client.owner || policy.admits(server.name, client.name))
+        && (server.owner == client.owner
+            || policy.admits(server.name, client.name)
+            || tokens(server.clients).any(|name| name == client.name))
 }
 
 /// Refuse each taken member one of whose `uses` entries no taken member
@@ -269,6 +276,7 @@ mod tests
             owner: name.as_bytes(),
             endpoints: "",
             uses: "",
+            clients: "",
         }
     }
 
@@ -437,6 +445,34 @@ mod tests
         a.owner = b"srv";
         let set = [server("srv", "echo"), a];
         assert_eq!(judge(&set).0, [None, None]);
+    }
+
+    // Defect caught: the server's own clients list ignored, so a server of
+    // another owner cannot admit a client without image policy, or one that
+    // admits a profile it does not name.
+    #[test]
+    fn a_server_serves_the_clients_it_names_to_another_owner()
+    {
+        let named = Member {
+            clients: "a",
+            ..server("srv", "echo")
+        };
+        let mut a = client("a", Start::Open, "srv:echo");
+        a.owner = b"other-a";
+        let mut b = client("b", Start::Open, "srv:echo");
+        b.owner = b"other-b";
+        assert_eq!(
+            judge(&[named, a, b]).0,
+            [None, None, Some(Fault::Uses("srv:echo"))]
+        );
+        let unnamed = Member {
+            clients: "b",
+            ..server("srv", "echo")
+        };
+        assert_eq!(
+            judge(&[unnamed, a, b]).0,
+            [None, Some(Fault::Uses("srv:echo")), None]
+        );
     }
 
     // Defect caught: a client of a refused server taken, or a client's

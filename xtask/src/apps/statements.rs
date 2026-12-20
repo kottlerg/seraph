@@ -46,10 +46,12 @@ const CONFIG_FILES: [&str; 3] = ["index", fixture::SET_NAME, fixture::TRUST_NAME
 
 /// The test statement's machine profiles, each with its body
 /// (`fixture::PROFILES_DIR`).
-const MACHINE_PROFILES: [(&str, &str); 4] = [
+const MACHINE_PROFILES: [(&str, &str); 6] = [
     (fixture::CEILING_PROFILE, fixture::CEILING_TEXT),
+    (fixture::CLIENT_PROFILE, fixture::CLIENT_TEXT),
     (fixture::DAMAGED_PROFILE, fixture::PROFILE_TEXT),
     (fixture::OWNED_PROFILE, fixture::PROFILE_TEXT),
+    (fixture::SERVER_PROFILE, fixture::SERVER_TEXT),
     (fixture::IMAGE_NAMED_PROFILE, fixture::PROFILE_TEXT),
 ];
 
@@ -238,7 +240,9 @@ pub fn write_statements(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<b
 /// Write the owner registry beside the test statement
 /// (`fixture::REGISTRY_RECORDS`): a record of `fixture::OWNED_OWNER` for
 /// the machine profile `fixture::OWNED_PROFILE` of a statement the root
-/// pinned by `pin` verified, a record of `fixture::SPACE_OWNER` for that
+/// pinned by `pin` verified, records of `fixture::SERVER_OWNER` and
+/// `fixture::CLIENT_OWNER` for its machine profiles `fixture::SERVER_PROFILE`
+/// and `fixture::CLIENT_PROFILE`, a record of `fixture::SPACE_OWNER` for that
 /// statement's space `fixture::SPACE`, then a record of
 /// `fixture::DAMAGED_PROFILE` whose checksum is broken.
 ///
@@ -268,6 +272,16 @@ fn write_registry(sysroot: &Path, pin: &[u8; 64]) -> Result<()>
         fixture::OWNED_PROFILE,
         fixture::OWNED_OWNER,
     )?;
+    let server = record(
+        Kind::MachineProfile,
+        fixture::SERVER_PROFILE,
+        fixture::SERVER_OWNER,
+    )?;
+    let client = record(
+        Kind::MachineProfile,
+        fixture::CLIENT_PROFILE,
+        fixture::CLIENT_OWNER,
+    )?;
     let space = record(Kind::Space, fixture::SPACE, fixture::SPACE_OWNER)?;
     let mut damaged = record(Kind::MachineProfile, fixture::DAMAGED_PROFILE, [0x5a; 16])?;
     let last = damaged
@@ -283,7 +297,7 @@ fn write_registry(sysroot: &Path, pin: &[u8; 64]) -> Result<()>
     {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let file = [owned, space, damaged].concat();
+    let file = [owned, server, client, space, damaged].concat();
     ensure!(
         file.len() == fixture::REGISTRY_RECORDS * sessiond_owners::RECORD_SIZE,
         "the owner registry holds other than its records"

@@ -24,7 +24,7 @@ use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
 use sessiond_config::profile::{LogScope, OnExit, Start};
-use sessiond_table::{Interface, OwnerStorage, Refused, Session, Storage, Tables};
+use sessiond_table::{HangUp, Interface, OwnerStorage, Refused, Session, Storage, Tables};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
 
@@ -498,7 +498,7 @@ impl Sessiond
                     }
                     Err(Refused::Closing) => return Err("the machine is shutting down"),
                     Err(_) => tables
-                        .room_wanted_boot()
+                        .room_wanted_boot(profile)
                         .ok_or("the session table is full")?,
                 }
             };
@@ -662,11 +662,20 @@ impl Sessiond
     }
 
     /// Charge the end of a session of the profile `profile` to its
-    /// restarts, logged when a restart is now due. A profile that will not
-    /// restart again, having no restart left or the shutdown step begun, is
-    /// closed: its declared endpoints' originals are revoked
+    /// restarts, logged when a restart is now due, and renew its endpoints
+    /// when it restarts and its `endpoint_restart` is `revoke`
+    /// (`endpoints::Endpoints::renew`), before the restart is made due or its
+    /// start held, so no session of it opens on the originals the renewal
+    /// revokes. An end of a session of a profile that
+    /// uses owner storage, hung up for the loss of `/data/owners`
+    /// (`HangUp::OwnersLost`) or ended while no mount is there, is charged to no
+    /// restart: its start is held for the mount's return
+    /// ([`Tables::hold_start`]), so a server is not spent by the loss of
+    /// storage it has no part in. A profile that will not restart again,
+    /// having no restart left or the shutdown step begun, is closed: its
+    /// declared endpoints' originals are revoked
     /// (`endpoints::Endpoints::close`).
-    pub(crate) fn charge_restart(&self, profile: usize)
+    pub(crate) fn charge_restart(&self, profile: usize, hung_up: HangUp)
     {
         let Some(record) = self.loaded.record(profile)
         else
@@ -679,6 +688,40 @@ impl Sessiond
             self.close_endpoints(profile, record);
             return;
         };
+        // Renewed before the restart is made due or its start held, and
+        // outside the tables' lock, so the boot thread opens the next session
+        // on the new originals; when no restart follows, the close revokes
+        // them.
+        if self.endpoints.renew(profile, record)
+        {
+            std::os::seraph::log!(
+                "profile {}'s endpoints renewed: its clients resolve them again",
+                record.name
+            );
+        }
+        if record.owner_storage == OwnerStorage::Used
+        {
+            let held = {
+                let mut tables = self.tables();
+                let held = !tables.is_closing()
+                    && (hung_up == HangUp::OwnersLost || !tables.owners_present());
+                if held
+                {
+                    tables.hold_start(profile);
+                }
+                let left = held.then(|| tables.restarts.get(profile).map_or(0, |r| r.left));
+                drop(tables);
+                left
+            };
+            if let Some(left) = held
+            {
+                std::os::seraph::log!(
+                    "profile {} restarts once /data/owners is mounted again, uncharged ({left} restarts left)",
+                    record.name
+                );
+                return;
+            }
+        }
         let now = crate::deadline::now_ms(self.epoch);
         let (left, spent) = {
             let mut tables = self.tables();
@@ -779,7 +822,7 @@ impl Sessiond
         };
         let opened = self.open_logd(key, slot, (record, class), &opened, relay)?;
         let viewed = Session {
-            held: self.endpoints.open(profile, record, slot),
+            held: self.endpoints.open(profile, record, key, slot),
             ..self.open_tree_view(key, slot, record, &opened, relay)?
         };
         let handle = self
@@ -840,7 +883,7 @@ impl Sessiond
             self.release_session(slot);
             return Err(Unmade::Failed(code));
         }
-        if view_exited && self.hang_up(key, slot)
+        if view_exited && self.hang_up(key, slot, HangUp::Other)
         {
             std::os::seraph::log!(warn: "session {slot} hung up: its view service ended");
         }
@@ -1668,7 +1711,7 @@ impl Sessiond
             {
                 break;
             };
-            if self.hang_up(key, slot)
+            if self.hang_up(key, slot, HangUp::OwnersLost)
             {
                 hung = hung.saturating_add(1);
             }
@@ -1682,8 +1725,10 @@ impl Sessiond
     /// when it is not hung up already: post `HANGUP_CODE` to its leader
     /// through `INTERRUPT` when it has started, which destroys a leader that
     /// takes no upcall, and arm its end at its profile's `hangup_grace` from
-    /// now; whether it was hung up.
-    fn hang_up(&self, key: u64, slot: usize) -> bool
+    /// now, marked with `why`: for the loss of `/data/owners`, the end is
+    /// charged to no restart ([`Self::charge_restart`]); whether it was hung
+    /// up.
+    fn hang_up(&self, key: u64, slot: usize, why: HangUp) -> bool
     {
         let session = self.tables().sessions.at(slot).copied().unwrap_or_default();
         if session.hangup_ms != 0
@@ -1702,7 +1747,7 @@ impl Sessiond
         let deadline = crate::deadline::now_ms(self.epoch)
             .saturating_add(grace)
             .max(1);
-        self.tables().hang_up(key, deadline)
+        self.tables().hang_up(key, deadline, why)
     }
 
     /// The view service of the session whose bootstrap identity is
@@ -1726,7 +1771,7 @@ impl Sessiond
         {
             return;
         };
-        if self.hang_up(key, slot)
+        if self.hang_up(key, slot, HangUp::Other)
         {
             std::os::seraph::log!(warn: "session {slot} hung up: its view service ended");
         }

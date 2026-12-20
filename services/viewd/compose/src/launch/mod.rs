@@ -929,6 +929,90 @@ pub fn grant<'a>(
     })
 }
 
+/// What a server session's view holds (`viewd_labels::VIEW_SERVER`): the
+/// holdings its leader's entry `launched` is composed to, and the names of
+/// the volumes it asks for that a volume placed later is held at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerView
+{
+    /// What the view holds.
+    pub holdings: Holdings,
+    /// The volumes the entry's `volume:<name>` asks the rules grant name,
+    /// each held read-write once placed.
+    pub volumes: Vec<Vec<u8>>,
+}
+
+impl ServerView
+{
+    /// Hold the session's volume `name`, placed at `index`, when the
+    /// entry asks for it; whether it is held.
+    pub fn place(&mut self, index: usize, name: &[u8]) -> bool
+    {
+        let Some(bit) = volume_bit(index)
+        else
+        {
+            return false;
+        };
+        if self.volumes.iter().any(|asked| asked == name)
+        {
+            self.holdings.set_volumes(bit, 0);
+        }
+        self.holdings.volume(index).is_some()
+    }
+}
+
+/// The view of a server session whose leader's entry is `launched`, in
+/// `session`, under the rules `rules` and with the session's volumes and
+/// spaces `placed` finds: the session namespace restricted to
+/// the entry's own asks, as a launch from the session view with
+/// [`Grants::NamedAndAsks`] and no path composes them, the whole session
+/// its ceiling. An ask the rules leave to consent is withheld, not
+/// referred: no person stands behind a server session to consent
+/// (`docs/application-model.md` § Server preset). A `namespace` ask holds
+/// every volume, placed or not, as the session view does.
+#[must_use]
+pub fn server_view(
+    launched: Launched<'_, '_>,
+    session: Session,
+    rules: &Rules,
+    placed: Placed<'_>,
+) -> ServerView
+{
+    let whole = Holdings::session(session);
+    let from = Launcher {
+        session,
+        holdings: &whole,
+        holds_app: &|_| true,
+        volume: placed.volume,
+        space: placed.space,
+        ceiling: &whole,
+        rules,
+    };
+    // No path is named, so no refusal is possible; the referred part, the
+    // asks left to consent, is dropped.
+    let holdings = match grant(launched, [], Grants::NamedAndAsks, from)
+    {
+        Ok(composed) => composed.grant.holdings,
+        Err(_) => Holdings::default(),
+    };
+    let volumes = launched
+        .asks
+        .iter()
+        .filter_map(|ask| {
+            if let Ask::Volume(name) = *ask
+                && rules.rule(ask) == Rule::Granted
+            {
+                Some(name.to_vec())
+            }
+            else
+            {
+                None
+            }
+        })
+        .collect();
+    ServerView { holdings, volumes }
+}
+
 /// Place `part`, which the caller holds at `held_at` and an ask covers at
 /// `ask` under `rule`: granted and within `ceiling`, into `held` at the
 /// narrowest of the three, `/` with every entry, volume and space the

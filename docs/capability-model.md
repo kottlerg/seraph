@@ -785,10 +785,14 @@ endpoints to mint per-client badges: devmgr on the
 driver service endpoints it creates, from which it mints the client SENDs its
 `QUERY_DEVICE` replies carry, vfsd on the fs-driver endpoint it keeps for each
 terminal mount until its unmount, and sessiond on each endpoint a server session's
-profile declares, whose client SENDs it mints for the sessions whose profiles use it.
+profile declares, whose client SENDs it mints for the sessions whose profiles use it, and on
+its resolve endpoint, whose client SENDs, the resolvers, it mints for those sessions when the
+server's profile renews its endpoints at each restart (`endpoint_restart = revoke`).
 sessiond and vfsd are trusted minters of per-session endpoints (§ Per-session endpoint
 pattern, whose implementation status it states): sessiond holds the original of each
-server profile's declared endpoints across the profile's sessions, and of each session's
+server profile's declared endpoints across the profile's sessions, or, for a profile that
+renews them, from one restart to the next, revoking every SEND derived from the one it
+replaces, and of each session's
 vfsd and logd endpoints for the session's life, and vfsd the original of each fs driver's
 endpoint for a session. Every other
 client receives a badged cap whose badge value is chosen by the trusted minter —
@@ -877,6 +881,7 @@ number of rights it defines:
 | sessiond service endpoint | client (4: operator, shutdown, console, remote) | 1 | 4 |
 | sessiond stop endpoint (a stop source) | client (0); stop (0) | 2 | 0 |
 | a server session's declared endpoint | client (up to 12: those its server's profile declares, `endpoints`) | 1 | 12 |
+| sessiond resolve endpoint | client (up to 8: the one set names the client session's `uses` entry by its index) | 1 | 8 |
 | stopsrc (a stop source) | client (0); stop (0) | 2 | 0 |
 | logd master | client (4: query, flush, control, follow); session minter (0) | 2 | 4 |
 | a session's log endpoint (logd) | client (0); session minter (0); session service (0); session reader (0) | 4 | 0 |
@@ -1046,7 +1051,12 @@ for the server's profile, across the profile's sessions, and splits it the other
 session's leader is handed a receive-only copy from a parent of that session, revoked at its end,
 and each client session a SEND badged for that client and that endpoint, from a `SEND|GRANT`
 parent of the client session, revoked at the client's end. The original is revoked when the
-profile's restart limit is spent, which ends every client's SEND at once.
+profile's restart limit is spent, which ends every client's SEND at once. A profile that renews its
+endpoints at each restart (`endpoint_restart = revoke`) has its originals replaced at each end of
+its session, the old ones revoked with every SEND derived from them; each of its client sessions
+holds, in place of a SEND, a resolver on sessiond's resolve endpoint, badged for that client and
+that `uses` entry, on which `RESOLVE_ENDPOINT` returns a SEND on the current original, revoked at
+the client's end and at the server's next restart.
 
 sessiond is the creator for the session's vfsd, logd and view service endpoints and for the
 endpoints a server session declares, and vfsd for each fs driver a session's walks reach

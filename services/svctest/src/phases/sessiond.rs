@@ -129,6 +129,14 @@ pub fn profile_phases() -> &'static [Phase]
 /// taken the profile's image grants.
 const REQUIRED_GRANTS_TAKEN: &str = "image grants /system/config/grants/required.grants taken";
 
+/// What the view service of profile `app-server`'s session logs once it has
+/// taken the profile's image grants.
+const APP_SERVER_GRANTS_TAKEN: &str = "image grants /system/config/grants/app-server.grants taken";
+
+/// What sessiond logs of the boot profile `other-hidden`, whose leader names
+/// an entry the app does not hold, when procmgr refuses the leader's create.
+const OTHER_HIDDEN_REFUSED: &str = "profile other-hidden not started, code=";
+
 /// What sessiond logs once it has started a boot session, after the
 /// session's number and `of profile <name>`.
 const STARTED_AT_BOOT: &str = " started at boot";
@@ -136,8 +144,17 @@ const STARTED_AT_BOOT: &str = " started at boot";
 /// The services layer's profiles whose sessions sessiond starts at boot, one
 /// line each ([`STARTED_AT_BOOT`]): the ones whose file says `start = boot`
 /// and which sessiond takes (`bound-boot` and `restart-unbounded` it
-/// refuses).
-const BOOT_PROFILES: [&str; 4] = ["echo-server", "required", "dependent", "server"];
+/// refuses, and `other-hidden`'s leader create procmgr refuses
+/// ([`OTHER_HIDDEN_REFUSED`])).
+const BOOT_PROFILES: [&str; 7] = [
+    "echo-server",
+    "required",
+    "dependent",
+    "server",
+    "app-server",
+    "revoke-server",
+    "owner-server",
+];
 
 /// What sessiond logs once it has loaded its profiles and the owner registry
 /// and started its threads: the last line of its start. Its boot thread,
@@ -145,13 +162,15 @@ const BOOT_PROFILES: [&str; 4] = ["echo-server", "required", "dependent", "serve
 const LOAD_DONE: &str = "serving sessions of ";
 
 /// The refusals sessiond logs at its start, which the profiles phase checks.
-const LOAD_REFUSALS: [&str; 5] = [
+const LOAD_REFUSALS: [&str; 6] = [
     "/system/config/profiles/bound-boot.profile refused against image policy",
     "/system/config/profiles/restart-unbounded.profile refused at line",
     "/system/config/profiles/memory-unbounded.profile refused: its view service needs a finite \
      memory_max",
     "/system/config/grants/server.grants refused at line 4",
     "/system/config/grants/bound-boot.grants refused: no profile bound-boot was taken",
+    "/system/config/profiles/unadmitted.profile refused: it uses app-server:echo, which no profile \
+     taken serves it",
 ];
 
 /// How long the profiles phase waits for sessiond to have started its boot
@@ -346,14 +365,16 @@ fn profiles_phase(caps: &Caps)
         started,
         BOOT_POLL,
         phase,
-        "sessiond did not start every boot session, or required's view service took no image \
-         grants,",
+        "sessiond did not start every boot session, refuse other-hidden's start, or take required's \
+         and app-server's image grants,",
         |history| {
             let seen = |text: &str| history.iter().any(|entry| holds(&entry.bytes, text));
             BOOT_PROFILES
                 .iter()
                 .all(|name| seen(&format!("of profile {name}{STARTED_AT_BOOT}")))
                 && seen(REQUIRED_GRANTS_TAKEN)
+                && seen(APP_SERVER_GRANTS_TAKEN)
+                && seen(OTHER_HIDDEN_REFUSED)
         },
     );
     let first = |name: &str| {
@@ -373,7 +394,7 @@ fn profiles_phase(caps: &Caps)
 /// root that verified the profile's file and the profile's name. The owner
 /// registry holds no image profile's owner: an image whose build wrote the
 /// test statement holds the build's registry
-/// (`svctest_fixtures::statements::REGISTRY_RECORDS`), of two records and one
+/// (`svctest_fixtures::statements::REGISTRY_RECORDS`), of four records and one
 /// damaged record, which sessiond logged read; any other holds none, and
 /// sessiond logged it absent.
 fn image_owner_derived(entries: &[&Logged], phase: &str)
@@ -389,7 +410,7 @@ fn image_owner_derived(entries: &[&Logged], phase: &str)
             registry.is_ok(),
             "{phase}: no owner registry is at {PATH} beside the test statement"
         );
-        "owner registry read, records=2 damaged=1"
+        "owner registry read, records=4 damaged=1"
     }
     else
     {
@@ -590,6 +611,14 @@ fn nonce(operator: u64, phase: &str) -> u64
     );
     NONCE.store(nonce, Ordering::Relaxed);
     nonce
+}
+
+/// Forget the interface svctest registered, so the next open registers it
+/// again: a restarted sessiond knows no nonce an earlier instance took, and
+/// answers it `UNKNOWN_INTERFACE`.
+pub(super) fn forget_interface()
+{
+    NONCE.store(0, Ordering::Relaxed);
 }
 
 /// A nonzero random nonce.
@@ -980,6 +1009,15 @@ impl Session
 ///   own, and none to a session whose profile does not use them, and are
 ///   revoked at a client's end and at the server's last
 ///   ([`super::session_endpoints::server_endpoints`]).
+/// - A server's leader started from its profile's hidden entry finds in its
+///   view only what the profile's asks and its image grants allow
+///   ([`super::session_servers::server_view`]).
+/// - A restart of a server whose profile keeps its endpoint originals
+///   serves its clients' SENDs under their identities
+///   ([`super::session_servers::keep_across_restart`]).
+/// - A restart of a server whose profile renews its endpoint originals
+///   revokes its clients' SENDs, and a client resolves a new one under a new
+///   identity ([`super::session_servers::revoke_and_resolve`]).
 fn sessiond_phase(caps: &Caps)
 {
     let phase = "sessiond_operator";
@@ -1002,6 +1040,9 @@ fn sessiond_phase(caps: &Caps)
     app_leader(operator, phase);
     jobs_max(operator, phase);
     super::session_endpoints::server_endpoints(operator, send, phase);
+    super::session_servers::server_view(operator, phase);
+    super::session_servers::keep_across_restart(operator, send, phase);
+    super::session_servers::revoke_and_resolve(operator, send, phase);
     super::session_scratch::scratch_trees(operator, phase);
     let _ = syscall::cap_delete(send);
 }

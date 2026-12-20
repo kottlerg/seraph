@@ -46,14 +46,16 @@ use crate::util::step;
 /// `xtask/src/affected.rs`, the calling workflows), is not one.
 const KANI_INPUTS: &[&str] = &["xtask/src/commands/kani.rs", ".github/workflows/kani.yml"];
 
-/// The workflow that calls the `kani` jobs with the base of its selection
-/// and whether to skip stored passes. A change to it moves no harness's
+/// The workflow that calls the `kani` jobs, saying whether to skip stored
+/// passes. A change to it moves no harness's
 /// verdict, but can break how it calls the jobs, which only a run that
-/// verifies a crate exercises. So a change to it also selects the crate with
-/// the fewest harnesses, whose jobs the plan keeps whatever passes are
-/// stored. A change to `kani.yml`, which holds the jobs' steps, is an input
+/// verifies a crate exercises. So a `--since` selection that it changes also
+/// takes the crate with the fewest harnesses, whose jobs the plan keeps
+/// whatever passes are stored. Its own runs pass no `--since`: there the
+/// call is exercised by the next run that owes a job, or by a dispatch with
+/// `kani-prove-all`. A change to `kani.yml`, which holds the jobs' steps, is an input
 /// of every verification ([`KANI_INPUTS`]).
-const KANI_JOB: &[&str] = &[".github/workflows/build-test.yml"];
+const KANI_JOB: &[&str] = &[".github/workflows/kani-fuzz.yml"];
 
 /// The Kani release every run uses (docs/build-system.md § Toolchain). A
 /// toolchain bump moves it to the newest release that builds the harnessed
@@ -1003,8 +1005,9 @@ enum Reason
     /// crate's share of it ([`share`]).
     Share(String),
     /// The change touches the workflow that calls the jobs, and the crate
-    /// holds the fewest harnesses: its jobs run whatever passes are stored, so
-    /// the call is exercised.
+    /// holds the fewest harnesses: its jobs run whatever passes are stored.
+    /// Only a `--since` selection gives it; the workflow's own runs pass no
+    /// `--since` ([`KANI_JOB`]).
     Job(String),
 }
 

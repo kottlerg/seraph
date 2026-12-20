@@ -170,11 +170,11 @@ service executes as built, since procmgr verified it.
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
   through the request gate of `shared/ipc` (`ipc::gate`; `sessiond_labels::SERVICE_TABLE` on its
-  service endpoint, `STOP_TABLE` on its stop endpoint, `BOOTSTRAP_TABLE` on the round endpoints of
-  its view services and its configuration reader): a request whose label, badge kind, rights, word
-  count or capability count no row admits is refused with one reply, and its capabilities deleted,
-  so a label of one endpoint sent on the other is refused as one it does not serve
-  ([ipc-design.md](ipc-design.md) § Request Contract).
+  service endpoint, `STOP_TABLE` on its stop endpoint, `RESOLVE_TABLE` on its resolve endpoint,
+  `BOOTSTRAP_TABLE` on the round endpoints of its view services and its configuration reader): a
+  request whose label, badge kind, rights, word count or capability count no row admits is refused
+  with one reply, and its capabilities deleted, so a label of one endpoint sent on the other is
+  refused as one it does not serve ([ipc-design.md](ipc-design.md) § Request Contract).
 - `READ_STATEMENT`, which has sessiond make one read of the provisioning statement, is a test hook:
   sessiond serves it only under the services-layer hold and refuses it `INVALID_ARGUMENT` in any
   other image, so no session of a default image can ask for a read (`services/sessiond`;
@@ -432,8 +432,9 @@ service executes as built, since procmgr verified it.
 
 - `hwrng-protocol` (`xtask/fuzz/targets/src/bin/hwrng-protocol.rs`) drives
   `hwrng_protocol::property::hwrng_protocol_holds` over a request and a reply, from the seeds in
-  `shared/hwrng-protocol/fuzz/hwrng-protocol/seeds/`; CI's gating `fuzz` job runs it on a pull
-  request whose change can affect it and the campaign for 30 minutes.
+  `shared/hwrng-protocol/fuzz/hwrng-protocol/seeds/`; a pull request whose change can affect it runs
+  it locally (`cargo xtask fuzz hwrng-protocol`, [testing.md](testing.md) § Fuzzing),
+  `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`, and the campaign for 30 minutes.
 - The `proofs` module of `shared/hwrng-protocol/src/lib.rs` proves `requested_len` on every request
   and, by induction over a reply's words, `decode_reply` and `encode_reply`
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
@@ -445,8 +446,9 @@ service executes as built, since procmgr verified it.
   relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path (`validate_name` on each
   component), its answer to the reply of a forwarded walk (`ForwardedWalk`), and a client's decode
   of a lookup reply (`PathWalk::advance`), from the seeds in
-  `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; CI's gating `fuzz` job runs it as it
-  runs `hwrng-protocol`.
+  `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; a pull request whose change can affect
+  it runs it locally (`cargo xtask fuzz namespace-protocol`), as it runs `hwrng-protocol`, and
+  `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
 - The `proofs` modules of `shared/namespace-protocol` prove the badge decode and the rights gate on
   every badge and label, the fs-driver table's reading of a badge and its decoders' bounds on every
   request up to their bounds, the `NS_FORWARD` rights word on every label, badge and word, the
@@ -486,8 +488,9 @@ service executes as built, since procmgr verified it.
   wrappers: a creator's bootstrap round, its positional slots, its named entries and a child's
   request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
-  `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating
-  `fuzz` job runs it as it runs `hwrng-protocol`.
+  `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
+  request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
+  `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
 - The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
   their steps (each field at any offset of a payload past its longest key, and its length prefixes
   and each entry at any offset of any payload or reply) and whole to a short bound, each request,
@@ -592,8 +595,9 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 **Fuzz targets and proof harnesses.**
 
 - `gpt` (`xtask/fuzz/targets/src/bin/gpt.rs`) drives `vfsd_gpt::property::gpt_holds` over a header
-  block and a whole disk, from the seeds in `services/vfsd/gpt/fuzz/gpt/seeds/`; CI's gating `fuzz`
-  job runs it on a pull request whose change can affect it and the campaign for 30 minutes.
+  block and a whole disk, from the seeds in `services/vfsd/gpt/fuzz/gpt/seeds/`; a pull request
+  whose change can affect it runs it locally (`cargo xtask fuzz gpt`), `kani-fuzz.yml`'s `fuzz`
+  job runs it on each push to `master`, and the campaign for 30 minutes.
 - The `proofs` module of `services/vfsd/gpt/src/lib.rs` proves the property's check of a header and
   of an entry over every input, the choice between the two copies, and, by induction, the CRC32, the
   entry-array walk and the lookup ([testing.md](testing.md) § Bounded verification); CI's
@@ -603,7 +607,7 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   `storage_statement::property::storage_statement_holds` from the seeds in
   `shared/storage-statement/fuzz/storage-statement/seeds/`, and the `proofs` module of
   `shared/storage-statement/src/lib.rs` proves the line parser, the GUID, path and disk forms and
-  the conflict check. CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs.
+  the conflict check. `kani-fuzz.yml` runs the target and the proofs on each push to `master`.
 - `fat` (`xtask/fuzz/targets/src/bin/fat.rs`) drives `fatfs_parse::property::fat_holds` over a
   sector read as sector 0, as a FAT sector and as a directory sector, from the seeds in
   `services/fs/fat/fat-parse/fuzz/fat/seeds/`: the BPB decode and the place of each data cluster,
@@ -611,8 +615,8 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
   removal and free-run scans, and the numeric tails. The `proofs` module of
   `services/fs/fat/fat-parse/src/lib.rs` proves the BPB decode, the cluster places, the FAT entries,
   the short entries and their match over every input, and, by induction, the long-name run, its
-  UTF-8 assembly and the two slot scans. CI's gating `fuzz` job runs the target, and its `kani`
-  jobs the proofs.
+  UTF-8 assembly and the two slot scans. `kani-fuzz.yml` runs the target and the proofs on each push
+  to `master`.
 
 **Gaps.**
 
@@ -692,8 +696,8 @@ loader reached only through such an image is a defect, not an attack.
   exception). It runs under its creator's view (`INHERIT_VIEW`) and holds nothing more, since the
   view service refuses its `LAUNCH_VIEW`. In the image set the shell's entry and the runner's,
   `seraph.run`'s, carry `runs-unsealed`, as an interpreter's would, and no profile the image ships
-  flags a tree, so in a shipped session procmgr parses no agent's ELF; the test profile alone flags
-  usertest's tree.
+  flags a tree, so in a shipped session procmgr parses no agent's ELF; test profiles alone flag a
+  tree: usertest's, and svctest's `job-leader` session's.
 
 **Fuzz targets and proof harnesses.**
 
@@ -702,8 +706,8 @@ loader reached only through such an image is a defect, not an attack.
   `load_segments`, `tls_segment`, `load_span`, `relro_span`, `rela_table`, the relocation
   decode, validation and application, `find_note`, `parse_stack_note`, `find_note_streaming`,
   and the load plan that composes them (`plan`).
-  CI's gating `fuzz` job runs it on a pull request whose change can affect it and the campaign for
-  30 minutes.
+  A pull request whose change can affect it runs it locally (`cargo xtask fuzz elf`),
+  `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`, and the campaign for 30 minutes.
 - The `proofs` module of `shared/elf/src/lib.rs` proves the same property by induction over
   each walk ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them. A step
   proof runs each walk's step on any element and any state (a program header, a dynamic entry and
@@ -719,9 +723,9 @@ loader reached only through such an image is a defect, not an attack.
 - `driver-binding` (`xtask/fuzz/targets/src/bin/driver-binding.rs`) drives
   `driver_binding::property::decl_holds` over a declaration descriptor, from the seeds in
   `shared/driver-binding/fuzz/driver-binding/seeds/`: the header, the field walk, each field's
-  form and bounds, the finish, and the round trip of a declaration taken through `encode`. CI's
-  gating `fuzz` job runs it on a pull request whose change can affect it and the campaign for 30
-  minutes.
+  form and bounds, the finish, and the round trip of a declaration taken through `encode`. A pull
+  request whose change can affect it runs it locally (`cargo xtask fuzz driver-binding`),
+  `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`, and the campaign for 30 minutes.
 - The `proofs` module of `shared/driver-binding/src/decl.rs` proves the same property by
   induction over the field walk ([testing.md](testing.md) § Bounded verification); CI's
   `kani` jobs run them. The header and the field cut are proven on any descriptor up to
@@ -777,8 +781,10 @@ is.
   seeds in `abi/boot-protocol/fuzz/boot-protocol/seeds/`, and `init-protocol`
   (`xtask/fuzz/targets/src/bin/init-protocol.rs`) drives
   `init_protocol::property::init_protocol_holds` over a request and a module-name table, from the
-  seeds in `abi/init-protocol/fuzz/init-protocol/seeds/`; CI's gating `fuzz` job runs them on a pull
-  request whose change can affect them and the campaign for 30 minutes each.
+  seeds in `abi/init-protocol/fuzz/init-protocol/seeds/`; a pull request whose change can affect
+  them runs them locally (`cargo xtask fuzz boot-protocol`, `cargo xtask fuzz init-protocol`),
+  `kani-fuzz.yml`'s `fuzz` job runs them on each push to `master`, and the campaign for 30 minutes
+  each.
 - The `proofs` modules of `abi/boot-protocol/src/lib.rs` and `abi/boot-protocol/src/bundle.rs` prove
   `FramebufferInfo::from_bytes` on every record, the bundle's `parse_header` and `entry_at` on every
   input of up to two entries, and, by induction, the walk of the entry headers; that of
@@ -797,8 +803,9 @@ is.
   `boot_firmware::property::boot_firmware_holds` over the bootloader's readings of them, from the
   seeds in `core/boot/firmware/fuzz/boot-firmware/seeds/`: a memory map with the range a table
   claims, the MADT, RHCT, SSDT, TPM2, SPCR and DMAR the bootloader reads, the aperture seeds of any
-  ACPI table, a flattened device tree, and a list of CPU IDs. CI's gating `fuzz` job runs them on
-  a pull request whose change can affect them and the campaign for 30 minutes each.
+  ACPI table, a flattened device tree, and a list of CPU IDs. A pull request whose change can affect
+  them runs them locally (`cargo xtask fuzz boot-firmware`), `kani-fuzz.yml`'s `fuzz` job runs them
+  on each push to `master`, and the campaign for 30 minutes each.
 - The `proofs` modules of `shared/firmware-tables/src/acpi.rs`,
   `shared/firmware-tables/src/dmar.rs`, `shared/firmware-tables/src/spcr.rs` and
   `shared/firmware-tables/src/fdt.rs` prove that crate's property ([testing.md](testing.md) §
@@ -897,8 +904,9 @@ describes the remapping units truly.
   `virtio_core::property::virtio_core_holds` over the life of a split virtqueue, in which the device
   writes anything into its used ring, its descriptor table and its available index, and over the
   reads of a configuration word and of a 64-bit configuration field, from the seeds in
-  `services/drivers/virtio/core/fuzz/virtio-core/seeds/`; CI's gating `fuzz` job runs it on a pull
-  request whose change can affect it and the campaign for 30 minutes.
+  `services/drivers/virtio/core/fuzz/virtio-core/seeds/`; a pull request whose change can affect it
+  runs it locally (`cargo xtask fuzz virtio-core`), `kani-fuzz.yml`'s `fuzz` job runs it on each
+  push to `master`, and the campaign for 30 minutes.
 - The `proofs` modules of `services/drivers/virtio/core/src/virtqueue.rs` and
   `services/drivers/virtio/core/src/pci.rs` prove, by induction over a queue's life, that every
   chain submitted and every used element taken keeps the queue's bookkeeping consistent and frees
@@ -993,14 +1001,16 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   `shared/objsig/fuzz/objsig/seeds/`: `split` and its records, `Attributes::parse`,
   `Certificate::parse` with the prefix's form, `TrustStore::parse`, `EnrolledStore::parse`,
   `TrustRequest::parse` with `enrol::Lock::decode`, `enrol::key_file_key`, and
-  `index::Index::parse_as` under each names rule. CI's gating `fuzz` job
-  runs it on a pull request whose change can affect it and the campaign for 30 minutes.
+  `index::Index::parse_as` under each names rule. A pull request whose change can affect it runs it
+  locally (`cargo xtask fuzz objsig`), `kani-fuzz.yml`'s `fuzz` job runs it on each push to
+  `master`, and the campaign for 30 minutes.
 - `objsig-app` (`xtask/fuzz/targets/src/bin/objsig-app.rs`) drives `objsig::property::app_holds`
   over an input read as each name form, a seal root, a set root, a sub-listing of lines and of rows
   opened under a reference, a file under its hash tree, and a name under prefixes, from the seeds in
   `shared/objsig/fuzz/objsig-app/seeds/`: `app::Seal::parse`, `app::Set::parse`, `app::Listing`'s
-  parse and `open`, the lookups, `app::tree::tree_root` and the prefix check of a record. CI's
-  `fuzz` job runs it as it runs `objsig`.
+  parse and `open`, the lookups, `app::tree::tree_root` and the prefix check of a record. A pull
+  request whose change can affect it runs it locally (`cargo xtask fuzz objsig-app`), as it runs
+  `objsig`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
 - The `proofs` modules of `shared/objsig/src/trailer.rs`, `shared/objsig/src/attrs.rs`,
   `shared/objsig/src/cert.rs`, `shared/objsig/src/prefix.rs`, `shared/objsig/src/store.rs` and
   `shared/objsig/src/enrol.rs` prove the same property by induction over each walk
@@ -1200,8 +1210,9 @@ servers of a session's endpoints execute as built.
   `shared/app-manifest/fuzz/app-manifest/seeds/`: `Manifest::decode` against the property's own
   reading of the grammar, each step of its decoder and each line's value read as each field's, the
   accessors of a taken manifest, and `agree` against seals encoded from it, one compared field
-  changed at a time. CI's `fuzz` job runs it on a pull request whose change can affect it and the
-  campaign for 30 minutes.
+  changed at a time. A pull request whose change can affect it runs it locally (`cargo xtask fuzz
+  app-manifest`), `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`, and the campaign
+  for 30 minutes.
 - The `proofs` module of `shared/app-manifest/src/property.rs` proves the decoder's step by
   induction ([testing.md](testing.md) § Bounded verification): the reading of any key of up to 15
   bytes, an `entry` step from any state its invariant admits on any value of up to 3 bytes, each
@@ -1313,9 +1324,9 @@ configuration role ([signing.md](signing.md)).
   else.
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
   admits another, and each client's badge identity is drawn per (client, endpoint) pair under a key
-  only sessiond holds, so two servers cannot correlate a client, as built for the image's admission
-  (image policy's `clients.<profile>`; `services/sessiond`); a statement's admission is
-  [#2157](https://github.com/kottlerg/seraph/issues/2157).
+  only sessiond holds, so two servers cannot correlate a client, as built (image policy's
+  `clients.<profile>`, and the `clients` list of the server's image or machine profile;
+  `services/sessiond`).
 - A profile that sets `private_image` keeps its session's text out of the image shared across
   owners, so another owner cannot time its starts through that image, as built (`services/procmgr`,
   `services/sessiond`; [process-lifecycle.md](process-lifecycle.md) § Tree Attributes).
@@ -1339,12 +1350,12 @@ configuration role ([signing.md](signing.md)).
   the seeds in `services/sessiond/owners/fuzz/sessiond-owners/seeds/`, and the `proofs` modules of
   `services/sessiond/owners/src/lib.rs` and `services/sessiond/owners/src/registry.rs` prove the
   record decoder over every record, the CRC-32C by its step, the walk of the file and the lookup.
-  CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs. sessiond reads the
+  `kani-fuzz.yml` runs the target and the proofs on each push to `master`. sessiond reads the
   registry at start for its damage, and finds and makes owners in it when it loads machine profiles
-  and spaces. The
-  property also drives the sequence record (`sessiond_owners::sequence`) on the input and on each
-  of its 32-byte chunks, from the seeds `sequence-record` and `sequence-version-2`, and the
-  `every_sequence_record_is_judged_by_its_fields` harness proves its decoder over every record.
+  and spaces. The property also drives the sequence record (`sessiond_owners::sequence`) on the
+  input and on each of its 32-byte chunks, from the seeds `sequence-record` and
+  `sequence-version-2`, and the `every_sequence_record_is_judged_by_its_fields` harness proves its
+  decoder over every record.
 - The profile, image-policy and grants decoders (`services/sessiond/config`), the grants decoder
   reading image grants, a provisioning statement's machine grants, which the view service decodes,
   and image policy's grants ceiling, have the

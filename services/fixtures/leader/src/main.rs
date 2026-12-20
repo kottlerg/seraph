@@ -14,7 +14,8 @@
 //! under each name in its granted table, and whether it still holds its
 //! creator endpoint, `look <path>` prints how a lookup of the path answers,
 //! `text` prints the address of a page of its own text it has run, `call`,
-//! `give` and `probe` speak to an endpoint its granted table holds a SEND on (`endpoint`), `write`, `read`,
+//! `give`, `probe`, `resolve` and `view` speak to an endpoint its granted
+//! table holds a SEND or a resolver on (`endpoint`), `write`, `read`,
 //! `rm` and `ls` act on files of its own view through `std::fs` (`files`),
 //! `bundle` reads blocks of a file of an app leader's bundle (`bundle`),
 //! `identity` prints the app procmgr records it was created from, with the
@@ -150,7 +151,7 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
                 let _ = writeln!(out, "{}", look_line(args.first().copied().unwrap_or("/")));
                 let _ = out.flush();
             }
-            "call" | "give" | "probe" =>
+            "call" | "give" | "probe" | "resolve" | "view" =>
             {
                 let _ = writeln!(out, "{}", endpoint_line(command, &args));
                 let _ = out.flush();
@@ -298,8 +299,8 @@ fn look_line(path: &str) -> String
     }
 }
 
-/// The line of an endpoint command: `call <name>`, `give <name>` or
-/// `probe <name> <index>` (`endpoint`).
+/// The line of an endpoint command: `call <name>`, `give <name>`,
+/// `probe <name> <index>`, `resolve <name>` or `view <name>` (`endpoint`).
 fn endpoint_line(command: &str, args: &[&str]) -> String
 {
     match (command, args)
@@ -307,6 +308,8 @@ fn endpoint_line(command: &str, args: &[&str]) -> String
         ("call", [name]) => endpoint::call_line(name),
         ("give", [name]) => endpoint::give_line(name),
         ("probe", [name, index]) => endpoint::probe_line(name, index),
+        ("resolve", [name]) => endpoint::resolve_line(name),
+        ("view", [name]) => endpoint::view_line(name),
         _ => format!(
             "leader: usage: {command} <name>{}",
             if command == "probe" { " <index>" } else { "" }

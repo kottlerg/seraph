@@ -67,10 +67,12 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 | `private_image` | `yes` or `no` | `no` | whether the session's processes run from a private image of their programs |
 | `debug_opt_out` | `yes` or `no` | `yes` | whether the session's processes may declare themselves undebuggable or core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`) |
 | `unsealed` | `yes` or `no` | `no` | whether the session's tree carries procmgr's unsealed mark, under which a process of the session whose app entry's seal carries `runs-unsealed` may create agents from files no signature names (procmgr's `CREATE_UNSEALED`, `services/procmgr/docs/ipc-interface.md` § Label 62); the session's leader never may |
-| `log_scope` | `own`, `own+system` or `all`; or `sessions` and 1 to `profile::LOG_SCOPE_PROFILES_MAX` (8) profile names, strictly ascending | `own` | the log entries a reader of the profile's sessions is shown through its session's read capability `logd.read`: `own` those of the sessions of the session's owner, `own+system` those and the system's, `all` every entry, `sessions <profile>...` those of the sessions of the owners of the profiles named, resolved to their owners when the session's log endpoint is opened ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
+| `log_scope` | `own`, `own+system` or `all`; or `sessions` and 1 to `profile::LOG_SCOPE_PROFILES_MAX` (8) profile names, strictly ascending; a machine profile's value fits its record's field, 144 bytes, which holds two names of the longest form (§ Machine profiles) | `own` | the log entries a reader of the profile's sessions is shown through its session's read capability `logd.read`: `own` those of the sessions of the session's owner, `own+system` those and the system's, `all` every entry, `sessions <profile>...` those of the sessions of the owners of the profiles named, resolved to their owners when the session's log endpoint is opened ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
 | `sets` | 1 to `viewd_labels::SETS_MAX` (4) absolute install paths separated by spaces or tabs, each ending `.set` and at most `viewd_labels::SET_PATH_MAX` (64) bytes, none twice | `/system/config/apps.set` | the app sets the session's view composes, in order ([viewd](../../viewd/README.md)) |
 | `endpoints` | one to `endpoints::ENDPOINTS_MAX` entries `<endpoint>` or `<endpoint>:<rights>`, strictly ascending by `<endpoint>`, a name | none | the endpoints the server's sessions serve, each with the rights a client's badge on it may carry |
 | `uses` | one to `endpoints::USES_MAX` entries `<profile>:<endpoint>` or `<profile>:<endpoint>:<rights>`, strictly ascending by `<profile>:<endpoint>`, each part a name | none | the endpoints the session is a client of, each with the rights its badge carries |
+| `endpoint_restart` | `keep` or `revoke` | `keep` | what a restart of the server's session does to the profile's endpoint originals: `keep` keeps them, so a client's SEND reaches the next session; `revoke` has each end of the profile's session revoke them, ending every client's SEND, and the next session serves fresh ones, which a client takes by resolving its endpoint again through sessiond ([docs/supervision.md](../../../docs/supervision.md) § Restart Shapes) |
+| `clients` | names | none | the profiles of another owner the server admits to its endpoints, beside those image policy's `clients.<profile>` admits |
 | `persist` | `owner` or `none` | `owner` | where the session keeps its owner's storage: in the owner's directory under `/data/owners`, so the session waits for that mount, or in its view's memory (`viewd_labels::VIEW_OWNER_IN_MEMORY` in `INIT`), ending with the session and needing no mount ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
 | `seeds` | one or more names among `sessiond_labels::TEST_SEEDS` but `pwrmgr.shutdown` (`pwrmgr.deny`, `logd.query`, `logd.control`), separated by spaces or tabs, strictly ascending | none | the test seeds the session's view service receives before `INIT` (`NAMED_CAPS`), which it grants to each launch whose image grant names them ([services/viewd/docs/launch.md](../../viewd/docs/launch.md#named-capabilities) § Named capabilities), and which no leader receives itself; the usertest image's test profile alone sets it ([docs/testing.md](../../../docs/testing.md) § Test-image exception) |
 | `on_exit` | `end` or `shutdown` | `end` | what sessiond does when the leader exits: the session ends, or sessiond also calls pwrmgr `SHUTDOWN` with its `pwrmgr.shutdown` seed |
@@ -90,6 +92,8 @@ states neither. Beside the refusals of the format, a profile is refused:
   granted table carries, or an entry of its `uses` is longer, at that line;
 - when its `uses` names the profile itself, at that line: a session is never a client of its own
   profile's endpoints;
+- when its `clients` is out of order, or names the profile itself (`ErrorKind::SelfClients`), at
+  that line;
 - when it sets no `leader`, at line 0;
 - for a restart limit without a backoff, or a backoff without a limit, at the line of the one set;
 - for a `server` that does not start at boot, at the later of its `preset` and `start` lines,
@@ -98,6 +102,11 @@ states neither. Beside the refusals of the format, a profile is refused:
   server;
 - for `endpoints` on an `interactive` profile, at the later of its `preset` and `endpoints`
   lines: only a server serves declared endpoints;
+- for `endpoint_restart` on a profile that sets no `endpoints`, at the later of the two lines
+  (`ErrorKind::ShapeWithoutEndpoints`), the `endpoint_restart` line when `endpoints` is absent: a
+  restart shape acts on endpoints the profile serves;
+- for `clients` on a profile that sets no `endpoints`, at the later of the two lines
+  (`ErrorKind::ClientsWithoutEndpoints`): the list admits clients to endpoints the profile serves;
 - for `endpoints` and `uses` together stating more than `endpoints::LEADER_GRANTS_MAX` (12) entries,
   at the later of the two lines (`ErrorKind::LeaderGrantsPastMax`): the leader's granted table holds
   at most `process_abi::GRANTED_MAX` (16) entries, of which `endpoints::LEADER_GRANTS_RESERVED` (4)
@@ -129,7 +138,8 @@ others once every file is decoded and judged against image policy. A profile is 
   profile that requires it;
 - when an entry of its `uses` is not served to it (`set::serves`): no profile taken of the name
   `<profile>` declares `<endpoint>` with every right the entry asks, or that profile's owner is
-  not the client's and no `clients.<profile>` line of image policy lists the client;
+  not the client's, no `clients.<profile>` line of image policy lists the client, and the
+  profile's own `clients` does not name it;
 - when it starts at boot and its requirements lead back to it, or to a cycle of others, so no
   order starts it after every profile it requires.
 
@@ -148,7 +158,7 @@ started, and spends no restart of its own on the wait.
 |---|---|---|---|
 | `interface.<id>` | names | no line: the interface opens no profile | the profiles the interface `<id>` may open |
 | `rank.<profile>` | decimal, at most 2^32 - 1 | `0` | the profile's rank `r` ([docs/session-supervision.md](../../../docs/session-supervision.md#stop-sources) § Stop Sources) |
-| `clients.<profile>` | names, not naming `<profile>` | no line: only sessions of `<profile>`'s owner | the profiles of another owner whose sessions may be clients of the endpoints `<profile>` declares |
+| `clients.<profile>` | names, not naming `<profile>` | no line: only sessions of `<profile>`'s owner, and those `<profile>`'s own `clients` names | the profiles of another owner whose sessions may be clients of the endpoints `<profile>` declares, beside those its own `clients` names |
 | `recovery.<id>` | name | no line: the interface has no recovery console | the interface `<id>`'s recovery console: the profile sessiond opens in place of one that uses owner storage while no mount is at `/data/owners` |
 | `shutdown_grace_max` | time | `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` | the clamp on every profile's shutdown grace |
 | `machine-config` | `admit`, then optionally `local`, then pins, ascending, 0 to `procmgr_labels::INDEX_ADMIT_MAX` (4), at least 1 without `local` | no line: sessiond opens no provisioning statement | the roots a provisioning statement may be signed under: the pins, and with `local` the boot store's anchor marked `MACHINE_LOCAL`, which procmgr resolves, admitting nothing when the store holds none ([Session Supervision](../../../docs/session-supervision.md#the-machine-scope) § The machine scope) |
@@ -173,7 +183,9 @@ refused at the line.
 
 An image profile's owner is derived from the profile, so two image profiles never share one, and
 an image profile's endpoints serve a client of another image profile only when a
-`clients.<profile>` line admits it.
+`clients.<profile>` line admits it or the server profile's own `clients` names it. A machine
+profile sets `clients` only when `machine-config.profile-fields` names the key, so a provisioning
+statement admits a client of another owner only within what image policy lets it set.
 
 The shutdown step waits for a profile's sessions for `policy::shutdown_grace_ms` from its start:
 the profile's `hangup_grace`, clamped to `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`,
@@ -368,7 +380,7 @@ A profile record is one page:
 | 8 | 2 | Version, 2 |
 | 10 | 1 | The name's length, 1 to 64 |
 | 11 | 1 | Zero |
-| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`, `unsealed`, `log_scope`; a bit past the last key, or the bit of `seeds`, is refused |
+| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`, `unsealed`, `endpoint_restart`, `clients`, `log_scope`; a bit past the last key, or the bit of `seeds`, is refused |
 | 16 | 64 | The name, zero past its length |
 | 80 | 1 | `preset`: 1 `interactive`, 2 `server` |
 | 81 | 1 | `start`: 1 `open`, 2 `boot` |
@@ -384,7 +396,7 @@ A profile record is one page:
 | 104 | 8 | `services_share`, as `memory_max` |
 | 112 | 8 | `restart_backoff`, a `u64` in milliseconds, 1 to `value::TIME_MAX_MS` |
 | 120 | 8 | `hangup_grace`, a `u64` in milliseconds, 0 to `value::TIME_MAX_MS` |
-| 128 | 1 | Zero |
+| 128 | 1 | `endpoint_restart`: 1 `keep`, 2 `revoke` |
 | 129 | 1 | The entry's length, 1 to 64 |
 | 130 | 2 | The identifier's length, a `u16`, 1 to 256 |
 | 132 | 256 | The leader's identifier, zero past its length |
@@ -397,9 +409,10 @@ A profile record is one page:
 | 1036 | 288 | `sets`, its paths joined by one space |
 | 1324 | 768 | `endpoints`, its entries joined by one space |
 | 2092 | 1280 | `uses`, its entries joined by one space |
-| 3372 | 194 | Zero |
-| 3566 | 2 | The length of `log_scope`, a `u16` |
-| 3568 | 528 | `log_scope`, its words joined by one space |
+| 3372 | 2 | The length of `clients` |
+| 3374 | 576 | `clients`, its names joined by one space |
+| 3950 | 2 | The length of `log_scope`, a `u16` |
+| 3952 | 144 | `log_scope`, its words joined by one space |
 
 A scalar's field holds a value only when the key mask sets the key; a scalar whose key is not set is
 zero, and so are an unset list's length and field and, for an unset `leader`, its lengths,

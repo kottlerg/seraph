@@ -143,6 +143,7 @@ pub mod charge_node;
 pub mod checkpoint;
 pub mod console_whole_lines;
 pub mod crash;
+pub mod crash_reports;
 pub mod crashd;
 pub mod critical_creates;
 pub mod deadline;
@@ -281,6 +282,15 @@ pub fn all() -> Vec<Phase>
         .collect()
 }
 
+/// The phases of logd's session endpoints, in order: the test minter's
+/// sessions, their readers, and crash reports' senders on them.
+fn logd_session_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(logd_sessions::phases());
+    out.extend_from_slice(logd_readers::phases());
+    out.extend_from_slice(crash_reports::phases());
+}
+
 /// The phases after the startup and fixture-check ones, in order.
 fn ordered() -> Vec<Phase>
 {
@@ -391,8 +401,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(acpi::phases());
     out.extend_from_slice(vfsd::phases());
     out.extend_from_slice(session_minters::phases());
-    out.extend_from_slice(logd_sessions::phases());
-    out.extend_from_slice(logd_readers::phases());
+    logd_session_phases(&mut out);
     out.extend_from_slice(vfsd_sessions::phases());
     out.extend_from_slice(unmount::phases());
     out.extend_from_slice(vfsd_caps::phases());

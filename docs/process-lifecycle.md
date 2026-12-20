@@ -358,7 +358,7 @@ at creation time. Examples:
   same identity),
   which is also the death-EQ correlator procmgr binds and the
   correlator of the death entry procmgr posts to logd's death queue
-  (logd evicts the slot of that exact badge). Identity is
+  (logd evicts the slot of that exact badge and the live slot of its crash report). Identity is
   reconciled across the three views without any auxiliary
   mapping.
 - `ProcessInfo.sched_control_cap` — baseline `SchedControl` cap covering the

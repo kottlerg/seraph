@@ -71,6 +71,7 @@ lifetime.
 | a service that seeds `logd.control` | `SEND` badged with the control right (`LOG_CONTROL_AUTHORITY`) | `SINK_LIST`, `SINK_SET` (§ Sink control) |
 | a service that seeds `logd.flush` | `SEND` badged with the flush right (`LOG_FLUSH_AUTHORITY`) | `LOG_FLUSH` (§ Flush barrier) |
 | a service that seeds `logd.sessions` (sessiond) or `logd.sessions.test` (svctest) | `SEND|GRANT` badged `SESSION_MINTER_BADGE` or `SESSION_MINTER_TEST_BADGE` | `OPEN_SESSION`, `RESET_SESSIONS` (§ Session minter) |
+| a holder of the debug authority, through procmgr's `CRASH_REPORTER` for a process of the system's origin | `SEND` badged `log_labels::crash_report_badge(process badge)` | `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME`, `CRASH_ORIGIN` (§ Crash reports) |
 | real-logd on its first launch, or on a restart before procmgr reports init reaped | `SEND` (un-badged) | single-use `HANDOVER_PULL` drain to init-logd, then `HANDOVER_RELEASE` (a failed call retried for up to `RELEASE_RETRY_BUDGET_US` (1 s); repeated after a further drain while init-logd defers it), then deleted via `cap_delete` whether or not it was acked. Absent (`cap[1]` reads as `0`) on a later restart. Each call is bounded by `HANDOVER_CALL_TIMEOUT_MS` (1 s) |
 
 ### Badge kinds
@@ -86,10 +87,12 @@ of the label's kind that carries the label's rights (`log_labels::served_on`).
 | session minter | 1 | none | `OPEN_SESSION`, `RESET_SESSIONS` on the master endpoint (§ Session minter); `END_SESSION` on a session's endpoint (§ Session endpoints) |
 | session service | 2 | none | the stream labels, on a session's endpoint only (§ Session endpoints) |
 | session reader | 3 | none | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY` and `LOG_SUBSCRIBE`, on a session's endpoint only, through its read scope (§ Session readers) |
+| crash report | 4 | none | the stream labels and `CRASH_ORIGIN`, on the master endpoint and on a session's endpoint (§ Crash reports) |
 
 | Label | Served on |
 |---|---|
-| `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | any client badge, whatever its rights |
+| `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | any client badge, whatever its rights, and a crash report's badge |
+| `CRASH_ORIGIN` | a crash report's badge |
 | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE` | a client badge with the query or the follow right |
 | `SINK_LIST`, `SINK_SET` | a client badge with the control right |
 | `LOG_FLUSH` | a client badge with the flush right |
@@ -109,8 +112,8 @@ of the label's kind that carries the label's rights (`log_labels::served_on`).
 - A stream label on a badge of another kind makes no slot: a `STREAM_RECORD` is answered
   `RECORD_REJECTED`, and `STREAM_BYTES` and `STREAM_REGISTER_NAME` get an empty reply (label 0)
   and are dropped.
-- A query, subscribe or sink label on a badge that does not serve it is refused `QUERY_DENIED`, a
-  `LOG_FLUSH` `FLUSH_DENIED`.
+- A query, subscribe, sink or `CRASH_ORIGIN` label on a badge that does not serve it is refused
+  `QUERY_DENIED`, a `LOG_FLUSH` `FLUSH_DENIED`.
 
 ## Labels accepted
 
@@ -337,6 +340,11 @@ Reply: `label = 0`. Sender unblocks. A sender of a session's origin (§ Session 
 that registers a name a sender of the system's origin registered in this instance is answered
 `NAME_REFUSED` (4) and keeps the name it had ([sinks.md](sinks.md) § Session origin).
 
+The name `crash-report` (`log_labels::CRASH_REPORT_NAME`) belongs to the crash reports' slots,
+which logd names itself (§ Crash reports): a sender that registers it is stored as `crash-report_`
+(`logd_codec::instance::CRASH_REPORT_NAME_TAKEN`), and a crash report's own registration is
+answered `NAME_REFUSED` and changes nothing.
+
 The name `kernel` belongs to the kernel's slot (`LOG_BADGE_KERNEL`, 3;
 [`handover-protocol.md`](handover-protocol.md) § Kernel log): a sender that registers it is stored
 as `kernel_` (`logd_codec::kernel::stored_name`), as init-logd stores it. `QUERY_SLOTS` and
@@ -491,7 +499,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (16) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (17) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -563,8 +571,8 @@ words each, from `data[0]`:
 
 | Word | Content |
 |---|---|
-| 0 | badge: the sender's badge; for a sender on a session's endpoint, the badge's identity, its process badge, whatever the kind (§ Session endpoints) |
-| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2, `SLOT_PREVIOUS` 3), the name's length in bits 8-15, in bit 16 whether the slot is a service of its session (its badge of the session-service kind), in bit 17 whether it is a previous slot of no origin (`unowned`: its entries came from a persistent store record that carries none, [sinks.md](sinks.md) § The ring), bits 18-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
+| 0 | badge: the sender's badge; for a sender on a session's endpoint, the badge's identity, its process badge, whatever the kind, but a crash report's whole badge (§ Session endpoints, § Crash reports) |
+| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2, `SLOT_PREVIOUS` 3), the name's length in bits 8-15, in bit 16 whether the slot is a service of its session (its badge of the session-service kind), in bit 17 whether it is a previous slot of no origin (`unowned`: its entries came from a persistent store record that carries none, [sinks.md](sinks.md) § The ring), in bit 18 whether it is a crash report's slot (`crash_report`: its badge of the crash-report kind, § Crash reports), bits 19-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
 | 2 | exit reason of the death that evicted the slot; 0 for any other state |
 | 3-8 | the display name, `MAX_NAME_LEN` (48) bytes little-endian, zero-padded; empty for a slot that registered none |
 | 9 | the slot serial: logd numbers each slot it creates from 1, never reusing a number within an instance, and a history entry names its slot by it |
@@ -714,8 +722,10 @@ everything after its cursor on each wake. A `STREAM_BYTES` message that
 completes no line retains no entry and signals no one.
 
 **The subscriber's end.** logd makes one token Notification per subscription
-index at start, so the owner makes no object to answer, and keeps its own
-capability to each. For a subscription it derives the subscriber's copy, then
+index with the index's pool, the `logd.query` and `logd.follow` pools' at start
+and a session readers' chunk's when the session thread makes the chunk, so the
+owner makes no object to answer, and keeps its own capability to each. For a
+subscription it derives the subscriber's copy, then
 binds a sole-reference observer
 (`SYS_CAP_BIND_SOLE_REFERENCE`,
 [core/kernel/docs/capability-internals.md](../../../core/kernel/docs/capability-internals.md)
@@ -726,8 +736,11 @@ deletes its token, or dies and its capabilities go, the token falls to logd's
 one reference: the kernel posts on the deleting CPU's next drain, at the latest
 after its next timer tick, and logd's main thread wakes, ends the subscription,
 deletes its signal and frees the index, whose token the next subscription there
-takes. A subscriber ends its subscription by deleting its token, and a reply
-that does not reach it deletes the copy and ends the subscription the same way.
+takes. Until then the subscription counts against its pool and its session's quota, so a
+subscription asked for at once may be refused `QUERY_FULL`; a subscriber that kept its own
+capability to the signal sees the end when that capability is the Notification's one reference
+(`SYS_CAP_INFO`'s `CAP_INFO_SOLE_REFERENCE`). A subscriber ends its subscription by deleting its
+token, and a reply that does not reach it deletes the copy and ends the subscription the same way.
 logd makes the token, rather than taking one from the subscriber, so no other
 reference to it exists: a capability a subscriber moved could share its object
 with the signal or with another subscription's token, which would hold logd at
@@ -839,14 +852,16 @@ each message against the request gate's `log_labels::SESSION_TABLE`:
 
 | Label | Served on |
 |---|---|
-| `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | a client badge with no rights, which procmgr mints for each of the session's processes, or a badge of the session-service kind, which it mints for the session's view service |
+| `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | a client badge with no rights, which procmgr mints for each of the session's processes, a badge of the session-service kind, which it mints for the session's view service, or a crash report's badge, which it mints for a holder of the debug authority (§ Crash reports) |
+| `CRASH_ORIGIN` (27) | a crash report's badge, its one data word the version (§ Crash reports) |
 | `END_SESSION` (26) | `log_labels::END_BADGE`, the session-minter kind over identity 0, which the minter mints on the endpoint's original |
 | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE` | `log_labels::READER_BADGE`, the session-reader kind over identity 0, which the minter mints on the session's `SEND|GRANT` parent (§ Session readers) |
 
 A refused message is answered with the gate's refusal and its caps deleted. The thread hands each
 admitted stream message to the owner, which alone holds logd's state, by a call with a lent buffer
 (`internal::SESSION_LINE`, § Owner thread), and the owner serves it as a sender of the session's
-origin under the badge's identity, exactly as it serves the master endpoint's stream labels: the
+origin under the badge's identity, a crash report's under its whole badge, exactly as it serves the
+master endpoint's stream labels: the
 window, the name refusal (`NAME_REFUSED`) and the history are the same. The thread replies to the
 sender with the owner's answer. A message of a session that ended meanwhile is dropped and answered
 as an evicted sender's.
@@ -916,6 +931,61 @@ The session thread hands each admitted reader request to the owner by a call wit
 A reader badge serves no other label: the request gate refuses every label but those five on it, a
 stream label with `WrongKind`, and the refused message makes no slot. A process or service badge
 of the session serves none of the reader labels.
+
+## Crash reports
+
+A crash report is what a holder of a process's debug authority writes about the process, crashd's
+crash block among them ([services/crashd/docs/block-format.md](../../crashd/docs/block-format.md)).
+Its lines are kept under the process's own origin, so the readers that see the process's lines see
+its crash report, and in a slot apart from the process's, so no line a process writes reads as its
+crash report:
+
+- **The sender.** procmgr's `CRASH_REPORTER`
+  ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 63:
+  `CRASH_REPORTER`) derives, on the process's log source (the session's endpoint for a process of
+  a session, the master endpoint for any other), a `SEND` badged
+  `log_labels::crash_report_badge(process badge)`: the crash-report kind (4) with no rights over
+  the process badge's identity. A process holds only its badged `SEND`, from which no other badge
+  is derived, so no process mints one. procmgr, svcmgr and a session endpoint's minter hold
+  un-badged `SEND`s and are trusted not to mint the kind for another sender.
+- **The slot.** logd keys the slot by the whole badge, on a session's endpoint too, where the
+  process's slot is keyed by the identity, so the two never share a slot. logd names the slot
+  `crash-report` (`log_labels::CRASH_REPORT_NAME`) when it makes it, numbered as any name's
+  instances are ([sinks.md](sinks.md) § Display names), and the label carries the session's prefix
+  as any slot of its origin does. No other slot shows under the name
+  (§ `stream_labels::STREAM_REGISTER_NAME` (11)), a crash report keeps it whatever it registers, and
+  logd never answers a crash report `NAME_UNKNOWN`, since its slot always holds the name. A
+  handover's name for a crash report's badge installs nothing.
+- **The flag.** `QUERY_SLOTS` marks the slot a crash report's (bit 18 of word 1, `crash_report`),
+  and its word 0 is the whole badge. A reader that trusts a crash block trusts it only from a
+  flagged slot: the block was written by a holder of the debug authority through procmgr, about the
+  process the badge's identity names.
+- **The eviction.** A death of the process evicts the crash report's slot with the process's, when
+  it is live (§ Death-notification cascade), and a resync evicts it with its process
+  (§ Death-queue resync). A crash report written after its process's death makes a slot that the
+  next resync evicts.
+
+### `log_labels::CRASH_ORIGIN` (27)
+
+The origin a crash report's lines are kept under, asked on a crash report's badge alone, on either
+endpoint: the system's on the master endpoint, the session's class and owner on a session's
+endpoint. It tells the holder the owner whose readers see the crash report.
+
+| Request word | Content |
+|---|---|
+| `data[0]` | `LOG_LABELS_VERSION`; another version: `QUERY_VERSION_MISMATCH` |
+
+The request carries no cap and, on a session's endpoint, no other word, which the request gate
+checks. The reply is `QUERY_OK` with one entry:
+
+| Word | Content |
+|---|---|
+| 0 | 0 for the system's origin; for a session's origin, 1 more than the class's code (1 interactive, 2 server) |
+| 1-2 | the session's owner's id, 16 bytes little-endian; 0 for the system's origin |
+
+On the master endpoint a badge of another kind is refused `QUERY_DENIED`; on a session's endpoint
+the request gate refuses it, and a request of a session that ended meanwhile is refused
+`QUERY_DENIED`. `ipc::log_query::crash_origin` reads the reply.
 
 ## Owner thread
 
@@ -1260,8 +1330,8 @@ instance's queue, so its fresh table hears every death after it.
 
 logd's drain consumes each event as that death entry (`syscall::DeathEvent`,
 the full `u64` badge in the correlator word) and evicts the slot of exactly
-that badge from the hash-keyed badge table, so a death evicts only the dead
-sender's slot. Idempotent on already-evicted badges.
+that badge from the hash-keyed badge table, and the live slot of its crash report (§ Crash
+reports), so a death evicts only the dead sender's slots. Idempotent on already-evicted badges.
 
 When a death event evicts a slot, logd logs one line on the serial console,
 tagged `[logd]`:
@@ -1302,16 +1372,17 @@ that drain or the next), so it asks the main thread for a resync
 
 1. The owner, at the main thread's call, snapshots the badges of its child
    slots: every badge at or above `log_badges::LOG_BADGE_FIRST_CHILD` with no
-   kind or rights bit (`badge & !IDENTITY_MASK == 0`), which only procmgr-spawned children carry.
-   A `LOG_QUERY_AUTHORITY` badge (§ Queries) that sent a stream label has a slot
-   but is no candidate.
+   kind or rights bit (`badge & !IDENTITY_MASK == 0`), which only procmgr-spawned children carry,
+   and the crash-report badge over such a badge's identity (§ Crash reports), whose slot goes with
+   its process (`logd_codec::resync::resync_key`). A `LOG_QUERY_AUTHORITY` badge (§ Queries)
+   that sent a stream label has a slot but is no candidate.
 2. A helper thread walks procmgr's live badges with
    [`QUERY_LIVE_PROCESSES`](../../procmgr/docs/ipc-interface.md) through the
    `DEATH_EQ_AUTHORITY` cap, page by page, checking that each page ascends past
    the cursor, sends the list back over a channel, and signals the resync
    notification.
 3. On that wake the main thread lends the owner the list, and the owner evicts
-   every snapshot badge the walk did not list, logging
+   every snapshot slot whose process badge the walk did not list, logging
    `reclaim (resync): badge=<badge> name=<name>` for each (a record with the
    message `reclaim (resync):` and the death drain's fields but `exit_reason`).
    A slot created after the snapshot is no candidate, so a sender that starts

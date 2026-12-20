@@ -271,6 +271,7 @@ fn messages_hold(words: &[u64], shape: u64)
         slot_round_trip_holds(&msg, index);
     }
     origin_wire_holds(&msg);
+    crash_origin_wire_holds(&msg);
     slot_identity_request_holds(&msg);
     slot_identity_reply_holds(&msg);
     history_holds(&msg);
@@ -1057,8 +1058,8 @@ pub(crate) fn subscribed_holds(msg: &IpcMessage)
 /// [`slot_entry`] reads entry `index` of a `QUERY_SLOTS` reply from its
 /// [`SLOT_ENTRY_WORDS`] words from word `index * SLOT_ENTRY_WORDS`: the
 /// badge, the state (bits 0..8 of the second word), the name length (bits
-/// 8..16), the service flag (bit 16), the no-origin flag (bit 17) and the
-/// instance number (bits 32..64),
+/// 8..16), the service flag (bit 16), the no-origin flag (bit 17), the
+/// crash-report flag (bit 18) and the instance number (bits 32..64),
 /// the exit reason, the name's six words, the serial, and the generation
 /// (bits 0..32 of the last word) and the session reference (bits 32..64). It
 /// refuses an index at or past the label's count or the reply's words and a
@@ -1096,14 +1097,16 @@ pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
             u64::from(entry.instance),
             u64::from(entry.session),
             entry.service,
-            entry.unowned
+            entry.unowned,
+            entry.crash_report
         ),
         (
             at(10) & 0xFFFF_FFFF,
             at(1) >> 32,
             at(10) >> 32,
             at(1) & (1 << 16) != 0,
-            at(1) & (1 << 17) != 0
+            at(1) & (1 << 17) != 0,
+            at(1) & (1 << 18) != 0
         ),
         "a slot's generation, instance number or origin was misread"
     );
@@ -1137,6 +1140,7 @@ pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
             session: entry.session,
             service: entry.service,
             unowned: entry.unowned,
+            crash_report: entry.crash_report,
             name: entry.name(),
         });
     }
@@ -1166,6 +1170,41 @@ pub(crate) fn origin_wire_holds(msg: &IpcMessage)
             origin_entry(&origin_reply(&origin)),
             Some(origin),
             "an origin does not round-trip"
+        );
+    }
+}
+
+/// A [`CRASH_ORIGIN`] request [`log_query::decode_crash_origin_request`] takes
+/// carries the version, as [`log_query::crash_origin_request`] builds it; a
+/// reply [`log_query::crash_origin`] reads is read again the same from what
+/// [`log_query::crash_origin_reply`] builds of it, and names the system's
+/// origin only with no owner.
+///
+/// [`CRASH_ORIGIN`]: crate::log_labels::CRASH_ORIGIN
+pub(crate) fn crash_origin_wire_holds(msg: &IpcMessage)
+{
+    use crate::log_query::{
+        CrashOrigin, crash_origin, crash_origin_reply, crash_origin_request,
+        decode_crash_origin_request,
+    };
+    if decode_crash_origin_request(msg).is_ok()
+    {
+        assert_eq!(
+            msg.word(0),
+            crash_origin_request().word(0),
+            "a crash origin request of another version was taken"
+        );
+    }
+    if let Some(origin) = crash_origin(msg)
+    {
+        assert!(
+            origin != CrashOrigin::System || (msg.word(1) == 0 && msg.word(2) == 0),
+            "the system's origin was read with an owner"
+        );
+        assert_eq!(
+            crash_origin(&crash_origin_reply(&origin)),
+            Some(origin),
+            "a crash origin does not round-trip"
         );
     }
 }
@@ -1238,7 +1277,8 @@ pub(crate) fn slot_push_holds(fields: &SlotFields<'_>)
             again.instance,
             again.session,
             again.service,
-            again.unowned
+            again.unowned,
+            again.crash_report
         ),
         (
             fields.badge,
@@ -1249,7 +1289,8 @@ pub(crate) fn slot_push_holds(fields: &SlotFields<'_>)
             fields.instance,
             fields.session,
             fields.service,
-            fields.unowned
+            fields.unowned,
+            fields.crash_report
         ),
         "a slot entry does not round-trip"
     );
@@ -2698,12 +2739,14 @@ pub(crate) fn svcmgr_gate_holds(opcode: u64, raw: u64, more: u16)
     wider_still_served(svcmgr_labels::served_on, opcode, badge, more);
 }
 
-/// [`log_labels::served_on`] serves the stream labels on any client badge,
-/// the query labels on one carrying the query or the follow right, the sink
-/// labels on one carrying the control right and the flush label on one
-/// carrying the flush right; no label on another kind, the session minter
-/// among them; and a badge carrying more rights of its kind is served every
-/// label the badge is (`services/logd/docs/ipc-interface.md` § Endpoint).
+/// [`log_labels::served_on`] serves the stream labels on any client badge
+/// and on a crash report's badge, `CRASH_ORIGIN` on a crash report's badge
+/// alone, the query labels on a client badge carrying the query or the follow
+/// right, the sink labels on one carrying the control right and the flush
+/// label on one carrying the flush right; no label on another kind, the
+/// session minter among them; and a badge carrying more rights of its kind is
+/// served every label the badge is (`services/logd/docs/ipc-interface.md`
+/// § Endpoint).
 pub(crate) fn log_gate_holds(label_id: u64, raw: u64, more: u16)
 {
     let badge = Badge::from_raw(raw);
@@ -2715,9 +2758,21 @@ pub(crate) fn log_gate_holds(label_id: u64, raw: u64, more: u16)
     {
         return;
     }
+    let crash = badge.kind() == log_labels::CRASH_REPORT;
     assert!(
-        badge.kind() == Kind::CLIENT,
+        badge.kind() == Kind::CLIENT || crash,
         "a label was served on another kind"
+    );
+    assert!(
+        !crash
+            || matches!(
+                label_id,
+                stream_labels::STREAM_BYTES
+                    | stream_labels::STREAM_RECORD
+                    | stream_labels::STREAM_REGISTER_NAME
+                    | log_labels::CRASH_ORIGIN
+            ),
+        "a crash report's badge was served a label but its stream's and CRASH_ORIGIN"
     );
     let rights = badge.rights();
     let defined = match label_id
@@ -2725,6 +2780,11 @@ pub(crate) fn log_gate_holds(label_id: u64, raw: u64, more: u16)
         stream_labels::STREAM_BYTES
         | stream_labels::STREAM_RECORD
         | stream_labels::STREAM_REGISTER_NAME => true,
+        log_labels::CRASH_ORIGIN =>
+        {
+            assert!(crash, "CRASH_ORIGIN was served on a client badge");
+            true
+        }
         log_labels::QUERY_SLOTS
         | log_labels::QUERY_HISTORY
         | log_labels::QUERY_ORIGIN
@@ -4171,14 +4231,17 @@ pub(crate) fn log_minter_request_decodes(
 /// A message on `msg` badged `badge` that a session's log endpoint admits
 /// ([`crate::log_labels::SESSION_TABLE`]) is a stream label, its low 16 bits
 /// and no bit of the shared labels, with no cap, on a client or a
-/// session-service badge; `END_SESSION` whole, with no data word and no cap,
-/// on a session-minter badge; or a reader's request whole, on a reader badge,
-/// with no cap but `LOG_SUBSCRIBE`'s one at most.
+/// session-service badge, or a crash report's; `END_SESSION` whole, with no
+/// data word and no cap, on a session-minter badge; a reader's request whole,
+/// on a reader badge, with no cap but `LOG_SUBSCRIBE`'s one at most; or
+/// `CRASH_ORIGIN` whole, with one data word and no cap, on a crash report's
+/// badge.
 pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
 {
     use crate::log_labels::{
-        END_SESSION, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS,
-        SESSION_MINTER, SESSION_READER, SESSION_SERVICE, SESSION_TABLE, SessionOp,
+        CRASH_ORIGIN, CRASH_REPORT, END_SESSION, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_ORIGIN,
+        QUERY_SLOT_IDENTITY, QUERY_SLOTS, SESSION_MINTER, SESSION_READER, SESSION_SERVICE,
+        SESSION_TABLE, SessionOp,
     };
     use crate::stream_labels::{STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME};
     let msg = IpcMessage { badge, ..*msg };
@@ -4189,7 +4252,8 @@ pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
     };
     let kind = crate::badge::Badge::from_raw(badge).kind();
     let opcode = msg.label & 0xFFFF;
-    let stream = kind == crate::badge::Kind::CLIENT || kind == SESSION_SERVICE;
+    let stream =
+        kind == crate::badge::Kind::CLIENT || kind == SESSION_SERVICE || kind == CRASH_REPORT;
     let read = |label: u64| kind == SESSION_READER && msg.label == label && msg.caps().is_empty();
     let holds = match admitted.op()
     {
@@ -4213,6 +4277,13 @@ pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
         SessionOp::Subscribe =>
         {
             kind == SESSION_READER && msg.label == LOG_SUBSCRIBE && msg.caps().len() <= 1
+        }
+        SessionOp::CrashOrigin =>
+        {
+            kind == CRASH_REPORT
+                && msg.label == CRASH_ORIGIN
+                && msg.word_count() == 1
+                && msg.caps().is_empty()
         }
     } && msg.label & gate::SHARED_LABELS != gate::SHARED_LABELS;
     assert!(holds, "a session's log endpoint admitted another message");
@@ -7489,6 +7560,29 @@ mod tests
         assert!(reaches(
             &|m, _| crate::log_query::decode_origin_request(m).is_ok()
         ));
+        // A crash report's stream and CRASH_ORIGIN, admitted on its badge,
+        // which `request_gates_hold` reads from `data[0]`.
+        let crash_op = |m: &IpcMessage| {
+            let badged = IpcMessage {
+                badge: m.word(0),
+                ..*m
+            };
+            crate::gate::gate_with(&crate::log_labels::SESSION_TABLE, &badged, |_| {})
+                .ok()
+                .filter(|_| crate::log_labels::is_crash_report(badged.badge))
+                .map(|admitted| admitted.op())
+        };
+        assert!(reaches(
+            &|m, _| crash_op(m) == Some(crate::log_labels::SessionOp::Bytes)
+        ));
+        assert!(reaches(
+            &|m, _| crash_op(m) == Some(crate::log_labels::SessionOp::CrashOrigin)
+        ));
+        assert!(reaches(&|m, _| {
+            crate::log_query::crash_origin(m).is_some_and(|origin| {
+                matches!(origin, crate::log_query::CrashOrigin::Session { .. })
+            })
+        }));
     }
 
     // Defect caught: seeds that no longer reach a sender-identity request
@@ -7505,6 +7599,24 @@ mod tests
             };
             crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, &msg, |_| {})
                 .is_ok_and(|admitted| admitted.op() == crate::procmgr_labels::AppOp::QuerySender)
+        });
+        assert!(reached);
+    }
+
+    // Defect caught: seeds that no longer reach a CRASH_REPORTER admitted on
+    // the debug authority, so the search starts from no input past the row's
+    // right check.
+    #[test]
+    fn the_seeds_reach_the_crash_reporter_row()
+    {
+        let reached = named_seeds().iter().any(|(_, bytes)| {
+            let msg = input_message(bytes);
+            let msg = IpcMessage {
+                badge: word_of(&msg, 0),
+                ..msg
+            };
+            crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, &msg, |_| {})
+                .is_ok_and(|admitted| admitted.op() == crate::procmgr_labels::AppOp::CrashReporter)
         });
         assert!(reached);
     }
@@ -8119,19 +8231,27 @@ mod tests
     /// The prefixes of the file names of the seeds written for logd's query
     /// requests, each of which carries `LOG_LABELS_VERSION` in `data[0]`, in
     /// the order [`request_decoded`] reads them.
-    const REQUEST_PREFIXES: [&str; 5] = [
+    const REQUEST_PREFIXES: [&str; 6] = [
         "slots-request",
         "history-request",
         "subscribe-request",
         "origin-request",
         "slot-identity-request",
+        "crash-origin-request",
     ];
 
     /// The outcome of the decoder of the request a seed named `name` was
     /// written for, or `None` for a seed of no logd query request.
     fn request_decoded(name: &str, msg: &IpcMessage) -> Option<Result<(), u64>>
     {
-        let [slots, history, subscribe, origin, slot_identity] = REQUEST_PREFIXES;
+        let [
+            slots,
+            history,
+            subscribe,
+            origin,
+            slot_identity,
+            crash_origin,
+        ] = REQUEST_PREFIXES;
         if name.starts_with(slots)
         {
             Some(decode_slots_request(msg).map(drop))
@@ -8151,6 +8271,10 @@ mod tests
         else if name.starts_with(slot_identity)
         {
             Some(crate::log_query::decode_slot_identity_request(msg).map(drop))
+        }
+        else if name.starts_with(crash_origin)
+        {
+            Some(crate::log_query::decode_crash_origin_request(msg))
         }
         else
         {
@@ -8181,10 +8305,11 @@ mod tests
                 }
             }
         }
-        let [slots, history, _, origin, slot_identity] = decoded;
+        let [slots, history, _, origin, slot_identity, crash_origin] = decoded;
         assert!(
-            slots > 0 && history > 0 && origin > 0 && slot_identity > 0,
-            "no seed of a slots, a history, an origin or a slot identity request: {decoded:?}"
+            slots > 0 && history > 0 && origin > 0 && slot_identity > 0 && crash_origin > 0,
+            "no seed of a slots, a history, an origin, a slot identity or a crash origin \
+             request: {decoded:?}"
         );
     }
 }

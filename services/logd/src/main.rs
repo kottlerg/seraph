@@ -42,14 +42,14 @@ use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SINK_UNSERVED, SetRequest, SinkView};
 use ipc::log_flush::{FLUSH_DENIED, Flush, FlushAnswer};
 use ipc::log_labels::{
-    LOG_FLUSH, LOG_SUBSCRIBE, PROFILE_NAME_MAX, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOT_IDENTITY,
-    QUERY_SLOTS, SINK_LIST, SINK_SET, follows, is_minter_label, served_on,
+    CRASH_ORIGIN, LOG_FLUSH, LOG_SUBSCRIBE, PROFILE_NAME_MAX, QUERY_HISTORY, QUERY_ORIGIN,
+    QUERY_SLOT_IDENTITY, QUERY_SLOTS, SINK_LIST, SINK_SET, follows, is_minter_label, served_on,
 };
 use ipc::log_query::{
-    HistoryRequest, QUERY_DENIED, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE,
-    SlotIdentity, Subscribed, Walk as HistoryWalk, decode_origin_request,
-    decode_slot_identity_request, decode_slots_request, decode_subscribe_request, origin_reply,
-    refusal,
+    CrashOrigin, HistoryRequest, QUERY_DENIED, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK,
+    QUERY_STALE, SlotIdentity, Subscribed, Walk as HistoryWalk, crash_origin_reply,
+    decode_crash_origin_request, decode_origin_request, decode_slot_identity_request,
+    decode_slots_request, decode_subscribe_request, origin_reply, refusal,
 };
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
 use ipc::recv_guard::RecvGuard;
@@ -1469,27 +1469,21 @@ fn take_snapshot(st: &mut LogdState) -> bool
             .slots
             .keys()
             .copied()
-            .filter(|&b| logd_codec::resync::is_resync_candidate(b)),
+            .filter(|&b| logd_codec::resync::resync_key(b).is_some()),
     );
-    snapshot.sort_unstable();
+    snapshot.sort_unstable_by_key(|&b| logd_codec::resync::snapshot_order(b));
     true
 }
 
-/// Evict every slot of the resync's snapshot whose badge `live`, the walk's
-/// ascending list, lacks, logging each reclaim line.
+/// Evict every slot of the resync's snapshot whose process's badge
+/// (`logd_codec::resync::resync_key`) `live`, the walk's ascending list,
+/// lacks, logging each reclaim line.
 fn evict_missing(st: &mut LogdState, live: &[u64])
 {
     let snapshot = core::mem::take(&mut st.resync_snapshot);
     for badge in logd_codec::resync::evictable(&snapshot, live)
     {
-        let evicted = st
-            .table
-            .retire(badge, Eviction::Resync)
-            .map(|slot| slot.name().to_vec());
-        if let Some(name) = evicted
-        {
-            log_reclaim(st, badge, Cause::Resync, &name);
-        }
+        evict(st, badge, Eviction::Resync, Cause::Resync);
     }
     st.resync_snapshot = snapshot;
 }
@@ -1561,12 +1555,40 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     self_log(buf.as_str());
 }
 
+/// Retire the slot of `badge` as `eviction` says, and log its reclaim line
+/// of `cause` when it had one.
+fn evict(st: &mut LogdState, badge: u64, eviction: Eviction, cause: Cause)
+{
+    let evicted = st
+        .table
+        .retire(badge, eviction)
+        .map(|slot| slot.name().to_vec());
+    if let Some(name) = evicted
+    {
+        log_reclaim(st, badge, cause, &name);
+    }
+}
+
+/// The badge of the live slot of the crash report of the process whose badge
+/// is `badge` (`ipc::log_labels::crash_report_badge`), which goes with the
+/// process's; `None` when it has none. Only a live slot is retired, so a
+/// death leaves the recent evictions (`EVICTED_BADGES`) to the badges that
+/// wrote: a crash report written after its process's death makes a slot the
+/// next resync evicts (`logd_codec::resync::resync_key`).
+fn crash_report_of(st: &LogdState, badge: u64) -> Option<u64>
+{
+    let report = ipc::log_labels::crash_report_badge(badge);
+    (logd_codec::resync::resync_key(report).is_some() && st.table.slots.contains_key(&report))
+        .then_some(report)
+}
+
 /// Non-blocking drain of the death event queue, run by the owner before each
 /// client's request and when the main thread finds the queue ready
 /// ([`internal::DRAIN_DEATHS`]). Each death event procmgr posts carries the
 /// exit reason and the dead process's full badge as the correlator
-/// (`syscall::DeathEvent`); the drain evicts the slot of exactly that badge
-/// and logs its reclaim line.
+/// (`syscall::DeathEvent`); the drain evicts the slot of exactly that badge,
+/// and the live slot of its crash report ([`crash_report_of`]), and logs
+/// each reclaim line.
 ///
 /// [`LogdState::deaths`] counts the takes since one last found the queue
 /// empty (`death_set::OverflowWatch`). When it reaches a full queue's worth,
@@ -1585,13 +1607,20 @@ fn drain_deaths(st: &mut LogdState, logd: &Logd)
         };
         let full = st.deaths.took();
         let exit_reason = death.exit_reason;
-        let evicted = st
-            .table
-            .retire(death.correlator, Eviction::Death { exit_reason })
-            .map(|slot| slot.name().to_vec());
-        if let Some(name) = evicted
+        evict(
+            st,
+            death.correlator,
+            Eviction::Death { exit_reason },
+            Cause::Death { exit_reason },
+        );
+        if let Some(report) = crash_report_of(st, death.correlator)
         {
-            log_reclaim(st, death.correlator, Cause::Death { exit_reason }, &name);
+            evict(
+                st,
+                report,
+                Eviction::Death { exit_reason },
+                Cause::Death { exit_reason },
+            );
         }
         if full
         {
@@ -1765,6 +1794,22 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     {
         reply.set(answer_flush(st, msg));
     }
+    else if label_id == CRASH_ORIGIN
+    {
+        // On the master log endpoint a crash report's lines land under the
+        // system's origin.
+        reply.set(
+            if served_on(CRASH_ORIGIN, msg.badge)
+            {
+                decode_crash_origin_request(msg)
+                    .map_or_else(refusal, |()| crash_origin_reply(&CrashOrigin::System))
+            }
+            else
+            {
+                refusal(QUERY_DENIED)
+            },
+        );
+    }
     else
     {
         // Unknown / legacy label (e.g. GET_LOG_CAP from a hypothetical
@@ -1886,6 +1931,9 @@ fn serve_session_read(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
         .reader(slot)
         .map(|(generation, scope)| (generation, *scope))
     {
+        // The session table admits it on a crash report's badge alone, which
+        // no reader scope governs.
+        _ if msg.label == CRASH_ORIGIN => crash_origin_answer(st, slot, &msg),
         None => refusal(QUERY_DENIED),
         Some((generation, scope)) =>
         {
@@ -1930,6 +1978,30 @@ fn serve_session_read(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
     }
     lent.1 = answer;
     reply.set_status(internal::READ_ANSWERED);
+}
+
+/// Answer a crash report's `CRASH_ORIGIN` `msg` on session slot `slot`'s
+/// endpoint: the session's origin, its class and its owner, under which the
+/// crash report's lines land; `QUERY_DENIED` when the slot has no open
+/// session or the table keeps no record of its origin.
+fn crash_origin_answer(st: &LogdState, slot: u16, msg: &IpcMessage) -> IpcMessage
+{
+    if let Err(code) = decode_crash_origin_request(msg)
+    {
+        return refusal(code);
+    }
+    st.sessions
+        .origin_of(slot)
+        .and_then(|session| st.table.origin(session))
+        .map_or_else(
+            || refusal(QUERY_DENIED),
+            |origin| {
+                crash_origin_reply(&CrashOrigin::Session {
+                    class: origin.class,
+                    owner: origin.owner,
+                })
+            },
+        )
 }
 
 /// Serve a call of one of logd's own threads ([`internal`]), leaving its
@@ -3182,8 +3254,9 @@ fn keep_kernel_record(
 /// serial and name generation (`QUERY_HISTORY`), so a rename changes the
 /// slot's one current name and number (`QUERY_SLOTS`), which every line of
 /// the sender then renders under, earlier ones included. `false` when the
-/// name is refused: a sender of a session's `origin` claimed a name a sender
-/// of the system's origin registered (`SlotTable::register_origin_name`).
+/// name is refused: a crash report's sender, whose slot logd names, asked
+/// for one, or a sender of a session's `origin` claimed a name a sender of
+/// the system's origin registered (`SlotTable::register_origin_name`).
 fn register_name(
     st: &mut LogdState,
     badge: u64,

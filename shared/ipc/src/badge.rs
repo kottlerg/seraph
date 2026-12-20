@@ -441,7 +441,8 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
-    // logd's master endpoint: the client and the session minter.
+    // logd's master endpoint: the client, the session minter and the crash
+    // report.
     &[
         KindRights {
             kind: Kind::CLIENT,
@@ -451,9 +452,14 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             kind: log_labels::SESSION_MINTER,
             rights: Rights::NONE,
         },
+        KindRights {
+            kind: log_labels::CRASH_REPORT,
+            rights: Rights::NONE,
+        },
     ],
     // A session's log endpoint (logd): the client, the session minter, the
-    // session service and the session reader, none with a right.
+    // session service, the session reader and the crash report, none with a
+    // right.
     &[
         KindRights {
             kind: Kind::CLIENT,
@@ -469,6 +475,10 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         },
         KindRights {
             kind: log_labels::SESSION_READER,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: log_labels::CRASH_REPORT,
             rights: Rights::NONE,
         },
     ],

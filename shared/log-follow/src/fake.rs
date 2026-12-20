@@ -140,6 +140,7 @@ impl Logd
                         session: session_of(serial),
                         service: false,
                         unowned: self.unowned.contains(&serial),
+                        crash_report: false,
                         name: name.as_bytes(),
                     },
                 )

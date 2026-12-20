@@ -1013,6 +1013,13 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             app_create::handle_query_sender_identity(&req, ctx, reply);
         }
 
+        procmgr_labels::CRASH_REPORTER =>
+        {
+            // Admitted by `procmgr_labels::APP_TABLE`: a client badge
+            // carrying `DEBUG_AUTHORITY`, one word, no cap.
+            handle_crash_reporter(&req, ctx, reply);
+        }
+
         procmgr_labels::SNAPSHOT =>
         {
             handle_snapshot(&req, ipc_buf, ctx, reply);
@@ -1513,6 +1520,40 @@ fn handle_detach_process(req: &IpcMessage, table: &mut process::ProcessTable, re
         Err(process_table::AttachRefusal::NotAttachable) => procmgr_errors::NOT_ATTACHABLE,
     };
     reply.set_status(code);
+}
+
+/// Handle `CRASH_REPORTER` — reply with a SEND on the log source of the
+/// process `data[0]` names, badged `log_labels::CRASH_REPORT` over its
+/// badge (`services/procmgr/docs/ipc-interface.md` § `CRASH_REPORTER`).
+/// The source is the session's log endpoint the entry keeps, or procmgr's
+/// master log source; both are un-badged, which `cap_derive_badge`
+/// requires. The SEND is derived under the table lock, while the entry holds
+/// its source, as a child's copy of it is (`child_log_source`), so a
+/// teardown never deletes the source under the derivation.
+fn handle_crash_reporter(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
+{
+    let tables = ctx.tables.lock();
+    let derived = process_table::crash_reporter_target(&tables.table, req.word(0))
+        .ok_or(procmgr_errors::INVALID_BADGE)
+        .and_then(|(badge, source)| {
+            let source = if source == 0 { ctx.log_ep } else { source };
+            syscall::cap_derive_badge(
+                source,
+                syscall::RIGHTS_EP_SEND,
+                ipc::log_labels::crash_report_badge(badge),
+            )
+            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
+        });
+    drop(tables);
+    match derived
+    {
+        Ok(reporter) => reply.set_or_delete_caps(
+            IpcMessage::builder(procmgr_errors::SUCCESS)
+                .cap(reporter)
+                .build(),
+        ),
+        Err(code) => reply.set_status(code),
+    }
 }
 
 /// Handle `MAKE_RESIDENT` — have memmgr make the range `data[1]`, `data[2]`

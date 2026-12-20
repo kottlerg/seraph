@@ -6,9 +6,10 @@
 //! logd's death-queue resync: the decisions behind evicting the slots of
 //! senders whose death posts a full death queue dropped.
 //!
-//! logd snapshots its child slots ([`is_resync_candidate`]), walks procmgr's
-//! live badges page by page (`procmgr_labels::QUERY_LIVE_PROCESSES`, each
-//! reply checked by [`decode_live_page`]), and evicts the snapshot badges the
+//! logd snapshots its child slots and their crash reports' slots
+//! ([`resync_key`]), walks procmgr's live badges page by page
+//! (`procmgr_labels::QUERY_LIVE_PROCESSES`, each reply checked by
+//! [`decode_live_page`]), and evicts the snapshot slots whose process the
 //! walk did not list ([`evictable`]). A slot created after the snapshot is
 //! never a candidate, so a sender that starts during the walk keeps its slot.
 //! [`WalkGate`] decides when a walk runs: one at a time, and one more after
@@ -30,6 +31,27 @@ use ipc::procmgr_labels::LIVE_PROCESSES_PAGE;
 pub const fn is_resync_candidate(badge: u64) -> bool
 {
     badge >= LOG_BADGE_FIRST_CHILD && badge & !ipc::badge::IDENTITY_MASK == 0
+}
+
+/// The process badge a resync looks for in procmgr's live badges to keep the
+/// slot of `badge`: the badge itself for a resync candidate
+/// ([`is_resync_candidate`]), and the process badge its identity names for a
+/// crash report's sender with no right (`log_labels::CRASH_REPORT`) over a
+/// procmgr-spawned child's identity, whose slot goes with its process. `None`
+/// for every other badge, whose slot no resync evicts.
+#[must_use]
+pub const fn resync_key(badge: u64) -> Option<u64>
+{
+    let identity = badge & ipc::badge::IDENTITY_MASK;
+    if is_resync_candidate(badge)
+        || (ipc::log_labels::crash_report_badge(identity) == badge && is_resync_candidate(identity))
+    {
+        Some(identity)
+    }
+    else
+    {
+        None
+    }
 }
 
 /// Check one `QUERY_LIVE_PROCESSES` reply against the cursor `after` the
@@ -66,17 +88,33 @@ pub fn decode_live_page(reply: &IpcMessage, after: Option<u64>) -> Option<(&[u64
     Some((badges, count == LIVE_PROCESSES_PAGE))
 }
 
-/// The snapshot badges absent from `live`: the senders that died while
-/// their death post was lost. Both slices are sorted ascending (a full walk
-/// lists `live` in order), so one merge pass finds them.
+/// The snapshot badges whose process badge ([`resync_key`]) is absent from
+/// `live`: the slots of senders that died while their death post was lost,
+/// and of their crash reports. `snapshot` is sorted ascending by
+/// [`snapshot_order`] and `live` ascending (a full walk lists it in order),
+/// so one merge pass finds them.
 pub fn evictable<'a>(snapshot: &'a [u64], live: &'a [u64]) -> impl Iterator<Item = u64> + 'a
 {
     let mut live = live.iter().peekable();
     snapshot.iter().copied().filter(move |&badge| {
-        while live.next_if(|&&l| l < badge).is_some()
+        let key = resync_key(badge).unwrap_or(badge);
+        while live.next_if(|&&l| l < key).is_some()
         {}
-        live.peek() != Some(&&badge)
+        live.peek() != Some(&&key)
     })
+}
+
+/// The order a resync's snapshot is sorted in for [`evictable`]: by the
+/// process badge a slot goes with ([`resync_key`]), and by the badge itself
+/// among the slots of one process.
+#[must_use]
+pub const fn snapshot_order(badge: u64) -> (u64, u64)
+{
+    match resync_key(badge)
+    {
+        Some(key) => (key, badge),
+        None => (badge, badge),
+    }
 }
 
 /// When logd's live-process walks run: at most one at a time, and, when a
@@ -221,6 +259,44 @@ mod tests
         assert_eq!(ev(&[16, 40], &[]), [16, 40]);
         assert_eq!(ev(&[], &[16]), [] as [u64; 0]);
         assert_eq!(ev(&[16, 40], &[16, 40]), [] as [u64; 0]);
+    }
+
+    // Defect caught: a crash report's slot kept past its process's death
+    // when the death post was lost, or evicted while its process lives, or
+    // a slot of a badge with a right (a query holder's, a session's) taken
+    // for a process's.
+    #[test]
+    fn a_crash_reports_slot_goes_with_its_process()
+    {
+        use ipc::log_labels::crash_report_badge;
+        let child = LOG_BADGE_FIRST_CHILD + 4;
+        let other = LOG_BADGE_FIRST_CHILD + 9;
+        assert_eq!(resync_key(child), Some(child));
+        assert_eq!(resync_key(crash_report_badge(child)), Some(child));
+        assert_eq!(
+            resync_key(crash_report_badge(LOG_BADGE_FIRST_CHILD - 1)),
+            None
+        );
+        assert_eq!(resync_key(crash_report_badge(0)), None);
+        let query = ipc::log_labels::authority_badge(ipc::log_labels::LOG_QUERY_AUTHORITY);
+        assert_eq!(resync_key(child | query), None);
+        assert_eq!(
+            resync_key(child | ipc::log_labels::SESSION_MINTER_BADGE),
+            None
+        );
+
+        let mut snapshot = vec![
+            crash_report_badge(other),
+            other,
+            crash_report_badge(child),
+            child,
+        ];
+        snapshot.sort_unstable_by_key(|&b| snapshot_order(b));
+        let ev = |live: &[u64]| evictable(&snapshot, live).collect::<Vec<_>>();
+        assert_eq!(ev(&[child]), [other, crash_report_badge(other)]);
+        assert_eq!(ev(&[other]), [child, crash_report_badge(child)]);
+        assert_eq!(ev(&[child, other]), [] as [u64; 0]);
+        assert_eq!(ev(&[]).len(), 4);
     }
 
     #[test]

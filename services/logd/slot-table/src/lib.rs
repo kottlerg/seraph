@@ -1418,12 +1418,15 @@ impl SlotTable
 
     /// The live slot of `badge` in `slots`, created of `origin` when absent,
     /// owned as its session's record in `origins` states, which then counts
-    /// it; `None` when the live slot is of another origin, or `origin` names
-    /// a session the table keeps no record of.
+    /// it, and named `ipc::log_labels::CRASH_REPORT_NAME`, numbered in
+    /// `names`, when `badge` is a crash report's sender's; `None` when the
+    /// live slot is of another origin, or `origin` names a session the table
+    /// keeps no record of.
     fn live_slot<'a>(
         slots: &'a mut HashMap<u64, Slot>,
         serials: &mut u64,
         origins: &mut BTreeMap<u32, SessionRecord>,
+        names: &mut NameCounters<Box<[NameCount]>>,
         badge: u64,
         origin: SlotOrigin,
     ) -> Option<&'a mut Slot>
@@ -1441,11 +1444,14 @@ impl SlotTable
             record.slots = record.slots.saturating_add(1);
             owner = OwnerKey::of_session(record.origin.class, record.origin.owner);
         }
-        Some(
-            slots
-                .entry(badge)
-                .or_insert_with(|| new_slot(serials, badge, origin, owner)),
-        )
+        let slot = slots
+            .entry(badge)
+            .or_insert_with(|| new_slot(serials, badge, origin, owner));
+        if ipc::log_labels::is_crash_report(badge)
+        {
+            slot.set_name(ipc::log_labels::CRASH_REPORT_NAME, |name| names.next(name));
+        }
+        Some(slot)
     }
 
     /// A slot of session `session` left the table: the record counts it no
@@ -1525,6 +1531,7 @@ impl SlotTable
             &mut self.slots,
             &mut self.serials,
             &mut self.origins,
+            &mut self.names.0,
             badge,
             origin,
         )?;
@@ -1567,10 +1574,15 @@ impl SlotTable
     /// (`services/logd/docs/ipc-interface.md`
     /// § `stream_labels::STREAM_REGISTER_NAME`). An evicted sender's badge
     /// finds its name, so its message is dropped as [`Self::sender_slot`]
-    /// says, not refused.
+    /// says, not refused; so does a crash report's sender's, whose slot logd
+    /// names as it makes it ([`Self::origin_slot`]).
     #[must_use]
     pub fn name_lost(&self, badge: u64) -> bool
     {
+        if ipc::log_labels::is_crash_report(badge)
+        {
+            return false;
+        }
         match self.slots.get(&badge)
         {
             Some(slot) => slot.name.is_empty(),
@@ -1636,9 +1648,10 @@ impl SlotTable
 
     /// Register `name` as [`Self::register_name`] does, for the sender
     /// `badge` of `origin`. `false`, the name refused and the slot's name
-    /// unchanged, for a sender of a session's origin and a name a sender of
-    /// the system's origin registered in this logd instance (kept among
-    /// [`SYSTEM_NAMES_MAX`]); `true` otherwise, a name dropped as an evicted
+    /// unchanged, for a crash report's sender, whose slot logd names
+    /// ([`Self::origin_slot`]), and for a sender of a session's origin and a
+    /// name a sender of the system's origin registered in this logd instance
+    /// (kept among [`SYSTEM_NAMES_MAX`]); `true` otherwise, a name dropped as an evicted
     /// sender's, or as that of a sender whose badge's live slot is of another
     /// origin ([`Self::origin_slot`]), included. A name a sender of the
     /// system's origin registers joins the kept names.
@@ -1646,7 +1659,7 @@ impl SlotTable
     {
         let name = name.get(..MAX_NAME_LEN).unwrap_or(name);
         let system = origin.session == 0;
-        if !system && self.system_names.contains(name)
+        if ipc::log_labels::is_crash_report(badge) || (!system && self.system_names.contains(name))
         {
             return false;
         }
@@ -1658,6 +1671,7 @@ impl SlotTable
             &mut self.slots,
             &mut self.serials,
             &mut self.origins,
+            &mut self.names.0,
             badge,
             origin,
         )
@@ -1835,6 +1849,7 @@ impl SlotTable
                     session: slot.origin.session,
                     service: slot.origin.service,
                     unowned: false,
+                    crash_report: ipc::log_labels::is_crash_report(badge),
                     name: &slot.name,
                 },
             )
@@ -1857,6 +1872,7 @@ impl SlotTable
                     session: r.slot.origin.session,
                     service: r.slot.origin.service,
                     unowned: false,
+                    crash_report: ipc::log_labels::is_crash_report(r.badge),
                     name: &r.slot.name,
                 },
             )
@@ -1883,6 +1899,7 @@ impl SlotTable
                         session: p.slot.origin.session,
                         service: false,
                         unowned: p.slot.owner.class == OriginClass::None,
+                        crash_report: ipc::log_labels::is_crash_report(p.badge),
                         name: &p.slot.name,
                     },
                 )
@@ -1922,10 +1939,16 @@ impl SlotTable
     /// Install one slot's badge, name and the name's instance number from the
     /// init-logd handover replies, and raise the name's count to the number,
     /// so this table never gives it again. A slot that holds the name under
-    /// the same number is left as it is. History lines arrive separately as
+    /// the same number is left as it is, and a crash report's sender's badge
+    /// (`ipc::log_labels::CRASH_REPORT`), whose name only logd gives, installs
+    /// nothing. History lines arrive separately as
     /// [`Self::install_history_line`].
     pub fn install_from_handover(&mut self, badge: u64, name: &[u8], instance: u32)
     {
+        if ipc::log_labels::is_crash_report(badge)
+        {
+            return;
+        }
         let (slot, names) = self.slot_with_names(badge);
         names.observe(name.get(..MAX_NAME_LEN).unwrap_or(name), instance);
         slot.install_label(name, instance);
@@ -2027,8 +2050,9 @@ impl SlotTable
 
     /// Retain `entry` in `sender`'s previous slot, made when the table holds
     /// none of its badge, name (in its stored form; the store holds the stored
-    /// form already, and the kernel's slot keeps the `kernel` it was written
-    /// under), instance number and owner, a new slot of a session's class
+    /// form already; the kernel's slot keeps the `kernel` it was written under,
+    /// and a crash report's the `crash-report` logd named it), instance number
+    /// and owner, a new slot of a session's class
     /// taking the reference of its owner's previous origin
     /// ([`Self::previous_origin`]),
     /// under the history's byte bound and no bound on the slot's entries:
@@ -2037,8 +2061,11 @@ impl SlotTable
     fn install_previous(&mut self, sender: PreviousSender<'_>, entry: HistoryEntry) -> u64
     {
         let mut stored = [0u8; MAX_NAME_LEN];
-        let len = if sender.badge == ipc::log_badges::LOG_BADGE_KERNEL
-            && sender.name == logd_codec::kernel::KERNEL_NAME
+        let kept = (sender.badge == ipc::log_badges::LOG_BADGE_KERNEL
+            && sender.name == logd_codec::kernel::KERNEL_NAME)
+            || (ipc::log_labels::is_crash_report(sender.badge)
+                && sender.name == ipc::log_labels::CRASH_REPORT_NAME);
+        let len = if kept
         {
             stored.get_mut(..sender.name.len()).map_or(0, |dst| {
                 dst.copy_from_slice(sender.name);
@@ -2436,7 +2463,7 @@ mod tests
         use death_set::OverflowWatch;
         use death_set::model::KernelQueue;
         use ipc::log_badges::{LOG_BADGE_FIRST_CHILD, LOG_BADGE_PROCMGR};
-        use logd_codec::resync::{WalkGate, evictable, is_resync_candidate};
+        use logd_codec::resync::{WalkGate, evictable, resync_key, snapshot_order};
 
         const RING: u32 = 2;
         let mut table = SlotTable::default();
@@ -2480,9 +2507,9 @@ mod tests
             .slots
             .keys()
             .copied()
-            .filter(|&b| is_resync_candidate(b))
+            .filter(|&b| resync_key(b).is_some())
             .collect();
-        snapshot.sort_unstable();
+        snapshot.sort_unstable_by_key(|&b| snapshot_order(b));
         let missing: Vec<u64> = evictable(&snapshot, &live).collect();
         for badge in missing
         {
@@ -3161,6 +3188,32 @@ mod tests
         assert_eq!(rows, [KERNEL_NAME.to_vec(), b"kernel_".to_vec()]);
     }
 
+    // Defect caught: the previous boot's crash-report lines, kept in the
+    // store under `crash-report`, installed under `crash-report_`, the name
+    // of a process that registered `crash-report`, so only the slot's flag
+    // tells the two apart.
+    #[test]
+    fn a_previous_crash_report_keeps_its_name()
+    {
+        use ipc::log_labels::{CRASH_REPORT_NAME, crash_report_badge};
+
+        let mut table = SlotTable::default();
+        let report = crash_report_badge(5);
+        table.install_previous_line(sender(report, CRASH_REPORT_NAME, 1), 1, INFO, b"fault");
+        table.install_previous_line(sender(5, CRASH_REPORT_NAME, 1), 2, INFO, b"impostor");
+        let rows: Vec<_> = table
+            .slot_rows()
+            .map(|r| (r.name.to_vec(), r.crash_report))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (CRASH_REPORT_NAME.to_vec(), true),
+                (b"crash-report_".to_vec(), false)
+            ]
+        );
+    }
+
     // Defect caught: a previous slot listed after the history dropped every
     // entry of it, or a sink that passes previous entries counted as owing
     // them.
@@ -3234,6 +3287,58 @@ mod tests
     fn line_charge(len: usize) -> usize
     {
         ENTRY_FIXED_BYTES + len
+    }
+
+    // Defect caught: a crash report's slot shown under a name its writer
+    // chose (a process naming its lines `crash-report`, a crash report
+    // taking another name), two crash reports under one label, a crash
+    // report's slot not flagged or owned as another origin's, or a crash
+    // report refused as a sender that lost its name.
+    #[test]
+    fn a_crash_reports_slot_is_named_and_flagged_by_logd_alone()
+    {
+        use ipc::log_labels::{CRASH_REPORT_NAME, crash_report_badge};
+        let mut table = SlotTable::default();
+        let a = table
+            .open_session(owned_origin(b"a", Class::Interactive, 0xA))
+            .unwrap();
+        let child = ipc::log_badges::LOG_BADGE_FIRST_CHILD + 3;
+        let first = crash_report_badge(child);
+        let second = crash_report_badge(child + 1);
+        assert!(!table.name_lost(first));
+        assert!(!table.register_origin_name(first, SlotOrigin::SYSTEM, b"svc"));
+        assert!(!table.register_origin_name(second, of_session(a), b"svc"));
+        let _ = table.sender_slot(first).unwrap();
+        let _ = table.origin_slot(second, of_session(a)).unwrap();
+        assert_eq!(table.name_of(first), (CRASH_REPORT_NAME, 1));
+        assert_eq!(table.name_of(second), (CRASH_REPORT_NAME, 2));
+        assert!(!table.register_origin_name(first, SlotOrigin::SYSTEM, b"svc"));
+        assert_eq!(table.name_of(first), (CRASH_REPORT_NAME, 1));
+        table.install_from_handover(first, b"svc", 9);
+        assert_eq!(table.name_of(first), (CRASH_REPORT_NAME, 1));
+        let mut stored = [0u8; MAX_NAME_LEN];
+        let len = stored_name(CRASH_REPORT_NAME, &mut stored);
+        table.register_name(child, stored.get(..len).unwrap());
+        assert_ne!(table.name_of(child).0, CRASH_REPORT_NAME);
+        let owner_a = OwnerKey::of_session(Class::Interactive, OwnerId([0xA; 16]));
+        let rows: Vec<(u64, bool, OwnerKey)> = table
+            .owned_slot_rows()
+            .map(|(owner, row)| (row.badge, row.crash_report, owner))
+            .collect();
+        for row in [
+            (first, true, OwnerKey::SYSTEM),
+            (second, true, owner_a),
+            (child, false, OwnerKey::SYSTEM),
+        ]
+        {
+            assert!(rows.contains(&row), "{row:?} {rows:?}");
+        }
+        let _ = table.retire(first, Eviction::Death { exit_reason: 1 });
+        assert!(
+            table
+                .slot_rows()
+                .any(|r| r.badge == first && r.crash_report && r.state == SLOT_EVICTED_DEATH)
+        );
     }
 
     // Defect caught: a session reader's subscriber woken for an entry its

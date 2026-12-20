@@ -131,6 +131,7 @@ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Labe
 `READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and § Label 58:
 `RELEASE_TREE_CREATOR`, label 59 in § Label 59: `QUERY_ROOT`, label 60 in § Label 60: `READ_INDEX`,
 label 61 in § Label 61: `QUERY_SENDER_IDENTITY`, label 62 in § Label 62: `CREATE_UNSEALED`,
+label 63 in § Label 63: `CRASH_REPORTER`,
 label 45 in § Label 45: `NARROW`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33:
 `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in
 § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE`
@@ -1540,7 +1541,8 @@ registry** it reads, and label 26 the **core-path declaration** its `ATTACH_PROC
 `procmgr_labels::DEBUG_AUTHORITY` (right 1), which svcmgr mints, from the un-badged procmgr source
 init endows it, for a service whose definition sets `debug_authority = yes` ([`.svc` Service
 Definitions](../../svcmgr/docs/service-definitions.md)); no other path mints it, so an image that
-stages no such service has no attach path. The crash service
+stages no such service has no attach path. `CRASH_REPORTER` (label 63) is served on the same
+badge, by the request gate (§ Label 63: `CRASH_REPORTER`). The crash service
 ([services/crashd/README.md](../../crashd/README.md)) and the GDB stub
 ([services/gdbstub/README.md](../../gdbstub/README.md)) are its consumers.
 
@@ -3756,6 +3758,47 @@ beside its pages and regions
 | 11 | declarations: bit 0 `CHECKPOINT_NO_DEBUG` (Label 21), bit 1 `CHECKPOINT_NO_CORE` (Label 26), bit 2 `CHECKPOINT_PRIVATE_IMAGE`, procmgr sharing no image object with the process; a reader refuses any other bit |
 | 12 | the length of the process's verified image body, whether or not procmgr shares an image object with it |
 | 13 to 20 | the body's SHA-512, its 64 bytes in order |
+
+### Label 63: `CRASH_REPORTER`
+
+Mint the `SEND` a crash report about a process is written on: its lines are kept under the
+process's own origin, in a slot logd keeps apart from the process's and flags as a crash report's
+([services/logd/docs/ipc-interface.md](../../logd/docs/ipc-interface.md) § Crash reports).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::CRASH_REPORTER` (63) |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
+| `data[0]` | The process badge of the target |
+| caps | None |
+
+procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge carrying
+`DEBUG_AUTHORITY` with exactly one data word and no cap, and refuses any other with
+`ipc::gate::REQUEST_REFUSED`. Under one hold of the table lock procmgr finds the target
+(`process_table::crash_reporter_target`) and derives, on the target's log source, a `SEND` badged
+`ipc::log_labels::crash_report_badge(process badge)`: logd's crash-report kind with no rights over
+the process badge's identity. The log source is the one the process's tree committed (§ Label 51),
+a `SEND` on its session's log endpoint, for a process of a session, and the master log endpoint for
+any other. A `SEND` on a session's endpoint descends from the session's log source, so the
+session's end, which revokes that source's parent, ends it with the session's other `SEND`s.
+
+A process that declared itself undebuggable (Label 21) is served too. The `SEND` is write-only into
+the process's own origin: it reads nothing of the process, reaches none of its memory, threads or
+capabilities, and logd serves on it only the stream labels and `CRASH_ORIGIN`, which names the
+origin's class and owner. What a crash report says of such a process comes from what its holder may
+read, which the declaration still bounds.
+
+**Reply (success):** no data word; `caps[0]` the `SEND`. procmgr keeps no copy and no record of
+it, so a second request for the same target mints another `SEND` of the same badge, which logd
+keys to the same slot.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_BADGE` | No live process carries the badge |
+| 2 | `OUT_OF_MEMORY` | The derivation failed |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: another badge kind, no `DEBUG_AUTHORITY`, not one data word, or a cap |
 
 ---
 

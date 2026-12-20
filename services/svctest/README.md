@@ -1062,7 +1062,9 @@ The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the r
 while `/data/owners` is unmounted and not charged: a stop of its session just before the forced
 unmount is charged, sessiond logging the restarts left, its session ended by the unmount is held
 with the same restarts left, and after the remount its session is listed (`rank_session(12)`) within
-10 s.
+20 s, which covers the backoff of a restart still due when the mount returns. The
+`vfsd_owners_watch` phase before them, whose forced unmount ends that session first, waits the same
+way after its remount, so `vfsd_unmount_busy_then_forced` finds the server started.
 
 The `sessiond_restart` phase (`phases/session_restart.rs`, after the unmount and vfsd phases)
 records the keys of the sessions sessiond lists, kills sessiond through `caps[28]`, and waits for

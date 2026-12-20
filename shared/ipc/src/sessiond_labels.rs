@@ -9,8 +9,9 @@
 //! and a stop-authority holder lists and stops the programs of those sessions
 //! (docs/session-supervision.md).
 //!
-//! sessiond serves six endpoints, each through the request gate
-//! ([`crate::gate`]) and a table of its own. Its service endpoint, the one its
+//! sessiond serves four endpoints, and a fifth, its resolve endpoint, when it
+//! holds its identity key, each through the request gate ([`crate::gate`])
+//! and a table of its own. Its service endpoint, the one its
 //! recipe provides, serves the interface labels, [`END_SESSIONS`] and
 //! [`RESUME_SESSIONS`] on client badges, and [`HOLD_ROOTS`] and
 //! [`READ_STATEMENT`] in a services-layer image, by [`SERVICE_TABLE`]: svcmgr mints
@@ -25,17 +26,18 @@
 //! client badge with no right, by [`BOOTSTRAP_TABLE`]: the view services'
 //! and the configuration reader's, whose one process holds a SEND on it whose
 //! badge's identity names its session, and asks it for its named rounds
-//! ([`crate::bootstrap::pack_named`]). Its resolve endpoint, which it creates,
-//! serves [`RESOLVE_ENDPOINT`] on a client badge, by [`RESOLVE_TABLE`]: the
-//! resolvers a client session's leader holds of the endpoints of server
-//! profiles that revoke their endpoints at each restart, each badge's identity
-//! naming the session by its bootstrap identity and its one right naming the
-//! profile's `uses` entry by its index; one thread of sessiond's alone
-//! receives on it. Each gate refuses
-//! every request its table has no row for, the other endpoint's labels among
-//! them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
-//! the reply codes below answer the refusals the handlers make on a request's
-//! content. The interface labels avoid the stop labels' values.
+//! ([`crate::bootstrap::pack_named`]). Its resolve endpoint, which it creates
+//! when it holds the key it draws clients' identities under, serves
+//! [`RESOLVE_ENDPOINT`] on a client badge, by [`RESOLVE_TABLE`]: the resolvers
+//! a client session's leader holds of the endpoints of server profiles that
+//! revoke their endpoints at each restart, each badge's identity naming the
+//! session by its bootstrap identity and its one right naming the profile's
+//! `uses` entry by its index; one thread of sessiond's alone receives on it.
+//! Each gate refuses every request its table has no row for, the other
+//! endpoints' labels among them, with [`crate::gate::REQUEST_REFUSED`], and
+//! deletes its capabilities; the reply codes below answer the refusals the
+//! handlers make on a request's content. The interface labels avoid the stop
+//! labels' values.
 //!
 //! An interface is of one kind, which the rights of the badge it registered
 //! on name ([`interface_id`]): image policy binds profiles to that kind's id,

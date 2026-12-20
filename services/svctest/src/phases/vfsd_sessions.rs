@@ -70,7 +70,11 @@
 //!   losses counted one up, and `OWNER_ROOT` replies `NO_MOUNT` then. The
 //!   phase waits for sessiond to read the unmount before it mounts again,
 //!   and for it to read the mount before it ends
-//!   (`unmount::await_sessiond_unmount`, `unmount::await_sessiond_mount`).
+//!   (`unmount::await_sessiond_unmount`, `unmount::await_sessiond_mount`),
+//!   and then for `owner-server`'s session, which the unmount ended and
+//!   whose restart sessiond held, to start again
+//!   (`session_servers::owner_server_restarts`), so the phases after it find
+//!   that server started.
 //!   `UNWATCH_OWNERS` ends the watch, and a second one replies
 //!   `NO_SESSION`.
 
@@ -895,6 +899,7 @@ fn owners_watch_phase(caps: &Caps)
         "{phase}: OWNERS_STATE reads {OWNERS} absent after the remount"
     );
     await_sessiond_mount(caps, phase);
+    super::session_servers::owner_server_restarts(caps, phase);
 
     end(minter, &session, phase);
     for want in [vfsd_errors::SUCCESS, vfsd_errors::NO_SESSION]

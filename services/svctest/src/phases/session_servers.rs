@@ -42,8 +42,9 @@ const USED: &str = "app-server:echo";
 const RESTART_WAIT: Duration = Duration::from_secs(5);
 
 /// How long sessiond may take to start `owner-server`'s or
-/// `revoke-server`'s session again after a stop: its 10 s backoff and the
-/// start.
+/// `revoke-server`'s session again after a stop, or `owner-server`'s once
+/// `/data/owners` is mounted again: its 10 s backoff, which a restart due
+/// when the mount returns still waits out, and the start.
 const OWNER_RESTART_WAIT: Duration = Duration::from_secs(20);
 
 /// `revoke-server`'s rank in the services layer's image policy.
@@ -75,8 +76,7 @@ pub(super) fn keep_identity() -> u64
 /// `owner-server`'s rank in the services layer's image policy.
 const OWNER_RANK: u32 = 12;
 
-/// How long sessiond may take to log a charge or a hold, or to start a held
-/// restart once `/data/owners` is mounted again.
+/// How long sessiond may take to log a charge or a hold.
 const OWNERS_WAIT: Duration = Duration::from_secs(10);
 
 /// What sessiond logs when a stop of `owner-server`'s session is charged to
@@ -278,7 +278,8 @@ pub(super) fn owner_server_held(caps: &Caps, left: u32, after_us: u64, phase: &s
 }
 
 /// After `/data/owners` is mounted again, `owner-server`'s held restart
-/// starts a session, listed under the profile's rank.
+/// starts a session, listed under the profile's rank within
+/// [`OWNER_RESTART_WAIT`].
 pub(super) fn owner_server_restarts(caps: &Caps, phase: &str)
 {
     let send = super::sessiond::stop_send(caps, phase);

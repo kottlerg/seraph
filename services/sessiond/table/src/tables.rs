@@ -20,10 +20,11 @@
 //!   still cover the part of the reserve the console does not use, so a
 //!   local-console login finds a slot when the table cannot grow.
 //! - **Restart reserve.** One slot is kept for each profile that restarts
-//!   ([`Restarts::reserved`]) and has no live session: every open but such a
-//!   profile's own at boot or a restart is admitted only when the free slots
-//!   after it still cover the reserve's unused part, so a server's restart
-//!   finds a slot when the table cannot grow.
+//!   and has no live session, until it will not start again
+//!   ([`Restarts::reserved`]): every open but such a profile's own at boot
+//!   or a restart is admitted only when the free slots after it still cover
+//!   the reserve's unused part, so a server's restart finds a slot when the
+//!   table cannot grow, and a server whose restarts are spent keeps none.
 //! - **Closing.** Once the shutdown step has begun ([`Tables::close`]), no
 //!   open is admitted, and no session is restarted.
 //!
@@ -331,8 +332,12 @@ pub enum Refused
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Restarts
 {
-    /// Whether the profile restarts, so one slot of the restart reserve is
-    /// kept for its session.
+    /// Whether one slot of the restart reserve is kept for the profile's
+    /// session: set for a profile that restarts, and cleared once it will not
+    /// start again, at an end that leaves no restart left or due, or that
+    /// comes once the shutdown step has begun ([`Tables::charge_restart`]),
+    /// and when the shutdown step drops its due restart or its held start
+    /// ([`Tables::close`]).
     pub reserved: bool,
     /// The restarts left; 0 for a profile that does not restart.
     pub left: u32,
@@ -821,7 +826,10 @@ impl Tables
     /// at `now_ms`: when the shutdown step has not begun and one is left,
     /// spend it and make the next restart due `backoff_ms` later; whether a
     /// restart is due. A stop is charged as any other end, so a stopped
-    /// server does not return at once to the memory it was stopped for.
+    /// server does not return at once to the memory it was stopped for. An
+    /// end after which the profile will not start again, none left and none
+    /// due or the shutdown step begun, gives up its slot of the restart
+    /// reserve ([`Restarts::reserved`]).
     pub fn charge_restart(&mut self, profile: usize, now_ms: u64, backoff_ms: u64) -> bool
     {
         let closing = self.closing;
@@ -832,6 +840,10 @@ impl Tables
         };
         if closing || restarts.left == 0 || restarts.due_ms != 0
         {
+            if closing || restarts.due_ms == 0
+            {
+                restarts.reserved = false;
+            }
             return false;
         }
         restarts.left = restarts.left.saturating_sub(1);
@@ -923,12 +935,18 @@ impl Tables
 
     /// Begin the shutdown step: no open is admitted from now on, every
     /// restart due is dropped, its restart spent, and every start waiting
-    /// for a profile it requires is dropped.
+    /// for a profile it requires is dropped; a profile whose restart or
+    /// start is dropped will not start again, and gives up its slot of the
+    /// restart reserve ([`Restarts::reserved`]).
     pub fn close(&mut self)
     {
         self.closing = true;
         for restarts in &mut self.restarts
         {
+            if restarts.due_ms != 0 || restarts.waiting
+            {
+                restarts.reserved = false;
+            }
             restarts.due_ms = 0;
             restarts.waiting = false;
         }
@@ -1122,6 +1140,65 @@ mod tests
         end(&mut t, server);
         assert_eq!(t.open(console, 1, 0), Err(Refused::Full));
         t.open_boot(0, 0).unwrap();
+    }
+
+    // Defect caught: a server whose restarts are spent, or whose restart the
+    // shutdown step dropped, keeping its slot of the restart reserve for the
+    // rest of the boot, so an open is refused a slot no restart will take.
+    #[test]
+    fn a_server_that_will_not_start_again_keeps_no_reserved_slot()
+    {
+        // Four slots: the console's two, the server's one, one for others.
+        let (mut t, other, _) = tables(4);
+        t.restarts = vec![Restarts::new(1), Restarts::default()];
+        let first = t.open(other, 1, 0).unwrap();
+        let server = t.open_boot(0, 0).unwrap();
+        end(&mut t, first);
+        end(&mut t, server);
+        assert!(t.charge_restart(0, 10, 5));
+        t.open(other, 1, 0).unwrap();
+        assert_eq!(
+            t.open(other, 1, 0),
+            Err(Refused::Full),
+            "its restart is due"
+        );
+        assert_eq!(t.take_due_restart(15), Some(0));
+        let server = t.open_boot(0, 0).unwrap();
+        end(&mut t, server);
+        assert!(!t.charge_restart(0, 20, 5), "the limit is spent");
+        assert!(!t.restarts[0].reserved);
+        t.open(other, 1, 0).unwrap();
+        // Three slots: the console's two and the server's one.
+        let (mut t, other, _) = tables(3);
+        t.restarts = vec![Restarts::new(2)];
+        let server = t.open_boot(0, 0).unwrap();
+        end(&mut t, server);
+        assert!(t.charge_restart(0, 10, 5));
+        assert_eq!(
+            t.open(other, 1, 0),
+            Err(Refused::Full),
+            "its restart is due"
+        );
+        t.close();
+        t.reopen();
+        t.open(other, 1, 0).unwrap();
+        // A server that ends once the shutdown step has begun, or whose held
+        // start it drops, will not start again either.
+        let (mut t, other, _) = tables(3);
+        t.restarts = vec![Restarts::new(2)];
+        let server = t.open_boot(0, 0).unwrap();
+        t.close();
+        end(&mut t, server);
+        assert!(!t.charge_restart(0, 10, 5));
+        t.reopen();
+        t.open(other, 1, 0).unwrap();
+        let (mut t, other, _) = tables(3);
+        t.restarts = vec![Restarts::new(2)];
+        t.hold_start(0);
+        assert_eq!(t.open(other, 1, 0), Err(Refused::Full), "its start is held");
+        t.close();
+        t.reopen();
+        t.open(other, 1, 0).unwrap();
     }
 
     // Defect caught: a profile that requires another opened while that

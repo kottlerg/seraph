@@ -690,7 +690,10 @@ loader reached only through such an image is a defect, not an attack.
   on that path; the agent is loaded private and runs with the app role alone
   (`services/procmgr/src/unsealed.rs`; [signing.md](signing.md) § Verifier Discipline, The unsealed
   exception). It runs under its creator's view (`INHERIT_VIEW`) and holds nothing more, since the
-  view service refuses its `LAUNCH_VIEW`.
+  view service refuses its `LAUNCH_VIEW`. In the image set the shell's entry and the runner's,
+  `seraph.run`'s, carry `runs-unsealed`, as an interpreter's would, and no profile the image ships
+  flags a tree, so in a shipped session procmgr parses no agent's ELF; the test profile alone flags
+  usertest's tree.
 
 **Fuzz targets and proof harnesses.**
 
@@ -965,19 +968,21 @@ and the built-in store's, read once the floor check has passed and before any tr
 variable's lock loosens only under the store's `lock_root` for one `machine_id` and `generation`;
 the enrolled store holds root pins, each key in a key file on the ESP used only when its SHA-512
 equals the pin, so a deleted key file denies its root and blocks no signed revocation
-([signing.md](signing.md) § Trust Store). The code is `shared/objsig` (the formats and the
-verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`, `core/boot/src/rollback.rs`,
-`core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs`, `services/procmgr/src/image.rs`,
-`services/procmgr/src/app_read.rs` and `services/procmgr/src/app_create.rs`.
+([signing.md](signing.md) § Trust Store). Code no key signed runs only as an agent of an app entry
+that declares `runs-unsealed`, in a process tree its profile flags, under its creator's view: in the
+image set the shell's entry and the runner's carry the attribute, as an interpreter's would, since
+each runs a file a person names, and no profile the image ships flags a tree, so no shipped session
+creates an agent ([signing.md](signing.md) § Code with no signer). The code is `shared/objsig` (the
+formats and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
+`core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs`,
+`services/procmgr/src/image.rs`, `services/procmgr/src/app_read.rs`,
+`services/procmgr/src/app_create.rs` and `services/procmgr/src/unsealed.rs`.
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
 - Owner tree sets: an owner root counts for the app role alone, and only in its owner's process
   trees, through the anchor set procmgr builds for a machine root
   ([#2172](https://github.com/kottlerg/seraph/issues/2172)).
-- Unsealed agents: code no key signed runs only as an agent of an app entry that declares
-  `runs-unsealed`, in a process tree its profile flags, under its creator's view
-  (`services/procmgr`, `services/viewd`).
 
 **Fuzz targets and proof harnesses.**
 
@@ -1175,7 +1180,9 @@ servers of a session's endpoints execute as built.
   `services_share` (`services/sessiond`;
   [services/sessiond/README.md](../services/sessiond/README.md)).
 - Code no key signed runs only as an agent of an entry that declares `runs-unsealed`, in a process
-  tree its profile flags, under its creator's view (`services/procmgr`, `services/viewd`).
+  tree its profile flags, under its creator's view, and a leader's file runs as an agent of the
+  runner, holding the runner's grants (`services/procmgr`, `services/viewd`, `apps/run`). No
+  profile the image ships flags a tree.
 
 **Fuzz targets and proof harnesses.**
 

@@ -1,0 +1,13 @@
+[package]
+name = "run"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "run"
+path = "src/main.rs"
+test = false
+
+[lints]
+workspace = true

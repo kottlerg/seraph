@@ -3389,7 +3389,10 @@ from the session's leader, whose entry carries it, from the same entry in a sess
 leaves its tree unmarked, from svctest, which has no identity, on a launcher handle, and for a size
 of no bytes or past the bound ([services/svctest/README.md](../../svctest/README.md)). procmgr's
 table tests show the rule's other cases: an unmarked tree, a program of an app, and an agent
-creating an agent (`process_table`).
+creating an agent (`process_table`). usertest's session, whose profile sets `unsealed = yes`,
+creates agents through ruststd's `Command` from the runner's tester, the shell and the runner, and
+is refused one from an entry without the attribute `PermissionDenied`
+([apps/usertest/README.md](../../../apps/usertest/README.md) § Testers, § Spawns).
 
 ### Label 32: `MAKE_PRIVATE`
 

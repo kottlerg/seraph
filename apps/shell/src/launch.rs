@@ -27,8 +27,7 @@ use ipc::procmgr_labels::{self, QueryRootRequest, RootScope};
 use ipc::viewd_labels::{self, Paths, ReferralAnswer, ReferralsRequest, ResolveAnswer};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, viewd_errors};
 use shell_path::{
-    Identity, JobAfterRefusal, JobOrigin, Refusal, app_path, command_name, is_launched,
-    job_after_refusal,
+    Identity, JobAfterRefusal, JobOrigin, Refusal, app_path, command_name, job_after_refusal,
 };
 
 /// The ceiling of every job the shell starts: the root, the leader's whole
@@ -102,8 +101,10 @@ impl Launcher
         }
     }
 
-    /// Spawn `command`, built for the absolute path `path`. A leader
-    /// launches a command or an app's file on a job of its own. A job whose
+    /// Spawn `command`. A leader
+    /// launches each command on a job of its own: a command, an app's file,
+    /// or a file no seal names, which std launches as the runner, `seraph.run`
+    /// (runtime/ruststd/README.md § Spawning). A job whose
     /// badge launches nothing more (`JOB_LAUNCHED`, `STALE_JOB`, or a badge
     /// revoked when its job ended, which std reports as
     /// `ErrorKind::StaleNetworkFileHandle`) is dropped, and
@@ -115,18 +116,13 @@ impl Launcher
     ///
     /// Those of [`Command::spawn`], and a job the view service does not
     /// start.
-    pub fn spawn(&mut self, path: &str, command: &mut Command) -> io::Result<Child>
+    pub fn spawn(&mut self, command: &mut Command) -> io::Result<Child>
     {
         let Self::Leader(jobs) = self
         else
         {
             return command.spawn();
         };
-        if !is_launched(path)
-        {
-            // A badge launches no file: a file is std's to spawn, or refuse.
-            return command.spawn();
-        }
         let origin = if jobs.unlaunched.is_some()
         {
             JobOrigin::Kept

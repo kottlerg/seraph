@@ -28,6 +28,12 @@
 //!
 //! There is no terminal here, so nothing echoes the typed commands; the
 //! prompt and the commands' output are the only bytes on the shell's stdout.
+//!
+//! The test profile flags the tree unsealed and the shell's entry carries
+//! `runs-unsealed`, so a file the shell runs is its agent
+//! (docs/signing.md § Code with no signer): the tester copies the runner's
+//! tester, whose `agent` mode checks the process it runs in
+//! (apps/run/README.md § Tester), to its job's `/scratch` as such a file.
 
 #![expect(
     clippy::expect_used,
@@ -55,6 +61,13 @@ const FILES_DIR: &str = "/files/usertest-shell";
 /// shell's refusal targets: `display`, which presents `display`, and
 /// `plain`, which asks nothing.
 const TARGETS: &str = "/apps/test.seraph.shell.targets/bin";
+
+/// The executable the tester copies to [`AGENT_FILE`]: the runner's tester,
+/// a file of usertest's app.
+const AGENT_SOURCE: &str = "/self/bundle/testers/run";
+
+/// The file the shell runs as its agent.
+const AGENT_FILE: &str = "/scratch/a.out";
 
 /// The shell's prompt, which ends each turn's output.
 const PROMPT: &[u8] = b"$ ";
@@ -171,6 +184,8 @@ fn expect_line(out: &str, line: &str, msg: &str)
 fn main()
 {
     std::fs::write(FIXTURE, FIXTURE_TEXT).expect("write the fixture file");
+    let agent = std::fs::read(AGENT_SOURCE).expect("read the agent's file");
+    std::fs::write(AGENT_FILE, agent).expect("write the agent's file");
     if std::fs::metadata(FILES_DIR).is_err()
     {
         std::fs::create_dir(FILES_DIR).expect("create the /files directory");
@@ -178,6 +193,7 @@ fn main()
     let mut sh = Shell::start();
     check_paths(&mut sh);
     check_launches(&mut sh);
+    check_agent(&mut sh);
     check_refusals(&mut sh);
     check_failed_commands(&mut sh);
     let (err, ok) = sh.finish();
@@ -187,6 +203,7 @@ fn main()
         fail("the shell exited non-zero at end-of-input", &err);
     }
     std::fs::remove_file(FIXTURE).expect("remove the fixture file");
+    std::fs::remove_file(AGENT_FILE).expect("remove the agent's file");
     std::fs::remove_dir(FILES_DIR).expect("remove the /files directory");
 
     println!("[shell-tester] PASS");
@@ -285,6 +302,27 @@ fn check_launches(sh: &mut Shell)
     {
         fail("`commands` did not name hello's app and system root", &out);
     }
+}
+
+/// The turn that runs a file no seal names, by a path relative to the
+/// working directory: the shell creates it as its agent, an agent of the
+/// entry `shell` of `seraph.shell` created from the file's absolute path,
+/// under the shell's view, whose `/self/bundle` is the shell's app's.
+fn check_agent(sh: &mut Shell)
+{
+    // Defect guarded: a file a shell runs in a tree flagged unsealed refused,
+    // run with another identity than an agent of the shell's entry, or under
+    // another view than the shell's.
+    sh.turn("cd /scratch\n");
+    let out = sh.turn(&format!(
+        "./a.out agent seraph.shell shell {AGENT_FILE} present:/self/bundle/bin/shell \
+         present:{FIXTURE}\n"
+    ));
+    expect_line(
+        &out,
+        "[run-tester agent] PASS",
+        "a file the shell runs is not its agent under its view",
+    );
 }
 
 /// The turns the shell refuses before a child starts: an entry that

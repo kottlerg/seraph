@@ -190,7 +190,9 @@ images and the layer rules above are unchanged.
   test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW`, and checks the refusals a
   boot reaches ([apps/usertest/README.md](../apps/usertest/README.md) § Launch views). The
   test profile's image grants grant the test apps whose checks name an ask the default rules leave
-  to consent, so those launches are granted, not referred.
+  to consent, so those launches are granted, not referred. The test profile sets `unsealed = yes`,
+  the one profile that does, so the runner's tester, the shell's tester and usertest's spawn cases
+  run files no seal names as agents ([signing.md](signing.md) § Code with no signer).
   Before its testers, usertest checks the session view: `/apps` lists exactly the `APPS` of its plan
   file, the apps of the test profile's sets, the library app's files read under `/apps` as sealed,
   and each broken copy's broken file refused or absent (`APP_FILES`), `/settings` lists `common` and

@@ -1189,6 +1189,25 @@ pub fn tester_asks(name: &str) -> Option<&'static str>
         .and_then(|entry| entry.asks)
 }
 
+/// The tester of the runner, `seraph.run`'s entry `run`, whose entry
+/// carries `runs-unsealed` and declares `storage`.
+pub const RUNNER_TESTER: &str = "run";
+
+/// The asks of the tester `name`'s entry: [`TESTER_BASE_ASK`] and
+/// [`tester_asks`], each once, ascending, as a manifest orders them.
+#[must_use]
+pub fn tester_entry_asks(name: &str) -> Vec<&'static str>
+{
+    let mut asks: Vec<&str> = tester_asks(name)
+        .into_iter()
+        .flat_map(str::split_ascii_whitespace)
+        .chain([TESTER_BASE_ASK])
+        .collect();
+    asks.sort_unstable();
+    asks.dedup();
+    asks
+}
+
 /// The names of the testers the sysroot at `sysroot` installs under
 /// [`TESTERS_SOURCE`], sorted.
 ///
@@ -1253,16 +1272,17 @@ fn usertest_apps(signing: &Signing<'_>, sysroot: &Path, body: &[u8]) -> Result<V
         let mut tester = entry(&name, &exec, Presents::Terminal);
         tester.entry.callers = Callers::Leader;
         tester.entry.hidden = true;
-        let asks = match tester_asks(&name)
-        {
-            Some(asks) => format!("{TESTER_BASE_ASK} {asks}"),
-            None => TESTER_BASE_ASK.to_owned(),
-        };
+        // The runner's tester creates agents as the runner does, and declares
+        // `storage`, so its agent is shown to hold its creator's container.
+        let runner = name == RUNNER_TESTER;
+        tester.entry.runs_unsealed = runner;
+        let asks = tester_entry_asks(&name).join(" ");
         tester.requests = Requests {
             // Leaked because `Requests` holds the static strings of the app
             // tables: one short string per installed tester, once per pack, in
             // a process that exits when the build ends.
             asks: Some(Box::leak(asks.into_boxed_str())),
+            storage: runner,
             ..Requests::NONE
         };
         entries.push(tester);

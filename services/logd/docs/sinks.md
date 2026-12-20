@@ -929,8 +929,13 @@ capability space.
   `LOG_SUBSCRIBE` reaches the owner through the session thread (§ Authority to read and steer);
   when it finds no free index within its session's quota, the owner names the next chunk, the
   session thread makes it and lends it to the owner, and the owner installs it and takes the
-  subscription, so the owner makes no object and a reader within its quota is refused only when
-  logd cannot make the chunk ([ipc-interface.md](ipc-interface.md) § Session readers).
+  subscription, so the owner makes no object. A reader within its quota is refused when logd
+  cannot make the chunk, and `QUERY_FULL` while the pool's bound is reached briefly: an ended
+  session's subscriptions keep their indices until the main thread drains their posts, at the
+  latest after the deleting CPU's next timer tick (below), so with `LOG_SESSIONS_MAX` sessions open
+  at their full quota in that window the pool holds no free index
+  ([ipc-interface.md](ipc-interface.md) § Session readers;
+  [docs/limits.md](../../../docs/limits.md), the `READER_SUBSCRIBERS_MAX` row).
 - **A session's end.** When a session ends, logd revokes the subscriber's copies of the token of
   each subscription its readers hold, so the subscription ends as on a subscriber's own end (below)
   and its index is free for the open sessions; the subscriber's binding posts as on logd's end

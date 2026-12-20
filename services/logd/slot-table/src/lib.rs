@@ -2050,8 +2050,9 @@ impl SlotTable
 
     /// Retain `entry` in `sender`'s previous slot, made when the table holds
     /// none of its badge, name (in its stored form; the store holds the stored
-    /// form already, and the kernel's slot keeps the `kernel` it was written
-    /// under), instance number and owner, a new slot of a session's class
+    /// form already; the kernel's slot keeps the `kernel` it was written under,
+    /// and a crash report's the `crash-report` logd named it), instance number
+    /// and owner, a new slot of a session's class
     /// taking the reference of its owner's previous origin
     /// ([`Self::previous_origin`]),
     /// under the history's byte bound and no bound on the slot's entries:
@@ -2060,8 +2061,11 @@ impl SlotTable
     fn install_previous(&mut self, sender: PreviousSender<'_>, entry: HistoryEntry) -> u64
     {
         let mut stored = [0u8; MAX_NAME_LEN];
-        let len = if sender.badge == ipc::log_badges::LOG_BADGE_KERNEL
-            && sender.name == logd_codec::kernel::KERNEL_NAME
+        let kept = (sender.badge == ipc::log_badges::LOG_BADGE_KERNEL
+            && sender.name == logd_codec::kernel::KERNEL_NAME)
+            || (ipc::log_labels::is_crash_report(sender.badge)
+                && sender.name == ipc::log_labels::CRASH_REPORT_NAME);
+        let len = if kept
         {
             stored.get_mut(..sender.name.len()).map_or(0, |dst| {
                 dst.copy_from_slice(sender.name);
@@ -3182,6 +3186,32 @@ mod tests
         table.install_previous_line(sender(9, KERNEL_NAME, 1), 2, INFO, b"impostor");
         let rows: Vec<_> = table.slot_rows().map(|r| r.name.to_vec()).collect();
         assert_eq!(rows, [KERNEL_NAME.to_vec(), b"kernel_".to_vec()]);
+    }
+
+    // Defect caught: the previous boot's crash-report lines, kept in the
+    // store under `crash-report`, installed under `crash-report_`, the name
+    // of a process that registered `crash-report`, so only the slot's flag
+    // tells the two apart.
+    #[test]
+    fn a_previous_crash_report_keeps_its_name()
+    {
+        use ipc::log_labels::{CRASH_REPORT_NAME, crash_report_badge};
+
+        let mut table = SlotTable::default();
+        let report = crash_report_badge(5);
+        table.install_previous_line(sender(report, CRASH_REPORT_NAME, 1), 1, INFO, b"fault");
+        table.install_previous_line(sender(5, CRASH_REPORT_NAME, 1), 2, INFO, b"impostor");
+        let rows: Vec<_> = table
+            .slot_rows()
+            .map(|r| (r.name.to_vec(), r.crash_report))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (CRASH_REPORT_NAME.to_vec(), true),
+                (b"crash-report_".to_vec(), false)
+            ]
+        );
     }
 
     // Defect caught: a previous slot listed after the history dropped every

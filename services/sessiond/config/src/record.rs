@@ -28,7 +28,8 @@ use core::ops::Range;
 
 use crate::ErrorKind;
 use crate::profile::{
-    self, EndpointRestart, Fields, KEYS, Leader, OnExit, Persist, Preset, Start, Trust,
+    self, Administration, EndpointRestart, Fields, KEYS, Leader, OnExit, Persist, Preset, Start,
+    Trust,
 };
 use crate::value::tokens;
 
@@ -126,6 +127,7 @@ pub(crate) mod at
     pub const TRUST: usize = 86;
     pub const UNSEALED: usize = 87;
     pub const RESTART_LIMIT: Range<usize> = 88..92;
+    pub const ADMINISTRATION: usize = 92;
     pub const MEMORY_MAX: Range<usize> = 96..104;
     pub const SERVICES_SHARE: Range<usize> = 104..112;
     pub const RESTART_BACKOFF: Range<usize> = 112..120;
@@ -157,8 +159,8 @@ pub(crate) mod at
     ];
     /// The byte held at zero after the name's length.
     pub const HEAD_ZERO: Range<usize> = 11..12;
-    /// The bytes held at zero past the head: after the restart limit.
-    pub const RESERVED: Range<usize> = 92..96;
+    /// The bytes held at zero past the head: after `administration`.
+    pub const RESERVED: Range<usize> = 93..96;
 }
 
 /// Why the encoder cannot write a profile as a record.
@@ -542,6 +544,11 @@ fn encode_scalars(fields: &Fields<'_>, set: &impl Fn(usize) -> bool, out: &mut [
             u8::from(fields.endpoint_restart == EndpointRestart::Revoke).saturating_add(1),
         ),
         (
+            key::ADMINISTRATION,
+            at::ADMINISTRATION,
+            u8::from(fields.administration == Administration::Machine).saturating_add(1),
+        ),
+        (
             key::PRIVATE_IMAGE,
             at::PRIVATE_IMAGE,
             u8::from(fields.private_image),
@@ -818,6 +825,10 @@ pub(crate) fn decode_scalars(
     )? == 2
     {
         fields.endpoint_restart = EndpointRestart::Revoke;
+    }
+    if byte(record, keys, key::ADMINISTRATION, at::ADMINISTRATION, 1, 2)? == 2
+    {
+        fields.administration = Administration::Machine;
     }
     fields.private_image = byte(record, keys, key::PRIVATE_IMAGE, at::PRIVATE_IMAGE, 0, 1)? == 1;
     let debug = byte(record, keys, key::DEBUG_OPT_OUT, at::DEBUG_OPT_OUT, 0, 1)?;
@@ -1223,9 +1234,9 @@ mod proofs
     /// Every record's scalars, bytes 80 to 128, any, under any mask, are
     /// read as the layout reads them. No loop but the fixed copies of the
     /// words, of at most 8 bytes, and the comparison of the two readings,
-    /// whose `lines` array is 176 bytes.
+    /// whose `lines` array is 184 bytes.
     #[kani::proof]
-    #[kani::unwind(177)]
+    #[kani::unwind(185)]
     fn every_record_scalar_is_judged()
     {
         let mut bytes = [0u8; RECORD_SIZE];
@@ -1339,7 +1350,7 @@ mod proofs
     /// `crate::value` and the line's step in `crate::profile`; this proves
     /// the mapping of the step's outcome to the record's. Each text is
     /// constant, so the solver reads it as a constant; the bound covers the
-    /// walk of `KEYS`'s 22 keys.
+    /// walk of `KEYS`'s 23 keys.
     fn list_holds_on(slot: usize, taken: &str)
     {
         property::records::list_value_holds(slot, "p", taken);
@@ -1348,7 +1359,7 @@ mod proofs
 
     /// [`list_holds_on`] on `requires`.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn every_record_requires_is_judged()
     {
         list_holds_on(0, "a b");
@@ -1356,7 +1367,7 @@ mod proofs
 
     /// [`list_holds_on`] on `sets`.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn every_record_sets_is_judged()
     {
         list_holds_on(1, "/a.set");
@@ -1364,7 +1375,7 @@ mod proofs
 
     /// [`list_holds_on`] on `endpoints`.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn every_record_endpoints_is_judged()
     {
         list_holds_on(2, "e:0+1 l");
@@ -1372,7 +1383,7 @@ mod proofs
 
     /// [`list_holds_on`] on `uses`.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn every_record_uses_is_judged()
     {
         list_holds_on(3, "d:s:2");
@@ -1380,7 +1391,7 @@ mod proofs
 
     /// [`list_holds_on`] on `clients`.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn every_record_clients_is_judged()
     {
         list_holds_on(4, "a b");
@@ -1388,7 +1399,7 @@ mod proofs
 
     /// [`list_holds_on`] on `log_scope`.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn every_record_log_scope_is_judged()
     {
         list_holds_on(5, "sessions a b");
@@ -1585,6 +1596,51 @@ mod tests
         assert_eq!(decoded.profile.clients().count(), 0);
     }
 
+    // Defect caught: `administration` dropped by the record or read from
+    // another byte, a byte outside 1 and 2 taken, a byte set for a profile
+    // that does not set the key taken, or a record written while byte 92 was
+    // held at zero read other than as one that sets no `administration`, so
+    // a machine profile's session holds the crash-read capability its text
+    // did not ask for, or the key would need a version of its own.
+    #[test]
+    fn a_record_carries_administration()
+    {
+        let text = format!("{SERVER}administration = machine\n");
+        let machine = record_of(&text);
+        assert_eq!(machine[at::ADMINISTRATION], 2);
+        let decoded = decode(&machine).expect("its own record");
+        assert_eq!(decoded.profile.administration, Administration::Machine);
+        let key = 1 << profile::key::ADMINISTRATION;
+        assert_eq!(decoded.keys & key, key);
+        let none = record_of(&format!("{SERVER}administration = none\n"));
+        assert_eq!(none[at::ADMINISTRATION], 1);
+        assert_eq!(
+            decode(&none).expect("none").profile.administration,
+            Administration::None
+        );
+        let unset = record_of(SERVER);
+        assert_eq!(unset[at::ADMINISTRATION], 0);
+        let earlier = decode(&unset).expect("a record setting no administration");
+        assert_eq!(earlier.profile.administration, Administration::None);
+        assert_eq!(earlier.keys & key, 0);
+        for byte in [0u8, 3, 255]
+        {
+            let mut bad = machine;
+            bad[at::ADMINISTRATION] = byte;
+            assert_eq!(
+                decode(&bad).map(|_| ()),
+                Err(Fault::Field("administration")),
+                "byte {byte}"
+            );
+        }
+        let mut forged = unset;
+        forged[at::ADMINISTRATION] = 2;
+        assert_eq!(
+            decode(&forged).map(|_| ()),
+            Err(Fault::Field("administration"))
+        );
+    }
+
     // Defect caught: a `clients` list past its field written truncated, so a
     // server admits a client list its text did not state.
     #[test]
@@ -1704,6 +1760,7 @@ mod tests
         for (offset, key) in [
             (at::PRESET, "preset"),
             (at::TRUST, "trust"),
+            (at::ADMINISTRATION, "administration"),
             (at::MEMORY_MAX.start + 2, "memory_max"),
             (at::LISTS[0].start, "requires"),
             (at::LIST_LENS[3].start, "uses"),

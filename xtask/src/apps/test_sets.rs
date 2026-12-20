@@ -23,7 +23,9 @@
 //! sessiond runs as the leader of the services layer's `app-leader` profile,
 //! and its data file `svctest_fixtures::apps::LEADER_CHANGED_FILE` has a block
 //! its store copy changes; the crashme app's is the installed `crashme`
-//! fixture's, which a session leader launches as a job. usertest's app packs
+//! fixture's, which a session leader launches as a job; the server app's and
+//! the reader app's are the `leader` fixture's too, the reader's launched as a
+//! job. usertest's app packs
 //! the installed usertest, its plan file and its testers, and stdiotest's the
 //! installed `stdiotest` fixture.
 
@@ -623,12 +625,35 @@ fn server_app(leader: &[u8]) -> AppSpec
     )
 }
 
+/// The reader app of the fixtures set: its one shown entry `reader`, whose
+/// executable is the leader fixture's body `leader`, asking `crashd.read`
+/// and `logd.read`, which a session's image grants grant it by.
+fn reader_app(leader: &[u8]) -> AppSpec
+{
+    let mut reader_entry = entry(
+        catalogue::READER_ENTRY,
+        catalogue::READER_EXEC,
+        Presents::None,
+    );
+    reader_entry.requests = Requests {
+        asks: Some("crashd.read logd.read"),
+        ..Requests::NONE
+    };
+    test_app(
+        catalogue::READER_APP,
+        &[],
+        &[reader_entry],
+        vec![program(catalogue::READER_EXEC, leader)],
+    )
+}
+
 /// The fixtures set: the apps svctest's procmgr phases launch, the leader
 /// app ([`leader_app`]), whose executable is `leader` and whose
 /// [`catalogue::LEADER_CHANGED_FILE`] its store copy changes, the server app
 /// ([`server_app`]), whose executable is `leader` too, the agents app,
 /// whose one entry carries `runs-unsealed`, the crashme app,
-/// whose one shown entry's executable is `crashme`, then the refusal
+/// whose one shown entry's executable is `crashme`, the reader app
+/// ([`reader_app`]), whose executable is `leader`, then the refusal
 /// fixtures.
 ///
 /// # Errors
@@ -713,6 +738,7 @@ fn fixtures_set(
             )],
             vec![program(catalogue::CRASHME_EXEC, crashme)],
         ),
+        reader_app(leader),
     ];
     for spec in &specs
     {

@@ -47,7 +47,7 @@ pub const SCOPES: [&str; 3] = ["system", "machine", "owner"];
 pub const LOG_SCOPE_PROFILES_MAX: usize = ipc::log_labels::LOG_SCOPE_OWNERS_MAX;
 
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 22] = [
+pub const KEYS: [&str; 23] = [
     "leader",
     "preset",
     "start",
@@ -70,6 +70,7 @@ pub const KEYS: [&str; 22] = [
     "endpoint_restart",
     "clients",
     "log_scope",
+    "administration",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -97,6 +98,7 @@ pub(crate) mod key
     pub const ENDPOINT_RESTART: usize = 19;
     pub const CLIENTS: usize = 20;
     pub const LOG_SCOPE: usize = 21;
+    pub const ADMINISTRATION: usize = 22;
 }
 
 /// What a session of the profile runs as its leader, `app <identifier>
@@ -179,6 +181,21 @@ pub enum OnExit
     /// seed, which sessiond holds in the usertest image alone
     /// (`sessiond_labels::TEST_SEEDS_ARG`).
     Shutdown,
+}
+
+/// What of the machine a profile's sessions administer, its `administration`
+/// (docs/session-supervision.md § Profiles): an interim gate until
+/// administrator accounts are designed (#152).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Administration
+{
+    /// `none`, the default: nothing of the machine.
+    #[default]
+    None,
+    /// `machine`: the session's view holds the crash-read capability, a
+    /// read-only root on the whole of `/data/machine/crash`, every owner's
+    /// cores, as the named capability `crashd.read`.
+    Machine,
 }
 
 /// The trust scopes a profile's sessions accept, its `trust`
@@ -372,6 +389,8 @@ pub struct Profile<'a>
     /// `log_scope`, the validated value; empty when the key is absent, for
     /// `own` ([`Profile::log_scope`]).
     pub(crate) log_scope: &'a str,
+    /// `administration`, default `none`.
+    pub administration: Administration,
 }
 
 impl<'a> Profile<'a>
@@ -508,6 +527,8 @@ pub struct Fields<'a>
     pub trust: Option<Trust>,
     /// `log_scope`, the validated value, or empty.
     pub log_scope: &'a str,
+    /// `administration`.
+    pub administration: Administration,
 }
 
 /// Decode the profile `name` (its file's stem) from its file's `bytes`.
@@ -651,6 +672,12 @@ const PERSISTS: [(&str, Persist); 2] = [("owner", Persist::Owner), ("none", Pers
 /// The values of `on_exit`.
 const ON_EXITS: [(&str, OnExit); 2] = [("end", OnExit::End), ("shutdown", OnExit::Shutdown)];
 
+/// The values of `administration`.
+const ADMINISTRATIONS: [(&str, Administration); 2] = [
+    ("none", Administration::None),
+    ("machine", Administration::Machine),
+];
+
 /// The value of `options` named `value`; `bad` for any other.
 fn choice<T: Copy>(value: &str, options: &[(&str, T)], bad: ErrorKind) -> Result<T, ErrorKind>
 {
@@ -737,6 +764,7 @@ pub(crate) fn take<'a>(
             log_scope(value).map_err(list_refusal(bad))?;
             fields.log_scope = value;
         }
+        key::ADMINISTRATION => fields.administration = choice(value, &ADMINISTRATIONS, bad)?,
         _ => return Err(ErrorKind::UnknownKey),
     }
     Ok(())
@@ -978,6 +1006,7 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         on_exit: fields.on_exit,
         trust: fields.trust.unwrap_or(Trust::of_preset(fields.preset)),
         log_scope: fields.log_scope,
+        administration: fields.administration,
     })
 }
 
@@ -1056,6 +1085,7 @@ mod tests
                 on_exit: OnExit::End,
                 trust: Trust::INTERACTIVE,
                 log_scope: "",
+                administration: Administration::None,
             }
         );
         assert_eq!(profile.requires().count(), 0);
@@ -1068,6 +1098,45 @@ mod tests
             (0, 0, 0)
         );
         assert_eq!(profile.sets().collect::<Vec<_>>(), [IMAGE_SET]);
+    }
+
+    // Defect caught: `administration` read as machine when absent, a value
+    // read as the other, a value outside none and machine taken, or a second
+    // line taken, so a session's view holds the crash-read capability its
+    // profile did not ask for, or lacks one it did.
+    #[test]
+    fn administration_defaults_to_none_and_reads_none_and_machine()
+    {
+        let default = decode_str("console", CONSOLE).unwrap();
+        assert_eq!(default.administration, Administration::None);
+        for (value, want) in [
+            ("none", Administration::None),
+            ("machine", Administration::Machine),
+        ]
+        {
+            let text = format!("{CONSOLE}administration = {value}\n");
+            assert_eq!(
+                decode_str("console", &text).unwrap().administration,
+                want,
+                "{value}"
+            );
+        }
+        for value in ["", "Machine", "admin", "yes", "machine none", "owner"]
+        {
+            let text = format!("{CONSOLE}administration = {value}\n");
+            assert_eq!(
+                refusal_of("console", &text),
+                (2, ErrorKind::Value("administration")),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            refusal_of(
+                "console",
+                &format!("{CONSOLE}administration = none\nadministration = machine\n")
+            ),
+            (3, ErrorKind::Repeated)
+        );
     }
 
     // Defect caught: a server given the owner scope by default, a list that
@@ -2015,7 +2084,8 @@ mod proofs
     use svc_grammar::Entry;
 
     use super::{
-        EndpointRestart, Fields, Leader, OWNER_KEY, OnExit, Persist, Preset, Start, Trust,
+        Administration, EndpointRestart, Fields, Leader, OWNER_KEY, OnExit, Persist, Preset, Start,
+        Trust,
     };
     use crate::property;
 
@@ -2052,8 +2122,8 @@ mod proofs
     /// [`leader_of_holds_on_every_word_form`]; these prove the step around
     /// them: its key lookup, its repeat check and its setting of one field.
     /// Each line is its own call on constant text, so the solver reads its
-    /// lengths and bytes as constants; the bound of 23 covers the longest
-    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 22 keys.
+    /// lengths and bytes as constants; the bound of 24 covers the longest
+    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 23 keys.
     fn step_from_any_state(key: &str, value: &str)
     {
         let fields = Fields {
@@ -2070,7 +2140,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader taken.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_a_leader()
     {
         step_from_any_state("leader", "app a.b a");
@@ -2078,7 +2148,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader refused.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_a_refused_leader()
     {
         step_from_any_state("leader", "a");
@@ -2086,7 +2156,7 @@ mod proofs
 
     /// [`step_from_any_state`] on `owner` and a key of none.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_owner_and_unknown_keys()
     {
         step_from_any_state(OWNER_KEY, "a");
@@ -2095,7 +2165,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the preset and the start.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_preset_and_start()
     {
         step_from_any_state("preset", "interactive");
@@ -2108,7 +2178,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the requirements.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_requires()
     {
         step_from_any_state("requires", "a b");
@@ -2119,7 +2189,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the memory bound and the services' share.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_memory()
     {
         step_from_any_state("memory_max", "none");
@@ -2132,7 +2202,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the restart limit and backoff.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_restart()
     {
         step_from_any_state("restart_limit", "1");
@@ -2147,7 +2217,7 @@ mod proofs
     /// [`step_from_any_state`] on the hangup grace, the private image and
     /// the persistence.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_grace_and_image()
     {
         step_from_any_state("hangup_grace", "1s");
@@ -2162,7 +2232,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the debug and core opt-out.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_debug_opt_out()
     {
         step_from_any_state("debug_opt_out", "yes");
@@ -2172,7 +2242,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the unsealed mark.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_unsealed()
     {
         step_from_any_state("unsealed", "yes");
@@ -2183,7 +2253,7 @@ mod proofs
     /// [`step_from_any_state`] on the log scope: taken, as a list of names, and
     /// refused.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_log_scope()
     {
         step_from_any_state("log_scope", "own");
@@ -2193,7 +2263,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the seeds and the leader's exit.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_seeds_and_on_exit()
     {
         step_from_any_state("seeds", "logd.query");
@@ -2207,7 +2277,7 @@ mod proofs
     /// of no scope, and without `system`. The bound covers the longest value,
     /// `system machine owner`, 20 bytes, besides the walk of [`KEYS`].
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_trust()
     {
         step_from_any_state("trust", "system machine owner");
@@ -2218,7 +2288,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the endpoints served and used.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_endpoints_and_uses()
     {
         step_from_any_state("endpoints", "a");
@@ -2230,7 +2300,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the restart shape of the endpoints.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_endpoint_restart()
     {
         step_from_any_state("endpoint_restart", "keep");
@@ -2241,13 +2311,23 @@ mod proofs
     /// [`step_from_any_state`] on the clients: taken, out of order, a name
     /// of no form, and the profile's own name.
     #[kani::proof]
-    #[kani::unwind(23)]
+    #[kani::unwind(24)]
     fn profile_step_holds_on_clients()
     {
         step_from_any_state("clients", "a b");
         step_from_any_state("clients", "b a");
         step_from_any_state("clients", "A");
         step_from_any_state("clients", "a p");
+    }
+
+    /// [`step_from_any_state`] on what the profile's sessions administer.
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn profile_step_holds_on_administration()
+    {
+        step_from_any_state("administration", "none");
+        step_from_any_state("administration", "machine");
+        step_from_any_state("administration", "x");
     }
 
     /// The end check on any state: any lines set, a leader or none, either
@@ -2323,6 +2403,14 @@ mod proofs
                 owner: kani::any(),
             }),
             log_scope: "",
+            administration: if kani::any()
+            {
+                Administration::Machine
+            }
+            else
+            {
+                Administration::None
+            },
         };
         property::profile_finish_holds("p", &fields);
     }

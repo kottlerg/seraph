@@ -469,6 +469,11 @@ pub const ENDPOINT_CLOSED: u64 = 13;
 /// [`ENDPOINT_CLOSED`], and [`CREATE_FAILED`] when no SEND was made.
 pub const RESOLVE_ENDPOINT: u64 = 13;
 
+/// The rights a resolver's client badge on the resolve endpoint may carry:
+/// one for each `uses` entry a client session's profile may name, of which a
+/// resolver sets the one of its entry's index.
+pub const RESOLVER_RIGHTS: Rights = Rights::first::<8>();
+
 /// The operations of sessiond's service endpoint, one for each label it
 /// serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

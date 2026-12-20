@@ -423,6 +423,12 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         kind: Kind::CLIENT,
         rights: Rights::first::<RIGHTS_BITS>(),
     }],
+    // sessiond's resolve endpoint: the client, whose one right names the client
+    // session's `uses` entry by its index.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: sessiond_labels::RESOLVER_RIGHTS,
+    }],
     // The stopsrc fixture's endpoint, a stop source: the client and the stop
     // kind.
     &[

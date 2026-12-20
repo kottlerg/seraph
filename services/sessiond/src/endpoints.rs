@@ -57,6 +57,12 @@ const _: () = assert!(
     "a session's held parents do not cover a profile's endpoints and uses"
 );
 
+const _: () = assert!(
+    ipc::sessiond_labels::RESOLVER_RIGHTS.raw()
+        == (1u16 << sessiond_config::endpoints::USES_MAX) - 1,
+    "a resolver's rights do not name each of a profile's uses entries"
+);
+
 /// An endpoint a server profile declares.
 struct Declared
 {

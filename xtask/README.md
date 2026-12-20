@@ -1292,7 +1292,8 @@ GDB remote serial protocol, moves the chosen CPU's program counter from the idle
 kernel's `halt_loop`, which masks interrupts and halts for good, resumes the VM, and checks the
 watchdog's report. The first boot wedges the highest-numbered AP, the second the BSP. On x86_64 the
 report must also hold the wedged CPU's NMI frame with its `rip` inside `halt_loop`. Two more boots
-check the hardlockup detector, on riscv64 under icount and on x86_64 on the host's accelerator: each
+check the hardlockup detector, on riscv64 under icount at `shift=3` and on x86_64 on the host's
+accelerator: each
 writes a jump to itself over `halt_loop`'s halt (`j .` over `wfi`, `jmp .` over `hlt`), moves every
 CPU there in one stop, and requires each CPU's own frame (`SSE FRAME` or `NMI BACKTRACE`) with its
 pc inside `halt_loop` before its `watchdog: cpuN hardlocked` line, and one dump; one boots at the

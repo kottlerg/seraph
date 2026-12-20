@@ -17,6 +17,27 @@ use fat_parse::dir_walk::DirLayout;
 
 use crate::alloc::FatError;
 
+/// A heap buffer of `len` zero bytes.
+///
+/// The zeros are copied in from a zero block rather than written by
+/// `Vec::resize`, whose loop writes a byte at a time, with the debug profile's
+/// pointer checks on each byte, and so never becomes a `memset` there.
+///
+/// # Errors
+/// [`FatError::NoMemory`] when the heap cannot hold the buffer.
+pub fn zeroed(len: usize) -> Result<Vec<u8>, FatError>
+{
+    static ZEROS: [u8; MAX_SECTOR_SIZE] = [0; MAX_SECTOR_SIZE];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| FatError::NoMemory)?;
+    while let Some(left) = len.checked_sub(buf.len()).filter(|left| *left > 0)
+    {
+        let (chunk, _) = ZEROS.split_at(left.min(ZEROS.len()));
+        buf.extend_from_slice(chunk);
+    }
+    Ok(buf)
+}
+
 /// A zeroed heap buffer of [`MAX_SECTOR_SIZE`] bytes, which holds a sector of
 /// any size the driver mounts; a sector occupies its first
 /// [`FatState::sector_bytes`]. On the heap to keep the write-path frames
@@ -27,13 +48,10 @@ use crate::alloc::FatError;
 /// [`FatError::NoMemory`] when the heap cannot hold the buffer.
 pub fn sector_buffer() -> Result<Box<[u8; MAX_SECTOR_SIZE]>, FatError>
 {
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(MAX_SECTOR_SIZE)
-        .map_err(|_| FatError::NoMemory)?;
-    buf.resize(MAX_SECTOR_SIZE, 0);
     // The vector holds exactly MAX_SECTOR_SIZE bytes, so the conversion
     // never fails.
-    buf.into_boxed_slice()
+    zeroed(MAX_SECTOR_SIZE)?
+        .into_boxed_slice()
         .try_into()
         .map_err(|_| FatError::NoMemory)
 }

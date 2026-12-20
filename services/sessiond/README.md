@@ -291,7 +291,10 @@ rules in full.
 
 Each profile sessiond takes is given its owner, derived from the pin of the root that verified the
 profile's file and the profile's name
-([docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Owners), and sessiond logs it. At
+([docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Owners), and sessiond logs it, the
+owners of several profiles to a line (`image profile owners: <profile>=<owner>, ...`, each line
+within logd's 256-byte line), so a service of many profiles spends few of the entries logd keeps of
+one sender on them. At
 start it reads the owner registry, which the `owners/` crate decodes, and logs each damaged record;
 an absent registry is one with no owner. When it applies a provisioning statement it finds or makes
 the owner of each machine profile and each space in the registry (`src/machine.rs`,
@@ -519,8 +522,8 @@ target (`xtask/fuzz/targets`) and the Kani harnesses of `record.rs`'s `proofs`
 tests decode every profile and image policy the repository ships as sessiond does. svctest's
 `sessiond_profiles` phase reads from sessiond's log that it refused the services layer's three
 profiles validation refuses and started `required` at boot before `dependent`, which requires it,
-that it found the owner registry the image holds (the build's, of one record and one damaged record,
-in an image with the test statement, and none in any other), and that it found the owner of
+that it found the owner registry the image holds (the build's, of two records and one damaged
+record, in an image with the test statement, and none in any other), and that it found the owner of
 `operator`, which svctest derives itself. svctest's `sessiond_operator` phase drives sessiond as an
 interface, through its `sessiond.operator` seed, and as a stop-authority holder: the opens image
 policy refuses, a boot server's session stopped, restarted after its backoff and, its one restart

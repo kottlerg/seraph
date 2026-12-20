@@ -20,20 +20,20 @@ use crate::profiles::Loaded;
 /// as one (`Damage::PastBound`).
 const READ_MAX: usize = RECORDS_MAX * RECORD_SIZE;
 
-/// Log the owner of each profile in `loaded`, then read the owner registry,
+/// Log the owner of each profile in `loaded`, several to a line
+/// (`sessiond_owners::owner_lines`), then read the owner registry,
 /// log each record that did not decode, and return it with the image
 /// profiles' owners reserved. A registry that cannot be read is
 /// `Registry::unreadable`, which gives no owner.
 pub fn report(loaded: &Loaded) -> Registry
 {
-    for record in &loaded.records
+    let owners = loaded
+        .records
+        .iter()
+        .map(|record| (record.name.as_str(), &record.owner));
+    for line in sessiond_owners::owner_lines(owners)
     {
-        let hex = record.owner.hex();
-        std::os::seraph::log!(
-            "profile {} owned by {}",
-            record.name,
-            std::str::from_utf8(&hex).unwrap_or_default()
-        );
+        std::os::seraph::log!("{line}");
     }
     let mut registry = match read()
     {

@@ -24,6 +24,8 @@ use ipc::gate::{REQUEST_REFUSED, Refusal, refusal_of};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, sessiond_labels as sl, stop_labels};
 use syscall::EXIT_KILLED;
 
+use logd_slot_table::PER_SLOT_HISTORY_MIN;
+
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 use svctest_fixtures::apps::{CRASHME_APP, CRASHME_EXEC, LEADER_APP, LEADER_ENTRY};
@@ -127,9 +129,42 @@ pub fn profile_phases() -> &'static [Phase]
 /// taken the profile's image grants.
 const REQUIRED_GRANTS_TAKEN: &str = "image grants /system/config/grants/required.grants taken";
 
+/// What sessiond logs once it has started a boot session, after the
+/// session's number and `of profile <name>`.
+const STARTED_AT_BOOT: &str = " started at boot";
+
+/// The services layer's profiles whose sessions sessiond starts at boot, one
+/// line each ([`STARTED_AT_BOOT`]): the ones whose file says `start = boot`
+/// and which sessiond takes (`bound-boot` and `restart-unbounded` it
+/// refuses).
+const BOOT_PROFILES: [&str; 4] = ["echo-server", "required", "dependent", "server"];
+
+/// What sessiond logs once it has loaded its profiles and the owner registry
+/// and started its threads: the last line of its start. Its boot thread,
+/// started before it, may log a boot session's start ahead of it.
+const LOAD_DONE: &str = "serving sessions of ";
+
+/// The refusals sessiond logs at its start, which the profiles phase checks.
+const LOAD_REFUSALS: [&str; 5] = [
+    "/system/config/profiles/bound-boot.profile refused against image policy",
+    "/system/config/profiles/restart-unbounded.profile refused at line",
+    "/system/config/profiles/memory-unbounded.profile refused: its view service needs a finite \
+     memory_max",
+    "/system/config/grants/server.grants refused at line 4",
+    "/system/config/grants/bound-boot.grants refused: no profile bound-boot was taken",
+];
+
 /// How long the profiles phase waits for sessiond to have started its boot
 /// sessions.
 const BOOT_WAIT: Duration = Duration::from_secs(30);
+
+/// How often the profiles phase reads logd's history while it waits for
+/// sessiond's start.
+const LOAD_POLL: Duration = Duration::from_millis(10);
+
+/// How often the profiles phase reads logd's history while it waits for the
+/// boot sessions.
+const BOOT_POLL: Duration = Duration::from_millis(100);
 
 /// Whether `bytes` holds `text`.
 fn holds(bytes: &[u8], text: &str) -> bool
@@ -137,8 +172,99 @@ fn holds(bytes: &[u8], text: &str) -> bool
     bytes.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
+/// One entry of logd's history as the profiles phase reads it.
+struct Logged
+{
+    /// The entry's logd-wide sequence number.
+    seq: u64,
+    /// The serial of the slot the entry is of.
+    serial: u64,
+    /// The entry's bytes.
+    bytes: Vec<u8>,
+}
+
+/// logd's whole history, oldest first, read across every `QUERY_HISTORY`
+/// page. logd drops only a slot's oldest entry, and only once the slot holds
+/// its per-slot bound, so a slot that drops an entry before or while this
+/// read walks it shows at least that many entries in the read: the entries
+/// it held when the walk reached it, and those it took after.
+fn history_up(query: u64) -> Vec<Logged>
+{
+    use ipc::log_query::{
+        HistoryEntries, HistoryRequest, QUERY_OK, Walk, reply_more, reply_status,
+    };
+    let mut history = Vec::new();
+    let mut req = HistoryRequest {
+        badge: None,
+        walk: Walk::Up { from: 0, epoch: 0 },
+        least: None,
+    };
+    loop
+    {
+        let reply = super::procmgr::logd_query_call(query, &req.message());
+        assert_eq!(
+            reply_status(reply.label),
+            QUERY_OK,
+            "sessiond_profiles: logd refused a history page"
+        );
+        for entry in HistoryEntries::new(&reply)
+        {
+            req.walk = Walk::Up {
+                from: entry.seq.saturating_add(1),
+                epoch: 0,
+            };
+            history.push(Logged {
+                seq: entry.seq,
+                serial: entry.serial,
+                bytes: entry.bytes.to_vec(),
+            });
+        }
+        if !reply_more(reply.label)
+        {
+            return history;
+        }
+    }
+}
+
+/// Read logd's history ([`history_up`]) until `done` accepts it, every
+/// `poll`; `phase` fails with `what` once the phase has run [`BOOT_WAIT`]
+/// since `started`.
+fn read_history_until(
+    query: u64,
+    started: std::time::Instant,
+    poll: Duration,
+    phase: &str,
+    what: &str,
+    done: impl Fn(&[Logged]) -> bool,
+) -> Vec<Logged>
+{
+    loop
+    {
+        let history = history_up(query);
+        if done(&history)
+        {
+            return history;
+        }
+        assert!(
+            started.elapsed() < BOOT_WAIT,
+            "{phase}: {what} in {BOOT_WAIT:?}"
+        );
+        std::thread::sleep(poll);
+    }
+}
+
+/// Fail `phase` unless one of `entries`, sessiond's in logd's history,
+/// holds `text`.
+fn assert_logged(entries: &[&Logged], text: &str, phase: &str)
+{
+    assert!(
+        entries.iter().any(|entry| holds(&entry.bytes, text)),
+        "{phase}: sessiond's log holds no {text:?}"
+    );
+}
+
 /// The services layer's profiles as sessiond loaded and started them, from
-/// its log (newest first, so the oldest entry of a text is its last):
+/// its log:
 ///
 /// - each of the two refusals of profile validation: `bound-boot`, which
 ///   starts at boot and which image policy binds to an interface, and
@@ -148,66 +274,109 @@ fn holds(bytes: &[u8], text: &str) -> bool
 ///   bounded by nothing below the session's own;
 /// - the refusals of two image grants files: `server`'s, whose lines are
 ///   out of order, and `bound-boot`'s, of a profile sessiond did not take;
+/// - the owner of `operator` derived from the profile, whatever the owner
+///   registry holds ([`image_owner_derived`]);
 /// - `required`'s image grants, which sessiond took, taken by its session's
 ///   view service at the digest sessiond passed it;
 /// - `required` started at boot before `dependent`, which requires it,
-///   though its name sorts after and so its file is read after;
-/// - the owner of `operator` derived from the profile, whatever the owner
-///   registry holds ([`image_owner_derived`]).
+///   though its name sorts after and so its file is read after.
+///
+/// logd retains a sender's newest entries only, at least
+/// [`PER_SLOT_HISTORY_MIN`] of them. The phase reads sessiond's start (the
+/// first four items) once sessiond has logged its last line ([`LOAD_DONE`]),
+/// and nothing orders that read before the lines of the boot sessions, one
+/// each ([`BOOT_PROFILES`]), so sessiond's start and those lines together
+/// must stay below the bound. The phase fails on every boot, with the count
+/// and the bound, when they reach it, and when the read shows sessiond's slot
+/// at the bound, where logd may have dropped its oldest line; a line missing from a
+/// slot below the bound was never logged. The boot sessions it reads from a
+/// later read.
 fn profiles_phase(caps: &Caps)
 {
     let phase = "sessiond_profiles";
     assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
     let started = std::time::Instant::now();
-    let history = loop
+    let load = read_history_until(
+        caps.logd_query,
+        started,
+        LOAD_POLL,
+        phase,
+        "sessiond did not finish its start",
+        |history| history.iter().any(|entry| holds(&entry.bytes, LOAD_DONE)),
+    );
+    // Oldest first: the last match is the line of sessiond's last start.
+    let Some(done) = load
+        .iter()
+        .rev()
+        .find(|entry| holds(&entry.bytes, LOAD_DONE))
+    else
     {
-        let history = super::procmgr::logd_history(caps.logd_query, None);
-        let seen = |text: &str| history.iter().any(|(_, bytes)| holds(bytes, text));
-        if seen("of profile dependent started at boot") && seen(REQUIRED_GRANTS_TAKEN)
-        {
-            break history;
-        }
-        assert!(
-            started.elapsed() < BOOT_WAIT,
-            "{phase}: sessiond started no session of profile dependent, or required's view \
-             service took no image grants, in {BOOT_WAIT:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
+        panic!("{phase}: the read taken once it held {LOAD_DONE:?} holds none");
     };
-    let oldest = |text: &str| history.iter().rposition(|(_, bytes)| holds(bytes, text));
-    for refusal in [
-        "/system/config/profiles/bound-boot.profile refused against image policy",
-        "/system/config/profiles/restart-unbounded.profile refused at line",
-        "/system/config/profiles/memory-unbounded.profile refused: its view service needs a \
-         finite memory_max",
-        "/system/config/grants/server.grants refused at line 4",
-        "/system/config/grants/bound-boot.grants refused: no profile bound-boot was taken",
-    ]
-    {
-        assert!(
-            oldest(refusal).is_some(),
-            "{phase}: sessiond's log holds no {refusal:?}"
-        );
-    }
-    let required = oldest("of profile required started at boot")
-        .unwrap_or_else(|| panic!("{phase}: sessiond started no session of profile required"));
-    let dependent = oldest("of profile dependent started at boot");
+    let sessiond: Vec<&Logged> = load
+        .iter()
+        .filter(|entry| entry.serial == done.serial)
+        .collect();
+    let held = sessiond.len();
     assert!(
-        dependent.is_some_and(|dependent| dependent < required),
+        held < PER_SLOT_HISTORY_MIN,
+        "{phase}: logd's history holds {held} of sessiond's entries, and logd retains a \
+         sender's newest {PER_SLOT_HISTORY_MIN} at its per-slot bound's floor (512 MiB of RAM \
+         or less), so it may have dropped the oldest lines of sessiond's start"
+    );
+    let start = sessiond
+        .iter()
+        .filter(|entry| entry.seq <= done.seq && !holds(&entry.bytes, STARTED_AT_BOOT))
+        .count();
+    let boot = BOOT_PROFILES.len();
+    assert!(
+        start.saturating_add(boot) < PER_SLOT_HISTORY_MIN,
+        "{phase}: sessiond's start holds {start} lines and its {boot} boot sessions log one \
+         each, which reach the {PER_SLOT_HISTORY_MIN} entries logd retains of a sender at its per-slot \
+         bound's floor (512 MiB of RAM or less): a read after the boot sessions' lines may find \
+         the oldest lines of the start dropped"
+    );
+    for refusal in LOAD_REFUSALS
+    {
+        assert_logged(&sessiond, refusal, phase);
+    }
+    image_owner_derived(&sessiond, phase);
+    let boot = read_history_until(
+        caps.logd_query,
+        started,
+        BOOT_POLL,
+        phase,
+        "sessiond did not start every boot session, or required's view service took no image \
+         grants,",
+        |history| {
+            let seen = |text: &str| history.iter().any(|entry| holds(&entry.bytes, text));
+            BOOT_PROFILES
+                .iter()
+                .all(|name| seen(&format!("of profile {name}{STARTED_AT_BOOT}")))
+                && seen(REQUIRED_GRANTS_TAKEN)
+        },
+    );
+    let first = |name: &str| {
+        let text = format!("of profile {name}{STARTED_AT_BOOT}");
+        boot.iter().position(|entry| holds(&entry.bytes, &text))
+    };
+    let required = first("required");
+    let dependent = first("dependent");
+    assert!(
+        dependent > required,
         "{phase}: profile dependent started before the profile it requires"
     );
-    image_owner_derived(&history, phase);
 }
 
-/// The owner of the image profile `operator`, as sessiond logged it from its
-/// start in `history`: derived by svctest from the pin of the root that
-/// verified the profile's file and the profile's name. The owner registry
-/// holds no image profile's owner: an image whose build wrote the test
-/// statement holds the build's registry
+/// The owner of the image profile `operator`, as sessiond logged it at its
+/// load among `entries`, its own: derived by svctest from the pin of the
+/// root that verified the profile's file and the profile's name. The owner
+/// registry holds no image profile's owner: an image whose build wrote the
+/// test statement holds the build's registry
 /// (`svctest_fixtures::statements::REGISTRY_RECORDS`), of two records and one
 /// damaged record, which sessiond logged read; any other holds none, and
 /// sessiond logged it absent.
-fn image_owner_derived(history: &[(u8, Vec<u8>)], phase: &str)
+fn image_owner_derived(entries: &[&Logged], phase: &str)
 {
     use sessiond_owners::{Label, OwnerId, PATH};
     use std::os::seraph::{VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap};
@@ -230,10 +399,7 @@ fn image_owner_derived(history: &[(u8, Vec<u8>)], phase: &str)
         );
         "owner registry absent"
     };
-    assert!(
-        history.iter().any(|(_, bytes)| holds(bytes, read)),
-        "{phase}: sessiond's log holds no {read:?}"
-    );
+    assert_logged(entries, read, phase);
     let path = "/system/config/profiles/operator.profile";
     let (cap, size) = namespace_lookup_file(root_dir_cap(), path)
         .unwrap_or_else(|e| panic!("{phase}: look up {path}: {e:?}"));
@@ -241,14 +407,10 @@ fn image_owner_derived(history: &[(u8, Vec<u8>)], phase: &str)
         .unwrap_or_else(|e| panic!("{phase}: verified read of {path}: {e:?}"));
     let label = Label::new(OPERATOR_PROFILE).unwrap();
     let hex = OwnerId::of_image_profile(verified.root_pin(), &label).hex();
-    let line = format!(
-        "profile operator owned by {}",
-        std::str::from_utf8(&hex).unwrap()
-    );
-    assert!(
-        history.iter().any(|(_, bytes)| holds(bytes, &line)),
-        "{phase}: sessiond's log holds no {line:?}"
-    );
+    // sessiond reports each owner as `<profile>=<owner>` among several on a
+    // line (`sessiond_owners::owner_lines`).
+    let line = format!("operator={}", std::str::from_utf8(&hex).unwrap());
+    assert_logged(entries, &line, phase);
 }
 
 /// sessiond's operator SEND, which svctest's recipe seeds: sessiond is of

@@ -18,6 +18,9 @@
 //! checksum does and does not defend against, and the registry's rules are
 //! services/sessiond/docs/owner-registry.md's.
 //!
+//! [`owner_lines`] forms the log lines by which sessiond reports its image
+//! profiles' owners, several to a line.
+//!
 //! The crate performs no I/O: sessiond hands [`Registry::read`] the file's
 //! bytes and [`Registry::attach`] a closure that writes the file, so the
 //! rules stay host-testable
@@ -30,9 +33,11 @@ extern crate alloc;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 mod registry;
+mod report;
 pub mod sequence;
 
 pub use registry::{Attached, Damaged, Refusal, Registry, admit_machine_profile};
+pub use report::{OWNER_LINE_MAX, OWNER_LINE_PREFIX, owner_lines};
 
 /// The registry's path, in sessiond's state directory
 /// (services/svcmgr/docs/service-definitions.md § `state`), which

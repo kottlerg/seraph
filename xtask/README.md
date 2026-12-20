@@ -2210,7 +2210,7 @@ cargo xtask fuzz --self-test
 | `<TARGET>...` | The targets to run, each a binary of `fuzz/targets/src/bin/`, each whatever another's outcome; fails naming those that did not pass |
 | `--all` | Every target, as `<TARGET>...` naming each |
 | `--jobs N` | Run up to N targets side by side (default: the host's CPUs) |
-| `--runs N` | Stop after N executions (default 200,000, the gating CI job's count) |
+| `--runs N` | Stop after N executions (default 200,000, the count of `kani-fuzz.yml`'s run) |
 | `--time SECS` | Stop after SECS seconds instead |
 | `--cap SECS` | Stop a target whose run of an execution count takes more than SECS seconds of wall-clock time and fail it as over the cap (default 960, `DEFAULT_CAP_SECS`, for a run of the default count; none for a run of `--runs`) |
 | `--seed S` | The seed of the engine's random choices (default 0) |
@@ -2244,8 +2244,8 @@ search is one process, seeded alone, over its own working directory. A target's 
 its own start. At the cap the command kills the group, the search the binary supervises with it, and
 prints `fuzz: <target>: over the <SECS> s cap`; Ctrl+C kills every group under way. Once every
 target has ended, the command fails naming every target over the cap, every one that found a failing
-input and every one whose run failed otherwise. The default count's cap is the gating CI job's
-per-target budget ([docs/testing.md](../docs/testing.md#fuzzing) § Fuzzing, Time).
+input and every one whose run failed otherwise. The default count's cap is the per-target budget
+of a run of the default count ([docs/testing.md](../docs/testing.md#fuzzing) § Fuzzing, Time).
 
 `--self-test` runs the planted targets `planted-magic`, `planted-length` and `planted-nested`
 from clean working directories, each from seed 0 within its budget in `src/commands/fuzz.rs`
@@ -2307,15 +2307,17 @@ job runs the command and stores its pass. What decides only which crates are ver
 job runs them (the selection in `xtask/src/affected.rs`, the other workflows), is not one, and a
 change to it alone selects no crate, save one: a change to `.github/workflows/kani-fuzz.yml`, which
 calls CI's `kani` jobs, also selects the crate with the fewest harnesses (the first by directory
-among equals), whose jobs `--skip-passed` keeps whatever passes are stored, so the call is
-exercised. The workspace `Cargo.lock` and `Cargo.toml` are inputs of every build that the command
-takes by each crate's share of them (below): a change to one selects each crate whose share of it
-differs between the merge base and the working tree, and each crate a source of whose closure reads
-it, which takes it whole. The change is taken from the merge base of `<COMMIT>` and `HEAD`, so a
-branch behind `<COMMIT>` is charged its own change alone. A package's build script, features and
-`cfg` settings lie in its directory or the workspace manifest, so a change to them selects it. A
-commit the checkout does not hold fails the command, so a shallow clone never narrows the run. With
-no crate affected the command verifies nothing and does not check the installed release.
+among equals), whose jobs `--skip-passed` keeps whatever passes are stored. CI's run passes no
+`--since`, so there a change to it proves nothing again: its call is exercised by the next run that
+owes a `prove` job, or at once by a dispatch with `kani-prove-all`. The workspace `Cargo.lock` and
+`Cargo.toml` are inputs of every build that the command takes by each crate's share of them (below):
+a change to one selects each crate whose share of it differs between the merge base and the working
+tree, and each crate a source of whose closure reads it, which takes it whole. The change is taken
+from the merge base of `<COMMIT>` and `HEAD`, so a branch behind `<COMMIT>` is charged its own
+change alone. A package's build script, features and `cfg` settings lie in its directory or the
+workspace manifest, so a change to them selects it. A commit the checkout does not hold fails the
+command, so a shallow clone never narrows the run. With no crate affected the command verifies
+nothing and does not check the installed release.
 
 It then checks that `cargo kani --version` names `KANI_VERSION`, and
 fails naming the install commands ([docs/build-system.md](../docs/build-system.md#toolchain)

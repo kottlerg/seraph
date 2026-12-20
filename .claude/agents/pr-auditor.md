@@ -260,6 +260,15 @@ claims.
    body, bounds or `kani::any` sizes differ between that head and the PR
    head (a change to its comments alone does not count).
 
+   Local fuzz runs: when `cargo xtask cells --since origin/master`, run on
+   the PR head, lists targets under `==> local fuzz runs owed`,
+   `docs/conventions.md` § PR-body checklist discipline owes the report of
+   each one's run at the default count (`cargo xtask fuzz <target>`). FAIL
+   when `## Validation` does not give, for each owed target, its run, its
+   outcome (`PASS` only) and the head it ran at, or when that head does not
+   cover the PR head (a later change to comments or Markdown alone does not
+   count).
+
    CPU-count width: a non-inert line the PR's own diff adds that introduces
    a structure with one entry or one bit per CPU is on the Boundary surface
    whatever file it is in, so it owes the boundary set or the userspace

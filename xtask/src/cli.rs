@@ -1272,7 +1272,7 @@ args! {
         #[arg(long, conflicts_with_all = ["runs", "time", "replay", "minimize"])]
         pub self_test: bool,
 
-        /// Stop after N executions (default: the count of the gating CI job,
+        /// Stop after N executions (default: the count of the kani-fuzz.yml run,
         /// 200000). A run from a fixed seed and corpus over a fixed count is
         /// reproducible.
         #[arg(long, value_name = "N", conflicts_with_all = ["time", "replay", "minimize"])]

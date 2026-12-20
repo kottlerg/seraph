@@ -746,8 +746,8 @@ pass. The workspace manifest and lock file count by each crate's share of them (
 build resolves, the manifest less its member lists), so a change to one proves only the crates whose
 share it changes, and those a source of whose closure reads it whole. The other workflows decide
 whether a job runs, not what a harness proves, so they are inputs of every build but of no proof; a
-change to `kani-fuzz.yml`, which calls the `kani` jobs, also has `cargo xtask kani --since` select
-the crate with the fewest harnesses, past any pass stored for it, so the call is exercised. The
+change to `kani-fuzz.yml`, which calls the `kani` jobs, proves nothing again: its call is exercised
+by the next run that owes a `prove` job, or at once by a dispatch with `kani-prove-all`. The
 `summary` job reports a `build-test` run: it fails when a job failed or was cancelled, or was
 skipped although the change owed it.
 

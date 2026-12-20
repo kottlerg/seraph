@@ -595,8 +595,9 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 **Fuzz targets and proof harnesses.**
 
 - `gpt` (`xtask/fuzz/targets/src/bin/gpt.rs`) drives `vfsd_gpt::property::gpt_holds` over a header
-  block and a whole disk, from the seeds in `services/vfsd/gpt/fuzz/gpt/seeds/`; CI's gating `fuzz`
-  job runs it on a pull request whose change can affect it and the campaign for 30 minutes.
+  block and a whole disk, from the seeds in `services/vfsd/gpt/fuzz/gpt/seeds/`; a pull request
+  whose change can affect it runs it locally (`cargo xtask fuzz gpt`), `kani-fuzz.yml`'s `fuzz`
+  job runs it on each push to `master`, and the campaign for 30 minutes.
 - The `proofs` module of `services/vfsd/gpt/src/lib.rs` proves the property's check of a header and
   of an entry over every input, the choice between the two copies, and, by induction, the CRC32, the
   entry-array walk and the lookup ([testing.md](testing.md) § Bounded verification); CI's

@@ -3302,8 +3302,8 @@ per edge and compare tracing) and, where the host target supports it, AddressSan
   directory, and the longest input the engine makes, and one line for it in each of the two
   name-ordered lists of `xtask/fuzz/targets/Cargo.toml`, the binaries and the parser crates.
   The target fuzzes the crate its inputs' directory lies in and each parser crate of that
-  manifest its source names by path (`<crate>::`), the crates whose change owes it in the gating
-  job.
+  manifest its source names by path (`<crate>::`), the crates whose change owes a local run of
+  it.
 
 **The engine.** Each run is AFL-style: a queue of the inputs that reached a new edge or a new
 hit-count bucket of one; havoc mutations and splices of the queued inputs; a dictionary of the
@@ -3356,9 +3356,11 @@ The campaign gates no merge: a red campaign run is a finding, recorded as
 release host runs dispatch on the commit to be tagged gates the tag (§ Coverage tiers, Release host
 runs).
 
-**Predating defects.** A failing input the gating job finds on a pull request whose own diff does
-not introduce the defect (the same run fails at the merge base) is fixed first, in its own PR or
-in the same one, as a red `master` is ([conventions.md](conventions.md#ci-gating) § CI Gating).
+**Predating defects.** A failing input a pull request's owed local run finds, when the PR's own diff
+does not introduce the defect (the same run fails at the merge base), is a defect of `master`, as a
+failure of `kani-fuzz.yml`'s run is: it is recorded on the rolling Issue of the target's scope or on
+an Issue of its own, and fixed before the release, in its own PR or in the same one
+([conventions.md](conventions.md#ci-gating) § CI Gating).
 
 **Parser rule.** A parser of hostile input (bytes from a disk image, a device, the network, or
 another process across an IPC boundary) MUST land with its property function, its seeds, its replay
@@ -3402,13 +3404,15 @@ file (`include!`, `include_str!`, `include_bytes!` or `#[path]`) takes it whole.
 --since <commit>` selects, of the crates that hold a harness, those the change since the commit can
 affect: a crate whose own package, a workspace package in its dependency closure (Markdown aside),
 or a file those read, the change touches, every crate when it touches an input of every proof, and,
-for a change to `kani-fuzz.yml`, which calls the jobs, the crate with the fewest harnesses, so the
-call is exercised. A run that owes no job runs no `prove` job and says so in a notice. The
-`kani-result` job judges the jobs: it fails when the plan failed, or a `prove` job failed, ran past
-its timeout or was cancelled. A pull request proves locally each harness it adds or changes, and
-each whose property its change changes (Local sizing, below). The release host runs prove the whole
-set past every stored pass (§ Coverage tiers; [conventions.md](conventions.md#release-production)
-§ Release Production), so a change a key missed is found before a tag.
+for a change to `kani-fuzz.yml`, which calls the jobs, the crate with the fewest harnesses. A run
+of `kani-fuzz.yml` passes no `--since`, so a change to it proves nothing again: its call is
+exercised by the next run that owes a `prove` job, or at once by a dispatch with `kani-prove-all`. A
+run that owes no job runs no `prove` job and says so in a notice. The `kani-result` job judges the
+jobs: it fails when the plan failed, or a `prove` job failed, ran past its timeout or was cancelled.
+A pull request proves locally each harness it adds or changes, and each whose property its change
+changes (Local sizing, below). The release host runs prove the whole set past every stored pass (§
+Coverage tiers; [conventions.md](conventions.md#release-production) § Release Production), so a
+change a key missed is found before a tag.
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under 450 s by

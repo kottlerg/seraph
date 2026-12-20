@@ -7,7 +7,9 @@
 # architecture x profile x harness boots and the benchmark cell the change
 # owes, which the select job computes (docs/build-system.md § Continuous
 # Integration; docs/testing.md § Coverage tiers). The summary job is the one
-# check branch protection requires.
+# check branch protection requires. It holds no Kani and no fuzz job:
+# kani-fuzz.yml runs them on master and gates nothing (docs/conventions.md
+# § CI Gating).
 
 name: build-test
 
@@ -18,18 +20,6 @@ on:
     branches: [master]
   workflow_dispatch:
     inputs:
-      kani-since:
-        description: >-
-          The commit the kani jobs select the affected proof crates from;
-          empty proves every crate
-        required: false
-        default: ''
-      kani-prove-all:
-        description: >-
-          Prove every job the kani plan selects, stored passes or not
-        type: boolean
-        required: false
-        default: false
       cells-since:
         description: >-
           The commit the select job computes the owed cells from; empty
@@ -50,8 +40,8 @@ permissions:
 
 jobs:
   select:
-    # The cells the change owes (`cargo xtask cells`, xtask/README.md), and
-    # whether the kani jobs are owed: its base is the newest commit of the first-parent history before this one
+    # The cells the change owes (`cargo xtask cells`, xtask/README.md): its
+    # base is the newest commit of the first-parent history before this one
     # whose build-test run on a push to master passed, or on a pull request
     # passed or has not finished below no red or cancelled run, so a cell a
     # red or cancelled master run left unproven stays owed and one a master
@@ -69,10 +59,6 @@ jobs:
       bench: ${{ steps.cells.outputs.bench }}
       bench-owed: ${{ steps.cells.outputs.bench-owed }}
       ktest-bench: ${{ steps.cells.outputs.ktest-bench }}
-      fuzz-owed: ${{ steps.cells.outputs.fuzz-owed }}
-      fuzz-args: ${{ steps.cells.outputs.fuzz-args }}
-      kani-owed: ${{ steps.cells.outputs.kani-owed }}
-      base: ${{ steps.cells.outputs.base }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -167,88 +153,6 @@ jobs:
         with:
           mode: save
           name: host-tests
-
-  kani:
-    # The bounded proofs of the crates the change can affect, one job per
-    # crate or shard (.github/workflows/kani.yml; docs/testing.md § Bounded
-    # verification); burnin.yml proves every crate. Run when the select job
-    # owes them: on every push to master and every dispatch, and on a pull
-    # request only when its base lies below master's tip, a red or cancelled
-    # master run having left a proof unproven; a pull request whose base is
-    # the tip leaves its change to master's push run of its merge
-    # (docs/conventions.md § CI Gating). From the base the select job found,
-    # so a proof a red or cancelled master run left unproven stays owed; on a
-    # dispatch from its input. None proves every crate. A job whose pass a
-    # run of this repository stored is not run again unless the dispatch's
-    # kani-prove-all asks; reading the stored passes needs `actions: read`.
-    needs: select
-    if: needs.select.outputs.kani-owed == 'true'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/kani.yml
-    with:
-      skip-passed: ${{ !inputs.kani-prove-all }}
-      since: >-
-        ${{ github.event_name != 'workflow_dispatch' && needs.select.outputs.base
-        || inputs.kani-since }}
-
-  # The gating fuzz tier (docs/testing.md § Fuzzing): the engine's self-test,
-  # then the targets the select job owes, side by side, each for the default
-  # execution count from seed 0, from the checked-in inputs alone, so a run
-  # is reproduced by the same command.
-  fuzz:
-    # Run when the select job owes it. A pull request runs each target whose
-    # crate, or a crate that crate depends on, its change reaches, and every
-    # target for a change to the engine, the targets' crate, the fuzz driver,
-    # the wrapper shim, this workflow or an input of every build; a push to
-    # master, and a pull request whose base lies below master's tip after a
-    # red or cancelled master run, runs every target when its change reaches
-    # any of them, xtask or a workflow (`cargo xtask cells`, xtask/README.md).
-    needs: select
-    if: needs.select.outputs.fuzz-owed == 'true'
-    runs-on: ubuntu-latest
-    # A run of every target takes about 11 minutes; each target's run of the
-    # default count is capped at 16 minutes (DEFAULT_CAP_SECS of
-    # xtask/src/commands/fuzz.rs), and this is the backstop for the rest.
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-11-10
-          components: rust-src,rustfmt,clippy,llvm-tools
-
-      - name: Cache cargo and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: fuzz
-
-      # A working corpus a cache restored would change what the fixed-seed
-      # run executes.
-      - name: Clear the fuzz working directories
-        run: rm -rf target/xtask/fuzz
-
-      - name: cargo xtask fuzz --self-test
-        run: cargo xtask fuzz --self-test
-
-      # The owed targets (`--all`, or their names), as many side by side as
-      # the runner has CPUs, each under the cap of a run of the default count,
-      # which fails a target that runs past it, naming it.
-      - name: cargo xtask fuzz
-        env:
-          TARGETS: ${{ needs.select.outputs.fuzz-args }}
-        run: cargo xtask fuzz $TARGETS
-
-      - name: Upload the failing inputs
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: fuzz-crashes
-          path: target/xtask/fuzz/*/crashes/
-          if-no-files-found: ignore
 
   qemu-debs:
     uses: ./.github/workflows/qemu-debs.yml
@@ -905,7 +809,7 @@ jobs:
     # change owes it nothing passes. A check that never reports blocks a
     # merge, so the cells, which run only when owed, are not required
     # checks themselves.
-    needs: [select, host-tests, kani, fuzz, qemu-debs, build, validate, bench]
+    needs: [select, host-tests, qemu-debs, build, validate, bench]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -916,8 +820,6 @@ jobs:
           VALIDATE_OWED: ${{ needs.select.outputs.validate-owed }}
           BUILD_OWED: ${{ needs.select.outputs.build-owed }}
           BENCH_OWED: ${{ needs.select.outputs.bench-owed }}
-          FUZZ_OWED: ${{ needs.select.outputs.fuzz-owed }}
-          KANI_OWED: ${{ needs.select.outputs.kani-owed }}
         run: |
           failed=0
           for job in $(jq -r 'keys[]' <<<"$NEEDS"); do
@@ -926,8 +828,6 @@ jobs:
               validate) owed=$VALIDATE_OWED ;;
               build) owed=$BUILD_OWED ;;
               bench) owed=$BENCH_OWED ;;
-              fuzz) owed=$FUZZ_OWED ;;
-              kani) owed=$KANI_OWED ;;
               *) owed=true ;;
             esac
             if [ "$result" = success ] || { [ "$result" = skipped ] && [ "$owed" != true ]; }; then

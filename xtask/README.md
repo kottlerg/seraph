@@ -42,7 +42,7 @@ xtask/
 │   ├── fat_read.rs             # FAT volume reader on fatfs-parse (the image check, the disk tests)
 │   ├── firmware.rs             # Host-side discovery of QEMU pflash firmware
 │   ├── fs_compat.rs            # Portable file-materialisation helpers
-│   ├── fuzz_targets.rs         # The fuzz targets' names: what `fuzz` runs, `cells` selects
+│   ├── fuzz_targets.rs         # The fuzz targets' names: what `fuzz` runs, `cells` lists as owed
 │   ├── gh.rs                   # GitHub CLI wrappers for the pull-request and Issue commands
 │   ├── gpt.rs                  # GPT writer: protective MBR, both headers, entry arrays
 │   ├── guest.rs                # A QEMU process a host-driven harness drives, its serial reader,
@@ -2210,7 +2210,7 @@ cargo xtask fuzz --self-test
 | `<TARGET>...` | The targets to run, each a binary of `fuzz/targets/src/bin/`, each whatever another's outcome; fails naming those that did not pass |
 | `--all` | Every target, as `<TARGET>...` naming each |
 | `--jobs N` | Run up to N targets side by side (default: the host's CPUs) |
-| `--runs N` | Stop after N executions (default 200,000, the gating CI job's count) |
+| `--runs N` | Stop after N executions (default 200,000, the count of `kani-fuzz.yml`'s run) |
 | `--time SECS` | Stop after SECS seconds instead |
 | `--cap SECS` | Stop a target whose run of an execution count takes more than SECS seconds of wall-clock time and fail it as over the cap (default 960, `DEFAULT_CAP_SECS`, for a run of the default count; none for a run of `--runs`) |
 | `--seed S` | The seed of the engine's random choices (default 0) |
@@ -2244,8 +2244,8 @@ search is one process, seeded alone, over its own working directory. A target's 
 its own start. At the cap the command kills the group, the search the binary supervises with it, and
 prints `fuzz: <target>: over the <SECS> s cap`; Ctrl+C kills every group under way. Once every
 target has ended, the command fails naming every target over the cap, every one that found a failing
-input and every one whose run failed otherwise. The default count's cap is the gating CI job's
-per-target budget ([docs/testing.md](../docs/testing.md#fuzzing) § Fuzzing, Time).
+input and every one whose run failed otherwise. The default count's cap is the per-target budget
+of a run of the default count ([docs/testing.md](../docs/testing.md#fuzzing) § Fuzzing, Time).
 
 `--self-test` runs the planted targets `planted-magic`, `planted-length` and `planted-nested`
 from clean working directories, each from seed 0 within its budget in `src/commands/fuzz.rs`
@@ -2305,17 +2305,19 @@ verdict or what is stored as one: an input of every build that the command takes
 `cargo kani` with, and the judge of Kani's output, or `.github/workflows/kani.yml`, whose `prove`
 job runs the command and stores its pass. What decides only which crates are verified, or whether a
 job runs them (the selection in `xtask/src/affected.rs`, the other workflows), is not one, and a
-change to it alone selects no crate, save one: a change to `.github/workflows/build-test.yml`, which
+change to it alone selects no crate, save one: a change to `.github/workflows/kani-fuzz.yml`, which
 calls CI's `kani` jobs, also selects the crate with the fewest harnesses (the first by directory
-among equals), whose jobs `--skip-passed` keeps whatever passes are stored, so the call is
-exercised. The workspace `Cargo.lock` and `Cargo.toml` are inputs of every build that the command
-takes by each crate's share of them (below): a change to one selects each crate whose share of it
-differs between the merge base and the working tree, and each crate a source of whose closure reads
-it, which takes it whole. The change is taken from the merge base of `<COMMIT>` and `HEAD`, so a
-branch behind `<COMMIT>` is charged its own change alone. A package's build script, features and
-`cfg` settings lie in its directory or the workspace manifest, so a change to them selects it. A
-commit the checkout does not hold fails the command, so a shallow clone never narrows the run. With
-no crate affected the command verifies nothing and does not check the installed release.
+among equals), whose jobs `--skip-passed` keeps whatever passes are stored. CI's run passes no
+`--since`, so there a change to it proves nothing again: its call is exercised by the next run that
+owes a `prove` job, or at once by a dispatch with `kani-prove-all`. The workspace `Cargo.lock` and
+`Cargo.toml` are inputs of every build that the command takes by each crate's share of them (below):
+a change to one selects each crate whose share of it differs between the merge base and the working
+tree, and each crate a source of whose closure reads it, which takes it whole. The change is taken
+from the merge base of `<COMMIT>` and `HEAD`, so a branch behind `<COMMIT>` is charged its own
+change alone. A package's build script, features and `cfg` settings lie in its directory or the
+workspace manifest, so a change to them selects it. A commit the checkout does not hold fails the
+command, so a shallow clone never narrows the run. With no crate affected the command verifies
+nothing and does not check the installed release.
 
 It then checks that `cargo kani --version` names `KANI_VERSION`, and
 fails naming the install commands ([docs/build-system.md](../docs/build-system.md#toolchain)
@@ -2422,11 +2424,9 @@ naming each crate that failed.
 
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with
 `--github-output`, and with `--skip-passed` unless a dispatch's `kani-prove-all` input asks for
-every job: in `build-test.yml`, when its `select` job owes the jobs (`kani-owed`, § `cargo xtask
-cells`: on every push to `master` and dispatch, and on a pull request only while its base lies below
-`master`'s tip), `--since` the base that job found, with `cargo xtask cells --since-covered` on a
-pull request and `--since-green` on a push to `master`, or a dispatch's `kani-since` input, and
-with no `--since` when there is none; in `burnin.yml` with no `--since`.
+every job, and with no `--since`: in `kani-fuzz.yml`, on every push to `master`, each tag push and
+each manual dispatch, a run that gates nothing (docs/conventions.md § CI Gating). No pull request's
+run and no `build-test.yml` run calls them.
 When the plan holds no job it says so in a notice on the run and no `prove` job runs; otherwise each
 `prove` job installs the release `--pin` prints, runs `--component <package> --shard <K/N>
 --pass-record`, with `--reuse-parts` when the plan ran with `--skip-passed`, writes the counts
@@ -2454,7 +2454,7 @@ host fails at once naming it, or with `--wait-host` waits for it, printing what 
 
 Print the CI cells a change owes ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
 Gating), which `build-test.yml`'s `select` job runs to build its `validate` and `bench`
-matrices, and whether the run owes the `kani` jobs.
+matrices, and the local fuzz runs a pull request's change owes.
 
 ```
 cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV>]
@@ -2466,7 +2466,7 @@ cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV
 | `--since <COMMIT>` | no base | The change from the merge base of this commit and `HEAD` to the working tree |
 | `--since-green <REV>` | no base | The change from the newest commit of `REV`'s first-parent history, 200 commits at most, whose `build-test` run on a push to `master` passed (`gh run list`, the 200 newest runs); every cell, after a `WARNING:` line, when there is none or the runs cannot be read. A push to `master` takes this base, so `master`'s own runs prove every commit, and a cell a red or cancelled run left unproven stays owed |
 | `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and a merge on a running tip joins its batch under the merge gate's rule (`gate-base-green`) |
-| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `fuzz-owed`, whether the `fuzz` job is; `fuzz-args`, the targets it runs, `--all` or their names; `kani-owed`, whether the `kani` jobs are; `base`, the base commit the selection measured from, empty when there is none |
+| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `base`, the base commit the selection measured from, empty when there is none |
 
 Without a base, every cell is owed. With one, the command places each changed file (`git diff
 --name-only` from the merge base of the base and `HEAD` to the working tree, a rename as both its
@@ -2500,29 +2500,19 @@ tracked file is placed, that every row holds a tracked file, that no module of x
 uses one the record calls `host`, and that each layer owes exactly the cells whose images hold its
 files (`layers::Image`).
 
-The `fuzz` job is owed apart from the cells, with the targets it runs. A target fuzzes the crate its
-checked-in inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the `xtask/fuzz/targets`
-manifest its source names by path (`<crate>::`); a target placed in no crate is owed by every
-change. Every target is owed by a change to an input of every build, to `build-test.yml`, to a file
-of `xtask/fuzz/targets` but its Markdown, to an input of the build of the engine or of the wrapper
-shim, or to `src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build
-and run them; and without a base. Otherwise a pull request's run (`--since-covered`) whose base is
-`REV` itself, `master`'s tip, owes each target an input of whose crates' builds, theirs or a crate's
-they depend on, the change changes, and no target for any other change, one to the rest of xtask or
-another workflow among them. A push's run (`--since-green`) owes every target when its change owes
-any, or changes an input of the build of xtask or a workflow, so `master` runs every target for each
-change that can reach one; so does a pull request's run whose base lies below `REV`, which a red or
-cancelled `master` run leaves, so the head that merges onto a red tip has run again every target
-that run owed. The command prints `==> fuzz targets owed:` with each target and the file that owes
-it.
-
-The `kani` jobs, which prove from the same base, are owed by every run but a pull request's whose
-`--since-covered` base is `REV` itself, `master`'s tip, whose run passed or is proving its change:
-`master`'s push run of the merge proves the pull request's change, as a run proves the change no
-other run proves or is proving ([docs/conventions.md](../docs/conventions.md#ci-gating) § CI
-Gating). A base below the tip, which a red or cancelled `master` run leaves, owes them, so the head
-that merges onto a red tip has proved the tip's proofs again; so does a `--since` or
-`--since-green` base, and no base. The command prints `==> kani jobs owed:` with the reason.
+The local fuzz runs a change owes are listed apart from the cells: no CI run of a pull request
+fuzzes, so its author runs each owed target at the default count (`cargo xtask fuzz <target>`) and
+reports it in the PR body (docs/testing.md § Fuzzing). A target fuzzes the crate its checked-in
+inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the `xtask/fuzz/targets` manifest its
+source names by path (`<crate>::`); a target placed in no crate is owed by every change. Every
+target is owed by a change to an input of every build, to a file of `xtask/fuzz/targets` but its
+Markdown, to an input of the build of the engine or of the wrapper shim, or to
+`src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build and run them;
+and without a base. Otherwise each target is owed an input of whose crates' builds, theirs or a
+crate's they depend on, the change changes, and no target for any other change. The command prints
+`==> local fuzz runs owed:` with each target and the file that owes it, then the `run:` line of the
+command. No Kani job is selected here: `kani-fuzz.yml` proves every crate on each push to `master`
+(§ `cargo xtask kani`).
 
 ---
 

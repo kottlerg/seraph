@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+# .github/workflows/kani-fuzz.yml
+
+# The bounded proofs (docs/testing.md § Bounded verification) and the fuzz
+# tier (docs/testing.md § Fuzzing), on master: every proof crate, or shard of
+# one, that no stored pass covers, and every fuzz target. They gate nothing:
+# no pull request's run and no push run of build-test.yml holds them, the
+# merge gate reads build-test.yml's run of master's tip alone, and a failure
+# here is a defect of master, recorded and fixed before the release
+# (docs/conventions.md § CI Gating). A pull request owes a local run of each
+# harness and fuzz target its change touches instead. A run that proves every
+# job takes about 2 hours 5 minutes (71 prove jobs, four side by side,
+# .github/workflows/kani.yml; run 50601983086), the fuzz job about 9 minutes.
+
+name: kani-fuzz
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      kani-prove-all:
+        description: >-
+          Prove every crate, stored passes or not
+        type: boolean
+        required: false
+        default: false
+
+# A newer push to master cancels an older push's run, so at most one run of a
+# push exists, of the newest tip, whose proofs and fuzz runs cover every merge
+# below it. A tag's run and a dispatched run each take a group of their own
+# run, so none is cancelled or replaced: the release certifies on the tag's
+# (docs/conventions.md § Release Production).
+concurrency:
+  group: >-
+    kani-fuzz-${{ github.event_name == 'push' && github.ref == 'refs/heads/master'
+    && 'master' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    # Every crate, one job per crate or shard, at most four side by side
+    # (.github/workflows/kani.yml). A job whose pass a run of this repository
+    # stored is not run again unless the dispatch's kani-prove-all asks;
+    # reading the stored passes needs `actions: read`.
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/kani.yml
+    with:
+      skip-passed: ${{ !inputs.kani-prove-all }}
+
+  # The engine's self-test, then every target side by side, each for the
+  # default execution count from seed 0, from the checked-in inputs alone, so
+  # a run is reproduced by the same command.
+  fuzz:
+    runs-on: ubuntu-latest
+    # A run of every target takes about 11 minutes; each target's run of the
+    # default count is capped at 16 minutes (DEFAULT_CAP_SECS of
+    # xtask/src/commands/fuzz.rs), and this is the backstop for the rest.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-10
+          components: rust-src,rustfmt,clippy,llvm-tools
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fuzz
+
+      # A working corpus a cache restored would change what the fixed-seed
+      # run executes.
+      - name: Clear the fuzz working directories
+        run: rm -rf target/xtask/fuzz
+
+      - name: cargo xtask fuzz --self-test
+        run: cargo xtask fuzz --self-test
+
+      # Every target, as many side by side as the runner has CPUs, each under
+      # the cap of a run of the default count, which fails a target that runs
+      # past it, naming it.
+      - name: cargo xtask fuzz
+        run: cargo xtask fuzz --all
+
+      - name: Upload the failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crashes
+          path: target/xtask/fuzz/*/crashes/
+          if-no-files-found: ignore

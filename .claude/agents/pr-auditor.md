@@ -260,6 +260,17 @@ claims.
    body, bounds or `kani::any` sizes differ between that head and the PR
    head (a change to its comments alone does not count).
 
+   Local fuzz runs: when `cargo xtask cells --since origin/master`, run on
+   the PR head, lists targets under `==> local fuzz runs owed`,
+   `docs/conventions.md` § PR-body checklist discipline owes the report of
+   each one's run at the default count (`cargo xtask fuzz <target>`). FAIL
+   when `## Validation` does not give, for each owed target, its run, its
+   outcome and the head it ran at, or when that head does not cover the PR
+   head (a later change to comments or Markdown alone does not count); and
+   when an outcome is not `PASS` unless the body shows the same run failing
+   at the merge base and links the Issue item that records the defect
+   (`docs/testing.md` § Fuzzing, Predating defects).
+
    CPU-count width: a non-inert line the PR's own diff adds that introduces
    a structure with one entry or one bit per CPU is on the Boundary surface
    whatever file it is in, so it owes the boundary set or the userspace
@@ -329,6 +340,7 @@ Any FAIL section forces `AUDIT FAIL`.
 ## Tool discipline
 
 Read-only. Read files with `Read` and search with `Grep` and `Glob`. `Bash` is for `git` and
-`gh` read-only subcommands and `cargo xtask pr-check`, and for a `grep`/`find`/`rg`-class shell
+`gh` read-only subcommands, `cargo xtask pr-check` and `cargo xtask cells` (which reads `git diff`
+and `cargo metadata` and writes nothing), and for a `grep`/`find`/`rg`-class shell
 utility only where those tools cannot do the search. No `gh pr edit`, `gh issue edit`,
 `gh pr merge`, `git commit`, `git push`. You report; you do not act.

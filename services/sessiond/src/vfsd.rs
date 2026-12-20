@@ -38,6 +38,18 @@ const _: () = assert!(END_ENTRIES as usize == vl::MAX_SESSIONS);
 /// The path of the root every leader receives by name.
 const ROOT_PATH: &[u8] = b"/";
 
+/// The path of the crash-read capability's root: the crash service's
+/// directory, every owner's cores (docs/filesystem-layout.md § The machine's
+/// tree).
+const CRASH_PATH: &[u8] = b"/data/machine/crash";
+
+/// The rights of the crash-read capability: look up, list, stat and read, no
+/// write and no change to a directory.
+const CRASH_READ: u32 = namespace_protocol::rights::LOOKUP
+    | namespace_protocol::rights::READDIR
+    | namespace_protocol::rights::STAT
+    | namespace_protocol::rights::READ;
+
 /// What a session's open with vfsd made, which its session entry holds.
 #[derive(Clone, Copy)]
 pub struct Opened
@@ -267,6 +279,22 @@ impl Vfsd
             session,
             rights: rights.raw(),
             owner: vl::OwnerId(owner),
+        })
+    }
+
+    /// The crash-read capability of the session `session`: the read-only root
+    /// vfsd mints on it at [`CRASH_PATH`] (`PATH_ROOT`), every owner's cores,
+    /// or the code vfsd refused it with (0 when the call failed). Minted on
+    /// the session's endpoint, it ends with the session wherever it went
+    /// ([`Self::close`]).
+    pub fn crash_root(&self, session: u64) -> Result<u64, u64>
+    {
+        let session = SessionId::from_word(session).ok_or(0u64)?;
+        let path = RootPath::new(CRASH_PATH).ok_or(0u64)?;
+        self.root_of(&MinterRequest::PathRoot {
+            session,
+            rights: NamespaceRights::from_raw(CRASH_READ).raw(),
+            path,
         })
     }
 

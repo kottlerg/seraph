@@ -108,7 +108,14 @@ creates the endpoint and keeps its original, derives from it a `SEND|GRANT` pare
 hands vfsd the receive side, a `SEND|GRANT` derived from the parent, and a charge-only handle to the
 session's services node, to which vfsd charges the session's record (`OPEN_SESSION`). It then has
 vfsd mint the session's root of its tree at `/` on the endpoint (`PATH_ROOT`), which the view
-service takes as its namespace root and no leader receives. For a profile that uses owner storage it
+service takes as its namespace root and no leader receives. For a profile whose `administration` is
+`machine` it has vfsd mint, the same way, a root of `/data/machine/crash` at
+`LOOKUP|READDIR|STAT|READ`, the crash-read capability, gives a copy of it to the view service before
+`INIT` as the named capability `crashd.read`, and deletes its own; a launch grants it an entry only
+under a grant that names it ([services/viewd/docs/launch.md](../viewd/docs/launch.md) § Named
+capabilities), and a root vfsd refuses is logged and the session opens without it
+([docs/configuration.md](docs/configuration.md) § Image profiles).
+For a profile that uses owner storage it
 also has vfsd mint the root of the profile's owner's directory under `/data/owners` on the endpoint
 (`OWNER_ROOT`), which vfsd makes on the owner's first session; sessiond holds that root, which marks
 the session as one that holds owner storage, and gives it to no process. For each space granted to

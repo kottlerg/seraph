@@ -36,7 +36,10 @@ written by default. The core's directory, names and contents are in
 [docs/core-format.md](docs/core-format.md). crashd writes no core of a process a dump waits on,
 which declares itself so to procmgr: vfsd, the FAT driver, the block driver, devmgr and the IOMMU
 driver, through which the core is written, and logd, which the dump's outcome line waits on. Its
-recipe grants it `/data/machine/crash` alone, without the right to read a core back.
+recipe grants it `/data/machine/crash` alone, without the right to read a core back; a session whose
+profile's `administration` is `machine` reads cores through its crash-read capability `crashd.read`,
+which sessiond has vfsd mint ([docs/session-supervision.md](../../docs/session-supervision.md)
+§ Profiles).
 
 A holder of the seed-only `crashd.core` name asks crashd for a live core of a process by name,
 presenting its own memmgr account: crashd has procmgr snapshot the process on that account, so the

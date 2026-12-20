@@ -32,8 +32,8 @@ use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_
 use crate::grants::{self, Grants};
 use crate::policy::{self, Ceiling, Conflict, Line, Policy, Seen};
 use crate::profile::{
-    self, EndpointRestart, Fields, Leader, OnExit, Persist, Preset, Profile, RESTART_LIMIT_MAX,
-    Restart, Start, Trust,
+    self, Administration, EndpointRestart, Fields, Leader, OnExit, Persist, Preset, Profile,
+    RESTART_LIMIT_MAX, Restart, Start, Trust,
 };
 use crate::value::{self, ListFault, TIME_MAX_MS};
 use crate::{Error, ErrorKind, FILE_MAX};
@@ -1097,6 +1097,7 @@ fn profile_key(key: &str) -> Option<usize>
         "endpoint_restart" => 19,
         "clients" => 20,
         "log_scope" => 21,
+        "administration" => 22,
         _ => return None,
     })
 }
@@ -1298,6 +1299,12 @@ fn profile_value_reading<'a>(
             None => return Err(ErrorKind::Value("unsealed")),
         },
         "log_scope" | "trust" => profile_scope_value_reading(fields, key, value)?,
+        "administration" => match value
+        {
+            "none" => fields.administration = Administration::None,
+            "machine" => fields.administration = Administration::Machine,
+            _ => return Err(ErrorKind::Value("administration")),
+        },
         _ => match yes_no(value)
         {
             Some(opt_out) => fields.debug_opt_out = Some(opt_out),
@@ -1402,6 +1409,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         on_exit,
         trust,
         log_scope,
+        administration,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -1426,6 +1434,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && on_exit == b.on_exit
         && trust == b.trust
         && log_scope == b.log_scope
+        && administration == b.administration
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
@@ -1527,6 +1536,7 @@ pub(crate) fn profile_finish_reading<'a>(
         seeds: fields.seeds,
         on_exit: fields.on_exit,
         log_scope: fields.log_scope,
+        administration: fields.administration,
         trust: fields.trust.unwrap_or(match fields.preset
         {
             Preset::Interactive => Trust {
@@ -1799,7 +1809,8 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
 
 /// The image profile's keys a machine profile may set, as the formats
 /// document lists them: every key but `seeds`.
-const MACHINE_PROFILE_FIELDS: [&str; 21] = [
+const MACHINE_PROFILE_FIELDS: [&str; 22] = [
+    "administration",
     "clients",
     "debug_opt_out",
     "endpoint_restart",
@@ -2742,6 +2753,27 @@ mod tests
             policy::decode(policy).ok(),
             grants::decode(name.as_bytes(), grants).ok(),
         )
+    }
+
+    // Defect caught: seeds that no longer reach a taken profile that sets
+    // `administration` to machine and the refusal of a value outside the key's
+    // form, so the fuzz target never reaches the key.
+    #[test]
+    fn the_seeds_reach_administration()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        assert!(seeds.iter().any(|seed| {
+            taken(seed)
+                .0
+                .is_some_and(|p| p.administration == Administration::Machine)
+        }));
+        assert!(seeds.iter().any(|seed| {
+            let (selector, rest) = seed.split_first().unwrap();
+            let name = NAMES[usize::from(*selector) % NAMES.len()];
+            let text = rest.split(|&b| b == 0).next().unwrap();
+            profile::decode(name.as_bytes(), text).map_err(|e| e.kind)
+                == Err(ErrorKind::Value("administration"))
+        }));
     }
 
     // Defect caught: seeds that no longer reach a taken profile of each

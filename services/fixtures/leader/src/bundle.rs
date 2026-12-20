@@ -67,7 +67,7 @@ fn reads(path: &str, block: u64) -> Result<(String, String), String>
 /// `FS_OPEN` on the file node `node` in this process's session with its
 /// server, the one std keeps: the open cap, or the reply's code (`u64::MAX`
 /// when the session cannot be had or the call fails).
-fn open(node: u64) -> Result<u64, u64>
+pub(crate) fn open(node: u64) -> Result<u64, u64>
 {
     let session = std::os::seraph::fs::session_for(node).map_err(|_| u64::MAX)?;
     let msg = IpcMessage::builder(fs_labels::FS_OPEN).cap(session).build();

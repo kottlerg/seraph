@@ -1,0 +1,4 @@
+# unadministered: the image grants of the services layer's profile
+# unadministered, which grant the reader app the crash-read capability and the
+# session's read capability, of which its view holds only the second.
+grant = test.seraph.reader reader crashd.read logd.read

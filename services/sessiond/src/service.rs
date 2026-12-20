@@ -23,7 +23,7 @@ use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent
 use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
-use sessiond_config::profile::{LogScope, OnExit, Start};
+use sessiond_config::profile::{Administration, LogScope, OnExit, Start};
 use sessiond_table::{HangUp, Interface, OwnerStorage, Refused, Session, Storage, Tables};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
@@ -1110,7 +1110,9 @@ impl Sessiond
     /// `made`, what was made for the session so far, over its vfsd root and
     /// owner root, its session-scratch node under the jobs node of `made`, on
     /// its creator ([`Self::creator`]), with the machine set of `machine`,
-    /// the statement open for its tree when it holds one. When it fails, the
+    /// the statement open for its tree when it holds one, and, for a profile
+    /// whose `administration` names the machine, the crash-read capability
+    /// vfsd mints on the session's vfsd session ([`Self::crash_read`]). When it fails, the
     /// relay `relay` (0 for none) is deleted, what `made` holds deleted, the
     /// session ended and its slot released, and the code `CREATE_FAILED`
     /// carries returned.
@@ -1124,7 +1126,8 @@ impl Sessiond
         machine: Option<&crate::trust::Opened<'_>>,
     ) -> Result<sessiond_table::ViewCaps, Unmade>
     {
-        let roots = (made.vfsd_root, made.owner_root, made.log_parent);
+        let crash = self.crash_read(made.vfsd_session, record);
+        let roots = (made.vfsd_root, made.owner_root, made.log_parent, crash);
         let nodes = (made.services_node, made.jobs_node);
         let spaces = crate::spaces::roots(&self.vfsd, &self.loaded, made.vfsd_session, record);
         let started = self.start_view(
@@ -1140,6 +1143,10 @@ impl Sessiond
         {
             let _ = syscall::cap_delete(root);
         }
+        if crash != 0
+        {
+            let _ = syscall::cap_delete(crash);
+        }
         started.map_err(|code| {
             if relay != 0
             {
@@ -1150,6 +1157,31 @@ impl Sessiond
             self.release_session(slot);
             Unmade::Failed(code)
         })
+    }
+
+    /// The crash-read capability of a session of the profile `record` on the
+    /// vfsd session `session` (`vfsd::Vfsd::crash_root`) when its
+    /// `administration` names the machine; 0 for any other profile. A root
+    /// vfsd refuses is logged and left out, and the session opens without
+    /// it, as a space's is (`crate::spaces::roots`).
+    fn crash_read(&self, session: u64, record: &crate::profiles::Record) -> u64
+    {
+        if record.administration != Administration::Machine
+        {
+            return 0;
+        }
+        match self.vfsd.crash_root(session)
+        {
+            Ok(root) => root,
+            Err(code) =>
+            {
+                std::os::seraph::log!(
+                    warn: "a session of {}: crashd.read left out, vfsd refused its root, code {code:#x}",
+                    record.name
+                );
+                0
+            }
+        }
     }
 
     /// The creator the session `made` holds so far creates its processes on:

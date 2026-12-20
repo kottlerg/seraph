@@ -202,6 +202,7 @@ pub mod recv_guard;
 pub mod recv_pool;
 pub mod restore;
 pub mod serial_transmit;
+mod session_crash;
 mod session_endpoints;
 pub mod session_minters;
 mod session_restart;

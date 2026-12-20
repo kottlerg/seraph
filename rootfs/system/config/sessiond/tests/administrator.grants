@@ -1,0 +1,3 @@
+# administrator: the image grants of the services layer's profile
+# administrator, which grant the reader app the crash-read capability.
+grant = test.seraph.reader reader crashd.read

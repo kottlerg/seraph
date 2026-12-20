@@ -290,6 +290,8 @@ services/svctest/
         │                      #   interface: profile bindings, restarts, the opt-out, private
         │                      #   images, gate and registration refusals, a session's leader,
         │                      #   listed jobs, stopped whole
+        ├── session_crash.rs   # The crash-read capability: an administrator session's job
+        │                      #   reads a core, one without the grant or the key holds none
         ├── session_servers.rs # An app-led server's endpoint kept over its restart: a client's
         │                      #   identity, the owner-storage server's held restart
         ├── session_restart.rs # sessiond killed through an attach and restarted: the boot
@@ -1019,7 +1021,13 @@ they grant, is found. A session of `revoke-client` resolves a SEND on `revoke-se
 again is answered under a new identity (`src/phases/session_servers.rs`). sessiond logs the refusal
 of `unadmitted`, a client no profile admits, at load, and, of `other-hidden`, whose leader names an
 entry its app does not hold, that it is not started; `app-server`'s view service logs that it took
-`app-server.grants`.
+`app-server.grants`. In a session of `administrator`, whose profile sets `administration = machine`
+and whose image grants name `crashd.read`, a job of the reader app (`test.seraph.reader`, the leader
+fixture under an entry that asks `crashd.read` and `logd.read`) reads the ELF magic of a core
+crashme left in `/data/machine/crash` through its `crashd.read`; in a session of
+`administrator-ungranted`, whose grants name `logd.read` alone, and of `unadministered`, whose
+profile sets no `administration` and whose grants name both, the job holds `logd.read` and no
+`crashd.read`, and finds `/data/machine/crash` absent (`src/phases/session_crash.rs`).
 
 The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the restart of
 `owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held

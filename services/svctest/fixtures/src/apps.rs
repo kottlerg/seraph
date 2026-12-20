@@ -191,6 +191,19 @@ pub const CRASHME_ENTRY: &str = "crashme";
 /// The seal path of [`CRASHME_ENTRY`]'s executable.
 pub const CRASHME_EXEC: &str = "bin/crashme";
 
+/// The app whose one entry, [`READER_ENTRY`], shown, runs the `leader`
+/// fixture and asks `crashd.read` and `logd.read`: a session leader launches
+/// it as a job by its path (`/apps/<identifier>/bin/<exec>`), and the launch
+/// grants it each named capability the session's view holds and its image
+/// grants name (svctest's sessiond phase, `session_crash`).
+pub const READER_APP: &str = "test.seraph.reader";
+
+/// The entry of [`READER_APP`].
+pub const READER_ENTRY: &str = "reader";
+
+/// The seal path of [`READER_ENTRY`]'s executable.
+pub const READER_EXEC: &str = "bin/reader";
+
 /// The control of the prefix fixtures, signed as they are under the
 /// prefixed intermediate, with its identifier inside the prefix: it loads.
 pub const PREFIXED_APP: &str = "test.seraph.prefixed.ok";
@@ -424,6 +437,7 @@ mod tests
             SERVER_APP,
             SECOND_APP,
             CRASHME_APP,
+            READER_APP,
         ]
         {
             assert!(!needs_fixture_chain(app), "{app}");

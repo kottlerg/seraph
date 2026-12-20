@@ -305,7 +305,9 @@ services/svctest/
         │                      #   profile in its registry owner's directory, its machine
         │                      #   grants taken and a line beyond the ceiling logged, its
         │                      #   statement space written at /spaces and the image's and
-        │                      #   an unheld space absent, an older statement refused below
+        │                      #   an unheld space absent, a machine client of another owner
+        │                      #   answered on the machine server's endpoint its own clients
+        │                      #   admits it to, an older statement refused below
         │                      #   the floor, a second read applying nothing
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
@@ -908,8 +910,8 @@ with no finite `memory_max`, which would leave the view service bounded by nothi
 session's own node), and the refusals of the `server` and `bound-boot` image grants files. It also
 fails unless the owner registry at `/data/machine/state/sessiond/owners` is the one the image calls
 for, and sessiond logged it so: in an image whose build wrote the test statement, the build's
-registry (`svctest_fixtures::statements::REGISTRY_RECORDS`, two records and one damaged record),
-logged `owner registry read, records=2 damaged=1`; in any other, none, logged absent. In both,
+registry (`svctest_fixtures::statements::REGISTRY_RECORDS`, four records and one damaged record),
+logged `owner registry read, records=4 damaged=1`; in any other, none, logged absent. In both,
 sessiond must have logged the owner of `operator` that svctest derives from the pin of the root that
 verified `operator`'s profile and the profile's name ([sessiond](../sessiond/README.md)). It then
 reads the log again, waiting up to 30 s from its start for the boot sessions of the services

@@ -509,7 +509,7 @@ const MACHINE_TRUST: u64 = 1;
 /// machine grants and spaces.
 const MACHINE_LINES: &str = concat!(
     "machine-config.sections = grants profiles spaces\n",
-    "machine-config.profile-fields = leader memory_max services_share sets\n"
+    "machine-config.profile-fields = clients endpoints leader memory_max preset services_share sets start uses\n"
 );
 
 /// Whether `line` of image policy is one of the lines that admit

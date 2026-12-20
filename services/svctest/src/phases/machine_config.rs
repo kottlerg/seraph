@@ -20,9 +20,9 @@
 use ipc::{IpcMessage, sessiond_labels as sl};
 use sessiond_owners::OwnerId;
 use svctest_fixtures::statements::{
-    BOOT_ROLE, CEILING_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, GRANTS_DIR, IMAGE_NAMED_PROFILE,
-    IMAGE_SPACE, OLDER, OLDER_SEQUENCE, OWNED_OWNER, OWNED_PROFILE, SEQUENCE, SPACE, SPACE_OWNER,
-    UNBOUNDED_GRANT, UNHELD_SPACE, WRONG_ROLE,
+    BOOT_ROLE, CEILING_PROFILE, CLIENT_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, GRANTS_DIR,
+    IMAGE_NAMED_PROFILE, IMAGE_SPACE, OLDER, OLDER_SEQUENCE, OWNED_OWNER, OWNED_PROFILE, SEQUENCE,
+    SERVED_NAME, SPACE, SPACE_OWNER, UNBOUNDED_GRANT, UNHELD_SPACE, WRONG_ROLE,
 };
 
 use super::session_trust::{STATEMENT_FILES, Swapped, logged};
@@ -56,7 +56,8 @@ pub fn phases() -> &'static [Phase]
 ///    procmgr refuses each open and sessiond refuses the statement
 ///    `REFUSED_INDEX`.
 /// 4. A plain read takes the test statement, of `SEQUENCE`, and applies it:
-///    one machine profile taken, `machine-owned`, and three refused, each
+///    three machine profiles taken, `machine-owned`, `machine-server` and
+///    `machine-client`, and three refused, each
 ///    logged: `machine-ceiling`, which sets a key image policy's
 ///    `machine-config.profile-fields` does not name; `operator`, an image
 ///    profile's name; and `machine-damaged`, which no record of the owner
@@ -74,6 +75,11 @@ pub fn phases() -> &'static [Phase]
 ///    takes the statement's machine grants of the profile under image
 ///    policy's grants ceiling, and logs the one line the ceiling bounds in
 ///    neither scope.
+/// 5a. A session of `machine-client`, whose owner is not `machine-server`'s,
+///    calls `machine-server:echo`, which the statement admits it to by
+///    `machine-server`'s own `clients`, and is answered by the server
+///    session sessiond started when it applied the statement, with an
+///    identity that is not 0.
 /// 6. With the older statement in place of the test statement, sessiond
 ///    refuses it `REFUSED_SEQUENCE`: its `sequence` is below the one
 ///    step 4 recorded.
@@ -139,6 +145,7 @@ fn machine_config_phase(caps: &Caps)
         &format!("{grants}: {UNBOUNDED_GRANT} beyond the ceiling in every scope"),
         "the machine-owned session",
     );
+    statement_client(operator);
     {
         let _older = Swapped::from(PHASE, OLDER, &STATEMENT_FILES);
         let sequence = refused(
@@ -260,7 +267,7 @@ fn refused(operator: u64, mode: u64, cause: u64, what: &str) -> u64
     reply.word(1)
 }
 
-/// A plain read of the test statement: one machine profile taken and three
+/// A plain read of the test statement: three machine profiles taken and three
 /// refused, and the reply's `applied` word `applied`, 1 for the read that
 /// applies it.
 fn read(operator: u64, applied: u64)
@@ -279,7 +286,7 @@ fn read(operator: u64, applied: u64)
         .collect();
     assert_eq!(
         words,
-        [SEQUENCE, 1, 3, applied],
+        [SEQUENCE, 3, 3, applied],
         "{PHASE}: a plain read replied sequence, taken, refused and applied {words:?}"
     );
 }
@@ -312,6 +319,17 @@ fn owned_session(operator: u64)
         panic!("{PHASE}: the {OWNED_PROFILE} session's owner root does not hold {mark}: {e:#x}")
     });
     let _ = syscall::cap_delete(entry);
+    session.close(PHASE);
+}
+
+/// Step 5a: a session of [`CLIENT_PROFILE`] reaches
+/// [`SERVER_PROFILE`](svctest_fixtures::statements::SERVER_PROFILE)'s
+/// endpoint as [`SERVED_NAME`], admitted by the server's own `clients`,
+/// and is answered with an identity other than 0.
+fn statement_client(operator: u64)
+{
+    let mut session = Session::open_profile(operator, CLIENT_PROFILE.as_bytes(), PHASE);
+    let _ = super::session_endpoints::identity(&mut session, SERVED_NAME, PHASE);
     session.close(PHASE);
 }
 

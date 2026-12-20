@@ -197,8 +197,8 @@ fn env_value<'a>(recipe: &'a str, key: &str) -> Option<&'a str>
 /// the gate, oomd's next act stops memhog, and crashd resumes the write, so
 /// crashd logs one more held and one more resumed fault and the child exits
 /// 0. crashd's stall must outlast the time from the gate's withdrawal to
-/// memhog's stop, at most the longer of oomd's grace and its cooldown. Without `stopsrc` staged the phase logs its
-/// skip of the held write.
+/// memhog's stop, at most the longer of oomd's grace and its cooldown.
+/// Without `stopsrc` staged the phase logs its skip of the held write.
 ///
 /// With `OOMD_STOP=no` (the no-stop case): the level stays `CRITICAL` past
 /// oomd's grace and cooldown with the same instance of the fixture running and

@@ -919,10 +919,7 @@ capability space.
   bounded by its holders' quotas: every holder of `logd.query`, and every holder of
   `logd.follow`, carries that name's one badge, so each of those pools is one holder's quota, and
   the readers' pool is every open session's (`SESSION_SUBSCRIBERS_QUOTA` × `LOG_SESSIONS_MAX`).
-  A full pool, or a session's spent quota, refuses one more with `QUERY_FULL`. The readers' pool
-  is full briefly at its limit: with `LOG_SESSIONS_MAX` sessions open at their full quota, a
-  reader within its quota is refused while an ended session's subscriptions keep their indices
-  until the main thread drains their posts.
+  A full pool, or a session's spent quota, refuses one more with `QUERY_FULL`.
 - **The pools' growth.** logd makes the `logd.query` and `logd.follow` pools at start. Made up
   front, the readers' pool would cost every boot about 240 KiB of token Notifications and observer
   nodes for a bound a few sessions approach, so it starts empty and grows by chunks: the first of

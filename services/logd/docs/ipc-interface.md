@@ -722,8 +722,7 @@ everything after its cursor on each wake. A `STREAM_BYTES` message that
 completes no line retains no entry and signals no one.
 
 **The subscriber's end.** logd makes one token Notification per subscription
-index, the `logd.query` and `logd.follow` pools' at start and the session readers' when their
-chunk is made, so the owner makes no object to answer, and keeps its own
+index at start, so the owner makes no object to answer, and keeps its own
 capability to each. For a subscription it derives the subscriber's copy, then
 binds a sole-reference observer
 (`SYS_CAP_BIND_SOLE_REFERENCE`,

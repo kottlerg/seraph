@@ -1009,9 +1009,15 @@ impl Session
 ///   own, and none to a session whose profile does not use them, and are
 ///   revoked at a client's end and at the server's last
 ///   ([`super::session_endpoints::server_endpoints`]).
+/// - A server's leader started from its profile's hidden entry finds in its
+///   view only what the profile's asks and its image grants allow
+///   ([`super::session_servers::server_view`]).
 /// - A restart of a server whose profile keeps its endpoint originals
 ///   serves its clients' SENDs under their identities
 ///   ([`super::session_servers::keep_across_restart`]).
+/// - A restart of a server whose profile renews its endpoint originals
+///   revokes its clients' SENDs, and a client resolves a new one under a new
+///   identity ([`super::session_servers::revoke_and_resolve`]).
 fn sessiond_phase(caps: &Caps)
 {
     let phase = "sessiond_operator";
@@ -1034,7 +1040,9 @@ fn sessiond_phase(caps: &Caps)
     app_leader(operator, phase);
     jobs_max(operator, phase);
     super::session_endpoints::server_endpoints(operator, send, phase);
+    super::session_servers::server_view(operator, phase);
     super::session_servers::keep_across_restart(operator, send, phase);
+    super::session_servers::revoke_and_resolve(operator, send, phase);
     super::session_scratch::scratch_trees(operator, phase);
     let _ = syscall::cap_delete(send);
 }

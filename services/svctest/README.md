@@ -1002,9 +1002,15 @@ whose profile uses the endpoint `echo` of `app-server` (an app-led server, `lead
 test.seraph.server server`, which admits it by its own `clients`, restarted once, its endpoint
 originals kept), calls it; a stop of `app-server`'s session, found by its rank `rank_session(10)`,
 is followed within 5 s by a session under a new key, and the same client's call is answered with the
-same identity (`src/phases/session_servers.rs`). sessiond logs the refusal of `unadmitted`, a client
-no profile admits, at load, and, of `other-hidden`, whose leader names an entry its app does not
-hold, that it is not started; `app-server`'s view service logs that it took `app-server.grants`.
+same identity; before it, the `app-server` leader, asked by the client, finds that its root lists no
+`files` and that `/files` is not found, an ask its image grants leave out, and that `/temp`, one
+they grant, is found. A session of `revoke-client` resolves a SEND on `revoke-server`'s `echo`
+(`endpoint_restart = revoke`) and calls it; once a stop of `revoke-server`'s session, found by
+`rank_session(11)`, is followed by a session under a new key, the SEND fails, and a SEND resolved
+again is answered under a new identity (`src/phases/session_servers.rs`). sessiond logs the refusal
+of `unadmitted`, a client no profile admits, at load, and, of `other-hidden`, whose leader names an
+entry its app does not hold, that it is not started; `app-server`'s view service logs that it took
+`app-server.grants`.
 
 The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the restart of
 `owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held

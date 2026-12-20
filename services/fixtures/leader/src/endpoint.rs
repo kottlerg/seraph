@@ -5,8 +5,9 @@
 
 //! The leader's side of a server-session endpoint
 //! (services/sessiond/README.md § Server endpoints): it serves
-//! [`SERVED`] when its granted table holds one, and its `call`, `give` and
-//! `probe` commands call an endpoint the table holds a SEND on.
+//! [`SERVED`] when its granted table holds one, and its `call`, `give`,
+//! `probe` and `view` commands call an endpoint the table holds a SEND on,
+//! or the SEND its `resolve` command last resolved under the name.
 //!
 //! The endpoint's protocol, which only this fixture speaks:
 //!
@@ -15,6 +16,14 @@
 //!   the reply's word 0 is its index among those kept.
 //! - [`PROBE`]: word 0 is an index among those kept; the reply's word 0 is
 //!   1 while the capability kept there names an object, 0 once it is gone.
+//! - [`VIEW`]: the reply's word 0 is 1 when the server's view lists
+//!   `files` at its root, word 1 how a lookup of `/files` answers, and
+//!   word 2 how a lookup of `/temp` answers ([`looked`]).
+//!
+//! A name whose server's profile renews its endpoints
+//! (`endpoint_restart = revoke`) is granted as a resolver, on which
+//! `resolve` asks sessiond for a SEND on the endpoint's current original
+//! (`ipc::sessiond_labels::RESOLVE_ENDPOINT`).
 
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -36,6 +45,8 @@ const ECHO: u64 = 1;
 const KEEP: u64 = 2;
 /// Whether a kept capability still names an object.
 const PROBE: u64 = 3;
+/// What the server's view holds of `/files` and `/temp`.
+const VIEW: u64 = 4;
 
 /// The reply label of a request served.
 const OK: u64 = 0;
@@ -44,6 +55,16 @@ const REFUSED: u64 = 1;
 
 /// The capabilities callers gave with [`KEEP`], in order.
 static KEPT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The SEND each `resolve` last resolved, by the name it resolved.
+static RESOLVED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// How a lookup answered, in a [`VIEW`] reply: found.
+const FOUND: u64 = 0;
+/// How a lookup answered: not found.
+const NOT_FOUND: u64 = 1;
+/// How a lookup answered: refused or failed otherwise.
+const OTHER: u64 = 2;
 
 /// Serve [`SERVED`] on a thread of its own when the granted table holds it.
 pub fn serve_if_given()
@@ -69,15 +90,19 @@ fn serve(endpoint: u64) -> !
                 thread::park();
             }
         };
-        let (label, word) = answer(&request);
-        let reply = IpcMessage::builder(label).word(0, word).build();
+        let (label, words) = answer(&request);
+        let reply = IpcMessage::builder(label)
+            .word(0, words[0])
+            .word(1, words[1])
+            .word(2, words[2])
+            .build();
         // SAFETY: as above.
         let _ = unsafe { ipc::ipc_reply(&reply, buf) };
     }
 }
 
-/// The reply label and word 0 for `request`.
-fn answer(request: &IpcMessage) -> (u64, u64)
+/// The reply label and words 0 to 2 for `request`.
+fn answer(request: &IpcMessage) -> (u64, [u64; 3])
 {
     let kept = || {
         KEPT.lock()
@@ -85,7 +110,7 @@ fn answer(request: &IpcMessage) -> (u64, u64)
     };
     match (request.label, request.caps())
     {
-        (ECHO, _) => (OK, request.badge),
+        (ECHO, _) => (OK, [request.badge, 0, 0]),
         (KEEP, &[cap]) =>
         {
             let index = {
@@ -93,27 +118,61 @@ fn answer(request: &IpcMessage) -> (u64, u64)
                 kept.push(cap);
                 kept.len().saturating_sub(1)
             };
-            (OK, u64::try_from(index).unwrap_or(u64::MAX))
+            (OK, [u64::try_from(index).unwrap_or(u64::MAX), 0, 0])
         }
         (PROBE, _) =>
         {
             let cap = usize::try_from(request.word(0))
                 .ok()
                 .and_then(|index| kept().get(index).copied());
-            cap.map_or((REFUSED, 0), |cap| {
+            cap.map_or((REFUSED, [0; 3]), |cap| {
                 let alive = syscall::cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
-                (OK, u64::from(alive))
+                (OK, [u64::from(alive), 0, 0])
             })
         }
-        _ => (REFUSED, 0),
+        (VIEW, _) =>
+        {
+            let listed = std::fs::read_dir("/").is_ok_and(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .any(|entry| entry.file_name() == "files")
+            });
+            (OK, [u64::from(listed), looked("/files"), looked("/temp")])
+        }
+        _ => (REFUSED, [0; 3]),
     }
 }
 
-/// Call the endpoint the granted table holds under `name` with `msg`: its reply's
-/// word 0, or the line saying why there is none.
-fn call(name: &str, msg: &IpcMessage) -> Result<u64, String>
+/// How a lookup of `path` in the server's view answers: [`FOUND`],
+/// [`NOT_FOUND`] or [`OTHER`].
+fn looked(path: &str) -> u64
 {
-    let Some(endpoint) = granted(name)
+    match std::fs::metadata(path)
+    {
+        Ok(_) => FOUND,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NOT_FOUND,
+        Err(_) => OTHER,
+    }
+}
+
+/// The SEND `resolve` last resolved under `name`, or else the one the
+/// granted table holds under it.
+fn endpoint_of(name: &str) -> Option<u64>
+{
+    RESOLVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(held, _)| held == name)
+        .map(|&(_, cap)| cap)
+        .or_else(|| granted(name))
+}
+
+/// Call the endpoint `name` names ([`endpoint_of`]) with `msg`: its
+/// reply, or the line saying why there is none.
+fn call_reply(name: &str, msg: &IpcMessage) -> Result<IpcMessage, String>
+{
+    let Some(endpoint) = endpoint_of(name)
     else
     {
         return Err(format!("{name} missing"));
@@ -121,10 +180,17 @@ fn call(name: &str, msg: &IpcMessage) -> Result<u64, String>
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
     match unsafe { ipc::ipc_call(endpoint, msg, current_ipc_buf()) }
     {
-        Ok(reply) if reply.label == OK => Ok(reply.word(0)),
+        Ok(reply) if reply.label == OK => Ok(reply),
         Ok(reply) => Err(format!("{name} refused {:#x}", reply.label)),
         Err(e) => Err(format!("{name} failed {e}")),
     }
+}
+
+/// Call the endpoint `name` names ([`endpoint_of`]) with `msg`: its
+/// reply's word 0, or the line saying why there is none.
+fn call(name: &str, msg: &IpcMessage) -> Result<u64, String>
+{
+    call_reply(name, msg).map(|reply| reply.word(0))
 }
 
 /// `call <name>`: `<name> identity=<hex> rights=<hex> kind=<n>`, the badge
@@ -154,7 +220,7 @@ pub fn call_line(name: &str) -> String
 /// `name`; `<name> kept=<index>`.
 pub fn give_line(name: &str) -> String
 {
-    let Some(endpoint) = granted(name)
+    let Some(endpoint) = endpoint_of(name)
     else
     {
         return format!("{name} missing");
@@ -168,6 +234,75 @@ pub fn give_line(name: &str) -> String
     match call(name, &msg)
     {
         Ok(index) => format!("{name} kept={index}"),
+        Err(line) => line,
+    }
+}
+
+/// `resolve <name>`: ask sessiond, on the resolver the granted table holds
+/// under `name`, for a SEND on the endpoint's current original, which the
+/// endpoint commands then call under `name` in place of the one the last
+/// `resolve` gave; `<name> resolved`, `<name> resolve refused <code>` or
+/// `<name> resolve failed <error>`.
+pub fn resolve_line(name: &str) -> String
+{
+    let Some(resolver) = granted(name)
+    else
+    {
+        return format!("{name} missing");
+    };
+    let msg = IpcMessage::new(ipc::sessiond_labels::RESOLVE_ENDPOINT);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    let reply = match unsafe { ipc::ipc_call(resolver, &msg, current_ipc_buf()) }
+    {
+        Ok(reply) => reply,
+        Err(e) => return format!("{name} resolve failed {e}"),
+    };
+    let cap = match (reply.label, reply.caps())
+    {
+        (ipc::sessiond_labels::SUCCESS, &[cap]) => cap,
+        (ipc::sessiond_labels::SUCCESS, _) => return format!("{name} resolve malformed"),
+        (code, _) => return format!("{name} resolve refused {code}"),
+    };
+    let old = {
+        let mut table = RESOLVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = table.iter_mut().find(|(held, _)| held == name)
+        {
+            Some(std::mem::replace(&mut entry.1, cap))
+        }
+        else
+        {
+            table.push((String::from(name), cap));
+            None
+        }
+    };
+    if let Some(old) = old
+    {
+        let _ = syscall::cap_delete(old);
+    }
+    format!("{name} resolved")
+}
+
+/// `view <name>`: ask the server of that endpoint what its view holds;
+/// `<name> view listed=<0|1> files=<how> temp=<how>`, each `<how>`
+/// `found`, `not-found` or `other` ([`looked`]).
+pub fn view_line(name: &str) -> String
+{
+    let how = |word: u64| match word
+    {
+        FOUND => "found",
+        NOT_FOUND => "not-found",
+        _ => "other",
+    };
+    match call_reply(name, &IpcMessage::new(VIEW))
+    {
+        Ok(reply) => format!(
+            "{name} view listed={} files={} temp={}",
+            reply.word(0),
+            how(reply.word(1)),
+            how(reply.word(2))
+        ),
         Err(line) => line,
     }
 }

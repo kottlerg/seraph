@@ -12,6 +12,11 @@
 //! `echo` by its own `clients`; `keep-client` uses it with right 0
 //! (`rootfs/system/config/sessiond/tests/`). Its endpoint originals are kept
 //! over a restart, so a client's SEND reaches the next session.
+//!
+//! The `revoke-server` profile renews its endpoint originals at each restart
+//! (`endpoint_restart = revoke`), so `revoke-client`'s leader holds a
+//! resolver under the endpoint's name and resolves a SEND on it, which the
+//! next restart revokes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -36,9 +41,26 @@ const USED: &str = "app-server:echo";
 /// stop.
 const RESTART_WAIT: Duration = Duration::from_secs(5);
 
-/// How long sessiond may take to start `owner-server`'s session again after
-/// a stop: its 10 s backoff and the start.
+/// How long sessiond may take to start `owner-server`'s or
+/// `revoke-server`'s session again after a stop: its 10 s backoff and the
+/// start.
 const OWNER_RESTART_WAIT: Duration = Duration::from_secs(20);
+
+/// `revoke-server`'s rank in the services layer's image policy.
+const REVOKE_RANK: u32 = 11;
+
+/// The profile of `revoke-server`'s client svctest opens.
+const REVOKE_CLIENT: &[u8] = b"revoke-client";
+
+/// The name the client's resolver for `revoke-server`'s `echo` arrives
+/// under, and the name its leader calls the SEND it resolves by.
+const REVOKE_USED: &str = "revoke-server:echo";
+
+/// What the server's leader finds of its own view, as `app-server`'s profile
+/// and image grants bound it: `files`, an ask the grants leave out, is not
+/// listed at `/` and a lookup of it finds nothing, and `temp`, an ask they
+/// grant, is found.
+const SERVER_VIEW: &str = "view listed=0 files=not-found temp=found";
 
 /// The identity `keep-client`'s call of `app-server:echo` was answered with,
 /// which the `sessiond_restart` phase compares a later instance's with.
@@ -98,6 +120,60 @@ pub(super) fn keep_across_restart(operator: u64, send: u64, phase: &str)
         "{phase}: the client's identity changed across the server's restart"
     );
     KEEP_IDENTITY.store(after, Ordering::Relaxed);
+    client.close(phase);
+}
+
+/// A client of `app-server` asks the server's leader what its view holds:
+/// only what the profile's asks and the image grants allow
+/// ([`SERVER_VIEW`]).
+pub(super) fn server_view(operator: u64, phase: &str)
+{
+    let mut client = Session::open_profile(operator, CLIENT_PROFILE, phase);
+    client.send(&format!("view {USED}"), phase);
+    client.expect(&format!("{USED} {SERVER_VIEW}"), phase);
+    client.close(phase);
+}
+
+/// A client of `revoke-server` resolves a SEND on `echo` and calls it; a
+/// stop of the server's session, whose profile renews its endpoints, is
+/// followed by a session under a new key, the client's SEND from before it
+/// is gone, and a SEND resolved again is answered under a new identity.
+pub(super) fn revoke_and_resolve(operator: u64, send: u64, phase: &str)
+{
+    let mut client = Session::open_profile(operator, REVOKE_CLIENT, phase);
+    client.send(&format!("resolve {REVOKE_USED}"), phase);
+    client.expect(&format!("{REVOKE_USED} resolved"), phase);
+    let before = identity(&mut client, REVOKE_USED, phase);
+    let first = server_key_of(send, REVOKE_RANK, phase)
+        .unwrap_or_else(|| panic!("{phase}: no session of profile revoke-server"));
+    let label = super::svcmgr::stop_candidate(send, first);
+    assert_eq!(
+        label,
+        stop_labels::SUCCESS,
+        "{phase}: STOP_CANDIDATE(revoke-server) replied {label:#x}"
+    );
+    let started = Instant::now();
+    while server_key_of(send, REVOKE_RANK, phase).is_none_or(|key| key == first)
+    {
+        assert!(
+            started.elapsed() < OWNER_RESTART_WAIT,
+            "{phase}: revoke-server's session did not start again in {OWNER_RESTART_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    client.send(&format!("call {REVOKE_USED}"), phase);
+    let stale = client.line_after(&format!("{REVOKE_USED} "), phase);
+    assert!(
+        stale.starts_with("failed"),
+        "{phase}: the SEND resolved before revoke-server's restart answered {stale:?}"
+    );
+    client.send(&format!("resolve {REVOKE_USED}"), phase);
+    client.expect(&format!("{REVOKE_USED} resolved"), phase);
+    let after = identity(&mut client, REVOKE_USED, phase);
+    assert_ne!(
+        after, before,
+        "{phase}: the SEND resolved after revoke-server's restart kept the identity {before:#x}"
+    );
     client.close(phase);
 }
 

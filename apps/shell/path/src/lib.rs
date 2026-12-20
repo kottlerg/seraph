@@ -126,15 +126,6 @@ pub fn app_path(path: &str) -> Option<(&str, &str)>
     (!identifier.is_empty() && !exec.is_empty()).then_some((identifier, exec))
 }
 
-/// Whether `path` is launched through the view service, as an app's entry or
-/// a command, rather than spawned from its file: it names a command or a file
-/// of an app.
-#[must_use]
-pub fn is_launched(path: &str) -> bool
-{
-    command_name(path).is_some() || app_path(path).is_some()
-}
-
 /// The path of the manifest of the app `identifier`.
 #[must_use]
 pub fn manifest_path(identifier: &str) -> String
@@ -400,11 +391,10 @@ mod tests
         );
     }
 
-    // Defect caught: a path launched through the view service that is not a
-    // command or an app's file, which a job badge refuses (a badge launches no
-    // file), or a command or an app's file spawned as a file.
+    // Defect caught: a command's name or an app's file read from a path that
+    // names neither, or missed in one that does.
     #[test]
-    fn commands_and_app_files_are_launched_and_nothing_else()
+    fn commands_and_app_files_are_named_and_nothing_else()
     {
         assert_eq!(command_name("/commands/ls"), Some("ls"));
         assert_eq!(command_name("/commands"), None);
@@ -418,11 +408,8 @@ mod tests
         assert_eq!(app_path("/apps/seraph.commands"), None);
         assert_eq!(app_path("/apps/seraph.commands/"), None);
         assert_eq!(app_path("/appsx/a/b"), None);
-        assert!(is_launched("/commands/ls"));
-        assert!(is_launched("/apps/seraph.hello/bin/hello"));
-        assert!(!is_launched("/programs/hello"));
-        assert!(!is_launched("/apps"));
-        assert!(!is_launched("/files/commands/ls"));
+        assert_eq!(app_path("/apps"), None);
+        assert_eq!(app_path("/files/apps/a/b"), None);
         assert_eq!(manifest_path("seraph.hello"), "/apps/seraph.hello/manifest");
     }
 

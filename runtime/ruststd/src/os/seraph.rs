@@ -1000,6 +1000,16 @@ pub(crate) fn own_app_identifier() -> Option<&'static str> {
     own_app().ok().flatten()
 }
 
+/// Whether this process is an agent (`procmgr_labels::CREATE_UNSEALED`),
+/// whose `ProcessInfo` names the path its creator walked to its executable
+/// (`process_abi::ProcessInfo::agent_exec`). An agent holds no bundle, so
+/// [`own_app_identifier`] knows no app of its own for it, though procmgr
+/// records its creator's identity on it: a file it spawns runs as an agent
+/// too (runtime/ruststd/README.md § Spawning).
+pub(crate) fn is_agent() -> bool {
+    process_info().is_some_and(|info| info.agent_exec().is_some())
+}
+
 /// The identifier of the app whose entry made this process, as
 /// [`own_app_identifier`], with the failure that left it unknown. A program
 /// of the process's own app (an own program) is recorded under the app's
@@ -1017,6 +1027,42 @@ pub(crate) fn own_app() -> crate::io::Result<Option<&'static str>> {
     if process_info().ok_or_else(unanswered)?.bundle_cap == 0 {
         return Ok(OWN_APP.get_or_init(|| None).as_deref());
     }
+    let known = recorded_identifier()?;
+    Ok(OWN_APP.get_or_init(|| known).as_deref())
+}
+
+/// The identifier of the app whose creator's agent this process is, as
+/// procmgr records it on the agent (`QUERY_IDENTITY`), once an answer was
+/// definite.
+// restore: none
+static AGENT_OF: crate::sync::OnceLock<Option<String>> = crate::sync::OnceLock::new();
+
+/// The identifier of the app whose `/self` this process's view holds, by
+/// which a working directory under `/self` is named in the session
+/// (`argv_env::app::write_canonical_cwd`): [`own_app_identifier`], or in an
+/// agent, which shares its creator's view, the creator's, which procmgr
+/// records on the agent (`QUERY_IDENTITY`). `None` in a process neither
+/// made, or while procmgr does not answer, which the next call asks again.
+pub(crate) fn view_app_identifier() -> Option<&'static str> {
+    if !is_agent() {
+        return own_app_identifier();
+    }
+    if let Some(known) = AGENT_OF.get() {
+        return known.as_deref();
+    }
+    let known = recorded_identifier().ok()?;
+    AGENT_OF.get_or_init(|| known).as_deref()
+}
+
+/// The identifier procmgr records on this process (`QUERY_IDENTITY`,
+/// `IDENTITY_OF_APP`): its own app's, or for an agent its creator's; `None`
+/// when it records none.
+///
+/// # Errors
+///
+/// As [`own_app`].
+fn recorded_identifier() -> crate::io::Result<Option<String>> {
+    let unanswered = || crate::io::Error::other("std::os::seraph: procmgr gave no identity answer");
     let procmgr = try_startup_info().ok_or_else(unanswered)?.procmgr_endpoint;
     let ipc_buf = current_ipc_buf();
     if procmgr == 0 || ipc_buf.is_null() {
@@ -1040,7 +1086,7 @@ pub(crate) fn own_app() -> crate::io::Result<Option<&'static str>> {
         }
         ::ipc::procmgr_labels::IdentityAnswer::Unrecorded => None,
     };
-    Ok(OWN_APP.get_or_init(|| known).as_deref())
+    Ok(known)
 }
 
 // Force the linker to keep `_start` in the final binary even when the std
@@ -4628,10 +4674,12 @@ pub mod process {
         /// child's named caps hold; descriptors beside bootstrap caps or a
         /// restore; and descriptors for another app's entry or a command,
         /// whose view is built from what its job holds and never from its
-        /// spawner's (docs/application-model.md § Principles). A file's child
-        /// and a program of the spawner's own app, which runs in the spawner's
-        /// view, take them; on a badge [`Self::job_badge`] names, the own
-        /// program is launched as its app's entry and refused as one.
+        /// spawner's (docs/application-model.md § Principles). A file's child,
+        /// an agent included, and a program of the spawner's own app, which
+        /// runs in the spawner's view, take them; on a badge
+        /// [`Self::job_badge`] names, the own program is launched as its
+        /// app's entry and a file by the runner entry, each refused as an
+        /// entry.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn descriptor(&mut self, number: u32, cap: u64) -> &mut Self;
 
@@ -4647,9 +4695,10 @@ pub mod process {
         /// a leader runs its own app as a job; without one, the default `0`,
         /// the spawn takes the process's own `viewd.job`, and a leader's,
         /// which holds none, is refused `Unsupported`. A path outside the
-        /// apps and `/commands` is refused `InvalidInput` on a badge, which
-        /// launches no file, and a bare name's `PATH` search passes over the
-        /// directories outside them.
+        /// apps and `/commands` launches the runner, the entry `run` of the
+        /// base app `seraph.run`, in that job, which creates the file as its
+        /// agent; a bare name's `PATH` search passes over the directories
+        /// outside them.
         ///
         /// The leader's badge launches its job's first process once: a launch
         /// it installs a view for marks the job launched, and a later launch on
@@ -4734,11 +4783,13 @@ pub mod process {
         /// The child's procmgr handle: the full capability handle (slot index
         /// and generation) in this process's `CSpace`, for the procmgr labels
         /// that take one (`QUERY_PROCESS`, a `cap_derive` to delegate it).
-        /// For a child made from a file it is the process handle; for an
-        /// app's entry or program (`/apps`, `/self/bundle`, `/commands`) it is
-        /// the launcher handle, which starts, queries, pipes and destroys the
-        /// child and nothing else (services/procmgr/docs/ipc-interface.md
-        /// § Label 39). [`Child::id`] is the child's number instead, which
+        /// For a child created from its file by a process with no identity
+        /// (`CREATE_FROM_FILE`) it is the process handle; for an app's entry
+        /// or program (`/apps`, `/self/bundle`, `/commands`), and for an
+        /// agent, a file a process with an identity runs (`CREATE_UNSEALED`),
+        /// it is the launcher handle, which starts, queries, pipes and
+        /// destroys the child and nothing else
+        /// (services/procmgr/docs/ipc-interface.md § Label 39). [`Child::id`] is the child's number instead, which
         /// names it and acts on nothing.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn process_handle(&self) -> u64;
@@ -4750,8 +4801,8 @@ pub mod process {
         /// `SYS_THREAD_WRITE_MEM` among them (docs/fault-handling.md
         /// § Debugging). Valid until the [`Child`] drops, or until procmgr
         /// reaps the child, whose teardown revokes it. Zero for an app's entry
-        /// or program, whose creator procmgr gives no thread cap
-        /// (services/procmgr/docs/ipc-interface.md § Label 39).
+        /// or program and for an agent, whose creator procmgr gives no thread
+        /// cap (services/procmgr/docs/ipc-interface.md § Label 39).
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn main_thread_cap(&self) -> u64;
     }

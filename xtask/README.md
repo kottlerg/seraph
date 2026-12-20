@@ -335,13 +335,16 @@ the directories of its set's rows.
 
 The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold the base apps
 (`src/apps/base.rs`): `seraph.commands`, whose entries are the command-line tools, `seraph.hello`,
-`seraph.log` and `seraph.shell`, each entry's executable the body of the program the build installs
-at `programs/<name>` in the sysroot (the sign leaves it unsigned, and no image holds it), presenting
-`terminal` to any caller, its manifest asking `namespace:read` for
-a tool that reads the files its operands name, `namespace` for one that writes them or for the
-shell, and `logd.control logd.query` for `log`. An app is packed when the sysroot installs every
-program it holds, so a build of some components alone packs fewer, and none is packed on a sysroot
-that stages a services-layer harness, whose image holds no program. The test sets
+`seraph.log`, `seraph.run` and `seraph.shell`, each entry's executable the body of the program the
+build installs at `programs/<name>` in the sysroot (the sign leaves it unsigned, and no image holds
+it), presenting `terminal` to any caller but the runner's, which admits a leader
+alone, its manifest asking `namespace:read` for a tool that reads the files its operands name,
+`namespace` for one that writes them or for the shell, `logd.control logd.query` for `log`, and
+`commands files runtime temp` for the runner. The shell's entry and the runner's carry
+`runs-unsealed` ([docs/signing.md](../docs/signing.md) § Code with no signer). An app is packed when
+the sysroot installs every program it holds, so a build of some components alone packs fewer, and
+none is packed on a sysroot that stages a services-layer harness, whose image holds no program. The
+test sets
 (`src/apps/test_sets.rs`) are written each when the sysroot installs every file its apps copy (its
 `Place::sources`), and a set whose files are not all installed is removed: the services layer's two
 sets copy `/system/tests/fixtures/programs/program-modes`, whose body is each test app's program

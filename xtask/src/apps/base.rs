@@ -4,8 +4,9 @@
 // xtask/src/apps/base.rs
 
 //! The base apps: the system's own programs packed as apps of the image set
-//! (docs/application-model.md § Today): the shell, `log`, `hello`, and the
-//! command batch `seraph.commands`, one entry per command. Each entry's
+//! (docs/application-model.md § Today): the shell, `log`, `hello`, the
+//! runner `seraph.run`, and the command batch `seraph.commands`, one entry
+//! per command. Each entry's
 //! executable is the body of the program the build installs under
 //! `programs/`, which the sign leaves unsigned, and its manifest asks the narrowest part of the session
 //! namespace its program reads (§ Asks and declarations there): a reader of
@@ -13,9 +14,12 @@
 //! and a program that reads no file nothing. The image grants under
 //! `/system/config/grants/` give the asks the default rules leave to consent.
 //!
-//! Every entry presents `terminal` and admits `any` caller: a leader's job
-//! and a job's own process both start them. The image key's chain holds no
-//! identifier prefix, so every identifier here lies under it.
+//! Every entry presents `terminal`. Every entry but the runner's admits `any`
+//! caller: a leader's job and a job's own process both start them. The
+//! runner's entry admits a `leader` alone and carries `runs-unsealed`, as
+//! does the shell's: each runs a file a person
+//! names as its agent (docs/signing.md § Code with no signer). The image key's
+//! chain holds no identifier prefix, so every identifier here lies under it.
 
 use std::fs;
 use std::path::Path;
@@ -43,6 +47,11 @@ pub struct BaseEntry
     pub program: &'static str,
     /// The manifest's `asks`, if any.
     pub asks: Option<&'static str>,
+    /// Who may launch the entry.
+    pub callers: Callers,
+    /// Whether the entry's seal carries `runs-unsealed`: its process may
+    /// create agents in a tree its profile flags.
+    pub runs_unsealed: bool,
 }
 
 /// A base app: its identifier and its entries.
@@ -55,15 +64,38 @@ pub struct BaseApp
     pub entries: &'static [BaseEntry],
 }
 
-/// An entry of `program` under its own name asking `asks`.
+/// An entry of `program` under its own name asking `asks`, which any
+/// caller may launch, creating no agent.
 const fn entry(program: &'static str, asks: Option<&'static str>) -> BaseEntry
 {
     BaseEntry {
         name: program,
         program,
         asks,
+        callers: Callers::Any,
+        runs_unsealed: false,
     }
 }
+
+/// The shell's entry, which carries `runs-unsealed`: the shell runs a file a
+/// person names, as an interpreter runs a script, so in a tree its profile
+/// flags the file runs as the shell's agent under the shell's view.
+const SHELL: BaseEntry = BaseEntry {
+    runs_unsealed: true,
+    ..entry("shell", WRITES)
+};
+
+/// The runner's entry, which std launches for a file a session's leader
+/// names on a job badge (runtime/ruststd/README.md § Spawning): a leader
+/// creates no agent, so the runner creates it, with the runner's asks. It
+/// is not hidden, since procmgr creates a hidden entry only for a creator of
+/// its own app, and a leader of another app launches it: `/commands` holds
+/// `run`, which only a leader may launch.
+const RUNNER: BaseEntry = BaseEntry {
+    callers: Callers::Leader,
+    runs_unsealed: true,
+    ..entry("run", Some("commands files runtime temp"))
+};
 
 /// Reads the files its operands name.
 const READS: Option<&str> = Some("namespace:read");
@@ -72,7 +104,7 @@ const READS: Option<&str> = Some("namespace:read");
 const WRITES: Option<&str> = Some("namespace");
 
 /// The base apps.
-pub const BASE_APPS: [BaseApp; 4] = [
+pub const BASE_APPS: [BaseApp; 5] = [
     BaseApp {
         identifier: "seraph.commands",
         entries: &[
@@ -106,8 +138,12 @@ pub const BASE_APPS: [BaseApp; 4] = [
         entries: &[entry("log", Some("logd.control logd.query"))],
     },
     BaseApp {
+        identifier: "seraph.run",
+        entries: &[RUNNER],
+    },
+    BaseApp {
         identifier: "seraph.shell",
-        entries: &[entry("shell", WRITES)],
+        entries: &[SHELL],
     },
 ];
 
@@ -149,10 +185,10 @@ pub fn specs(sysroot: &Path) -> Result<Vec<AppSpec>>
                     name: base.name.to_owned(),
                     exec,
                     presents: Presents::Terminal,
-                    callers: Callers::Any,
+                    callers: base.callers,
                     hidden: false,
                     interpreter: false,
-                    runs_unsealed: false,
+                    runs_unsealed: base.runs_unsealed,
                     interpreted: None,
                 },
                 requests: Requests {

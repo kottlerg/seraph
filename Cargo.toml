@@ -129,6 +129,8 @@ members = [
     "apps/shell",
     "apps/shell/path",
     "apps/shell/tester",
+    "apps/run",
+    "apps/run/tester",
     "apps/ls",
     "apps/ls/tester",
     "apps/cp",

@@ -33,8 +33,9 @@ pub const FACILITY_MAX: u8 = 23;
 /// The default rfc5424 `facility`: 3, system daemons.
 pub const FACILITY_DAEMON: u8 = 3;
 
-/// The most fields a console field list names: each of the six at most once.
-pub const FIELDS_MAX: usize = 6;
+/// The most fields a console field list names: each of the seven at most
+/// once.
+pub const FIELDS_MAX: usize = 7;
 
 /// The longest host name `LOGD_HOSTNAME` sets, in bytes (RFC 5424 §6.2.4).
 pub const HOSTNAME_MAX: usize = 255;
@@ -260,19 +261,25 @@ pub enum Field
     Name,
     /// The sender's badge in lower-case hex.
     Procid,
+    /// The owner the entry was retained under: `sys` for the system's
+    /// origin, `int:` or `srv:` and the owner in 32 lower-case hex digits
+    /// for a session's, `-` for an entry of no origin
+    /// (`crate::origin::OwnerKey::write_field`).
+    Origin,
     /// The line's text, or a record's rendering.
     Msg,
 }
 
 impl Field
 {
-    /// Every field, in the order of the six keys.
+    /// Every field, in the order of the seven keys.
     const ALL: [Self; FIELDS_MAX] = [
         Self::Time,
         Self::Host,
         Self::Level,
         Self::Name,
         Self::Procid,
+        Self::Origin,
         Self::Msg,
     ];
 
@@ -287,6 +294,7 @@ impl Field
             Self::Level => "level",
             Self::Name => "name",
             Self::Procid => "procid",
+            Self::Origin => "origin",
             Self::Msg => "msg",
         }
     }
@@ -318,6 +326,7 @@ impl Fields
             Field::Time,
             Field::Level,
             Field::Name,
+            Field::Msg,
             Field::Msg,
             Field::Msg,
             Field::Msg,
@@ -1104,13 +1113,14 @@ mod tests
     #[test]
     fn a_field_list_names_each_field_once_in_order_with_msg()
     {
-        let all = serial("fields=procid:host:time:level:name:msg").unwrap();
+        let all = serial("fields=procid:host:time:origin:level:name:msg").unwrap();
         assert_eq!(
             all.fields.as_slice(),
             [
                 Field::Procid,
                 Field::Host,
                 Field::Time,
+                Field::Origin,
                 Field::Level,
                 Field::Name,
                 Field::Msg

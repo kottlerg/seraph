@@ -19,7 +19,9 @@
 //! the level tag both log receivers render ([`level`]) and the console-line
 //! prefix both write ([`prefix`]); the stored form, instance numbering and
 //! label of a display name both apply ([`instance`]); how both write and
-//! keep the kernel's log records ([`kernel`]); logd's persistent-store ring,
+//! keep the kernel's log records ([`kernel`]); an entry's owner key, by
+//! which logd's retention counts and its persistent store and console show
+//! origin ([`origin`]); logd's persistent-store ring,
 //! its writer and its reader of the ring a previous boot left ([`pstore`]);
 //! and the line and
 //! name widths both log receivers use ([`LINE_BUF_SIZE`], [`MAX_NAME_LEN`]).
@@ -39,6 +41,7 @@ pub mod history;
 pub mod instance;
 pub mod kernel;
 pub mod level;
+pub mod origin;
 pub mod prefix;
 pub mod pstore;
 pub mod query;

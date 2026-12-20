@@ -3,11 +3,12 @@
 General-purpose userspace applications and utilities, among them the command-line tools a shell user
 runs (`ls`, `cat`, `cp` and the rest, each an executable of the base app `seraph.commands`, its
 tester installed as `/system/tests/programs/<name>`), and `usertest`, the programs-surface test
-orchestrator. The image packs the shell, `log`, `hello` and the command-line tools as the base apps
-`seraph.shell`, `seraph.log`, `seraph.hello` and `seraph.commands`, whose commands a session finds
-under `/commands` ([xtask/README.md](../xtask/README.md#apps-and-sets) § Apps and sets;
-[docs/application-model.md](../docs/application-model.md) § Today). The test
-fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtures/README.md).
+orchestrator. The image packs the shell, `log`, `hello`, the runner and the command-line tools as
+the base apps `seraph.shell`, `seraph.log`, `seraph.hello`, `seraph.run` and `seraph.commands`,
+whose commands a session finds under `/commands`
+([xtask/README.md](../xtask/README.md#apps-and-sets) § Apps and sets;
+[docs/application-model.md](../docs/application-model.md) § Today). The test fixtures the harnesses
+spawn are under [`services/fixtures/`](../services/fixtures/README.md).
 
 | Crate | Purpose |
 |---|---|
@@ -29,6 +30,7 @@ fixtures the harnesses spawn are under [`services/fixtures/`](../services/fixtur
 | [`nproc/`](nproc/README.md) | Writes the number of CPUs |
 | [`pwd/`](pwd/README.md) | Writes the working directory |
 | [`rm/`](rm/README.md) | Removes files and directories |
+| [`run/`](run/README.md) | The runner, the base app `seraph.run`: runs a file a leader names as its agent |
 | [`shell/`](shell/README.md) | Minimal interactive shell, the base app `seraph.shell`; the leader of the [terminal](../services/terminal/README.md)'s sessions |
 | [`stat/`](stat/README.md) | Writes a path's kind and size |
 | [`tail/`](tail/README.md) | Writes the last lines of files |

@@ -362,6 +362,7 @@ mod tests
             instance: 2,
             host: Some(b"node-1"),
             profile: None,
+            origin: None,
         };
         let mut want = b"<30>1 - node-1 svcmgr 2a - - ".to_vec();
         want.extend_from_slice(&BOM);
@@ -400,6 +401,7 @@ mod tests
             instance: 1,
             host: None,
             profile: None,
+            origin: None,
         };
         let mut want = b"<30>1 2025-11-25T09:01:11.000042Z - svcmgr 2a - ".to_vec();
         want.extend_from_slice(TIME_QUALITY);
@@ -428,6 +430,7 @@ mod tests
             instance: 1,
             host: None,
             profile: None,
+            origin: None,
         };
         assert!(message(&entry, 3, b"x").starts_with(b"<2>1 - - kernel 3 - - "));
     }
@@ -483,6 +486,7 @@ mod tests
             instance: u32::MAX,
             host: Some(&host),
             profile: None,
+            origin: None,
         };
         assert!(message(&entry, 23, b"").len() <= HEADER_MAX);
         let profile = [b'p'; ipc::log_labels::PROFILE_NAME_MAX];

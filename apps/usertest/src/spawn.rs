@@ -21,7 +21,7 @@ use crate::report;
 const NESTED: &str = "test.seraph.nested";
 
 /// The launches whose child checks its variables and spawns, in order.
-const SPAWNS: [Launch; 9] = [
+const SPAWNS: [Launch; 10] = [
     Launch {
         identifier: "test.seraph.asks.none",
         ceiling: &[],
@@ -206,6 +206,14 @@ const SPAWNS: [Launch; 9] = [
         again: false,
     },
     Launch {
+        identifier: "test.seraph.asks.temp",
+        ceiling: &["/temp"],
+        paths: &["/temp"],
+        cwd: None,
+        checks: &["spawn:denied:-:/temp/usertest-agent"],
+        again: false,
+    },
+    Launch {
         identifier: "test.seraph.declares.settings",
         ceiling: &[],
         paths: &[],
@@ -225,6 +233,10 @@ const SPAWNS: [Launch; 9] = [
 pub fn check(resolver: u64) -> usize
 {
     let mut failed = 0usize;
+    if let Err(why) = copy_agent()
+    {
+        failed = failed.saturating_add(report("spawn: the agent's file copied", Err(why)));
+    }
     for launch in &SPAWNS
     {
         let what = format!(
@@ -253,10 +265,59 @@ pub fn check(resolver: u64) -> usize
         "spawn: the leader's spawn of /commands/temp on a job badge, ceiling /files,/temp",
         leader_on_badge(resolver),
     ));
-    failed.saturating_add(report(
+    failed = failed.saturating_add(report(
         "spawn: the leader's badge, a refused launch, then one launch",
         leader_badge_once(resolver),
-    ))
+    ));
+    let what = format!("spawn: the leader's spawn of {AGENT_FILE} on a job badge, by the runner");
+    let failed = failed.saturating_add(report(&what, leader_runs_file(resolver)));
+    let _ = std::fs::remove_file(AGENT_FILE);
+    failed
+}
+
+/// The executable usertest copies to [`AGENT_FILE`]: the runner's tester,
+/// whose `agent` mode checks the process it runs in (apps/run/README.md
+/// § Tester).
+const AGENT_SOURCE: &str = "/self/bundle/testers/run";
+
+/// A file no seal names, in the session's `/temp`: a child of an app whose
+/// entry carries no `runs-unsealed` is refused it, and the leader's spawn
+/// of it on a job badge runs it by the runner.
+const AGENT_FILE: &str = "/temp/usertest-agent";
+
+/// Copy [`AGENT_SOURCE`] to [`AGENT_FILE`].
+fn copy_agent() -> Result<(), String>
+{
+    let body = std::fs::read(AGENT_SOURCE).map_err(|e| format!("reading {AGENT_SOURCE}: {e}"))?;
+    std::fs::write(AGENT_FILE, body).map_err(|e| format!("writing {AGENT_FILE}: {e}"))
+}
+
+/// usertest, the leader, starts a job and spawns [`AGENT_FILE`] on its badge:
+/// std launches the runner, `seraph.run`'s entry `run`, which creates the
+/// file as its agent. The agent is recorded as an agent of that entry,
+/// created from the file's path, and runs under the runner's view: `/files`,
+/// which the image grants give the runner, is present, `/settings` absent,
+/// and `/apps` lists the runner's app alone. The runner exits with the
+/// agent's status.
+fn leader_runs_file(resolver: u64) -> Result<(), String>
+{
+    let badge = job(resolver, &[b"/files", b"/temp", b"/runtime", b"/commands"])?;
+    let outcome = std::process::Command::new(AGENT_FILE)
+        .job_badge(badge)
+        .args(["agent", "seraph.run", "run", AGENT_FILE])
+        .args([
+            "present:/files",
+            "absent:/settings",
+            "lists:/apps=seraph.run",
+        ])
+        .status();
+    let _ = syscall::cap_delete(badge);
+    match outcome
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("the runner exited {status}")),
+        Err(e) => Err(format!("the runner not launched: {e}")),
+    }
 }
 
 /// The command of `test.seraph.asks.temp`, whose entry asks `temp` alone.
@@ -320,9 +381,7 @@ fn leader_on_badge(resolver: u64) -> Result<(), String>
 /// On a job whose ceiling is `/temp`, a spawn of `TEMP_COMMAND` in
 /// `/files`, which the child's view does not hold, fails `NotFound` and
 /// starts nothing, and leaves the job unlaunched: the next spawn on the same
-/// badge launches the job's first process, and a third on it is refused. A
-/// file's path on the badge is refused `InvalidInput` before anything is
-/// created.
+/// badge launches the job's first process, and a third on it is refused.
 fn leader_badge_once(resolver: u64) -> Result<(), String>
 {
     let badge = job(resolver, &[b"/temp"])?;
@@ -348,18 +407,10 @@ fn badge_once(badge: u64) -> Result<(), String>
         Ok(status) => return Err(format!("the second spawn exited {status}")),
         Err(e) => return Err(format!("the second spawn not spawned: {e}")),
     }
-    if let Ok(status) = spawn_on(badge, None, &[])
+    match spawn_on(badge, None, &[])
     {
-        return Err(format!("a second launch on the job's badge ran ({status})"));
-    }
-    match std::process::Command::new(FILE_PATH)
-        .job_badge(badge)
-        .arg("view")
-        .status()
-    {
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
-        Err(e) => Err(format!("a file on the badge refused {e}, not InvalidInput")),
-        Ok(status) => Err(format!("a file on the badge ran ({status})")),
+        Ok(status) => Err(format!("a second launch on the job's badge ran ({status})")),
+        Err(_) => Ok(()),
     }
 }
 
@@ -375,8 +426,3 @@ fn leader_unsupported(path: &str) -> Result<(), String>
         Ok(status) => Err(format!("ran ({status})")),
     }
 }
-
-/// A path outside the apps and `/commands`, a file's: `Command::spawn` on a
-/// job badge refuses it by its route alone, before anything is read, so no
-/// file need lie there.
-const FILE_PATH: &str = "/files/usertest-program";

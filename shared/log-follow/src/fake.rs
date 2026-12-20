@@ -17,10 +17,10 @@ use ipc::log_labels::{
     SINK_LIST, SINK_SET, SessionId,
 };
 use ipc::log_query::{
-    ENTRY_TEXT, HistoryEntryView, HistoryRequest, ORIGIN_LIVE, OriginEntry, QUERY_DENIED,
-    QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE, SLOT_EVICTED_DEATH, SLOT_LIVE, SlotFields,
-    SlotIdentity, Walk, decode_origin_request, decode_slot_identity_request, decode_slots_request,
-    origin_reply, refusal, reply_label,
+    ENTRY_TEXT, HistoryEntryView, HistoryRequest, ORIGIN_LIVE, OriginEntry, OriginSession,
+    QUERY_DENIED, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE, SLOT_EVICTED_DEATH,
+    SLOT_LIVE, SlotFields, SlotIdentity, Walk, decode_origin_request, decode_slot_identity_request,
+    decode_slots_request, origin_reply, refusal, reply_label,
 };
 use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
 use logd_codec::query::{HistoryRow, history_page, slot_page};
@@ -48,9 +48,14 @@ pub struct Logd
     /// The session reference of each slot serial listed; 0, the system's
     /// origin, for any other.
     pub sessions: Vec<(u64, u32)>,
-    /// The profile name of each session origin kept, by reference; any other
-    /// reference is refused `QUERY_STALE`.
+    /// The profile name of each session origin kept, by reference, of class
+    /// interactive and owner `[1; 16]`; an empty name is a previous boot's
+    /// origin of class server and owner `[2; 16]`. Any other reference is
+    /// refused `QUERY_STALE`.
     pub origins: Vec<(u32, &'static str)>,
+    /// The slot serials listed as previous boot's slots of no origin
+    /// (`unowned`).
+    pub unowned: Vec<u64>,
     /// `QUERY_ORIGIN` requests answered.
     pub origin_reads: usize,
     /// The app identity of each slot serial listed; any other slot of the
@@ -78,6 +83,7 @@ impl Logd
             deny: false,
             sessions: Vec::new(),
             origins: Vec::new(),
+            unowned: Vec::new(),
             origin_reads: 0,
             identities: Vec::new(),
         }
@@ -132,6 +138,7 @@ impl Logd
                         instance,
                         session: session_of(serial),
                         service: false,
+                        unowned: self.unowned.contains(&serial),
                         name: name.as_bytes(),
                     },
                 )
@@ -148,22 +155,33 @@ impl Logd
             Err(status) => return refusal(status),
         };
         self.origin_reads = self.origin_reads.saturating_add(1);
-        let profile = self
+        let name = self
             .origins
             .iter()
             .find(|&&(s, _)| s == session)
-            .and_then(|&(_, name)| ProfileName::new(name.as_bytes()));
-        match profile
+            .map(|&(_, name)| name);
+        if name == Some("")
+        {
+            return origin_reply(&OriginEntry {
+                class: Class::Server,
+                ended: true,
+                owner: OwnerId([2; 16]),
+                session: None,
+            });
+        }
+        match name.and_then(|name| ProfileName::new(name.as_bytes()))
         {
             Some(profile) => origin_reply(&OriginEntry {
                 class: Class::Interactive,
                 ended: false,
                 owner: OwnerId([1; 16]),
-                id: SessionId {
-                    slot: u16::try_from(session).unwrap_or(u16::MAX),
-                    generation: 1,
-                },
-                profile,
+                session: Some(OriginSession {
+                    id: SessionId {
+                        slot: u16::try_from(session).unwrap_or(u16::MAX),
+                        generation: 1,
+                    },
+                    profile,
+                }),
             }),
             None => refusal(QUERY_STALE),
         }

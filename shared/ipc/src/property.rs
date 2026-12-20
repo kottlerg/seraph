@@ -1057,7 +1057,8 @@ pub(crate) fn subscribed_holds(msg: &IpcMessage)
 /// [`slot_entry`] reads entry `index` of a `QUERY_SLOTS` reply from its
 /// [`SLOT_ENTRY_WORDS`] words from word `index * SLOT_ENTRY_WORDS`: the
 /// badge, the state (bits 0..8 of the second word), the name length (bits
-/// 8..16), the service flag (bit 16) and the instance number (bits 32..64),
+/// 8..16), the service flag (bit 16), the no-origin flag (bit 17) and the
+/// instance number (bits 32..64),
 /// the exit reason, the name's six words, the serial, and the generation
 /// (bits 0..32 of the last word) and the session reference (bits 32..64). It
 /// refuses an index at or past the label's count or the reply's words and a
@@ -1094,13 +1095,15 @@ pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
             u64::from(entry.generation),
             u64::from(entry.instance),
             u64::from(entry.session),
-            entry.service
+            entry.service,
+            entry.unowned
         ),
         (
             at(10) & 0xFFFF_FFFF,
             at(1) >> 32,
             at(10) >> 32,
-            at(1) & (1 << 16) != 0
+            at(1) & (1 << 16) != 0,
+            at(1) & (1 << 17) != 0
         ),
         "a slot's generation, instance number or origin was misread"
     );
@@ -1133,6 +1136,7 @@ pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
             instance: entry.instance,
             session: entry.session,
             service: entry.service,
+            unowned: entry.unowned,
             name: entry.name(),
         });
     }
@@ -1233,7 +1237,8 @@ pub(crate) fn slot_push_holds(fields: &SlotFields<'_>)
             again.generation,
             again.instance,
             again.session,
-            again.service
+            again.service,
+            again.unowned
         ),
         (
             fields.badge,
@@ -1243,7 +1248,8 @@ pub(crate) fn slot_push_holds(fields: &SlotFields<'_>)
             fields.generation,
             fields.instance,
             fields.session,
-            fields.service
+            fields.service,
+            fields.unowned
         ),
         "a slot entry does not round-trip"
     );

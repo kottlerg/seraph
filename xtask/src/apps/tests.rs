@@ -355,7 +355,7 @@ fn volume_of(root: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>)
 }
 
 /// The testers [`packed_sysroot`] installs.
-const PACKED_TESTERS: [&str; 4] = ["cat", "hello", "log", "uptime"];
+const PACKED_TESTERS: [&str; 5] = ["cat", "hello", "log", "run", "uptime"];
 
 /// A sysroot under `dir` with the files the test apps copy, packed with the
 /// image set and the test sets by `signer`.
@@ -506,14 +506,12 @@ fn a_services_image_missing_a_services_test_set_fails_the_image_check()
 // Defect caught: usertest's app packed without a tester the sysroot installs,
 // with a tester's entry listed or launchable by another app's process, with
 // an executable other than the one usertest launches it by, asking other than
-// `/commands` and its grant line's asks (no tester finds its subject without
-// `/commands`, which no consent ask carries to it), or without the
-// plan file usertest reads through its bundle; or a tester line of the test
-// profile's image grants that grants other than its entry asks, so a
-// tester's subject is withheld what its tester checks, or given what it does
-// not ask.
+// `/commands` and its subject's asks (no tester finds its subject without
+// `/commands`, which no consent ask carries to it), with the runner's tester
+// creating no agent or holding no container, or another tester doing either,
+// or without the plan file usertest reads through its bundle.
 #[test]
-fn usertest_packs_as_an_app_whose_testers_are_granted_their_asks()
+fn usertest_packs_as_an_app_whose_testers_ask_their_subjects_asks()
 {
     let dir = scratch("usertest-app");
     let signer = signer(&dir.join("keys"), Arch::Riscv64);
@@ -559,14 +557,18 @@ fn usertest_packs_as_an_app_whose_testers_are_granted_their_asks()
             .ask_tokens()
             .iter()
             .collect();
-        let mut expected = vec![test_sets::TESTER_BASE_ASK.as_bytes()];
-        expected.extend(
-            test_sets::tester_asks(tester)
-                .into_iter()
-                .flat_map(str::split_ascii_whitespace)
-                .map(str::as_bytes),
-        );
+        let expected: Vec<&[u8]> = test_sets::tester_entry_asks(tester)
+            .into_iter()
+            .map(str::as_bytes)
+            .collect();
         assert_eq!(asks, expected, "{tester}");
+        let runner = tester == test_sets::RUNNER_TESTER;
+        assert_eq!(entry.runs_unsealed, runner, "{tester}");
+        assert_eq!(
+            manifest.entry(tester.as_bytes()).unwrap().declares.storage,
+            runner,
+            "{tester}"
+        );
     }
     assert_eq!(
         files[&format!("{app}/{}", test_sets::PLAN_FILE)],
@@ -581,7 +583,15 @@ fn usertest_packs_as_an_app_whose_testers_are_granted_their_asks()
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
 
+// Defect caught: a tester line of the test profile's image grants that grants
+// other than the asks of the tester's entry that the default rules leave to
+// consent, so a tester's subject is withheld what its tester checks, or given
+// what it does not ask.
+#[test]
+fn the_testers_of_usertests_plan_are_granted_their_consent_asks()
+{
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let plan = fs::read_to_string(root.join("rootfs/system/tests/usertest.conf")).unwrap();
     let testers: Vec<&str> = plan
@@ -602,10 +612,19 @@ fn usertest_packs_as_an_app_whose_testers_are_granted_their_asks()
         .filter_map(|line| line.trim().split_once(' '))
         .map(|(entry, asks)| (entry.to_owned(), asks.to_owned()))
         .collect();
+    // A grant line names the asks the default rules leave to consent alone
+    // (docs/application-model.md § Asks and declarations).
+    let granted_by_default = ["designated", "commands", "temp", "runtime", "pty"];
     let mut asked: Vec<(String, String)> = testers
         .iter()
         .filter_map(|tester| {
-            test_sets::tester_asks(tester).map(|asks| ((*tester).to_owned(), asks.to_owned()))
+            test_sets::tester_asks(tester).map(|asks| {
+                let consent: Vec<&str> = asks
+                    .split_ascii_whitespace()
+                    .filter(|ask| !granted_by_default.contains(ask))
+                    .collect();
+                ((*tester).to_owned(), consent.join(" "))
+            })
         })
         .collect();
     granted.sort_unstable();

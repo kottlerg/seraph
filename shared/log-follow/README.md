@@ -21,10 +21,13 @@ builds.
   slot at a name generation below the entry's; each read replaces the table held, so a reader that
   runs for the whole boot holds no more slots than logd does. A serial still absent is the unnamed
   sender's, and is remembered as absent until the next read, since logd never reuses a serial
-  within an instance and drops a slot with its entries. Each slot carries its state and, for a
-  slot of a session's origin, the session's profile name, read with `QUERY_ORIGIN` once per
-  session reference on each read of the table; an origin logd no longer keeps reads as
-  `UNKNOWN_PROFILE` (`?`), so its sender renders as `[?:name]`.
+  within an instance and drops a slot with its entries. Each slot carries its state, its owner
+  (`logd_codec::origin::OwnerKey`), and, for a slot of a session's origin, the session's profile
+  name, both read with `QUERY_ORIGIN` once per session reference on each read of the table; an
+  origin logd no longer keeps reads as `UNKNOWN_PROFILE` (`?`) and no owner, so its sender renders
+  as `[?:name]` and its `origin` field as `?`. A slot of reference 0 is the system's, one marked
+  `unowned` is of no origin, and a previous slot's previous origin gives its owner and no profile
+  ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Session origin).
 - `read_up` walks the history oldest first from a cursor, with the instance's epoch, each page's
   request made by the caller (a filter of its own, or none). It hands each entry to the caller's
   `Page` with its slot and the number of `seq`s missing between it and the entry before it, or
@@ -50,9 +53,10 @@ sink-control labels answered with logd's own page builders (`logd_codec::query`)
 boundaries, the gap counts at the start, inside a page and across pages, the confirmation of a page
 whose senders read the table, the resumption of a failed walk, and the table read again once per
 unknown serial or newer generation, each read replacing the table held, and a session slot's
-profile read once per reference. The `fake` feature gives the
-same fake to the host tests of the crates that follow the log; no image build enables it. The crate
-depends on `shared/ipc`, `abi/syscall` and, on seraph, `shared/syscall`.
+profile and owner read once per reference, a previous slot's owner and no profile. The `fake`
+feature gives the same fake to the host tests of the crates that follow the log; no image build
+enables it. The crate depends on `shared/ipc`, `services/logd/codec` (for `OwnerKey` and, under
+`fake`, the page builders), `abi/syscall` and, on seraph, `shared/syscall`.
 
 ---
 

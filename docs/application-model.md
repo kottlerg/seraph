@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| An agent's executable path and the runner entry (§ Unsealed agents) | #2158 |
 | Consent on the attention screen (§ Grants) | #2166 (v0.3.0) |
 | The `pty` ask (§ Asks and declarations) | #150 (v0.3.0) |
 | Owner scope, owner stores and sets (§ Stores and sets) | #2172 (v0.5.0) |
@@ -59,13 +58,15 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 The system's own programs are ELF files the build installs under `sysroot/programs/`, unsigned, as
 the input of the pack, which no image holds. The image packs the base apps from them:
-`seraph.shell`, `seraph.log`, `seraph.hello` and `seraph.commands`, whose entries are the commands
-(`cat`, `ls` and the rest), each entry's executable the body of its program
-(xtask/src/apps/base.rs). The console and recovery profiles are led by the entry `shell` of
+`seraph.shell`, `seraph.log`, `seraph.hello`, the runner `seraph.run`, and `seraph.commands`,
+whose entries are the commands (`cat`, `ls` and the rest), each entry's executable the body of its
+program (xtask/src/apps/base.rs). The console and recovery profiles are led by the entry `shell` of
 `seraph.shell`, under the image set, and their image grants give each base entry the namespace ask
-it makes; the shell launches a bare name as `/commands/<name>` and an `/apps` path on a job it
-starts, refuses an entry that presents `display`, and lists the commands with their apps' identities
-([apps/shell/README.md](../apps/shell/README.md)). Every leader of a session is an app, and
+it makes, and the runner `files`; the shell launches a bare name as `/commands/<name>`, an `/apps`
+path and a file on a job it starts, refuses an entry that presents `display`, and lists the commands
+with their apps' identities ([apps/shell/README.md](../apps/shell/README.md)). The shell's entry and
+the runner's carry `runs-unsealed`, and no shipped profile flags its tree, so a file is refused in
+every shipped session (§ Unsealed agents). Every leader of a session is an app, and
 no process of a session is created from a program-role image. A program spawned by path outside a
 session is created from its file through ruststd's `Command`, and procmgr verifies the file under
 the install path its creator names, in the roles its creator's policy admits ([Signing and Chain of
@@ -147,13 +148,16 @@ first process until the job ends
 ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app's process spawns through
 ruststd's `Command` by where the path lies: a program of its own seal as a same-app child under its
 view, another app's entry or a command resolved and launched on its job badge with the entry's own
-asks granted from what its view holds, and any other path from its file as before; ruststd names the
+asks granted from what its view holds, and any other path as its own agent under its view, which
+procmgr refuses unless the entry carries `runs-unsealed` in a tree flagged unsealed (§ Unsealed
+agents); ruststd names the
 child's working directory, one under `/self` by its session name, and sets the compatibility
 variables ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Spawning, § Compatibility
 variables; [Filesystem Layout](filesystem-layout.md) § Compatibility mapping). A leader, which holds
 no job badge of its own, names to the spawn the badge of a job it started, on which the spawn
 launches an app's entry or a command, a program of the leader's own app among them, as a job's
-process's spawn does (`CommandExt::job_badge`). An app leader holds its own storage, `/self` and
+process's spawn does, and for any other path the runner, the command `run`, which runs the file as
+its agent (`CommandExt::job_badge`). An app leader holds its own storage, `/self` and
 groups in the session view, which the view service reads from procmgr's record of the leader
 ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 
@@ -452,11 +456,13 @@ The launch view itself, the trees passed down a job, and the working directory's
 ## Unsealed agents
 
 Code with no signer (a build script, a program a person just compiled) runs as an agent of the app
-that starts it ([Signing and Chain of Trust](signing.md) § Code with no signer). procmgr's create of
-an agent, its record and sessiond's flag of a tree are built
+that starts it ([Signing and Chain of Trust](signing.md) § Code with no signer). This section is
+built: procmgr's create of an agent, its record and sessiond's flag of a tree
 ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 62:
-`CREATE_UNSEALED`); an agent's start under its creator's view (`INHERIT_VIEW`) is built too, and its
-executable path and the runner entry are design intent, not yet implemented (#2158). The rule:
+`CREATE_UNSEALED`), an agent's start under its creator's view (`INHERIT_VIEW`), its executable path
+(ruststd's `current_exe`), and the runner `seraph.run`
+([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Spawning,
+[apps/run/README.md](../apps/run/README.md)). The rule:
 
 - Only an entry whose seal carries `runs-unsealed`, in a process tree its profile's
   `unsealed = yes` flags, or an agent of one, creates an agent; both are off by default.
@@ -464,9 +470,9 @@ executable path and the runner entry are design intent, not yet implemented (#21
   its own: it runs under its creator's view (`INHERIT_VIEW`; the view service refuses its
   `LAUNCH_VIEW`), so it holds exactly what that view holds, the creator's container and `/self`
   names included, and nothing more.
-- A leader never creates an agent. A leader's request to run an unsealed file launches the image's
-  runner entry as a job, and the runner creates the agent, which holds the runner's grants, not the
-  leader's.
+- A leader never creates an agent. A leader's spawn of a file on a job badge launches the image's
+  runner, the entry `run` of `seraph.run`, as that job, and the runner creates the agent,
+  which holds the runner's grants, not the leader's.
 
 ---
 

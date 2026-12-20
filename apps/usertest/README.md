@@ -42,7 +42,10 @@ on its `viewd.resolver`), by the path `/apps/test.seraph.usertest/testers/<name>
 badge after the run. The tester's entry asks `commands`, through which it launches its subject,
 and what its subject's entry asks, so the rules folded along the job pass the subject its grant;
 the test profile's image grants (`rootfs/system/config/sessiond/usertest/usertest.grants`) grant
-each tester entry exactly its consent asks.
+each tester entry exactly its consent asks. The runner's tester, `run`, creates agents as the runner
+does, so its entry also carries `runs-unsealed`, and declares `storage`, so its agent is shown to
+hold its creator's container ([apps/run/README.md](../run/README.md) § Tester); the test profile
+sets `unsealed = yes` for it, for the shell's tester's agent, and for the agent cases of § Spawns.
 
 The key `TESTER_BOUND_MS` bounds each tester's run, from its spawn to its exit and the end of both
 its output streams. A tester still running at the bound is killed and reported as
@@ -60,8 +63,9 @@ spawn. Each tester's bound is the lesser of `TESTER_BOUND_MS` and the time the w
 and a tester not started when the whole run's bound passes is a FAIL line of its own
 (`<tester>: FAIL, not started: the run's bound of <ms> ms passed`). So hung testers hold a boot at
 most the whole run's bound and one drain, however many testers the image holds. It is 75000 ms:
-three times the whole run of the 21 testers on a loaded host (24.4 s on riscv64 debug, the slowest
-canonical cell, at a host load of about 10), so a passing run does not reach it. With the drain the
+three times the whole run of 21 testers on a loaded host (24.4 s on riscv64 debug, the slowest
+canonical cell, at a host load of about 10), which the 22nd, the runner's tester, lengthens by one
+agent's run, so a passing run does not reach it. With the drain the
 testers hold a boot at most 80 s, below the 100 s added bound the CI cells' budgets are derived with
 ([docs/build-system.md](../../docs/build-system.md) § Continuous Integration), so every FAIL line
 reaches the log before the cell's budget ends the boot; a change to either bound or the drain that
@@ -352,11 +356,13 @@ the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of
 After the launch views, usertest launches test apps as § Launch views does, each on a job of its own
 (`src/spawn.rs`), whose child checks its own compatibility variables and spawns through
 `std::process::Command` with `program-modes view`'s `env`, `exe`, `reads`, `pwd` and `spawn` checks
-([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md)
-§ view), each grandchild running checks of its own
+([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md) §
+view), each grandchild running checks of its own
 ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Spawning, § Compatibility
 variables). `test.seraph.nested.files` is the programs set's app any caller may launch that asks
-`files`. The cases, in order:
+`files`. Before them usertest copies the runner's tester's executable, `/self/bundle/testers/run`,
+to `/temp/usertest-agent`, the file of the agent cases, and it removes the copy after the last. The
+cases, in order:
 
 - `test.seraph.asks.none`, no path: a first read of its environment under a call deadline that has
   passed holds no `PATH`, and the next read holds it at `/commands`. It reads its own executable at
@@ -403,6 +409,9 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
 - `test.seraph.declares.storage`, its settings and container: `HOME` and `XDG_DATA_HOME` are
   `/self/state`, `XDG_CACHE_HOME` `/self/cache`, and `XDG_CONFIG_HOME` `/self/settings`; its own
   program spawned in `/self/state` starts at `/containers/test.seraph.declares.storage/state`.
+- `test.seraph.asks.temp`, `/temp`: a spawn of `/temp/usertest-agent`, a file no seal names, is
+  refused `PermissionDenied` and starts nothing: the tree is flagged unsealed, and the entry carries
+  no `runs-unsealed` ([docs/signing.md](../../docs/signing.md) § Code with no signer).
 - `test.seraph.declares.settings`, no path: `XDG_CONFIG_HOME` is `/self/settings`, and with no
   container `HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` are `/scratch`.
 
@@ -414,9 +423,14 @@ whose ceiling holds `/files` and `/temp` and spawns `/commands/temp`, the comman
 `apps`, `temp`, `scratch` and `self`, `/temp` writable, and holds neither `/files`, which the
 ceiling holds and the entry does not ask, nor `/commands`. On a second job, whose ceiling is
 `/temp`, a spawn of the command in `/files`, which the child's view does not hold, fails `NotFound`
-and starts nothing, the next spawn on the same badge launches the job's first process, a third is
-refused, and a spawn of a file (`/files/usertest-program`) on the badge is refused `InvalidInput`,
-since a job launches no file.
+and starts nothing, the next spawn on the same badge launches the job's first process, and a third
+is refused. On a third job, whose ceiling holds `/files`, `/temp`, `/runtime` and `/commands`, it
+spawns `/temp/usertest-agent` on the badge: std launches the runner, `seraph.run`'s entry `run`,
+which creates the file as its agent ([apps/run/README.md](../run/README.md)). The agent, in the
+runner's `agent` mode, finds itself recorded as an agent of `seraph.run run`, its `current_exe`
+`/temp/usertest-agent`, `/files` present, which the image grants give the runner, `/settings`
+absent, and `/apps` listing `seraph.run` alone, the runner's view and not the leader's; the runner
+exits 0 with it.
 
 ---
 

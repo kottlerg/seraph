@@ -14,9 +14,11 @@
 # test.seraph.asks.ungranted, which asks pwrmgr.deny, is granted nothing, so
 # it holds none.
 #
-# Each tester entry of test.seraph.usertest is granted what its entry asks:
-# what its subject's entry asks, so the rules folded along the tester's job
-# pass its subject the grant below, and pwrmgr.deny for hello's tester. The
+# Each tester entry of test.seraph.usertest is granted the asks of its entry
+# that the default rules leave to consent: those its subject's entry asks, so
+# the rules folded along the tester's job pass its subject the grant below,
+# and pwrmgr.deny for hello's tester. The runner's tester asks the runner's
+# asks, as its entry creates agents as the runner's does. The
 # base apps' entries are granted as the console profile grants them, and
 # seraph.log both of logd's authorities, which the log tester's subject and
 # usertest's own reads of logd's history use. An xtask host test checks the
@@ -35,6 +37,7 @@ grant = seraph.commands tail namespace:read
 grant = seraph.commands touch namespace
 grant = seraph.commands wc namespace:read
 grant = seraph.log log logd.control logd.query
+grant = seraph.run run files
 grant = seraph.shell shell namespace
 grant = test.seraph.asks.beyond beyond files
 grant = test.seraph.asks.capability capability pwrmgr.deny pwrmgr.shutdown
@@ -55,6 +58,7 @@ grant = test.seraph.usertest mkdir namespace
 grant = test.seraph.usertest mv namespace
 grant = test.seraph.usertest pwd namespace:read
 grant = test.seraph.usertest rm namespace
+grant = test.seraph.usertest run files
 grant = test.seraph.usertest shell namespace
 grant = test.seraph.usertest stat namespace:read
 grant = test.seraph.usertest tail namespace:read

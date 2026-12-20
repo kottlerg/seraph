@@ -38,7 +38,7 @@ use ipc::log_labels::{
     LOG_SESSIONS_MAX, MINTER_TABLE, Minter, MinterRequest, Open, SESSION_FULL, SESSION_NO_MEMORY,
     SESSION_OK, SESSION_SERVICE, SESSION_TABLE, SessionId, SessionOp, decode_minter,
 };
-use ipc::log_query::OriginEntry;
+use ipc::log_query::{OriginEntry, OriginSession};
 use ipc::serve::Reply;
 use logd_slot_table::{SlotOrigin, SlotTable};
 
@@ -275,8 +275,10 @@ impl Sessions
                 class: open.class,
                 ended: false,
                 owner: open.owner,
-                id,
-                profile: open.profile,
+                session: Some(OriginSession {
+                    id,
+                    profile: open.profile,
+                }),
             })
             .ok_or(SESSION_FULL)?;
         let receive = RECEIVES.get(index).ok_or(SESSION_FULL)?;

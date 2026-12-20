@@ -70,6 +70,7 @@ jobs:
       bench-owed: ${{ steps.cells.outputs.bench-owed }}
       ktest-bench: ${{ steps.cells.outputs.ktest-bench }}
       fuzz-owed: ${{ steps.cells.outputs.fuzz-owed }}
+      fuzz-args: ${{ steps.cells.outputs.fuzz-args }}
       kani-owed: ${{ steps.cells.outputs.kani-owed }}
       base: ${{ steps.cells.outputs.base }}
     steps:
@@ -193,19 +194,23 @@ jobs:
         || inputs.kani-since }}
 
   # The gating fuzz tier (docs/testing.md § Fuzzing): the engine's self-test,
-  # then every target for the default execution count from seed 0, from the
-  # checked-in inputs alone, so a run is reproduced by the same command.
+  # then the targets the select job owes, side by side, each for the default
+  # execution count from seed 0, from the checked-in inputs alone, so a run
+  # is reproduced by the same command.
   fuzz:
-    # Run when the select job owes it: the change reaches the build of the
-    # fuzz targets, the engine or a crate they fuzz, or xtask, which drives
-    # them, or the workflows.
+    # Run when the select job owes it. A pull request runs each target whose
+    # crate, or a crate that crate depends on, its change reaches, and every
+    # target for a change to the engine, the targets' crate, the fuzz driver,
+    # the wrapper shim, this workflow or an input of every build; a push to
+    # master runs every target when its change reaches any of them, xtask or
+    # a workflow (`cargo xtask cells`, xtask/README.md).
     needs: select
     if: needs.select.outputs.fuzz-owed == 'true'
     runs-on: ubuntu-latest
-    # The job takes about 19 minutes; each target's run of the default count
-    # is capped at 20 minutes (DEFAULT_CAP_SECS of xtask/src/commands/fuzz.rs),
-    # and this is the backstop for the rest.
-    timeout-minutes: 45
+    # A run of every target takes about 7 minutes; each target's run of the
+    # default count is capped at 12 minutes (DEFAULT_CAP_SECS of
+    # xtask/src/commands/fuzz.rs), and this is the backstop for the rest.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -228,10 +233,13 @@ jobs:
       - name: cargo xtask fuzz --self-test
         run: cargo xtask fuzz --self-test
 
-      # Each target under the cap of a run of the default count, which fails a
-      # target that runs past it, naming it.
-      - name: cargo xtask fuzz --all
-        run: cargo xtask fuzz --all
+      # The owed targets (`--all`, or their names), as many side by side as
+      # the runner has CPUs, each under the cap of a run of the default count,
+      # which fails a target that runs past it, naming it.
+      - name: cargo xtask fuzz
+        env:
+          TARGETS: ${{ needs.select.outputs.fuzz-args }}
+        run: cargo xtask fuzz $TARGETS
 
       - name: Upload the failing inputs
         if: failure()

@@ -177,21 +177,43 @@ fn node_holds(badge: u64)
     }
 }
 
-/// A file of the bytes of `input` repeated, 1 to 4 blocks long (1 to 66
-/// when `shape`'s top bit is set, a tree of two levels), data or program by
-/// `shape`'s bit 62, with the tree file the packer writes for it: as
-/// sealed, every block checks; with the file's byte `at` picks changed, that
-/// block alone is refused `Hash`; with the tree file's byte `at` picks
-/// changed in a node, the blocks under that node are refused `Tree` (the
-/// open, for the top node) and the others check, and a change in a node's
-/// padding changes nothing; a tree file a byte short is refused at the open.
+/// The top byte of a `shape` that makes a file of two levels of nodes.
+const TWO_LEVELS: u64 = 0x5A;
+
+/// The most blocks of a file whose every block a check after a change reads;
+/// of a longer file it reads the blocks [`picked`] names.
+const ALL_READ: u64 = 4;
+
+/// A file of the bytes of `input` repeated, 1 to 4 blocks long, or, when
+/// `shape`'s top byte is [`TWO_LEVELS`], 65 or 66 blocks long, a tree of
+/// two levels; data or program by `shape`'s bit 62, with the tree file the
+/// packer writes for it: as sealed, every block checks; with the file's byte
+/// `at` picks changed, that block alone is refused `Hash`; with the tree
+/// file's byte `at` picks changed in a node, the blocks under that node are
+/// refused `Tree` (the open, for the top node) and the others check, and a
+/// change in a node's padding changes nothing; a tree file a byte short is
+/// refused at the open. After a change, a file of two levels has the blocks
+/// [`picked`] names read, each a block whose answer a change can move, so
+/// that an execution hashes the 65 blocks four times rather than six.
 fn file_holds(shape: u64, at: u64, input: &[u8])
 {
-    let blocks: u64 = if shape >> 63 == 1 { 66 } else { 4 };
-    let length = shape
-        .checked_rem(blocks.saturating_mul(BLOCK_LEN as u64))
-        .unwrap_or(0)
-        .saturating_add(1);
+    let block = BLOCK_LEN as u64;
+    let length = if shape >> 56 == TWO_LEVELS
+    {
+        // Past the 64 blocks one node holds the hashes of.
+        shape
+            .checked_rem(block.saturating_mul(2))
+            .unwrap_or(0)
+            .saturating_add(block.saturating_mul(64))
+            .saturating_add(1)
+    }
+    else
+    {
+        shape
+            .checked_rem(block.saturating_mul(ALL_READ))
+            .unwrap_or(0)
+            .saturating_add(1)
+    };
     let len = usize::try_from(length).unwrap_or(0);
     let file: Vec<u8> = if input.is_empty()
     {
@@ -227,9 +249,18 @@ fn file_holds(shape: u64, at: u64, input: &[u8])
         return;
     };
     let tree = stored_tree(&file, &geometry);
-    let sealed = run(&line, &file, &tree);
+    let blocks = geometry.blocks();
+    // Where one node's blocks end and the next node's start.
+    let seams: Vec<u64> = (1..blocks)
+        .filter(|i| stored::path_node(*i, 0) != stored::path_node(i.saturating_sub(1), 0))
+        .collect();
+    let read = |index: u64| picked(index, blocks, &seams);
+    let sealed = run(&line, &file, &tree, &read);
     assert!(
-        sealed.as_ref().is_ok_and(|r| r.iter().all(Result::is_ok)),
+        sealed.as_ref().is_ok_and(|r| {
+            r.len() as u64 == (0..blocks).filter(|i| read(*i)).count() as u64
+                && r.iter().all(|(_, r)| r.is_ok())
+        }),
         "a sealed file refused: {sealed:?}"
     );
     // A byte of the file changed: its block alone refused.
@@ -239,11 +270,16 @@ fn file_holds(shape: u64, at: u64, input: &[u8])
     {
         *b ^= 1;
     }
-    let results = run(&line, &changed, &tree).unwrap_or_default();
-    assert_eq!(results.len() as u64, geometry.blocks());
-    for (index, result) in results.iter().enumerate()
+    let hit = (byte / BLOCK_LEN) as u64;
+    let read = |index: u64| picked(index, blocks, &[hit]);
+    let results = run(&line, &changed, &tree, &read).unwrap_or_default();
+    assert_eq!(
+        results.len() as u64,
+        (0..blocks).filter(|i| read(*i)).count() as u64
+    );
+    for (index, result) in &results
     {
-        let want = if index == byte / BLOCK_LEN
+        let want = if *index == hit
         {
             Err(Fault::Hash)
         }
@@ -275,7 +311,17 @@ fn tree_damage_holds(line: &FileLine, file: &[u8], tree: &[u8], geometry: &Geome
     let place = node_of(geometry, tree_byte);
     assert!(place.is_some(), "byte {tree_byte} past the tree file");
     let (level, node, used) = place.unwrap_or((0, 0, false));
-    match run(line, file, &damaged)
+    let blocks = geometry.blocks();
+    // The first and the last block under the node.
+    let under: Vec<u64> = (0..blocks)
+        .filter(|i| stored::path_node(*i, level) == node)
+        .collect();
+    let edges = [
+        under.first().copied().unwrap_or(0),
+        under.last().copied().unwrap_or(0),
+    ];
+    let read = |index: u64| picked(index, blocks, &edges);
+    match run(line, file, &damaged, &read)
     {
         Err(fault) =>
         {
@@ -287,9 +333,13 @@ fn tree_damage_holds(line: &FileLine, file: &[u8], tree: &[u8], geometry: &Geome
         }
         Ok(results) =>
         {
-            for (index, result) in (0u64..).zip(&results)
+            assert_eq!(
+                results.len() as u64,
+                (0..blocks).filter(|i| read(*i)).count() as u64
+            );
+            for (index, result) in &results
             {
-                let under = used && stored::path_node(index, level) == node;
+                let under = used && stored::path_node(*index, level) == node;
                 let want = if under { Err(Fault::Tree) } else { Ok(()) };
                 assert_eq!(
                     *result, want,
@@ -299,7 +349,19 @@ fn tree_damage_holds(line: &FileLine, file: &[u8], tree: &[u8], geometry: &Geome
         }
     }
     let short = tree.get(..tree.len().saturating_sub(1)).unwrap_or_default();
-    assert_eq!(run(line, file, short), Err(Fault::Tree));
+    assert_eq!(run(line, file, short, &|_| true), Err(Fault::Tree));
+}
+
+/// Whether a check after a change reads block `index` of a file of
+/// `blocks`: every block of a file of [`ALL_READ`] blocks or fewer; of a
+/// longer one the first, the last, and each of `edges` and the blocks beside
+/// it, where a change's answer starts and ends.
+fn picked(index: u64, blocks: u64, edges: &[u64]) -> bool
+{
+    blocks <= ALL_READ
+        || index == 0
+        || index.saturating_add(1) == blocks
+        || edges.iter().any(|edge| index.abs_diff(*edge) <= 1)
 }
 
 /// The tree file of `file` of `geometry`, as the packer writes it; empty
@@ -339,10 +401,18 @@ fn node_of(geometry: &Geometry, byte: usize) -> Option<(u32, u64, bool)>
     None
 }
 
+/// Each block a check read, by its index, with its answer.
+type Answers = Vec<(u64, Result<(), Fault>)>;
+
 /// Open `file` against `line` with `tree` its tree file, then check each
-/// block in order, as the view service reads them: each block's fault, or
-/// the open's.
-fn run(line: &FileLine, file: &[u8], tree: &[u8]) -> Result<Vec<Result<(), Fault>>, Fault>
+/// block `read` takes, in order, as the view service reads them: each such
+/// block's index and fault, or the open's.
+fn run(
+    line: &FileLine,
+    file: &[u8],
+    tree: &[u8],
+    read: &dyn Fn(u64) -> bool,
+) -> Result<Answers, Fault>
 {
     let mut check = FileCheck::new(line)?;
     let mut cache = HeapCache::default();
@@ -363,10 +433,11 @@ fn run(line: &FileLine, file: &[u8], tree: &[u8]) -> Result<Vec<Result<(), Fault
     check.open(&mut walk, tree.len() as u64)?;
     Ok((0u64..)
         .zip(file.chunks(BLOCK_LEN))
+        .filter(|(index, _)| read(*index))
         .map(|(index, block)| {
             // A checked block that is not the bytes read for it answers
             // `Memory`, a fault no caller's check expects.
-            check.block(&mut walk, index, block).and_then(|checked| {
+            let fault = check.block(&mut walk, index, block).and_then(|checked| {
                 if checked.bytes().as_ptr() == block.as_ptr()
                     && checked.bytes().len() == block.len()
                 {
@@ -376,7 +447,8 @@ fn run(line: &FileLine, file: &[u8], tree: &[u8]) -> Result<Vec<Result<(), Fault
                 {
                     Err(Fault::Memory)
                 }
-            })
+            });
+            (index, fault)
         })
         .collect())
 }

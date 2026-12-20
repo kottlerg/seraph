@@ -715,8 +715,10 @@ fix the batch rule admits. When no such commit is found, or the runs cannot
 be read, every cell is owed.
 
 `host-tests` runs on every change. The `kani` jobs prove the crates the change can affect, one job
-per crate or per shard of a crate, and `fuzz` runs when the change can affect a crate it fuzzes, its
-engine, or xtask, which drives it. Both measure the change from the same base as the cells, so a
+per crate or per shard of a crate, and `fuzz` runs the targets whose crates the change can affect,
+and every target when it can affect the engine, the targets' crate or the fuzz driver; `master`'s
+push run runs every target when the change can affect any of them, or xtask, which drives them.
+Both measure the change from the same base as the cells, so a
 proof or a fuzz run that a red or cancelled `master` run left unproven stays owed too. The proofs
 follow the rule above that a run proves the change no other run proves or is proving: `master`'s
 push run of a merge proves the merge's change, so a pull request whose base is `master`'s tip, whose

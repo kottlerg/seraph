@@ -87,9 +87,9 @@ subcommands! {
         /// OpenSSL, or with `--check` fail unless they regenerate identically.
         CryptoVectors(CryptoVectorsArgs),
 
-        /// Build the fuzz targets with coverage instrumentation and run one, or
-        /// with `--all` each, under the in-tree engine for an execution budget
-        /// or a time; replay one input, minimize a corpus, list the targets, or
+        /// Build the fuzz targets with coverage instrumentation and run those
+        /// named, or with `--all` each, side by side under the in-tree engine
+        /// for an execution budget or a time; replay one input, minimize a corpus, list the targets, or
         /// with `--self-test` check that the engine finds its planted defects
         /// reproducibly. Exits non-zero when an input fails, with its report
         /// under target/xtask/fuzz/<target>/crashes/ (see xtask/README.md).
@@ -1248,16 +1248,17 @@ args! {
 args! {
     pub struct FuzzArgs
     {
-        /// The fuzz target to run (`--list` names them).
+        /// The fuzz targets to run (`--list` names them); each runs whatever
+        /// another's outcome.
         #[arg(
             value_name = "TARGET",
             required_unless_present_any = ["all", "list", "self_test"],
             conflicts_with_all = ["all", "list", "self_test"]
         )]
-        pub target: Option<String>,
+        pub target: Vec<String>,
 
-        /// Run every fuzz target in turn, each whatever another's outcome, and
-        /// fail when one found a failing input.
+        /// Run every fuzz target, each whatever another's outcome, and fail
+        /// when one found a failing input.
         #[arg(long, conflicts_with_all = ["list", "self_test", "replay"])]
         pub all: bool,
 
@@ -1283,7 +1284,7 @@ args! {
         pub time: Option<u64>,
 
         /// Fail a target whose run of an execution count takes more than SECS
-        /// seconds of wall-clock time, stopping it there (default: 1200 for a
+        /// seconds of wall-clock time, stopping it there (default: 720 for a
         /// run of the default count, none for one of `--runs`).
         #[arg(
             long,
@@ -1295,6 +1296,12 @@ args! {
         /// The seed of the engine's random choices.
         #[arg(long, default_value = "0")]
         pub seed: u64,
+
+        /// Run up to N targets side by side, each one's output printed whole
+        /// when it ends (default: the host's CPUs). A run's result does not
+        /// depend on N.
+        #[arg(long, value_name = "N", conflicts_with_all = ["list", "self_test", "replay"])]
+        pub jobs: Option<usize>,
 
         /// Run the property once on FILE and exit non-zero when it fails: the
         /// command a crash report prints.

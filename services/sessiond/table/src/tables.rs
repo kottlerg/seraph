@@ -337,7 +337,8 @@ pub struct Restarts
     /// start again, at an end that leaves no restart left or due, or that
     /// comes once the shutdown step has begun ([`Tables::charge_restart`]),
     /// and when the shutdown step drops its due restart or its held start
-    /// ([`Tables::close`]).
+    /// ([`Tables::close`]), or a start of it taken before the step began
+    /// ([`Tables::open_boot`], [`Tables::hold_start`]).
     pub reserved: bool,
     /// The restarts left; 0 for a profile that does not restart.
     pub left: u32,
@@ -543,12 +544,21 @@ impl Tables
     /// its key.
     ///
     /// # Errors
-    /// [`Refused::Closing`] once the shutdown step has begun;
-    /// [`Refused::Full`] when no slot is free to it.
+    /// [`Refused::Closing`] once the shutdown step has begun, the start
+    /// dropped and the profile's slot of the restart reserve given up
+    /// ([`Restarts::reserved`]); [`Refused::Full`] when no slot is free to
+    /// it.
     pub fn open_boot(&mut self, profile: usize, rank: u32) -> Result<u64, Refused>
     {
         if self.closing
         {
+            // The start is dropped, and no session of the profile lives: it
+            // will not start again, so its slot of the restart reserve is
+            // given up.
+            if let Some(restarts) = self.restarts.get_mut(profile)
+            {
+                restarts.reserved = false;
+            }
             return Err(Refused::Closing);
         }
         if self.sessions.free() < self.room_for_boot(profile)
@@ -887,13 +897,19 @@ impl Tables
     /// owner storage it uses, keeps from starting, until [`Self::take_ready`]
     /// finds it ready. A restart it holds was spent when the session ended,
     /// so the wait spends none. Nothing is held once the shutdown step has
-    /// begun.
+    /// begun: the start is dropped, and the profile, which will not start
+    /// again, gives up its slot of the restart reserve
+    /// ([`Restarts::reserved`]).
     pub fn hold_start(&mut self, profile: usize)
     {
         let closing = self.closing;
         if let Some(restarts) = self.restarts.get_mut(profile)
         {
             restarts.waiting = !closing;
+            if closing
+            {
+                restarts.reserved = false;
+            }
         }
     }
 
@@ -1199,6 +1215,28 @@ mod tests
         t.close();
         t.reopen();
         t.open(other, 1, 0).unwrap();
+        // A restart taken before the shutdown step began, and refused or
+        // held once it has, is dropped as well.
+        for held in [false, true]
+        {
+            let (mut t, other, _) = tables(3);
+            t.restarts = vec![Restarts::new(2)];
+            let server = t.open_boot(0, 0).unwrap();
+            end(&mut t, server);
+            assert!(t.charge_restart(0, 10, 5));
+            assert_eq!(t.take_due_restart(15), Some(0));
+            t.close();
+            if held
+            {
+                t.hold_start(0);
+            }
+            else
+            {
+                assert_eq!(t.open_boot(0, 0), Err(Refused::Closing));
+            }
+            t.reopen();
+            t.open(other, 1, 0).unwrap();
+        }
     }
 
     // Defect caught: a profile that requires another opened while that

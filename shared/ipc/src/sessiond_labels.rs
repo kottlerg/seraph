@@ -27,14 +27,14 @@
 //! and the configuration reader's, whose one process holds a SEND on it whose
 //! badge's identity names its session, and asks it for its named rounds
 //! ([`crate::bootstrap::pack_named`]). Its resolve endpoint, which it creates
-//! when it holds the key it draws clients' identities under, serves [`RESOLVE_ENDPOINT`] on a client badge, by [`RESOLVE_TABLE`]: the
-//! resolvers a client session's leader holds of the endpoints of server
-//! profiles that revoke their endpoints at each restart, each badge's identity
-//! naming the session by its bootstrap identity and its one right naming the
-//! profile's `uses` entry by its index; one thread of sessiond's alone
-//! receives on it. Each gate refuses
-//! every request its table has no row for, the other endpoints' labels among
-//! them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
+//! when it holds the key it draws clients' identities under, serves
+//! [`RESOLVE_ENDPOINT`] on a client badge, by [`RESOLVE_TABLE`]: the resolvers
+//! a client session's leader holds of the endpoints of server profiles that
+//! revoke their endpoints at each restart, each badge's identity naming the
+//! session by its bootstrap identity and its one right naming the profile's
+//! `uses` entry by its index; one thread of sessiond's alone receives on it.
+//! Each gate refuses every request its table has no row for, the other
+//! endpoints' labels among them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
 //! the reply codes below answer the refusals the handlers make on a request's
 //! content. The interface labels avoid the stop labels' values.
 //!

@@ -37,8 +37,8 @@
 //! derive from it fails, and the resolve makes another. Every derive from an
 //! original reads it again afterwards and derives anew when a renewal
 //! replaced it meanwhile (`derived`), so no capability survives on an
-//! endpoint a renewal revoked; a renewal runs under the lock that makes the
-//! server's restart due, so its next session opens on the new originals.
+//! endpoint a renewal revoked; a renewal runs before the server's restart is
+//! made due, so its next session opens on the new originals.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

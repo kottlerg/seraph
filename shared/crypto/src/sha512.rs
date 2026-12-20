@@ -154,65 +154,141 @@ fn small_sigma1(x: u64) -> u64
 }
 
 /// One SHA-512 round (FIPS 180-4 §6.4.2 step 3) over the working variables
-/// `[a, b, c, d, e, f, g, h]`, with round constant `k` and schedule word `w`.
-fn round(s: &mut [u64; 8], k: u64, w: u64)
+/// `[a, b, c, d, e, f, g, h]`, with round constant `k` and schedule word `w`. Returns the two
+/// words the round computes, `d + T1` and `T1 + T2`, the next round's `e` and `a`. The other six
+/// only move down one place, which the caller does by naming its variables in roles rotated by one
+/// place per round (`compress`), so that no word moves between rounds.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "a to h are FIPS 180-4's names for the working variables, k and w its K and W"
+)]
+#[inline]
+fn round(s: [u64; 8], k: u64, w: u64) -> (u64, u64)
 {
-    let t1 = s[7]
-        .wrapping_add(big_sigma1(s[4]))
-        .wrapping_add(ch(s[4], s[5], s[6]))
+    let [a, b, c, d, e, f, g, h] = s;
+    let t1 = h
+        .wrapping_add(big_sigma1(e))
+        .wrapping_add(ch(e, f, g))
         .wrapping_add(k)
         .wrapping_add(w);
-    let t2 = big_sigma0(s[0]).wrapping_add(maj(s[0], s[1], s[2]));
-    // Shift every variable down one place (h is dropped) and fill in a and e.
-    // The words are named rather than rotated in place: rotating the slice ran
-    // the hash 36 to 54 times slower in the bootloader's debug-profile build,
-    // and 4 to 7 times slower in its release build.
-    *s = [
-        t1.wrapping_add(t2),
-        s[0],
-        s[1],
-        s[2],
-        s[3].wrapping_add(t1),
-        s[4],
-        s[5],
-        s[6],
-    ];
+    let t2 = big_sigma0(a).wrapping_add(maj(a, b, c));
+    (d.wrapping_add(t1), t1.wrapping_add(t2))
+}
+
+/// One step of the message schedule (FIPS 180-4 §6.4.2 step 1): `W[t]` from `W[t-16]`,
+/// `W[t-15]`, `W[t-7]` and `W[t-2]`.
+#[inline]
+fn schedule(w16: u64, w15: u64, w7: u64, w2: u64) -> u64
+{
+    small_sigma1(w2)
+        .wrapping_add(w7)
+        .wrapping_add(small_sigma0(w15))
+        .wrapping_add(w16)
 }
 
 /// Compress one 128-byte block into the chaining state `h` (FIPS 180-4 §6.4).
 ///
-/// The message schedule is a ring of the last 16 words, `W[t]` in slot `t mod 16`: for
-/// `t >= 16`, `W[t] = σ1(W[t-2]) + W[t-7] + σ0(W[t-15]) + W[t-16]` reads the slots of those
-/// words and overwrites the slot of `W[t-16]`, so no word moves between rounds.
+/// The 80 rounds run as five passes of 16, over the 16-word ring of the message schedule held in
+/// the locals `w0` to `w15`, `W[t]` in `w{t mod 16}`: each pass after the first steps the schedule
+/// once for each word, in order, overwriting `W[t-16]` with `W[t]`. The working variables are
+/// locals too, named in rotated roles (`round`). The rounds are straight-line code over the words:
+/// no branch or index depends on the message or the state.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "a to h are FIPS 180-4's names for the working variables"
+)]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the lint's estimate sums every temporary of the 16 rounds and 16 schedule steps a \
+              pass spells out, with no overlap; compiled, at the opt-level 2 of both profiles, \
+              they are registers, and the frame holds their spills, under 512 bytes on both \
+              architectures"
+)]
 fn compress(h: &mut [u64; 8], block: &[u8; BLOCK_LEN])
 {
-    let mut win = [0u64; 16];
-    for (wt, chunk) in win.iter_mut().zip(block.as_chunks::<8>().0)
+    let mut words = [0u64; 16];
+    for (word, chunk) in words.iter_mut().zip(block.as_chunks::<8>().0)
     {
-        *wt = u64::from_be_bytes(*chunk);
+        *word = u64::from_be_bytes(*chunk);
     }
+    let [
+        mut w0,
+        mut w1,
+        mut w2,
+        mut w3,
+        mut w4,
+        mut w5,
+        mut w6,
+        mut w7,
+        mut w8,
+        mut w9,
+        mut w10,
+        mut w11,
+        mut w12,
+        mut w13,
+        mut w14,
+        mut w15,
+    ] = words;
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h_] = *h;
 
-    let mut s = *h;
-    for (k, wt) in K.iter().zip(win.iter())
+    for (pass, k) in K.as_chunks::<16>().0.iter().enumerate()
     {
-        round(&mut s, *k, *wt);
-    }
-    for (t, k) in K.iter().enumerate().skip(16)
-    {
-        // `& 15` keeps every index inside the 16-word ring.
-        let word = |back: usize| win.get(t.wrapping_sub(back) & 15).copied().unwrap_or(0);
-        let next = small_sigma1(word(2))
-            .wrapping_add(word(7))
-            .wrapping_add(small_sigma0(word(15)))
-            .wrapping_add(word(16));
-        if let Some(slot) = win.get_mut(t & 15)
+        let [
+            k0,
+            k1,
+            k2,
+            k3,
+            k4,
+            k5,
+            k6,
+            k7,
+            k8,
+            k9,
+            k10,
+            k11,
+            k12,
+            k13,
+            k14,
+            k15,
+        ] = *k;
+        if pass > 0
         {
-            *slot = next;
+            w0 = schedule(w0, w1, w9, w14);
+            w1 = schedule(w1, w2, w10, w15);
+            w2 = schedule(w2, w3, w11, w0);
+            w3 = schedule(w3, w4, w12, w1);
+            w4 = schedule(w4, w5, w13, w2);
+            w5 = schedule(w5, w6, w14, w3);
+            w6 = schedule(w6, w7, w15, w4);
+            w7 = schedule(w7, w8, w0, w5);
+            w8 = schedule(w8, w9, w1, w6);
+            w9 = schedule(w9, w10, w2, w7);
+            w10 = schedule(w10, w11, w3, w8);
+            w11 = schedule(w11, w12, w4, w9);
+            w12 = schedule(w12, w13, w5, w10);
+            w13 = schedule(w13, w14, w6, w11);
+            w14 = schedule(w14, w15, w7, w12);
+            w15 = schedule(w15, w0, w8, w13);
         }
-        round(&mut s, *k, next);
+        (d, h_) = round([a, b, c, d, e, f, g, h_], k0, w0);
+        (c, g) = round([h_, a, b, c, d, e, f, g], k1, w1);
+        (b, f) = round([g, h_, a, b, c, d, e, f], k2, w2);
+        (a, e) = round([f, g, h_, a, b, c, d, e], k3, w3);
+        (h_, d) = round([e, f, g, h_, a, b, c, d], k4, w4);
+        (g, c) = round([d, e, f, g, h_, a, b, c], k5, w5);
+        (f, b) = round([c, d, e, f, g, h_, a, b], k6, w6);
+        (e, a) = round([b, c, d, e, f, g, h_, a], k7, w7);
+        (d, h_) = round([a, b, c, d, e, f, g, h_], k8, w8);
+        (c, g) = round([h_, a, b, c, d, e, f, g], k9, w9);
+        (b, f) = round([g, h_, a, b, c, d, e, f], k10, w10);
+        (a, e) = round([f, g, h_, a, b, c, d, e], k11, w11);
+        (h_, d) = round([e, f, g, h_, a, b, c, d], k12, w12);
+        (g, c) = round([d, e, f, g, h_, a, b, c], k13, w13);
+        (f, b) = round([c, d, e, f, g, h_, a, b], k14, w14);
+        (e, a) = round([b, c, d, e, f, g, h_, a], k15, w15);
     }
 
-    for (hi, si) in h.iter_mut().zip(s)
+    for (hi, si) in h.iter_mut().zip([a, b, c, d, e, f, g, h_])
     {
         *hi = hi.wrapping_add(si);
     }

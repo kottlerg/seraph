@@ -509,7 +509,7 @@ fn resolve_into(
     }
     else
     {
-        Ok(resolve::Asker::Leader)
+        Ok(resolve::Asker::leader(viewd))
     };
     let answer = asker.and_then(|asker| {
         if matches!(op, ViewOp::ResolveApp | ViewOp::ResolveAppInJob)

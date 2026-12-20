@@ -218,9 +218,10 @@ A refused `SPACES`' roots are deleted, and the table is as it was before it.
 ## Label 2: `RESOLVE_COMMAND`
 
 Resolve a name of `/commands` to its app and entry, for a launcher to create it with
-`CREATE_FROM_APP` ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md)
-§ Label 39). On the leader's resolver it resolves in the session view; on a job badge, in the view
-the badge names (§ Resolving on a job badge).
+`CREATE_FROM_APP` ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
+Label 39). On the leader's resolver it resolves in the session view, a server session's as its view
+holds `/commands` once `ADOPT_LEADER` composed it ([view.md](view.md) § The tree); on a job badge,
+in the view the badge names (§ Resolving on a job badge).
 
 | Word | Content |
 |---|---|
@@ -287,7 +288,8 @@ entries it resolves, besides the apps its `/apps` lists.
 Resolve an entry of an app of the view, named by the app's identifier and the entry's name or the
 path of the executable it runs, for its creator to create it with `CREATE_FROM_APP`. sessiond
 resolves the leader's entry with it before it creates the leader. On the leader's resolver it
-resolves in the session view; on a job badge, in the view the badge names, as `RESOLVE_COMMAND`
+resolves in the session view, a server session's within the apps its `/apps` lists once
+`ADOPT_LEADER` composed it; on a job badge, in the view the badge names, as `RESOLVE_COMMAND`
 does (§ Resolving on a job badge).
 
 | Word | Content |

@@ -209,7 +209,10 @@ fn forged(session: &mut Session, query: u64)
         flagged.is_empty(),
         "{PHASE}: step 2: a block on the job's own cap made flagged slots {flagged:?}"
     );
-    let begin = format!("CRASH-BEGIN id={FORGED_ID:016x} ");
+    // Any of the block's lines: the job's slot keeps only its last
+    // per-slot bound of entries, which at the byte bound's floor is shorter
+    // than a block, so its head may be gone.
+    let id = format!(" id={FORGED_ID:016x}");
     let holders: BTreeSet<u64> = logd_history_with(query, None, |entry| {
         (
             entry.serial,
@@ -217,7 +220,7 @@ fn forged(session: &mut Session, query: u64)
         )
     })
     .into_iter()
-    .filter(|(_, line)| line.starts_with(&begin))
+    .filter(|(_, line)| line.starts_with("CRASH") && line.contains(&id))
     .map(|(serial, _)| serial)
     .collect();
     assert!(
@@ -314,7 +317,7 @@ fn interrupted(caps: &Caps, query: u64)
         &launch.app,
         &launch.target(),
         (0, None, None),
-        &["crashme", "oom-hold", HOLD_PAGES],
+        &["oom-hold", HOLD_PAGES],
     );
     let launcher = created(&reply, "the held app");
     let job = narrowed_cap(
@@ -343,9 +346,10 @@ fn interrupted(caps: &Caps, query: u64)
     let answer = procmgr(job, &msg, "INTERRUPT with the destroy default");
     assert!(
         answer.label == procmgr_errors::SUCCESS && answer.word(0) == INTERRUPT_DEFAULT_APPLIED,
-        "{PHASE}: step 4: INTERRUPT replied {:#x} with outcome {}",
+        "{PHASE}: step 4: INTERRUPT replied {:#x} with outcome {}; the app's exit reason {:?}",
         answer.label,
-        answer.word(0)
+        answer.word(0),
+        super::app_create::exit_reason(launcher)
     );
     observer.expect_event(
         ObserverEvent {

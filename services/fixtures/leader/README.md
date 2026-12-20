@@ -40,6 +40,7 @@ leader/
     ├── job.rs             # The job badges jobs launch on, and the node they are charged to
     ├── bundle.rs          # `bundle`, block reads through an app leader's bundle
     ├── endpoint.rs        # The `echo` endpoint it serves and the endpoint commands
+    ├── named.rs           # `peek`, a file's first bytes under a named namespace root
     └── files.rs           # `write`, `read`, `rm` and `ls`, through `std::fs` on its view
 ```
 
@@ -67,6 +68,7 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | `rm <path>` | Removes the file at `<path>` and prints `removed <path>` |
 | `ls <dir>` | Prints `ls <dir>: <names>`, the names the directory lists, in name order, separated by single spaces |
 | `bundle <path> <block>` | Opens the file at `<path>` in its bundle (`ProcessInfo.bundle_cap`, an app leader's app tree) and reads the start of its block 0 and of block `<block>` (`FS_OPEN`, `FS_READ`); prints `bundle <path>: block 0 <outcome>, block <block> <outcome>`, each outcome `read` or `refused <code>`, or `bundle <path>: ` and what failed before the reads |
+| `peek <name> <path>` | Opens the file at `<path>` under the namespace root its granted table holds under `<name>` and reads its first 16 bytes (`FS_OPEN`, `FS_READ`); prints `peek <name> <path>: ` and the bytes in lower-case hex, `missing` when the table holds nothing under the name, or what failed |
 | `exit` | Ends the leader with status `0` |
 | a word containing `/` | Starts the app executable at that path (`/apps/<identifier>/bin/<exec>`, such as `/apps/test.seraph.crashme/bin/crashme`) as a job, with the rest of the line as its arguments, launched as the shell launches a command: the leader mints a job badge on its resolver (`viewd.resolver`) with the ceiling `/`, charged to a sub-node of its own memory node made on first use, for each job, and spawns on it. Its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed mint or start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
@@ -103,6 +105,14 @@ sessions through sessiond's operator interface and drives their leader. It asser
   resolver in its granted table and `creator=gone`; and `bundle` reads block 0 of its app's file
   whose block 1 the app's store changes and is refused block 1: its bundle is the app tree the view
   service serves, which checks each block against the seal;
+- this fixture run as a job under the reader app's entry
+  (`/apps/test.seraph.reader/bin/reader`), which asks `crashd.read` and `logd.read`, `peek`s the
+  ELF magic of a core under `crashd.read` in an
+  `administrator` session, whose profile sets `administration = machine` and whose grants name it;
+  in an `administrator-ungranted` session, whose grants name `logd.read` alone, and in an
+  `unadministered` session, whose profile sets no `administration`, it holds `logd.read` and no
+  `crashd.read` and finds `/data/machine/crash` absent
+  (`services/svctest/src/phases/session_crash.rs`);
 - a job of a `no-opt-out` session (`/apps/test.seraph.crashme/bin/crashme declare`) is refused
   both declarations, and one of an operator session is not;
 - a write to the page `text` names succeeds for the leader of a `private` session and for this

@@ -1005,6 +1005,10 @@ impl Session
 ///   changes, and its view service's resolver answers
 ///   `RESOLVE_APP` for the leader app and not found for an app or an entry
 ///   no set names ([`app_leader`]).
+/// - A job of a session whose profile sets `administration = machine` and
+///   whose image grants name `crashd.read` reads a core through it; one of a
+///   session whose grants do not name it, or whose profile does not set it,
+///   holds none ([`super::session_crash::crash_read`]).
 /// - Server-session endpoints serve their clients each under a badge of its
 ///   own, and none to a session whose profile does not use them, and are
 ///   revoked at a client's end and at the server's last
@@ -1038,6 +1042,7 @@ fn sessiond_phase(caps: &Caps)
     vfsd_roots(operator, phase);
     composition(caps, operator, phase);
     app_leader(operator, phase);
+    super::session_crash::crash_read(operator, phase);
     jobs_max(operator, phase);
     super::session_endpoints::server_endpoints(operator, send, phase);
     super::session_servers::server_view(operator, phase);

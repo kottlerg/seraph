@@ -85,7 +85,8 @@ leader's end. The level falls to `NORMAL`, memhog's next instance is idle, and o
 stop of each. In a boot that stages crashd with a stall, a child of svctest writes the pages of a
 demand region while the pool is full. svctest sets stopsrc's gate, which oomd stops after every job
 and session and fails to stop while it is set, so oomd stops nothing past it; svctest starts the
-write once sessiond lists no candidate and withdraws the gate once crashd holds the write, so the
+write once sessiond lists no candidate and memhog has taken back what the stops freed, and
+withdraws the gate once crashd holds the write, so the
 hold covers only memhog's stop, and crashd resumes the write once the stop frees memory. With
 `OOMD_STOP=no`, the phase checks that nothing stops memhog
 ([services/svctest/README.md](../svctest/README.md)).

@@ -241,7 +241,8 @@ declarations). The session's view holds those sessiond hands it before `INIT` (`
 [ipc-interface.md](ipc-interface.md) § Label 12), each under its name: the floor's capabilities
 sessiond holds (`timed`, `process_abi::FLOOR_NAMES`), the test seeds its profile's `seeds` names
 ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)), then the
-session's read capability `logd.read`.
+session's read capability `logd.read`, and, for a profile whose `administration` is `machine`, the
+crash-read capability `crashd.read`.
 The table is complete once `INIT` is answered, and no launch sees it before that.
 
 A launch grants the child a copy of each named capability its entry asks for that the launch's rules

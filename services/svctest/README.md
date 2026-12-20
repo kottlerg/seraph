@@ -290,6 +290,8 @@ services/svctest/
         │                      #   interface: profile bindings, restarts, the opt-out, private
         │                      #   images, gate and registration refusals, a session's leader,
         │                      #   listed jobs, stopped whole
+        ├── session_crash.rs   # The crash-read capability: an administrator session's job
+        │                      #   reads a core, one without the grant or the key holds none
         ├── session_servers.rs # An app-led server's endpoint kept over its restart: a client's
         │                      #   identity, the owner-storage server's held restart
         ├── session_restart.rs # sessiond killed through an attach and restarted: the boot
@@ -922,13 +924,17 @@ in turn during the fill, and crashd logs the write memmgr declines held, then re
 starting stopsrc's job and before the fill, the phase sets stopsrc's gate, which oomd stops after
 every job and session and before every service and fails to stop while it is set, so oomd stops
 nothing past it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no
-candidate, the phase sends the child its `go`, then waits, allocating nothing, for crashd's `held`
-line for the child's badge, and withdraws the gate: oomd's next act stops memhog, and crashd resumes
-the write. The pages oomd's last stop freed lie above the reserve until memhog's next top-up takes
-them back, and the child's writes spend them, so one write is always declined, however late it
-comes. The phase first checks that crashd's stall outlasts what oomd takes from the gate's
-withdrawal to memhog's stop: a cooldown. With crashd staged but `stopsrc` not, the phase skips the
-held write and logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
+candidate and memmgr can promise a process outside the reserve nothing more, with the level
+`CRITICAL` (`mem_fill::available`), the phase sends the child its `go`, then waits, allocating
+nothing, for crashd's `held` line for the child's badge, failing at once if the child exits first,
+and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write. The pages a stop
+frees lie above the reserve until memhog's next top-up takes them back, and a session's stop frees
+more than the child writes, so the `go` waits for that top-up; the child's writes then spend only
+what another process frees before the next one, and one write is always declined. The phase first
+checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: the
+longer of its grace and its cooldown, the grace when the level fell below `CRITICAL` after the last
+stop. With crashd staged but `stopsrc` not, the phase skips the held write and logs
+`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
 it checks that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and
 2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
 one is open, and no stop, and then stops memhog itself through `caps[29]`, by the key svcmgr listed
@@ -1043,7 +1049,13 @@ they grant, is found. A session of `revoke-client` resolves a SEND on `revoke-se
 again is answered under a new identity (`src/phases/session_servers.rs`). sessiond logs the refusal
 of `unadmitted`, a client no profile admits, at load, and, of `other-hidden`, whose leader names an
 entry its app does not hold, that it is not started; `app-server`'s view service logs that it took
-`app-server.grants`.
+`app-server.grants`. In a session of `administrator`, whose profile sets `administration = machine`
+and whose image grants name `crashd.read`, a job of the reader app (`test.seraph.reader`, the leader
+fixture under an entry that asks `crashd.read` and `logd.read`) reads the ELF magic of a core
+crashme left in `/data/machine/crash` through its `crashd.read`; in a session of
+`administrator-ungranted`, whose grants name `logd.read` alone, and of `unadministered`, whose
+profile sets no `administration` and whose grants name both, the job holds `logd.read` and no
+`crashd.read`, and finds `/data/machine/crash` absent (`src/phases/session_crash.rs`).
 
 The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the restart of
 `owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held

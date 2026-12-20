@@ -28,7 +28,8 @@ use std::sync::OnceLock;
 use objsig::{INDEX_NAME, Index};
 use sessiond_config::launch::{self, Budget};
 use sessiond_config::profile::{
-    self, EndpointRestart, Leader, OnExit, Persist, Preset, Profile, Restart, Start, Trust,
+    self, Administration, EndpointRestart, Leader, OnExit, Persist, Preset, Profile, Restart,
+    Start, Trust,
 };
 use sessiond_config::{grants, policy, set};
 
@@ -117,6 +118,10 @@ pub struct Record
     /// The endpoints its sessions are clients of, in its `uses` order;
     /// filled after the records, as `requires` is.
     pub uses: Vec<Use>,
+    /// What of the machine its sessions administer: its `administration`.
+    /// A session of `machine` is handed the crash-read capability
+    /// (`Sessiond::open_view`).
+    pub administration: Administration,
 }
 
 /// An endpoint a profile uses.
@@ -677,6 +682,7 @@ pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>
         seeds: profile.seeds,
         on_exit: profile.on_exit,
         trust: profile.trust,
+        administration: profile.administration,
     }
 }
 

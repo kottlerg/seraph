@@ -11,7 +11,11 @@ writes a core is in [operation.md](operation.md) § Core Dump.
 Cores are files in `/data/machine/crash` on the root filesystem. crashd's recipe grants it that
 directory as its namespace root with `LOOKUP`, `READDIR`, `STAT`, `WRITE` and `MUTATE_DIR`, and not
 `READ`: a core holds the process's memory, secrets included, so reading one takes a cap to
-`/data/machine/crash` that crashd does not hand out. The build creates the directory on every image
+`/data/machine/crash` that crashd does not hand out. sessiond has vfsd mint one, read-only, for a
+session whose profile's `administration` is `machine`, the crash-read capability `crashd.read`,
+which the session's launches grant only an entry its grants name
+([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles).
+The build creates the directory on every image
 ([rootfs/README.md](../../../rootfs/README.md)).
 
 A core is named `<seq>-<label>.core`:

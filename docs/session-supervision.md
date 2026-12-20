@@ -158,6 +158,16 @@ the authority for them, on `shared/svc-grammar`'s line grammar; each field's mea
   sessions of the owners of up to eight profiles it names (`sessions`), which sessiond resolves to
   their owners when it opens the session's log endpoint
   ([logd IPC interface](../services/logd/docs/ipc-interface.md) § Session readers).
+- **Administration.** A profile's `administration` names what of the machine its sessions
+  administer, an interim gate until administrator accounts are designed
+  ([#152](https://github.com/kottlerg/seraph/issues/152)): nothing by default (`none`), or the
+  machine (`machine`), whose sessions' views hold the crash-read capability `crashd.read`, a
+  read-only root (`LOOKUP|READDIR|STAT|READ`) on the whole of `/data/machine/crash`, every owner's
+  cores, which sessiond has vfsd mint on the session's vfsd endpoint. A launch grants it an entry
+  only under a grant that names it, as every named capability ([viewd
+  launch](../services/viewd/docs/launch.md) § Named capabilities), so an app of such a session reads
+  cores only when the session's grants name it ([sessiond Configuration
+  Formats](../services/sessiond/docs/configuration.md#image-profiles) § Image profiles).
 - **Trust.** A profile's `trust` rule names the trust scopes its launches accept
   ([Signing](signing.md) § Showing scope): all three in an interactive profile by default, system
   and machine in a server profile. The rule names the system scope always: the boot store verifies

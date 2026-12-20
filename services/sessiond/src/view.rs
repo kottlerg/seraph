@@ -16,8 +16,9 @@
 //! session-scratch node (`crate::scratch`); hands it a copy of each of the
 //! floor's capabilities sessiond holds, `timed`'s endpoint, which every
 //! install it makes carries, and of each test seed the profile's `seeds`
-//! names, which a launch grants an entry its image grant grants it to
-//! (`NAMED_CAPS`); hands it a copy of the root of each space granted to the
+//! names, which a launch grants an entry its image grant grants it to,
+//! and, for a profile whose `administration` names the machine, of the
+//! crash-read capability (`NAMED_CAPS`); hands it a copy of the root of each space granted to the
 //! profile, named by the space's name (`SPACES`, `crate::spaces`), which the
 //! view places at `/spaces/<name>`; and initialises the view
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
@@ -308,7 +309,7 @@ pub fn end(view: &ViewCaps)
 /// of its handle that stating the log source moves
 /// ([`calls::CONFIGURE_TREE_SLOTS`]), the root copy its start moves, the
 /// two charge handles, the SEND it is initialised on, the session's read
-/// capability, a `NAMED_CAPS` or `SPACES` request's copies, up to a
+/// capability, the crash-read capability, a `NAMED_CAPS` or `SPACES` request's copies, up to a
 /// message's caps, and the owner root's and the statement handle's copies
 /// `INIT` moves.
 pub const START_SLOTS: u64 = calls::CREATE_FILE_SLOTS
@@ -316,7 +317,7 @@ pub const START_SLOTS: u64 = calls::CREATE_FILE_SLOTS
     + calls::OBSERVE_SLOTS
     + 6
     + calls::CONFIGURE_TREE_SLOTS
-    + 5
+    + 6
     + syscall_abi::MSG_CAP_SLOTS_MAX as u64
     + 2;
 
@@ -334,7 +335,8 @@ impl Sessiond
     /// from the parent `log`, and the session's read capability, a SEND of
     /// logd's reader kind on that endpoint derived from `log`, named
     /// `logd.read` among the named capabilities, which the session's end
-    /// revokes with the parent; create it on `creator`, the session's tree creator or the
+    /// revokes with the parent, and a copy of the crash-read capability
+    /// `crash` (0 for none), named `crashd.read`; create it on `creator`, the session's tree creator or the
     /// session creator; observe its end. What sessiond holds of it, or the
     /// code `CREATE_FAILED` carries (0 for a step of sessiond's own, or a
     /// wait that ran out), nothing left made.
@@ -343,7 +345,7 @@ impl Sessiond
         key: u64,
         record: &Record,
         (services, jobs): (u64, u64),
-        roots: ((u64, u64, u64), NamedCaps<'_>),
+        roots: ((u64, u64, u64, u64), NamedCaps<'_>),
         (creator, machine): (u64, Option<&Opened<'_>>),
     ) -> Result<ViewCaps, u64>
     {
@@ -371,7 +373,7 @@ impl Sessiond
         key: u64,
         record: &Record,
         (node, jobs): (u64, u64),
-        ((vfsd_root, owner_root, log), spaces): ((u64, u64, u64), NamedCaps<'_>),
+        ((vfsd_root, owner_root, log, crash), spaces): ((u64, u64, u64, u64), NamedCaps<'_>),
         (creator, machine): (u64, Option<&Opened<'_>>),
         view: &mut ViewCaps,
     ) -> Result<(), u64>
@@ -436,6 +438,10 @@ impl Sessiond
                     .chain(self.named.test_seeds(record.seeds))
                     .collect();
                 seeds.push((READ_NAME, reader));
+                if crash != 0
+                {
+                    seeds.push((CRASH_READ_NAME, crash));
+                }
                 init(
                     view.request,
                     record,
@@ -714,14 +720,21 @@ type Named = (fn(&[&[u8]], &[u64]) -> Option<IpcMessage>, &'static str);
 
 /// `NAMED_CAPS`: the floor's entries sessiond holds, each under its
 /// `process_abi::FLOOR_NAMES` name, the test seeds, each under its
-/// `sessiond_labels::TEST_SEEDS` name, and the session's read capability,
-/// under [`READ_NAME`].
+/// `sessiond_labels::TEST_SEEDS` name, the session's read capability,
+/// under [`READ_NAME`], and the crash-read capability, under
+/// [`CRASH_READ_NAME`], when the session holds one.
 const NAMED_CAPS: Named = (vl::named_caps_message, "NAMED_CAPS");
 
 /// The name the session's read capability is handed under among the named
 /// capabilities, which a profile's image grants grant its apps by
 /// (services/logd/docs/ipc-interface.md § Session readers).
 const READ_NAME: &str = "logd.read";
+
+/// The name the crash-read capability, a read-only root on the crash
+/// service's directory, is handed under among the named capabilities, which
+/// a profile's image grants grant its apps by
+/// (docs/session-supervision.md § Profiles).
+const CRASH_READ_NAME: &str = "crashd.read";
 
 /// `SPACES`: the roots of the session's spaces, each under its space's name.
 const SPACES: Named = (vl::spaces_message, "SPACES");

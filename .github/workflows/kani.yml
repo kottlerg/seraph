@@ -4,14 +4,13 @@
 # .github/workflows/kani.yml
 
 # The bounded proofs (docs/testing.md § Bounded verification), as the jobs
-# build-test.yml and burnin.yml call: a plan of the jobs the run owes, one
-# job for each crate it verifies, or for each shard of a crate xtask splits,
-# that no stored pass covers, and kani-result, which judges them. This file
-# is an input of every pass's key, since its prove job decides what is
-# stored as a pass, so a change to it proves every crate again. The
-# caller's concurrency group applies, so a pull request's newer push cancels
-# these jobs with the rest of its older run (docs/conventions.md § CI
-# Gating).
+# kani-fuzz.yml calls: a plan of the jobs the run owes, one job for each
+# crate it verifies, or for each shard of a crate xtask splits, that no
+# stored pass covers, and kani-result, which judges them. This file is an
+# input of every pass's key, since its prove job decides what is stored as a
+# pass, so a change to it proves every crate again. The caller's concurrency
+# group applies, so a newer push to master cancels these jobs with the rest
+# of the older push's run (docs/conventions.md § CI Gating).
 
 name: kani
 
@@ -105,7 +104,13 @@ jobs:
     # 600 s limit, so 40 minutes is a backstop (docs/testing.md § Bounded
     # verification). Run only when the plan owes a job, since a job of an
     # empty matrix fails. Reading the stored parts, artifacts of other runs,
-    # needs `actions: read`.
+    # needs `actions: read`. At most four run side by side: a build-test run
+    # takes about 15 of the account's 20 concurrent hosted jobs, so four is
+    # the largest bound that never starves a gating run, and nothing waits
+    # on a full proof run. A run that proves every job, 71 of them at about
+    # 6.9 minutes each (run 50601983086), takes about 2 hours 5 minutes at
+    # this bound; a push run proves only the jobs whose keys its change
+    # moved.
     needs: plan
     if: needs.plan.outputs.owed == 'true'
     name: prove (${{ matrix.package }} ${{ matrix.shard }})
@@ -116,6 +121,7 @@ jobs:
       actions: read
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v6
@@ -226,8 +232,7 @@ jobs:
     # judge a matrix job, which runs only when owed: it fails when the plan
     # failed, or a prove job failed, ran past its harness limit or its
     # timeout, or was cancelled, or the prove jobs were skipped although the
-    # plan owed them. build-test.yml skips its call when the run owes no
-    # proof, so the required check is its summary job, not this one
+    # plan owed them. It is no required check: kani-fuzz.yml gates nothing
     # (docs/conventions.md § Branch protection).
     name: kani-result
     needs: [plan, prove]

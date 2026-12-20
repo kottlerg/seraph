@@ -293,7 +293,7 @@ services/svctest/
         │                      #   scope refused the machine app, the identity's scope
         ├── machine_config.rs  # The provisioning statement read through sessiond's configuration
         │                      #   reader (`READ_STATEMENT`): a read refused as image policy
-        │                      #   admitting none, the crashing reader, a wrong-role index, the
+        │                      #   admitting none, the crashing reader, two wrong-role indexes, the
         │                      #   machine profiles taken and refused, a session of the owned
         │                      #   profile in its registry owner's directory, its machine
         │                      #   grants taken and a line beyond the ceiling logged, its
@@ -1355,9 +1355,14 @@ checks the `sequence` and the pin the reply carries, reads the machine set back 
 and checks the refusals of a name the index does not hold (`NOT_IN_INDEX`), of a name that is not a
 relative path (`INVALID_ARGUMENT`), of the statement under another pin alone (`NOT_ADMITTED`), of
 the unsigned statement under `/system/tests/statements/` (`SIGNATURE_REFUSED`), and of a third
-handle (`LIMIT`). The statement's machine app, sealed by the machine root alone, is refused
-`SIGNATURE_REFUSED` on svctest's own procmgr cap. A closed handle is refused `INVALID_BADGE`. An
-image without the test statement, whose identity holds no machine test root, skips the phase.
+handle (`LIMIT`). Under `local` (`INDEX_ADMIT_LOCAL`) with no pin it opens the statement the machine
+local test root signs, which the image's trust request enrols marked `MACHINE_LOCAL`, and checks
+that the verifier procmgr names is the pin its one file states, not the build root's, and that the
+file reads back under it; the same statement signed by the build's key is refused under `local`
+alone (`NOT_ADMITTED`) and opens under `local` and the build root's pin. The statement's machine
+app, sealed by the machine root alone, is refused `SIGNATURE_REFUSED` on svctest's own procmgr cap.
+A closed handle is refused `INVALID_BADGE`. An image without the test statement, whose identity
+holds no machine test root, skips the phase.
 The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
 layout](../../docs/testing.md#sysroot-layout).
 

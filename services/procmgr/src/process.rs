@@ -880,10 +880,11 @@ pub struct UniversalCaps
     /// `cap_derive_badge` source for minting a per-child badged SEND
     /// (badge = child's process badge) attenuated to QUERY-only rights.
     /// The minted cap is installed in `ProcessInfo.service_registry_cap`
-    /// and is how every child resolves service names via
+    /// and is how a child resolves service names via
     /// `svcmgr_labels::QUERY_ENDPOINT`. Zero when svcmgr is not yet
-    /// reachable; children born in that case receive zero in
-    /// `pi.service_registry_cap` and `registry_client::lookup` no-ops.
+    /// reachable, and for a child in a session tree, which holds no
+    /// registry; such a child receives zero in `pi.service_registry_cap`
+    /// and `registry_client::lookup` no-ops.
     pub registry_send_source: u64,
     /// Baseline `SchedControl` cap in procmgr's `CSpace` (procmgr's own
     /// `ProcessInfo.sched_control_cap`, band

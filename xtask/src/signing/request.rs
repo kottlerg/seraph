@@ -14,6 +14,9 @@
 //! `objsig::enrol::REQUEST_NAME`. [`stage`] puts one in the
 //! sysroot's ESP, where the next pack's image carries it, and [`clear`] removes
 //! it; [`is_request`] is what the ESP check accepts there.
+//! [`machine_local_test`] is the request svctest's image carries, which
+//! enrols the machine local test root marked `MACHINE_LOCAL`, and
+//! [`is_machine_local_test`] knows it by its content.
 
 use std::fs;
 use std::path::PathBuf;
@@ -129,6 +132,56 @@ pub fn build(contents: &Contents, signer: Option<&Signer>) -> Result<Vec<u8>>
             .context("signing the request in the enrolment role"),
         None => Ok(body),
     }
+}
+
+/// The request svctest's image carries (`cargo xtask mkdisk --svctest`):
+/// signed by `signer` in the enrolment role, it adds the one anchor of
+/// `Signer::machine_local_store`, the machine local test root marked
+/// `MACHINE_LOCAL`, and revokes, locks and carries nothing. Every launch
+/// boots on fresh firmware variables, so each svctest boot applies it and
+/// verifies the boot under the store it makes (docs/signing.md § Trust
+/// Store). `None` when the identity holds no machine test root.
+///
+/// # Errors
+/// Those of [`build`] and of `Signer::machine_local_store`.
+pub fn machine_local_test(signer: &Signer) -> Result<Option<Vec<u8>>>
+{
+    let Some(store) = signer.machine_local_store()?
+    else
+    {
+        return Ok(None);
+    };
+    let contents = Contents {
+        add: vec![store],
+        ..Contents::default()
+    };
+    build(&contents, Some(signer)).map(Some)
+}
+
+/// Whether `bytes` is a request [`machine_local_test`] made, by any identity:
+/// one anchor added, marked `MACHINE_LOCAL` and labelled
+/// `MACHINE_LOCAL_LABEL`, and no key id revoked, no lock and no key.
+#[must_use]
+pub fn is_machine_local_test(bytes: &[u8]) -> bool
+{
+    let body = match objsig::split(bytes)
+    {
+        Ok(object) => object.body(),
+        Err(ParseError::Magic | ParseError::TooShort) => bytes,
+        Err(_) => return false,
+    };
+    let Ok(request) = TrustRequest::parse(body)
+    else
+    {
+        return false;
+    };
+    let mut additions = request.additions();
+    let only = additions.next().filter(|_| additions.next().is_none());
+    only.is_some_and(|anchor| {
+        anchor.machine_local && anchor.label == super::identity::MACHINE_LOCAL_LABEL
+    }) && request.revocations().is_empty()
+        && request.lock().is_none()
+        && request.keys().is_empty()
 }
 
 /// Whether `bytes` is a trust request: a request body, with or without a
@@ -275,6 +328,71 @@ mod tests
         );
         assert!(!is_request(b"not a request"));
         assert!(!is_request(&store));
+    }
+
+    // Defect caught: svctest's image enrolling a root the bootloader refuses
+    // (a second role outside the machine-local roles, `CERTIFY`, so the root
+    // signs no statement, or `LOCAL` beside `MACHINE_LOCAL`), or a request
+    // the pack takes for svctest's and clears when it is a developer's.
+    #[test]
+    fn the_machine_local_test_request_enrols_the_local_test_root_alone()
+    {
+        let dir = scratch("request-machine-local");
+        let signer = signer(&dir, crate::arch::Arch::X86_64);
+        let bytes = machine_local_test(&signer).unwrap().unwrap();
+        assert!(is_request(&bytes) && is_machine_local_test(&bytes));
+        let trusted = TrustStore::parse(signer.store()).unwrap();
+        let expect = objsig::Expectation {
+            roles: RoleSet::of(&[Role::Enrolment]),
+            name: objsig::enrol::REQUEST_NAME,
+            arch: objsig::Arch::X86_64,
+        };
+        objsig::verify(&bytes, &trusted, &expect).unwrap();
+        let body = objsig::split(&bytes).unwrap().body().to_vec();
+        let request = TrustRequest::parse(&body).unwrap();
+        let anchors: Vec<_> = request.additions().collect();
+        let [anchor] = anchors.as_slice()
+        else
+        {
+            panic!("the request adds {} anchors", anchors.len());
+        };
+        assert_eq!(Some(anchor.key), signer.machine_local_key());
+        assert!(anchor.machine_local && !anchor.local);
+        assert_eq!(
+            anchor.usage,
+            objsig::Usage {
+                roles: RoleSet::MACHINE_LOCAL,
+                certify: false,
+            }
+        );
+        // The root signs a statement's file as a root, which verifies under
+        // the store the request makes.
+        let statement = signer
+            .sign_with_machine_local(b"statement", "/data/machine/config/index")
+            .unwrap()
+            .unwrap();
+        let store = signer.machine_local_store().unwrap().unwrap();
+        let expect = objsig::Expectation {
+            roles: RoleSet::of(&[Role::MachineConfiguration]),
+            name: b"/data/machine/config/index",
+            arch: objsig::Arch::X86_64,
+        };
+        objsig::verify(&statement, &TrustStore::parse(&store).unwrap(), &expect).unwrap();
+
+        // Another request is not svctest's: the build's store added, or the
+        // same anchor beside a revocation.
+        let other = Contents {
+            add: vec![signer.store().to_vec()],
+            ..Contents::default()
+        };
+        assert!(!is_machine_local_test(&build(&other, None).unwrap()));
+        let revoking = Contents {
+            add: vec![store],
+            revoke: vec![[1u8; objsig::KEY_ID_LEN]],
+            ..Contents::default()
+        };
+        assert!(!is_machine_local_test(&build(&revoking, None).unwrap()));
+        assert!(!is_machine_local_test(b"not a request"));
     }
 
     // Defect caught: a key id read from the bootloader's log taken with a

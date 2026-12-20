@@ -190,7 +190,7 @@ pub const QUERY_ENDPOINT: u64 = 4;
 /// [`PUBLISH_BADGE`] from its bootstrap bundle, reserved for driver
 /// registrations.
 ///
-/// The SEND distributed to every process via
+/// The SEND distributed to every process outside a session's tree via
 /// `ProcessInfo.service_registry_cap` carries the child's per-process badge,
 /// a client badge with no rights, so it is accepted for `QUERY_ENDPOINT`
 /// only; svcmgr rejects publish attempts whose badge lacks the right with

@@ -287,7 +287,7 @@ sets). The directory holds:
 | `signer.cert` | The certificates of the signing key's chain in chain order, back to back: one or two, each of version 2 (5,409 bytes) or 3 (5,474 bytes), the intermediate's first when the chain has one; a generated identity's holds two of version 3. Or, for a key that is itself a root, `signer.pub`, its 1,984-byte composite public key; such a root signs only as an anchor of the build's trust store without `CERTIFY`, and an identity without a certificate whose key is an anchor holding `CERTIFY` is refused, since a root that certifies signs no record ([docs/signing.md](../docs/signing.md) § Certificate Format, Chains) |
 | `trust.store` | The trust store of the anchors the identity contributes |
 | `prefix-fixtures/` | `inside.seed` and `elsewhere.seed`, the fixture keys' secrets (mode `0600`), and `inside.cert` and `elsewhere.cert`, each the two version-3 certificates of its chain, the fixture intermediate's first. A generated identity always holds them; one `SERAPH_SIGNING_DIR` names may lack the directory, and then the pack writes no prefix refusal fixture and the image check requires none |
-| `machine-test-root/` | `root.seed`, the seed of the machine test root (mode `0600`), a root key outside the trust store that the pack writes the test statement's trust file with and signs the machine test app's seal under (§ Apps and sets). A generated identity always holds it; without it the pack writes no test statement |
+| `machine-test-root/` | `root.seed`, the seed of the machine test root (mode `0600`), a root key outside the trust store that the pack writes the test statement's trust file with and signs the machine test app's seal under (§ Apps and sets). A generated identity always holds it; without it the pack writes no test statement. The machine local test root has no file: each half of its seed is the first 32 bytes of the SHA-512 of a domain string and this seed (`MachineRoot::local`), and `cargo xtask mkdisk --svctest` stages a trust request that enrols it (§ `cargo xtask mkdisk`) |
 
 The build writes the trust store it signs under to `target/xtask/signing/trust-store`, before
 it builds the bootloader, and rewrites the file only when the store changes. It is the store the
@@ -397,15 +397,19 @@ signed as an image set at `/data/machine/apps.set`, in the configuration role, w
 `machine-unadmitted`, `machine-excluded` and `system-trust` profiles name. Under
 `/system/tests/statements/` it writes the statements
 procmgr refuses, `unsigned/`, an index with no signature; `older/`, the test statement of
-`sequence` 1 with a machine set of `sequence` 1; `wrong-role/`, whose index is signed in the
-configuration role in place of the machine-configuration role (`IndexSignature::WrongRole`); and
-`bad-usage/`, whose one file is the trust file, holding the machine test root for the app and data
-roles, written past the encoder, which refuses that usage; their files signed under the install
-paths of `/data/machine/config/`.
-svctest's `procmgr_trust` phase opens `unsigned/`, and its `session_trust` phase puts `older/`,
-`unsigned/` and `bad-usage/` in place of the test statement, and its `machine_config` phase reads
-the test statement through sessiond's configuration reader, with `wrong-role/` in its place for
-one read ([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
+`sequence` 1 with a machine set of `sequence` 1; `wrong-role/` and `boot-role/`, whose indexes are
+signed in the configuration and the boot-configuration role in place of the machine-configuration
+role (`IndexSignature::WrongRole`, `IndexSignature::BootRole`); `local-signed/`, whose index and one
+file, `local.pin`, the machine local test root's pin, the machine local test root signs as a root
+(`Signer::sign_with_machine_local`), and `build-signed/`, the same statement signed by the build's
+key; and `bad-usage/`, whose one file is the trust file, holding the machine test root for the
+app and data roles, written past the encoder, which refuses that usage; their files signed under
+the install paths of `/data/machine/config/`.
+svctest's `procmgr_trust` phase opens `unsigned/`, `local-signed/` and `build-signed/`, and its
+`session_trust` phase puts `older/`, `unsigned/` and `bad-usage/` in place of the test statement,
+and its `machine_config` phase reads the test statement through sessiond's configuration reader,
+with `wrong-role/` and then `boot-role/` in its place for a read each
+([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---
 
@@ -941,7 +945,7 @@ cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest
 | `--arch` | `x86_64` | Target architecture — must match the existing sysroot's arch tag |
 | `--repack-only` | `false` | Skip the `rootfs/` re-mirror and pack the sysroot as it stands, the repository's data files installed and its objects re-signed as every pack signs them — preserves a hand-staged service set the authoritative mirror would otherwise reconcile |
 | `--harness` | the recorded one | Record the harness whose bundle this and every later pack composes: `init` for the regular userspace init, `ktest` for the kernel-test harness |
-| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
+| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; and the trust request that enrols the machine local test root marked `MACHINE_LOCAL` staged in the ESP (`svctest_stage::stage_machine_local_request`), signed by the identity in the enrolment role, which every svctest boot applies on its fresh firmware variables, so the policy's `admit local` admits what that root signs; refused when a recipe the set needs is missing, and when another trust request is staged, which `cargo xtask trust-request --clear` removes ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets). Every pack of a sysroot that does not stage svctest clears that request and keeps any other |
 | `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, and logdisk's recipe, svctest's fixture recipes, and each staged profile that starts its session at boot with its image grants removed, whose work would run beside the measurements; refused when crashd's or oomd's staged recipe is svctest's test recipe, which an earlier svctest staging left and only the re-mirror replaces (a `--repack-only` pack); conflicts with `--svctest` |
 | `--usertest` | `false` | Stage the usertest boot, led by a session of the test profile: sessiond's usertest recipe, pwrmgr's and acpid's test recipes copied from `system/config/svcmgr/tests/` over the default ones in `system/config/svcmgr/services/`, the terminal's recipe removed, and the test profile copied from `system/config/sessiond/usertest/` into `system/config/profiles/`; refused when svctest's or ubench's recipe is staged, which an earlier staging left and only the re-mirror replaces, and under `--harness ktest`; conflicts with `--svctest` and `--ubench` |
 | `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array); `nopstore` makes the bootloader reserve no persistent-store region. Every knob not named is removed |
@@ -983,8 +987,8 @@ and image policy (`system/config/sessiond/tests/`, whose profiles name the test 
 `--repack-only` keeps the
 composition and the boot runs no program. In a sysroot that stages the svctest boot, the sign
 writes into that image policy, before it signs the configuration trees, the lines that admit the
-test statement when the pack writes it (§ Apps and sets): `machine-config = admit` and the pin of
-the build's root, which signs the statement, and `machine-config.trust = 1`
+test statement when the pack writes it (§ Apps and sets): `machine-config = admit local` and the
+pin of the build's root, which signs the statement, and `machine-config.trust = 1`
 (`svctest_stage::write_machine_admit`), and beside it image policy's grants ceiling,
 `/system/config/sessiond/machine.grants`, which bounds the test statement's machine grants, and
 the image's spaces file, `/system/config/sessiond/spaces.conf` (`fixture::IMAGE_SPACES`,
@@ -3278,7 +3282,13 @@ The three lists:
 - `units`: one per commit `git log --first-parent <from>..<head>` lists, in its order, with `sha`,
   `pr` (N when the subject is `Merge pull request #N ...`, else 0), `title` (a merge's first
   non-empty body line, else the subject), and `files`, every path
-  `git diff --name-only --no-renames <sha>^1 <sha>` prints.
+  `git diff --name-status -M -l0 <sha>^1 <sha>` names, as its path at the head: a path a later unit
+  renames, once or several times, is written as the last rename leaves it, so a file renamed during
+  the range counts every unit that touched it under any of its names. A path a later unit deletes
+  keeps its own name, a rename names its destination only, a copy its destination only, and each
+  unit's list is sorted and holds a path once; and `own_paths`, for each of those files whose path
+  in the unit's own diff differs, the pair `[path at the head, path in the unit]`, sorted by the
+  path at the head, which the shard prompt shows beside the PR.
 - `open_issues`: every open Issue by `number` and `title`, in ascending number. The command
   refuses a list of 1000 or more, which `gh` may have truncated.
 
@@ -3291,7 +3301,7 @@ The fields:
 | a whole list | the list's name (`files`, `units` or `issues`), then each entry's fields |
 | the scope | `summary`, `from`, `head`, `from_sha`, `repo_root`, `tree_at_head`, `from_ancestor`, `version_at_head`, `version_at_from`, the count and digest of `files`, `units` and `issues` in that order, `unit_file_entries`, the number of milestones, then each milestone |
 | a range file | `path`, `changed`, `at_head`, `kind` |
-| a unit | `sha`, `pr`, `title`, the number of files, then each file |
+| a unit | `sha`, `pr`, `title`, the number of files, then each file, the number of `own_paths` pairs, then each pair's two paths |
 | an open Issue | `number`, `title` |
 
 The workflow recomputes every digest: an altered scope file fails the scope's digest or the name it

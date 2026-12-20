@@ -379,6 +379,8 @@ fn pack(
     // complete, so a pack that fails leaves none for `run` to trust.
     crate::sysroot::forget_image_harnesses(&ctx.sysroot)?;
     stage_statement(&ctx.sysroot, layout.data)?;
+    // svctest's trust request enrols a root no other image carries.
+    crate::svctest_stage::clear_machine_local_request(ctx)?;
     // Every pack signs what it packs, so no path writes an unsigned image,
     // and composes the ESP from what it signed, so the ESP of every image is
     // copies of the installed files: `build`, `mkdisk` and every harness that

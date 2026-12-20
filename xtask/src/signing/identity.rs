@@ -25,7 +25,10 @@
 //! test sets' refusal fixtures are signed with ([`FixtureKey`]); and
 //! `machine-test-root/` ([`MACHINE_ROOT_DIR`]): the seed of the machine test
 //! root, which no store holds and which signs the test statement's machine app
-//! as the root of its trust file ([`MachineRoot`]).
+//! as the root of its trust file ([`MachineRoot`]). The machine local test
+//! root, which svctest's image enrols marked `MACHINE_LOCAL` by a trust
+//! request, has no file of its own: its seed is derived from the machine test
+//! root's ([`MachineRoot::local`]).
 //!
 //! An absent or empty directory gets a local identity on first use
 //! ([`generate`]): a root and an intermediate generated on the build machine,
@@ -73,6 +76,21 @@ const MACHINE_ROOT_SEED: &str = "root.seed";
 
 /// The label of a generated local root's anchor.
 const LOCAL_LABEL: &str = "local build root";
+
+/// The label of the machine local test root's anchor ([`MachineRoot::local`]).
+pub const MACHINE_LOCAL_LABEL: &str = "machine local test root";
+
+const _: () = assert!(
+    MACHINE_LOCAL_LABEL.len() <= LABEL_LEN,
+    "an anchor label fits its field"
+);
+
+/// The domains of the two halves of the machine local test root's seed, each
+/// hashed with the machine test root's seed ([`MachineRoot::local`]).
+const MACHINE_LOCAL_DOMAINS: [&[u8]; 2] = [
+    b"seraph machine local test root: ed25519 seed",
+    b"seraph machine local test root: ml-dsa seed",
+];
 
 const _: () = assert!(
     LOCAL_LABEL.len() <= LABEL_LEN,
@@ -245,6 +263,41 @@ impl MachineRoot
     {
         self.seed.sign(message).map(Box::new)
     }
+
+    /// The machine local test root: a key whose seed's two halves are each
+    /// the first 32 bytes of the SHA-512 of one of [`MACHINE_LOCAL_DOMAINS`]
+    /// and this root's seed, so every identity that holds the machine test
+    /// root holds it, with no file of its own and nothing written on load.
+    /// Like this root it is a test key xtask generated, which no built-in
+    /// store holds: svctest's image enrols it marked `MACHINE_LOCAL` by a
+    /// trust request (`crate::signing::request::machine_local_test`), and it
+    /// signs the statement svctest opens under `admit local`
+    /// (`crate::apps::statements`).
+    #[must_use]
+    pub fn local(&self) -> Self
+    {
+        let mut seed = Seed([0; SEED_LEN]);
+        for (half, domain) in seed
+            .0
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .zip(MACHINE_LOCAL_DOMAINS)
+        {
+            let mut hash = crypto::Sha512::new();
+            hash.update(domain);
+            hash.update(&self.seed.0);
+            let mut digest = hash.finalize();
+            if let Some(first) = digest.first_chunk::<32>()
+            {
+                half.copy_from_slice(first);
+            }
+            digest.fill(0);
+            core::hint::black_box(&digest);
+        }
+        let public = Box::new(seed.public_key());
+        Self { seed, public }
+    }
 }
 
 /// A loaded signing identity.
@@ -265,6 +318,9 @@ pub struct Identity
     /// The machine test root, when the directory holds it: always in an
     /// identity xtask generated, perhaps not in one a deployer provides.
     machine_root: Option<MachineRoot>,
+    /// The machine local test root ([`MachineRoot::local`]), held whenever
+    /// the machine test root is.
+    machine_local: Option<MachineRoot>,
 }
 
 impl std::fmt::Debug for Identity
@@ -359,6 +415,7 @@ impl Identity
         };
         let fixtures = load_fixtures(dir, work_tree)?;
         let machine_root = load_machine_root(dir, work_tree)?;
+        let machine_local = machine_root.as_ref().map(MachineRoot::local);
         Ok(Self {
             key,
             public,
@@ -367,6 +424,7 @@ impl Identity
             store,
             fixtures,
             machine_root,
+            machine_local,
         })
     }
 
@@ -374,6 +432,13 @@ impl Identity
     pub fn machine_root(&self) -> Option<&MachineRoot>
     {
         self.machine_root.as_ref()
+    }
+
+    /// The machine local test root ([`MachineRoot::local`]); `None` when
+    /// the directory holds no machine test root.
+    pub fn machine_local(&self) -> Option<&MachineRoot>
+    {
+        self.machine_local.as_ref()
     }
 
     /// The prefix fixture key `key`; `None` when the directory holds no
@@ -1187,10 +1252,20 @@ mod tests
         let signature = first.machine_root().unwrap().sign(b"message").unwrap();
         composite::verify(machine_key, b"message", &signature).unwrap();
 
+        // The machine local test root is another key, which no store holds
+        // and which signs as a root.
+        let local_key = first.machine_local().unwrap().public_key();
+        assert_ne!(local_key, machine_key);
+        assert!(store.anchor(&key_id(local_key)).is_none());
+        let signature = first.machine_local().unwrap().sign(b"message").unwrap();
+        composite::verify(local_key, b"message", &signature).unwrap();
+
         let again = Identity::load(&dir, None, &work_tree(), &mut no_draw).unwrap();
         assert_eq!(again.public_key(), first.public_key());
         assert_eq!(again.store(), first.store());
         assert_eq!(again.machine_root().unwrap().public_key(), machine_key);
+        // Derived again from the same seed on every load.
+        assert_eq!(again.machine_local().unwrap().public_key(), local_key);
         let _ = fs::remove_dir_all(&root);
     }
 

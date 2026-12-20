@@ -1541,7 +1541,8 @@ pub(crate) fn profile_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Profi
 /// below 2^32, `clients.<profile>` with a list of names that does not name
 /// `<profile>`, `recovery.<id>` with one name, `shutdown_grace_max` with a
 /// time; the name after a prefix of the name form; `machine-config` with
-/// the word `admit` then 1 to 4 pins in a list, `machine-config.trust` and
+/// the word `admit`, the word `local` or not, then up to 4 pins in a list,
+/// at least one without `local`, `machine-config.trust` and
 /// `owner-trust.trust` each with a decimal of at most 16;
 /// `machine-config.sections` with a list of names of `grants`, `profiles`
 /// and `spaces`, and `machine-config.profile-fields` with a list of names of
@@ -1681,13 +1682,17 @@ fn ceiling_reading(value: &str, key: &'static str, allowed: &[&str]) -> Result<(
     }
 }
 
-/// How a `machine-config` value reads: its first word `admit`, the rest of
-/// the value after that word a list of pins ([`pins_reading`]) of at most
-/// 4, a list out of order refused as the order fault, any other fault as the
-/// key's value.
+/// How a `machine-config` value reads: its first word `admit`, then the
+/// word `local` or not, the rest of the value after them a list of pins
+/// ([`pins_reading`]) of at most 4, which after `local` may be no word at
+/// all, a list out of order refused as the order fault, any other fault as
+/// the key's value.
 fn admit_reading(value: &str) -> Result<(), ErrorKind>
 {
     let form = ErrorKind::Value("machine-config");
+    // Each word is matched against its literal in place: matched through a
+    // helper that takes the word as an argument, the policy-line proofs run
+    // past their time limit.
     let start = value
         .bytes()
         .position(|b| b != b' ' && b != b'\t')
@@ -1697,10 +1702,30 @@ fn admit_reading(value: &str) -> Result<(), ErrorKind>
         .and_then(|value| value.strip_prefix("admit"))
         .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
         .ok_or(form)?;
-    match pins_reading(rest)
+    let start = rest
+        .bytes()
+        .position(|b| b != b' ' && b != b'\t')
+        .unwrap_or(rest.len());
+    match rest
+        .get(start..)
+        .and_then(|rest| rest.strip_prefix("local"))
+        .filter(|pins| pins.is_empty() || pins.starts_with([' ', '\t']))
+    {
+        Some(pins) if pins.bytes().all(|b| b == b' ' || b == b'\t') => Ok(()),
+        Some(pins) => pins_list_reading(pins),
+        None => pins_list_reading(rest),
+    }
+}
+
+/// How the pins of a `machine-config` value read: a list of pins
+/// ([`pins_reading`]) of 1 to 4, a list out of order refused as the order
+/// fault, any other fault as the key's value.
+fn pins_list_reading(pins: &str) -> Result<(), ErrorKind>
+{
+    match pins_reading(pins)
     {
         Ok(1..=4) => Ok(()),
-        Ok(_) | Err(ListFault::Form) => Err(form),
+        Ok(_) | Err(ListFault::Form) => Err(ErrorKind::Value("machine-config")),
         Err(ListFault::Order) => Err(ErrorKind::Order),
     }
 }
@@ -1874,7 +1899,8 @@ fn policy_reading(bytes: &[u8]) -> Result<(u64, Option<Admission<'_>>), Error>
 
 /// `got`, [`policy::decode`] of image policy `bytes`, takes the policy
 /// as [`policy_reading`] reads it, and a taken admission's pins are those
-/// its `machine-config` line lists, in order.
+/// its `machine-config` line lists, in order, and it admits the local root
+/// exactly when the line's second word is `local`.
 fn decoded_holds(bytes: &[u8], got: Result<Policy<'_>, Error>)
 {
     assert_eq!(
@@ -1899,6 +1925,11 @@ fn decoded_holds(bytes: &[u8], got: Result<Policy<'_>, Error>)
             pins.get(..count)
                 .is_some_and(|pins| pins.iter().copied().eq(listed)),
             "the admitted pins misread"
+        );
+        assert_eq!(
+            machine.local(),
+            words(machine.admit).nth(1) == Some(b"local".as_slice()),
+            "the local root's admission misread"
         );
         let listed = |list: &str, name: &str| words(list).any(|word| word == name.as_bytes());
         for section in ["grants", "profiles", "spaces", "trust"]
@@ -2560,9 +2591,10 @@ mod tests
     // preset, a restarting server, a policy that binds and ranks, a boot
     // profile judged against a policy, grants of several lines and asks, a
     // server's endpoints, a client's uses, a policy that admits clients, a
-    // recovery console judged with and without owner storage, or a machine
-    // admission bounding the sections and profile fields, so the fuzz target
-    // starts from refusals alone.
+    // recovery console judged with and without owner storage, a machine
+    // admission bounding the sections and profile fields, or one admitting
+    // the local root with pins and without, so the fuzz target starts from
+    // refusals alone.
     #[test]
     fn the_seeds_reach_each_preset_a_restart_a_binding_policy_and_grants()
     {
@@ -2616,6 +2648,15 @@ mod tests
                     machine.admits_section("spaces") && machine.admits_profile_field("sets")
                 })
         }));
+        // The local root admitted beside pins, and alone.
+        let local = |pins: bool| {
+            pairs.iter().any(|(_, policy)| {
+                policy
+                    .and_then(|policy| policy.machine)
+                    .is_some_and(|machine| machine.local() && (machine.pins().1 > 0) == pins)
+            })
+        };
+        assert!(local(true) && local(false));
     }
 
     // Defect caught: seeds that no longer reach a grants ceiling taken with

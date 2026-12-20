@@ -51,11 +51,16 @@ pub const RECOVERY_PREFIX: &str = "recovery.";
 pub const SHUTDOWN_GRACE_MAX_KEY: &str = "shutdown_grace_max";
 
 /// The key that names the roots whose provisioning statements the machine
-/// accepts: `machine-config = admit <pin> ...`.
+/// accepts: `machine-config = admit [local] <pin> ...`.
 pub const MACHINE_CONFIG_KEY: &str = "machine-config";
 
 /// The word that opens `machine-config`'s value, before its pins.
 pub const ADMIT: &str = "admit";
+
+/// The word of `machine-config`'s value after [`ADMIT`], before its pins,
+/// that admits the machine's local root: the boot trust store's anchor marked
+/// `MACHINE_LOCAL` (`procmgr_labels::INDEX_ADMIT_LOCAL`).
+pub const LOCAL: &str = "local";
 
 /// The key of the most trust files an admitted statement's `trust/`
 /// directory may hold: `machine-config.trust = <n>`.
@@ -134,8 +139,10 @@ pub enum Line<'a>
         /// storage while no mount is at `/data/owners`.
         profile: &'a str,
     },
-    /// `machine-config = admit <pin> ...`: the validated value, the word
-    /// [`ADMIT`] then 1 to `procmgr_labels::INDEX_ADMIT_MAX` pins, ascending.
+    /// `machine-config = admit [local] <pin> ...`: the validated value, the
+    /// word [`ADMIT`], then [`LOCAL`] or not, then up to
+    /// `procmgr_labels::INDEX_ADMIT_MAX` pins, ascending, at least one
+    /// without [`LOCAL`].
     MachineConfig(&'a str),
     /// `machine-config.trust = <n>`, at most `procmgr_labels::TRUST_COUNT_MAX`.
     MachineTrust(u64),
@@ -161,9 +168,10 @@ pub enum Line<'a>
 /// a value outside its key's form; [`ErrorKind::Order`] for a list of
 /// profiles out of order; [`ErrorKind::SelfClient`] for a `clients.<profile>`
 /// list that names `<profile>`. A `recovery.<id>` value is one name. A
-/// `machine-config` value is [`ADMIT`] and 1 to
-/// `procmgr_labels::INDEX_ADMIT_MAX` pins (`value::pins`), refused
-/// [`ErrorKind::Order`] when they are out of order; a count is a decimal of
+/// `machine-config` value is [`ADMIT`], then [`LOCAL`] or not, then up to
+/// `procmgr_labels::INDEX_ADMIT_MAX` pins (`value::pins`), at least one
+/// without [`LOCAL`], refused [`ErrorKind::Order`] when they are out of
+/// order; a count is a decimal of
 /// at most `procmgr_labels::TRUST_COUNT_MAX`. A ceiling's list is a list of
 /// names, each of [`SECTIONS`] or of the image profile's keys but
 /// [`TEST_ONLY_FIELD`], refused [`ErrorKind::Order`] out of order.
@@ -290,8 +298,9 @@ fn ceiling(value: &str, key: &'static str, allowed: impl Fn(&str) -> bool)
     }
 }
 
-/// Check `value` is of `machine-config`'s form: the word [`ADMIT`], then a
-/// list of pins (`value::pins`) of at most `procmgr_labels::INDEX_ADMIT_MAX`.
+/// Check `value` is of `machine-config`'s form: the word [`ADMIT`], then
+/// [`LOCAL`] or not, then a list of pins (`value::pins`) of at most
+/// `procmgr_labels::INDEX_ADMIT_MAX`, which may be empty after [`LOCAL`].
 fn admit(value: &str) -> Result<(), ErrorKind>
 {
     let form = ErrorKind::Value(MACHINE_CONFIG_KEY);
@@ -300,7 +309,14 @@ fn admit(value: &str) -> Result<(), ErrorKind>
     {
         return Err(form);
     }
-    match value::pins(words.rest())
+    let mut after = tokens(words.rest());
+    let pins = match after.next()
+    {
+        Some(LOCAL) if after.clone().next().is_none() => return Ok(()),
+        Some(LOCAL) => after.rest(),
+        _ => words.rest(),
+    };
+    match value::pins(pins)
     {
         Ok(pins) if pins <= INDEX_ADMIT_MAX => Ok(()),
         Ok(_) | Err(ListFault::Form) => Err(form),
@@ -454,9 +470,18 @@ impl MachineConfig<'_>
         tokens(self.profile_fields).any(|name| name == key)
     }
 
-    /// The admitted pins in an array, ascending, and how many there are: 1 to
-    /// `procmgr_labels::INDEX_ADMIT_MAX`, the form
-    /// `procmgr_labels::OpenIndexRequest::new` takes.
+    /// Whether the machine's local root is admitted: the value names
+    /// [`LOCAL`].
+    #[must_use]
+    pub fn local(&self) -> bool
+    {
+        tokens(self.admit).nth(1) == Some(LOCAL)
+    }
+
+    /// The admitted pins in an array, ascending, and how many there are: up
+    /// to `procmgr_labels::INDEX_ADMIT_MAX`, at least one unless
+    /// [`Self::local`], the form `procmgr_labels::OpenIndexRequest::new`
+    /// takes.
     #[must_use]
     pub fn pins(&self) -> ([[u8; 64]; INDEX_ADMIT_MAX], usize)
     {
@@ -930,8 +955,10 @@ mod tests
     }
 
     // Defect caught: a statement admitted under a root its line does not
-    // name, a pin read in another byte order or spelling, a count past what
-    // procmgr takes, or a count kept with no statement admitted.
+    // name, a pin read in another byte order or spelling, the local root
+    // admitted where the line does not name it or refused where it does, a
+    // count past what procmgr takes, or a count kept with no statement
+    // admitted.
     #[test]
     fn machine_config_admits_the_pins_and_counts_its_lines_state()
     {
@@ -952,10 +979,11 @@ mod tests
             (machine.pins().1, machine.trust, machine.owner_trust),
             (1, 0, 0)
         );
+        assert!(!machine.local());
         assert_eq!(decode(b"").unwrap().machine, None);
         let value = ErrorKind::Value(MACHINE_CONFIG_KEY);
         let five: Vec<String> = (1..=5).map(pin_text).collect();
-        let cases: [(String, usize, ErrorKind); 13] = [
+        let cases: [(String, usize, ErrorKind); 12] = [
             (
                 format!("machine-config = admit {b} {a}\n"),
                 1,
@@ -972,7 +1000,6 @@ mod tests
                 value,
             ),
             ("machine-config = admit\n".into(), 1, value),
-            ("machine-config = local\n".into(), 1, value),
             (format!("machine-config = {a}\n"), 1, value),
             (
                 format!("machine-config = admit {}\n", a.to_uppercase()),
@@ -1006,6 +1033,49 @@ mod tests
                 "owner-trust.trust = 01\n".into(),
                 1,
                 ErrorKind::Value(OWNER_TRUST_KEY),
+            ),
+        ];
+        for (text, line, kind) in cases
+        {
+            assert_eq!(refusal(&text), (line, kind), "{text:?}");
+        }
+    }
+
+    // Defect caught: the local root admitted where the line does not name it
+    // or refused where it does, `local` taken in another place, case or
+    // count, or a line of `local` and pins past what procmgr takes.
+    #[test]
+    fn machine_config_admits_the_local_root_where_its_line_names_it()
+    {
+        let (a, b) = (pin_text(0x0a), pin_text(0xb1));
+        let text = format!("machine-config = admit local {a}\n");
+        let machine = decode(text.as_bytes()).unwrap().machine.unwrap();
+        assert!(machine.local());
+        assert_eq!((machine.pins().0[0], machine.pins().1), ([0x0a; 64], 1));
+        let machine = decode(b"machine-config = admit\tlocal \n")
+            .unwrap()
+            .machine
+            .unwrap();
+        assert_eq!((machine.local(), machine.pins().1), (true, 0));
+        let value = ErrorKind::Value(MACHINE_CONFIG_KEY);
+        let five: Vec<String> = (1..=5).map(pin_text).collect();
+        let cases: [(String, usize, ErrorKind); 8] = [
+            ("machine-config = local\n".into(), 1, value),
+            // `local` once, after `admit` and before the pins, in its case.
+            ("machine-config = admit local local\n".into(), 1, value),
+            (format!("machine-config = admit {a} local\n"), 1, value),
+            (format!("machine-config = local admit {a}\n"), 1, value),
+            ("machine-config = admit LOCAL\n".into(), 1, value),
+            ("machine-config = admit locals\n".into(), 1, value),
+            (
+                format!("machine-config = admit local {b} {a}\n"),
+                1,
+                ErrorKind::Order,
+            ),
+            (
+                format!("machine-config = admit local {}\n", five.join(" ")),
+                1,
+                value,
             ),
         ];
         for (text, line, kind) in cases
@@ -1309,6 +1379,10 @@ mod proofs
         property::policy_line_holds("machine-config", "admit");
         property::policy_line_holds("machine-config", "admitx");
         property::policy_line_holds("machine-config", "local");
+        property::policy_line_holds("machine-config", "admit local");
+        property::policy_line_holds("machine-config", "admit local local");
+        property::policy_line_holds("machine-config", "admit locals");
+        property::policy_line_holds("machine-config", "admit LOCAL");
         property::policy_line_holds("machine-config.trust", "16");
         property::policy_line_holds("machine-config.trust", "17");
         property::policy_line_holds("owner-trust.trust", "0");
@@ -1366,6 +1440,16 @@ mod proofs
     fn policy_line_holds_on_one_pin()
     {
         pin_line(concat!("admit ", pin_a!()));
+    }
+
+    /// The local root and one pin; a pin then `local`, refused as the
+    /// key's value. Each value is 140 bytes or fewer.
+    #[kani::proof]
+    #[kani::unwind(142)]
+    fn policy_line_holds_on_the_local_root_and_one_pin()
+    {
+        pin_line(concat!("admit local ", pin_a!()));
+        pin_line(concat!("admit ", pin_a!(), " local"));
     }
 
     /// Two pins in ascending order.

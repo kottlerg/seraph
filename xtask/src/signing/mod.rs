@@ -654,6 +654,82 @@ impl Signer
         .map(Some)
     }
 
+    /// The machine local test root's public key
+    /// (`identity::MachineRoot::local`); `None` when the identity holds no
+    /// machine test root.
+    pub fn machine_local_key(&self) -> Option<&objsig::PublicKey>
+    {
+        self.identity
+            .machine_local()
+            .map(identity::MachineRoot::public_key)
+    }
+
+    /// The trust store of the one anchor svctest's image enrols
+    /// (`request::machine_local_test`): the machine local test root, labelled
+    /// `identity::MACHINE_LOCAL_LABEL` and marked `MACHINE_LOCAL`, for the
+    /// roles such an anchor may hold (`RoleSet::MACHINE_LOCAL`) without
+    /// `CERTIFY`, so it signs records directly as a root; at the build's
+    /// floor and the least lock. `None` when the identity holds no machine
+    /// test root.
+    ///
+    /// # Errors
+    ///
+    /// When the store does not encode.
+    pub fn machine_local_store(&self) -> Result<Option<Vec<u8>>>
+    {
+        let Some(key) = self.machine_local_key()
+        else
+        {
+            return Ok(None);
+        };
+        let anchor = objsig::AnchorSpec {
+            key,
+            usage: objsig::Usage {
+                roles: RoleSet::MACHINE_LOCAL,
+                certify: false,
+            },
+            local: false,
+            machine_local: true,
+            label: identity::MACHINE_LOCAL_LABEL,
+        };
+        store::encode(SECURITY_VERSION, objsig::BuiltinLock::NONE, &[anchor], &[]).map(Some)
+    }
+
+    /// `object` signed by the machine local test root, as a root with no
+    /// certificate, in the machine-configuration role under `name`, and
+    /// verified under [`Self::machine_local_store`], the store a machine that
+    /// enrolled it verifies with; `None` when the identity holds no machine
+    /// test root. Only the writer of the statement svctest opens under
+    /// `admit local` signs so (`crate::apps::statements`).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`sign_unverified`]; when the result does not verify.
+    pub fn sign_with_machine_local(&self, object: &[u8], name: &str) -> Result<Option<Vec<u8>>>
+    {
+        let (Some(root), Some(store)) =
+            (self.identity.machine_local(), self.machine_local_store()?)
+        else
+        {
+            return Ok(None);
+        };
+        let roles = RoleSet::of(&[Role::MachineConfiguration]);
+        let out = sign_body(
+            body_of(object)?,
+            Claims {
+                roles,
+                name,
+                arch: self.arch,
+                security_version: SECURITY_VERSION,
+            },
+            objsig::key_id(root.public_key()),
+            &[],
+            &|signed| root.sign(signed),
+        )?;
+        self.check(&store, &out, roles, name)?;
+        Ok(Some(out))
+    }
+
     /// Whether the identity holds the prefix fixture keys
     /// ([`FixtureKey`]): always when xtask generated it.
     pub fn has_fixture_keys(&self) -> bool

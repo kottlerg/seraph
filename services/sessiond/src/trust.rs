@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use ipc::procmgr_labels::{
-    INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, OPEN_INDEX, OPEN_INDEX_MAX_WORDS, OpenIndexReply,
-    OpenIndexRequest, RELEASE_TREE_CREATOR, TRUST_DIR_MACHINE, TRUST_EXTEND,
+    INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, LocalRoot, OPEN_INDEX, OPEN_INDEX_MAX_WORDS,
+    OpenIndexReply, OpenIndexRequest, RELEASE_TREE_CREATOR, TRUST_DIR_MACHINE, TRUST_EXTEND,
 };
 use ipc::{IpcMessage, procmgr_errors};
 use sessiond_config::policy::MachineConfig;
@@ -58,11 +58,13 @@ pub const STATEMENT_DIR: &str = "/data/machine/config";
 const DIRECTORY_RIGHTS: u64 =
     (namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ) as u64;
 
-/// What image policy admits: the pins a statement may be signed under, and
-/// the trust-file counts `OPEN_INDEX` takes.
+/// What image policy admits: whether the machine's local root and which pins
+/// a statement may be signed under, and the trust-file counts `OPEN_INDEX`
+/// takes.
 #[derive(Clone, Copy)]
 pub struct Admission
 {
+    local: LocalRoot,
     pins: [[u8; 64]; INDEX_ADMIT_MAX],
     count: usize,
     trust: u64,
@@ -76,6 +78,14 @@ impl Admission
     {
         let (pins, count) = machine.pins();
         Self {
+            local: if machine.local()
+            {
+                LocalRoot::Admitted
+            }
+            else
+            {
+                LocalRoot::Excluded
+            },
             pins,
             count,
             trust: machine.trust,
@@ -235,6 +245,12 @@ impl Trust
         self.mark.fetch_max(sequence, Ordering::AcqRel);
     }
 
+    /// Slots a session's start takes of the statement, none of which the
+    /// session keeps: the directory `OPEN_INDEX` moves, the handle, held
+    /// until the view service has read the machine set, and the charge
+    /// handle and the handle's copy `TRUST_EXTEND` moves.
+    pub const OPEN_SLOTS: u64 = 4;
+
     /// Open the statement for a session's start: its handle, held with a
     /// permit, waited for when every permit is taken, until dropped; `None`
     /// when image policy admits no statement, and when procmgr refuses it, its
@@ -386,8 +402,13 @@ fn copy(handle: u64) -> Option<u64>
 fn open_index(admission: &Admission) -> Result<(u64, OpenIndexReply), u64>
 {
     let pins = admission.pins.get(..admission.count).unwrap_or_default();
-    let request =
-        OpenIndexRequest::new(admission.trust, admission.owner_trust, pins).ok_or(0u64)?;
+    let request = OpenIndexRequest::new(
+        admission.trust,
+        admission.owner_trust,
+        admission.local,
+        pins,
+    )
+    .ok_or(0u64)?;
     let mut words = [0u64; OPEN_INDEX_MAX_WORDS];
     let len = request.encode(&mut words);
     let dir = std::os::seraph::namespace_lookup_dir(

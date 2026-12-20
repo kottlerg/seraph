@@ -535,9 +535,11 @@ fn is_admit_line(line: &str) -> bool
 /// In a sysroot that stages the svctest boot, write into its image policy,
 /// the services layer's ([`stage_profiles`]), the lines that admit the test
 /// statement (`svctest_fixtures::statements`) when the pack writes it
-/// (`crate::apps::statements::writes_statements`): `machine-config = admit`
-/// the pin of the build's root (`Signer::root_pin`), which signs the
-/// statement, `machine-config.trust` [`MACHINE_TRUST`], and the
+/// (`crate::apps::statements::writes_statements`): `machine-config = admit
+/// local` and the pin of the build's root (`Signer::root_pin`), which signs
+/// the statement, so a statement the machine local test root signs is
+/// admitted too, once [`stage_machine_local_request`]'s request enrols it;
+/// `machine-config.trust` [`MACHINE_TRUST`], and the
 /// `grants`, `profiles` and `spaces` sections with the profile fields its
 /// machine profiles may set ([`MACHINE_LINES`]); and beside it image
 /// policy's grants ceiling (`svctest_fixtures::statements::GRANTS_CEILING`)
@@ -558,12 +560,9 @@ pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
 {
     use std::fmt::Write as _;
 
-    use sessiond_config::policy::{ADMIT, MACHINE_CONFIG_KEY, MACHINE_TRUST_KEY};
+    use sessiond_config::policy::{ADMIT, LOCAL, MACHINE_CONFIG_KEY, MACHINE_TRUST_KEY};
     let path = sysroot.join(POLICY);
-    let svctest = ImageHarness::Svctest
-        .staged()
-        .is_some_and(|recipe| sysroot.join(recipe).is_file());
-    if !svctest || !path.is_file()
+    if !stages_svctest(sysroot) || !path.is_file()
     {
         return Ok(());
     }
@@ -582,7 +581,7 @@ pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
         let pin = crate::signing::store::hex(&signer.root_pin()?);
         let _ = write!(
             text,
-            "{MACHINE_CONFIG_KEY} = {ADMIT} {pin}\n{MACHINE_TRUST_KEY} = {MACHINE_TRUST}\n{MACHINE_LINES}"
+            "{MACHINE_CONFIG_KEY} = {ADMIT} {LOCAL} {pin}\n{MACHINE_TRUST_KEY} = {MACHINE_TRUST}\n{MACHINE_LINES}"
         );
     }
     if text.as_bytes() != body
@@ -599,6 +598,113 @@ pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
         SPACES,
         admits.then_some(svctest_fixtures::statements::IMAGE_SPACES),
     )
+}
+
+/// Whether the sysroot at `sysroot` stages the svctest boot: svctest's recipe
+/// is staged.
+fn stages_svctest(sysroot: &Path) -> bool
+{
+    ImageHarness::Svctest
+        .staged()
+        .is_some_and(|recipe| sysroot.join(recipe).is_file())
+}
+
+/// Stage in the sysroot's ESP the trust request svctest's image carries
+/// (`crate::signing::request::machine_local_test`), which enrols the machine
+/// local test root marked `MACHINE_LOCAL`, so the image's policy's
+/// `admit local` ([`write_machine_admit`]) resolves to it and svctest's
+/// `procmgr_trust` phase opens a statement it signs. `cargo xtask mkdisk
+/// --svctest` calls it once svctest is staged; a request of that kind already
+/// staged is replaced, by the current identity's. Nothing is staged when the
+/// identity holds no machine test root, and then no statement is written.
+/// Every pack of a sysroot that does not stage svctest clears it again
+/// ([`clear_machine_local_request`]).
+///
+/// # Errors
+///
+/// When another trust request is staged, which the image would carry in its
+/// place: `cargo xtask trust-request --clear` removes it; those of
+/// `crate::signing::Signer::open` and of the request's build; on an I/O
+/// failure.
+pub fn stage_machine_local_request(
+    ctx: &crate::context::Context,
+    arch: crate::arch::Arch,
+) -> Result<()>
+{
+    stage_request_of(ctx, &Signer::open(ctx, arch)?)
+}
+
+/// [`stage_machine_local_request`] with the request `signer` makes.
+fn stage_request_of(ctx: &crate::context::Context, signer: &Signer) -> Result<()>
+{
+    use crate::signing::request;
+    let staged = read_staged_request(ctx)?;
+    if let Some(bytes) = &staged
+        && !request::is_machine_local_test(bytes)
+    {
+        bail!(
+            "{} holds a trust request that is not svctest's, which svctest's image would carry              in place of the one that enrols the machine local test root: remove it with              `cargo xtask trust-request --clear`, then stage svctest again",
+            request::staged_path(ctx).display()
+        );
+    }
+    match request::machine_local_test(signer)?
+    {
+        Some(bytes) if staged.as_deref() != Some(bytes.as_slice()) =>
+        {
+            let path = request::stage(ctx, &bytes)?;
+            step(&format!(
+                "svctest: {} staged, enrolling the machine local test root",
+                path.display()
+            ));
+        }
+        Some(_) =>
+        {}
+        None => request::clear(ctx)?,
+    }
+    Ok(())
+}
+
+/// In a sysroot that does not stage the svctest boot, clear the trust request
+/// [`stage_machine_local_request`] staged, so no other image carries it; any
+/// other staged request is left as it is. Called by every pack before it signs
+/// (`crate::disk`).
+///
+/// # Errors
+///
+/// On an I/O failure.
+pub fn clear_machine_local_request(ctx: &crate::context::Context) -> Result<()>
+{
+    use crate::signing::request;
+    if stages_svctest(&ctx.sysroot)
+    {
+        return Ok(());
+    }
+    match read_staged_request(ctx)?
+    {
+        Some(bytes) if request::is_machine_local_test(&bytes) =>
+        {
+            request::clear(ctx)?;
+            step("svctest's trust request cleared: the image stages no svctest");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The trust request staged in the sysroot's ESP; `None` when none is.
+///
+/// # Errors
+///
+/// On an I/O failure other than the file's absence.
+fn read_staged_request(ctx: &crate::context::Context) -> Result<Option<Vec<u8>>>
+{
+    let path = crate::signing::request::staged_path(ctx);
+    match fs::read(&path)
+    {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 /// The sysroot-relative path of image policy's grants ceiling
@@ -1795,7 +1901,7 @@ mod tests
         write_machine_admit(&sysroot, &signer).unwrap();
         let pin = crate::signing::store::hex(&signer.root_pin().unwrap());
         let admitted = format!(
-            "{base}machine-config = admit {pin}\nmachine-config.trust = {MACHINE_TRUST}\n{MACHINE_LINES}"
+            "{base}machine-config = admit local {pin}\nmachine-config.trust = {MACHINE_TRUST}\n{MACHINE_LINES}"
         );
         assert_eq!(read(), admitted);
         let text = read();
@@ -1809,6 +1915,7 @@ mod tests
         let (pins, count) = machine.pins();
         assert_eq!(count, 1);
         assert_eq!(pins[0], signer.root_pin().unwrap());
+        assert!(machine.local(), "the policy admits the machine local root");
         for section in sessiond_config::policy::SECTIONS
         {
             assert!(machine.admits_section(section), "{section}");
@@ -1855,6 +1962,65 @@ mod tests
         assert_eq!(unbounded, [fixture::UNBOUNDED_GRANT]);
         write_machine_admit(&sysroot, &signer).unwrap();
         assert_eq!(read(), admitted, "a second sign");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: svctest's trust request left staged for an image that
+    // stages no svctest, so the default or usertest image enrols the machine
+    // local test root; a developer's staged request cleared by a pack, or
+    // replaced by svctest's staging, so the image silently drops it; or
+    // svctest staged without the request, so `admit local` matches nothing.
+    #[test]
+    fn svctest_s_trust_request_is_staged_for_svctest_alone()
+    {
+        use crate::signing::request;
+
+        let root = scratch("machine-local-request");
+        let signer = crate::signing::testing::signer(&root.join("keys"), crate::arch::Arch::X86_64);
+        let ctx = crate::context::Context {
+            root: root.clone(),
+            sysroot: root.join("sysroot"),
+            target_dir: root.join("target"),
+        };
+        let staged = || fs::read(request::staged_path(&ctx)).ok();
+        stage_request_of(&ctx, &signer).unwrap();
+        let svctest = staged().expect("svctest's request staged");
+        assert!(request::is_machine_local_test(&svctest));
+        assert_eq!(
+            Some(svctest.clone()),
+            request::machine_local_test(&signer).unwrap()
+        );
+        // Staged again, it is left as it is.
+        stage_request_of(&ctx, &signer).unwrap();
+        assert_eq!(staged(), Some(svctest.clone()));
+
+        // A pack of a sysroot that stages svctest keeps it; one that stages
+        // none clears it.
+        let recipe = ctx.sysroot.join(ImageHarness::Svctest.staged().unwrap());
+        fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+        fs::write(&recipe, "").unwrap();
+        clear_machine_local_request(&ctx).unwrap();
+        assert_eq!(staged(), Some(svctest));
+        fs::remove_file(&recipe).unwrap();
+        clear_machine_local_request(&ctx).unwrap();
+        assert_eq!(staged(), None);
+
+        // Another request is kept by every pack and refused by svctest's
+        // staging, which leaves it staged.
+        let other = request::build(
+            &request::Contents {
+                add: vec![signer.store().to_vec()],
+                ..request::Contents::default()
+            },
+            None,
+        )
+        .unwrap();
+        request::stage(&ctx, &other).unwrap();
+        clear_machine_local_request(&ctx).unwrap();
+        assert_eq!(staged(), Some(other.clone()));
+        let error = format!("{:#}", stage_request_of(&ctx, &signer).unwrap_err());
+        assert!(error.contains("trust-request --clear"), "{error}");
+        assert_eq!(staged(), Some(other));
         let _ = fs::remove_dir_all(&root);
     }
 

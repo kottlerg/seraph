@@ -125,7 +125,9 @@ with a level and two flags
 ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Label 40).
 The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`. It checks too that
 it holds `timed`'s endpoint by name (`process_abi::TIMED_NAME`), as a session's leader does,
-and that the wall clock reads past the Unix epoch, logged as `floor clock`.
+and that the wall clock reads past the Unix epoch, logged as `floor clock`, and that it holds no
+service registry, `ProcessInfo.service_registry_cap` being 0 and a registry lookup of `timed`
+finding nothing, so the clock came by name, logged as `floor registry`.
 
 That its session's lines carry the session's origin is the log tester's check, since the tester
 holds `logd.query` and usertest none ([apps/log/README.md](../log/README.md) § Tester).
@@ -164,7 +166,8 @@ launches, in order:
   [services/procmgr/docs/ipc-interface.md](../../services/procmgr/docs/ipc-interface.md) § Label 40:
   `QUERY_IDENTITY`) names its app and the system scope with a nonempty label, since the build root
   seals the programs set. The child holds `timed` by name with the wall clock reading past the Unix
-  epoch (`clock:timed`), as does the same-app child it spawns.
+  epoch (`clock:timed`), as does the same-app child it spawns, which holds no service registry
+  (`unregistered:timed`).
 - `test.seraph.asks.files`, `/files`: `/` lists `apps` and `files`, and `/files` takes a file.
 - `test.seraph.asks.namespace-read`, `/files` and `/temp`: `/` lists `apps`, `files` and `temp`, and
   both are read-only.
@@ -187,7 +190,7 @@ launches, in order:
 - `test.seraph.asks.ungranted`, which asks `pwrmgr.deny` and which no grant names, no path: the
   child holds no `pwrmgr.deny`, an ask the default rules leave to consent, which the launch neither
   grants nor refers, and holds `timed` by name with the wall clock reading past the Unix epoch
-  (`clock:timed`).
+  (`clock:timed`) and no service registry (`unregistered:timed`).
 - `test.seraph.declares.storage`, which declares `storage` and `settings` and whose app names the
   group `test.seraph.declares.shared`, naming its own `/settings/<id>` and `/containers/<id>`:
   `/` lists `apps`, `settings`, `containers`, `groups` and `self`; `/self` lists `bundle`,
@@ -432,7 +435,7 @@ apps/usertest/
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```
 
-`usertest` ships no per-program testers itself. Each program under `apps/<name>/` may ship a
+`usertest` ships no per-program testers itself. Each crate under `apps/<name>/` may ship a
 tester at `apps/<name>/tester/`; the tester binary lands at `/system/tests/programs/<name>`, is
 packed as the hidden entry `<name>` of usertest's app, is named in the plan file's `TESTERS`
 (§ Testers), and is discovered at runtime under `/self/bundle/testers`, per [docs/testing.md §

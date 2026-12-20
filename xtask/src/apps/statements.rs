@@ -226,6 +226,7 @@ pub fn write_statements(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<b
         files,
         index: IndexSignature::Signed,
         sequence: fixture::SEQUENCE,
+        key: StatementKey::Build,
     };
     statement.write(signer, sysroot, fixture::CONFIG_DIR)?;
     write_set(signer, sysroot, test_install(fixture::IMAGE_SET)?, &set)?;
@@ -375,27 +376,42 @@ fn machine_app(
     Ok(row)
 }
 
-/// Whether a statement's index carries the build key's signature, and in
-/// which role.
+/// Whether a statement's index carries its key's signature, and in which
+/// role.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IndexSignature
 {
     /// In the machine-configuration role.
     Signed,
-    /// In the configuration role, which procmgr refuses for an index.
+    /// By the build's key in the configuration role, which procmgr refuses
+    /// for an index.
     WrongRole,
+    /// By the build's key in the boot-configuration role, which procmgr
+    /// refuses for an index.
+    BootRole,
     Unsigned,
 }
 
-/// A statement to write: its files by name, each a body the build's key
-/// signs in the machine-configuration role under its install path in the
-/// test statement's directory, whether its index is signed, and its index's
-/// `sequence`.
+/// The key that signs a statement's files and its index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementKey
+{
+    /// The build's signing key, which the build's root certifies.
+    Build,
+    /// The machine local test root, as a root (`Signer::sign_with_machine_local`).
+    MachineLocal,
+}
+
+/// A statement to write: its files by name, each a body its key signs in the
+/// machine-configuration role under its install path in the test statement's
+/// directory, whether its index is signed, its index's `sequence`, and its
+/// key.
 struct Statement
 {
     files: Vec<(String, Vec<u8>)>,
     index: IndexSignature,
     sequence: u64,
+    key: StatementKey,
 }
 
 impl Statement
@@ -423,20 +439,31 @@ impl Statement
         let used = encode_statement(self.sequence, &entries, &mut index)
             .map_err(|e| err!("encoding a statement's index ({e:?})"))?;
         index.truncate(used);
+        let sign = |body: &[u8], name: &str| match self.key
+        {
+            StatementKey::Build => signer.sign(body, roles, name),
+            StatementKey::MachineLocal => signer
+                .sign_with_machine_local(body, name)?
+                .context("the identity holds no machine local test root"),
+        };
+        let index_path = config_path("index");
         let index = match self.index
         {
-            IndexSignature::Signed => signer.sign(&index, roles, &config_path("index"))?,
-            IndexSignature::WrongRole => signer.sign(
-                &index,
-                RoleSet::of(&[Role::Configuration]),
-                &config_path("index"),
-            )?,
+            IndexSignature::Signed => sign(&index, &index_path)?,
+            IndexSignature::WrongRole =>
+            {
+                signer.sign(&index, RoleSet::of(&[Role::Configuration]), &index_path)?
+            }
+            IndexSignature::BootRole =>
+            {
+                signer.sign(&index, RoleSet::of(&[Role::BootConfiguration]), &index_path)?
+            }
             IndexSignature::Unsigned => index,
         };
         let mut objects = vec![("index".to_owned(), index)];
         for (name, body) in files
         {
-            let object = signer.sign(&body, roles, &config_path(&name))?;
+            let object = sign(&body, &config_path(&name))?;
             objects.push((name, object));
         }
         for (name, object) in objects
@@ -456,7 +483,10 @@ impl Statement
 /// Write the refusal statements under [`fixture::REFUSALS_DIR`]:
 /// [`fixture::UNSIGNED`], whose index carries no signature;
 /// [`fixture::WRONG_ROLE`], whose index is signed in the configuration
-/// role;
+/// role; [`fixture::BOOT_ROLE`], whose index is signed in the
+/// boot-configuration role; [`fixture::LOCAL_SIGNED`], whose index and one
+/// file, [`fixture::LOCAL_PIN_NAME`], the machine local test root signs, and
+/// [`fixture::BUILD_SIGNED`], the same statement signed by the build's key;
 /// [`fixture::OLDER`], the test statement of
 /// [`fixture::OLDER_SEQUENCE`], whose machine set is `older_set`; and
 /// [`fixture::BAD_USAGE`], whose one file, its trust file, holds the root
@@ -477,6 +507,7 @@ fn write_refusals(
         ],
         index: IndexSignature::Signed,
         sequence: fixture::OLDER_SEQUENCE,
+        key: StatementKey::Build,
     };
     older.write(
         signer,
@@ -486,12 +517,35 @@ fn write_refusals(
     for (name, index) in [
         (fixture::UNSIGNED, IndexSignature::Unsigned),
         (fixture::WRONG_ROLE, IndexSignature::WrongRole),
+        (fixture::BOOT_ROLE, IndexSignature::BootRole),
     ]
     {
         let statement = Statement {
             files: vec![(fixture::TRUST_NAME.to_owned(), trust.to_vec())],
             index,
             sequence: fixture::SEQUENCE,
+            key: StatementKey::Build,
+        };
+        statement.write(
+            signer,
+            sysroot,
+            &format!("{}/{name}", fixture::REFUSALS_DIR),
+        )?;
+    }
+    let local = signer
+        .machine_local_key()
+        .context("the identity holds the machine test root and no machine local test root")?;
+    let pin = format!("{}\n", signing::store::hex(&objsig::enrol::pin(local)));
+    for (name, key) in [
+        (fixture::LOCAL_SIGNED, StatementKey::MachineLocal),
+        (fixture::BUILD_SIGNED, StatementKey::Build),
+    ]
+    {
+        let statement = Statement {
+            files: vec![(fixture::LOCAL_PIN_NAME.to_owned(), pin.as_bytes().to_vec())],
+            index: IndexSignature::Signed,
+            sequence: fixture::SEQUENCE,
+            key,
         };
         statement.write(
             signer,
@@ -513,6 +567,7 @@ fn write_refusals(
         files: vec![(fixture::TRUST_NAME.to_owned(), bad.to_vec())],
         index: IndexSignature::Signed,
         sequence: fixture::SEQUENCE,
+        key: StatementKey::Build,
     };
     bad_usage.write(
         signer,

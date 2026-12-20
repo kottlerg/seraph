@@ -27,7 +27,7 @@ layer and the layers below and nothing above.
 |---|---|---|---|
 | Kernel | `ktest` | the bootloader, the kernel, the ABI crates, and ktest | the ESP alone: the bootloader, the kernel, and the ktest bundle (`/system/tests/ktest` in the `init` slot and the boot-time policy); the root and data partitions hold no file |
 | Services | `svctest` | init, every core service, driver and filesystem driver, the terminal, the runtime (`runtime/`), and the services' test features: svctest, its fixtures, the test-only drivers, and `ubench` | the kernel layer's, and the default service set less the terminal's recipe (crashd included, except in the `crash-endpoint` set, which stages none), the test recipe of each service svctest configures for its checks, svctest, the fixtures of its set, and the test class files; no file of the programs layer: nothing under `/system/tests/programs/`, and no recipe that names a file of the programs layer |
-| Programs | `usertest` | the programs a user runs for their own purpose, their testers, and usertest | the whole system |
+| Programs | `usertest` | the apps a user runs for their own purpose, their testers, and usertest | the whole system |
 
 - **A component is in exactly one layer.** The record is
   [`xtask/src/layers.rs`](../xtask/src/layers.rs), and the CI selection reads it
@@ -47,7 +47,7 @@ layer and the layers below and nothing above.
   list that names a file above its harness's layer, and on a build invocation that builds the
   components of two layers.
 - **A harness asserts on its own layer.** ktest on the kernel; svctest on the services, the runtime
-  and the kernel objects they hand out; usertest on each program's real I/O surface, consuming the
+  and the kernel objects they hand out; usertest on each app's real I/O surface, consuming the
   services as any program does. A tester asserts nothing about a service's internals.
 - **A change in a layer can affect that layer's harness and those above it, never one below.** A
   component's checks live in its own layer's harness, so a change runs them wherever it can affect
@@ -60,7 +60,8 @@ layer and the layers below and nothing above.
   where that component looks, and is still a test feature: `test-dma`, which devmgr binds from
   `/system/services/drivers/`, and the test recipes, class files and data files under
   `/system/config/` and `/data/` that the services read from their own directories. Nothing but a
-  program installs under `/programs/`.
+  program installs in the sysroot's `programs/`, which no image holds: the pack seals each into a
+  base app.
 - **The default image holds no test feature.** The pack composes four kinds of image from the
   record ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle,
   a services-layer image when svctest or ubench is staged, a test image, the whole system with its
@@ -284,7 +285,7 @@ harness-specific and MUST NOT include the bracketed summary substring.
 
 ## Per-program tester protocol
 
-A program under `apps/<name>/` MAY ship a tester. Its author opts in or skips; absence is the
+A crate under `apps/<name>/` MAY ship a tester. Its author opts in or skips; absence is the
 default. A test fixture under `services/fixtures/` ships none: svctest's phases drive the fixtures.
 
 ### Layout
@@ -411,7 +412,8 @@ sysroot/
 │           ├── ls            # one per command-line tool, each the tester
 │           │                 # of /commands/<tool>
 │           └── …
-└── programs/                 # program binaries
+└── programs/                 # program binaries, the base apps' input, which
+                              # no image holds
     ├── hello
     ├── log
     ├── shell
@@ -421,8 +423,8 @@ sysroot/
     └── …
 ```
 
-`/system/services/` and `/programs/` MUST NOT contain test harnesses, per-program testers or test
-fixtures; those live under `/system/tests/`. Test features also install under
+`/system/services/` and the sysroot's `programs/` MUST NOT contain test harnesses, per-program
+testers or test fixtures; those live under `/system/tests/`. Test features also install under
 `/system/services/drivers/`, `/system/config/svcmgr/tests/`, `/system/config/devmgr/tests/`,
 `/system/config/bundle/` (the ktest bundle's list) and `/data/`, where the components under test
 look for them; the default image holds none of them, nor anything under `/system/tests/`
@@ -440,14 +442,14 @@ Under `/system/tests/fixtures/` are the test fixtures the harnesses spawn, sourc
 [`services/fixtures/`](../services/fixtures/README.md): under `/system/tests/fixtures/programs/` the
 ones spawned as programs, `crashme`, `debugger`, `fsbench`, `leader`, `program-modes`,
 `spawn-target`, and `stdiotest`, each an image of the program role, which the `programs` component
-keeps in the program signing role, and none of which installs under `/programs/`, and the four
-release fixtures the build derives from `spawn-target` (`release-absent`, `release-malformed`,
+keeps in the program signing role, and none of which installs in the sysroot's `programs/`, and the
+four release fixtures the build derives from `spawn-target` (`release-absent`, `release-malformed`,
 `release-newer` and `release-older`); directly under `/system/tests/fixtures/` the ones a harness
 recipe starts as services, `debug-echo`, `hotplug-check`, and `service-modes`. `program-modes` is
 one image whose first argument names the mode, `capexhaust`, `deadline`, `demandpaged`,
 `faultstorm`, `narrow`, `pipefault`, `pipestress`, `relrofault`, `stackoverflow`, `threadchurn` or
-`threadstack`; `service-modes` likewise, `crasher`, `memhog` or `stopsrc`. Which
-consumer spawns or drives each one is owned by [services/svctest/README.md §
+`threadstack`; `service-modes` likewise, `crasher`, `memhog` or `stopsrc`. Which consumer spawns or
+drives each one is owned by [services/svctest/README.md §
 Fixtures](../services/svctest/README.md#fixtures) for `svctest` phases and by each fixture's README
 (`services/fixtures/<name>/README.md`, the modes of `program-modes` and `service-modes` each a
 section of theirs). Under `/system/config/svcmgr/tests/` are the harness recipes, and under
@@ -3528,14 +3530,15 @@ since all four in one CBMC problem took 29 minutes. The time limit of 10 minutes
 slowest harness of that run: room for a slower runner, and a harness past it costs the run no more
 than the limit. The slowest harnesses of `build-test` run 49823436782, devmgr-firmware's AML IRQ
 descriptor proof at 386 s and ipc's
-`procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
-it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
-`prove` job holds at most 417 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782, run 50425065174 for sessiond-config, run 50116663585 for devmgr-firmware and
-fatfs-parse, run 50425469333 for objsig's two layout proofs of version 1, and run 50439695817 for
-ipc): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in four of 311 to
-365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in three of 281 to 325 s,
-fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 7042 s in twenty of 281 to 401 s, objsig's 2279
+`procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_decoded_exactly` at 346 s,
+leave it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS`
+give, a `prove` job holds at most 417 s of harnesses by the times the weights were taken from
+(`build-test` run 49823436782, run 50425065174 for sessiond-config, run 50116663585 for
+devmgr-firmware and fatfs-parse, run 50425469333 for objsig's two layout proofs of version 1, and
+run 50439695817 for ipc): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's
+1380 s in four of 311 to 365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in
+three of 281 to 325 s, fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 7042 s in twenty of 281
+to 401 s, objsig's 2279
 s in six of 361 to 409 s, and sessiond-config's 3007 s in nine of 276 to 385 s. Each job adds about
 1.5 minutes of setup and build. The whole set runs as 71 jobs side by side. In the matrix's measured
 run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last

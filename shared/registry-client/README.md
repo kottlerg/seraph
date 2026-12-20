@@ -8,7 +8,8 @@ Client-side helper for the svcmgr name-to-cap discovery registry.
 
 Each process's `process_abi::ProcessInfo` carries at most one registry cap, the
 `service_registry_cap` procmgr seeds (per
-[abi/process-abi/README.md](../../abi/process-abi/README.md)); this crate caches that one cap.
+[abi/process-abi/README.md](../../abi/process-abi/README.md)), zero in a process in a session's
+tree; this crate caches that one cap.
 `install_registry_cap` stores it in a process-global atomic once in `_start`, and `registry_cap`
 reads it back so callers can issue `QUERY_ENDPOINT` without threading the cap through every API.
 `pack_name` packs a name of at most `NAME_MAX` = 64 bytes into `NAME_WORDS` payload words; all three

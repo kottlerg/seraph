@@ -724,25 +724,37 @@ pub const CONFIGURE_TREE_SLOTS: u64 = 2;
 /// Configure the tree of the leader `handle` names on the session creator
 /// `creator`, which created it: a `CONFIGURE_TREE` round staging the
 /// job-root mark, one staging the no-opt-out mark when `opt_out` is
-/// [`OptOut::Denied`], one stating the log source `log`, then the commit
-/// ([`configure_tree`]). The job-root capability the commit replies, or
-/// procmgr's code (0 when a call failed or the reply carried no capability).
+/// [`OptOut::Denied`], one staging the unsealed mark when `unsealed` is
+/// [`Unsealed::Allowed`], one stating the log source `log`, then the
+/// commit ([`configure_tree`]). The job-root capability the commit replies,
+/// or procmgr's code (0 when a call failed or the reply carried no
+/// capability).
 #[inline(never)]
-pub fn mark_job_root(creator: u64, handle: u64, opt_out: OptOut, log: LogSource)
--> Result<u64, u64>
+pub fn mark_job_root(
+    creator: u64,
+    handle: u64,
+    (opt_out, unsealed): (OptOut, Unsealed),
+    log: LogSource,
+) -> Result<u64, u64>
 {
-    let log = TreeRound::LogSource(log);
-    let rounds = match opt_out
+    let staged = [
+        Some(TreeRound::JobRoot),
+        (opt_out == OptOut::Denied).then_some(TreeRound::NoOptOut),
+        (unsealed == Unsealed::Allowed).then_some(TreeRound::Unsealed),
+        Some(TreeRound::LogSource(log)),
+        Some(TreeRound::Commit),
+    ];
+    let mut rounds = [TreeRound::Commit; 5];
+    let mut count: usize = 0;
+    for round in staged.into_iter().flatten()
     {
-        OptOut::Allowed => &[TreeRound::JobRoot, log, TreeRound::Commit][..],
-        OptOut::Denied => &[
-            TreeRound::JobRoot,
-            TreeRound::NoOptOut,
-            log,
-            TreeRound::Commit,
-        ][..],
-    };
-    match configure_tree(creator, handle, rounds)
+        if let Some(slot) = rounds.get_mut(count)
+        {
+            *slot = round;
+            count = count.saturating_add(1);
+        }
+    }
+    match configure_tree(creator, handle, rounds.get(..count).unwrap_or_default())
     {
         Ok(0) => Err(0),
         outcome => outcome,
@@ -780,7 +792,8 @@ fn configure_tree(creator: u64, handle: u64, rounds: &[TreeRound]) -> Result<u64
         TreeRound::LogSource(LogSource::System)
         | TreeRound::JobRoot
         | TreeRound::Commit
-        | TreeRound::NoOptOut => None,
+        | TreeRound::NoOptOut
+        | TreeRound::Unsealed => None,
     };
     let unsent = |rest: &[TreeRound]| {
         for cap in rest.iter().filter_map(endpoint)
@@ -831,6 +844,19 @@ pub enum OptOut
     Allowed,
     /// They may not: the leader's tree carries the no-opt-out attribute.
     Denied,
+}
+
+/// Whether a session's processes of an app entry whose seal carries
+/// `runs-unsealed` may create agents (`procmgr_labels::CREATE_UNSEALED`):
+/// the profile's `unsealed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsealed
+{
+    /// They may not (`unsealed = no`, the default).
+    Denied,
+    /// They may: the leader's tree carries the unsealed mark, which no job
+    /// root uses.
+    Allowed,
 }
 /// One `LIST_JOBS` page of the job root `root`: the listing's first, which
 /// draws every job's key afresh, for `after` `None`, else the page after

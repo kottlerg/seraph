@@ -1576,8 +1576,10 @@ deadlines and the logs. CI runs it in each usertest cell, in the cell's profile.
 The case boots no app. procmgr's refusals of an app's seal and of the files it names, at
 `READ_APP_FILE` and `CREATE_FROM_APP`, are shown by svctest's `procmgr_app_read` and
 `procmgr_app_create` phases, which read and create each refusal fixture of the fixtures test set
-and check the code procmgr answers ([services/svctest/README.md](../services/svctest/README.md)
-§ Fixtures; § Harnesses in sessions above).
+and check the code procmgr answers; `procmgr_app_create` also creates an agent through
+`CREATE_UNSEALED` from an entry whose seal carries `runs-unsealed`
+([services/svctest/README.md](../services/svctest/README.md) § Fixtures; § Harnesses in sessions
+above).
 
 ### Required DMA confinement (`dma-confinement` case)
 

@@ -730,8 +730,8 @@ impl Sessiond
     /// view comes before the leader, since an app leader is created from the
     /// row the view resolves and installed with the view's root. Then
     /// configure the leader's tree (a job root, the no-opt-out mark when the
-    /// profile denies the opt-out, and its log source the session's
-    /// endpoint), fill the entry with what was made and the job-root
+    /// profile denies the opt-out, the unsealed mark when it allows unsealed
+    /// code, and its log source the session's endpoint), fill the entry with what was made and the job-root
     /// capability, and observe the leader; the pin is given up whatever the
     /// outcome. On an error nothing is left made, and the relay is deleted or
     /// posted ([`Unmade`]).
@@ -793,7 +793,12 @@ impl Sessiond
         // Each create of the leader starts a job of its own, which the
         // job-root capability lists and destroys (§ Stop Sources).
         let marked = crate::logd::source(viewed.log_parent).and_then(|log| {
-            calls::mark_job_root(self.session_creator, handle, record.opt_out(), log)
+            calls::mark_job_root(
+                self.session_creator,
+                handle,
+                (record.opt_out(), record.unsealed()),
+                log,
+            )
         });
         let jobs = *marked.as_ref().unwrap_or(&0);
         let made = Session {

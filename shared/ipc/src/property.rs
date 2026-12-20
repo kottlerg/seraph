@@ -4875,8 +4875,11 @@ pub(crate) fn candidate_round_trip_holds(words: &[u64], index: usize)
 /// [`create_name`] reads the name block of a create request at word 1, past
 /// [`ARGV_ENV_HEADER_WORDS`] more words when the label sets
 /// [`CREATE_ARGV_ENV`] and one more when it sets [`CREATE_MEMORY_MAX`], at
-/// most [`CREATE_NAME_MAX`] bytes; [`read_verified_name`] the block at word
-/// 2 of a `READ_VERIFIED` request, to the same limit. An argv/env header's
+/// most [`CREATE_NAME_MAX`] bytes, and `procmgr_labels::unsealed_path` the
+/// same block of a `CREATE_UNSEALED` request, at most
+/// `procmgr_labels::CREATE_UNSEALED_PATH_MAX` bytes; [`read_verified_name`]
+/// the block at word 2 of a `READ_VERIFIED` request, to the same limit as a
+/// create's name. An argv/env header's
 /// words read back as the header they carry.
 pub(crate) fn procmgr_names_hold(req: &IpcMessage)
 {
@@ -4902,6 +4905,13 @@ pub(crate) fn procmgr_names_hold(req: &IpcMessage)
     assert!(
         same(read_verified_name(req), name_block(req, 2, CREATE_NAME_MAX)),
         "a READ_VERIFIED request's name was misplaced"
+    );
+    assert!(
+        same(
+            crate::procmgr_labels::unsealed_path(req),
+            name_block(req, at, crate::procmgr_labels::CREATE_UNSEALED_PATH_MAX)
+        ),
+        "a CREATE_UNSEALED request's path was misplaced"
     );
     let words = [
         word_of(req, 1),
@@ -5640,7 +5650,8 @@ pub(crate) fn install_round_read_holds(req: &IpcMessage)
 }
 
 /// [`TreeRound::decode`] takes a request exactly when it carries one data
-/// word, `TREE_JOB_ROOT`, `TREE_COMMIT` or `TREE_NO_OPT_OUT`, and one cap,
+/// word, `TREE_JOB_ROOT`, `TREE_COMMIT`, `TREE_NO_OPT_OUT` or
+/// `TREE_UNSEALED`, and one cap,
 /// the handle naming the process; or the two words `TREE_LOG_SOURCE` and
 /// `LOG_SOURCE_SYSTEM` and that one cap; or `TREE_LOG_SOURCE` and
 /// `LOG_SOURCE_SESSION` or `LOG_SOURCE_SERVICE` and two caps, the handle and
@@ -5653,12 +5664,12 @@ pub(crate) fn tree_round_holds(req: &IpcMessage)
 {
     use crate::procmgr_labels::{
         LOG_SOURCE_SERVICE, LOG_SOURCE_SESSION, LOG_SOURCE_SYSTEM, TREE_COMMIT, TREE_JOB_ROOT,
-        TREE_LOG_SOURCE, TREE_NO_OPT_OUT, TreeRound, tree_round,
+        TREE_LOG_SOURCE, TREE_NO_OPT_OUT, TREE_UNSEALED, TreeRound, tree_round,
     };
     let expected = matches!(
         (req.words(), req.caps().len()),
         (
-            &[TREE_JOB_ROOT | TREE_COMMIT | TREE_NO_OPT_OUT]
+            &[TREE_JOB_ROOT | TREE_COMMIT | TREE_NO_OPT_OUT | TREE_UNSEALED]
                 | &[TREE_LOG_SOURCE, LOG_SOURCE_SYSTEM],
             1
         ) | (
@@ -6011,7 +6022,7 @@ pub(crate) fn app_target_round_trip_holds(label: u64, at: usize, read: AppTarget
 
 /// [`IdentityAnswer::decode`] reads a `QUERY_IDENTITY` reply's flags word 0:
 /// none when the reply delivers no word or the flags hold a bit outside the
-/// three; `Unrecorded` when they are zero; none when they are not zero but
+/// four (`IDENTITY_FLAGS`); `Unrecorded` when they are zero; none when they are not zero but
 /// lack `IDENTITY_RECORDED`; and otherwise a record exactly when a root scope
 /// reads at words 1 to 5 ([`root_scope_read`]) and the identifier's and the
 /// entry's name blocks follow the pin at words 6 to 13 and the hash at words

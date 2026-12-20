@@ -125,7 +125,11 @@ use core::prelude::rust_2024::*;
 ///      numbers the spawner gave the process and itself
 ///      (`procmgr_labels::START_PROCESS`), are appended after
 ///      [`ProcessInfo::exec_path`]; every other field offset is unchanged.
-pub const PROCESS_ABI_VERSION: u32 = 30;
+/// v31: [`ProcessInfo::exec_path`] with [`ProcessInfo::exec_identifier_len`]
+///      zero names the path an agent's creator walked to its executable
+///      (`procmgr_labels::CREATE_UNSEALED`), which [`ProcessInfo::agent_exec`]
+///      reads; the layout is unchanged.
+pub const PROCESS_ABI_VERSION: u32 = 31;
 
 /// The longest [`ProcessInfo::exec_identifier`], in bytes: the bound of an
 /// app's identifier (`objsig::app::ident::IDENTIFIER_MAX`), which procmgr
@@ -953,10 +957,12 @@ pub struct ProcessInfo
     pub restore_sp: u64,
 
     /// `CSpace` slot of a SEND on the namespace endpoint of the directory of
-    /// the app whose entry made the process, its bundle: what the view
+    /// the app whose entry made the process, its bundle, or of its creator's
+    /// app in an agent (`procmgr_labels::CREATE_UNSEALED`): what the view
     /// installer staged with `procmgr_labels::VIEW_BUNDLE`. Delivered as
     /// [`Self::system_root_cap`] is, with the same rights. Zero when the view
-    /// carries none, and in a process no app's entry made.
+    /// carries none, and in a process no app's entry made that is not an
+    /// agent.
     pub bundle_cap: u64,
 
     /// The number of entries of [`Self::granted`] in use, at most
@@ -967,7 +973,7 @@ pub struct ProcessInfo
     /// (`procmgr_labels::INSTALL_GRANTS`), in the order it staged them, each
     /// name distinct: the process's granted table, which it reads by name
     /// ([`Self::granted_cap`]) and which its parent never held. Empty in a
-    /// process no app's entry made.
+    /// process no app's entry made that is not an agent.
     pub granted: [GrantedCap; GRANTED_MAX],
 
     /// The length of [`Self::exec_identifier`]'s name in bytes, at most
@@ -975,7 +981,8 @@ pub struct ProcessInfo
     pub exec_identifier_len: u32,
 
     /// The length of [`Self::exec_path`]'s path in bytes, at most
-    /// [`EXEC_PATH_MAX`]; zero whenever [`Self::exec_identifier_len`] is.
+    /// [`EXEC_PATH_MAX`]; zero in a process neither an app's entry nor an
+    /// agent's creator made.
     pub exec_path_len: u32,
 
     /// The identifier of the app whose seal lists the executable procmgr
@@ -989,7 +996,10 @@ pub struct ProcessInfo
     /// The seal path of that executable in that app, in its first
     /// [`Self::exec_path_len`] bytes, zero past them: the file the process
     /// runs, which the seal lists as a program line. Read together,
-    /// [`Self::exec_name`].
+    /// [`Self::exec_name`]. In an agent (`procmgr_labels::CREATE_UNSEALED`),
+    /// whose [`Self::exec_identifier_len`] is zero, the path its creator
+    /// walked to the executable, as the creator named it
+    /// ([`Self::agent_exec`]).
     pub exec_path: [u8; EXEC_PATH_MAX],
 
     /// The number the process's spawner gave it, which `START_PROCESS`
@@ -1052,6 +1062,49 @@ impl ProcessInfo
             *out = *byte;
         }
         self.exec_identifier_len = identifier_len;
+        self.exec_path_len = path_len;
+        true
+    }
+
+    /// The path an agent's creator walked to the executable it runs
+    /// ([`Self::exec_path`] with [`Self::exec_identifier_len`] zero);
+    /// `None` in a process that is no agent, and when the length is past its
+    /// bound.
+    #[must_use]
+    pub fn agent_exec(&self) -> Option<&[u8]>
+    {
+        if self.exec_identifier_len != 0
+        {
+            return None;
+        }
+        let path = self
+            .exec_path
+            .get(..usize::try_from(self.exec_path_len).ok()?)?;
+        (!path.is_empty()).then_some(path)
+    }
+
+    /// Record `path` as the path an agent's creator walked to its executable
+    /// ([`Self::agent_exec`]), zero-padded to its bound, and clear the
+    /// identifier. Returns `false`, and writes nothing, when `path` is empty
+    /// or past its bound.
+    pub fn set_agent_exec(&mut self, path: &[u8]) -> bool
+    {
+        let Ok(path_len) = u32::try_from(path.len())
+        else
+        {
+            return false;
+        };
+        if path.is_empty() || path.len() > EXEC_PATH_MAX
+        {
+            return false;
+        }
+        self.exec_identifier = [0; EXEC_IDENTIFIER_MAX];
+        self.exec_path = [0; EXEC_PATH_MAX];
+        for (out, byte) in self.exec_path.iter_mut().zip(path)
+        {
+            *out = *byte;
+        }
+        self.exec_identifier_len = 0;
         self.exec_path_len = path_len;
         true
     }
@@ -1471,6 +1524,34 @@ mod tests
         assert_eq!(info.exec_name(), None);
         info.exec_path_len = u32::try_from(EXEC_PATH_MAX + 1).unwrap();
         assert_eq!(info.exec_name(), None);
+    }
+
+    // Defect guarded: an agent's path read as an app's executable, or an
+    // app's as an agent's; a path past its bound truncated instead of
+    // refused; an agent's path that keeps an earlier identifier, which a
+    // reader would join to it.
+    #[test]
+    fn an_agent_path_is_read_alone_and_never_as_an_exec_name()
+    {
+        // SAFETY: every field of `ProcessInfo` is an integer or an array of
+        // them, for which all-zero bytes are a valid value.
+        let mut info: ProcessInfo = unsafe { core::mem::zeroed() };
+        assert_eq!(info.agent_exec(), None);
+        assert!(info.set_exec_name(b"org.example.app", b"bin/app"));
+        assert_eq!(info.agent_exec(), None);
+        assert!(info.set_agent_exec(b"/files/a.out"));
+        assert_eq!(info.agent_exec(), Some(&b"/files/a.out"[..]));
+        assert_eq!(info.exec_name(), None);
+        assert_eq!(info.exec_identifier, [0; EXEC_IDENTIFIER_MAX]);
+        assert_eq!(info.exec_path[12..], [0; EXEC_PATH_MAX - 12]);
+        let longest = [b'a'; EXEC_PATH_MAX];
+        assert!(info.set_agent_exec(&longest));
+        assert_eq!(info.agent_exec(), Some(&longest[..]));
+        assert!(!info.set_agent_exec(&[b'a'; EXEC_PATH_MAX + 1]));
+        assert!(!info.set_agent_exec(b""));
+        assert_eq!(info.agent_exec(), Some(&longest[..]));
+        info.exec_path_len = u32::try_from(EXEC_PATH_MAX + 1).unwrap();
+        assert_eq!(info.agent_exec(), None);
     }
 
     // Defect guarded: a `PT_TLS` memsz near `u64::MAX` whose rounding wraps to

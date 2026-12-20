@@ -112,6 +112,8 @@ pub struct EntrySpec
     pub hidden: bool,
     /// The `interpreter` mark.
     pub interpreter: bool,
+    /// The `runs-unsealed` mark, which the seal alone states.
+    pub runs_unsealed: bool,
     /// For an interpreted entry, its interpreter.
     pub interpreted: Option<Triple>,
 }
@@ -394,7 +396,7 @@ fn entries(spec: &AppSpec) -> Vec<Entry<'_>>
             presents: entry.presents,
             callers: entry.callers,
             hidden: entry.hidden,
-            runs_unsealed: false,
+            runs_unsealed: entry.runs_unsealed,
             interpreter: entry.interpreter,
             interpreted: entry.interpreted.as_ref().map(|triple| Interpreter {
                 pin: &triple.pin,

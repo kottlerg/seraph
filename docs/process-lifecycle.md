@@ -493,8 +493,10 @@ Implementation status: `CREATE_FROM_APP`, its launcher-handle reply, the identit
 Label 40: `QUERY_IDENTITY`, § Session creator), and so are the view installer and the start's
 refusal until the view is committed (§ Label 49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`,
 § Label 2: `START_PROCESS`). The session's view service installs the views of the children a
-leader's jobs launch ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). Design
-intent, not yet implemented: `CREATE_UNSEALED`, by
+leader's jobs launch ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)), and so is
+`CREATE_UNSEALED` (§ Label 62: `CREATE_UNSEALED`); the view service admits an agent under its
+creator's view (`INHERIT_VIEW`) and refuses its launch. Design intent, not yet implemented: the
+agent's runtime reading its path as its executable and the runner entry, by
 [#2158](https://github.com/kottlerg/seraph/issues/2158).
 
 Every process of a session is created from an app's entry
@@ -523,7 +525,11 @@ chain reaches, installs the child's view (its root, working directory, bundle an
 and procmgr refuses `START` of the child until that view is committed. The session's view service
 is to hold that installer ([namespace-model.md](namespace-model.md) § Views). Code no key
 signed is created only as an agent of its creator's identity, through `CREATE_UNSEALED`
-([application-model.md](application-model.md) § Unsealed agents).
+([application-model.md](application-model.md) § Unsealed agents): procmgr admits it from a process
+of an entry whose seal carries `runs-unsealed`, in a tree carrying the unsealed attribute
+(§ Tree Attributes) and no job root, or from an agent of one, reads the file the creator walked
+once, loads it private with no signature check, and records the creator's app on the agent,
+flagged an agent, which `QUERY_IDENTITY` answers.
 
 ---
 
@@ -674,13 +680,13 @@ Implementation status: the session-creator capability is implemented, served the
 hidden-entry right and its view-installer right, and so is the view installer it mints ([procmgr IPC
 interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Label 49:
 `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`), and so are `CONFIGURE_TREE`'s rounds and commit
-with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), the private-image
-attribute (`CREATE_PRIVATE_IMAGE`), the session mark and the full pool status and service registry
-it withholds, and the anchor set, which procmgr builds on `TRUST_EXTEND` and sessiond asks for each
-session's tree whose profile's `trust` rule names the machine scope (§ Label 57: `TRUST_EXTEND`;
-[Session Supervision](session-supervision.md) § The machine scope). Design intent, not yet
-implemented: the unsealed flag by [#2158](https://github.com/kottlerg/seraph/issues/2158) and the
-origin token by [#2161](https://github.com/kottlerg/seraph/issues/2161).
+with the job-root mark, the no-opt-out mark and the unsealed mark (§ Label 51: `CONFIGURE_TREE`),
+the private-image attribute (`CREATE_PRIVATE_IMAGE`), the session mark and the full pool status and
+service registry it withholds, and the anchor set, which procmgr builds on `TRUST_EXTEND` and
+sessiond asks for each session's tree whose profile's `trust` rule names the machine scope (§ Label
+57: `TRUST_EXTEND`; [Session Supervision](session-supervision.md) § The machine scope). Design
+intent, not yet implemented: the origin token by
+[#2161](https://github.com/kottlerg/seraph/issues/2161).
 
 A tree attribute is a value procmgr keeps for a process and gives every process that process
 creates, so it holds for a whole process tree; the job-root mark alone is the marked process's own
@@ -713,7 +719,9 @@ sessiond); its rights are minting a view installer, starting a profile's hidden 
   the job-root capability (§ Jobs and Job Control); the no-opt-out mark (`TREE_NO_OPT_OUT`), under
   which procmgr refuses `DECLARE_NO_DEBUG` and `DECLARE_NO_CORE` (`UNAUTHORIZED`) to every
   process of the tree, a session's profile having denied the opt-out from debug and core
-  (`debug_opt_out = no`); the unsealed flag, the log source and the origin token.
+  (`debug_opt_out = no`); the unsealed mark (`TREE_UNSEALED`), under which a process of the tree
+  other than its job root may create agents (`CREATE_UNSEALED`), a session's profile having
+  allowed unsealed code (`unsealed = yes`); the log source and the origin token.
 - **The per-tree log source.** procmgr mints each process's `log_send_cap` from its tree's log
   source: a session's leader and services from the session's source, which sessiond configures, and
   every other process of a session from its creator's. A process outside every session is minted

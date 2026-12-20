@@ -255,6 +255,7 @@ fn entry(name: &str, exec: &str, presents: Presents) -> ManifestEntry
             callers: Callers::Any,
             hidden: false,
             interpreter: false,
+            runs_unsealed: false,
             interpreted: None,
         },
         requests: Requests::default(),
@@ -604,7 +605,8 @@ fn leader_app(leader: &[u8]) -> AppSpec
 
 /// The fixtures set: the apps svctest's procmgr phases launch, the leader
 /// app ([`leader_app`]), whose executable is `leader` and whose
-/// [`catalogue::LEADER_CHANGED_FILE`] its store copy changes, the crashme app,
+/// [`catalogue::LEADER_CHANGED_FILE`] its store copy changes, the agents app,
+/// whose one entry carries `runs-unsealed`, the crashme app,
 /// whose one shown entry's executable is `crashme`, then the refusal
 /// fixtures.
 ///
@@ -638,6 +640,9 @@ fn fixtures_set(
     });
     let mut hidden = entry(catalogue::HIDDEN_ENTRY, HIDDEN_EXEC, Presents::None);
     hidden.entry.hidden = true;
+    // The job-leader session's leader: procmgr refuses it CREATE_UNSEALED as
+    // a job root, whatever its entry carries.
+    hidden.entry.runs_unsealed = true;
     // The interpreter precedes the app whose entry names it.
     let specs = [
         one_entry_app(catalogue::IDENTITY_APP, catalogue::IDENTITY_ENTRY, body),
@@ -675,6 +680,7 @@ fn fixtures_set(
                 program(catalogue::SECOND_PROGRAM, body),
             ],
         ),
+        agents_app(body),
         test_app(
             catalogue::CRASHME_APP,
             &[],
@@ -712,6 +718,24 @@ fn fixtures_set(
     }
     write_refusals(signing, body, &mut set)?;
     Ok(set)
+}
+
+/// The agents app of the fixtures set: its one entry, carrying
+/// `runs-unsealed`, whose executable is `body`.
+fn agents_app(body: &[u8]) -> AppSpec
+{
+    let mut agents = entry(
+        catalogue::AGENT_ENTRY,
+        catalogue::AGENT_EXEC,
+        Presents::None,
+    );
+    agents.entry.runs_unsealed = true;
+    test_app(
+        catalogue::AGENT_APP,
+        &[],
+        &[agents],
+        vec![program(catalogue::AGENT_EXEC, body)],
+    )
 }
 
 /// The text of the interpreted app's script, a program-role file its

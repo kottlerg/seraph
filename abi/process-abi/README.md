@@ -50,7 +50,7 @@ The struct MUST be `#[repr(C)]` with stable layout. The process MUST check
 The authoritative field list, with per-field doc comments and exact order, is
 [`src/lib.rs`](src/lib.rs) (`struct ProcessInfo`). This README summarises the
 field groups rather than mirroring every field, so the two cannot drift. As of
-`PROCESS_ABI_VERSION` 30 the groups are (every `*_cap` field a `u64` capability
+`PROCESS_ABI_VERSION` 31 the groups are (every `*_cap` field a `u64` capability
 handle):
 
 - **Process identity** — `version`, `self_thread_cap`, `self_aspace_cap`,
@@ -113,27 +113,31 @@ handle):
   point, from which the runtime resumes it once it has rebound every handle
   ([docs/checkpoint-restore.md](../../docs/checkpoint-restore.md) § Restore entry and handle
   rebinding).
-- **Installed view** (v28) — `bundle_cap`, `granted_count`, `granted`: in a process an app's entry
-  made, the app's bundle directory and the granted table, up to `GRANTED_MAX` (16) named
-  capabilities (`GrantedCap`: a cap and a name of up to `GRANTED_NAME_MAX` (64) bytes), which the
-  view installer committed and procmgr copies at the start; `ProcessInfo::granted_cap` finds an
-  entry by its whole name. The view's root and working directory arrive in the **Namespace**
-  fields. Zero and empty in any other process
-  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 50). A
-  session's leader and every process its view service installs hold the floor's named
-  capabilities (`FLOOR_NAMES`: `timed`'s endpoint, the wall clock) whatever its entry asks, in
-  this table
+- **Installed view** (v28) — `bundle_cap`, `granted_count`, `granted`: in a process an
+  app's entry made, and in an agent (`CREATE_UNSEALED`), which runs under its creator's view
+  (viewd's `INHERIT_VIEW`), the app's bundle directory and the granted table, up to `GRANTED_MAX`
+  (16) named capabilities (`GrantedCap`: a cap and a name of up to `GRANTED_NAME_MAX` (64) bytes),
+  which the view installer committed and procmgr copies at the start; `ProcessInfo::granted_cap`
+  finds an entry by its whole name. The view's root and working directory arrive in the
+  **Namespace** fields. Zero and empty in any other process ([procmgr's IPC
+  interface](../../services/procmgr/docs/ipc-interface.md) § Label 50). A session's leader and every
+  process its view service installs hold the floor's named capabilities (`FLOOR_NAMES`: `timed`'s
+  endpoint, the wall clock) whatever its entry asks, in this table
   ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities). A
   child a session process spawns from a file (`CREATE_FROM_FILE`) is given none in this table and
   holds no service registry, so it finds `timed` only in a named round its spawner serves; no
-  session process is created from a file in any image.
+  session process is created with `CREATE_FROM_FILE` in any image.
 - **Executable name** (v29) — `exec_identifier_len`, `exec_path_len`, `exec_identifier`,
   `exec_path`: in a process an app's entry made, the executable procmgr loaded, named by the
   identifier of the app whose seal lists it (the interpreter's for an interpreted entry, the
   creator's for a program of the creator's own app), up to `EXEC_IDENTIFIER_MAX` (255) bytes, and
   its seal path there, up to `EXEC_PATH_MAX` (255) bytes, the seal format's bounds.
   `ProcessInfo::exec_name` reads both; empty in any other process
-  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 39).
+  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 39). In an
+  agent (v31), `exec_identifier` is empty and `exec_path` holds the path its creator walked to
+  the file it was created from, up to `EXEC_PATH_MAX` bytes: `ProcessInfo::agent_exec` reads it,
+  and `exec_name` answers nothing there, since no app's seal names an agent's executable
+  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 62).
 - **Process numbers** (v30) — `number` and `parent_number`, `u32` each: the number the creator
   gave this process and the creator's own, which procmgr writes from the creator's
   `START_PROCESS` ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md)

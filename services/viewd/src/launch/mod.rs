@@ -45,7 +45,9 @@
 //!
 //! `INHERIT_VIEW` on a job badge naming a launch view installs that view
 //! on a same-app child of its holder: a program of the view's own app that
-//! procmgr records as such (`procmgr_labels::IDENTITY_OWN_PROGRAM`). The
+//! procmgr records as such (`procmgr_labels::IDENTITY_OWN_PROGRAM`), or an
+//! agent of a process of that app (`procmgr_labels::IDENTITY_AGENT`), which
+//! `LAUNCH_VIEW` refuses, since its record names its creator's entry. The
 //! child is observed itself, and a view lives while any process it is
 //! installed on runs (`viewd_compose::launch::Lifetime`), so it outlives
 //! its launcher while a same-app descendant runs; the view of a job's first
@@ -995,11 +997,13 @@ fn inherit(
 
 /// Whether the child procmgr recorded as `identity` runs under a launch
 /// view of the app at `app`: a program of that app's own seal
-/// (`procmgr_labels::IDENTITY_OWN_PROGRAM`), whose record a set row of the
-/// session maps to the app. Every child `INHERIT_VIEW` admits passes here.
+/// (`procmgr_labels::IDENTITY_OWN_PROGRAM`) or an agent of a process of
+/// that app (`procmgr_labels::IDENTITY_AGENT`), whose record a set row of
+/// the session maps to the app. Every child `INHERIT_VIEW` admits passes
+/// here.
 fn inheritable(viewd: &Viewd, identity: &calls::Identity, app: usize) -> bool
 {
-    identity.flags & procmgr_labels::IDENTITY_OWN_PROGRAM != 0
+    identity.flags & (procmgr_labels::IDENTITY_OWN_PROGRAM | procmgr_labels::IDENTITY_AGENT) != 0
         && admitted_app(viewd, identity).is_ok_and(|admitted| admitted == app)
 }
 
@@ -1293,6 +1297,13 @@ fn launched_app(
 {
     let identity = calls::identity(launcher, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
         .ok_or(viewd_errors::NOT_ADMITTED)?;
+    // An agent's record names its creator's app and entry, which are not
+    // its own: launched, it would hold that entry's grants. It runs only
+    // under its creator's view (`INHERIT_VIEW`, [`inheritable`]).
+    if identity.flags & procmgr_labels::IDENTITY_AGENT != 0
+    {
+        return Err(viewd_errors::NOT_ADMITTED);
+    }
     let own = admitted_app(viewd, &identity)?;
     let interpreter = if identity.flags & procmgr_labels::IDENTITY_INTERPRETED == 0
     {

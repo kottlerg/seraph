@@ -4,7 +4,8 @@
 // services/procmgr/src/client_wait.rs
 
 //! procmgr's bound on the requests that wait on servers their senders chose
-//! (`CREATE_FROM_FILE`, `READ_VERIFIED`, `READ_APP_FILE`, `CREATE_FROM_APP`,
+//! (`CREATE_FROM_FILE`, `READ_VERIFIED`, `CREATE_UNSEALED`, `READ_APP_FILE`,
+//! `CREATE_FROM_APP`,
 //! `SNAPSHOT`, `CHECKPOINT`, `OPEN_INDEX`, `READ_MEMBER`, `TRUST_EXTEND`;
 //! services/procmgr/docs/ipc-interface.md
 //! § Requests that wait on a sender's server): one per sender and

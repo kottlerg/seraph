@@ -152,6 +152,7 @@ pub fn specs(sysroot: &Path) -> Result<Vec<AppSpec>>
                     callers: Callers::Any,
                     hidden: false,
                     interpreter: false,
+                    runs_unsealed: false,
                     interpreted: None,
                 },
                 requests: Requests {

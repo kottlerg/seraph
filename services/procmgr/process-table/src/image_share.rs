@@ -139,6 +139,21 @@ pub struct ImageKey
     pub len: u64,
 }
 
+impl ImageKey
+{
+    /// The key of `body`, which no signature record names (an agent's,
+    /// `ipc::procmgr_labels::CREATE_UNSEALED`): its SHA-512 and its length,
+    /// computed from the bytes procmgr read.
+    #[must_use]
+    pub fn of_body(body: &[u8]) -> Self
+    {
+        Self {
+            hash: crypto::sha512(body),
+            len: body.len() as u64,
+        }
+    }
+}
+
 /// One instance's use of a cached object, which [`ImageCache::acquire`] and
 /// [`ImageCache::insert`] give and [`ImageCache::release`] takes back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

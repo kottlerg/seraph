@@ -75,9 +75,13 @@ checks a file the seal lists against its line, at the request of a reader whose 
 role (`procmgr_labels::READ_APP_FILE`, § Seals and Sets), and at a create from an app's entry
 (`CREATE_FROM_APP`), which svctest's `procmgr_app_read` and `procmgr_app_create` phases exercise
 on both architectures. The right that § Signature Policy in procmgr describes,
-to create from an image no record verifies, is design intent, not yet implemented
-(`CREATE_UNSEALED`, § Code with no signer): no creator can hold it, so procmgr creates no process
-from an image that does not verify. `cargo xtask test signing` boots each refusal on both
+to create from an image no record verifies, is `CREATE_UNSEALED` (§ Code with no signer): only a
+process of an entry whose seal carries `runs-unsealed`, below the leader of a session whose profile
+sets `unsealed = yes`, or an agent of one, holds it, and no profile the default image ships sets it.
+svctest's `procmgr_app_create` phase creates an agent, and is refused the create from svctest, from
+an entry without the attribute, from the leader and from the entry outside such a tree, on both
+architectures.
+`cargo xtask test signing` boots each refusal on both
 architectures: a tampered kernel, a tampered bundle entry, a validly signed driver added to the
 bundle under a name its index does not hold, a bundle entry validly signed over a body other than
 its index line's, a revoked intermediate, a bundle without its boot-time policy, a policy signed by
@@ -113,7 +117,7 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| `CREATE_UNSEALED` and unsealed agents (§ Code with no signer, § Verifier Discipline, § Signature Policy in procmgr) | #2158 |
+| An agent's executable path, and the runner entry a leader's request launches (§ Code with no signer, § Principles) | #2158 |
 | The local signer and its `MACHINE_LOCAL` root (§ Configuration) | #1416 (v0.5.0) |
 | Owner scope: owners' trust directories and sets (§ Scopes) | #2172 (v0.5.0) |
 | The project root and release signing (§ Roots) | #1073 (v0.9.0) |
@@ -144,9 +148,9 @@ are design intent, not yet implemented (§ Code with no signer, § Scopes).
 - **The kernel verifies nothing.** The kernel provides mechanism only; it parses no signature and
   holds no key.
 - **The right to run an unverified image is a capability**, held on procmgr's record of the
-  creator, never a flag a caller asserts ([capability-model.md](capability-model.md)). Design
-  intent (#2158): the right is `CREATE_UNSEALED`, and what it creates runs as an agent of its
-  creator, holding nothing its creator does not (§ Code with no signer).
+  creator, never a flag a caller asserts ([capability-model.md](capability-model.md)). The right
+  is `CREATE_UNSEALED`, and what it creates runs as an agent of its creator, under its creator's
+  view (`INHERIT_VIEW`), holding nothing its creator does not (§ Code with no signer).
 - **A root counts only in its scope.** A root of the boot store is trusted for the roles its usage
   holds; a machine root counts for the app role alone, and only in the process trees given it, and
   by design intent so does an owner root (#2172) (§ Scopes).
@@ -179,7 +183,7 @@ holds to code it runs (§ Code with no signer).
 | **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, which the running system cannot write where the firmware confines its variable store (§ Trust Store, The effective lock), and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). The enrolled store holds root pins, and the bootloader uses a root's key file only when its SHA-512 equals the pin, so a changed key file makes no other key trusted. | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it; on riscv64 and on x86_64's OVMF built without SMM so can the running system, which can also enrol roots in it for the boots after it (§ Trust Store, The effective lock). An ESP writer who deletes or changes key files makes their roots unusable, a denial, and blocks no signed revocation. |
 | **Lock rollback.** Loosen the boot chain's lock (whether Secure Boot is required, who may enrol roots, whether the debug knobs apply) by putting back an older signed object. | The lock is in no signed object a storage writer can put back: it lives in the enrolled store and the built-in store, the boot runs under the stricter of the two, read once the floor check has passed and before any trust request, and the variable's lock loosens only by a request signed under its `lock_root` that names this machine's `machine_id` and `generation`, which the loosening raises, so no request replays (§ Trust Store). | An attacker at the firmware's shell who deletes the variable drops the lock to the built-in one. On riscv64 and on x86_64's OVMF built without SMM the running system can rewrite the variable, so the lock there is no boundary (§ Trust Store, The effective lock). |
 | **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Built for the machine scope, the identity reply's scope and label, and the shell's listing of them; design intent for the owner scope (#2172) and the other places that show them (#2159): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. A machine grant names an app by identifier, so it would reach a machine root's app of an image app's identifier in a session that lacks the image's app; the view service applies it only where image policy's grants ceiling admits the identifier in the scope of the app's root, and never to an owner root's app ([Application Model](application-model.md) § Grants). |
-| **Unverified code.** Run code no trusted key signed. | Design intent (#2158): only a process of an entry whose seal carries `runs-unsealed`, in a process tree its profile flags, creates unsealed code, which runs as an agent of its creator, under its creator's view and with nothing more (§ Code with no signer). | An agent holds everything its creator's view holds: a creator that runs code an attacker supplied hands it that view. |
+| **Unverified code.** Run code no trusted key signed. | Only a process of an entry whose seal carries `runs-unsealed`, in a process tree its profile flags and below its leader, creates unsealed code, which runs as an agent of its creator, under its creator's view and with nothing more (§ Code with no signer). | An agent holds everything its creator's view holds: a creator that runs code an attacker supplied hands it that view. |
 | **Configuration tampering.** Change a policy-bearing configuration file (`/system/config/svcmgr/services/*.svc`) so a verified binary runs under altered policy. | Each policy-bearing file is signed in the configuration role, which no binary is accepted in, and its consumer has procmgr verify it before it parses it (§ Configuration). | None within the chain. |
 | **Bundle entry removal, addition or mixing.** Drop an entry from the unsigned bundle container, add a signed boot module to it (a driver devmgr would run from the bundle), or put back an entry of another signed bundle. | The bundle's signed index names `init` and every other entry with the SHA-512 of its body; the bootloader verifies the index before it parses a byte of it, refuses a bundle whose entries are not exactly the ones the index names before it verifies any other entry, and refuses an entry whose body is not the one its line holds (§ Which Stage Verifies What). | A whole other bundle with its own index, all signed at a security version the machine's floor admits, verifies, as an older configuration directory does (Configuration removal, addition or mixing, below). |
 | **Driver removal, addition or mixing.** Delete a driver from `/system/services/drivers/`, add a signed one beside the drivers it holds, or put back an older signed copy of one. | The directory's signed index names each driver it held at signing time with the SHA-512 of its body; devmgr reads only the drivers the index names, takes a driver's declaration only from a copy procmgr verified in the driver role under the entry's install path whose body is the one the index holds, creates the driver from that copy, and reports a named driver that is missing and a driver the index does not name (§ Configuration, Directory index; § Verifier Discipline). | A whole older directory with its older index, all signed at a security version the machine's floor admits, verifies, as an older configuration directory does (Configuration removal, addition or mixing, below). |
@@ -208,7 +212,7 @@ holds to code it runs (§ Code with no signer).
 | An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`), at `CREATE_FROM_APP`, and at the view service's, before it serves the app's tree | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set (§ Scopes); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
 | A file of an app's tree | No signature: procmgr at a reader's request (`procmgr_labels::READ_APP_FILE`) and at create for an entry's executable (`CREATE_FROM_APP`), and the view service for each block it serves, check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
 | The provisioning statement's index and each file it names, the trust files and the machine set among them | procmgr, through the verified-index handle (§ Scopes) | The store the bootloader hands forward; the root is one of the pins image policy admits | machine-configuration, its install path |
-| Code `CREATE_UNSEALED` creates; design intent (#2158) | Nothing: procmgr loads it unverified as an agent of its creator (§ Code with no signer) | Not applicable | Not applicable |
+| Code `CREATE_UNSEALED` creates | Nothing: procmgr loads it unverified as an agent of its creator (§ Code with no signer) | Not applicable | Not applicable |
 
 The bundle container itself is not signed; its set of entries is, by the bundle's index. The index
 is the entry `/system/config/boot/bundle.index` (`boot_protocol::bundle::INDEX_ENTRY_NAME`), in the
@@ -1100,12 +1104,13 @@ module the bootloader verified (the log-level configuration, the boot-time polic
 description table a bundle list names) takes the body through the codec's parse-only split, which
 applies the parse checks of § Verification and no signature check; no loader uses it.
 
-**The unsealed exception.** Design intent, not yet implemented (#2158). `CREATE_UNSEALED` (§ Code
-with no signer) creates a process from an ELF no record verifies: the one path on which a loader
-parses an image's bytes without a signature. procmgr still reads the image once into frames only it
-maps, and parses and loads only that copy, with the `shared/elf` parser fuzzed and proven on that
-path; what it loads runs as its creator's agent, never as system software. No other path and no
-other loader takes an unverified image, and no refusal falls back to this one.
+**The unsealed exception.** `CREATE_UNSEALED` (§ Code with no signer) creates a process from an
+ELF no record verifies: the one path on which a loader parses an image's bytes without a signature.
+procmgr still reads the image once into frames only it maps, and parses and loads only that copy,
+through the load plan every create runs (`elf::plan`), which is fuzzed and proven on that path
+([shared/elf/README.md](../shared/elf/README.md)); what it loads runs as its creator's agent, never
+as system software. No other path and no other loader takes an unverified image, and no refusal
+falls back to this one.
 
 ---
 
@@ -1150,7 +1155,7 @@ What procmgr records of the process, its identity and entry, is
 [application-model.md](application-model.md)'s § Identity.
 
 The override, a mark on a creator's record that lets it create from an image no record verifies, is
-design intent, not yet implemented: it is `CREATE_UNSEALED` (§ Code with no signer, #2158). init,
+`CREATE_UNSEALED` (§ Code with no signer). init,
 svcmgr and devmgr never hold it: every service or driver they start is verified. In the default
 image no process holds it. The boundary between system software, which is always verified, and
 code no key signed is therefore which creators hold the right: a process of an app entry whose seal
@@ -1314,24 +1319,29 @@ names the owner scope gives nothing beyond the other two.
 
 ## Code with no signer
 
-Design intent, not yet implemented (#2158). Code no key signed (a build script, a program a person
-just compiled) runs only as an agent of the app that starts it;
+Code no key signed (a build script, a program a person just compiled) runs only as an agent of the
+app that starts it; procmgr's create, sessiond's tree flag and an agent's view are built, and the
+path its runtime reads as its executable and the runner entry are design intent (#2158), marked
+below.
 [application-model.md](application-model.md) § Unsealed agents states what an agent holds.
 
 - **The right.** `CREATE_UNSEALED` is a request on the creator's own procmgr capability, never on
   a process handle, so no process creates an agent in another's name. procmgr admits it only from a
   process of an entry whose seal carries `runs-unsealed`, in a process tree sessiond flagged from
-  its profile's `unsealed = allow` (`CONFIGURE_TREE`), or from an agent of one. Both are off by
+  its profile's `unsealed = yes` (`CONFIGURE_TREE`), or from an agent of one. Both are off by
   default. The flag lies on procmgr's record of the tree and the attribute on its record of the
   process, from the seal it verified: neither is a flag a caller asserts.
 - **The image.** procmgr creates the agent from an ELF that no record verifies, the one exception
   to § Verifier Discipline (The unsealed exception).
-- **The record.** procmgr records the agent as an agent of its creator's identity, with no
-  identity, container or grant of its own. It runs under its creator's view (`INHERIT_VIEW`), so
-  it holds what that view holds and nothing more, and its identity is shown as "agent of" its
-  creator's (§ Showing scope). The path it was created from is what it reads as its own
-  executable.
-- **No leader creates one.** A leader's request to run an unsealed file launches the image's runner
+- **The record.** procmgr records the agent as an agent of its creator's identity, with no identity,
+  container or grant of its own (`IDENTITY_AGENT`). It runs under its creator's view
+  (`INHERIT_VIEW`), which the view service admits for an agent of a process of the view's own app
+  and refuses a launch (`LAUNCH_VIEW`) of, so it holds what that view holds and nothing more. By
+  design intent (#2158), its identity is shown as "agent of" its creator's (§ Showing scope). Its
+  `ProcessInfo` names the path it was created from, which its runtime reads as its own executable by
+  design intent (#2158).
+- **No leader creates one.** procmgr refuses the create from a job root, a session's leader. By
+  design intent (#2158), a leader's request to run an unsealed file launches the image's runner
   entry as a job, and the runner creates the agent, which holds the runner's grants and not the
   leader's.
 

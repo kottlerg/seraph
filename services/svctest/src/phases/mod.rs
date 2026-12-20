@@ -129,6 +129,7 @@ pub(crate) fn concurrent(name: &str) -> bool
 pub(crate) const PROGRAM_MODES_PATH: &str = "/system/tests/fixtures/programs/program-modes";
 
 pub mod acpi;
+mod app_agents;
 pub mod app_create;
 pub mod app_read;
 pub mod blk_regions;

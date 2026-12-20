@@ -53,7 +53,7 @@ The second argument names the operation:
 
 | Argv after `program-modes app` | What it does |
 |---|---|
-| `identity <identifier> <entry> <exec> [own \| <interpreter> <interpreter entry>]` | Asks procmgr for its own identity on its own procmgr cap (`QUERY_IDENTITY`, § Label 40) and checks the record names the app and entry given; with `own`, that it is flagged as a program of its creator's app; with an interpreter, that the entry is flagged interpreted and the interpreter's record names the interpreter and its entry; without one, that it has no interpreter's record. Then checks its `ProcessInfo` names its executable (`ProcessInfo::exec_name`) as the seal path `<exec>` of the interpreter given, or else of the app given |
+| `identity <identifier> <entry> <exec> [own \| agent \| <interpreter> <interpreter entry>]` | Asks procmgr for its own identity on its own procmgr cap (`QUERY_IDENTITY`, § Label 40) and checks the record names the app and entry given; with `own`, that it is flagged as a program of its creator's app; with `agent`, that it is flagged an agent (`CREATE_UNSEALED`, § Label 62) and its `ProcessInfo` names no seal path and `<exec>` as the path its creator walked (`ProcessInfo::agent_exec`); with an interpreter, that the entry is flagged interpreted and the interpreter's record names the interpreter and its entry; without one, that it has no interpreter's record. Then checks its `ProcessInfo` names its executable (`ProcessInfo::exec_name`) as the seal path `<exec>` of the interpreter given, or else of the app given |
 | `create <pin> <seal hash> <identifier> <entry> <code> [argv]` | Calls its creator for the store directory to create from (label 9, the answer's one cap), creates the entry of the app the pin and seal hash (128 hex digits each) and the identifier name, and checks procmgr answers `code`; on `0` (`SUCCESS`) it checks the reply carries one cap, the launcher handle, launches the child into its own job through the job badge its granted table holds as `viewd.job` (`LAUNCH_VIEW` granting no path, [services/viewd/docs/launch.md](../../viewd/docs/launch.md)), starts the child on it with `argv` after its `program-modes`, waits up to 60 s for its exit, destroys it, and checks it exited 0 |
 | `own <path> <code> [argv]` | The same for the program at `path` of its own app (`CREATE_APP_OWN_PROGRAM`), from a copy of its bundle, the view service's tree of its own app in its launch view, once its creator answers its call of label 11, which it answers once it has had procmgr's seal cache refilled with other apps' seals; the child runs under this process's own launch view, which the view service installs on it (`INHERIT_VIEW` on its `viewd.job`, in place of `LAUNCH_VIEW`) |
 | `inherit <path> [argv]` | Creates the program at `path` of its own app (`CREATE_APP_OWN_PROGRAM`) from the store directory its creator answers, has the view service install its own view for the child (`INHERIT_VIEW` on its `viewd.job`, answered `SUCCESS`), passes the child's launcher handle to its creator in one call (label 10), and returns without starting it |
@@ -102,11 +102,13 @@ svctest's `procmgr_app_create` phase (`services/svctest/src/phases/app_create.rs
 apps' entries through the host of a `job-leader` session (§ job leader) and has their children run
 `identity`, `create`, `own` and `granted`: a hidden entry created by a child of its own app and
 refused to a child of another, a program of a child's own app started and a path its seal does not
-list or lists as data refused. The `procmgr_interrupt` phase starts `spin` and `job` children
-through the host, and the `procmgr_jobs` phase has the session's leader create two jobs whose first
-processes run `first`. The `procmgr_image_sharing` phase creates two `text` children of one entry,
-one with `CREATE_PRIVATE_IMAGE`, each writing its own text. usertest's `scratch: a job's processes
-share its /scratch` case (`apps/usertest/src/inherit.rs`) starts a child running `scratch`.
+list or lists as data refused, and an agent of the agents app run with `identity ... agent`
+(`services/svctest/src/phases/app_agents.rs`). The `procmgr_interrupt` phase starts `spin` and `job`
+children through the host, and the `procmgr_jobs` phase has the session's leader create two jobs
+whose first processes run `first`. The `procmgr_image_sharing` phase creates two `text` children of
+one entry, one with `CREATE_PRIVATE_IMAGE`, each writing its own text. usertest's `scratch: a job's
+processes share its /scratch` case (`apps/usertest/src/inherit.rs`) starts a child running
+`scratch`.
 
 ---
 
@@ -138,6 +140,7 @@ passes its creator. Each request is one of:
 |---|---|
 | `0x1_0001` (`RELAY_LAUNCH`) | Launches the launcher handle the request carries, its one cap, into its job (`LAUNCH_VIEW` granting no path), and answers the view service's code |
 | `0x1_0002` (`RELAY_EXIT`) | Answers `0` and exits 0 |
+| `0x1_0004` (`RELAY_INHERIT`) | The host alone: installs its own launch view on the child of the launcher handle the request carries, its one cap (`INHERIT_VIEW` on its `viewd.job`), and answers the view service's code; the leader, whose badge names no launch view, answers `0x1_0003` (`RELAY_FAILED`) |
 | any other | Sends it to procmgr on its own procmgr cap, with the words and caps it carries, and answers procmgr's reply, its caps included. When the request is a `CREATE_FROM_APP` that procmgr answers `SUCCESS` with one cap, it first launches the child: a launch the view service refuses destroys the child and is answered `0x1_0000` (`LAUNCH_REFUSED`), the view service's code in `data[0]` (`u64::MAX` when no launch was sent). A request it cannot send is answered `0x1_0003` (`RELAY_FAILED`) |
 
 The leader launches each child into a new job of the view service's, whose badge it takes from its

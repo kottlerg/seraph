@@ -462,29 +462,29 @@ service executes as built, since procmgr verified it.
   and destination, a request's name block (`name_block`), procmgr's create name, its `READ_VERIFIED`
   request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
-  block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
-  (`IdentityAnswer::decode`), its `QUERY_ROOT` request (`QueryRootRequest::decode`), its
-  `QUERY_SENDER_IDENTITY` request (`SenderIdentityRequest::decode`) and the root scope the answers
-  carry (`RootScope::decode`), its `NARROW` request (`NarrowRequest::decode`),
-  its `INTERRUPT` and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), its
-  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`)
-  and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
-  (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
-  observer's decode of its events (`ObserverEvent::decode`), logd's sink control and flush requests
-  and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
-  vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
-  PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
-  `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, logd's
-  session-minter and session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and
-  logd's read of each minter request, procmgr's app and handle tables, a filesystem driver's
-  `ENDPOINT_TABLE` and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view
-  service's decode of its `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and
-  `ADD_VOLUME` requests and sessiond's, a resolver's and the leader's of their answers
-  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
-  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
-  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
-  round, its positional slots, its named entries and a child's request
-  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
+  block (`AppTarget::decode`), its `CREATE_UNSEALED` request's path (`unsealed_path`), a creator's
+  decode of its `QUERY_IDENTITY` answer (`IdentityAnswer::decode`), its `QUERY_ROOT` request
+  (`QueryRootRequest::decode`), its `QUERY_SENDER_IDENTITY` request
+  (`SenderIdentityRequest::decode`) and the root scope the answers carry (`RootScope::decode`), its
+  `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT` and `EXIT_AS` requests
+  (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `INSTALL_VIEW` round
+  (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`) and `LIST_JOBS` request
+  (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply (`unpack_job_entry`), a
+  process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its
+  events (`ObserverEvent::decode`), logd's sink control and flush requests and a client's decode of
+  their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot device record,
+  a stop source's candidates, procmgr's process and child list entries, a PCI function word, a
+  `MINT_CLASS_SEND` request's class name, an input event word, the reason a `QUERY_PROCESS` answer
+  gives, the request gate's decision on sessiond's three tables, logd's session-minter and
+  session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each
+  minter request, procmgr's app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the
+  view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its
+  `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and
+  sessiond's, a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's
+  decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`)
+  and vfsd's of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall
+  wrappers: a creator's bootstrap round, its positional slots, its named entries and a child's
+  request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating
   `fuzz` job runs it as it runs `hwrng-protocol`.
@@ -647,10 +647,9 @@ Implementation status: provisional until v0.13.0
 
 **Attacker.** The storage writer of § Boot-Chain Signatures, who supplies the bytes of any image in
 the bootstrap bundle or the root filesystem but holds no trusted key; a process that asks procmgr
-to create a process from a Memory capability it holds; and, planned with unsealed agents
-([#2158](https://github.com/kottlerg/seraph/issues/2158)), the creator of an agent, which hands
-procmgr an ELF that no record verifies and whose every byte it chose
-([signing.md](signing.md) § Code with no signer).
+to create a process from a Memory capability it holds; and the creator of an agent
+(`CREATE_UNSEALED`), which hands procmgr an ELF that no record verifies and whose every byte it
+chose ([signing.md](signing.md) § Code with no signer).
 
 **Assets.** The integrity of the loading stage (the bootloader, init, procmgr) and of the process it
 builds.
@@ -683,18 +682,23 @@ loader reached only through such an image is a defect, not an attack.
   `BootInfo.init_image` and, for a position-independent `init`, applies the relocation table the
   bootloader located (refusing a record of another type, or a table over 4 MiB) at a randomized bias
   (`pie_rebase_init_image` in `core/kernel/src/main.rs`, `core/kernel/src/mm/init_reloc.rs`).
-- Planned ([#2158](https://github.com/kottlerg/seraph/issues/2158)): procmgr loads an unsealed
-  agent's ELF only for a creator whose entry declares `runs-unsealed` in a flagged process tree,
-  reads it once into frames only it maps, and parses it with the same `shared/elf` parser, fuzzed
-  and proven on that path, under `services/procmgr`; the agent runs under its creator's view and
-  holds nothing more ([signing.md](signing.md) § Verifier Discipline, The unsealed exception).
+- procmgr loads an agent's ELF only for a creator whose entry declares `runs-unsealed`, below the
+  leader of a process tree its profile flags (`ProcessTable::agent_identity` in
+  `services/procmgr/process-table/src/lib.rs`), reads it once into frames only it maps, and plans
+  every create's load through one function, `elf::plan`, which composes the parsers above, holds the
+  TLS template's initialised bytes and the RELRO span inside the load span, and is fuzzed and proven
+  on that path; the agent is loaded private and runs with the app role alone
+  (`services/procmgr/src/unsealed.rs`; [signing.md](signing.md) § Verifier Discipline, The unsealed
+  exception). It runs under its creator's view (`INHERIT_VIEW`) and holds nothing more, since the
+  view service refuses its `LAUNCH_VIEW`.
 
 **Fuzz targets and proof harnesses.**
 
 - `elf` (`xtask/fuzz/targets/src/bin/elf.rs`) drives `elf::property::elf_holds` over an image and
   over a raw relocation table, from the seeds in `shared/elf/fuzz/elf/seeds/`: the header checks,
   `load_segments`, `tls_segment`, `load_span`, `relro_span`, `rela_table`, the relocation
-  decode, validation and application, `find_note`, `parse_stack_note` and `find_note_streaming`.
+  decode, validation and application, `find_note`, `parse_stack_note`, `find_note_streaming`,
+  and the load plan that composes them (`plan`).
   CI's gating `fuzz` job runs it on a pull request whose change can affect it and the campaign for
   30 minutes.
 - The `proofs` module of `shared/elf/src/lib.rs` proves the same property by induction over
@@ -705,7 +709,9 @@ loader reached only through such an image is a defect, not an attack.
   offset 64, two dynamic entries after them, two relocation records, 48 bytes of note records, and
   two section headers at offset 64 for a short section name and owner, which the name-compare and
   note-step proofs stand behind for the stack note's. The program-header, section-header and
-  file-range reads are proven at any place. The loops that drive the steps are left to the fuzz
+  file-range reads are proven at any place, and so is the load plan's own check, that the TLS
+  template and the RELRO span lie inside the span (`every_planned_range_lies_in_the_planned_span`).
+  The loops that drive the steps, and the plan's composition of the parsers, are left to the fuzz
   target.
 - `driver-binding` (`xtask/fuzz/targets/src/bin/driver-binding.rs`) drives
   `driver_binding::property::decl_holds` over a declaration descriptor, from the seeds in
@@ -971,7 +977,7 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   ([#2172](https://github.com/kottlerg/seraph/issues/2172)).
 - Unsealed agents: code no key signed runs only as an agent of an app entry that declares
   `runs-unsealed`, in a process tree its profile flags, under its creator's view
-  (`services/procmgr`; [#2158](https://github.com/kottlerg/seraph/issues/2158)).
+  (`services/procmgr`, `services/viewd`).
 
 **Fuzz targets and proof harnesses.**
 
@@ -1169,8 +1175,7 @@ servers of a session's endpoints execute as built.
   `services_share` (`services/sessiond`;
   [services/sessiond/README.md](../services/sessiond/README.md)).
 - Code no key signed runs only as an agent of an entry that declares `runs-unsealed`, in a process
-  tree its profile flags, under its creator's view (`services/procmgr`;
-  [#2158](https://github.com/kottlerg/seraph/issues/2158)).
+  tree its profile flags, under its creator's view (`services/procmgr`, `services/viewd`).
 
 **Fuzz targets and proof harnesses.**
 

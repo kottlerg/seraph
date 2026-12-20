@@ -148,7 +148,8 @@ pub enum ElfError
     PhdrTableOverflow,
     /// A `PT_LOAD` or `PT_TLS` segment references data beyond the file, or
     /// a `PT_TLS` template's initialized part is larger than the template
-    /// (`p_filesz` past `p_memsz`).
+    /// (`p_filesz` past `p_memsz`); or, for [`plan`], the `PT_TLS` template
+    /// or the `PT_GNU_RELRO` span reaches outside the load span.
     SegmentOverflow,
     /// The `PT_DYNAMIC` segment or the relocation table it describes is
     /// malformed: bad bounds or entry size, size cap exceeded, table not
@@ -1706,6 +1707,132 @@ fn apply_one(rela: &Rela, bias: u64, span_vaddr: u64, span_end: u64, span: &mut 
     true
 }
 
+// ── Load plan ────────────────────────────────────────────────────────────────
+
+/// What a loader reads of an executable image before it places it: every
+/// parse a load runs on the image, at link addresses (an `ET_DYN` image's
+/// before its bias), each of which accepted the image ([`plan`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Plan<'a>
+{
+    /// The header, decoded ([`validate_executable`]).
+    pub ehdr: Elf64Ehdr,
+    /// Its object-file type.
+    pub kind: ElfKind,
+    /// The entry point ([`entry_point`]).
+    pub entry: u64,
+    /// The `[min_vaddr, max_vaddr_end)` of its `PT_LOAD` segments
+    /// ([`load_span`]).
+    pub span: (u64, u64),
+    /// The bytes of an `ET_DYN` image's relocation table
+    /// ([`rela_table`]), each record the machine's `RELATIVE` type whose
+    /// target lies inside [`Self::span`] ([`validate_relative_relocs`]);
+    /// `None` for an image with no table and for an `ET_EXEC` image, which is
+    /// fully linked, so a vestigial table is not read.
+    pub relocs: Option<&'a [u8]>,
+    /// The number of records of [`Self::relocs`]; 0 without a table.
+    pub reloc_count: u64,
+    /// The `PT_GNU_RELRO` span `(vaddr, memsz)` ([`relro_span`]), inside
+    /// [`Self::span`].
+    pub relro: Option<(u64, u64)>,
+    /// The stack note's page count, unchecked against any bound
+    /// ([`parse_stack_note`]).
+    pub stack_note: Option<u32>,
+    /// The `PT_TLS` template ([`tls_segment`]), its `filesz` initialised
+    /// bytes from `vaddr` inside [`Self::span`]; the zero-filled rest
+    /// (`.tbss`, to `memsz`) is no part of the image and may reach past it.
+    pub tls: Option<TlsSegment>,
+}
+
+/// Plan the load of the executable `data` holds for `expected_machine`:
+/// validate its header, then read its load span, its relocation table and
+/// each of its records, its RELRO span, its TLS template and its stack note,
+/// check that every `PT_LOAD` segment lies in the file ([`load_segments`]),
+/// in that order, and that the TLS template's initialised bytes and the
+/// RELRO span lie inside the load span (`ranges_in_span`). A loader that loads only an image
+/// its plan accepted reads no field of it that a parser here has not
+/// checked, so procmgr loads every image through this one function, a
+/// verified image and an agent's alike (services/procmgr/README.md).
+///
+/// # Errors
+///
+/// The first refusal among [`validate_executable`], [`load_span`],
+/// [`rela_table`] (an `ET_DYN` image's), [`validate_relative_relocs`],
+/// [`relro_span`], [`tls_segment`] and the segments of [`load_segments`];
+/// [`ElfError::MalformedDynamic`] for a table outside the file, which
+/// [`rela_table`] does not locate; [`ElfError::SegmentOverflow`] for a TLS
+/// template or a RELRO span outside the load span ([`ranges_in_span`]).
+pub fn plan(data: &[u8], expected_machine: u16) -> Result<Plan<'_>, ElfError>
+{
+    let (ehdr, kind) = validate_executable(data, expected_machine)?;
+    let span = load_span(&ehdr, data)?;
+    let table = match kind
+    {
+        ElfKind::Exec => None,
+        ElfKind::Dyn => rela_table(&ehdr, data)?,
+    };
+    let relocs = table
+        .map(|table| slice_at(data, table.file_offset, table.size))
+        .map(|bytes| bytes.ok_or(ElfError::MalformedDynamic))
+        .transpose()?;
+    let reloc_count = match relocs
+    {
+        Some(bytes) => validate_relative_relocs(bytes, expected_machine, span.0, span.1)?,
+        None => 0,
+    };
+    let relro = relro_span(&ehdr, data)?;
+    let tls = tls_segment(&ehdr, data)?;
+    if let Some(refused) = load_segments(&ehdr, data).find_map(Result::err)
+    {
+        return Err(refused);
+    }
+    ranges_in_span(span, relro, tls.as_ref())?;
+    Ok(Plan {
+        entry: entry_point(&ehdr),
+        stack_note: parse_stack_note(&ehdr, data),
+        ehdr,
+        kind,
+        span,
+        relocs,
+        reloc_count,
+        relro,
+        tls,
+    })
+}
+
+/// The check [`plan`] makes of its parsers' results beyond theirs: the
+/// RELRO span `relro` and the initialised bytes of the TLS template `tls`
+/// (its `filesz` bytes from `vaddr`, all a loader reads of it from the
+/// image) each lie inside the load span `(span_min, span_end)`, so a loader
+/// that maps the span holds every address of them; the zero-filled rest of
+/// the template is allocated per thread and is no part of the image. The
+/// relocation records are held to the span by [`validate_relative_relocs`].
+///
+/// # Errors
+///
+/// [`ElfError::SegmentOverflow`] when either reaches outside the span, or
+/// its end overflows.
+fn ranges_in_span(
+    (span_min, span_end): (u64, u64),
+    relro: Option<(u64, u64)>,
+    tls: Option<&TlsSegment>,
+) -> Result<(), ElfError>
+{
+    let inside = |vaddr: u64, size: u64| {
+        vaddr >= span_min && vaddr.checked_add(size).is_some_and(|end| end <= span_end)
+    };
+    let relro_inside = relro.is_none_or(|(vaddr, size)| inside(vaddr, size));
+    let tls_inside = tls.is_none_or(|tls| inside(tls.vaddr, tls.filesz));
+    if relro_inside && tls_inside
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(ElfError::SegmentOverflow)
+    }
+}
+
 /// Decode program header `idx` of `ehdr`'s table from `data`.
 ///
 /// Byte decoding avoids any alignment requirement on `data`. The bounds are
@@ -2920,6 +3047,107 @@ mod tests
         }
     }
 
+    // Defect caught: a plan that refuses a valid image whose zero-filled TLS
+    // (`.tbss`, the template past its `filesz`) reaches past the load span,
+    // which no loader reads from the image.
+    #[test]
+    fn a_plan_admits_zero_filled_tls_past_the_span()
+    {
+        let mut img = fuzz_inputs(&["seeds"])
+            .into_iter()
+            .find(|img| plan(img, EM_X86_64).is_ok_and(|planned| planned.tls.is_some()))
+            .expect("a seed plans with a TLS template");
+        let planned = plan(&img, EM_X86_64).unwrap();
+        let tls = planned.tls.unwrap();
+        let (ehdr, _) = valid_executable(&img);
+        // The template's `p_memsz`, field 40 of its program header.
+        let header = (0..ehdr.e_phnum)
+            .map(|i| ehdr.e_phoff as usize + usize::from(i) * usize::from(ehdr.e_phentsize))
+            .find(|&at| img[at..at + 4] == PT_TLS.to_le_bytes())
+            .unwrap();
+        let memsz = planned.span.1 - tls.vaddr + 0x10_0000;
+        img[header + 40..header + 48].copy_from_slice(&memsz.to_le_bytes());
+        let past = plan(&img, EM_X86_64).expect("zero-filled TLS past the span plans");
+        assert_eq!(past.tls.map(|t| t.memsz), Some(memsz));
+    }
+
+    // Defect caught: seeds that no longer reach the plan's own refusal, of a
+    // TLS template and of a RELRO span outside the load span, so the fuzz
+    // target starts from images every parser passes and the plan accepts.
+    #[test]
+    fn the_seeds_reach_each_range_the_plan_refuses()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        // Whether some seed every parser passes is refused by the plan, its
+        // TLS template inside its span or not, its RELRO span inside or not.
+        let refused_past_span = |tls_in: bool, relro_in: bool| {
+            seeds.iter().any(|img| {
+                let Ok((ehdr, ElfKind::Dyn)) = validate_executable(img, EM_X86_64)
+                else
+                {
+                    return false;
+                };
+                let (Ok((min, end)), Ok(Some(tls)), Ok(Some((relro, size)))) = (
+                    load_span(&ehdr, img),
+                    tls_segment(&ehdr, img),
+                    relro_span(&ehdr, img),
+                )
+                else
+                {
+                    return false;
+                };
+                let inside = |vaddr: u64, size: u64| vaddr >= min && vaddr + size <= end;
+                inside(tls.vaddr, tls.filesz) == tls_in
+                    && inside(relro, size) == relro_in
+                    && matches!(plan(img, EM_X86_64), Err(ElfError::SegmentOverflow))
+            })
+        };
+        assert!(
+            refused_past_span(false, true),
+            "no seed holds a TLS template past its span"
+        );
+        assert!(
+            refused_past_span(true, false),
+            "no seed holds a RELRO span past its span"
+        );
+    }
+
+    // Defect caught: a plan that loads an image one of its parsers refuses,
+    // reads an `ET_EXEC` image's vestigial table, or counts other records
+    // than the table holds.
+    #[test]
+    fn a_plan_holds_each_parse_and_refuses_with_the_first_refusal()
+    {
+        let img = build_image(ET_DYN, &std_dynamic());
+        let planned = plan(&img, EM_X86_64).unwrap();
+        let (ehdr, kind) = valid_executable(&img);
+        assert_eq!(planned.kind, kind);
+        assert_eq!(planned.entry, entry_point(&ehdr));
+        assert_eq!(planned.span, load_span(&ehdr, &img).unwrap());
+        let table = rela_of(&img).unwrap().unwrap();
+        let start = table.file_offset as usize;
+        let records = &img[start..start + table.size as usize];
+        assert_eq!(planned.relocs, Some(records));
+        assert_eq!(
+            planned.reloc_count,
+            (records.len() / RELA_ENTRY_SIZE) as u64
+        );
+        assert_eq!(
+            plan(&img, EM_RISCV).map(|_| ()),
+            Err(ElfError::WrongMachine)
+        );
+        let exec = build_image(ET_EXEC, &std_dynamic());
+        let planned = plan(&exec, EM_X86_64).unwrap();
+        assert_eq!((planned.relocs, planned.reloc_count), (None, 0));
+        // A record that names a symbol refuses the image, as its walk does.
+        let mut bad = img.clone();
+        bad[start + 12] = 1;
+        assert_eq!(
+            plan(&bad, EM_X86_64).map(|_| ()),
+            Err(ElfError::UnsupportedRelocation)
+        );
+    }
+
     // Defect caught: a property that refuses the images the unit tests above
     // hold the parsers to, which would make it judge them wrongly.
     #[test]
@@ -3134,6 +3362,45 @@ mod proofs
         {
             property::span_holds(&ehdr, data);
         }
+    }
+
+    /// The plan's own check of its parsers' results (`ranges_in_span`), on
+    /// any load span `load_span` can return (its start at most its end), any
+    /// RELRO span and any TLS template: it never overflows or panics, and
+    /// accepts exactly when each range (the TLS template's by its `filesz`)
+    /// lies inside the span, every bound
+    /// computed in `u128`. With the parsers' proofs and `slice_at`'s, which
+    /// reads the relocation table, this is what `plan` adds to the parsers
+    /// it composes. No loop.
+    #[kani::proof]
+    fn every_planned_range_lies_in_the_planned_span()
+    {
+        let span: (u64, u64) = kani::any();
+        kani::assume(span.0 <= span.1);
+        let relro: Option<(u64, u64)> = kani::any();
+        let tls = if kani::any()
+        {
+            Some(super::TlsSegment {
+                vaddr: kani::any(),
+                offset: kani::any(),
+                filesz: kani::any(),
+                memsz: kani::any(),
+                align: kani::any(),
+            })
+        }
+        else
+        {
+            None
+        };
+        let inside = |vaddr: u64, size: u64| {
+            u128::from(vaddr) >= u128::from(span.0)
+                && u128::from(vaddr) + u128::from(size) <= u128::from(span.1)
+        };
+        let expected = relro.is_none_or(|(vaddr, size)| inside(vaddr, size))
+            && tls.is_none_or(|t| inside(t.vaddr, t.filesz));
+        let checked = super::ranges_in_span(span, relro, tls.as_ref());
+        assert_eq!(checked.is_ok(), expected);
+        assert!(checked.is_ok() || checked == Err(super::ElfError::SegmentOverflow));
     }
 
     /// `relro_span` is the first `PT_GNU_RELRO` header of a table of at most

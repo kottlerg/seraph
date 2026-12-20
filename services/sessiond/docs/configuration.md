@@ -66,6 +66,7 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 | `hangup_grace` | time | `0ms` | how long a hung-up or terminated session has before it is ended |
 | `private_image` | `yes` or `no` | `no` | whether the session's processes run from a private image of their programs |
 | `debug_opt_out` | `yes` or `no` | `yes` | whether the session's processes may declare themselves undebuggable or core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`) |
+| `unsealed` | `yes` or `no` | `no` | whether the session's tree carries procmgr's unsealed mark, under which a process of the session whose app entry's seal carries `runs-unsealed` may create agents from files no signature names (procmgr's `CREATE_UNSEALED`, `services/procmgr/docs/ipc-interface.md` § Label 62); the session's leader never may |
 | `sets` | 1 to `viewd_labels::SETS_MAX` (4) absolute install paths separated by spaces or tabs, each ending `.set` and at most `viewd_labels::SET_PATH_MAX` (64) bytes, none twice | `/system/config/apps.set` | the app sets the session's view composes, in order ([viewd](../../viewd/README.md)) |
 | `endpoints` | one to `endpoints::ENDPOINTS_MAX` entries `<endpoint>` or `<endpoint>:<rights>`, strictly ascending by `<endpoint>`, a name | none | the endpoints the server's sessions serve, each with the rights a client's badge on it may carry |
 | `uses` | one to `endpoints::USES_MAX` entries `<profile>:<endpoint>` or `<profile>:<endpoint>:<rights>`, strictly ascending by `<profile>:<endpoint>`, each part a name | none | the endpoints the session is a client of, each with the rights its badge carries |
@@ -366,7 +367,7 @@ A profile record is one page:
 | 8 | 2 | Version, 2 |
 | 10 | 1 | The name's length, 1 to 64 |
 | 11 | 1 | Zero |
-| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`; a bit past the last key, or the bit of `seeds`, is refused |
+| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`, `unsealed`; a bit past the last key, or the bit of `seeds`, is refused |
 | 16 | 64 | The name, zero past its length |
 | 80 | 1 | `preset`: 1 `interactive`, 2 `server` |
 | 81 | 1 | `start`: 1 `open`, 2 `boot` |
@@ -375,7 +376,7 @@ A profile record is one page:
 | 84 | 1 | `private_image`: 0 `no`, 1 `yes` |
 | 85 | 1 | `debug_opt_out`: 0 `no`, 1 `yes` |
 | 86 | 1 | `trust`: bit 0 `machine`, bit 1 `owner`; `system` is always held and is not stored |
-| 87 | 1 | Zero |
+| 87 | 1 | `unsealed`: 0 `no`, 1 `yes` |
 | 88 | 4 | `restart_limit`, a `u32`, 1 to `profile::RESTART_LIMIT_MAX` |
 | 92 | 4 | Zero |
 | 96 | 8 | `memory_max`, a `u64` in bytes, a whole number of MiB, 0 for `none` |

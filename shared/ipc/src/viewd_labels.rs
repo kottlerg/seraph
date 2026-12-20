@@ -230,7 +230,9 @@ pub const JOB_BADGE: u64 = 4;
 /// [`CWD_BUSY_WAIT_MS`],
 /// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one procmgr
 /// does not confirm as an unstarted child of the leader's tree whose view no
-/// install holds or an identity no set row of the session maps, `LEADER_ONLY`
+/// install holds, an agent's (`procmgr_labels::IDENTITY_AGENT`), which runs
+/// only under its creator's view ([`INHERIT_VIEW`]), or an identity no set
+/// row of the session maps, `LEADER_ONLY`
 /// for an entry whose `callers` is `leader` on a badge without
 /// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a seal whose hash is not the
 /// set row's or a manifest that does not decode or disagrees with the seal,
@@ -337,7 +339,8 @@ pub const VOLUME_PLACER: u64 = 9;
 pub const ADD_VOLUME: u64 = 10;
 /// Install a launch view on a same-app child of the caller: a child
 /// `CREATE_FROM_APP` made of a program of the caller's own app
-/// (`procmgr_labels::CREATE_APP_OWN_PROGRAM`), not yet started, which runs
+/// (`procmgr_labels::CREATE_APP_OWN_PROGRAM`), or an agent
+/// `procmgr_labels::CREATE_UNSEALED` made, not yet started, which runs
 /// under the view the job badge names ([`JOB`] carrying
 /// [`JOB_RIGHT_LAUNCH`]).
 ///
@@ -354,7 +357,7 @@ pub const ADD_VOLUME: u64 = 10;
 /// `NOT_INIT` before [`INIT`], `NOT_ADOPTED` before [`ADOPT_LEADER`],
 /// `NOT_INHERITABLE` on the leader's job badge, which names the session
 /// view, and for a child procmgr does not record as a program of the
-/// badge's view's own app, `STALE_JOB` for a badge whose job or view has
+/// badge's view's own app or an agent of a process of it, `STALE_JOB` for a badge whose job or view has
 /// ended, `NOT_ADMITTED` for a launcher handle procmgr does not confirm as
 /// for [`LAUNCH_VIEW`], `CWD_REFUSED` for a working directory under `/self`
 /// and `CWD_ABSENT` and `CWD_BUSY` as for [`LAUNCH_VIEW`], `LIMIT` past the

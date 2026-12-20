@@ -61,6 +61,10 @@ const RELAY_LAUNCH: u64 = 0x1_0001;
 /// The order to end the relay.
 const RELAY_EXIT: u64 = 0x1_0002;
 
+/// The order to install the host's launch view on the child of the launcher
+/// handle it carries (`INHERIT_VIEW`).
+const RELAY_INHERIT: u64 = 0x1_0004;
+
 /// How long svctest waits for the leader to bind its socket, and for the
 /// host's ready call.
 const WAIT: Duration = Duration::from_secs(10);
@@ -86,8 +90,15 @@ impl JobLeader
     /// within [`WAIT`].
     pub(super) fn open(caps: &Caps, phase: &str) -> Self
     {
+        Self::open_profile(caps, PROFILE, phase)
+    }
+
+    /// [`JobLeader::open`], a session of the profile `profile`, whose leader
+    /// is the job-leader profile's.
+    pub(super) fn open_profile(caps: &Caps, profile: &[u8], phase: &str) -> Self
+    {
         let operator = super::sessiond::operator(caps, phase);
-        let session = Session::open_profile(operator, PROFILE, phase);
+        let session = Session::open_profile(operator, profile, phase);
         let root = super::sessiond::view_root(operator, session.key, phase);
         let relay = connect(root, phase);
         Self {
@@ -147,10 +158,11 @@ impl JobLeader
     }
 }
 
-/// The host: a job's first process the leader launched, the identity app's
-/// entry running the `host` operation of program-modes' `app` mode, which
-/// relays svctest's requests as a member of its job and launches each child
-/// a create of it makes into the job, a process of its own.
+/// The host: a job's first process the leader launched, an entry of the
+/// fixtures set (the identity app's, unless [`Host::start_as`] names
+/// another) running the `host` operation of program-modes' `app` mode,
+/// which relays svctest's requests as a member of its job and launches each
+/// child a create of it makes into the job, a process of its own.
 pub(super) struct Host
 {
     reply: Reply,
@@ -165,18 +177,26 @@ impl Host
     /// passes (`phase`, for the messages).
     pub(super) fn start(leader: &JobLeader, phase: &str) -> Self
     {
+        Self::start_as(leader.relay(), IDENTITY_APP, IDENTITY_ENTRY, phase)
+    }
+
+    /// [`Host::start`], the host the entry `entry` of the fixtures set's
+    /// app `identifier`, whose executable is program-modes, created through
+    /// `at`: a leader's relay, or procmgr's endpoint for a host in svctest's
+    /// own tree, outside every session.
+    pub(super) fn start_as(at: u64, identifier: &str, entry: &str, phase: &str) -> Self
+    {
         let data = fixtures_set();
         let set = Set::parse(data.bytes())
             .unwrap_or_else(|_| panic!("{phase}: the fixtures set does not parse"));
         let launch = Launch {
-            app: row(&set, IDENTITY_APP)
-                .unwrap_or_else(|| panic!("{phase}: no row of {IDENTITY_APP}")),
-            identifier: IDENTITY_APP,
-            entry: IDENTITY_ENTRY,
+            app: row(&set, identifier).unwrap_or_else(|| panic!("{phase}: no row of {identifier}")),
+            identifier,
+            entry,
         };
         let creator = Creator::granting();
         let reply = create_app_at(
-            leader.relay(),
+            at,
             &launch.app,
             &launch.target(),
             (0, None, Some(&creator)),
@@ -231,11 +251,25 @@ impl Host
     /// the messages).
     pub(super) fn launch(&self, launcher: u64, what: &str, phase: &str) -> u64
     {
+        self.order(RELAY_LAUNCH, launcher, what, phase)
+    }
+
+    /// `INHERIT_VIEW` of the host's own launch view on the child whose
+    /// launcher handle is `launcher`: the view service's code (`what`, in
+    /// `phase`, for the messages).
+    pub(super) fn inherit(&self, launcher: u64, what: &str, phase: &str) -> u64
+    {
+        self.order(RELAY_INHERIT, launcher, what, phase)
+    }
+
+    /// The order `label` carrying a copy of `launcher`: the relay's answer.
+    fn order(&self, label: u64, launcher: u64, what: &str, phase: &str) -> u64
+    {
         let copy = syscall::cap_derive(launcher, syscall::RIGHTS_EP_SEND_GRANT)
             .unwrap_or_else(|e| panic!("{phase}: {what}: copying the handle failed ({e})"));
         let reply = call(
             self.relay,
-            &IpcMessage::builder(RELAY_LAUNCH).cap(copy).build(),
+            &IpcMessage::builder(label).cap(copy).build(),
             what,
             phase,
         );

@@ -1041,6 +1041,7 @@ fn profile_key(key: &str) -> Option<usize>
         "seeds" => SEEDS_KEY,
         "on_exit" => 16,
         "trust" => 17,
+        "unsealed" => 18,
         _ => return None,
     })
 }
@@ -1204,6 +1205,11 @@ fn profile_value_reading<'a>(
         "sets" => return Err(ErrorKind::Value("sets")),
         "endpoints" | "uses" => profile_endpoints_value_reading(fields, name, key, value)?,
         "persist" | "seeds" | "on_exit" => profile_session_value_reading(fields, key, value)?,
+        "unsealed" => match yes_no(value)
+        {
+            Some(unsealed) => fields.unsealed = Some(unsealed),
+            None => return Err(ErrorKind::Value("unsealed")),
+        },
         "trust" => match trust_reading(value)
         {
             Ok(trust) => fields.trust = Some(trust),
@@ -1282,6 +1288,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         hangup_grace_ms,
         private_image,
         debug_opt_out,
+        unsealed,
         sets,
         endpoints,
         uses,
@@ -1302,6 +1309,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && hangup_grace_ms == b.hangup_grace_ms
         && private_image == b.private_image
         && debug_opt_out == b.debug_opt_out
+        && unsealed == b.unsealed
         && sets == b.sets
         && endpoints == b.endpoints
         && uses == b.uses
@@ -1382,6 +1390,7 @@ pub(crate) fn profile_finish_reading<'a>(
         hangup_grace_ms: fields.hangup_grace_ms,
         private_image: fields.private_image,
         debug_opt_out: fields.debug_opt_out.unwrap_or(true),
+        unsealed: fields.unsealed.unwrap_or(false),
         sets: fields.sets,
         endpoints: fields.endpoints,
         uses: fields.uses,
@@ -1646,7 +1655,7 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
 
 /// The image profile's keys a machine profile may set, as the formats
 /// document lists them: every key but `seeds`.
-const MACHINE_PROFILE_FIELDS: [&str; 17] = [
+const MACHINE_PROFILE_FIELDS: [&str; 18] = [
     "debug_opt_out",
     "endpoints",
     "hangup_grace",
@@ -1663,6 +1672,7 @@ const MACHINE_PROFILE_FIELDS: [&str; 17] = [
     "sets",
     "start",
     "trust",
+    "unsealed",
     "uses",
 ];
 

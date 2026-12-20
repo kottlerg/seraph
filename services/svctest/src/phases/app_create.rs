@@ -266,7 +266,7 @@ impl Reply
 
 /// Send the create `msg` to procmgr through `endpoint`
 /// (`crate::ipc_util::procmgr_call`); its answer, or the call's error.
-fn send(endpoint: u64, msg: &IpcMessage) -> Result<Reply, i64>
+pub(super) fn send(endpoint: u64, msg: &IpcMessage) -> Result<Reply, i64>
 {
     crate::ipc_util::procmgr_call(endpoint, msg).map(|reply| Reply {
         label: reply.label,
@@ -277,7 +277,7 @@ fn send(endpoint: u64, msg: &IpcMessage) -> Result<Reply, i64>
 
 /// Assert `reply` refused the create `what` with `want` and carries no
 /// child.
-fn expect_refused(reply: &Reply, want: u64, what: &str)
+pub(super) fn expect_refused(reply: &Reply, want: u64, what: &str)
 {
     assert_eq!(
         reply.label, want,
@@ -302,13 +302,13 @@ pub(super) fn created(reply: &Reply, what: &str) -> u64
     assert_eq!(
         reply.label,
         procmgr_errors::SUCCESS,
-        "{PHASE}: CREATE_FROM_APP of {what} refused"
+        "{PHASE}: the create of {what} refused"
     );
     match reply.caps()
     {
         &[handle] => handle,
         other => panic!(
-            "{PHASE}: CREATE_FROM_APP of {what} replied {} caps, not its launcher handle alone",
+            "{PHASE}: the create of {what} replied {} caps, not its launcher handle alone",
             other.len()
         ),
     }
@@ -806,7 +806,12 @@ impl Drop for Observer
 /// `want` (the app, its identifier, its entry and the flags, under the
 /// system scope the build root's store gives the fixtures set's apps), or
 /// none.
-fn expect_identity(target: u64, selector: u64, want: Option<(&Launch<'_>, u64)>, what: &str)
+pub(super) fn expect_identity(
+    target: u64,
+    selector: u64,
+    want: Option<(&Launch<'_>, u64)>,
+    what: &str,
+)
 {
     let query = IpcMessage::builder(procmgr_labels::QUERY_IDENTITY)
         .word(0, selector)
@@ -934,10 +939,20 @@ impl Apps
 /// 9. A child finds the job badge `viewd.job` in its own granted table,
 ///    which svctest never held, has the view service answer it, and reads
 ///    its app's manifest through its bundle.
-/// 10. Each refusal fixture is created and answered as its defect says, and
+/// 10. A process of the agents app, whose entry carries `runs-unsealed`, in
+///     the job-leader session, whose profile marks its tree unsealed,
+///     creates an agent from a file no seal lists (`CREATE_UNSEALED`),
+///     recorded as an agent of its app, which runs and finds that identity
+///     and the path it was created from; the create is refused from svctest,
+///     from the identity app, from the job leader and on a launcher handle
+///     (`super::app_agents`).
+/// 11. Each refusal fixture is created and answered as its defect says, and
 ///     every launch app is created again, twice over: more seals than
 ///     procmgr's seal cache holds, so the second pass verifies seals the
 ///     first evicted.
+/// 12. A session of the `job-leader-sealed` profile, whose tree its profile
+///     leaves unmarked, is opened, and the agents app's create is refused
+///     in it (`super::app_agents::unmarked_tree`).
 fn procmgr_app_create_phase(caps: &Caps)
 {
     let data = fixtures_set();
@@ -964,6 +979,7 @@ fn procmgr_app_create_phase(caps: &Caps)
     view_pending(&apps);
     launch_refusals(&apps, &host);
     granted_table(&apps, &host);
+    super::app_agents::agents(&set, &leader, &host);
     launch_all(&set, &apps, &host, Loaded::Run);
     let verified = launch_all(&set, &apps, &host, Loaded::Discard);
     assert!(
@@ -972,6 +988,7 @@ fn procmgr_app_create_phase(caps: &Caps)
     );
     host.close(PHASE);
     leader.close(PHASE);
+    super::app_agents::unmarked_tree(caps);
 }
 
 /// Step 2 of the phase.
@@ -1169,7 +1186,7 @@ fn call(target: u64, msg: &IpcMessage, what: &str) -> Reply
 
 /// Assert procmgr's request gate refused `msg` sent on `target` (`what`)
 /// for `want`, with no cap.
-fn expect_refusal(target: u64, msg: &IpcMessage, want: Refusal, what: &str)
+pub(super) fn expect_refusal(target: u64, msg: &IpcMessage, want: Refusal, what: &str)
 {
     let reply = call(target, msg, what);
     let refusal = reply.refusal();
@@ -1636,7 +1653,7 @@ enum Loaded
     Discard,
 }
 
-/// Step 10 of the phase, one pass: create every launch app and assert its
+/// Step 11 of the phase, one pass: create every launch app and assert its
 /// identity, and every refusal fixture and assert its answer, doing with the
 /// fixture that loads what `loaded` says. The number of seals the pass verified.
 fn launch_all(set: &Set<'_>, apps: &Apps, host: &Host, loaded: Loaded) -> usize

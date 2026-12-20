@@ -47,7 +47,7 @@ fn delete_all(caps: &[u64])
 
 /// Check that `launcher` carries the Send and Grant rights `OBSERVE` moves
 /// a cap through it with, then on `installer` that it names a child
-/// procmgr's `CREATE_FROM_APP` made in the installer's tree and has not
+/// procmgr's `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the installer's tree and has not
 /// started: an `INSTALL_VIEW` open that stages nothing, then its abort.
 /// procmgr checks the handle itself, so no call waits on a server the
 /// caller chose: every later call on `launcher` reaches procmgr.

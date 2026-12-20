@@ -126,6 +126,7 @@ pub const NOT_IN_SEAL: u64 = 27;
 /// § Seals and Sets). Nothing was created.
 pub const INTERPRETER_REFUSED: u64 = 28;
 /// `procmgr_labels::CREATE_FROM_FILE`, `procmgr_labels::READ_VERIFIED`,
+/// `procmgr_labels::CREATE_UNSEALED`,
 /// `procmgr_labels::READ_APP_FILE`, `procmgr_labels::CREATE_FROM_APP`,
 /// `procmgr_labels::SNAPSHOT`, `procmgr_labels::CHECKPOINT`,
 /// `procmgr_labels::OPEN_INDEX`, `procmgr_labels::READ_MEMBER` or
@@ -137,7 +138,8 @@ pub const INTERPRETER_REFUSED: u64 = 28;
 /// (`crate::procmgr_busy`).
 pub const BUSY: u64 = 29;
 /// `procmgr_labels::START_PROCESS`, or a launcher's start, of a process
-/// `procmgr_labels::CREATE_FROM_APP` made whose view no view installer has
+/// `procmgr_labels::CREATE_FROM_APP` or `procmgr_labels::CREATE_UNSEALED`
+/// made whose view no view installer has
 /// committed (`procmgr_labels::INSTALL_VIEW`). Nothing was started; the
 /// start may be sent again once the view is committed.
 pub const VIEW_PENDING: u64 = 30;

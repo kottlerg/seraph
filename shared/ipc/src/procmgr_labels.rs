@@ -966,8 +966,8 @@ pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
 /// identity is the process badge of the root it was minted over. procmgr's
 /// request gate checks every request on a badge of this kind against
 /// [`HANDLE_TABLE`]: it is served [`INSTALL_VIEW`] for every process
-/// [`CREATE_FROM_APP`] made whose parent chain reaches the root, the root
-/// included, and no other label. Specified in
+/// [`CREATE_FROM_APP`] or [`CREATE_UNSEALED`] made whose parent chain
+/// reaches the root, the root included, and no other label. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 49:
 /// `MINT_VIEW_INSTALLER`.
 pub const VIEW_INSTALLER: Kind = Kind::new::<5>();
@@ -1875,9 +1875,9 @@ pub const CREATE_APP_RESERVED_MASK: u64 = !((1 << 40) - 1) & !CREATE_CREATOR_NAM
 pub const CREATE_APP_REFUSED: u64 =
     CREATE_PINNED | CREATE_DMA_HOLD | CREATE_PHYS_ACCESS | CREATE_RESERVE | CREATE_RESTORE;
 
-/// The label bits that name [`CREATE_FROM_APP`] to the request gate: the
-/// opcode and the bits a gate row must cover (`gate::SHARED_LABELS`); the
-/// create's flags lie between them.
+/// The label bits that name [`CREATE_FROM_APP`] and [`CREATE_UNSEALED`] to
+/// the request gate: the opcode and the bits a gate row must cover
+/// (`gate::SHARED_LABELS`); the create's flags lie between them.
 pub const CREATE_APP_OPCODE_MASK: u64 = 0xFFFF | crate::gate::SHARED_LABELS;
 
 /// The longest identifier a [`CREATE_FROM_APP`] request carries: the seal
@@ -2050,6 +2050,115 @@ pub(crate) fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], 
     Some((identifier, entry))
 }
 
+/// Create a new process from an executable procmgr does not verify: an agent
+/// of its creator (docs/application-model.md § Unsealed agents,
+/// docs/signing.md § Code with no signer). Sent on the creator's own
+/// procmgr cap, a client badge of kind 0; procmgr's request gate
+/// ([`APP_TABLE`]) refuses any other kind, a word count outside
+/// [`CREATE_UNSEALED_MIN_WORDS`] to [`CREATE_UNSEALED_MAX_WORDS`], a cap count
+/// outside 1 to 4 and a label with any of bits 48 to 63 set with
+/// `gate::REQUEST_REFUSED`.
+///
+/// Label layout: bits `[16..38]` as for [`CREATE_FROM_FILE`], save that
+/// [`CREATE_APP_REFUSED`]'s flags are refused with `INVALID_ARGUMENT`; bit 42
+/// [`CREATE_CREATOR_NAMED`]; bits `[38..42]` and `[43..64]` reserved
+/// ([`CREATE_UNSEALED_RESERVED_MASK`]). The child is loaded private, whatever
+/// [`CREATE_PRIVATE_IMAGE`] says: an image no signature names shares no
+/// frame with another process.
+///
+/// Data words as [`CREATE_FROM_FILE`]'s: word 0 the file's size, then the
+/// [`ArgvEnvHeader`] when [`CREATE_ARGV_ENV`] is set, then the memory max
+/// when [`CREATE_MEMORY_MAX`] is set, then at [`create_name_word`] a name
+/// block (`crate::with_name_block`) holding the path the creator walked to
+/// the file, 1 to [`CREATE_UNSEALED_PATH_MAX`] bytes ([`unsealed_path`]),
+/// which the child's `ProcessInfo` names as its executable.
+///
+/// Caps as [`CREATE_FROM_FILE`]'s: `[file_cap, creator_endpoint?,
+/// charge_node?, argv_env?, death_relay?]`, the file a node cap on the
+/// creator's fs driver, which procmgr opens, reads once and closes, and
+/// deletes on every outcome; procmgr deletes every cap the create does not
+/// keep.
+///
+/// procmgr admits the create when the creator's tree carries the unsealed
+/// mark ([`TREE_UNSEALED`]), the creator is no job root, and its recorded
+/// identity came from an entry whose seal carries `runs-unsealed` or is an
+/// agent's ([`IDENTITY_AGENT`]). It reads the file once into frames on the
+/// child's account, at most [`READ_VERIFIED_IMAGE_MAX`] bytes, checks no
+/// signature, and loads it as every create loads a body: a valid executable
+/// for this machine whose release note this image serves. procmgr records
+/// the creator's app record on the child, flagged [`IDENTITY_AGENT`]
+/// ([`QUERY_IDENTITY`]), and gives it the app role alone as its signature
+/// policy.
+///
+/// Reply as [`CREATE_FROM_APP`]'s: `data[0]` as for [`CREATE_FROM_FILE`],
+/// and the caps `[launcher_handle, node_handle?]`; no capability of the
+/// child's threads reaches the creator, and no process handle.
+///
+/// Refusals: `INVALID_ARGUMENT` for a request that does not decode or sets a
+/// refused or reserved flag, or a file of no bytes or past
+/// [`READ_VERIFIED_IMAGE_MAX`]; `UNAUTHORIZED` from a creator whose
+/// signature policy does not hold the app role, or that the rule above does
+/// not admit; `procmgr_errors::BUSY` as for [`READ_VERIFIED`];
+/// `INVALID_ELF` and `RELEASE_NOT_SERVED` for a body its check refuses; and
+/// the create's codes. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § Label 62: `CREATE_UNSEALED`.
+pub const CREATE_UNSEALED: u64 = 62;
+
+/// Still-reserved bits 38 to 41 and `[43..64]` of a [`CREATE_UNSEALED`]
+/// label, which procmgr refuses (`INVALID_ARGUMENT`), its request gate first
+/// for bits 48 to 63.
+pub const CREATE_UNSEALED_RESERVED_MASK: u64 = !((1 << 38) - 1) & !CREATE_CREATOR_NAMED;
+
+/// The longest path a [`CREATE_UNSEALED`] request carries: the bound of the
+/// executable's path in a `ProcessInfo` (`process_abi::EXEC_PATH_MAX`),
+/// which procmgr asserts equal.
+pub const CREATE_UNSEALED_PATH_MAX: usize = 255;
+
+/// The most data words a [`CREATE_UNSEALED`] request carries: the file's
+/// size, the argv/env header, the memory max, and the path's length word and
+/// its longest path.
+pub const CREATE_UNSEALED_MAX_WORDS: usize =
+    CREATE_FIRST_WORD + ARGV_ENV_HEADER_WORDS + 1 + 1 + CREATE_UNSEALED_PATH_MAX.div_ceil(8);
+
+/// The fewest data words a [`CREATE_UNSEALED`] request carries: the file's
+/// size, the path's length word and one word of path.
+pub const CREATE_UNSEALED_MIN_WORDS: usize = CREATE_FIRST_WORD + 2;
+
+const _: () = core::assert!(
+    CREATE_UNSEALED_MAX_WORDS <= crate::MSG_DATA_WORDS_MAX
+        && CREATE_UNSEALED_MIN_WORDS == 3
+        && CREATE_UNSEALED_MAX_WORDS == 39
+);
+
+/// The path a [`CREATE_UNSEALED`] request `req` carries in its name block
+/// ([`create_name_word`]): `None` when the request delivers no length word,
+/// the length is zero or above [`CREATE_UNSEALED_PATH_MAX`], or the words
+/// delivered do not cover the path's bytes.
+#[must_use]
+pub fn unsealed_path(req: &crate::IpcMessage) -> Option<&[u8]>
+{
+    crate::name_block(req, create_name_word(req.label), CREATE_UNSEALED_PATH_MAX)
+}
+
+/// Append the name block for `path` to a [`CREATE_UNSEALED`] request
+/// labelled `label` whose earlier words are already set
+/// ([`create_name_word`]). `None` when `path` is empty or longer than
+/// [`CREATE_UNSEALED_PATH_MAX`], which procmgr would refuse.
+#[must_use]
+pub fn with_unsealed_path(
+    builder: crate::IpcMessageBuilder,
+    label: u64,
+    path: &[u8],
+) -> Option<crate::IpcMessageBuilder>
+{
+    crate::with_name_block(
+        builder,
+        create_name_word(label),
+        path,
+        CREATE_UNSEALED_PATH_MAX,
+    )
+}
+
 /// Ask procmgr which app a process was created from: the sender's own when
 /// sent on its own procmgr cap, a client badge of kind 0, or its child's when
 /// sent on the child's process handle, of kind [`PROCESS_HANDLE`], or on its
@@ -2092,8 +2201,14 @@ pub const IDENTITY_INTERPRETED: u64 = 1 << 1;
 /// creator's, under whose view it runs.
 pub const IDENTITY_OWN_PROGRAM: u64 = 1 << 2;
 
+/// [`QUERY_IDENTITY`] reply flag (bit 3): the process is an agent of the
+/// record's app ([`CREATE_UNSEALED`]): it runs an executable procmgr did not
+/// verify, and the record is its creator's, under whose view it runs.
+pub const IDENTITY_AGENT: u64 = 1 << 3;
+
 /// Every [`QUERY_IDENTITY`] reply flag.
-pub const IDENTITY_FLAGS: u64 = IDENTITY_RECORDED | IDENTITY_INTERPRETED | IDENTITY_OWN_PROGRAM;
+pub const IDENTITY_FLAGS: u64 =
+    IDENTITY_RECORDED | IDENTITY_INTERPRETED | IDENTITY_OWN_PROGRAM | IDENTITY_AGENT;
 
 /// A root's trust scope (bit 0): the boot store holds it, so it verifies
 /// every process of every tree (docs/signing.md § Scopes).
@@ -2905,8 +3020,8 @@ impl ExitAsRequest
 /// `MINT_VIEW_INSTALLER`.
 pub const MINT_VIEW_INSTALLER: u64 = 49;
 
-/// Install the view of a child that [`CREATE_FROM_APP`] made and that has not
-/// started, in rounds: sent on a view installer ([`VIEW_INSTALLER`]), cap[0]
+/// Install the view of a child that [`CREATE_FROM_APP`] or
+/// [`CREATE_UNSEALED`] made and that has not started, in rounds: sent on a view installer ([`VIEW_INSTALLER`]), cap[0]
 /// a handle naming the child (a process, launcher or job-control handle,
 /// whatever its rights), `data[0]` the round ([`InstallRound`]):
 /// [`INSTALL_OPEN`] with the root, cwd and bundle caps `data[1]` flags,
@@ -3149,6 +3264,9 @@ pub fn install_step(child: u64, round: u64) -> crate::IpcMessage
 /// process created below it inherits the mark: procmgr refuses
 /// [`DECLARE_NO_DEBUG`] and [`DECLARE_NO_CORE`] from a marked process, and a
 /// restore whose checkpoint carries either declaration on a marked creator.
+/// A commit that applies the unsealed mark marks the process likewise, and
+/// every process created below it inherits the mark: procmgr admits
+/// [`CREATE_UNSEALED`] only from a marked process, as that label says.
 /// Refusals, in the order procmgr checks them: `INVALID_ARGUMENT` for a
 /// round the decoder refuses or a cap that is no handle naming a process;
 /// `INVALID_BADGE` when the handle names no live process; `UNAUTHORIZED`
@@ -3166,6 +3284,10 @@ pub const TREE_COMMIT: u64 = 2;
 /// [`CONFIGURE_TREE`] round: stage the no-opt-out mark, which the tree
 /// inherits: no process of it may declare itself undebuggable or core-less.
 pub const TREE_NO_OPT_OUT: u64 = 3;
+/// [`CONFIGURE_TREE`] round: stage the unsealed mark, which the tree
+/// inherits: a process of it may create agents ([`CREATE_UNSEALED`]) when its
+/// entry's seal carries `runs-unsealed`, or when it is an agent.
+pub const TREE_UNSEALED: u64 = 5;
 /// [`CONFIGURE_TREE`] round: stage the process's log source, `data[1]`
 /// [`LOG_SOURCE_SYSTEM`] with no further cap, or [`LOG_SOURCE_SESSION`] or
 /// [`LOG_SOURCE_SERVICE`] with `caps[1]` an un-badged SEND on the session's
@@ -3214,13 +3336,16 @@ pub enum TreeRound
     NoOptOut,
     /// [`TREE_LOG_SOURCE`].
     LogSource(LogSource),
+    /// [`TREE_UNSEALED`].
+    Unsealed,
 }
 
 impl TreeRound
 {
     /// The round `req` carries, or `None`, which procmgr refuses
     /// `INVALID_ARGUMENT`: one data word, [`TREE_JOB_ROOT`],
-    /// [`TREE_COMMIT`] or [`TREE_NO_OPT_OUT`], and one cap, the handle
+    /// [`TREE_COMMIT`], [`TREE_NO_OPT_OUT`] or [`TREE_UNSEALED`], and one
+    /// cap, the handle
     /// naming the process; or two data words, [`TREE_LOG_SOURCE`] and
     /// [`LOG_SOURCE_SYSTEM`] with that one cap, or [`LOG_SOURCE_SESSION`] or
     /// [`LOG_SOURCE_SERVICE`] with the handle and the endpoint.
@@ -3232,6 +3357,7 @@ impl TreeRound
             (&[TREE_JOB_ROOT], &[_]) => Some(Self::JobRoot),
             (&[TREE_COMMIT], &[_]) => Some(Self::Commit),
             (&[TREE_NO_OPT_OUT], &[_]) => Some(Self::NoOptOut),
+            (&[TREE_UNSEALED], &[_]) => Some(Self::Unsealed),
             (&[TREE_LOG_SOURCE, LOG_SOURCE_SYSTEM], &[_]) =>
             {
                 Some(Self::LogSource(LogSource::System))
@@ -3260,6 +3386,7 @@ impl TreeRound
             Self::Commit => TREE_COMMIT,
             Self::NoOptOut => TREE_NO_OPT_OUT,
             Self::LogSource(_) => TREE_LOG_SOURCE,
+            Self::Unsealed => TREE_UNSEALED,
         }
     }
 }
@@ -3284,7 +3411,7 @@ pub fn tree_round(process: u64, round: TreeRound) -> crate::IpcMessage
             endpoint,
             service: true,
         }) => (&[TREE_LOG_SOURCE, LOG_SOURCE_SERVICE], &[process, endpoint]),
-        TreeRound::JobRoot | TreeRound::Commit | TreeRound::NoOptOut =>
+        TreeRound::JobRoot | TreeRound::Commit | TreeRound::NoOptOut | TreeRound::Unsealed =>
         {
             (&[round.word()], &[process])
         }
@@ -4088,6 +4215,8 @@ pub enum AppOp
     ReadFile,
     /// [`CREATE_FROM_APP`].
     Create,
+    /// [`CREATE_UNSEALED`].
+    CreateUnsealed,
     /// [`QUERY_IDENTITY`], on the sender's own cap or on a process handle.
     QueryIdentity,
     /// [`QUERY_ROOT`], on the sender's own cap.
@@ -4102,14 +4231,16 @@ pub enum AppOp
 /// since a process's own procmgr cap may carry [`DEATH_EQ_AUTHORITY`] or
 /// [`DEBUG_AUTHORITY`], and [`CREATE_FROM_APP`] on a session creator and on
 /// a tree creator with any rights, its handler checking
-/// [`SESSION_RIGHT_HIDDEN_ENTRY`] for a hidden entry; [`QUERY_IDENTITY`] on a client badge, on a process
+/// [`SESSION_RIGHT_HIDDEN_ENTRY`] for a hidden entry; [`CREATE_UNSEALED`] on a
+/// client badge alone, with any rights, its handler checking the creator's
+/// record and tree; [`QUERY_IDENTITY`] on a client badge, on a process
 /// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`];
 /// [`QUERY_ROOT`] on a client badge with any rights, its handler checking the
 /// sender's signature policy; [`QUERY_SENDER_IDENTITY`] on a client badge
 /// carrying [`DEATH_EQ_AUTHORITY`]. A row's counts are `u8`s, so the word counts
 /// are written as numbers, which the assert after [`APP_LABELS`] holds to the
 /// constants.
-const APP_ROWS: [crate::gate::Row<AppOp>; 9] = [
+const APP_ROWS: [crate::gate::Row<AppOp>; 10] = [
     crate::gate::Row {
         op: AppOp::ReadFile,
         opcode: READ_APP_FILE,
@@ -4144,6 +4275,15 @@ const APP_ROWS: [crate::gate::Row<AppOp>; 9] = [
         kind: TREE_CREATOR,
         rights: crate::gate::Need::Nothing,
         words: crate::gate::Count::between(2, 63),
+        caps: crate::gate::Count::between(1, 4),
+    },
+    crate::gate::Row {
+        op: AppOp::CreateUnsealed,
+        opcode: CREATE_UNSEALED,
+        mask: CREATE_APP_OPCODE_MASK,
+        kind: Kind::CLIENT,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::between(3, 39),
         caps: crate::gate::Count::between(1, 4),
     },
     crate::gate::Row {
@@ -4201,9 +4341,10 @@ pub const APP_TABLE: crate::gate::Table<AppOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&APP_ROWS);
 
 /// procmgr's app labels, which [`APP_TABLE`] serves.
-pub const APP_LABELS: [u64; 5] = [
+pub const APP_LABELS: [u64; 6] = [
     READ_APP_FILE,
     CREATE_FROM_APP,
+    CREATE_UNSEALED,
     QUERY_IDENTITY,
     QUERY_ROOT,
     QUERY_SENDER_IDENTITY,
@@ -4215,6 +4356,8 @@ const _: () = core::assert!(
         && READ_APP_FILE_MAX_WORDS == 49
         && CREATE_FROM_APP_MIN_WORDS == 2
         && CREATE_FROM_APP_MAX_WORDS == 63
+        && CREATE_UNSEALED_MIN_WORDS == 3
+        && CREATE_UNSEALED_MAX_WORDS == 39
         && QUERY_ROOT_WORDS == 8
         && SENDER_IDENTITY_WORDS == 2
         && crate::MSG_CAP_SLOTS_MAX == 4

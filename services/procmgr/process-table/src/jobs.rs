@@ -182,17 +182,30 @@ pub struct TreeAttrs
     /// [`ProcessTable::insert`] keeps that only for a session root, and sets
     /// it for every child of a marked creator.
     pub private_image: bool,
-    /// The no-opt-out tree attribute, which a committed tree configuration
-    /// sets and every child of a marked creator inherits at its insert: the
-    /// process may not declare itself undebuggable or core-less
-    /// ([`ProcessTable::opt_out`]).
-    pub no_opt_out: bool,
+    /// The marks a committed tree configuration sets, which every child of
+    /// a marked creator inherits at its insert.
+    pub marks: TreeMarks,
     /// The session tree attribute: the process roots a session tree or was
     /// created in one. [`ProcessTable::insert`] sets it for a session root
     /// and for every child of a marked creator, and nothing clears it; a
     /// process created in a session is not given the full pool status
     /// ([`ProcessTable::creates_in_session`]).
     pub session: bool,
+}
+
+/// The marks a session's tree configuration stages (`CONFIGURE_TREE`), and
+/// which its commit applies to the tree's attributes
+/// ([`TreeAttrs::marks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeMarks
+{
+    /// The no-opt-out mark (`TREE_NO_OPT_OUT`): the process may not declare
+    /// itself undebuggable or core-less ([`ProcessTable::opt_out`]).
+    pub no_opt_out: bool,
+    /// The unsealed mark (`TREE_UNSEALED`): a process of the tree may create
+    /// agents (`procmgr_labels::CREATE_UNSEALED`) as
+    /// [`ProcessTable::agent_identity`] rules.
+    pub unsealed: bool,
 }
 
 /// The tree configuration of a process a session creator created
@@ -202,8 +215,8 @@ pub struct TreeConfig
 {
     /// A `TREE_JOB_ROOT` round staged the job-root mark.
     job_root: bool,
-    /// A `TREE_NO_OPT_OUT` round staged the no-opt-out mark.
-    no_opt_out: bool,
+    /// The marks its `TREE_NO_OPT_OUT` and `TREE_UNSEALED` rounds staged.
+    marks: TreeMarks,
     /// The log source a `TREE_LOG_SOURCE` round staged; the endpoint of a
     /// session's is the entry's `ProcessEntry::log_source`.
     log: LogConfig,
@@ -670,13 +683,22 @@ impl ProcessTable
                 entry.tree.config.job_root = true;
                 Ok(false)
             }
-            TreeRound::NoOptOut if entry.tree.config.no_opt_out =>
+            TreeRound::NoOptOut if entry.tree.config.marks.no_opt_out =>
             {
                 Err(procmgr_errors::INVALID_ARGUMENT)
             }
             TreeRound::NoOptOut =>
             {
-                entry.tree.config.no_opt_out = true;
+                entry.tree.config.marks.no_opt_out = true;
+                Ok(false)
+            }
+            TreeRound::Unsealed if entry.tree.config.marks.unsealed =>
+            {
+                Err(procmgr_errors::INVALID_ARGUMENT)
+            }
+            TreeRound::Unsealed =>
+            {
+                entry.tree.config.marks.unsealed = true;
                 Ok(false)
             }
             TreeRound::LogSource(_) if entry.tree.config.log != LogConfig::Unset =>
@@ -712,7 +734,7 @@ impl ProcessTable
                 }
                 entry.tree.config.committed = true;
                 entry.tree.job_root = marked;
-                entry.tree.attrs.no_opt_out = entry.tree.config.no_opt_out;
+                entry.tree.attrs.marks = entry.tree.config.marks;
                 Ok(marked)
             }
         }
@@ -887,6 +909,97 @@ mod tests
         create(&mut table, 0x40, HOLDER, CreateOn::SessionCreator);
         assert_eq!(table.opt_out(0x40), Ok(()));
         assert_eq!(table.opt_out(0x99), Err(procmgr_errors::INVALID_BADGE));
+    }
+
+    /// Record on `badge` the identity of an entry of `identifier`, whose
+    /// seal carries `runs-unsealed` when `runner` is.
+    fn give_app(table: &mut ProcessTable, badge: u64, identifier: &[u8], runner: Runner)
+    {
+        let app = crate::app_create::AppRecord::new(&[1; 64], &[2; 64], identifier, b"run");
+        let identity = crate::app_create::AppIdentity {
+            creates_agents: runner == Runner::Unsealed,
+            ..crate::app_create::AppIdentity::new(app.unwrap(), None)
+        };
+        table.find_mut_by_badge(badge).expect("live entry").app = Some(identity);
+    }
+
+    /// Whether an entry's seal carries `runs-unsealed` ([`give_app`]).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Runner
+    {
+        Unsealed,
+        Sealed,
+    }
+
+    // Defect caught: an agent created in a tree whose profile does not allow
+    // unsealed code, or by its leader, or by an entry whose seal does not
+    // carry runs-unsealed; the mark applied before the commit, staged twice,
+    // or not inherited, so an agent of an admitted process may not create
+    // the agents its creator could; an agent recorded as other than its
+    // creator's app.
+    #[test]
+    fn a_committed_unsealed_mark_admits_agents_below_the_leader_alone()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        create(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        let round = |t: &mut ProcessTable, r| t.configure_tree(HOLDER, LEADER, r, || Ok(()));
+        assert_eq!(round(&mut table, TreeRound::Unsealed), Ok(false));
+        assert_eq!(
+            round(&mut table, TreeRound::Unsealed),
+            Err(procmgr_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(round(&mut table, TreeRound::JobRoot), Ok(false));
+        give_app(&mut table, LEADER, b"test.seraph.leader", Runner::Unsealed);
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        give_app(&mut table, 0x30, b"test.seraph.runner", Runner::Unsealed);
+        let refused = Err(procmgr_errors::UNAUTHORIZED);
+        assert_eq!(
+            table.agent_identity(0x30).map(|_| ()),
+            refused,
+            "created before the commit"
+        );
+        assert_eq!(round(&mut table, TreeRound::Commit), Ok(true));
+        assert_eq!(
+            table.agent_identity(LEADER).map(|_| ()),
+            refused,
+            "a job root"
+        );
+        create(&mut table, 0x31, LEADER, CreateOn::Other);
+        give_app(&mut table, 0x31, b"test.seraph.runner", Runner::Unsealed);
+        let agent = table.agent_identity(0x31).expect("admitted");
+        assert!(agent.agent && agent.creates_agents && agent.interpreter.is_none());
+        assert_eq!(agent.app.identifier(), b"test.seraph.runner");
+        create(&mut table, 0x32, 0x31, CreateOn::Other);
+        table.find_mut_by_badge(0x32).expect("live entry").app = Some(agent);
+        assert!(table.agent_identity(0x32).is_ok(), "an agent's agent");
+        create(&mut table, 0x33, LEADER, CreateOn::Other);
+        give_app(&mut table, 0x33, b"test.seraph.plain", Runner::Sealed);
+        assert_eq!(
+            table.agent_identity(0x33).map(|_| ()),
+            refused,
+            "no runs-unsealed"
+        );
+        create(&mut table, 0x34, LEADER, CreateOn::Other);
+        assert_eq!(
+            table.agent_identity(0x34).map(|_| ()),
+            refused,
+            "no identity"
+        );
+        // Outside the marked tree no entry creates an agent.
+        create(&mut table, 0x40, HOLDER, CreateOn::SessionCreator);
+        assert_eq!(
+            round(&mut table, TreeRound::Commit),
+            Err(procmgr_errors::COMMITTED)
+        );
+        create(&mut table, 0x41, 0x40, CreateOn::Other);
+        give_app(&mut table, 0x41, b"test.seraph.runner", Runner::Unsealed);
+        assert_eq!(
+            table.agent_identity(0x41).map(|_| ()),
+            refused,
+            "unmarked tree"
+        );
+        assert_eq!(table.agent_identity(0x99).map(|_| ()), refused, "no entry");
     }
 
     // Defect caught: a session root started with no log source stated, so

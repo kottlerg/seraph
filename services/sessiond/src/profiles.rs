@@ -70,6 +70,9 @@ pub struct Record
     /// Its sessions' processes may declare themselves undebuggable or
     /// core-less.
     pub debug_opt_out: bool,
+    /// Its sessions' processes of an entry carrying `runs-unsealed`, below
+    /// the leader, may create agents: its `unsealed`.
+    pub unsealed: bool,
     /// Its rank `r` in image policy.
     pub rank: u32,
     /// The install paths of its sessions' sets, in the profile's order,
@@ -139,6 +142,19 @@ impl Record
         else
         {
             crate::calls::OptOut::Denied
+        }
+    }
+
+    /// Whether its sessions' processes may create agents: its `unsealed`.
+    pub const fn unsealed(&self) -> crate::calls::Unsealed
+    {
+        if self.unsealed
+        {
+            crate::calls::Unsealed::Allowed
+        }
+        else
+        {
+            crate::calls::Unsealed::Denied
         }
     }
 
@@ -607,6 +623,7 @@ pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>
         },
         private_image: profile.private_image,
         debug_opt_out: profile.debug_opt_out,
+        unsealed: profile.unsealed,
         rank: policy.rank(profile.name),
         sets: profile.sets().map(String::from).collect(),
         grants: None,

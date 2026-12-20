@@ -14,13 +14,16 @@
 //! bundle and the job badge `viewd.job` in its granted table
 //! (services/viewd/docs/launch.md). Its operation is the second argument:
 //!
-//! - `identity <identifier> <entry> <exec> [own | <interpreter> <interpreter entry>]`:
+//! - `identity <identifier> <entry> <exec> [own | agent | <interpreter> <interpreter entry>]`:
 //!   ask procmgr for this process's own identity (`QUERY_IDENTITY`, § Label 40)
 //!   and check it names the app and entry given, interpreted by the
-//!   interpreter given, or run as a program of its creator's app (`own`);
-//!   and check its `ProcessInfo` names the executable it runs
+//!   interpreter given, run as a program of its creator's app (`own`), or
+//!   run as an agent of it (`agent`, a child of `CREATE_UNSEALED`, § Label
+//!   62); and check its `ProcessInfo` names the executable it runs
 //!   (`process_abi::ProcessInfo::exec_name`) as the seal path `exec` of the
-//!   interpreter given, or else of the app given.
+//!   interpreter given, or else of the app given, or, in an agent, names no
+//!   seal path and `exec` as the path its creator walked
+//!   (`process_abi::ProcessInfo::agent_exec`).
 //! - `create <pin> <seal hash> <identifier> <entry> <code> [argv]`: create the
 //!   entry of the app named by the pin and seal hash in hex and the
 //!   identifier, from the store directory its creator answers it
@@ -264,6 +267,10 @@ fn identity(args: &[&str]) -> Result<(), u8>
             procmgr_labels::IDENTITY_RECORDED | procmgr_labels::IDENTITY_OWN_PROGRAM,
             None,
         ),
+        ["agent"] => (
+            procmgr_labels::IDENTITY_RECORDED | procmgr_labels::IDENTITY_AGENT,
+            None,
+        ),
         [interpreter, interpreter_entry] => (
             procmgr_labels::IDENTITY_RECORDED | procmgr_labels::IDENTITY_INTERPRETED,
             Some((*interpreter, *interpreter_entry)),
@@ -272,7 +279,23 @@ fn identity(args: &[&str]) -> Result<(), u8>
     };
     let exec_app = interpreter.map_or(identifier, |(interpreter, _)| interpreter);
     let named = process_info().exec_name();
-    if named != Some((exec_app.as_bytes(), exec.as_bytes()))
+    if flags & procmgr_labels::IDENTITY_AGENT != 0
+    {
+        let walked = process_info().agent_exec();
+        if named.is_some() || walked != Some(exec.as_bytes())
+        {
+            return Err(fail(
+                EXIT_IDENTITY,
+                &format!(
+                    "identity: an agent's ProcessInfo names the seal path {}, and the path {:?}, \
+                     not {exec}",
+                    named.is_some(),
+                    walked.map(|path| path.escape_ascii().to_string())
+                ),
+            ));
+        }
+    }
+    else if named != Some((exec_app.as_bytes(), exec.as_bytes()))
     {
         return Err(fail(
             EXIT_IDENTITY,

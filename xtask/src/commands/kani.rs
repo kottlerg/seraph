@@ -1005,8 +1005,9 @@ enum Reason
     /// crate's share of it ([`share`]).
     Share(String),
     /// The change touches the workflow that calls the jobs, and the crate
-    /// holds the fewest harnesses: its jobs run whatever passes are stored, so
-    /// the call is exercised.
+    /// holds the fewest harnesses: its jobs run whatever passes are stored.
+    /// Only a `--since` selection gives it; the workflow's own runs pass no
+    /// `--since` ([`KANI_JOB`]).
     Job(String),
 }
 

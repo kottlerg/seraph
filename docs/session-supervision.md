@@ -105,7 +105,8 @@ A profile is a signed statement of what a session runs: its leader, its sets and
 its restart limit and backoff, its grace before a hung-up or terminated session ends
 (`hangup_grace`), the endpoints it serves and uses, whether it starts at boot, the sessions it
 `requires`, whether its owner's storage persists (`persist`), and whether its processes may run
-unsealed code or opt out of debug and core. The formats of image profiles and image policy, their
+unsealed code or opt out of debug and core, and the log entries its sessions' readers are shown
+(`log_scope`). The formats of image profiles and image policy, their
 keys, values, defaults and refusals, are
 [services/sessiond/docs/configuration.md](../services/sessiond/docs/configuration.md)'s, which is
 the authority for them, on `shared/svc-grammar`'s line grammar; each field's meaning is sessiond's
@@ -150,6 +151,12 @@ the authority for them, on `shared/svc-grammar`'s line grammar; each field's mea
   that hold test features only, the test profile, in test images, led by usertest, and the services
   layer's profiles, in services-layer images, led by the `leader` fixture
   ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions).
+- **Log scope.** A profile's `log_scope` names the log entries a reader of its sessions is shown
+  through the session's read capability: the entries of the sessions of the session's owner by
+  default (`own`), those and the system's (`own+system`), every entry (`all`), or those of the
+  sessions of the owners of up to eight profiles it names (`sessions`), which sessiond resolves to
+  their owners when it opens the session's log endpoint
+  ([logd IPC interface](../services/logd/docs/ipc-interface.md) § Session readers).
 - **Trust.** A profile's `trust` rule names the trust scopes its launches accept
   ([Signing](signing.md) § Showing scope): all three in an interactive profile by default, system
   and machine in a server profile. The rule names the system scope always: the boot store verifies

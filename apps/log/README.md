@@ -47,12 +47,12 @@ log sink <name> <key> <value>
 
 ## Authorities
 
-`log` finds its two authorities by name, with `std::os::seraph::bootstrap_cap("logd.query")` and
+`log` finds its two authorities by name, with `std::os::seraph::bootstrap_cap("logd.read")` and
 `bootstrap_cap("logd.control")`, the named capabilities its entry asks for, either absent
 ([sinks.md](../../services/logd/docs/sinks.md) § Authority to read and steer). `log_cli::authority`
-picks the one a command runs on: the query authority for showing and following, the control
-authority for `log sinks` and `log sink`; `log senders` runs on the query authority. A command whose
-authority is absent writes `log: no logd.query authority` or `log: no logd.control authority` on
+picks the one a command runs on: the read capability for showing and following, the control
+authority for `log sinks` and `log sink`; `log senders` runs on the read capability. A command whose
+authority is absent writes `log: no logd.read authority` or `log: no logd.control authority` on
 stderr, or `log: no log authority` when both are, and exits `1`. A process whose launch grants
 neither named capability holds neither.
 
@@ -101,7 +101,8 @@ read afresh; for the same instance it goes on after the last line it wrote. It r
 subscribed, so they are the subscribed instance's, and a page whose senders read the table again is
 written only once the page's request, asked again with the epoch, confirms the instance has not
 ended, since `QUERY_SLOTS` carries no epoch. Idle, it makes no call. A follow takes one of logd's
-`SUBSCRIBERS_MAX` subscriptions ([docs/limits.md](../../docs/limits.md)); a full pool is reported as
+`READER_SUBSCRIBERS_MAX` subscriptions, at most `SESSION_SUBSCRIBERS_QUOTA` per session
+([docs/limits.md](../../docs/limits.md)); a full pool is reported as
 `log: logd has no free subscription`.
 
 ---
@@ -128,14 +129,14 @@ apps/log/
 
 The `log-tester` crate installs at `/system/tests/programs/log`, per the [per-program tester
 protocol](../../docs/testing.md#per-program-tester-protocol). The tester's entry asks
-`logd.query` and `logd.control` ([apps/usertest/README.md](../usertest/README.md)
+`logd.read` and `logd.control` ([apps/usertest/README.md](../usertest/README.md)
 § Named capabilities), which it finds by name (exit `4` if not). It registers the name
 `log-tester`, logs a warning, an informational line and a line of control characters, and
 launches `/commands/log` in its job, which gets both authorities by its grant:
 
 | Check | On failure |
 |---|---|
-| `logd.query` and `logd.control` are both found by name | Prints `[log-tester] FAIL …`; exits `4` |
+| `logd.read` and `logd.control` are both found by name | Prints `[log-tester] FAIL …`; exits `4` |
 | `log --sender log-tester -n 5` exits `0` with at most five lines, among them both of the tester's in the console format, labelled `[usertest:log-tester]` | exits `10` or `11` |
 | `log --level warn --sender log-tester -n 5` shows the warning and not the informational line | exits `12` |
 | `log --sender log-tester -n 5` shows the control line with ESC, DEL, BEL and U+009B each as `\xNN` and no raw ESC | exits `13` |
@@ -146,6 +147,7 @@ launches `/commands/log` in its job, which gets both authorities by its grant:
 | A slot of that session is marked a service, the view service's | exits `53` |
 | The tester's own slot, `log-tester`, is a live slot of that session, not a service | exits `54` |
 | `QUERY_ORIGIN` of the session reads the server class, the profile `usertest`, and not ended | exits `56` (`55`: `QUERY_ORIGIN` refused or empty) |
+| `QUERY_SLOTS` on `logd.read` lists no slot of the system's origin, which the session's `own` read scope hides, and lists the tester's own | exits `57` or `58` |
 | `log senders` lists the tester's live slot, `[usertest:log-tester]`, with the app `test.seraph.usertest`, the entry `log` and the `system` scope, read again while it is `pending`, for up to 2 s | exits `60` |
 
 The level set is `warn`, or `error` when serial is at `warn`. The tester sets serial's level back
@@ -154,7 +156,7 @@ serial does not show the informational lines usertest forwards while it is above
 `SINK_SET` exits `22`. A failed spawn, read or wait panics through `expect`, and the panic's
 non-zero exit is the verdict. When every check passes it prints `[log-tester] PASS` and exits `0`.
 
-The four checks before the last read, on the tester's own `logd.query`, the origin of the session
+The four checks before the last read, on the tester's own `logd.read`, the origin of the session
 the tester runs in, the usertest session, which usertest, leading it as an app, holds no named
 capability to read: the session's lines carry its origin, and its view service's slot is told apart
 from its other processes' ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) §

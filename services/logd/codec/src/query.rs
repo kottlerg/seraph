@@ -16,6 +16,7 @@ use ipc::log_query::{
 };
 use ipc::log_record::RECORD_MAX_BYTES;
 
+use crate::origin::OwnerKey;
 use crate::{LINE_BUF_SIZE, MAX_NAME_LEN};
 
 // A slot entry carries a whole name, and a history reply a whole entry of
@@ -66,12 +67,14 @@ where
     }
 }
 
-/// One history entry as [`history_page`] reads it: the entry, and its
-/// sender's badge, which the entry's wire form names by its slot serial.
+/// One history entry as [`history_page`] reads it: the entry, its sender's
+/// badge, which the entry's wire form names by its slot serial, and the owner
+/// it is retained under, by which a session reader's scope shows it.
 #[derive(Clone, Copy, Debug)]
 pub struct HistoryRow<'a>
 {
     pub badge: u64,
+    pub owner: OwnerKey,
     pub entry: HistoryEntryView<'a>,
 }
 
@@ -321,6 +324,7 @@ mod tests
     {
         HistoryRow {
             badge: e.badge,
+            owner: OwnerKey::SYSTEM,
             entry: HistoryEntryView {
                 seq: e.seq,
                 us: e.seq * 1000,

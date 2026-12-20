@@ -14,6 +14,7 @@
 //! formats document's § Image profiles
 //! (services/sessiond/docs/configuration.md).
 
+use ipc::log_labels::{OwnerId, Scope};
 use svc_grammar::{Entry, MissingEquals};
 
 use crate::value::{self, ListFault, tokens};
@@ -40,8 +41,13 @@ pub const IMAGE_SET: &str = "/system/config/apps.set";
 /// (docs/signing.md § Showing scope).
 pub const SCOPES: [&str; 3] = ["system", "machine", "owner"];
 
+/// The most profiles a `log_scope` of `sessions` names: the owners a
+/// session's read scope carries (`ipc::log_labels::LOG_SCOPE_OWNERS_MAX`),
+/// one a profile.
+pub const LOG_SCOPE_PROFILES_MAX: usize = ipc::log_labels::LOG_SCOPE_OWNERS_MAX;
+
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 19] = [
+pub const KEYS: [&str; 20] = [
     "leader",
     "preset",
     "start",
@@ -61,6 +67,7 @@ pub const KEYS: [&str; 19] = [
     "on_exit",
     "trust",
     "unsealed",
+    "log_scope",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -85,6 +92,7 @@ pub(crate) mod key
     pub const ON_EXIT: usize = 16;
     pub const TRUST: usize = 17;
     pub const UNSEALED: usize = 18;
+    pub const LOG_SCOPE: usize = 19;
 }
 
 /// What a session of the profile runs as its leader, `app <identifier>
@@ -194,6 +202,83 @@ impl Trust
     }
 }
 
+/// The log entries a reader of the profile's sessions is shown, its
+/// `log_scope` (docs/session-supervision.md § Profiles): sessiond resolves
+/// it to the session's read scope (`ipc::log_labels::Scope`) at each open of
+/// the session's log endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogScope<'a>
+{
+    /// `own`, the default: the entries of the sessions of the session's
+    /// owner.
+    Own,
+    /// `own+system`: those, and the system's.
+    OwnSystem,
+    /// `all`: every entry, those of a previous boot whose owner is not
+    /// known among them.
+    All,
+    /// `sessions <profile>...`: the entries of the sessions of the owners of
+    /// the profiles named, the validated list of 1 to
+    /// [`LOG_SCOPE_PROFILES_MAX`] names, ascending.
+    Sessions(&'a str),
+}
+
+impl<'a> LogScope<'a>
+{
+    /// The scope `value` names, a profile's validated `log_scope`, empty
+    /// for `own`; `own`, the narrowest, for a value outside the key's form,
+    /// which no decoded profile holds.
+    #[must_use]
+    pub fn of_value(value: &'a str) -> Self
+    {
+        log_scope(value).unwrap_or(Self::Own)
+    }
+
+    /// The read scope a session of this `log_scope` whose owner is `own` is
+    /// opened with: `own`'s entries, with the system's for `own+system`,
+    /// every entry for `all`, and for `sessions` the entries of the owner
+    /// `owner_of` gives for each profile named, `None` for one sessiond
+    /// holds no profile of, which adds no owner: the scope never reaches
+    /// past what the profile names.
+    pub fn read_scope(
+        &self,
+        own: OwnerId,
+        mut owner_of: impl FnMut(&'a str) -> Option<OwnerId>,
+    ) -> Scope
+    {
+        match self
+        {
+            Self::Own => Scope::new(&[own]).unwrap_or(Scope::NONE),
+            Self::OwnSystem => Scope::new(&[own]).map_or(Scope::NONE, Scope::with_system),
+            Self::All => Scope::ALL,
+            Self::Sessions(_) =>
+            {
+                let mut owners = [OwnerId([0; 16]); LOG_SCOPE_PROFILES_MAX];
+                let mut held = 0usize;
+                for (slot, owner) in owners
+                    .iter_mut()
+                    .zip(self.profiles().filter_map(&mut owner_of))
+                {
+                    *slot = owner;
+                    held = held.saturating_add(1);
+                }
+                Scope::new(owners.get(..held).unwrap_or_default()).unwrap_or(Scope::NONE)
+            }
+        }
+    }
+
+    /// The profiles a `sessions` scope names, ascending; none for the
+    /// others.
+    pub fn profiles(&self) -> impl Iterator<Item = &'a str>
+    {
+        tokens(match self
+        {
+            Self::Sessions(list) => list,
+            Self::Own | Self::OwnSystem | Self::All => "",
+        })
+    }
+}
+
 /// A restarting profile's limit and backoff: a profile restarts when it
 /// states both, `restart_limit` and `restart_backoff`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,10 +344,29 @@ pub struct Profile<'a>
     pub on_exit: OnExit,
     /// `trust`, by default the preset's ([`Trust::of_preset`]).
     pub trust: Trust,
+    /// `log_scope`, the validated value; empty when the key is absent, for
+    /// `own` ([`Profile::log_scope`]).
+    pub(crate) log_scope: &'a str,
 }
 
 impl<'a> Profile<'a>
 {
+    /// The log entries a reader of the profile's sessions is shown: its
+    /// `log_scope`, or `own` when the key is absent.
+    #[must_use]
+    pub fn log_scope(&self) -> LogScope<'a>
+    {
+        LogScope::of_value(self.log_scope)
+    }
+
+    /// The profile's `log_scope` as its text states it, empty when the key
+    /// is absent, which [`LogScope::of_value`] reads back.
+    #[must_use]
+    pub const fn log_scope_value(&self) -> &'a str
+    {
+        self.log_scope
+    }
+
     /// The install paths of the session's sets, in the profile's order:
     /// those `sets` names, or [`IMAGE_SET`] alone when the key is absent.
     pub fn sets(&self) -> impl Iterator<Item = &'a str>
@@ -365,6 +469,8 @@ pub struct Fields<'a>
     pub on_exit: OnExit,
     /// `trust`; `None` while no line has set it.
     pub trust: Option<Trust>,
+    /// `log_scope`, the validated value, or empty.
+    pub log_scope: &'a str,
 }
 
 /// Decode the profile `name` (its file's stem) from its file's `bytes`.
@@ -579,6 +685,11 @@ pub(crate) fn take<'a>(
             };
         }
         key::TRUST => fields.trust = Some(trust(value).map_err(list_refusal(bad))?),
+        key::LOG_SCOPE =>
+        {
+            log_scope(value).map_err(list_refusal(bad))?;
+            fields.log_scope = value;
+        }
         _ => return Err(ErrorKind::UnknownKey),
     }
     Ok(())
@@ -685,6 +796,45 @@ pub(crate) fn trust(value: &str) -> Result<Trust, ListFault>
     }
 }
 
+/// The `log_scope` value `value`: `own`, `own+system` or `all` alone, or
+/// `sessions` and then 1 to [`LOG_SCOPE_PROFILES_MAX`] profile names,
+/// strictly ascending ([`value::names`]).
+///
+/// # Errors
+/// [`ListFault::Form`] for an empty value, a first word that names no scope, a word after
+/// `own`, `own+system` or `all`, a `sessions` naming no profile or more
+/// than [`LOG_SCOPE_PROFILES_MAX`], or a name not of the name form;
+/// [`ListFault::Order`] for a name not above the one before it.
+pub(crate) fn log_scope(value: &str) -> Result<LogScope<'_>, ListFault>
+{
+    let mut words = tokens(value);
+    let scope = match words.next()
+    {
+        Some("own") => LogScope::Own,
+        Some("own+system") => LogScope::OwnSystem,
+        Some("all") => LogScope::All,
+        Some("sessions") =>
+        {
+            let list = value
+                .trim_start_matches(|c: char| u8::try_from(c).is_ok_and(value::is_separator))
+                .strip_prefix("sessions")
+                .ok_or(ListFault::Form)?;
+            value::names(list)?;
+            if tokens(list).count() > LOG_SCOPE_PROFILES_MAX
+            {
+                return Err(ListFault::Form);
+            }
+            return Ok(LogScope::Sessions(list));
+        }
+        None | Some(_) => return Err(ListFault::Form),
+    };
+    if words.next().is_some()
+    {
+        return Err(ListFault::Form);
+    }
+    Ok(scope)
+}
+
 /// A memory value: `none` (`None`) or a size in bytes; `bad` for any other.
 fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
 {
@@ -765,6 +915,7 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         seeds: fields.seeds,
         on_exit: fields.on_exit,
         trust: fields.trust.unwrap_or(Trust::of_preset(fields.preset)),
+        log_scope: fields.log_scope,
     })
 }
 
@@ -840,6 +991,7 @@ mod tests
                 seeds: 0,
                 on_exit: OnExit::End,
                 trust: Trust::INTERACTIVE,
+                log_scope: "",
             }
         );
         assert_eq!(profile.requires().count(), 0);
@@ -1031,6 +1183,123 @@ mod tests
                 (2, ErrorKind::Value("unsealed")),
                 "{value:?}"
             );
+        }
+    }
+
+    // Defect caught: a profile's `log_scope` resolved to a wider read scope
+    // than it names: the system's entries under `own`, an owner of a profile
+    // sessiond does not hold standing in for it, or a `sessions` scope that
+    // shows the session's own owner or every entry.
+    #[test]
+    fn a_log_scope_resolves_to_the_read_scope_it_names()
+    {
+        let own = OwnerId([1; 16]);
+        let owner_of = |name: &str| match name
+        {
+            "base" => Some(OwnerId([2; 16])),
+            "console" => Some(OwnerId([3; 16])),
+            _ => None,
+        };
+        assert_eq!(
+            LogScope::Own.read_scope(own, owner_of),
+            Scope::new(&[own]).unwrap()
+        );
+        assert_eq!(
+            LogScope::OwnSystem.read_scope(own, owner_of),
+            Scope::new(&[own]).unwrap().with_system()
+        );
+        assert_eq!(LogScope::All.read_scope(own, owner_of), Scope::ALL);
+        let named = LogScope::of_value("sessions base console gone");
+        let scope = named.read_scope(own, owner_of);
+        assert_eq!(scope.owners(), [OwnerId([2; 16]), OwnerId([3; 16])]);
+        assert!(!scope.system && !scope.all);
+        assert_eq!(
+            LogScope::of_value("sessions gone").read_scope(own, owner_of),
+            Scope::NONE
+        );
+        assert_eq!(LogScope::of_value(""), LogScope::Own);
+        assert_eq!(LogScope::of_value("everything"), LogScope::Own);
+    }
+
+    // Defect caught: an absent `log_scope` read as a wider scope than `own`, so
+    // a session's reader sees entries of sessions that are not its owner's.
+    #[test]
+    fn log_scope_defaults_to_own()
+    {
+        let profile = decode_str("p", CONSOLE).unwrap();
+        assert_eq!(profile.log_scope(), LogScope::Own);
+        assert_eq!(profile.log_scope().profiles().count(), 0);
+    }
+
+    // Defect caught: a form of `log_scope` read as another scope, or the
+    // profiles of `sessions` dropped, reordered or cut at the first, so a
+    // reader is shown entries its profile does not grant.
+    #[test]
+    fn log_scope_reads_each_form()
+    {
+        for (value, scope) in [
+            ("own", LogScope::Own),
+            ("own+system", LogScope::OwnSystem),
+            ("all", LogScope::All),
+        ]
+        {
+            let text = format!("{CONSOLE}log_scope = {value}\n");
+            let profile = decode_str("p", &text).unwrap();
+            assert_eq!(profile.log_scope(), scope, "{value}");
+            assert_eq!(profile.log_scope().profiles().count(), 0, "{value}");
+        }
+        let one = format!("{CONSOLE}log_scope = sessions base\n");
+        let profile = decode_str("p", &one).unwrap();
+        assert!(matches!(profile.log_scope(), LogScope::Sessions(_)));
+        assert!(profile.log_scope().profiles().eq(["base"]));
+        let eight = format!("{CONSOLE}log_scope = sessions a b c d e f g h\n");
+        let profile = decode_str("p", &eight).unwrap();
+        assert!(matches!(profile.log_scope(), LogScope::Sessions(_)));
+        assert!(
+            profile
+                .log_scope()
+                .profiles()
+                .eq(["a", "b", "c", "d", "e", "f", "g", "h"])
+        );
+    }
+
+    // Defect caught: a `log_scope` out of its forms taken, so a profile's
+    // sessions read a scope its author did not write: an empty value, an
+    // unknown word, a word after a scope that takes none, `sessions` with no
+    // name, with more than LOG_SCOPE_PROFILES_MAX, or with a name out of the
+    // name form.
+    #[test]
+    fn log_scope_refuses_a_value_out_of_its_forms()
+    {
+        for value in [
+            "",
+            "mine",
+            "own extra",
+            "all own",
+            "sessions",
+            "sessions a b c d e f g h i",
+            "sessions Upper",
+        ]
+        {
+            let text = format!("{CONSOLE}log_scope = {value}\n");
+            assert_eq!(
+                refusal(&text),
+                (2, ErrorKind::Value("log_scope")),
+                "{value:?}"
+            );
+        }
+    }
+
+    // Defect caught: the names of `sessions` taken out of order or twice, so
+    // a scope's owners are listed in a form the resolution of its profiles
+    // does not expect.
+    #[test]
+    fn log_scope_refuses_names_out_of_order_and_repeated()
+    {
+        for value in ["sessions b a", "sessions a a"]
+        {
+            let text = format!("{CONSOLE}log_scope = {value}\n");
+            assert_eq!(refusal(&text), (2, ErrorKind::Order), "{value:?}");
         }
     }
 
@@ -1250,7 +1519,7 @@ seeds = logd.query pwrmgr.deny
     #[test]
     fn a_line_at_fault_refuses_the_profile_with_its_line()
     {
-        let cases: [(&str, usize, ErrorKind); 15] = [
+        let cases: [(&str, usize, ErrorKind); 16] = [
             (
                 "leader = app test.seraph.a main\nmode = x\n",
                 2,
@@ -1311,6 +1580,11 @@ seeds = logd.query pwrmgr.deny
                 "leader = app test.seraph.a main\nunsealed = on\n",
                 2,
                 ErrorKind::Value("unsealed"),
+            ),
+            (
+                "leader = app test.seraph.a main\nlog_scope = mine\n",
+                2,
+                ErrorKind::Value("log_scope"),
             ),
             (
                 "leader = app test.seraph.a main\nprivate_image = on\n",
@@ -1585,8 +1859,8 @@ mod proofs
     /// [`leader_of_holds_on_every_word_form`]; these prove the step around
     /// them: its key lookup, its repeat check and its setting of one field.
     /// Each line is its own call on constant text, so the solver reads its
-    /// lengths and bytes as constants; the bound of 20 covers the longest
-    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 19 keys.
+    /// lengths and bytes as constants; the bound of 21 covers the longest
+    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 20 keys.
     fn step_from_any_state(key: &str, value: &str)
     {
         let fields = Fields {
@@ -1603,7 +1877,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader taken.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_a_leader()
     {
         step_from_any_state("leader", "app a.b a");
@@ -1611,7 +1885,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader refused.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_a_refused_leader()
     {
         step_from_any_state("leader", "a");
@@ -1619,7 +1893,7 @@ mod proofs
 
     /// [`step_from_any_state`] on `owner` and a key of none.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_owner_and_unknown_keys()
     {
         step_from_any_state(OWNER_KEY, "a");
@@ -1628,7 +1902,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the preset and the start.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_preset_and_start()
     {
         step_from_any_state("preset", "interactive");
@@ -1641,7 +1915,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the requirements.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_requires()
     {
         step_from_any_state("requires", "a b");
@@ -1652,7 +1926,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the memory bound and the services' share.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_memory()
     {
         step_from_any_state("memory_max", "none");
@@ -1665,7 +1939,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the restart limit and backoff.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_restart()
     {
         step_from_any_state("restart_limit", "1");
@@ -1680,7 +1954,7 @@ mod proofs
     /// [`step_from_any_state`] on the hangup grace, the private image and
     /// the persistence.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_grace_and_image()
     {
         step_from_any_state("hangup_grace", "1s");
@@ -1695,7 +1969,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the debug and core opt-out.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_debug_opt_out()
     {
         step_from_any_state("debug_opt_out", "yes");
@@ -1705,7 +1979,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the unsealed mark.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_unsealed()
     {
         step_from_any_state("unsealed", "yes");
@@ -1713,9 +1987,20 @@ mod proofs
         step_from_any_state("unsealed", "x");
     }
 
+    /// [`step_from_any_state`] on the log scope: taken, as a list of names, and
+    /// refused.
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn profile_step_holds_on_log_scope()
+    {
+        step_from_any_state("log_scope", "own");
+        step_from_any_state("log_scope", "sessions a b");
+        step_from_any_state("log_scope", "x");
+    }
+
     /// [`step_from_any_state`] on the seeds and the leader's exit.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_seeds_and_on_exit()
     {
         step_from_any_state("seeds", "logd.query");
@@ -1729,7 +2014,7 @@ mod proofs
     /// of no scope, and without `system`. The bound covers the longest value,
     /// `system machine owner`, 20 bytes, besides the walk of [`KEYS`].
     #[kani::proof]
-    #[kani::unwind(22)]
+    #[kani::unwind(23)]
     fn profile_step_holds_on_trust()
     {
         step_from_any_state("trust", "system machine owner");
@@ -1740,7 +2025,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the endpoints served and used.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn profile_step_holds_on_endpoints_and_uses()
     {
         step_from_any_state("endpoints", "a");
@@ -1813,6 +2098,7 @@ mod proofs
                 machine: kani::any(),
                 owner: kani::any(),
             }),
+            log_scope: "",
         };
         property::profile_finish_holds("p", &fields);
     }

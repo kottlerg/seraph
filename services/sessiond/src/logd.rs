@@ -25,7 +25,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::IpcMessage;
 use ipc::log_labels::{
-    self as ll, Class, MinterRequest, Open, OwnerId, ProfileName, SessionId, minter_message,
+    self as ll, Class, MinterRequest, Open, OwnerId, ProfileName, Scope, SessionId, minter_message,
 };
 use ipc::procmgr_labels::LogSource;
 use syscall::EventEntry;
@@ -64,6 +64,10 @@ struct Session
     class: Class,
     owner: OwnerId,
     profile: ProfileName,
+    /// The entries a reader on the session's endpoint is shown, resolved
+    /// from its profile's `log_scope` at its open and sent again unchanged
+    /// on each logd that follows.
+    scope: Scope,
     /// Whether the current logd took the session's last open; `false` once
     /// a next logd refused it, until a later one takes it, and once a restart
     /// found its `END_SESSION` in flight.
@@ -169,8 +173,8 @@ impl Logd
     pub const OPEN_SLOTS: u64 = 3;
 
     /// Open a session's log endpoint with logd, of origin class `class`, the
-    /// owner `owner` and the profile `profile`, logd's memory for it charged
-    /// to the node `node`: make the endpoint and keep the original, derive the
+    /// owner `owner`, the profile `profile` and the read scope `scope`,
+    /// logd's memory for it charged to the node `node`: make the endpoint and keep the original, derive the
     /// `SEND|GRANT` parent and a charge-only handle to the node, and hand logd
     /// the receive copy, a `SEND|GRANT` on the original and a copy of the
     /// handle (`OPEN_SESSION`). logd's code on a failure (0 for a step of
@@ -181,6 +185,7 @@ impl Logd
         owner: [u8; 16],
         profile: &str,
         node: u64,
+        scope: Scope,
     ) -> Result<Opened, u64>
     {
         let profile = ProfileName::new(profile.as_bytes()).ok_or(0u64)?;
@@ -201,6 +206,7 @@ impl Logd
             class,
             owner: OwnerId(owner),
             profile,
+            scope,
             served: true,
         };
         let mut sessions = self.sessions();
@@ -535,6 +541,7 @@ fn send_open(minter: u64, session: &Session) -> Result<u64, u64>
         class: session.class,
         owner: session.owner,
         profile: session.profile,
+        scope: session.scope,
     }));
     let reply = call(minter, &msg);
     // The caps logd received have stale handles, whose delete the kernel

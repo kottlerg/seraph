@@ -23,6 +23,6 @@ start = boot
 memory_max = 1G
 services_share = 16M
 sets = /system/config/apps.set /system/tests/apps/programs/usertest.set
-seeds = logd.control logd.query pwrmgr.deny
+seeds = logd.control pwrmgr.deny
 on_exit = shutdown
 unsealed = yes

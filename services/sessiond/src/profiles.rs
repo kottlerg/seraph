@@ -73,6 +73,11 @@ pub struct Record
     /// Its sessions' processes of an entry carrying `runs-unsealed`, below
     /// the leader, may create agents: its `unsealed`.
     pub unsealed: bool,
+    /// The log entries a reader of its sessions is shown: its `log_scope` as
+    /// its text states it, which each open of a session's log endpoint
+    /// resolves to the session's read scope
+    /// (`sessiond_config::profile::LogScope::read_scope`).
+    pub log_scope: String,
     /// Its rank `r` in image policy.
     pub rank: u32,
     /// The install paths of its sessions' sets, in the profile's order,
@@ -624,6 +629,7 @@ pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>
         private_image: profile.private_image,
         debug_opt_out: profile.debug_opt_out,
         unsealed: profile.unsealed,
+        log_scope: String::from(profile.log_scope_value()),
         rank: policy.rank(profile.name),
         sets: profile.sets().map(String::from).collect(),
         grants: None,

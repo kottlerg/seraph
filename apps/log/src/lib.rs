@@ -723,15 +723,15 @@ pub fn set_sink(name: &str, key: &str, value: &str, call: &mut Call<'_>) -> Resu
     Ok(())
 }
 
-/// The name of `log`'s authority over logd's history, a named capability its
-/// entry asks for.
-pub const QUERY: &str = "logd.query";
+/// The name of `log`'s authority over the log entries its session may read,
+/// the session's read capability, a named capability its entry asks for.
+pub const READ: &str = "logd.read";
 
 /// The name of `log`'s authority over logd's sinks, a named capability its
 /// entry asks for.
 pub const CONTROL: &str = "logd.control";
 
-/// The name of the authority `command` runs on, [`QUERY`] for a show and
+/// The name of the authority `command` runs on, [`READ`] for a show and
 /// [`CONTROL`] for the sinks, when `held` says the process holds it.
 ///
 /// # Errors
@@ -742,14 +742,14 @@ pub fn authority(command: &Command, held: impl Fn(&str) -> bool) -> Result<&'sta
 {
     let name = match command
     {
-        Command::Show(_) | Command::Senders => QUERY,
+        Command::Show(_) | Command::Senders => READ,
         Command::Sinks | Command::SinkSet { .. } | Command::Help => CONTROL,
     };
     if held(name)
     {
         Ok(name)
     }
-    else if !held(QUERY) && !held(CONTROL)
+    else if !held(READ) && !held(CONTROL)
     {
         Err("no log authority".to_owned())
     }
@@ -1145,7 +1145,7 @@ mod tests
     }
 
     // Defect caught: a show run on the control authority or a sink setting on
-    // the query one, or a run that lacks its authority not refused, so a
+    // the read one, or a run that lacks its authority not refused, so a
     // grant of one authority alone would act on the other.
     #[test]
     fn each_command_runs_on_its_own_authority_by_name()
@@ -1156,12 +1156,12 @@ mod tests
         let senders = parse_args(["senders"].map(String::from)).unwrap();
         assert_eq!(senders, Command::Senders);
         let both = |_: &str| true;
-        let query = |name: &str| name == QUERY;
+        let query = |name: &str| name == READ;
         let control = |name: &str| name == CONTROL;
         let none = |_: &str| false;
-        assert_eq!(authority(&show, both), Ok(QUERY));
-        assert_eq!(authority(&show, query), Ok(QUERY));
-        assert_eq!(authority(&senders, query), Ok(QUERY));
+        assert_eq!(authority(&show, both), Ok(READ));
+        assert_eq!(authority(&show, query), Ok(READ));
+        assert_eq!(authority(&senders, query), Ok(READ));
         assert_eq!(
             parse_args(["senders", "x"].map(String::from)),
             Err(UsageError::Unknown("x".to_owned()))
@@ -1174,7 +1174,7 @@ mod tests
         );
         assert_eq!(
             authority(&show, control),
-            Err("no logd.query authority".to_owned())
+            Err("no logd.read authority".to_owned())
         );
         assert_eq!(authority(&show, none), Err("no log authority".to_owned()));
     }

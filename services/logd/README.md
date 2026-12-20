@@ -156,7 +156,9 @@ under its sender's name, the first after the restart included
   `logd.follow`. `SINK_LIST` and `SINK_SET` read and set the sinks' settings, and are served only
   on a SEND badged `LOG_CONTROL_AUTHORITY`, published seed-only as `logd.control`. `QUERY_ORIGIN`
   reads a session's origin, and `QUERY_SLOT_IDENTITY` a slot's app identity, on either of the query
-  badges. The owner thread answers
+  badges. A session's processes read through the session's own `logd.read`, answered through the
+  session's read scope ([`docs/ipc-interface.md`](docs/ipc-interface.md) § Session readers). The
+  owner thread answers
   them from the state it holds and calls no other service to do so (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Queries, § Subscriptions and § Sink control).
 * **Flush barrier.** `LOG_FLUSH` answers whether the sink that holds the log (serial) has written

@@ -239,8 +239,9 @@ registry names them (`logd.query`, `pwrmgr.deny`), which an entry asks for by th
 ([docs/application-model.md](../../../docs/application-model.md#asks-and-declarations) § Asks and
 declarations). The session's view holds those sessiond hands it before `INIT` (`NAMED_CAPS`,
 [ipc-interface.md](ipc-interface.md) § Label 12), each under its name: the floor's capabilities
-sessiond holds (`timed`, `process_abi::FLOOR_NAMES`), then the test seeds its profile's `seeds`
-names ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)).
+sessiond holds (`timed`, `process_abi::FLOOR_NAMES`), the session's read capability `logd.read`,
+then the test seeds its profile's `seeds` names
+([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)).
 The table is complete once `INIT` is answered, and no launch sees it before that.
 
 A launch grants the child a copy of each named capability its entry asks for that the launch's rules

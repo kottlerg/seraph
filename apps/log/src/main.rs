@@ -5,7 +5,7 @@
 
 //! `log`: shows and follows logd's history in logd's console format, and
 //! lists and sets logd's sinks (apps/log/README.md). It finds its two
-//! authorities by name, `logd.query` and `logd.control`, the named
+//! authorities by name, `logd.read` and `logd.control`, the named
 //! capabilities its entry asks for, either absent where the session's image
 //! grants do not grant it.
 

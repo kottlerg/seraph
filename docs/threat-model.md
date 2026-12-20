@@ -1088,8 +1088,8 @@ session's leader or services is this attacker too.
 
 **Assets.** Each app's own settings and containers; the owner's files and settings; what a grant or
 a referral allows; the identity a process is recorded under, on which grants, containers, settings
-and log origin key; the availability of a session's services; and the end, with the session, of
-every capability minted for it.
+and log origin key; the log entries of other owners and of the system; the availability of a
+session's services; and the end, with the session, of every capability minted for it.
 
 **Assumptions.** The system-wide assumptions above. Seals, sets and profiles verify as
 [signing.md](signing.md) specifies (§ Boot-Chain Signatures). sessiond, the view service and the
@@ -1163,6 +1163,15 @@ servers of a session's endpoints execute as built.
   `services/sessiond`, `services/viewd`;
   [#2145](https://github.com/kottlerg/seraph/issues/2145),
   [#2155](https://github.com/kottlerg/seraph/issues/2155)).
+- Log reads by read scope: a session's processes read logd's history, slots and origins only
+  through the session's `logd.read`, a SEND sessiond mints on the session's log endpoint, and logd
+  answers it through the read scope the profile's `log_scope` sets, which only sessiond gives logd
+  when it opens the session; the request names no scope and no session, so an app reads its own
+  owner's entries, and the system's or another owner's only as its profile allows. A hidden origin
+  or slot answers as one logd no longer holds, and a hidden entry wakes no subscriber, as built
+  ([services/logd/docs/ipc-interface.md](../services/logd/docs/ipc-interface.md) § Session
+  readers; `services/logd`, `services/sessiond`). A session holds the whole-system `logd.query`
+  only as a test seed, which only a test image's profile can take.
 - Per-session revocation: vfsd, every fs driver, logd and the view service serve a session on an
   endpoint made for it, whose original sessiond or vfsd revokes at the session's end, and each
   client of a server session holds a SEND from a parent sessiond revokes at the client's end, as

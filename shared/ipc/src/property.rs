@@ -4169,14 +4169,16 @@ pub(crate) fn log_minter_request_decodes(
 }
 
 /// A message on `msg` badged `badge` that a session's log endpoint admits
-/// ([`crate::log_labels::SESSION_TABLE`]) carries no cap, and is a stream
-/// label, its low 16 bits and no bit of the shared labels, on a client or a
-/// session-service badge, or `END_SESSION` whole, with no data word, on a
-/// session-minter badge.
+/// ([`crate::log_labels::SESSION_TABLE`]) is a stream label, its low 16 bits
+/// and no bit of the shared labels, with no cap, on a client or a
+/// session-service badge; `END_SESSION` whole, with no data word and no cap,
+/// on a session-minter badge; or a reader's request whole, on a reader badge,
+/// with no cap but `LOG_SUBSCRIBE`'s one at most.
 pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
 {
     use crate::log_labels::{
-        END_SESSION, SESSION_MINTER, SESSION_SERVICE, SESSION_TABLE, SessionOp,
+        END_SESSION, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS,
+        SESSION_MINTER, SESSION_READER, SESSION_SERVICE, SESSION_TABLE, SessionOp,
     };
     use crate::stream_labels::{STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME};
     let msg = IpcMessage { badge, ..*msg };
@@ -4188,18 +4190,31 @@ pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
     let kind = crate::badge::Badge::from_raw(badge).kind();
     let opcode = msg.label & 0xFFFF;
     let stream = kind == crate::badge::Kind::CLIENT || kind == SESSION_SERVICE;
-    let holds = msg.caps().is_empty()
-        && match admitted.op()
+    let read = |label: u64| kind == SESSION_READER && msg.label == label && msg.caps().is_empty();
+    let holds = match admitted.op()
+    {
+        SessionOp::Bytes => stream && opcode == STREAM_BYTES && msg.caps().is_empty(),
+        SessionOp::Record => stream && opcode == STREAM_RECORD && msg.caps().is_empty(),
+        SessionOp::RegisterName =>
         {
-            SessionOp::Bytes => stream && opcode == STREAM_BYTES,
-            SessionOp::Record => stream && opcode == STREAM_RECORD,
-            SessionOp::RegisterName => stream && opcode == STREAM_REGISTER_NAME,
-            SessionOp::End =>
-            {
-                kind == SESSION_MINTER && msg.label == END_SESSION && msg.word_count() == 0
-            }
+            stream && opcode == STREAM_REGISTER_NAME && msg.caps().is_empty()
         }
-        && msg.label & gate::SHARED_LABELS != gate::SHARED_LABELS;
+        SessionOp::End =>
+        {
+            kind == SESSION_MINTER
+                && msg.label == END_SESSION
+                && msg.word_count() == 0
+                && msg.caps().is_empty()
+        }
+        SessionOp::Slots => read(QUERY_SLOTS),
+        SessionOp::History => read(QUERY_HISTORY),
+        SessionOp::Origin => read(QUERY_ORIGIN),
+        SessionOp::SlotIdentity => read(QUERY_SLOT_IDENTITY),
+        SessionOp::Subscribe =>
+        {
+            kind == SESSION_READER && msg.label == LOG_SUBSCRIBE && msg.caps().len() <= 1
+        }
+    } && msg.label & gate::SHARED_LABELS != gate::SHARED_LABELS;
     assert!(holds, "a session's log endpoint admitted another message");
 }
 
@@ -7417,9 +7432,10 @@ mod tests
     }
 
     // Defect caught: seeds that no longer reach logd's session decoders (an
-    // OPEN_SESSION, a RESET_SESSIONS, a session endpoint's END_SESSION and
-    // stream bytes, a QUERY_ORIGIN request), so the search starts from no
-    // input past their gate or version word.
+    // OPEN_SESSION, one with a read scope naming owners, a RESET_SESSIONS, a
+    // session endpoint's END_SESSION, stream bytes and a reader's request, a
+    // QUERY_ORIGIN request), so the search starts from no input past their
+    // gate or version word.
     #[test]
     fn the_seeds_reach_logds_session_decoders()
     {
@@ -7442,6 +7458,19 @@ mod tests
             log_minter(m),
             Some(crate::log_labels::MinterRequest::Open(_))
         )));
+        assert!(reaches(&|m, _| matches!(
+            log_minter(m),
+            Some(crate::log_labels::MinterRequest::Open(open))
+                if open.scope.system && open.scope.owners().len() > 1
+        )));
+        assert!(reaches(&|m, _| {
+            let badged = IpcMessage {
+                badge: crate::log_labels::READER_BADGE,
+                ..*m
+            };
+            crate::gate::gate_with(&crate::log_labels::SESSION_TABLE, &badged, |_| {})
+                .is_ok_and(|admitted| admitted.op() == crate::log_labels::SessionOp::History)
+        }));
         assert!(reaches(
             &|m, _| log_minter(m) == Some(crate::log_labels::MinterRequest::Reset)
         ));

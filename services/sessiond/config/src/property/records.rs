@@ -38,12 +38,25 @@ use crate::{Error, ErrorKind};
 const NAMES: [&str; 4] = ["machine", "operator", "p", "Machine"];
 
 /// The keys of the lists, in the order of [`LIST_FIELDS`].
-const LIST_KEYS: [usize; 4] = [key::REQUIRES, key::SETS, key::ENDPOINTS, key::USES];
+const LIST_KEYS: [usize; 5] = [
+    key::REQUIRES,
+    key::SETS,
+    key::ENDPOINTS,
+    key::USES,
+    key::LOG_SCOPE,
+];
 
 /// The offset of each list's length, then of its field, in the order of
-/// [`LIST_FIELDS`], by the layout: the four lengths from byte 452, then the
-/// fields one after another from byte 460.
-const LIST_AT: [(usize, usize); 4] = [(452, 460), (454, 1036), (456, 1324), (458, 2092)];
+/// [`LIST_FIELDS`], by the layout: the first four lengths from byte 452, then
+/// their fields one after another from byte 460, and the length of
+/// `log_scope` at byte 3566 before its field at 3568.
+const LIST_AT: [(usize, usize); 5] = [
+    (452, 460),
+    (454, 1036),
+    (456, 1324),
+    (458, 2092),
+    (3566, 3568),
+];
 
 /// Check the record codec's contract on `input`: its first byte picks the
 /// profile name ([`NAMES`]); the rest's first [`RECORD_SIZE`] bytes, zero
@@ -331,11 +344,11 @@ fn head_fields_reading(head: &[u8]) -> Result<(u32, &str), Fault>
 
 /// A record's head by the layout: its first 80 bytes
 /// ([`head_fields_reading`]), and zero at bytes 92 to 95, at byte 128 and
-/// from 3372 to the end.
+/// from 3372 to 3565.
 pub(crate) fn head_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
 {
     let (keys, name) = head_fields_reading(bytes.get(..80).unwrap_or_default())?;
-    if !(zeros(bytes, 92, 96) && zeros(bytes, 128, 129) && zeros(bytes, 3372, RECORD_SIZE))
+    if !(zeros(bytes, 92, 96) && zeros(bytes, 128, 129) && zeros(bytes, 3372, 3566))
     {
         return Err(Fault::Reserved);
     }
@@ -565,6 +578,7 @@ fn list<'a>(fields: &Fields<'a>, index: usize) -> &'a str
         key::SETS => fields.sets,
         key::ENDPOINTS => fields.endpoints,
         key::USES => fields.uses,
+        key::LOG_SCOPE => fields.log_scope,
         _ => "",
     }
 }
@@ -745,7 +759,8 @@ fn fields_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(&str, Fields<'_>, u32), 
             key::REQUIRES => fields.requires = value,
             key::SETS => fields.sets = value,
             key::ENDPOINTS => fields.endpoints = value,
-            _ => fields.uses = value,
+            key::USES => fields.uses = value,
+            _ => fields.log_scope = value,
         }
     }
     Ok((name, fields, keys))
@@ -848,6 +863,7 @@ fn bare<'a>(p: &Profile<'a>) -> Profile<'a>
         sets: "",
         endpoints: "",
         uses: "",
+        log_scope: "",
         ..*p
     }
 }
@@ -861,6 +877,7 @@ fn same_profile(a: &Profile<'_>, b: &Profile<'_>) -> bool
         && words(a.sets).eq(words(b.sets))
         && words(a.endpoints).eq(words(b.endpoints))
         && words(a.uses).eq(words(b.uses))
+        && words(a.log_scope).eq(words(b.log_scope))
 }
 
 /// [`record::encode_file`] on the profile file `text` named `name`

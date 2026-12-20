@@ -880,23 +880,25 @@ capability space.
 ### Subscriptions
 
 - `LOG_SUBSCRIBE` moves one capability to logd over a `logd.query` or `logd.follow` SEND, which
-  svcmgr mints with `GRANT` for it: a signal capability of a Notification the subscriber made. logd
-  checks its type and rights and deletes what it does not keep, since any holder of the name can
-  move it any capability. The reply moves the subscriber a token, a capability with no rights to a
-  Notification logd made at start for the subscription's index, which nobody signals or waits on.
-  logd makes the token so that no other reference to it exists: one the subscriber chose could
-  share its object with the signal or another subscription's token, and hold the subscription past
-  its subscriber.
-- Subscriptions come from two pools, each a [docs/limits.md](../../../docs/limits.md) row, kept
-  apart by the right of the badge of the SEND they arrive on: `SUBSCRIBERS_MAX` (8) for
-  `logd.query`, which every session program may hold (§ Authority to read and steer), and
+  svcmgr mints with `GRANT` for it, or a session's `logd.read`, which sessiond mints with `GRANT`:
+  a signal capability of a Notification the subscriber made. logd checks its type and rights and
+  deletes what it does not keep, since any holder of the name can move it any capability. The
+  reply moves the subscriber a token, a capability with no rights to a Notification logd made at
+  start for the subscription's index, which nobody signals or waits on. logd makes the token so
+  that no other reference to it exists: one the subscriber chose could share its object with the
+  signal or another subscription's token, and hold the subscription past its subscriber.
+- Subscriptions come from three pools, each a [docs/limits.md](../../../docs/limits.md) row, kept
+  apart by the badge of the SEND they arrive on: `SUBSCRIBERS_MAX` (8) for `logd.query`,
   `SINK_SUBSCRIBERS_MAX` (4) for `logd.follow` (`LOG_FOLLOW_AUTHORITY`), which only a recipe seeds,
-  so interactive followers cannot take an external sink's place. A full pool refuses one more with
-  `QUERY_FULL`. The reply carries
+  so interactive followers cannot take an external sink's place, and `READER_SUBSCRIBERS_MAX` (16)
+  for the sessions' readers (§ Authority to read and steer), of which one session holds at most
+  `SESSION_SUBSCRIBERS_QUOTA` (2), so no session's followers take another's. A full pool, or a
+  session's spent quota, refuses one more with `QUERY_FULL`. The reply carries
   the subscription's index, the instance epoch (the monotonic time logd started, which no other
   instance shares), the oldest `seq` held and the `seq` the next entry takes.
-- logd signals every subscriber's Notification when it retains an entry. The signals coalesce: a
-  subscriber reads everything after its cursor on each wake.
+- logd signals every subscriber's Notification when it retains an entry, a session reader's only
+  when its session's read scope shows the entry. The signals coalesce: a subscriber reads
+  everything after its cursor on each wake.
 - **A subscriber's end.** logd binds a sole-reference observer (`SYS_CAP_BIND_SOLE_REFERENCE`,
   [docs/capability-model.md](../../../docs/capability-model.md)) on its own capability to the token,
   posting to an event queue of logd's that its wait-set holds, the correlator naming the
@@ -934,26 +936,28 @@ capability space.
 
 ## Authority to read and steer
 
-*Built (#1494, and `apps/log`, #1495), but for `/svc` (#1501).*
+*Built (#1494, `apps/log` #1495, and the sessions' read scopes #2160).*
 
-- `logd.query` (reads and subscriptions), `logd.follow` (the same, from the external sinks' pool of
-  subscriptions) and `logd.control` (sink control) are seed-only names svcmgr mints. `logd.follow`
-  is seeded only to external sinks' recipes and is never served at `/svc`. Only a recipe that seeds
-  a name holds it, and a holder passes it on explicitly.
+- `logd.query` (reads and subscriptions of the whole history), `logd.follow` (the same, from the
+  external sinks' pool of subscriptions) and `logd.control` (sink control) are seed-only names
+  svcmgr mints. Only a recipe that seeds a name holds it, and a holder passes it on explicitly.
+- `logd.read` is a session's own read capability: sessiond mints it on the session's log endpoint
+  and its view service grants it, by the image's grants, to the apps a session launches. logd
+  answers it through the session's read scope, which the profile's `log_scope` sets and only
+  sessiond gives logd, so a session's program reads its own owner's entries, and the system's or
+  other owners' only as its profile allows, never by what it asks
+  ([ipc-interface.md](ipc-interface.md) § Session readers).
 - `apps/log` is the interactive client, in the manner of `journalctl` or a network device's
   `show logging`: it shows, filters and follows the history in the console format and lists and sets
-  the sinks. It takes the two authorities as bootstrap caps from its spawner, slot 0 the query
-  authority and slot 1 the control authority, either absent
+  the sinks. It takes `logd.read` and `logd.control` from its named capabilities, either absent
   ([apps/log/README.md](../../../apps/log/README.md)).
-- A program a user runs has no recipe. The authorities reach it the way files do, as entries of the
-  namespace: registry-fs (#75) serves `/svc`, including the seed-only authorities its own recipe
-  seeds, and a lookup of such an entry returns a copy of the held, rights-badged SEND. The walk
-  needs `LOOKUP` on `/svc` and the entry's `visible_requires` (none for `logd.query`, `ADMIN` for
-  `logd.control`), and logd then checks the badge's rights as today. vfsd mounts `/svc` in the
-  synthetic root through a mount of a caller-supplied namespace endpoint (#1501).
-- Whoever's namespace includes the entries holds the authorities: every session program in a
-  userless system, what each per-user view includes once #152's views exist. The terminal,
-  sessiond, the shell and usermgr name neither.
+- A program a user runs has no recipe. The authorities reach it as named capabilities: its app's
+  entry asks for each by name, and the session's view service grants the ask when the image's
+  grants name it for the app
+  ([services/viewd/docs/launch.md](../../viewd/docs/launch.md#named-capabilities) § Named
+  capabilities). A session's view service holds `logd.read` always, and `logd.query` and
+  `logd.control` only as a test profile's seeds; the terminal, sessiond, the shell and usermgr
+  name none of them.
 
 ---
 

@@ -82,10 +82,10 @@ grants to launches. A tester receives the named capabilities its entry asks for 
 grants grant it, and finds each by name with `std::os::seraph::bootstrap_cap`
 ([docs/testing.md](../../docs/testing.md) § Per-program tester protocol). The hello tester's entry
 asks `pwrmgr.deny`, which the tester checks pwrmgr refuses
-([apps/hello/README.md](../hello/README.md) § Tester). The log tester's entry asks `logd.query`
+([apps/hello/README.md](../hello/README.md) § Tester). The log tester's entry asks `logd.read`
 and `logd.control`, which `/commands/log` launched in its job receives by the same grant
 ([apps/log/README.md](../log/README.md) § Tester). The entries of the command-line testers ask
-none, and those testers fail when they hold `pwrmgr.deny`, `logd.query` or `logd.control`. Every
+none, and those testers fail when they hold `pwrmgr.deny`, `logd.read` or `logd.control`. Every
 tester holds the floor's `timed`, which every launch's install carries
 ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities).
 
@@ -134,7 +134,7 @@ service registry, `ProcessInfo.service_registry_cap` being 0 and a registry look
 finding nothing, so the clock came by name, logged as `floor registry`.
 
 That its session's lines carry the session's origin is the log tester's check, since the tester
-holds `logd.query` and usertest none ([apps/log/README.md](../log/README.md) § Tester).
+holds `logd.read` and usertest none ([apps/log/README.md](../log/README.md) § Tester).
 
 ---
 
@@ -235,7 +235,7 @@ grants grant it `files` alone: launched with its own asks (`LAUNCH_ASKS`), namin
 whose ceiling is `/files` and `/settings/common`, it is not referred, its `/` lists `apps` and
 `files`, `/files` takes a file and `/settings` is absent, and logd's history, which usertest reads
 by running `/commands/log --sender viewd -n 64` on a job of its own and searching its stdout within
-`LOG_WAIT` since it holds no `logd.query`, holds the view service's line that its `home` ask is
+`LOG_WAIT` since it holds no `logd.read`, holds the view service's line that its `home` ask is
 withheld beyond its image grant. `test.seraph.asks.consent` asks `files`, which no grant names:
 launched with its own asks in a job whose ceiling is `/files`, the launch answers `PENDING` with a
 ticket though the ceiling holds `/files`, `REFERRAL_NEXT` reads it with `/files` read-write, the

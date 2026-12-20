@@ -339,7 +339,7 @@ The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, 
 build installs at `programs/<name>` in the sysroot (the sign leaves it unsigned, and no image holds
 it), presenting `terminal` to any caller but the runner's, which admits a leader
 alone, its manifest asking `namespace:read` for a tool that reads the files its operands name,
-`namespace` for one that writes them or for the shell, `logd.control logd.query` for `log`, and
+`namespace` for one that writes them or for the shell, `logd.control logd.read` for `log`, and
 `commands files runtime temp` for the runner. The shell's entry and the runner's carry
 `runs-unsealed` ([docs/signing.md](../docs/signing.md) § Code with no signer). An app is packed when
 the sysroot installs every program it holds, so a build of some components alone packs fewer, and

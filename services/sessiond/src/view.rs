@@ -306,15 +306,16 @@ pub fn end(view: &ViewCaps)
 /// of the SEND its creator endpoint moves, the log source and a round's copy
 /// of its handle that stating the log source moves
 /// ([`calls::CONFIGURE_TREE_SLOTS`]), the root copy its start moves, the
-/// two charge handles, the SEND it is initialised on, a `NAMED_CAPS` or
-/// `SPACES` request's copies, up to a message's caps, and the owner root's
-/// and the statement handle's copies `INIT` moves.
+/// two charge handles, the SEND it is initialised on, the session's read
+/// capability, a `NAMED_CAPS` or `SPACES` request's copies, up to a
+/// message's caps, and the owner root's and the statement handle's copies
+/// `INIT` moves.
 pub const START_SLOTS: u64 = calls::CREATE_FILE_SLOTS
     + 1
     + calls::OBSERVE_SLOTS
     + 6
     + calls::CONFIGURE_TREE_SLOTS
-    + 4
+    + 5
     + syscall_abi::MSG_CAP_SLOTS_MAX as u64
     + 2;
 
@@ -329,7 +330,10 @@ impl Sessiond
     /// the roots of the session's spaces by name, and the machine set of
     /// `machine`, the statement open for the session's tree when it holds
     /// one; its log source the session's log endpoint, of the service kind,
-    /// from the parent `log`; create it on `creator`, the session's tree creator or the
+    /// from the parent `log`, and the session's read capability, a SEND of
+    /// logd's reader kind on that endpoint derived from `log`, named
+    /// `logd.read` among the named capabilities, which the session's end
+    /// revokes with the parent; create it on `creator`, the session's tree creator or the
     /// session creator; observe its end. What sessiond holds of it, or the
     /// code `CREATE_FAILED` carries (0 for a step of sessiond's own, or a
     /// wait that ran out), nothing left made.
@@ -396,10 +400,21 @@ impl Sessiond
             .bind_with(|queue| calls::observe(handle, queue, identity));
         let _ = syscall::cap_delete(thread);
         observed.map_err(|_| failed("its observation"))?;
-        let send = self
-            .view_rounds
-            .owe(identity, view)
-            .ok_or_else(|| failed("its round"))?;
+        // GRANT: a reader's subscription carries its signal. Derived from the
+        // parent, so the revoke that ends the session's sources ends every
+        // copy the view service hands on.
+        let reader = syscall::cap_derive_badge(
+            log,
+            syscall::RIGHTS_EP_SEND_GRANT,
+            ipc::log_labels::READER_BADGE,
+        )
+        .map_err(|_| failed("its session's read capability"))?;
+        let Some(send) = self.view_rounds.owe(identity, view)
+        else
+        {
+            let _ = syscall::cap_delete(reader);
+            return Err(failed("its round"));
+        };
         // procmgr takes a copy, which the call moves: `send` stays here, so
         // the revoke that settles the round ends the copy procmgr installed.
         let initialised = syscall::cap_derive(send, syscall::RIGHTS_EP_SEND)
@@ -414,11 +429,12 @@ impl Sessiond
             .and_then(|charges| {
                 let machine =
                     machine.map(|opened| (opened, self.trust.mark(), self.loaded.ceiling.as_ref()));
-                let seeds: Vec<_> = self
+                let mut seeds: Vec<_> = self
                     .named
                     .floor()
                     .chain(self.named.test_seeds(record.seeds))
                     .collect();
+                seeds.push((READ_NAME, reader));
                 init(
                     view.request,
                     record,
@@ -427,6 +443,8 @@ impl Sessiond
                     machine,
                 )
             });
+        // `hand_named` handed a copy; the view service holds the one it keeps.
+        let _ = syscall::cap_delete(reader);
         self.view_rounds.settle(identity, send);
         let (root, sequence) = initialised?;
         self.trust.raise(sequence);
@@ -694,9 +712,15 @@ type NamedCaps<'a> = &'a [(&'a str, u64)];
 type Named = (fn(&[&[u8]], &[u64]) -> Option<IpcMessage>, &'static str);
 
 /// `NAMED_CAPS`: the floor's entries sessiond holds, each under its
-/// `process_abi::FLOOR_NAMES` name, and the test seeds, each under its
-/// `sessiond_labels::TEST_SEEDS` name.
+/// `process_abi::FLOOR_NAMES` name, the test seeds, each under its
+/// `sessiond_labels::TEST_SEEDS` name, and the session's read capability,
+/// under [`READ_NAME`].
 const NAMED_CAPS: Named = (vl::named_caps_message, "NAMED_CAPS");
+
+/// The name the session's read capability is handed under among the named
+/// capabilities, which a profile's image grants grant its apps by
+/// (services/logd/docs/ipc-interface.md § Session readers).
+const READ_NAME: &str = "logd.read";
 
 /// `SPACES`: the roots of the session's spaces, each under its space's name.
 const SPACES: Named = (vl::spaces_message, "SPACES");

@@ -23,6 +23,7 @@ use ipc::log_query::{
     decode_slots_request, origin_reply, refusal, reply_label,
 };
 use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
+use logd_codec::origin::OwnerKey;
 use logd_codec::query::{HistoryRow, history_page, slot_page};
 
 /// A slot row: badge, state, serial, generation, instance, name.
@@ -215,6 +216,7 @@ impl Logd
     {
         HistoryRow {
             badge: self.badge_of(e.1),
+            owner: OwnerKey::SYSTEM,
             entry: HistoryEntryView {
                 seq: e.0,
                 us: e.0.saturating_mul(1000),

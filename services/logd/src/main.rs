@@ -99,8 +99,22 @@ const SUBSCRIBERS_MAX: usize = 8;
 /// Subscriptions on `logd.follow` (`LOG_FOLLOW_AUTHORITY`) at once: the
 /// external sinks' pool, which no interactive follower can fill.
 const SINK_SUBSCRIBERS_MAX: usize = 4;
-/// Every subscription, the `logd.query` pool's first.
-const SUBSCRIPTIONS: usize = SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX;
+/// Subscriptions on the sessions' read capabilities (`logd.read`,
+/// `log_labels::READER_BADGE`) at once: the session readers' pool, which
+/// no holder of `logd.query` or `logd.follow` draws from, nor they from it.
+/// A capacity: one more is refused `QUERY_FULL`.
+const READER_SUBSCRIBERS_MAX: usize = 16;
+/// Subscriptions one session's readers hold at once in the session readers'
+/// pool, so no session takes the others' share: one more is refused
+/// `QUERY_FULL`.
+const SESSION_SUBSCRIBERS_QUOTA: usize = 2;
+/// Every subscription, the `logd.query` pool's first, then the
+/// `logd.follow` pool's, then the session readers'.
+const SUBSCRIPTIONS: usize = SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX + READER_SUBSCRIBERS_MAX;
+/// The `logd.follow` pool's indices.
+const SINK_POOL: core::ops::Range<usize> = SUBSCRIBERS_MAX..SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX;
+/// The session readers' pool's indices.
+const READER_POOL: core::ops::Range<usize> = SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX..SUBSCRIPTIONS;
 /// The bit logd signals a subscriber's Notification with.
 const SUBSCRIPTION_BIT: u64 = 1;
 
@@ -548,6 +562,7 @@ impl LogdState
             subs: Subscriptions {
                 slots: [None; SUBSCRIPTIONS],
                 generations: [0; SUBSCRIPTIONS],
+                signalled: 0,
             },
             idle: [false; MARKS],
             klog: None,
@@ -636,7 +651,7 @@ impl LogdState
     {
         pstore::write(self);
         self.wake_idle_writers();
-        signal_subscribers(&self.subs);
+        signal_subscribers(self);
     }
 
     /// Wake each writer told there was nothing to write, which then asks
@@ -910,7 +925,7 @@ fn create_subscriptions_eq() -> u64
 {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "`SUBSCRIPTIONS` is 12, which a `u32` holds"
+        reason = "`SUBSCRIPTIONS` is 28, which a `u32` holds"
     )]
     const NODES: u32 = SUBSCRIPTIONS as u32;
     let slab_bytes = std::os::seraph::event_queue_retype_bytes(u64::from(NODES), u64::from(NODES));
@@ -1297,11 +1312,31 @@ fn answer_slot_identity(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
     {
         return refusal(QUERY_DENIED);
     }
+    slot_identity_answer(st, msg, &|_| true)
+}
+
+/// Answer the `QUERY_SLOT_IDENTITY` request `msg` of a caller shown the
+/// slots whose owner `shows` takes, as [`answer_slot_identity`] does once
+/// the badge is served: a slot it does not show is answered `QUERY_STALE`,
+/// as one no live or retired slot holds.
+fn slot_identity_answer(
+    st: &mut LogdState,
+    msg: &IpcMessage,
+    shows: &dyn Fn(&OwnerKey) -> bool,
+) -> IpcMessage
+{
     let serial = match decode_slot_identity_request(msg)
     {
         Ok(serial) => serial,
         Err(status) => return refusal(status),
     };
+    if !st
+        .table
+        .owner_by_serial(serial)
+        .is_some_and(|owner| shows(&owner))
+    {
+        return refusal(QUERY_STALE);
+    }
     let LogdState { table, asks, .. } = st;
     let Some((badge, identity)) = table.identity_by_serial(serial)
     else
@@ -1797,6 +1832,59 @@ fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
     serve_stream(st, badge, origin, &msg, reply);
 }
 
+/// Serve the session thread's [`internal::SESSION_READ`] call: the session
+/// reader's request it lent, with the slot of the session endpoint it arrived
+/// on, answered through that session's scope (`ipc::log_labels::Scope`), the
+/// answer left in the lent buffer. A request of a session logd holds no scope
+/// for, one that ended meanwhile, is refused `QUERY_DENIED`, never answered
+/// through another scope. Only an accepted `LOG_SUBSCRIBE` keeps the caps
+/// the request moved. Answers [`internal::READ_ANSWERED`], or 0 when the
+/// buffer is held, which it is only outside the call.
+fn serve_session_read(st: &mut LogdState, logd: &Logd) -> u64
+{
+    st.sessions.reap_in_call();
+    let Some(mut lent) = internal::SESSION_MESSAGE.owner()
+    else
+    {
+        return 0;
+    };
+    let (slot, msg) = *lent;
+    drain_deaths(st, logd);
+    let mut kept = false;
+    let answer = match st
+        .sessions
+        .reader(slot)
+        .map(|(generation, scope)| (generation, *scope))
+    {
+        None => refusal(QUERY_DENIED),
+        Some((generation, scope)) =>
+        {
+            let shows = |owner: &OwnerKey| owner.shown_by(&scope);
+            match msg.label
+            {
+                QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN => query_answer(st, &msg, &shows),
+                QUERY_SLOT_IDENTITY => slot_identity_answer(st, &msg, &shows),
+                LOG_SUBSCRIBE =>
+                {
+                    let answer = subscribe(st, logd, &msg, READER_POOL, Some((slot, generation)));
+                    kept = answer.is_ok();
+                    answer.unwrap_or_else(refusal)
+                }
+                _ => refusal(QUERY_DENIED),
+            }
+        }
+    };
+    if !kept
+    {
+        for &cap in msg.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    lent.1 = answer;
+    internal::READ_ANSWERED
+}
+
 /// Serve a call of one of logd's own threads ([`internal`]), leaving its
 /// answer in `reply`. A call names a sink by its index; one that names none,
 /// or finds its lender's buffer held, is answered as having nothing to do.
@@ -1859,6 +1947,7 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             serve_session_line(st, logd, reply);
             return;
         }
+        (internal::SESSION_READ, _) => serve_session_read(st, logd),
         (internal::SESSION_END, _) =>
         {
             st.sessions.reap_in_call();
@@ -1976,17 +2065,28 @@ fn slowest_entry_us(holding: [bool; MARKS]) -> u64
 /// `QUERY_STALE` for an ascending walk that names another instance's epoch.
 fn answer_query(st: &LogdState, msg: &IpcMessage) -> IpcMessage
 {
-    let table = &st.table;
     if !served_on(msg.label & 0xFFFF, msg.badge)
     {
         return refusal(QUERY_DENIED);
     }
+    query_answer(st, msg, &|_| true)
+}
+
+/// Answer the `QUERY_SLOTS`, `QUERY_HISTORY` or `QUERY_ORIGIN` request `msg`
+/// of a caller shown the slots, the entries and the origins whose owner
+/// `shows` takes, as [`answer_query`] does once the badge is served: a page
+/// carries only those, and an origin it does not show is answered
+/// `QUERY_STALE`, as one the table keeps no record of.
+fn query_answer(st: &LogdState, msg: &IpcMessage, shows: &dyn Fn(&OwnerKey) -> bool) -> IpcMessage
+{
+    let table = &st.table;
     if msg.label & 0xFFFF == QUERY_ORIGIN
     {
         return match decode_origin_request(msg)
         {
             Ok(session) => table
                 .origin(session)
+                .filter(|origin| shows(&OwnerKey::of_session(origin.class, origin.owner)))
                 .map_or_else(|| refusal(QUERY_STALE), origin_reply),
             Err(status) => refusal(status),
         };
@@ -1997,7 +2097,13 @@ fn answer_query(st: &LogdState, msg: &IpcMessage) -> IpcMessage
         {
             Ok(after) =>
             {
-                let (page, more) = logd_codec::query::slot_page(|| table.slot_rows(), after);
+                let rows = || {
+                    table
+                        .owned_slot_rows()
+                        .filter(|(owner, _)| shows(owner))
+                        .map(|(_, row)| row)
+                };
+                let (page, more) = logd_codec::query::slot_page(rows, after);
                 page.reply(more)
             }
             Err(status) => refusal(status),
@@ -2014,7 +2120,8 @@ fn answer_query(st: &LogdState, msg: &IpcMessage) -> IpcMessage
         {
             HistoryWalk::Down { before } =>
             {
-                logd_codec::query::history_page(table.history_down(before), &req)
+                let walk = table.history_down(before).filter(|r| shows(&r.owner));
+                logd_codec::query::history_page(walk, &req)
             }
             HistoryWalk::Up { epoch, .. } if epoch != 0 && epoch != st.epoch =>
             {
@@ -2022,30 +2129,37 @@ fn answer_query(st: &LogdState, msg: &IpcMessage) -> IpcMessage
             }
             HistoryWalk::Up { from, .. } =>
             {
-                logd_codec::query::history_page(table.history_up(from), &req)
+                let walk = table.history_up(from).filter(|r| shows(&r.owner));
+                logd_codec::query::history_page(walk, &req)
             }
         };
         page.reply(more)
     }
 }
 
-/// One subscription: the subscriber's signal, in logd's capability space.
-/// Its token is its index's ([`Logd::subscription_tokens`]).
+/// One subscription: the subscriber's signal, in logd's capability space,
+/// and for a session reader's the session, by its slot and generation in the
+/// session table, whose scope chooses the entries it is signalled for. Its
+/// token is its index's ([`Logd::subscription_tokens`]).
 #[derive(Clone, Copy)]
 struct Subscription
 {
     signal: u64,
+    reader: Option<(u16, u32)>,
 }
 
 /// The subscriptions, by index, the `logd.query` pool's first
 /// (`SUBSCRIBERS_MAX`), then the `logd.follow` pool's
-/// (`SINK_SUBSCRIBERS_MAX`), with each index's generation, which the
-/// correlator of its index's token's binding carries. Part of the owner's
-/// state ([`LogdState::subs`]).
+/// (`SINK_SUBSCRIBERS_MAX`), then the session readers'
+/// (`READER_SUBSCRIBERS_MAX`), with each index's generation, which the
+/// correlator of its index's token's binding carries, and the `seq` the
+/// subscribers were last signalled up to. Part of the owner's state
+/// ([`LogdState::subs`]).
 struct Subscriptions
 {
     slots: [Option<Subscription>; SUBSCRIPTIONS],
     generations: [u32; SUBSCRIPTIONS],
+    signalled: u64,
 }
 
 /// The correlator of subscription `index`'s binding in its `generation`.
@@ -2064,7 +2178,7 @@ fn subscription_pool(badge: u64) -> Option<core::ops::Range<usize>>
     }
     else if follows(badge)
     {
-        Some(SUBSCRIBERS_MAX..SUBSCRIPTIONS)
+        Some(SINK_POOL)
     }
     else
     {
@@ -2112,29 +2226,54 @@ fn answer_subscribe(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &m
         reply.set(refusal(QUERY_DENIED));
         return false;
     };
-    let signal = match decode_subscribe_request(msg)
+    match subscribe(st, logd, msg, pool, None)
     {
-        Ok(signal) => signal,
-        Err(status) =>
+        Ok(answer) =>
         {
-            reply.set(refusal(status));
-            return false;
+            reply.set_or_delete_caps(answer);
+            true
         }
-    };
+        Err(code) =>
+        {
+            reply.set(refusal(code));
+            false
+        }
+    }
+}
+
+/// Answer the `LOG_SUBSCRIBE` request `msg` from `pool`, as
+/// [`answer_subscribe`] does once the pool is chosen, for the session reader
+/// of `reader`, its slot and generation, when there is one: such a session
+/// holding `SESSION_SUBSCRIBERS_QUOTA` subscriptions is refused `QUERY_FULL`.
+/// The answer, which carries the token's copy and keeps the request's
+/// signal, or the refusal's code, which keeps neither.
+fn subscribe(
+    st: &mut LogdState,
+    logd: &Logd,
+    msg: &IpcMessage,
+    pool: core::ops::Range<usize>,
+    reader: Option<(u16, u32)>,
+) -> Result<IpcMessage, u64>
+{
+    let signal = decode_subscribe_request(msg)?;
     if !is_notification(signal, syscall::RIGHTS_NTF_NOTIFY)
     {
-        reply.set(refusal(QUERY_INVALID));
-        return false;
+        return Err(QUERY_INVALID);
     }
-    let (index, token) = match take_subscription(&mut st.subs, logd, pool, signal)
+    if reader.is_some()
+        && st
+            .subs
+            .slots
+            .iter()
+            .flatten()
+            .filter(|sub| sub.reader == reader)
+            .count()
+            >= SESSION_SUBSCRIBERS_QUOTA
     {
-        Ok(taken) => taken,
-        Err(status) =>
-        {
-            reply.set(refusal(status));
-            return false;
-        }
-    };
+        return Err(QUERY_FULL);
+    }
+    let held = Subscription { signal, reader };
+    let (index, token) = take_subscription(&mut st.subs, logd, pool, held)?;
     let next = st.table.history().next_seq();
     let answer = Subscribed {
         token,
@@ -2143,8 +2282,7 @@ fn answer_subscribe(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &m
         oldest: st.table.history_up(0).next().map_or(next, |r| r.entry.seq),
         next,
     };
-    reply.set_or_delete_caps(answer.reply());
-    true
+    Ok(answer.reply())
 }
 
 /// Take a free index of `pool` in `subs` whose token exists for `signal`:
@@ -2156,7 +2294,7 @@ fn take_subscription(
     subs: &mut Subscriptions,
     logd: &Logd,
     pool: core::ops::Range<usize>,
-    signal: u64,
+    held: Subscription,
 ) -> Result<(usize, u64), u64>
 {
     let eq = logd.subscriptions_eq;
@@ -2164,7 +2302,9 @@ fn take_subscription(
     {
         return Err(QUERY_FULL);
     }
-    let Subscriptions { slots, generations } = subs;
+    let Subscriptions {
+        slots, generations, ..
+    } = subs;
     let free = pool.clone().find(|&i| {
         slots.get(i).is_some_and(Option::is_none)
             && logd
@@ -2196,18 +2336,36 @@ fn take_subscription(
         let _ = syscall::cap_delete(copy);
         return Err(QUERY_FULL);
     }
-    *slot = Some(Subscription { signal });
+    *slot = Some(held);
     Ok((index, copy))
 }
 
-/// Signal every subscriber's Notification in `subs`: an entry was retained.
-fn signal_subscribers(subs: &Subscriptions)
+/// Signal the subscribers in the state `st`: entries were retained since
+/// they were last signalled. A session reader's subscriber is signalled only
+/// when its session's scope shows one of those entries, and not once its
+/// session has ended; every other subscriber is signalled.
+fn signal_subscribers(st: &mut LogdState)
 {
+    let LogdState {
+        subs,
+        table,
+        sessions,
+        ..
+    } = st;
+    let from = core::mem::replace(&mut subs.signalled, table.history().next_seq());
     for sub in subs.slots.iter().flatten()
     {
-        // A signal the subscriber revoked fails; its subscription ends with
-        // its token.
-        let _ = syscall::notification_send(sub.signal, SUBSCRIPTION_BIT);
+        let shown = sub.reader.is_none_or(|(slot, generation)| {
+            sessions
+                .scope_of(slot, generation)
+                .is_some_and(|scope| table.shows_since(from, scope))
+        });
+        if shown
+        {
+            // A signal the subscriber revoked fails; its subscription ends
+            // with its token.
+            let _ = syscall::notification_send(sub.signal, SUBSCRIPTION_BIT);
+        }
     }
 }
 

@@ -84,16 +84,16 @@ const POLL: Duration = Duration::from_millis(10);
 
 /// A subscriber's end: its Notification, which logd signals, and the token
 /// an accepted subscription's reply carries, whose deletion ends it; 0 before.
-struct Subscriber
+pub(super) struct Subscriber
 {
-    signal: u64,
-    token: u64,
+    pub(super) signal: u64,
+    pub(super) token: u64,
 }
 
 impl Subscriber
 {
     /// A new Notification, and no token.
-    fn new() -> Self
+    pub(super) fn new() -> Self
     {
         Self {
             signal: notification(),
@@ -124,7 +124,7 @@ impl Subscriber
     }
 
     /// `LOG_SUBSCRIBE` on `cap`.
-    fn subscribe(&mut self, cap: u64) -> Result<Subscribed, u64>
+    pub(super) fn subscribe(&mut self, cap: u64) -> Result<Subscribed, u64>
     {
         self.subscribe_with(cap, syscall::RIGHTS_NTF_NOTIFY)
     }
@@ -136,7 +136,7 @@ impl Subscriber
     }
 
     /// Delete the token, which ends the subscription, and the signal.
-    fn end(self)
+    pub(super) fn end(self)
     {
         if self.token != 0
         {

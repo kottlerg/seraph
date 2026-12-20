@@ -879,7 +879,7 @@ number of rights it defines:
 | a server session's declared endpoint | client (up to 12: those its server's profile declares, `endpoints`) | 1 | 12 |
 | stopsrc (a stop source) | client (0); stop (0) | 2 | 0 |
 | logd master | client (4: query, flush, control, follow); session minter (0) | 2 | 4 |
-| a session's log endpoint (logd) | client (0); session minter (0); session service (0) | 3 | 0 |
+| a session's log endpoint (logd) | client (0); session minter (0); session service (0); session reader (0) | 4 | 0 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
 | viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
 | devmgr registry | client (6: registry query, drivers directory, shutdown device, bind, class, ACPI); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |

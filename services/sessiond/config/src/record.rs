@@ -73,16 +73,23 @@ pub const NAME_MAX: usize = objsig::app::ident::ENTRY_NAME_MAX;
 /// does not exceed.
 pub const LEADER_FIELD: usize = ipc::procmgr_labels::CREATE_NAME_MAX;
 
-/// The fields of the lists, in bytes: `requires`, `sets`, `endpoints` and
-/// `uses`, each the list's words joined by one space.
-pub const LIST_FIELDS: [usize; 4] = [576, 288, 768, 1280];
+/// The field of `log_scope`, in bytes: its longest value, `sessions` and
+/// `profile::LOG_SCOPE_PROFILES_MAX` names of [`NAME_MAX`] bytes, joined by
+/// one space.
+pub const LOG_SCOPE_FIELD: usize =
+    "sessions".len() + profile::LOG_SCOPE_PROFILES_MAX * (1 + NAME_MAX);
+
+/// The fields of the lists, in bytes: `requires`, `sets`, `endpoints`,
+/// `uses` and `log_scope`, each the value's words joined by one space.
+pub const LIST_FIELDS: [usize; 5] = [576, 288, 768, 1280, LOG_SCOPE_FIELD];
 
 /// The keys of the lists, in the order of [`LIST_FIELDS`].
-const LIST_KEYS: [usize; 4] = [
+const LIST_KEYS: [usize; 5] = [
     profile::key::REQUIRES,
     profile::key::SETS,
     profile::key::ENDPOINTS,
     profile::key::USES,
+    profile::key::LOG_SCOPE,
 ];
 
 /// The offsets of the header's and a record's fields.
@@ -123,15 +130,23 @@ pub(crate) mod at
     pub const LEADER: Range<usize> = 132..388;
     pub const ENTRY: Range<usize> = 388..452;
     /// The lengths of the lists, one `u16` each, in the order of
-    /// `LIST_FIELDS`.
-    pub const LIST_LENS: [Range<usize>; 4] = [452..454, 454..456, 456..458, 458..460];
+    /// `LIST_FIELDS`: the first four's after the leader's entry, and
+    /// `log_scope`'s before its field, which ends the record.
+    pub const LIST_LENS: [Range<usize>; 5] = [452..454, 454..456, 456..458, 458..460, 3566..3568];
     /// The fields of the lists, in the order of `LIST_FIELDS`.
-    pub const LISTS: [Range<usize>; 4] = [460..1036, 1036..1324, 1324..2092, 2092..3372];
+    pub const LISTS: [Range<usize>; 5] = [
+        460..1036,
+        1036..1324,
+        1324..2092,
+        2092..3372,
+        3568..super::RECORD_SIZE,
+    ];
+    const _: () = assert!(super::RECORD_SIZE - 3568 == super::LOG_SCOPE_FIELD);
     /// The byte held at zero after the name's length.
     pub const HEAD_ZERO: Range<usize> = 11..12;
     /// The bytes held at zero past the head: after the restart limit, before
     /// the leader's entry length, and after the last list.
-    pub const RESERVED: [Range<usize>; 3] = [92..96, 128..129, 3372..4096];
+    pub const RESERVED: [Range<usize>; 3] = [92..96, 128..129, 3372..3566];
 }
 
 /// Why the encoder cannot write a profile as a record.
@@ -474,6 +489,7 @@ fn list_of<'a>(fields: &Fields<'a>, key: usize) -> &'a str
         profile::key::SETS => fields.sets,
         profile::key::ENDPOINTS => fields.endpoints,
         profile::key::USES => fields.uses,
+        profile::key::LOG_SCOPE => fields.log_scope,
         _ => "",
     }
 }
@@ -1267,7 +1283,7 @@ mod proofs
     /// `crate::value` and the line's step in `crate::profile`; this proves
     /// the mapping of the step's outcome to the record's. Each text is
     /// constant, so the solver reads it as a constant; the bound covers the
-    /// walk of `KEYS`'s 19 keys.
+    /// walk of `KEYS`'s 20 keys.
     fn list_holds_on(slot: usize, taken: &str)
     {
         property::records::list_value_holds(slot, "p", taken);
@@ -1276,7 +1292,7 @@ mod proofs
 
     /// [`list_holds_on`] on `requires`.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn every_record_requires_is_judged()
     {
         list_holds_on(0, "a b");
@@ -1284,7 +1300,7 @@ mod proofs
 
     /// [`list_holds_on`] on `sets`.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn every_record_sets_is_judged()
     {
         list_holds_on(1, "/a.set");
@@ -1292,7 +1308,7 @@ mod proofs
 
     /// [`list_holds_on`] on `endpoints`.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn every_record_endpoints_is_judged()
     {
         list_holds_on(2, "e:0+1 l");
@@ -1300,7 +1316,7 @@ mod proofs
 
     /// [`list_holds_on`] on `uses`.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(21)]
     fn every_record_uses_is_judged()
     {
         list_holds_on(3, "d:s:2");
@@ -1385,7 +1401,8 @@ mod tests
         uses = db:sql:2\n\
         persist = none\n\
         on_exit = shutdown\n\
-        trust = system machine\n";
+        trust = system machine\n\
+        log_scope = sessions base   console\n";
 
     #[test]
     fn a_profile_decodes_from_its_record_as_from_its_text()
@@ -1400,6 +1417,8 @@ mod tests
             let mut expected = profile::decode(name.as_bytes(), text.as_bytes()).expect("the text");
             assert!(tokens(decoded.profile.sets).eq(tokens(expected.sets)));
             expected.sets = decoded.profile.sets;
+            assert!(tokens(decoded.profile.log_scope).eq(tokens(expected.log_scope)));
+            expected.log_scope = decoded.profile.log_scope;
             assert_eq!(decoded.profile, expected);
         }
     }
@@ -1415,6 +1434,30 @@ mod tests
             usize::from(word16(&record, at::LIST_LENS[1].clone())),
             text.len()
         );
+    }
+
+    #[test]
+    fn a_log_scope_is_written_and_read_back_with_one_space_between_its_names()
+    {
+        let bytes = record("srv", SERVER);
+        let field = at::LISTS[4].clone();
+        let text = b"sessions base console";
+        assert_eq!(&bytes[field.start..field.start + text.len()], text);
+        assert_eq!(
+            usize::from(word16(&bytes, at::LIST_LENS[4].clone())),
+            text.len()
+        );
+        assert_ne!(
+            decode(&bytes).unwrap().keys & (1 << profile::key::LOG_SCOPE),
+            0
+        );
+        for scope in ["own", "own+system", "all", "sessions a b c d e f g h"]
+        {
+            let text = format!("leader = app test.seraph.a main\nlog_scope = {scope}\n");
+            let bytes = record("p", &text);
+            let decoded = decode(&bytes).expect("its own record");
+            assert_eq!(decoded.profile.log_scope, scope);
+        }
     }
 
     #[test]
@@ -1437,7 +1480,7 @@ mod tests
     fn a_byte_off_the_canonical_form_is_refused()
     {
         let good = record("srv", SERVER);
-        let cases: [(usize, u8, Fault); 11] = [
+        let cases: [(usize, u8, Fault); 13] = [
             (0, b'X', Fault::Magic),
             (at::VERSION.start, 1, Fault::Version),
             (at::KEYS.start + 3, 0x80, Fault::Keys),
@@ -1445,7 +1488,9 @@ mod tests
             (at::HEAD_ZERO.start, 1, Fault::Reserved),
             (at::RESERVED[0].start, 1, Fault::Reserved),
             (at::RESERVED[1].start, 1, Fault::Reserved),
-            (RECORD_SIZE - 1, 1, Fault::Reserved),
+            (at::RESERVED[2].start, 1, Fault::Reserved),
+            (at::RESERVED[2].end - 1, 1, Fault::Reserved),
+            (RECORD_SIZE - 1, 1, Fault::Field("log_scope")),
             (at::PRESET, 3, Fault::Field("preset")),
             (at::LISTS[1].end - 1, b'x', Fault::Field("sets")),
             (at::LISTS[1].start + 18, b'\t', Fault::Field("sets")),
@@ -1468,6 +1513,9 @@ mod tests
             (at::MEMORY_MAX.start + 2, "memory_max"),
             (at::LISTS[0].start, "requires"),
             (at::LIST_LENS[3].start, "uses"),
+            (at::LIST_LENS[4].start, "log_scope"),
+            (at::LISTS[4].start, "log_scope"),
+            (RECORD_SIZE - 1, "log_scope"),
         ]
         {
             let mut bad = good;

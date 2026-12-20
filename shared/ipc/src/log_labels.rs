@@ -234,6 +234,17 @@ pub const SESSION_MINTER: Kind = Kind::new::<1>();
 /// identity. logd shows its slot as a service of the session.
 pub const SESSION_SERVICE: Kind = Kind::new::<2>();
 
+/// Kind of a session's read capability on a session's log endpoint, kind 3
+/// with no rights: the SEND with GRANT sessiond mints from the endpoint's
+/// original it holds ([`READER_BADGE`]) and hands the session's view service
+/// as the named capability `logd.read` (services/sessiond/README.md
+/// § Session log endpoints). logd answers [`QUERY_SLOTS`], [`QUERY_HISTORY`],
+/// [`QUERY_ORIGIN`], [`QUERY_SLOT_IDENTITY`] and [`LOG_SUBSCRIBE`] on it
+/// through the read scope its session's [`OPEN_SESSION`] carried ([`Scope`]),
+/// and refuses them on a session it holds no scope for. Its labels are
+/// [`SESSION_TABLE`]'s.
+pub const SESSION_READER: Kind = Kind::new::<3>();
+
 /// The badge svcmgr mints logd's session minter with: [`SESSION_MINTER`] with
 /// no rights over identity 0 ([`Minter::Sessiond`]).
 pub const SESSION_MINTER_BADGE: u64 =
@@ -303,15 +314,20 @@ pub const fn follows(badge: u64) -> bool
 /// charged to; `data[0]` the origin class ([`Class`]) in bits 0 to 7 and the
 /// profile name's length in bits 8 to 15, `data[1]` and `data[2]` the
 /// owner's id ([`OwnerId`]), and the profile name ([`ProfileName`]) from
-/// `data[3]` on. logd serves the endpoint from here: each line on it carries
+/// `data[3]` on; the session's read scope ([`Scope`]) as `data[0]` bit 16
+/// `system`, bit 17 `all` and bits 24 to 31 the count of its owners, at most
+/// [`LOG_SCOPE_OWNERS_MAX`], each owner's id in two words from `data[11]` on,
+/// past the longest name's. logd serves the endpoint from here: each line on it carries
 /// the session's origin (`services/logd/docs/sinks.md` § Session origin). The
 /// minter keeps the endpoint's original, from which it sends [`END_SESSION`],
 /// and the SEND's parent, whose revoke ends every capability on the endpoint
 /// but logd's (docs/capability-model.md § Per-session endpoint pattern).
 /// Replies [`SESSION_OK`] with `data[0]` the session's id ([`SessionId`]);
 /// [`SESSION_INVALID`] when the request carries fewer than three caps, a
-/// class but 0 or 1, or a profile name that is not of the name form or
-/// longer than its words; [`SESSION_FULL`] when logd holds
+/// class but 0 or 1, a profile name that is not of the name form or longer
+/// than its words, a bit of `data[0]` the request does not define, or more
+/// owners than [`LOG_SCOPE_OWNERS_MAX`] or than its words hold;
+/// [`SESSION_FULL`] when logd holds
 /// [`LOG_SESSIONS_MAX`] sessions; [`SESSION_NO_MEMORY`] when the receive
 /// side does not join logd's session wait set. A refused request's caps are
 /// deleted.
@@ -367,6 +383,87 @@ pub const PROFILE_NAME_MAX: usize = 64;
 /// other holder of the endpoint holds an un-badged SEND on it, so no other
 /// sender can end a session.
 pub const END_BADGE: u64 = Badge::with_identity_bits(SESSION_MINTER, Rights::NONE, 0).raw();
+
+/// The badge sessiond mints a session's read capability with on the
+/// `SEND|GRANT` parent of the session's log endpoint, whose revoke at the
+/// session's end ends it: [`SESSION_READER`] with no rights over identity 0.
+/// It names the session by the endpoint it is on, and no logd instance, so it
+/// serves on a logd that follows, which the session is opened on again with
+/// its scope.
+pub const READER_BADGE: u64 = Badge::with_identity_bits(SESSION_READER, Rights::NONE, 0).raw();
+
+/// The most owners a session's read scope names (`sessions:<profiles>`, one
+/// owner a profile), and so the most profiles that scope names
+/// (`sessiond_config::profile::LOG_SCOPE_PROFILES_MAX`).
+pub const LOG_SCOPE_OWNERS_MAX: usize = 8;
+
+/// A session's read scope, as its [`OPEN_SESSION`] carries it
+/// (services/logd/docs/ipc-interface.md § Session readers): the entries a
+/// reader of the session is shown. sessiond resolves a profile's `log_scope`
+/// to it: `own` to the session's owner, `own+system` to that owner and the
+/// system's origin, `sessions <profile>...` to the named profiles' owners, and
+/// `all` to every entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scope
+{
+    /// Whether the scope shows the system's origin's entries.
+    pub system: bool,
+    /// Whether the scope shows every entry, those of no origin among them.
+    pub all: bool,
+    owners: [OwnerId; LOG_SCOPE_OWNERS_MAX],
+    len: u8,
+}
+
+impl Scope
+{
+    /// The scope that shows no entry.
+    pub const NONE: Self = Self {
+        system: false,
+        all: false,
+        owners: [OwnerId([0; 16]); LOG_SCOPE_OWNERS_MAX],
+        len: 0,
+    };
+
+    /// The scope of `all`.
+    pub const ALL: Self = Self {
+        system: true,
+        all: true,
+        owners: [OwnerId([0; 16]); LOG_SCOPE_OWNERS_MAX],
+        len: 0,
+    };
+
+    /// The scope showing the entries of the sessions of `owners` alone;
+    /// `None` for more than [`LOG_SCOPE_OWNERS_MAX`] owners.
+    #[must_use]
+    pub fn new(owners: &[OwnerId]) -> Option<Self>
+    {
+        let mut held = [OwnerId([0; 16]); LOG_SCOPE_OWNERS_MAX];
+        held.get_mut(..owners.len())?.copy_from_slice(owners);
+        Some(Self {
+            system: false,
+            all: false,
+            owners: held,
+            len: u8::try_from(owners.len()).ok()?,
+        })
+    }
+
+    /// The scope, showing the system's origin's entries too.
+    #[must_use]
+    pub const fn with_system(self) -> Self
+    {
+        Self {
+            system: true,
+            ..self
+        }
+    }
+
+    /// The owners whose sessions' entries the scope shows.
+    #[must_use]
+    pub fn owners(&self) -> &[OwnerId]
+    {
+        self.owners.get(..usize::from(self.len)).unwrap_or_default()
+    }
+}
 
 /// A session's origin class, which logd shows and keeps with its lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,10 +574,22 @@ pub enum MinterOp
     Reset,
 }
 
-/// The data words of the longest [`OPEN_SESSION`]: three, then the profile
-/// name's.
-const OPEN_MAX_WORDS: u8 = 11;
-const _: () = core::assert!(3 + PROFILE_NAME_MAX.div_ceil(8) == OPEN_MAX_WORDS as usize);
+/// The data word of an [`OPEN_SESSION`] its scope's first owner is in: past
+/// the head, the session's owner and the longest profile name's words.
+const OPEN_OWNERS_AT: usize = 3 + PROFILE_NAME_MAX.div_ceil(8);
+
+/// The data words of the longest [`OPEN_SESSION`]: three, the profile
+/// name's, then the scope's owners'.
+const OPEN_MAX_WORDS: u8 = 27;
+const _: () = core::assert!(OPEN_OWNERS_AT + 2 * LOG_SCOPE_OWNERS_MAX == OPEN_MAX_WORDS as usize);
+
+/// The bits of an [`OPEN_SESSION`]'s `data[0]`: the class, the name's length,
+/// the scope's `system` and `all`, and its owners' count.
+const OPEN_HEAD_BITS: u64 = 0xFFFF | OPEN_SCOPE_SYSTEM | OPEN_SCOPE_ALL | (0xFF << 24);
+/// [`OPEN_SESSION`]'s `data[0]` bit of the scope's `system`.
+const OPEN_SCOPE_SYSTEM: u64 = 1 << 16;
+/// [`OPEN_SESSION`]'s `data[0]` bit of the scope's `all`.
+const OPEN_SCOPE_ALL: u64 = 1 << 17;
 
 /// The session-minter rows. [`OPEN_SESSION`] admits fewer caps than it
 /// takes, since the kernel delivers a request whose transfer failed after the
@@ -562,10 +671,17 @@ pub struct Open
     pub owner: OwnerId,
     /// The session's profile name.
     pub profile: ProfileName,
+    /// The session's read scope.
+    pub scope: Scope,
 }
 
 /// A session-minter request, as [`decode_minter`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a request lives on the stack for one decode or one send, and boxing its \
+              read scope's owners needs an allocator this crate does not have"
+)]
 pub enum MinterRequest
 {
     /// [`OPEN_SESSION`].
@@ -580,8 +696,15 @@ pub enum MinterRequest
 /// # Errors
 /// [`SESSION_UNAUTHORIZED`] when the identity names no [`Minter`];
 /// [`SESSION_INVALID`] for an [`OPEN_SESSION`] with fewer than three caps,
-/// a class but 0 or 1, or a profile name that is not of the name form or
-/// longer than its words. The caller deletes the request's caps on an error.
+/// a class but 0 or 1, a profile name that is not of the name form or longer
+/// than its words, a bit of `data[0]` it does not define, or more owners
+/// than [`LOG_SCOPE_OWNERS_MAX`] or than its words hold. The caller deletes the request's caps on an error.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the request read in place and the returned `MinterRequest` (248 B) with its read \
+              scope's owners; on its caller's stack, 32 KiB at the smallest (a std service's \
+              thread)"
+)]
 pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, MinterRequest), u64>
 {
     let minter = Minter::from_identity(admitted.identity()).ok_or(SESSION_UNAUTHORIZED)?;
@@ -595,7 +718,7 @@ pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, Minte
                 return Err(SESSION_INVALID);
             };
             let head = admitted.word(0);
-            if head >> 16 != 0
+            if head & !OPEN_HEAD_BITS != 0
             {
                 return Err(SESSION_INVALID);
             }
@@ -604,8 +727,31 @@ pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, Minte
             let profile = admitted
                 .words()
                 .get(3..)
-                .and_then(|words| ProfileName::from_words(words, len))
+                .and_then(|words| ProfileName::from_words(words.get(..8).unwrap_or(words), len))
                 .ok_or(SESSION_INVALID)?;
+            let count = usize::try_from((head >> 24) & 0xFF).map_err(|_| SESSION_INVALID)?;
+            let mut owners = [OwnerId([0; 16]); LOG_SCOPE_OWNERS_MAX];
+            let mut pairs = admitted
+                .words()
+                .get(OPEN_OWNERS_AT..)
+                .unwrap_or_default()
+                .as_chunks::<2>()
+                .0
+                .iter();
+            for owner in owners.get_mut(..count).ok_or(SESSION_INVALID)?
+            {
+                let Some(&[low, high]) = pairs.next()
+                else
+                {
+                    return Err(SESSION_INVALID);
+                };
+                *owner = OwnerId::from_words(low, high);
+            }
+            let scope = Scope {
+                system: head & OPEN_SCOPE_SYSTEM != 0,
+                all: head & OPEN_SCOPE_ALL != 0,
+                ..Scope::new(owners.get(..count).ok_or(SESSION_INVALID)?).ok_or(SESSION_INVALID)?
+            };
             MinterRequest::Open(Open {
                 receive,
                 send,
@@ -613,6 +759,7 @@ pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, Minte
                 class,
                 owner: OwnerId::from_words(admitted.word(1), admitted.word(2)),
                 profile,
+                scope,
             })
         }
         MinterOp::Reset => MinterRequest::Reset,
@@ -622,6 +769,11 @@ pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, Minte
 
 /// The message of `request`, which [`decode_minter`] reads back as it.
 #[must_use]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the builder's copies of the `IpcMessage` (568 B each) and the read scope's owner \
+              words; on its caller's stack, 32 KiB at the smallest (a std service's thread)"
+)]
 pub fn minter_message(request: &MinterRequest) -> IpcMessage
 {
     match request
@@ -630,11 +782,28 @@ pub fn minter_message(request: &MinterRequest) -> IpcMessage
         {
             let profile = open.profile.as_bytes();
             let [low, high] = open.owner.words();
-            let mut msg = IpcMessage::builder(OPEN_SESSION)
-                .word(0, open.class.code() | ((profile.len() as u64) << 8))
+            let scope = &open.scope;
+            let head = open.class.code()
+                | ((profile.len() as u64) << 8)
+                | if scope.system { OPEN_SCOPE_SYSTEM } else { 0 }
+                | if scope.all { OPEN_SCOPE_ALL } else { 0 }
+                | ((scope.owners().len() as u64) << 24);
+            let mut owners = [0u64; 2 * LOG_SCOPE_OWNERS_MAX];
+            for (word, owned) in owners
+                .iter_mut()
+                .zip(scope.owners().iter().copied().flat_map(OwnerId::words))
+            {
+                *word = owned;
+            }
+            let builder = IpcMessage::builder(OPEN_SESSION)
+                .word(0, head)
                 .words(1, &[low, high])
-                .bytes(3, profile)
-                .build();
+                .bytes(3, profile);
+            let mut msg = match owners.get(..scope.owners().len().saturating_mul(2))
+            {
+                Some(words) if !words.is_empty() => builder.words(OPEN_OWNERS_AT, words).build(),
+                _ => builder.build(),
+            };
             // A name shorter than its last word pads it with zeros.
             msg.replace_caps(&[open.receive, open.send, open.charge]);
             msg
@@ -657,6 +826,30 @@ pub enum SessionOp
     RegisterName,
     /// [`END_SESSION`] from the minter.
     End,
+    /// [`QUERY_SLOTS`] from the session's reader.
+    Slots,
+    /// [`QUERY_HISTORY`] from the session's reader.
+    History,
+    /// [`QUERY_ORIGIN`] from the session's reader.
+    Origin,
+    /// [`QUERY_SLOT_IDENTITY`] from the session's reader.
+    SlotIdentity,
+    /// [`LOG_SUBSCRIBE`] from the session's reader.
+    Subscribe,
+}
+
+impl SessionOp
+{
+    /// Whether the operation is a reader's request, which logd answers
+    /// through the session's scope.
+    #[must_use]
+    pub const fn reads(self) -> bool
+    {
+        matches!(
+            self,
+            Self::Slots | Self::History | Self::Origin | Self::SlotIdentity | Self::Subscribe
+        )
+    }
 }
 
 /// The mask of a stream row: the label's low 16 bits name the operation, and
@@ -683,11 +876,30 @@ const fn stream(op: SessionOp, opcode: u64, kind: Kind) -> Row<SessionOp>
     }
 }
 
+/// The row of a reader's request `opcode`, whole, with `words` data words,
+/// the first the version, and `caps` caps.
+const fn reader(op: SessionOp, opcode: u64, words: Count, caps: Count) -> Row<SessionOp>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: SESSION_READER,
+        rights: Need::Nothing,
+        words,
+        caps,
+    }
+}
+
 /// The rows of a session's log endpoint: the three stream labels on a
 /// process's client badge and on a session service's badge
-/// ([`SESSION_SERVICE`]), each with no right, and [`END_SESSION`] on the
-/// minter's ([`END_BADGE`]).
-const SESSION_ROWS: [Row<SessionOp>; 7] = [
+/// ([`SESSION_SERVICE`]), each with no right, [`END_SESSION`] on the
+/// minter's ([`END_BADGE`]), and the reader's requests on its badge
+/// ([`READER_BADGE`]), each with the words its request carries at most, as
+/// `crate::log_query` builds it. [`LOG_SUBSCRIBE`] admits no cap too, since
+/// the kernel delivers a request whose transfer failed with none, which
+/// `crate::log_query::decode_subscribe_request` then refuses.
+const SESSION_ROWS: [Row<SessionOp>; 12] = [
     stream(SessionOp::Bytes, STREAM_BYTES, Kind::CLIENT),
     stream(SessionOp::Record, STREAM_RECORD, Kind::CLIENT),
     stream(SessionOp::RegisterName, STREAM_REGISTER_NAME, Kind::CLIENT),
@@ -707,6 +919,36 @@ const SESSION_ROWS: [Row<SessionOp>; 7] = [
         words: Count::exactly(0),
         caps: Count::exactly(0),
     },
+    reader(
+        SessionOp::Slots,
+        QUERY_SLOTS,
+        Count::between(1, 4),
+        Count::exactly(0),
+    ),
+    reader(
+        SessionOp::History,
+        QUERY_HISTORY,
+        Count::between(1, 6),
+        Count::exactly(0),
+    ),
+    reader(
+        SessionOp::Origin,
+        QUERY_ORIGIN,
+        Count::between(1, 2),
+        Count::exactly(0),
+    ),
+    reader(
+        SessionOp::SlotIdentity,
+        QUERY_SLOT_IDENTITY,
+        Count::between(1, 2),
+        Count::exactly(0),
+    ),
+    reader(
+        SessionOp::Subscribe,
+        LOG_SUBSCRIBE,
+        Count::exactly(1),
+        Count::between(0, 1),
+    ),
 ];
 
 /// The table logd checks every message on a session's log endpoint against
@@ -718,7 +960,12 @@ const _: () = core::assert!(
         STREAM_BYTES,
         STREAM_RECORD,
         STREAM_REGISTER_NAME,
-        END_SESSION
+        END_SESSION,
+        QUERY_SLOTS,
+        QUERY_HISTORY,
+        QUERY_ORIGIN,
+        QUERY_SLOT_IDENTITY,
+        LOG_SUBSCRIBE
     ]),
     "a session-endpoint label has no row, or a row no label"
 );
@@ -817,6 +1064,7 @@ mod tests
             class: Class::Server,
             owner: OwnerId([7; 16]),
             profile: ProfileName::new(b"svc-test.1").unwrap(),
+            scope: Scope::new(&[OwnerId([7; 16])]).unwrap(),
         }
     }
 
@@ -916,8 +1164,8 @@ mod tests
             msg
         };
         // Class 2, a name longer than its words, a zero length, a bit past
-        // the length.
-        for head in [2 | (10 << 8), 1 | (17 << 8), 1, 1 | (10 << 8) | (1 << 16)]
+        // the scope's (18).
+        for head in [2 | (10 << 8), 1 | (17 << 8), 1, 1 | (10 << 8) | (1 << 18)]
         {
             assert_eq!(
                 admit(&with_head(head), SESSION_MINTER_BADGE),
@@ -936,6 +1184,152 @@ mod tests
             assert!(ProfileName::new(name).is_none(), "{name:?}");
         }
         assert!(Class::from_code(2).is_none());
+    }
+
+    // Defect caught: a read scope that is not read back as sessiond built it
+    // (a system or all bit dropped, an owner lost or moved), so logd shows a
+    // reader entries its profile does not name, or hides those it does.
+    #[test]
+    fn a_read_scope_reads_back_as_built()
+    {
+        let owners: [OwnerId; LOG_SCOPE_OWNERS_MAX] =
+            core::array::from_fn(|i| OwnerId([u8::try_from(i).unwrap() + 1; 16]));
+        let longest = [b'a'; PROFILE_NAME_MAX];
+        for scope in [
+            Scope::NONE,
+            Scope::ALL,
+            Scope::new(&owners[..1]).unwrap().with_system(),
+            Scope::new(&owners[..3]).unwrap(),
+            Scope::new(&owners).unwrap().with_system(),
+        ]
+        {
+            for profile in [&b"svc-test.1"[..], &longest]
+            {
+                let opened = MinterRequest::Open(Open {
+                    scope,
+                    profile: ProfileName::new(profile).unwrap(),
+                    ..open()
+                });
+                assert_eq!(
+                    admit(&minter_message(&opened), SESSION_MINTER_BADGE),
+                    Ok((Minter::Sessiond, opened)),
+                    "{scope:?}"
+                );
+            }
+        }
+        assert!(Scope::new(&[OwnerId([1; 16]); LOG_SCOPE_OWNERS_MAX + 1]).is_none());
+        assert_eq!(
+            Scope::new(&owners[..2]).unwrap().with_system().owners(),
+            &owners[..2]
+        );
+    }
+
+    // Defect caught: an OPEN_SESSION whose scope names more owners than a
+    // scope holds, or more than its words carry, read as a scope rather than
+    // refused.
+    #[test]
+    fn a_read_scope_past_its_words_or_bound_is_refused()
+    {
+        let full = Scope::new(&[OwnerId([9; 16]); LOG_SCOPE_OWNERS_MAX]).unwrap();
+        let good = minter_message(&MinterRequest::Open(Open {
+            scope: full,
+            ..open()
+        }));
+        let head = good.word(0);
+        let with = |head: u64, words: usize| {
+            let mut msg = IpcMessage::builder(OPEN_SESSION)
+                .words(0, good.words().get(..words).unwrap())
+                .word(0, head)
+                .build();
+            msg.replace_caps(good.caps());
+            msg
+        };
+        assert_eq!(
+            admit(&with(head, OPEN_MAX_WORDS as usize), SESSION_MINTER_BADGE)
+                .map(|(minter, _)| minter),
+            Ok(Minter::Sessiond)
+        );
+        // One owner word short.
+        assert_eq!(
+            admit(
+                &with(head, OPEN_MAX_WORDS as usize - 1),
+                SESSION_MINTER_BADGE
+            ),
+            Err(SESSION_INVALID)
+        );
+        // A count past LOG_SCOPE_OWNERS_MAX.
+        let count = (head & !(0xFF << 24)) | ((LOG_SCOPE_OWNERS_MAX as u64 + 1) << 24);
+        assert_eq!(
+            admit(&with(count, OPEN_MAX_WORDS as usize), SESSION_MINTER_BADGE),
+            Err(SESSION_INVALID)
+        );
+    }
+
+    // Defect caught: a reader's request served on a process's or a session
+    // service's badge (a process reading its session's log without the read
+    // capability), a stream label or END_SESSION served on the reader's
+    // badge, or a subscription admitted with more than its signal.
+    #[test]
+    fn a_session_endpoint_serves_reads_on_the_reader_badge_alone()
+    {
+        let gate = |label: u64, badge: u64, words: usize, caps: &[u64]| {
+            let mut msg = IpcMessage::builder(label)
+                .words(0, &[1u64; 8][..words])
+                .build();
+            msg.replace_caps(caps);
+            let msg = IpcMessage { badge, ..msg };
+            crate::gate::gate_with(&SESSION_TABLE, &msg, |_| {})
+                .ok()
+                .map(|admitted| admitted.op())
+        };
+        let process = Badge::new(Kind::CLIENT, Rights::NONE, 0x40).unwrap().raw();
+        let service = Badge::new(SESSION_SERVICE, Rights::NONE, 0x40)
+            .unwrap()
+            .raw();
+        let reads = [
+            (QUERY_SLOTS, SessionOp::Slots, 4),
+            (QUERY_HISTORY, SessionOp::History, 6),
+            (QUERY_ORIGIN, SessionOp::Origin, 2),
+            (QUERY_SLOT_IDENTITY, SessionOp::SlotIdentity, 2),
+            (LOG_SUBSCRIBE, SessionOp::Subscribe, 1),
+        ];
+        for (label, op, most) in reads
+        {
+            assert!(op.reads(), "{op:?}");
+            assert_eq!(gate(label, READER_BADGE, 1, &[]), Some(op), "{op:?}");
+            assert_eq!(gate(label, READER_BADGE, most, &[]), Some(op), "{op:?}");
+            assert_eq!(gate(label, READER_BADGE, most + 1, &[]), None, "{op:?}");
+            assert_eq!(gate(label, READER_BADGE, 0, &[]), None, "{op:?}");
+            assert_eq!(gate(label, process, 1, &[]), None, "{op:?}");
+            assert_eq!(gate(label, service, 1, &[]), None, "{op:?}");
+            assert_eq!(gate(label, END_BADGE, 1, &[]), None, "{op:?}");
+        }
+        assert_eq!(
+            gate(LOG_SUBSCRIBE, READER_BADGE, 1, &[0x31]),
+            Some(SessionOp::Subscribe)
+        );
+        assert_eq!(gate(LOG_SUBSCRIBE, READER_BADGE, 1, &[0x31, 0x32]), None);
+        assert_eq!(gate(QUERY_SLOTS, READER_BADGE, 1, &[0x31]), None);
+        for label in [
+            STREAM_BYTES,
+            STREAM_RECORD,
+            STREAM_REGISTER_NAME,
+            END_SESSION,
+            SINK_LIST,
+            LOG_FLUSH,
+        ]
+        {
+            assert_eq!(gate(label, READER_BADGE, 1, &[]), None, "label {label}");
+        }
+        for op in [
+            SessionOp::Bytes,
+            SessionOp::Record,
+            SessionOp::RegisterName,
+            SessionOp::End,
+        ]
+        {
+            assert!(!op.reads(), "{op:?}");
+        }
     }
 
     // Defect caught: a session endpoint that serves a stream label on the

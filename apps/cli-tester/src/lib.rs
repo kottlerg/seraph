@@ -29,7 +29,7 @@ const FIXTURE_ROOT: &str = "/scratch";
 
 /// The named capabilities only the hello and log testers' entries ask for,
 /// which no tester of a command-line tool receives.
-const OTHERS_CAPS: [&str; 3] = ["pwrmgr.deny", "logd.query", "logd.control"];
+const OTHERS_CAPS: [&str; 3] = ["pwrmgr.deny", "logd.read", "logd.control"];
 
 /// Whether the tester holds the named capability `name`.
 #[cfg(target_os = "seraph")]

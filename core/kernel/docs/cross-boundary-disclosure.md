@@ -385,8 +385,10 @@ In a normally-composed boot that holder is logd, which svcmgr hands a copy of th
 ([services/logd/docs/sinks.md](../../../services/logd/docs/sinks.md) § Persistent store). logd keeps
 there a ring of the records it retains, the kernel's records among them, and the next boot's logd
 installs them in its history, so every holder of `logd.query` or `logd.follow` in that boot reads
-the previous boot's lines as it reads its own. The ring holds nothing a holder of those names could
-not read in the boot that wrote it. After an orderly power-off or reset logd has cleared it; after
+the previous boot's lines as it reads its own, and a session's `logd.read` those its read scope
+shows ([services/logd/docs/ipc-interface.md](../../../services/logd/docs/ipc-interface.md)
+§ Session readers). The ring holds nothing a holder of those names could not read in the boot that
+wrote it. After an orderly power-off or reset logd has cleared it; after
 any other end the ring's lines stay in the region until the next boot's logd has read them and
 opened the ring afresh, which zeroes it.
 
@@ -428,7 +430,8 @@ which a `kprintln!` or `kprintln_direct!` line written to the console mirrors to
 userspace can read back, and the kernel log, whose records a holder of a `KernelLog` capability
 reads as data with `SYS_KERNEL_LOG_READ` ([kernel-log.md](kernel-log.md)). In a normally-composed
 boot that holder is init-logd and then logd, which keeps each record in the kernel's slot of its
-history, so every holder of `logd.query` or `logd.follow` reads the records as well
+history, so every holder of `logd.query` or `logd.follow` reads the records as well, and a
+session's `logd.read` whose read scope shows the system's origin
 ([services/logd/README.md](../../../services/logd/README.md)). Only the serial-only
 class ([docs/console-model.md](../../../docs/console-model.md) § Ownership across the boot
 lifecycle) is not userspace-readable. A line becomes a record only through `kprintln!` and

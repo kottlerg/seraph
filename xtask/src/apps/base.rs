@@ -135,7 +135,7 @@ pub const BASE_APPS: [BaseApp; 5] = [
     },
     BaseApp {
         identifier: "seraph.log",
-        entries: &[entry("log", Some("logd.control logd.query"))],
+        entries: &[entry("log", Some("logd.control logd.read"))],
     },
     BaseApp {
         identifier: "seraph.run",

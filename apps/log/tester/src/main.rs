@@ -4,13 +4,13 @@
 // apps/log/tester/src/main.rs
 
 //! Per-program tester for `/commands/log`. Finds the two named capabilities
-//! its entry asks for, `logd.query` and `logd.control`, logs three lines of
+//! its entry asks for, `logd.read` and `logd.control`, logs three lines of
 //! its own, and launches `log` in its job, whose grants give `log` both: it
 //! shows and filters the tester's lines in logd's console format, labelled
 //! with the session's profile and with control characters escaped, lists the
 //! sinks and sets serial's level, follows a line the tester logs after it
 //! started, and lists the senders with the tester's app identity. The tester
-//! reads serial's level itself on `logd.control`, and reads on `logd.query`
+//! reads serial's level itself on `logd.control`, and reads on `logd.read`
 //! the origin of the session it runs in, usertest's. See
 //! apps/log/README.md § Tester and
 //! [docs/testing.md](../../../docs/testing.md) for the protocol.
@@ -82,6 +82,7 @@ fn main()
     check_sinks(control);
     check_follow();
     check_origin(query);
+    check_scope(query);
     check_senders();
 
     println!("[log-tester] PASS");
@@ -94,19 +95,19 @@ fn fail(code: i32, what: &str) -> !
     std::process::exit(code);
 }
 
-/// `logd.query` and `logd.control`, the two named capabilities the tester's
+/// `logd.read` and `logd.control`, the two named capabilities the tester's
 /// entry asks for; `log`, launched in the tester's job, gets both by the
 /// same grant. Defect guarded: an ask of a tester's entry that its grant line
 /// grants not reaching the tester.
 fn authorities() -> (u64, u64)
 {
     let named = std::os::seraph::bootstrap_cap;
-    match (named("logd.query"), named("logd.control"))
+    match (named("logd.read"), named("logd.control"))
     {
         (Some(query), Some(control)) => (query, control),
         other => fail(
             4,
-            &format!("logd.query and logd.control not received: {other:?}"),
+            &format!("logd.read and logd.control not received: {other:?}"),
         ),
     }
 }
@@ -419,6 +420,32 @@ fn check_origin(query: u64)
                 origin.ended
             ),
         );
+    }
+}
+
+/// `logd.read` reads through the read scope of the tester's session, the test
+/// profile's `log_scope`, `own` by default (services/logd/docs/ipc-interface.md
+/// § Session readers): `QUERY_SLOTS` on `read` lists slots of usertest's
+/// owner alone, every one with a session reference, and none of the
+/// system's origin, of which logd, svcmgr and every other service log.
+/// Defect guarded: a session's read capability that shows the system's or
+/// another owner's senders, as the master endpoint's query authority does.
+fn check_scope(read: u64)
+{
+    let entries = slots(read);
+    if let Some(system) = entries.iter().find(|entry| entry.session == 0)
+    {
+        fail(
+            57,
+            &format!(
+                "QUERY_SLOTS on logd.read lists {:?}, a slot of the system's origin",
+                String::from_utf8_lossy(system.name())
+            ),
+        );
+    }
+    if !entries.iter().any(|entry| entry.name() == NAME.as_bytes())
+    {
+        fail(58, "QUERY_SLOTS on logd.read lists no slot of the tester's");
     }
 }
 

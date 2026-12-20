@@ -1362,7 +1362,8 @@ fn launch_asks(job: u64, handle: u64) -> Result<IpcMessage, String>
 }
 
 /// The command that reads logd's history: `log`, whose entry asks
-/// `logd.query`, which the test profile's image grants grant it.
+/// `logd.read`, its session's read capability, which the test profile's image
+/// grants grant it.
 const LOG_COMMAND: &str = "/commands/log";
 
 /// Whether the view service's last [`LOG_LINES`] lines in logd's history hold

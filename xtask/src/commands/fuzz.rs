@@ -18,21 +18,16 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use crate::error::{Context, Result, bail};
 
 use crate::cli::FuzzArgs;
 use crate::context::Context as BuildContext;
+use crate::fuzz_targets::{is_planted, target_names};
 use crate::rust_src;
 use crate::util::{CI_CARGO_ENV, run_cmd, run_cmd_capture, step};
-
-/// The directory of the fuzz targets' sources, one binary each.
-const TARGETS_DIR: &str = "xtask/fuzz/targets/src/bin";
-
-/// The prefix of the planted targets, which only `--self-test` runs.
-const PLANTED_PREFIX: &str = "planted-";
 
 /// The executions of a run given neither `--runs` nor `--time`: the count
 /// the gating `fuzz` job of CI runs each target for.
@@ -40,10 +35,10 @@ pub const DEFAULT_RUNS: u64 = 200_000;
 
 /// The wall-clock cap, in seconds, of a target's run of [`DEFAULT_RUNS`]: a
 /// backstop of about two and a half times the slowest target's run in the
-/// gating CI job (about 8 minutes), so a target that slows the job fails,
-/// named, in minutes instead of holding it for hours (docs/testing.md
-/// § Fuzzing).
-pub const DEFAULT_CAP_SECS: u64 = 1200;
+/// gating CI job (about 6 minutes, beside the targets that share the
+/// runner's CPUs), so a target that slows the job fails, named, in minutes
+/// instead of holding it for hours (docs/testing.md § Fuzzing).
+pub const DEFAULT_CAP_SECS: u64 = 960;
 
 /// How often a capped run is checked for its end.
 const CAP_POLL: Duration = Duration::from_millis(200);
@@ -103,39 +98,84 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
         }
         return Ok(());
     }
-    let selected: Vec<String> = match &args.target
+    let selected = selected(&names, args)?;
+    if args.replay.is_some() && selected.len() != 1
     {
-        _ if args.all => names
-            .iter()
-            .filter(|name| !is_planted(name))
-            .cloned()
-            .collect(),
-        Some(target) if names.contains(target) => vec![target.clone()],
-        Some(target) => bail!("no fuzz target {target}; `cargo xtask fuzz --list` names them"),
-        // Only `--self-test` names neither a target nor `--all`.
-        None => Vec::new(),
-    };
+        bail!("--replay runs one target");
+    }
     let bin_dir = build(ctx)?;
     if args.self_test
     {
         return self_test(ctx, &bin_dir);
     }
     let cap = cap(args);
-    let mut failed = Vec::new();
-    let mut over = Vec::new();
-    for name in &selected
-    {
-        step(&format!("Fuzzing {name}"));
+    let jobs = args
+        .jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
+    let command = |name: &str| {
         let mut command = Command::new(bin_dir.join(name));
         command
             .args(engine_args(&ctx.root, &work_dir(ctx, name), args))
             .env("RUST_BACKTRACE", "1");
-        let Some(status) = run_capped(&mut command, cap, &crate::term::signal::interrupted)
-            .with_context(|| format!("running the fuzz target {name}"))?
+        command
+    };
+    let ended: Vec<(String, Option<ExitStatus>)> = if selected.len() == 1 || jobs <= 1
+    {
+        let mut ended = Vec::new();
+        for name in &selected
+        {
+            step(&format!("Fuzzing {name}"));
+            let status = run_capped(&mut command(name), cap, &crate::term::signal::interrupted)
+                .with_context(|| format!("running the fuzz target {name}"))?;
+            if status.is_none()
+            {
+                eprintln!(
+                    "fuzz: {name}: over the {} s cap",
+                    cap.map_or(0, |c| c.as_secs())
+                );
+            }
+            ended.push((name.clone(), status));
+        }
+        ended
+    }
+    else
+    {
+        let runs = selected
+            .iter()
+            .map(|name| {
+                let work = work_dir(ctx, name);
+                fs::create_dir_all(&work)
+                    .with_context(|| format!("creating {}", work.display()))?;
+                Ok(Run {
+                    name: name.clone(),
+                    command: command(name),
+                    log: work.join(RUN_LOG),
+                })
+            })
+            .collect::<Result<Vec<Run>>>()?;
+        run_parallel(runs, jobs, cap, &crate::term::signal::interrupted)?
+    };
+    judge(&ended, cap, args.replay.as_deref())
+}
+
+/// Judge the runs that `ended`, each a target's name and its exit status, or
+/// `None` when `cap` stopped it: fail naming each target that found a
+/// failing input, ran past the cap, or failed otherwise. With `replay`, the
+/// one run replayed that input, and any failure is the input's.
+fn judge(
+    ended: &[(String, Option<ExitStatus>)],
+    cap: Option<Duration>,
+    replay: Option<&Path>,
+) -> Result<()>
+{
+    let mut failed = Vec::new();
+    let mut over = Vec::new();
+    let mut broken = Vec::new();
+    for (name, status) in ended
+    {
+        let Some(status) = status
         else
         {
-            let secs = cap.map_or(0, |c| c.as_secs());
-            eprintln!("fuzz: {name}: over the {secs} s cap");
             over.push(name.as_str());
             continue;
         };
@@ -143,12 +183,19 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
         {
             Some(0) =>
             {}
-            Some(EXIT_FAILED) if args.replay.is_none() => failed.push(name.as_str()),
-            _ if args.replay.is_some() => bail!("{name}: the replayed input fails ({status})"),
-            _ => bail!("{name}: the fuzz run failed ({status})"),
+            Some(EXIT_FAILED) if replay.is_none() => failed.push(name.as_str()),
+            _ if replay.is_some() => bail!("{name}: the replayed input fails ({status})"),
+            _ => broken.push(format!("{name} ({status})")),
         }
     }
+    failed.sort_unstable();
+    over.sort_unstable();
+    broken.sort_unstable();
     let mut findings = Vec::new();
+    if !broken.is_empty()
+    {
+        findings.push(format!("fuzz runs that failed: {}", broken.join(", ")));
+    }
     if !failed.is_empty()
     {
         findings.push(format!(
@@ -170,6 +217,34 @@ pub fn run(ctx: &BuildContext, args: &FuzzArgs) -> Result<()>
         bail!("{}", findings.join("\n"));
     }
     Ok(())
+}
+
+/// The targets `args` names among `names`: every target but the planted
+/// ones for `--all`, else each target given, once, in the order given; none
+/// for `--self-test`. Fails on a name that is no target.
+fn selected(names: &[String], args: &FuzzArgs) -> Result<Vec<String>>
+{
+    if args.all
+    {
+        return Ok(names
+            .iter()
+            .filter(|name| !is_planted(name))
+            .cloned()
+            .collect());
+    }
+    let mut selected: Vec<String> = Vec::new();
+    for target in &args.target
+    {
+        if !names.contains(target)
+        {
+            bail!("no fuzz target {target}; `cargo xtask fuzz --list` names them");
+        }
+        if !selected.contains(target)
+        {
+            selected.push(target.clone());
+        }
+    }
+    Ok(selected)
 }
 
 /// The wall-clock cap of each target's run of `args`: `--cap`, else
@@ -255,47 +330,183 @@ fn run_until(
         }
         if let Some(why) = stop()
         {
-            // The group's id is the child's pid, negated for `kill` to name
-            // the group.
-            let group = i32::try_from(child.id())
-                .ok()
-                .and_then(i32::checked_neg)
-                .context("a pid past i32")?;
-            // SAFETY: `kill` takes two integers and touches no memory of
-            // this process.
-            let sent = unsafe { crate::sys::unix::kill(group, crate::sys::unix::SIGKILL) };
-            let error = std::io::Error::last_os_error();
-            if sent != 0 && error.raw_os_error() != Some(crate::sys::unix::ESRCH)
-            {
-                let _ = child.kill();
-                child.wait()?;
-                bail!("killing the process group {}: {error}", child.id());
-            }
-            child.wait()?;
+            kill_group(&mut child)?;
             return Ok(Err(why));
         }
         std::thread::sleep(CAP_POLL);
     }
 }
 
-/// Whether `name` is a planted target of the self-test.
-fn is_planted(name: &str) -> bool
+/// Send `SIGKILL` to every process of the process group `child` leads, then
+/// reap `child`. A kill that finds no process of the group (`ESRCH`; a host
+/// may skip the command's process once it has ended unreaped) leaves nothing
+/// running; any other failed kill of the group is an error, since the group
+/// may still run.
+fn kill_group(child: &mut Child) -> Result<()>
 {
-    name.starts_with(PLANTED_PREFIX)
+    // The group's id is the child's pid, negated for `kill` to name the
+    // group.
+    let group = i32::try_from(child.id())
+        .ok()
+        .and_then(i32::checked_neg)
+        .context("a pid past i32")?;
+    // SAFETY: `kill` takes two integers and touches no memory of this
+    // process.
+    let sent = unsafe { crate::sys::unix::kill(group, crate::sys::unix::SIGKILL) };
+    let error = std::io::Error::last_os_error();
+    if sent != 0 && error.raw_os_error() != Some(crate::sys::unix::ESRCH)
+    {
+        let _ = child.kill();
+        child.wait()?;
+        bail!("killing the process group {}: {error}", child.id());
+    }
+    child.wait()?;
+    Ok(())
 }
 
-/// The fuzz targets: the stems of the sources in [`TARGETS_DIR`], sorted.
-fn target_names(root: &Path) -> Result<Vec<String>>
+/// The file in a target's working directory that a run beside others writes
+/// its output to.
+const RUN_LOG: &str = "run.log";
+
+/// A target's run to make beside others: its command and the file its output
+/// goes to.
+struct Run
 {
-    let dir = root.join(TARGETS_DIR);
-    let mut names: Vec<String> = fs::read_dir(&dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .filter_map(|path| path.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
-        .collect();
-    names.sort();
-    Ok(names)
+    name: String,
+    command: Command,
+    log: PathBuf,
+}
+
+/// The runs of [`run_parallel`] under way. Dropped with any left, as an
+/// error return leaves them, it kills each one's group, so no search outlives
+/// the command uncapped.
+struct UnderWay(Vec<Running>);
+
+impl Drop for UnderWay
+{
+    fn drop(&mut self)
+    {
+        for run in &mut self.0
+        {
+            // An error here leaves nothing more to try: kill_group has
+            // already fallen back to killing the run's own process.
+            let _ = kill_group(&mut run.child);
+        }
+    }
+}
+
+/// A run of [`run_parallel`] under way.
+struct Running
+{
+    name: String,
+    child: Child,
+    started: Instant,
+    log: PathBuf,
+}
+
+/// Make `runs`, at most `jobs` at a time, in the order given, each in a
+/// process group of its own with its output in its log: each run's exit
+/// status, or `None` when `cap`, timed from the run's own start, stopped
+/// it, in the order the runs ended. As each ends, its log is printed whole
+/// under its name, so the outputs of runs side by side do not interleave.
+/// Once `interrupted` reports Ctrl+C, every run under way is killed with
+/// its group and the call fails; any other failure kills them too before the
+/// call returns it.
+fn run_parallel(
+    runs: Vec<Run>,
+    jobs: usize,
+    cap: Option<Duration>,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<Vec<(String, Option<ExitStatus>)>>
+{
+    let mut pending = runs.into_iter();
+    let mut running = UnderWay(Vec::new());
+    let mut ended = Vec::new();
+    loop
+    {
+        while running.0.len() < jobs.max(1)
+        {
+            let Some(mut run) = pending.next()
+            else
+            {
+                break;
+            };
+            let out = fs::File::create(&run.log)
+                .with_context(|| format!("creating {}", run.log.display()))?;
+            let err = out.try_clone()?;
+            let child = run
+                .command
+                .stdout(out)
+                .stderr(err)
+                .process_group(0)
+                .spawn()
+                .with_context(|| format!("running the fuzz target {}", run.name))?;
+            println!("fuzz: {}: started", run.name);
+            running.0.push(Running {
+                name: run.name,
+                child,
+                started: Instant::now(),
+                log: run.log,
+            });
+        }
+        if running.0.is_empty()
+        {
+            return Ok(ended);
+        }
+        if interrupted()
+        {
+            let mut failed = None;
+            for mut run in running.0.drain(..)
+            {
+                if let Err(error) = kill_group(&mut run.child)
+                {
+                    failed.get_or_insert(error);
+                }
+            }
+            if let Some(error) = failed
+            {
+                return Err(error);
+            }
+            bail!("interrupted");
+        }
+        let mut index = 0;
+        while let Some(run) = running.0.get_mut(index)
+        {
+            let status = match run.child.try_wait()?
+            {
+                Some(status) => Some(status),
+                None if cap.is_some_and(|cap| run.started.elapsed() >= cap) =>
+                {
+                    kill_group(&mut run.child)?;
+                    None
+                }
+                None =>
+                {
+                    index = index.saturating_add(1);
+                    continue;
+                }
+            };
+            let run = running.0.remove(index);
+            step(&format!("Fuzzing {}", run.name));
+            let log = fs::read(&run.log).unwrap_or_default();
+            print!("{}", String::from_utf8_lossy(&log));
+            match status
+            {
+                Some(status) => println!(
+                    "fuzz: {}: {status} after {} s",
+                    run.name,
+                    run.started.elapsed().as_secs()
+                ),
+                None => eprintln!(
+                    "fuzz: {}: over the {} s cap",
+                    run.name,
+                    cap.map_or(0, |c| c.as_secs())
+                ),
+            }
+            ended.push((run.name, status));
+        }
+        std::thread::sleep(CAP_POLL);
+    }
 }
 
 /// The working directory of `target`: its corpus, its crashes, and the
@@ -551,13 +762,14 @@ mod tests
     fn args() -> FuzzArgs
     {
         FuzzArgs {
-            target: Some("gpt".into()),
+            target: vec!["gpt".into()],
             all: false,
             list: false,
             self_test: false,
             runs: None,
             time: None,
             seed: 7,
+            jobs: None,
             cap: None,
             replay: None,
             minimize: false,
@@ -834,5 +1046,152 @@ mod tests
             "the interrupted run ended on its own"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn sh(script: &str) -> Command
+    {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    // Defect caught: a target named twice run twice, a name that is no target
+    // run as nothing, or `--all` running a planted target.
+    #[test]
+    fn the_named_targets_run_once_each_and_all_skips_the_planted_ones()
+    {
+        let names = ["gpt", "fat", "planted-overflow"].map(String::from);
+        let mut args = args();
+        args.target = ["fat", "gpt", "fat"].map(String::from).to_vec();
+        assert_eq!(selected(&names, &args).unwrap(), ["fat", "gpt"]);
+        args.target = vec!["nope".into()];
+        selected(&names, &args).unwrap_err();
+        args.target = Vec::new();
+        args.all = true;
+        assert_eq!(selected(&names, &args).unwrap(), ["gpt", "fat"]);
+    }
+
+    // Defect caught: a target that found a failing input, ran past its cap or
+    // failed otherwise passed over, or one target's failure hiding another's.
+    #[test]
+    fn the_judgement_names_every_target_that_did_not_pass()
+    {
+        let status = |script: &str| sh(script).status().unwrap();
+        let ended = vec![
+            ("ok".to_owned(), Some(status("exit 0"))),
+            (
+                "found".to_owned(),
+                Some(status(&format!("exit {EXIT_FAILED}"))),
+            ),
+            ("slow".to_owned(), None),
+            ("broke".to_owned(), Some(status("exit 3"))),
+        ];
+        let error = judge(&ended, Some(Duration::from_secs(9)), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed: broke (exit status: 3)"), "{error}");
+        assert!(error.contains("failing input: found "), "{error}");
+        assert!(error.contains("over the 9 s cap: slow"), "{error}");
+        judge(&ended[..1], None, None).unwrap();
+    }
+
+    // Defect caught: runs side by side exceeding the job count, one's output
+    // lost or interleaved with another's, its status misreported, or a run
+    // past its cap left running.
+    #[test]
+    fn runs_side_by_side_keep_their_outputs_and_statuses_apart()
+    {
+        let dir = std::env::temp_dir().join(format!("xtask-fuzz-par-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let run = |name: &str, script: &str| Run {
+            name: name.to_owned(),
+            command: sh(script),
+            log: dir.join(format!("{name}.log")),
+        };
+        let counter = dir.join("live");
+        let gate = format!(
+            "echo x >> {0}; n=$(wc -l < {0}); [ \"$n\" -le 2 ] || exit 9;",
+            counter.display()
+        );
+        let runs = vec![
+            run(
+                "a",
+                &format!(
+                    "{gate} echo from-a; sleep 0.3; sed -i 1d {}",
+                    counter.display()
+                ),
+            ),
+            run(
+                "b",
+                &format!(
+                    "{gate} echo from-b >&2; sed -i 1d {}; exit 4",
+                    counter.display()
+                ),
+            ),
+            run(
+                "c",
+                &format!("{gate} sed -i 1d {}; echo from-c", counter.display()),
+            ),
+            run("d", "sleep 30"),
+        ];
+        let ended = run_parallel(runs, 2, Some(Duration::from_secs(2)), &|| false).unwrap();
+        let get = |name: &str| ended.iter().find(|(n, _)| n == name).unwrap().1;
+        assert_eq!(get("a").unwrap().code(), Some(0));
+        assert_eq!(get("b").unwrap().code(), Some(4));
+        assert_eq!(get("c").unwrap().code(), Some(0));
+        assert_eq!(get("d"), None);
+        assert_eq!(fs::read_to_string(dir.join("b.log")).unwrap(), "from-b\n");
+        assert_eq!(fs::read_to_string(dir.join("a.log")).unwrap(), "from-a\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Defect caught: Ctrl+C during runs side by side leaving them running.
+    #[test]
+    fn an_interrupt_kills_every_run_side_by_side()
+    {
+        let dir = std::env::temp_dir().join(format!("xtask-fuzz-par-int-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        let runs = ["a", "b"]
+            .map(|name| Run {
+                name: name.to_owned(),
+                command: sh("sleep 30"),
+                log: dir.join(format!("{name}.log")),
+            })
+            .into_iter()
+            .collect::<Vec<Run>>();
+        let at = Instant::now() + Duration::from_millis(300);
+        let error = run_parallel(runs, 2, None, &|| Instant::now() >= at).unwrap_err();
+        assert!(error.to_string().contains("interrupted"));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Defect caught: a run side by side left running uncapped after the
+    // command fails on another run's error.
+    #[test]
+    fn a_failure_kills_the_runs_side_by_side_under_way()
+    {
+        let dir = std::env::temp_dir().join(format!("xtask-fuzz-par-fail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let alive = dir.join("alive");
+        let _ = fs::remove_file(&alive);
+        let runs = vec![
+            Run {
+                name: "first".to_owned(),
+                command: sh(&format!("sleep 1; touch {}", alive.display())),
+                log: dir.join("first.log"),
+            },
+            Run {
+                name: "second".to_owned(),
+                command: sh("true"),
+                log: dir.join("missing").join("second.log"),
+            },
+        ];
+        let error = run_parallel(runs, 2, None, &|| false).unwrap_err();
+        assert!(error.to_string().contains("creating"), "{error}");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!alive.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

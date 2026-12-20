@@ -784,6 +784,26 @@ pub const ATTACH_FLAG_NO_CORE: u64 = 1;
 /// free pages memmgr keeps in reserve.
 pub const ATTACH_FLAG_RESERVE: u64 = 1 << 1;
 
+/// Mint a process's crash reporter: a SEND on the process's log source, the
+/// master log endpoint or its session's log endpoint (`TREE_LOG_SOURCE`),
+/// badged `crate::log_labels::CRASH_REPORT` over the process's badge's
+/// identity (`crate::log_labels::crash_report_badge`), on which a holder of
+/// the debug authority writes the process's crash report under the process's
+/// own origin, in a slot logd keeps apart from the process's. Sent on a
+/// client badge carrying [`DEBUG_AUTHORITY`], `data[0]` naming the target as
+/// [`ATTACH_PROCESS`]'s does: its process badge, or the badge a fault message
+/// on the crash endpoint carries for one of its threads; no cap. procmgr's
+/// request gate ([`APP_TABLE`]) refuses any other badge, and a request of
+/// other than one data word or with a cap, with `gate::REQUEST_REFUSED`. A
+/// process that sent [`DECLARE_NO_DEBUG`] is served too: the SEND writes only
+/// into the process's own origin and reads nothing of the process. Replies
+/// `SUCCESS` with `caps[0]` the SEND; `INVALID_BADGE` when no live process
+/// carries the badge (memmgr and procmgr among them); `OUT_OF_MEMORY` when
+/// the SEND cannot be derived, as when the session's end revoked the
+/// process's source. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § Label 63: `CRASH_REPORTER`.
+pub const CRASH_REPORTER: u64 = 63;
+
 /// The caller declares itself on the core path, the processes a core dump
 /// waits on, on its own procmgr cap (its process badge names it): procmgr
 /// marks it, and every [`ATTACH_PROCESS`] reply for it from then on
@@ -4224,6 +4244,8 @@ pub enum AppOp
     /// [`QUERY_SENDER_IDENTITY`], on a client badge carrying
     /// [`DEATH_EQ_AUTHORITY`].
     QuerySender,
+    /// [`CRASH_REPORTER`], on a client badge carrying [`DEBUG_AUTHORITY`].
+    CrashReporter,
 }
 
 /// The gate rows of procmgr's app labels. [`READ_APP_FILE`] and
@@ -4237,10 +4259,11 @@ pub enum AppOp
 /// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`];
 /// [`QUERY_ROOT`] on a client badge with any rights, its handler checking the
 /// sender's signature policy; [`QUERY_SENDER_IDENTITY`] on a client badge
-/// carrying [`DEATH_EQ_AUTHORITY`]. A row's counts are `u8`s, so the word counts
+/// carrying [`DEATH_EQ_AUTHORITY`]; [`CRASH_REPORTER`] on a client badge
+/// carrying [`DEBUG_AUTHORITY`]. A row's counts are `u8`s, so the word counts
 /// are written as numbers, which the assert after [`APP_LABELS`] holds to the
 /// constants.
-const APP_ROWS: [crate::gate::Row<AppOp>; 10] = [
+const APP_ROWS: [crate::gate::Row<AppOp>; 11] = [
     crate::gate::Row {
         op: AppOp::ReadFile,
         opcode: READ_APP_FILE,
@@ -4331,6 +4354,15 @@ const APP_ROWS: [crate::gate::Row<AppOp>; 10] = [
         words: crate::gate::Count::exactly(2),
         caps: crate::gate::Count::exactly(0),
     },
+    crate::gate::Row {
+        op: AppOp::CrashReporter,
+        opcode: CRASH_REPORTER,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: crate::gate::Need::Every(DEBUG_AUTHORITY),
+        words: crate::gate::Count::exactly(1),
+        caps: crate::gate::Count::exactly(0),
+    },
 ];
 
 /// The table procmgr checks each request of an app label against
@@ -4341,13 +4373,14 @@ pub const APP_TABLE: crate::gate::Table<AppOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&APP_ROWS);
 
 /// procmgr's app labels, which [`APP_TABLE`] serves.
-pub const APP_LABELS: [u64; 6] = [
+pub const APP_LABELS: [u64; 7] = [
     READ_APP_FILE,
     CREATE_FROM_APP,
     CREATE_UNSEALED,
     QUERY_IDENTITY,
     QUERY_ROOT,
     QUERY_SENDER_IDENTITY,
+    CRASH_REPORTER,
 ];
 
 const _: () = core::assert!(
@@ -4864,8 +4897,8 @@ const _: () = core::assert!(
 
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
 /// that authorises [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
-/// [`DETACH_PROCESS`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`], [`SNAPSHOT`] and
-/// [`QUERY_RESIDENCY`]. svcmgr mints it for a service whose definition sets
+/// [`DETACH_PROCESS`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`], [`SNAPSHOT`],
+/// [`QUERY_RESIDENCY`] and [`CRASH_REPORTER`]. svcmgr mints it for a service whose definition sets
 /// `debug_authority = yes`, over identity 0; no other path mints it. Who
 /// holds it is in `services/procmgr/docs/ipc-interface.md`
 /// § `ATTACH_PROCESS`.
@@ -7224,6 +7257,52 @@ mod tests
             on(authority, &request.words(), &[5]),
             Ok(AppOp::QuerySender)
         );
+    }
+
+    // Defect caught: a crash reporter minted for a badge without the debug
+    // authority (a process writing lines that read as another's crash
+    // report), on a process handle, or for a request of another layout.
+    #[test]
+    fn only_the_debug_authority_asks_a_crash_reporter()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::procmgr_labels::{
+            APP_TABLE, AppOp, CRASH_REPORTER, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY, PROCESS_HANDLE,
+        };
+        let on = |badge: u64, words: &[u64], caps: &[u64]| {
+            let mut msg = crate::property::message(CRASH_REPORTER, caps, words);
+            msg.badge = badge;
+            crate::gate::gate_with(&APP_TABLE, &msg, |_| {}).map(|admitted| admitted.op())
+        };
+        let target = 0x0000_1234_5678_9abc;
+        let authority = Badge::new(Kind::CLIENT, DEBUG_AUTHORITY, 0).unwrap().raw();
+        assert_eq!(on(authority, &[target], &[]), Ok(AppOp::CrashReporter));
+        let both = Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY.union(DEBUG_AUTHORITY), 9)
+            .unwrap()
+            .raw();
+        assert_eq!(on(both, &[target], &[]), Ok(AppOp::CrashReporter));
+        for badge in [
+            Badge::new(Kind::CLIENT, Rights::NONE, 0x20).unwrap().raw(),
+            Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY, 0)
+                .unwrap()
+                .raw(),
+            Badge::new(PROCESS_HANDLE, Rights::NONE, 0x20)
+                .unwrap()
+                .raw(),
+            Badge::new(PROCESS_HANDLE, DEBUG_AUTHORITY, 0x20)
+                .unwrap()
+                .raw(),
+        ]
+        {
+            assert_ne!(
+                on(badge, &[target], &[]),
+                Ok(AppOp::CrashReporter),
+                "{badge:#x}"
+            );
+        }
+        assert_ne!(on(authority, &[], &[]), Ok(AppOp::CrashReporter));
+        assert_ne!(on(authority, &[target, 1], &[]), Ok(AppOp::CrashReporter));
+        assert_ne!(on(authority, &[target], &[5]), Ok(AppOp::CrashReporter));
     }
 
     // Defect caught: a request of no bytes, or with no name, decoded as one

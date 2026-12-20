@@ -148,6 +148,7 @@ mod tests
                     session: 0,
                     service: false,
                     unowned: false,
+                    crash_report: false,
                     name,
                 })
         };
@@ -208,6 +209,7 @@ mod tests
                 session: 0,
                 service: false,
                 unowned: false,
+                crash_report: false,
                 name: b"p",
             })
         };
@@ -272,6 +274,7 @@ mod tests
                     session: 0,
                     service: false,
                     unowned: false,
+                    crash_report: false,
                     name,
                 })
         };

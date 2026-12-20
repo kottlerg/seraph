@@ -538,11 +538,11 @@ names, not from anything the sender writes:
   [ipc-interface.md](ipc-interface.md) § `stream_labels::STREAM_REGISTER_NAME` (11)) and keeps the
   name it had. logd keeps the system's names up to `NAME_COUNTERS` (256), as many as it numbers.
 - **A slot's origin** is the one of the endpoint its first message arrived on, keyed by its badge's
-  identity, and a message of its badge from another origin is dropped. A session's origin outlives
-  the session while a slot of it is live or retired, so the lines a session left keep their label
-  after its end. `QUERY_SLOTS` gives each slot's session reference, 0 for the system's origin, and
-  `QUERY_ORIGIN` reads the origin a reference names
-  ([ipc-interface.md](ipc-interface.md) § `log_labels::QUERY_ORIGIN` (22)).
+  identity (a crash report's by its whole badge, § Crash reports), and a message of its badge from
+  another origin is dropped. A session's origin outlives the session while a slot of it is live or
+  retired, so the lines a session left keep their label after its end. `QUERY_SLOTS` gives each
+  slot's session reference, 0 for the system's origin, and `QUERY_ORIGIN` reads the origin a
+  reference names ([ipc-interface.md](ipc-interface.md) § `log_labels::QUERY_ORIGIN` (22)).
 - **The owner.** Each entry is retained under its slot's owner: the system's, or its session's class
   and owner id, fixed when the entry is retained, so it outlasts the session's origin. The history
   counts its bytes by owner and drops the entries of the owner that holds the most first
@@ -553,6 +553,29 @@ names, not from anything the sender writes:
   owner in the `origin` field. A previous slot of a session's class names a previous origin,
   which `QUERY_ORIGIN` answers with the class and owner and no profile; a record of the layout
   before owners carries none, and its previous slot is of no origin (§ The next boot).
+
+## Crash reports
+
+*Built (#2161).*
+
+A crash report about a process, crashd's crash block among them, is written on a `SEND` procmgr
+mints for a holder of the debug authority on the process's log source (`CRASH_REPORTER`), badged
+with logd's crash-report kind over the process's identity:
+
+- **Its origin** is the process's: the system's for a process outside a session, the session's for
+  one of a session, so the readers whose scope shows the process's lines show its crash report, and
+  no other reader does.
+- **Its slot** is apart from the process's, named `crash-report` by logd and numbered as any name's
+  instances (§ Display names), and a session's crash report renders as `[profile:crash-report]`.
+  No other sender registers the name, and the crash report registers no other.
+- **Its flag.** `QUERY_SLOTS` marks the slot a crash report's, so a reader tells a block a holder of
+  the debug authority wrote from a block-shaped line the process wrote itself, which lands in the
+  process's own slot.
+- **Its owner.** `CRASH_ORIGIN` on the crash report's `SEND` answers the origin's class and owner,
+  so its holder files what it keeps of the crash under the owner whose readers see the report.
+
+[ipc-interface.md](ipc-interface.md) § Crash reports specifies the slot, the flag, its eviction
+and `CRASH_ORIGIN`.
 
 ## Sender identity
 
@@ -906,8 +929,13 @@ capability space.
   `LOG_SUBSCRIBE` reaches the owner through the session thread (§ Authority to read and steer);
   when it finds no free index within its session's quota, the owner names the next chunk, the
   session thread makes it and lends it to the owner, and the owner installs it and takes the
-  subscription, so the owner makes no object and a reader within its quota is refused only when
-  logd cannot make the chunk ([ipc-interface.md](ipc-interface.md) § Session readers).
+  subscription, so the owner makes no object. A reader within its quota is refused when logd
+  cannot make the chunk, and `QUERY_FULL` while the pool's bound is reached briefly: an ended
+  session's subscriptions keep their indices until the main thread drains their posts, at the
+  latest after the deleting CPU's next timer tick (below), so with `LOG_SESSIONS_MAX` sessions open
+  at their full quota in that window the pool holds no free index
+  ([ipc-interface.md](ipc-interface.md) § Session readers;
+  [docs/limits.md](../../../docs/limits.md), the `READER_SUBSCRIBERS_MAX` row).
 - **A session's end.** When a session ends, logd revokes the subscriber's copies of the token of
   each subscription its readers hold, so the subscription ends as on a subscriber's own end (below)
   and its index is free for the open sessions; the subscriber's binding posts as on logd's end
@@ -929,8 +957,9 @@ capability space.
   a name shares that name's one badge (`log_labels::LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`),
   so a subscriber cannot be told apart by its badge, and the death cascade cannot end it. A
   subscriber ends its own subscription the same way, by deleting its token; logd ends it on the
-  post, which the kernel makes within a timer tick of the deletion, and its main thread's wake. A
-  reply that does not reach the subscriber deletes its copy and ends the subscription the same way.
+  post, which the kernel makes within a timer tick of the deletion, and its main thread's wake, and
+  until then the subscription counts against its pool and its session's quota. A reply that does
+  not reach the subscriber deletes its copy and ends the subscription the same way.
   No label ends a subscription: logd cannot compare a capability a caller presents with the token
   it holds, so a label could not tie an end to its subscriber, and any holder of the name could end
   any subscription by its index.

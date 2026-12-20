@@ -249,7 +249,8 @@ procmgr/
   `MAKE_PRIVATE`, which have memmgr make a range of a process resident, or
   give its memory-object pages copies of their own, for a holder about to
   read or patch it; `QUERY_RESIDENCY`, which has memmgr count a range of a
-  process's pages by residency state; `SNAPSHOT`, which holds a process's address space while
+  process's pages by residency state; `CRASH_REPORTER`, which mints the `SEND` a holder writes a
+  process's crash report on; `SNAPSHOT`, which holds a process's address space while
   it records its pages in a memory object charged to the holder; and
   `DECLARE_NO_DEBUG`, by which
   a process opts out of the crash endpoint and the attach. See

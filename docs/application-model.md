@@ -149,13 +149,16 @@ first process until the job ends
 ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app's process spawns through
 ruststd's `Command` by where the path lies: a program of its own seal as a same-app child under its
 view, another app's entry or a command resolved and launched on its job badge with the entry's own
-asks granted from what its view holds, and any other path from its file as before; ruststd names the
+asks granted from what its view holds, and any other path as its own agent under its view, which
+procmgr refuses unless the entry carries `runs-unsealed` in a tree flagged unsealed (§ Unsealed
+agents); ruststd names the
 child's working directory, one under `/self` by its session name, and sets the compatibility
 variables ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Spawning, § Compatibility
 variables; [Filesystem Layout](filesystem-layout.md) § Compatibility mapping). A leader, which holds
 no job badge of its own, names to the spawn the badge of a job it started, on which the spawn
 launches an app's entry or a command, a program of the leader's own app among them, as a job's
-process's spawn does (`CommandExt::job_badge`). An app leader holds its own storage, `/self` and
+process's spawn does, and for any other path the runner, the command `run`, which runs the file as
+its agent (`CommandExt::job_badge`). An app leader holds its own storage, `/self` and
 groups in the session view, which the view service reads from procmgr's record of the leader
 ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 

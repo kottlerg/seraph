@@ -69,7 +69,9 @@ fn main() -> ExitCode
 /// it runs as an agent of this entry from that path, under this process's
 /// view: its `/self/state` holds the marker, which is its creator's
 /// container's, `/containers` and `/apps` hold only the creator's app's,
-/// and `/settings`, absent from this process's view, is absent from its own.
+/// `/settings`, absent from this process's view, is absent from its own, and,
+/// with `/self/state` its working directory, it creates an agent in turn,
+/// whose working directory is that directory's name in the session.
 fn tester() -> Result<(), String>
 {
     if std::fs::metadata("/settings").is_ok()
@@ -88,6 +90,9 @@ fn tester() -> Result<(), String>
         .arg(format!("lists:/containers={CREATOR_APP}"))
         .arg(format!("lists:/apps={CREATOR_APP}"))
         .arg("absent:/settings")
+        .arg(format!(
+            "spawns:/self/state=/containers/{CREATOR_APP}/state"
+        ))
         .status()
         .map_err(|e| format!("spawning {AGENT_FILE}: {e}"))?;
     let _ = std::fs::remove_file(AGENT_FILE);
@@ -108,7 +113,8 @@ fn tester() -> Result<(), String>
 /// from, and each check holds: `present:<path>` and `absent:<path>`, a
 /// path its view holds or does not; `reads:<path>=<text>`, a file holding
 /// `<text>`; `lists:<dir>=<name>,...`, a directory holding exactly those
-/// names.
+/// names; `cwd:<path>`, its working directory; `spawns:<dir>=<cwd>`, an
+/// agent it creates from `<dir>` ([`spawns`]).
 fn agent(args: &[String]) -> Result<(), String>
 {
     let [identifier, entry, exe, checks @ ..] = args
@@ -127,9 +133,37 @@ fn agent(args: &[String]) -> Result<(), String>
     }
     for check in checks
     {
-        check_one(check).map_err(|why| format!("agent: {check}: {why}"))?;
+        match check.strip_prefix("spawns:")
+        {
+            Some(operand) => spawns(operand, identifier, entry, exe),
+            None => check_one(check),
+        }
+        .map_err(|why| format!("agent: {check}: {why}"))?;
     }
     Ok(())
+}
+
+/// The check `spawns:<dir>=<cwd>` ([`agent`]): with `<dir>` its working
+/// directory, the agent creates an agent of its own from `exe`, which checks
+/// that it is an agent of the same entry whose working directory is `<cwd>`,
+/// the name of `<dir>` in the session.
+fn spawns(operand: &str, identifier: &str, entry: &str, exe: &str) -> Result<(), String>
+{
+    let (dir, cwd) = operand.split_once('=').ok_or("no =")?;
+    std::env::set_current_dir(dir).map_err(|e| format!("not entered ({e})"))?;
+    let status = Command::new(exe)
+        .args(["agent", identifier, entry, exe])
+        .arg(format!("cwd:{cwd}"))
+        .status()
+        .map_err(|e| format!("not spawned ({e})"))?;
+    if status.success()
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!("its agent exited {status}"))
+    }
 }
 
 /// Ask procmgr for this process's record and check it names the entry
@@ -222,6 +256,12 @@ fn check_one(check: &str) -> Result<(), String>
                 Err(format!("lists {listed:?}"))
             }
         }
+        "cwd" => match std::env::current_dir()
+        {
+            Ok(dir) if dir.as_os_str() == operand => Ok(()),
+            Ok(dir) => Err(format!("is {}", dir.display())),
+            Err(e) => Err(format!("unknown ({e})")),
+        },
         _ => Err("no such check".to_owned()),
     }
 }

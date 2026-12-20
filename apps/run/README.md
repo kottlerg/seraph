@@ -70,11 +70,15 @@ in, prints `[run-tester agent] PASS` and exits `0` when every check holds, and o
 | `absent:<path>` | The view does not hold `<path>`, which is `NotFound` |
 | `reads:<path>=<text>` | The file `<path>` holds `<text>` |
 | `lists:<dir>=<name>,...` | The directory `<dir>` holds exactly those names |
+| `cwd:<path>` | `std::env::current_dir` is `<path>` |
+| `spawns:<dir>=<cwd>` | With `<dir>` its working directory, it creates an agent of its own from `<exe>`, which passes the checks of the same `<identifier>` and `<entry>` and `cwd:<cwd>` |
 
 The tester's agent checks that it is an agent of `test.seraph.usertest run` created from
 `/scratch/agent`, that its `/self/state` and `/containers/test.seraph.usertest/state` hold the
 marker, so its container is its creator's, that `/containers` and `/apps` list its creator's app
-alone, and that `/settings`, absent from its creator's view, is absent from its own. The tester
+alone, that `/settings`, absent from its creator's view, is absent from its own, and that, with
+`/self/state` its working directory, it creates an agent in turn, whose working directory is
+`/containers/test.seraph.usertest/state`, the name of `/self/state` in the session. The tester
 prints `[run-tester] PASS` and exits `0` when the agent exits `0`, and otherwise prints
 `[run-tester] FAIL <why>` and exits `1`.
 

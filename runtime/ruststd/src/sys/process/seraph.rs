@@ -578,8 +578,9 @@ impl Command {
     /// The working directory a created app's child is given, by its path in
     /// the session namespace: the `Command::cwd` path, else the spawner's
     /// recorded one when it is absolute, each under `/self` named by its
-    /// session name for the spawner's own app `own`
-    /// (`argv_env::app::write_canonical_cwd`). The view service walks it in
+    /// session name for `own`, the app whose `/self` the spawner's view
+    /// holds (`os::seraph::view_app_identifier`,
+    /// `argv_env::app::write_canonical_cwd`). The view service walks it in
     /// the child's view and refuses a path it does not hold; std never
     /// substitutes another. `None` when std knows no path: the child gets no
     /// working directory.
@@ -708,7 +709,7 @@ impl Command {
         }
         descriptors.check(&target, !bootstrap.0.is_empty(), restore != 0)?;
         let app_cwd = match view {
-            Some(_) => self.app_working_dir(own)?,
+            Some(_) => self.app_working_dir(crate::os::seraph::view_app_identifier())?,
             None => None,
         };
 
@@ -923,9 +924,9 @@ impl Command {
         }
 
         // A file's child comes with its process handle and a thread cap; an
-        // app's or an agent's with its launcher handle alone, which starts, queries, pipes
-        // and destroys it (services/procmgr/docs/ipc-interface.md § Label 39),
-        // and no thread cap.
+        // app's or an agent's with its launcher handle alone, which starts,
+        // queries, pipes and destroys it (services/procmgr/docs/ipc-interface.md
+        // § Label 39), and no thread cap.
         let reply_caps = reply.caps();
         let (process_handle, thread_cap) = match (view, reply_caps) {
             (None, &[handle, thread, ..]) => (handle, thread),

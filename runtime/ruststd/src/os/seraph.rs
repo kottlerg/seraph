@@ -1027,6 +1027,42 @@ pub(crate) fn own_app() -> crate::io::Result<Option<&'static str>> {
     if process_info().ok_or_else(unanswered)?.bundle_cap == 0 {
         return Ok(OWN_APP.get_or_init(|| None).as_deref());
     }
+    let known = recorded_identifier()?;
+    Ok(OWN_APP.get_or_init(|| known).as_deref())
+}
+
+/// The identifier of the app whose creator's agent this process is, as
+/// procmgr records it on the agent (`QUERY_IDENTITY`), once an answer was
+/// definite.
+// restore: none
+static AGENT_OF: crate::sync::OnceLock<Option<String>> = crate::sync::OnceLock::new();
+
+/// The identifier of the app whose `/self` this process's view holds, by
+/// which a working directory under `/self` is named in the session
+/// (`argv_env::app::write_canonical_cwd`): [`own_app_identifier`], or in an
+/// agent, which shares its creator's view, the creator's, which procmgr
+/// records on the agent (`QUERY_IDENTITY`). `None` in a process neither
+/// made, or while procmgr does not answer, which the next call asks again.
+pub(crate) fn view_app_identifier() -> Option<&'static str> {
+    if !is_agent() {
+        return own_app_identifier();
+    }
+    if let Some(known) = AGENT_OF.get() {
+        return known.as_deref();
+    }
+    let known = recorded_identifier().ok()?;
+    AGENT_OF.get_or_init(|| known).as_deref()
+}
+
+/// The identifier procmgr records on this process (`QUERY_IDENTITY`,
+/// `IDENTITY_OF_APP`): its own app's, or for an agent its creator's; `None`
+/// when it records none.
+///
+/// # Errors
+///
+/// As [`own_app`].
+fn recorded_identifier() -> crate::io::Result<Option<String>> {
+    let unanswered = || crate::io::Error::other("std::os::seraph: procmgr gave no identity answer");
     let procmgr = try_startup_info().ok_or_else(unanswered)?.procmgr_endpoint;
     let ipc_buf = current_ipc_buf();
     if procmgr == 0 || ipc_buf.is_null() {
@@ -1050,7 +1086,7 @@ pub(crate) fn own_app() -> crate::io::Result<Option<&'static str>> {
         }
         ::ipc::procmgr_labels::IdentityAnswer::Unrecorded => None,
     };
-    Ok(OWN_APP.get_or_init(|| known).as_deref())
+    Ok(known)
 }
 
 // Force the linker to keep `_start` in the final binary even when the std
@@ -4747,11 +4783,13 @@ pub mod process {
         /// The child's procmgr handle: the full capability handle (slot index
         /// and generation) in this process's `CSpace`, for the procmgr labels
         /// that take one (`QUERY_PROCESS`, a `cap_derive` to delegate it).
-        /// For a child made from a file it is the process handle; for an
-        /// app's entry or program (`/apps`, `/self/bundle`, `/commands`) it is
-        /// the launcher handle, which starts, queries, pipes and destroys the
-        /// child and nothing else (services/procmgr/docs/ipc-interface.md
-        /// § Label 39). [`Child::id`] is the child's number instead, which
+        /// For a child created from its file by a process with no identity
+        /// (`CREATE_FROM_FILE`) it is the process handle; for an app's entry
+        /// or program (`/apps`, `/self/bundle`, `/commands`), and for an
+        /// agent, a file a process with an identity runs (`CREATE_UNSEALED`),
+        /// it is the launcher handle, which starts, queries, pipes and
+        /// destroys the child and nothing else
+        /// (services/procmgr/docs/ipc-interface.md § Label 39). [`Child::id`] is the child's number instead, which
         /// names it and acts on nothing.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn process_handle(&self) -> u64;
@@ -4763,8 +4801,8 @@ pub mod process {
         /// `SYS_THREAD_WRITE_MEM` among them (docs/fault-handling.md
         /// § Debugging). Valid until the [`Child`] drops, or until procmgr
         /// reaps the child, whose teardown revokes it. Zero for an app's entry
-        /// or program, whose creator procmgr gives no thread cap
-        /// (services/procmgr/docs/ipc-interface.md § Label 39).
+        /// or program and for an agent, whose creator procmgr gives no thread
+        /// cap (services/procmgr/docs/ipc-interface.md § Label 39).
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn main_thread_cap(&self) -> u64;
     }

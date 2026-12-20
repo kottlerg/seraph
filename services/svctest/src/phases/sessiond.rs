@@ -285,10 +285,10 @@ fn assert_logged(entries: &[&Logged], text: &str, phase: &str)
 /// [`PER_SLOT_HISTORY_MIN`] of them. The phase reads sessiond's start (the
 /// first four items) once sessiond has logged its last line ([`LOAD_DONE`]),
 /// and nothing orders that read before the lines of the boot sessions, one
-/// each ([`BOOT_PROFILES`]), so sessiond's start and those lines must fit in
-/// the bound together. The phase fails on every boot, with the count and the
-/// bound, when they do not, and when the read shows sessiond's slot at the
-/// bound, where logd may have dropped its oldest line; a line missing from a
+/// each ([`BOOT_PROFILES`]), so sessiond's start and those lines together
+/// must stay below the bound. The phase fails on every boot, with the count
+/// and the bound, when they reach it, and when the read shows sessiond's slot
+/// at the bound, where logd may have dropped its oldest line; a line missing from a
 /// slot below the bound was never logged. The boot sessions it reads from a
 /// later read.
 fn profiles_phase(caps: &Caps)
@@ -330,11 +330,11 @@ fn profiles_phase(caps: &Caps)
         .count();
     let boot = BOOT_PROFILES.len();
     assert!(
-        start.saturating_add(boot) <= PER_SLOT_HISTORY_MIN,
+        start.saturating_add(boot) < PER_SLOT_HISTORY_MIN,
         "{phase}: sessiond's start holds {start} lines and its {boot} boot sessions log one \
-         each, past the {PER_SLOT_HISTORY_MIN} entries logd retains of a sender at its per-slot \
-         bound's floor (512 MiB of RAM or less): a read after the boot sessions' lines finds the \
-         oldest lines of the start dropped"
+         each, which reach the {PER_SLOT_HISTORY_MIN} entries logd retains of a sender at its per-slot \
+         bound's floor (512 MiB of RAM or less): a read after the boot sessions' lines may find \
+         the oldest lines of the start dropped"
     );
     for refusal in LOAD_REFUSALS
     {

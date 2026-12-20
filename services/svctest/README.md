@@ -915,7 +915,7 @@ which requires it though its file is read after. logd retains a sender's newest 
 512 MiB CI cells ([logd](../logd/README.md)), and nothing orders the first read before the boot
 sessions' lines, one each. The phase therefore reads the history oldest first, and fails on every
 boot, with the count and the bound, when sessiond's start and its boot sessions' lines together
-exceed that count, and when the read holds that many of sessiond's entries, where logd may have
+reach that count, and when the read holds that many of sessiond's entries, where logd may have
 dropped the oldest of its start. A line missing from fewer entries was never logged.
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when

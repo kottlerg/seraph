@@ -35,17 +35,22 @@
 //!   sessiond's order (services/sessiond/src/logd.rs `Logd::close`): while a
 //!   thread sends line after line on a process's badge, svctest revokes the
 //!   parent of the session's SENDs and sends `END_SESSION` on the
-//!   `END_SESSION` badge, which replies `SESSION_OK`. Every call of the
-//!   thread is answered or refused at once, none left waiting: logd served
-//!   every line queued before `END_SESSION`, each in the history, and the
-//!   process's SEND is dead after the revoke. A line on a SEND derived from
-//!   the original after the end is not answered, since logd receives on the
-//!   endpoint no more, and `QUERY_ORIGIN` still reads the origin, ended, while
-//!   the slot holds its line. `RESET_SESSIONS` replies the count of the sessions it drops, one
+//!   `END_SESSION` badge, which replies `SESSION_OK`. The thread sends a
+//!   line refused `WINDOW_FULL` again after its retry hint, and svctest
+//!   revokes once logd has answered one line past its hold window or refused
+//!   one, so a refusal of a holding serial sink meets the revoke; past 24
+//!   answered lines, fewer than logd keeps of one sender, it waits for the
+//!   revoke before its next line. Every other call of the thread is
+//!   answered or refused at once, none left waiting:
+//!   logd served every line queued before `END_SESSION`, each in the
+//!   history, and the process's SEND is dead after the revoke. A line on a
+//!   SEND derived from the original after the end is not answered, since logd
+//!   receives on the endpoint no more, and `QUERY_ORIGIN` still reads the
+//!   origin, ended, while the slot holds its line. `RESET_SESSIONS` replies the count of the sessions it drops, one
 //!   for a second session opened after.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ipc::IpcMessage;
@@ -60,7 +65,8 @@ use ipc::log_query::{
     reply_status, slot_entry, slots_request,
 };
 use ipc::stream_labels::{
-    LEVEL_INFO, NAME_REFUSED, STREAM_BYTES, STREAM_REGISTER_NAME, length_bits, level_bits,
+    LEVEL_INFO, NAME_REFUSED, STREAM_BYTES, STREAM_REGISTER_NAME, WINDOW_FULL, length_bits,
+    level_bits,
 };
 
 use super::fs_sessions::{charge_handle, sub_node};
@@ -121,8 +127,19 @@ const PROCESS_E: u64 = 0x5e55_0005;
 const DRAIN_LINE: &str = "logd_sessions drain line ";
 
 /// The lines the ending session's sender has answered before svctest
-/// revokes the parent: some are then in logd's history before the end.
-const DRAIN_BEFORE_REVOKE: u64 = 4;
+/// revokes the parent, unless logd refuses one `WINDOW_FULL` first: one past
+/// logd's hold window of 16 lines (services/logd/docs/ipc-interface.md
+/// § Hold window), so a serial sink that holds the sender's lines refuses one
+/// before the revoke, and the sender's resend of it meets the revoke. Some
+/// lines are then in logd's history before the end.
+const DRAIN_BEFORE_REVOKE: u64 = 17;
+
+/// The most lines the ending session's sender has answered before it waits
+/// for the revoke: below the 32 entries logd keeps of one sender at its
+/// smallest history (services/logd/docs/ipc-interface.md § History), so
+/// every line logd answered is still in the history when [`check_end`]
+/// counts them, however late svctest revokes.
+const DRAIN_MAX: u64 = 24;
 
 /// Send `msg` on `cap` and return the reply, within `bound_ms`; `Err` when
 /// no reply arrives.
@@ -462,12 +479,13 @@ fn logd_sessions_phase(caps: &Caps)
         "{phase}: the open session's origin reads ended"
     );
     check_refusals(&senders, phase);
-    check_end(query, &fresh, &senders, session, id, phase);
+    let refused = check_end(query, &fresh, &senders, session, id, phase);
     check_reset_count(minter, phase);
     senders.delete();
     fresh.delete();
     std::os::seraph::log!(
-        "{phase}: logd served a test session's lines with its origin and ended it"
+        "{phase}: logd served a test session's lines with its origin and ended it, \
+         window_full={refused}"
     );
 }
 
@@ -640,24 +658,49 @@ fn check_refusals(senders: &Senders, phase: &str)
     );
 }
 
-/// What the ending session's sender saw: the lines logd answered, and how
-/// its first call that was not answered ended.
+/// What the ending session's sender saw: the lines logd answered, the
+/// refusals `WINDOW_FULL` it sent again, and how its first call that was
+/// neither ended.
 struct Drained
 {
+    /// The lines logd answered `0`.
     answered: u64,
+    /// The lines logd refused `WINDOW_FULL`, each sent again.
+    refused: u64,
     /// The reply's label, or why there was none.
     last: Result<u64, String>,
     /// How long that call took.
     took: Duration,
 }
 
-/// Send numbered lines on `drainer` until a call is not answered `0`,
-/// counting the answered ones in `answered` as they come.
-fn drain_sender(drainer: u64, answered: &AtomicU64) -> Drained
+/// What the ending session's sender shares with svctest's main thread.
+struct DrainState
 {
+    /// The lines logd answered `0`.
+    answered: AtomicU64,
+    /// The lines logd refused `WINDOW_FULL`.
+    refused: AtomicU64,
+    /// Set once the main thread has revoked the session's SEND parent.
+    revoked: AtomicBool,
+}
+
+/// Send numbered lines on `drainer` until a call is neither answered `0` nor
+/// refused `WINDOW_FULL`, counting the answered ones and the refusals in
+/// `state` as they come. A line refused `WINDOW_FULL` was not consumed: it is
+/// sent again after the refusal's retry hint, as the log library sends it
+/// (services/logd/docs/ipc-interface.md § Hold window). Once [`DRAIN_MAX`]
+/// lines are answered, the next is sent only after the revoke.
+fn drain_sender(drainer: u64, state: &DrainState) -> Drained
+{
+    let answered = &state.answered;
+    let refused = &state.refused;
     loop
     {
         let n = answered.load(Ordering::Acquire);
+        if n >= DRAIN_MAX
+        {
+            await_revoke(&state.revoked);
+        }
         let text = format!("{DRAIN_LINE}{n}\n");
         let start = Instant::now();
         let reply = try_call(
@@ -671,10 +714,17 @@ fn drain_sender(drainer: u64, answered: &AtomicU64) -> Drained
             {
                 answered.fetch_add(1, Ordering::AcqRel);
             }
+            Ok(reply) if reply.label == WINDOW_FULL =>
+            {
+                refused.fetch_add(1, Ordering::AcqRel);
+                let hint = reply.word(0).min(u64::from(CALL_BOUND_MS));
+                std::thread::sleep(Duration::from_millis(hint));
+            }
             last =>
             {
                 return Drained {
                     answered: answered.load(Ordering::Acquire),
+                    refused: refused.load(Ordering::Acquire),
                     last: last.map(|reply| reply.label),
                     took: start.elapsed(),
                 };
@@ -683,17 +733,44 @@ fn drain_sender(drainer: u64, answered: &AtomicU64) -> Drained
     }
 }
 
+/// Wait for the main thread's revoke, which follows [`DRAIN_BEFORE_REVOKE`]
+/// answered lines at once: a test wait bound, for a main thread that ended.
+fn await_revoke(revoked: &AtomicBool)
+{
+    let start = Instant::now();
+    while !revoked.load(Ordering::Acquire)
+    {
+        assert!(
+            start.elapsed() < Duration::from_millis(u64::from(CALL_BOUND_MS)),
+            "logd_sessions: the ending session's sender had {DRAIN_MAX} lines answered and no \
+             revoke within {CALL_BOUND_MS} ms"
+        );
+        std::thread::yield_now();
+    }
+}
+
 /// Send lines on `senders`' drainer from a thread of its own and, once
-/// [`DRAIN_BEFORE_REVOKE`] are answered, end the session in sessiond's order:
-/// revoke `fresh`'s parent, then `END_SESSION`. What the thread saw.
+/// [`DRAIN_BEFORE_REVOKE`] are answered or logd has refused one `WINDOW_FULL`,
+/// end the session in sessiond's order: revoke `fresh`'s parent, then
+/// `END_SESSION`. What the thread saw.
 fn end_while_sending(fresh: &Fresh, senders: &Senders, phase: &str) -> Drained
 {
-    let answered = Arc::new(AtomicU64::new(0));
+    let state = Arc::new(DrainState {
+        answered: AtomicU64::new(0),
+        refused: AtomicU64::new(0),
+        revoked: AtomicBool::new(false),
+    });
     let cap = senders.drainer;
-    let counted = Arc::clone(&answered);
-    let sender = std::thread::spawn(move || drain_sender(cap, &counted));
+    let shared = Arc::clone(&state);
+    let sender = std::thread::spawn(move || drain_sender(cap, &shared));
+    let answered = &state.answered;
+    let refused = &state.refused;
     let start = Instant::now();
+    // A sender that ended before the revoke is reported by `check_end`, with
+    // the answer that ended it.
     while answered.load(Ordering::Acquire) < DRAIN_BEFORE_REVOKE
+        && refused.load(Ordering::Acquire) == 0
+        && !sender.is_finished()
     {
         assert!(
             start.elapsed() < Duration::from_millis(u64::from(CALL_BOUND_MS)),
@@ -704,6 +781,7 @@ fn end_while_sending(fresh: &Fresh, senders: &Senders, phase: &str) -> Drained
     }
     syscall::cap_revoke_all(fresh.parent)
         .unwrap_or_else(|e| panic!("{phase}: revoking the session's SEND parent failed ({e})"));
+    state.revoked.store(true, Ordering::Release);
     minter_call(
         senders.ender,
         &IpcMessage::new(END_SESSION),
@@ -716,15 +794,25 @@ fn end_while_sending(fresh: &Fresh, senders: &Senders, phase: &str) -> Drained
 }
 
 /// The session ends in sessiond's order while a sender sends: the revoke of
-/// the parent kills every SEND derived from it, `END_SESSION` is answered
-/// once logd has served every line queued before it, and the origin stays
-/// while its lines do.
-fn check_end(query: u64, fresh: &Fresh, senders: &Senders, session: u32, id: SessionId, phase: &str)
+/// the parent kills every SEND derived from it, so the sender's first call
+/// that logd neither answers `0` nor refuses `WINDOW_FULL` fails as a call
+/// on a dead SEND; `END_SESSION` is answered once logd has served every line
+/// queued before it, and the origin stays while its lines do. The count of
+/// the sender's lines refused `WINDOW_FULL`.
+fn check_end(
+    query: u64,
+    fresh: &Fresh,
+    senders: &Senders,
+    session: u32,
+    id: SessionId,
+    phase: &str,
+) -> u64
 {
     let drained = end_while_sending(fresh, senders, phase);
     assert!(
         drained.last.is_err(),
-        "{phase}: a line after the revoke was answered {:#x}, not refused as a dead SEND",
+        "{phase}: the ending session's sender's line was answered {:#x}, not refused as a dead \
+         SEND",
         drained.last.as_ref().map_or(0, |&label| label)
     );
     assert!(
@@ -773,6 +861,7 @@ fn check_end(query: u64, fresh: &Fresh, senders: &Senders, session: u32, id: Ses
         Some(id),
         "{phase}: the ended origin's session id"
     );
+    drained.refused
 }
 
 /// The entries of logd's history, read through `query`, that hold a line

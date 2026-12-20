@@ -61,6 +61,10 @@ const RELAY_LAUNCH: u64 = 0x1_0001;
 /// The order to end the relay.
 const RELAY_EXIT: u64 = 0x1_0002;
 
+/// The order to install the host's launch view on the child of the launcher
+/// handle it carries (`INHERIT_VIEW`).
+const RELAY_INHERIT: u64 = 0x1_0004;
+
 /// How long svctest waits for the leader to bind its socket, and for the
 /// host's ready call.
 const WAIT: Duration = Duration::from_secs(10);
@@ -247,11 +251,25 @@ impl Host
     /// the messages).
     pub(super) fn launch(&self, launcher: u64, what: &str, phase: &str) -> u64
     {
+        self.order(RELAY_LAUNCH, launcher, what, phase)
+    }
+
+    /// `INHERIT_VIEW` of the host's own launch view on the child whose
+    /// launcher handle is `launcher`: the view service's code (`what`, in
+    /// `phase`, for the messages).
+    pub(super) fn inherit(&self, launcher: u64, what: &str, phase: &str) -> u64
+    {
+        self.order(RELAY_INHERIT, launcher, what, phase)
+    }
+
+    /// The order `label` carrying a copy of `launcher`: the relay's answer.
+    fn order(&self, label: u64, launcher: u64, what: &str, phase: &str) -> u64
+    {
         let copy = syscall::cap_derive(launcher, syscall::RIGHTS_EP_SEND_GRANT)
             .unwrap_or_else(|e| panic!("{phase}: {what}: copying the handle failed ({e})"));
         let reply = call(
             self.relay,
-            &IpcMessage::builder(RELAY_LAUNCH).cap(copy).build(),
+            &IpcMessage::builder(label).cap(copy).build(),
             what,
             phase,
         );

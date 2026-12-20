@@ -13,8 +13,10 @@
 //! fixtures set's agents app, whose entry carries `runs-unsealed`, and relays
 //! through it a `CREATE_UNSEALED` of program-modes, a file no app's seal
 //! lists, walked from svctest's own namespace. procmgr records the child as
-//! an agent of the host's app; the host launches it into its job, and the
-//! agent checks its own identity and the path its `ProcessInfo` names
+//! an agent of the host's app. The view service refuses the host's launch
+//! of it (`LAUNCH_VIEW`, `NOT_ADMITTED`), since the record names the host's
+//! entry, and installs the host's own launch view on it (`INHERIT_VIEW`);
+//! the agent checks its own identity and the path its `ProcessInfo` names
 //! (services/fixtures/program-modes/README.md § app). The same create is
 //! refused from a creator the rule does not admit: svctest, which has no
 //! identity in an unmarked tree, the identity app's host, whose entry does
@@ -65,7 +67,8 @@ const AGENT_ARGS: [&str; 6] = [
 ];
 
 /// The agents of the phase: through `leader`, a host of the agents app
-/// creates an agent, which svctest reads the identity of and runs; the
+/// creates an agent, which svctest reads the identity of, has the view
+/// service refuse to launch and install the host's view on, and runs; the
 /// create is refused from svctest, from `identity_host`, from `leader`
 /// itself, and on a launcher handle, and a size past procmgr's bound is
 /// refused. `set` is the fixtures set.
@@ -102,8 +105,14 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
     let launched = host.launch(handle, "the agent", PHASE);
     assert_eq!(
         launched,
+        ipc::viewd_errors::NOT_ADMITTED,
+        "{PHASE}: the view service answered the launch of the agent {launched:#x}"
+    );
+    let inherited = host.inherit(handle, "the agent", PHASE);
+    assert_eq!(
+        inherited,
         ipc::viewd_errors::SUCCESS,
-        "{PHASE}: the view service refused the launch of the agent, code {launched:#x}"
+        "{PHASE}: the view service refused the agent's install of its creator's view, code {inherited:#x}"
     );
     run(&reply, "the agent");
     for (endpoint, what) in [

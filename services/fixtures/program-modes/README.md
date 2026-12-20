@@ -140,6 +140,7 @@ passes its creator. Each request is one of:
 |---|---|
 | `0x1_0001` (`RELAY_LAUNCH`) | Launches the launcher handle the request carries, its one cap, into its job (`LAUNCH_VIEW` granting no path), and answers the view service's code |
 | `0x1_0002` (`RELAY_EXIT`) | Answers `0` and exits 0 |
+| `0x1_0004` (`RELAY_INHERIT`) | The host alone: installs its own launch view on the child of the launcher handle the request carries, its one cap (`INHERIT_VIEW` on its `viewd.job`), and answers the view service's code; the leader, whose badge names no launch view, answers `0x1_0003` (`RELAY_FAILED`) |
 | any other | Sends it to procmgr on its own procmgr cap, with the words and caps it carries, and answers procmgr's reply, its caps included. When the request is a `CREATE_FROM_APP` that procmgr answers `SUCCESS` with one cap, it first launches the child: a launch the view service refuses destroys the child and is answered `0x1_0000` (`LAUNCH_REFUSED`), the view service's code in `data[0]` (`u64::MAX` when no launch was sent). A request it cannot send is answered `0x1_0003` (`RELAY_FAILED`) |
 
 The leader launches each child into a new job of the view service's, whose badge it takes from its

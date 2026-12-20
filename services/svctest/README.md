@@ -1327,13 +1327,16 @@ The `job-leader` profile sets `unsealed = yes`, so sessiond marks the session's 
 (`TREE_UNSEALED`). `procmgr_app_create` starts a second host from the agents app, whose entry
 carries `runs-unsealed`, and relays through it a `CREATE_UNSEALED` of the `program-modes` file,
 which no seal lists (§ Label 61 of procmgr's IPC interface; `src/phases/app_agents.rs`): procmgr
-answers the agent's identity on its launcher as the agents app's, flagged `IDENTITY_AGENT`, the host
-launches it, and the agent, running `identity ... agent`, finds that identity and the path its
-creator walked in its `ProcessInfo`. The create is refused `UNAUTHORIZED` from svctest, from the
-identity app's host, whose entry does not carry the attribute, from the leader, a job root whose
-entry carries it, and from a host of the agents app in a session of the `job-leader-sealed` profile,
-the same session with its tree left unmarked; on the agent's launcher handle by the request gate;
-and for a size of no bytes or past `READ_VERIFIED_IMAGE_MAX`, `INVALID_ARGUMENT`.
+answers the agent's identity on its launcher as the agents app's, flagged `IDENTITY_AGENT`, the view
+service refuses the host's launch of it `NOT_ADMITTED`, the host installs its own launch view on it
+through the relay's `RELAY_INHERIT` order (`INHERIT_VIEW` on its `viewd.job`), which the view
+service answers `SUCCESS`, svctest starts it, and the agent, running `identity ... agent`, finds
+that identity and the path its creator walked in its `ProcessInfo`. The create is refused
+`UNAUTHORIZED` from svctest, from the identity app's host, whose entry does not carry the
+attribute, from the leader, a job root whose entry carries it, and from a host of the agents app in
+a session of the `job-leader-sealed` profile, the same session with its tree left unmarked; on the
+agent's launcher handle by the request gate; and for a size of no bytes or past
+`READ_VERIFIED_IMAGE_MAX`, `INVALID_ARGUMENT`.
 `procmgr_interrupt` (`INTERRUPT`, `TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the
 `spin` and `job` operations of the same mode through a `job-leader` session's host, with
 `procmgr_app_create`'s launcher and job-control handles, and checks each default on a process with

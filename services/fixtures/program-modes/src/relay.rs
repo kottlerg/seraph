@@ -29,7 +29,10 @@
 //! view service refuses destroys the child and is answered
 //! [`LAUNCH_REFUSED`], with the view service's code in `data[0]`.
 //! [`RELAY_LAUNCH`] launches the launcher handle it carries and is answered
-//! the view service's code; [`RELAY_EXIT`] is answered and ends the relay,
+//! the view service's code; [`RELAY_INHERIT`], on the host alone, installs
+//! the host's own launch view on the child of the launcher handle it carries
+//! (`INHERIT_VIEW`) and is answered the view service's code;
+//! [`RELAY_EXIT`] is answered and ends the relay,
 //! which exits 0. A relay that cannot start, or whose receive fails, exits
 //! with a code of its own after a line on stderr.
 
@@ -64,8 +67,14 @@ pub const RELAY_LAUNCH: u64 = 0x1_0001;
 pub const RELAY_EXIT: u64 = 0x1_0002;
 
 /// The answer to a request the relay could not pass on: its call to procmgr
-/// failed, or an order did not carry its cap.
+/// failed, or an order did not carry its cap, or a [`RELAY_INHERIT`] came
+/// to the job leader, whose badge names no launch view.
 pub const RELAY_FAILED: u64 = 0x1_0003;
+
+/// The order to install the host's launch view on the child of the launcher
+/// handle the order carries, its one cap (`INHERIT_VIEW` on its job
+/// badge): answered the view service's code.
+pub const RELAY_INHERIT: u64 = 0x1_0004;
 
 /// Exit code: the relay could not start.
 const EXIT_SETUP: u8 = 11;
@@ -237,6 +246,7 @@ fn serve(receive: u64, badge: &mut Badge) -> Result<(), u8>
         {
             RELAY_EXIT => IpcMessage::new(procmgr_errors::SUCCESS),
             RELAY_LAUNCH => launch_order(&msg, badge),
+            RELAY_INHERIT => inherit_order(&msg, badge),
             _ => relay(&msg, badge),
         };
         // SAFETY: as above; the receive left a reply pending.
@@ -318,6 +328,44 @@ fn launch_order(msg: &IpcMessage, badge: &mut Badge) -> IpcMessage
     {
         &[launcher] => IpcMessage::new(launch(badge, launcher)),
         caps =>
+        {
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            IpcMessage::new(RELAY_FAILED)
+        }
+    }
+}
+
+/// The [`RELAY_INHERIT`] order `msg`: the view service's code, as the
+/// answer.
+fn inherit_order(msg: &IpcMessage, badge: &Badge) -> IpcMessage
+{
+    match (msg.caps(), badge)
+    {
+        (&[launcher], &Badge::Member { job }) =>
+        {
+            let Some(request) = viewd_labels::inherit_view_message(None, launcher)
+            else
+            {
+                let _ = syscall::cap_delete(launcher);
+                return IpcMessage::new(RELAY_FAILED);
+            };
+            // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+            let answer = unsafe { ipc::ipc_call(job, &request, current_ipc_buf()) };
+            // The view service deletes the handle on every path; one a failed
+            // call left here is freed.
+            let _ = syscall::cap_delete(launcher);
+            IpcMessage::new(answer.map_or(u64::MAX, |reply| {
+                for &cap in reply.caps()
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                reply.label
+            }))
+        }
+        (caps, _) =>
         {
             for &cap in caps
             {

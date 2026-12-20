@@ -46,17 +46,18 @@ the view service's copy of it ([ipc-interface.md](ipc-interface.md)).
 session paths of the entries to grant, whether to grant the launched entry's own path asks too
 (`LAUNCH_ASKS`), and the child's working directory, if any. The view service, in order:
 
-1. **Checks the child.** The launcher handle must carry the Send and Grant rights, since the
-   view service moves a cap through it to observe the child, and a handle without them is refused
-   `NOT_ADMITTED`. On the installer, procmgr confirms that the launcher handle names a
-   child its `CREATE_FROM_APP` made in the leader's tree that has not started: an `INSTALL_VIEW`
-   open that stages nothing, then its abort. Any other cap, and a child whose view an install holds
-   or committed, is refused `NOT_ADMITTED`, so every later call on the handle reaches procmgr,
-   and none waits on a server the caller chose.
+1. **Checks the child.** The launcher handle must carry the Send and Grant rights, since the view
+   service moves a cap through it to observe the child, and a handle without them is refused
+   `NOT_ADMITTED`. On the installer, procmgr confirms that the launcher handle names a child its
+   `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the leader's tree that has not started: an
+   `INSTALL_VIEW` open that stages nothing, then its abort. Any other cap, and a child whose view an
+   install holds or committed, is refused `NOT_ADMITTED`, so every later call on the handle reaches
+   procmgr, and none waits on a server the caller chose.
 2. **Reads the identity.** procmgr's `QUERY_IDENTITY` names the app and the entry the child was
    created from, by root pin, seal hash and identifier, and its interpreter for an interpreted
    entry. A set row of the session must map each, so the child is an app of the view; a child
-   procmgr recorded no identity for is refused `NOT_ADMITTED`.
+   procmgr recorded no identity for, and an agent (`IDENTITY_AGENT`, § Same-app children), are
+   refused `NOT_ADMITTED`.
 3. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under the
    recorded pin and seal hash, so its bytes are those the verified seal commits, then decoded and
    checked against the app's seal, read from its store, whose hash must be the set row's
@@ -104,15 +105,16 @@ The launcher then starts the child, which runs in its launch view alone.
 
 ## Same-app children
 
-A process starts a program of its own app's seal as a same-app child (`CREATE_APP_OWN_PROGRAM`),
-which runs under its creator's view: `INHERIT_VIEW` on the creator's `viewd.job` installs the
-badge's launch view on it. The view service checks the child as a launch does (§ The launch,
-step 1), and admits it only when procmgr's record of it (`QUERY_IDENTITY`) is flagged
-`IDENTITY_OWN_PROGRAM` and names, through a set row of the session, the view's own app; any other
-child is refused `NOT_INHERITABLE`. One predicate over that record decides it, the place an
-unsealed agent's admission joins ([#2158](https://github.com/kottlerg/seraph/issues/2158)). The
-leader's badge names the session view, and is refused `NOT_INHERITABLE` too: a leader runs a
-program of its own app as a job, which gets a launch view.
+A process starts a program of its own app's seal as a same-app child (`CREATE_APP_OWN_PROGRAM`), and
+an unsealed agent (`CREATE_UNSEALED`), each of which runs under its creator's view: `INHERIT_VIEW`
+on the creator's `viewd.job` installs the badge's launch view on it. The view service checks the
+child as a launch does (§ The launch, step 1), and admits it only when procmgr's record of it
+(`QUERY_IDENTITY`) is flagged `IDENTITY_OWN_PROGRAM` or `IDENTITY_AGENT` and names, through a set
+row of the session, the view's own app; any other child is refused `NOT_INHERITABLE`. One predicate
+over that record decides it. A launch refuses an agent `NOT_ADMITTED`: its record names its
+creator's app and entry, so a launch would grant it that entry's asks as its own. The leader's badge
+names the session view, and is refused `NOT_INHERITABLE` too: a leader runs a program of its own app
+as a job, which gets a launch view.
 
 Nothing is composed: no manifest is read, and the child holds what the view holds, and of the named
 capabilities only a copy of each floor entry the session's view holds (`process_abi::FLOOR_NAMES`)

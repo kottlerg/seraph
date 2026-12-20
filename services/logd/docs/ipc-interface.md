@@ -445,8 +445,9 @@ past the bound drops entries until the new one fits, each chosen from one order 
 An owner that fills the history so drops its own entries, those of its busiest session first,
 and never another owner's while it holds more, unless a `hold` sink still owes every entry it
 holds; the system's entries are dropped so only while the system holds more than its reserve, and
-more past it than any session's owner holds, so a session logging without pause cannot push the
-system's diagnostics out. A slot keeps at most its last
+more past it than any session's owner holds, or while a `hold` sink still owes every entry of the
+owners ranked before it, so a session logging without pause cannot push the system's diagnostics out
+while the `hold` sinks keep pace. A slot keeps at most its last
 `PER_SLOT_HISTORY_MIN` (32) entries, scaled by the byte bound's ratio to the floor, a further entry
 dropping its own oldest entry no `hold` sink shows and has not written, else its oldest, so one
 sender logging without pause does not push a quieter or a dead sender's last lines out alone, and a

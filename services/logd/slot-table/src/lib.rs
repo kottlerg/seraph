@@ -134,8 +134,9 @@ impl Bounds
 /// most bytes, the system's counted less this reserve
 /// ([`History`]), so a session that fills the history drops its own entries
 /// and leaves the system's, while the system holds less than its reserve
-/// more than any session holds. A retention tuning value that bounds no
-/// capacity.
+/// more than any session holds, unless a `hold` sink still owes every entry
+/// of the owners ranked before it ([`History::victim`]). A retention tuning
+/// value that bounds no capacity.
 pub const SYSTEM_RESERVED_DIVISOR: usize = 4;
 
 impl Default for Bounds

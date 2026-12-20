@@ -957,10 +957,12 @@ pub struct ProcessInfo
     pub restore_sp: u64,
 
     /// `CSpace` slot of a SEND on the namespace endpoint of the directory of
-    /// the app whose entry made the process, its bundle: what the view
+    /// the app whose entry made the process, its bundle, or of its creator's
+    /// app in an agent (`procmgr_labels::CREATE_UNSEALED`): what the view
     /// installer staged with `procmgr_labels::VIEW_BUNDLE`. Delivered as
     /// [`Self::system_root_cap`] is, with the same rights. Zero when the view
-    /// carries none, and in a process no app's entry made.
+    /// carries none, and in a process no app's entry made that is not an
+    /// agent.
     pub bundle_cap: u64,
 
     /// The number of entries of [`Self::granted`] in use, at most
@@ -971,7 +973,7 @@ pub struct ProcessInfo
     /// (`procmgr_labels::INSTALL_GRANTS`), in the order it staged them, each
     /// name distinct: the process's granted table, which it reads by name
     /// ([`Self::granted_cap`]) and which its parent never held. Empty in a
-    /// process no app's entry made.
+    /// process no app's entry made that is not an agent.
     pub granted: [GrantedCap; GRANTED_MAX],
 
     /// The length of [`Self::exec_identifier`]'s name in bytes, at most

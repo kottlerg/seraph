@@ -966,8 +966,8 @@ pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
 /// identity is the process badge of the root it was minted over. procmgr's
 /// request gate checks every request on a badge of this kind against
 /// [`HANDLE_TABLE`]: it is served [`INSTALL_VIEW`] for every process
-/// [`CREATE_FROM_APP`] made whose parent chain reaches the root, the root
-/// included, and no other label. Specified in
+/// [`CREATE_FROM_APP`] or [`CREATE_UNSEALED`] made whose parent chain
+/// reaches the root, the root included, and no other label. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 49:
 /// `MINT_VIEW_INSTALLER`.
 pub const VIEW_INSTALLER: Kind = Kind::new::<5>();
@@ -3020,8 +3020,8 @@ impl ExitAsRequest
 /// `MINT_VIEW_INSTALLER`.
 pub const MINT_VIEW_INSTALLER: u64 = 49;
 
-/// Install the view of a child that [`CREATE_FROM_APP`] made and that has not
-/// started, in rounds: sent on a view installer ([`VIEW_INSTALLER`]), cap[0]
+/// Install the view of a child that [`CREATE_FROM_APP`] or
+/// [`CREATE_UNSEALED`] made and that has not started, in rounds: sent on a view installer ([`VIEW_INSTALLER`]), cap[0]
 /// a handle naming the child (a process, launcher or job-control handle,
 /// whatever its rights), `data[0]` the round ([`InstallRound`]):
 /// [`INSTALL_OPEN`] with the root, cwd and bundle caps `data[1]` flags,

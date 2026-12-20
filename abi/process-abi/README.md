@@ -112,21 +112,20 @@ handle):
   restored from a checkpoint, the address of the resume record the process saved at its quiesce
   point, from which the runtime resumes it once it has rebound every handle
   ([docs/checkpoint-restore.md](../../docs/checkpoint-restore.md) § Restore entry and handle
-  rebinding).
-- **Installed view** (v28) — `bundle_cap`, `granted_count`, `granted`: in a process an app's entry
-  made, the app's bundle directory and the granted table, up to `GRANTED_MAX` (16) named
-  capabilities (`GrantedCap`: a cap and a name of up to `GRANTED_NAME_MAX` (64) bytes), which the
-  view installer committed and procmgr copies at the start; `ProcessInfo::granted_cap` finds an
-  entry by its whole name. The view's root and working directory arrive in the **Namespace**
-  fields. Zero and empty in any other process
-  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 50). A
-  session's leader and every process its view service installs hold the floor's named
-  capabilities (`FLOOR_NAMES`: `timed`'s endpoint, the wall clock) whatever its entry asks, in
-  this table
+  rebinding). - **Installed view** (v28) — `bundle_cap`, `granted_count`, `granted`: in a process an
+  app's entry made, and in an agent (`CREATE_UNSEALED`), which runs under its creator's view
+  (viewd's `INHERIT_VIEW`), the app's bundle directory and the granted table, up to `GRANTED_MAX`
+  (16) named capabilities (`GrantedCap`: a cap and a name of up to `GRANTED_NAME_MAX` (64) bytes),
+  which the view installer committed and procmgr copies at the start; `ProcessInfo::granted_cap`
+  finds an entry by its whole name. The view's root and working directory arrive in the
+  **Namespace** fields. Zero and empty in any other process ([procmgr's IPC
+  interface](../../services/procmgr/docs/ipc-interface.md) § Label 50). A session's leader and every
+  process its view service installs hold the floor's named capabilities (`FLOOR_NAMES`: `timed`'s
+  endpoint, the wall clock) whatever its entry asks, in this table
   ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities). A
   child a session process spawns from a file (`CREATE_FROM_FILE`) is given none in this table and
   holds no service registry, so it finds `timed` only in a named round its spawner serves; no
-  session process is created from a file in any image.
+  session process is created with `CREATE_FROM_FILE` in any image.
 - **Executable name** (v29) — `exec_identifier_len`, `exec_path_len`, `exec_identifier`,
   `exec_path`: in a process an app's entry made, the executable procmgr loaded, named by the
   identifier of the app whose seal lists it (the interpreter's for an interpreted entry, the

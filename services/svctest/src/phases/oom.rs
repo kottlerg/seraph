@@ -94,12 +94,13 @@ const HELD_LINE: &[u8] = b"held: memory critical";
 const RESUMED_LINE: &[u8] = b"fault resumed: ";
 
 /// The pages of the demand region the `oom-touch` child writes, one after
-/// another: twice the largest program the phase starts ([`HOLD_PAGES`]). A stop
-/// frees its candidate's pages above the growth floor, where a process outside
-/// the reserve is granted them until memhog's next top-up (`mem_fill::TICK_MS`)
-/// takes them back, and the level stays `CRITICAL` meanwhile. The writes spend
-/// what the stop before them left there, so a later write is the one memmgr
-/// declines and crashd holds, wherever the first lands against the tick.
+/// another. A stop frees its candidate's pages above the growth floor, where a
+/// process outside the reserve is granted them until memhog's next top-up
+/// (`mem_fill::TICK_MS`) takes them back, and a session's stop frees more than
+/// these. The child's go therefore waits for that top-up ([`await_full`]), and
+/// the writes spend only what another process frees between it and the next
+/// one, far fewer pages than these, so a later write is the one memmgr declines
+/// and crashd holds.
 const TOUCH_PAGES: u64 = 2 * HOLD_PAGES;
 
 pub fn phases() -> &'static [Phase]
@@ -197,13 +198,14 @@ fn env_value<'a>(recipe: &'a str, key: &str) -> Option<&'a str>
 /// oomd tries after every session and fails to stop, and a child
 /// (`/system/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`]) writes the pages
 /// of a demand region in turn while the pool is full, once sessiond lists no
-/// candidate. No stop frees memory while the gate is set, so a write is
+/// candidate and memhog has taken back what oomd's stops freed ([`await_full`]).
+/// No stop frees memory while the gate is set, so a write is
 /// declined and crashd holds it; once crashd logs that, the phase withdraws
 /// the gate, oomd's next act stops memhog, and crashd resumes the write, so
 /// crashd logs one more held and one more resumed fault and the child exits
 /// 0. crashd's stall must outlast the time from the gate's withdrawal to
-/// memhog's stop, one cooldown. Without `stopsrc` staged the phase logs its
-/// skip of the held write.
+/// memhog's stop, at most the longer of oomd's grace and its cooldown.
+/// Without `stopsrc` staged the phase logs its skip of the held write.
 ///
 /// With `OOMD_STOP=no` (the no-stop case): the level stays `CRITICAL` past
 /// oomd's grace and cooldown with the same instance of the fixture running and
@@ -262,9 +264,12 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
         fixtures::skip(phase, Fixture::Stopsrc);
     }
     let mut toucher = stall_ms.zip(job.as_ref()).map(|(stall_ms, job)| {
-        // The gate is withdrawn once the write is held, so oomd stops memhog
-        // at most one cooldown later.
-        let span_ms = config.cooldown_ms;
+        // The gate is withdrawn once the write is held, after the level last
+        // rose to `CRITICAL` and after oomd's last act, so oomd stops memhog
+        // at most the longer of its grace and its cooldown later
+        // (services/oomd/docs/operation.md § Ladder): the grace when the level
+        // fell below `CRITICAL` after the last stop, as `await_full` allows.
+        let span_ms = config.grace_ms.max(config.cooldown_ms);
         assert!(
             stall_ms > span_ms,
             "{phase}: crashd's {stall_ms} ms stall does not outlast the {span_ms} ms oomd takes \
@@ -277,13 +282,13 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
     let pages = hog_call(fixture, phase);
     // The write waits for oomd to have stopped every program, so that a stop
     // of one frees no memory while it is held. With the gate set, oomd's acts
-    // after that stop nothing, memhog's top-up takes back the last stop's
-    // pages, and one of the toucher's writes is declined and held, however
-    // late it comes; only then is the gate withdrawn, which leaves memhog's
-    // stop to free memory.
+    // after that stop nothing; once memhog's top-up has taken back the last
+    // stop's pages, one of the toucher's writes is declined and held; only then
+    // is the gate withdrawn, which leaves memhog's stop to free memory.
     session.await_no_candidate(phase);
     if let Some((toucher, job)) = toucher.as_mut().zip(job.as_ref())
     {
+        await_full(phase);
         toucher
             .stdin
             .write_all(b"go\n")
@@ -547,6 +552,31 @@ fn hog_call(fixture: u64, phase: &str) -> u64
         reply.label
     );
     reply.word(0)
+}
+
+/// Wait, up to [`NORMAL_WAIT`], for memhog to have taken back what oomd's stops
+/// freed: memmgr can promise a process outside the reserve nothing more
+/// (`mem_fill::available`, what memhog's top-up takes) and the level reads
+/// `CRITICAL`. A write made before that top-up, after a stop, is granted the
+/// stop's pages, so the stop case's toucher waits for it. Allocates nothing
+/// until it fails.
+fn await_full(phase: &str)
+{
+    let start = Instant::now();
+    loop
+    {
+        let left = mem_fill::available();
+        if left == Some(0) && std::os::seraph::memory_pressure() == Some(MemoryPressure::Critical)
+        {
+            return;
+        }
+        assert!(
+            start.elapsed() < NORMAL_WAIT,
+            "{phase}: memmgr can still promise {left:?} pages, or the level is not CRITICAL, \
+             {NORMAL_WAIT:?} after sessiond listed no candidate"
+        );
+        std::thread::sleep(LEVEL_POLL);
+    }
 }
 
 /// Wait up to [`NORMAL_WAIT`] for the level to read `level`, and return how
@@ -927,20 +957,22 @@ impl Toucher
     }
 
     /// Wait, up to [`NORMAL_WAIT`], for crashd's line that it holds a write
-    /// of the child's, read from logd's history through `query`. Allocates
-    /// nothing until it fails.
-    fn await_held(&self, query: u64, phase: &str)
+    /// of the child's, read from logd's history through `query`; fail at
+    /// once when the child exits with no such line, its writes all served.
+    /// Allocates nothing until it fails.
+    fn await_held(&mut self, query: u64, phase: &str)
     {
         let start = Instant::now();
-        loop
+        while !self.held(query)
         {
-            let mut held = false;
-            super::procmgr::logd_history_each(query, None, |entry| {
-                held = contains(entry.bytes, &self.fault) && contains(entry.bytes, HELD_LINE);
-                !held
-            });
-            if held
+            if let Ok(Some(status)) = self.child.try_wait()
             {
+                // crashd's line can reach the history after a death it caused.
+                assert!(
+                    self.held(query),
+                    "{phase}: oom-touch {status} before crashd held any of its {TOUCH_PAGES} \
+                     writes: each found a free page"
+                );
                 return;
             }
             assert!(
@@ -950,6 +982,18 @@ impl Toucher
             );
             std::thread::sleep(LEVEL_POLL);
         }
+    }
+
+    /// Whether logd's history, read through `query`, holds crashd's line that
+    /// it holds a write of the child's. Allocates nothing.
+    fn held(&self, query: u64) -> bool
+    {
+        let mut held = false;
+        super::procmgr::logd_history_each(query, None, |entry| {
+            held = contains(entry.bytes, &self.fault) && contains(entry.bytes, HELD_LINE);
+            !held
+        });
+        held
     }
 
     /// Read the child's line and wait for its exit, once the level has

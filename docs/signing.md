@@ -117,7 +117,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| An agent's executable path, and the runner entry a leader's request launches (§ Code with no signer, § Principles) | #2158 |
 | The local signer and its `MACHINE_LOCAL` root (§ Configuration) | #1416 (v0.5.0) |
 | Owner scope: owners' trust directories and sets (§ Scopes) | #2172 (v0.5.0) |
 | The project root and release signing (§ Roots) | #1073 (v0.9.0) |
@@ -1300,7 +1299,8 @@ and the label from procmgr's `QUERY_ROOT` for the root the view service resolved
 which answers from the same trust material
 ([apps/shell/README.md](../apps/shell/README.md)).
 Design intent, not yet implemented: the other places that show the reply's fields, the `log` viewer
-(#2159), the attention screen (#2166, v0.3.0) and an agent's "agent of" (#2158).
+(#2159) and the attention screen (#2166, v0.3.0), each of which shows an agent, whose reply carries
+`IDENTITY_AGENT`, as "agent of" its creator's identity.
 
 A profile's `trust` rule names the scopes its launches accept: `trust = system machine owner`, all
 three by default in an interactive profile, system and machine in a server profile. The rule names
@@ -1320,10 +1320,8 @@ names the owner scope gives nothing beyond the other two.
 ## Code with no signer
 
 Code no key signed (a build script, a program a person just compiled) runs only as an agent of the
-app that starts it; procmgr's create, sessiond's tree flag and an agent's view are built, and the
-path its runtime reads as its executable and the runner entry are design intent (#2158), marked
-below.
-[application-model.md](application-model.md) § Unsealed agents states what an agent holds.
+app that starts it. [application-model.md](application-model.md) § Unsealed agents states what an
+agent holds.
 
 - **The right.** `CREATE_UNSEALED` is a request on the creator's own procmgr capability, never on
   a process handle, so no process creates an agent in another's name. procmgr admits it only from a
@@ -1336,14 +1334,18 @@ below.
 - **The record.** procmgr records the agent as an agent of its creator's identity, with no identity,
   container or grant of its own (`IDENTITY_AGENT`). It runs under its creator's view
   (`INHERIT_VIEW`), which the view service admits for an agent of a process of the view's own app
-  and refuses a launch (`LAUNCH_VIEW`) of, so it holds what that view holds and nothing more. By
-  design intent (#2158), its identity is shown as "agent of" its creator's (§ Showing scope). Its
-  `ProcessInfo` names the path it was created from, which its runtime reads as its own executable by
-  design intent (#2158).
-- **No leader creates one.** procmgr refuses the create from a job root, a session's leader. By
-  design intent (#2158), a leader's request to run an unsealed file launches the image's runner
-  entry as a job, and the runner creates the agent, which holds the runner's grants and not the
-  leader's.
+  and refuses a launch (`LAUNCH_VIEW`) of, so it holds what that view holds and nothing more.
+  procmgr's identity reply flags it, so a place that shows its identity shows it as "agent of" its
+  creator's (§ Showing scope). Its `ProcessInfo` names the path it was created from, which std
+  answers as its own executable (`current_exe`).
+- **No leader creates one.** procmgr refuses the create from a job root, a session's leader. A
+  leader's spawn of a file on a job badge launches the image's runner, the hidden entry `run` of
+  `seraph.run`, as that job, and the runner creates the agent, which holds the runner's grants and
+  not the leader's ([apps/run/README.md](../apps/run/README.md)).
+- **Who carries the attribute.** In the image set, the shell's entry and the runner's carry
+  `runs-unsealed`: each runs a file a person names, as an interpreter runs a script. No profile the
+  image ships sets `unsealed = yes`, so in every shipped session procmgr refuses them the create;
+  the test profile alone sets it, for usertest's agent cases.
 
 An agent therefore holds no more than an interpreter app running a script would: its authority is
 its creator's, given to code its creator chose to run.

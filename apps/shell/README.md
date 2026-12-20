@@ -71,10 +71,10 @@ shell/
   file it runs as a leader runs as an agent of the runner `seraph.run`, under the runner's. Every
   shipped profile leaves the tree sealed, so there a file is refused.
 - **Launching**: what the shell holds decides how it starts a command:
-  - As a session's leader it holds its view service's `viewd.resolver`, and starts each command
-    in a job of its own (`JOB_BADGE`): a command under `/commands` or `/apps`, and a file, which
-    std launches as the runner (runtime/ruststd/README.md § Spawning). The job's ceiling is the root, the
-    leader's whole view, and whose `/scratch` is charged to a sub-node of the shell's memory node.
+  - As a session's leader it holds its view service's `viewd.resolver`, and starts each command in a
+    job of its own (`JOB_BADGE`): a command under `/commands` or `/apps`, and a file, which std
+    launches as the runner (runtime/ruststd/README.md § Spawning). The job's ceiling is the root,
+    the leader's whole view, and its `/scratch` is charged to a sub-node of the shell's memory node.
     The shell keeps one job no launch has used for the next command, since a job the view service
     installed no view for never ends. A job whose badge launches nothing more (the view service
     refused it, `JOB_LAUNCHED` or `STALE_JOB`, or revoked it when the job ended) is dropped, and the

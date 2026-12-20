@@ -720,7 +720,8 @@ made:
 | `/apps/<own id>/<p>`, or its alias `/self/bundle/<p>` | `CREATE_FROM_APP` with `CREATE_APP_OWN_PROGRAM`, from a copy of the spawner's bundle | The spawner's own, by `INHERIT_VIEW` on its job badge |
 | `/apps/<identifier>/<exec>` of another app | `CREATE_FROM_APP` of the entry whose executable `<exec>` is, which the job badge resolves within its view (`RESOLVE_APP` by executable path) | A launch into the job, `LAUNCH_VIEW` naming no path and granting the entry's own path asks (`LAUNCH_ASKS`) from what the spawner's view holds |
 | `/commands/<name>` | `CREATE_FROM_APP` of the entry `RESOLVE_COMMAND` names on the job badge | As for another app's entry |
-| Any other path | `CREATE_FROM_FILE` of the file walked from the spawner's root (§ Namespace capabilities) | The spawner's namespace (`CONFIGURE_NAMESPACE`) |
+| Any other path, from a spawner with a recorded identity (an app's process, or an agent) | `CREATE_UNSEALED` of the file walked from the spawner's root, naming the path walked: the child is the spawner's agent | The spawner's own, by `INHERIT_VIEW` on its `viewd.job` |
+| Any other path, from any other spawner | `CREATE_FROM_FILE` of the file walked from the spawner's root (§ Namespace capabilities) | The spawner's namespace (`CONFIGURE_NAMESPACE`) |
 
 The job badge is the `viewd.job` capability of the process's granted table (§ Bootstrap caps), which
 the view service gives each process it installs a view for
@@ -730,9 +731,16 @@ ceiling, so it starts a job itself (`JOB_BADGE` on its `viewd.resolver`, launch.
 badges) and names the job's badge, which stays the caller's, to the spawn. On a named badge a
 program of the spawner's own app is launched as that app's entry (`argv_env::app::on_job_badge`),
 since a leader runs its own app as a job and its badge installs no same-app child, and a path
-outside the apps and `/commands` is refused `InvalidInput`, since a job launches no file. A spawner
-that holds no `viewd.job` and names no badge (a leader, a service) is refused `Unsupported` for an
-`/apps` or a `/commands` path, and nothing is created. The leader's badge launches its job's first
+outside the apps and `/commands` launches the runner, the hidden entry `run` of `seraph.run`
+(`argv_env::app::RUNNER_PATH`), since a leader creates no agent: the runner's argv is its own path,
+the file's path as the `Command` names it, and the `Command`'s arguments, and the runner walks the
+file and creates it as its own agent ([apps/run/README.md](../../apps/run/README.md)), so std does
+not walk it. A spawner that holds no `viewd.job` and names no badge (a leader, a service) is refused
+`Unsupported` for an `/apps` or a `/commands` path, and so is one with a recorded identity (a
+leader) for a file, and nothing is created. procmgr admits `CREATE_UNSEALED` only from an entry
+whose seal carries `runs-unsealed`, in a tree its profile flags, or from an agent of one, and never
+from a session's leader ([docs/signing.md](../../docs/signing.md) § Code with no signer); its
+refusal fails the spawn `PermissionDenied`. The leader's badge launches its job's first
 process once; a launch the view service refuses or refers leaves the job unlaunched, so the next
 spawn on the same badge may launch it. A bare name with no `/` is looked up in each absolute
 directory of `PATH`, the `Command`'s when it sets one, otherwise the process's, in order, passing
@@ -792,7 +800,9 @@ An app's process reads its own app's files at `/apps/<own id>`, the one name of 
 session, and at the alias `/self/bundle`, where the view service places procmgr's `bundle` slot.
 `std::env::current_exe` is `/apps/<identifier>/<path>`, the app and seal path procmgr records in
 `ProcessInfo` for the executable it loaded (`exec_name`), the interpreter's for an interpreted
-entry; it is `Unsupported` in a process no app's entry made.
+entry; for an agent, the path it was created from (`agent_exec`); and it is `Unsupported` in a
+process neither an app's entry nor `CREATE_UNSEALED` made. An agent has no bundle of its own: its
+`/self` names are its creator's, from the view it shares.
 
 ---
 

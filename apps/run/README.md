@@ -79,3 +79,10 @@ prints `[run-tester] PASS` and exits `0` when the agent exits `0`, and otherwise
 The shell's tester ([apps/shell/README.md](../shell/README.md)) and usertest's spawn cases
 ([apps/usertest/README.md](../usertest/README.md) § Spawns) copy the same executable from usertest's
 app for the agents they check.
+
+---
+
+## Summarized By
+
+[Application Model](../../docs/application-model.md),
+[Signing and Chain of Trust](../../docs/signing.md)

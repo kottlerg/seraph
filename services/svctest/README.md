@@ -703,7 +703,9 @@ evicted by the leader's death once the session ends. `CRASH_REPORTER` on svctest
 SEND must be refused by procmgr's request gate, and for a badge no process carries
 `INVALID_BADGE`. The
 `crash_origin` phase ([`crash_origin.rs`](src/phases/crash_origin.rs)), with crashd's test recipe
-staged, opens an operator session through `caps[15]` and requires: a fault of its job
+staged, requires a line it sends on its log `SEND` past a call deadline
+(`std::os::seraph::log::emit_line_on`, crashd's call) to be reported not taken and absent from the
+history, then opens an operator session through `caps[15]` and requires: a fault of its job
 (`crashme vm`) to leave one new slot flagged and named `crash-report`, keyed by the crash-report
 badge over the job's identity, under the session's origin (operator profile, class `interactive`),
 whose history read through `caps[6]` holds the block from `CRASH-BEGIN` to `CRASH-END`, and one new

@@ -1203,7 +1203,9 @@ recipe: once the filler gives the memory back within the stall, and the write co
 hold; once the filler keeps it until the fixture has died, and the fixture dies of the fault at
 least the stall after its write, with no core written.
 
-The `crash_origin` phase checks blocks and cores by their process's origin: a fault of a job of an
+The `crash_origin` phase checks blocks and cores by their process's origin: a line on a log `SEND`
+past the call deadline is not sent (`std::os::seraph::log::emit_line_on`, the call crashd writes a
+block's lines with); a fault of a job of an
 operator session leaves its block in one new slot logd flags as a crash report's, under the
 session's origin, read whole from the history from `CRASH-BEGIN` to `CRASH-END`, and a core whose
 name carries the session's owner; a complete block a job writes on its own log cap (`crashme

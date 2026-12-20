@@ -562,7 +562,7 @@ fn handle_fault(
             // crashd's window with less of the deadline left than the wait for
             // room, so the deadline may not have passed yet. That line and the
             // rest follow the decline.
-            let _ = lines.send_until_refused(|line| report_line(reporter, line, ipc_buf));
+            let _ = lines.send_until_refused(|line| report_line(reporter, line));
             // The owner a core is filed under, asked after the block so the
             // block has the deadline first; a report that ran out writes no core.
             let owner = if matches!(policy, Policy::Off)
@@ -620,12 +620,15 @@ fn handle_fault(
     }
 
     // The lines the log did not take within the bound, from the first on,
-    // on the crash report's SEND and, for a line it does not take, on
-    // crashd's own; a reader counts once a line whose failed call had landed.
+    // on the crash report's SEND and, from the first it does not take, on
+    // crashd's own, so no line on the SEND follows one that is not there; a
+    // reader counts once a line whose failed call had landed.
+    let mut on = reporter;
     for line in lines.owed()
     {
-        if !reporter.is_some_and(|cap| report_line(Some(cap), line, ipc_buf))
+        if !on.is_some_and(|cap| report_line(Some(cap), line))
         {
+            on = None;
             std::os::seraph::log!(notice: "{line}");
         }
     }
@@ -668,17 +671,13 @@ pub(crate) fn report_owner(reporter: Option<u64>, ipc_buf: *mut u64) -> Owner
 
 /// One line of a crash block, at `notice`, on the crash report's `SEND`
 /// `reporter`, or crashd's own log cap without one; whether the log took it
-/// (`log::emit_line_on`).
-fn report_line(reporter: Option<u64>, line: &str, ipc_buf: *mut u64) -> bool
+/// within the calling thread's call deadline
+/// (`std::os::seraph::log::emit_line_on`).
+fn report_line(reporter: Option<u64>, line: &str) -> bool
 {
     match reporter
     {
-        Some(cap) =>
-        {
-            // SAFETY: ipc_buf is the calling thread's registered IPC buffer
-            // page, which emit_line_on's contract requires.
-            unsafe { log::emit_line_on(cap, ipc_buf, stream_labels::LEVEL_NOTICE, line) }
-        }
+        Some(cap) => std::os::seraph::log::emit_line_on(cap, stream_labels::LEVEL_NOTICE, line),
         None => std::os::seraph::log::emit_line(stream_labels::LEVEL_NOTICE, line),
     }
 }

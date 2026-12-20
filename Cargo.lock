@@ -150,7 +150,6 @@ dependencies = [
  "crashd-core-file",
  "crashd-oom-hold",
  "ipc",
- "log",
  "recv-pool",
  "syscall",
  "syscall-abi",

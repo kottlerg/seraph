@@ -1302,7 +1302,8 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
 `std::os::seraph::log::hold()` returns a `LogHold`. While it is alive, every log message the
 calling thread sends on the process's log cap is queued on that thread, in order: `log!` and
 `log!` with fields. `emit_line` is sent at once, past the hold and the log sender, since its caller
-is told whether logd took the line. When the hold is dropped, the queue is sent. A server takes the
+is told whether logd took the line, and so is `emit_line_on`, the same call on a log `SEND` the
+caller names. When the hold is dropped, the queue is sent. A server takes the
 hold with its lock and drops it after the lock, so the lines it logs under the lock, from its own
 code or from a library it calls, are sent once the lock is free. fatfs's driver lock is taken this
 way ([services/fs/fat/README.md](../../services/fs/fat/README.md)).

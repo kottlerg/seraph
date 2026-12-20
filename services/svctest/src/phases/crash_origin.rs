@@ -8,7 +8,11 @@
 //!
 //! - `crash_origin`, run with the crash service's svctest recipe staged
 //!   (rootfs/system/config/svcmgr/tests/crashd.svc), which names crashme for
-//!   cores and sets `CORE_DIR_BYTES`:
+//!   cores and sets `CORE_DIR_BYTES`. Step 0: a line svctest sends on a
+//!   named log `SEND` past its call deadline
+//!   (`std::os::seraph::log::emit_line_on`, crashd's call for a block's
+//!   lines) is reported not taken and is not in the history; the same call
+//!   with no deadline is taken. Then:
 //!   1. A job of an operator session faults (`crashme vm`). Its block lands
 //!      in one new slot logd flags `crash_report` and names `crash-report`,
 //!      keyed by the crash-report badge over the job's identity, under the
@@ -39,7 +43,7 @@ use ipc::procmgr_labels::{
     self, INTERRUPT_DEFAULT_APPLIED, InterruptDefault, InterruptRequest, JOB_CONTROL_HANDLE,
     JOB_CONTROL_RIGHTS, OBSERVE_CAUSE_INTERRUPTED, OBSERVE_EVENT_END, ObserverEvent,
 };
-use ipc::{IpcMessage, procmgr_errors};
+use ipc::{IpcMessage, procmgr_errors, stream_labels};
 use objsig::app::Set;
 use svctest_fixtures::apps::{CRASHME_APP, CRASHME_ENTRY};
 
@@ -99,6 +103,7 @@ fn crash_origin_phase(caps: &Caps)
     let budget = super::oom::crashd_env("CORE_DIR_BYTES", PHASE)
         .and_then(|bytes| bytes.parse::<u64>().ok())
         .unwrap_or_else(|| panic!("{PHASE}: the staged crashd recipe sets no CORE_DIR_BYTES"));
+    deadline_bound(query);
     let mut session = Session::open(super::sessiond::operator(caps, PHASE), PHASE);
     session.expect(PROMPT, PHASE);
     let owner = session_fault(&mut session, query);
@@ -111,6 +116,41 @@ fn crash_origin_phase(caps: &Caps)
     std::os::seraph::log!(
         "{PHASE}: blocks in their sessions' flagged slots, cores under their owners, \
          evicted by owner, none for an interrupt"
+    );
+}
+
+/// Step 0: a line on a named log `SEND` under a call deadline already
+/// passed is neither sent nor reported taken
+/// (`std::os::seraph::log::emit_line_on`, the call crashd writes a block on
+/// a crash report's `SEND` with), while the same call with no deadline is
+/// taken: std's call deadline bounds it.
+fn deadline_bound(query: u64)
+{
+    let cap = std::os::seraph::startup_info().log_send_cap;
+    assert_ne!(cap, 0, "{PHASE}: step 0: svctest holds no log cap");
+    let late = format!("{PHASE}: a line past its call deadline");
+    let taken = std::os::seraph::with_call_deadline(Instant::now(), || {
+        std::os::seraph::log::emit_line_on(cap, stream_labels::LEVEL_NOTICE, &late)
+    });
+    assert!(
+        !taken,
+        "{PHASE}: step 0: a line past its call deadline was reported taken"
+    );
+    let free = format!("{PHASE}: a line within no call deadline");
+    assert!(
+        std::os::seraph::log::emit_line_on(cap, stream_labels::LEVEL_NOTICE, &free),
+        "{PHASE}: step 0: a line within no call deadline was not taken"
+    );
+    let held: Vec<String> = logd_history_with(query, None, |entry| {
+        String::from_utf8_lossy(entry.bytes).into_owned()
+    });
+    assert!(
+        held.iter().any(|line| line.starts_with(&free)),
+        "{PHASE}: step 0: the history holds no line sent within no deadline"
+    );
+    assert!(
+        !held.iter().any(|line| line.starts_with(&late)),
+        "{PHASE}: step 0: the history holds the line sent past its deadline"
     );
 }
 

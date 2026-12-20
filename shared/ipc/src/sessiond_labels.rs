@@ -34,9 +34,10 @@
 //! session by its bootstrap identity and its one right naming the profile's
 //! `uses` entry by its index; one thread of sessiond's alone receives on it.
 //! Each gate refuses every request its table has no row for, the other
-//! endpoints' labels among them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
-//! the reply codes below answer the refusals the handlers make on a request's
-//! content. The interface labels avoid the stop labels' values.
+//! endpoints' labels among them, with [`crate::gate::REQUEST_REFUSED`], and
+//! deletes its capabilities; the reply codes below answer the refusals the
+//! handlers make on a request's content. The interface labels avoid the stop
+//! labels' values.
 //!
 //! An interface is of one kind, which the rights of the badge it registered
 //! on name ([`interface_id`]): image policy binds profiles to that kind's id,

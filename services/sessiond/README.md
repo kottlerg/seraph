@@ -519,8 +519,8 @@ target (`xtask/fuzz/targets`) and the Kani harnesses of `record.rs`'s `proofs`
 tests decode every profile and image policy the repository ships as sessiond does. svctest's
 `sessiond_profiles` phase reads from sessiond's log that it refused the services layer's three
 profiles validation refuses and started `required` at boot before `dependent`, which requires it,
-that it found the owner registry the image holds (the build's, of one record and one damaged record,
-in an image with the test statement, and none in any other), and that it found the owner of
+that it found the owner registry the image holds (the build's, of two records and one damaged
+record, in an image with the test statement, and none in any other), and that it found the owner of
 `operator`, which svctest derives itself. svctest's `sessiond_operator` phase drives sessiond as an
 interface, through its `sessiond.operator` seed, and as a stop-authority holder: the opens image
 policy refuses, a boot server's session stopped, restarted after its backoff and, its one restart

@@ -1345,7 +1345,9 @@ agent holds.
 - **Who carries the attribute.** In the image set, the shell's entry and the runner's carry
   `runs-unsealed`: each runs a file a person names, as an interpreter runs a script. No profile the
   image ships sets `unsealed = yes`, so in every shipped session procmgr refuses them the create;
-  the test profile alone sets it, for usertest's agent cases.
+  test profiles alone set it: usertest's, for its agent cases, and svctest's `job-leader`, for the
+  agent cases of its `procmgr_app_create` phase (`services/svctest/src/phases/app_agents.rs`);
+  `job-leader-sealed` mirrors that profile with the flag left off.
 
 An agent therefore holds no more than an interpreter app running a script would: its authority is
 its creator's, given to code its creator chose to run.

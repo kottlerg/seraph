@@ -875,6 +875,16 @@ deleted only once the thread has left it: the thread names the slot it serves, a
 clears the slot's receive side first, defers the delete of the one the thread is at to its next
 call.
 
+The revoke withdraws the session's SENDs, not the calls made on them before it. The kernel takes a
+caller off an endpoint's send queue only when the endpoint's last receive side goes
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), and logd keeps the receive side
+until `END_SESSION`. So a stream message queued before the revoke keeps its place in the
+endpoint's order and is served before `END_SESSION` as any other: answered `0`, `NAME_UNKNOWN`
+or `NAME_REFUSED`, or refused `WINDOW_FULL` with nothing consumed (§ Hold window), and its sender
+receives the answer. A call on a revoked SEND fails at once in the kernel and never reaches logd,
+so a line refused `WINDOW_FULL` and sent again after the revoke is not delivered, as no line sent
+after the revoke is. logd so takes no line sent on a SEND after its revoke.
+
 ## Session readers
 
 A session's processes read the log through its endpoint, not through `logd.query`: the minter

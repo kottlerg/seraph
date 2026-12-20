@@ -671,10 +671,12 @@ opens a session through `logd.sessions.test` and requires logd to show the lines
 service of the session under its origin, `QUERY_ORIGIN` to read its class, owner and profile, ended
 once the session ends, and the endpoint's table to refuse its labels outside their badge's kind. It
 then ends a session in sessiond's order while a thread sends lines on the SEND of one of the
-session's processes: once logd has answered four, it revokes every SEND derived from the session's
-parent SEND, then sends `END_SESSION`. The sending thread's last call must fail within the unserved
-bound, every line logd answered must be in the history of the process's badge, and a SEND derived
-from the session's endpoint after the end must go unanswered: the endpoint is drained and dead. The
+session's processes: once logd has answered seventeen lines, one past its hold window, or refused
+one `WINDOW_FULL`, which the thread sends again after its retry hint, it revokes every SEND derived
+from the session's parent SEND, then sends `END_SESSION`. The sending thread's last call must fail
+within the unserved bound, every line logd answered must be in the history of the process's badge,
+and a SEND derived from the session's endpoint after the end must go unanswered: the endpoint is
+drained and dead. The
 `logd_readers` phase ([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose
 read scopes are their own owner's, their own and the system's, and another session's owner's, and
 requires each session's reader to list only the slots and lines its scope shows, `QUERY_ORIGIN`

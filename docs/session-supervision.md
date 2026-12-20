@@ -49,7 +49,6 @@ Issue that builds it; the PR that builds a part removes its row.
 
 | Part | Issue |
 |---|---|
-| Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | An app sender's identity in its lines' origin (§ Per-session endpoints) | #2159 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
 | Accounts as owners (§ Profiles and Interfaces) | #2170 (v0.5.0) |
@@ -80,7 +79,9 @@ one of two presets:
   it `requires`, and restarts it within the profile's limit. Its leader may be a hidden entry, its
   grants come from the image or a provisioning statement alone, and it serves the endpoints its
   profile declares (§ Per-session endpoints; [Application Model](application-model.md) § Server
-  preset).
+  preset). Its session view holds only what its leader's entry asks and those grants give, an ask
+  they leave to consent withheld, since no person is there to consent; the view service composes it
+  before the leader runs.
 
 A session is a supervision unit, not a system-wide name. No kernel object and no procmgr record
 represents it, no process can ask which session it belongs to, and no identifier of a session
@@ -183,7 +184,9 @@ profile to the authority its processes receive, stay in sessiond and out of ever
     console and the servers always start; a console is an interface whose badge carries the
     console right, the terminal's `sessiond.console` seed;
   - several threads receive on a wait set, and the view services' rounds are answered at once by a
-    thread of their own, never by one that blocks on the view service it serves;
+    thread of their own, never by one that blocks on the view service it serves; a client's
+    resolve of a server's endpoint is answered by a thread of its own too, so it delays no open
+    and no stop;
   - oomd's list and stop arrive on a stop endpoint apart from sessiond's service endpoint, received
     by one thread that waits on nothing but sessiond's own tables, so a slow request never delays
     an oomd stop; sessiond forwards no request and parses nothing on that path;
@@ -280,17 +283,23 @@ session's end; no revoke waits on the server the endpoint reaches.
 | vfsd | sessiond, over vfsd's seed-only session-minter capability; vfsd charges its records for the session to a charge-only handle of the session's services node | every node capability the session's walks reach in vfsd's root: the owner's directory, the stores the profile's sets name, each space granted to the owner |
 | Each fs driver the session's walks reach | vfsd, the first time a walk of the session reaches the driver; at the driver's restart vfsd revokes it, so every capability minted on it fails closed, and creates a fresh one for the new driver | every node, open and filesystem-session capability for the session |
 | logd | sessiond, over logd's seed-only session-minter capability, with the owner, the profile's name and the origin class; a restarted logd, which serves a fresh table, is handed each live session's receive side and record again, so the endpoint and every log capability minted from it persist | nothing: procmgr mints each of the session's processes' log capability from the session's source (§ procmgr Mechanism) |
-| A server session's declared endpoints | sessiond, from the profile's `endpoints`, one for the profile, at sessiond's start | a SEND for each client session whose profile names the endpoint in `uses` and which image policy admits, badged with the client kind, the rights the `uses` entry names and an identity sessiond draws for that (client, endpoint) pair, never reused within a boot ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints) |
+| A server session's declared endpoints | sessiond, from the profile's `endpoints`, one for the profile, at sessiond's start, and under `endpoint_restart = revoke` again at each restart | a SEND for each client session whose profile names the endpoint in `uses` and which its server admits, badged with the client kind, the rights the `uses` entry names and an identity sessiond draws for that (client, endpoint) pair, never reused within a boot; under `endpoint_restart = revoke` the client holds a resolver in its place, on which it asks for that SEND, drawn afresh after each restart ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints) |
 | The view service | sessiond, the view service's four endpoints apart: the namespace endpoint, the request endpoint, the tmpfs endpoint and the apps endpoint; the view service creates its jobs endpoint itself, beneath its copy of the request endpoint | on the namespace endpoint, every node capability of the session namespace and every view's root; on the tmpfs endpoint, every node, open and filesystem-session capability of the session's in-memory trees, and every capability handed out on their sockets' and FIFOs' kernel objects, which the view service creates beneath its copy of it; on the apps endpoint, every node, open and session capability of the view's app trees, read-only; on the request endpoint, the leader's job badges, each a SEND on it (the view service holds RECV, SEND and GRANT on it), and every launch view's job badge, minted on the jobs endpoint, which the view service creates beneath its copy of it; sessiond mints the leader's SEND with Grant on it, which resolves command names, starts jobs and answers their referrals, the Grant carrying the leader's signal |
 
 - **Server sessions.** sessiond holds a declared endpoint's original for the server's profile,
-  across the profile's sessions, and hands each session's leader the receive side at its start, so
-  a restarted server keeps its endpoints; a profile that asks for revoke-and-re-resolve has the
-  original revoked at each restart and fresh SENDs issued, and the original is revoked when the
-  profile's restart limit is spent or sessiond is told to stop the profile. By
-  default an endpoint serves only sessions of its server's owner; a client of another owner is
-  admitted only by the image or a provisioning statement, within image policy's ceiling. A
-  client's SEND is revoked at the client's end, and two servers cannot correlate one client.
+  across the profile's sessions, and hands each session's leader the receive side at its start, so a
+  restarted server keeps its endpoints and its clients' SENDs reach the next session. A profile that
+  sets `endpoint_restart = revoke` has its originals revoked at each end of its session, so every
+  client's SEND fails closed at once, and fresh ones made for the next session; each client session
+  holds a resolver for such an endpoint in place of a SEND, on which it asks sessiond for a SEND on
+  the current original, with an identity drawn afresh after each restart (`RESOLVE_ENDPOINT`,
+  [services/sessiond/docs/ipc-interface.md](../services/sessiond/docs/ipc-interface.md)). The
+  originals are revoked when the profile's restart limit is spent or sessiond is told to stop the
+  profile. By default an endpoint serves only sessions of its server's owner; a client of another
+  owner is admitted only by the image or a provisioning statement: image policy's
+  `clients.<profile>` line, or the `clients` list of the server's own profile, an image profile or a
+  statement's machine profile. A client's SEND, and the resolver's, is revoked at the client's end,
+  and two servers cannot correlate one client.
 - **At the session's end** sessiond revokes the originals it holds and tells vfsd and logd; vfsd
   revokes the fs-driver endpoints it created for the session; logd drains the session's endpoint
   before sessiond destroys it.
@@ -642,7 +651,7 @@ the one class, and sessiond its one source.
 | Console | interactive | terminal | the shell, the entry `shell` of the base app `seraph.shell` | none |
 | Recovery console | interactive | terminal, in place of the console while `/data/owners` is absent | the shell, as the console's | none |
 | Test profile, test images only | interactive, with no interface | none: sessiond starts it | usertest | none |
-| Server | server | none | an app, possibly a hidden entry | #2157 |
+| Server | server | none | an app, possibly a hidden entry | none |
 | Sessions over a PTY | interactive | one interface per seat or console, each with its own sessions | shell | #1235 (v0.3.0) |
 | Remote login | interactive | rshd | shell | #1236 (v0.4.0) |
 | Accounts' sessions | interactive | a seat, rshd or greeter | shell or desktop shell | #2170, #1238 (v0.5.0) |

@@ -30,8 +30,8 @@ pub mod tables;
 
 pub use slots::{Slots, Storage};
 pub use tables::{
-    Interface, Limits, OwnerStorage, OwnersChange, OwnersMount, Refused, Restarts, Session, Tables,
-    ViewCaps,
+    HangUp, Interface, Limits, OwnerStorage, OwnersChange, OwnersMount, Refused, Reserve, Restarts,
+    Session, Tables, ViewCaps,
 };
 
 /// The bit every session key carries. procmgr draws a job's listing key

@@ -39,7 +39,7 @@ leader/
     ├── main.rs            # Reader thread, command loop, job runner, output pumps, `caps`
     ├── job.rs             # The job badges jobs launch on, and the node they are charged to
     ├── bundle.rs          # `bundle`, block reads through an app leader's bundle
-    ├── endpoint.rs        # The `echo` endpoint it serves, `call`, `give` and `probe`
+    ├── endpoint.rs        # The `echo` endpoint it serves and the endpoint commands
     └── files.rs           # `write`, `read`, `rm` and `ls`, through `std::fs` on its view
 ```
 
@@ -53,9 +53,11 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 |---|---|
 | `echo <args>` | Prints the arguments, separated by single spaces, and a newline to stdout |
 | `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its granted table holds under it (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
-| `call <name>` | Calls the endpoint its granted table holds a SEND on under `<name>` and prints `<name> identity=<hex> rights=<hex> kind=<n>`, the badge the server saw, or `<name> missing` when no SEND came under the name |
+| `call <name>` | Calls the endpoint its granted table holds a SEND on under `<name>`, or the SEND its last `resolve <name>` gave, and prints `<name> identity=<hex> rights=<hex> kind=<n>`, the badge the server saw, or `<name> missing` when no SEND came under the name |
 | `give <name>` | Gives the server of that endpoint a copy of its SEND under `<name>`, which the server keeps, and prints `<name> kept=<index>`, its index among those the server kept |
 | `probe <name> <index>` | Asks the server of that endpoint whether the capability it kept at `<index>` still names an object, and prints `<name> kept <index> alive` or `... dead` |
+| `resolve <name>` | Asks sessiond, on the resolver its granted table holds under `<name>` for an endpoint whose server renews it at each restart, for a SEND on the endpoint's current original (`RESOLVE_ENDPOINT`, [services/sessiond/docs/ipc-interface.md](../../sessiond/docs/ipc-interface.md)), which the endpoint commands then call under `<name>` in place of the one the last `resolve` gave, deleted; prints `<name> resolved`, `<name> resolve refused <code>` or `<name> resolve failed <error>` |
+| `view <name>` | Asks the server of that endpoint what its view holds and prints `<name> view listed=<0 or 1> files=<how> temp=<how>`: whether its root lists `files`, and how a lookup of `/files` and of `/temp` answered, each `found`, `not-found` or `other` |
 | `look <path>` | Prints `look <path>: found`, or `look <path>: ` and the kind of the error a lookup of the path answered, such as `NotFound` |
 | `identity` | Asks procmgr its own identity (`QUERY_IDENTITY` on its procmgr cap, [services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 40) and prints `identity: <identifier> <entry> <scope> <label>`, the scope `system`, `machine`, `owner` or `none`; or `identity: none` for a leader created from no app, `identity: refused <code>`, or `identity: malformed` |
 | `log <args>` | Writes its arguments, separated by single spaces, as one line to its log capability, the session's log endpoint ([services/logd/docs/sinks.md](../../logd/docs/sinks.md) § Session origin), and prints `log: sent` once the write has returned |
@@ -69,10 +71,11 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | a word containing `/` | Starts the app executable at that path (`/apps/<identifier>/bin/<exec>`, such as `/apps/test.seraph.crashme/bin/crashme`) as a job, with the rest of the line as its arguments, launched as the shell launches a command: the leader mints a job badge on its resolver (`viewd.resolver`) with the ceiling `/`, charged to a sub-node of its own memory node made on first use, for each job, and spawns on it. Its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed mint or start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
 
-The endpoint `echo` it serves under `:echo` answers three requests, which only this fixture speaks:
+The endpoint `echo` it serves under `:echo` answers four requests, which only this fixture speaks:
 label 1 replies the caller's badge, label 2 keeps the one capability the message carries and
-replies its index, and label 3 replies whether the capability kept at the index its word gives
-still names an object (`src/endpoint.rs`).
+replies its index, label 3 replies whether the capability kept at the index its word gives still
+names an object, and label 4 replies what the server's own view holds of `/files` and `/temp`
+(`src/endpoint.rs`).
 
 End of input ends the leader; when it comes while a job runs, the job's stdin closes and the leader
 ends after the job. A reader thread owns the stdin lock and feeds the main loop over a channel, and
@@ -108,7 +111,12 @@ sessions through sessiond's operator interface and drives their leader. It asser
   `0x1` and kind `0`, which the `echo-server` session's leader replied; an operator session's
   `caps` finds no SEND and no receive side; a copy one client `give`s is `alive` to the other's
   `probe` and `dead` once the giver's session has ended; and once `echo-server` is stopped the
-  other client's SEND is gone (`services/svctest/src/phases/session_endpoints.rs`).
+  other client's SEND is gone (`services/svctest/src/phases/session_endpoints.rs`);
+- a `keep-client` session's `view app-server:echo` prints that the `app-server` leader's root
+  lists no `files`, that `/files` is not found and that `/temp` is; a `revoke-client` session's
+  `resolve revoke-server:echo` resolves a SEND, which a restart of `revoke-server` revokes, and a
+  second `resolve` gives a SEND answered under a new identity
+  (`services/svctest/src/phases/session_servers.rs`).
 
 The `session_trust` phase (`session_trust.rs`) opens sessions led by an app and asserts the scope
 and label the leader's `identity` prints: the machine scope and the trust file's label for the

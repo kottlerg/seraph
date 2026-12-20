@@ -130,6 +130,8 @@ pub enum ErrorKind
     OwnerField,
     /// The profile's `requires` names the profile itself.
     SelfRequires,
+    /// The profile's `clients` names the profile itself.
+    SelfClients,
     /// `services_share` is not below a finite `memory_max`, so the jobs
     /// node would have no pages.
     ShareNotBelowMax,
@@ -149,6 +151,12 @@ pub enum ErrorKind
     /// `endpoints` on an interactive profile: only a server session serves
     /// declared endpoints.
     EndpointsNotServer,
+    /// `endpoint_restart` on a profile that sets no `endpoints`: the shape
+    /// of a restart acts on endpoints the profile serves.
+    ShapeWithoutEndpoints,
+    /// `clients` on a profile that sets no `endpoints`: the list admits
+    /// clients to endpoints the profile serves.
+    ClientsWithoutEndpoints,
     /// `endpoints` and `uses` entries together past
     /// `endpoints::LEADER_GRANTS_MAX`: a leader receives each in its granted
     /// table, which holds `process_abi::GRANTED_MAX` entries.
@@ -187,9 +195,18 @@ impl core::fmt::Display for Error
             }
             ErrorKind::ServerNotAtBoot => f.write_str("a server profile not started at boot"),
             ErrorKind::RestartNotServer => f.write_str("restart on an interactive profile"),
+            ErrorKind::SelfClients => f.write_str("the profile admits itself as its own client"),
             ErrorKind::SelfUses => f.write_str("the profile uses its own endpoint"),
             ErrorKind::SelfClient => f.write_str("a profile admitted as its own client"),
             ErrorKind::EndpointsNotServer => f.write_str("endpoints on an interactive profile"),
+            ErrorKind::ShapeWithoutEndpoints =>
+            {
+                f.write_str("endpoint_restart on a profile with no endpoints")
+            }
+            ErrorKind::ClientsWithoutEndpoints =>
+            {
+                f.write_str("clients on a profile with no endpoints")
+            }
             ErrorKind::LeaderGrantsPastMax =>
             {
                 f.write_str("endpoints and uses past the leader's granted table")

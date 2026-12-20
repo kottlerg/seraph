@@ -376,44 +376,44 @@ lie under its intermediate's. The prefix fixtures, and their control, `test.sera
 seal inside the prefix, are signed with the fixture keys of the signing identity (§ Signing); a pack
 under an identity without them prints that it writes the fixtures set without them.
 
-The test statement (`src/apps/statements.rs`, `svctest_fixtures::statements`) is written beside
-the test sets when the identity holds the machine test root (§ Signing): a provisioning statement
-under `/data/machine/config/` ([docs/signing.md](../docs/signing.md) § Scopes) whose index, of
-`sequence` 2, names `apps.set` and `trust/machine-test`, each file signed in the
-machine-configuration role under its install path; the trust file holds the machine test root,
-labelled `machine test root`, for the app role; the machine set, of `sequence` 2, holds one app,
-`test.seraph.machine`, whose seal the machine test root signs directly, with an entry of the
-`program-modes` fixture and a hidden `leader` entry of the leader fixture, in the machine store
-`/data/machine/apps/`, so procmgr creates it only in a tree whose anchor set holds the trust file.
-The index also names four machine profiles under `profiles/` (`MACHINE_PROFILES`), which sessiond's
-configuration reader reads: `machine-owned`, whose owner the registry records; `machine-ceiling`,
-which sets a key image policy's `machine-config.profile-fields` does not name; `operator`, an image
-profile's name; and `machine-damaged`; and `machine-owned`'s machine grants under `grants/`
-(`MACHINE_GRANTS`), one line the grants ceiling the sign writes bounds and one it bounds in neither
-scope; and its spaces file, `spaces.conf` (`fixture::STATEMENT_SPACES`): `machine-files` and
-`machine-image` granted to `machine-owned`, the second a name the image's spaces file defines, and
-`machine-unheld` granted to `machine-damaged`. Beside the statement the pack writes the owner
-registry, `/data/machine/state/sessiond/owners` (`write_registry`), with one record of
-`machine-owned`'s owner, one of `machine-files`' owner, and one record of `machine-damaged` whose
-checksum is broken.
-The pack writes it only when the sysroot installs both programs. It writes the same machine set
-signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
-`machine-unadmitted`, `machine-excluded` and `system-trust` profiles name. Under
-`/system/tests/statements/` it writes the statements
-procmgr refuses, `unsigned/`, an index with no signature; `older/`, the test statement of
+The test statement (`src/apps/statements.rs`, `svctest_fixtures::statements`) is written beside the
+test sets when the identity holds the machine test root (§ Signing): a provisioning statement under
+`/data/machine/config/` ([docs/signing.md](../docs/signing.md) § Scopes) whose index, of `sequence`
+2, names `apps.set` and `trust/machine-test`, each file signed in the machine-configuration role
+under its install path; the trust file holds the machine test root, labelled `machine test root`,
+for the app role; the machine set, of `sequence` 2, holds one app, `test.seraph.machine`, whose seal
+the machine test root signs directly, with an entry of the `program-modes` fixture and a hidden
+`leader` entry of the leader fixture, in the machine store `/data/machine/apps/`, so procmgr creates
+it only in a tree whose anchor set holds the trust file. The index also names six machine profiles
+under `profiles/` (`MACHINE_PROFILES`), which sessiond's configuration reader reads:
+`machine-owned`, whose owner the registry records; `machine-server`, a server started when the
+statement is applied, which admits `machine-client`, of another owner, to its endpoint `echo` by its
+own `clients`; `machine-client`, which uses it; `machine-ceiling`, which sets a key image policy's
+`machine-config.profile-fields` does not name; `operator`, an image profile's name; and
+`machine-damaged`; and `machine-owned`'s machine grants under `grants/` (`MACHINE_GRANTS`), one line
+the grants ceiling the sign writes bounds and one it bounds in neither scope; and its spaces file,
+`spaces.conf` (`fixture::STATEMENT_SPACES`): `machine-files` and `machine-image` granted to
+`machine-owned`, the second a name the image's spaces file defines, and `machine-unheld` granted to
+`machine-damaged`. Beside the statement the pack writes the owner registry,
+`/data/machine/state/sessiond/owners` (`write_registry`), with one record each of the owners of
+`machine-owned`, `machine-server` and `machine-client`, one of `machine-files`' owner, and one
+record of `machine-damaged` whose checksum is broken. The pack writes it only when the sysroot
+installs both programs. It writes the same machine set signed as an image set at
+`/data/machine/apps.set`, in the configuration role, which the `machine-unadmitted`,
+`machine-excluded` and `system-trust` profiles name. Under `/system/tests/statements/` it writes the
+statements procmgr refuses, `unsigned/`, an index with no signature; `older/`, the test statement of
 `sequence` 1 with a machine set of `sequence` 1; `wrong-role/` and `boot-role/`, whose indexes are
 signed in the configuration and the boot-configuration role in place of the machine-configuration
 role (`IndexSignature::WrongRole`, `IndexSignature::BootRole`); `local-signed/`, whose index and one
 file, `local.pin`, the machine local test root's pin, the machine local test root signs as a root
 (`Signer::sign_with_machine_local`), and `build-signed/`, the same statement signed by the build's
-key; and `bad-usage/`, whose one file is the trust file, holding the machine test root for the
-app and data roles, written past the encoder, which refuses that usage; their files signed under
-the install paths of `/data/machine/config/`.
-svctest's `procmgr_trust` phase opens `unsigned/`, `local-signed/` and `build-signed/`, and its
-`session_trust` phase puts `older/`, `unsigned/` and `bad-usage/` in place of the test statement,
-and its `machine_config` phase reads the test statement through sessiond's configuration reader,
-with `wrong-role/` and then `boot-role/` in its place for a read each
-([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
+key; and `bad-usage/`, whose one file is the trust file, holding the machine test root for the app
+and data roles, written past the encoder, which refuses that usage; their files signed under the
+install paths of `/data/machine/config/`. svctest's `procmgr_trust` phase opens `unsigned/`,
+`local-signed/` and `build-signed/`, and its `session_trust` phase puts `older/`, `unsigned/` and
+`bad-usage/` in place of the test statement, and its `machine_config` phase reads the test statement
+through sessiond's configuration reader, with `wrong-role/` and then `boot-role/` in its place for a
+read each ([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---
 

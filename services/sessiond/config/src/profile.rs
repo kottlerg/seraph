@@ -41,7 +41,7 @@ pub const IMAGE_SET: &str = "/system/config/apps.set";
 pub const SCOPES: [&str; 3] = ["system", "machine", "owner"];
 
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 19] = [
+pub const KEYS: [&str; 21] = [
     "leader",
     "preset",
     "start",
@@ -61,6 +61,8 @@ pub const KEYS: [&str; 19] = [
     "on_exit",
     "trust",
     "unsealed",
+    "endpoint_restart",
+    "clients",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -85,6 +87,8 @@ pub(crate) mod key
     pub const ON_EXIT: usize = 16;
     pub const TRUST: usize = 17;
     pub const UNSEALED: usize = 18;
+    pub const ENDPOINT_RESTART: usize = 19;
+    pub const CLIENTS: usize = 20;
 }
 
 /// What a session of the profile runs as its leader, `app <identifier>
@@ -137,6 +141,22 @@ pub enum Persist
     /// the session holds nothing under `/data/owners` and starts while
     /// nothing is mounted there.
     None,
+}
+
+/// What a restart of a server session does to the profile's endpoint
+/// originals (docs/supervision.md § Restart Shapes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EndpointRestart
+{
+    /// `keep`, the default: a restart keeps the profile's endpoint
+    /// originals, so a client's SEND reaches the next session.
+    #[default]
+    Keep,
+    /// `revoke`: each end of the profile's session revokes the originals,
+    /// ending every client's SEND, and the next session serves fresh ones,
+    /// which a client takes by resolving its endpoint again through sessiond
+    /// (docs/supervision.md § Restart Shapes).
+    Revoke,
 }
 
 /// What sessiond does when a session's leader exits, beyond ending the
@@ -249,6 +269,11 @@ pub struct Profile<'a>
     pub(crate) endpoints: &'a str,
     /// `uses`, the validated list; empty when the key is absent.
     pub(crate) uses: &'a str,
+    /// `endpoint_restart`, default `keep`.
+    pub endpoint_restart: EndpointRestart,
+    /// `clients`, the validated list of the profiles of another owner the
+    /// server admits to its endpoints; empty when the key is absent.
+    pub(crate) clients: &'a str,
     /// `persist`, default `owner`.
     pub persist: Persist,
     /// `seeds`: the seeds of `sessiond_labels::TEST_SEEDS` the leader
@@ -319,6 +344,14 @@ impl<'a> Profile<'a>
     {
         tokens(self.requires)
     }
+
+    /// The profiles `clients` names, ascending: the profiles of another
+    /// owner the server admits to its endpoints; none when the key is
+    /// absent.
+    pub fn clients(&self) -> impl Iterator<Item = &'a str>
+    {
+        tokens(self.clients)
+    }
 }
 
 /// The keys a profile's lines set so far: [`step`]'s state.
@@ -357,6 +390,10 @@ pub struct Fields<'a>
     pub endpoints: &'a str,
     /// `uses`, the validated list, or empty.
     pub uses: &'a str,
+    /// `endpoint_restart`.
+    pub endpoint_restart: EndpointRestart,
+    /// `clients`, the validated list, or empty.
+    pub clients: &'a str,
     /// `persist`.
     pub persist: Persist,
     /// `seeds`, bit `i` for `sessiond_labels::TEST_SEEDS[i]`.
@@ -445,9 +482,10 @@ pub fn leader_of(words: [Option<&str>; 4]) -> Option<Leader<'_>>
 /// # Errors
 /// [`ErrorKind::OwnerField`] for `owner`, [`ErrorKind::UnknownKey`],
 /// [`ErrorKind::Repeated`], [`ErrorKind::Value`] for a value outside its
-/// key's form, [`ErrorKind::Order`] for a `requires`, `endpoints` or
-/// `uses` list out of order, [`ErrorKind::SelfRequires`] for a `requires`
-/// naming `name` and [`ErrorKind::SelfUses`] for a `uses` entry naming it,
+/// key's form, [`ErrorKind::Order`] for a `requires`, `endpoints`, `uses`
+/// or `clients` list out of order, [`ErrorKind::SelfRequires`] for a
+/// `requires` naming `name`, [`ErrorKind::SelfUses`] for a `uses` entry
+/// naming it and [`ErrorKind::SelfClients`] for a `clients` list naming it,
 /// each at the line.
 pub fn step<'a>(fields: &mut Fields<'a>, name: &str, entry: Entry<'a>) -> Result<(), Error>
 {
@@ -486,6 +524,37 @@ fn list_refusal(bad: ErrorKind) -> impl FnOnce(ListFault) -> ErrorKind
     }
 }
 
+/// The values of `preset`.
+const PRESETS: [(&str, Preset); 2] = [
+    ("interactive", Preset::Interactive),
+    ("server", Preset::Server),
+];
+
+/// The values of `start`.
+const STARTS: [(&str, Start); 2] = [("open", Start::Open), ("boot", Start::Boot)];
+
+/// The values of `endpoint_restart`.
+const ENDPOINT_RESTARTS: [(&str, EndpointRestart); 2] = [
+    ("keep", EndpointRestart::Keep),
+    ("revoke", EndpointRestart::Revoke),
+];
+
+/// The values of `persist`.
+const PERSISTS: [(&str, Persist); 2] = [("owner", Persist::Owner), ("none", Persist::None)];
+
+/// The values of `on_exit`.
+const ON_EXITS: [(&str, OnExit); 2] = [("end", OnExit::End), ("shutdown", OnExit::Shutdown)];
+
+/// The value of `options` named `value`; `bad` for any other.
+fn choice<T: Copy>(value: &str, options: &[(&str, T)], bad: ErrorKind) -> Result<T, ErrorKind>
+{
+    options
+        .iter()
+        .find(|&&(name, _)| name == value)
+        .map(|&(_, chosen)| chosen)
+        .ok_or(bad)
+}
+
 pub(crate) fn take<'a>(
     fields: &mut Fields<'a>,
     index: usize,
@@ -499,24 +568,8 @@ pub(crate) fn take<'a>(
     match index
     {
         key::LEADER => fields.leader = Some(leader(value).ok_or(bad)?),
-        key::PRESET =>
-        {
-            fields.preset = match value
-            {
-                "interactive" => Preset::Interactive,
-                "server" => Preset::Server,
-                _ => return Err(bad),
-            };
-        }
-        key::START =>
-        {
-            fields.start = match value
-            {
-                "open" => Start::Open,
-                "boot" => Start::Boot,
-                _ => return Err(bad),
-            };
-        }
+        key::PRESET => fields.preset = choice(value, &PRESETS, bad)?,
+        key::START => fields.start = choice(value, &STARTS, bad)?,
         key::REQUIRES =>
         {
             value::names(value).map_err(list_refusal(bad))?;
@@ -556,28 +609,22 @@ pub(crate) fn take<'a>(
             crate::endpoints::check_uses(value, name)?;
             fields.uses = value;
         }
-        key::PERSIST =>
+        key::ENDPOINT_RESTART => fields.endpoint_restart = choice(value, &ENDPOINT_RESTARTS, bad)?,
+        key::CLIENTS =>
         {
-            fields.persist = match value
+            value::names(value).map_err(list_refusal(bad))?;
+            if tokens(value).any(|client| client == name)
             {
-                "owner" => Persist::Owner,
-                "none" => Persist::None,
-                _ => return Err(bad),
-            };
+                return Err(ErrorKind::SelfClients);
+            }
+            fields.clients = value;
         }
+        key::PERSIST => fields.persist = choice(value, &PERSISTS, bad)?,
         key::SEEDS =>
         {
             fields.seeds = seeds(value).map_err(list_refusal(bad))?;
         }
-        key::ON_EXIT =>
-        {
-            fields.on_exit = match value
-            {
-                "end" => OnExit::End,
-                "shutdown" => OnExit::Shutdown,
-                _ => return Err(bad),
-            };
-        }
+        key::ON_EXIT => fields.on_exit = choice(value, &ON_EXITS, bad)?,
         key::TRUST => fields.trust = Some(trust(value).map_err(list_refusal(bad))?),
         _ => return Err(ErrorKind::UnknownKey),
     }
@@ -704,7 +751,10 @@ fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
 /// [`ErrorKind::ServerNotAtBoot`] at the later of the `preset` and
 /// `start` lines; [`ErrorKind::RestartNotServer`] at the earlier restart
 /// field's line; [`ErrorKind::EndpointsNotServer`] at the later of the
-/// `preset` and `endpoints` lines; [`ErrorKind::LeaderGrantsPastMax`] at the
+/// `preset` and `endpoints` lines; [`ErrorKind::ShapeWithoutEndpoints`] at the
+/// later of the `endpoints` and `endpoint_restart` lines;
+/// [`ErrorKind::ClientsWithoutEndpoints`] at the later of the `endpoints` and
+/// `clients` lines; [`ErrorKind::LeaderGrantsPastMax`] at the
 /// later of the `endpoints` and `uses` lines;
 /// [`ErrorKind::ShareNotBelowMax`] at the later of the two memory lines.
 pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Error>
@@ -730,6 +780,16 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
     {
         let later = line(key::PRESET).max(line(key::ENDPOINTS));
         return Err(at(later)(ErrorKind::EndpointsNotServer));
+    }
+    if fields.endpoints.is_empty() && line(key::ENDPOINT_RESTART) != 0
+    {
+        let later = line(key::ENDPOINTS).max(line(key::ENDPOINT_RESTART));
+        return Err(at(later)(ErrorKind::ShapeWithoutEndpoints));
+    }
+    if fields.endpoints.is_empty() && !fields.clients.is_empty()
+    {
+        let later = line(key::ENDPOINTS).max(line(key::CLIENTS));
+        return Err(at(later)(ErrorKind::ClientsWithoutEndpoints));
     }
     let grants = crate::endpoints::declared_entries(fields.endpoints)
         .count()
@@ -761,6 +821,8 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         sets: fields.sets,
         endpoints: fields.endpoints,
         uses: fields.uses,
+        endpoint_restart: fields.endpoint_restart,
+        clients: fields.clients,
         persist: fields.persist,
         seeds: fields.seeds,
         on_exit: fields.on_exit,
@@ -836,6 +898,8 @@ mod tests
                 sets: "",
                 endpoints: "",
                 uses: "",
+                endpoint_restart: EndpointRestart::Keep,
+                clients: "",
                 persist: Persist::Owner,
                 seeds: 0,
                 on_exit: OnExit::End,
@@ -844,8 +908,12 @@ mod tests
         );
         assert_eq!(profile.requires().count(), 0);
         assert_eq!(
-            (profile.endpoints().count(), profile.uses().count()),
-            (0, 0)
+            (
+                profile.endpoints().count(),
+                profile.uses().count(),
+                profile.clients().count()
+            ),
+            (0, 0, 0)
         );
         assert_eq!(profile.sets().collect::<Vec<_>>(), [IMAGE_SET]);
     }
@@ -929,6 +997,129 @@ mod tests
             refusal("leader = app test.seraph.a main\nuses = a:x\nuses = b:x\n"),
             (3, ErrorKind::Repeated)
         );
+    }
+
+    /// A server profile of the name `srv` with the endpoint `echo`, then `rest`.
+    fn serving(rest: &str) -> String
+    {
+        format!("{CONSOLE}preset = server\nstart = boot\nendpoints = echo\n{rest}")
+    }
+
+    // Defect caught: `endpoint_restart` read as revoke when absent, a value
+    // read as the other, or a value outside keep and revoke taken, so a
+    // restart revokes endpoint originals its profile did not ask to, or keeps
+    // ones it did.
+    #[test]
+    fn endpoint_restart_defaults_to_keep_and_reads_keep_and_revoke()
+    {
+        let bare = serving("");
+        let default = decode_str("srv", &bare).unwrap();
+        assert_eq!(default.endpoint_restart, EndpointRestart::Keep);
+        for (value, want) in [
+            ("keep", EndpointRestart::Keep),
+            ("revoke", EndpointRestart::Revoke),
+        ]
+        {
+            let text = serving(&format!("endpoint_restart = {value}\n"));
+            assert_eq!(
+                decode_str("srv", &text).unwrap().endpoint_restart,
+                want,
+                "{value}"
+            );
+        }
+        for value in ["", "Keep", "restart", "yes", "keep revoke"]
+        {
+            let text = serving(&format!("endpoint_restart = {value}\n"));
+            assert_eq!(
+                refusal_of("srv", &text),
+                (5, ErrorKind::Value("endpoint_restart")),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            refusal_of(
+                "srv",
+                &serving("endpoint_restart = keep\nendpoint_restart = keep\n")
+            ),
+            (6, ErrorKind::Repeated)
+        );
+    }
+
+    // Defect caught: `endpoint_restart` taken on a profile that serves no
+    // endpoint, or its refusal placed at another line than the later of its
+    // own and the `endpoints` line.
+    #[test]
+    fn endpoint_restart_needs_endpoints()
+    {
+        let server = "leader = app test.seraph.a main\npreset = server\nstart = boot\n";
+        assert_eq!(
+            refusal(&format!("{server}endpoint_restart = revoke\n")),
+            (4, ErrorKind::ShapeWithoutEndpoints)
+        );
+        assert_eq!(
+            refusal("leader = app test.seraph.a main\nendpoint_restart = keep\n"),
+            (2, ErrorKind::ShapeWithoutEndpoints)
+        );
+        // The endpoints line, when it follows, is the later one but is taken.
+        let after = format!("{server}endpoint_restart = revoke\nendpoints = echo\n");
+        assert_eq!(
+            decode_str("srv", &after).unwrap().endpoint_restart,
+            EndpointRestart::Revoke
+        );
+        // The refusal of endpoints on an interactive profile comes first.
+        assert_eq!(
+            refusal("leader = app test.seraph.a main\nendpoints = echo\nendpoint_restart = keep\n"),
+            (2, ErrorKind::EndpointsNotServer)
+        );
+    }
+
+    // Defect caught: `clients` read from another line, taken when out of
+    // order, repeated, naming the profile itself or of no name form, or
+    // dropped when written, so a server admits profiles its text did not
+    // name.
+    #[test]
+    fn clients_are_ascending_names_that_never_name_the_profile()
+    {
+        let named = serving("clients = a b\n");
+        let profile = decode_str("srv", &named).unwrap();
+        assert_eq!(profile.clients().collect::<Vec<_>>(), ["a", "b"]);
+        let bare = serving("");
+        assert_eq!(decode_str("srv", &bare).unwrap().clients().count(), 0);
+        for (value, kind) in [
+            ("srv", ErrorKind::SelfClients),
+            ("a srv", ErrorKind::SelfClients),
+            ("b a", ErrorKind::Order),
+            ("a a", ErrorKind::Order),
+            ("a A", ErrorKind::Value("clients")),
+            ("", ErrorKind::Value("clients")),
+        ]
+        {
+            let text = serving(&format!("clients = {value}\n"));
+            assert_eq!(refusal_of("srv", &text), (5, kind), "{value:?}");
+        }
+        assert_eq!(
+            refusal_of("srv", &serving("clients = a\nclients = b\n")),
+            (6, ErrorKind::Repeated)
+        );
+    }
+
+    // Defect caught: `clients` taken on a profile that serves no endpoint,
+    // or its refusal placed at another line than the later of its own and
+    // the `endpoints` line, or judged before the shape's.
+    #[test]
+    fn clients_need_endpoints()
+    {
+        let server = "leader = app test.seraph.a main\npreset = server\nstart = boot\n";
+        assert_eq!(
+            refusal(&format!("{server}clients = a\n")),
+            (4, ErrorKind::ClientsWithoutEndpoints)
+        );
+        assert_eq!(
+            refusal(&format!("{server}clients = a\nendpoint_restart = keep\n")),
+            (5, ErrorKind::ShapeWithoutEndpoints)
+        );
+        let after = format!("{server}clients = a\nendpoints = echo\n");
+        assert_eq!(decode_str("srv", &after).unwrap().clients().count(), 1);
     }
 
     // Defect caught: an app leader's profile refused for the endpoints it
@@ -1549,7 +1740,9 @@ mod proofs
 
     use svc_grammar::Entry;
 
-    use super::{Fields, Leader, OWNER_KEY, OnExit, Persist, Preset, Start, Trust};
+    use super::{
+        EndpointRestart, Fields, Leader, OWNER_KEY, OnExit, Persist, Preset, Start, Trust,
+    };
     use crate::property;
 
     /// The leader of four words, each case of [`property::leader_of_holds`]'s
@@ -1585,8 +1778,8 @@ mod proofs
     /// [`leader_of_holds_on_every_word_form`]; these prove the step around
     /// them: its key lookup, its repeat check and its setting of one field.
     /// Each line is its own call on constant text, so the solver reads its
-    /// lengths and bytes as constants; the bound of 20 covers the longest
-    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 19 keys.
+    /// lengths and bytes as constants; the bound of 22 covers the longest
+    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 21 keys.
     fn step_from_any_state(key: &str, value: &str)
     {
         let fields = Fields {
@@ -1603,7 +1796,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader taken.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_a_leader()
     {
         step_from_any_state("leader", "app a.b a");
@@ -1611,7 +1804,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader refused.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_a_refused_leader()
     {
         step_from_any_state("leader", "a");
@@ -1619,7 +1812,7 @@ mod proofs
 
     /// [`step_from_any_state`] on `owner` and a key of none.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_owner_and_unknown_keys()
     {
         step_from_any_state(OWNER_KEY, "a");
@@ -1628,7 +1821,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the preset and the start.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_preset_and_start()
     {
         step_from_any_state("preset", "interactive");
@@ -1641,7 +1834,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the requirements.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_requires()
     {
         step_from_any_state("requires", "a b");
@@ -1652,7 +1845,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the memory bound and the services' share.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_memory()
     {
         step_from_any_state("memory_max", "none");
@@ -1665,7 +1858,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the restart limit and backoff.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_restart()
     {
         step_from_any_state("restart_limit", "1");
@@ -1680,7 +1873,7 @@ mod proofs
     /// [`step_from_any_state`] on the hangup grace, the private image and
     /// the persistence.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_grace_and_image()
     {
         step_from_any_state("hangup_grace", "1s");
@@ -1695,7 +1888,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the debug and core opt-out.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_debug_opt_out()
     {
         step_from_any_state("debug_opt_out", "yes");
@@ -1705,7 +1898,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the unsealed mark.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_unsealed()
     {
         step_from_any_state("unsealed", "yes");
@@ -1715,7 +1908,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the seeds and the leader's exit.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_seeds_and_on_exit()
     {
         step_from_any_state("seeds", "logd.query");
@@ -1740,7 +1933,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the endpoints served and used.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(22)]
     fn profile_step_holds_on_endpoints_and_uses()
     {
         step_from_any_state("endpoints", "a");
@@ -1748,6 +1941,28 @@ mod proofs
         step_from_any_state("uses", "a:b");
         step_from_any_state("uses", "p:b");
         step_from_any_state("uses", "a");
+    }
+
+    /// [`step_from_any_state`] on the restart shape of the endpoints.
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn profile_step_holds_on_endpoint_restart()
+    {
+        step_from_any_state("endpoint_restart", "keep");
+        step_from_any_state("endpoint_restart", "revoke");
+        step_from_any_state("endpoint_restart", "x");
+    }
+
+    /// [`step_from_any_state`] on the clients: taken, out of order, a name
+    /// of no form, and the profile's own name.
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn profile_step_holds_on_clients()
+    {
+        step_from_any_state("clients", "a b");
+        step_from_any_state("clients", "b a");
+        step_from_any_state("clients", "A");
+        step_from_any_state("clients", "a p");
     }
 
     /// The end check on any state: any lines set, a leader or none, either
@@ -1783,6 +1998,15 @@ mod proofs
             requires: "",
             endpoints: if kani::any() { "a" } else { "" },
             uses: "",
+            endpoint_restart: if kani::any()
+            {
+                EndpointRestart::Revoke
+            }
+            else
+            {
+                EndpointRestart::Keep
+            },
+            clients: if kani::any() { "a" } else { "" },
             persist: if kani::any()
             {
                 Persist::None

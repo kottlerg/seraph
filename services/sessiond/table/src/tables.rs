@@ -19,11 +19,17 @@
 //!   from any other interface is admitted only when the free slots after it
 //!   still cover the part of the reserve the console does not use, so a
 //!   local-console login finds a slot when the table cannot grow.
+//! - **Restart reserve.** One slot is kept for each profile that restarts
+//!   ([`Restarts::reserved`]) and has no live session: every open but such a
+//!   profile's own at boot or a restart is admitted only when the free slots
+//!   after it still cover the reserve's unused part, so a server's restart
+//!   finds a slot when the table cannot grow.
 //! - **Closing.** Once the shutdown step has begun ([`Tables::close`]), no
 //!   open is admitted, and no session is restarted.
 //!
 //! A session sessiond starts at boot ([`Tables::open_boot`]) has no
-//! interface: it counts against no quota and takes no slot of the reserve.
+//! interface: it counts against no quota and takes no slot of the console's
+//! reserve.
 //! Each session names its profile by the index sessiond gave it at load; a
 //! profile that restarts has its count of restarts left and the time of its
 //! next restart here ([`Restarts`]), and a boot profile whose start waits
@@ -45,6 +51,30 @@
 
 use crate::held::{Held, SERVED_MAX, USED_MAX};
 use crate::slots::Slots;
+
+/// The reserve whose class a session's slot is of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reserve
+{
+    /// Neither: an ordinary slot.
+    #[default]
+    None,
+    /// The console reserve's: a session of the console interface.
+    Console,
+    /// The restart reserve's: a session of a profile that restarts.
+    Restart,
+}
+
+/// Why a session was hung up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HangUp
+{
+    /// Its view service ended, or sessiond ended it otherwise.
+    #[default]
+    Other,
+    /// `/data/owners` was lost: its end is charged to no restart.
+    OwnersLost,
+}
 
 /// A session: its leader, created and maybe started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,8 +104,11 @@ pub struct Session
     pub jobs: u64,
     /// Whether `START_SESSION` started the leader.
     pub started: bool,
-    /// Whether it holds a slot of the console reserve's class.
-    pub console: bool,
+    /// The reserve whose class its slot is of.
+    pub reserve: Reserve,
+    /// Why it was hung up: for the loss of `/data/owners`, its end is
+    /// charged to no restart ([`Tables::hang_up`]).
+    pub hung_up: HangUp,
     /// Whether a request of its interface's is working on it: an open that
     /// has not made its leader yet, or a `SESSION_STDIO` or `START_SESSION`
     /// in its call to procmgr. No second such request takes it meanwhile.
@@ -186,9 +219,9 @@ const SESSION_OWN_CAPS: usize = 12;
 impl Session
 {
     /// How many capabilities [`Self::caps`] lists: the session's own, its
-    /// parents on server-session endpoints, up to [`SERVED_MAX`] and
-    /// [`USED_MAX`], and its view's.
-    pub const CAPS: usize = SESSION_OWN_CAPS + SERVED_MAX + USED_MAX + ViewCaps::CAPS;
+    /// parents on server-session endpoints, up to [`SERVED_MAX`] and twice
+    /// [`USED_MAX`] (a used parent and a resolved one), and its view's.
+    pub const CAPS: usize = SESSION_OWN_CAPS + SERVED_MAX + 2 * USED_MAX + ViewCaps::CAPS;
 
     /// Every capability the entry keeps, 0 for one not made: what one
     /// session's entry holds of sessiond's `CSpace` for the session's life
@@ -213,7 +246,8 @@ impl Session
             handle,
             jobs,
             started: _,
-            console: _,
+            reserve: _,
+            hung_up: _,
             busy: _,
             vfsd_endpoint,
             vfsd_parent,
@@ -244,6 +278,7 @@ impl Session
         own.into_iter()
             .chain(held.served)
             .chain(held.used)
+            .chain(held.resolved)
             .chain(view.caps())
     }
 }
@@ -296,6 +331,9 @@ pub enum Refused
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Restarts
 {
+    /// Whether the profile restarts, so one slot of the restart reserve is
+    /// kept for its session.
+    pub reserved: bool,
     /// The restarts left; 0 for a profile that does not restart.
     pub left: u32,
     /// When the next restart is due, in milliseconds of sessiond's monotonic
@@ -314,6 +352,7 @@ impl Restarts
     pub const fn new(limit: u32) -> Self
     {
         Self {
+            reserved: limit != 0,
             left: limit,
             due_ms: 0,
             waiting: false,
@@ -367,6 +406,8 @@ pub struct Tables
     limits: Limits,
     /// The live sessions of the console reserve's class.
     console_live: usize,
+    /// The live sessions of the restart reserve's class.
+    reserved_live: usize,
     /// The armed hangup deadlines of live sessions.
     armed: usize,
     closing: bool,
@@ -389,6 +430,7 @@ impl Tables
             restarts: alloc::vec::Vec::new(),
             limits,
             console_live: 0,
+            reserved_live: 0,
             armed: 0,
             closing: false,
             owners_present: false,
@@ -415,18 +457,58 @@ impl Tables
             .saturating_sub(self.console_live)
     }
 
-    /// The free session slots an open from `interface` needs: one, and for an
-    /// interface without the console right the reserve's unused part too.
+    /// The restart reserve's slots no live session of its class holds: one
+    /// for each profile that restarts, less those of its live sessions.
+    fn unused_restart_reserve(&self) -> usize
+    {
+        self.restarts
+            .iter()
+            .filter(|r| r.reserved)
+            .count()
+            .saturating_sub(self.reserved_live)
+    }
+
+    /// Whether a session of the profile `profile` is of the restart
+    /// reserve's class.
+    fn is_reserved(&self, profile: usize) -> bool
+    {
+        self.restarts.get(profile).is_some_and(|r| r.reserved)
+    }
+
+    /// The free session slots an open from `interface` needs: one and the
+    /// restart reserve's unused part, and for an interface without the
+    /// console right the console reserve's unused part too.
     fn room_for(&self, interface: &Interface) -> usize
     {
-        if interface.console
+        let console = if interface.console
         {
-            1
+            0
         }
         else
         {
-            self.unused_reserve().saturating_add(1)
+            self.unused_reserve()
+        };
+        console
+            .saturating_add(self.unused_restart_reserve())
+            .saturating_add(1)
+    }
+
+    /// The free session slots a boot start of the profile `profile` needs:
+    /// one and the console reserve's unused part, and for a profile that
+    /// does not restart the restart reserve's unused part too.
+    fn room_for_boot(&self, profile: usize) -> usize
+    {
+        let restart = if self.is_reserved(profile)
+        {
+            0
         }
+        else
+        {
+            self.unused_restart_reserve()
+        };
+        self.unused_reserve()
+            .saturating_add(restart)
+            .saturating_add(1)
     }
 
     /// The capacity the session table has to grow to before an open from the
@@ -439,19 +521,21 @@ impl Tables
         self.sessions.wants(room)
     }
 
-    /// The capacity the session table has to grow to before a session
-    /// started at boot can take a slot; `None` when it has the room.
+    /// The capacity the session table has to grow to before a session of
+    /// the profile `profile` started at boot can take a slot; `None` when it
+    /// has the room.
     #[must_use]
-    pub fn room_wanted_boot(&self) -> Option<usize>
+    pub fn room_wanted_boot(&self, profile: usize) -> Option<usize>
     {
-        self.sessions.wants(self.unused_reserve().saturating_add(1))
+        self.sessions.wants(self.room_for_boot(profile))
     }
 
     /// Take a session slot for a session of the profile `profile`, of rank
     /// `rank`, that sessiond starts at boot, with no interface: its entry
     /// busy and holding no cap yet, counted against no quota, and admitted
-    /// only when the free slots after it still cover the reserve's unused
-    /// part; its key.
+    /// only when the free slots after it still cover the console reserve's
+    /// unused part, and the restart reserve's unless the profile restarts;
+    /// its key.
     ///
     /// # Errors
     /// [`Refused::Closing`] once the shutdown step has begun;
@@ -462,18 +546,33 @@ impl Tables
         {
             return Err(Refused::Closing);
         }
-        if self.sessions.free() < self.unused_reserve().saturating_add(1)
+        if self.sessions.free() < self.room_for_boot(profile)
         {
             return Err(Refused::Full);
         }
-        self.sessions
+        let reserved = self.is_reserved(profile);
+        let key = self
+            .sessions
             .insert(Session {
                 profile,
                 rank,
+                reserve: if reserved
+                {
+                    Reserve::Restart
+                }
+                else
+                {
+                    Reserve::None
+                },
                 busy: true,
                 ..Session::default()
             })
-            .map_err(|_| Refused::Full)
+            .map_err(|_| Refused::Full)?;
+        if reserved
+        {
+            self.reserved_live = self.reserved_live.saturating_add(1);
+        }
+        Ok(key)
     }
 
     /// Take a session slot for a session of the profile `profile`, of rank
@@ -507,7 +606,14 @@ impl Tables
                 interface,
                 profile,
                 rank,
-                console: entry.console,
+                reserve: if entry.console
+                {
+                    Reserve::Console
+                }
+                else
+                {
+                    Reserve::None
+                },
                 busy: true,
                 ..Session::default()
             })
@@ -534,9 +640,12 @@ impl Tables
         {
             owner.sessions = owner.sessions.saturating_sub(1);
         }
-        if session.console
+        match session.reserve
         {
-            self.console_live = self.console_live.saturating_sub(1);
+            Reserve::Console => self.console_live = self.console_live.saturating_sub(1),
+            Reserve::Restart => self.reserved_live = self.reserved_live.saturating_sub(1),
+            Reserve::None =>
+            {}
         }
         if session.hangup_ms != 0
         {
@@ -664,9 +773,9 @@ impl Tables
     }
 
     /// Hang up the session `key` names: its end armed at `deadline_ms`
-    /// (nonzero), when it is live and not hung up already; `false` when it
-    /// is not armed.
-    pub fn hang_up(&mut self, key: u64, deadline_ms: u64) -> bool
+    /// (nonzero), when it is live and not hung up already, marked
+    /// [`Session::hung_up`] with `why`; `false` when it is not armed.
+    pub fn hang_up(&mut self, key: u64, deadline_ms: u64, why: HangUp) -> bool
     {
         let Some(session) = self.sessions.get_mut(key)
         else
@@ -678,6 +787,7 @@ impl Tables
             return false;
         }
         session.hangup_ms = deadline_ms;
+        session.hung_up = why;
         self.armed = self.armed.saturating_add(1);
         true
     }
@@ -975,11 +1085,43 @@ mod tests
         assert_eq!(t.interfaces.get(other).unwrap().sessions, 0);
         // One slot is left, the console's reserve wants two.
         assert_eq!(t.open_boot(4, 9), Err(Refused::Full));
-        assert_eq!(t.room_wanted_boot(), Some(6));
+        assert_eq!(t.room_wanted_boot(4), Some(6));
         // An interface's end retires none of the boot sessions.
         assert_eq!(t.retire_first(|s| s.interface == other), None);
         t.close();
         assert_eq!(t.open_boot(4, 9), Err(Refused::Closing));
+    }
+
+    // Defect caught: an interface's open, or a boot start of a profile that
+    // does not restart, taking the slot a server's restart needs, so the
+    // restart is refused when the table cannot grow; or the reserve kept
+    // for a server whose session lives.
+    #[test]
+    fn the_restart_reserve_is_kept_for_each_server_without_a_session()
+    {
+        let (mut t, other, console) = tables(4);
+        t.restarts = vec![Restarts::new(2), Restarts::default()];
+        // Four slots: the console's two, the server's one, one for others.
+        t.open(other, 1, 0).unwrap();
+        assert_eq!(t.open(other, 1, 0), Err(Refused::Full));
+        assert_eq!(t.room_wanted(other), Some(8));
+        assert_eq!(t.open_boot(1, 0), Err(Refused::Full));
+        assert_eq!(t.room_wanted_boot(1), Some(8));
+        let first = t.open(console, 1, 0).unwrap();
+        t.open(console, 1, 0).unwrap();
+        assert_eq!(t.open(console, 1, 0), Err(Refused::Full));
+        assert_eq!(t.room_wanted(console), Some(8));
+        // The server's start takes the slot kept for it.
+        assert_eq!(t.room_wanted_boot(0), None);
+        let server = t.open_boot(0, 0).unwrap();
+        assert_eq!(t.sessions.get(server).unwrap().reserve, Reserve::Restart);
+        // While its session lives nothing is kept for it.
+        end(&mut t, first);
+        t.open(console, 1, 0).unwrap();
+        // Its end keeps the slot for its restart again.
+        end(&mut t, server);
+        assert_eq!(t.open(console, 1, 0), Err(Refused::Full));
+        t.open_boot(0, 0).unwrap();
     }
 
     // Defect caught: a profile that requires another opened while that
@@ -1257,9 +1399,13 @@ mod tests
     {
         let (mut t, key) = with_session();
         assert_eq!(t.next_deadline(), None);
-        assert!(t.hang_up(key, 100));
-        assert!(!t.hang_up(key, 50), "hung up twice");
-        assert!(!t.hang_up(key ^ 1, 50), "no session has the key");
+        assert!(t.hang_up(key, 100, HangUp::OwnersLost));
+        assert_eq!(t.sessions.get(key).unwrap().hung_up, HangUp::OwnersLost);
+        assert!(!t.hang_up(key, 50, HangUp::Other), "hung up twice");
+        assert!(
+            !t.hang_up(key ^ 1, 50, HangUp::Other),
+            "no session has the key"
+        );
         assert_eq!(t.next_deadline(), Some(100));
         assert_eq!(t.retire_expired(99), None);
         let slot = t.retire_expired(100).unwrap();
@@ -1268,7 +1414,7 @@ mod tests
         let _ = t.sessions.unpin(slot);
         // A session ended otherwise disarms too.
         let (mut t, key) = with_session();
-        assert!(t.hang_up(key, 900));
+        assert!(t.hang_up(key, 900, HangUp::Other));
         assert_eq!(t.next_deadline(), Some(900));
         end(&mut t, key);
         assert_eq!(t.next_deadline(), None);
@@ -1295,6 +1441,7 @@ mod tests
         let held = Held {
             served: core::array::from_fn(|i| 200 + i as u64),
             used: core::array::from_fn(|i| 300 + i as u64),
+            resolved: core::array::from_fn(|i| 400 + i as u64),
         };
         let session = Session {
             interface: 1,
@@ -1306,7 +1453,8 @@ mod tests
             handle: 14,
             jobs: 15,
             started: true,
-            console: true,
+            reserve: Reserve::Restart,
+            hung_up: HangUp::OwnersLost,
             busy: true,
             vfsd_endpoint: 16,
             vfsd_parent: 17,
@@ -1326,6 +1474,7 @@ mod tests
         let mut expected: Vec<u64> = (11..=22)
             .chain(held.served)
             .chain(held.used)
+            .chain(held.resolved)
             .chain(101..=108)
             .collect();
         expected.sort_unstable();

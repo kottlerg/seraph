@@ -95,6 +95,21 @@ right, so every directory lists exactly what it holds. A `/settings` directory, 
 its `state` and `cache`, and a group are made in the owner's storage, each component of its path,
 when a walk first reaches it and it is absent.
 
+**A server's session view.** With `INIT`'s `VIEW_SERVER`, which sessiond sets for a session of a
+`preset = server` profile, the session view holds only what its leader's entry is given. At
+`ADOPT_LEADER` the view service composes the leader's holdings as a launch with `LAUNCH_ASKS`
+composes a child's, the whole session standing as launcher and as ceiling
+(`viewd_compose::launch::server_view`; [launch.md](launch.md) § The grant), and keeps the part the
+session's rules grant: a part only an ask on consent covers, which a launch would refer to the
+leader, is withheld, since no person is there to consent ([launch.md](launch.md#the-rules) § The
+rules). The root then lists, in the order above, only what the holdings hold and the leader's
+entry declares, as a launch view's does ([launch.md](launch.md) § The launch view's tree), and
+any other entry is absent: `/apps`, read-only, lists the leader's own app, its interpreter's and
+those its entry's `views` names, unless the entry is granted `apps`, and `/scratch` is held; a
+granted `volume:<name>` holds the volume once it is placed. Before `ADOPT_LEADER` the view holds
+only `/apps`, read-only and listing every app, which sessiond walks to the leader's bundle before
+the leader runs, so no process of the session reaches more than the leader's entry is given.
+
 **The leader's own app.** A view's own app is the app its process runs: a launch view's, the
 launched child's ([launch.md](launch.md) § The launch view's tree), and the session view's, the
 leader's, which the view service reads on the launcher copy `ADOPT_LEADER` carries, from procmgr's

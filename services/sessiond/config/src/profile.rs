@@ -2183,7 +2183,7 @@ mod proofs
     /// [`step_from_any_state`] on the log scope: taken, as a list of names, and
     /// refused.
     #[kani::proof]
-    #[kani::unwind(21)]
+    #[kani::unwind(23)]
     fn profile_step_holds_on_log_scope()
     {
         step_from_any_state("log_scope", "own");

@@ -1223,9 +1223,9 @@ mod proofs
     /// Every record's scalars, bytes 80 to 128, any, under any mask, are
     /// read as the layout reads them. No loop but the fixed copies of the
     /// words, of at most 8 bytes, and the comparison of the two readings,
-    /// whose `lines` array is 168 bytes.
+    /// whose `lines` array is 176 bytes.
     #[kani::proof]
-    #[kani::unwind(169)]
+    #[kani::unwind(177)]
     fn every_record_scalar_is_judged()
     {
         let mut bytes = [0u8; RECORD_SIZE];

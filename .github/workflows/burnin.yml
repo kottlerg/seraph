@@ -4,8 +4,8 @@
 # .github/workflows/burnin.yml
 
 # The burn-in tier: each canonical boot repeated, on a tag push or a manual
-# dispatch, and every bounded proof (docs/testing.md § Coverage tiers,
-# § Bounded verification).
+# dispatch (docs/testing.md § Coverage tiers). The bounded proofs of a tag
+# run in kani-fuzz.yml.
 
 name: burn-in
 
@@ -16,13 +16,6 @@ on:
   # dispatch stress-tests whatever ref it targets and mints no version-named
   # artifacts. Release certification reads the tag-push run only.
   workflow_dispatch:
-    inputs:
-      kani-prove-all:
-        description: >-
-          Prove every crate, stored passes or not
-        type: boolean
-        required: false
-        default: false
 
 concurrency:
   group: burnin-${{ github.ref }}
@@ -210,16 +203,3 @@ jobs:
             target/xtask/run/**/*.crash.txt
             target/xtask/run/**/*.stall.txt
           if-no-files-found: ignore
-
-  kani:
-    # Every bounded proof, one job per crate or shard, as build-test.yml
-    # runs the crates a change can affect (.github/workflows/kani.yml;
-    # docs/testing.md § Bounded verification). A job whose pass a run of
-    # this repository stored is not run again unless the dispatch's
-    # kani-prove-all asks; reading the stored passes needs `actions: read`.
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/kani.yml
-    with:
-      skip-passed: ${{ !inputs.kani-prove-all }}

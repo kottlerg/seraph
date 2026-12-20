@@ -625,8 +625,12 @@ gives the PR-level linear view.
   sizes MUST report, in its `## Validation` section, the local sizing run of each such harness
   that [testing.md](testing.md#bounded-verification) § Bounded verification owes: its
   verification time, the peak resident memory of the run, its unwind bounds, and the head it
-  ran at. That run is the PR's proof of the harness: its CI run proves no harness while
-  `master`'s tip run passed or is running (§ CI Gating).
+  ran at. That run is the PR's proof of the harness: no CI run of a pull request proves one
+  (§ CI Gating).
+- Every PR body whose change owes local fuzz runs, as `cargo xtask cells` lists them
+  (`==> local fuzz runs owed`, [testing.md](testing.md#fuzzing) § Fuzzing), MUST report in its
+  `## Validation` section each owed target's run at the default count (`cargo xtask fuzz <target>`),
+  its outcome and the head it ran at: no CI run of a pull request fuzzes (§ CI Gating).
 
 ## CI Gating
 
@@ -714,41 +718,44 @@ the pull request merged into the batch while that run went on, the cell is prove
 fix the batch rule admits. When no such commit is found, or the runs cannot
 be read, every cell is owed.
 
-`host-tests` runs on every change. The `kani` jobs prove the crates the change can affect, one job
-per crate or per shard of a crate, and `fuzz` runs the targets whose crates the change can affect,
-and every target when it can affect the engine, the targets' crate or the fuzz driver; `master`'s
-push run runs every target when the change can affect any of them, or xtask, which drives them, and
-so does a pull request's run whose base lies below `master`'s tip. Both measure the change from the
-same base as the cells, so a proof or a fuzz run that a red or cancelled `master` run left unproven
-stays owed too. The proofs follow the rule above that a run proves the change no other run proves or
-is proving: `master`'s push run of a merge proves the merge's change, so a pull request whose base
-is `master`'s tip, whose run passed or is proving its change, owes no proof and runs no `kani` job.
-While a red or cancelled `master` run leaves a change unproven, a pull request's base lies below the
-tip, and its run proves from that base, its own change included, so the head that merges onto a red
-tip under the batch rule has shown the tip's proofs green. An input of every proof is what can
-change a harness's verdict or what is stored as one: Cargo's configuration, the toolchain pin, the
-command that holds the Kani pin, the arguments Kani runs with and the judge of its output, and
-`kani.yml`, whose `prove` job runs that command and stores its pass. The workspace manifest and lock
-file count by each crate's share of them (the lock entries its build resolves, the manifest less its
-member lists), so a change to one proves only the crates whose share it changes, and those a source
-of whose closure reads it whole. The other workflows decide whether a job runs, not what a harness
-proves, so they are inputs of every build but of no proof; a change to `build-test.yml`, which calls
-the `kani` jobs, also has them prove the crate with the fewest harnesses, past any pass stored for
-it, so the call is exercised. The `summary` job reports the run: it fails when a job failed or was
-cancelled, or was skipped although the change owed it.
+`host-tests` runs on every change. No pull request's run and no push run of `master` holds a Kani
+or a fuzz job: the bounded proofs and the fuzz tier run in `kani-fuzz.yml`, on every push to
+`master`, on a tag push and on a manual dispatch, and gate nothing, so the length of a proof or a
+fuzz run holds no merge. A newer push to `master` cancels an older
+push's run of it, so at most one runs, of the newest tip, and it proves and fuzzes every merge below
+that tip; a tag's run and a dispatched run are never cancelled. Its jobs run at most four side by
+side, so a run leaves the repository's other runners to the `build-test` runs that gate. No check
+of it enters a pull request's check rollup, and the merge gate reads `build-test`'s run of
+`master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run that is pending or
+failed at the tip holds no merge. There is no scheduled CI run in the project.
 
-The bounded proofs gate `master`'s push runs on the crates their merges can affect, not on the whole
-set, which burn-in checks against the stored passes and the release host runs prove past them
-([testing.md](testing.md#bounded-verification) § Bounded verification). A failed proof fails
-`master`'s run of the merge, a red run of the batch: nothing merges but a head whose run, selected
-after it, proved the proof again. A pull request can thus merge having broken a proof of a harness
-it did not change, and the break shows on `master`'s run of its merge; a harness its diff adds or
-changes it proves locally (§ PR-body checklist discipline). The `kani-result` job judges the `kani`
-jobs of a run that calls them, failing when a proof job failed, ran past its timeout or was
-cancelled, and `summary` judges the call, passing a skipped one only when `select` owed no proof. A
-job whose pass a run of this repository stored, at the same inputs, runs no proof job (testing.md §
-Bounded verification), and a run whose change affects no proof crate, or whose jobs all have stored
-passes, runs no proof job and passes, with a notice that no job was owed.
+A pull request proves its own harnesses and fuzz targets locally instead: a harness its diff adds or
+changes, or whose property its change changes, by the local run § PR-body checklist discipline
+names, and a fuzz target its change reaches (the target, its seeds, or the code it fuzzes, as
+`cargo xtask cells` lists them) by a local run of that target at the default count
+(`cargo xtask fuzz <target>`), reported in the PR body's `## Validation` section with its outcome
+and head ([testing.md](testing.md#fuzzing) § Fuzzing). A proof or a parser defect a change brings
+in elsewhere shows on `kani-fuzz.yml`'s run of the merge, or of a newer tip. A failure of that run
+is a defect of `master`: it is recorded on the rolling Issue of the scope of the failing crate or
+target, or on an Issue of its own, and fixed before the release (§ Release Production).
+
+An input of every proof is what can change a harness's verdict or what is stored as one: Cargo's
+configuration, the toolchain pin, the command that holds the Kani pin, the arguments Kani runs with
+and the judge of its output, and `kani.yml`, whose `prove` job runs that command and stores its
+pass. The workspace manifest and lock file count by each crate's share of them (the lock entries its
+build resolves, the manifest less its member lists), so a change to one proves only the crates whose
+share it changes, and those a source of whose closure reads it whole. The other workflows decide
+whether a job runs, not what a harness proves, so they are inputs of every build but of no proof; a
+change to `kani-fuzz.yml`, which calls the `kani` jobs, also has `cargo xtask kani --since` select
+the crate with the fewest harnesses, past any pass stored for it, so the call is exercised. The
+`summary` job reports a `build-test` run: it fails when a job failed or was cancelled, or was
+skipped although the change owed it.
+
+A `kani-fuzz.yml` run proves every crate that holds a harness, each job skipped when a run of this
+repository stored its pass at the same inputs (testing.md § Bounded verification), and runs every
+fuzz target. The `kani-result` job judges the `kani` jobs, failing when a proof job failed, ran past
+its timeout or was cancelled; a run whose jobs all have stored passes runs no proof job and passes,
+with a notice that no job was owed.
 
 ## Release Production
 
@@ -831,7 +838,7 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    maintainer has decided the list of step 2. Once the maintainer approves
    the tag, tag that commit and push the tag:
    `git tag v<X>.<Y>.<Z> && git push origin v<X>.<Y>.<Z>`.
-6. The tag push triggers `release.yml` and `burnin.yml`. The `preflight` job in
+6. The tag push triggers `release.yml`, `burnin.yml` and `kani-fuzz.yml`. The `preflight` job in
    `release.yml` aborts the run before any image is built if the workspace
    version does not match the tag or the notes file is missing or does not
    follow `TEMPLATE.md`'s structure. Otherwise the run builds each
@@ -839,8 +846,8 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    ([build-system.md](build-system.md#symbols-store) § Symbols Store), and
    the draft Release carries each image and each archive, compressed, with
    their checksums in `SHA256SUMS`.
-7. The draft Release is published once the `burnin.yml` run for the same tag
-   has completed successfully and the maintainer approves the publishing. No
+7. The draft Release is published once the `burnin.yml` and `kani-fuzz.yml` runs for the same
+   tag have completed successfully and the maintainer approves the publishing. No
    workflow publishes it.
 8. On the maintainer's approval of this step's milestone work: `v<X>.<Y>.<Z+1>` is created
    when no `v<X>.<Y>.*` milestone above `v<X>.<Y>.<Z>` is open. Every Issue in `v<X>.<Y>.<Z>`

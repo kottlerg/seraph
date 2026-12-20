@@ -1151,8 +1151,34 @@ fn put(out: &mut [u8], range: Range<usize>, value: &[u8])
 #[cfg(kani)]
 mod proofs
 {
-    use super::{RECORD_SIZE, at, joined_step, zero};
-    use crate::property;
+    use super::{RECORD_SIZE, Unfit, at, encode_list, joined_step, word16, zero};
+    use crate::{profile, property};
+
+    /// A `log_scope` of [`super::LOG_SCOPE_FIELD`] (144) bytes, `sessions`
+    /// and three ascending names.
+    const SCOPE_FITS: &str = "sessions aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ccccc";
+    /// One byte more than its field holds.
+    const SCOPE_LONG: &str = "sessions aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccc";
+
+    /// The field of `log_scope` takes a value to its last byte, written with
+    /// its length, and refuses a value one byte longer whole, as a longer list
+    /// of another key is refused, so no record holds a truncated scope. Each
+    /// text is constant; the bound covers the walk of its 145 bytes.
+    #[kani::proof]
+    #[kani::unwind(147)]
+    fn log_scope_fits_its_field_to_the_byte()
+    {
+        assert!(SCOPE_FITS.len() == super::LOG_SCOPE_FIELD);
+        assert!(SCOPE_LONG.len() == super::LOG_SCOPE_FIELD + 1);
+        let mut out = [0u8; RECORD_SIZE];
+        assert!(encode_list(5, profile::key::LOG_SCOPE, SCOPE_FITS, &mut out) == Ok(()));
+        assert!(usize::from(word16(&out, at::LIST_LENS[5].clone())) == SCOPE_FITS.len());
+        let mut out = [0u8; RECORD_SIZE];
+        assert!(
+            encode_list(5, profile::key::LOG_SCOPE, SCOPE_LONG, &mut out)
+                == Err(Unfit::List("log_scope"))
+        );
+    }
 
     /// Every header's fields are judged as their layout reads: the magic, the
     /// version and the two counts, 14 bytes, any. No loop but the comparison
@@ -1575,38 +1601,34 @@ mod tests
         );
     }
 
-    // A `log_scope` past its field is refused whole, as a longer list of
-    // another key is, and two names of the longest form fit.
+    // A `log_scope` of 144 bytes, its field, is written; one byte more is
+    // refused whole at load with the error class of a longer `requires` or
+    // `clients`, and a record whose length passes the field is refused, never
+    // read truncated.
     #[test]
-    fn log_scope_past_its_field_is_unfit()
+    fn log_scope_fits_its_field_to_the_byte()
     {
-        let name = |c: char| c.to_string().repeat(NAME_MAX);
-        let fits = format!("sessions {} {}", name('a'), name('b'));
+        let text = |scope: &str| format!("leader = app test.seraph.a main\nlog_scope = {scope}\n");
+        let base = format!("sessions {} {}", "a".repeat(NAME_MAX), "b".repeat(NAME_MAX));
+        let fits = format!("{base} ccccc");
+        let long = format!("{base} cccccc");
+        assert_eq!(
+            (fits.len(), long.len()),
+            (LIST_FIELDS[5], LIST_FIELDS[5] + 1)
+        );
         let mut out = [0u8; RECORD_SIZE];
         assert_eq!(
-            encode(
-                "srv",
-                &fields(
-                    "srv",
-                    &format!("leader = app test.seraph.a main\nlog_scope = {fits}\n")
-                ),
-                &mut out
-            ),
+            encode_file(b"srv", text(&fits).as_bytes(), &mut out),
             Ok(())
         );
-        let long = format!("{fits} {}", name('c'));
-        assert!(long.len() > LIST_FIELDS[5]);
-        let mut out = [0u8; RECORD_SIZE];
+        assert!(tokens(decode(&out).expect("its own record").profile.log_scope).eq(tokens(&fits)));
+        let mut bad = out;
+        bad[at::LIST_LENS[5].clone()]
+            .copy_from_slice(&u16::try_from(long.len()).unwrap().to_le_bytes());
+        assert_eq!(decode(&bad).map(|_| ()), Err(Fault::Field("log_scope")));
         assert_eq!(
-            encode(
-                "srv",
-                &fields(
-                    "srv",
-                    &format!("leader = app test.seraph.a main\nlog_scope = {long}\n")
-                ),
-                &mut out
-            ),
-            Err(Unfit::List("log_scope"))
+            encode_file(b"srv", text(&long).as_bytes(), &mut out),
+            Err(Refusal::Unfit(Unfit::List("log_scope")))
         );
     }
 

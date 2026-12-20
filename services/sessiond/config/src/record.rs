@@ -65,7 +65,7 @@ pub const PROFILE_MAGIC: [u8; 8] = *b"SRPHMPRF";
 pub const SPACE_MAGIC: [u8; 8] = *b"SRPHSPCE";
 
 /// The version of the header and of each record.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 2;
 
 /// The longest name, an entry name (`objsig::app::ident::ENTRY_NAME_MAX`).
 pub const NAME_MAX: usize = objsig::app::ident::ENTRY_NAME_MAX;
@@ -1511,14 +1511,20 @@ mod tests
         );
     }
 
-    // Defect caught: a record of version 2 taken, whose byte 128 and tail
-    // are reserved bytes, so a stale record reads as a current one.
+    // Defect caught: a record written before `endpoint_restart` and
+    // `clients` were keys, whose byte 128 and `clients` field were reserved
+    // zero bytes, read other than as one stating neither key, so the keys
+    // would need a version of their own.
     #[test]
-    fn a_version_two_record_is_refused()
+    fn a_record_without_the_new_keys_decodes_as_before()
     {
-        let mut old = record_of(SERVER);
-        old[at::VERSION].copy_from_slice(&2u16.to_le_bytes());
-        assert_eq!(decode(&old).map(|_| ()), Err(Fault::Version));
+        let record = record_of(SERVER);
+        let clients = at::LISTS[4].clone();
+        assert_eq!(record[at::ENDPOINT_RESTART], 0);
+        assert!(record[clients].iter().all(|&byte| byte == 0));
+        let decoded = decode(&record).expect("a record stating neither key");
+        assert_eq!(decoded.profile.endpoint_restart, EndpointRestart::Keep);
+        assert_eq!(decoded.profile.clients().count(), 0);
     }
 
     // Defect caught: a `clients` list past its field written truncated, so a

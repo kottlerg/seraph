@@ -366,7 +366,7 @@ bytes. The reader writes the header last.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Magic, the bytes `SRPHSTMT` |
-| 8 | 2 | Version, 3 |
+| 8 | 2 | Version, 2 |
 | 10 | 2 | The count of profile records, 0 to 16 |
 | 12 | 2 | The count of space records, 0 to `record::SPACES_MAX` (8) |
 | 14 | 4082 | Zero |
@@ -376,7 +376,7 @@ A profile record is one page:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Magic, the bytes `SRPHMPRF` |
-| 8 | 2 | Version, 3 |
+| 8 | 2 | Version, 2 |
 | 10 | 1 | The name's length, 1 to 64 |
 | 11 | 1 | Zero |
 | 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`, `unsealed`, `endpoint_restart`, `clients`; a bit past the last key, or the bit of `seeds`, is refused |
@@ -431,7 +431,7 @@ A space record is one page, in the slot of its index from `SPACES_AT`:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Magic, the bytes `SRPHSPCE` |
-| 8 | 2 | Version, 3 |
+| 8 | 2 | Version, 2 |
 | 10 | 2 | The line's length, 1 to `record::SPACE_FIELD` (624) |
 | 12 | 4 | Zero |
 | 16 | 624 | The line: the space's words, its name then its grants as the file gives them, joined by one space, zero past its length |

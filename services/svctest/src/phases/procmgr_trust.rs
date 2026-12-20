@@ -12,7 +12,9 @@
 //! The phase opens the test statement under the build root's pin, reads the
 //! machine set through the handle, and shows the opens and reads procmgr
 //! refuses, and the statement's machine app refused to svctest, whose tree
-//! holds no set. `TRUST_EXTEND`, which builds a tree's set from the
+//! holds no set. Under `local` it opens a statement the machine local test
+//! root signs, which svctest's image enrols marked `MACHINE_LOCAL` by a trust
+//! request, and shows the same statement signed by the build's key refused. `TRUST_EXTEND`, which builds a tree's set from the
 //! statement, is sessiond's alone, on its session creator: the
 //! `session_trust` phase shows a session's tree given the set and its leader
 //! created from the machine app, and the decisions only another holder of the
@@ -20,6 +22,7 @@
 //! (`process_table::trust_sets`). An image whose build identity held no
 //! machine test root carries no test statement, and the phase is skipped.
 
+use ipc::procmgr_labels::LocalRoot;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::Set;
 use objsig::app::listing::Location;
@@ -83,13 +86,13 @@ fn expect_refused(reply: &IpcMessage, want: u64, what: &str)
     );
 }
 
-/// `OPEN_INDEX` of the statement in `dir` under the machine count `count`
-/// and the pins `pins`: procmgr's reply.
-fn open(dir: &str, count: u64, pins: &[[u8; 64]], what: &str) -> IpcMessage
+/// `OPEN_INDEX` of the statement in `dir` under the machine count `count`,
+/// the pins `pins` and `local`: procmgr's reply.
+fn open_with(dir: &str, count: u64, local: LocalRoot, pins: &[[u8; 64]], what: &str) -> IpcMessage
 {
     let cap = namespace_lookup_dir(root_dir_cap(), dir, DIRECTORY_RIGHTS)
         .unwrap_or_else(|e| panic!("{PHASE}: look up {dir}: {e}"));
-    let request = procmgr_labels::OpenIndexRequest::new(count, 0, pins)
+    let request = procmgr_labels::OpenIndexRequest::new(count, 0, local, pins)
         .unwrap_or_else(|| panic!("{PHASE}: {what}: the request does not encode"));
     let mut words = [0u64; procmgr_labels::OPEN_INDEX_MAX_WORDS];
     let len = request.encode(&mut words);
@@ -100,6 +103,12 @@ fn open(dir: &str, count: u64, pins: &[[u8; 64]], what: &str) -> IpcMessage
     send(startup_info().procmgr_endpoint, &msg, what)
 }
 
+/// [`open_with`] without `local`.
+fn open(dir: &str, count: u64, pins: &[[u8; 64]], what: &str) -> IpcMessage
+{
+    open_with(dir, count, LocalRoot::Excluded, pins, what)
+}
+
 /// [`open`], required to succeed: the handle and the reply's words.
 fn opened(
     dir: &str,
@@ -108,7 +117,19 @@ fn opened(
     what: &str,
 ) -> (u64, procmgr_labels::OpenIndexReply)
 {
-    let reply = open(dir, count, pins, what);
+    opened_with(dir, count, LocalRoot::Excluded, pins, what)
+}
+
+/// [`open_with`], required to succeed: the handle and the reply's words.
+fn opened_with(
+    dir: &str,
+    count: u64,
+    local: LocalRoot,
+    pins: &[[u8; 64]],
+    what: &str,
+) -> (u64, procmgr_labels::OpenIndexReply)
+{
+    let reply = open_with(dir, count, local, pins, what);
     assert_eq!(
         reply.label,
         procmgr_errors::SUCCESS,
@@ -200,6 +221,7 @@ fn machine_app(handle: u64, root_pin: &[u8; 64]) -> App
 /// 3. The statement's machine app is refused `SIGNATURE_REFUSED` on
 ///    svctest's own procmgr cap: svctest's tree holds no set.
 /// 4. Once closed, the handle is refused `INVALID_BADGE`.
+/// 5. Under `local`, see [`local_root`].
 fn procmgr_trust_phase(_: &Caps)
 {
     let index = format!("{}/index", fixture::CONFIG_DIR);
@@ -289,6 +311,87 @@ fn procmgr_trust_phase(_: &Caps)
         Err(procmgr_errors::INVALID_BADGE),
         "{PHASE}: READ_MEMBER through a closed handle"
     );
+    local_root(&root_pin);
+}
+
+/// The boot store's `MACHINE_LOCAL` anchor admitted by `local`:
+///
+/// 1. The statement the machine local test root signs opens under `local`
+///    alone, procmgr naming as its verifier the pin its one file states,
+///    which is not the build root's (`root_pin`); the file reads back
+///    through the handle under the same pin.
+/// 2. The same statement signed by the build's key is refused under `local`
+///    alone `NOT_ADMITTED`, and opens under `local` and the build root's
+///    pin, verified by the build root.
+fn local_root(root_pin: &[u8; 64])
+{
+    let local_dir = refusal_dir(fixture::LOCAL_SIGNED);
+    let reply = open_with(
+        &local_dir,
+        0,
+        LocalRoot::Admitted,
+        &[],
+        "the locally signed statement",
+    );
+    assert_eq!(
+        reply.label,
+        procmgr_errors::SUCCESS,
+        "{PHASE}: OPEN_INDEX of the locally signed statement under local refused: the boot \
+         store holds no MACHINE_LOCAL anchor of the machine local test root, which the image's \
+         trust request enrols (cargo xtask mkdisk --svctest stages it)"
+    );
+    let answer = procmgr_labels::OpenIndexReply::decode(&reply);
+    let (Some(answer), &[handle]) = (answer, reply.caps())
+    else
+    {
+        panic!("{PHASE}: OPEN_INDEX of the locally signed statement: a malformed reply");
+    };
+    let file = read_member(handle, fixture::LOCAL_PIN_NAME).unwrap_or_else(|code| {
+        panic!(
+            "{PHASE}: READ_MEMBER of {} refused {code}",
+            fixture::LOCAL_PIN_NAME
+        )
+    });
+    let local_pin = super::verified_read::parse_pin(&file.body(), fixture::LOCAL_PIN_NAME);
+    assert_ne!(
+        &local_pin, root_pin,
+        "{PHASE}: the machine local test root's pin is the build root's"
+    );
+    assert_eq!(
+        answer.pin, local_pin,
+        "{PHASE}: the pin of the locally signed statement's root"
+    );
+    assert_eq!(
+        file.reply.pin,
+        local_pin,
+        "{PHASE}: the root pin reported for {}",
+        fixture::LOCAL_PIN_NAME
+    );
+    close(handle, "the locally signed statement's handle");
+    let build_dir = refusal_dir(fixture::BUILD_SIGNED);
+    expect_refused(
+        &open_with(
+            &build_dir,
+            0,
+            LocalRoot::Admitted,
+            &[],
+            "the build-signed statement under local",
+        ),
+        procmgr_errors::NOT_ADMITTED,
+        "OPEN_INDEX of the build-signed statement under local alone",
+    );
+    let (handle, answer) = opened_with(
+        &build_dir,
+        0,
+        LocalRoot::Admitted,
+        &[*root_pin],
+        "the build-signed statement under local and the build root's pin",
+    );
+    assert_eq!(
+        &answer.pin, root_pin,
+        "{PHASE}: the pin of the build-signed statement's root"
+    );
+    close(handle, "the build-signed statement's handle");
 }
 
 /// `CREATE_FROM_APP` of the machine app on `endpoint`.

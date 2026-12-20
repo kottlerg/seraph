@@ -11,7 +11,8 @@
 //! A verified-index handle (`procmgr_labels::OPEN_INDEX`) names an
 //! [`IndexRecord`]: the statement's directory, the verified index's run on
 //! its opener's account, the pins and counts the handle applies to every
-//! read. A process holds at most `procmgr_labels::INDEX_HANDLES_PER_PROCESS`;
+//! read. The pins are the request's and, when it admits the machine's local
+//! root, that root's ([`admitted_roots`]). A process holds at most `procmgr_labels::INDEX_HANDLES_PER_PROCESS`;
 //! its handles close at its end.
 //!
 //! An anchor set (`procmgr_labels::TRUST_EXTEND`) is a [`SetRecord`]: the run
@@ -35,7 +36,8 @@ use alloc::vec::Vec;
 use ipc::badge::{Badge, Rights};
 use ipc::procmgr_errors;
 use ipc::procmgr_labels::{
-    INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, READ_MEMBER_NAME_MAX, VERIFIED_INDEX,
+    INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, OpenIndexRequest, READ_MEMBER_NAME_MAX,
+    VERIFIED_INDEX,
 };
 
 /// Bits of an id holding the slot: the rest of a badge's 48 identity bits
@@ -189,8 +191,9 @@ pub struct IndexRecord
     /// procmgr's copy of the opener's memmgr SEND, on whose account
     /// [`Self::run`] was granted and to which its close returns it.
     pub account: u64,
-    /// The roots the handle admits, by pin; the first `pin_count` are held.
-    pub pins: [[u8; 64]; INDEX_ADMIT_MAX],
+    /// The roots the handle admits, by pin ([`admitted_roots`]); the first
+    /// `pin_count` are held.
+    pub pins: [[u8; 64]; INDEX_ROOTS_MAX],
     /// How many of [`Self::pins`] are held.
     pub pin_count: usize,
     /// The most trust files the machine's `trust/` directory may hold.
@@ -215,6 +218,45 @@ impl IndexRecord
             .get(..self.pin_count)
             .is_some_and(|pins| pins.contains(pin))
     }
+}
+
+/// The most roots a verified-index handle admits: an `OPEN_INDEX` request's
+/// [`INDEX_ADMIT_MAX`] pins and the machine's local root.
+pub const INDEX_ROOTS_MAX: usize = INDEX_ADMIT_MAX + 1;
+
+/// The roots `request` admits, by pin, in [`IndexRecord::pins`]'s form, and
+/// how many: its pins, then, when it admits the machine's local root, the pin
+/// of `store`'s anchor marked `MACHINE_LOCAL` unless a pin of the request
+/// names it already. The store is the boot trust store, in which the
+/// bootloader keeps at most one such anchor; with none, the local root admits
+/// nothing.
+#[must_use]
+pub fn admitted_roots(
+    request: &OpenIndexRequest,
+    store: &objsig::TrustStore<'_>,
+) -> ([[u8; 64]; INDEX_ROOTS_MAX], usize)
+{
+    let mut pins = [[0u8; 64]; INDEX_ROOTS_MAX];
+    let named = request.pins();
+    for (slot, pin) in pins.iter_mut().zip(named)
+    {
+        *slot = *pin;
+    }
+    let mut count = named.len();
+    let local = request
+        .local
+        .is_admitted()
+        .then(|| store.anchors().find(|anchor| anchor.machine_local))
+        .flatten()
+        .map(|anchor| objsig::enrol::pin(anchor.key));
+    if let Some(pin) = local
+        && !named.contains(&pin)
+        && let Some(slot) = pins.get_mut(count)
+    {
+        *slot = pin;
+        count = count.saturating_add(1);
+    }
+    (pins, count)
 }
 
 /// An anchor set's record.
@@ -622,6 +664,8 @@ impl TrustSets
 #[cfg(test)]
 mod tests
 {
+    use ipc::procmgr_labels::LocalRoot;
+
     use super::*;
 
     fn run(cap: u64) -> HeldRun
@@ -642,7 +686,7 @@ mod tests
             run: run(1),
             directory: 2,
             account: 4,
-            pins: [[7; 64]; INDEX_ADMIT_MAX],
+            pins: [[7; 64]; INDEX_ROOTS_MAX],
             pin_count: 1,
             machine_count: 1,
             owner_count: 0,
@@ -674,6 +718,104 @@ mod tests
         assert_ne!(reused, first);
         assert!(sets.index(first).is_none());
         assert!(sets.index(second).is_some());
+    }
+
+    /// A store of anchors of the keys filled with `fills`, the one of
+    /// `machine_local`'s fill marked `MACHINE_LOCAL`, written to `out`.
+    fn store<'a>(
+        keys: &'a mut Vec<objsig::PublicKey>,
+        fills: &[u8],
+        machine_local: Option<u8>,
+        out: &'a mut [u8],
+    ) -> objsig::TrustStore<'a>
+    {
+        keys.extend(
+            fills
+                .iter()
+                .map(|fill| [*fill; objsig::composite::PUBLIC_KEY_LEN]),
+        );
+        keys.sort_by_key(objsig::key_id);
+        let anchors: Vec<objsig::AnchorSpec<'_>> = keys
+            .iter()
+            .map(|key| {
+                let local = Some(key[0]) == machine_local;
+                objsig::AnchorSpec {
+                    key,
+                    usage: objsig::Usage {
+                        roles: if local
+                        {
+                            objsig::RoleSet::MACHINE_LOCAL
+                        }
+                        else
+                        {
+                            objsig::RoleSet::of(&[objsig::Role::MachineConfiguration])
+                        },
+                        certify: true,
+                    },
+                    local: false,
+                    machine_local: local,
+                    label: "root",
+                }
+            })
+            .collect();
+        let len =
+            objsig::TrustStore::encode(0, objsig::BuiltinLock::NONE, &anchors, &[], out).unwrap();
+        drop(anchors);
+        objsig::TrustStore::parse(&out[..len]).unwrap()
+    }
+
+    // Defect caught: `admit local` resolved to an anchor other than the
+    // store's MACHINE_LOCAL one, admitted when the request does not ask for
+    // it, admitting something when the store holds no such anchor, or a
+    // named pin dropped; a handle admitting a pin past its count.
+    #[test]
+    fn the_local_root_is_admitted_as_the_store_s_machine_local_anchor_alone()
+    {
+        let pin = |fill: u8| objsig::enrol::pin(&[fill; objsig::composite::PUBLIC_KEY_LEN]);
+        let (mut keys, mut out) = (Vec::new(), vec![0u8; 64 * 1024]);
+        let with_local = store(&mut keys, &[1, 2, 3], Some(3), &mut out);
+        let (mut bare_keys, mut bare_out) = (Vec::new(), vec![0u8; 64 * 1024]);
+        let without = store(&mut bare_keys, &[1, 2, 3], None, &mut bare_out);
+        let named: Vec<[u8; 64]> = [1u8, 2, 9, 10].iter().map(|fill| pin(*fill)).collect();
+        let admitted = |local: bool, pins: &[[u8; 64]], store: &objsig::TrustStore<'_>| {
+            let local = if local
+            {
+                LocalRoot::Admitted
+            }
+            else
+            {
+                LocalRoot::Excluded
+            };
+            let request = OpenIndexRequest::new(0, 0, local, pins).unwrap();
+            let (pins, count) = admitted_roots(&request, store);
+            pins[..count].to_vec()
+        };
+        // The request's pins, in order, then the local root's.
+        assert_eq!(admitted(false, &named[..2], &with_local), named[..2]);
+        assert_eq!(
+            admitted(true, &named[..2], &with_local),
+            [named[0], named[1], pin(3)]
+        );
+        assert_eq!(admitted(true, &[], &with_local), [pin(3)]);
+        // Every named pin and the local root fit.
+        assert_eq!(admitted(true, &named, &with_local).len(), INDEX_ROOTS_MAX);
+        // A local root the request names already is held once.
+        assert_eq!(admitted(true, &[pin(3)], &with_local), [pin(3)]);
+        // A store with no MACHINE_LOCAL anchor admits no local root.
+        assert_eq!(admitted(true, &[], &without), Vec::<[u8; 64]>::new());
+        assert_eq!(admitted(true, &named[..1], &without), named[..1]);
+        // The record admits what it holds and nothing past its count.
+        let (pins, count) = admitted_roots(
+            &OpenIndexRequest::new(0, 0, LocalRoot::Admitted, &named[..1]).unwrap(),
+            &with_local,
+        );
+        let record = IndexRecord {
+            pins,
+            pin_count: count,
+            ..index(5)
+        };
+        assert!(record.admits(&pin(3)) && record.admits(&named[0]));
+        assert!(!record.admits(&[0; 64]) && !record.admits(&named[1]));
     }
 
     // Defect caught (the set's charge and its release at its last holder's

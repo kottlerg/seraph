@@ -20,8 +20,8 @@
 use ipc::{IpcMessage, sessiond_labels as sl};
 use sessiond_owners::OwnerId;
 use svctest_fixtures::statements::{
-    CEILING_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, GRANTS_DIR, IMAGE_NAMED_PROFILE, IMAGE_SPACE,
-    OLDER, OLDER_SEQUENCE, OWNED_OWNER, OWNED_PROFILE, SEQUENCE, SPACE, SPACE_OWNER,
+    BOOT_ROLE, CEILING_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, GRANTS_DIR, IMAGE_NAMED_PROFILE,
+    IMAGE_SPACE, OLDER, OLDER_SEQUENCE, OWNED_OWNER, OWNED_PROFILE, SEQUENCE, SPACE, SPACE_OWNER,
     UNBOUNDED_GRANT, UNHELD_SPACE, WRONG_ROLE,
 };
 
@@ -52,8 +52,9 @@ pub fn phases() -> &'static [Phase]
 ///    `REFUSED_READER` with the `ObserverEvent` word of the reader's end,
 ///    which is not 0, logs it, and serves the next step.
 /// 3. With an index signed in the configuration role in place of the test
-///    statement's, procmgr refuses its open and sessiond refuses the
-///    statement `REFUSED_INDEX`.
+///    statement's, and then one signed in the boot-configuration role,
+///    procmgr refuses each open and sessiond refuses the statement
+///    `REFUSED_INDEX`.
 /// 4. A plain read takes the test statement, of `SEQUENCE`, and applies it:
 ///    one machine profile taken, `machine-owned`, and three refused, each
 ///    logged: `machine-ceiling`, which sets a key image policy's
@@ -113,14 +114,13 @@ fn machine_config_phase(caps: &Caps)
         "the machine's statement was refused: Reader(",
         "the crashing reader",
     );
+    for (statement, what) in [
+        (WRONG_ROLE, "the configuration-role index"),
+        (BOOT_ROLE, "the boot-configuration-role index"),
+    ]
     {
-        let _wrong_role = Swapped::from(PHASE, WRONG_ROLE, &["index"]);
-        refused(
-            operator,
-            sl::READ_PLAIN,
-            sl::REFUSED_INDEX,
-            "the wrong-role index",
-        );
+        let _wrong_role = Swapped::from(PHASE, statement, &["index"]);
+        refused(operator, sl::READ_PLAIN, sl::REFUSED_INDEX, what);
     }
     read(operator, 1);
     reader_origin(query);

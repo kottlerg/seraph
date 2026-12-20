@@ -1,0 +1,3 @@
+Einterface.console = console
+machine-config = admit local
+machine-config.trust = 1

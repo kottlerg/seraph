@@ -136,9 +136,9 @@ use crate::procmgr_labels::{
     unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_labels::{
-    INDEX_ADMIT_MAX, OPEN_INDEX_MAX_WORDS, OPEN_INDEX_REPLY_WORDS, OpenIndexReply,
-    OpenIndexRequest, READ_MEMBER, READ_MEMBER_NAME_MAX, ReadMemberRequest, TRUST_COUNT_MAX,
-    TRUST_DIR_MACHINE, trust_dirs,
+    INDEX_ADMIT_LOCAL, INDEX_ADMIT_MAX, LocalRoot, OPEN_INDEX_MAX_WORDS, OPEN_INDEX_REPLY_WORDS,
+    OpenIndexReply, OpenIndexRequest, READ_MEMBER, READ_MEMBER_NAME_MAX, ReadMemberRequest,
+    TRUST_COUNT_MAX, TRUST_DIR_MACHINE, trust_dirs,
 };
 use crate::procmgr_process_state::{EXITED, process_reason};
 use crate::procmgr_snapshot::{
@@ -5085,18 +5085,26 @@ pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
 }
 
 /// [`OpenIndexRequest::decode`] takes a request exactly when its word count
-/// is 3 plus 8 for each pin, its word 2 (the number of pins) is 1 to
-/// [`INDEX_ADMIT_MAX`] and its words 0 and 1 (the counts) are each at most
-/// [`TRUST_COUNT_MAX`], and then reads the counts from words 0 and 1 and the
-/// pins from word 3 on, each word's bytes in little-endian order; what it
-/// reads, sent again as [`OpenIndexRequest::encode`] writes it, is read back
-/// the same and is the words read.
+/// is 3 plus 8 for each pin, its word 2 sets no bit above
+/// [`INDEX_ADMIT_LOCAL`] and holds below it the number of pins, 0 to
+/// [`INDEX_ADMIT_MAX`] with that flag and 1 to [`INDEX_ADMIT_MAX`] without
+/// it, and its words 0 and 1 (the counts) are each at most
+/// [`TRUST_COUNT_MAX`], and then reads the counts from words 0 and 1, the
+/// flag from word 2 and the pins from word 3 on, each word's bytes in
+/// little-endian order; what it reads, sent again as
+/// [`OpenIndexRequest::encode`] writes it, is read back the same and is the
+/// words read.
 pub(crate) fn open_index_request_holds(req: &IpcMessage)
 {
     if let Some(read) = open_index_request_read_holds(req)
     {
         open_index_round_trip_holds(req, &read);
-        open_index_built_holds(read.machine_count, read.owner_count, read.pins());
+        open_index_built_holds(
+            read.machine_count,
+            read.owner_count,
+            read.local,
+            read.pins(),
+        );
     }
 }
 
@@ -5105,9 +5113,12 @@ pub(crate) fn open_index_request_holds(req: &IpcMessage)
 /// it and reads its counts and pins from their words; gives what it read.
 pub(crate) fn open_index_request_read_holds(req: &IpcMessage) -> Option<OpenIndexRequest>
 {
-    let pins = word_of(req, 2);
+    let flags = word_of(req, 2);
+    let local = flags & INDEX_ADMIT_LOCAL != 0;
+    let pins = flags & (INDEX_ADMIT_LOCAL - 1);
     let layout = req.word_count() >= 3
-        && (1..=INDEX_ADMIT_MAX as u64).contains(&pins)
+        && flags >> 9 == 0
+        && (u64::from(!local)..=INDEX_ADMIT_MAX as u64).contains(&pins)
         && req.word_count() as u64 == pins.saturating_mul(8).saturating_add(3)
         && word_of(req, 0) <= TRUST_COUNT_MAX
         && word_of(req, 1) <= TRUST_COUNT_MAX;
@@ -5121,6 +5132,7 @@ pub(crate) fn open_index_request_read_holds(req: &IpcMessage) -> Option<OpenInde
     assert!(
         read.machine_count == word_of(req, 0)
             && read.owner_count == word_of(req, 1)
+            && read.local.is_admitted() == local
             && read.pins().len() as u64 == pins,
         "an OPEN_INDEX request's counts were misread"
     );
@@ -5137,17 +5149,25 @@ pub(crate) fn open_index_request_read_holds(req: &IpcMessage) -> Option<OpenInde
 }
 
 /// [`OpenIndexRequest::new`] builds a request exactly when each count is at
-/// most [`TRUST_COUNT_MAX`] and `pins` are 1 to [`INDEX_ADMIT_MAX`], and
-/// what it builds, written by [`OpenIndexRequest::encode`], is 3 words, the
-/// counts and the number of pins, and 8 words for each pin, each word's bytes
-/// in little-endian order, with the pins it was given. That a request so
-/// written is read back whole is [`open_index_request_read_holds`]'s.
-pub(crate) fn open_index_built_holds(machine_count: u64, owner_count: u64, pins: &[[u8; 64]])
+/// most [`TRUST_COUNT_MAX`] and `pins` are at most [`INDEX_ADMIT_MAX`] and
+/// at least 1 without `local`, and what it builds, written by
+/// [`OpenIndexRequest::encode`], is 3 words, the counts and the number of
+/// pins with [`INDEX_ADMIT_LOCAL`] when `local` admits the local root, and 8
+/// words for each pin,
+/// each word's bytes in little-endian order, with the pins it was given. That
+/// a request so written is read back whole is
+/// [`open_index_request_read_holds`]'s.
+pub(crate) fn open_index_built_holds(
+    machine_count: u64,
+    owner_count: u64,
+    local: LocalRoot,
+    pins: &[[u8; 64]],
+)
 {
-    let built = OpenIndexRequest::new(machine_count, owner_count, pins);
+    let built = OpenIndexRequest::new(machine_count, owner_count, local, pins);
     let expected = machine_count <= TRUST_COUNT_MAX
         && owner_count <= TRUST_COUNT_MAX
-        && (1..=INDEX_ADMIT_MAX).contains(&pins.len());
+        && (usize::from(!local.is_admitted())..=INDEX_ADMIT_MAX).contains(&pins.len());
     assert_eq!(
         built.is_some(),
         expected,
@@ -5161,11 +5181,19 @@ pub(crate) fn open_index_built_holds(machine_count: u64, owner_count: u64, pins:
     let mut words = [0u64; OPEN_INDEX_MAX_WORDS];
     let count = built.encode(&mut words);
     let word = |i: usize| words.get(i).copied();
+    let flag = if local.is_admitted()
+    {
+        INDEX_ADMIT_LOCAL
+    }
+    else
+    {
+        0
+    };
     assert!(
         count == pins.len().saturating_mul(8).saturating_add(3)
             && word(0) == Some(machine_count)
             && word(1) == Some(owner_count)
-            && word(2) == Some(pins.len() as u64),
+            && word(2) == Some(pins.len() as u64 | flag),
         "an OPEN_INDEX request's counts were not written as they were built"
     );
     for (i, pin) in pins.iter().enumerate()
@@ -7609,6 +7637,15 @@ mod tests
                     .is_err_and(|refused| refused.refusal() == Refusal::WrongKind)
         }));
         assert!(seeds.iter().any(|m| OpenIndexRequest::decode(m).is_some()));
+        // One admits the local root beside a pin, one the local root alone.
+        assert!(seeds.iter().any(|m| {
+            OpenIndexRequest::decode(m)
+                .is_some_and(|r| r.local.is_admitted() && r.pins().len() == 1)
+        }));
+        assert!(seeds.iter().any(|m| {
+            OpenIndexRequest::decode(m)
+                .is_some_and(|r| r.local.is_admitted() && r.pins().is_empty())
+        }));
         assert!(
             seeds
                 .iter()

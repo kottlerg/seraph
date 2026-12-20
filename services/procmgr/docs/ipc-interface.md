@@ -2974,8 +2974,8 @@ Open a verified-index handle on a machine's provisioning statement: procmgr read
 | caller's cap | The sender's own procmgr cap (kind 0), with any rights |
 | `data[0]` | The most trust files the machine's `trust/` directory may hold: 0 to `procmgr_labels::TRUST_COUNT_MAX` (16) |
 | `data[1]` | The most trust files an owner's trust directory may hold: 0 to `TRUST_COUNT_MAX` |
-| `data[2]` | The number of pins: 1 to `procmgr_labels::INDEX_ADMIT_MAX` (4) |
-| `data[3..]` | That many pins, the roots the statement may be signed under, eight words each, each word's bytes in little-endian order; no word after them (11 to 35 words in all, `procmgr_labels::OpenIndexRequest`) |
+| `data[2]` | Bits 0 to 7, the number of pins: 0 to `procmgr_labels::INDEX_ADMIT_MAX` (4), at least 1 without the flag; bit 8, `procmgr_labels::INDEX_ADMIT_LOCAL`, which admits the machine's local root, the boot store's anchor marked `MACHINE_LOCAL`; every other bit 0 |
+| `data[3..]` | That many pins, the roots the statement may be signed under, eight words each, each word's bytes in little-endian order; no word after them (3 to 35 words in all, `procmgr_labels::OpenIndexRequest`) |
 | cap[0] | The statement's directory; procmgr deletes it whatever the outcome, but a `BUSY` refusal, which returns every cap |
 
 procmgr serves it as follows:
@@ -2990,9 +2990,12 @@ procmgr serves it as follows:
 3. **One copy.** procmgr reads the directory's `index` once, 1 to
    `procmgr_labels::STATEMENT_INDEX_MAX` (64 KiB) bytes, into one run of frames on the sender's
    account, as `READ_VERIFIED` reads a file (§ Label 31, step 4).
-4. **Verify.** procmgr verifies the copy in the machine-configuration role under
-   `/data/machine/config/index`, refuses it unless the root that verified it is one of the pins,
-   and parses it as a statement index (`objsig::Statement`).
+4. **Verify.** The admitted roots are the pins, then, with `INDEX_ADMIT_LOCAL`, the pin of the
+   anchor of procmgr's boot store that carries `MACHINE_LOCAL` when the pins do not name it
+   (`process_table::trust_sets::admitted_roots`); with no such anchor the flag admits nothing.
+   procmgr verifies the copy in the machine-configuration role under `/data/machine/config/index`,
+   refuses it unless the root that verified it is one of the admitted roots, and parses it as a
+   statement index (`objsig::Statement`).
 5. **Record.** procmgr keeps the run mapped in its own address space, records the handle, and
    replies with it.
 
@@ -3013,8 +3016,8 @@ handle).
 | 21 | `LIMIT` | The sender holds `INDEX_HANDLES_PER_PROCESS` handles, or the max of its budget node or of an ancestor refused the run |
 | 26 | `FILE_MISMATCH` | The directory holds no `index` file |
 | 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
-| 32 | `NOT_ADMITTED` | The root that verified the index is none of the pins |
-| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a word count outside 11 to 35, or not one cap |
+| 32 | `NOT_ADMITTED` | The root that verified the index is none of the admitted roots |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a word count outside 3 to 35, or not one cap |
 
 ### Label 55: `READ_MEMBER`
 

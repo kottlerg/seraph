@@ -87,6 +87,7 @@ pub fn run(ctx: &BuildContext, args: &MkdiskArgs) -> Result<()>
     if let Some(set) = args.svctest
     {
         svctest_stage::stage(&ctx.sysroot, set.set())?;
+        svctest_stage::stage_machine_local_request(ctx, args.arch)?;
     }
     if args.ubench
     {

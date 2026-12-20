@@ -111,6 +111,25 @@ pub const UNSIGNED: &str = "unsigned";
 /// machine-configuration role: procmgr refuses to open it.
 pub const WRONG_ROLE: &str = "wrong-role";
 
+/// A statement whose index is signed in the boot-configuration role, not the
+/// machine-configuration role: procmgr refuses to open it.
+pub const BOOT_ROLE: &str = "boot-role";
+
+/// A statement whose index and one file, [`LOCAL_PIN_NAME`], the machine
+/// local test root signs as a root, which svctest's image enrols marked
+/// `MACHINE_LOCAL` by a trust request: opened under `local` alone, procmgr
+/// admits it, the root's pin its verifier.
+pub const LOCAL_SIGNED: &str = "local-signed";
+
+/// [`LOCAL_SIGNED`] signed by the build's key in its place: opened under
+/// `local` alone, procmgr refuses it `NOT_ADMITTED`.
+pub const BUILD_SIGNED: &str = "build-signed";
+
+/// The one file of [`LOCAL_SIGNED`] and [`BUILD_SIGNED`], in their indexes:
+/// the machine local test root's pin, as 128 lower-case hex digits and a
+/// newline.
+pub const LOCAL_PIN_NAME: &str = "local.pin";
+
 /// The directory of the test statement's machine profiles, in its index.
 pub const PROFILES_DIR: &str = "profiles";
 

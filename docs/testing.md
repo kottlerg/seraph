@@ -3530,14 +3530,15 @@ since all four in one CBMC problem took 29 minutes. The time limit of 10 minutes
 slowest harness of that run: room for a slower runner, and a harness past it costs the run no more
 than the limit. The slowest harnesses of `build-test` run 49823436782, devmgr-firmware's AML IRQ
 descriptor proof at 386 s and ipc's
-`procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
-it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
-`prove` job holds at most 417 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782, run 50425065174 for sessiond-config, run 50116663585 for devmgr-firmware and
-fatfs-parse, run 50425469333 for objsig's two layout proofs of version 1, and run 50439695817 for
-ipc): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in four of 311 to
-365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in three of 281 to 325 s,
-fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 7042 s in twenty of 281 to 401 s, objsig's 2279
+`procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_decoded_exactly` at 346 s,
+leave it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS`
+give, a `prove` job holds at most 417 s of harnesses by the times the weights were taken from
+(`build-test` run 49823436782, run 50425065174 for sessiond-config, run 50116663585 for
+devmgr-firmware and fatfs-parse, run 50425469333 for objsig's two layout proofs of version 1, and
+run 50439695817 for ipc): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's
+1380 s in four of 311 to 365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in
+three of 281 to 325 s, fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 7042 s in twenty of 281
+to 401 s, objsig's 2279
 s in six of 361 to 409 s, and sessiond-config's 3007 s in nine of 276 to 385 s. Each job adds about
 1.5 minutes of setup and build. The whole set runs as 71 jobs side by side. In the matrix's measured
 run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last

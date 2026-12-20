@@ -938,6 +938,18 @@ fn create_chunk_queue(nodes: u32) -> Option<u64>
     })
 }
 
+/// [`create_chunk_queue`] for a queue that may be deleted mid-life, a
+/// session readers' chunk's ([`grow_reader_pool`]): also the grant of its
+/// run, which [`delete_chunk`] returns to memmgr's pool once the queue is
+/// deleted.
+fn create_reclaimable_queue(nodes: u32) -> Option<(u64, Option<std::os::seraph::ObjectGrant>)>
+{
+    let slab_bytes = std::os::seraph::event_queue_retype_bytes(u64::from(nodes), u64::from(nodes));
+    std::os::seraph::object_slab_retype_reclaimable(slab_bytes, |slab| {
+        syscall::event_queue_create_observed(slab, nodes, nodes).ok()
+    })
+}
+
 /// Send `REGISTER_DEATH_EQ` to procmgr.
 ///
 /// `ipc_call` on a message carrying a cap MOVES the cap into the
@@ -2351,18 +2363,24 @@ fn take_subscription(
 /// so the owner makes no object (`services/logd/docs/sinks.md`
 /// § Subscriptions): a token Notification per index and an event queue of
 /// `len` observer nodes, which joins the main thread's wait set under
-/// `WS_BADGE_SUBSCRIPTIONS + number`. `None`, logged, with whatever was
-/// made deleted, when an object cannot be made or the set refuses the queue.
-pub fn grow_reader_pool(number: usize, len: usize) -> Option<Chunk>
+/// `WS_BADGE_SUBSCRIPTIONS + number`. Returns the chunk and the grant of its
+/// queue, which [`delete_chunk`] returns to memmgr's pool should the owner
+/// not install the chunk. `None`, logged, with whatever was made deleted
+/// and the queue's grant returned, when an object cannot be made or the set
+/// refuses the queue.
+pub fn grow_reader_pool(
+    number: usize,
+    len: usize,
+) -> Option<(Chunk, Option<std::os::seraph::ObjectGrant>)>
 {
     let set = MAIN_WAIT_SET.load(Ordering::Acquire);
     let badge = WS_BADGE_SUBSCRIPTIONS.checked_add(u64::try_from(number).ok()?)?;
-    let queue = u32::try_from(len)
-        .ok()
-        .and_then(create_chunk_queue)
-        .unwrap_or(0);
+    // The tokens come first: each is a sub-page object, whose pooled page
+    // its deletion leaves to the runtime, so a failure among them costs
+    // nothing kept. The queue, a page-granular object, is made reclaimable,
+    // so a queue deleted below returns its run to memmgr.
     let mut tokens = Vec::new();
-    if queue != 0 && tokens.try_reserve_exact(len).is_ok()
+    if tokens.try_reserve_exact(len).is_ok()
     {
         tokens.extend((0..len).map_while(|_| {
             std::os::seraph::object_slab_retype(
@@ -2371,15 +2389,29 @@ pub fn grow_reader_pool(number: usize, len: usize) -> Option<Chunk>
             )
         }));
     }
-    let joined =
-        tokens.len() == len && set != 0 && syscall::wait_set_add(set, queue, badge).is_ok();
-    if joined
+    let queue = if tokens.len() == len
     {
-        return Some(Chunk::new(queue, &tokens));
+        u32::try_from(len).ok().and_then(create_reclaimable_queue)
     }
-    for cap in tokens.into_iter().chain((queue != 0).then_some(queue))
+    else
     {
-        let _ = syscall::cap_delete(cap);
+        None
+    };
+    if let Some((queue, grant)) = queue
+    {
+        if set != 0 && syscall::wait_set_add(set, queue, badge).is_ok()
+        {
+            return Some((Chunk::new(queue, &tokens), grant));
+        }
+        let _ = syscall::cap_delete(queue);
+        if let Some(grant) = grant
+        {
+            std::os::seraph::object_slab_release(grant);
+        }
+    }
+    for token in tokens
+    {
+        let _ = syscall::cap_delete(token);
     }
     let mut line = SerialFmt::new();
     let _ = write!(
@@ -2390,10 +2422,10 @@ pub fn grow_reader_pool(number: usize, len: usize) -> Option<Chunk>
     None
 }
 
-/// Delete the objects of a session readers' chunk the table did not install:
+/// Delete the objects of a session readers' chunk the table did not install,
 /// its tokens and its event queue, which leaves the main thread's wait set
-/// with its deletion.
-pub fn delete_chunk(chunk: &Chunk)
+/// with its deletion, and return the queue's `grant` to memmgr's pool.
+pub fn delete_chunk(chunk: &Chunk, grant: Option<std::os::seraph::ObjectGrant>)
 {
     for cap in chunk
         .tokens()
@@ -2401,6 +2433,10 @@ pub fn delete_chunk(chunk: &Chunk)
         .filter(|&cap| cap != 0)
     {
         let _ = syscall::cap_delete(cap);
+    }
+    if let Some(grant) = grant
+    {
+        std::os::seraph::object_slab_release(grant);
     }
 }
 

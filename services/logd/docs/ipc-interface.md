@@ -909,8 +909,9 @@ The session thread hands each admitted reader request to the owner by a call wit
 - A session's end ends its readers' subscriptions: after `END_SESSION`, and after
   `RESET_SESSIONS`, the owner revokes the subscriber's copies of each token an ended session's
   reader holds, so the token falls to logd's reference and its binding's post ends the
-  subscription and frees its index (§ Subscriptions). The subscriber's own observer on its copy
-  goes with the copy.
+  subscription and frees its index (§ Subscriptions). The subscriber's own binding on the token
+  posts too, as when logd ends a subscription ([sinks.md](sinks.md) § Subscriptions), and its
+  reader, which the session's end revoked, is dead.
 
 A reader badge serves no other label: the request gate refuses every label but those five on it, a
 stream label with `WrongKind`, and the refused message makes no slot. A process or service badge
@@ -962,11 +963,14 @@ a client's request. The owner receives on its own IPC buffer page and keeps
   and frees an evicted entry's, and the heap's growth and its return of pages call memmgr under that
   lock ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and
   calls no logd thread, so every chain of calls among logd's threads ends at the owner or at memmgr,
-  and none can deadlock. logd's other threads take the heap lock only to start and in a death-queue
-  resync (its helper thread, the helper's list of live processes and the channel that returns it,
-  § Death-queue resync), so outside a resync the owner is its only taker; a resync's holder that
-  waits for a CPU while it holds the lock is the one wait of the request path on another thread. A
-  debug build asserts that the owner makes none of the calls of logd's own threads.
+  and none can deadlock. logd's other threads take the heap lock only to start, in a death-queue
+  resync (its helper thread, the helper's list of live processes and the channel that returns it, §
+  Death-queue resync), and on the session thread while it makes a chunk of the session readers'
+  subscription pool or deletes one it could not complete, when it takes the object slab's lock too
+  (§ Session readers), so outside those the owner is its only taker. A resync's holder, or the
+  session thread, that waits for a CPU while it holds the lock is the one wait of the request path
+  on another thread. A debug build asserts that the owner makes none of the calls of logd's own
+  threads.
 - **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
   init-logd still serves the endpoint. The main thread owns the state until
   the release is acknowledged, then hands it to the owner, which receives from then on (the gate,

@@ -910,8 +910,9 @@ capability space.
   logd cannot make the chunk ([ipc-interface.md](ipc-interface.md) § Session readers).
 - **A session's end.** When a session ends, logd revokes the subscriber's copies of the token of
   each subscription its readers hold, so the subscription ends as on a subscriber's own end (below)
-  and its index is free for the open sessions. Without that, a subscriber that outlived its session
-  would hold an index the pool's bound counts for an open session's quota. The reply carries
+  and its index is free for the open sessions; the subscriber's binding posts as on logd's end
+  (below). Without that, a subscriber that outlived its session would hold an index the pool's
+  bound counts for an open session's quota. The reply carries
   the subscription's index, the instance epoch (the monotonic time logd started, which no other
   instance shares), the oldest `seq` held and the `seq` the next entry takes.
 - logd signals every subscriber's Notification when it retains an entry, a session reader's only

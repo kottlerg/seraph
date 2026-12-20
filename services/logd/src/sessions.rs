@@ -224,13 +224,13 @@ fn read_through_owner() -> Result<(), u64>
     {
         return Err(QUERY_FULL);
     };
-    let chunk = crate::grow_reader_pool(number, len).ok_or(QUERY_FULL)?;
+    let (chunk, grant) = crate::grow_reader_pool(number, len).ok_or(QUERY_FULL)?;
     *internal::GROWN.lender() = Some((number, chunk));
     let status = call();
     let refused = internal::GROWN.lender().take();
     if let Some((_, refused)) = refused
     {
-        crate::delete_chunk(&refused);
+        crate::delete_chunk(&refused, grant);
         return Err(QUERY_FULL);
     }
     match status

@@ -176,23 +176,26 @@ const FUZZ_EVERY: &[&str] = &[
     "xtask/src/rust_src.rs",
 ];
 
-/// The package of the rest of xtask and the workflows, inputs of the fuzz
-/// job on a push to `master` alone ([`FuzzScope::Every`]).
+/// The package of the rest of xtask, an input of the fuzz job only in
+/// [`FuzzScope::Every`]: on a push to `master` and on a pull request whose
+/// base lies below `master`'s tip.
 const FUZZ_DRIVER: &str = "xtask";
 
-/// The workflows, inputs of the fuzz job on a push to `master` alone.
+/// The workflows, inputs of the fuzz job only in [`FuzzScope::Every`].
 const FUZZ_WORKFLOWS: &[&str] = &[".github/workflows/"];
 
 /// Which targets a run owes when its change owes the fuzz job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FuzzScope
 {
-    /// Each target the change can affect (a pull request, a dispatch from a
-    /// commit).
+    /// Each target the change can affect (a pull request whose base is
+    /// `master`'s tip, a dispatch from a commit).
     Owed,
     /// Every target, when the change can affect any target or reaches xtask
-    /// or a workflow (a push to `master`, a run with no base): the run that
-    /// catches a target the narrower selection missed.
+    /// or a workflow (a push to `master`, a pull request whose base lies
+    /// below `master`'s tip, a run with no base): the run that catches a
+    /// target the narrower selection missed, and its repeat after a red or
+    /// cancelled `master` run.
     Every,
 }
 

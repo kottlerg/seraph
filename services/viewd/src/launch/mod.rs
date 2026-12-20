@@ -190,6 +190,11 @@ struct Adopted
     instance: Vec<u8>,
     /// The leader's own app.
     leader: Owned,
+    /// In a server session whose leader's entry is not granted `apps`, the
+    /// apps its view's `/apps` lists, by their index in the session view,
+    /// ascending, as a launch view's of the entry would ([`listed`]); `None`
+    /// for every app of the session view.
+    server_apps: Option<Vec<usize>>,
 }
 
 /// A launch view the view service holds.
@@ -315,6 +320,15 @@ impl Launches
     pub(crate) fn leader(&self) -> Option<&Owned>
     {
         self.adopted.get().map(|adopted| &adopted.leader)
+    }
+
+    /// The apps a server session's view lists at `/apps`, once
+    /// `ADOPT_LEADER` read its leader's entry; `None` before, in any other
+    /// session, and when the entry is granted `apps`: every app of the session
+    /// view.
+    pub(crate) fn server_apps(&self) -> Option<&[usize]>
+    {
+        self.adopted.get()?.server_apps.as_deref()
     }
 
     /// What a server session's view holds, once `ADOPT_LEADER` composed it;
@@ -904,9 +918,19 @@ fn adopted(
         };
         compose::server_view(asked, viewd.session(), &rules, placed)
     });
+    let server_apps = match &server
+    {
+        Some(server) if server.holdings.access(Entry::Apps).is_none() =>
+        {
+            let interpreter = interpreter_of(viewd, query, &identity, ipc_buf)?;
+            Some(listed(viewd, (app, interpreter), &stated.views, &[]))
+        }
+        _ => None,
+    };
     let adopted = Adopted {
         instance: instance.to_vec(),
         leader,
+        server_apps,
     };
     Ok((adopted, server))
 }
@@ -1132,7 +1156,8 @@ fn view_in(
 {
     if view == 0
     {
-        return Ok((viewd.session_holdings(), None));
+        let apps = viewd.launches().server_apps().map(<[usize]>::to_vec);
+        return Ok((viewd.session_holdings(), apps));
     }
     let launched = state
         .views
@@ -1359,17 +1384,32 @@ fn launched_app(
         return Err(viewd_errors::NOT_ADMITTED);
     }
     let own = admitted_app(viewd, &identity)?;
-    let interpreter = if identity.flags & procmgr_labels::IDENTITY_INTERPRETED == 0
-    {
-        None
-    }
-    else
-    {
-        let record = calls::identity(launcher, procmgr_labels::IDENTITY_OF_INTERPRETER, ipc_buf)?
-            .ok_or(viewd_errors::NOT_ADMITTED)?;
-        Some(admitted_app(viewd, &record)?)
-    };
+    let interpreter = interpreter_of(viewd, launcher, &identity, ipc_buf)?;
     Ok((identity, own, interpreter))
+}
+
+/// The index in `viewd`'s view of the app of the interpreter of the process
+/// `launcher` names, whose identity is `identity`; `None` when it is not
+/// interpreted.
+///
+/// # Errors
+///
+/// `NOT_ADMITTED` when procmgr records no interpreter of an interpreted
+/// process, or the view holds no app of it.
+fn interpreter_of(
+    viewd: &Viewd,
+    launcher: u64,
+    identity: &calls::Identity,
+    ipc_buf: *mut u64,
+) -> Result<Option<usize>, u64>
+{
+    if identity.flags & procmgr_labels::IDENTITY_INTERPRETED == 0
+    {
+        return Ok(None);
+    }
+    let record = calls::identity(launcher, procmgr_labels::IDENTITY_OF_INTERPRETER, ipc_buf)?
+        .ok_or(viewd_errors::NOT_ADMITTED)?;
+    admitted_app(viewd, &record).map(Some)
 }
 
 /// The launch of `launcher`'s child on the job badge `admitted` carries.

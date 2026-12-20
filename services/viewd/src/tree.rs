@@ -236,8 +236,9 @@ enum Scope<'v>
     /// The session view, the leader's, with the leader's own app once
     /// `ADOPT_LEADER` read it; in a server session, with the holdings the
     /// leader's entry was composed to (`Viewd::session_holdings`), which
-    /// bound it as a launch view's grant bounds its view.
-    Session(Option<&'v Owned>, Option<Holdings>),
+    /// bound it as a launch view's grant bounds its view, and the apps its
+    /// `/apps` lists once adopted (`Launches::server_apps`).
+    Session(Option<&'v Owned>, Option<Holdings>, Option<&'v [usize]>),
     /// A launch view.
     Launch(Arc<Served>),
 }
@@ -249,7 +250,7 @@ impl Scope<'_>
     {
         match self
         {
-            Self::Session(owned, _) => *owned,
+            Self::Session(owned, ..) => *owned,
             Self::Launch(served) => Some(&served.owned),
         }
     }
@@ -283,7 +284,7 @@ impl Scope<'_>
     {
         match self
         {
-            Self::Session(_, held) => held.as_ref(),
+            Self::Session(_, held, _) => held.as_ref(),
             Self::Launch(served) => Some(&served.grant.holdings),
         }
     }
@@ -297,10 +298,14 @@ impl Scope<'_>
         {
             (_, Root::Containers | Root::Groups) => own(self.holds_storage()),
             (_, Root::OwnSelf) => own(self.owned().is_some()),
-            (Self::Session(_, None), _) => Some(Access::ReadWrite),
-            (Self::Session(_, Some(holdings)), _) => match root
+            (Self::Session(_, None, _), _) => Some(Access::ReadWrite),
+            (Self::Session(owned, Some(holdings), _), _) => match root
             {
-                Root::Apps | Root::Scratch => Some(Access::ReadWrite),
+                // Read-only, as a launch view's; before `ADOPT_LEADER` for
+                // sessiond's walk to the leader's bundle alone, since no
+                // process of the session runs before it.
+                Root::Apps => Some(Access::ReadOnly),
+                Root::Scratch => own(owned.is_some()),
                 Root::Commands => holdings.access(Entry::Commands),
                 Root::Files => holdings.access(Entry::Files),
                 Root::Settings => self.common().max(own(self.holds_settings())),
@@ -359,7 +364,8 @@ impl Scope<'_>
             {
                 Some(&served.apps)
             }
-            Self::Session(..) | Self::Launch(_) => None,
+            Self::Session(_, _, apps) => *apps,
+            Self::Launch(_) => None,
         }
     }
 
@@ -704,6 +710,7 @@ impl Viewd
             Scope::Session(
                 self.launches.leader(),
                 self.server.then(|| self.session_holdings()),
+                self.launches.server_apps(),
             )
         }
         else
@@ -1335,12 +1342,12 @@ impl NamespaceBackend for Tree<'_>
             SETTINGS => (
                 match &scope
                 {
-                    Scope::Session(_, None) => match index.checked_sub(1)
+                    Scope::Session(_, None, _) => match index.checked_sub(1)
                     {
                         None => Some(b"common".as_slice()),
                         Some(app) => app_name(app),
                     },
-                    Scope::Session(_, Some(_)) | Scope::Launch(_) =>
+                    Scope::Session(_, Some(_), _) | Scope::Launch(_) =>
                     {
                         let common = scope.common().map(|_| b"common".as_slice());
                         let own = own_name().filter(|_| scope.holds_settings());

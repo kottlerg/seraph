@@ -2448,6 +2448,32 @@ pub fn attach_target(
     Ok((entry, named))
 }
 
+/// The process badge and the log source (`ProcessEntry::log_source`, 0 for
+/// the master log endpoint) of the process a `CRASH_REPORTER` for `target`
+/// names: a process badge, or the crash badge of one of the process's
+/// registered threads, as for [`attach_target`]. The request gate checked
+/// the caller's authority. Unlike an attach, a process that declared itself
+/// undebuggable is reached: its crash reporter writes only into its own
+/// origin and reads nothing of it. `None` when no live process carries the
+/// badge; memmgr and procmgr, which procmgr did not create, are never in the
+/// table.
+#[must_use]
+pub fn crash_reporter_target(table: &ProcessTable, target: u64) -> Option<(u64, u64)>
+{
+    let idx = if threads::is_crash_badge(target)
+    {
+        table.index_of_crash_badge(target)?
+    }
+    else
+    {
+        table.index_of_badge(target)?
+    };
+    table
+        .entries
+        .get(idx)
+        .map(|entry| (entry.badge, entry.log_source))
+}
+
 /// The entry a `DETACH_PROCESS` from `caller_badge` for the process badge
 /// `target` reaches, or why it is refused, in [`attach_target`]'s order: the
 /// caller's authority, the target's presence, its no-debug mark. Unlike an
@@ -3144,6 +3170,37 @@ mod tests
         assert_eq!(named.index_in(entry), ipc::procmgr_labels::ATTACH_NO_THREAD);
     }
 
+    // Defect caught: a crash reporter minted on another process's log source
+    // or over another badge (a thread's crash badge taken for the process's),
+    // one refused for a process that declared no debug, which the reporter
+    // reads nothing of, or one minted for a badge no live process carries.
+    #[test]
+    fn a_crash_reporter_names_its_process_and_its_log_source()
+    {
+        let mut table = ProcessTable::new();
+        table
+            .insert(ProcessEntry {
+                log_source: 31,
+                ..entry_with_badge(0x50)
+            })
+            .unwrap();
+        table.insert(entry_with_badge(0x60)).unwrap();
+        let crash = table.mint_crash_badge();
+        let entry = register_target(&mut table, 0x50).unwrap();
+        entry.threads.reserve().unwrap();
+        entry
+            .threads
+            .push(RegisteredThread::new(7, crash, Origin::Own));
+        assert_eq!(crash_reporter_target(&table, 0x50), Some((0x50, 31)));
+        assert_eq!(crash_reporter_target(&table, crash), Some((0x50, 31)));
+        assert_eq!(crash_reporter_target(&table, 0x60), Some((0x60, 0)));
+        let _ = table.declare_no_debug(0x60);
+        assert_eq!(crash_reporter_target(&table, 0x60), Some((0x60, 0)));
+        assert_eq!(crash_reporter_target(&table, 0x61), None);
+        let unbound = table.mint_crash_badge();
+        assert_eq!(crash_reporter_target(&table, unbound), None);
+    }
+
     #[test]
     fn a_registration_needs_a_live_process_that_did_not_declare_no_debug()
     {
@@ -3527,9 +3584,9 @@ mod tests
     fn a_launcher_and_narrow_are_gated_by_the_handle_table_and_app_labels_by_theirs()
     {
         use ipc::procmgr_labels::{
-            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CREATE_FROM_APP, CREATE_UNSEALED,
-            HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, LAUNCHER_RIGHTS, NARROW,
-            QUERY_IDENTITY, QUERY_PROCESS, READ_APP_FILE, START_PROCESS,
+            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CRASH_REPORTER, CREATE_FROM_APP,
+            CREATE_UNSEALED, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS,
+            LAUNCHER_RIGHTS, NARROW, QUERY_IDENTITY, QUERY_PROCESS, READ_APP_FILE, START_PROCESS,
         };
         let launcher = launcher_of(0x50, LAUNCHER_RIGHTS);
         let handle = handle_of(0x50);
@@ -3544,6 +3601,7 @@ mod tests
                 READ_APP_FILE,
                 CREATE_FROM_APP,
                 CREATE_UNSEALED,
+                CRASH_REPORTER,
             ]
             {
                 assert_eq!(request_gate(label, badge), RequestGate::App);

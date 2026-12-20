@@ -24,8 +24,11 @@ use ipc::IpcMessage;
 pub const OWN_LINE: u64 = 1;
 /// Drain the death queue: the main thread's, when the queue is ready.
 pub const DRAIN_DEATHS: u64 = 2;
-/// End the subscriptions whose tokens' bindings posted: the main thread's,
-/// when the subscriptions' queue is ready.
+/// End the subscriptions whose tokens' bindings posted to the event queue of
+/// the chunk word 0 names (`logd_slot_table::subscriptions`): 0 for the
+/// `logd.query` and `logd.follow` pools' chunk, 1 to `READER_CHUNKS` for
+/// a session readers' chunk. A chunk out of that range, or not made, ends
+/// nothing. The main thread's, when that chunk's queue is ready.
 pub const END_SUBSCRIPTIONS: u64 = 3;
 /// Take the resync's snapshot of the child slots; answered 0, or 1 when there
 /// is no memory for it.

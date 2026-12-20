@@ -169,7 +169,9 @@ fn serve_message(slot: u16, msg: &IpcMessage, reply: &mut Reply)
         return;
     }
     *internal::SESSION_MESSAGE.lender() = (slot, *msg);
-    if op.reads()
+    // A crash report's CRASH_ORIGIN is answered by the owner as a reader's
+    // request is: from the session's origin, in the lent buffer.
+    if op.reads() || op == SessionOp::CrashOrigin
     {
         // The owner keeps or deletes the request's caps, and leaves its
         // answer, which a subscription's carries the token's copy in, in the
@@ -519,13 +521,24 @@ impl Sessions
 /// The origin of a message slot `slot`'s endpoint delivered under `badge`,
 /// with the badge its slot is keyed by: the badge's identity, so procmgr's
 /// death post, which names the process badge, evicts the slot of a session
-/// service's badge too. `None` for a slot with no open session.
+/// service's badge too; a crash report's badge whole
+/// (`ipc::log_labels::CRASH_REPORT`), so its slot is kept apart from its
+/// process's, as on the master log endpoint. `None` for a slot with no open
+/// session.
 pub fn sender(sessions: &Sessions, slot: u16, badge: u64) -> Option<(u64, SlotOrigin)>
 {
     let session = sessions.origin_of(slot)?;
+    let raw = badge;
     let badge = Badge::from_raw(badge);
     Some((
-        badge.identity(),
+        if ipc::log_labels::is_crash_report(raw)
+        {
+            raw
+        }
+        else
+        {
+            badge.identity()
+        },
         SlotOrigin {
             session,
             service: badge.kind() == SESSION_SERVICE,

@@ -12,18 +12,18 @@ judges it with `served` against the releases the build serves, and refuses as `R
 load-span computation, the `PT_GNU_RELRO` span (`relro_span`), and `.rela.dyn` relocation support
 for position-independent executables: `rela_table` locates the table through `PT_DYNAMIC`, and
 `relative_relocs` decodes its `RELATIVE` records for a loader to apply at a chosen load bias.
-Non-`RELATIVE` relocation formats are rejected, never skipped. `plan` composes these for a loader
-in one call: it validates the header, computes the load span, locates and validates the relocation
+Non-`RELATIVE` relocation formats are rejected, never skipped. `plan` composes these for a loader in
+one call: it validates the header, computes the load span, locates and validates the relocation
 table of an `ET_DYN` image, reads the RELRO span, the stack note and the `PT_TLS` segment, and
-refuses a TLS template or a RELRO span that lies outside the load span, returning the first
-refusal; procmgr plans every create's load through it, an agent's image no signature names
-among them ([docs/signing.md](../../docs/signing.md) § Verifier Discipline). Does not allocate or
-perform I/O; the parsers read an image held in memory, and `find_note_streaming` fetches the section
-headers and the one note section it needs through a caller-supplied reader. Headers are decoded
-byte-wise, the file header returned by value, and every header read is bounds-checked against the
-data it is given, so an image needs no alignment and a header paired with data it was not validated
-against yields an error (the stack-note parsers, whose result is optional, read it as no note), not
-an out-of-bounds read.
+refuses a RELRO span, or a TLS template's initialised bytes (its `filesz` from its address), that
+lies outside the load span, returning the first refusal; procmgr plans every create's load through
+it, an agent's image no signature names among them ([docs/signing.md](../../docs/signing.md) §
+Verifier Discipline). Does not allocate or perform I/O; the parsers read an image held in memory,
+and `find_note_streaming` fetches the section headers and the one note section it needs through a
+caller-supplied reader. Headers are decoded byte-wise, the file header returned by value, and every
+header read is bounds-checked against the data it is given, so an image needs no alignment and a
+header paired with data it was not validated against yields an error (the stack-note parsers, whose
+result is optional, read it as no note), not an out-of-bounds read.
 
 Used by the bootloader (validates and loads the kernel and init images, enumerates their
 `PT_LOAD` segments, and validates and applies the kernel's `RELATIVE` relocations, per

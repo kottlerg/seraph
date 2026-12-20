@@ -252,7 +252,7 @@ fn composed(data: &[u8], machine: u16) -> Result<Composed<'_>, ElfError>
         u128::from(vaddr) >= u128::from(span.0) && sum(vaddr, size) <= u128::from(span.1)
     };
     let relro_in = relro.is_none_or(|(vaddr, size)| in_span(vaddr, size));
-    let tls_in = tls.is_none_or(|(vaddr, _, _, memsz, _)| in_span(vaddr, memsz));
+    let tls_in = tls.is_none_or(|(vaddr, _, filesz, _, _)| in_span(vaddr, filesz));
     if !(relro_in && tls_in)
     {
         return Err(ElfError::SegmentOverflow);

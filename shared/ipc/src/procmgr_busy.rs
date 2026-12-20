@@ -5,7 +5,8 @@
 
 //! A request to procmgr that its bound on the requests waiting on servers
 //! their senders chose can refuse: `procmgr_labels::CREATE_FROM_FILE`,
-//! `procmgr_labels::READ_VERIFIED`, `procmgr_labels::READ_APP_FILE`,
+//! `procmgr_labels::READ_VERIFIED`, `procmgr_labels::CREATE_UNSEALED`,
+//! `procmgr_labels::READ_APP_FILE`,
 //! `procmgr_labels::CREATE_FROM_APP`, `procmgr_labels::SNAPSHOT`,
 //! `procmgr_labels::CHECKPOINT`, `procmgr_labels::OPEN_INDEX`,
 //! `procmgr_labels::READ_MEMBER` and `procmgr_labels::TRUST_EXTEND`

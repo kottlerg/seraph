@@ -6,7 +6,8 @@
 //! The requests procmgr has in flight on servers their senders chose: each
 //! waits on a server a caller-supplied cap names, holding one of procmgr's
 //! request workers while it does (docs/supervision.md § Fatal Services,
-//! rule 3). These are `CREATE_FROM_FILE`, `READ_VERIFIED`, `READ_APP_FILE`,
+//! rule 3). These are `CREATE_FROM_FILE`, `READ_VERIFIED`, `CREATE_UNSEALED`,
+//! `READ_APP_FILE`,
 //! `CREATE_FROM_APP`, `SNAPSHOT`, `CHECKPOINT`, `OPEN_INDEX`, `READ_MEMBER`
 //! and `TRUST_EXTEND`, counted alike whatever their label. One is admitted
 //! only while its sender has none in flight already, and while the requests
@@ -80,8 +81,8 @@ pub const WAITER_EXPIRY_MS: u64 = 16 * ipc::procmgr_busy::PAUSE_MAX_MS;
 /// [`ClientWaits::enter`] takes.
 const WAITER_EXPIRY_NS: u64 = WAITER_EXPIRY_MS * 1_000_000;
 
-/// How long the file read of a `CREATE_FROM_FILE` or a `READ_VERIFIED` of a
-/// sender other than the fatal services may take in all, from its start
+/// How long the file read of a `CREATE_FROM_FILE`, a `READ_VERIFIED` or a
+/// `CREATE_UNSEALED` of a sender other than the fatal services may take in all, from its start
 /// ([`file_deadline`]): each call on the file's server is given what remains,
 /// at most procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, so a server that answers
 /// each read just within that bound holds the request's place this long at

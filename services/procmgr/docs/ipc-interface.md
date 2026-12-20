@@ -272,9 +272,10 @@ creates the child only from an object that verifies under that name
 
 ### Requests that wait on a sender's server
 
-Nine labels make calls on a server their sender chose: `CREATE_FROM_FILE` and `READ_VERIFIED` on
-the file cap's server (§ Label 13, **Read session**), `READ_APP_FILE` and `CREATE_FROM_APP` on
-the app's directory and the caps its walks return (§ Label 38, § Label 39), `SNAPSHOT` and
+Ten labels make calls on a server their sender chose: `CREATE_FROM_FILE`, `READ_VERIFIED` and
+`CREATE_UNSEALED` on the file cap's server (§ Label 13, **Read session**; § Label 61),
+`READ_APP_FILE` and `CREATE_FROM_APP` on the app's directory and the caps its walks return
+(§ Label 38, § Label 39), `SNAPSHOT` and
 `CHECKPOINT` on the account the sender presents, any endpoint it holds, and the object handle the
 account's grant returns (§ Label 33, § Label 35), and `OPEN_INDEX`, `READ_MEMBER` and
 `TRUST_EXTEND` on a statement's directory, which the opener of the verified-index handle chose,
@@ -283,10 +284,10 @@ time, but a server that never answers holds the request worker for the whole bou
 bounds these requests per client and per process tree as well
 ([docs/supervision.md](../../../docs/supervision.md) § Fatal Services, rule 3):
 
-- **The bound.** procmgr counts the requests of the nine labels in flight
+- **The bound.** procmgr counts the requests of the ten labels in flight
   (`process_table::client_waits`): one per sender badge, and `WAITS_MAX` (3, one fewer than
   `RECV_WORKERS`) in all, so one request worker never waits on such a server, whatever the
-  servers do. A process's own requests of the nine labels are therefore served one at a time. A
+  servers do. A process's own requests of the ten labels are therefore served one at a time. A
   `CHECKPOINT`, sent on a process handle, is counted under the process the handle names, so a
   controller's checkpoints of one process are served one at a time. A `SNAPSHOT` is counted under
   the badge it came on, the debug authority's, which svcmgr mints over identity 0 for every holder
@@ -310,7 +311,7 @@ bounds these requests per client and per process tree as well
   tree, and so is each service svcmgr starts, each driver devmgr starts and each filesystem driver
   vfsd starts, with everything it creates. A badge that names no process, the debug authority's
   that carries every `SNAPSHOT`, is one tree of its own. The cost is by design: the requests of the
-  nine labels of one tree are served one at a time, one refused `BUSY` while another sender of its
+  ten labels of one tree are served one at a time, one refused `BUSY` while another sender of its
   tree has one in flight, even with a place free, so a session's processes that spawn at once take
   turns, each resent after `ipc::procmgr_busy`'s pause.
 - **Order.** A tree whose request is refused for want of a free place is queued, one entry per
@@ -331,13 +332,13 @@ bounds these requests per client and per process tree as well
   verified read (below), `APP_REQUEST_DEADLINE_MS` for an app's read or create (§ Label 38) and
   for an index's open, a member's read or a trust extension (§ Label 54, § Label 55, § Label 57),
   and the bounds of § Label 33 and § Label 35 for a capture.
-- **The file read's deadline.** A `CREATE_FROM_FILE` or a `READ_VERIFIED` of a sender other than
-  the fatal services is given `FILE_REQUEST_DEADLINE_MS` (30 s) in all from its admission, each
-  call on the file cap's server what remains of it, at most `FILE_CAP_CALL_TIMEOUT_MS`; past it the
-  request fails with `IO_ERROR`, so a server that answers each read just within its call bound
-  holds the place no longer. A fatal service's has no such deadline, each of its calls bounded
-  alone, so its creates and reads at boot gain no failure on a loaded machine, and its place is its
-  own.
+- **The file read's deadline.** A `CREATE_FROM_FILE`, a `READ_VERIFIED` or a `CREATE_UNSEALED` of a
+  sender other than the fatal services is given `FILE_REQUEST_DEADLINE_MS` (30 s) in all from its
+  admission, each call on the file cap's server what remains of it, at most
+  `FILE_CAP_CALL_TIMEOUT_MS`; past it the request fails with `IO_ERROR`, so a server that answers
+  each read just within its call bound holds the place no longer. A fatal service's has no such
+  deadline, each of its calls bounded alone, so its creates and reads at boot gain no failure on a
+  loaded machine, and its place is its own.
 - **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
   still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
   until its handler is done with the sender's servers: every request but a capture leaves the count
@@ -788,17 +789,17 @@ this operation. procmgr copies the namespace caps installed by
 `CONFIGURE_NAMESPACE` into the child's CSpace and `ProcessInfo`, configures the
 thread, and starts it.
 
-A process `CREATE_FROM_APP` made (§ Label 39) starts only once a view installer committed its view
-(§ Label 50): until then procmgr refuses the start `VIEW_PENDING`, and nothing changes, so the start
-may be sent again after the commit. At the start procmgr copies the committed view into the child's
-CSpace: the root and cwd caps as `system_root_cap` and `current_dir_cap`, the bundle as
-`bundle_cap`, each a `SEND|GRANT`, and the granted table as `ProcessInfo.granted`, each cap with
-the rights it was granted with ([abi/process-abi](../../../abi/process-abi/README.md)). A granted
-entry whose capability its holder revoked since the install is left out of the table, the rest
-kept in order, as the revoke would have taken it from the child after the start: sessiond's copy
-of a server-session endpoint whose server closed between the leader's create and its start is one.
-The copies are made all or none, and procmgr deletes its own afterwards. A view with no cap copies
-nothing.
+A process `CREATE_FROM_APP` or `CREATE_UNSEALED` made (§ Label 39, § Label 61) starts only once a
+view installer committed its view (§ Label 50): until then procmgr refuses the start `VIEW_PENDING`,
+and nothing changes, so the start may be sent again after the commit. At the start procmgr copies
+the committed view into the child's CSpace: the root and cwd caps as `system_root_cap` and
+`current_dir_cap`, the bundle as `bundle_cap`, each a `SEND|GRANT`, and the granted table as
+`ProcessInfo.granted`, each cap with the rights it was granted with
+([abi/process-abi](../../../abi/process-abi/README.md)). A granted entry whose capability its holder
+revoked since the install is left out of the table, the rest kept in order, as the revoke would have
+taken it from the child after the start: sessiond's copy of a server-session endpoint whose server
+closed between the leader's create and its start is one. The copies are made all or none, and
+procmgr deletes its own afterwards. A view with no cap copies nothing.
 
 **Request:**
 
@@ -844,7 +845,7 @@ which changes nothing.
 | 6 | `THREAD_START_FAILED` | `thread_start` failed with an error other than `Interrupted`, which procmgr retries |
 | 7 | `INVALID_ARGUMENT` | The data words are not none or two numbers that each fit a `u32` (**Numbers** above) |
 | 35 | `LOG_SOURCE_UNSET` | The process was created on a session creator or a tree creator, and its `CONFIGURE_TREE` has not committed a log source (§ Label 51); nothing was started |
-| 30 | `VIEW_PENDING` | `CREATE_FROM_APP` made the process, and no view installer has committed its view (§ Label 50) |
+| 30 | `VIEW_PENDING` | `CREATE_FROM_APP` or `CREATE_UNSEALED` made the process, and no view installer has committed its view (§ Label 50) |
 
 ### Label 3: `RELEASE_HOLD`
 
@@ -2672,9 +2673,10 @@ a fault there.
 ### Label 49: `MINT_VIEW_INSTALLER`
 
 Mint a view installer over a root process: the authority to install the view of each process
-`CREATE_FROM_APP` made at or below that root (§ Label 50). A session's holder of a session creator
-mints one over the session's leader, so the views of the session's app processes come from it and
-from no parent of theirs ([docs/namespace-model.md](../../../docs/namespace-model.md)).
+`CREATE_FROM_APP` or `CREATE_UNSEALED` made at or below that root (§ Label 50). A session's holder
+of a session creator mints one over the session's leader, so the views of the session's app
+processes come from it and from no parent of theirs
+([docs/namespace-model.md](../../../docs/namespace-model.md)).
 
 | Field | Meaning |
 |---|---|
@@ -2706,11 +2708,11 @@ rounds are refused `INVALID_BADGE`.
 
 ### Label 50: `INSTALL_VIEW`
 
-Install the view of a process `CREATE_FROM_APP` made, before it starts, in rounds: an `OPEN` that
-stages its root, cwd and bundle directories, `GRANTS` rounds that stage its granted table, and a
-`COMMIT` that seals the view, after which `START_PROCESS` starts it (§ Label 2). An `ABORT` drops
-an open install. procmgr holds the staged caps on the child's entry until the start copies them into
-the child, or until the child's destroy deletes them.
+Install the view of a process `CREATE_FROM_APP` or `CREATE_UNSEALED` made, before it starts, in
+rounds: an `OPEN` that stages its root, cwd and bundle directories, `GRANTS` rounds that stage its
+granted table, and a `COMMIT` that seals the view, after which `START_PROCESS` starts it (§ Label
+2). An `ABORT` drops an open install. procmgr holds the staged caps on the child's entry until the
+start copies them into the child, or until the child's destroy deletes them.
 
 | Field | Meaning |
 |---|---|
@@ -2747,7 +2749,7 @@ staged caps and gives the opener's root back its open install.
 | 7 | `INVALID_ARGUMENT` | The round's layout does not hold (an unknown round, flags past `VIEW_FLAGS`, a cap count other than the flags', a named round `unpack_named` refuses, a word or cap on `COMMIT` or `ABORT`, a cap of 0, which the kernel delivers for a cap a revoke freed in transfer), or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
 | 4 | `INVALID_BADGE` | The installer's root, or the child, names no live process, or one a destroy has begun on |
 | 5 | `ALREADY_STARTED` | The child has started |
-| 13 | `UNAUTHORIZED` | `CREATE_FROM_APP` did not make the child, or it is neither the installer's root nor below it in the process tree |
+| 13 | `UNAUTHORIZED` | Neither `CREATE_FROM_APP` nor `CREATE_UNSEALED` made the child, or it is neither the installer's root nor below it in the process tree |
 | 31 | `COMMITTED` | The child's view is committed |
 | 13 | `UNAUTHORIZED` | An installer of another live root opened the child's install |
 | 7 | `INVALID_ARGUMENT` | An `OPEN` with an install open, another round with none, or a granted name the table or the round already holds |
@@ -3333,11 +3335,12 @@ creator, and the child starts only once a view installer has committed its view 
 
 svctest's `procmgr_app_create` phase has a process of a fixture entry carrying `runs-unsealed`, run
 in a job of a session whose profile sets `unsealed = yes`, create an agent from a file, reads the
-agent's identity on its launcher (the creator's app, flagged `IDENTITY_AGENT`) and has the agent
-read the path its `ProcessInfo` names; it is refused the create from an entry without the
-attribute, from the session's leader, whose entry carries it, from the same entry in a session whose
-profile leaves its tree unmarked, from svctest, which has no identity,
-on a launcher handle, and for a size of no bytes or past the bound
+agent's identity on its launcher (the creator's app, flagged `IDENTITY_AGENT`), has the view
+service refuse the process's launch of it `NOT_ADMITTED` and answer its `INHERIT_VIEW` `SUCCESS`,
+starts it, and has the agent read the path its `ProcessInfo` names; it is refused the create from
+an entry without the attribute, from the session's leader, whose entry carries it, from the same
+entry in a session whose profile leaves its tree unmarked, from svctest, which has no identity, on
+a launcher handle, and for a size of no bytes or past the bound
 ([services/svctest/README.md](../../svctest/README.md)). procmgr's table tests show the rule's
 other cases: an unmarked tree, a program of an app, and an agent creating an agent
 (`process_table`).

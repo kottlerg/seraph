@@ -199,8 +199,9 @@ it sends `INIT`, sessiond makes the session-scratch node under the jobs node, wi
 `sessiond_config::launch::scratch_quota` of the jobs node's (`src/scratch.rs`), which it releases
 with the session's other nodes. The opening thread first hands the view service a copy of the
 floor's capabilities it holds (`timed`), then of each test seed the profile's `seeds` names, and
-then the session's log read capability `logd.read` (§ Session log endpoints), each under its name,
-in `NAMED_CAPS` requests, which its launches grant ([viewd Launch
+then the session's log read capability `logd.read` (§ Session log endpoints), and, for a profile
+whose `administration` is `machine`, the crash-read capability `crashd.read` (above), each under its
+name, in `NAMED_CAPS` requests, which its launches grant ([viewd Launch
 Views](../viewd/docs/launch.md#named-capabilities) § Named capabilities), and a copy of each space
 root (above) in `SPACES` requests (`src/view.rs`), then sends `INIT`, with the profile's sets and
 view flags, charge-only handles of the session-scratch node and the jobs node, and a copy of the

@@ -32,8 +32,8 @@ A core is named `<seq>-<owner>-<label>.core`:
   argv, with every byte outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-` replaced by `_`, cut to
   48 bytes, and `process` when that leaves it empty.
 
-crashd writes a core as `<seq>-<owner>-<label>.core.part` and renames it to its name once every byte is
-written, so a file named `.core` is complete. A `.part` that a dump left, cancelled or failed, is
+crashd writes a core as `<seq>-<owner>-<label>.core.part` and renames it to its name once every byte
+is written, so a file named `.core` is complete. A `.part` that a dump left, cancelled or failed, is
 deleted by the next dump.
 
 Two byte budgets bound what the directory holds:

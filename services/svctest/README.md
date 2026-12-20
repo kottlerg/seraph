@@ -438,9 +438,10 @@ the `logd_flood`, `logd_sinks` and `logd_flush` phases (`caps[22]` and `caps[24]
 phase (`caps[25]`), the `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases (`caps[18]`), the
 `sessiond_operator` phase and the `oom_policy` phase's session case (`caps[15]` and `caps[29]`), the
 `crash_report_badges` phase (`caps[6]`, `caps[15]`, `caps[27]` and `caps[28]`), the `crash_origin`
-phase (`caps[6]` and `caps[15]`), the `logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase (`caps[15]`, `caps[28]`
-and `caps[29]`), the `vfsd_unmount_remount` phase's `owner-server` case (`caps[29]`), the
-`crash_endpoint`, `logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`, `memmgr_swap`,
+phase (`caps[6]` and `caps[15]`), the `logd_restart` phase's session (`caps[15]`), the
+`sessiond_restart` phase (`caps[15]`, `caps[28]` and `caps[29]`), the `vfsd_unmount_remount` phase's
+`owner-server` case (`caps[29]`), the `crash_endpoint`, `logd_reserve`, `logd_restart`,
+`logd_sinks`, `logd_flush`, `memmgr_swap`,
 `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
 `vfsd_driver_death`, `rtc_create_retry`, `procmgr_snapshot`, and `timed_rtc_restart` and `logdisk`
 phases, and the drivers hwrng restart phase (`caps[28]`), the `svcmgr_stop_service` phase

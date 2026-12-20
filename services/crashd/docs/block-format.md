@@ -22,8 +22,8 @@ prefix, and its text may carry any bracket after that prefix. What proves a bloc
 holder of the debug authority through procmgr is the slot logd keeps it in, flagged `crash_report`
 in a `QUERY_SLOTS` row, which only the crash report's `SEND` writes. logd keeps a crash report's
 slot at least `crash_report::MAX_LINES` entries long, the longest block, so its history holds the
-block whole ([logd IPC interface](../../logd/docs/ipc-interface.md#history) § History). Three kinds of line make a block, each carrying the block's `id`,
-sixteen lowercase hexadecimal digits:
+block whole ([logd IPC interface](../../logd/docs/ipc-interface.md#history) § History). Three kinds
+of line make a block, each carrying the block's `id`, sixteen lowercase hexadecimal digits:
 
 ```
 CRASH-BEGIN id=<id> version=<version>

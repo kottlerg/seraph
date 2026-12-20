@@ -1254,7 +1254,7 @@ fn consume_record(
         .get(slot_idx)
         .map_or((&[][..], 0), |slot| (slot.name(), slot.instance()));
     write_line_prefix_at(name, instance, level, us);
-    logd_codec::record::render(&record, arch::current::serial_write_byte);
+    logd_codec::console::write_record(&record, &mut arch::current::serial_write_byte);
     arch::current::serial_write_byte(b'\r');
     arch::current::serial_write_byte(b'\n');
     RECORD_ACCEPTED

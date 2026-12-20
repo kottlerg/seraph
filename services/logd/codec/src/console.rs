@@ -98,6 +98,17 @@ pub fn write_message(msg: &[u8], out: &mut impl FnMut(u8))
     escape.finish(out);
 }
 
+/// Write `record`'s body through `out` as a console line writes a record's
+/// message: rendered as `crate::record::render` renders it, and escaped as
+/// [`write_message`] escapes a text line's. init-logd's serial writer writes
+/// each `STREAM_RECORD` line's body with it.
+pub fn write_record(record: &ipc::log_record::Record<'_>, out: &mut impl FnMut(u8))
+{
+    let mut escape = Utf8Escape::console();
+    crate::record::render(record, |b| escape.push(b, out));
+    escape.finish(out);
+}
+
 /// Write `entry`'s line in `fields` through `out`, its message written by
 /// `msg` with each control character and each byte that is not part of
 /// valid UTF-8 written `\xNN` ([`Utf8Escape::console`]), without the line's
@@ -435,6 +446,27 @@ mod tests
                 escaped(&msg, &ENTRY, text)
             );
         }
+    }
+
+    // Defect caught: init-logd's serial writer rendered a record's body with
+    // its message's control characters as they are, where logd's console line
+    // escapes them.
+    #[test]
+    fn a_record_alone_is_escaped_as_a_console_line_escapes_it()
+    {
+        use ipc::log_record::RecordWriter;
+
+        let mut w = RecordWriter::new(format_args!("a\x1b[2J\x7fb\nc\u{9b}"));
+        w.field_bytes(b"k", b"v\x1b");
+        let record = ipc::log_record::Record::decode(w.as_bytes()).expect("a record");
+        let mut alone = Vec::new();
+        write_record(&record, &mut |b| alone.push(b));
+        let alone = String::from_utf8(alone).unwrap();
+        assert!(alone.starts_with(r"a\x1b[2J\x7fb\nc\xc2\x9b"), "{alone}");
+        assert!(!alone.bytes().any(|b| b < 0x20 || b == 0x7f), "{alone}");
+        let mut raw = Vec::new();
+        crate::record::render(&record, |b| raw.push(b));
+        assert_eq!(alone, escaped(&fields("msg"), &ENTRY, &raw));
     }
 
     // Defect caught: a session sender's line without its profile, so a

@@ -1948,12 +1948,12 @@ parent outside the reserve; procmgr relays the max the node took to the creator 
 usage with `QUERY_MEMORY_USAGE`.
 
 **Server-side charges.** Memory a server spends on a client's behalf is charged to the server's
-node, not to the client's. procmgr keeps, for each live process, its process-table entry (720
+node, not to the client's. procmgr keeps, for each live process, its process-table entry (776
 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two death-observer nodes
 (40 bytes each), up to 8 observers bound by procmgr's `OBSERVE` (a capability slot and 24 bytes
 each), for a process created from an app, its identity record (at most 894 bytes) and, for the
 first process of a job, the job's record (144 bytes) and up to 8 observers of the job,
-about 1.1 to 4.4 KiB with the growth of their containers, and 96 bytes for each
+about 1.2 to 4.5 KiB with the growth of their containers, and 96 bytes for each
 thread it registers. Every page of the process itself, at least 55 (its address-space and `CSpace`
 slabs, its thread, its `ProcessInfo` page and the rest of its image), is requested on its own
 account and charged to its own node, in its creator's subtree, so procmgr's share is at most 2.0%

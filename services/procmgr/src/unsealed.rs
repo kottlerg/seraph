@@ -3,7 +3,7 @@
 
 // services/procmgr/src/unsealed.rs
 
-//! `CREATE_UNSEALED` (services/procmgr/docs/ipc-interface.md § Label 61:
+//! `CREATE_UNSEALED` (services/procmgr/docs/ipc-interface.md § Label 62:
 //! `CREATE_UNSEALED`; docs/signing.md § Code with no signer).
 //!
 //! An agent is created from a file its creator walked, which procmgr reads

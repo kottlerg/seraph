@@ -136,7 +136,7 @@ handle):
   agent (v31), `exec_identifier` is empty and `exec_path` holds the path its creator walked to
   the file it was created from, up to `EXEC_PATH_MAX` bytes: `ProcessInfo::agent_exec` reads it,
   and `exec_name` answers nothing there, since no app's seal names an agent's executable
-  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 61).
+  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 62).
 - **Process numbers** (v30) — `number` and `parent_number`, `u32` each: the number the creator
   gave this process and the creator's own, which procmgr writes from the creator's
   `START_PROCESS` ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md)

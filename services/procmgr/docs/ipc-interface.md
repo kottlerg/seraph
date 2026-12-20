@@ -130,12 +130,12 @@ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Labe
 `LIST_JOBS` and § Label 53: `DESTROY_JOB`, labels 54–58 in § Label 54: `OPEN_INDEX`, § Label 55:
 `READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and § Label 58:
 `RELEASE_TREE_CREATOR`, label 59 in § Label 59: `QUERY_ROOT`, label 60 in § Label 60: `READ_INDEX`,
-label 61 in § Label 61: `CREATE_UNSEALED`, label 45 in § Label 45: `NARROW`, label 32 in § Label 32:
-`MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in §
-Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are
-unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other unknown opcode, and
-deletes the caps such a request carried (see § Capability Transfer); on a launcher handle its
-request gate refuses them first, as above.
+label 61 in § Label 61: `QUERY_SENDER_IDENTITY`, label 62 in § Label 62: `CREATE_UNSEALED`,
+label 45 in § Label 45: `NARROW`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33:
+`SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in
+§ Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE`
+(`0xFFFF`) to them and to any other unknown opcode, and deletes the caps such a request carried (see
+§ Capability Transfer); on a launcher handle its request gate refuses them first, as above.
 
 Memory-cap allocation is owned by memmgr, not procmgr, per
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md)
@@ -273,7 +273,7 @@ creates the child only from an object that verifies under that name
 ### Requests that wait on a sender's server
 
 Ten labels make calls on a server their sender chose: `CREATE_FROM_FILE`, `READ_VERIFIED` and
-`CREATE_UNSEALED` on the file cap's server (§ Label 13, **Read session**; § Label 61),
+`CREATE_UNSEALED` on the file cap's server (§ Label 13, **Read session**; § Label 62),
 `READ_APP_FILE` and `CREATE_FROM_APP` on the app's directory and the caps its walks return
 (§ Label 38, § Label 39), `SNAPSHOT` and
 `CHECKPOINT` on the account the sender presents, any endpoint it holds, and the object handle the
@@ -657,11 +657,11 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (720 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+entry (776 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
 and 24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
 for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
-(§ Jobs), about 1.1 to 4.4 KiB with the growth of their containers, and
+(§ Jobs), about 1.2 to 4.5 KiB with the growth of their containers, and
 96 bytes for each thread it registers (Label 22). Every page of the child itself, at least 55, is
 charged to the child's node, so that state is at most 2.0% of what the child's node already pays,
 and it goes with the child
@@ -789,7 +789,7 @@ this operation. procmgr copies the namespace caps installed by
 `CONFIGURE_NAMESPACE` into the child's CSpace and `ProcessInfo`, configures the
 thread, and starts it.
 
-A process `CREATE_FROM_APP` or `CREATE_UNSEALED` made (§ Label 39, § Label 61) starts only once a
+A process `CREATE_FROM_APP` or `CREATE_UNSEALED` made (§ Label 39, § Label 62) starts only once a
 view installer committed its view (§ Label 50): until then procmgr refuses the start `VIEW_PENDING`,
 and nothing changes, so the start may be sent again after the commit. At the start procmgr copies
 the committed view into the child's CSpace: the root and cwd caps as `system_root_cap` and
@@ -2350,7 +2350,7 @@ set for the answer. The flags are `IDENTITY_RECORDED` (bit
 0), set on every record; `IDENTITY_INTERPRETED` (bit 1), the entry is interpreted, so selector 1
 answers a record; `IDENTITY_OWN_PROGRAM` (bit 2), the process runs a program of its creator's
 app under the creator's identity; and `IDENTITY_AGENT` (bit 3), the process is an agent of its
-creator's app, running an executable no signature names (§ Label 61), under the creator's app
+creator's app, running an executable no signature names (§ Label 62), under the creator's app
 and entry with no interpreter. The interpreter's record names the interpreter's root pin, the
 hash of the seal procmgr verified, its identifier and its entry, and its flags are
 `IDENTITY_RECORDED` alone.
@@ -2775,7 +2775,7 @@ no-opt-out mark, which every process later created below the marked one inherits
 under which procmgr refuses the process `DECLARE_NO_DEBUG` (§ Label 21) and `DECLARE_NO_CORE`
 (§ Label 26) `UNAUTHORIZED`, and refuses a create from it that restores a checkpoint carrying
 either declaration; the unsealed mark, inherited the same way, under which a process of the tree
-that is no job root may create agents (§ Label 61); and the log source, the endpoint the process's
+that is no job root may create agents (§ Label 62); and the log source, the endpoint the process's
 `log_send_cap` and those of the processes created below it name.
 
 A process created on a session creator or a tree creator gets no `log_send_cap` at its create:
@@ -2979,8 +2979,8 @@ Open a verified-index handle on a machine's provisioning statement: procmgr read
 | caller's cap | The sender's own procmgr cap (kind 0), with any rights |
 | `data[0]` | The most trust files the machine's `trust/` directory may hold: 0 to `procmgr_labels::TRUST_COUNT_MAX` (16) |
 | `data[1]` | The most trust files an owner's trust directory may hold: 0 to `TRUST_COUNT_MAX` |
-| `data[2]` | The number of pins: 1 to `procmgr_labels::INDEX_ADMIT_MAX` (4) |
-| `data[3..]` | That many pins, the roots the statement may be signed under, eight words each, each word's bytes in little-endian order; no word after them (11 to 35 words in all, `procmgr_labels::OpenIndexRequest`) |
+| `data[2]` | Bits 0 to 7, the number of pins: 0 to `procmgr_labels::INDEX_ADMIT_MAX` (4), at least 1 without the flag; bit 8, `procmgr_labels::INDEX_ADMIT_LOCAL`, which admits the machine's local root, the boot store's anchor marked `MACHINE_LOCAL`; every other bit 0 |
+| `data[3..]` | That many pins, the roots the statement may be signed under, eight words each, each word's bytes in little-endian order; no word after them (3 to 35 words in all, `procmgr_labels::OpenIndexRequest`) |
 | cap[0] | The statement's directory; procmgr deletes it whatever the outcome, but a `BUSY` refusal, which returns every cap |
 
 procmgr serves it as follows:
@@ -2995,9 +2995,12 @@ procmgr serves it as follows:
 3. **One copy.** procmgr reads the directory's `index` once, 1 to
    `procmgr_labels::STATEMENT_INDEX_MAX` (64 KiB) bytes, into one run of frames on the sender's
    account, as `READ_VERIFIED` reads a file (§ Label 31, step 4).
-4. **Verify.** procmgr verifies the copy in the machine-configuration role under
-   `/data/machine/config/index`, refuses it unless the root that verified it is one of the pins,
-   and parses it as a statement index (`objsig::Statement`).
+4. **Verify.** The admitted roots are the pins, then, with `INDEX_ADMIT_LOCAL`, the pin of the
+   anchor of procmgr's boot store that carries `MACHINE_LOCAL` when the pins do not name it
+   (`process_table::trust_sets::admitted_roots`); with no such anchor the flag admits nothing.
+   procmgr verifies the copy in the machine-configuration role under `/data/machine/config/index`,
+   refuses it unless the root that verified it is one of the admitted roots, and parses it as a
+   statement index (`objsig::Statement`).
 5. **Record.** procmgr keeps the run mapped in its own address space, records the handle, and
    replies with it.
 
@@ -3018,8 +3021,8 @@ handle).
 | 21 | `LIMIT` | The sender holds `INDEX_HANDLES_PER_PROCESS` handles, or the max of its budget node or of an ancestor refused the run |
 | 26 | `FILE_MISMATCH` | The directory holds no `index` file |
 | 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
-| 32 | `NOT_ADMITTED` | The root that verified the index is none of the pins |
-| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a word count outside 11 to 35, or not one cap |
+| 32 | `NOT_ADMITTED` | The root that verified the index is none of the admitted roots |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a word count outside 3 to 35, or not one cap |
 
 ### Label 55: `READ_MEMBER`
 
@@ -3249,7 +3252,50 @@ and the pin of the root that verified the index, and cap[0] the map-only Memory 
 | 21 | `LIMIT` | As for `READ_VERIFIED` (§ Label 31) |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a data word, or not one cap |
 
-### Label 61: `CREATE_UNSEALED`
+### Label 61: `QUERY_SENDER_IDENTITY`
+
+Read which app the process that held a badge at a given moment was created from. logd asks it of
+each sender slot it makes, the moment being the slot's creation, and shows the answer to the
+readers of its slots ([services/logd/docs/sinks.md](../../logd/docs/sinks.md) § Sender identity).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::QUERY_SENDER_IDENTITY` (61) |
+| caller's cap badge | A client badge (kind 0) carrying `DEATH_EQ_AUTHORITY`, which logd alone holds |
+| `data[0]` | The process badge asked about (`procmgr_labels::SenderIdentityRequest`) |
+| `data[1]` | The moment, in microseconds since boot |
+| caps | None |
+
+procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge carrying
+`DEATH_EQ_AUTHORITY` with exactly `SENDER_IDENTITY_WORDS` (2) data words and no cap, and refuses
+any other with `ipc::gate::REQUEST_REFUSED`. The right already shows its holder every process's
+badge and end (§ `REGISTER_DEATH_EQ`, § `QUERY_LIVE_PROCESSES`), and this answer names only the app
+a badge's process was created from, so it reaches no process and no capability.
+
+procmgr answers from the process whose life spans the moment: created at or before it and not
+ended by it. It looks first at the live process of the badge, then at the identities of the last
+`procmgr_labels::RECENT_IDENTITIES` (64) ended processes created from an app, which it keeps in a
+ring for this label (`process_table::EndedIdentities`), the oldest giving way to the next end. A
+process badge is drawn at random and may be drawn again once its process has ended, so the window,
+not the badge alone, names the process. procmgr stamps each process's creation when it inserts its
+entry and its end when the entry leaves the table, each in microseconds since boot. It answers under
+one hold of the table lock, reads no anchor set and allocates nothing.
+
+**Reply (success):** `procmgr_labels::IdentityAnswer` of `IDENTITY_OF_APP` for that process, laid
+out as for `QUERY_IDENTITY` (§ Label 40): one word, zero, for a process not created from an app, or
+the record with its root's scope and label. The scope and the label are those the process's tree
+gave the root when the process was created, which hold for its whole life, so a live and an ended
+process are answered alike.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_BADGE` | No process procmgr knows of held the badge at the moment: one created after it, one ended before it, or an ended one the ring no longer keeps |
+| 7 | `INVALID_ARGUMENT` | The answer does not encode, which a recorded identity always does |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: another badge kind, no `DEATH_EQ_AUTHORITY`, not two data words, or a cap |
+
+### Label 62: `CREATE_UNSEALED`
 
 Create a suspended process from an executable no signature names: an agent of its creator
 ([docs/signing.md](../../../docs/signing.md) § Code with no signer;
@@ -3263,7 +3309,7 @@ procmgr admits it only from a creator its rule admits (step 3).
 
 | Field | Value |
 |---|---|
-| label bits `[0..16]` | 61 |
+| label bits `[0..16]` | 62 |
 | label bits `[16..38]` | As for `CREATE_FROM_APP` (§ Label 39): `procmgr_labels::CREATE_APP_REFUSED`'s flags are refused. The child is loaded private whatever `CREATE_PRIVATE_IMAGE` says |
 | label bit 42 | `CREATE_CREATOR_NAMED`, as for `CREATE_PROCESS` (**Named-creator flag**, § Label 1) |
 | label bits `[38..42]` and `[43..64]` | Reserved, zero (`CREATE_UNSEALED_RESERVED_MASK`) |

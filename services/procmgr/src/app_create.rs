@@ -40,7 +40,7 @@ use objsig::app::{Digest, Seal, ident};
 use objsig::enrol::Pin;
 use objsig::{AnchorSet, Scoped};
 use process_table::app_create::{
-    AppIdentity, AppRecord, hidden_admitted, root_scope, split_app_caps,
+    AppIdentity, AppRecord, RecordedRoot, hidden_admitted, root_scope, split_app_caps,
 };
 use process_table::app_read::{
     APP_REQUEST_DEADLINE_MS, Deadline, is_line_file, line_is_readable, reads_apps,
@@ -382,7 +382,8 @@ pub fn load(
             let app = &identity.app;
             let root = read.named_seal(&app.pin(), &app.seal_hash(), app.identifier())?;
             let line = line_of(&read, &root, path)?;
-            return executable(&read, path, &line, identity);
+            let recorded = recorded_root(&read, &app.pin());
+            return executable(&read, path, &line, identity.with_root(recorded));
         }
         AppSource::Entry {
             pin,
@@ -411,7 +412,8 @@ pub fn load(
     let identity = AppIdentity {
         creates_agents: found.runs_unsealed,
         ..AppIdentity::new(app, None)
-    };
+    }
+    .with_root(recorded_root(&read, &pin));
     if let Some(named) = found.interpreted
     {
         let interpreter = AppRead {
@@ -467,6 +469,21 @@ fn line_of(read: &AppRead<'_>, root: &[u8], path: &[u8]) -> Result<FileLine, u64
 {
     let seal = Seal::parse(root).map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
     read.line(&seal, path)
+}
+
+/// The scope the child's tree gives the root `pin` pins, and the root's
+/// label, as `QUERY_IDENTITY` answers it while the child lives
+/// ([`root_scope`]): read from the boot store and the set `read` verifies
+/// against, the child's own, which it keeps for its whole life.
+fn recorded_root(read: &AppRead<'_>, pin: &Pin) -> RecordedRoot
+{
+    let scoped = Scoped {
+        store: read.ctx.trust_store,
+        set: read.scope.unwrap_or(AnchorSet::EMPTY),
+    };
+    RecordedRoot::of(root_scope(
+        objsig::root_holder(&scoped, pin).map(|(holder, anchor)| (holder, anchor.label)),
+    ))
 }
 
 /// The code a refused read of the interpreter's seal answers: a seal that
@@ -604,6 +621,43 @@ pub fn handle_query_identity(
     }
     // The set's hold ends here, after the table's lock, which its drop takes.
     drop(hold);
+}
+
+/// Handle `QUERY_SENDER_IDENTITY` (wire layout:
+/// [`procmgr_labels::QUERY_SENDER_IDENTITY`]), once procmgr's request gate
+/// admitted it on a client badge carrying `DEATH_EQ_AUTHORITY`: the
+/// `IDENTITY_OF_APP` answer of the process that held the request's badge at
+/// its moment, live or among the ended processes the table keeps
+/// ([`process_table::ProcessTable::sender_identity`]), its root given the
+/// scope recorded at its create. It reads no set and allocates nothing, under
+/// one hold of the table lock. `INVALID_BADGE` when no process procmgr knows
+/// of held the badge then.
+pub fn handle_query_sender_identity(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
+{
+    let Some(request) = procmgr_labels::SenderIdentityRequest::decode(req)
+    else
+    {
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    let mut words = [0u64; procmgr_labels::IDENTITY_REPLY_MAX_WORDS];
+    let tables = ctx.tables.lock();
+    let state = &*tables;
+    let count = state
+        .table
+        .sender_identity(&state.ended_identities, request.badge, request.at_us)
+        .map(|answer| answer.encode(&mut words));
+    drop(tables);
+    match count
+    {
+        None => reply.set_status(procmgr_errors::INVALID_BADGE),
+        Some(Some(count)) => reply.set(
+            IpcMessage::builder(procmgr_errors::SUCCESS)
+                .words(0, words.get(..count).unwrap_or_default())
+                .build(),
+        ),
+        Some(None) => reply.set_status(procmgr_errors::INVALID_ARGUMENT),
+    }
 }
 
 /// Handle `QUERY_ROOT` (wire layout: [`procmgr_labels::QUERY_ROOT`]), once

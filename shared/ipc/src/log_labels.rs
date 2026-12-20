@@ -135,6 +135,18 @@ pub const QUERY_HISTORY: u64 = 17;
 /// `services/logd/docs/ipc-interface.md` § Queries.
 pub const QUERY_ORIGIN: u64 = 22;
 
+/// Read the app identity of a sender slot, named by the slot serial a
+/// [`QUERY_SLOTS`] entry carries, live or retired: pending while logd asks
+/// procmgr, unknown when procmgr no longer knew the process that held the
+/// badge when the slot was made, none for a sender not created from an app,
+/// or the app's identifier and entry with its root's scope and label and the
+/// identity flags procmgr recorded. A previous boot's slot has none to read.
+/// Served only on a badge carrying [`LOG_QUERY_AUTHORITY`] or
+/// [`LOG_FOLLOW_AUTHORITY`], as [`QUERY_SLOTS`], which already shows the
+/// caller every slot it names. Wire format: [`crate::log_query`]; specified
+/// in `services/logd/docs/ipc-interface.md` § Queries.
+pub const QUERY_SLOT_IDENTITY: u64 = 23;
+
 /// Right of a client badge on the master log endpoint, right 1 of kind 0,
 /// that authorises [`LOG_FLUSH`]. svcmgr mints it over identity 0 from its
 /// master-log source and publishes it seed-only as
@@ -244,8 +256,8 @@ pub const fn authority_badge(rights: Rights) -> u64
 /// request badged `badge`, by the badge's kind and rights: the stream labels
 /// (`STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME`) on any client
 /// badge, whatever its rights, since a sender's badge is the key of its slot;
-/// [`QUERY_SLOTS`], [`QUERY_HISTORY`], [`QUERY_ORIGIN`] and [`LOG_SUBSCRIBE`]
-/// on a client badge carrying [`LOG_QUERY_AUTHORITY`] or
+/// [`QUERY_SLOTS`], [`QUERY_HISTORY`], [`QUERY_ORIGIN`], [`QUERY_SLOT_IDENTITY`]
+/// and [`LOG_SUBSCRIBE`] on a client badge carrying [`LOG_QUERY_AUTHORITY`] or
 /// [`LOG_FOLLOW_AUTHORITY`];
 /// [`SINK_LIST`] and [`SINK_SET`] on one carrying [`LOG_CONTROL_AUTHORITY`];
 /// and [`LOG_FLUSH`] on one carrying [`LOG_FLUSH_AUTHORITY`]. Every label on
@@ -263,7 +275,7 @@ pub const fn served_on(label_id: u64, badge: u64) -> bool
         {
             badge.grants(Kind::CLIENT, Rights::NONE)
         }
-        QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN | LOG_SUBSCRIBE =>
+        QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN | QUERY_SLOT_IDENTITY | LOG_SUBSCRIBE =>
         {
             badge.grants(Kind::CLIENT, LOG_QUERY_AUTHORITY)
                 || badge.grants(Kind::CLIENT, LOG_FOLLOW_AUTHORITY)
@@ -523,6 +535,7 @@ const _: () = core::assert!(
         && !is_minter_label(QUERY_SLOTS)
         && !is_minter_label(QUERY_HISTORY)
         && !is_minter_label(QUERY_ORIGIN)
+        && !is_minter_label(QUERY_SLOT_IDENTITY)
         && !is_minter_label(LOG_FLUSH)
         && !is_minter_label(LOG_SUBSCRIBE)
         && !is_minter_label(SINK_LIST)
@@ -745,7 +758,13 @@ mod tests
         let control = authority_badge(LOG_CONTROL_AUTHORITY);
         let flush = authority_badge(LOG_FLUSH_AUTHORITY);
         let streams = [STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME];
-        let queries = [QUERY_SLOTS, QUERY_HISTORY, QUERY_ORIGIN, LOG_SUBSCRIBE];
+        let queries = [
+            QUERY_SLOTS,
+            QUERY_HISTORY,
+            QUERY_ORIGIN,
+            QUERY_SLOT_IDENTITY,
+            LOG_SUBSCRIBE,
+        ];
         let sinks = [SINK_LIST, SINK_SET];
         for op in 0..=0x100
         {

@@ -336,7 +336,11 @@ service executes as built, since procmgr verified it.
   `services/procmgr/process-table/src/jobs.rs`).
 - procmgr's verified-index handle and tree creator add no trust a statement's signer did not give: a
   handle is opened only on an index that verifies in the machine-configuration role under a root
-  among the opener's pins, each member it reads is verified the same way and checked against its
+  among the opener's pins, or, when the request sets `INDEX_ADMIT_LOCAL`, under the boot store's
+  anchor marked `MACHINE_LOCAL`, which procmgr resolves from the store the bootloader handed it, so
+  the flag admits no root an enrolment or a build did not put there and admits nothing on a store
+  without one, and a request with neither a pin nor the flag, or a bit past the flag, is refused at
+  decode; each member it reads is verified the same way and checked against its
   index line, and a process holds at most `INDEX_HANDLES_PER_PROCESS` of them, their indexes on its
   own account. Any holder of a handle may read its index (`READ_INDEX`): the index names only the
   statement's members and their digests, which no holder is denied since it reads each member
@@ -357,6 +361,17 @@ service executes as built, since procmgr verified it.
   is bounded by `objsig::SET_MAX` roots, with no allocation and no call to another server
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 59;
   `services/procmgr/src/app_create.rs`).
+- procmgr's `QUERY_SENDER_IDENTITY` tells logd, the one holder of `DEATH_EQ_AUTHORITY`, only which
+  app a badge's process was created from: the right already shows its holder every process's badge
+  and end, and the answer reaches no process and no capability. procmgr answers for the process
+  whose life spans the moment logd names, from its table or a ring of the last
+  `RECENT_IDENTITIES` (64) ended identities, so a badge drawn again never answers with an earlier
+  process's app; it reads no set, allocates nothing and calls no server
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 61;
+  `services/procmgr/src/app_create.rs`). logd asks it from its asker thread, never from its owner,
+  and holds at most `IDENTITY_ASKS` (64) asks, so a burst of new senders takes logd no more memory
+  and the owner waits on no ask; a slot whose ask found the queue full reads unknown, not another
+  app's identity ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Sender identity).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
@@ -449,7 +464,8 @@ service executes as built, since procmgr verified it.
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
   block (`AppTarget::decode`), its `CREATE_UNSEALED` request's path (`unsealed_path`), a creator's
   decode of its `QUERY_IDENTITY` answer (`IdentityAnswer::decode`), its `QUERY_ROOT` request
-  (`QueryRootRequest::decode`) and the root scope both answers carry (`RootScope::decode`), its
+  (`QueryRootRequest::decode`), its `QUERY_SENDER_IDENTITY` request
+  (`SenderIdentityRequest::decode`) and the root scope the answers carry (`RootScope::decode`), its
   `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT` and `EXIT_AS` requests
   (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `INSTALL_VIEW` round
   (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`) and `LIST_JOBS` request

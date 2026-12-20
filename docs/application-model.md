@@ -455,7 +455,7 @@ The launch view itself, the trees passed down a job, and the working directory's
 Code with no signer (a build script, a program a person just compiled) runs as an agent of the app
 that starts it ([Signing and Chain of Trust](signing.md) § Code with no signer). procmgr's create of
 an agent, its record and sessiond's flag of a tree are built
-([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 61:
+([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 62:
 `CREATE_UNSEALED`); an agent's start under its creator's view (`INHERIT_VIEW`) is built too, and its
 executable path and the runner entry are design intent, not yet implemented (#2158). The rule:
 

@@ -21,7 +21,10 @@ builds.
   slot at a name generation below the entry's; each read replaces the table held, so a reader that
   runs for the whole boot holds no more slots than logd does. A serial still absent is the unnamed
   sender's, and is remembered as absent until the next read, since logd never reuses a serial
-  within an instance and drops a slot with its entries.
+  within an instance and drops a slot with its entries. Each slot carries its state and, for a
+  slot of a session's origin, the session's profile name, read with `QUERY_ORIGIN` once per
+  session reference on each read of the table; an origin logd no longer keeps reads as
+  `UNKNOWN_PROFILE` (`?`), so its sender renders as `[?:name]`.
 - `read_up` walks the history oldest first from a cursor, with the instance's epoch, each page's
   request made by the caller (a filter of its own, or none). It hands each entry to the caller's
   `Page` with its slot and the number of `seq`s missing between it and the entry before it, or
@@ -42,10 +45,12 @@ builds.
 ### Host tests
 
 The walk and the table are host-tested against `fake::Logd`, logd's side of the query and
-sink-control labels answered with logd's own page builders (`logd_codec::query`): a walk across page
+sink-control labels answered with logd's own page builders (`logd_codec::query`), and of
+`QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY`: a walk across page
 boundaries, the gap counts at the start, inside a page and across pages, the confirmation of a page
 whose senders read the table, the resumption of a failed walk, and the table read again once per
-unknown serial or newer generation, each read replacing the table held. The `fake` feature gives the
+unknown serial or newer generation, each read replacing the table held, and a session slot's
+profile read once per reference. The `fake` feature gives the
 same fake to the host tests of the crates that follow the log; no image build enables it. The crate
 depends on `shared/ipc`, `abi/syscall` and, on seraph, `shared/syscall`.
 

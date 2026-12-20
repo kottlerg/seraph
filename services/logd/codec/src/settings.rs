@@ -254,7 +254,9 @@ pub enum Field
     Host,
     /// The level tag, padded to six columns when a field follows it.
     Level,
-    /// `[name]`, `[?]` for a sender with no name.
+    /// `[name]`, `[?]` for a sender with no name, after its session's
+    /// profile name and a `:` for a sender of a session's origin
+    /// (`[profile:name]`).
     Name,
     /// The sender's badge in lower-case hex.
     Procid,

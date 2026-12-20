@@ -144,7 +144,7 @@ procmgr/
   procmgr reads it once, loads it private through the same load plan as
   every create (`elf::plan`), names its creator's path in its
   `ProcessInfo`, and records the creator's app on it, flagged an agent
-  ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 61).
+  ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 62).
   The child starts only with the view a view installer committed for it
   (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`): its root, cwd and bundle caps
   and its granted table, which its creator never holds.

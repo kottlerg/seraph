@@ -6,7 +6,8 @@
 //! The wire format of logd's query labels,
 //! [`QUERY_SLOTS`](crate::log_labels::QUERY_SLOTS),
 //! [`QUERY_HISTORY`](crate::log_labels::QUERY_HISTORY),
-//! [`QUERY_ORIGIN`](crate::log_labels::QUERY_ORIGIN) and
+//! [`QUERY_ORIGIN`](crate::log_labels::QUERY_ORIGIN),
+//! [`QUERY_SLOT_IDENTITY`](crate::log_labels::QUERY_SLOT_IDENTITY) and
 //! [`LOG_SUBSCRIBE`](crate::log_labels::LOG_SUBSCRIBE)
 //! (`services/logd/docs/ipc-interface.md` § Queries, § Subscriptions).
 //!
@@ -28,9 +29,13 @@ use syscall_abi::MSG_DATA_WORDS_MAX;
 
 use crate::log_labels::{
     Class, LOG_SUBSCRIBE, OwnerId, PROFILE_NAME_MAX, ProfileName, QUERY_HISTORY, QUERY_ORIGIN,
-    QUERY_SLOTS, SessionId,
+    QUERY_SLOT_IDENTITY, QUERY_SLOTS, SessionId,
 };
 use crate::log_record::RECORD_MAX_BYTES;
+use crate::procmgr_labels::{
+    CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX, IDENTITY_FLAGS, IDENTITY_RECORDED,
+    ROOT_SCOPE_WORDS, RootScope,
+};
 use crate::{IpcMessage, LOG_LABELS_VERSION};
 
 /// Reply status: the page follows.
@@ -670,6 +675,204 @@ pub fn origin_entry(reply: &IpcMessage) -> Option<OriginEntry>
     })
 }
 
+/// [`QUERY_SLOT_IDENTITY`] answer state: logd is asking procmgr.
+pub const SLOT_IDENTITY_PENDING: u64 = 0;
+/// [`QUERY_SLOT_IDENTITY`] answer state: no identity is known. procmgr no
+/// longer knew the process that held the badge when the slot was made (the
+/// process ended and left procmgr's ring of recent identities before logd
+/// asked), the slot came from another logd instance, logd's queue of asks was
+/// full when the slot was made and a later ask is not yet answered, or the ask
+/// failed.
+pub const SLOT_IDENTITY_UNKNOWN: u64 = 1;
+/// [`QUERY_SLOT_IDENTITY`] answer state: the sender was not created from an
+/// app, or is not a process (the kernel, logd's own lines).
+pub const SLOT_IDENTITY_NONE: u64 = 2;
+/// [`QUERY_SLOT_IDENTITY`] answer state: the identity procmgr recorded
+/// follows.
+pub const SLOT_IDENTITY_RECORDED: u64 = 3;
+
+/// The data word of a recorded [`QUERY_SLOT_IDENTITY`] answer that starts
+/// the identifier's name block: past the state word and the root's scope.
+pub const SLOT_IDENTITY_NAMES_WORD: usize = 1 + ROOT_SCOPE_WORDS;
+
+/// The most data words a [`QUERY_SLOT_IDENTITY`] reply carries: the state
+/// word, the root's scope, and the identifier's and the entry's name blocks
+/// at their longest.
+pub const SLOT_IDENTITY_MAX_WORDS: usize = SLOT_IDENTITY_NAMES_WORD
+    + 1
+    + CREATE_APP_IDENTIFIER_MAX.div_ceil(8)
+    + 1
+    + CREATE_APP_ENTRY_MAX.div_ceil(8);
+const _: () = assert!(SLOT_IDENTITY_MAX_WORDS <= MSG_DATA_WORDS_MAX);
+
+/// A [`QUERY_SLOT_IDENTITY`] request for the slot of serial `serial`
+/// (`SlotEntry::serial`).
+#[must_use]
+pub fn slot_identity_request(serial: u64) -> IpcMessage
+{
+    IpcMessage::builder(QUERY_SLOT_IDENTITY)
+        .word(0, u64::from(LOG_LABELS_VERSION))
+        .word(1, serial)
+        .build()
+}
+
+/// Read a [`QUERY_SLOT_IDENTITY`] request: the slot serial it names.
+///
+/// # Errors
+/// [`QUERY_VERSION_MISMATCH`] for another version, [`QUERY_INVALID`] for a
+/// serial of 0, which no slot has.
+pub fn decode_slot_identity_request(msg: &IpcMessage) -> Result<u64, u64>
+{
+    if msg.word(0) != u64::from(LOG_LABELS_VERSION)
+    {
+        return Err(QUERY_VERSION_MISMATCH);
+    }
+    Some(msg.word(1))
+        .filter(|&serial| serial != 0)
+        .ok_or(QUERY_INVALID)
+}
+
+/// A slot's app identity, as a [`QUERY_SLOT_IDENTITY`] reply carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotIdentity<'a>
+{
+    /// [`SLOT_IDENTITY_PENDING`].
+    Pending,
+    /// [`SLOT_IDENTITY_UNKNOWN`].
+    Unknown,
+    /// [`SLOT_IDENTITY_NONE`].
+    NoApp,
+    /// [`SLOT_IDENTITY_RECORDED`]: what procmgr's `QUERY_SENDER_IDENTITY`
+    /// answered of the app the sender was created from.
+    Recorded
+    {
+        /// procmgr's identity flags (`procmgr_labels::IDENTITY_FLAGS`),
+        /// `IDENTITY_RECORDED` among them.
+        flags: u64,
+        /// The scope the sender's tree gave the app's root, and its label.
+        root: RootScope<'a>,
+        /// The app's identifier.
+        identifier: &'a [u8],
+        /// The entry's name.
+        entry: &'a [u8],
+    },
+}
+
+impl<'a> SlotIdentity<'a>
+{
+    /// The [`QUERY_SLOT_IDENTITY`] reply of the identity: [`QUERY_OK`] with
+    /// one entry, its data words those [`Self::encode`] writes. `None` when
+    /// [`Self::encode`] writes none.
+    #[must_use]
+    pub fn reply(&self) -> Option<IpcMessage>
+    {
+        let mut words = [0u64; SLOT_IDENTITY_MAX_WORDS];
+        let count = self.encode(&mut words)?;
+        Some(
+            IpcMessage::builder(reply_label(QUERY_OK, 1, false))
+                .words(0, words.get(..count)?)
+                .build(),
+        )
+    }
+
+    /// Write the identity's data words to `out` and return how many there
+    /// are: `data[0]` the state in bits 0 to 7 and, for a recorded identity,
+    /// the flags in bits 8 to 15, then the root's scope
+    /// ([`RootScope::encode`]) from `data[1]` and the identifier's and the
+    /// entry's name blocks (`crate::with_name_block`) from
+    /// [`SLOT_IDENTITY_NAMES_WORD`]. `None` for a recorded identity whose
+    /// flags lack `IDENTITY_RECORDED` or hold a bit outside
+    /// `IDENTITY_FLAGS`, whose root is no valid scope, or whose names are
+    /// empty or past their longest.
+    #[must_use]
+    pub fn encode(&self, out: &mut [u64; SLOT_IDENTITY_MAX_WORDS]) -> Option<usize>
+    {
+        let (head, root, identifier, entry) = match *self
+        {
+            Self::Pending => (SLOT_IDENTITY_PENDING, None, &[][..], &[][..]),
+            Self::Unknown => (SLOT_IDENTITY_UNKNOWN, None, &[][..], &[][..]),
+            Self::NoApp => (SLOT_IDENTITY_NONE, None, &[][..], &[][..]),
+            Self::Recorded {
+                flags,
+                root,
+                identifier,
+                entry,
+            } =>
+            {
+                if flags & IDENTITY_RECORDED == 0 || flags & !IDENTITY_FLAGS != 0
+                {
+                    return None;
+                }
+                (
+                    SLOT_IDENTITY_RECORDED | (flags << 8),
+                    Some(root),
+                    identifier,
+                    entry,
+                )
+            }
+        };
+        *out.first_mut()? = head;
+        let Some(root) = root
+        else
+        {
+            return Some(1);
+        };
+        root.encode(out, 1)?;
+        let entry_at = crate::procmgr_labels::put_name_block(
+            out,
+            SLOT_IDENTITY_NAMES_WORD,
+            identifier,
+            CREATE_APP_IDENTIFIER_MAX,
+        )?;
+        crate::procmgr_labels::put_name_block(out, entry_at, entry, CREATE_APP_ENTRY_MAX)
+    }
+
+    /// The identity a [`QUERY_SLOT_IDENTITY`] reply carries. `None` for a
+    /// refusal, a reply of another count, an unknown state, a state word with
+    /// bits set past the flags or flags on a state other than recorded, flags
+    /// that lack `IDENTITY_RECORDED` or hold a bit outside
+    /// `IDENTITY_FLAGS`, a root scope that does not decode
+    /// ([`RootScope::decode`]), or name blocks that do not
+    /// (`crate::name_block`).
+    #[must_use]
+    pub fn decode(reply: &'a IpcMessage) -> Option<Self>
+    {
+        if reply_status(reply.label) != QUERY_OK || reply_count(reply.label) != 1
+        {
+            return None;
+        }
+        let head = reply.word(0);
+        if head >> 16 != 0
+        {
+            return None;
+        }
+        let flags = head >> 8;
+        match head & 0xFF
+        {
+            SLOT_IDENTITY_PENDING if flags == 0 => Some(Self::Pending),
+            SLOT_IDENTITY_UNKNOWN if flags == 0 => Some(Self::Unknown),
+            SLOT_IDENTITY_NONE if flags == 0 => Some(Self::NoApp),
+            SLOT_IDENTITY_RECORDED
+                if flags & IDENTITY_RECORDED != 0 && flags & !IDENTITY_FLAGS == 0 =>
+            {
+                let root = RootScope::decode(reply, 1)?;
+                let identifier =
+                    crate::name_block(reply, SLOT_IDENTITY_NAMES_WORD, CREATE_APP_IDENTIFIER_MAX)?;
+                let entry_at =
+                    (SLOT_IDENTITY_NAMES_WORD + 1).saturating_add(identifier.len().div_ceil(8));
+                let entry = crate::name_block(reply, entry_at, CREATE_APP_ENTRY_MAX)?;
+                Some(Self::Recorded {
+                    flags,
+                    root,
+                    identifier,
+                    entry,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A [`LOG_SUBSCRIBE`] request: the signal, a capability to a Notification of
 /// the subscriber's with the notify right, which logd signals when it retains
 /// an entry (`services/logd/docs/ipc-interface.md` § Subscriptions).
@@ -1207,6 +1410,81 @@ mod tests
         assert!(!reply_more(empty.label));
     }
 
+    // Defect caught: a QUERY_SLOT_IDENTITY request read on another version or
+    // for serial 0, which no slot has.
+    #[test]
+    fn a_slot_identity_request_names_a_slot_serial()
+    {
+        assert_eq!(
+            decode_slot_identity_request(&slot_identity_request(7)),
+            Ok(7)
+        );
+        assert_eq!(
+            decode_slot_identity_request(&slot_identity_request(0)),
+            Err(QUERY_INVALID)
+        );
+        let other = IpcMessage::builder(QUERY_SLOT_IDENTITY)
+            .word(0, u64::from(LOG_LABELS_VERSION) + 1)
+            .word(1, 7)
+            .build();
+        assert_eq!(
+            decode_slot_identity_request(&other),
+            Err(QUERY_VERSION_MISMATCH)
+        );
+    }
+
+    // Defect caught: a slot identity whose state, flags, root or names are
+    // read back otherwise than written, a recorded state read without its
+    // record flag, or flags read on a state that carries none.
+    #[test]
+    fn a_slot_identity_round_trips_in_each_state()
+    {
+        use crate::procmgr_labels::{IDENTITY_INTERPRETED, TRUST_SCOPE_MACHINE};
+        let identifier = [b'a'; CREATE_APP_IDENTIFIER_MAX];
+        let entry = [b'e'; CREATE_APP_ENTRY_MAX];
+        let recorded = SlotIdentity::Recorded {
+            flags: IDENTITY_RECORDED | IDENTITY_INTERPRETED,
+            root: RootScope {
+                scope: TRUST_SCOPE_MACHINE,
+                label: b"site",
+            },
+            identifier: &identifier,
+            entry: &entry,
+        };
+        for identity in [
+            SlotIdentity::Pending,
+            SlotIdentity::Unknown,
+            SlotIdentity::NoApp,
+            recorded,
+            SlotIdentity::Recorded {
+                flags: IDENTITY_RECORDED,
+                root: RootScope::NONE,
+                identifier: b"org.example.app",
+                entry: b"main",
+            },
+        ]
+        {
+            let reply = identity.reply().unwrap();
+            assert_eq!(SlotIdentity::decode(&reply), Some(identity));
+        }
+        let unflagged = SlotIdentity::Recorded {
+            flags: IDENTITY_INTERPRETED,
+            root: RootScope::NONE,
+            identifier: b"org.example.app",
+            entry: b"main",
+        };
+        assert!(unflagged.reply().is_none());
+        let flagged = IpcMessage::builder(reply_label(QUERY_OK, 1, false))
+            .word(0, SLOT_IDENTITY_UNKNOWN | (IDENTITY_RECORDED << 8))
+            .build();
+        assert_eq!(SlotIdentity::decode(&flagged), None);
+        let bare = IpcMessage::builder(reply_label(QUERY_OK, 1, false))
+            .word(0, SLOT_IDENTITY_RECORDED)
+            .build();
+        assert_eq!(SlotIdentity::decode(&bare), None);
+        assert_eq!(SlotIdentity::decode(&refusal(QUERY_STALE)), None);
+    }
+
     // Defect caught: a QUERY_ORIGIN request taken for the system's origin, or
     // an origin reply misread.
     #[test]
@@ -1473,6 +1751,15 @@ mod proofs
     fn every_slots_request_is_read_exactly()
     {
         property::slots_request_holds(&any_message::<REQUEST_WORDS>());
+    }
+
+    /// Every `QUERY_SLOT_IDENTITY` request is read exactly and round-trips.
+    /// Unwind bound as for the slots request.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_slot_identity_request_is_read_exactly()
+    {
+        property::slot_identity_request_holds(&any_message::<REQUEST_WORDS>());
     }
 
     /// Every `QUERY_HISTORY` request is read exactly and round-trips. Unwind

@@ -88,8 +88,9 @@ use syscall_abi::{
 //     DEVMGR_DMA_LABELS_VERSION — every devmgr_dma_labels request
 //     IOMMU_LABELS_VERSION      — every iommu_labels request (devmgr ↔ IOMMU driver)
 //     LOG_LABELS_VERSION        — every log_labels::QUERY_SLOTS, QUERY_HISTORY,
-//                                 QUERY_ORIGIN, LOG_SUBSCRIBE, SINK_LIST,
-//                                 SINK_SET and LOG_FLUSH request
+//                                 QUERY_ORIGIN, QUERY_SLOT_IDENTITY,
+//                                 LOG_SUBSCRIBE, SINK_LIST, SINK_SET and
+//                                 LOG_FLUSH request
 //                                 (client ↔ logd); its session-minter and
 //                                 session-endpoint labels are gated
 //                                 (log_labels::MINTER_TABLE, SESSION_TABLE)
@@ -160,7 +161,7 @@ pub fn name_block(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
 
 /// Wire-protocol version of [`procmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PROCMGR_LABELS_VERSION: u32 = 44;
+pub const PROCMGR_LABELS_VERSION: u32 = 45;
 pub mod procmgr_labels;
 
 pub mod procmgr_busy;
@@ -355,7 +356,7 @@ pub mod log_badges;
 
 /// Wire-protocol version of [`log_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const LOG_LABELS_VERSION: u32 = 13;
+pub const LOG_LABELS_VERSION: u32 = 14;
 pub mod log_labels;
 
 // ── Bootstrap protocol ──────────────────────────────────────────────────────

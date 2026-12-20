@@ -18,7 +18,9 @@
 //! `rm` and `ls` act on files of its own view through `std::fs` (`files`),
 //! `bundle` reads blocks of a file of an app leader's bundle (`bundle`),
 //! `identity` prints the app procmgr records it was created from, with the
-//! scope its tree gives the app's root and the root's label, `exit` ends it
+//! scope its tree gives the app's root and the root's label, `log <args...>`
+//! writes its arguments as one line to its log capability, the session's log
+//! endpoint, and prints `log: sent` once the write has returned, `exit` ends it
 //! with status 0, and a command holding a `/` starts the app executable at
 //! that path as a job on a job badge minted on its resolver (`job`), with the
 //! rest of the line as its arguments: the job's stdout and stderr are copied
@@ -156,6 +158,12 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
             "text" =>
             {
                 let _ = writeln!(out, "text {:#x}", ran_page());
+                let _ = out.flush();
+            }
+            "log" =>
+            {
+                std::os::seraph::log!("{}", args.join(" "));
+                let _ = writeln!(out, "log: sent");
                 let _ = out.flush();
             }
             "identity" =>

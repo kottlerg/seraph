@@ -19,7 +19,7 @@
 //!   and check it names the app and entry given, interpreted by the
 //!   interpreter given, run as a program of its creator's app (`own`), or
 //!   run as an agent of it (`agent`, a child of `CREATE_UNSEALED`, § Label
-//!   61); and check its `ProcessInfo` names the executable it runs
+//!   62); and check its `ProcessInfo` names the executable it runs
 //!   (`process_abi::ProcessInfo::exec_name`) as the seal path `exec` of the
 //!   interpreter given, or else of the app given, or, in an agent, names no
 //!   seal path and `exec` as the path its creator walked

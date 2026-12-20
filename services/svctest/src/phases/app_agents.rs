@@ -4,7 +4,7 @@
 // services/svctest/src/phases/app_agents.rs
 
 //! procmgr's create of an agent (`procmgr_labels::CREATE_UNSEALED`,
-//! services/procmgr/docs/ipc-interface.md § Label 61), a step of the
+//! services/procmgr/docs/ipc-interface.md § Label 62), a step of the
 //! `procmgr_app_create` phase (`super::app_create`).
 //!
 //! The `job-leader` session's profile sets `unsealed = yes`, so sessiond

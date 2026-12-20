@@ -312,6 +312,10 @@ pub struct ProcessEntry
     /// procmgr sets it once, while the create holds the child suspended and
     /// its handle unanswered ([`ProcessTable::record_app`]).
     pub app: Option<app_create::AppIdentity>,
+    /// When the entry was inserted, in microseconds since boot, before the
+    /// child first runs: `QUERY_SENDER_IDENTITY` names the process only for a
+    /// moment at or after it ([`ProcessTable::sender_identity`]).
+    pub created_us: u64,
     /// The holds of the child's address space, a stop's and a capture's
     /// (docs/process-lifecycle.md § Stop and Capture Holds).
     pub holds: holds::SpaceHolds,
@@ -1255,6 +1259,27 @@ impl ProcessTable
         self.find_mut_by_badge(badge)
             .map(|entry| entry.no_core = true)
             .is_some()
+    }
+
+    /// The `QUERY_SENDER_IDENTITY` answer for the process that held `badge`
+    /// at `at_us`, in microseconds since boot: the live entry of the badge
+    /// when it was inserted at or before that moment, else the ended process
+    /// `ended` keeps whose span holds it (`app_create::EndedIdentities::answer`).
+    /// A badge is drawn again once its process has ended, so a live entry
+    /// inserted after the moment is another process than the one asked about.
+    /// `None` when no process procmgr knows of held the badge then.
+    #[must_use]
+    pub fn sender_identity<'a>(
+        &'a self,
+        ended: &'a app_create::EndedIdentities,
+        badge: u64,
+        at_us: u64,
+    ) -> Option<ipc::procmgr_labels::IdentityAnswer<'a>>
+    {
+        self.find_by_badge(badge)
+            .filter(|entry| entry.created_us <= at_us)
+            .map(|entry| app_create::sender_answer(entry.app.as_ref()))
+            .or_else(|| ended.answer(badge, at_us))
     }
 
     /// The live entry whose badge matches.
@@ -2881,6 +2906,53 @@ mod tests
         assert_eq!(resync_exit_reason(None, EXITED, None), None);
     }
 
+    // Defect caught: a live process answered for a moment before it was
+    // created, so the badge of an ended sender drawn again for a new process
+    // answers the new process's app; or an ended sender not found once a
+    // live entry holds its badge.
+    #[test]
+    fn a_redrawn_badge_answers_the_process_that_held_it_then()
+    {
+        use crate::app_create::{AppIdentity, AppRecord, EndedIdentities};
+        use ipc::procmgr_labels::IdentityAnswer;
+        let identity = |identifier: &[u8]| {
+            AppIdentity::new(
+                AppRecord::new(&[1; 64], &[2; 64], identifier, b"main").unwrap(),
+                None,
+            )
+        };
+        let named = |answer: Option<IdentityAnswer<'_>>| match answer
+        {
+            Some(IdentityAnswer::Recorded(record)) => Some(record.identifier.to_vec()),
+            Some(IdentityAnswer::Unrecorded) => Some(Vec::new()),
+            None => None,
+        };
+        let mut ended = EndedIdentities::new();
+        ended.record(0x20, 100, 200, identity(b"org.example.ended"));
+        let mut table = ProcessTable::new();
+        table
+            .insert(ProcessEntry {
+                app: Some(identity(b"org.example.live")),
+                created_us: 500,
+                ..entry_with_badge(0x20)
+            })
+            .unwrap();
+        table
+            .insert(ProcessEntry {
+                created_us: 50,
+                ..entry_with_badge(0x30)
+            })
+            .unwrap();
+        let at = |badge, us| named(table.sender_identity(&ended, badge, us));
+        assert_eq!(at(0x20, 150), Some(b"org.example.ended".to_vec()));
+        assert_eq!(at(0x20, 300), None);
+        assert_eq!(at(0x20, 499), None);
+        assert_eq!(at(0x20, 500), Some(b"org.example.live".to_vec()));
+        assert_eq!(at(0x30, 50), Some(Vec::new()));
+        assert_eq!(at(0x30, 49), None);
+        assert_eq!(at(0x40, 600), None);
+    }
+
     pub(crate) fn entry_with_badge(badge: u64) -> ProcessEntry
     {
         ProcessEntry {
@@ -2928,6 +3000,7 @@ mod tests
             },
             quiesce: quiesce::Quiesce::Idle,
             app: None,
+            created_us: 0,
             holds: crate::holds::SpaceHolds::default(),
             observers: crate::observers::Observers::default(),
             events: crate::events::Events::default(),
@@ -4625,7 +4698,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 720);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 776);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

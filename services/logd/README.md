@@ -41,11 +41,16 @@ under its sender's name, the first after the restart included
   session minter, `logd.sessions`, and every process of the session holds its log SEND on that
   endpoint. logd serves the sessions' endpoints on one session thread, which hands each message to
   the owner thread, and gives each line the origin of the endpoint it arrived on: the system's, or
-  the session's class, owner and profile, which the console label shows as `[profile:name]` and
+  the session's class, owner and profile, which every view's label shows as `[profile:name]` and
   `QUERY_ORIGIN` reads. A session's sender may not register a name a system sender registered.
   sessiond keeps the endpoints, so they are served again by a logd that follows one that ended (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Session minter and § Session endpoints, and
   [`docs/sinks.md`](docs/sinks.md) § Session origin).
+* **Sender identity.** For each sender slot it makes, logd learns which app the sender was created
+  from: the owner queues an ask, and an asker thread calls procmgr's `QUERY_SENDER_IDENTITY` on the
+  `DEATH_EQ_AUTHORITY` SEND and hands the answer back, so the owner never waits on procmgr.
+  `QUERY_SLOT_IDENTITY` reads it, and `log senders` lists it (see
+  [`docs/sinks.md`](docs/sinks.md) § Sender identity).
 
 * **Driver-mediated serial writer.** logd emits received log lines and its own diagnostics through
   the userspace serial driver (`services/drivers/serial/`), resolved via devmgr's `QUERY_DEVICE` on
@@ -145,7 +150,8 @@ under its sender's name, the first after the restart included
   which svcmgr mints from its master-log source and publishes seed-only as `logd.query` and
   `logd.follow`. `SINK_LIST` and `SINK_SET` read and set the sinks' settings, and are served only
   on a SEND badged `LOG_CONTROL_AUTHORITY`, published seed-only as `logd.control`. `QUERY_ORIGIN`
-  reads a session's origin, on either of the query badges. The owner thread answers
+  reads a session's origin, and `QUERY_SLOT_IDENTITY` a slot's app identity, on either of the query
+  badges. The owner thread answers
   them from the state it holds and calls no other service to do so (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Queries, § Subscriptions and § Sink control).
 * **Flush barrier.** `LOG_FLUSH` answers whether the sink that holds the log (serial) has written
@@ -276,7 +282,7 @@ before it launches the services that write the console through the serial driver
 |---|---|
 | 0 | RECV on the master log endpoint |
 | 1 | SEND on the master log endpoint (single-use; carries the `HANDOVER_PULL` history drain, then the terminal `HANDOVER_RELEASE`, repeated after a further drain while init-logd defers it, then deleted; see [`docs/handover-protocol.md`](docs/handover-protocol.md)). Absent on a restart once procmgr reports init reaped — there is no init-logd left to pull from, so logd skips the handover; present on a restart before that (or when the query fails), which runs the handover |
-| 2 | Badged `SEND\|GRANT` on procmgr's service endpoint carrying `DEATH_EQ_AUTHORITY` |
+| 2 | Badged `SEND\|GRANT` on procmgr's service endpoint carrying `DEATH_EQ_AUTHORITY` (its death queue, the live badges of a resync, and each sender's app identity) |
 | 3 | The `serial` class SEND, derived from the `devmgr.class.serial` publication (to resolve the serial driver via `QUERY_DEVICE`) |
 | 4 | The `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (to resolve the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | A `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (to read the kernel's console lines; see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Kernel log). Absent when svcmgr holds none |

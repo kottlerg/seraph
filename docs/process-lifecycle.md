@@ -494,7 +494,7 @@ Label 40: `QUERY_IDENTITY`, § Session creator), and so are the view installer a
 refusal until the view is committed (§ Label 49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`,
 § Label 2: `START_PROCESS`). The session's view service installs the views of the children a
 leader's jobs launch ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)), and so is
-`CREATE_UNSEALED` (§ Label 61: `CREATE_UNSEALED`); the view service admits an agent under its
+`CREATE_UNSEALED` (§ Label 62: `CREATE_UNSEALED`); the view service admits an agent under its
 creator's view (`INHERIT_VIEW`) and refuses its launch. Design intent, not yet implemented: the
 agent's runtime reading its path as its executable and the runner entry, by
 [#2158](https://github.com/kottlerg/seraph/issues/2158).

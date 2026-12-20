@@ -8,15 +8,17 @@
 //! § Label 40: `QUERY_IDENTITY`): the label's refused and reserved flags, the
 //! split of its caps, the rule a hidden entry and a program of the creator's
 //! own app are held to, the identity procmgr records on the child and
-//! answers `QUERY_IDENTITY` from, and the scope a tree gives a root, which
-//! `QUERY_IDENTITY` and `QUERY_ROOT` (§ Label 59) answer; and the rule an
-//! agent's creator is held to (§ Label 61: `CREATE_UNSEALED`).
+//! answers `QUERY_IDENTITY` from, the scope a tree gives a root, which
+//! `QUERY_IDENTITY` and `QUERY_ROOT` (§ Label 59) answer, the identities
+//! of ended processes `QUERY_SENDER_IDENTITY` (§ Label 61) answers from, and
+//! the rule an agent's creator is held to (§ Label 62: `CREATE_UNSEALED`).
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use ipc::procmgr_labels::{
     self, IDENTITY_AGENT, IDENTITY_INTERPRETED, IDENTITY_OF_APP, IDENTITY_OF_INTERPRETER,
-    IDENTITY_OWN_PROGRAM, IDENTITY_RECORDED, IdentityAnswer, IdentityRecord, RootScope,
-    TRUST_SCOPE_MACHINE, TRUST_SCOPE_SYSTEM,
+    IDENTITY_OWN_PROGRAM, IDENTITY_RECORDED, IdentityAnswer, IdentityRecord, RECENT_IDENTITIES,
+    ROOT_LABEL_MAX, RootScope, TRUST_SCOPE_MACHINE, TRUST_SCOPE_SYSTEM,
 };
 use objsig::Holder;
 use objsig::app::{Digest, ident};
@@ -224,6 +226,66 @@ pub struct AppIdentity
     /// mark (`crate::ProcessTable::agent_identity`): its entry's seal carries
     /// `runs-unsealed`, or it is an agent itself.
     pub creates_agents: bool,
+    /// The scope the process's tree gives the app's root and the root's
+    /// label, read when the process was created. It holds for the process's
+    /// whole life: the tree's set is fixed when the entry is inserted, a set
+    /// is never written after it is recorded, and the boot store never
+    /// changes. `QUERY_SENDER_IDENTITY` answers from it, also after the
+    /// process has ended, when its set may have ended too.
+    pub root: RecordedRoot,
+}
+
+/// A [`RootScope`] held by value: the scope and the label's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedRoot
+{
+    scope: u64,
+    label: [u8; ROOT_LABEL_MAX],
+    len: u8,
+}
+
+impl RecordedRoot
+{
+    /// No scope and no label.
+    pub const NONE: Self = Self {
+        scope: 0,
+        label: [0; ROOT_LABEL_MAX],
+        len: 0,
+    };
+
+    /// The value of `root`; [`Self::NONE`] for a label past
+    /// [`ROOT_LABEL_MAX`], which no anchor holds.
+    #[must_use]
+    pub fn of(root: RootScope<'_>) -> Self
+    {
+        let mut label = [0; ROOT_LABEL_MAX];
+        match (
+            label.get_mut(..root.label.len()),
+            u8::try_from(root.label.len()),
+        )
+        {
+            (Some(into), Ok(len)) =>
+            {
+                into.copy_from_slice(root.label);
+                Self {
+                    scope: root.scope,
+                    label,
+                    len,
+                }
+            }
+            _ => Self::NONE,
+        }
+    }
+
+    /// The root as a reply carries it.
+    #[must_use]
+    pub fn scope(&self) -> RootScope<'_>
+    {
+        RootScope {
+            scope: self.scope,
+            label: self.label.get(..usize::from(self.len)).unwrap_or_default(),
+        }
+    }
 }
 
 impl AppIdentity
@@ -240,7 +302,36 @@ impl AppIdentity
             own_program: false,
             agent: false,
             creates_agents: false,
+            root: RecordedRoot::NONE,
         }
+    }
+
+    /// The identity, its app's root given `root`, the scope the process's
+    /// tree gives it.
+    #[must_use]
+    pub fn with_root(self, root: RecordedRoot) -> Self
+    {
+        Self { root, ..self }
+    }
+
+    /// The flags of the identity's [`IDENTITY_OF_APP`] answer.
+    #[must_use]
+    pub const fn app_flags(&self) -> u64
+    {
+        let mut flags = IDENTITY_RECORDED;
+        if self.interpreter.is_some()
+        {
+            flags |= IDENTITY_INTERPRETED;
+        }
+        if self.own_program
+        {
+            flags |= IDENTITY_OWN_PROGRAM;
+        }
+        if self.agent
+        {
+            flags |= IDENTITY_AGENT;
+        }
+        flags
     }
 
     /// The identity of a process that runs a program of the app whose
@@ -258,6 +349,7 @@ impl AppIdentity
             own_program: true,
             agent: false,
             creates_agents: false,
+            root: RecordedRoot::NONE,
         })
     }
 
@@ -276,6 +368,7 @@ impl AppIdentity
             own_program: false,
             agent: true,
             creates_agents: true,
+            root: creator.root,
         })
     }
 }
@@ -297,20 +390,7 @@ pub fn answer<'a>(
     match selector
     {
         IDENTITY_OF_APP => Some(identity.map_or(IdentityAnswer::Unrecorded, |identity| {
-            let mut flags = IDENTITY_RECORDED;
-            if identity.interpreter.is_some()
-            {
-                flags |= IDENTITY_INTERPRETED;
-            }
-            if identity.own_program
-            {
-                flags |= IDENTITY_OWN_PROGRAM;
-            }
-            if identity.agent
-            {
-                flags |= IDENTITY_AGENT;
-            }
-            identity.app.answer(flags, scope)
+            identity.app.answer(identity.app_flags(), scope)
         })),
         IDENTITY_OF_INTERPRETER =>
         {
@@ -342,6 +422,109 @@ pub fn root_scope(held: Option<(Holder, &str)>) -> RootScope<'_>
             label: label.as_bytes(),
         },
         None => RootScope::NONE,
+    }
+}
+
+/// The `QUERY_SENDER_IDENTITY` answer of a live process whose recorded
+/// identity is `identity`: its app's record with its recorded root
+/// ([`AppIdentity::root`]), or `IdentityAnswer::Unrecorded` for a process not
+/// created from an app.
+#[must_use]
+pub fn sender_answer(identity: Option<&AppIdentity>) -> IdentityAnswer<'_>
+{
+    identity.map_or(IdentityAnswer::Unrecorded, |identity| {
+        identity
+            .app
+            .answer(identity.app_flags(), |_| identity.root.scope())
+    })
+}
+
+/// The identities of the last [`RECENT_IDENTITIES`] ended processes created
+/// from an app, which `QUERY_SENDER_IDENTITY` answers from once a sender has
+/// ended (services/procmgr/docs/ipc-interface.md § Label 61). Each keeps the
+/// process's badge and the span of its life, since a badge drawn again after
+/// its process ended names another process: the span tells the two apart.
+/// The ring keeps the app's record, its answer's flags and its recorded root,
+/// not the interpreter's record, which the answer does not carry.
+#[derive(Default)]
+pub struct EndedIdentities
+{
+    /// Oldest first.
+    ring: VecDeque<EndedIdentity>,
+}
+
+/// One ended process's identity ([`EndedIdentities`]).
+struct EndedIdentity
+{
+    badge: u64,
+    created_us: u64,
+    ended_us: u64,
+    flags: u64,
+    app: AppRecord,
+    root: RecordedRoot,
+}
+
+impl EndedIdentities
+{
+    /// An empty ring. It allocates nothing until the first [`Self::record`].
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            ring: VecDeque::new(),
+        }
+    }
+
+    /// Keep `identity`, of the process `badge` created at `created_us` and
+    /// ended at `ended_us`, in microseconds since boot, in place of the oldest
+    /// when the ring holds [`RECENT_IDENTITIES`]. When the heap cannot grow the
+    /// ring, the oldest makes room; an empty ring that cannot grow drops the
+    /// identity, so a later ask is refused rather than procmgr failing.
+    pub fn record(&mut self, badge: u64, created_us: u64, ended_us: u64, identity: AppIdentity)
+    {
+        if self.ring.len() >= RECENT_IDENTITIES
+        {
+            let _ = self.ring.pop_front();
+        }
+        // A pop leaves its room, so the push after it does not allocate.
+        if self.ring.try_reserve(1).is_err() && self.ring.pop_front().is_none()
+        {
+            return;
+        }
+        self.ring.push_back(EndedIdentity {
+            badge,
+            created_us,
+            ended_us,
+            flags: identity.app_flags(),
+            app: identity.app,
+            root: identity.root,
+        });
+    }
+
+    /// The `IDENTITY_OF_APP` answer of the ended process that held `badge`
+    /// at `at_us`: created at or before it, ended after it. `None` when the
+    /// ring keeps none.
+    #[must_use]
+    pub fn answer(&self, badge: u64, at_us: u64) -> Option<IdentityAnswer<'_>>
+    {
+        self.ring
+            .iter()
+            .find(|e| e.badge == badge && e.created_us <= at_us && at_us < e.ended_us)
+            .map(|e| e.app.answer(e.flags, |_| e.root.scope()))
+    }
+
+    /// How many identities the ring keeps.
+    #[must_use]
+    pub fn len(&self) -> usize
+    {
+        self.ring.len()
+    }
+
+    /// Whether the ring keeps none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool
+    {
+        self.ring.is_empty()
     }
 }
 
@@ -388,6 +571,116 @@ mod tests
     fn unscoped<'a>(_: &Pin) -> RootScope<'a>
     {
         RootScope::NONE
+    }
+
+    /// The identity of an app `identifier`'s entry `main`, its root a
+    /// machine root labelled `site`.
+    fn identity(identifier: &[u8]) -> AppIdentity
+    {
+        AppIdentity::new(record(identifier, b"main"), None).with_root(RecordedRoot::of(RootScope {
+            scope: TRUST_SCOPE_MACHINE,
+            label: b"site",
+        }))
+    }
+
+    /// The identifier an answer names, or `None` for no record.
+    fn named(answer: Option<IdentityAnswer<'_>>) -> Option<&[u8]>
+    {
+        match answer?
+        {
+            IdentityAnswer::Recorded(record) => Some(record.identifier),
+            IdentityAnswer::Unrecorded => None,
+        }
+    }
+
+    // Defect caught: an ended process answered for a moment outside its
+    // life, so a badge drawn again for a later process, or held by an
+    // earlier one, answers that process's app; or an answer that drops the
+    // root recorded at the create once the tree's set may have ended.
+    #[test]
+    fn an_ended_identity_answers_only_within_its_life()
+    {
+        let mut ended = EndedIdentities::new();
+        ended.record(0x20, 100, 200, identity(b"org.example.first"));
+        ended.record(0x20, 300, 400, identity(b"org.example.second"));
+        assert_eq!(named(ended.answer(0x20, 99)), None);
+        assert_eq!(
+            named(ended.answer(0x20, 100)),
+            Some(&b"org.example.first"[..])
+        );
+        assert_eq!(
+            named(ended.answer(0x20, 199)),
+            Some(&b"org.example.first"[..])
+        );
+        assert_eq!(named(ended.answer(0x20, 200)), None);
+        assert_eq!(named(ended.answer(0x20, 299)), None);
+        assert_eq!(
+            named(ended.answer(0x20, 300)),
+            Some(&b"org.example.second"[..])
+        );
+        assert_eq!(named(ended.answer(0x21, 150)), None);
+        let Some(IdentityAnswer::Recorded(record)) = ended.answer(0x20, 150)
+        else
+        {
+            panic!("no record");
+        };
+        assert_eq!(record.root.scope, TRUST_SCOPE_MACHINE);
+        assert_eq!(record.root.label, b"site");
+        assert_eq!(record.flags, IDENTITY_RECORDED);
+        assert_eq!(record.entry, b"main");
+    }
+
+    // Defect caught: a ring that grows past its bound, or that drops the
+    // newest identity rather than the oldest, so a sender that ended last is
+    // the one not answered.
+    #[test]
+    fn the_ring_keeps_the_newest_recent_identities()
+    {
+        let mut ended = EndedIdentities::new();
+        let extra = 3u64;
+        for i in 0..RECENT_IDENTITIES as u64 + extra
+        {
+            ended.record(0x100 + i, 10 * i, 10 * i + 5, identity(b"org.example.app"));
+        }
+        assert_eq!(ended.len(), RECENT_IDENTITIES);
+        // The bytes each kept identity holds in the ring, beside its record's
+        // heap bytes, which docs/limits.md states.
+        assert_eq!(core::mem::size_of::<EndedIdentity>(), 112);
+        for i in 0..extra
+        {
+            assert_eq!(named(ended.answer(0x100 + i, 10 * i)), None, "{i}");
+        }
+        let last = RECENT_IDENTITIES as u64 + extra - 1;
+        assert!(named(ended.answer(0x100 + extra, 10 * extra)).is_some());
+        assert!(named(ended.answer(0x100 + last, 10 * last)).is_some());
+    }
+
+    // Defect caught: the answer of a live process naming an interpreter's
+    // or a creator's app as its own, or losing the flags QUERY_IDENTITY
+    // gives the same process.
+    #[test]
+    fn a_senders_answer_carries_its_apps_flags()
+    {
+        assert_eq!(sender_answer(None), IdentityAnswer::Unrecorded);
+        let interpreted = AppIdentity::new(
+            record(b"org.example.script", b"run"),
+            Some(record(b"org.example.sh", b"sh")),
+        );
+        let IdentityAnswer::Recorded(read) = sender_answer(Some(&interpreted))
+        else
+        {
+            panic!("no record");
+        };
+        assert_eq!(read.identifier, b"org.example.script");
+        assert_eq!(read.flags, IDENTITY_RECORDED | IDENTITY_INTERPRETED);
+        assert_eq!(
+            Some(read),
+            match answer(Some(&interpreted), IDENTITY_OF_APP, unscoped)
+            {
+                Some(IdentityAnswer::Recorded(record)) => Some(record),
+                _ => None,
+            }
+        );
     }
 
     // Defect caught: a create flag an app may not take, or a reserved bit,

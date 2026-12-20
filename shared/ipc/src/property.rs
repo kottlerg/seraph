@@ -32,7 +32,8 @@
 //! a `READ_VERIFIED` reader procmgr's reply ([`ReadVerifiedReply::decode`]),
 //! a launcher procmgr's `QUERY_IDENTITY` answer ([`IdentityAnswer::decode`])
 //! and a view service its `QUERY_ROOT` answer ([`RootScope::decode`]),
-//! procmgr a `QUERY_ROOT` request's pin ([`QueryRootRequest::decode`]),
+//! procmgr a `QUERY_ROOT` request's pin ([`QueryRootRequest::decode`]) and a
+//! `QUERY_SENDER_IDENTITY` request's words ([`SenderIdentityRequest::decode`]),
 //! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
@@ -131,14 +132,14 @@ use crate::procmgr_labels::{
     LIST_PROCESSES_WORDS_PER_ENTRY, NARROW_WORDS, NarrowRequest, QUERY_ROOT_WORDS,
     QueryRootRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
     READ_VERIFIED_REPLY_WORDS, ROOT_SCOPE_WORDS, ReadAppFileRequest, ReadVerifiedReply,
-    ReadVerifiedRequest, RootScope, TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM,
-    TakenEvents, create_name, pack_child_entry, pack_list_entry, read_verified_name,
-    unpack_child_entry, unpack_list_entry,
+    ReadVerifiedRequest, RootScope, SENDER_IDENTITY_WORDS, SenderIdentityRequest,
+    TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM, TakenEvents, create_name,
+    pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_labels::{
-    INDEX_ADMIT_MAX, OPEN_INDEX_MAX_WORDS, OPEN_INDEX_REPLY_WORDS, OpenIndexReply,
-    OpenIndexRequest, READ_MEMBER, READ_MEMBER_NAME_MAX, ReadMemberRequest, TRUST_COUNT_MAX,
-    TRUST_DIR_MACHINE, trust_dirs,
+    INDEX_ADMIT_LOCAL, INDEX_ADMIT_MAX, LocalRoot, OPEN_INDEX_MAX_WORDS, OPEN_INDEX_REPLY_WORDS,
+    OpenIndexReply, OpenIndexRequest, READ_MEMBER, READ_MEMBER_NAME_MAX, ReadMemberRequest,
+    TRUST_COUNT_MAX, TRUST_DIR_MACHINE, trust_dirs,
 };
 use crate::procmgr_process_state::{EXITED, process_reason};
 use crate::procmgr_snapshot::{
@@ -270,6 +271,8 @@ fn messages_hold(words: &[u64], shape: u64)
         slot_round_trip_holds(&msg, index);
     }
     origin_wire_holds(&msg);
+    slot_identity_request_holds(&msg);
+    slot_identity_reply_holds(&msg);
     history_holds(&msg);
     history_round_trip_holds(&msg);
     for offset in 0..=data.len()
@@ -1160,6 +1163,50 @@ pub(crate) fn origin_wire_holds(msg: &IpcMessage)
             Some(origin),
             "an origin does not round-trip"
         );
+    }
+}
+
+/// A [`QUERY_SLOT_IDENTITY`] request [`log_query::decode_slot_identity_request`]
+/// takes names a slot serial other than 0 and is built again the same by
+/// [`log_query::slot_identity_request`].
+///
+/// [`QUERY_SLOT_IDENTITY`]: crate::log_labels::QUERY_SLOT_IDENTITY
+pub(crate) fn slot_identity_request_holds(msg: &IpcMessage)
+{
+    use crate::log_query::{decode_slot_identity_request, slot_identity_request};
+    if let Ok(serial) = decode_slot_identity_request(msg)
+    {
+        assert!(serial != 0, "serial 0 was taken as a slot's");
+        assert_eq!(
+            decode_slot_identity_request(&slot_identity_request(serial)),
+            Ok(serial),
+            "a slot identity request does not round-trip"
+        );
+    }
+}
+
+/// A [`QUERY_SLOT_IDENTITY`] reply [`log_query::SlotIdentity::decode`] reads
+/// is built again by [`log_query::SlotIdentity::reply`] and read again the
+/// same.
+///
+/// [`QUERY_SLOT_IDENTITY`]: crate::log_labels::QUERY_SLOT_IDENTITY
+pub(crate) fn slot_identity_reply_holds(msg: &IpcMessage)
+{
+    if let Some(identity) = crate::log_query::SlotIdentity::decode(msg)
+    {
+        let reply = identity.reply();
+        assert!(
+            reply.is_some(),
+            "a slot identity that decodes does not encode"
+        );
+        if let Some(reply) = reply
+        {
+            assert_eq!(
+                crate::log_query::SlotIdentity::decode(&reply),
+                Some(identity),
+                "a slot identity does not round-trip"
+            );
+        }
     }
 }
 
@@ -2675,6 +2722,7 @@ pub(crate) fn log_gate_holds(label_id: u64, raw: u64, more: u16)
         log_labels::QUERY_SLOTS
         | log_labels::QUERY_HISTORY
         | log_labels::QUERY_ORIGIN
+        | log_labels::QUERY_SLOT_IDENTITY
         | log_labels::LOG_SUBSCRIBE =>
         {
             assert!(
@@ -5095,18 +5143,26 @@ pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
 }
 
 /// [`OpenIndexRequest::decode`] takes a request exactly when its word count
-/// is 3 plus 8 for each pin, its word 2 (the number of pins) is 1 to
-/// [`INDEX_ADMIT_MAX`] and its words 0 and 1 (the counts) are each at most
-/// [`TRUST_COUNT_MAX`], and then reads the counts from words 0 and 1 and the
-/// pins from word 3 on, each word's bytes in little-endian order; what it
-/// reads, sent again as [`OpenIndexRequest::encode`] writes it, is read back
-/// the same and is the words read.
+/// is 3 plus 8 for each pin, its word 2 sets no bit above
+/// [`INDEX_ADMIT_LOCAL`] and holds below it the number of pins, 0 to
+/// [`INDEX_ADMIT_MAX`] with that flag and 1 to [`INDEX_ADMIT_MAX`] without
+/// it, and its words 0 and 1 (the counts) are each at most
+/// [`TRUST_COUNT_MAX`], and then reads the counts from words 0 and 1, the
+/// flag from word 2 and the pins from word 3 on, each word's bytes in
+/// little-endian order; what it reads, sent again as
+/// [`OpenIndexRequest::encode`] writes it, is read back the same and is the
+/// words read.
 pub(crate) fn open_index_request_holds(req: &IpcMessage)
 {
     if let Some(read) = open_index_request_read_holds(req)
     {
         open_index_round_trip_holds(req, &read);
-        open_index_built_holds(read.machine_count, read.owner_count, read.pins());
+        open_index_built_holds(
+            read.machine_count,
+            read.owner_count,
+            read.local,
+            read.pins(),
+        );
     }
 }
 
@@ -5115,9 +5171,12 @@ pub(crate) fn open_index_request_holds(req: &IpcMessage)
 /// it and reads its counts and pins from their words; gives what it read.
 pub(crate) fn open_index_request_read_holds(req: &IpcMessage) -> Option<OpenIndexRequest>
 {
-    let pins = word_of(req, 2);
+    let flags = word_of(req, 2);
+    let local = flags & INDEX_ADMIT_LOCAL != 0;
+    let pins = flags & (INDEX_ADMIT_LOCAL - 1);
     let layout = req.word_count() >= 3
-        && (1..=INDEX_ADMIT_MAX as u64).contains(&pins)
+        && flags >> 9 == 0
+        && (u64::from(!local)..=INDEX_ADMIT_MAX as u64).contains(&pins)
         && req.word_count() as u64 == pins.saturating_mul(8).saturating_add(3)
         && word_of(req, 0) <= TRUST_COUNT_MAX
         && word_of(req, 1) <= TRUST_COUNT_MAX;
@@ -5131,6 +5190,7 @@ pub(crate) fn open_index_request_read_holds(req: &IpcMessage) -> Option<OpenInde
     assert!(
         read.machine_count == word_of(req, 0)
             && read.owner_count == word_of(req, 1)
+            && read.local.is_admitted() == local
             && read.pins().len() as u64 == pins,
         "an OPEN_INDEX request's counts were misread"
     );
@@ -5147,17 +5207,25 @@ pub(crate) fn open_index_request_read_holds(req: &IpcMessage) -> Option<OpenInde
 }
 
 /// [`OpenIndexRequest::new`] builds a request exactly when each count is at
-/// most [`TRUST_COUNT_MAX`] and `pins` are 1 to [`INDEX_ADMIT_MAX`], and
-/// what it builds, written by [`OpenIndexRequest::encode`], is 3 words, the
-/// counts and the number of pins, and 8 words for each pin, each word's bytes
-/// in little-endian order, with the pins it was given. That a request so
-/// written is read back whole is [`open_index_request_read_holds`]'s.
-pub(crate) fn open_index_built_holds(machine_count: u64, owner_count: u64, pins: &[[u8; 64]])
+/// most [`TRUST_COUNT_MAX`] and `pins` are at most [`INDEX_ADMIT_MAX`] and
+/// at least 1 without `local`, and what it builds, written by
+/// [`OpenIndexRequest::encode`], is 3 words, the counts and the number of
+/// pins with [`INDEX_ADMIT_LOCAL`] when `local` admits the local root, and 8
+/// words for each pin,
+/// each word's bytes in little-endian order, with the pins it was given. That
+/// a request so written is read back whole is
+/// [`open_index_request_read_holds`]'s.
+pub(crate) fn open_index_built_holds(
+    machine_count: u64,
+    owner_count: u64,
+    local: LocalRoot,
+    pins: &[[u8; 64]],
+)
 {
-    let built = OpenIndexRequest::new(machine_count, owner_count, pins);
+    let built = OpenIndexRequest::new(machine_count, owner_count, local, pins);
     let expected = machine_count <= TRUST_COUNT_MAX
         && owner_count <= TRUST_COUNT_MAX
-        && (1..=INDEX_ADMIT_MAX).contains(&pins.len());
+        && (usize::from(!local.is_admitted())..=INDEX_ADMIT_MAX).contains(&pins.len());
     assert_eq!(
         built.is_some(),
         expected,
@@ -5171,11 +5239,19 @@ pub(crate) fn open_index_built_holds(machine_count: u64, owner_count: u64, pins:
     let mut words = [0u64; OPEN_INDEX_MAX_WORDS];
     let count = built.encode(&mut words);
     let word = |i: usize| words.get(i).copied();
+    let flag = if local.is_admitted()
+    {
+        INDEX_ADMIT_LOCAL
+    }
+    else
+    {
+        0
+    };
     assert!(
         count == pins.len().saturating_mul(8).saturating_add(3)
             && word(0) == Some(machine_count)
             && word(1) == Some(owner_count)
-            && word(2) == Some(pins.len() as u64),
+            && word(2) == Some(pins.len() as u64 | flag),
         "an OPEN_INDEX request's counts were not written as they were built"
     );
     for (i, pin) in pins.iter().enumerate()
@@ -5288,8 +5364,8 @@ pub(crate) fn trust_dirs_holds(req: &IpcMessage)
 /// `NARROW`, `INTERRUPT`, `EXIT_AS`, an `INSTALL_VIEW` round, a
 /// `CONFIGURE_TREE` round, `LIST_JOBS`, `TAKE_EVENTS`'s reply, an
 /// `OPEN_INDEX` request and reply, a `READ_MEMBER` request, a
-/// `TRUST_EXTEND` request's directories, and a `QUERY_ROOT` request and
-/// reply.
+/// `TRUST_EXTEND` request's directories, a `QUERY_ROOT` request and
+/// reply, and a `QUERY_SENDER_IDENTITY` request.
 fn app_requests_hold(msg: &IpcMessage)
 {
     open_index_request_holds(msg);
@@ -5301,6 +5377,7 @@ fn app_requests_hold(msg: &IpcMessage)
     create_from_app_request_holds(msg);
     identity_answer_holds(msg);
     query_root_request_holds(msg);
+    sender_identity_request_holds(msg);
     root_scope_holds(msg);
     narrow_request_holds(msg);
     interrupt_request_holds(msg);
@@ -6152,6 +6229,29 @@ pub(crate) fn query_root_request_holds(req: &IpcMessage)
             QueryRootRequest::decode(&again)
                 .is_some_and(|again| same_digest(&again.pin, &read.pin)),
             "a QUERY_ROOT request was not read back as it was built"
+        );
+    }
+}
+
+/// [`SenderIdentityRequest::decode`] reads a request of exactly 2 data words
+/// as the badge in `data[0]` and the moment in `data[1]`, and nothing else;
+/// what it reads is read back the same.
+pub(crate) fn sender_identity_request_holds(req: &IpcMessage)
+{
+    let decoded = SenderIdentityRequest::decode(req);
+    assert!(
+        decoded.is_some() == (req.word_count() == SENDER_IDENTITY_WORDS)
+            && decoded.is_none_or(|read| read.badge == req.word(0) && read.at_us == req.word(1)),
+        "a QUERY_SENDER_IDENTITY request was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        let again = IpcMessage::builder(req.label)
+            .words(0, &read.words())
+            .build();
+        assert!(
+            SenderIdentityRequest::decode(&again) == Some(read),
+            "a QUERY_SENDER_IDENTITY request was not read back as it was built"
         );
     }
 }
@@ -7230,6 +7330,10 @@ mod tests
             |f: &dyn Fn(&IpcMessage, &[u64]) -> bool| messages.iter().any(|(m, d)| f(m, d));
         assert!(reaches(&|m, _| decode_slots_request(m).is_ok()));
         assert!(reaches(&|m, _| HistoryRequest::decode(m).is_ok()));
+        assert!(reaches(&|m, _| matches!(
+            crate::log_query::SlotIdentity::decode(m),
+            Some(crate::log_query::SlotIdentity::Recorded { .. })
+        )));
         assert!(reaches(&|m, _| SetRequest::decode(m)
             .is_ok_and(|r| !r.name.is_empty() && !r.settings.is_empty())));
         assert!(reaches(
@@ -7350,6 +7454,24 @@ mod tests
         assert!(reaches(
             &|m, _| crate::log_query::decode_origin_request(m).is_ok()
         ));
+    }
+
+    // Defect caught: seeds that no longer reach a sender-identity request
+    // admitted on the death-queue authority, so the search starts from no
+    // input past the row's right check.
+    #[test]
+    fn the_seeds_reach_the_sender_identity_row()
+    {
+        let reached = named_seeds().iter().any(|(_, bytes)| {
+            let msg = input_message(bytes);
+            let msg = IpcMessage {
+                badge: word_of(&msg, 0),
+                ..msg
+            };
+            crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, &msg, |_| {})
+                .is_ok_and(|admitted| admitted.op() == crate::procmgr_labels::AppOp::QuerySender)
+        });
+        assert!(reached);
     }
 
     // Defect caught: seeds that no longer reach a create admitted on a
@@ -7620,6 +7742,15 @@ mod tests
                     .is_err_and(|refused| refused.refusal() == Refusal::WrongKind)
         }));
         assert!(seeds.iter().any(|m| OpenIndexRequest::decode(m).is_some()));
+        // One admits the local root beside a pin, one the local root alone.
+        assert!(seeds.iter().any(|m| {
+            OpenIndexRequest::decode(m)
+                .is_some_and(|r| r.local.is_admitted() && r.pins().len() == 1)
+        }));
+        assert!(seeds.iter().any(|m| {
+            OpenIndexRequest::decode(m)
+                .is_some_and(|r| r.local.is_admitted() && r.pins().is_empty())
+        }));
         assert!(
             seeds
                 .iter()
@@ -7953,18 +8084,19 @@ mod tests
     /// The prefixes of the file names of the seeds written for logd's query
     /// requests, each of which carries `LOG_LABELS_VERSION` in `data[0]`, in
     /// the order [`request_decoded`] reads them.
-    const REQUEST_PREFIXES: [&str; 4] = [
+    const REQUEST_PREFIXES: [&str; 5] = [
         "slots-request",
         "history-request",
         "subscribe-request",
         "origin-request",
+        "slot-identity-request",
     ];
 
     /// The outcome of the decoder of the request a seed named `name` was
     /// written for, or `None` for a seed of no logd query request.
     fn request_decoded(name: &str, msg: &IpcMessage) -> Option<Result<(), u64>>
     {
-        let [slots, history, subscribe, origin] = REQUEST_PREFIXES;
+        let [slots, history, subscribe, origin, slot_identity] = REQUEST_PREFIXES;
         if name.starts_with(slots)
         {
             Some(decode_slots_request(msg).map(drop))
@@ -7980,6 +8112,10 @@ mod tests
         else if name.starts_with(origin)
         {
             Some(crate::log_query::decode_origin_request(msg).map(drop))
+        }
+        else if name.starts_with(slot_identity)
+        {
+            Some(crate::log_query::decode_slot_identity_request(msg).map(drop))
         }
         else
         {
@@ -8010,10 +8146,10 @@ mod tests
                 }
             }
         }
-        let [slots, history, _, origin] = decoded;
+        let [slots, history, _, origin, slot_identity] = decoded;
         assert!(
-            slots > 0 && history > 0 && origin > 0,
-            "no seed of a slots, a history or an origin request: {decoded:?}"
+            slots > 0 && history > 0 && origin > 0 && slot_identity > 0,
+            "no seed of a slots, a history, an origin or a slot identity request: {decoded:?}"
         );
     }
 }

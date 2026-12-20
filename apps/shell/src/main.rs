@@ -345,7 +345,7 @@ fn run_external(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match launcher.spawn(&path, &mut command)
+    let mut child = match launcher.spawn(&mut command)
     {
         Ok(child) => child,
         Err(e) =>

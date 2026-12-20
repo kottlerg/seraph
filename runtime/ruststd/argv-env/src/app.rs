@@ -433,7 +433,11 @@ mod tests
                 SpawnPath::Runner,
                 "{path}"
             );
-            assert_eq!(on_job_badge(classify(path, None), None), SpawnPath::Runner, "{path}");
+            assert_eq!(
+                on_job_badge(classify(path, None), None),
+                SpawnPath::Runner,
+                "{path}"
+            );
         }
     }
 

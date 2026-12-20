@@ -508,6 +508,20 @@ const SPECS: &[Spec] = &[
         arch_only: None,
     },
     Spec {
+        name: "run",
+        install_name: None,
+        profile: BuildProfile::StdUser,
+        dest: InstallDest::Programs,
+        arch_only: None,
+    },
+    Spec {
+        name: "run-tester",
+        install_name: Some("run"),
+        profile: BuildProfile::StdUser,
+        dest: InstallDest::TestsPrograms,
+        arch_only: None,
+    },
+    Spec {
         name: "ls",
         install_name: None,
         profile: BuildProfile::StdUser,

@@ -65,10 +65,15 @@ shell/
   <cmd>`; one whose spawn fails otherwise reports the error, `shell: <cmd>: <error>`, and
   starts nothing. Whether an app may run, and what it is given, are the view service's decisions
   under the session's grants; whether a file may run is procmgr's under the signing policy
-  ([docs/signing.md](../../docs/signing.md)).
+  ([docs/signing.md](../../docs/signing.md) § Code with no signer). The shell's entry carries
+  `runs-unsealed`, as an interpreter's does: in a session whose profile sets `unsealed = yes`, a
+  file the shell runs as a job's process runs as the shell's agent, under the shell's view, and a
+  file it runs as a leader runs as an agent of the runner `seraph.run`, under the runner's. Every
+  shipped profile leaves the tree sealed, so there a file is refused.
 - **Launching**: what the shell holds decides how it starts a command:
   - As a session's leader it holds its view service's `viewd.resolver`, and starts each command
-    under `/commands` or `/apps` in a job of its own (`JOB_BADGE`), whose ceiling is the root, the
+    in a job of its own (`JOB_BADGE`): a command under `/commands` or `/apps`, and a file, which
+    std launches as the runner (runtime/ruststd/README.md § Spawning). The job's ceiling is the root, the
     leader's whole view, and whose `/scratch` is charged to a sub-node of the shell's memory node.
     The shell keeps one job no launch has used for the next command, since a job the view service
     installed no view for never ends. A job whose badge launches nothing more (the view service

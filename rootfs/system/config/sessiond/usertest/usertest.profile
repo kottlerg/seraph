@@ -13,7 +13,11 @@
 # /settings list. `seeds` gives the view service, by name, the test seeds
 # the image grants grant the testers and the apps usertest launches, and
 # `on_exit = shutdown` makes sessiond power the system off when usertest
-# exits, after its marker. No restart: one run per boot.
+# exits, after its marker. No restart: one run per boot. `unsealed = yes`
+# flags the tree, so an entry that carries runs-unsealed, the shell's, the
+# runner's and the runner's tester's, creates its agent from a file no seal
+# names, which usertest's agent cases check (docs/signing.md, section Code
+# with no signer); every shipped profile leaves it sealed.
 leader = app test.seraph.usertest usertest
 start = boot
 memory_max = 1G
@@ -21,3 +25,4 @@ services_share = 16M
 sets = /system/config/apps.set /system/tests/apps/programs/usertest.set
 seeds = logd.control logd.query pwrmgr.deny
 on_exit = shutdown
+unsealed = yes

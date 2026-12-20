@@ -53,7 +53,7 @@ use ipc::badge::{Badge, Kind, Rights};
 use ipc::gate::{Refusal, refusal_of};
 use ipc::log_labels::{
     Class, END_BADGE, END_SESSION, MinterRequest, OPEN_SESSION, Open, OwnerId, ProfileName,
-    SESSION_INVALID, SESSION_OK, SESSION_SERVICE, SessionId, minter_message,
+    SESSION_INVALID, SESSION_OK, SESSION_SERVICE, Scope, SessionId, minter_message,
 };
 use ipc::log_query::{
     OriginEntry, QUERY_OK, SLOT_LIVE, SlotEntry, origin_entry, origin_request, reply_more,
@@ -77,7 +77,7 @@ pub fn phases() -> &'static [Phase]
 
 /// Bound on each call: logd answers each of these at once. A test wait bound,
 /// for a hang.
-const CALL_BOUND_MS: u32 = 5000;
+pub(super) const CALL_BOUND_MS: u32 = 5000;
 
 /// How long a line on an endpoint logd no longer receives on waits for an
 /// answer: a test wait bound, long against logd's answer to a session line.
@@ -126,7 +126,7 @@ const DRAIN_BEFORE_REVOKE: u64 = 4;
 
 /// Send `msg` on `cap` and return the reply, within `bound_ms`; `Err` when
 /// no reply arrives.
-fn try_call(cap: u64, msg: &IpcMessage, bound_ms: u32) -> Result<IpcMessage, String>
+pub(super) fn try_call(cap: u64, msg: &IpcMessage, bound_ms: u32) -> Result<IpcMessage, String>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
@@ -134,14 +134,14 @@ fn try_call(cap: u64, msg: &IpcMessage, bound_ms: u32) -> Result<IpcMessage, Str
 }
 
 /// Send `msg` on `cap` and return the reply, bounded by [`CALL_BOUND_MS`].
-fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
+pub(super) fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 {
     try_call(cap, msg, CALL_BOUND_MS)
         .unwrap_or_else(|e| panic!("{what}: call not answered within {CALL_BOUND_MS} ms ({e})"))
 }
 
 /// Delete every cap `reply` carries.
-fn drop_caps(reply: &IpcMessage)
+pub(super) fn drop_caps(reply: &IpcMessage)
 {
     for &held in reply.caps()
     {
@@ -150,14 +150,14 @@ fn drop_caps(reply: &IpcMessage)
 }
 
 /// A stream message of `id` carrying `bytes`, at the info level.
-fn stream(id: u64, bytes: &[u8]) -> IpcMessage
+pub(super) fn stream(id: u64, bytes: &[u8]) -> IpcMessage
 {
     let label = id | length_bits(bytes.len()) | level_bits(LEVEL_INFO);
     IpcMessage::builder(label).bytes(0, bytes).build()
 }
 
 /// The raw badge of `kind` with no rights over `identity`.
-fn badge_of(kind: Kind, identity: u64) -> u64
+pub(super) fn badge_of(kind: Kind, identity: u64) -> u64
 {
     Badge::new(kind, Rights::NONE, identity)
         .unwrap_or_else(|| panic!("logd_sessions: identity {identity:#x} is past the badge"))
@@ -165,12 +165,12 @@ fn badge_of(kind: Kind, identity: u64) -> u64
 }
 
 /// The caps of one `OPEN_SESSION` and the ones svctest keeps.
-struct Fresh
+pub(super) struct Fresh
 {
     /// The endpoint's original, with every right.
-    original: u64,
+    pub(super) original: u64,
     /// The `SEND|GRANT` parent the badged senders derive from.
-    parent: u64,
+    pub(super) parent: u64,
     /// The node the session's services are charged to.
     node: u64,
     /// The receive side handed logd.
@@ -184,7 +184,7 @@ struct Fresh
 impl Fresh
 {
     /// A new endpoint with the caps an `OPEN_SESSION` carries.
-    fn new(phase: &str) -> Self
+    pub(super) fn new(phase: &str) -> Self
     {
         let original = std::os::seraph::create_endpoint()
             .unwrap_or_else(|| panic!("{phase}: endpoint creation failed"));
@@ -212,7 +212,7 @@ impl Fresh
 
     /// Delete every cap the phase made for the session. The ones a call moved
     /// are stale handles, whose delete is refused harmlessly.
-    fn delete(&self)
+    pub(super) fn delete(&self)
     {
         for cap in [
             self.receive,
@@ -228,22 +228,32 @@ impl Fresh
     }
 }
 
-/// The profile name `PROFILE`.
-fn profile(phase: &str) -> ProfileName
-{
-    ProfileName::new(PROFILE).unwrap_or_else(|| panic!("{phase}: no profile name"))
-}
-
 /// A valid `OPEN_SESSION` over `fresh`'s caps.
 fn open_request(fresh: &Fresh, phase: &str) -> IpcMessage
+{
+    let scope = Scope::new(&[OWNER]).unwrap_or_else(|| panic!("{phase}: no read scope"));
+    open_request_as(fresh, Class::Server, OWNER, PROFILE, scope, phase)
+}
+
+/// A valid `OPEN_SESSION` over `fresh`'s caps for a session of `class`,
+/// `owner` and `profile`, whose readers see `scope`.
+fn open_request_as(
+    fresh: &Fresh,
+    class: Class,
+    owner: OwnerId,
+    profile: &[u8],
+    scope: Scope,
+    phase: &str,
+) -> IpcMessage
 {
     minter_message(&MinterRequest::Open(Open {
         receive: fresh.receive,
         send: fresh.send,
         charge: fresh.charge,
-        class: Class::Server,
-        owner: OWNER,
-        profile: profile(phase),
+        class,
+        owner,
+        profile: ProfileName::new(profile).unwrap_or_else(|| panic!("{phase}: no profile name")),
+        scope,
     }))
 }
 
@@ -262,7 +272,7 @@ fn crafted_open(fresh: &Fresh, head: u64, profile: &[u8]) -> IpcMessage
 }
 
 /// Send `msg` on `minter` and assert the reply's label is `want`.
-fn minter_call(minter: u64, msg: &IpcMessage, want: u64, what: &str) -> IpcMessage
+pub(super) fn minter_call(minter: u64, msg: &IpcMessage, want: u64, what: &str) -> IpcMessage
 {
     let reply = call(minter, msg, what);
     assert_eq!(
@@ -276,12 +286,32 @@ fn minter_call(minter: u64, msg: &IpcMessage, want: u64, what: &str) -> IpcMessa
 /// Open the session `fresh` makes through `minter`, asserting it opens.
 fn open(minter: u64, fresh: &Fresh, phase: &str) -> SessionId
 {
-    let reply = minter_call(
+    opened(minter, &open_request(fresh, phase), phase)
+}
+
+/// Open the session `fresh` makes through `minter` for a session of `class`,
+/// `owner` and `profile`, whose readers see `scope`, asserting it opens.
+pub(super) fn open_as(
+    minter: u64,
+    fresh: &Fresh,
+    class: Class,
+    owner: OwnerId,
+    profile: &[u8],
+    scope: Scope,
+    phase: &str,
+) -> SessionId
+{
+    opened(
         minter,
-        &open_request(fresh, phase),
-        SESSION_OK,
-        "OPEN_SESSION",
-    );
+        &open_request_as(fresh, class, owner, profile, scope, phase),
+        phase,
+    )
+}
+
+/// Send `request` on `minter`, assert it opens, and return the session id.
+fn opened(minter: u64, request: &IpcMessage, phase: &str) -> SessionId
+{
+    let reply = minter_call(minter, request, SESSION_OK, "OPEN_SESSION");
     drop_caps(&reply);
     SessionId::from_word(reply.word(0))
         .unwrap_or_else(|| panic!("{phase}: the reply's id {:#x} is no id", reply.word(0)))
@@ -317,7 +347,7 @@ pub(crate) fn slots(query: u64, phase: &str) -> Vec<SlotEntry>
 }
 
 /// The slot of `badge` among `entries`.
-fn slot_of(entries: &[SlotEntry], badge: u64, shown: &str, phase: &str) -> SlotEntry
+pub(super) fn slot_of(entries: &[SlotEntry], badge: u64, shown: &str, phase: &str) -> SlotEntry
 {
     entries
         .iter()
@@ -327,7 +357,7 @@ fn slot_of(entries: &[SlotEntry], badge: u64, shown: &str, phase: &str) -> SlotE
 }
 
 /// Assert that `cap` replies `label` with the gate's `WrongKind` refusal.
-fn assert_wrong_kind(cap: u64, msg: &IpcMessage, shown: &str, phase: &str)
+pub(super) fn assert_wrong_kind(cap: u64, msg: &IpcMessage, shown: &str, phase: &str)
 {
     let reply = call(cap, msg, phase);
     assert_eq!(
@@ -340,7 +370,7 @@ fn assert_wrong_kind(cap: u64, msg: &IpcMessage, shown: &str, phase: &str)
 }
 
 /// Assert that `msg` on `cap` replies `0`.
-fn assert_served(cap: u64, msg: &IpcMessage, shown: &str, phase: &str)
+pub(super) fn assert_served(cap: u64, msg: &IpcMessage, shown: &str, phase: &str)
 {
     let reply = call(cap, msg, phase);
     assert_eq!(

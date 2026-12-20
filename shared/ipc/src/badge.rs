@@ -452,6 +452,26 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
+    // A session's log endpoint (logd): the client, the session minter, the
+    // session service and the session reader, none with a right.
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: log_labels::SESSION_MINTER,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: log_labels::SESSION_SERVICE,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: log_labels::SESSION_READER,
+            rights: Rights::NONE,
+        },
+    ],
     // vfsd's service endpoint: the client and the session minter.
     &[
         KindRights {

@@ -191,8 +191,9 @@ opening thread holds its caller's reply and a receive of its own would release t
 it sends `INIT`, sessiond makes the session-scratch node under the jobs node, with a max of
 `sessiond_config::launch::scratch_quota` of the jobs node's (`src/scratch.rs`), which it releases
 with the session's other nodes. The opening thread first hands the view service a copy of the
-floor's capabilities it holds (`timed`) and then of each test seed the profile's `seeds` names, each
-under its name, in `NAMED_CAPS` requests, which its launches grant ([viewd Launch
+floor's capabilities it holds (`timed`), then of each test seed the profile's `seeds` names, and
+then the session's log read capability `logd.read` (§ Session log endpoints), each under its name,
+in `NAMED_CAPS` requests, which its launches grant ([viewd Launch
 Views](../viewd/docs/launch.md#named-capabilities) § Named capabilities), and a copy of each space
 root (above) in `SPACES` requests (`src/view.rs`), then sends `INIT`, with the profile's sets and
 view flags, charge-only handles of the session-scratch node and the jobs node, and a copy of the
@@ -325,7 +326,17 @@ view service and leader are created (`OPEN_SESSION`,
 the endpoint and keeps its original, derives from it a `SEND|GRANT` parent it keeps, and hands logd
 the receive side, a `SEND|GRANT` derived from the original, and a charge-only handle to the
 session's services node, to which logd charges the session's record. A refused open fails the
-session's open (`CREATE_FAILED`), logd's code logged. For the view service and the leader, before
+session's open (`CREATE_FAILED`), logd's code logged. The open carries the session's read scope,
+which sessiond resolves from the profile's `log_scope`: its own owner, the system's origin, every
+entry, or the owners of the profiles `sessions` names, which it reads from the profiles it has
+loaded and logs a name it holds none of
+([services/sessiond/docs/configuration.md](docs/configuration.md) § Image profiles). sessiond
+derives from the parent a `SEND|GRANT` badged `log_labels::READER_BADGE` and hands it the view
+service before `INIT` as the named capability `logd.read`, and
+logd answers the session's reads on it through that scope
+([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Session readers); it
+descends from the parent, so the parent's revoke at the session's end ends it. For the view service
+and the leader, before
 each starts, it gives procmgr a SEND derived from the parent as their log source
 (`CONFIGURE_TREE`'s `TREE_LOG_SOURCE`,
 [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) § Label 51), the view
@@ -345,7 +356,7 @@ logd's end does not end the sessions' endpoints, which sessiond holds. logd's fi
 `RESET_SESSIONS`, at sessiond's start, replies a receive copy of logd's end queue, to which
 procmgr posts once when logd ends. The log restart thread waits on it, and on its post sends
 `RESET_SESSIONS` to the next logd until one answers, keeps the new end queue, and opens every
-session it keeps again, logging how many of them the next logd took
+session it keeps again, each with its read scope, logging how many of them the next logd took
 (`logd ended: <opened> of <kept> sessions opened again`), while it holds the sessions' lock, so no
 open or end of a session passes it. The lines the session's processes sent while no logd ran wait
 on the endpoint and are served by the next logd. The session whose `END_SESSION` is in flight is

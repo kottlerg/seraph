@@ -38,24 +38,27 @@ use crate::{Error, ErrorKind};
 const NAMES: [&str; 4] = ["machine", "operator", "p", "Machine"];
 
 /// The keys of the lists, in the order of [`LIST_FIELDS`].
-const LIST_KEYS: [usize; 5] = [
+const LIST_KEYS: [usize; 6] = [
     key::REQUIRES,
     key::SETS,
     key::ENDPOINTS,
     key::USES,
     key::CLIENTS,
+    key::LOG_SCOPE,
 ];
 
 /// The offset of each list's length, then of its field, in the order of
 /// [`LIST_FIELDS`], by the layout: the first four lengths from byte 452, then
 /// their fields one after another from byte 460; the fifth's length at byte
-/// 3372, then its field from byte 3374.
-const LIST_AT: [(usize, usize); 5] = [
+/// 3372, then its field from byte 3374; the sixth's length at byte 3950,
+/// then its field from byte 3952.
+const LIST_AT: [(usize, usize); 6] = [
     (452, 460),
     (454, 1036),
     (456, 1324),
     (458, 2092),
     (3372, 3374),
+    (3950, 3952),
 ];
 
 /// Check the record codec's contract on `input`: its first byte picks the
@@ -343,12 +346,11 @@ fn head_fields_reading(head: &[u8]) -> Result<(u32, &str), Fault>
 }
 
 /// A record's head by the layout: its first 80 bytes
-/// ([`head_fields_reading`]), and zero at bytes 92 to 95 and from 3950 to the
-/// end.
+/// ([`head_fields_reading`]), and zero at bytes 92 to 95.
 pub(crate) fn head_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
 {
     let (keys, name) = head_fields_reading(bytes.get(..80).unwrap_or_default())?;
-    if !(zeros(bytes, 92, 96) && zeros(bytes, 3950, RECORD_SIZE))
+    if !zeros(bytes, 92, 96)
     {
         return Err(Fault::Reserved);
     }
@@ -584,6 +586,7 @@ fn list<'a>(fields: &Fields<'a>, index: usize) -> &'a str
         key::ENDPOINTS => fields.endpoints,
         key::USES => fields.uses,
         key::CLIENTS => fields.clients,
+        key::LOG_SCOPE => fields.log_scope,
         _ => "",
     }
 }
@@ -765,7 +768,8 @@ fn fields_reading(bytes: &[u8; RECORD_SIZE]) -> Result<(&str, Fields<'_>, u32), 
             key::SETS => fields.sets = value,
             key::ENDPOINTS => fields.endpoints = value,
             key::USES => fields.uses = value,
-            _ => fields.clients = value,
+            key::CLIENTS => fields.clients = value,
+            _ => fields.log_scope = value,
         }
     }
     Ok((name, fields, keys))
@@ -794,16 +798,20 @@ pub(crate) fn record_holds(bytes: &[u8; RECORD_SIZE])
     );
     if let Ok((decoded, fields)) = want
     {
-        let mut out = [0u8; RECORD_SIZE];
-        assert_eq!(
-            record::encode(decoded.profile.name, &fields, &mut out),
-            Ok(())
-        );
-        assert!(
-            out == *bytes,
-            "a record taken is not its profile's one encoding"
-        );
+        encoding_holds(bytes, decoded.profile.name, &fields);
     }
+}
+
+/// The record `bytes` taken as the profile `name` whose lines set `fields`
+/// is the one encoding [`record::encode`] writes for it.
+fn encoding_holds(bytes: &[u8; RECORD_SIZE], name: &str, fields: &Fields<'_>)
+{
+    let mut out = [0u8; RECORD_SIZE];
+    assert_eq!(record::encode(name, fields, &mut out), Ok(()));
+    assert!(
+        out == *bytes,
+        "a record taken is not its profile's one encoding"
+    );
 }
 
 /// The words of `value`, its runs between spaces and tabs.
@@ -869,6 +877,7 @@ fn bare<'a>(p: &Profile<'a>) -> Profile<'a>
         endpoints: "",
         uses: "",
         clients: "",
+        log_scope: "",
         ..*p
     }
 }
@@ -883,6 +892,7 @@ fn same_profile(a: &Profile<'_>, b: &Profile<'_>) -> bool
         && words(a.endpoints).eq(words(b.endpoints))
         && words(a.uses).eq(words(b.uses))
         && words(a.clients).eq(words(b.clients))
+        && words(a.log_scope).eq(words(b.log_scope))
 }
 
 /// [`record::encode_file`] on the profile file `text` named `name`

@@ -85,6 +85,7 @@ of the label's kind that carries the label's rights (`log_labels::served_on`).
 | client | 0 | query (0, `LOG_QUERY_AUTHORITY`), flush (1, `LOG_FLUSH_AUTHORITY`), control (2, `LOG_CONTROL_AUTHORITY`), follow (3, `LOG_FOLLOW_AUTHORITY`) | the labels below |
 | session minter | 1 | none | `OPEN_SESSION`, `RESET_SESSIONS` on the master endpoint (§ Session minter); `END_SESSION` on a session's endpoint (§ Session endpoints) |
 | session service | 2 | none | the stream labels, on a session's endpoint only (§ Session endpoints) |
+| session reader | 3 | none | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY` and `LOG_SUBSCRIBE`, on a session's endpoint only, through its read scope (§ Session readers) |
 
 | Label | Served on |
 |---|---|
@@ -490,7 +491,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (15) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (16) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -673,19 +674,22 @@ by its badge, and the death cascade cannot end its subscription; the token the
 reply carries ends it (below).
 
 logd answers `QUERY_DENIED` on a badge with neither `LOG_QUERY_AUTHORITY` nor
-`LOG_FOLLOW_AUTHORITY`, `QUERY_INVALID` for a request with other than one
-capability or a signal that is not a Notification or lacks the notify right, and
-`QUERY_FULL` when the badge's pool has no free subscription. A refused request
-leaves logd holding none of its capabilities. Subscriptions come from two
-pools, kept apart by the right of the badge of the SEND the request arrives on, each a
-[docs/limits.md](../../../docs/limits.md) row:
+`LOG_FOLLOW_AUTHORITY`, nor a session's reader badge (§ Session readers),
+`QUERY_INVALID` for a request with other than one capability or a signal that is
+not a Notification or lacks the notify right, and `QUERY_FULL` when the badge's
+pool has no free subscription. A refused request leaves logd holding none of its
+capabilities. Subscriptions come from three pools, kept apart by the badge of the
+SEND the request arrives on, each a [docs/limits.md](../../../docs/limits.md) row:
 
 | Pool | Badge | Subscriptions |
 |---|---|---|
-| interactive followers | `LOG_QUERY_AUTHORITY` (`logd.query`) | `SUBSCRIBERS_MAX` (8), indices 0 to 7 |
+| whole-history followers | `LOG_QUERY_AUTHORITY` (`logd.query`) | `SUBSCRIBERS_MAX` (8), indices 0 to 7 |
 | external sinks | `LOG_FOLLOW_AUTHORITY` (`logd.follow`), which only a recipe seeds | `SINK_SUBSCRIBERS_MAX` (4), indices 8 to 11 |
+| session readers | `log_labels::READER_BADGE` on a session's endpoint (`logd.read`) | `READER_SUBSCRIBERS_MAX` (16), indices 12 to 27, of which one session holds at most `SESSION_SUBSCRIBERS_QUOTA` (2) |
 
-so interactive followers cannot take an external sink's place. The `QUERY_OK`
+so whole-history followers cannot take an external sink's place, and no session's readers take
+another pool's, nor more than their session's quota of their own: a reader past either is refused
+`QUERY_FULL`. The `QUERY_OK`
 reply carries no entries, and one capability:
 
 | Reply | Content |
@@ -697,7 +701,9 @@ reply carries no entries, and one capability:
 | `data[3]` | the `seq` the next entry retained takes |
 
 logd's owner signals every subscriber's Notification, bit 0, after it retains
-an entry. The signals coalesce: a subscriber reads
+an entry; a session reader's only when its session's read scope shows an entry
+retained since the owner last signalled, so an entry hidden from a reader wakes
+it no more than it shows it (§ Session readers). The signals coalesce: a subscriber reads
 everything after its cursor on each wake. A `STREAM_BYTES` message that
 completes no line retains no entry and signals no one.
 
@@ -789,11 +795,16 @@ init-logd answers both labels `SESSION_NOT_SERVED` (5), on which the minter asks
 - **`OPEN_SESSION` (24).** `caps[0]` the endpoint's receive side, `caps[1]` an un-badged
   `SEND|GRANT` on it, `caps[2]` a charge-only handle to the node the session's services are charged
   to; `data[0]` the class (0 interactive, 1 server) in bits 0-7 and the profile name's length in
-  bits 8-15, `data[1]` and `data[2]` the owner's id, the profile name from `data[3]`, of
-  sessiond's name form and at most `PROFILE_NAME_MAX` (64) bytes. logd joins the receive side to
+  bits 8-15, the session's read scope in bits 16, 17 and 24-31 (below), `data[1]` and `data[2]`
+  the owner's id, the profile name from `data[3]`, of sessiond's name form and at most
+  `PROFILE_NAME_MAX` (64) bytes, and the read scope's owners from `data[11]`, two words each. The
+  read scope (`log_labels::Scope`, § Session readers) shows the system's origin's entries when bit
+  16 is set, every entry when bit 17 is, and the entries of the owners whose count, at most
+  `LOG_SCOPE_OWNERS_MAX` (8), bits 24-31 hold. logd joins the receive side to
   its session wait set and serves the endpoint from then on (§ Session endpoints), and replies
   `data[0]` the session's id (`SessionId`: slot in bits 0-15, generation in bits 16-47). Refused
-  `SESSION_INVALID` (1) for fewer than three caps or a malformed word, `SESSION_FULL` (2) while
+  `SESSION_INVALID` (1) for fewer than three caps, a malformed word, a bit of `data[0]` it does not
+  define, or more owners than eight or than the request's words carry, `SESSION_FULL` (2) while
   logd serves `LOG_SESSIONS_MAX` (1024) sessions, the most its session wait set holds, and
   `SESSION_NO_MEMORY` (3) when the receive side does not join it; a refused request's caps are
   deleted. logd keeps the SEND and the handle with the session, for the session's reader
@@ -824,6 +835,7 @@ each message against the request gate's `log_labels::SESSION_TABLE`:
 |---|---|
 | `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | a client badge with no rights, which procmgr mints for each of the session's processes, or a badge of the session-service kind, which it mints for the session's view service |
 | `END_SESSION` (26) | `log_labels::END_BADGE`, the session-minter kind over identity 0, which the minter mints on the endpoint's original |
+| `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE` | `log_labels::READER_BADGE`, the session-reader kind over identity 0, which the minter mints on the session's `SEND|GRANT` parent (§ Session readers) |
 
 A refused message is answered with the gate's refusal and its caps deleted. The thread hands each
 admitted stream message to the owner, which alone holds logd's state, by a call with a lent buffer
@@ -841,6 +853,53 @@ remains (`QUERY_ORIGIN`). A cap whose receive side the session thread may still 
 deleted only once the thread has left it: the thread names the slot it serves, and the owner, which
 clears the slot's receive side first, defers the delete of the one the thread is at to its next
 call.
+
+## Session readers
+
+A session's processes read the log through its endpoint, not through `logd.query`: the minter
+derives `log_labels::READER_BADGE`, the session-reader kind over identity 0, on the session's
+`SEND|GRANT` parent, and sessiond hands that SEND to the session's view service as the named
+capability `logd.read`, which the view service passes to each app whose grant names it
+([services/sessiond/README.md](../../sessiond/README.md) § Session log endpoints).
+It descends from the parent, so the parent's revoke at the session's end ends it with the
+session's other SENDs.
+
+logd answers a reader through the read scope the minter gave in `OPEN_SESSION`
+(`log_labels::Scope`), which it keeps with the session and which only the minter sets. The
+session is the one whose endpoint the request arrives on, so no reader names a scope or picks
+another session's; a request of a session logd holds no scope for, or one that ended meanwhile,
+is refused `QUERY_DENIED`. A scope shows an entry by the owner its sender's slot retains it
+under: the system's origin, for every service and every sender outside a session, when the scope
+shows the system; a session's owner when the scope names that owner; any entry when the scope
+shows all. sessiond builds the scope from the profile's `log_scope` key
+([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md) § Image
+profiles):
+
+| `log_scope` | Read scope |
+|---|---|
+| `own` (the default) | the session's own owner |
+| `own+system` | the session's own owner and the system's origin |
+| `all` | every entry |
+| `sessions <profile>...` | the owners of the named profiles, which include the session's own only when its profile is named |
+
+The session thread hands each admitted reader request to the owner by a call with a lent buffer
+(`internal::SESSION_READ`, § Owner thread), and the owner answers it with the request forms of
+§ Queries and § Subscriptions, through the scope:
+
+- `QUERY_SLOTS` lists only the slots, live and retired, whose owner the scope shows, and pages
+  over them alone.
+- `QUERY_HISTORY` carries only the entries the scope shows, in either order, and its cursor
+  steps past hidden entries without naming them.
+- `QUERY_ORIGIN` of a session reference whose owner the scope does not show, and
+  `QUERY_SLOT_IDENTITY` of a slot it does not show, answer `QUERY_STALE`, as for one logd no
+  longer holds, so a reader does not learn that a hidden session or sender exists.
+- `LOG_SUBSCRIBE` draws from the session readers' pool (§ Subscriptions), at most
+  `SESSION_SUBSCRIBERS_QUOTA` (2) of a session at a time, and its subscriber is signalled only
+  for an entry the scope shows.
+
+A reader badge serves no other label: the request gate refuses every label but those five on it, a
+stream label with `WrongKind`, and the refused message makes no slot. A process or service badge
+of the session serves none of the reader labels.
 
 ## Owner thread
 

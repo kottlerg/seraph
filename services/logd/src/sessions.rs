@@ -15,7 +15,10 @@
 //! checks each message against `log_labels::SESSION_TABLE`, and hands it to
 //! the owner through the lent buffer `internal::SESSION_MESSAGE` and an
 //! `internal::SESSION_LINE` call, so the owner stays the one holder of
-//! logd's state; an `END_SESSION` ends the session through an
+//! logd's state; a session reader's request goes the same way through an
+//! `internal::SESSION_READ` call, whose answer the owner leaves in the lent
+//! buffer, and the owner answers it through the scope the session's
+//! `OPEN_SESSION` carried; an `END_SESSION` ends the session through an
 //! `internal::SESSION_END` call. The thread calls nothing but the owner.
 //!
 //! The session thread reads a session's receive side from [`RECEIVES`], by
@@ -36,9 +39,9 @@ use ipc::badge::Badge;
 use ipc::gate::gate;
 use ipc::log_labels::{
     LOG_SESSIONS_MAX, MINTER_TABLE, Minter, MinterRequest, Open, SESSION_FULL, SESSION_NO_MEMORY,
-    SESSION_OK, SESSION_SERVICE, SESSION_TABLE, SessionId, SessionOp, decode_minter,
+    SESSION_OK, SESSION_SERVICE, SESSION_TABLE, Scope, SessionId, SessionOp, decode_minter,
 };
-use ipc::log_query::{OriginEntry, OriginSession};
+use ipc::log_query::{OriginEntry, OriginSession, QUERY_DENIED, refusal};
 use ipc::serve::Reply;
 use logd_slot_table::{SlotOrigin, SlotTable};
 
@@ -142,7 +145,8 @@ fn serve(set: u64, ipc_buf: *mut u64) -> !
 
 /// Serve `msg`, received on slot `slot`'s endpoint, leaving its reply in
 /// `reply`: a refusal of the session table's, the owner's answer to a stream
-/// message, or `SESSION_OK` once an `END_SESSION` has ended the session.
+/// message or to a reader's request, or `SESSION_OK` once an `END_SESSION`
+/// has ended the session.
 fn serve_message(slot: u16, msg: &IpcMessage, reply: &mut Reply)
 {
     // A refusal deletes the caps the message moved.
@@ -162,6 +166,25 @@ fn serve_message(slot: u16, msg: &IpcMessage, reply: &mut Reply)
         return;
     }
     *internal::SESSION_MESSAGE.lender() = (slot, *msg);
+    if op.reads()
+    {
+        // The owner keeps or deletes the request's caps, and leaves its
+        // answer, which a subscription's carries the token's copy in, in the
+        // lent buffer; a call that did not reach it leaves the request there.
+        let answered = internal::call(&IpcMessage::new(internal::SESSION_READ))
+            .is_some_and(|status| status.label == internal::READ_ANSWERED);
+        if answered
+        {
+            let answer = internal::SESSION_MESSAGE.lender().1;
+            reply.set_or_delete_caps(answer);
+        }
+        else
+        {
+            delete_caps(msg.caps());
+            reply.set(refusal(QUERY_DENIED));
+        }
+        return;
+    }
     let answer = internal::call(&IpcMessage::new(internal::SESSION_LINE));
     reply.set(answer.unwrap_or(IpcMessage::new(0)));
 }
@@ -197,13 +220,14 @@ impl Caps
 enum State
 {
     Free,
-    /// An open session: its minter, its caps and its origin's session
-    /// reference in the slot table.
+    /// An open session: its minter, its caps, its origin's session
+    /// reference in the slot table, and its readers' scope.
     Open
     {
         minter: Minter,
         caps: Caps,
         origin: u32,
+        scope: Scope,
     },
     /// A session a `RESET_SESSIONS` ended while the session thread was at
     /// its slot: its caps, left for [`Sessions::reap`].
@@ -298,8 +322,30 @@ impl Sessions
                 charge: open.charge,
             },
             origin,
+            scope: open.scope,
         };
         Ok(id)
+    }
+
+    /// The generation and the readers' scope of slot `slot`'s open session;
+    /// `None` for a slot with none, whose reader logd refuses.
+    pub fn reader(&self, slot: u16) -> Option<(u32, &Scope)>
+    {
+        let held = self.slots.get(usize::from(slot))?;
+        match &held.state
+        {
+            State::Open { scope, .. } => Some((held.generation, scope)),
+            State::Free | State::Dropping(_) => None,
+        }
+    }
+
+    /// The readers' scope of the session of slot `slot` in its generation
+    /// `generation`; `None` once that session has ended.
+    pub fn scope_of(&self, slot: u16, generation: u32) -> Option<&Scope>
+    {
+        self.reader(slot)
+            .filter(|&(held, _)| held == generation)
+            .map(|(_, scope)| scope)
     }
 
     /// The origin's session reference of slot `slot`'s open session; `None`

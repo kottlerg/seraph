@@ -18,12 +18,12 @@ use std::time::Duration;
 
 use ipc::badge::Rights;
 use ipc::gate::Admitted;
-use ipc::log_labels::Class;
+use ipc::log_labels::{Class, OwnerId, Scope};
 use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
 use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
-use sessiond_config::profile::{OnExit, Start};
+use sessiond_config::profile::{LogScope, OnExit, Start};
 use sessiond_table::{HangUp, Interface, OwnerStorage, Refused, Session, Storage, Tables};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
@@ -1021,6 +1021,7 @@ impl Sessiond
             record.owner.to_bytes(),
             &record.name,
             opened.services_node,
+            self.read_scope(record),
         )
         {
             Ok(log) => Ok(Session {
@@ -1041,6 +1042,30 @@ impl Sessiond
                 Err(Unmade::Failed(0))
             }
         }
+    }
+
+    /// The read scope of a session of the profile `record`, as its
+    /// `log_scope` names it (`LogScope::read_scope`), each profile a
+    /// `sessions` scope names resolved to its owner among the profiles
+    /// sessiond holds, image or machine; a name of none is logged and adds no
+    /// owner.
+    fn read_scope(&self, record: &crate::profiles::Record) -> Scope
+    {
+        LogScope::of_value(&record.log_scope).read_scope(OwnerId(record.owner.to_bytes()), |name| {
+            let owner = self
+                .loaded
+                .all()
+                .find(|named| named.name == name)
+                .map(|named| OwnerId(named.owner.to_bytes()));
+            if owner.is_none()
+            {
+                std::os::seraph::log!(
+                    warn: "profile {}: log_scope names {name}, which no profile is",
+                    record.name
+                );
+            }
+            owner
+        })
     }
 
     /// Give the session `key` names, in `slot`, of the profile `record`, its

@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 
-use ipc::log_labels::OwnerId;
+use ipc::log_labels::{OwnerId, Scope};
 use ipc::log_query::SlotIdentity;
 use ipc::log_query::{
     ENTRY_RECORD, ENTRY_TEXT, HistoryEntryView, OriginEntry, SLOT_EVICTED_DEATH,
@@ -1192,6 +1192,7 @@ fn history_row<'a>((&seq, e): (&u64, &'a HistoryEntry)) -> HistoryRow<'a>
 {
     HistoryRow {
         badge: e.badge,
+        owner: e.owner,
         entry: HistoryEntryView {
             seq,
             us: e.us,
@@ -1776,6 +1777,18 @@ impl SlotTable
             .map(|(badge, slot)| (badge, &mut slot.identity))
     }
 
+    /// The owner the entries of the live or retired slot of serial `serial`
+    /// are retained under; `None` for a serial no such slot holds.
+    #[must_use]
+    pub fn owner_by_serial(&self, serial: u64) -> Option<OwnerKey>
+    {
+        self.slots
+            .values()
+            .chain(self.retired.iter().map(|r| &r.slot))
+            .find(|slot| slot.serial == serial)
+            .map(|slot| slot.owner)
+    }
+
     /// The identity of the live or retired slot of `badge` whose serial is
     /// `serial`; `None` when neither is that slot (it was dropped from the
     /// retired slots, or the badge has a newer slot).
@@ -1798,17 +1811,30 @@ impl SlotTable
     /// [`Self::origin`] answers; one of no origin is `unowned`.
     pub fn slot_rows(&self) -> impl Iterator<Item = SlotFields<'_>>
     {
-        let live = self.slots.iter().map(|(&badge, slot)| SlotFields {
-            badge,
-            state: SLOT_LIVE,
-            exit_reason: 0,
-            serial: slot.serial,
-            generation: slot.generation,
-            instance: slot.instance,
-            session: slot.origin.session,
-            service: slot.origin.service,
-            unowned: false,
-            name: &slot.name,
+        self.owned_slot_rows().map(|(_, row)| row)
+    }
+
+    /// Every row [`Self::slot_rows`] reports, each with the owner its slot's
+    /// entries are retained under, by which a session reader's scope shows it
+    /// (`ipc::log_labels::Scope`).
+    pub fn owned_slot_rows(&self) -> impl Iterator<Item = (OwnerKey, SlotFields<'_>)>
+    {
+        let live = self.slots.iter().map(|(&badge, slot)| {
+            (
+                slot.owner,
+                SlotFields {
+                    badge,
+                    state: SLOT_LIVE,
+                    exit_reason: 0,
+                    serial: slot.serial,
+                    generation: slot.generation,
+                    instance: slot.instance,
+                    session: slot.origin.session,
+                    service: slot.origin.service,
+                    unowned: false,
+                    name: &slot.name,
+                },
+            )
         });
         let retired = self.retired.iter().map(|r| {
             let (state, exit_reason) = match r.cause
@@ -1816,18 +1842,21 @@ impl SlotTable
                 Eviction::Death { exit_reason } => (SLOT_EVICTED_DEATH, exit_reason),
                 Eviction::Resync => (SLOT_EVICTED_RESYNC, 0),
             };
-            SlotFields {
-                badge: r.badge,
-                state,
-                exit_reason,
-                serial: r.slot.serial,
-                generation: r.slot.generation,
-                instance: r.slot.instance,
-                session: r.slot.origin.session,
-                service: r.slot.origin.service,
-                unowned: false,
-                name: &r.slot.name,
-            }
+            (
+                r.slot.owner,
+                SlotFields {
+                    badge: r.badge,
+                    state,
+                    exit_reason,
+                    serial: r.slot.serial,
+                    generation: r.slot.generation,
+                    instance: r.slot.instance,
+                    session: r.slot.origin.session,
+                    service: r.slot.origin.service,
+                    unowned: false,
+                    name: &r.slot.name,
+                },
+            )
         });
         let previous = self
             .previous
@@ -1838,17 +1867,22 @@ impl SlotTable
                     .iter()
                     .any(|seq| self.history.entries.contains_key(seq))
             })
-            .map(|p| SlotFields {
-                badge: p.badge,
-                state: SLOT_PREVIOUS,
-                exit_reason: 0,
-                serial: p.slot.serial,
-                generation: p.slot.generation,
-                instance: p.slot.instance,
-                session: p.slot.origin.session,
-                service: false,
-                unowned: p.slot.owner.class == OriginClass::None,
-                name: &p.slot.name,
+            .map(|p| {
+                (
+                    p.slot.owner,
+                    SlotFields {
+                        badge: p.badge,
+                        state: SLOT_PREVIOUS,
+                        exit_reason: 0,
+                        serial: p.slot.serial,
+                        generation: p.slot.generation,
+                        instance: p.slot.instance,
+                        session: p.slot.origin.session,
+                        service: false,
+                        unowned: p.slot.owner.class == OriginClass::None,
+                        name: &p.slot.name,
+                    },
+                )
             });
         live.chain(retired).chain(previous)
     }
@@ -1871,6 +1905,15 @@ impl SlotTable
     pub fn history_up(&self, from: u64) -> impl Iterator<Item = HistoryRow<'_>>
     {
         self.history.entries.range(from..).map(history_row)
+    }
+
+    /// Whether a session reader of `scope` is shown an entry the history
+    /// holds from `from` on, that one included: whether its subscriber is
+    /// signalled for the entries retained since `from`.
+    #[must_use]
+    pub fn shows_since(&self, from: u64, scope: &Scope) -> bool
+    {
+        self.history_up(from).any(|r| r.owner.shown_by(scope))
     }
 
     /// Install one slot's badge, name and the name's instance number from the
@@ -3188,6 +3231,78 @@ mod tests
     fn line_charge(len: usize) -> usize
     {
         ENTRY_FIXED_BYTES + len
+    }
+
+    // Defect caught: a session reader's subscriber woken for an entry its
+    // scope hides (another session's, the system's under `own`), or not
+    // woken for one it shows; or a scope's rows, history or owner lookup
+    // that mark an entry with an owner other than the one it was retained
+    // under, so a reader is shown what its scope does not name.
+    #[test]
+    fn a_reader_is_shown_and_woken_only_for_the_entries_its_scope_names()
+    {
+        let mut table = SlotTable::with_bounds(Bounds {
+            bytes: usize::MAX,
+            per_slot: usize::MAX,
+        });
+        let a = table
+            .open_session(owned_origin(b"a", Class::Interactive, 0xA))
+            .unwrap();
+        let b = table
+            .open_session(owned_origin(b"b", Class::Interactive, 0xB))
+            .unwrap();
+        let owner_a = OwnerKey::of_session(Class::Interactive, OwnerId([0xA; 16]));
+        let owner_b = OwnerKey::of_session(Class::Interactive, OwnerId([0xB; 16]));
+        let own_a = Scope::new(&[OwnerId([0xA; 16])]).unwrap();
+        let own_b = Scope::new(&[OwnerId([0xB; 16])]).unwrap();
+        let system = push(&mut table, 1, INFO, b"system");
+        let theirs = push_of(&mut table, 2, of_session(b), b"theirs");
+        // Only the system's and b's entries since `system`: a's reader is
+        // not woken, b's is, and a reader with the system's origin is too.
+        assert!(!table.shows_since(system, &own_a));
+        assert!(table.shows_since(system, &own_b));
+        assert!(table.shows_since(system, &own_a.with_system()));
+        assert!(!table.shows_since(theirs, &own_a.with_system()));
+        assert!(table.shows_since(system, &Scope::ALL));
+        assert!(!table.shows_since(system, &Scope::NONE));
+        let ours = push_of(&mut table, 3, of_session(a), b"ours");
+        assert!(table.shows_since(ours, &own_a));
+        assert!(!table.shows_since(ours, &own_b));
+        // Past the newest entry nothing is shown.
+        assert!(!table.shows_since(ours + 1, &Scope::ALL));
+        // Every row and every history entry carries the owner its slot
+        // retains under.
+        let owners: Vec<(u64, OwnerKey)> = table
+            .owned_slot_rows()
+            .map(|(owner, row)| (row.badge, owner))
+            .collect();
+        for (badge, owner) in [(1, OwnerKey::SYSTEM), (2, owner_b), (3, owner_a)]
+        {
+            assert!(owners.contains(&(badge, owner)), "{badge} {owners:?}");
+        }
+        let history: Vec<(u64, OwnerKey)> = table
+            .history_up(0)
+            .map(|r| (r.entry.seq, r.owner))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                (system, OwnerKey::SYSTEM),
+                (theirs, owner_b),
+                (ours, owner_a)
+            ]
+        );
+        let serial_of = |badge: u64| {
+            table
+                .slot_rows()
+                .find(|r| r.badge == badge)
+                .map(|r| r.serial)
+                .unwrap()
+        };
+        assert_eq!(table.owner_by_serial(serial_of(3)), Some(owner_a));
+        assert_eq!(table.owner_by_serial(serial_of(2)), Some(owner_b));
+        assert_eq!(table.owner_by_serial(u64::MAX), None);
+        assert!(owner_a.shown_by(&own_a) && !owner_b.shown_by(&own_a));
     }
 
     // Defect caught: a session that fills the history pushing out another

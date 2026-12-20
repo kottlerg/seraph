@@ -20,9 +20,9 @@
 # and pwrmgr.deny for hello's tester. The runner's tester asks the runner's
 # asks, as its entry creates agents as the runner's does. The
 # base apps' entries are granted as the console profile grants them, and
-# seraph.log both of logd's authorities, which the log tester's subject and
-# usertest's own reads of logd's history use. An xtask host test checks the
-# tester lines against the testers' asks.
+# seraph.log logd.control and its session's read capability, logd.read, which the
+# log tester's subject and usertest's own reads of logd's history use. An
+# xtask host test checks the tester lines against the testers' asks.
 grant = seraph.commands cat namespace:read
 grant = seraph.commands cp namespace
 grant = seraph.commands grep namespace:read
@@ -36,7 +36,7 @@ grant = seraph.commands stat namespace:read
 grant = seraph.commands tail namespace:read
 grant = seraph.commands touch namespace
 grant = seraph.commands wc namespace:read
-grant = seraph.log log logd.control logd.query
+grant = seraph.log log logd.control logd.read
 grant = seraph.run run files
 grant = seraph.shell shell namespace
 grant = test.seraph.asks.beyond beyond files
@@ -52,7 +52,7 @@ grant = test.seraph.usertest cp namespace
 grant = test.seraph.usertest grep namespace:read
 grant = test.seraph.usertest head namespace:read
 grant = test.seraph.usertest hello pwrmgr.deny
-grant = test.seraph.usertest log logd.control logd.query
+grant = test.seraph.usertest log logd.control logd.read
 grant = test.seraph.usertest ls namespace:read
 grant = test.seraph.usertest mkdir namespace
 grant = test.seraph.usertest mv namespace

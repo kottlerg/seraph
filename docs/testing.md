@@ -217,14 +217,15 @@ one exception, and only a test image carries it:
   otherwise refuses the profile at load and logs the refusal
   ([Session Supervision](session-supervision.md#profiles) § Profiles). The test profile never
   restarts its leader.
-- **The named capabilities.** `logd.query`, `logd.control` and `pwrmgr.deny` reach the session's
+- **The named capabilities.** `logd.control` and `pwrmgr.deny` reach the session's
   view service by name, as the named capabilities the test profile's `seeds` key lists, which
-  sessiond takes from its own seeds; `logd.query` until the session has its own log read capability
-  ([#2160](https://github.com/kottlerg/seraph/issues/2160)). usertest, an app leader, receives none.
-  The view service grants each to a launch whose entry asks it and whose line of the test profile's
-  image grants grants it: the hello tester's `pwrmgr.deny`, the log tester's and `log`'s
-  `logd.query` and `logd.control`, and the test apps' that usertest's checks launch (§ Per-program
-  tester protocol, Named capabilities).
+  sessiond takes from its own seeds. The session's own read capability `logd.read` is no test seed:
+  every session's view service holds it
+  ([services/logd/docs/ipc-interface.md](../services/logd/docs/ipc-interface.md) § Session
+  readers). usertest, an app leader, receives none. The view service grants each to a launch whose
+  entry asks it and whose line of the test profile's image grants grants it: the hello tester's
+  `pwrmgr.deny`, the log tester's and `log`'s `logd.read` and `logd.control`, and the test apps'
+  that usertest's checks launch (§ Per-program tester protocol, Named capabilities).
 
 ---
 

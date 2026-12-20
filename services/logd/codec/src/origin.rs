@@ -9,7 +9,7 @@
 //! counts the history's bytes by it, the persistent store keeps it with each
 //! record, and the console format's `origin` field shows it.
 
-use ipc::log_labels::{Class, OwnerId};
+use ipc::log_labels::{Class, OwnerId, Scope};
 
 /// An entry's origin class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,6 +142,27 @@ impl OwnerKey
         self.class.session().is_some()
     }
 
+    /// Whether a session reader of `scope` is shown the entries of this
+    /// owner (`services/logd/docs/ipc-interface.md` § Session readers): every
+    /// entry under `all`; the system's origin's under `system`; a session's
+    /// when its owner is one of the scope's, whatever its class; and an entry
+    /// of no origin, a previous boot's whose owner is not known, under `all`
+    /// alone.
+    #[must_use]
+    pub fn shown_by(&self, scope: &Scope) -> bool
+    {
+        match self.class
+        {
+            _ if scope.all => true,
+            OriginClass::System => scope.system,
+            OriginClass::None => false,
+            OriginClass::Interactive | OriginClass::Server =>
+            {
+                scope.owners().iter().any(|owner| owner.0 == self.owner)
+            }
+        }
+    }
+
     /// Write the console format's `origin` field (`services/logd/docs/sinks.md`
     /// § The console format) through `put`: `sys` for the system's origin,
     /// `int:` or `srv:` and the owner's 32 hexadecimal digits for a session's,
@@ -224,5 +245,31 @@ mod tests
         );
         assert!(OwnerKey::of_session(Class::Server, OwnerId(owner)).is_session());
         assert!(!OwnerKey::SYSTEM.is_session());
+    }
+
+    // Defect caught: a session reader shown another owner's entries, the
+    // system's without `own+system`, or a previous boot's entry of no origin
+    // without `all`; or `all` hiding any of them.
+    #[test]
+    fn a_scope_shows_its_owners_and_the_system_it_names()
+    {
+        let ours = OwnerId([1; 16]);
+        let theirs = OwnerId([2; 16]);
+        let own = Scope::new(&[ours]).unwrap();
+        let own_system = own.with_system();
+        let mine_int = OwnerKey::of_session(Class::Interactive, ours);
+        let mine_srv = OwnerKey::of_session(Class::Server, ours);
+        let other = OwnerKey::of_session(Class::Interactive, theirs);
+        assert!(mine_int.shown_by(&own) && mine_srv.shown_by(&own));
+        assert!(!other.shown_by(&own) && !other.shown_by(&own_system));
+        assert!(!OwnerKey::SYSTEM.shown_by(&own));
+        assert!(OwnerKey::SYSTEM.shown_by(&own_system));
+        assert!(!OwnerKey::NONE.shown_by(&own_system));
+        for key in [mine_int, other, OwnerKey::SYSTEM, OwnerKey::NONE]
+        {
+            assert!(key.shown_by(&Scope::ALL), "{key:?}");
+        }
+        let empty = Scope::NONE;
+        assert!(!mine_int.shown_by(&empty) && !OwnerKey::SYSTEM.shown_by(&empty));
     }
 }

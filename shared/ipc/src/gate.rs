@@ -1079,7 +1079,7 @@ mod proofs
     }
 
     /// As [`every_service_request_is_decided_by_the_first_failing_check`],
-    /// over a session's log endpoint table's 7 rows.
+    /// over a session's log endpoint table's 12 rows.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_log_session_message_is_decided_by_the_first_failing_check()
@@ -1096,17 +1096,21 @@ mod proofs
     /// badge, that the minter table admits is read by
     /// `log_labels::decode_minter` as its badge's minter, its profile name of
     /// the name form, or refused with one of the decoder's codes; and every
-    /// message a session's log endpoint admits is a stream label or
-    /// `END_SESSION` of its kind and shape
+    /// message a session's log endpoint admits is a stream label, a reader's
+    /// query or subscription on the session-reader kind, or `END_SESSION`,
+    /// each of its kind and shape
     /// (`property::log_minter_request_decodes`,
     /// `property::log_session_endpoint_holds`). 4 words hold every
-    /// `OPEN_SESSION` whose profile name is at most 8 bytes; the longer names,
-    /// and the read-back of each request as it was built, the fuzz target and
-    /// the host tests reach. The longest loop is the name's check, at most 8
-    /// bytes, and the byte copy of its word, so an unwind bound of 40 covers
-    /// them and the search of the 7 rows.
+    /// `OPEN_SESSION` whose profile name is at most 8 bytes and whose read
+    /// scope names no owner; the longer names, the scopes' owners, and the
+    /// read-back of each request as it was built, the fuzz target and
+    /// the host tests reach. The longest loop is the search of the session
+    /// table's 12 rows; the name's check (at most 8 bytes), the copy of its
+    /// word, and the read of the scope's owners (at most 8) are shorter. An
+    /// unwind bound of 13 covers them and no more, since each loop of a
+    /// symbolic bound is unrolled to the bound.
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(13)]
     fn every_log_minter_request_is_read_as_its_minters()
     {
         let msg = property::any_message::<4>();

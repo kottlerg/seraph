@@ -64,12 +64,20 @@ pub const SESSION_LINE: u64 = 13;
 /// End the session of slot word 0 on its `END_SESSION`
 /// (`crate::sessions::Sessions::end`).
 pub const SESSION_END: u64 = 14;
+/// Answer the session reader's request the session thread lends in
+/// [`SESSION_MESSAGE`], with the slot of the session endpoint it arrived on,
+/// through that session's scope: the owner leaves the answer in the buffer
+/// in place of the request, and answers [`READ_ANSWERED`].
+pub const SESSION_READ: u64 = 17;
 /// Move the queued identity asks into the asker's lent [`ASKS`]
 /// (`crate::Asks`).
 pub const IDENTITY_TAKE: u64 = 15;
 /// Store procmgr's answer to one identity ask, which the asker lends in
 /// [`ANSWER`], on the slot it was asked for.
 pub const IDENTITY_ANSWER: u64 = 16;
+
+/// [`SESSION_READ`]: the lent buffer holds the answer.
+pub const READ_ANSWERED: u64 = 1;
 
 /// [`WRITER_NEXT`]: nothing is left above the cursor.
 pub const NEXT_IDLE: u64 = 0;
@@ -236,5 +244,6 @@ pub static ANSWER: Lent<(Ask, Option<IpcMessage>)> = Lent::new((
 
 /// The message the session thread received, with the slot of the session
 /// endpoint it arrived on, which the thread lends the owner for its
-/// [`SESSION_LINE`] call.
+/// [`SESSION_LINE`] and [`SESSION_READ`] calls; after a `SESSION_READ`
+/// answered [`READ_ANSWERED`], the answer in place of the message.
 pub static SESSION_MESSAGE: Lent<(u16, IpcMessage)> = Lent::new((0, IpcMessage::new(0)));

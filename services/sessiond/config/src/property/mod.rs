@@ -115,6 +115,7 @@ fn values_hold(value: &[u8])
         uses_list_holds(text, "p");
         seeds_holds(text);
         trust_holds(text);
+        log_scope_holds(text);
         checks_hold(text);
         right_step_holds(Some(0), text);
         endpoint_step_holds(Some("b"), 0, text, "p");
@@ -1017,6 +1018,57 @@ pub(crate) fn seeds_holds(value: &str)
     );
 }
 
+/// The `log_scope` value `value` by the formats document: `own`,
+/// `own+system` or `all` alone, or `sessions` and then 1 to
+/// [`profile::LOG_SCOPE_PROFILES_MAX`] names, each after the one before it
+/// in byte order; the form's refusal for an empty value, a first word that
+/// names no scope, a word after a scope that takes none, a `sessions`
+/// without a name or with too many, or a word not of the name form, the
+/// order's for a name not after the one before; the first fault in word
+/// order, then the count's.
+fn log_scope_reading(value: &str) -> Result<(), ListFault>
+{
+    let mut all = words(value);
+    match all.next()
+    {
+        Some(b"own" | b"own+system" | b"all") =>
+        {
+            if all.next().is_some()
+            {
+                return Err(ListFault::Form);
+            }
+            Ok(())
+        }
+        Some(b"sessions") =>
+        {
+            let mut last = None;
+            let mut count = 0usize;
+            for name in all
+            {
+                name_step_reading(last, name)?;
+                last = Some(name);
+                count = count.saturating_add(1);
+            }
+            if count == 0 || count > profile::LOG_SCOPE_PROFILES_MAX
+            {
+                return Err(ListFault::Form);
+            }
+            Ok(())
+        }
+        _ => Err(ListFault::Form),
+    }
+}
+
+/// [`profile::log_scope`] reads `value` as [`log_scope_reading`] does.
+pub(crate) fn log_scope_holds(value: &str)
+{
+    assert_eq!(
+        profile::log_scope(value).map(|_| ()),
+        log_scope_reading(value),
+        "a log_scope value misread"
+    );
+}
+
 /// The index in [`Fields::lines`] of the profile key `key`, in the
 /// README's order of the keys.
 fn profile_key(key: &str) -> Option<usize>
@@ -1044,6 +1096,7 @@ fn profile_key(key: &str) -> Option<usize>
         "unsealed" => 18,
         "endpoint_restart" => 19,
         "clients" => 20,
+        "log_scope" => 21,
         _ => return None,
     })
 }
@@ -1120,6 +1173,37 @@ fn profile_session_value_reading(
         _ => return Err(ErrorKind::Value("persist")),
     }
     Ok(())
+}
+
+/// The field the value `value` of the scope key `key` (`log_scope` or
+/// `trust`) sets in `fields`, or the refusal of a value outside the key's
+/// form, as [`profile_value_reading`] reads the rest.
+fn profile_scope_value_reading<'a>(
+    fields: &mut Fields<'a>,
+    key: &str,
+    value: &'a str,
+) -> Result<(), ErrorKind>
+{
+    let (read, name) = if key == "log_scope"
+    {
+        (
+            log_scope_reading(value).map(|()| fields.log_scope = value),
+            "log_scope",
+        )
+    }
+    else
+    {
+        (
+            trust_reading(value).map(|trust| fields.trust = Some(trust)),
+            "trust",
+        )
+    };
+    match read
+    {
+        Ok(()) => Ok(()),
+        Err(ListFault::Form) => Err(ErrorKind::Value(name)),
+        Err(ListFault::Order) => Err(ErrorKind::Order),
+    }
 }
 
 /// The field the value `value` of the profile key `key` sets in
@@ -1213,12 +1297,7 @@ fn profile_value_reading<'a>(
             Some(unsealed) => fields.unsealed = Some(unsealed),
             None => return Err(ErrorKind::Value("unsealed")),
         },
-        "trust" => match trust_reading(value)
-        {
-            Ok(trust) => fields.trust = Some(trust),
-            Err(ListFault::Form) => return Err(ErrorKind::Value("trust")),
-            Err(ListFault::Order) => return Err(ErrorKind::Order),
-        },
+        "log_scope" | "trust" => profile_scope_value_reading(fields, key, value)?,
         _ => match yes_no(value)
         {
             Some(opt_out) => fields.debug_opt_out = Some(opt_out),
@@ -1322,6 +1401,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         seeds,
         on_exit,
         trust,
+        log_scope,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -1345,6 +1425,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && seeds == b.seeds
         && on_exit == b.on_exit
         && trust == b.trust
+        && log_scope == b.log_scope
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
@@ -1445,6 +1526,7 @@ pub(crate) fn profile_finish_reading<'a>(
         persist: fields.persist,
         seeds: fields.seeds,
         on_exit: fields.on_exit,
+        log_scope: fields.log_scope,
         trust: fields.trust.unwrap_or(match fields.preset
         {
             Preset::Interactive => Trust {
@@ -1717,13 +1799,14 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
 
 /// The image profile's keys a machine profile may set, as the formats
 /// document lists them: every key but `seeds`.
-const MACHINE_PROFILE_FIELDS: [&str; 20] = [
+const MACHINE_PROFILE_FIELDS: [&str; 21] = [
     "clients",
     "debug_opt_out",
     "endpoint_restart",
     "endpoints",
     "hangup_grace",
     "leader",
+    "log_scope",
     "memory_max",
     "on_exit",
     "persist",

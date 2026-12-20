@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| Server sessions (§ Server preset) | #2157 |
 | An agent's executable path and the runner entry (§ Unsealed agents) | #2158 |
 | Consent on the attention screen (§ Grants) | #2166 (v0.3.0) |
 | The `pty` ask (§ Asks and declarations) | #150 (v0.3.0) |

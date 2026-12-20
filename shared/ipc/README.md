@@ -139,8 +139,8 @@ request, the only form in which a handler reads it, or a `gate::Refused` one who
 has deleted and whose `reply` the loop sends: `REQUEST_REFUSED` with the reason, or
 `FAULT_REPLY_KILL` for a fault message. A protocol whose labels a stop source serves takes its rows
 from `stop_labels::rows`. sessiond serves this way, a table for each kind of its endpoints
-(`sessiond_labels::SERVICE_TABLE`, `STOP_TABLE` and `BOOTSTRAP_TABLE`, the last on its round
-endpoints); the other servers move to
+(`sessiond_labels::SERVICE_TABLE`, `STOP_TABLE`, `RESOLVE_TABLE` and `BOOTSTRAP_TABLE`, the last on
+its round endpoints); the other servers move to
 the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
 [#1918](https://github.com/kottlerg/seraph/issues/1918).
 

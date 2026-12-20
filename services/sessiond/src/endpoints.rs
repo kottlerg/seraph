@@ -22,15 +22,32 @@
 //! close runs is revoked by its maker when the maker finds the mark after
 //! the derive, so no parent outlives the close. A derive from an original
 //! the close has deleted fails on the handle's generation.
+//!
+//! A profile whose `endpoint_restart` is `revoke` is renewed at each end
+//! of its session that a restart follows: each original is replaced by a new
+//! endpoint, and the old one revoked and deleted, so every SEND a client held
+//! is dead (docs/supervision.md § Restart Shapes). A client session holds no
+//! SEND on such an endpoint at its open: its entry's used parent is its
+//! resolver, a SEND on sessiond's resolve endpoint badged with the session's
+//! bootstrap identity and the `uses` entry's index, which its leader's granted
+//! table copies under the endpoint's name. Each `RESOLVE_ENDPOINT` on it
+//! (`crate::resolve`) hands out a copy of the entry's resolved parent, made
+//! from the current original with an identity drawn for it by the first
+//! resolve after each renewal: the renewal's revoke ends the parent, the next
+//! derive from it fails, and the resolve makes another. A derive from an
+//! original a renewal has deleted fails on the handle's generation, and the
+//! resolve reads the current one again.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ipc::badge::{Badge, Kind};
+use ipc::badge::{Badge, Kind, Rights};
 use sessiond_table::held::{Held, SERVED_MAX, Side, USED_MAX};
 use sessiond_table::identity::{Identities, KEY_LEN};
 
-use crate::profiles::Record;
+use sessiond_config::profile::EndpointRestart;
+
+use crate::profiles::{Record, Use};
 
 const _: () = assert!(
     sessiond_config::endpoints::ENDPOINTS_MAX == SERVED_MAX
@@ -44,8 +61,9 @@ struct Declared
     /// The name its receive side takes in the leader's granted table:
     /// `:<endpoint>`.
     name: String,
-    /// Its original; 0 when it was not made.
-    original: u64,
+    /// Its current original; 0 when it was not made, and once the
+    /// profile is closed.
+    original: AtomicU64,
 }
 
 /// A profile's endpoints.
@@ -56,6 +74,10 @@ struct Profile
     /// Whether its originals are revoked, so no session is given a
     /// capability derived from them.
     closed: AtomicBool,
+    /// Whether each end of its session that a restart follows renews its
+    /// originals (`endpoint_restart = revoke`), so its clients resolve
+    /// them through sessiond.
+    revoke: bool,
 }
 
 /// The endpoints every taken profile declares, and the identities of the
@@ -71,6 +93,9 @@ pub struct Endpoints
     identities: Identities,
     /// Whether a key was drawn, so endpoints are made.
     keyed: bool,
+    /// The original of the resolve endpoint, on which each client session's
+    /// resolvers are minted (`crate::resolve`); 0 when it was not made.
+    resolve: u64,
 }
 
 impl Endpoints
@@ -82,16 +107,34 @@ impl Endpoints
     /// secret would let two servers correlate a client.
     pub fn make(records: &[Record], key: Option<[u8; KEY_LEN]>) -> Self
     {
+        let create = || {
+            key.is_some()
+                .then(std::os::seraph::create_endpoint)
+                .flatten()
+        };
+        let resolve = create().unwrap_or_else(|| {
+            if key.is_some()
+            {
+                std::os::seraph::log!(
+                    error: "the resolve endpoint not made: no revoke-shaped endpoint is served"
+                );
+            }
+            0
+        });
         Self {
-            profiles: declare(records, &|| {
-                key.is_some()
-                    .then(std::os::seraph::create_endpoint)
-                    .flatten()
-            }),
+            profiles: declare(records, &create),
             machine: OnceLock::new(),
             identities: Identities::new(key.unwrap_or([0; KEY_LEN])),
             keyed: key.is_some(),
+            resolve,
         }
+    }
+
+    /// The original of the resolve endpoint, which the resolve thread
+    /// receives on; 0 when it was not made.
+    pub const fn resolve_endpoint(&self) -> u64
+    {
+        self.resolve
     }
 
     /// Make each endpoint the machine profiles' `records` declare, as
@@ -115,11 +158,13 @@ impl Endpoints
     }
 
     /// Derive the parents a session of the profile `profile` holds, whose
-    /// record is `record` and whose session ids the log names `slot`: a
-    /// receive-only one on each endpoint the profile declares, and a
-    /// `SEND|GRANT` one, badged for the session, on each it uses. One not
-    /// made is logged and left 0, and the session runs without it.
-    pub fn open(&self, profile: usize, record: &Record, slot: usize) -> Held
+    /// record is `record`, whose key is `key` and whose session ids the log
+    /// names `slot`: a receive-only one on each endpoint the profile
+    /// declares, and on each it uses a `SEND|GRANT` one badged for the
+    /// session, or its resolver when the server's profile renews its
+    /// endpoints ([`Self::resolver`]). One not made is logged and left 0, and
+    /// the session runs without it.
+    pub fn open(&self, profile: usize, record: &Record, key: u64, slot: usize) -> Held
     {
         let mut held = Held::default();
         if let Some(own) = self.profile(profile)
@@ -127,22 +172,38 @@ impl Endpoints
         {
             for (declared, parent) in own.declared.iter().zip(held.served.iter_mut())
             {
-                if declared.original == 0
+                let original = declared.original.load(Ordering::SeqCst);
+                if original == 0
                 {
                     continue;
                 }
-                let made = syscall::cap_derive(declared.original, syscall::RIGHTS_EP_RECEIVE);
+                let made = syscall::cap_derive(original, syscall::RIGHTS_EP_RECEIVE);
                 *parent = kept(own, made.ok());
             }
         }
-        for (used, parent) in record.uses.iter().zip(held.used.iter_mut())
+        for (index, (used, parent)) in record.uses.iter().zip(held.used.iter_mut()).enumerate()
         {
             let Some(server) = self.profile(used.server)
             else
             {
                 continue;
             };
-            let original = server.declared.get(used.endpoint).map_or(0, |d| d.original);
+            if server.revoke
+            {
+                *parent = self.resolver(key, index);
+                if *parent == 0
+                {
+                    std::os::seraph::log!(
+                        warn: "session {slot}: its resolver of {} was not made",
+                        used.name
+                    );
+                }
+                continue;
+            }
+            let original = server
+                .declared
+                .get(used.endpoint)
+                .map_or(0, |d| d.original.load(Ordering::SeqCst));
             if original == 0 || server.closed.load(Ordering::SeqCst)
             {
                 std::os::seraph::log!(
@@ -172,6 +233,75 @@ impl Endpoints
         held
     }
 
+    /// The resolver of the session `key` names for its `uses` entry of
+    /// index `index`: a SEND on the resolve endpoint badged with the client
+    /// kind, the entry's index as its one right and the session's bootstrap
+    /// identity; 0 when none was made.
+    fn resolver(&self, key: u64, index: usize) -> u64
+    {
+        let right = u32::try_from(index)
+            .ok()
+            .and_then(|index| 1u16.checked_shl(index))
+            .and_then(Rights::from_raw);
+        let badge = right.and_then(|right| {
+            Badge::new(Kind::CLIENT, right, sessiond_table::bootstrap_identity(key))
+        });
+        match badge
+        {
+            Some(badge) if self.resolve != 0 =>
+            {
+                syscall::cap_derive_badge(self.resolve, syscall::RIGHTS_EP_SEND, badge.raw())
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// A new resolved parent for the `uses` entry `used`, whose server's
+    /// profile renews its endpoints: a `SEND|GRANT` on the endpoint's current
+    /// original, badged with the client kind, the entry's rights and an
+    /// identity drawn for it. A derive from an original a renewal deleted
+    /// meanwhile reads the current one again, once.
+    ///
+    /// # Errors
+    /// `ENDPOINT_CLOSED` when the server's profile is closed or the endpoint
+    /// was not made, `CREATE_FAILED` when no identity is left or the derive
+    /// fails.
+    pub fn resolved_parent(&self, used: &Use) -> Result<u64, u64>
+    {
+        let server = self
+            .profile(used.server)
+            .ok_or(ipc::sessiond_labels::ENDPOINT_CLOSED)?;
+        let declared = server
+            .declared
+            .get(used.endpoint)
+            .ok_or(ipc::sessiond_labels::ENDPOINT_CLOSED)?;
+        let badge = self
+            .identities
+            .draw()
+            .and_then(|identity| Badge::new(Kind::CLIENT, used.rights, identity))
+            .ok_or(ipc::sessiond_labels::CREATE_FAILED)?;
+        for _ in 0..2
+        {
+            let original = declared.original.load(Ordering::SeqCst);
+            if original == 0 || server.closed.load(Ordering::SeqCst)
+            {
+                return Err(ipc::sessiond_labels::ENDPOINT_CLOSED);
+            }
+            let made =
+                syscall::cap_derive_badge(original, syscall::RIGHTS_EP_SEND_GRANT, badge.raw());
+            if let Ok(parent) = made
+            {
+                return match kept(server, Some(parent))
+                {
+                    0 => Err(ipc::sessiond_labels::ENDPOINT_CLOSED),
+                    parent => Ok(parent),
+                };
+            }
+        }
+        Err(ipc::sessiond_labels::CREATE_FAILED)
+    }
+
     /// The name of the held capability `side` of a session of the profile
     /// `profile` whose record is `record`, as its leader's granted table names it.
     pub fn name<'a>(&'a self, profile: usize, record: &'a Record, side: Side) -> Option<&'a str>
@@ -179,8 +309,7 @@ impl Endpoints
         match side
         {
             Side::Served(index) => self
-                .profiles
-                .get(profile)?
+                .profile(profile)?
                 .declared
                 .get(index)
                 .map(|declared| declared.name.as_str()),
@@ -205,9 +334,44 @@ impl Endpoints
         }
         for declared in &closing.declared
         {
-            if declared.original != 0
+            let original = declared.original.swap(0, Ordering::SeqCst);
+            if original != 0
             {
-                release(declared.original);
+                release(original);
+            }
+        }
+        true
+    }
+
+    /// Renew the endpoints of the profile `profile`, whose session ended and
+    /// which restarts, when its `endpoint_restart` is `revoke`: each original
+    /// replaced by a new endpoint, then the old one revoked and deleted, which
+    /// ends the RECV its ended session held and every SEND a client held on
+    /// it. `false` when the profile keeps its endpoints, declares none, or
+    /// is closed. An endpoint not made again is logged and left 0: its
+    /// clients' resolves answer `ENDPOINT_CLOSED`.
+    pub fn renew(&self, profile: usize, record: &Record) -> bool
+    {
+        let Some(renewed) = self.profile(profile)
+        else
+        {
+            return false;
+        };
+        if !renewed.revoke || renewed.declared.is_empty() || renewed.closed.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        for (declared, endpoint) in renewed.declared.iter().zip(&record.endpoints)
+        {
+            let made = self.keyed.then(std::os::seraph::create_endpoint).flatten();
+            if made.is_none()
+            {
+                std::os::seraph::log!(error: "endpoint {}:{endpoint} not made again", record.name);
+            }
+            let old = declared.original.swap(made.unwrap_or(0), Ordering::SeqCst);
+            if old != 0
+            {
+                release(old);
             }
         }
         true
@@ -236,13 +400,14 @@ fn declare(records: &[Record], create: &dyn Fn() -> Option<u64>) -> Vec<Profile>
                     });
                     Declared {
                         name: format!(":{endpoint}"),
-                        original,
+                        original: AtomicU64::new(original),
                     }
                 })
                 .collect();
             Profile {
                 declared,
                 closed: AtomicBool::new(false),
+                revoke: record.endpoint_restart == EndpointRestart::Revoke,
             }
         })
         .collect()
@@ -291,12 +456,20 @@ fn release(cap: u64)
     let _ = syscall::cap_delete(cap);
 }
 
-/// Revoke and delete every parent `held` holds: the session's leader's
-/// copies, and every capability derived from them, go with them.
+/// Revoke and delete every parent `held` holds, its resolved parents
+/// among them: the session's leader's copies, and every capability derived
+/// from them, go with them.
 pub fn release_held(held: &Held)
 {
-    for (_, cap) in held.caps()
+    for cap in held.parents()
     {
         release(cap);
     }
+}
+
+/// Revoke and delete `cap`, a resolved parent a resolve made and did not
+/// keep (`crate::resolve`).
+pub fn release_parent(cap: u64)
+{
+    release(cap);
 }

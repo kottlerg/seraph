@@ -32,8 +32,8 @@ use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_
 use crate::grants::{self, Grants};
 use crate::policy::{self, Ceiling, Conflict, Line, Policy, Seen};
 use crate::profile::{
-    self, Fields, Leader, OnExit, Persist, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start,
-    Trust,
+    self, EndpointRestart, Fields, Leader, OnExit, Persist, Preset, Profile, RESTART_LIMIT_MAX,
+    Restart, Start, Trust,
 };
 use crate::value::{self, ListFault, TIME_MAX_MS};
 use crate::{Error, ErrorKind, FILE_MAX};
@@ -1042,6 +1042,8 @@ fn profile_key(key: &str) -> Option<usize>
         "on_exit" => 16,
         "trust" => 17,
         "unsealed" => 18,
+        "endpoint_restart" => 19,
+        "clients" => 20,
         _ => return None,
     })
 }
@@ -1087,8 +1089,9 @@ pub(crate) fn profile_step_reading<'a>(
     Ok(())
 }
 
-/// The field the value `value` of `persist`, `seeds` or `on_exit` sets
-/// in `fields`, or the refusal of a value outside the key's form.
+/// The field the value `value` of `preset`, `start`, `persist`, `seeds` or
+/// `on_exit` sets in `fields`, or the refusal of a value outside the key's
+/// form.
 fn profile_session_value_reading(
     fields: &mut Fields<'_>,
     key: &str,
@@ -1105,6 +1108,12 @@ fn profile_session_value_reading(
             Err(ListFault::Form) => return Err(ErrorKind::Value("seeds")),
             Err(ListFault::Order) => return Err(ErrorKind::Order),
         },
+        ("preset", "interactive") => fields.preset = Preset::Interactive,
+        ("preset", "server") => fields.preset = Preset::Server,
+        ("preset", _) => return Err(ErrorKind::Value("preset")),
+        ("start", "open") => fields.start = Start::Open,
+        ("start", "boot") => fields.start = Start::Boot,
+        ("start", _) => return Err(ErrorKind::Value("start")),
         ("on_exit", "end") => fields.on_exit = OnExit::End,
         ("on_exit", "shutdown") => fields.on_exit = OnExit::Shutdown,
         ("on_exit", _) => return Err(ErrorKind::Value("on_exit")),
@@ -1145,18 +1154,6 @@ fn profile_value_reading<'a>(
         {
             Some(leader) => fields.leader = Some(leader),
             None => return Err(ErrorKind::Value("leader")),
-        },
-        "preset" => match value
-        {
-            "interactive" => fields.preset = Preset::Interactive,
-            "server" => fields.preset = Preset::Server,
-            _ => return Err(ErrorKind::Value("preset")),
-        },
-        "start" => match value
-        {
-            "open" => fields.start = Start::Open,
-            "boot" => fields.start = Start::Boot,
-            _ => return Err(ErrorKind::Value("start")),
         },
         "requires" => match names_reading(value)
         {
@@ -1203,8 +1200,14 @@ fn profile_value_reading<'a>(
         },
         "sets" if sets_reading(value) => fields.sets = value,
         "sets" => return Err(ErrorKind::Value("sets")),
-        "endpoints" | "uses" => profile_endpoints_value_reading(fields, name, key, value)?,
-        "persist" | "seeds" | "on_exit" => profile_session_value_reading(fields, key, value)?,
+        "endpoints" | "uses" | "endpoint_restart" | "clients" =>
+        {
+            profile_endpoints_value_reading(fields, name, key, value)?;
+        }
+        "preset" | "start" | "persist" | "seeds" | "on_exit" =>
+        {
+            profile_session_value_reading(fields, key, value)?;
+        }
         "unsealed" => match yes_no(value)
         {
             Some(unsealed) => fields.unsealed = Some(unsealed),
@@ -1225,9 +1228,10 @@ fn profile_value_reading<'a>(
     Ok(())
 }
 
-/// The field the value `value` of the profile key `key`, `endpoints` or
-/// `uses`, sets in `fields`, the profile being `name`, or the refusal of
-/// an entry outside the key's form.
+/// The field the value `value` of the profile key `key`, `endpoints`,
+/// `uses`, `endpoint_restart` or `clients`, sets in `fields`, the profile
+/// being `name`, or the refusal of a value or an entry outside the key's
+/// form.
 fn profile_endpoints_value_reading<'a>(
     fields: &mut Fields<'a>,
     name: &str,
@@ -1235,16 +1239,36 @@ fn profile_endpoints_value_reading<'a>(
     value: &'a str,
 ) -> Result<(), ErrorKind>
 {
-    if key == "endpoints"
+    match key
     {
-        endpoints_list_reading(value, name)
-            .map_err(|fault| entry_fault_kind_reading(fault, "endpoints"))?;
-        fields.endpoints = value;
-    }
-    else
-    {
-        uses_list_reading(value, name).map_err(|fault| entry_fault_kind_reading(fault, "uses"))?;
-        fields.uses = value;
+        "endpoints" =>
+        {
+            endpoints_list_reading(value, name)
+                .map_err(|fault| entry_fault_kind_reading(fault, "endpoints"))?;
+            fields.endpoints = value;
+        }
+        "endpoint_restart" => match value
+        {
+            "keep" => fields.endpoint_restart = EndpointRestart::Keep,
+            "revoke" => fields.endpoint_restart = EndpointRestart::Revoke,
+            _ => return Err(ErrorKind::Value("endpoint_restart")),
+        },
+        "clients" => match names_reading(value)
+        {
+            Err(ListFault::Form) => return Err(ErrorKind::Value("clients")),
+            Err(ListFault::Order) => return Err(ErrorKind::Order),
+            Ok(()) if words(value).any(|word| word == name.as_bytes()) =>
+            {
+                return Err(ErrorKind::SelfClients);
+            }
+            Ok(()) => fields.clients = value,
+        },
+        _ =>
+        {
+            uses_list_reading(value, name)
+                .map_err(|fault| entry_fault_kind_reading(fault, "uses"))?;
+            fields.uses = value;
+        }
     }
     Ok(())
 }
@@ -1292,6 +1316,8 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         sets,
         endpoints,
         uses,
+        endpoint_restart,
+        clients,
         persist,
         seeds,
         on_exit,
@@ -1313,6 +1339,8 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && sets == b.sets
         && endpoints == b.endpoints
         && uses == b.uses
+        && endpoint_restart == b.endpoint_restart
+        && clients == b.clients
         && persist == b.persist
         && seeds == b.seeds
         && on_exit == b.on_exit
@@ -1325,7 +1353,11 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
 /// later of the `preset` and `start` lines); a restart only on a server
 /// (else the earlier restart line); `endpoints` only on a server (else the
 /// later of the `preset` and `endpoints` lines); `endpoints` and
-/// `uses` entries together within [`endpoints::LEADER_GRANTS_MAX`] (else the
+/// `endpoint_restart` only with `endpoints` (else the later of the
+/// `endpoints` and `endpoint_restart` lines); `clients` only with
+/// `endpoints` (else the later of the `endpoints` and `clients` lines);
+/// `endpoints` and `uses` entries together within
+/// [`endpoints::LEADER_GRANTS_MAX`] (else the
 /// later of the `endpoints` and `uses` lines); a services share
 /// below a finite max (else the later memory line).
 pub(crate) fn profile_finish_reading<'a>(
@@ -1363,6 +1395,20 @@ pub(crate) fn profile_finish_reading<'a>(
             ErrorKind::EndpointsNotServer,
         );
     }
+    if fields.endpoints.is_empty() && line(19) != 0
+    {
+        return fail(
+            line(ENDPOINTS_KEY).max(line(19)),
+            ErrorKind::ShapeWithoutEndpoints,
+        );
+    }
+    if fields.endpoints.is_empty() && !fields.clients.is_empty()
+    {
+        return fail(
+            line(ENDPOINTS_KEY).max(line(20)),
+            ErrorKind::ClientsWithoutEndpoints,
+        );
+    }
     if words(fields.endpoints)
         .count()
         .saturating_add(words(fields.uses).count())
@@ -1394,6 +1440,8 @@ pub(crate) fn profile_finish_reading<'a>(
         sets: fields.sets,
         endpoints: fields.endpoints,
         uses: fields.uses,
+        endpoint_restart: fields.endpoint_restart,
+        clients: fields.clients,
         persist: fields.persist,
         seeds: fields.seeds,
         on_exit: fields.on_exit,
@@ -1521,6 +1569,20 @@ pub(crate) fn profile_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Profi
         profile.preset == Preset::Server || profile.endpoints().next().is_none(),
         "endpoints on an interactive profile taken"
     );
+    assert!(
+        profile.endpoints().next().is_some()
+            || (profile.clients().next().is_none()
+                && profile.endpoint_restart == EndpointRestart::Keep),
+        "clients or a revoke on a profile with no endpoints taken"
+    );
+    let before = core::iter::once(None).chain(profile.clients().map(Some));
+    for (client, previous) in profile.clients().zip(before)
+    {
+        assert!(
+            client != profile.name && previous.is_none_or(|previous| previous < client),
+            "a clients list out of its rules taken"
+        );
+    }
     let rights_field = 1u16 << ipc::badge::RIGHTS_BITS;
     let declared = || profile.endpoints().map(|declared| declared.endpoint);
     let before = core::iter::once(None).chain(declared().map(Some));
@@ -1655,8 +1717,10 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
 
 /// The image profile's keys a machine profile may set, as the formats
 /// document lists them: every key but `seeds`.
-const MACHINE_PROFILE_FIELDS: [&str; 18] = [
+const MACHINE_PROFILE_FIELDS: [&str; 20] = [
+    "clients",
     "debug_opt_out",
+    "endpoint_restart",
     "endpoints",
     "hangup_grace",
     "leader",

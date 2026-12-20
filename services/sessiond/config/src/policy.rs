@@ -619,8 +619,9 @@ impl<'a> Policy<'a>
 
     /// Whether image policy admits the profile `client` as a client of the
     /// endpoints of the profile `server`, whose owner is another: the
-    /// `clients.<server>` line names it. A server no line names admits only
-    /// the sessions of its own owner (docs/session-supervision.md
+    /// `clients.<server>` line names it. Image policy admits no client of
+    /// another owner to a server no line names; the server's own `clients`
+    /// may ([`crate::set::serves`]; docs/session-supervision.md
     /// § Per-session endpoints).
     #[must_use]
     pub fn admits(&self, server: &str, client: &str) -> bool

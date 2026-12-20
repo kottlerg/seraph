@@ -216,7 +216,7 @@ impl Workspace
 
 /// Whether `file` is Markdown, which no build compiles unless a source
 /// reads it.
-fn is_markdown(file: &str) -> bool
+pub fn is_markdown(file: &str) -> bool
 {
     Path::new(file)
         .extension()

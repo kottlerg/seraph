@@ -66,6 +66,7 @@ mod fat;
 mod fat_read;
 mod firmware;
 mod fs_compat;
+mod fuzz_targets;
 mod gh;
 mod gpt;
 mod guest;

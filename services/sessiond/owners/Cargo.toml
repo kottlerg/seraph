@@ -7,8 +7,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-# `no_std` with `alloc`: owner identifiers and sessiond's owner registry, its
-# record format, its reader and writer and its rules, as pure logic. sessiond
+# `no_std` with `alloc`: owner identifiers, sessiond's owner registry, its
+# record format, its reader and writer and its rules, and the log lines that
+# report image profiles' owners, as pure logic. sessiond
 # is its one reader and writer; the fuzz target reaches it by path. Host
 # tests, a fuzz target and Kani proofs cover it.
 [lib]

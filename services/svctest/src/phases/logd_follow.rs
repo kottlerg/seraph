@@ -15,7 +15,8 @@
 //! refused `QUERY_STALE`. It fills the `logd.follow` pool beside the
 //! `logd.query` subscription, less the subscription logdisk holds, requires
 //! the next subscription refused
-//! `QUERY_FULL`, and requires one freed once its token is deleted. A refused
+//! `QUERY_FULL`, and requires one accepted once logd has ended a subscription
+//! whose token was deleted. A refused
 //! subscription, a signal without the notify right or a request with a
 //! capability more among them, leaves logd holding none of the capabilities
 //! it moved, and a badge with neither authority is refused `QUERY_DENIED`.
@@ -74,7 +75,7 @@ const INFO_LINE: &str = "logd_follow: an informational line to follow";
 /// The warning line the subscriber reads back, alone through the filter.
 const WARN_LINE: &str = "logd_follow: a warning line to follow";
 
-/// How long the phase waits for logd: a signal, or the end of a subscription
+/// How long a phase waits for logd: a signal, or the end of a subscription
 /// whose token it deleted, which logd's main thread sees within a timer tick
 /// of the deletion and its own wake.
 const LOGD_WAIT: Duration = Duration::from_secs(30);
@@ -141,6 +142,32 @@ impl Subscriber
         if self.token != 0
         {
             let _ = syscall::cap_delete(self.token);
+        }
+        let _ = syscall::cap_delete(self.signal);
+    }
+
+    /// Delete the token, wait until logd has ended the subscription, which
+    /// it shows by deleting its copy of the signal, and delete the signal:
+    /// until logd ends it, the subscription counts against its pool and its
+    /// session's quota (`services/logd/docs/ipc-interface.md`
+    /// § Subscriptions). `what` names the subscription in `phase`'s panic
+    /// when logd has not ended it within [`LOGD_WAIT`].
+    pub(super) fn end_awaited(self, what: &str, phase: &str)
+    {
+        if self.token != 0
+        {
+            let _ = syscall::cap_delete(self.token);
+        }
+        let deadline = Instant::now()
+            .checked_add(LOGD_WAIT)
+            .expect("logd_follow: deadline overflowed");
+        while !self.signal_sole()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{phase}: {what}: logd holds the signal {LOGD_WAIT:?} after the token's deletion"
+            );
+            std::thread::sleep(POLL);
         }
         let _ = syscall::cap_delete(self.signal);
     }
@@ -354,8 +381,8 @@ fn check_follow(query: u64, follower: &Subscriber, sub: Subscribed)
 
 /// Fill the `logd.follow` pool beside the `logd.query` subscription and the
 /// external sinks' own, require the next refused `QUERY_FULL` with its
-/// capabilities deleted, and require a subscription again once one token is
-/// deleted.
+/// capabilities deleted, and require a subscription accepted once logd has
+/// ended one whose token was deleted.
 fn check_pools(caps: &Caps)
 {
     let mut sinks: Vec<Subscriber> = (0..SINK_SUBSCRIBERS_MAX - SINK_SUBSCRIBERS_HELD)
@@ -387,21 +414,10 @@ fn check_pools(caps: &Caps)
     sinks
         .pop()
         .expect("logd_follow: the pool's subscribers")
-        .end();
-    let deadline = Instant::now()
-        .checked_add(LOGD_WAIT)
-        .expect("logd_follow: deadline overflowed");
-    loop
+        .end_awaited("a logd.follow subscription", "logd_follow");
+    if let Err(status) = extra.subscribe(caps.logd_follow)
     {
-        match extra.subscribe(caps.logd_follow)
-        {
-            Ok(_) => break,
-            Err(QUERY_FULL) if Instant::now() < deadline => std::thread::sleep(POLL),
-            Err(status) => panic!(
-                "logd_follow: no logd.follow subscription within {LOGD_WAIT:?} of a token's \
-                 deletion ({status})"
-            ),
-        }
+        panic!("logd_follow: a logd.follow subscription once logd ended one refused ({status})");
     }
     sinks.push(extra);
     for sink in sinks

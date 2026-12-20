@@ -929,8 +929,9 @@ capability space.
   a name shares that name's one badge (`log_labels::LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`),
   so a subscriber cannot be told apart by its badge, and the death cascade cannot end it. A
   subscriber ends its own subscription the same way, by deleting its token; logd ends it on the
-  post, which the kernel makes within a timer tick of the deletion, and its main thread's wake. A
-  reply that does not reach the subscriber deletes its copy and ends the subscription the same way.
+  post, which the kernel makes within a timer tick of the deletion, and its main thread's wake, and
+  until then the subscription counts against its pool and its session's quota. A reply that does
+  not reach the subscriber deletes its copy and ends the subscription the same way.
   No label ends a subscription: logd cannot compare a capability a caller presents with the token
   it holds, so a label could not tie an end to its subscriber, and any holder of the name could end
   any subscription by its index.

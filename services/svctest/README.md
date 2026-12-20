@@ -484,7 +484,7 @@ zero.
 | `caps[20]` | `svcmgr.grant` | svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps |
 | `caps[21]` | `crashd.core` (`SEND\|GRANT`) | `crashd_live_core` phase: `LIVE_CORE` of `crashme live`, `crashme live-no-core` and `crashme live-declare`; zero in a boot that stages no crashd |
 | `caps[22]` | `logd.flush`      | `logd_flush` phase: checks logd's flush barrier; `logd_sinks` phase: waits on it before its framebuffer cases, before its serial case and after it; `logd_flood` phase: its probe waits on it for room in its hold window, beside `SINK_LIST` on `caps[24]`; svcmgr seed-only check |
-| `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription again once a token is deleted; svcmgr seed-only check |
+| `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription accepted once logd has ended one whose token was deleted; svcmgr seed-only check |
 | `caps[24]` | `logd.control` (`SEND`) | `logd_control` phase: `SINK_LIST` and `SINK_SET`, which sets the framebuffer sink's level and back and turns it off and on again; `logd_follow` phase: `LOG_SUBSCRIBE` on it must refuse `QUERY_DENIED`; `logd_flood` phase: `SINK_LIST`, to read whether the `hold` sinks are served; `logd_sinks` and `logd_flush` phases: `SINK_LIST`, to log the burst before each flush of their running case only while the `hold` sinks are served; svcmgr seed-only check |
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap |
 | `caps[26]` | `vfsd.sessions.test` | `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it replies `UNAUTHORIZED`; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_reset` and `vfsd_owners_watch` phases: the session-minter labels; svcmgr seed-only check |
@@ -591,11 +591,12 @@ The `logd_follow` and `logd_control` phases ([`logd_follow.rs`](src/phases/logd_
 their cases) run right after `logd_sinks`'s phases. `logd_follow` subscribes through `caps[6]`,
 reads the signalled lines oldest first with and without the severity filter, requires `QUERY_STALE`
 on another epoch, fills the `caps[23]` pool and requires one more subscription refused `QUERY_FULL`
-and one accepted once a token is deleted. `logd_control` requires `SINK_LIST` and `SINK_SET` on
-`caps[6]` refused `QUERY_DENIED`, lists the sinks through `caps[24]`, and sets the framebuffer
-sink's level and back, and turns it `off` and on again, which must start its cursor past a line
-logged while it was off. `logd_follow` also requires a subscription whose signal lacks the notify
-right, or whose request moves two capabilities, refused `QUERY_INVALID` with logd keeping neither.
+and one accepted once logd has ended a subscription whose token was deleted. `logd_control` requires
+`SINK_LIST` and `SINK_SET` on `caps[6]` refused `QUERY_DENIED`, lists the sinks through
+`caps[24]`, and sets the framebuffer sink's level and back, and turns it `off` and on again, which
+must start its cursor past a line logged while it was off. `logd_follow` also requires a
+subscription whose signal lacks the notify right, or whose request moves two capabilities, refused
+`QUERY_INVALID` with logd keeping neither.
 
 The `logdisk` phase ([`logdisk.rs`](src/phases/logdisk.rs) states its cases) runs right after
 `logd_follow`, whose pool count holds logdisk's subscription. It sends 320 numbered lines at debug,

@@ -23,7 +23,9 @@
 //!   `STREAM_BYTES` are each refused with the gate's `WrongKind`. Reader A's
 //!   subscriber is not signalled for a line of B's and is for a line of A's.
 //!   A reader holds two subscriptions, the third answers `QUERY_FULL`, and a
-//!   subscription is accepted again once the others end. Each session ends in
+//!   subscription is accepted again once logd has ended the others. A step
+//!   that ends a subscription waits until logd has ended it, so the next
+//!   step's subscriptions find their session's quota free. Each session ends in
 //!   sessiond's order (revoke the parent, then `END_SESSION`, answered
 //!   `SESSION_OK`), after which a reader minted before is dead, and a
 //!   subscription A's reader held across the end has ended: logd revoked the
@@ -67,8 +69,9 @@ const NO_SIGNAL_WAIT_MS: u64 = 300;
 /// subscription to be consumed: a test wait bound.
 const DRAIN_WAIT_MS: u64 = 50;
 
-/// How long the phase waits for logd to see the end of a subscription whose
-/// token it deleted: a test wait bound, as `logd_follow`'s.
+/// How long the phase waits for logd to end the subscription of a session
+/// that has ended: a test wait bound, as `logd_follow`'s for the end of a
+/// subscription whose token svctest deleted.
 const ENDED_WAIT: Duration = Duration::from_secs(30);
 
 /// The pause between polls for an ended subscription.
@@ -469,17 +472,21 @@ fn check_wake(members: &[Member; 3], phase: &str)
         "{phase}: step 6: reader A's subscriber was not signalled within {CALL_BOUND_MS} ms of a \
          line of A's"
     );
-    sub.end();
+    sub.end_awaited("step 6", phase);
 }
 
 /// Step 7: session A's readers hold `SUBSCRIPTIONS_PER_SESSION`
 /// subscriptions, one more is refused `QUERY_FULL`, and one is accepted
-/// again once they end.
+/// once logd has ended them.
 fn check_quota(members: &[Member; 3], phase: &str)
 {
     let [a, _, _] = members;
-    let held: Vec<Subscriber> = (0..SUBSCRIPTIONS_PER_SESSION)
-        .map(|_| subscribed(a.reader, "step 7: a subscription within the quota", phase))
+    let held: Vec<Subscriber> = (1..=SUBSCRIPTIONS_PER_SESSION)
+        .map(|n| {
+            let what =
+                format!("step 7: subscription {n} of {SUBSCRIPTIONS_PER_SESSION} within the quota");
+            subscribed(a.reader, &what, phase)
+        })
         .collect();
     let mut over = Subscriber::new();
     assert_eq!(
@@ -490,24 +497,16 @@ fn check_quota(members: &[Member; 3], phase: &str)
     );
     for sub in held
     {
-        sub.end();
+        sub.end_awaited("step 7: a subscription within the quota", phase);
     }
-    let deadline = Instant::now()
-        .checked_add(ENDED_WAIT)
-        .expect("logd_readers: deadline overflowed");
-    loop
+    if let Err(status) = over.subscribe(a.reader)
     {
-        match over.subscribe(a.reader)
-        {
-            Ok(_) => break,
-            Err(QUERY_FULL) if Instant::now() < deadline => std::thread::sleep(POLL),
-            Err(status) => panic!(
-                "{phase}: step 7: no subscription within {ENDED_WAIT:?} of the others' end \
-                 ({status})"
-            ),
-        }
+        panic!("{phase}: step 7: a subscription once logd ended the others refused ({status})");
     }
-    over.end();
+    over.end_awaited(
+        "step 7: the subscription accepted once logd ended the others",
+        phase,
+    );
 }
 
 /// Step 8: end each session in sessiond's order, after which its reader is

@@ -2503,12 +2503,15 @@ manifest its source names by path (`<crate>::`); a target placed in no crate is 
 change. Every target is owed by a change to an input of every build, to `build-test.yml`, to a file
 of `xtask/fuzz/targets` but its Markdown, to an input of the build of the engine or of the wrapper
 shim, or to `src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build
-and run them; and without a base. Otherwise a pull request's run (`--since-covered`) owes each
-target an input of whose crates' builds, theirs or a crate's they depend on, the change changes, and
-no target for any other change, one to the rest of xtask or another workflow among them. A push's
-run (`--since-green`) owes every target when its change owes any, or changes an input of the build
-of xtask or a workflow, so `master` runs every target for each change that can reach one. The
-command prints `==> fuzz targets owed:` with each target and the file that owes it.
+and run them; and without a base. Otherwise a pull request's run (`--since-covered`) whose base is
+`REV` itself, `master`'s tip, owes each target an input of whose crates' builds, theirs or a crate's
+they depend on, the change changes, and no target for any other change, one to the rest of xtask or
+another workflow among them. A push's run (`--since-green`) owes every target when its change owes
+any, or changes an input of the build of xtask or a workflow, so `master` runs every target for each
+change that can reach one; so does a pull request's run whose base lies below `REV`, which a red or
+cancelled `master` run leaves, so the head that merges onto a red tip has run again every target
+that run owed. The command prints `==> fuzz targets owed:` with each target and the file that owes
+it.
 
 The `kani` jobs, which prove from the same base, are owed by every run but a pull request's whose
 `--since-covered` base is `REV` itself, `master`'s tip, whose run passed or is proving its change:

@@ -439,6 +439,17 @@ fn fuzz_owed(
 /// Entry point for `cargo xtask cells`.
 pub fn run(ctx: &BuildContext, args: &CellsArgs) -> Result<()>
 {
+    // A push to master runs every fuzz target its change can reach any of,
+    // and so does a pull request's run that proves a change a red or
+    // cancelled master run left unproven (covered_scope).
+    let mut scope = if args.since_green.is_some()
+    {
+        FuzzScope::Every
+    }
+    else
+    {
+        FuzzScope::Owed
+    };
     let (base, kani) = match (&args.since, &args.since_green, &args.since_covered)
     {
         (Some(commit), None, None) => (
@@ -452,24 +463,15 @@ pub fn run(ctx: &BuildContext, args: &CellsArgs) -> Result<()>
         (None, None, Some(rev)) =>
         {
             let base = green_base(&ctx.root, rev, Proving::PassedOrRunning);
-            let kani = kani_owed(
-                rev,
-                base.as_ref()
-                    .map(|(commit, _, tip)| (commit.as_str(), *tip)),
-            );
+            let found = base
+                .as_ref()
+                .map(|(commit, _, tip)| (commit.as_str(), *tip));
+            let kani = kani_owed(rev, found);
+            scope = covered_scope(found);
             (base.map(|(commit, how, _)| (commit, how)), kani)
         }
         (None, None, None) => (None, Some("no base".to_owned())),
         _ => bail!("give one of --since, --since-green and --since-covered"),
-    };
-    // A push to master runs every fuzz target its change can reach any of.
-    let scope = if args.since_green.is_some()
-    {
-        FuzzScope::Every
-    }
-    else
-    {
-        FuzzScope::Owed
     };
     let mut selection = select(&ctx.root, base, scope)?;
     selection.kani = kani;
@@ -541,6 +543,24 @@ fn kani_owed(rev: &str, base: Option<(&str, bool)>) -> Option<String>
             "the base {commit} lies below {rev}: a red or cancelled master run left the change \
              since it unproven"
         )),
+    }
+}
+
+/// The fuzz scope of a pull request's run, `base` being the base
+/// `--since-covered` found (the commit, and whether it is the tip's own),
+/// as [`kani_owed`] reads it. A base at `master`'s tip leaves `master`'s
+/// change to `master`'s run, which runs every target it owes, so the run
+/// owes the targets its own change reaches. A base below the tip means a red
+/// or cancelled `master` run left the change since it unproven, a fuzz run
+/// that failed on a target the pull request's change does not reach among
+/// what it may have left, so the run owes every target as that push run did;
+/// so does no base.
+fn covered_scope(base: Option<(&str, bool)>) -> FuzzScope
+{
+    match base
+    {
+        Some((_, true)) => FuzzScope::Owed,
+        Some((_, false)) | None => FuzzScope::Every,
     }
 }
 
@@ -1450,6 +1470,40 @@ mod tests
             "{}",
             report(&tip)
         );
+    }
+
+    // Defect caught: a pull request's run whose base lies below master's tip,
+    // after a red or cancelled master run, owing only the fuzz targets its own
+    // change reaches, so a target that failed on master is not run again
+    // before a head merges onto the red tip; or a run at the tip owing every
+    // target.
+    #[test]
+    fn a_pull_request_below_the_tip_owes_every_fuzz_target_the_push_run_did()
+    {
+        assert_eq!(covered_scope(Some(("c4", true))), FuzzScope::Owed);
+        assert_eq!(covered_scope(Some(("c1", false))), FuzzScope::Every);
+        assert_eq!(covered_scope(None), FuzzScope::Every);
+        let (ws, targets) = fuzz_workspace();
+        let owes = |base: Option<(&str, bool)>, file: &str| {
+            fuzz_owed(&ws, &targets, &[file.to_owned()], covered_scope(base)).unwrap()
+        };
+        assert_eq!(
+            owes(Some(("c4", true)), "xtask/src/commands/pr_check.rs").args(),
+            ""
+        );
+        assert_eq!(
+            owes(Some(("c4", true)), "shared/crc/src/lib.rs").args(),
+            "gpt"
+        );
+        assert_eq!(
+            owes(Some(("c1", false)), "xtask/src/commands/pr_check.rs").args(),
+            "--all"
+        );
+        assert_eq!(
+            owes(Some(("c1", false)), "shared/crc/src/lib.rs").args(),
+            "--all"
+        );
+        assert_eq!(owes(Some(("c1", false)), "docs/testing.md").args(), "");
     }
 
     // Defect caught: the kani jobs run on a pull request that owes no proof,

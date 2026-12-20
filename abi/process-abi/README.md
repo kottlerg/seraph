@@ -112,7 +112,8 @@ handle):
   restored from a checkpoint, the address of the resume record the process saved at its quiesce
   point, from which the runtime resumes it once it has rebound every handle
   ([docs/checkpoint-restore.md](../../docs/checkpoint-restore.md) § Restore entry and handle
-  rebinding). - **Installed view** (v28) — `bundle_cap`, `granted_count`, `granted`: in a process an
+  rebinding).
+- **Installed view** (v28) — `bundle_cap`, `granted_count`, `granted`: in a process an
   app's entry made, and in an agent (`CREATE_UNSEALED`), which runs under its creator's view
   (viewd's `INHERIT_VIEW`), the app's bundle directory and the granted table, up to `GRANTED_MAX`
   (16) named capabilities (`GrantedCap`: a cap and a name of up to `GRANTED_NAME_MAX` (64) bytes),

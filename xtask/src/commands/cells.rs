@@ -40,6 +40,7 @@ use crate::affected::{self, Workspace};
 use crate::cli::{CellsArgs, Tester};
 use crate::context::Context as BuildContext;
 use crate::error::{Context as _, Result, bail};
+use crate::fuzz_targets;
 use crate::layers::{self, Class, Layer, Placed, Presence};
 
 /// The architectures every validate and bench cell runs on.
@@ -146,42 +147,293 @@ pub struct Selection
     pub placed: Vec<(String, Placed)>,
     /// What the change owes.
     pub owed: Owed,
-    /// Why the change owes the fuzz job: the first changed file that is an
-    /// input of it, or that there is no base; `None` when it does not.
-    pub fuzz: Option<String>,
+    /// The fuzz targets the change owes ([`fuzz_owed`]).
+    pub fuzz: FuzzOwed,
     /// Why the run owes the kani jobs; `None` when it does not: a pull
     /// request whose base is `master`'s tip ([`kani_owed`]).
     pub kani: Option<String>,
 }
 
-/// The fuzz targets' package, whose build closure (the engine and the crates
-/// it fuzzes) the fuzz job builds.
+/// The fuzz targets' package: its binaries, one per target, and its
+/// manifest, which names the crates they fuzz.
 const FUZZ_TARGETS: &str = "xtask/fuzz/targets";
 
-/// The package that drives the fuzz job, whose build closure is an input of
-/// the job beside its targets' builds.
+/// The fuzz engine's package, which every target links.
+const FUZZ_ENGINE: &str = "xtask/fuzz/engine";
+
+/// The wrapper shim's package, whose `sancov-rustc` mode builds every
+/// target.
+const FUZZ_SHIM: &str = "xtask/wrapper-shim";
+
+/// The files beside the packages above whose change can change every
+/// target's run: the workflow that defines the fuzz job, the fuzz driver
+/// (`cargo xtask fuzz` and the target list it runs), and the code that
+/// installs the wrapper shim.
+const FUZZ_EVERY: &[&str] = &[
+    ".github/workflows/build-test.yml",
+    "xtask/src/commands/fuzz.rs",
+    "xtask/src/fuzz_targets.rs",
+    "xtask/src/rust_src.rs",
+];
+
+/// The package of the rest of xtask and the workflows, inputs of the fuzz
+/// job on a push to `master` alone ([`FuzzScope::Every`]).
 const FUZZ_DRIVER: &str = "xtask";
 
-/// The fuzz job's inputs beside the builds of its targets and its driver and
-/// the inputs of every build: the workflows, which define it.
+/// The workflows, inputs of the fuzz job on a push to `master` alone.
 const FUZZ_WORKFLOWS: &[&str] = &[".github/workflows/"];
 
-/// The first of `changed` that is an input of the fuzz job; `None` when none
-/// is.
-fn fuzz_input(workspace: &Workspace, changed: &[String]) -> Result<Option<String>>
+/// Which targets a run owes when its change owes the fuzz job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FuzzScope
+{
+    /// Each target the change can affect (a pull request, a dispatch from a
+    /// commit).
+    Owed,
+    /// Every target, when the change can affect any target or reaches xtask
+    /// or a workflow (a push to `master`, a run with no base): the run that
+    /// catches a target the narrower selection missed.
+    Every,
+}
+
+/// The fuzz targets a change owes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FuzzOwed
+{
+    /// Why every target is owed; `None` when not.
+    pub every: Option<String>,
+    /// Otherwise each owed target, by name, with why.
+    pub targets: Vec<(String, String)>,
+}
+
+impl FuzzOwed
+{
+    /// Every target, for `why`.
+    fn every(why: impl Into<String>) -> Self
+    {
+        Self {
+            every: Some(why.into()),
+            targets: Vec::new(),
+        }
+    }
+
+    /// Whether the change owes the fuzz job.
+    fn owed(&self) -> bool
+    {
+        self.every.is_some() || !self.targets.is_empty()
+    }
+
+    /// The arguments of `cargo xtask fuzz` that run the owed targets:
+    /// `--all`, or each target's name; empty when none is owed.
+    fn args(&self) -> String
+    {
+        if self.every.is_some()
+        {
+            return "--all".to_owned();
+        }
+        let names: Vec<&str> = self.targets.iter().map(|(name, _)| name.as_str()).collect();
+        names.join(" ")
+    }
+}
+
+/// A fuzz target and the directories of the crates it fuzzes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FuzzTarget
+{
+    name: String,
+    crates: Vec<String>,
+}
+
+/// The fuzz targets of the checkout at `root`, the planted ones aside, each
+/// with the crates it fuzzes ([`target_crates`]).
+fn fuzz_targets(root: &Path, workspace: &Workspace) -> Result<Vec<FuzzTarget>>
+{
+    let manifest_path = root.join(FUZZ_TARGETS).join("Cargo.toml");
+    let manifest = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let deps = manifest_deps(&manifest);
+    let mut targets = Vec::new();
+    for name in fuzz_targets::target_names(root)?
+    {
+        if fuzz_targets::is_planted(&name)
+        {
+            continue;
+        }
+        let path = root
+            .join(fuzz_targets::TARGETS_DIR)
+            .join(format!("{name}.rs"));
+        let source = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let crates = target_crates(&source, &deps, workspace);
+        targets.push(FuzzTarget { name, crates });
+    }
+    Ok(targets)
+}
+
+/// The path dependencies of the fuzz targets' manifest `manifest`, each as
+/// the name its sources call it by (the key, `-` read as `_`) and its
+/// directory relative to the root; the engine aside, which every target
+/// links.
+fn manifest_deps(manifest: &str) -> Vec<(String, String)>
+{
+    let mut deps = Vec::new();
+    let mut in_deps = false;
+    for line in manifest.lines().map(str::trim)
+    {
+        if line.starts_with('[')
+        {
+            in_deps = line == "[dependencies]";
+            continue;
+        }
+        if !in_deps
+        {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=')
+        else
+        {
+            continue;
+        };
+        let Some(path) = value
+            .split_once("path = \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(path, _)| path)
+        else
+        {
+            continue;
+        };
+        let dir = normalize(&format!("{FUZZ_TARGETS}/{path}"));
+        if dir != FUZZ_ENGINE
+        {
+            deps.push((key.trim().replace('-', "_"), dir));
+        }
+    }
+    deps
+}
+
+/// `path` with each `..` component taken against the one before it.
+fn normalize(path: &str) -> String
+{
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/')
+    {
+        match part
+        {
+            ".." =>
+            {
+                parts.pop();
+            }
+            "" | "." =>
+            {}
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// The directories of the crates the target of `source` fuzzes: the package
+/// its checked-in inputs (`inputs: Some("<dir>")`) lie in, and each of
+/// `deps` (the manifest's, [`manifest_deps`]) whose name the source calls
+/// a path through (`<name>::`), in that order, each once.
+fn target_crates(source: &str, deps: &[(String, String)], workspace: &Workspace) -> Vec<String>
+{
+    let mut crates: Vec<String> = Vec::new();
+    let inputs = source
+        .split_once("inputs: Some(\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(dir, _)| dir);
+    if let Some(package) = inputs.and_then(|dir| workspace.package_of(dir))
+    {
+        crates.push(package.dir.clone());
+    }
+    for (name, dir) in deps
+    {
+        let called = source.match_indices(&format!("{name}::")).any(|(at, _)| {
+            source
+                .get(..at)
+                .and_then(|before| before.chars().next_back())
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        });
+        if called && !crates.contains(dir)
+        {
+            crates.push(dir.clone());
+        }
+    }
+    crates
+}
+
+/// The fuzz targets of `targets` the change `changed` owes in `scope`.
+/// Every target, when the change is an input of every build, of
+/// [`FUZZ_EVERY`], of the targets' package (Markdown aside), or of the
+/// engine's or the wrapper shim's build. Otherwise each target the change
+/// reaches through an input of the build of a crate it fuzzes, and each
+/// target with no crate known, so a selection that cannot read a target runs
+/// it. In [`FuzzScope::Every`], every target when any is owed, or when the
+/// change reaches xtask's build or a workflow.
+fn fuzz_owed(
+    workspace: &Workspace,
+    targets: &[FuzzTarget],
+    changed: &[String],
+    scope: FuzzScope,
+) -> Result<FuzzOwed>
 {
     let wide = affected::first_under(changed, affected::WORKSPACE_WIDE)
-        .or_else(|| affected::first_under(changed, FUZZ_WORKFLOWS));
+        .or_else(|| affected::first_under(changed, FUZZ_EVERY))
+        .or_else(|| {
+            changed
+                .iter()
+                .find(|f| affected::under(f, FUZZ_TARGETS) && !affected::is_markdown(f))
+        });
     if let Some(file) = wide
     {
-        return Ok(Some(file.clone()));
+        return Ok(FuzzOwed::every(file.clone()));
     }
-    let input = match workspace.first_input(FUZZ_TARGETS, changed)?
+    let named =
+        |input: affected::Input| format!("{}, an input of crate {}", input.file, input.package);
+    for dir in [FUZZ_ENGINE, FUZZ_SHIM]
     {
-        Some(input) => Some(input),
-        None => workspace.first_input(FUZZ_DRIVER, changed)?,
-    };
-    Ok(input.map(|input| format!("{}, an input of crate {}", input.file, input.package)))
+        if let Some(input) = workspace.first_input(dir, changed)?
+        {
+            return Ok(FuzzOwed::every(named(input)));
+        }
+    }
+    let mut owed = Vec::new();
+    for target in targets
+    {
+        if target.crates.is_empty()
+        {
+            owed.push((
+                target.name.clone(),
+                "no crate it fuzzes is known".to_owned(),
+            ));
+            continue;
+        }
+        for dir in &target.crates
+        {
+            if let Some(input) = workspace.first_input(dir, changed)?
+            {
+                owed.push((target.name.clone(), named(input)));
+                break;
+            }
+        }
+    }
+    if scope == FuzzScope::Every
+    {
+        let why = match owed.first()
+        {
+            Some((name, why)) => Some(format!("{why}, which target {name} fuzzes")),
+            None => match workspace.first_input(FUZZ_DRIVER, changed)?
+            {
+                Some(input) => Some(named(input)),
+                None => affected::first_under(changed, FUZZ_WORKFLOWS).cloned(),
+            },
+        };
+        return Ok(why.map_or_else(FuzzOwed::default, FuzzOwed::every));
+    }
+    Ok(FuzzOwed {
+        every: None,
+        targets: owed,
+    })
 }
 
 /// Entry point for `cargo xtask cells`.
@@ -210,7 +462,16 @@ pub fn run(ctx: &BuildContext, args: &CellsArgs) -> Result<()>
         (None, None, None) => (None, Some("no base".to_owned())),
         _ => bail!("give one of --since, --since-green and --since-covered"),
     };
-    let mut selection = select(&ctx.root, base)?;
+    // A push to master runs every fuzz target its change can reach any of.
+    let scope = if args.since_green.is_some()
+    {
+        FuzzScope::Every
+    }
+    else
+    {
+        FuzzScope::Owed
+    };
+    let mut selection = select(&ctx.root, base, scope)?;
     selection.kani = kani;
     print!("{}", report(&selection));
     if let Some(file) = &args.github_output
@@ -220,8 +481,9 @@ pub fn run(ctx: &BuildContext, args: &CellsArgs) -> Result<()>
     Ok(())
 }
 
-/// The selection from `base` to the working tree of the checkout at `root`.
-fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
+/// The selection from `base` to the working tree of the checkout at `root`,
+/// the fuzz targets in `scope`.
+fn select(root: &Path, base: Option<(String, String)>, scope: FuzzScope) -> Result<Selection>
 {
     let Some((commit, how)) = base
     else
@@ -230,13 +492,18 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
             base: None,
             placed: Vec::new(),
             owed: EVERY_CELL,
-            fuzz: Some("no base".to_owned()),
+            fuzz: FuzzOwed::every("no base"),
             kani: Some("no base".to_owned()),
         });
     };
     let changed = affected::changed_files(root, &commit)?;
     let workspace = Workspace::load(root)?;
-    let fuzz = fuzz_input(&workspace, &changed)?;
+    let fuzz = fuzz_owed(
+        &workspace,
+        &fuzz_targets(root, &workspace)?,
+        &changed,
+        scope,
+    )?;
     let (placed, owed) = place_change(&workspace, changed, |file| {
         if root.join(file).exists()
         {
@@ -573,14 +840,26 @@ fn report(selection: &Selection) -> String
             (true, true) => "the ktest and ubench boots",
         }
     );
-    let _ = writeln!(
-        out,
-        "==> fuzz job owed: {}",
-        selection
-            .fuzz
-            .as_ref()
-            .map_or_else(|| "no".to_owned(), |why| format!("yes ({why})"))
-    );
+    let fuzz = &selection.fuzz;
+    match &fuzz.every
+    {
+        Some(why) =>
+        {
+            let _ = writeln!(out, "==> fuzz targets owed: every target ({why})");
+        }
+        None if fuzz.targets.is_empty() =>
+        {
+            let _ = writeln!(out, "==> fuzz targets owed: none");
+        }
+        None =>
+        {
+            let _ = writeln!(out, "==> fuzz targets owed: {}", fuzz.targets.len());
+            for (name, why) in &fuzz.targets
+            {
+                let _ = writeln!(out, "  {name}: {why}");
+            }
+        }
+    }
     let _ = writeln!(
         out,
         "==> kani jobs owed: {}",
@@ -637,8 +916,9 @@ pub fn build_trees(owed: Owed) -> Vec<(&'static str, &'static str, bool)>
 /// The workflow's outputs (`key=value` lines for `$GITHUB_OUTPUT`): the
 /// validate matrix, the build matrix of the trees its cells and the bench
 /// cell boot, and the bench matrix, as `include` lists, whether each is owed,
-/// whether the bench cell's ktest boots are, whether the fuzz job is, whether
-/// the kani jobs are, and the base commit the selection measured from, empty
+/// whether the bench cell's ktest boots are, whether the fuzz job is and the
+/// arguments of `cargo xtask fuzz` that run its owed targets, whether the
+/// kani jobs are, and the base commit the selection measured from, empty
 /// when there is none.
 fn github_output(selection: &Selection) -> String
 {
@@ -669,7 +949,7 @@ fn github_output(selection: &Selection) -> String
     format!(
         "validate={{\"include\":[{}]}}\nvalidate-owed={}\nbuild={{\"include\":[{}]}}\n\
          build-owed={}\nbench={{\"include\":[{}]}}\nbench-owed={}\nktest-bench={}\n\
-         fuzz-owed={}\nkani-owed={}\nbase={}\n",
+         fuzz-owed={}\nfuzz-args={}\nkani-owed={}\nbase={}\n",
         validate.join(","),
         !validate.is_empty(),
         build.join(","),
@@ -677,7 +957,8 @@ fn github_output(selection: &Selection) -> String
         bench.join(","),
         owed.bench,
         owed.ktest_bench,
-        selection.fuzz.is_some(),
+        selection.fuzz.owed(),
+        selection.fuzz.args(),
         selection.kani.is_some(),
         selection
             .base
@@ -719,7 +1000,7 @@ mod tests
             base: None,
             placed: Vec::new(),
             owed,
-            fuzz: fuzz.map(str::to_owned),
+            fuzz: fuzz.map_or_else(FuzzOwed::default, FuzzOwed::every),
             kani: None,
         })
     }
@@ -924,7 +1205,7 @@ mod tests
             "{upper}"
         );
         assert!(
-            none.ends_with("fuzz-owed=false\nkani-owed=false\nbase=\n"),
+            none.ends_with("fuzz-owed=false\nfuzz-args=\nkani-owed=false\nbase=\n"),
             "{none}"
         );
         let every = output(EVERY_CELL, None);
@@ -1118,7 +1399,7 @@ mod tests
             base: Some(("c2".to_owned(), String::new())),
             placed: Vec::new(),
             owed: NO_CELL,
-            fuzz: None,
+            fuzz: FuzzOwed::default(),
             kani: Some(String::new()),
         });
         assert!(with.ends_with("\nkani-owed=true\nbase=c2\n"), "{with}");
@@ -1160,7 +1441,7 @@ mod tests
             base: Some(("c4".to_owned(), String::new())),
             placed: Vec::new(),
             owed: NO_CELL,
-            fuzz: None,
+            fuzz: FuzzOwed::default(),
             kani: kani_owed("HEAD^1", Some(("c4", true))),
         };
         assert!(github_output(&tip).contains("\nkani-owed=false\n"));
@@ -1267,12 +1548,10 @@ mod tests
         assert!(validate.contains("boot: ${{ matrix.tester == 'usertest' }}"));
     }
 
-    // Defect caught: the fuzz job skipped for a change to a crate it fuzzes,
-    // to one of that crate's dependencies, to the engine, or to its driver or
-    // a crate the driver links; or run for a change that reaches none of
-    // them.
-    #[test]
-    fn the_fuzz_job_is_owed_by_an_input_of_its_targets_or_its_driver()
+    /// A workspace of two fuzz targets, `gpt` over `services/vfsd/gpt`, which
+    /// reaches `shared/crc`, and `pstore` over `services/logd/codec`, with
+    /// the engine, the wrapper shim, xtask and an unrelated kernel.
+    fn fuzz_workspace() -> (Workspace, Vec<FuzzTarget>)
     {
         let package = |name: &str, dir: &str, deps: &[&str]| affected::Package {
             name: name.to_owned(),
@@ -1282,53 +1561,285 @@ mod tests
         let ws = Workspace::new(
             vec![
                 package(
-                    "targets",
-                    "xtask/fuzz/targets",
-                    &["xtask/fuzz/engine", "services/vfsd/gpt"],
+                    "fuzz-targets",
+                    FUZZ_TARGETS,
+                    &[FUZZ_ENGINE, "services/vfsd/gpt", "services/logd/codec"],
                 ),
-                package("fuzz-engine", "xtask/fuzz/engine", &[]),
+                package("fuzz-engine", FUZZ_ENGINE, &[]),
+                package("seraph-wrapper-shim", FUZZ_SHIM, &[]),
                 package("vfsd-gpt", "services/vfsd/gpt", &["shared/crc"]),
+                package("logd-codec", "services/logd/codec", &[]),
                 package("crc", "shared/crc", &[]),
                 package("kernel", "core/kernel", &[]),
-                package("shell", "apps/shell", &["shared/crc"]),
                 package("xtask", "xtask", &["shared/json"]),
                 package("json", "shared/json", &[]),
             ],
             &[],
         );
-        let owes = |file: &str| fuzz_input(&ws, &[file.to_owned()]).unwrap();
+        let target = |name: &str, dir: &str| FuzzTarget {
+            name: name.to_owned(),
+            crates: vec![dir.to_owned()],
+        };
+        let targets = vec![
+            target("gpt", "services/vfsd/gpt"),
+            target("pstore", "services/logd/codec"),
+        ];
+        (ws, targets)
+    }
+
+    // Defect caught: a pull request's fuzz job skipping a target whose crate,
+    // or a crate that crate depends on, the change reaches; running targets
+    // the change cannot affect, or any target for a change to an unrelated
+    // part of xtask; or running fewer than every target for a change to the
+    // engine, the fuzz driver, the targets' crate, the wrapper shim, the
+    // workflow or an input of every build.
+    #[test]
+    fn a_pull_request_owes_the_fuzz_targets_its_change_reaches()
+    {
+        let (ws, targets) = fuzz_workspace();
+        let select_for =
+            |file: &str| fuzz_owed(&ws, &targets, &[file.to_owned()], FuzzScope::Owed).unwrap();
+        let names = |owed: &FuzzOwed| -> Vec<String> {
+            assert_eq!(owed.every, None, "{owed:?}");
+            owed.targets.iter().map(|(name, _)| name.clone()).collect()
+        };
+        assert_eq!(names(&select_for("shared/crc/src/lib.rs")), ["gpt"]);
+        assert!(
+            select_for("shared/crc/src/lib.rs").targets[0]
+                .1
+                .contains("shared/crc/src/lib.rs")
+        );
+        assert_eq!(
+            names(&select_for("services/vfsd/gpt/fuzz/gpt/seeds/a")),
+            ["gpt"]
+        );
+        assert_eq!(
+            names(&select_for("services/logd/codec/src/lib.rs")),
+            ["pstore"]
+        );
+        let both = fuzz_owed(
+            &ws,
+            &targets,
+            &[
+                "services/logd/codec/src/lib.rs".to_owned(),
+                "services/vfsd/gpt/src/lib.rs".to_owned(),
+            ],
+            FuzzScope::Owed,
+        )
+        .unwrap();
+        assert_eq!(names(&both), ["gpt", "pstore"]);
+        assert_eq!(both.args(), "gpt pstore");
         for file in [
-            "shared/crc/src/lib.rs",
-            "services/vfsd/gpt/src/lib.rs",
-            "xtask/fuzz/engine/src/lib.rs",
-            "xtask/fuzz/targets/src/bin/gpt.rs",
-            "xtask/src/commands/fuzz.rs",
+            "xtask/src/commands/pr_check.rs",
             "xtask/Cargo.toml",
             "shared/json/src/lib.rs",
-            ".github/workflows/build-test.yml",
-            "Cargo.lock",
-        ]
-        {
-            assert!(owes(file).is_some_and(|why| why.contains(file)), "{file}");
-        }
-        for file in [
+            ".github/workflows/fuzz.yml",
+            "xtask/fuzz/targets/README.md",
+            "services/vfsd/gpt/README.md",
             "core/kernel/src/lib.rs",
             "docs/testing.md",
-            "services/vfsd/src/main.rs",
-            "apps/shell/src/main.rs",
         ]
         {
-            assert_eq!(owes(file), None, "{file}");
+            let owed = select_for(file);
+            assert_eq!(owed, FuzzOwed::default(), "{file}");
+            assert!(!owed.owed() && owed.args().is_empty(), "{file}");
         }
+        for file in [
+            "xtask/fuzz/engine/src/lib.rs",
+            "xtask/fuzz/targets/src/bin/gpt.rs",
+            "xtask/fuzz/targets/Cargo.toml",
+            "xtask/src/commands/fuzz.rs",
+            "xtask/src/fuzz_targets.rs",
+            "xtask/src/rust_src.rs",
+            "xtask/wrapper-shim/src/main.rs",
+            ".github/workflows/build-test.yml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+        ]
+        {
+            let owed = select_for(file);
+            assert!(
+                owed.every.as_deref().is_some_and(|why| why.contains(file)),
+                "{file}: {owed:?}"
+            );
+            assert_eq!(owed.args(), "--all", "{file}");
+        }
+    }
+
+    // Defect caught: a target the selection cannot place in a crate left
+    // unrun, so a target added without a crate it names escapes every pull
+    // request's run.
+    #[test]
+    fn a_target_with_no_crate_known_is_always_owed()
+    {
+        let (ws, mut targets) = fuzz_workspace();
+        targets.push(FuzzTarget {
+            name: "lost".to_owned(),
+            crates: Vec::new(),
+        });
+        let owed = fuzz_owed(&ws, &targets, &["docs/a.md".to_owned()], FuzzScope::Owed).unwrap();
+        assert_eq!(owed.args(), "lost");
+    }
+
+    // Defect caught: master's push run running fewer than every target for a
+    // change that reaches one, or for a change to xtask or a workflow, the
+    // run that catches what a pull request's narrower selection missed; or
+    // running the fuzz job for a change that reaches none of them.
+    #[test]
+    fn a_push_to_master_owes_every_target_for_a_change_that_reaches_any()
+    {
+        let (ws, targets) = fuzz_workspace();
+        let select_for =
+            |file: &str| fuzz_owed(&ws, &targets, &[file.to_owned()], FuzzScope::Every).unwrap();
+        for file in [
+            "shared/crc/src/lib.rs",
+            "services/logd/codec/src/lib.rs",
+            "xtask/src/commands/pr_check.rs",
+            "shared/json/src/lib.rs",
+            ".github/workflows/fuzz.yml",
+            "xtask/fuzz/engine/src/lib.rs",
+        ]
+        {
+            let owed = select_for(file);
+            assert!(
+                owed.every.as_deref().is_some_and(|why| why.contains(file)),
+                "{file}: {owed:?}"
+            );
+            assert!(owed.targets.is_empty() && owed.args() == "--all", "{file}");
+        }
+        for file in ["core/kernel/src/lib.rs", "docs/testing.md"]
+        {
+            assert_eq!(select_for(file), FuzzOwed::default(), "{file}");
+        }
+    }
+
+    // Defect caught: a target read as fuzzing a crate it does not, or as not
+    // fuzzing one it names by a path, or one named inside another name
+    // (`my_ipc::` for `ipc`); or a path dependency of the targets' manifest
+    // resolved to another directory.
+    #[test]
+    fn a_target_fuzzes_the_crates_of_its_inputs_and_its_paths()
+    {
+        let manifest = "bin = [\n    { name = \"fat\", path = \"src/bin/fat.rs\" },\n]\n\n\
+                        [package]\nname = \"fuzz-targets\"\n\n[dependencies]\n\
+                        fatfs-parse = { path = \"../../../services/fs/fat/fat-parse\" }\n\
+                        fuzz-engine = { path = \"../engine\" }\n\
+                        ipc = { path = \"../../../shared/ipc\" }\n\
+                        logd-codec = { path = \"../../../services/logd/codec\" }\n\n\
+                        [lints]\nworkspace = true\n";
+        let deps = manifest_deps(manifest);
+        assert_eq!(
+            deps,
+            [
+                (
+                    "fatfs_parse".to_owned(),
+                    "services/fs/fat/fat-parse".to_owned()
+                ),
+                ("ipc".to_owned(), "shared/ipc".to_owned()),
+                ("logd_codec".to_owned(), "services/logd/codec".to_owned()),
+            ]
+        );
+        let package = |name: &str, dir: &str| affected::Package {
+            name: name.to_owned(),
+            dir: dir.to_owned(),
+            deps: Vec::new(),
+        };
+        let ws = Workspace::new(
+            vec![
+                package("fatfs-parse", "services/fs/fat/fat-parse"),
+                package("ipc", "shared/ipc"),
+                package("logd-codec", "services/logd/codec"),
+            ],
+            &[],
+        );
+        let fat = "inputs: Some(\"services/fs/fat/fat-parse/fuzz/fat\"),\n\
+                   max_len: fatfs_parse::MAX_SECTOR_SIZE,\n\
+                   property: fatfs_parse::property::fat_holds,\n";
+        assert_eq!(
+            target_crates(fat, &deps, &ws),
+            ["services/fs/fat/fat-parse"]
+        );
+        let pstore = "inputs: Some(\"services/logd/codec/fuzz/pstore\"),\n\
+                      max_len: my_ipc::MAX + ipc::property::MAX_INPUT,\n";
+        assert_eq!(
+            target_crates(pstore, &deps, &ws),
+            ["services/logd/codec", "shared/ipc"]
+        );
+        let unnamed = "max_len: my_ipc::MAX,\n";
+        assert_eq!(target_crates(unnamed, &deps, &ws), Vec::<String>::new());
+    }
+
+    // Defect caught: a target of the tree that the selection places in no
+    // crate, or in a crate other than the one its checked-in inputs lie in,
+    // so a pull request's run omits it or runs it for the wrong change.
+    #[test]
+    fn every_target_of_the_tree_fuzzes_the_crate_of_its_inputs()
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let targets = fuzz_targets(root, &ws).unwrap();
+        assert!(targets.iter().any(|t| t.name == "gpt"), "{targets:?}");
+        for target in &targets
+        {
+            assert!(!fuzz_targets::is_planted(&target.name));
+            let source = std::fs::read_to_string(
+                root.join(fuzz_targets::TARGETS_DIR)
+                    .join(format!("{}.rs", target.name)),
+            )
+            .unwrap();
+            let first = target
+                .crates
+                .first()
+                .unwrap_or_else(|| panic!("{target:?}"));
+            assert!(
+                source.contains(&format!("inputs: Some(\"{first}/fuzz/")),
+                "{target:?}"
+            );
+        }
+    }
+
+    // Defect caught: the fuzz job given no targets to run while owed, or
+    // targets while not owed.
+    #[test]
+    fn the_workflow_outputs_name_the_owed_fuzz_targets()
+    {
+        let some = Selection {
+            base: None,
+            placed: Vec::new(),
+            owed: NO_CELL,
+            fuzz: FuzzOwed {
+                every: None,
+                targets: vec![("elf".to_owned(), String::new())],
+            },
+            kani: None,
+        };
+        assert!(github_output(&some).contains("\nfuzz-owed=true\nfuzz-args=elf\n"));
+        assert!(report(&some).contains("==> fuzz targets owed: 1\n  elf: \n"));
+        let every = output(NO_CELL, Some("Cargo.lock"));
+        assert!(
+            every.contains("\nfuzz-owed=true\nfuzz-args=--all\n"),
+            "{every}"
+        );
+        let workflow = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/build-test.yml"),
+        )
+        .unwrap();
+        assert!(workflow.contains("      fuzz-args: ${{ steps.cells.outputs.fuzz-args }}\n"));
+        let fuzz = workflow.split("\n  fuzz:\n").nth(1).unwrap();
+        assert!(
+            fuzz.contains("TARGETS: ${{ needs.select.outputs.fuzz-args }}\n"),
+            "{fuzz}"
+        );
+        assert!(fuzz.contains("run: cargo xtask fuzz $TARGETS\n"), "{fuzz}");
     }
 
     // Defect caught: a selection with no base owing less than every cell.
     #[test]
     fn no_base_owes_every_cell()
     {
-        let selection = select(Path::new("/nonexistent"), None).unwrap();
+        let selection = select(Path::new("/nonexistent"), None, FuzzScope::Owed).unwrap();
         assert_eq!(selection.owed, EVERY_CELL);
-        assert!(selection.fuzz.is_some());
+        assert_eq!(selection.fuzz.args(), "--all");
         assert!(selection.kani.is_some());
         assert!(report(&selection).contains("no base, so every cell is owed"));
     }

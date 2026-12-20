@@ -3295,6 +3295,9 @@ per edge and compare tracing) and, where the host target supports it, AddressSan
 - Its target: `xtask/fuzz/targets/src/bin/<target>.rs`, which names the property, the inputs'
   directory, and the longest input the engine makes, and one line for it in each of the two
   name-ordered lists of `xtask/fuzz/targets/Cargo.toml`, the binaries and the parser crates.
+  The target fuzzes the crate its inputs' directory lies in and each parser crate of that
+  manifest its source names by path (`<crate>::`), the crates whose change owes it in the gating
+  job.
 
 **The engine.** Each run is AFL-style: a queue of the inputs that reached a new edge or a new
 hit-count bucket of one; havoc mutations and splices of the queued inputs; a dictionary of the
@@ -3319,16 +3322,19 @@ fails as the search did, on any host. The run exits non-zero.
 
 | Tier | Where | When | Runs |
 |---|---|---|---|
-| Gating | CI, the `fuzz` job of `build-test.yml` | a change that can affect a crate it fuzzes, its engine, xtask or the workflows; skipped as not owed otherwise | `cargo xtask fuzz --self-test`, then every target for the default 200,000 executions from seed 0, from the checked-in inputs alone, each under a wall-clock cap of 20 minutes |
+| Gating | CI, the `fuzz` job of `build-test.yml` | a pull request whose change can affect a crate a target fuzzes, the engine, the targets' crate, the fuzz driver or `build-test.yml`; a push to `master` whose change can affect any of them, xtask or a workflow; skipped as not owed otherwise | `cargo xtask fuzz --self-test`, then the owed targets side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes: on a pull request each target whose crate, or a crate that crate depends on, the change can affect, and every target for a change to the engine, the targets' crate, the fuzz driver or the workflow; on a push to `master`, every target |
 | Campaign | CI, `fuzz.yml` | a manual dispatch, one of them in the release host runs before each tag (§ Coverage tiers) | every target for 30 minutes, one job per target side by side, from a seed that changes each run, over the checked-in inputs and the target's working corpus of an earlier run when the Actions cache still holds one; failing inputs upload as an artifact |
 | Local | developer host | at will | `cargo xtask fuzz <target>` with `--runs` or `--time` |
 
 **Time.** The gating run's time is a stated budget. Each target's run of the default count is
-capped at 20 minutes of wall-clock time (`DEFAULT_CAP_SECS`), about two and a half times the
-slowest target's run in the gating job (about 8 minutes, of a job of about 19); a target past the
-cap is stopped and fails the job, named as over the cap, and is a defect of the target or of its
-property, made faster before it merges: a property whose checks grow faster than the input,
-over inputs of up to the target's longest, is the usual cause. The job's `timeout-minutes` is the
+capped at 16 minutes of wall-clock time (`DEFAULT_CAP_SECS`), about two and a half times the
+slowest target's run in the gating job (about 6 minutes, beside the targets that share the
+runner's CPUs, of a job of about 11 that runs every target); a target past the cap is stopped and
+fails the job, named as over the cap, and is a defect of the target or of its property, made
+faster before it merges. The usual causes are a property whose checks grow faster than the
+input, over inputs of up to the target's longest, and one whose checks cost the same large work
+on every input: a whole structure hashed, copied or compared at each step where the part the
+step can change would do. The job's `timeout-minutes` is the
 backstop for the rest, and every fuzz job sets one. A campaign job's, 60 minutes, holds a
 dispatch's time of up to 2700 seconds per target with the build and the minimization, and
 `fuzz.yml` fails a dispatch of a longer time before any target runs.

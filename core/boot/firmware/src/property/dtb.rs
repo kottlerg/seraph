@@ -267,7 +267,11 @@ fn node_reading<'a>(
 /// `depth` and states `before`, to `walk_depth` and `after` with result
 /// `step`, where `empty` is an opened node's state, `yields` whether a
 /// closing node's state is reported, and `recorded` the state a property
-/// makes of the open node's.
+/// makes of the open node's. The states compared are those of the open nodes
+/// and of the level a node opens at, `depth` and below: a walk reads a level
+/// past them only after an opening resets it, which the check asserts, so a
+/// step's write there changes no answer, and comparing all `D` levels at each
+/// step would make the check's cost grow with `D` rather than with the tree.
 #[expect(
     clippy::too_many_arguments,
     reason = "the check judges one step of any of three walks, each argument a part of the step               it judges"
@@ -288,7 +292,8 @@ fn nesting_holds<
     recorded: impl Fn(&S) -> S,
 )
 {
-    for (i, (b, a)) in before.iter().zip(after.iter()).enumerate()
+    let live = depth.saturating_add(1);
+    for (i, (b, a)) in before.iter().zip(after.iter()).take(live).enumerate()
     {
         let expected = match event
         {

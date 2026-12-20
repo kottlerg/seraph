@@ -42,6 +42,7 @@ xtask/
 │   ├── fat_read.rs             # FAT volume reader on fatfs-parse (the image check, the disk tests)
 │   ├── firmware.rs             # Host-side discovery of QEMU pflash firmware
 │   ├── fs_compat.rs            # Portable file-materialisation helpers
+│   ├── fuzz_targets.rs         # The fuzz targets' names: what `fuzz` runs, `cells` selects
 │   ├── gh.rs                   # GitHub CLI wrappers for the pull-request and Issue commands
 │   ├── gpt.rs                  # GPT writer: protective MBR, both headers, entry arrays
 │   ├── guest.rs                # A QEMU process a host-driven harness drives, its serial reader,
@@ -2194,7 +2195,7 @@ Build the fuzz targets with coverage instrumentation and run them under the in-t
 ([docs/testing.md](../docs/testing.md#fuzzing) § Fuzzing gives the tier, its layout and its rules).
 
 ```
-cargo xtask fuzz <TARGET>|--all [--runs N [--cap SECS] | --time SECS] [--seed S]
+cargo xtask fuzz <TARGET>...|--all [--runs N [--cap SECS] | --time SECS] [--seed S] [--jobs N]
 cargo xtask fuzz <TARGET> --replay FILE
 cargo xtask fuzz <TARGET>|--all --minimize
 cargo xtask fuzz --list
@@ -2203,11 +2204,12 @@ cargo xtask fuzz --self-test
 
 | Option | Effect |
 |---|---|
-| `<TARGET>` | The target to run: a binary of `fuzz/targets/src/bin/` |
-| `--all` | Every target in turn, each whatever another's outcome; fails naming those that found a failing input |
+| `<TARGET>...` | The targets to run, each a binary of `fuzz/targets/src/bin/`, each whatever another's outcome; fails naming those that did not pass |
+| `--all` | Every target, as `<TARGET>...` naming each |
+| `--jobs N` | Run up to N targets side by side (default: the host's CPUs) |
 | `--runs N` | Stop after N executions (default 200,000, the gating CI job's count) |
 | `--time SECS` | Stop after SECS seconds instead |
-| `--cap SECS` | Stop a target whose run of an execution count takes more than SECS seconds of wall-clock time and fail it as over the cap (default 1200, `DEFAULT_CAP_SECS`, for a run of the default count; none for a run of `--runs`) |
+| `--cap SECS` | Stop a target whose run of an execution count takes more than SECS seconds of wall-clock time and fail it as over the cap (default 960, `DEFAULT_CAP_SECS`, for a run of the default count; none for a run of `--runs`) |
 | `--seed S` | The seed of the engine's random choices (default 0) |
 | `--replay FILE` | Run the property once on FILE: 0 when it holds, non-zero when it fails |
 | `--minimize` | Reduce the target's working corpus to a subset of its inputs with the same coverage, the shorter inputs kept first |
@@ -2230,11 +2232,17 @@ of itself and catches the endings no panic catch can: a signal, an AddressSaniti
 73), the allocation cap of 2 GiB (exit 72), and an input that runs past 10 seconds (exit 71); it
 reports each, and minimizes all but a timeout by replaying candidates in fresh processes.
 
-A run of an execution count under a cap runs each target binary in a process group of its own.
-At the cap the command kills the group, the search the binary supervises with it, prints
-`fuzz: <target>: over the <SECS> s cap`, and goes on with the next target; it then fails naming
-every target over the cap beside those that found a failing input. The default count's cap is the
-gating CI job's per-target budget ([docs/testing.md](../docs/testing.md#fuzzing) § Fuzzing, Time).
+Each target binary runs in a process group of its own. Several targets run side by side, up to
+`--jobs` at a time in the order given (name order for `--all`), each with its output in
+`target/xtask/fuzz/<target>/run.log`, which the command prints whole under the target's name when
+the run ends, so the outputs do not interleave; a single target, or `--jobs 1`, prints its output as
+it runs. A run's result does not depend on the runs beside it, apart from its time: each target's
+search is one process, seeded alone, over its own working directory. A target's cap is timed from
+its own start. At the cap the command kills the group, the search the binary supervises with it, and
+prints `fuzz: <target>: over the <SECS> s cap`; Ctrl+C kills every group under way. Once every
+target has ended, the command fails naming every target over the cap, every one that found a failing
+input and every one whose run failed otherwise. The default count's cap is the gating CI job's
+per-target budget ([docs/testing.md](../docs/testing.md#fuzzing) § Fuzzing, Time).
 
 `--self-test` runs the planted targets `planted-magic`, `planted-length` and `planted-nested`
 from clean working directories, each from seed 0 within its budget in `src/commands/fuzz.rs`
@@ -2455,7 +2463,7 @@ cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV
 | `--since <COMMIT>` | no base | The change from the merge base of this commit and `HEAD` to the working tree |
 | `--since-green <REV>` | no base | The change from the newest commit of `REV`'s first-parent history, 200 commits at most, whose `build-test` run on a push to `master` passed (`gh run list`, the 200 newest runs); every cell, after a `WARNING:` line, when there is none or the runs cannot be read. A push to `master` takes this base, so `master`'s own runs prove every commit, and a cell a red or cancelled run left unproven stays owed |
 | `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and a merge on a running tip joins its batch under the merge gate's rule (`gate-base-green`) |
-| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `fuzz-owed`, whether the `fuzz` job is; `kani-owed`, whether the `kani` jobs are; `base`, the base commit the selection measured from, empty when there is none |
+| `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `fuzz-owed`, whether the `fuzz` job is; `fuzz-args`, the targets it runs, `--all` or their names; `kani-owed`, whether the `kani` jobs are; `base`, the base commit the selection measured from, empty when there is none |
 
 Without a base, every cell is owed. With one, the command places each changed file (`git diff
 --name-only` from the merge base of the base and `HEAD` to the working tree, a rename as both its
@@ -2489,10 +2497,18 @@ tracked file is placed, that every row holds a tracked file, that no module of x
 uses one the record calls `host`, and that each layer owes exactly the cells whose images hold its
 files (`layers::Image`).
 
-The `fuzz` job is owed apart from the cells: by a change to an input of every build, to the
-workflows, to an input of the build of `xtask/fuzz/targets`, whose closure holds the engine and
-every crate a target fuzzes, or to an input of the build of xtask, which drives it, its own
-sources and manifest and every crate it links; and without a base.
+The `fuzz` job is owed apart from the cells, with the targets it runs. A target fuzzes the crate its
+checked-in inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the `xtask/fuzz/targets`
+manifest its source names by path (`<crate>::`); a target placed in no crate is owed by every
+change. Every target is owed by a change to an input of every build, to `build-test.yml`, to a file
+of `xtask/fuzz/targets` but its Markdown, to an input of the build of the engine or of the wrapper
+shim, or to `src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build
+and run them; and without a base. Otherwise a pull request's run (`--since-covered`) owes each
+target an input of whose crates' builds, theirs or a crate's they depend on, the change changes, and
+no target for any other change, one to the rest of xtask or another workflow among them. A push's
+run (`--since-green`) owes every target when its change owes any, or changes an input of the build
+of xtask or a workflow, so `master` runs every target for each change that can reach one. The
+command prints `==> fuzz targets owed:` with each target and the file that owes it.
 
 The `kani` jobs, which prove from the same base, are owed by every run but a pull request's whose
 `--since-covered` base is `REV` itself, `master`'s tip, whose run passed or is proving its change:

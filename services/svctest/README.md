@@ -921,13 +921,17 @@ in turn during the fill, and crashd logs the write memmgr declines held, then re
 starting stopsrc's job and before the fill, the phase sets stopsrc's gate, which oomd stops after
 every job and session and before every service and fails to stop while it is set, so oomd stops
 nothing past it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no
-candidate, the phase sends the child its `go`, then waits, allocating nothing, for crashd's `held`
-line for the child's badge, and withdraws the gate: oomd's next act stops memhog, and crashd resumes
-the write. The pages oomd's last stop freed lie above the reserve until memhog's next top-up takes
-them back, and the child's writes spend them, so one write is always declined, however late it
-comes. The phase first checks that crashd's stall outlasts what oomd takes from the gate's
-withdrawal to memhog's stop: a cooldown. With crashd staged but `stopsrc` not, the phase skips the
-held write and logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
+candidate and memmgr can promise a process outside the reserve nothing more, with the level
+`CRITICAL` (`mem_fill::available`), the phase sends the child its `go`, then waits, allocating
+nothing, for crashd's `held` line for the child's badge, failing at once if the child exits first,
+and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write. The pages a stop
+frees lie above the reserve until memhog's next top-up takes them back, and a session's stop frees
+more than the child writes, so the `go` waits for that top-up; the child's writes then spend only
+what another process frees before the next one, and one write is always declined. The phase first
+checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: the
+longer of its grace and its cooldown, the grace when the level fell below `CRITICAL` after the last
+stop. With crashd staged but `stopsrc` not, the phase skips the held write and logs
+`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
 it checks that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and
 2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
 one is open, and no stop, and then stops memhog itself through `caps[29]`, by the key svcmgr listed

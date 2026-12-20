@@ -925,9 +925,10 @@ and withdraws the gate: oomd's next act stops memhog, and crashd resumes the wri
 frees lie above the reserve until memhog's next top-up takes them back, and a session's stop frees
 more than the child writes, so the `go` waits for that top-up; the child's writes then spend only
 what another process frees before the next one, and one write is always declined. The phase first
-checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: a
-cooldown. With crashd staged but `stopsrc` not, the phase skips the
-held write and logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
+checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: the
+longer of its grace and its cooldown, the grace when the level fell below `CRITICAL` after the last
+stop. With crashd staged but `stopsrc` not, the phase skips the held write and logs
+`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
 it checks that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and
 2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
 one is open, and no stop, and then stops memhog itself through `caps[29]`, by the key svcmgr listed

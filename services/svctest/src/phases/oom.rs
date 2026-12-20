@@ -197,7 +197,7 @@ fn env_value<'a>(recipe: &'a str, key: &str) -> Option<&'a str>
 /// the gate, oomd's next act stops memhog, and crashd resumes the write, so
 /// crashd logs one more held and one more resumed fault and the child exits
 /// 0. crashd's stall must outlast the time from the gate's withdrawal to
-/// memhog's stop, one cooldown. Without `stopsrc` staged the phase logs its
+/// memhog's stop, at most the longer of oomd's grace and its cooldown. Without `stopsrc` staged the phase logs its
 /// skip of the held write.
 ///
 /// With `OOMD_STOP=no` (the no-stop case): the level stays `CRITICAL` past
@@ -257,9 +257,12 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
         fixtures::skip(phase, Fixture::Stopsrc);
     }
     let mut toucher = stall_ms.zip(job.as_ref()).map(|(stall_ms, job)| {
-        // The gate is withdrawn once the write is held, so oomd stops memhog
-        // at most one cooldown later.
-        let span_ms = config.cooldown_ms;
+        // The gate is withdrawn once the write is held, after the level last
+        // rose to `CRITICAL` and after oomd's last act, so oomd stops memhog
+        // at most the longer of its grace and its cooldown later
+        // (services/oomd/docs/operation.md § Ladder): the grace when the level
+        // fell below `CRITICAL` after the last stop, as `await_full` allows.
+        let span_ms = config.grace_ms.max(config.cooldown_ms);
         assert!(
             stall_ms > span_ms,
             "{phase}: crashd's {stall_ms} ms stall does not outlast the {span_ms} ms oomd takes \

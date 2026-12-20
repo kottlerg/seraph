@@ -291,7 +291,10 @@ rules in full.
 
 Each profile sessiond takes is given its owner, derived from the pin of the root that verified the
 profile's file and the profile's name
-([docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Owners), and sessiond logs it. At
+([docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Owners), and sessiond logs it, the
+owners of several profiles to a line (`image profile owners: <profile>=<owner>, ...`, each line
+within logd's 256-byte line), so a service of many profiles spends few of the entries logd keeps of
+one sender on them. At
 start it reads the owner registry, which the `owners/` crate decodes, and logs each damaged record;
 an absent registry is one with no owner. When it applies a provisioning statement it finds or makes
 the owner of each machine profile and each space in the registry (`src/machine.rs`,

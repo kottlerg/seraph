@@ -129,16 +129,22 @@ pub fn profile_phases() -> &'static [Phase]
 /// taken the profile's image grants.
 const REQUIRED_GRANTS_TAKEN: &str = "image grants /system/config/grants/required.grants taken";
 
-/// What sessiond logs once it has started its boot session of profile
-/// `dependent`.
-const DEPENDENT_STARTED: &str = "of profile dependent started at boot";
+/// What sessiond logs once it has started a boot session, after the
+/// session's number and `of profile <name>`.
+const STARTED_AT_BOOT: &str = " started at boot";
+
+/// The services layer's profiles whose sessions sessiond starts at boot, one
+/// line each ([`STARTED_AT_BOOT`]): the ones whose file says `start = boot`
+/// and which sessiond takes (`bound-boot` and `restart-unbounded` it
+/// refuses).
+const BOOT_PROFILES: [&str; 4] = ["echo-server", "required", "dependent", "server"];
 
 /// What sessiond logs once it has loaded its profiles and the owner registry
 /// and started its threads: the last line of its start. Its boot thread,
 /// started before it, may log a boot session's start ahead of it.
 const LOAD_DONE: &str = "serving sessions of ";
 
-/// The refusals sessiond logs at its load, which the profiles phase checks.
+/// The refusals sessiond logs at its start, which the profiles phase checks.
 const LOAD_REFUSALS: [&str; 5] = [
     "/system/config/profiles/bound-boot.profile refused against image policy",
     "/system/config/profiles/restart-unbounded.profile refused at line",
@@ -153,8 +159,7 @@ const LOAD_REFUSALS: [&str; 5] = [
 const BOOT_WAIT: Duration = Duration::from_secs(30);
 
 /// How often the profiles phase reads logd's history while it waits for
-/// sessiond's load, so that it reads the load before the lines of the boot
-/// sessions, one each, follow it.
+/// sessiond's start.
 const LOAD_POLL: Duration = Duration::from_millis(10);
 
 /// How often the profiles phase reads logd's history while it waits for the
@@ -178,7 +183,50 @@ struct Logged
     bytes: Vec<u8>,
 }
 
-/// Read logd's whole history, newest first, until `done` accepts it, every
+/// logd's whole history, oldest first, read across every `QUERY_HISTORY`
+/// page. logd drops only a slot's oldest entry, and only once the slot holds
+/// its per-slot bound, so a slot that drops an entry before or while this
+/// read walks it shows at least that many entries in the read: the entries
+/// it held when the walk reached it, and those it took after.
+fn history_up(query: u64) -> Vec<Logged>
+{
+    use ipc::log_query::{
+        HistoryEntries, HistoryRequest, QUERY_OK, Walk, reply_more, reply_status,
+    };
+    let mut history = Vec::new();
+    let mut req = HistoryRequest {
+        badge: None,
+        walk: Walk::Up { from: 0, epoch: 0 },
+        least: None,
+    };
+    loop
+    {
+        let reply = super::procmgr::logd_query_call(query, &req.message());
+        assert_eq!(
+            reply_status(reply.label),
+            QUERY_OK,
+            "sessiond_profiles: logd refused a history page"
+        );
+        for entry in HistoryEntries::new(&reply)
+        {
+            req.walk = Walk::Up {
+                from: entry.seq.saturating_add(1),
+                epoch: 0,
+            };
+            history.push(Logged {
+                seq: entry.seq,
+                serial: entry.serial,
+                bytes: entry.bytes.to_vec(),
+            });
+        }
+        if !reply_more(reply.label)
+        {
+            return history;
+        }
+    }
+}
+
+/// Read logd's history ([`history_up`]) until `done` accepts it, every
 /// `poll`; `phase` fails with `what` once the phase has run [`BOOT_WAIT`]
 /// since `started`.
 fn read_history_until(
@@ -192,11 +240,7 @@ fn read_history_until(
 {
     loop
     {
-        let history = super::procmgr::logd_history_with(query, None, |entry| Logged {
-            seq: entry.seq,
-            serial: entry.serial,
-            bytes: entry.bytes.to_vec(),
-        });
+        let history = history_up(query);
         if done(&history)
         {
             return history;
@@ -210,24 +254,13 @@ fn read_history_until(
 }
 
 /// Fail `phase` unless one of `entries`, sessiond's in logd's history,
-/// holds `text`. logd retains at least [`PER_SLOT_HISTORY_MIN`] of a sender's
-/// newest entries and drops the oldest past its per-slot bound, so a line
-/// missing from a slot that holds that many may be one the bound dropped,
-/// and the failure says so.
+/// holds `text`.
 fn assert_logged(entries: &[&Logged], text: &str, phase: &str)
 {
-    if entries.iter().any(|entry| holds(&entry.bytes, text))
-    {
-        return;
-    }
-    let held = entries.len();
     assert!(
-        held < PER_SLOT_HISTORY_MIN,
-        "{phase}: sessiond's log holds no {text:?}, and holds {held} entries, logd's per-slot \
-         bound of at least {PER_SLOT_HISTORY_MIN}: sessiond logged past the bound before the \
-         phase read its load, which may have dropped the line"
+        entries.iter().any(|entry| holds(&entry.bytes, text)),
+        "{phase}: sessiond's log holds no {text:?}"
     );
-    panic!("{phase}: sessiond's log holds no {text:?}");
 }
 
 /// The services layer's profiles as sessiond loaded and started them, from
@@ -249,14 +282,15 @@ fn assert_logged(entries: &[&Logged], text: &str, phase: &str)
 ///   though its name sorts after and so its file is read after.
 ///
 /// logd retains a sender's newest entries only, at least
-/// [`PER_SLOT_HISTORY_MIN`] of them, so the phase reads sessiond's load (the
-/// first four items) as soon as sessiond has logged the last line of its
-/// start ([`LOAD_DONE`]), before the lines of its boot sessions, one each,
-/// pile up behind it, and the boot sessions from a later read. A start of
-/// that many lines or more fails the phase with its count and the bound, on
-/// every boot, since its oldest lines are not retained whenever the phase
-/// reads them; a line missing from a slot the bound has reached fails with
-/// the count and the bound too ([`assert_logged`]).
+/// [`PER_SLOT_HISTORY_MIN`] of them. The phase reads sessiond's start (the
+/// first four items) once sessiond has logged its last line ([`LOAD_DONE`]),
+/// and nothing orders that read before the lines of the boot sessions, one
+/// each ([`BOOT_PROFILES`]), so sessiond's start and those lines must fit in
+/// the bound together. The phase fails on every boot, with the count and the
+/// bound, when they do not, and when the read shows sessiond's slot at the
+/// bound, where logd may have dropped its oldest line; a line missing from a
+/// slot below the bound was never logged. The boot sessions it reads from a
+/// later read.
 fn profiles_phase(caps: &Caps)
 {
     let phase = "sessiond_profiles";
@@ -267,11 +301,14 @@ fn profiles_phase(caps: &Caps)
         started,
         LOAD_POLL,
         phase,
-        "sessiond did not finish loading its profiles",
+        "sessiond did not finish its start",
         |history| history.iter().any(|entry| holds(&entry.bytes, LOAD_DONE)),
     );
-    // Newest first: the first match is the line of sessiond's last load.
-    let Some(done) = load.iter().find(|entry| holds(&entry.bytes, LOAD_DONE))
+    // Oldest first: the last match is the line of sessiond's last start.
+    let Some(done) = load
+        .iter()
+        .rev()
+        .find(|entry| holds(&entry.bytes, LOAD_DONE))
     else
     {
         panic!("{phase}: the read taken once it held {LOAD_DONE:?} holds none");
@@ -280,15 +317,24 @@ fn profiles_phase(caps: &Caps)
         .iter()
         .filter(|entry| entry.serial == done.serial)
         .collect();
-    let loaded = sessiond
-        .iter()
-        .filter(|entry| entry.seq <= done.seq)
-        .count();
+    let held = sessiond.len();
     assert!(
-        loaded < PER_SLOT_HISTORY_MIN,
-        "{phase}: sessiond's start holds {loaded} lines, and logd retains a sender's newest \
-         {PER_SLOT_HISTORY_MIN} at its per-slot bound's floor (512 MiB of RAM or less): the \
-         oldest lines of a start that long are not retained to be read there"
+        held < PER_SLOT_HISTORY_MIN,
+        "{phase}: logd's history holds {held} of sessiond's entries, and logd retains a \
+         sender's newest {PER_SLOT_HISTORY_MIN} at its per-slot bound's floor (512 MiB of RAM \
+         or less), so it may have dropped the oldest lines of sessiond's start"
+    );
+    let start = sessiond
+        .iter()
+        .filter(|entry| entry.seq <= done.seq && !holds(&entry.bytes, STARTED_AT_BOOT))
+        .count();
+    let boot = BOOT_PROFILES.len();
+    assert!(
+        start.saturating_add(boot) <= PER_SLOT_HISTORY_MIN,
+        "{phase}: sessiond's start holds {start} lines and its {boot} boot sessions log one \
+         each, past the {PER_SLOT_HISTORY_MIN} entries logd retains of a sender at its per-slot \
+         bound's floor (512 MiB of RAM or less): a read after the boot sessions' lines finds the \
+         oldest lines of the start dropped"
     );
     for refusal in LOAD_REFUSALS
     {
@@ -300,20 +346,24 @@ fn profiles_phase(caps: &Caps)
         started,
         BOOT_POLL,
         phase,
-        "sessiond started no session of profile dependent, or required's view service took no \
-         image grants,",
+        "sessiond did not start every boot session, or required's view service took no image \
+         grants,",
         |history| {
             let seen = |text: &str| history.iter().any(|entry| holds(&entry.bytes, text));
-            seen(DEPENDENT_STARTED) && seen(REQUIRED_GRANTS_TAKEN)
+            BOOT_PROFILES
+                .iter()
+                .all(|name| seen(&format!("of profile {name}{STARTED_AT_BOOT}")))
+                && seen(REQUIRED_GRANTS_TAKEN)
         },
     );
-    // Newest first, so the oldest entry of a text is its last.
-    let oldest = |text: &str| boot.iter().rposition(|entry| holds(&entry.bytes, text));
-    let required = oldest("of profile required started at boot")
-        .unwrap_or_else(|| panic!("{phase}: sessiond started no session of profile required"));
-    let dependent = oldest(DEPENDENT_STARTED);
+    let first = |name: &str| {
+        let text = format!("of profile {name}{STARTED_AT_BOOT}");
+        boot.iter().position(|entry| holds(&entry.bytes, &text))
+    };
+    let required = first("required");
+    let dependent = first("dependent");
     assert!(
-        dependent.is_some_and(|dependent| dependent < required),
+        dependent > required,
         "{phase}: profile dependent started before the profile it requires"
     );
 }
@@ -357,10 +407,9 @@ fn image_owner_derived(entries: &[&Logged], phase: &str)
         .unwrap_or_else(|e| panic!("{phase}: verified read of {path}: {e:?}"));
     let label = Label::new(OPERATOR_PROFILE).unwrap();
     let hex = OwnerId::of_image_profile(verified.root_pin(), &label).hex();
-    let line = format!(
-        "profile operator owned by {}",
-        std::str::from_utf8(&hex).unwrap()
-    );
+    // sessiond reports each owner as `<profile>=<owner>` among several on a
+    // line (`sessiond_owners::owner_lines`).
+    let line = format!("operator={}", std::str::from_utf8(&hex).unwrap());
     assert_logged(entries, &line, phase);
 }
 

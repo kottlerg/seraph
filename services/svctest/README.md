@@ -907,15 +907,16 @@ registry (`svctest_fixtures::statements::REGISTRY_RECORDS`, two records and one 
 logged `owner registry read, records=2 damaged=1`; in any other, none, logged absent. In both,
 sessiond must have logged the owner of `operator` that svctest derives from the pin of the root that
 verified `operator`'s profile and the profile's name ([sessiond](../sessiond/README.md)). It then
-reads the log again, waiting up to 30 s from its start for the boot session of the services layer's
-`dependent` profile and `required`'s image grants taken, and fails unless sessiond started the boot
-session of `required` before that of `dependent`, which requires it though its file is read after.
-logd retains a sender's newest entries only, `logd_slot_table::PER_SLOT_HISTORY_MIN` (32) at the
-floor of its per-slot bound, the bound of the 512 MiB CI cells
-([logd](../logd/README.md)), so the first read comes before the boot sessions' lines, one each,
-follow sessiond's start. A start of that many lines or more fails the phase with its count and the
-bound, on every boot, and so does a line missing from sessiond's entries once they reach that count:
-neither fails as a missing line.
+reads the log again, waiting up to 30 s from its start for the boot sessions of the services
+layer's `echo-server`, `required`, `dependent` and `server` profiles and `required`'s image grants
+taken, and fails unless sessiond started the boot session of `required` before that of `dependent`,
+which requires it though its file is read after. logd retains a sender's newest entries only,
+`logd_slot_table::PER_SLOT_HISTORY_MIN` (32) at the floor of its per-slot bound, the bound of the
+512 MiB CI cells ([logd](../logd/README.md)), and nothing orders the first read before the boot
+sessions' lines, one each. The phase therefore reads the history oldest first, and fails on every
+boot, with the count and the bound, when sessiond's start and its boot sessions' lines together
+exceed that count, and when the read holds that many of sessiond's entries, where logd may have
+dropped the oldest of its start. A line missing from fewer entries was never logged.
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and no

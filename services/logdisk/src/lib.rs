@@ -18,6 +18,7 @@ use ipc::log_record::Record;
 use ipc::stream_labels::LEVEL_NOTICE;
 use log_follow::{Page, Slot};
 use logd_codec::console::{self, Entry};
+use logd_codec::origin::OwnerKey;
 use logd_codec::settings::{Format, HostName, Origin, SettingsError, SinkKind, SinkSettings};
 
 /// The sink's name, which its settings entry and its drop lines carry
@@ -59,7 +60,7 @@ const OWN_NAME: &[u8] = b"logdisk";
 /// and `previous` ones included, in the console format with every field and the wall
 /// time; `skip`, with no backlog and no colour, which the sink does not
 /// take from its recipe.
-const DEFAULTS: &str = "level=debug,format=console,fields=time:host:level:name:procid:msg,\
+const DEFAULTS: &str = "level=debug,format=console,fields=time:host:level:name:procid:origin:msg,\
                         time=wall,relayed=yes,previous=yes,facility=3,pace=skip,\
                         backlog=0,colour=no";
 
@@ -183,6 +184,25 @@ pub fn file_number(name: &str) -> Option<u64>
 /// The suffix of the sink's file names.
 const SUFFIX: &str = ".log";
 
+/// The line each file of the console format starts with: the layout of the
+/// lines after it, 2 for the lines of the console format that can carry the
+/// `origin` field. A file that starts with no such line holds the lines of
+/// layout 1, which carried no origin (services/logdisk/README.md § Files).
+pub const LAYOUT_LINE: &[u8] = b"# logdisk layout 2\n";
+
+/// The line each new file starts with in `settings`' format: [`LAYOUT_LINE`]
+/// for the console format; none for rfc5424, each of whose lines is a
+/// syslog message a collector reads alone.
+#[must_use]
+pub fn layout_line(settings: &SinkSettings) -> &'static [u8]
+{
+    match settings.format
+    {
+        Format::Console => LAYOUT_LINE,
+        Format::Rfc5424 => &[],
+    }
+}
+
 /// What the sink writes its lines to.
 pub trait Output
 {
@@ -193,7 +213,8 @@ pub trait Output
     fn append(&mut self, lines: &[u8]) -> io::Result<()>;
 }
 
-/// The sink's files in one directory, `1.log`, `2.log` and on. Each start
+/// The sink's files in one directory, `1.log`, `2.log` and on, each new
+/// one starting with the journal's first line ([`layout_line`]). Each start
 /// writes a new file after the highest-numbered one ([`Journal::open`]);
 /// lines are appended to it until the next would take it past
 /// [`Rotation::file_bytes`], or until a write to it fails, and then to a
@@ -206,6 +227,8 @@ pub struct Journal
 {
     dir: PathBuf,
     rotation: Rotation,
+    /// The line each new file starts with; empty for none.
+    first: &'static [u8],
     /// The number of the file written.
     number: u64,
     /// Its size as last written.
@@ -221,29 +244,42 @@ pub struct Journal
 impl Journal
 {
     /// Start a new file in `dir`, numbered one more than the highest the
-    /// directory holds (`1.log` in an empty one), and delete the files past
-    /// the count kept once it exists. A start never appends to a file an
-    /// earlier start wrote: the sink's namespace grants no `READ`, so it
-    /// cannot tell whether that file ends in a whole line, and a writer
-    /// killed within a write may have left it torn.
+    /// directory holds (`1.log` in an empty one), each new file starting with
+    /// `first`, and delete the files past the count kept once it exists. A
+    /// start never appends to a file an earlier start wrote: the sink's
+    /// namespace grants no `READ`, so it cannot tell whether that file ends
+    /// in a whole line, and a writer killed within a write may have left it
+    /// torn.
     ///
     /// # Errors
     /// The error of the directory's listing, of the file's creation, or of a
     /// deletion.
-    pub fn open(dir: &Path, rotation: Rotation) -> io::Result<Self>
+    pub fn open(dir: &Path, rotation: Rotation, first: &'static [u8]) -> io::Result<Self>
     {
         let newest = numbers(dir)?.into_iter().max().unwrap_or(0);
         let mut journal = Self {
             dir: dir.to_path_buf(),
             rotation,
+            first,
             number: newest.saturating_add(1),
             size: 0,
             file: None,
             cut: false,
         };
         journal.file()?;
+        journal.begin()?;
         journal.prune()?;
         Ok(journal)
+    }
+
+    /// Write the first line to the file written while it is empty.
+    fn begin(&mut self) -> io::Result<()>
+    {
+        if self.size == 0
+        {
+            self.write(self.first)?;
+        }
+        Ok(())
     }
 
     /// The number of the file written.
@@ -315,6 +351,7 @@ impl Journal
         self.size = file.metadata()?.len();
         self.file = Some(file);
         self.cut = false;
+        self.begin()?;
         self.prune()
     }
 
@@ -339,9 +376,9 @@ impl Journal
 impl Output for Journal
 {
     /// Each line goes to the file written while it fits the rotation size,
-    /// or while the file is empty, else to a new file: a file holds whole
-    /// lines, and a line longer than the rotation size has a file to
-    /// itself.
+    /// or while the file holds no line but its first, else to a new file: a
+    /// file holds whole lines, and a line longer than the rotation size has a
+    /// file to itself.
     fn append(&mut self, lines: &[u8]) -> io::Result<()>
     {
         // After a failed write the page starts a new file, and its sizes count
@@ -353,15 +390,16 @@ impl Output for Journal
         let mut start = 0;
         let mut size = self.size;
         let mut at = 0;
+        let first = len_u64(self.first);
         for line in lines.split_inclusive(|&b| b == b'\n')
         {
             let len = len_u64(line);
-            if size > 0 && size.saturating_add(len) > self.rotation.file_bytes
+            if size > first && size.saturating_add(len) > self.rotation.file_bytes
             {
                 self.write(lines.get(start..at).unwrap_or_default())?;
                 self.rotate()?;
                 start = at;
-                size = 0;
+                size = self.size;
             }
             size = size.saturating_add(len);
             at = at.saturating_add(line.len());
@@ -428,6 +466,7 @@ impl Render
             instance: slot.map_or(0, |s| s.instance),
             host: self.host.as_ref().map(HostName::as_bytes),
             profile: slot.and_then(|s| s.profile.as_deref()),
+            origin: slot.and_then(|s| s.owner),
         };
         let record = entry.kind == ENTRY_RECORD;
         self.line(&line, out, |w| {
@@ -456,6 +495,7 @@ impl Render
             instance: 1,
             host: self.host.as_ref().map(HostName::as_bytes),
             profile: None,
+            origin: Some(OwnerKey::SYSTEM),
         };
         self.line(&line, out, |w| text.iter().for_each(|&b| w(b)));
     }
@@ -679,7 +719,7 @@ mod tests
         assert_eq!(defaults.relayed, Relayed::Show);
         assert_eq!(defaults.previous, Previous::Show);
         assert_eq!(defaults.facility, 3);
-        let all = settings(Some("fields=time:host:level:name:procid:msg"))
+        let all = settings(Some("fields=time:host:level:name:procid:origin:msg"))
             .unwrap()
             .fields;
         assert_eq!(defaults.fields, all);
@@ -787,7 +827,7 @@ mod tests
             files: 3,
             file_bytes: 4096,
         };
-        let mut journal = Journal::open(&dir, rotation).unwrap();
+        let mut journal = Journal::open(&dir, rotation, &[]).unwrap();
         // 40 lines of 400 bytes: ten to a file, four files, of which three
         // are kept.
         journal.append(&lines(0, 25, 400)).unwrap();
@@ -811,6 +851,46 @@ mod tests
         assert_eq!(held[2].1.as_bytes(), &lines(41, 1, 10)[..]);
     }
 
+    // Defect caught: a file of the console format that does not start with
+    // its layout, one that names it twice, or an rfc5424 file given a line
+    // that is no syslog message; or the layout line taken for a line when
+    // the file is sized, so a long line after it is not alone in a new file.
+    #[test]
+    fn each_new_file_starts_with_its_layout_line()
+    {
+        let dir = dir("layout");
+        let rotation = Rotation {
+            files: 4,
+            file_bytes: 4096,
+        };
+        let console = layout_line(&settings(None).unwrap());
+        assert_eq!(console, LAYOUT_LINE);
+        assert_eq!(layout_line(&settings(Some("format=rfc5424")).unwrap()), b"");
+        let mut journal = Journal::open(&dir, rotation, console).unwrap();
+        assert_eq!(files(&dir), vec![(1, "# logdisk layout 2\n".to_owned())]);
+        // Ten lines of 400 bytes after the layout line fill the first file.
+        journal.append(&lines(0, 12, 400)).unwrap();
+        journal.append(&lines(20, 1, 5000)).unwrap();
+        let held = files(&dir);
+        assert_eq!(held.len(), 3);
+        for (_, text) in &held
+        {
+            assert!(text.starts_with("# logdisk layout 2\n"));
+            assert_eq!(text.matches("# logdisk").count(), 1);
+        }
+        assert_eq!(held[2].1.len(), LAYOUT_LINE.len() + 5000);
+        // A failed write's file is left, and the next one starts again.
+        journal.append(&lines(21, 1, 100)).unwrap();
+        journal.file = Some(File::open(dir.join("4.log")).unwrap());
+        assert!(journal.append(&lines(22, 1, 100)).is_err());
+        journal.append(&lines(23, 1, 100)).unwrap();
+        let text = fs::read_to_string(dir.join("5.log")).unwrap();
+        assert_eq!(
+            text.as_bytes(),
+            [LAYOUT_LINE, &lines(23, 1, 100)[..]].concat()
+        );
+    }
+
     // Defect caught: a restart, or a boot, that writes over the last one's
     // lines, appends to a file an earlier start wrote (whose last line may be
     // torn), deletes a file before the new one exists, or leaves more files
@@ -823,11 +903,11 @@ mod tests
             files: 2,
             file_bytes: 4096,
         };
-        let mut journal = Journal::open(&dir, rotation).unwrap();
+        let mut journal = Journal::open(&dir, rotation, &[]).unwrap();
         assert_eq!(journal.number(), 1);
         journal.append(&lines(0, 3, 100)).unwrap();
         drop(journal);
-        let mut journal = Journal::open(&dir, rotation).unwrap();
+        let mut journal = Journal::open(&dir, rotation, &[]).unwrap();
         assert_eq!(journal.number(), 2);
         journal.append(&lines(3, 2, 100)).unwrap();
         assert_eq!(
@@ -840,7 +920,7 @@ mod tests
         // A torn last line stays as it is; the new start's file exists, empty,
         // before the oldest past the count is deleted.
         fs::write(dir.join("7.log"), "torn").unwrap();
-        let journal = Journal::open(&dir, rotation).unwrap();
+        let journal = Journal::open(&dir, rotation, &[]).unwrap();
         assert_eq!(journal.number(), 8);
         assert_eq!(
             files(&dir),
@@ -861,7 +941,7 @@ mod tests
             files: 4,
             file_bytes: 4096,
         };
-        let mut journal = Journal::open(&dir, rotation).unwrap();
+        let mut journal = Journal::open(&dir, rotation, &[]).unwrap();
         journal.append(&lines(0, 2, 100)).unwrap();
         // A handle that cannot write stands for a write the device failed.
         journal.file = Some(File::open(dir.join("1.log")).unwrap());
@@ -995,7 +1075,7 @@ mod tests
         want.extend((30..=60).map(|s| s.to_string()));
         want.extend(["-3", "64"].map(String::from));
         assert_eq!(shape(&text_of(&sink)), want);
-        assert!(text_of(&sink).contains("NOTICE [logdisk] ? disk: 4 lines dropped\n"));
+        assert!(text_of(&sink).contains("NOTICE [logdisk] ? sys disk: 4 lines dropped\n"));
         // At warn, the gap before an entry the sink does not show is
         // reported before the next one it does.
         logd.entries = kept_at([67, 68, 69]);
@@ -1191,6 +1271,7 @@ mod tests
             generation: 1,
             state: ipc::log_query::SLOT_LIVE,
             profile: None,
+            owner: Some(OwnerKey::SYSTEM),
         };
         let line = |r: &Render, slot| {
             let mut out = Vec::new();
@@ -1200,14 +1281,14 @@ mod tests
         let mut r = render("level=debug");
         assert_eq!(
             line(&r, Some(&vfsd)),
-            "[    6.308457] - WARN   [vfsd#2] 2a mount failed\n"
+            "[    6.308457] - WARN   [vfsd#2] 2a sys mount failed\n"
         );
         // 2025-11-25T09:01:11.000042Z less the entry's uptime.
         r.wall_offset = Some(1_764_061_271_000_042 - 6_308_457);
         r.host = HostName::parse("node-1");
         assert_eq!(
             line(&r, None),
-            "[2025-11-25T09:01:11.000042Z] node-1 WARN   [?] ? mount failed\n"
+            "[2025-11-25T09:01:11.000042Z] node-1 WARN   [?] ? ? mount failed\n"
         );
         let rfc = render("format=rfc5424");
         let text = line(&rfc, None);
@@ -1219,13 +1300,33 @@ mod tests
             name: b"shell".to_vec(),
             instance: 1,
             profile: Some(b"svc-test.1".to_vec()),
+            owner: Some(OwnerKey::of_session(
+                ipc::log_labels::Class::Interactive,
+                ipc::log_labels::OwnerId([0xAB; 16]),
+            )),
             ..vfsd.clone()
         };
         let r = render("level=debug");
         assert_eq!(
             line(&r, Some(&shell)),
-            "[    6.308457] - WARN   [svc-test.1:shell] 2a mount failed\n"
+            format!(
+                "[    6.308457] - WARN   [svc-test.1:shell] 2a int:{} mount failed\n",
+                "ab".repeat(16)
+            )
         );
+        // A previous boot's entry of no origin shows none, an origin logd no
+        // longer kept is unresolved, and the rfc5424 format shows no owner.
+        let unowned = Slot {
+            owner: Some(OwnerKey::NONE),
+            ..vfsd.clone()
+        };
+        assert!(line(&r, Some(&unowned)).contains(" 2a - mount failed"));
+        let stale = Slot {
+            owner: None,
+            ..shell.clone()
+        };
+        assert!(line(&r, Some(&stale)).contains(" 2a ? mount failed"));
+        assert!(!line(&rfc, Some(&shell)).contains("abab"));
         let nameless = Slot {
             name: Vec::new(),
             ..shell.clone()

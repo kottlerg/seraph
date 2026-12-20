@@ -31,6 +31,7 @@ use ipc::stream_labels::LEVEL_DEBUG;
 
 use crate::MAX_NAME_LEN;
 use crate::history::ENTRY_MAX_BYTES;
+use crate::origin::{OriginClass, OwnerKey};
 use crate::settings::Origin;
 
 /// Where the ring starts in the region: past the kernel's header page,
@@ -42,9 +43,16 @@ const _: () = assert!(RING_OFFSET as u64 == syscall_abi::PSTORE_HEADER_BYTES);
 /// The ring header's magic: `SRPSRING` in little-endian byte order.
 pub const RING_MAGIC: u64 = u64::from_le_bytes(*b"SRPSRING");
 
-/// The ring layout this module reads and writes. A ring of another version
-/// is reported invalid and opened afresh.
-pub const RING_VERSION: u32 = 1;
+/// The ring layout this module writes, whose records carry their entry's
+/// owner key ([`RECORD_HEADER_BYTES`]). It also reads a ring of
+/// [`RING_VERSION_NO_ORIGIN`]; a ring of any other version is reported
+/// invalid and opened afresh.
+pub const RING_VERSION: u32 = 2;
+
+/// The ring layout before records carried their owner key, whose records
+/// have a header of [`RECORD_HEADER_BYTES_NO_ORIGIN`] bytes: read, each
+/// entry of no origin ([`OwnerKey::NONE`]), and never written.
+pub const RING_VERSION_NO_ORIGIN: u32 = 1;
 
 /// Bytes of the ring header: the magic, the version and a reserved word,
 /// the boot, `tail`, `head`, and three reserved words.
@@ -62,8 +70,19 @@ const HEADER_WORDS: usize = RING_HEADER_BYTES / 8;
 /// A record's tag: `PSRC` in little-endian byte order.
 pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"PSRC");
 
-/// Bytes of a record's header, before its name and its bytes.
-pub const RECORD_HEADER_BYTES: usize = 56;
+/// Bytes of a record's header, before its name and its bytes: the tag, the
+/// length, the name's length and the level, the CRC-32C, the kind and the
+/// origin, the position, `seq`, `us`, the badge, the instance number, then
+/// the origin class (byte 56) and the owner's id (bytes 64 to 80).
+pub const RECORD_HEADER_BYTES: usize = 80;
+
+/// Bytes of a record's header in a ring of [`RING_VERSION_NO_ORIGIN`]: the
+/// header up to the instance number and four reserved bytes.
+pub const RECORD_HEADER_BYTES_NO_ORIGIN: usize = 56;
+
+/// Where a record's origin class is, and its owner's id.
+const AT_CLASS: usize = 56;
+const AT_OWNER: usize = 64;
 
 /// The longest record: its header, the longest name and the longest entry.
 /// A multiple of 8, so it is also the most a record takes padded.
@@ -94,6 +113,9 @@ pub struct Entry<'a>
     /// [`Origin::Live`] or [`Origin::Relayed`]; a `previous` entry is
     /// never written.
     pub origin: Origin,
+    /// The entry's owner key; [`OwnerKey::NONE`] for every entry of a ring
+    /// of [`RING_VERSION_NO_ORIGIN`].
+    pub owner: OwnerKey,
     /// The sender's stored name, at most [`MAX_NAME_LEN`] bytes; empty for
     /// none.
     pub name: &'a [u8],
@@ -108,23 +130,54 @@ const fn padded(n: usize) -> usize
     n.saturating_add(7) & !7
 }
 
-/// Write `entry` as the record at `position` into `out`; the record's
-/// length, or `None` for an entry no record holds: a name or bytes past
-/// their bound, a level past debug, an unknown kind, or a `previous`
-/// origin.
+/// Write `entry` as the record at `position` into `out`, in the layout of
+/// [`RING_VERSION`]; the record's length, or `None` for an entry no record
+/// holds: a name or bytes past their bound, a level past debug, an unknown
+/// kind, or a `previous` origin.
 #[must_use]
 pub fn encode(entry: &Entry<'_>, position: u64, out: &mut [u8; RECORD_BYTES_MAX]) -> Option<usize>
+{
+    encode_in(entry, position, RING_VERSION, out)
+}
+
+/// Bytes of a record's header in a ring of `version`, [`RING_VERSION`] or
+/// [`RING_VERSION_NO_ORIGIN`].
+const fn header_bytes(version: u32) -> usize
+{
+    if version == RING_VERSION_NO_ORIGIN
+    {
+        RECORD_HEADER_BYTES_NO_ORIGIN
+    }
+    else
+    {
+        RECORD_HEADER_BYTES
+    }
+}
+
+/// [`encode`] in the layout of `version`: [`RING_VERSION`], or
+/// [`RING_VERSION_NO_ORIGIN`], which holds only an entry of no origin. The
+/// writer writes the first alone; the reader's property re-encodes a record
+/// it read in its ring's layout.
+pub(crate) fn encode_in(
+    entry: &Entry<'_>,
+    position: u64,
+    version: u32,
+    out: &mut [u8; RECORD_BYTES_MAX],
+) -> Option<usize>
 {
     if entry.name.len() > MAX_NAME_LEN
         || entry.bytes.len() > ENTRY_MAX_BYTES
         || u64::from(entry.level) > LEVEL_DEBUG
         || (entry.kind != ENTRY_TEXT && entry.kind != ENTRY_RECORD)
         || entry.origin == Origin::Previous
+        || (version != RING_VERSION && version != RING_VERSION_NO_ORIGIN)
+        || (version == RING_VERSION_NO_ORIGIN && entry.owner != OwnerKey::NONE)
     {
         return None;
     }
+    let header = header_bytes(version);
     // At most `RECORD_BYTES_MAX` by the checks above: no sum saturates.
-    let len = RECORD_HEADER_BYTES
+    let len = header
         .saturating_add(entry.name.len())
         .saturating_add(entry.bytes.len());
     *out = [0; RECORD_BYTES_MAX];
@@ -139,12 +192,13 @@ pub fn encode(entry: &Entry<'_>, position: u64, out: &mut [u8; RECORD_BYTES_MAX]
     put(out, 32, &entry.us.to_le_bytes());
     put(out, 40, &entry.badge.to_le_bytes());
     put(out, 48, &entry.instance.to_le_bytes());
-    put(out, RECORD_HEADER_BYTES, entry.name);
-    put(
-        out,
-        RECORD_HEADER_BYTES.saturating_add(entry.name.len()),
-        entry.bytes,
-    );
+    if version == RING_VERSION
+    {
+        put(out, AT_CLASS, &[entry.owner.class.wire()]);
+        put(out, AT_OWNER, &entry.owner.owner);
+    }
+    put(out, header, entry.name);
+    put(out, header.saturating_add(entry.name.len()), entry.bytes);
     let crc = record_crc(out.get(..len)?);
     put(out, 8, &crc.to_le_bytes());
     Some(len)
@@ -199,6 +253,8 @@ pub fn crc32c_update(crc: u32, bytes: &[u8]) -> u32
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header
 {
+    /// The ring's layout: [`RING_VERSION`] or [`RING_VERSION_NO_ORIGIN`].
+    pub version: u32,
     /// The kernel's `boot_count` when the ring was opened.
     pub boot: u64,
     /// The position of the oldest record.
@@ -215,8 +271,9 @@ pub enum HeaderFault
     /// kernel page, or the header carries no [`RING_MAGIC`] (a region the
     /// kernel zeroed, or a ring being opened when the boot ended).
     Absent,
-    /// A header with the magic whose version is another, or whose reserved
-    /// bits, positions or their span are not this layout's.
+    /// A header with the magic whose version is neither [`RING_VERSION`]
+    /// nor [`RING_VERSION_NO_ORIGIN`], or whose reserved bits, positions or
+    /// their span are not this layout's.
     Invalid,
 }
 
@@ -244,14 +301,16 @@ pub fn read_header(ring: &[u8]) -> Result<Header, HeaderFault>
     {
         return Err(HeaderFault::Absent);
     }
+    let version = word(WORD_VERSION);
     let header = Header {
+        version: u32::try_from(version).unwrap_or(0),
         boot: word(WORD_BOOT),
         tail: word(WORD_TAIL),
         head: word(WORD_HEAD),
     };
     let reserved_clear = (HEADER_WORDS.saturating_sub(3)..HEADER_WORDS).all(|i| word(i) == 0);
     let span = header.head.checked_sub(header.tail);
-    if word(WORD_VERSION) != u64::from(RING_VERSION)
+    if (version != u64::from(RING_VERSION) && version != u64::from(RING_VERSION_NO_ORIGIN))
         || !reserved_clear
         || span.is_none_or(|span| span > data_len(ring.len()) as u64)
         || header.tail & 7 != 0
@@ -281,6 +340,8 @@ pub struct Walk<'a>
 {
     /// The data area.
     data: &'a [u8],
+    /// The ring's layout, as its header names it.
+    version: u32,
     /// The position of the next step; at most [`Self::head`], a multiple
     /// of 8 from `tail`.
     pos: u64,
@@ -304,6 +365,7 @@ impl<'a> Walk<'a>
             .unwrap_or_default();
         Self {
             data,
+            version: header.version,
             pos: header.tail,
             head: header.head,
             skipped: 0,
@@ -345,7 +407,14 @@ impl<'a> Walk<'a>
     #[must_use]
     pub fn entry(&self) -> Option<Entry<'_>>
     {
-        entry_of(&self.buf)
+        entry_of(&self.buf, self.version)
+    }
+
+    /// The ring's layout, as its header names it.
+    #[must_use]
+    pub const fn version(&self) -> u32
+    {
+        self.version
     }
 
     /// One step: the record at the position, or 8 bytes skipped.
@@ -356,7 +425,7 @@ impl<'a> Walk<'a>
         {
             return Step::End;
         }
-        if let Some(taken) = record_at(self.data, self.pos, room, &mut self.buf)
+        if let Some(taken) = record_at(self.data, self.pos, room, self.version, &mut self.buf)
         {
             self.pos = self.pos.saturating_add(taken);
             Step::Record(taken)
@@ -381,16 +450,24 @@ impl<'a> Walk<'a>
                 Step::End => return None,
                 Step::Skip =>
                 {}
-                Step::Record(_) => return entry_of(&self.buf),
+                Step::Record(_) => return entry_of(&self.buf, self.version),
             }
         }
     }
 }
 
-/// Copy the record at `pos` of `data` into `buf` and check it; its padded
-/// length, at most `room`, or `None` for a record that fails a check.
-fn record_at(data: &[u8], pos: u64, room: u64, buf: &mut [u8; RECORD_BYTES_MAX]) -> Option<u64>
+/// Copy the record at `pos` of `data`, in the layout of `version`, into
+/// `buf` and check it; its padded length, at most `room`, or `None` for a
+/// record that fails a check.
+fn record_at(
+    data: &[u8],
+    pos: u64,
+    room: u64,
+    version: u32,
+    buf: &mut [u8; RECORD_BYTES_MAX],
+) -> Option<u64>
 {
+    let header = header_bytes(version);
     let data_len = data.len() as u64;
     let start = usize::try_from(pos.checked_rem(data_len)?).ok()?;
     let copy = |buf: &mut [u8; RECORD_BYTES_MAX], from: usize, to: usize| {
@@ -403,28 +480,29 @@ fn record_at(data: &[u8], pos: u64, room: u64, buf: &mut [u8; RECORD_BYTES_MAX])
             }
         }
     };
-    copy(buf, 0, RECORD_HEADER_BYTES.min(data.len()));
+    copy(buf, 0, header.min(data.len()));
     let len = usize::from(u16::from_le_bytes(le::<2>(buf, 4)));
     let name_len = usize::from(*buf.get(6)?);
     if u32::from_le_bytes(le::<4>(buf, 0)) != RECORD_TAG
         || name_len > MAX_NAME_LEN
-        || len < RECORD_HEADER_BYTES.saturating_add(name_len)
-        || len.saturating_sub(RECORD_HEADER_BYTES.saturating_add(name_len)) > ENTRY_MAX_BYTES
+        || len < header.saturating_add(name_len)
+        || len.saturating_sub(header.saturating_add(name_len)) > ENTRY_MAX_BYTES
         || padded(len) as u64 > room
         || padded(len) > data.len()
         || u64::from_le_bytes(le::<8>(buf, 16)) != pos
     {
         return None;
     }
-    copy(buf, RECORD_HEADER_BYTES, len);
+    copy(buf, header, len);
     let crc = u32::from_le_bytes(le::<4>(buf, 8));
     if record_crc(buf.get(..len)?) != crc
         || buf.get(14..16)? != [0, 0]
         || le::<4>(buf, 52) != [0; 4]
+        || (version == RING_VERSION && buf.get(AT_CLASS.saturating_add(1)..AT_OWNER)? != [0; 7])
     {
         return None;
     }
-    let entry = entry_of(buf)?;
+    let entry = entry_of(buf, version)?;
     // The bytes after the record, to its padded end, are zero.
     let pad_clear = (len..padded(len)).all(|i| {
         let at = start.saturating_add(i).checked_rem(data.len()).unwrap_or(0);
@@ -433,10 +511,23 @@ fn record_at(data: &[u8], pos: u64, room: u64, buf: &mut [u8; RECORD_BYTES_MAX])
     (u64::from(entry.level) <= LEVEL_DEBUG && pad_clear).then_some(padded(len) as u64)
 }
 
-/// The entry of the record `buf` holds, whose length and name length
-/// [`record_at`] checked; `None` for a level, kind or origin no entry has.
-fn entry_of(buf: &[u8; RECORD_BYTES_MAX]) -> Option<Entry<'_>>
+/// The entry of the record `buf` holds in the layout of `version`, whose
+/// length and name length [`record_at`] checked; `None` for a level, kind,
+/// origin or origin class no entry has.
+fn entry_of(buf: &[u8; RECORD_BYTES_MAX], version: u32) -> Option<Entry<'_>>
 {
+    let header = header_bytes(version);
+    let owner = if version == RING_VERSION
+    {
+        OwnerKey {
+            class: OriginClass::of_wire(*buf.get(AT_CLASS)?)?,
+            owner: le::<16>(buf, AT_OWNER),
+        }
+    }
+    else
+    {
+        OwnerKey::NONE
+    };
     let len = usize::from(u16::from_le_bytes(le::<2>(buf, 4)));
     let name_len = usize::from(*buf.get(6)?);
     let level = *buf.get(7)?;
@@ -450,7 +541,7 @@ fn entry_of(buf: &[u8; RECORD_BYTES_MAX]) -> Option<Entry<'_>>
     {
         return None;
     }
-    let name_end = RECORD_HEADER_BYTES.saturating_add(name_len);
+    let name_end = header.saturating_add(name_len);
     Some(Entry {
         seq: u64::from_le_bytes(le::<8>(buf, 24)),
         us: u64::from_le_bytes(le::<8>(buf, 32)),
@@ -459,7 +550,8 @@ fn entry_of(buf: &[u8; RECORD_BYTES_MAX]) -> Option<Entry<'_>>
         level,
         kind,
         origin,
-        name: buf.get(RECORD_HEADER_BYTES..name_end)?,
+        owner,
+        name: buf.get(header..name_end)?,
         bytes: buf.get(name_end..len)?,
     })
 }
@@ -524,6 +616,7 @@ impl Writer
         ring.fence();
         Some(Self {
             header: Header {
+                version: RING_VERSION,
                 boot,
                 tail: 0,
                 head: 0,
@@ -535,12 +628,13 @@ impl Writer
     /// The writer that appends to a ring of `ring_words` words whose header
     /// [`read_header`] read as `header` and whose every record a [`Walk`]
     /// read whole: a logd restarted within the boot that opened the ring.
-    /// `None` for a ring shorter than [`RING_BYTES_MIN`].
+    /// `None` for a ring shorter than [`RING_BYTES_MIN`] or of a layout
+    /// other than [`RING_VERSION`].
     #[must_use]
     pub fn resume(ring_words: usize, header: Header) -> Option<Self>
     {
         let data_len = data_len(ring_words.saturating_mul(8));
-        (data_len >= RECORD_BYTES_MAX).then_some(Self {
+        (data_len >= RECORD_BYTES_MAX && header.version == RING_VERSION).then_some(Self {
             header,
             data_len: data_len as u64,
         })
@@ -635,12 +729,13 @@ pub enum Found
 {
     /// No ring ([`HeaderFault::Absent`]): opened afresh, nothing shown.
     Absent,
-    /// A ring header with the magic that is not this layout's
-    /// ([`HeaderFault::Invalid`]): opened afresh, said in
-    /// [`HEADER_INVALID_TEXT`].
+    /// A ring header with the magic that is not a layout this module reads
+    /// ([`HeaderFault::Invalid`]), or a ring of [`RING_VERSION_NO_ORIGIN`]
+    /// that names this boot, which no logd of this layout opened: opened
+    /// afresh, said in [`HEADER_INVALID_TEXT`].
     Invalid,
-    /// A ring this boot opened: an earlier logd instance of the boot wrote
-    /// it, and this one appends to it.
+    /// A ring of [`RING_VERSION`] this boot opened: an earlier logd instance
+    /// of the boot wrote it, and this one appends to it.
     ThisBoot(Header),
     /// A ring an earlier boot opened: its records are shown, then the ring
     /// is opened afresh. `boots_ago` is how many boots before this one it
@@ -661,7 +756,11 @@ pub fn found(ring: &[u8], boot_count: u64) -> Found
     {
         Err(HeaderFault::Absent) => Found::Absent,
         Err(HeaderFault::Invalid) => Found::Invalid,
-        Ok(header) if header.boot == boot_count => Found::ThisBoot(header),
+        Ok(header) if header.boot == boot_count && header.version == RING_VERSION =>
+        {
+            Found::ThisBoot(header)
+        }
+        Ok(header) if header.boot == boot_count => Found::Invalid,
         Ok(header) => Found::Earlier {
             header,
             boots_ago: boot_count.checked_sub(header.boot),
@@ -730,13 +829,16 @@ mod proofs
     //! the two checksums equal ran out of the 12 GiB a harness may use at
     //! every data area that holds a record, a record header alone included.
 
-    use super::{RECORD_BYTES_MAX, RING_BYTES_MIN, Walk, read_header};
+    use super::{
+        RECORD_BYTES_MAX, RING_BYTES_MIN, RING_VERSION, RING_VERSION_NO_ORIGIN, Walk, read_header,
+    };
     use crate::property;
 
-    /// The data area of the step harness: a record header and 24 bytes of
-    /// name and entry, so a record shorter and one longer than the area, and
-    /// one that wraps it, are all among its inputs.
-    const STEP_DATA: usize = 80;
+    /// The data area of the step harness: a record header of the longer
+    /// layout and 24 bytes of name and entry, so a record shorter and one
+    /// longer than the area, and one that wraps it, are all among its inputs
+    /// in either layout.
+    const STEP_DATA: usize = 104;
 
     /// Every header is read exactly: `property::header_holds` on any
     /// `RING_BYTES_MIN` bytes, the shortest ring, of which the header reads
@@ -769,12 +871,12 @@ mod proofs
 
     /// Step of the walk: from any position a walk can stand at, a multiple
     /// of 8 from `tail` and at most `head`, with `head - tail` at most the
-    /// data area, one step stays at or before `head` and moves on by 8 or
-    /// by the record it read (`property::step_moves_within`). The longest
-    /// loops are a record's copy and checksum over at most `STEP_DATA`
-    /// bytes.
+    /// data area, in a ring of either layout, one step stays at or before
+    /// `head` and moves on by 8 or by the record it read
+    /// (`property::step_moves_within`). The longest loops are a record's copy
+    /// and checksum over at most `STEP_DATA` bytes.
     #[kani::proof]
-    #[kani::unwind(82)]
+    #[kani::unwind(106)]
     fn each_step_of_the_walk_keeps_it_within_the_ring()
     {
         let data: [u8; STEP_DATA] = kani::any();
@@ -784,8 +886,11 @@ mod proofs
         kani::assume(tail % 8 == 0 && span % 8 == 0 && advanced % 8 == 0);
         kani::assume(span <= STEP_DATA as u64 && advanced <= span);
         kani::assume(tail <= u64::MAX - span);
+        let version: u32 = kani::any();
+        kani::assume(version == RING_VERSION || version == RING_VERSION_NO_ORIGIN);
         let mut walk = Walk {
             data: &data,
+            version,
             pos: tail + advanced,
             head: tail + span,
             skipped: kani::any(),
@@ -857,8 +962,40 @@ mod tests
             level: 6,
             kind: ENTRY_TEXT,
             origin: Origin::Live,
+            owner: OwnerKey::SYSTEM,
             name,
             bytes,
+        }
+    }
+
+    /// A ring of layout `version` opened under `boot` that holds `entries`,
+    /// each encoded in that layout from position 0 on.
+    fn ring_of_layout(version: u32, boot: u64, entries: &[Entry<'_>]) -> Vec<u8>
+    {
+        let mut mem = Mem::new(RING);
+        Writer::open(&mut mem, boot).unwrap();
+        mem.words[WORD_VERSION] = u64::from(version);
+        let mut head = 0usize;
+        for entry in entries
+        {
+            let mut out = [0u8; RECORD_BYTES_MAX];
+            let len = encode_in(entry, head as u64, version, &mut out).unwrap();
+            for (i, word) in out[..padded(len)].as_chunks::<8>().0.iter().enumerate()
+            {
+                mem.words[HEADER_WORDS + head / 8 + i] = u64::from_le_bytes(*word);
+            }
+            head += padded(len);
+        }
+        mem.words[WORD_HEAD] = head as u64;
+        mem.bytes()
+    }
+
+    /// A session's owner key: the server class and an owner of `byte`.
+    fn session_owner(byte: u8) -> OwnerKey
+    {
+        OwnerKey {
+            class: OriginClass::Server,
+            owner: [byte; 16],
         }
     }
 
@@ -892,16 +1029,31 @@ mod tests
             ..text(2, b"", &[0xAB; ENTRY_MAX_BYTES])
         };
         let first = text(1, b"vfsd", b"mounted / on virtio-blk0");
-        let longest = text(3, &[b'n'; MAX_NAME_LEN], &[b'x'; ENTRY_MAX_BYTES]);
-        for entry in [first, record, longest]
+        let longest = Entry {
+            owner: session_owner(0xC4),
+            ..text(3, &[b'n'; MAX_NAME_LEN], &[b'x'; ENTRY_MAX_BYTES])
+        };
+        let interactive = Entry {
+            owner: OwnerKey {
+                class: OriginClass::Interactive,
+                owner: [0x5A; 16],
+            },
+            ..text(4, b"sh", b"a session's line")
+        };
+        let unowned = Entry {
+            owner: OwnerKey::NONE,
+            ..text(5, b"x", b"no origin")
+        };
+        let entries = [first, record, longest, interactive, unowned];
+        for entry in entries
         {
             assert!(writer.append(&mut mem, &entry));
         }
         let bytes = mem.bytes();
         let header = read_header(&bytes).unwrap();
-        assert_eq!(header.boot, 7);
+        assert_eq!((header.version, header.boot), (RING_VERSION, 7));
         let mut walk = Walk::new(&bytes, &header);
-        for entry in [first, record, longest]
+        for entry in entries
         {
             assert_eq!(walk.next_entry(), Some(entry));
         }
@@ -926,8 +1078,9 @@ mod tests
         assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1));
         let header = writer.header();
         assert!(header.head - header.tail <= data_len(RING_BYTES_MIN + 200) as u64);
-        // One record more would not have fitted.
-        assert!(header.head - header.tail + 88 > data_len(RING_BYTES_MIN + 200) as u64);
+        // One record more, 80 + 3 + 21 bytes padded to 104, would not have
+        // fitted.
+        assert!(header.head - header.tail + 104 > data_len(RING_BYTES_MIN + 200) as u64);
     }
 
     // Defect caught: a store order that leaves a torn record between tail
@@ -1024,9 +1177,10 @@ mod tests
             writer.append(&mut mem, &text(seq, b"x", b"eight by"));
         }
         let mut bytes = mem.bytes();
-        // The second record's text: 64 + 56 + 1 + 8, padded to 72, from 72.
-        bytes[RING_HEADER_BYTES + 72 + 60] ^= 1;
-        assert_eq!(read(&bytes), Ok((vec![0, 2, 3], 72)));
+        // The second record: 80 + 1 + 8 bytes, padded to 96, from 96; its
+        // text from its byte 81.
+        bytes[RING_HEADER_BYTES + 96 + 84] ^= 1;
+        assert_eq!(read(&bytes), Ok((vec![0, 2, 3], 96)));
     }
 
     // Defect caught: a stale record of an earlier lap, still whole in the
@@ -1041,12 +1195,13 @@ mod tests
         let mut bytes = mem.bytes();
         // Claim the record sits 8 bytes later: the walk must not resync onto
         // a copy of it there.
-        let (copy, _) = bytes.split_at(RING_HEADER_BYTES + 72);
+        // The record: 80 + 1 + 4 bytes, padded to 88.
+        let (copy, _) = bytes.split_at(RING_HEADER_BYTES + 88);
         let record = copy[RING_HEADER_BYTES..].to_vec();
-        bytes[RING_HEADER_BYTES + 8..RING_HEADER_BYTES + 8 + 72].copy_from_slice(&record);
+        bytes[RING_HEADER_BYTES + 8..RING_HEADER_BYTES + 8 + 88].copy_from_slice(&record);
         bytes[RING_HEADER_BYTES..RING_HEADER_BYTES + 8].fill(0);
-        bytes[4 * 8..5 * 8].copy_from_slice(&80u64.to_le_bytes());
-        assert_eq!(read(&bytes), Ok((Vec::new(), 80)));
+        bytes[4 * 8..5 * 8].copy_from_slice(&96u64.to_le_bytes());
+        assert_eq!(read(&bytes), Ok((Vec::new(), 96)));
     }
 
     // Defect caught: a zeroed region, or RAM the firmware filled, reported
@@ -1060,7 +1215,7 @@ mod tests
         let mut mem = Mem::new(RING);
         Writer::open(&mut mem, 1).unwrap();
         let good = mem.bytes();
-        for (word, value) in [(1, 2u64), (3, 8), (4, 4), (4, 70_000), (6, 1)]
+        for (word, value) in [(1, 0u64), (1, 3), (3, 8), (4, 4), (4, 70_000), (6, 1)]
         {
             let mut bytes = good.clone();
             bytes[word * 8..word * 8 + 8].copy_from_slice(&value.to_le_bytes());
@@ -1106,8 +1261,77 @@ mod tests
             }
         );
         let mut other = bytes.clone();
-        other[8] = 2;
+        other[8] = 3;
         assert_eq!(found(&other, 3), Found::Invalid);
+        // A ring of the layout before owner keys is read when an earlier
+        // boot left it; one naming this boot no logd of this layout opened,
+        // so it is not appended to.
+        let older = ring_of_layout(RING_VERSION_NO_ORIGIN, 3, &[]);
+        let header = read_header(&older).unwrap();
+        assert_eq!(header.version, RING_VERSION_NO_ORIGIN);
+        assert_eq!(
+            found(&older, 4),
+            Found::Earlier {
+                header,
+                boots_ago: Some(1)
+            }
+        );
+        assert_eq!(found(&older, 3), Found::Invalid);
+        assert_eq!(Writer::resume(RING / 8, header), None);
+    }
+
+    // Defect caught: the ring the boot before an upgrade left read as
+    // damaged, so the crash it recorded is lost, or its entries given an
+    // origin the store never kept.
+    #[test]
+    fn a_ring_of_the_layout_before_owner_keys_reads_with_no_origin()
+    {
+        let unowned = |seq| Entry {
+            owner: OwnerKey::NONE,
+            ..text(seq, b"vfsd", b"a line of the boot before")
+        };
+        let entries = [
+            unowned(0),
+            unowned(1),
+            Entry {
+                kind: ENTRY_RECORD,
+                ..unowned(2)
+            },
+        ];
+        let bytes = ring_of_layout(RING_VERSION_NO_ORIGIN, 2, &entries);
+        let header = read_header(&bytes).unwrap();
+        let mut walk = Walk::new(&bytes, &header);
+        for entry in entries
+        {
+            assert_eq!(walk.next_entry(), Some(entry));
+        }
+        assert_eq!(walk.next_entry(), None);
+        assert_eq!(walk.skipped(), 0);
+        // Its records are 24 bytes shorter: 56 + 4 + 25, padded to 88.
+        assert_eq!(header.head, 3 * 88);
+        crate::property::pstore_holds(&bytes[..crate::property::RING_BYTES_MAX]);
+    }
+
+    // Defect caught: an origin class the reader does not know read as one
+    // it does, or a byte between the class and the owner taken.
+    #[test]
+    fn a_record_of_an_unknown_class_is_skipped()
+    {
+        for (at, value) in [(AT_CLASS, 4u8), (AT_CLASS + 1, 1), (AT_OWNER - 1, 1)]
+        {
+            let mut mem = Mem::new(RING);
+            let mut writer = Writer::open(&mut mem, 1).unwrap();
+            writer.append(&mut mem, &text(0, b"x", b"line"));
+            let mut bytes = mem.bytes();
+            bytes[RING_HEADER_BYTES + at] = value;
+            // The checksum over the changed record, so only the field check
+            // refuses it.
+            let len = RECORD_HEADER_BYTES + 1 + 4;
+            let crc = record_crc(&bytes[RING_HEADER_BYTES..RING_HEADER_BYTES + len]);
+            bytes[RING_HEADER_BYTES + 8..RING_HEADER_BYTES + 12]
+                .copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(read(&bytes), Ok((Vec::new(), 88)), "byte {at} = {value}");
+        }
     }
 
     // Defect caught: a notice that reads as another field or count, or one
@@ -1178,6 +1402,15 @@ mod tests
         {
             assert_eq!(encode(&bad, 0, &mut out), None, "{bad:?}");
         }
+        // The layout before owner keys holds only an entry of no origin; no
+        // other layout is written.
+        assert_eq!(encode_in(&ok, 0, RING_VERSION_NO_ORIGIN, &mut out), None);
+        let unowned = Entry {
+            owner: OwnerKey::NONE,
+            ..ok
+        };
+        assert!(encode_in(&unowned, 0, RING_VERSION_NO_ORIGIN, &mut out).is_some());
+        assert_eq!(encode_in(&unowned, 0, 3, &mut out), None);
     }
 
     #[test]

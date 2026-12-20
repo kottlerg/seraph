@@ -19,7 +19,7 @@ use log_follow::{Error, Follower, Slots, read_up};
 use logd_codec::settings::{HOSTNAME_ENV, HostName};
 use logdisk::{
     FILE_BYTES_ENV, FILES_ENV, Journal, Render, Rotation, SETTINGS_ENV, Sink, default_settings,
-    settings,
+    layout_line, settings,
 };
 use syscall_abi::SystemInfoType;
 
@@ -50,7 +50,8 @@ fn main() -> ExitCode
         wall_offset: wall_offset(timed),
         host: read_host(),
     };
-    let journal = match Journal::open(Path::new(DIR), read_rotation())
+    let first = layout_line(&render.settings);
+    let journal = match Journal::open(Path::new(DIR), read_rotation(), first)
     {
         Ok(journal) => journal,
         Err(e) =>

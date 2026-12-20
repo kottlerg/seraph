@@ -10,8 +10,10 @@
 //! `services/logd/docs/ipc-interface.md` § History), which is also the
 //! journal logd's sinks read through their cursors, with the window that holds
 //! a sender back while a `hold` sink has not written its entries ([`admit`];
-//! § Hold window), and the retired slots eviction leaves (§ Retired slots),
-//! which logd's queries read (§ Queries).
+//! § Hold window), the owner each entry is retained under, by which the byte
+//! bound chooses what it drops (`services/logd/docs/ipc-interface.md`
+//! § History), and the retired slots eviction leaves (§ Retired slots), which
+//! logd's queries read (§ Queries).
 //! Nothing here makes a syscall: logd's owner thread alone drives
 //! it, with no lock.
 //!
@@ -24,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 
+use ipc::log_labels::OwnerId;
 use ipc::log_query::SlotIdentity;
 use ipc::log_query::{
     ENTRY_RECORD, ENTRY_TEXT, HistoryEntryView, OriginEntry, SLOT_EVICTED_DEATH,
@@ -36,6 +39,7 @@ use ipc::procmgr_labels::{
 use ipc::stream_labels::level_or_info;
 use logd_codec::history::ENTRY_MAX_BYTES;
 use logd_codec::instance::{NAME_COUNTERS, NameCount, NameCounters, stored_name};
+pub use logd_codec::origin::{OriginClass, OwnerKey};
 use logd_codec::query::HistoryRow;
 pub use logd_codec::settings::Origin;
 use logd_codec::settings::{Pace, Previous, Relayed};
@@ -115,7 +119,24 @@ impl Bounds
             per_slot: PER_SLOT_HISTORY_MIN.saturating_mul(bytes) / HISTORY_BYTES_MIN,
         }
     }
+
+    /// The bytes of history reserved to the system's origin: [`Self::bytes`]
+    /// over [`SYSTEM_RESERVED_DIVISOR`].
+    #[must_use]
+    pub const fn system_reserved(&self) -> usize
+    {
+        self.bytes / SYSTEM_RESERVED_DIVISOR
+    }
 }
+
+/// The part of [`Bounds::bytes`] reserved to the system's origin, as a
+/// divisor: a quarter. The byte bound drops entries of the owner holding the
+/// most bytes, the system's counted less this reserve
+/// ([`History`]), so a session that fills the history drops its own entries
+/// and leaves the system's, while the system holds less than its reserve
+/// more than any session holds. A retention tuning value that bounds no
+/// capacity.
+pub const SYSTEM_RESERVED_DIVISOR: usize = 4;
 
 impl Default for Bounds
 {
@@ -215,6 +236,18 @@ pub struct HistoryEntry
     pub bytes: Box<[u8]>,
     /// Where the entry came from.
     pub origin: Origin,
+    /// The owner the entry is retained under: the origin class and owner of
+    /// its slot ([`Slot::owner`]), fixed when the entry is retained, so it
+    /// outlasts the session's record; a previous boot's entry's is the one
+    /// its persistent store record carries. Set by [`History`] as it retains
+    /// the entry.
+    pub owner: OwnerKey,
+    /// The session reference of the entry's slot when it was retained
+    /// ([`SlotOrigin::session`]): 0 for the system's origin and an entry of
+    /// no origin; a previous boot's entry of a session's origin takes its
+    /// previous origin's ([`SlotTable::slot_rows`]). Set by [`History`] as
+    /// it retains the entry.
+    pub session: u32,
 }
 
 impl HistoryEntry
@@ -398,6 +431,11 @@ pub struct Slot
     /// The slot's origin, set when the table creates it
     /// ([`SlotTable::origin_slot`]).
     origin: SlotOrigin,
+    /// The owner the slot's entries are retained under: the system's for a
+    /// slot of the system's origin, its session's class and owner for one of
+    /// a session's, and for a previous boot's slot the one its entries'
+    /// records carry. Set when the table creates the slot.
+    owner: OwnerKey,
     /// What logd knows of the sender's app identity; kept when the slot is
     /// retired, so a retired slot reports it too.
     pub identity: SenderIdentity,
@@ -447,6 +485,13 @@ impl Slot
     pub const fn origin(&self) -> SlotOrigin
     {
         self.origin
+    }
+
+    /// The owner the slot's entries are retained under.
+    #[must_use]
+    pub const fn owner(&self) -> OwnerKey
+    {
+        self.owner
     }
 
     /// Make `name`, truncated to `MAX_NAME_LEN` bytes, the slot's name with
@@ -636,9 +681,9 @@ pub fn admit(unwritten: usize, lines: usize, level: u64) -> Admit
 }
 
 /// The completed entries of every live and retired slot, by `seq`, the
-/// bytes they are charged ([`Bounds`]), and each sink's [`Mark`]: logd's
-/// journal, which each sink reads through a cursor of its own
-/// (`services/logd/docs/sinks.md` § Cursor and order).
+/// bytes they are charged ([`Bounds`]), in all and by owner and session,
+/// and each sink's [`Mark`]: logd's journal, which each sink reads through
+/// a cursor of its own (`services/logd/docs/sinks.md` § Cursor and order).
 #[derive(Default)]
 pub struct History
 {
@@ -647,6 +692,12 @@ pub struct History
     /// The sum of the entries' [`HistoryEntry::charge`], at most
     /// [`Bounds::bytes`].
     bytes: usize,
+    /// The sum of the entries' charges by their [`HistoryEntry::owner`]; an
+    /// owner with no entry has no row, so the rows are at most the entries.
+    owners: BTreeMap<OwnerKey, usize>,
+    /// The sum of the entries' charges by their owner and
+    /// [`HistoryEntry::session`]; a session with no entry has no row.
+    sessions: BTreeMap<(OwnerKey, u32), usize>,
     /// The `seq` the next retained entry takes. A `u64` counting one per
     /// retained entry does not wrap.
     next_seq: u64,
@@ -687,6 +738,8 @@ impl History
                 kind: EntryKind::Text,
                 bytes: bytes.into(),
                 origin: Origin::Live,
+                owner: OwnerKey::SYSTEM,
+                session: 0,
             },
         )
     }
@@ -750,12 +803,14 @@ impl History
     {
         entry.serial = slot.serial;
         entry.generation = slot.generation;
+        entry.owner = slot.owner;
+        entry.session = slot.origin.session;
         self.make_room(entry.charge());
         let seq = self.next_seq;
         self.next_seq = seq.saturating_add(1);
         // At most `bounds.bytes` after `make_room`, which the const assert on
         // `ENTRY_CHARGE_MAX` lets every entry reach.
-        self.bytes = self.bytes.saturating_add(entry.charge());
+        self.charge((entry.owner, entry.session), entry.charge(), 0);
         self.entries.insert(seq, entry);
         slot.seqs.push_back(seq);
         seq
@@ -776,22 +831,70 @@ impl History
         }
     }
 
-    /// The entry [`Bounds::bytes`] drops next: the oldest no `hold` sink
-    /// keeps ([`Self::kept`]); when every entry is kept, the oldest entry of
-    /// the badge with the most entries, so the sender that fills the history
-    /// loses its own.
+    /// Count `added` more bytes and `dropped` fewer for an entry of `owner`
+    /// and `session` ([`HistoryEntry::owner`], [`HistoryEntry::session`]),
+    /// in all and in the owner's and the session's rows, a row going when it
+    /// reaches 0.
+    fn charge(&mut self, (owner, session): (OwnerKey, u32), added: usize, dropped: usize)
+    {
+        self.bytes = self.bytes.saturating_add(added).saturating_sub(dropped);
+        let key = (owner, session);
+        let held = self.owners.entry(owner).or_insert(0);
+        *held = held.saturating_add(added).saturating_sub(dropped);
+        if *held == 0
+        {
+            self.owners.remove(&owner);
+        }
+        let session = self.sessions.entry(key).or_insert(0);
+        *session = session.saturating_add(added).saturating_sub(dropped);
+        if *session == 0
+        {
+            self.sessions.remove(&key);
+        }
+    }
+
+    /// The entry [`Bounds::bytes`] drops next
+    /// (`services/logd/docs/ipc-interface.md` § History): of the owner
+    /// holding the most bytes, the system's origin counted at its bytes less
+    /// its reserve ([`Bounds::system_reserved`]) and a session's owner taken
+    /// over the system at equal bytes, the session holding the most, the
+    /// lower reference at equal bytes; of that session's entries, the oldest
+    /// no `hold` sink keeps ([`Self::kept`]), or, when the sinks keep every
+    /// one, the oldest of its badge with the most entries, so the sender that
+    /// fills the session's share loses its own. An owner
+    /// that fills the history so drops its own entries, the oldest of its
+    /// busiest session first, and never another's while it holds more; the
+    /// entries of a previous boot's owner are one session of it.
     fn victim(&self) -> Option<u64>
     {
-        if let Some((&seq, _)) = self
-            .entries
-            .iter()
-            .find(|&(&seq, entry)| !self.kept(seq, entry))
-        {
-            return Some(seq);
-        }
+        let reserved = self.bounds.system_reserved();
+        let (&owner, _) = self.owners.iter().max_by_key(|&(key, &bytes)| {
+            let system = *key == OwnerKey::SYSTEM;
+            let counted = if system
+            {
+                bytes.saturating_sub(reserved)
+            }
+            else
+            {
+                bytes
+            };
+            (counted, !system)
+        })?;
+        let (&(_, session), _) = self
+            .sessions
+            .range((owner, 0)..=(owner, u32::MAX))
+            .max_by_key(|&(&(_, session), &bytes)| (bytes, core::cmp::Reverse(session)))?;
         let mut counts: HashMap<u64, (usize, u64)> = HashMap::new();
         for (&seq, entry) in &self.entries
         {
+            if entry.owner != owner || entry.session != session
+            {
+                continue;
+            }
+            if !self.kept(seq, entry)
+            {
+                return Some(seq);
+            }
             let count = counts.entry(entry.badge).or_insert((0, seq));
             count.0 = count.0.saturating_add(1);
         }
@@ -818,7 +921,7 @@ impl History
     {
         if let Some(entry) = self.entries.remove(&seq)
         {
-            self.bytes = self.bytes.saturating_sub(entry.charge());
+            self.charge((entry.owner, entry.session), 0, entry.charge());
             for (mark, evicted) in self.marks.iter().zip(&mut self.evicted)
             {
                 if let Some(mark) = mark
@@ -860,6 +963,13 @@ impl History
     pub fn bytes(&self) -> usize
     {
         self.bytes
+    }
+
+    /// The bytes the retained entries of `owner` are charged.
+    #[must_use]
+    pub fn owner_bytes(&self, owner: &OwnerKey) -> usize
+    {
+        self.owners.get(owner).copied().unwrap_or(0)
     }
 
     /// The `seq` the next retained entry takes: the number of entries
@@ -971,7 +1081,8 @@ impl History
         let before = entry.charge();
         entry.bytes = bytes.into();
         let after = entry.charge();
-        self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
+        let key = (entry.owner, entry.session);
+        self.charge(key, after, before);
         self.make_room(0);
     }
 
@@ -1029,6 +1140,8 @@ fn record_entry(
         },
         bytes: record.payload().into(),
         origin,
+        owner: OwnerKey::SYSTEM,
+        session: 0,
     }
 }
 
@@ -1077,13 +1190,15 @@ struct Retired
 
 /// A sender of the previous boot, as an entry of logd's persistent store
 /// names it (`logd_codec::pstore::Entry`): its badge, display name and the
-/// name's instance number in that boot.
+/// name's instance number in that boot, and the owner its entry was retained
+/// under there.
 #[derive(Clone, Copy, Debug)]
 pub struct PreviousSender<'a>
 {
     pub badge: u64,
     pub name: &'a [u8],
     pub instance: u32,
+    pub owner: OwnerKey,
 }
 
 /// A slot of the previous boot, which holds the entries logd installed from
@@ -1097,12 +1212,12 @@ struct PreviousSlot
     slot: Slot,
 }
 
-/// A new slot of `origin` for `badge`, with the serial after the last of
-/// `serials`, which it counts. A badge that names no process (the kernel's,
-/// logd's own, the system specials below `LOG_BADGE_FIRST_CHILD`, a badge
-/// with a right) has no app identity to ask of procmgr, so its slot is
+/// A new slot of `origin` and `owner` for `badge`, with the serial after the
+/// last of `serials`, which it counts. A badge that names no process (the
+/// kernel's, logd's own, the system specials below `LOG_BADGE_FIRST_CHILD`, a
+/// badge with a right) has no app identity to ask of procmgr, so its slot is
 /// [`SenderIdentity::NoApp`] from the start, wherever the slot is made.
-fn new_slot(serials: &mut u64, badge: u64, origin: SlotOrigin) -> Slot
+fn new_slot(serials: &mut u64, badge: u64, origin: SlotOrigin, owner: OwnerKey) -> Slot
 {
     // One per slot created: a `u64` counting them does not wrap.
     *serials = serials.saturating_add(1);
@@ -1117,6 +1232,7 @@ fn new_slot(serials: &mut u64, badge: u64, origin: SlotOrigin) -> Slot
     Slot {
         serial: *serials,
         origin,
+        owner,
         identity,
         ..Slot::default()
     }
@@ -1147,7 +1263,9 @@ impl SlotOrigin
 }
 
 /// A session origin the table keeps: what the session's `OPEN_SESSION`
-/// stated, and the slots, live and retired, of that origin.
+/// stated, and the slots, live and retired, of that origin; or a previous
+/// boot's origin of a session's class, with no session, and the previous
+/// slots of it.
 struct SessionRecord
 {
     origin: OriginEntry,
@@ -1209,7 +1327,10 @@ pub struct SlotTable
     /// instance's life, init-logd's counts raising them at the handover.
     names: Names,
     /// Each session origin the table keeps, by its session reference: from
-    /// its open until it has ended and no slot is of it.
+    /// its open until it has ended and no slot is of it; and each previous
+    /// boot's origin of a session's class, one per owner key, made when its
+    /// first entry is installed and kept with the previous slots of it, so
+    /// its count is bounded by the store's records.
     origins: BTreeMap<u32, SessionRecord>,
     /// The last session reference the table gave; 0 before the first.
     sessions: u32,
@@ -1237,7 +1358,7 @@ impl SlotTable
         let slot = self
             .slots
             .entry(badge)
-            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM));
+            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM, OwnerKey::SYSTEM));
         (slot, &mut self.history)
     }
 
@@ -1249,14 +1370,14 @@ impl SlotTable
         let slot = self
             .slots
             .entry(badge)
-            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM));
+            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM, OwnerKey::SYSTEM));
         (slot, &mut self.names.0)
     }
 
     /// The live slot of `badge` in `slots`, created of `origin` when absent,
-    /// which then counts in its session's record in `origins`; `None` when
-    /// the live slot is of another origin, or `origin` names a session the
-    /// table keeps no record of.
+    /// owned as its session's record in `origins` states, which then counts
+    /// it; `None` when the live slot is of another origin, or `origin` names
+    /// a session the table keeps no record of.
     fn live_slot<'a>(
         slots: &'a mut HashMap<u64, Slot>,
         serials: &mut u64,
@@ -1271,15 +1392,17 @@ impl SlotTable
                 .then(|| slots.get_mut(&badge))
                 .flatten();
         }
+        let mut owner = OwnerKey::SYSTEM;
         if origin.session != 0
         {
             let record = origins.get_mut(&origin.session)?;
             record.slots = record.slots.saturating_add(1);
+            owner = OwnerKey::of_session(record.origin.class, record.origin.owner);
         }
         Some(
             slots
                 .entry(badge)
-                .or_insert_with(|| new_slot(serials, badge, origin)),
+                .or_insert_with(|| new_slot(serials, badge, origin, owner)),
         )
     }
 
@@ -1332,12 +1455,12 @@ impl SlotTable
     }
 
     /// The profile name of session reference `session`; empty for the
-    /// system's origin, 0, and for a reference the table keeps no record of.
+    /// system's origin, 0, for a previous boot's origin, and for a reference
+    /// the table keeps no record of.
     #[must_use]
     pub fn profile(&self, session: u32) -> &[u8]
     {
-        self.origin(session)
-            .map_or(&[], |origin| origin.profile.as_bytes())
+        self.origin(session).map_or(&[], OriginEntry::profile)
     }
 
     /// The live slot of the sender `badge` of `origin`, created when absent,
@@ -1364,20 +1487,6 @@ impl SlotTable
             origin,
         )?;
         Some((slot, &mut self.history))
-    }
-
-    /// The session reference of the slot an entry of `entry`'s badge is
-    /// rendered under now (as [`Self::name_of_entry`] finds it); 0 for the
-    /// system's origin, a previous boot's entry, and a badge with no slot.
-    #[must_use]
-    pub fn session_of_entry(&self, entry: &HistoryEntry) -> u32
-    {
-        if entry.origin == Origin::Previous
-        {
-            return 0;
-        }
-        self.slot_of(entry.badge)
-            .map_or(0, |slot| slot.origin.session)
     }
 
     /// The live slot of `badge`, or else its newest retired slot.
@@ -1646,7 +1755,9 @@ impl SlotTable
     }
 
     /// Every live and retired slot, and every previous slot that holds an
-    /// entry, as `QUERY_SLOTS` reports it, in no order.
+    /// entry, as `QUERY_SLOTS` reports it, in no order. A previous slot of a
+    /// session's class carries its previous origin's reference, which
+    /// [`Self::origin`] answers; one of no origin is `unowned`.
     pub fn slot_rows(&self) -> impl Iterator<Item = SlotFields<'_>>
     {
         let live = self.slots.iter().map(|(&badge, slot)| SlotFields {
@@ -1658,6 +1769,7 @@ impl SlotTable
             instance: slot.instance,
             session: slot.origin.session,
             service: slot.origin.service,
+            unowned: false,
             name: &slot.name,
         });
         let retired = self.retired.iter().map(|r| {
@@ -1675,6 +1787,7 @@ impl SlotTable
                 instance: r.slot.instance,
                 session: r.slot.origin.session,
                 service: r.slot.origin.service,
+                unowned: false,
                 name: &r.slot.name,
             }
         });
@@ -1694,8 +1807,9 @@ impl SlotTable
                 serial: p.slot.serial,
                 generation: p.slot.generation,
                 instance: p.slot.instance,
-                session: 0,
+                session: p.slot.origin.session,
                 service: false,
+                unowned: p.slot.owner.class == OriginClass::None,
                 name: &p.slot.name,
             });
         live.chain(retired).chain(previous)
@@ -1768,6 +1882,8 @@ impl SlotTable
                 kind: EntryKind::Text,
                 bytes: bytes.into(),
                 origin: Origin::Relayed,
+                owner: OwnerKey::SYSTEM,
+                session: 0,
             },
         );
     }
@@ -1805,6 +1921,8 @@ impl SlotTable
             kind: EntryKind::Text,
             bytes: bytes.get(..LINE_BUF_SIZE).unwrap_or(bytes).into(),
             origin: Origin::Previous,
+            owner: sender.owner,
+            session: 0,
         };
         self.install_previous(sender, entry)
     }
@@ -1826,7 +1944,9 @@ impl SlotTable
     /// Retain `entry` in `sender`'s previous slot, made when the table holds
     /// none of its badge, name (in its stored form; the store holds the stored
     /// form already, and the kernel's slot keeps the `kernel` it was written
-    /// under) and instance number,
+    /// under), instance number and owner, a new slot of a session's class
+    /// taking the reference of its owner's previous origin
+    /// ([`Self::previous_origin`]),
     /// under the history's byte bound and no bound on the slot's entries:
     /// the store holds the end of the previous boot, which one sender may
     /// fill. Returns its `seq`.
@@ -1846,17 +1966,29 @@ impl SlotTable
             stored_name(sender.name, &mut stored)
         };
         let name = stored.get(..len).unwrap_or_default();
+        let found = self.previous.iter().rposition(|p| {
+            p.badge == sender.badge
+                && p.slot.instance == sender.instance
+                && p.slot.owner == sender.owner
+                && p.slot.name == name
+        });
+        let session = match found
+        {
+            None if sender.owner.is_session() => self.previous_origin(sender.owner),
+            _ => 0,
+        };
         let Self {
             previous,
             history,
             serials,
             ..
         } = self;
-        let found = previous.iter().rposition(|p| {
-            p.badge == sender.badge && p.slot.instance == sender.instance && p.slot.name == name
-        });
+        let origin = SlotOrigin {
+            session,
+            service: false,
+        };
         let at = found.unwrap_or_else(|| {
-            let mut slot = new_slot(serials, sender.badge, SlotOrigin::SYSTEM);
+            let mut slot = new_slot(serials, sender.badge, origin, sender.owner);
             slot.name = name.to_vec();
             slot.instance = sender.instance;
             previous.push(PreviousSlot {
@@ -1869,13 +2001,52 @@ impl SlotTable
             .get_mut(at)
             .map_or(0, |p| history.place(&mut p.slot, entry))
     }
+
+    /// The reference of the previous boot's origin of `owner`, an owner key
+    /// of a session's class, counting one more previous slot of it: made, ended
+    /// and with no session, when the table keeps none, under the next session
+    /// reference; 0, the system's, once `u32::MAX` references were given.
+    fn previous_origin(&mut self, owner: OwnerKey) -> u32
+    {
+        let Some(class) = owner.class.session()
+        else
+        {
+            return 0;
+        };
+        let found = self.origins.iter_mut().find(|(_, record)| {
+            record.origin.session.is_none()
+                && record.origin.class == class
+                && record.origin.owner.0 == owner.owner
+        });
+        if let Some((&session, record)) = found
+        {
+            record.slots = record.slots.saturating_add(1);
+            return session;
+        }
+        let Some(session) = self.open_session(OriginEntry {
+            class,
+            ended: true,
+            owner: OwnerId(owner.owner),
+            session: None,
+        })
+        else
+        {
+            return 0;
+        };
+        if let Some(record) = self.origins.get_mut(&session)
+        {
+            record.slots = 1;
+        }
+        session
+    }
 }
 
 #[cfg(test)]
 mod tests
 {
     use super::*;
-    use ipc::log_query::{ORIGIN_PREVIOUS, ORIGIN_RELAYED};
+    use ipc::log_labels::Class;
+    use ipc::log_query::{ORIGIN_PREVIOUS, ORIGIN_RELAYED, OriginSession};
     use ipc::log_record::RecordWriter;
     use ipc::stream_labels::LEVEL_CRITICAL as CRIT;
     use ipc::stream_labels::LEVEL_DEBUG as DEBUG;
@@ -2829,6 +3000,7 @@ mod tests
             badge,
             name,
             instance,
+            owner: OwnerKey::SYSTEM,
         }
     }
 
@@ -2934,18 +3106,235 @@ mod tests
         assert!(table.slot_rows().all(|r| r.state == SLOT_LIVE));
     }
 
+    /// A server session's origin of `profile`, owned by owner `[1; 16]`.
     fn session_origin(profile: &[u8]) -> OriginEntry
     {
+        owned_origin(profile, Class::Server, 1)
+    }
+
+    /// A session's origin of `profile` and `class`, owned by owner
+    /// `[owner; 16]`.
+    fn owned_origin(profile: &[u8], class: Class, owner: u8) -> OriginEntry
+    {
         OriginEntry {
-            class: ipc::log_labels::Class::Server,
+            class,
             ended: false,
-            owner: ipc::log_labels::OwnerId([1; 16]),
-            id: ipc::log_labels::SessionId {
-                slot: 0,
-                generation: 1,
-            },
-            profile: ipc::log_labels::ProfileName::new(profile).unwrap(),
+            owner: OwnerId([owner; 16]),
+            session: Some(OriginSession {
+                id: ipc::log_labels::SessionId {
+                    slot: 0,
+                    generation: 1,
+                },
+                profile: ipc::log_labels::ProfileName::new(profile).unwrap(),
+            }),
         }
+    }
+
+    /// Retain a live text line of `badge`, a sender of `origin`.
+    fn push_of(table: &mut SlotTable, badge: u64, origin: SlotOrigin, line: &[u8]) -> u64
+    {
+        let (slot, history) = table.origin_slot(badge, origin).unwrap();
+        history.push_text(slot, badge, 0, INFO, line)
+    }
+
+    /// The origin of the senders of session reference `session`.
+    fn of_session(session: u32) -> SlotOrigin
+    {
+        SlotOrigin {
+            session,
+            service: false,
+        }
+    }
+
+    /// The charge of a text line of `len` bytes.
+    fn line_charge(len: usize) -> usize
+    {
+        ENTRY_FIXED_BYTES + len
+    }
+
+    // Defect caught: a session that fills the history pushing out another
+    // session's or the system's entries, or its own dropped newest first.
+    #[test]
+    fn the_byte_bound_drops_the_entries_of_the_owner_holding_the_most()
+    {
+        let line = [b'x'; 64];
+        let bounds = Bounds {
+            bytes: 40 * line_charge(line.len()),
+            per_slot: usize::MAX,
+        };
+        let mut table = SlotTable::with_bounds(bounds);
+        let a = table
+            .open_session(owned_origin(b"a", Class::Interactive, 0xA))
+            .unwrap();
+        let b = table
+            .open_session(owned_origin(b"b", Class::Interactive, 0xB))
+            .unwrap();
+        let system: Vec<u64> = (0..4).map(|_| push(&mut table, 1, INFO, &line)).collect();
+        let theirs: Vec<u64> = (0..6)
+            .map(|_| push_of(&mut table, 2, of_session(b), &line))
+            .collect();
+        let ours: Vec<u64> = (0..200)
+            .map(|_| push_of(&mut table, 3, of_session(a), &line))
+            .collect();
+        assert_eq!(seqs_of(&table, 1), system);
+        assert_eq!(seqs_of(&table, 2), theirs);
+        // The flood keeps its newest entries, as many as the rest leaves room
+        // for.
+        assert_eq!(seqs_of(&table, 3), ours[200 - 30..]);
+        let owner_a = OwnerKey::of_session(Class::Interactive, OwnerId([0xA; 16]));
+        assert_eq!(
+            table.history().owner_bytes(&owner_a),
+            30 * line_charge(line.len())
+        );
+        assert_eq!(
+            table.history().owner_bytes(&OwnerKey::SYSTEM),
+            4 * line_charge(line.len())
+        );
+        let entry = table.history().entry_from(ours[199]).unwrap().1;
+        assert_eq!((entry.owner, entry.session), (owner_a, a));
+        // The other session catches up: the two drop by turns at equal bytes.
+        for _ in 0..30
+        {
+            push_of(&mut table, 2, of_session(b), &line);
+        }
+        let owner_b = OwnerKey::of_session(Class::Interactive, OwnerId([0xB; 16]));
+        let (sa, sb) = (
+            table.history().owner_bytes(&owner_a),
+            table.history().owner_bytes(&owner_b),
+        );
+        assert!(sa.abs_diff(sb) <= line_charge(line.len()), "{sa} {sb}");
+        assert_eq!(seqs_of(&table, 1), system);
+        assert_eq!(table.history().bytes(), recount(&table));
+    }
+
+    // Defect caught: the system's entries dropped while it holds less than
+    // its reserve more than a session holds, or kept past it while a
+    // session's are dropped.
+    #[test]
+    fn the_system_drops_its_own_only_past_its_reserved_share()
+    {
+        let line = [b'y'; 64];
+        let one = line_charge(line.len());
+        let bounds = Bounds {
+            bytes: 40 * one,
+            per_slot: usize::MAX,
+        };
+        assert_eq!(bounds.system_reserved(), 10 * one);
+        let mut table = SlotTable::with_bounds(bounds);
+        let s = table
+            .open_session(owned_origin(b"s", Class::Server, 5))
+            .unwrap();
+        let theirs: Vec<u64> = (0..5)
+            .map(|_| push_of(&mut table, 2, of_session(s), &line))
+            .collect();
+        // The system floods: once the history is full, the system, counted at
+        // its 35 entries less 10, is above the session's 5 and drops its own.
+        let ours: Vec<u64> = (0..200).map(|_| push(&mut table, 1, INFO, &line)).collect();
+        assert_eq!(seqs_of(&table, 2), theirs);
+        assert_eq!(seqs_of(&table, 1), ours[200 - 35..]);
+        // The session floods: the system drops its own until, counted less
+        // its reserve, it stands at the session's 15; then each drops its own
+        // by turns.
+        for _ in 0..200
+        {
+            push_of(&mut table, 2, of_session(s), &line);
+        }
+        let system = table.history().owner_bytes(&OwnerKey::SYSTEM);
+        let session = table
+            .history()
+            .owner_bytes(&OwnerKey::of_session(Class::Server, OwnerId([5; 16])));
+        assert_eq!(system + session, 40 * one);
+        assert!(
+            (system - 10 * one).abs_diff(session) <= one,
+            "{system} {session}"
+        );
+    }
+
+    // Defect caught: an owner's quiet session losing its entries to the
+    // owner's busy one, or the busy one keeping its oldest.
+    #[test]
+    fn an_owners_busiest_session_drops_first()
+    {
+        let line = [b'z'; 32];
+        let bounds = Bounds {
+            bytes: 20 * line_charge(line.len()),
+            per_slot: usize::MAX,
+        };
+        let mut table = SlotTable::with_bounds(bounds);
+        let quiet = table
+            .open_session(owned_origin(b"q", Class::Interactive, 7))
+            .unwrap();
+        let busy = table
+            .open_session(owned_origin(b"q", Class::Interactive, 7))
+            .unwrap();
+        let theirs: Vec<u64> = (0..3)
+            .map(|_| push_of(&mut table, 2, of_session(quiet), &line))
+            .collect();
+        let ours: Vec<u64> = (0..50)
+            .map(|_| push_of(&mut table, 3, of_session(busy), &line))
+            .collect();
+        assert_eq!(seqs_of(&table, 2), theirs);
+        assert_eq!(seqs_of(&table, 3), ours[50 - 17..]);
+    }
+
+    // Defect caught: a previous boot's entry retained under the system's
+    // owner, two owners' senders of one badge and name merged into one
+    // slot, a previous slot whose origin no query answers, or one of no
+    // origin listed as the system's.
+    #[test]
+    fn previous_entries_keep_their_owner_and_take_a_previous_origin()
+    {
+        let mut table = SlotTable::default();
+        let live = table.open_session(session_origin(b"live")).unwrap();
+        let server = OwnerKey::of_session(Class::Server, OwnerId([9; 16]));
+        let interactive = OwnerKey::of_session(Class::Interactive, OwnerId([9; 16]));
+        let of = |badge, owner| PreviousSender {
+            owner,
+            ..sender(badge, b"shell", 1)
+        };
+        let s1 = table.install_previous_line(of(4, server), 1, INFO, b"a");
+        let s2 = table.install_previous_line(of(5, server), 2, INFO, b"b");
+        let s3 = table.install_previous_line(of(4, interactive), 3, INFO, b"c");
+        let s4 = table.install_previous_line(of(4, OwnerKey::NONE), 4, INFO, b"d");
+        let s5 = table.install_previous_line(of(4, OwnerKey::SYSTEM), 5, INFO, b"e");
+        let rows: Vec<_> = table
+            .slot_rows()
+            .filter(|r| r.state == SLOT_PREVIOUS)
+            .collect();
+        assert_eq!(rows.len(), 5, "one slot per badge and owner");
+        let entry = |seq| table.history().entry_from(seq).unwrap().1;
+        let serial_session = |seq: u64| {
+            let serial = entry(seq).serial;
+            let row = rows.iter().find(|r| r.serial == serial).unwrap();
+            (row.session, row.unowned)
+        };
+        let (server_ref, _) = serial_session(s1);
+        assert_eq!(
+            serial_session(s2),
+            (server_ref, false),
+            "one origin per owner"
+        );
+        let (interactive_ref, _) = serial_session(s3);
+        assert!(![0, live, server_ref].contains(&interactive_ref));
+        assert_eq!(serial_session(s4), (0, true));
+        assert_eq!(serial_session(s5), (0, false));
+        for (seq, owner, session) in [
+            (s1, server, server_ref),
+            (s2, server, server_ref),
+            (s3, interactive, interactive_ref),
+            (s4, OwnerKey::NONE, 0),
+            (s5, OwnerKey::SYSTEM, 0),
+        ]
+        {
+            assert_eq!((entry(seq).owner, entry(seq).session), (owner, session));
+        }
+        let origin = table.origin(server_ref).unwrap();
+        assert_eq!(
+            (origin.class, origin.owner, origin.ended, origin.session),
+            (Class::Server, OwnerId([9; 16]), true, None)
+        );
+        assert_eq!(table.profile(server_ref), b"");
+        assert_eq!(table.history().owner_bytes(&server), 2 * line_charge(1));
     }
 
     // Defect caught: a session's sender whose slot takes the system's origin,
@@ -2969,7 +3358,11 @@ mod tests
         let row = table.slot_rows().find(|row| row.badge == 9).unwrap();
         assert_eq!((row.session, row.service), (session, true));
         let entry = table.history().entry_from(0).unwrap().1.clone();
-        assert_eq!(table.session_of_entry(&entry), session);
+        assert_eq!(entry.session, session);
+        assert_eq!(
+            entry.owner,
+            OwnerKey::of_session(Class::Server, OwnerId([1; 16]))
+        );
         assert_eq!(table.profile(session), b"alice");
         assert_eq!(table.profile(0), b"");
         // A reference no open gave makes no slot.

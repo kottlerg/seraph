@@ -408,14 +408,14 @@ fn check_origin(query: u64)
         fail(55, &format!("QUERY_ORIGIN replied {:#x}", reply.label));
     }
     let origin = origin_entry(&reply).unwrap_or_else(|| fail(55, "QUERY_ORIGIN replied no origin"));
-    if origin.class != Class::Server || origin.profile.as_bytes() != LEADER || origin.ended
+    if origin.class != Class::Server || origin.profile() != LEADER || origin.ended
     {
         fail(
             56,
             &format!(
                 "the session's origin reads class {:?}, profile {:?}, ended {}",
                 origin.class,
-                String::from_utf8_lossy(origin.profile.as_bytes()),
+                String::from_utf8_lossy(origin.profile()),
                 origin.ended
             ),
         );

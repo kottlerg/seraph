@@ -12,8 +12,8 @@
 //! left in RAM that a crash, the firmware or a stray DMA may have changed.
 
 use crate::pstore::{
-    Header, HeaderFault, RECORD_BYTES_MAX, RING_BYTES_MIN, RING_MAGIC, RING_VERSION, Step, Walk,
-    Words, Writer, data_len, encode, read_header,
+    Header, HeaderFault, RECORD_BYTES_MAX, RING_BYTES_MIN, RING_MAGIC, RING_VERSION,
+    RING_VERSION_NO_ORIGIN, Step, Walk, Words, Writer, data_len, encode_in, read_header,
 };
 
 /// The longest ring an input is read as: three of the longest records and
@@ -21,12 +21,21 @@ use crate::pstore::{
 /// [`Words`] fits the property's stack.
 pub const RING_BYTES_MAX: usize = 2048;
 
+/// The longest ring the writer's model holds: twice [`RING_BYTES_MAX`], so
+/// the records of a ring of [`RING_VERSION_NO_ORIGIN`], each at most 24
+/// bytes longer in the layout of [`RING_VERSION`] and each at least 56 bytes
+/// long, all fit when written back.
+const MODEL_BYTES_MAX: usize = 2 * RING_BYTES_MAX;
+
 /// Check the reader's contract on `input`, read as a ring image of at most
 /// [`RING_BYTES_MAX`] bytes: its header is read exactly
 /// ([`header_holds`]); every step of the walk of an accepted one holds
 /// ([`step_holds`]); the records it reads and the bytes it skips make up
 /// the span from `tail` to `head`; and the records, appended to an empty
-/// ring of the same length, are read back the same, with nothing skipped.
+/// ring of the same length (twice the length for a ring of
+/// [`RING_VERSION_NO_ORIGIN`], whose records the writer writes longer, in
+/// the layout of [`RING_VERSION`]), are read back the same, with nothing
+/// skipped and nothing dropped.
 ///
 /// # Panics
 ///
@@ -34,7 +43,7 @@ pub const RING_BYTES_MAX: usize = 2048;
 /// of the ring's code.
 #[expect(
     clippy::large_stack_frames,
-    reason = "the model ring and its byte copy, each `RING_BYTES_MAX` (2 KiB), and a record \
+    reason = "the model ring and its byte copy, each `MODEL_BYTES_MAX` (4 KiB), and a record \
               buffer; the property runs on the host only, on a test thread's 2 MiB stack, \
               the fuzzer's or Kani's"
 )]
@@ -47,7 +56,15 @@ pub fn pstore_holds(input: &[u8])
     {
         return;
     };
-    let mut model = Model::of(ring.len());
+    let model_len = if header.version == RING_VERSION
+    {
+        ring.len()
+    }
+    else
+    {
+        ring.len().saturating_mul(2)
+    };
+    let mut model = Model::of(model_len);
     let mut writer = Writer::open(&mut model, header.boot);
     assert!(writer.is_some(), "an accepted ring did not open afresh");
     let mut walk = Walk::new(ring, &header);
@@ -78,11 +95,17 @@ pub fn pstore_holds(input: &[u8])
         header.head.saturating_sub(header.tail),
         "the records and the bytes skipped do not make up the ring"
     );
+    let written = writer.map_or(0, |w| w.header().head);
+    assert!(
+        header.version != RING_VERSION || written == read,
+        "the records were written back at another length"
+    );
     let copy = model.bytes();
-    let copied = read_header(copy.get(..ring.len()).unwrap_or_default());
+    let copy = copy.get(..model_len).unwrap_or_default();
+    let copied = read_header(copy);
     assert_eq!(
-        copied.map(|h| (h.boot, h.tail, h.head)),
-        Ok((header.boot, 0, read)),
+        copied.map(|h| (h.version, h.boot, h.tail, h.head)),
+        Ok((RING_VERSION, header.boot, 0, written)),
         "the copy's header is not the records'"
     );
     let Ok(copied) = copied
@@ -91,7 +114,7 @@ pub fn pstore_holds(input: &[u8])
         return;
     };
     let mut again = Walk::new(ring, &header);
-    let mut back = Walk::new(copy.get(..ring.len()).unwrap_or_default(), &copied);
+    let mut back = Walk::new(copy, &copied);
     for _ in 0..records
     {
         let first = again.next_entry();
@@ -107,10 +130,11 @@ pub fn pstore_holds(input: &[u8])
 
 /// [`read_header`] reads a ring shorter than [`RING_BYTES_MIN`], or one
 /// whose first word is not [`RING_MAGIC`], as absent; one whose second word
-/// is not [`RING_VERSION`], whose last three words are not zero, or whose
+/// is neither [`RING_VERSION`] nor [`RING_VERSION_NO_ORIGIN`], whose last
+/// three words are not zero, or whose
 /// `tail` and `head` (words 3 and 4) are not multiples of 8 with `tail` at
 /// most `head` and `head - tail` at most the data area, as invalid; and
-/// any other as its `boot` (word 2), `tail` and `head`.
+/// any other as its version, its `boot` (word 2), `tail` and `head`.
 ///
 /// # Panics
 ///
@@ -133,7 +157,7 @@ pub fn header_holds(ring: &[u8])
     {
         Err(HeaderFault::Absent)
     }
-    else if word(1) != u64::from(RING_VERSION)
+    else if (word(1) != u64::from(RING_VERSION) && word(1) != u64::from(RING_VERSION_NO_ORIGIN))
         || word(5) != 0
         || word(6) != 0
         || word(7) != 0
@@ -147,6 +171,7 @@ pub fn header_holds(ring: &[u8])
     else
     {
         Ok(Header {
+            version: u32::try_from(word(1)).unwrap_or(0),
             boot: word(2),
             tail,
             head,
@@ -197,7 +222,8 @@ pub fn step_moves_within(walk: &mut Walk<'_>) -> Step
 
 /// One step of `walk` holds: it moves within the walk
 /// ([`step_moves_within`]), and a record it reads re-encodes at its
-/// position to the bytes the walk read it from, padding zeros included.
+/// position, in its ring's layout, to the bytes the walk read it from,
+/// padding zeros included.
 /// The step's outcome.
 ///
 /// # Panics
@@ -210,7 +236,9 @@ pub fn step_holds(walk: &mut Walk<'_>) -> Step
     if let Step::Record(taken) = step
     {
         let mut record = [0u8; RECORD_BYTES_MAX];
-        let len = walk.entry().and_then(|e| encode(&e, pos, &mut record));
+        let len = walk
+            .entry()
+            .and_then(|e| encode_in(&e, pos, walk.version(), &mut record));
         // The record's bytes start at `pos` modulo the data area's
         // length and wrap at its end at most once, as a record is no
         // longer than the area: one remainder, then a subtraction.
@@ -248,41 +276,41 @@ pub fn step_holds(walk: &mut Walk<'_>) -> Step
     step
 }
 
-/// A ring in memory, for the writer: [`RING_BYTES_MAX`] bytes, of which the
+/// A ring in memory, for the writer: [`MODEL_BYTES_MAX`] bytes, of which the
 /// first `words` are the ring.
 struct Model
 {
-    words: [u64; RING_BYTES_MAX / 8],
+    words: [u64; MODEL_BYTES_MAX / 8],
     len: usize,
 }
 
 impl Model
 {
-    /// An all-zero ring of `ring_len` bytes, at most [`RING_BYTES_MAX`].
+    /// An all-zero ring of `ring_len` bytes, at most [`MODEL_BYTES_MAX`].
     #[expect(
         clippy::large_stack_frames,
-        reason = "the model ring, `RING_BYTES_MAX` (2 KiB), returned by value; the property \
+        reason = "the model ring, `MODEL_BYTES_MAX` (4 KiB), returned by value; the property \
                   runs on the host only, on a test thread's 2 MiB stack, the fuzzer's or \
                   Kani's"
     )]
     fn of(ring_len: usize) -> Self
     {
         Self {
-            words: [0; RING_BYTES_MAX / 8],
-            len: (ring_len / 8).min(RING_BYTES_MAX / 8),
+            words: [0; MODEL_BYTES_MAX / 8],
+            len: (ring_len / 8).min(MODEL_BYTES_MAX / 8),
         }
     }
 
     /// The ring's bytes.
     #[expect(
         clippy::large_stack_frames,
-        reason = "the ring's bytes, `RING_BYTES_MAX` (2 KiB), returned by value; the property \
+        reason = "the ring's bytes, `MODEL_BYTES_MAX` (4 KiB), returned by value; the property \
                   runs on the host only, on a test thread's 2 MiB stack, the fuzzer's or \
                   Kani's"
     )]
-    fn bytes(&self) -> [u8; RING_BYTES_MAX]
+    fn bytes(&self) -> [u8; MODEL_BYTES_MAX]
     {
-        let mut out = [0u8; RING_BYTES_MAX];
+        let mut out = [0u8; MODEL_BYTES_MAX];
         for (dst, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&self.words)
         {
             *dst = word.to_le_bytes();

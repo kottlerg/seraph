@@ -26,7 +26,11 @@ entry below its level, or a `relayed` or `previous` one its settings do not show
 uncounted. A line of a session's sender carries the session's profile in its label in both formats,
 `[profile:name]` and the rfc5424 APP-NAME, as logd's own sinks write it; logdisk reads the profile
 with `QUERY_ORIGIN` once per session reference, and writes `[?:name]` for an origin logd no longer
-keeps ([sinks.md](../logd/docs/sinks.md) § Session origin).
+keeps ([sinks.md](../logd/docs/sinks.md) § Session origin). A console line's `origin` field, in the
+default field list, shows the owner its entry was retained under, read the same way: `sys`, the
+session's class and owner id, `-` for a `previous` entry of no origin, or `?` for an origin logd no
+longer keeps. An rfc5424 line carries no owner ([sinks.md](../logd/docs/sinks.md) § The rfc5424
+format).
 
 A subscription refused `QUERY_STALE` or interrupted is made again after a 10 ms pause: before
 logd's handover, init-logd refuses it so ([handover-protocol.md](../logd/docs/handover-protocol.md)
@@ -77,6 +81,12 @@ torn down, and svctest unmounts it.
   a line longer than that has a file to itself. A write that fails sends the next page to a new
   file too. A file holds whole lines, but for a last line a kill, a power-off or a failed write
   cut.
+- A file of the console format starts with the line `# logdisk layout 2` (`LAYOUT_LINE`), which
+  names the layout of the lines after it: layout 2 is the console format whose field list can name
+  `origin`. A file that starts with no such line holds lines of layout 1, written before the field
+  existed. A file of the rfc5424 format starts with no such line, since a collector reads each of
+  its lines as a syslog message alone. The line counts towards the file's size, and a line that
+  would take a new file past `LOGDISK_FILE_BYTES` after it still has that file to itself.
 - A new file takes its number only once it exists. Once it does, every file numbered at or below
   the newest less `LOGDISK_FILES` is deleted. No file is renamed, so the numbers kept are
   consecutive whenever logdisk stops.
@@ -96,7 +106,7 @@ restart.
 
 | Entry | Values | Default | Meaning |
 |---|---|---|---|
-| `LOGD_SINK_DISK` | logd's sink settings syntax ([sinks.md](../logd/docs/sinks.md) § Settings), the keys `level`, `format`, `fields`, `time`, `relayed`, `previous` and `facility` | `level=debug,format=console,fields=time:host:level:name:procid:msg,time=wall,relayed=yes,previous=yes,facility=3` | the lines shown and their format; `pace`, `backlog` and `colour` are refused, since an external sink is always `skip`, starts from the oldest entry, and writes no colour |
+| `LOGD_SINK_DISK` | logd's sink settings syntax ([sinks.md](../logd/docs/sinks.md) § Settings), the keys `level`, `format`, `fields`, `time`, `relayed`, `previous` and `facility` | `level=debug,format=console,fields=time:host:level:name:procid:origin:msg,time=wall,relayed=yes,previous=yes,facility=3` | the lines shown and their format; `pace`, `backlog` and `colour` are refused, since an external sink is always `skip`, starts from the oldest entry, and writes no colour |
 | `LOGDISK_FILES` | 2 to 64 | 4 | the files kept, the one written included |
 | `LOGDISK_FILE_BYTES` | 4096 to 16 777 216 | 1 048 576 | the size a file is rotated at |
 | `LOGD_HOSTNAME` | a host name, as logd reads its own | none | the `host` field |
@@ -139,7 +149,8 @@ rotation at the size bound with the deletion of the oldest files, a new start's 
 torn one, a failed write's next page in a new file with no number skipped, the walk against
 `shared/log-follow`'s fake logd with every gap reported once before the next line, a page read again
 or lost to a failed write, the `relayed` and `previous` settings, a `previous` entry's lack of wall
-time, and the rendering in each format.
+time, the layout line at the head of each new console-format file and none in rfc5424, and the
+rendering in each format.
 
 svctest's `logdisk` phase runs logdisk under its test recipe
 (`rootfs/system/config/svcmgr/tests/logdisk.svc`, files of 32 KiB, 64 kept): it logs numbered lines

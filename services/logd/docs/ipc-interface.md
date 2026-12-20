@@ -410,6 +410,8 @@ The stored form `log_labels::QUERY_HISTORY` reads (§ Queries). Each entry of lo
 | `level` | an `ipc::stream_labels::LEVEL_*` code (§ Levels) |
 | `kind` | `Text`, a `STREAM_BYTES` line, or `Record`, a `STREAM_RECORD` record with its field table |
 | `bytes` | a text line's bytes without its newline (at most `LINE_BUF_SIZE`, 256), or a record's payload as it arrived (at most `RECORD_MAX_BYTES`, 480) |
+| `owner` | the owner the entry is retained under (`logd_codec::origin::OwnerKey`): the origin class and the owner of its slot, fixed when the entry is retained, so it outlasts its session's origin. A slot of the system's origin, the kernel's, logd's own and every slot the handover installs among them, is the system's (`sys`); a slot of a session's origin takes its session's class (interactive or server) and owner id; an `ORIGIN_PREVIOUS` entry takes the class and owner its persistent store record carries, or no origin (`-`) when the record carries none ([sinks.md](sinks.md) § The ring) |
+| `session` | the session reference of its slot when retained (§ `log_labels::QUERY_SLOTS` (16)): 0 for the system's origin and for an entry of no origin; an `ORIGIN_PREVIOUS` entry of a session's class takes its previous origin's (§ `log_labels::QUERY_ORIGIN` (22)) |
 
 A `Record` entry's field table is a span (start and length into `bytes`) for
 its message and a key span and a value span for each field, in the sender's
@@ -424,9 +426,23 @@ retired slot's entries within a byte bound fixed when logd starts: the machine's
 (`RAM_PER_HISTORY_BYTE`), within `HISTORY_BYTES_MIN` (256 KiB) and `HISTORY_BYTES_MAX` (2 MiB), the
 RAM read from memmgr's `QUERY_POOL_STATUS` and the floor when memmgr does not answer
 (`Bounds::for_ram`). Each entry is charged its bytes, its field table, and its key and value in the
-history map. Retaining an entry past the bound drops the oldest entry no `hold` sink (serial by
-default) shows and has not written, or, when a `hold` sink keeps every entry, the oldest entry of
-the slot with the most entries, until the new one fits. A slot keeps at most its last
+history map, and counted by its `owner`, and within an owner by its `session`. Retaining an entry
+past the bound drops entries until the new one fits, each chosen in three steps
+(`History::victim`):
+
+1. the owner whose entries are charged the most bytes, the system's counted at its bytes less its
+   reserve, a quarter of the bound (`SYSTEM_RESERVED_DIVISOR`), and any other owner taken
+   before the system's at equal bytes;
+2. that owner's session whose entries are charged the most, the lower reference at equal bytes;
+   a previous boot's entries of the owner form one session of it, under its previous origin's
+   reference;
+3. that session's oldest entry no `hold` sink (serial by default) shows and has not written, or,
+   when a `hold` sink keeps every one, the oldest entry of its badge with the most entries.
+
+An owner that fills the history so drops its own entries, those of its busiest session first,
+and never another owner's while it holds more; the system's entries are dropped only while the
+system holds more than its reserve, and more past it than any session's owner holds, so a session
+logging without pause cannot push the system's diagnostics out. A slot keeps at most its last
 `PER_SLOT_HISTORY_MIN` (32) entries, scaled by the byte bound's ratio to the floor, a further entry
 dropping its own oldest entry no `hold` sink shows and has not written, else its oldest, so one
 sender logging without pause does not push a quieter or a dead sender's last lines out alone, and a
@@ -469,7 +485,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (14) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (15) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -542,11 +558,11 @@ words each, from `data[0]`:
 | Word | Content |
 |---|---|
 | 0 | badge: the sender's badge; for a sender on a session's endpoint, the badge's identity, its process badge, whatever the kind (§ Session endpoints) |
-| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2, `SLOT_PREVIOUS` 3), the name's length in bits 8-15, in bit 16 whether the slot is a service of its session (its badge of the session-service kind), bits 17-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
+| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2, `SLOT_PREVIOUS` 3), the name's length in bits 8-15, in bit 16 whether the slot is a service of its session (its badge of the session-service kind), in bit 17 whether it is a previous slot of no origin (`unowned`: its entries came from a persistent store record that carries none, [sinks.md](sinks.md) § The ring), bits 18-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
 | 2 | exit reason of the death that evicted the slot; 0 for any other state |
 | 3-8 | the display name, `MAX_NAME_LEN` (48) bytes little-endian, zero-padded; empty for a slot that registered none |
 | 9 | the slot serial: logd numbers each slot it creates from 1, never reusing a number within an instance, and a history entry names its slot by it |
-| 10 | in bits 0-31 the name generation: the changes of the slot's name and its instance number, a count from 0 that stops at `u32::MAX`, where the slot keeps its last name; in bits 32-63 the session reference of the slot's origin, which `QUERY_ORIGIN` reads: from 1, one per session logd opened, never reused within an instance; 0 for the system's origin ([sinks.md](sinks.md) § Session origin) |
+| 10 | in bits 0-31 the name generation: the changes of the slot's name and its instance number, a count from 0 that stops at `u32::MAX`, where the slot keeps its last name; in bits 32-63 the session reference of the slot's origin, which `QUERY_ORIGIN` reads: from 1, one per session logd opened and one per owner of a session's class among the previous slots (their previous origin), never reused within an instance; 0 for the system's origin and for a previous slot of the system's or of no origin ([sinks.md](sinks.md) § Session origin) |
 
 ### `log_labels::QUERY_HISTORY` (17)
 
@@ -588,7 +604,11 @@ takes 4 + 60 words. A record's bytes are its `STREAM_RECORD` payload, which
 
 The session origin a `QUERY_SLOTS` entry's session reference names ([sinks.md](sinks.md) § Session
 origin). logd keeps an origin while its session is open and, after its end, while a live or retired
-slot of it remains.
+slot of it remains. A previous slot of a session's class names a previous origin instead: the class
+and owner its entries were retained under in the previous boot, which logd makes, ended, when it
+installs the first entry of that owner from the persistent store, and keeps with its previous slots
+(`SlotTable::previous_origin`). A previous origin has no session: it carries no id and no profile
+name.
 
 | Request word | Content |
 |---|---|
@@ -599,10 +619,10 @@ The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a reference logd ke
 
 | Word | Content |
 |---|---|
-| 0 | the class in bits 0-7 (0 interactive, 1 server), the profile name's length in bits 8-15, in bit 16 whether the session ended |
+| 0 | the class in bits 0-7 (0 interactive, 1 server), the profile name's length in bits 8-15, in bit 16 whether the session ended, in bit 17 whether the origin is a previous origin, with bit 16 set, a length of 0, and word 3 0; bits 18-63 0 |
 | 1-2 | the owner's id, 16 bytes little-endian |
-| 3 | logd's id of the session, as `OPEN_SESSION` replied it |
-| 4 on | the profile name, up to `PROFILE_NAME_MAX` (64) bytes, zero-padded to a word |
+| 3 | logd's id of the session, as `OPEN_SESSION` replied it; 0 for a previous origin |
+| 4 on | the profile name, up to `PROFILE_NAME_MAX` (64) bytes, zero-padded to a word; none for a previous origin |
 
 ### `log_labels::QUERY_SLOT_IDENTITY` (23)
 
@@ -1022,7 +1042,7 @@ does not wait inside logd: the caller asks again. The wire format is defined in 
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` (14), checked on every request |
+| `data[0]` | `LOG_LABELS_VERSION` (15), checked on every request |
 | `data[1]` | flags: bit 0 (`AGAIN`) set to ask again for the token in `data[2]`, clear for a new flush; bit 1 (`ORDERLY`) set for a flush before an orderly end of the system; bit 2 (`RESUME`) set for one after an orderly end that did not happen; any other bit, or both `ORDERLY` and `RESUME`, set: `FLUSH_INVALID` |
 | `data[2]` | the token of an earlier answer, with `AGAIN` |
 

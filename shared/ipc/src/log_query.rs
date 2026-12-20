@@ -393,6 +393,11 @@ pub struct SlotEntry
     /// session-service kind (`crate::log_labels::SESSION_SERVICE`); `false`
     /// for a slot of the system's origin.
     pub service: bool,
+    /// Whether the slot has no origin: a [`SLOT_PREVIOUS`] slot whose
+    /// records the persistent store kept with no origin, its
+    /// `session` 0 all the same (`services/logd/docs/sinks.md`
+    /// § Persistent store).
+    pub unowned: bool,
     name: [u8; SLOT_NAME_MAX],
     name_len: usize,
 }
@@ -443,6 +448,8 @@ pub struct SlotFields<'a>
     pub session: u32,
     /// Whether the slot is a service of its session.
     pub service: bool,
+    /// Whether the slot has no origin ([`SlotEntry::unowned`]).
+    pub unowned: bool,
     /// Truncated to [`SLOT_NAME_MAX`] bytes.
     pub name: &'a [u8],
 }
@@ -505,6 +512,7 @@ impl SlotPage
         *state_word = u64::from(slot.state)
             | ((name.len() as u64) << 8)
             | (u64::from(slot.service) << 16)
+            | (u64::from(slot.unowned) << 17)
             | (u64::from(slot.instance) << 32);
         *reason_word = slot.exit_reason;
         pack_bytes(name_words, name);
@@ -573,6 +581,7 @@ pub fn slot_entry(reply: &IpcMessage, index: usize) -> Option<SlotEntry>
         instance: (state_word >> 32) as u32,
         session: (*generation >> 32) as u32,
         service: state_word & (1 << 16) != 0,
+        unowned: state_word & (1 << 17) != 0,
         name,
         name_len,
     })
@@ -611,48 +620,85 @@ pub fn decode_origin_request(msg: &IpcMessage) -> Result<u32, u64>
         .ok_or(QUERY_INVALID)
 }
 
-/// A session origin, as a [`QUERY_ORIGIN`] reply carries it.
+/// A session origin, as a [`QUERY_ORIGIN`] reply carries it: a session of
+/// this logd instance's boot, or a previous boot's origin, which the
+/// persistent store keeps by class and owner alone
+/// (`services/logd/docs/sinks.md` § Persistent store).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OriginEntry
 {
     /// The session's origin class.
     pub class: Class,
     /// Whether the session ended (`crate::log_labels::END_SESSION`, or its
-    /// minter's `RESET_SESSIONS`).
+    /// minter's `RESET_SESSIONS`); always set for a previous boot's origin.
     pub ended: bool,
     /// The session's owner.
     pub owner: OwnerId,
+    /// The session's id and profile name; `None` for a previous boot's
+    /// origin.
+    pub session: Option<OriginSession>,
+}
+
+/// What an [`OriginEntry`] of this boot's session carries beside its class
+/// and owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OriginSession
+{
     /// logd's id of the session, as its `OPEN_SESSION` replied it.
     pub id: SessionId,
     /// The session's profile name.
     pub profile: ProfileName,
 }
 
+impl OriginEntry
+{
+    /// The session's profile name; empty for a previous boot's origin.
+    #[must_use]
+    pub fn profile(&self) -> &[u8]
+    {
+        self.session.as_ref().map_or(&[], |s| s.profile.as_bytes())
+    }
+}
+
+/// Bit 17 of a [`QUERY_ORIGIN`] reply's `data[0]`: a previous boot's origin.
+const ORIGIN_PREVIOUS_BOOT: u64 = 1 << 17;
+
 /// The [`QUERY_ORIGIN`] reply of `origin`: [`QUERY_OK`] with one entry,
 /// `data[0]` the class in bits 0 to 7, the profile name's length in bits 8
-/// to 15 and the ended flag in bit 16, `data[1]` and `data[2]` the owner's
-/// id, `data[3]` the session's id, and the profile name from `data[4]` on. A
-/// reference that names no origin logd keeps is refused [`QUERY_STALE`]
-/// ([`refusal`]).
+/// to 15, the ended flag in bit 16 and the previous-boot flag in bit 17,
+/// `data[1]` and `data[2]` the owner's id, `data[3]` the session's id, and
+/// the profile name from `data[4]` on. A previous boot's origin has the
+/// ended flag, an id word of 0 and no profile name. A reference that names no
+/// origin logd keeps is refused [`QUERY_STALE`] ([`refusal`]).
 #[must_use]
 pub fn origin_reply(origin: &OriginEntry) -> IpcMessage
 {
-    let profile = origin.profile.as_bytes();
+    let profile = origin.profile();
     let [low, high] = origin.owner.words();
+    let (id, previous) = match origin.session
+    {
+        Some(session) => (session.id.word(), 0),
+        None => (0, ORIGIN_PREVIOUS_BOOT | (1 << 16)),
+    };
     IpcMessage::builder(reply_label(QUERY_OK, 1, false))
         .word(
             0,
-            origin.class.code() | ((profile.len() as u64) << 8) | (u64::from(origin.ended) << 16),
+            origin.class.code()
+                | ((profile.len() as u64) << 8)
+                | (u64::from(origin.ended) << 16)
+                | previous,
         )
-        .words(1, &[low, high, origin.id.word()])
+        .words(1, &[low, high, id])
         .bytes(4, profile)
         .build()
 }
 
 /// The origin a [`QUERY_ORIGIN`] reply carries. `None` for a refusal, a
-/// reply of another count, an unknown class, a bit set past the ended flag,
-/// a session id [`SessionId::from_word`] refuses, or a profile name outside
-/// the name form or longer than the reply's words.
+/// reply of another count, an unknown class, a bit set past the
+/// previous-boot flag, a session id [`SessionId::from_word`] refuses, a
+/// profile name outside the name form or longer than the reply's words, or a
+/// previous boot's origin without the ended flag or with an id word or a
+/// profile name.
 #[must_use]
 pub fn origin_entry(reply: &IpcMessage) -> Option<OriginEntry>
 {
@@ -661,17 +707,32 @@ pub fn origin_entry(reply: &IpcMessage) -> Option<OriginEntry>
         return None;
     }
     let head = reply.word(0);
-    if head >> 17 != 0
+    if head >> 18 != 0
     {
         return None;
     }
     let len = usize::try_from((head >> 8) & 0xFF).ok()?;
+    let ended = head & (1 << 16) != 0;
+    let session = if head & ORIGIN_PREVIOUS_BOOT == 0
+    {
+        Some(OriginSession {
+            id: SessionId::from_word(reply.word(3))?,
+            profile: ProfileName::from_words(reply.words().get(4..)?, len)?,
+        })
+    }
+    else if ended && len == 0 && reply.word(3) == 0
+    {
+        None
+    }
+    else
+    {
+        return None;
+    };
     Some(OriginEntry {
         class: Class::from_code(head & 0xFF)?,
-        ended: head & (1 << 16) != 0,
+        ended,
         owner: OwnerId::from_words(reply.word(1), reply.word(2)),
-        id: SessionId::from_word(reply.word(3))?,
-        profile: ProfileName::from_words(reply.words().get(4..)?, len)?,
+        session,
     })
 }
 
@@ -1334,6 +1395,7 @@ mod tests
                 instance: if i == 1 { u32::MAX } else { 2 * i as u32 },
                 session: if i == 2 { u32::MAX } else { 3 * i as u32 },
                 service: i % 2 == 0,
+                unowned: i % 3 == 1,
                 name,
             }));
         }
@@ -1347,6 +1409,7 @@ mod tests
             instance: 0,
             session: 0,
             service: false,
+            unowned: false,
             name: b"over",
         }));
         let reply = page.reply(true);
@@ -1515,17 +1578,50 @@ mod tests
                 class,
                 ended,
                 owner: OwnerId([3; 16]),
-                id: SessionId {
-                    slot: 4,
-                    generation: 1,
-                },
-                profile: ProfileName::new(name).unwrap(),
+                session: Some(OriginSession {
+                    id: SessionId {
+                        slot: 4,
+                        generation: 1,
+                    },
+                    profile: ProfileName::new(name).unwrap(),
+                }),
             };
             let reply = origin_reply(&origin);
             assert!(reply.word_count() <= MSG_DATA_WORDS_MAX);
             assert_eq!(origin_entry(&reply), Some(origin));
         }
         assert_eq!(origin_entry(&refusal(QUERY_STALE)), None);
+        // A previous boot's origin: class and owner, ended, no id or profile.
+        let previous = OriginEntry {
+            class: Class::Interactive,
+            ended: true,
+            owner: OwnerId([9; 16]),
+            session: None,
+        };
+        let reply = origin_reply(&previous);
+        assert_eq!(reply.word(3), 0);
+        assert_eq!(origin_entry(&reply), Some(previous));
+        // One with an id word, a profile length, or the ended flag clear is
+        // refused.
+        for (word, set) in [(3usize, 5u64), (0, 3 << 8), (0, 0)]
+        {
+            let mut words = reply.words().to_vec();
+            if set == 0
+            {
+                words[0] &= !(1 << 16);
+            }
+            else
+            {
+                words[word] |= set;
+            }
+            let bad = IpcMessage::builder(reply.label).words(0, &words).build();
+            assert_eq!(origin_entry(&bad), None);
+        }
+        // A bit past the previous-boot flag is refused.
+        let mut words = reply.words().to_vec();
+        words[0] |= 1 << 18;
+        let bad = IpcMessage::builder(reply.label).words(0, &words).build();
+        assert_eq!(origin_entry(&bad), None);
     }
 
     fn view(seq: u64, kind: u8, bytes: &[u8]) -> HistoryEntryView<'_>
@@ -1826,6 +1922,7 @@ mod proofs
             instance: kani::any(),
             session: kani::any(),
             service: kani::any(),
+            unowned: kani::any(),
             name: &name[..len],
         });
     }

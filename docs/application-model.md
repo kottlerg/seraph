@@ -43,7 +43,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | Server sessions (§ Server preset) | #2157 |
-| Unsealed agents and the runner entry (§ Unsealed agents) | #2158 |
+| An agent's executable path and the runner entry (§ Unsealed agents) | #2158 |
 | Consent on the attention screen (§ Grants) | #2166 (v0.3.0) |
 | The `pty` ask (§ Asks and declarations) | #150 (v0.3.0) |
 | Owner scope, owner stores and sets (§ Stores and sets) | #2172 (v0.5.0) |
@@ -456,14 +456,15 @@ Code with no signer (a build script, a program a person just compiled) runs as a
 that starts it ([Signing and Chain of Trust](signing.md) § Code with no signer). procmgr's create of
 an agent, its record and sessiond's flag of a tree are built
 ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 61:
-`CREATE_UNSEALED`); an agent's start under its creator's view and the runner entry are design
-intent, not yet implemented (#2158). The rule:
+`CREATE_UNSEALED`); an agent's start under its creator's view (`INHERIT_VIEW`) is built too, and its
+executable path and the runner entry are design intent, not yet implemented (#2158). The rule:
 
 - Only an entry whose seal carries `runs-unsealed`, in a process tree its profile's
   `unsealed = yes` flags, or an agent of one, creates an agent; both are off by default.
 - An agent is recorded as an agent of its creator's identity. It has no container and no grant of
-  its own: it runs under its creator's view, so it holds exactly what that view holds, the
-  creator's container and `/self` names included, and nothing more.
+  its own: it runs under its creator's view (`INHERIT_VIEW`; the view service refuses its
+  `LAUNCH_VIEW`), so it holds exactly what that view holds, the creator's container and `/self`
+  names included, and nothing more.
 - A leader never creates an agent. A leader's request to run an unsealed file launches the image's
   runner entry as a job, and the runner creates the agent, which holds the runner's grants, not the
   leader's.

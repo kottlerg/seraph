@@ -669,12 +669,12 @@ loader reached only through such an image is a defect, not an attack.
 - procmgr loads an agent's ELF only for a creator whose entry declares `runs-unsealed`, below the
   leader of a process tree its profile flags (`ProcessTable::agent_identity` in
   `services/procmgr/process-table/src/lib.rs`), reads it once into frames only it maps, and plans
-  every create's load through one function, `elf::plan`, which composes the parsers above,
-  holds the TLS template and the RELRO span inside the load span, and is fuzzed and proven on that
-  path; the agent is loaded private and runs with the app role alone
-  (`services/procmgr/src/unsealed.rs`; [signing.md](signing.md) § Verifier Discipline, The
-  unsealed exception). That it runs under its creator's view and holds nothing more is planned
-  ([#2158](https://github.com/kottlerg/seraph/issues/2158)).
+  every create's load through one function, `elf::plan`, which composes the parsers above, holds the
+  TLS template's initialised bytes and the RELRO span inside the load span, and is fuzzed and proven
+  on that path; the agent is loaded private and runs with the app role alone
+  (`services/procmgr/src/unsealed.rs`; [signing.md](signing.md) § Verifier Discipline, The unsealed
+  exception). It runs under its creator's view (`INHERIT_VIEW`) and holds nothing more, since the
+  view service refuses its `LAUNCH_VIEW`.
 
 **Fuzz targets and proof harnesses.**
 
@@ -961,7 +961,7 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   ([#2172](https://github.com/kottlerg/seraph/issues/2172)).
 - Unsealed agents: code no key signed runs only as an agent of an app entry that declares
   `runs-unsealed`, in a process tree its profile flags, under its creator's view
-  (`services/procmgr`; [#2158](https://github.com/kottlerg/seraph/issues/2158)).
+  (`services/procmgr`, `services/viewd`).
 
 **Fuzz targets and proof harnesses.**
 
@@ -1159,8 +1159,7 @@ servers of a session's endpoints execute as built.
   `services_share` (`services/sessiond`;
   [services/sessiond/README.md](../services/sessiond/README.md)).
 - Code no key signed runs only as an agent of an entry that declares `runs-unsealed`, in a process
-  tree its profile flags, under its creator's view (`services/procmgr`;
-  [#2158](https://github.com/kottlerg/seraph/issues/2158)).
+  tree its profile flags, under its creator's view (`services/procmgr`, `services/viewd`).
 
 **Fuzz targets and proof harnesses.**
 

@@ -717,25 +717,25 @@ be read, every cell is owed.
 `host-tests` runs on every change. The `kani` jobs prove the crates the change can affect, one job
 per crate or per shard of a crate, and `fuzz` runs the targets whose crates the change can affect,
 and every target when it can affect the engine, the targets' crate or the fuzz driver; `master`'s
-push run runs every target when the change can affect any of them, or xtask, which drives them.
-Both measure the change from the same base as the cells, so a
-proof or a fuzz run that a red or cancelled `master` run left unproven stays owed too. The proofs
-follow the rule above that a run proves the change no other run proves or is proving: `master`'s
-push run of a merge proves the merge's change, so a pull request whose base is `master`'s tip, whose
-run passed or is proving its change, owes no proof and runs no `kani` job. While a red or cancelled
-`master` run leaves a change unproven, a pull request's base lies below the tip, and its run proves
-from that base, its own change included, so the head that merges onto a red tip under the batch rule
-has shown the tip's proofs green. An input of
-every proof is what can change a harness's verdict or what is stored as one: Cargo's configuration,
-the toolchain pin, the command that holds the Kani pin, the arguments Kani runs with and the judge
-of its output, and `kani.yml`, whose `prove` job runs that command and stores its pass. The
-workspace manifest and lock file count by each crate's share of them (the lock entries its build
-resolves, the manifest less its member lists), so a change to one proves only the crates whose share
-it changes, and those a source of whose closure reads it whole. The other workflows decide whether a
-job runs, not what a harness proves, so they are inputs of every build but of no proof; a change to
-`build-test.yml`, which calls the `kani` jobs, also has them prove the crate with the fewest
-harnesses, past any pass stored for it, so the call is exercised. The `summary` job reports the run:
-it fails when a job failed or was cancelled, or was skipped although the change owed it.
+push run runs every target when the change can affect any of them, or xtask, which drives them, and
+so does a pull request's run whose base lies below `master`'s tip. Both measure the change from the
+same base as the cells, so a proof or a fuzz run that a red or cancelled `master` run left unproven
+stays owed too. The proofs follow the rule above that a run proves the change no other run proves or
+is proving: `master`'s push run of a merge proves the merge's change, so a pull request whose base
+is `master`'s tip, whose run passed or is proving its change, owes no proof and runs no `kani` job.
+While a red or cancelled `master` run leaves a change unproven, a pull request's base lies below the
+tip, and its run proves from that base, its own change included, so the head that merges onto a red
+tip under the batch rule has shown the tip's proofs green. An input of every proof is what can
+change a harness's verdict or what is stored as one: Cargo's configuration, the toolchain pin, the
+command that holds the Kani pin, the arguments Kani runs with and the judge of its output, and
+`kani.yml`, whose `prove` job runs that command and stores its pass. The workspace manifest and lock
+file count by each crate's share of them (the lock entries its build resolves, the manifest less its
+member lists), so a change to one proves only the crates whose share it changes, and those a source
+of whose closure reads it whole. The other workflows decide whether a job runs, not what a harness
+proves, so they are inputs of every build but of no proof; a change to `build-test.yml`, which calls
+the `kani` jobs, also has them prove the crate with the fewest harnesses, past any pass stored for
+it, so the call is exercised. The `summary` job reports the run: it fails when a job failed or was
+cancelled, or was skipped although the change owed it.
 
 The bounded proofs gate `master`'s push runs on the crates their merges can affect, not on the whole
 set, which burn-in checks against the stored passes and the release host runs prove past them

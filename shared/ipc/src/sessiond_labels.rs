@@ -292,19 +292,20 @@ pub const HOLD_NONCE: u64 = 0x686f_6c64_6e6f_6e63;
 pub const HOLD_ARG: &str = "hold";
 
 /// sessiond's `argv[1]` in the usertest image, whose recipe seeds it, after
-/// `vfsd.sessions` and `logd.sessions`, with [`TEST_SEEDS`] in that order:
-/// sessiond then takes those seeds under their names, a profile's `seeds`
-/// key gives them to its leader by name, and its `on_exit = shutdown` powers
-/// the system off with `pwrmgr.shutdown` when its leader exits
+/// `vfsd.sessions`, `logd.sessions` and `timed`, with [`TEST_SEEDS`] in
+/// that order: sessiond then takes those seeds under their names, a profile's
+/// `seeds` key gives them to its leader by name, and its `on_exit = shutdown`
+/// powers the system off with `pwrmgr.shutdown` when its leader exits
 /// (docs/testing.md § Test-image exception). Without the argument sessiond
 /// takes no such seed and refuses a profile that names one.
 pub const TEST_SEEDS_ARG: &str = "test-seeds";
 
 /// The seeds sessiond takes under [`TEST_SEEDS_ARG`], by name, in the order
 /// its usertest-image recipe's `seed` key lists them after its two session
-/// minters. The first is the authority sessiond powers off with, which no
-/// session receives; a profile's `seeds` key names any of the others for its
-/// sessions' view service, which takes them in `viewd_labels::NAMED_CAPS`.
+/// minters and `timed`. The first is the authority sessiond powers off with,
+/// which no session receives; a profile's `seeds` key names any of the others
+/// for its sessions' view service, which takes them in
+/// `viewd_labels::NAMED_CAPS`.
 pub const TEST_SEEDS: [&str; 4] = [
     "pwrmgr.shutdown",
     "pwrmgr.deny",

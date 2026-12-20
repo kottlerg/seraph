@@ -692,18 +692,21 @@ pub struct ProcessInfo
     /// `svcmgr_errors::UNAUTHORIZED`. See `docs/capability-model.md`
     /// § Kind and rights pattern.
     ///
-    /// Every process reads this slot and uses it (via the
-    /// `registry-client` crate) to resolve a service name to a SEND cap
-    /// on that service's endpoint. The publish-authority caps are held
-    /// by init, devmgr, and svcmgr itself — not by callers of this cap.
+    /// A process outside every session's tree reads this slot and uses it
+    /// (via the `registry-client` crate) to resolve a service name to a
+    /// SEND cap on that service's endpoint. A process in a session's tree
+    /// holds no registry and finds each capability its session gives it by
+    /// name instead (`std::os::seraph::bootstrap_cap`). The
+    /// publish-authority caps are held by init, devmgr, and svcmgr itself —
+    /// not by callers of this cap.
     ///
     /// This is the **only** service-discovery slot in `ProcessInfo`.
-    /// New services do not get their own dedicated slot; they are
-    /// resolved by name through this single handle. `log_send_cap`
-    /// below is the one exception: the endpoint it names differs by the
-    /// process's session, and is the origin of the process's lines,
-    /// which a name the registry resolves alike for every caller cannot
-    /// give.
+    /// New services do not get their own dedicated slot; a process outside
+    /// every session's tree resolves them by name through this single
+    /// handle. `log_send_cap` below is the one exception: the endpoint it
+    /// names differs by the process's session, and is the origin of the
+    /// process's lines, which a name the registry resolves alike for every
+    /// caller cannot give.
     ///
     /// init creates svcmgr's endpoint before it bootstraps procmgr, so
     /// procmgr mints a nonzero cap for every child it spawns outside a

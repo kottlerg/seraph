@@ -165,8 +165,9 @@ four categories.
 Handshake-checked namespaces carry the version in their first-contact handshake, and the receiver
 rejects a mismatch; `devmgr_labels` and `devmgr_dma_labels` instead carry it in `data[0]` of every
 request, which devmgr checks each time, and `iommu_labels` does the same, checked by the IOMMU
-driver, as does `log_labels` for its labels `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_FLUSH`,
-`LOG_SUBSCRIBE`, `SINK_LIST` and `SINK_SET`, checked by logd, and `acpid_labels`, checked by acpid.
+driver, as does `log_labels` for its labels `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`,
+`QUERY_SLOT_IDENTITY`, `LOG_FLUSH`, `LOG_SUBSCRIBE`, `SINK_LIST` and `SINK_SET`, checked by
+logd, and `acpid_labels`, checked by acpid.
 Only `ns_labels` is implicitly covered: its caps descend from the `vfsd_labels::GET_SYSTEM_ROOT_CAP`
 and `fs_labels::FS_MOUNT` handshakes, so
 the parent channel stands in for the version check. The remaining constants are markers that exist

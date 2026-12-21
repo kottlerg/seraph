@@ -49,6 +49,41 @@ fn main_vm_report<'a>(regs: &'a [u64], code: &'a [u8], frames: &'a [u64]) -> Rep
     }
 }
 
+// Defect caught: a block longer than `MAX_LINES`, whose head logd would drop
+// from a crash report's slot, so the slot's history no longer holds the block;
+// a field or a register added to the block without `MAX_LINES` growing.
+#[test]
+fn the_longest_block_is_max_lines_long_and_no_block_is_longer()
+{
+    let frames: Vec<u64> = (0..u64::try_from(MAX_FRAMES).unwrap() + 4).collect();
+    let code = [0u8; MAX_CODE_BYTES + 4];
+    let mut longest = 0;
+    for arch in [Arch::X86_64, Arch::Riscv64]
+    {
+        let regs: Vec<u64> = (0..u64::try_from(arch.register_names().len()).unwrap()).collect();
+        let faults = [
+            Fault::Vm {
+                access: Access::Write,
+                addr: 0,
+                pager_reason: Some(3),
+            },
+            Fault::Exception { code: 0, aux: 0 },
+        ];
+        for fault in faults
+        {
+            let report = Report {
+                arch,
+                fault,
+                ..main_vm_report(&regs, &code, &frames)
+            };
+            let lines = report.emit(|_| {});
+            assert!(lines <= MAX_LINES, "{arch:?} {fault:?}: {lines} lines");
+            longest = longest.max(lines);
+        }
+    }
+    assert_eq!(longest, MAX_LINES, "no block reaches MAX_LINES");
+}
+
 #[test]
 fn a_complete_main_thread_report_round_trips_and_passes_the_check()
 {

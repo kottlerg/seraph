@@ -53,7 +53,11 @@ back to the caller uncounted, no part of the drop count, for a sender that owes 
 and sends it again: crashd, the one caller, for its report blocks
 ([crashd operation](../../services/crashd/docs/operation.md) § Bounds). It is sent at once, past a
 thread's held lines and the process's log sender, neither of which could tell it whether logd
-took the line.
+took the line. `emit_line_on(cap, ipc_buf, level, line) -> bool` is `emit_line` on a given log
+`SEND` in place of the process's own cap, with the same bounds and the same meaning of its result;
+std exposes it as `std::os::seraph::log::emit_line_on(cap, level, line) -> bool`, with which crashd
+sends a report block on the `SEND` procmgr mints for the crash report, so the call deadline std
+installs in its copy of the library bounds it.
 A thread may hold its lines (`HeldQueue`): while it does, a message it logs on the process's
 installed log cap is queued, at most `HELD_BYTES` bytes of them, and sent in order when its
 outermost hold ends (`release_held`). The thread counts its holds, and marks a queued message, in a

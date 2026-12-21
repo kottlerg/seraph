@@ -206,7 +206,9 @@ each in its format, and writes it to its output.
   bound drops a slot's own oldest entry no `hold` sink shows and has not written, else its oldest,
   so a sender's lines below every `hold` sink's level, which no window paces, do not push out its
   own lines a sink has still to write; the kernel's slot and logd's own, which no window paces at
-  all, keep the entries a `hold` sink shows and has not written.
+  all, keep the entries a `hold` sink shows and has not written. A crash report's slot keeps at
+  least `crash_report::MAX_LINES` entries, so the crash block in it is held whole
+  ([ipc-interface.md](ipc-interface.md) § History).
 - A `skip` sink holds no sender and keeps no entry: what the history evicts before it is read is
   counted as dropped.
 - A crash-report block reaches the history whole and in order, except a line crashd sends after

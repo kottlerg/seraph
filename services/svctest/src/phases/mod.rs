@@ -143,6 +143,7 @@ pub mod charge_node;
 pub mod checkpoint;
 pub mod console_whole_lines;
 pub mod crash;
+pub mod crash_origin;
 pub mod crash_reports;
 pub mod crashd;
 pub mod critical_creates;
@@ -362,6 +363,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(pwrmgr::deny_only());
     out.extend_from_slice(svcmgr::phases());
     out.extend_from_slice(sessiond::phases());
+    out.extend_from_slice(crash_origin::phases());
     out.extend_from_slice(session_trust::phases());
     // After session_trust, whose older statement sessiond would refuse below
     // the sequence this phase records.

@@ -3132,6 +3132,21 @@ pub mod log {
         unsafe { ::log::emit_line(current_ipc_buf(), level, line) }
     }
 
+    /// [`emit_line`] on the log `SEND` `cap` in place of the process's own
+    /// log cap (`::log::emit_line_on`), under the same bounds, the calling
+    /// thread's call deadline among them, the same level filter, and the same
+    /// meaning of its result; `true`, with nothing sent, for a `cap` of 0.
+    /// crashd writes a report block on the `SEND` procmgr mints for the crash
+    /// report with it.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[must_use]
+    pub fn emit_line_on(cap: u64, level: u64, line: &str) -> bool {
+        // SAFETY: `current_ipc_buf` is null or this thread's registered IPC
+        // buffer page (`_start` and the spawn trampoline set it after
+        // registering).
+        unsafe { ::log::emit_line_on(cap, current_ipc_buf(), level, line) }
+    }
+
     /// Macro entry point of a bare `log!`: [`__emit_at`] at the info
     /// level.
     #[doc(hidden)]

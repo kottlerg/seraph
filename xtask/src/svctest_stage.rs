@@ -1740,8 +1740,8 @@ mod tests
         assert!(tests.join(UBENCH_RECIPE).is_file());
 
         // Each differs from its default in the lines that make it the
-        // services layer's: crashd's names crashme for core dumps and holds a
-        // fault for a shorter stall, oomd's acts after a shorter cooldown,
+        // services layer's: crashd's names crashme for core dumps, keeps a
+        // smaller core directory and holds a fault for a shorter stall, oomd's acts after a shorter cooldown,
         // sessiond's holds the registrations svctest names, logdisk's keeps
         // smaller files, sessiond's, pwrmgr's and acpid's publish their
         // no-right twins.
@@ -1750,7 +1750,7 @@ mod tests
                 CRASHD_RECIPE,
                 &[(
                     "env = CORE_DUMP=no CRASHD_OOM_STALL_MS=10000",
-                    "env = CORE_DUMP=crashme CRASHD_OOM_STALL_MS=5000",
+                    "env = CORE_DUMP=crashme CORE_DIR_BYTES=4194304 CRASHD_OOM_STALL_MS=5000",
                 )][..],
             ),
             (

@@ -23,7 +23,10 @@ request, bounds that handling, and what it cannot report.
    it logs a warning and writes no live core; without the seed it declines each fault without
    waiting for the log.
 3. It reads its core-dump policy from the `CORE_DUMP` entry of its environment and logs it
-   ([Core Dump](#core-dump)), and its stall from `CRASHD_OOM_STALL_MS` ([Hold](#hold)).
+   ([Core Dump](#core-dump)), the core directory's budget from `CORE_DIR_BYTES`, a number of bytes
+   at most `CORE_DIR_BYTES_MAX`, logging a warning when it cuts one to that or one does not parse,
+   which then gives `CORE_DIR_BYTES_MAX` ([core-format.md](core-format.md) § Directory), and its
+   stall from `CRASHD_OOM_STALL_MS` ([Hold](#hold)).
 4. It sends `REGISTER_CRASH_SERVICE` with a Thread cap of its main thread, and receives a `RECV` cap
    on procmgr's crash endpoint, which every process procmgr creates has its exception class bound
    to ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Crash Endpoint and Debug
@@ -60,11 +63,17 @@ Authority). crashd:
    process blocked on a fault at the same instruction, whose fault some other handler holds, is not
    taken for the faulting one: its badge is not the message's;
 3. reads the bytes at the instruction pointer through the same cap, since every thread of the
-   process shares its address space;
-4. logs the block ([block-format.md](block-format.md)), stopping at the first line logd does not
-   take within the report's bound ([Bounds](#bounds));
-5. writes a core of the process when its policy names it ([Core Dump](#core-dump)), and logs the
-   dump's line;
+   process shares its address space, and asks procmgr, through its debug authority, for the crash
+   report's `SEND` on the process's log source
+   ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 63: `CRASH_REPORTER`),
+   under the report's bound;
+4. logs the block ([block-format.md](block-format.md)) on that `SEND`, so logd keeps it in the
+   crash report's slot under the process's origin, stopping at the first line logd does not take
+   within the report's bound ([Bounds](#bounds)); the lines from that one on follow the decline
+   (step 9). Without the `SEND` the lines go on crashd's own log cap;
+5. when its policy names the process ([Core Dump](#core-dump)), asks logd for the owner of the
+   crash report's origin on the `SEND` (`CRASH_ORIGIN`), which names the core
+   ([core-format.md](core-format.md) § Directory), writes the core, and logs the dump's line;
 6. waits on logd's flush barrier until logd has written the lines it took before the wait to the
    sinks that hold the log, within what is left of the report's 2 s bound ([Bounds](#bounds)),
    asking again after each retry hint (`ipc::log_flush::wait`); logd answers at once when no sink
@@ -77,9 +86,13 @@ Authority). crashd:
    (`LIST_PROCESSES`, asked every 2 ms, `TEARDOWN_POLL`), for at most 1 s (`TEARDOWN_BOUND`),
    before it logs anything more. procmgr unlists a process and tears its threads down under one
    hold of its process table, so once the process is unlisted none of its threads runs;
-9. logs the lines of the block logd did not take in step 4, from the first on, so the block
-   reaches the log whole, short of a line logd does not take within that log call's bound
-   ([block-format.md](block-format.md#delivery) § Delivery).
+9. logs the lines of the block logd did not take in step 4, from the first on, on its own log cap,
+   under `[crashd]`, so the block reaches the log whole, short of a line logd does not take within
+   that log call's bound ([block-format.md](block-format.md#delivery) § Delivery), then deletes the
+   `SEND`. The process has died by then, and logd retires the crash report's slot at the death,
+   after which it drops a line on the `SEND` and answers it as taken
+   ([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash reports), so these lines are
+   kept outside the flagged slot.
 
 The block's lines logd takes in step 4 and the dump's line are logged before the decline, so the
 kernel's diagnostic of the kill does not land among them on the serial console; the lines of step 9
@@ -287,8 +300,9 @@ A dump follows the lines of the block logd took within the report's bound (step 
    `ipc::PENDING_TRIES` pauses, about a second, over the whole dump), then
    lists the address space's pages (`SYS_THREAD_LIST_PAGES`), reads the image's ELF header at the
    load bias for the core's `NT_AUXV`, and lays the core out within the per-core budget.
-6. It deletes the `.part` files earlier dumps left, and the oldest cores until the new one fits
-   the directory budget.
+6. It deletes the `.part` files earlier dumps left, and cores by owner until the new one fits
+   the directory budget, as the directory's names alone say ([core-format.md](core-format.md)
+   § Eviction).
 7. It writes the core under its `.part` name, reading the pages through the faulting thread's
    cap, and renames it. A page the read finds not present, one memmgr evicted since the list, is
    made resident through procmgr and read again, under the dump's bound of step 5: its pauses count
@@ -358,8 +372,10 @@ Its steps, in order, under the dump's bound ([Bounds](#bounds)):
    read that fails, the process having ended since the attach among the causes, leaves the core
    without `NT_AUXV`, as it leaves a crash core.
 7. It lays the core out within the per-core budget from the snapshot's runs and thread records
-   ([core-format.md](core-format.md) § Live cores), deletes the `.part` files and the oldest
-   cores as step 6 of [Core Dump](#core-dump) does, and writes the core under its `.part` name
+   ([core-format.md](core-format.md) § Live cores), takes the core's owner as a crash core's (the
+   crash report's `SEND` and `CRASH_ORIGIN`, step 5 of [Per Fault](#per-fault)), writing no
+   line on that `SEND`, deletes the `.part` files and cores by owner as step 6 of
+   [Core Dump](#core-dump) does, and writes the core under its `.part` name
    from the object's pages, a window of 64 pages (`WINDOW_PAGES`) attached at a time, and renames
    it.
 8. It releases the object (`OBJECT_RELEASE`). Every path after a snapshot was taken releases it

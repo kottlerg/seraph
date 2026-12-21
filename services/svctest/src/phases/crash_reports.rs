@@ -177,7 +177,7 @@ fn origin_of_report(reporter: u64, what: &str, phase: &str) -> CrashOrigin
 }
 
 /// The origin `session` names, through `query`.
-fn origin_of(query: u64, session: u32, what: &str, phase: &str) -> OriginEntry
+pub(super) fn origin_of(query: u64, session: u32, what: &str, phase: &str) -> OriginEntry
 {
     let reply = logd_query_call(query, &origin_request(session));
     assert_eq!(
@@ -190,7 +190,7 @@ fn origin_of(query: u64, session: u32, what: &str, phase: &str) -> OriginEntry
 }
 
 /// Assert that `slot` is a crash report's slot: flagged, under logd's name.
-fn assert_crash_slot(slot: &SlotEntry, what: &str, phase: &str)
+pub(super) fn assert_crash_slot(slot: &SlotEntry, what: &str, phase: &str)
 {
     assert!(
         slot.crash_report,

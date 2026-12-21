@@ -30,6 +30,10 @@ free_pool = { path = "../memmgr/free-pool", package = "memmgr-free-pool" }
 # `READ`, its error codes, and `decode_reply`: the drivers phases read the
 # entropy driver through the `hwrng` class protocol.
 hwrng-protocol = { path = "../../shared/hwrng-protocol" }
+# `store::classify` and `store::evict`: the crash_origin phase reads the core
+# directory's names as the crash service does and checks each dump's evictions
+# against the rule.
+core-file = { package = "crashd-core-file", path = "../crashd/core-file" }
 ipc = { path = "../../shared/ipc" }
 # The fixture record of svctest's staged recipe, and the fixtures it names:
 # svctest refuses a run whose image does not stage exactly the declared set.

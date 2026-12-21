@@ -18,17 +18,22 @@ which the session's launches grant only an entry its grants name
 The build creates the directory on every image
 ([rootfs/README.md](../../../rootfs/README.md)).
 
-A core is named `<seq>-<label>.core`:
+A core is named `<seq>-<owner>-<label>.core`:
 
 - `<seq>` is ten decimal digits, one more than the highest sequence number of a core or a partial
   core in the directory, so the lowest is the oldest. FAT keeps no modification time crashd can
   read, so the order is the name's.
+- `<owner>` is the owner of the process's origin, which logd answers on the crash report's `SEND`
+  (`CRASH_ORIGIN`, [logd IPC interface](../../logd/docs/ipc-interface.md#crash-reports)): `sys`
+  for the system's origin, `i` (an interactive session's class) or `s` (a server session's)
+  followed by the owner id's 16 bytes as 32 lower-case hexadecimal digits, the high digit of each
+  byte first, and `none` when crashd had no answer within the dump's bound.
 - `<label>` is the last `/`-separated component of the process's name, the first string of its
   argv, with every byte outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-` replaced by `_`, cut to
   48 bytes, and `process` when that leaves it empty.
 
-crashd writes a core as `<seq>-<label>.core.part` and renames it to its name once every byte is
-written, so a file named `.core` is complete. A `.part` that a dump left, cancelled or failed, is
+crashd writes a core as `<seq>-<owner>-<label>.core.part` and renames it to its name once every byte
+is written, so a file named `.core` is complete. A `.part` that a dump left, cancelled or failed, is
 deleted by the next dump.
 
 Two byte budgets bound what the directory holds:
@@ -36,10 +41,25 @@ Two byte budgets bound what the directory holds:
 | Budget | Value | When it is reached |
 |---|---|---|
 | Per core (`CORE_BYTES_MAX`) | 2 MiB, the head included | Page runs that do not fit are left out ([Page runs](#page-runs)) |
-| Directory (`CORE_DIR_BYTES_MAX`) | 64 MiB of complete cores | The oldest cores are deleted until the new one fits |
+| Directory (`CORE_DIR_BYTES_MAX`) | 64 MiB of complete cores, or less when crashd's `CORE_DIR_BYTES` setting gives less | Cores are deleted by owner until the new one fits ([Eviction](#eviction)) |
 
 Both are constants of `services/crashd/src/dump.rs`; [operation.md](operation.md) § Bounds says
 how the per-core budget follows from the dump's bound.
+
+### Eviction
+
+While the complete cores and the new one exceed the directory budget, crashd deletes the oldest core
+of the owner holding the most bytes, counting only owners that hold a core and the new core's owner
+with the new core's bytes; of two owners holding as many, the one whose newest core is the newer,
+the new core being the newest of all (`core_file::store::evict`). One owner's cores so push
+another's out only while that other holds more, down to an equal share. A core larger than the
+budget on its own is not written.
+
+The name is the only record of a core's owner that eviction reads: crashd lists the directory on
+every dump and keeps nothing of it between dumps, so a crashd started over a directory another
+instance filled chooses the cores that instance would have. A name crashd did not write is hostile
+input: one in the older `<seq>-<label>.core` form, or whose owner field is not one of the forms
+above, is filed under `none`, and its owner is used for nothing but eviction.
 
 ---
 

@@ -2048,24 +2048,12 @@ fn line_message(line: &str, level: u64, named: u64) -> IpcMessage
         .build()
 }
 
-/// [`emit`] of one line, `line`, as one `STREAM_BYTES` message, reporting
-/// whether the log took it, for a sender that owes a run of lines whole and
-/// sends a line again when it was not taken (crashd's report blocks,
-/// `services/crashd/docs/operation.md` § Bounds).
-///
-/// Returns `false` when the line's call failed, a call unanswered within its
-/// bound or the thread's call deadline among them, after which the receiver
-/// may still hold the line ([`LOG_CALL_TIMEOUT_MS`]); when logd refused it
-/// [`WINDOW_FULL`] and the wait for room would pass the call's bound or the
-/// thread's call deadline; and on a null `ipc_buf`. A line refused so is
-/// handed back, not counted as dropped ([`DROPPED`]): the caller sends it
-/// again, and no notice reports a line that still arrives. Returns `true`
-/// when the call was answered, and when nothing is owed: no cap is installed,
-/// or `level` is more verbose than the process's ([`enabled`]). A line
-/// longer than one message is cut to fit it ([`line_message`]). The line is
-/// sent at once, past the thread's held lines and the process's log sender
-/// ([`log_call`]), so it can reach logd before lines logged ahead of it, and
-/// its call waits on the receiver as any call does.
+/// [`emit_line_on`] on the process's installed log cap: one line, `line`,
+/// as one `STREAM_BYTES` message, reporting whether the log took it, for a
+/// sender that owes a run of lines whole and sends a line again when it was
+/// not taken (crashd's report blocks when it holds no crash report's `SEND`,
+/// `services/crashd/docs/operation.md` § Bounds). Returns `true` too when no
+/// cap is installed.
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
@@ -2074,6 +2062,37 @@ fn line_message(line: &str, level: u64, named: u64) -> IpcMessage
 pub unsafe fn emit_line(ipc_buf: *mut u64, level: u64, line: &str) -> bool
 {
     let cap = ensure_badged_cap(ipc_buf);
+    // SAFETY: the caller's contract covers `ipc_buf`.
+    unsafe { emit_line_on(cap, ipc_buf, level, line) }
+}
+
+/// One line, `line`, as one `STREAM_BYTES` message on `cap`, the process's
+/// installed log cap or another `SEND` on a log endpoint (crashd's crash
+/// report's, `ipc::procmgr_labels::CRASH_REPORTER`), reporting whether the
+/// log took it.
+///
+/// Returns `false` when the line's call failed, a call unanswered within its
+/// bound or the thread's call deadline among them, after which the receiver
+/// may still hold the line ([`LOG_CALL_TIMEOUT_MS`]); when logd refused it
+/// [`WINDOW_FULL`] and the wait for room would pass the call's bound or the
+/// thread's call deadline; and on a null `ipc_buf`. A line refused so is
+/// handed back, not counted as dropped ([`DROPPED`]): the caller sends it
+/// again, and no notice reports a line that still arrives. Returns `true`
+/// when the call was answered, and when nothing is owed: `cap` is zero, or
+/// `level` is more verbose than the process's ([`enabled`]). A line longer
+/// than one message is cut to fit it ([`line_message`]). The line is sent at
+/// once, past the thread's held lines and the process's log sender
+/// ([`log_call`]), so it can reach logd before lines logged ahead of it, and
+/// its call waits on the receiver as any call does. A line on another cap
+/// than the installed one carries no claim of the process's registered name
+/// ([`named_flag`]).
+///
+/// # Safety
+/// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
+/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// `ipc::ipc_call`).
+pub unsafe fn emit_line_on(cap: u64, ipc_buf: *mut u64, level: u64, line: &str) -> bool
+{
     if cap == 0 || !enabled(level)
     {
         return true;
@@ -3128,6 +3147,22 @@ mod tests
             || {},
         );
         assert_eq!((outcome, sends), (Outcome::Dropped, 1));
+    }
+
+    // Defect caught: a line on a cap other than the installed one (crashd's
+    // crash report's SEND) carrying the process's named flag, so logd read
+    // the other sender as named by the process's registration; or a zero cap
+    // or a null buffer sending at all.
+    #[test]
+    fn a_line_on_another_cap_claims_no_name_and_sends_nothing_without_a_cap()
+    {
+        // SAFETY: a zero cap and a null buffer return before any call.
+        assert!(unsafe { emit_line_on(0, core::ptr::null_mut(), LEVEL_NOTICE, "x") });
+        // SAFETY: a null buffer returns before any call.
+        assert!(!unsafe { emit_line_on(7, core::ptr::null_mut(), LEVEL_NOTICE, "x") });
+        assert_eq!(named_flag(7), 0);
+        let message = line_message("x", LEVEL_NOTICE, named_flag(7));
+        assert_eq!(message.label & SENDER_NAMED, 0);
     }
 
     // Defect caught: a caller's message (emit_line) queued and reported

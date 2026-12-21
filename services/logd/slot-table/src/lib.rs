@@ -773,11 +773,21 @@ impl History
     /// back ([`unwindowed`]) instead keeps the entries a `hold` sink shows
     /// and has not written past [`Bounds::per_slot`], within
     /// [`Bounds::bytes`]: nothing else paces it to the sink, and the kernel's
-    /// records are acknowledged once written.
+    /// records are acknowledged once written. A crash report's slot keeps at
+    /// least [`crash_report::MAX_LINES`] entries, so the one block crashd
+    /// writes in it is held whole within [`Bounds::bytes`].
     fn push(&mut self, slot: &mut Slot, entry: HistoryEntry) -> u64
     {
         let keep_unwritten = unwindowed(entry.badge);
-        while slot.seqs.len() >= self.bounds.per_slot
+        let per_slot = if ipc::log_labels::is_crash_report(entry.badge)
+        {
+            self.bounds.per_slot.max(crash_report::MAX_LINES)
+        }
+        else
+        {
+            self.bounds.per_slot
+        };
+        while slot.seqs.len() >= per_slot
         {
             let free = slot.seqs.iter().position(|&seq| {
                 self.entries
@@ -2695,6 +2705,33 @@ mod tests
             2,
             "a skip sink counts toward no window"
         );
+    }
+
+    // Defect caught: a crash report's slot held to the per-slot bound, which
+    // at the floor is shorter than a block, so its history loses the block's
+    // head.
+    #[test]
+    fn a_crash_reports_slot_keeps_a_whole_block_past_the_per_slot_bound()
+    {
+        use ipc::log_labels::crash_report_badge;
+        const _: () = assert!(crash_report::MAX_LINES > PER_SLOT_HISTORY_MIN);
+        let mut table = SlotTable::default();
+        let process = ipc::log_badges::LOG_BADGE_FIRST_CHILD + 5;
+        let report = crash_report_badge(process);
+        for _ in 0..crash_report::MAX_LINES + 4
+        {
+            push(&mut table, report, INFO, b"CRASH id=0 x=y");
+            push(&mut table, process, INFO, b"line");
+        }
+        let kept = seqs_of(&table, report);
+        assert_eq!(kept.len(), crash_report::MAX_LINES);
+        assert_eq!(seqs_of(&table, process).len(), PER_SLOT_HISTORY_MIN);
+        assert_eq!(
+            kept.first().copied(),
+            Some(8),
+            "the report's oldest go past MAX_LINES"
+        );
+        assert_eq!(table.history.bytes(), recount(&table));
     }
 
     // Defect caught: a sender's burst of lines below the hold sink's level,

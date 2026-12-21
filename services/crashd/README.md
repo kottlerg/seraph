@@ -126,7 +126,10 @@ on an account that cannot fund a snapshot, and checks the refusal asked for none
 refused after the capture took frames, by procmgr and by crashd for a declaration made during the
 request, and checks that each left the requester's charge as it was. svctest's
 `crash_endpoint` phase drives procmgr's side, registration, handover, and take-back, and the thread
-list and crash badges an attach returns, with svctest as the crash service.
+list and crash badges an attach returns, with svctest as the crash service. Its `crash_origin` phase
+checks a session job's block in a flagged slot of the session's origin and its core named by the
+session's owner, a forged block in no flagged slot, eviction by owner under the recipe's
+`CORE_DIR_BYTES`, and no block or core for an `INTERRUPT`.
 
 ---
 

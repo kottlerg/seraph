@@ -25,6 +25,7 @@ use std::fs::File;
 use core_file::layout;
 use core_file::notes::{self, Auxv, Cause, Process, Thread};
 use core_file::snapshot::Snapshot;
+use core_file::store::Owner;
 use ipc::{
     IpcMessage, crashd_errors, crashd_labels, memmgr_errors, memmgr_labels, procmgr_errors,
     procmgr_labels, procmgr_snapshot, svcmgr_labels,
@@ -238,13 +239,17 @@ fn capture(name: &[u8], account: u64, authority: u64, ipc_buf: *mut u64) -> Resu
         let _ = syscall::cap_delete(account);
         return Err(fail);
     }
+    // The owner the core is filed under, its crash report's origin.
+    let reporter = crate::crash_reporter(process, authority, ipc_buf);
+    let owner = crate::report_owner(reporter, ipc_buf);
+    delete_caps(&[reporter.unwrap_or(0)]);
     let object = snapshot(process, account, authority, ipc_buf)?;
     let complete = object.complete;
     let outcome = match read_layout(&object, ipc_buf)
     {
         Ok(layout) => match vet(process, layout.0.load_bias(), authority, ipc_buf)
         {
-            Ok(auxv) => write_object(&object, &layout, process, &listed, auxv, ipc_buf),
+            Ok(auxv) => write_object(&object, &layout, process, &listed, owner, auxv, ipc_buf),
             Err(fail) =>
             {
                 drop(layout);
@@ -477,13 +482,14 @@ fn attach_refusal(code: u64) -> &'static str
 }
 
 /// Lay out and write the core of `object`, the snapshot of the process
-/// `process` named `name`, whose checked layout `layout` holds, with the
-/// auxiliary vector `auxv`.
+/// `process` named `name`, filed under `owner`, whose checked layout
+/// `layout` holds, with the auxiliary vector `auxv`.
 fn write_object(
     object: &Object,
     layout: &(Snapshot, Window),
     process: u64,
     name: &[u8],
+    owner: Owner,
     auxv: Option<Auxv>,
     ipc_buf: *mut u64,
 ) -> Outcome
@@ -538,7 +544,7 @@ fn write_object(
     {
         return Outcome::Failed("the notes alone exceed the core budget");
     };
-    dump::write_core(&core, name, |file| {
+    dump::write_core(&core, name, owner, |file| {
         write_loads(file, &core, object, snap, ipc_buf)
     })
 }

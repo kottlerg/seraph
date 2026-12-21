@@ -33,7 +33,10 @@
 //! `crashme declare` does not fault: it declares itself undebuggable and on
 //! the core path and prints procmgr's reply to each, which svctest reads for
 //! a job of a session whose profile allows the opt-out and of one whose
-//! profile does not. See services/fixtures/crashme/README.md.
+//! profile does not. `crashme forge` does not fault: it writes a complete
+//! crash block, of the form the crash service writes, on its own log cap,
+//! which logd keeps as its own line and never in a crash report's slot. See
+//! services/fixtures/crashme/README.md.
 
 mod arch;
 mod oom;
@@ -93,6 +96,7 @@ fn main()
         "live-no-core" => live_no_core(),
         "live-declare" => live_declare(),
         "declare" => declare(),
+        "forge" => forge(std::env::args().nth(2).as_deref()),
         "oom-fill" => oom::fill(std::env::args().nth(2).as_deref()),
         "oom-touch" => oom::touch(std::env::args().nth(2).as_deref()),
         "oom-hold" => oom::hold(std::env::args().nth(2).as_deref()),
@@ -100,12 +104,58 @@ fn main()
         {
             println!(
                 "usage: crashme vm|exception|worker|registry-main|registry-worker|registry-declare\
-                 |debugger-tag|live|live-no-core|live-declare|declare|oom-fill <ms>\
+                 |debugger-tag|live|live-no-core|live-declare|declare|forge <id>|oom-fill <ms>\
                  |oom-touch <pages>|oom-hold <pages>"
             );
             std::process::exit(2);
         }
     }
+}
+
+/// The text address the `forge` block names, for its instruction pointer,
+/// image and walk.
+const TEXT: u64 = 0x1000_1000;
+
+/// Write a complete crash block of id `arg` (hexadecimal, so the tester
+/// finds its lines by it) about a process of badge 0 on the fixture's own log
+/// cap (`crash_report::BlockLines`, as the crash service writes its blocks),
+/// print `forged whole` when the log took every line and `forged cut`
+/// otherwise, and exit 0 for a whole block and 1 for a cut one.
+fn forge(arg: Option<&str>) -> !
+{
+    let Some(id) = arg.and_then(|id| u64::from_str_radix(id, 16).ok())
+    else
+    {
+        println!("usage: crashme forge <id>");
+        std::process::exit(2);
+    };
+    let regs = [0u64; arch::current::REGS_WORDS];
+    let report = crash_report::Report {
+        id,
+        badge: 0,
+        arch: arch::current::ARCH,
+        thread: crash_report::Thread::Main,
+        status: crash_report::Status::Complete,
+        fault: crash_report::Fault::Exception {
+            code: syscall_abi::FAULT_EXC_ILLEGAL_INSTRUCTION,
+            aux: 0,
+        },
+        ip: TEXT,
+        image: Some(crash_report::Image {
+            load_bias: TEXT,
+            text_start: TEXT,
+            text_end: 0x1000_2000,
+        }),
+        regs: &regs,
+        code: &[0, 0],
+        frames: &[TEXT],
+    };
+    let mut lines = crash_report::BlockLines::of(&report);
+    let whole = lines.send_until_refused(|line| {
+        std::os::seraph::log::emit_line(ipc::stream_labels::LEVEL_NOTICE, line)
+    });
+    println!("forged {}", if whole { "whole" } else { "cut" });
+    std::process::exit(i32::from(!whole));
 }
 
 /// Announce the fault on the log and stdout, then take it as `mode` says.

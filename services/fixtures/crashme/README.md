@@ -11,7 +11,10 @@ svctest drives the fixture through the `crashd_faults`, `crashd_cores`, `crashd_
 `crashd_oom_hold` phases (§ Driven By), through its `crash_endpoint` phase, in the `vm`,
 `exception`, `registry-main`, `registry-worker`, and `debugger-tag` modes, through its `oom_policy`
 phase, in the `oom-touch` mode with 1024 pages, and, through the [`leader`](../leader/README.md)
-fixture of an operator session it opens, in the `oom-hold` mode
+fixture of an operator session it opens, in the `oom-hold` mode, and through its `crash_origin`
+phase in the `vm` mode as a program it creates from the install path, as many times as the core
+budget takes, in the `vm` and `forge` modes in an operator session, and in the `oom-hold` mode as
+an app it creates
 ([services/svctest/README.md § Fixtures](../../svctest/README.md#fixtures)). The fixture installs at
 `/system/tests/fixtures/programs/crashme`. In sessions it runs as the fixtures set's app
 `test.seraph.crashme` (entry `crashme`, executable `bin/crashme`, job path
@@ -34,6 +37,7 @@ install path.
 | `live-no-core` | None: it declares itself on the core path (`DECLARE_NO_CORE`), prints `ready`, waits for a line on stdin, and exits 0; it exits 1 when procmgr refuses the declaration |
 | `live-declare` | None: it prints `ready`, waits for a line on stdin, then declares itself on the core path (`DECLARE_NO_CORE`) and prints `declared` once procmgr took it, waits for another line, and exits 0; it exits 1 when procmgr refuses the declaration |
 | `declare` | None: it sends `DECLARE_NO_DEBUG`, then `DECLARE_NO_CORE`, prints `declare: no-debug=<label> no-core=<label>`, the label of each reply in hex, and exits 0: a job of a session whose profile allows the opt-out is answered `SUCCESS`, one of a profile with `debug_opt_out = no` `UNAUTHORIZED` ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)) |
+| `forge <id>` | None: it writes, on its own log cap, a complete crash block of id `<id>` (hexadecimal) about a process of badge 0, through the same line builder the crash service uses ([services/crashd/docs/block-format.md](../../crashd/docs/block-format.md)), prints `forged whole` and exits 0 when logd took every line, and prints `forged cut` and exits 1 otherwise: logd keeps the lines as the fixture's own, never in a crash report's slot |
 
 In each faulting mode the fixture registers the log name `crashme` and logs a line first, so logd's
 `reclaim:` line at its death names it, and prints `faulting (<mode>)` to stdout. It reaches the
@@ -49,10 +53,12 @@ its exit, since a fault of its own would be held too.
 
 ## Driven By
 
-The phases live in `services/svctest/src/phases/crashd.rs`. The staged crash service's recipe,
+The phases live in `services/svctest/src/phases/crashd.rs` and
+`services/svctest/src/phases/crash_origin.rs`. The staged crash service's recipe,
 `rootfs/system/config/svcmgr/tests/crashd.svc`, sets `CORE_DUMP` to `crashme`
 ([docs/testing.md](../../../docs/testing.md) § Gating), so each faulting death leaves an ELF core
-([services/crashd/docs/core-format.md](../../crashd/docs/core-format.md)). The report blocks
+([services/crashd/docs/core-format.md](../../crashd/docs/core-format.md)), and `CORE_DIR_BYTES` to
+4 MiB, which the `crash_origin` phase's faults fill past one owner's share. The report blocks
 themselves are checked host-side, in the boot's serial log, by `cargo xtask run --crash-reports`
 ([docs/testing.md](../../../docs/testing.md) § Crash reports), which ties each block to `crashme`
 through the badge logd's `reclaim:` line names.
@@ -166,9 +172,9 @@ crashme/
 │   └── arch/
 │       ├── mod.rs         # Architecture-dispatch surface
 │       ├── x86_64/
-│       │   └── mod.rs     # `ud2`
+│       │   └── mod.rs     # `ud2`; the `forge` block's architecture
 │       └── riscv64/
-│           └── mod.rs     # `unimp`
+│           └── mod.rs     # `unimp`; the `forge` block's architecture
 ```
 
 ---

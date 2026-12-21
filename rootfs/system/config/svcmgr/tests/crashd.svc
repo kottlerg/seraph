@@ -8,23 +8,35 @@
 # docs/testing.md § Gating.
 #
 # The same recipe as services/crashd.svc but for its `env` line:
-# `CORE_DUMP` names crashme, and `CRASHD_OOM_STALL_MS` is 5000 ms against the
-# default's 10000, beside oomd's svctest recipe (tests/oomd.svc), whose
+# `CORE_DUMP` names crashme, `CORE_DIR_BYTES` is 4 MiB against the default
+# `CORE_DIR_BYTES_MAX` of 64 MiB, and `CRASHD_OOM_STALL_MS` is 5000 ms
+# against the default's 10000.
+#
+# The budget holds every core the crashd phases leave (about 2.3 MiB), so
+# their cores phase finds each one. svctest's crash_origin phase fills it
+# with the cores of crashme children of its own, filed under the system,
+# until one evicts a system core, then has an operator session's cores evict
+# the system's, then its own; each loop is bounded by the budget over the
+# smallest core, and the phase reads the budget from this line.
+#
+# The stall sits beside oomd's svctest recipe (tests/oomd.svc), whose
 # cooldown is 1000 ms against the default's 5000. The stall keeps the
 # default's relation, longer than oomd's grace and cooldown together, by
 # 2000 ms: oomd acts within a few milliseconds of its grace and cooldown on
 # every CI cell. svctest's oom_policy phase requires the stall to outlast
 # oomd's cooldown, and its crashd_oom_hold phase reads it to size the fill
-# that outlasts the hold. xtask's svctest_stage tests hold the recipe to the
-# default but for that line, and the two recipes' stall to more than oomd's
-# grace and cooldown together.
+# that outlasts the hold.
+#
+# xtask's svctest_stage tests hold the recipe to the default but for that
+# line, and the two recipes' stall to more than oomd's grace and cooldown
+# together.
 binary          = /system/services/crashd
 priority        = 20
 restart         = on_failure
 critical        = no
 provides        = crashd.core:client+live-core:grant
 seed            = logd.flush
-env             = CORE_DUMP=crashme CRASHD_OOM_STALL_MS=5000
+env             = CORE_DUMP=crashme CORE_DIR_BYTES=4194304 CRASHD_OOM_STALL_MS=5000
 namespace       = subtree:/data/machine/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR
 debug_authority = yes
 reserve         = yes

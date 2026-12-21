@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 
 use core_file::notes::Cause;
 use core_file::policy::Policy;
+use core_file::store::{self, Owner};
 use crash_report::{Access, BlockLines, Fault, Image, Report, Status, Thread};
+use ipc::log_query::{crash_origin, crash_origin_request};
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, stream_labels};
 use syscall_abi::{
@@ -195,6 +197,7 @@ fn main() -> !
         std::os::seraph::log!(warn: "live cores off: no live-core endpoint delivered");
     }
     let policy = core_policy();
+    dump::CORE_DIR_BYTES.store(core_dir_bytes(), Ordering::Relaxed);
     let stall_ms = stall_ms();
     let Some(endpoint) = register(authority, ipc_buf)
     else
@@ -437,6 +440,28 @@ fn core_policy() -> Policy
     }
 }
 
+/// The core directory's budget crashd's `CORE_DIR_BYTES` setting gives, at
+/// most [`dump::CORE_DIR_BYTES_MAX`], logged when it is cut to that or does
+/// not parse; the most when it is absent or does not parse.
+fn core_dir_bytes() -> u64
+{
+    let value = std::env::var("CORE_DIR_BYTES").ok();
+    let Some(budget) = store::parse_budget(value.as_deref(), dump::CORE_DIR_BYTES_MAX)
+    else
+    {
+        std::os::seraph::log!(warn: "CORE_DIR_BYTES is not a number of bytes");
+        return dump::CORE_DIR_BYTES_MAX;
+    };
+    if budget.clamped
+    {
+        std::os::seraph::log!(
+            warn: "CORE_DIR_BYTES clamped to {}",
+            byte_size::ByteSize(dump::CORE_DIR_BYTES_MAX)
+        );
+    }
+    budget.bytes
+}
+
 /// The stall of crashd's `CRASHD_OOM_STALL_MS` setting, in milliseconds,
 /// logged when it is clamped or does not parse; 0, which holds no fault, when
 /// it is absent or does not parse.
@@ -479,7 +504,9 @@ enum Dump
 }
 
 /// Report the fault `msg` and decline it: read what the attach request
-/// reaches and log the block, under a call deadline of [`FAULT_BOUND`],
+/// reaches and log the block on the crash report's `SEND` ([`crash_reporter`]),
+/// or on crashd's own log cap without one, and ask logd the owner a core is
+/// filed under ([`report_owner`]), under a call deadline of [`FAULT_BOUND`],
 /// write a core of the process when `policy` may name it, `dump` allows
 /// one, and the report read it whole, under the dump's own deadline, and log
 /// the dump's line, wait for logd to write what was logged
@@ -493,8 +520,9 @@ enum Dump
 /// within the deadline: its call failed, or logd refused it past crashd's
 /// window with less of the deadline left than the wait for room. That line and
 /// the ones after it follow the teardown wait, when nothing can wait on the
-/// faulting thread any more, so the block reaches the log whole, short of a
-/// line the log does not take within that log call's own bound
+/// faulting thread any more, on crashd's own log cap, so the block reaches the
+/// log whole, short of a line the log does not take within that log call's own
+/// bound
 /// (services/crashd/docs/block-format.md § Delivery). A report that passes its
 /// deadline ends there: the thread is declined at once,
 /// with no dump. The decline goes through `slot` and is sent at once, before
@@ -512,33 +540,43 @@ fn handle_fault(
     let ip = msg.word(3);
     let (fault, cause) = decode(msg);
     let deadline = deadline_in(FAULT_BOUND);
-    let (gathered, lines, cancelled) = std::os::seraph::with_call_deadline(deadline, || {
-        let gathered = gather(msg.badge, ip, authority, ipc_buf);
-        let report = Report {
-            id,
-            badge: gathered.badge,
-            arch: arch::current::ARCH,
-            thread: gathered.thread,
-            status: gathered.status,
-            fault,
-            ip,
-            image: gathered.image,
-            regs: &gathered.regs,
-            code: &gathered.code,
-            frames: &gathered.frames,
-        };
-        let mut lines = BlockLines::of(&report);
-        // The block's logging stops at the first line the log does not
-        // take: its call failed at the deadline, or logd refused it past
-        // crashd's window with less of the deadline left than the wait for
-        // room, so the deadline may not have passed yet. That line and the
-        // rest follow the decline.
-        let _ = lines.send_until_refused(|line| {
-            std::os::seraph::log::emit_line(stream_labels::LEVEL_NOTICE, line)
+    let (gathered, lines, cancelled, reporter, owner) =
+        std::os::seraph::with_call_deadline(deadline, || {
+            let gathered = gather(msg.badge, ip, authority, ipc_buf);
+            let reporter = crash_reporter(gathered.badge, authority, ipc_buf);
+            let report = Report {
+                id,
+                badge: gathered.badge,
+                arch: arch::current::ARCH,
+                thread: gathered.thread,
+                status: gathered.status,
+                fault,
+                ip,
+                image: gathered.image,
+                regs: &gathered.regs,
+                code: &gathered.code,
+                frames: &gathered.frames,
+            };
+            let mut lines = BlockLines::of(&report);
+            // The block's logging stops at the first line the log does not
+            // take: its call failed at the deadline, or logd refused it past
+            // crashd's window with less of the deadline left than the wait for
+            // room, so the deadline may not have passed yet. That line and the
+            // rest follow the decline.
+            let _ = lines.send_until_refused(|line| report_line(reporter, line));
+            // The owner a core is filed under, asked after the block so the
+            // block has the deadline first; a report that ran out writes no core.
+            let owner = if matches!(policy, Policy::Off)
+            {
+                Owner::None
+            }
+            else
+            {
+                report_owner(reporter, ipc_buf)
+            };
+            let cancelled = expired();
+            (gathered, lines, cancelled, reporter, owner)
         });
-        let cancelled = expired();
-        (gathered, lines, cancelled)
-    });
 
     // A dump only after a report that ran within its bound and read the
     // process: a step that ran out waits on something a dump would wait on
@@ -558,6 +596,7 @@ fn handle_fault(
                     load_bias: image.load_bias,
                     no_core: gathered.no_core,
                     dump,
+                    owner,
                 },
                 authority,
                 ipc_buf,
@@ -581,11 +620,80 @@ fn handle_fault(
         await_teardown(gathered.badge, authority, ipc_buf);
     }
 
-    // The lines the log did not take within the bound, from the first on; a
-    // reader counts once a line whose failed call had landed.
+    // The lines the log did not take within the bound, from the first on,
+    // on crashd's own log cap: the process has died, and logd retires the
+    // crash report's slot at the death, after which it drops a line on the
+    // SEND and answers it as taken. A reader counts once a line whose failed
+    // call had landed.
     for line in lines.owed()
     {
         std::os::seraph::log!(notice: "{line}");
+    }
+    delete_caps(&[reporter.unwrap_or(0)]);
+}
+
+/// The `SEND` a crash report about the process `badge` names is written on
+/// (procmgr's `CRASH_REPORTER`, through the debug authority `authority`):
+/// its lines are kept under the process's own origin, in a slot logd flags as
+/// a crash report's (services/logd/docs/ipc-interface.md § Crash reports).
+/// `None` when procmgr refuses or does not answer within the calling
+/// thread's call deadline. The caller deletes it.
+pub(crate) fn crash_reporter(badge: u64, authority: u64, ipc_buf: *mut u64) -> Option<u64>
+{
+    let request = IpcMessage::builder(procmgr_labels::CRASH_REPORTER)
+        .word(0, badge)
+        .build();
+    let reply = call_within(authority, &request, ipc_buf)?;
+    match (reply.label, reply.caps())
+    {
+        (procmgr_errors::SUCCESS, &[send]) => Some(send),
+        (_, caps) =>
+        {
+            delete_caps(caps);
+            None
+        }
+    }
+}
+
+/// The owner a core is filed under: the origin logd keeps the crash report
+/// on `reporter` under (`CRASH_ORIGIN`), [`Owner::None`] with no reporter or
+/// no answer within the calling thread's call deadline.
+pub(crate) fn report_owner(reporter: Option<u64>, ipc_buf: *mut u64) -> Owner
+{
+    let origin = reporter
+        .and_then(|cap| call_within(cap, &crash_origin_request(), ipc_buf))
+        .and_then(|reply| crash_origin(&reply));
+    Owner::of(origin)
+}
+
+/// One line of a crash block, at `notice`, on the crash report's `SEND`
+/// `reporter`, or crashd's own log cap without one; whether the log took it
+/// within the calling thread's call deadline
+/// (`std::os::seraph::log::emit_line_on`).
+fn report_line(reporter: Option<u64>, line: &str) -> bool
+{
+    match reporter
+    {
+        Some(cap) => std::os::seraph::log::emit_line_on(cap, stream_labels::LEVEL_NOTICE, line),
+        None => std::os::seraph::log::emit_line(stream_labels::LEVEL_NOTICE, line),
+    }
+}
+
+/// `request` on `cap` under the calling thread's call deadline, sent again
+/// when interrupted; `None` when the call fails or the deadline passes.
+fn call_within(cap: u64, request: &IpcMessage, ipc_buf: *mut u64) -> Option<IpcMessage>
+{
+    loop
+    {
+        let left = call_time_left();
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        match unsafe { ipc::ipc_call_within(cap, request, ipc_buf, left) }
+        {
+            Err(e) if e == SyscallError::Interrupted as i64 =>
+            {}
+            Ok(reply) => return Some(reply),
+            Err(_) => return None,
+        }
     }
 }
 

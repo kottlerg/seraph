@@ -136,11 +136,12 @@ under its sender's name, the first after the restart included
   of the bound, from that owner's busiest session, its oldest entry no `hold` sink (serial by
   default) shows and has not written, the next session and owner in that order when it holds none,
   and the oldest of the busiest session's badge with the most entries once every entry is kept. A
-  sender keeps at most its last `PER_SLOT_HISTORY_MIN` (32)
-  entries, scaled by the byte bound's ratio to the floor, a further one dropping its oldest entry no
-  `hold` sink shows and has not written, else its oldest; the kernel's slot and logd's own, which no
-  window paces, also keep past it the entries a `hold` sink shows and has not written, within the
-  byte bound. The history is also the journal the sinks write from. An evicted slot is retired with
+  sender keeps at most its last `PER_SLOT_HISTORY_MIN` (32) entries, scaled by the byte bound's
+  ratio to the floor, a further one dropping its oldest entry no `hold` sink shows and has not
+  written, else its oldest; the kernel's slot and logd's own, which no window paces, also keep past
+  it the entries a `hold` sink shows and has not written, within the byte bound, and a crash
+  report's slot keeps at least `crash_report::MAX_LINES` (82) entries, so the crash block in it is
+  held whole. The history is also the journal the sinks write from. An evicted slot is retired with
   its name and entries, a bounded number of them kept (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Retired slots).
 * **Kernel log reader.** From the handover's release on, and at each restart, a thread of logd reads

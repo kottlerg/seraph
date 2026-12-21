@@ -111,7 +111,6 @@ pub struct ImageBuffer
     regions: Vec<u64>,
     /// The child's memmgr SEND the frames were granted on.
     memmgr: u64,
-    ipc_buf: *mut u64,
     shape: Shape,
 }
 
@@ -153,12 +152,11 @@ impl ImageBuffer
             caps: Vec::new(),
             regions: Vec::new(),
             memmgr,
-            ipc_buf,
             shape,
         };
         while buffer.mapped < pages
         {
-            buffer.grant(pages.saturating_sub(buffer.mapped))?;
+            buffer.grant(pages.saturating_sub(buffer.mapped), ipc_buf)?;
         }
         Ok(buffer)
     }
@@ -167,7 +165,7 @@ impl ImageBuffer
     /// of the grant at the next unmapped pages; a best-effort grant may cover
     /// fewer, and the caller asks again for the rest. A contiguous grant is
     /// one cap of every page, or fails.
-    fn grant(&mut self, want: u64) -> Result<(), u64>
+    fn grant(&mut self, want: u64, ipc_buf: *mut u64) -> Result<(), u64>
     {
         let want = want.min(u64::from(u32::MAX));
         let flags = match self.shape
@@ -179,7 +177,7 @@ impl ImageBuffer
             .word(0, want | flags)
             .build();
         // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
-        let reply = unsafe { ipc::ipc_call(self.memmgr, &msg, self.ipc_buf) }
+        let reply = unsafe { ipc::ipc_call(self.memmgr, &msg, ipc_buf) }
             .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
         let Some((counts, regions)) = ipc::memmgr_grant_layout(&reply)
         else
@@ -244,7 +242,7 @@ impl ImageBuffer
     /// The object's bytes.
     pub fn bytes(&self) -> &[u8]
     {
-        // SAFETY: the reservation's first `pages` pages are mapped writable
+        // SAFETY: the reservation's first `pages` pages are mapped readable
         // (the constructor maps every page before it returns the buffer), and
         // `len` is at most `pages * PAGE_SIZE`; the frames are granted on
         // the child's account to procmgr alone, so no other process writes
@@ -370,7 +368,7 @@ impl ImageBuffer
     /// or the call fails; `MAP_FAILED` when procmgr's mapping will not come
     /// down. The buffer then drops, returning the grants memmgr still counts
     /// as the account's.
-    pub fn seal(mut self) -> Result<(u64, u64), u64>
+    pub fn seal(mut self, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
     {
         if self.regions.is_empty()
             || self.regions.len() as u64 > memmgr_labels::SEAL_OBJECT_MAX_GRANTS
@@ -398,7 +396,7 @@ impl ImageBuffer
             .words(1, &self.regions)
             .build();
         // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
-        let reply = unsafe { ipc::ipc_call(self.memmgr, &msg, self.ipc_buf) }
+        let reply = unsafe { ipc::ipc_call(self.memmgr, &msg, ipc_buf) }
             .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
         if reply.label != memmgr_errors::SUCCESS
         {
@@ -470,6 +468,9 @@ impl Drop for ImageBuffer
             }
         }
         crate::release_caps(&self.caps);
+        // The dropping thread's: a retained body drops on whichever thread
+        // lets go of it last.
+        let ipc_buf = std::os::seraph::current_ipc_buf();
         // memmgr takes a region back only once no cap to it is held and it
         // is mapped nowhere, which the two steps above made so.
         for ids in self.regions.chunks(RELEASE_IDS_PER_CALL)
@@ -479,8 +480,65 @@ impl Drop for ImageBuffer
                 .words(1, ids)
                 .build();
             // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
-            let _ = unsafe { ipc::ipc_call(self.memmgr, &msg, self.ipc_buf) };
+            let _ = unsafe { ipc::ipc_call(self.memmgr, &msg, ipc_buf) };
         }
+    }
+}
+
+/// A copy of a verified body that procmgr keeps past the create that read it
+/// (`crate::retained`): mapped in procmgr alone, and read-only there from the
+/// end of its fill until it drops, so no later write of procmgr's own reaches
+/// it. It gives its bytes by shared reference and no other way.
+pub struct RetainedBody
+{
+    buffer: ImageBuffer,
+}
+
+impl RetainedBody
+{
+    /// A copy of `body` in frames requested on `memmgr` (the image store's
+    /// account), made read-only once it is written.
+    ///
+    /// # Errors
+    /// The buffer's constructor's; `MAP_FAILED` when the copy cannot be made
+    /// read-only. The copy then drops.
+    pub fn copy_of(
+        self_aspace: u64,
+        memmgr: u64,
+        body: &[u8],
+        ipc_buf: *mut u64,
+    ) -> Result<Self, u64>
+    {
+        let mut buffer = ImageBuffer::new(
+            self_aspace,
+            memmgr,
+            body.len() as u64,
+            ipc_buf,
+            Shape::BestEffort,
+        )?;
+        buffer.bytes_mut().copy_from_slice(body);
+        let &cap = buffer.caps.first().ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+        // SAFETY: the span is this buffer's own reservation, mapped whole by
+        // its constructor, which holds no Rust object and no IPC page. The
+        // exclusive slice above has ended, and no other is formed: `buffer`
+        // moves into a `RetainedBody`, which only reads it.
+        unsafe {
+            syscall::mem_protect(
+                cap,
+                self_aspace,
+                buffer.va(),
+                buffer.pages,
+                syscall::MAP_READ,
+            )
+        }
+        .map_err(|_| procmgr_errors::MAP_FAILED)?;
+        Ok(Self { buffer })
+    }
+
+    /// The body's bytes.
+    pub fn bytes(&self) -> &[u8]
+    {
+        self.buffer.bytes()
     }
 }
 

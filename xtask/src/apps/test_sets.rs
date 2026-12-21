@@ -1485,6 +1485,14 @@ const ROLE_LINE: &str = "data/role";
 /// nor data (7).
 const OTHER_ROLE: u8 = 5;
 
+/// `body` with `identifier` after its last byte, where no header of the ELF
+/// points: a program of the same behaviour whose SHA-512 no other app's line
+/// holds.
+fn own_body(body: &[u8], identifier: &str) -> Vec<u8>
+{
+    [body, identifier.as_bytes()].concat()
+}
+
 /// The packed app of `fixture` and the pin of its row, broken as its defect
 /// says.
 ///
@@ -1517,7 +1525,13 @@ fn refusal(signing: &Signing<'_>, body: &[u8], fixture: AppFixture) -> Result<(P
                 signing::SECURITY_VERSION.saturating_sub(1),
             )
         })?,
-        AppDefect::ChangedFile
+        AppDefect::ChangedFile =>
+        {
+            let own = own_body(body, fixture.identifier);
+            let spec = one_entry_app(fixture.identifier, fixture.entry, &own);
+            broken(signing, &spec, fixture.defect, &exec)?
+        }
+        AppDefect::ChangedShared
         | AppDefect::MissingFile
         | AppDefect::FileLength
         | AppDefect::ListingHash
@@ -1579,7 +1593,7 @@ fn broken(signing: &Signing<'_>, spec: &AppSpec, defect: AppDefect, exec: &str) 
     let mut packed = signing.pack(spec, layout)?;
     match defect
     {
-        AppDefect::ChangedFile =>
+        AppDefect::ChangedFile | AppDefect::ChangedShared =>
         {
             let file = file_mut(&mut packed, exec)?;
             *file = changed_keeping_release(file, signing.arch)?;

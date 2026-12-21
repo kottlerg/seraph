@@ -234,8 +234,16 @@ pub enum AppDefect
     /// The seal is signed below the system floor; the app role is not bound by
     /// the floor, so it loads.
     BelowFloor,
-    /// The executable differs from its line in one byte, its length kept.
+    /// The executable differs from its line in one byte, its length kept, and
+    /// no other app of the image has a line of its body: procmgr never
+    /// retains a body of it, so every create reads the file and refuses it.
     ChangedFile,
+    /// The executable differs from its line in one byte, its length kept, and
+    /// its line's body is the one every app of the set but the leaders' and
+    /// the crashme app's runs: while procmgr retains that body, a create that
+    /// may share runs it without reading the file, and one that may not reads
+    /// the file and refuses it.
+    ChangedShared,
     /// The executable is absent from the app's directory.
     MissingFile,
     /// The executable is one byte longer than its line.
@@ -314,7 +322,7 @@ pub const UNNAMED_INTERPRETER: &str = "test.seraph.absent";
 pub const OUTSIDE_GROUP: &str = "test.seraph.other";
 
 /// The refusal fixtures, one of each defect.
-pub const APP_FIXTURES: [AppFixture; 14] = [
+pub const APP_FIXTURES: [AppFixture; 15] = [
     AppFixture {
         identifier: "test.seraph.refuse.below-floor",
         entry: "below-floor",
@@ -324,6 +332,11 @@ pub const APP_FIXTURES: [AppFixture; 14] = [
         identifier: "test.seraph.refuse.changed",
         entry: "changed",
         defect: AppDefect::ChangedFile,
+    },
+    AppFixture {
+        identifier: "test.seraph.refuse.changed-shared",
+        entry: "changed-shared",
+        defect: AppDefect::ChangedShared,
     },
     AppFixture {
         identifier: "test.seraph.refuse.missing",

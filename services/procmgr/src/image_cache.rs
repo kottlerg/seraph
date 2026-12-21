@@ -60,6 +60,14 @@ pub fn register_store(memmgr_ep: u64, ipc_buf: *mut u64)
     let _ = STORE.set(store.cap);
 }
 
+/// Slot in procmgr's `CSpace` of the image store's memmgr SEND, or `None`
+/// when memmgr refused its registration: the account retained bodies are
+/// granted on too (`crate::retained`).
+pub fn store() -> Option<u64>
+{
+    STORE.get().copied()
+}
+
 /// One instance's reference to a cached object. Dropping it releases the
 /// reference ([`release`]); [`Self::into_id`] hands it to the instance's
 /// process entry, whose teardown releases it.
@@ -127,7 +135,7 @@ pub fn object_for(
     let bytes = buffer.bytes_mut();
     bytes.fill(0);
     fill(bytes);
-    let (handle, sealed) = buffer.seal().ok()?;
+    let (handle, sealed) = buffer.seal(ipc_buf).ok()?;
     if sealed != pages
     {
         release_object(handle, ipc_buf);

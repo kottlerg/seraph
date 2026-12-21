@@ -404,7 +404,9 @@ fn expect_fixture(app: &App, identifier: &str, entry: &str, defect: AppDefect) -
     let exec = format!("bin/{entry}");
     let refusal = match defect
     {
+        // A read of a file checks the file, whatever body procmgr retains.
         AppDefect::ChangedFile
+        | AppDefect::ChangedShared
         | AppDefect::MissingFile
         | AppDefect::FileLength
         | AppDefect::ListingHash => procmgr_errors::FILE_MISMATCH,
@@ -426,6 +428,9 @@ fn expect_fixture(app: &App, identifier: &str, entry: &str, defect: AppDefect) -
     expect_refused(app, &directory, &exec, refusal, identifier);
     matches!(
         defect,
-        AppDefect::ChangedFile | AppDefect::MissingFile | AppDefect::FileLength
+        AppDefect::ChangedFile
+            | AppDefect::ChangedShared
+            | AppDefect::MissingFile
+            | AppDefect::FileLength
     )
 }

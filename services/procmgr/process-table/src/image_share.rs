@@ -128,6 +128,37 @@ pub fn share_layout(segments: &[SegmentSpan]) -> Option<ShareLayout>
     (layout.pages != 0).then_some(layout)
 }
 
+/// Whether a child's image may be shared with the binary's other instances
+/// (services/procmgr/README.md § Image Sharing). A child shares by default;
+/// it is loaded private when the caller set
+/// `procmgr_labels::CREATE_PRIVATE_IMAGE`. A private create neither takes nor
+/// adds a retained body either ([`crate::retained`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing
+{
+    /// Attaches the binary's image object where it can.
+    Shared,
+    /// Loaded private whole.
+    Private,
+}
+
+impl Sharing
+{
+    /// The sharing a create request's `label` asks for.
+    #[must_use]
+    pub const fn of_label(label: u64) -> Self
+    {
+        if label & ipc::procmgr_labels::CREATE_PRIVATE_IMAGE == 0
+        {
+            Self::Shared
+        }
+        else
+        {
+            Self::Private
+        }
+    }
+}
+
 /// What names one binary's object in the cache: the SHA-512 of its signed body
 /// and the body's length, both from the signature record that verified it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

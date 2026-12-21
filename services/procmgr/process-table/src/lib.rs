@@ -29,7 +29,8 @@
 //! their senders chose ([`client_waits`]), the requests refused while
 //! procmgr's own `CSpace` is short of its headroom ([`headroom_refusal`]),
 //! which pages of an image the instances of one binary share and the table
-//! of the objects that hold them ([`image_share`]), and the process tree: each entry's parent, the
+//! of the objects that hold them ([`image_share`]), which verified bodies
+//! procmgr retains between creates ([`retained`]), and the process tree: each entry's parent, the
 //! marking of a subtree a destroy has begun on, and the re-parenting or
 //! containment at a process's end ([`ProcessTable::doom_subtree`],
 //! [`ProcessTable::take_ended`]), and the count of the teardowns whose steps
@@ -73,6 +74,7 @@ pub mod observers;
 pub mod quiesce;
 pub mod request_caps;
 pub mod restore;
+pub mod retained;
 pub mod sign_policy;
 pub mod snapshot;
 pub mod teardowns;

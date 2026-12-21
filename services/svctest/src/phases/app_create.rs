@@ -42,7 +42,7 @@ use std::os::seraph::process::ArgvEnvCap;
 use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, root_dir_cap, startup_info};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use svctest_fixtures::apps::{
     APP_FIXTURES, AppDefect, HIDDEN_APP, HIDDEN_ENTRY, HIDDEN_EXEC, IDENTITY_APP, IDENTITY_ENTRY,
     IDENTITY_EXEC, INTERPRETER_APP, INTERPRETER_ENTRY, INTERPRETER_EXEC, PREFIXED_APP,
@@ -69,6 +69,12 @@ const UNLISTED: &str = "bin/not-in-the-seal";
 /// its creator (`super::interrupt`'s `job` children, and a child that asks
 /// for store directories).
 const CREATOR_BADGE: u64 = 0xA9;
+
+/// How long [`expect_retained`] waits, at most, for procmgr to retain a body.
+const RETAIN_WAIT: Duration = Duration::from_secs(10);
+
+/// How long [`expect_retained`] waits between its tries.
+const RETAIN_RETRY: Duration = Duration::from_millis(100);
 
 /// The label of a child's call for the store directories it creates from,
 /// which the answer carries in order (services/fixtures/program-modes/src/app.rs).
@@ -1770,8 +1776,9 @@ fn skip_unchained(identifier: &str)
 /// sub-listing or seal hash is refused as `READ_APP_FILE` refuses it; a
 /// seal of another pin or identifier than the row's, a broken root or a key
 /// outside its prefix `SIGNATURE_REFUSED`; an interpreter the set does not
-/// name, or an entry its seal does not mark, `INTERPRETER_REFUSED`. Whether
-/// the fixture's seal verifies.
+/// name, or an entry its seal does not mark, `INTERPRETER_REFUSED`; the
+/// fixture whose changed file stands for a body procmgr retains runs that
+/// body ([`expect_retained`]). Whether the fixture's seal verifies.
 fn expect_fixture(
     launch: &Launch<'_>,
     defect: AppDefect,
@@ -1781,6 +1788,11 @@ fn expect_fixture(
 {
     let (want, interpreter) = match defect
     {
+        AppDefect::ChangedShared =>
+        {
+            expect_retained(launch, apps, host, loaded);
+            return true;
+        }
         AppDefect::BelowFloor =>
         {
             // A refusal fixture's one entry runs `bin/<entry>` (xtask's
@@ -1849,6 +1861,85 @@ fn expect_fixture(
             | AppDefect::InterpreterUnnamed
             | AppDefect::InterpreterUnmarked
     )
+}
+
+/// The creates of the `ChangedShared` fixture `launch`, whose line names the
+/// body the identity app's creates have procmgr retain and whose file differs
+/// from it in one byte (services/procmgr/README.md § Image Sharing, Retained
+/// bodies). A private create reads the file and is refused `FILE_MISMATCH`; one
+/// that may share runs the retained body, twice over when `loaded` says so,
+/// so the second shows that the first wrote nothing into it.
+///
+/// procmgr retains no body while memmgr's level is low, so an earlier
+/// phase's shortage may have emptied the table and its end may not have
+/// reached procmgr yet: the identity app's create, which fills it, is made
+/// again until the fixture's create succeeds, for [`RETAIN_WAIT`] at most.
+fn expect_retained(launch: &Launch<'_>, apps: &Apps, host: &Host, loaded: Loaded)
+{
+    let identity = Launch {
+        app: apps.identity,
+        identifier: IDENTITY_APP,
+        entry: IDENTITY_ENTRY,
+    };
+    let fill = || {
+        discard(
+            &create_app(&identity.app, &identity.target(), 0, None, &[]),
+            IDENTITY_APP,
+        );
+    };
+    let started = Instant::now();
+    loop
+    {
+        fill();
+        let reply = create_app(&launch.app, &launch.target(), 0, None, &[]);
+        if reply.label() == procmgr_errors::SUCCESS
+        {
+            discard(&reply, launch.identifier);
+            break;
+        }
+        expect_refused(&reply, procmgr_errors::FILE_MISMATCH, launch.identifier);
+        assert!(
+            started.elapsed() < RETAIN_WAIT,
+            "{PHASE}: procmgr retained no body of {IDENTITY_APP} in {RETAIN_WAIT:?}"
+        );
+        std::thread::sleep(RETAIN_RETRY);
+    }
+    expect_refused(
+        &create_app(
+            &launch.app,
+            &launch.target(),
+            procmgr_labels::CREATE_PRIVATE_IMAGE,
+            None,
+            &[],
+        ),
+        procmgr_errors::FILE_MISMATCH,
+        launch.identifier,
+    );
+    if matches!(loaded, Loaded::Discard)
+    {
+        return;
+    }
+    let exec = format!("bin/{}", launch.entry);
+    let args = [
+        "app",
+        "identity",
+        launch.identifier,
+        launch.entry,
+        exec.as_str(),
+    ];
+    for _ in 0..2
+    {
+        run(
+            &create_app_at(
+                host.relay(),
+                &launch.app,
+                &launch.target(),
+                (0, None, None),
+                &args,
+            ),
+            launch.identifier,
+        );
+    }
 }
 
 /// The image-sharing phase's app check (`super::image_sharing`): two

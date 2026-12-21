@@ -36,6 +36,7 @@ mod job_tree;
 mod loader;
 mod process;
 mod restore;
+mod retained;
 mod snapshot;
 mod trust;
 mod trust_store;
@@ -192,6 +193,8 @@ fn main() -> !
 
     // The memmgr record image objects are sealed on, before any create.
     image_cache::register_store(ctx.memmgr_ep, std::os::seraph::current_ipc_buf());
+    // The thread that lets app bodies be retained, and releases them.
+    retained::start();
 
     // procmgr's ProcessInfo names no procmgr endpoint, so its own spawned
     // threads send no `REGISTER_THREAD` and start without waiting on it
@@ -4117,13 +4120,14 @@ fn create_signed(
     loader.load(body, &image_key, process::ExecName::NONE, *sched)
 }
 
-/// Create the child of an app: read its executable through the app's
-/// verified seal on the child's `account` ([`app_create::load`]), which
-/// carries no signature of its own, give the child the app role alone as its
+/// Create the child of an app: find its executable through the app's
+/// verified seal, retained or read on the child's `account`
+/// ([`app_create::load`]), which carries no signature of its own, give the child the app role alone as its
 /// policy (`process_table::sign_policy::app_child_roles`), check that the
 /// image serves the body's release, load it, naming its executable in its
 /// `ProcessInfo` (`app_create::LoadedApp::exec_name`), and record the app's
-/// identity on its entry (`process_table::ProcessTable::record_app`). The
+/// identity on its entry (`process_table::ProcessTable::record_app`). A body
+/// this create read is then retained if it may be ([`retained::keep`]), and its
 /// buffer goes back to memmgr on return.
 ///
 /// # Errors
@@ -4137,9 +4141,10 @@ fn create_app(
 ) -> Result<process::CreateResult, u64>
 {
     let (ctx, ipc_buf) = (loader.ctx, loader.ipc_buf);
-    let app = app_create::load(ctx, app, account, ipc_buf)?;
+    let sharing = loader.sharing;
+    let app = app_create::load(ctx, app, account, sharing, ipc_buf)?;
     sched.sign_roles = process_table::sign_policy::app_child_roles(sched.sign_roles);
-    let body = process::ServedBody::check(app.buffer.bytes(), &app.exec)?;
+    let body = process::ServedBody::check(app.body.bytes(), &app.exec)?;
     let created = loader.load(body, &app.key, app.exec_name(), *sched)?;
     // The child is suspended and its handle is only in the reply the create
     // has not made, so no request reads its identity before it is recorded.
@@ -4147,6 +4152,11 @@ fn create_app(
         .lock()
         .table
         .record_app(created.badge, app.identity);
+    // The bytes passed their line's check, the release check and the load.
+    if let app_create::AppBody::Read(buffer) = &app.body
+    {
+        retained::keep(ctx.self_aspace, &app.key, sharing, buffer.bytes(), ipc_buf);
+    }
     Ok(created)
 }
 

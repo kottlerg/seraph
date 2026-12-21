@@ -16,6 +16,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_abi::{PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages};
 use process_layout::{ProcessLayout, choose_process_layout};
 use process_table::ends::End;
+pub use process_table::image_share::Sharing;
 use process_table::image_share::{self, ImageKey, SegmentSpan, ShareLayout};
 use process_table::observers::Observer;
 use process_table::teardowns::{Teardowns, Ticket};
@@ -939,36 +940,6 @@ impl Paging
         else
         {
             Self::Pinned
-        }
-    }
-}
-
-/// Whether a child's image may be shared with the binary's other instances
-/// (services/procmgr/README.md § Image Sharing). A child shares by default;
-/// it is loaded private when the caller set
-/// `procmgr_labels::CREATE_PRIVATE_IMAGE`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Sharing
-{
-    /// Attaches the binary's image object where it can.
-    Shared,
-    /// Loaded private whole.
-    Private,
-}
-
-impl Sharing
-{
-    /// The sharing a create request's `label` asks for.
-    #[must_use]
-    pub const fn of_label(label: u64) -> Self
-    {
-        if label & ipc::procmgr_labels::CREATE_PRIVATE_IMAGE == 0
-        {
-            Self::Shared
-        }
-        else
-        {
-            Self::Private
         }
     }
 }

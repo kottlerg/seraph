@@ -65,7 +65,7 @@ pub fn expected(defect: AppDefect, exec: &str) -> Vec<Fault>
 {
     match defect
     {
-        AppDefect::ChangedFile => vec![Fault::Changed(exec.to_owned())],
+        AppDefect::ChangedFile | AppDefect::ChangedShared => vec![Fault::Changed(exec.to_owned())],
         AppDefect::MissingFile => vec![Fault::Missing(exec.to_owned())],
         AppDefect::FileLength => vec![Fault::Length(exec.to_owned())],
         AppDefect::ListingHash => vec![Fault::Seal(Some(0), AppError::ListingHash)],

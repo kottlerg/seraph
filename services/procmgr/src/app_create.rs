@@ -17,8 +17,9 @@
 //! (`objsig::app::verify_seal`); finds
 //! the entry, and for an interpreted entry the interpreter's seal in the
 //! interpreter's directory, verified under the triple the entry names, whose
-//! entry must be marked `interpreter`; reads the executable once, checked
-//! against its line in the seal; and loads it as `CREATE_FROM_FILE` loads a
+//! entry must be marked `interpreter`; finds the executable by its line in the
+//! seal among the bodies it retains (`crate::retained`), or reads it once and
+//! checks it against the line; and loads it as `CREATE_FROM_FILE` loads a
 //! verified body. The child's identity is recorded on its entry, which
 //! `QUERY_IDENTITY` answers, with the scope the process's tree gives the
 //! record's root, read from the boot store and the tree's set as it answers;
@@ -33,7 +34,7 @@ use crate::app_read::{AppRead, FileLine};
 use crate::client_wait::ClientWait;
 use crate::process::CapGuard;
 use crate::trust::SetHold;
-use crate::{CreateRequest, Object, ProcmgrCtx, image, process, release_caps};
+use crate::{CreateRequest, Object, ProcmgrCtx, image, process, release_caps, retained};
 use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::{Digest, Seal, ident};
@@ -45,7 +46,8 @@ use process_table::app_create::{
 use process_table::app_read::{
     APP_REQUEST_DEADLINE_MS, Deadline, is_line_file, line_is_readable, reads_apps,
 };
-use process_table::image_share::ImageKey;
+use process_table::image_share::{ImageKey, Sharing};
+use std::sync::Arc;
 
 // The child's `ProcessInfo` names its executable by every identifier and
 // seal path the seal format allows (`LoadedApp::exec_name`).
@@ -94,12 +96,34 @@ pub struct AppObject<'a>
     pub set: Option<SetHold<'a>>,
 }
 
-/// An app's executable read on the child's account, with what the create
-/// keeps of it.
+/// An app's executable, checked against its line.
+pub enum AppBody
+{
+    /// Read by this create, on the child's account.
+    Read(image::ImageBuffer),
+    /// Read and checked by an earlier create of the same line, and retained
+    /// (`crate::retained`).
+    Retained(Arc<image::RetainedBody>),
+}
+
+impl AppBody
+{
+    /// The executable's bytes.
+    pub fn bytes(&self) -> &[u8]
+    {
+        match self
+        {
+            Self::Read(buffer) => buffer.bytes(),
+            Self::Retained(body) => body.bytes(),
+        }
+    }
+}
+
+/// An app's executable, with what the create keeps of it.
 pub struct LoadedApp
 {
     /// The executable, checked against its line.
-    pub buffer: image::ImageBuffer,
+    pub body: AppBody,
     /// The executable's SHA-512 and length, which name its image.
     pub key: ImageKey,
     /// The identity the child's entry records.
@@ -342,11 +366,11 @@ fn check<'a>(
     })
 }
 
-/// Read the executable of the app `object` names once into a buffer on the
-/// child's `account`, and delete the object's directory caps: the entry's,
-/// or for an interpreted entry its interpreter's ([`interpreted`]), or the
-/// creator's own program; each checked against its line in the verified
-/// seal ([`executable`]).
+/// Find the executable of the app `object` names, retained or read once into
+/// a buffer on the child's `account`, for a create of `sharing`, and delete
+/// the object's directory caps: the entry's, or for an interpreted entry its
+/// interpreter's ([`interpreted`]), or the creator's own program; each
+/// checked against its line in the verified seal ([`executable`]).
 ///
 /// # Errors
 ///
@@ -363,6 +387,7 @@ pub fn load(
     ctx: &ProcmgrCtx,
     object: AppObject<'_>,
     account: image::Account,
+    sharing: Sharing,
     ipc_buf: *mut u64,
 ) -> Result<LoadedApp, u64>
 {
@@ -383,7 +408,7 @@ pub fn load(
             let root = read.named_seal(&app.pin(), &app.seal_hash(), app.identifier())?;
             let line = line_of(&read, &root, path)?;
             let recorded = recorded_root(&read, &app.pin());
-            return executable(&read, path, &line, identity.with_root(recorded));
+            return executable(&read, path, &line, sharing, identity.with_root(recorded));
         }
         AppSource::Entry {
             pin,
@@ -420,10 +445,10 @@ pub fn load(
             directory: object.interpreter.cap(),
             ..read
         };
-        return interpreted(&interpreter, &named, identity);
+        return interpreted(&interpreter, &named, sharing, identity);
     }
     let line = read.line(&seal, found.exec)?;
-    executable(&read, found.exec, &line, identity)
+    executable(&read, found.exec, &line, sharing, identity)
 }
 
 /// Read the executable of the interpreter `named` names, from the
@@ -442,6 +467,7 @@ pub fn load(
 fn interpreted(
     read: &AppRead<'_>,
     named: &objsig::app::Interpreter<'_>,
+    sharing: Sharing,
     app: AppIdentity,
 ) -> Result<LoadedApp, u64>
 {
@@ -461,7 +487,7 @@ fn interpreted(
         interpreter: Some(record),
         ..app
     };
-    executable(read, entry.exec, &line, identity)
+    executable(read, entry.exec, &line, sharing, identity)
 }
 
 /// The line of `path` in the verified seal root `root`.
@@ -501,8 +527,14 @@ fn interpreter_refusal(code: u64) -> u64
     }
 }
 
-/// Read the executable at `path` of `read`'s directory, which `line`
-/// names, once on the child's account, and check it against the line.
+/// The executable at `path` of `read`'s directory, which `line` names, for
+/// a create of `sharing`: the retained body of the line's SHA-512 and length,
+/// or the file read once on the child's account and checked against the line.
+///
+/// Either way the directory must hold a file of the line's length at `path`.
+/// With a retained body the file is neither opened nor read, so one whose
+/// bytes changed at that length is not noticed, and the body the line names
+/// runs.
 ///
 /// # Errors
 ///
@@ -513,6 +545,7 @@ fn executable(
     read: &AppRead<'_>,
     path: &[u8],
     line: &FileLine,
+    sharing: Sharing,
     identity: AppIdentity,
 ) -> Result<LoadedApp, u64>
 {
@@ -524,21 +557,31 @@ fn executable(
     {
         return Err(procmgr_errors::INVALID_ARGUMENT);
     }
-    let buffer = read.read_named(path, line.length, image::Shape::BestEffort)?;
-    if !is_line_file(buffer.bytes(), line.length, &line.digest)
+    let key = ImageKey {
+        hash: line.digest,
+        len: line.length,
+    };
+    let node = read.sized_node(path, line.length)?;
+    let body = if let Some(body) = retained::find(&key, sharing)
     {
-        return Err(procmgr_errors::FILE_MISMATCH);
+        AppBody::Retained(body)
     }
+    else
+    {
+        let buffer = read.read_sized_node(node, line.length, image::Shape::BestEffort)?;
+        if !is_line_file(buffer.bytes(), line.length, &line.digest)
+        {
+            return Err(procmgr_errors::FILE_MISMATCH);
+        }
+        AppBody::Read(buffer)
+    };
     let mut exec = Vec::new();
     exec.try_reserve_exact(path.len())
         .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
     exec.extend_from_slice(path);
     Ok(LoadedApp {
-        buffer,
-        key: ImageKey {
-            hash: line.digest,
-            len: line.length,
-        },
+        body,
+        key,
         identity,
         exec,
     })

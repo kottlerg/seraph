@@ -23,8 +23,12 @@
 //!   2. A job of the session writes a complete block on its own log cap
 //!      (`crashme forge`): its lines are in an unflagged slot's history, and
 //!      no new slot is flagged.
-//!   3. Jobs of the session fault until one's core has evicted a core of the
-//!      system's and a later one's a core of the session's owner. Each time,
+//!   3. svctest's own children, processes of the system, fault (`crashme
+//!      vm`) until a dump evicts a core of the system's, so the system holds
+//!      the most bytes of any owner. Then jobs of the session fault until one's
+//!      core has evicted a core of the system's and a later one's, or the same,
+//!      a core of the session's owner. Each loop is bounded by the faults the
+//!      budget and its smallest core allow. At every dump,
 //!      the directory after the dump is the directory before it, less what
 //!      `core_file::store::evict` chooses from the names and sizes alone
 //!      for the new core's owner and size under the recipe's budget, plus the
@@ -34,6 +38,7 @@
 //!      that interrupt, and it leaves no new core and no new flagged slot.
 
 use std::collections::BTreeSet;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use core_file::store::{self, Held, Owner};
@@ -70,16 +75,16 @@ const PHASE: &str = "crash_origin";
 /// The id of the block step 2's job writes.
 const FORGED_ID: u64 = 0x5eed_f0f6_ed00_0001;
 
-/// The most faults step 3 makes before it requires both evictions: past what
-/// the recipe's budget holds beside the system's cores.
-const EVICTION_FAULTS: usize = 12;
-
 /// How long a step waits for a fault's core to appear: a test wait bound,
 /// long against the dump of a small fixture.
 const CORE_WAIT: Duration = Duration::from_secs(20);
 
 /// The pause between polls of the directory.
 const POLL: Duration = Duration::from_millis(20);
+
+/// crashme as a program of the system's tree, which svctest runs as its
+/// child.
+const CRASHME_PROGRAM: &str = "/system/tests/fixtures/programs/crashme";
 
 /// The pages step 4's app holds.
 const HOLD_PAGES: &str = "4";
@@ -280,61 +285,130 @@ fn forged(session: &mut Session, query: u64)
     }
 }
 
-/// Step 3: faults of the session's `owner` until both evictions are seen.
+/// Step 3: faults of the system's until a dump evicts a core of the
+/// system's, so the system holds the most bytes of any owner; then faults
+/// of the session's `owner` until a dump has evicted a core of the system's
+/// and a later one, or the same, a core of the owner's. Each dump is checked
+/// against the eviction rule.
 fn evictions(session: &mut Session, owner: Owner, budget: u64)
 {
-    let mut system_evicted = false;
-    for _ in 0..EVICTION_FAULTS
+    let mut smallest = u64::MAX;
+    let mut faults: u64 = 0;
+    loop
     {
-        let before = listing();
-        fault(session);
-        let after = listing();
-        let new = new_core(&before, &after);
+        let (new, chosen) = checked_dump(budget, system_fault);
+        assert_eq!(
+            new.held.owner,
+            Owner::System,
+            "{PHASE}: step 3: the core {} of svctest's crashme is not filed under the system",
+            new.name
+        );
+        smallest = smallest.min(new.held.bytes);
+        faults = faults.saturating_add(1);
+        if chosen.iter().any(|held| held.owner == Owner::System)
+        {
+            break;
+        }
+        assert!(
+            faults <= fault_bound(budget, smallest),
+            "{PHASE}: step 3: {faults} faults of the system's evicted no core of the system's \
+             under {budget} bytes"
+        );
+    }
+    let mut system_evicted = false;
+    let mut faults: u64 = 0;
+    loop
+    {
+        let (new, chosen) = checked_dump(budget, || fault(session));
         assert_eq!(
             new.held.owner, owner,
             "{PHASE}: step 3: the core {} is not filed under the session's owner",
             new.name
         );
-        let held: Vec<Held> = before.iter().map(|core| core.held).collect();
-        let chosen = store::evict(&held, owner, new.held.bytes, budget)
-            .unwrap_or_else(|e| panic!("{PHASE}: step 3: no room for {}: {e:?}", new.name));
-        let gone: BTreeSet<&str> = chosen
-            .iter()
-            .filter_map(|&i| before.get(i))
-            .map(|core| core.name.as_str())
-            .collect();
-        let mut want: BTreeSet<&str> = before
-            .iter()
-            .map(|core| core.name.as_str())
-            .filter(|name| !gone.contains(name))
-            .collect();
-        want.insert(new.name.as_str());
-        let got: BTreeSet<&str> = after.iter().map(|core| core.name.as_str()).collect();
-        assert_eq!(
-            got, want,
-            "{PHASE}: step 3: the directory after {} is not the rule's choice under {budget} bytes",
-            new.name
-        );
-        assert!(
-            after.iter().any(|core| core.held.owner == Owner::System),
-            "{PHASE}: step 3: the session's faults evicted every core of the system's"
-        );
-        let evicted = |of: Owner| {
-            chosen
-                .iter()
-                .filter_map(|&i| before.get(i))
-                .any(|core| core.held.owner == of)
-        };
-        system_evicted |= evicted(Owner::System);
-        if system_evicted && evicted(owner)
+        smallest = smallest.min(new.held.bytes);
+        faults = faults.saturating_add(1);
+        system_evicted |= chosen.iter().any(|held| held.owner == Owner::System);
+        if system_evicted && chosen.iter().any(|held| held.owner == owner)
         {
             return;
         }
+        assert!(
+            faults <= fault_bound(budget, smallest),
+            "{PHASE}: step 3: {faults} faults of the session's evicted {} of the system's and \
+             none of the session's after it",
+            if system_evicted { "a core" } else { "no core" }
+        );
     }
-    panic!(
-        "{PHASE}: step 3: {EVICTION_FAULTS} faults evicted {} of the system's and none of the \
-         session's after it",
-        if system_evicted { "a core" } else { "no core" }
+}
+
+/// The most faults one loop of step 3 makes, each fault's core at least
+/// `smallest` bytes: no core leaves until the cores pass `budget`, which
+/// takes at most `budget / smallest + 1` faults, and from then on each dump
+/// evicts the largest owner's cores, so the faulting owner holds the most
+/// bytes, and loses a core of its own, within as many again.
+fn fault_bound(budget: u64, smallest: u64) -> u64
+{
+    budget
+        .checked_div(smallest)
+        .unwrap_or(budget)
+        .saturating_add(1)
+        .saturating_mul(2)
+}
+
+/// Run `fault_once`, find its one new core, and require the directory after
+/// it to be the one before it less what `core_file::store::evict` chooses
+/// for that core under `budget`, plus the core, the system keeping a core;
+/// the new core and the cores evicted.
+fn checked_dump(budget: u64, fault_once: impl FnOnce()) -> (Core, Vec<Held>)
+{
+    let before = listing();
+    fault_once();
+    let after = listing();
+    let new = new_core(&before, &after);
+    let held: Vec<Held> = before.iter().map(|core| core.held).collect();
+    let chosen = store::evict(&held, new.held.owner, new.held.bytes, budget)
+        .unwrap_or_else(|e| panic!("{PHASE}: step 3: no room for {}: {e:?}", new.name));
+    let gone: BTreeSet<&str> = chosen
+        .iter()
+        .filter_map(|&i| before.get(i))
+        .map(|core| core.name.as_str())
+        .collect();
+    let mut want: BTreeSet<&str> = before
+        .iter()
+        .map(|core| core.name.as_str())
+        .filter(|name| !gone.contains(name))
+        .collect();
+    want.insert(new.name.as_str());
+    let got: BTreeSet<&str> = after.iter().map(|core| core.name.as_str()).collect();
+    assert_eq!(
+        got, want,
+        "{PHASE}: step 3: the directory after {} is not the rule's choice under {budget} bytes",
+        new.name
+    );
+    assert!(
+        after.iter().any(|core| core.held.owner == Owner::System),
+        "{PHASE}: step 3: a fault evicted every core of the system's"
+    );
+    let evicted = chosen
+        .iter()
+        .filter_map(|&i| before.get(i))
+        .map(|core| core.held)
+        .collect();
+    (new, evicted)
+}
+
+/// Run `crashme vm` as svctest's child, a process of the system, and
+/// require it to die.
+fn system_fault()
+{
+    let status = Command::new(CRASHME_PROGRAM)
+        .arg("vm")
+        .stdout(Stdio::null())
+        .status()
+        .unwrap_or_else(|e| panic!("{PHASE}: step 3: run crashme vm: {e:?}"));
+    assert!(
+        !status.success(),
+        "{PHASE}: step 3: svctest's crashme vm exited cleanly"
     );
 }
 

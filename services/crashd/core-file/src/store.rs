@@ -338,73 +338,107 @@ pub fn evict(
 ) -> Result<Vec<usize>, StoreError>
 {
     let room = budget.checked_sub(incoming).ok_or(StoreError::TooLarge)?;
-    let mut left: Vec<(usize, Held)> = cores.iter().copied().enumerate().collect();
-    // A stable sort: of two cores of one sequence number, the first listed
-    // stays first.
-    left.sort_by_key(|(_, core)| core.seq);
-    let mut held = left
+    let mut kept: Vec<bool> = cores.iter().map(|_| true).collect();
+    let mut held = cores
         .iter()
-        .fold(0u64, |sum, (_, core)| sum.saturating_add(core.bytes));
+        .fold(0u64, |sum, core| sum.saturating_add(core.bytes));
     let mut out = Vec::new();
-    while held > room
+    // Each pass deletes one core, so at most as many passes as cores.
+    for _ in 0..cores.len()
     {
-        let Some(victim) = largest_owner(&left, owner, incoming)
+        if held <= room
+        {
+            break;
+        }
+        let Some(victim) = largest_owner(cores, &kept, owner, incoming)
         else
         {
             break;
         };
-        // `left` is in age order, so the owner's first core is its oldest.
-        let Some(at) = left.iter().position(|(_, core)| core.owner == victim)
+        let Some(index) = oldest_of(cores, &kept, victim)
         else
         {
             break;
         };
-        let (index, gone) = left.remove(at);
+        if let Some(slot) = kept.get_mut(index)
+        {
+            *slot = false;
+        }
         out.push(index);
-        held = held.saturating_sub(gone.bytes);
+        held = held.saturating_sub(cores.get(index).map_or(0, |core| core.bytes));
     }
     Ok(out)
 }
 
-/// The owner holding the most bytes among those holding a core of `cores`,
-/// `owner` counted with `incoming` more; of two holding as many, the one
-/// whose newest core is the newer, `owner`'s newest the incoming core.
-/// `None` when `cores` is empty.
-fn largest_owner(cores: &[(usize, Held)], owner: Owner, incoming: u64) -> Option<Owner>
+/// The cores of `cores` that `kept` marks, with their indices.
+fn kept_cores<'a>(cores: &'a [Held], kept: &'a [bool]) -> impl Iterator<Item = (usize, Held)> + 'a
 {
-    // (owner, bytes, newest) per owner, the incoming core the newest of all.
-    let mut owners: Vec<(Owner, u64, u64)> = Vec::new();
-    for (_, core) in cores
-    {
-        if let Some((_, bytes, newest)) = owners.iter_mut().find(|(o, _, _)| *o == core.owner)
-        {
-            *bytes = bytes.saturating_add(core.bytes);
-            *newest = (*newest).max(core.seq);
-        }
-        else
-        {
-            let (extra, newest) = if core.owner == owner
-            {
-                (incoming, u64::MAX)
-            }
-            else
-            {
-                (0, core.seq)
-            };
-            owners.push((core.owner, core.bytes.saturating_add(extra), newest));
-        }
-    }
-    owners
+    cores
         .iter()
-        .max_by_key(|&&(_, bytes, newest)| (bytes, newest))
-        .map(|&(o, _, _)| o)
+        .zip(kept)
+        .enumerate()
+        .filter(|(_, (_, kept))| **kept)
+        .map(|(index, (core, _))| (index, *core))
 }
 
-/// The name reader and the eviction choice, proved over every input up to
-/// small bounds: the property's checks (`crate::property`) on every owner
-/// field written, every 33-byte field text, every name of up to 12 bytes,
-/// and every directory of up to three cores. The fuzz target and the replay
-/// test check them past those bounds.
+/// The index of the oldest core of `owner` among the cores `kept` marks:
+/// the lowest sequence number, of two alike the first listed; `None` when
+/// `owner` holds none of them.
+fn oldest_of(cores: &[Held], kept: &[bool], owner: Owner) -> Option<usize>
+{
+    kept_cores(cores, kept)
+        .filter(|(_, core)| core.owner == owner)
+        .min_by_key(|&(index, core)| (core.seq, index))
+        .map(|(index, _)| index)
+}
+
+/// The owner holding the most bytes among the cores `kept` marks, `owner`
+/// counted with `incoming` more; of two holding as many, the one whose
+/// newest core is the newer, `owner`'s newest the incoming core; of two
+/// alike, the first listed. `None` when `kept` marks no core.
+fn largest_owner(cores: &[Held], kept: &[bool], owner: Owner, incoming: u64) -> Option<Owner>
+{
+    let mut best: Option<(Owner, (u64, u64))> = None;
+    for (_, core) in kept_cores(cores, kept)
+    {
+        let standing = standing(cores, kept, core.owner, owner, incoming);
+        if best.is_none_or(|(_, most)| standing > most)
+        {
+            best = Some((core.owner, standing));
+        }
+    }
+    best.map(|(of, _)| of)
+}
+
+/// The bytes `of` holds among the cores `kept` marks and the sequence
+/// number of its newest, `owner` counted with the incoming core of
+/// `incoming` bytes, which is the newest of all.
+fn standing(cores: &[Held], kept: &[bool], of: Owner, owner: Owner, incoming: u64) -> (u64, u64)
+{
+    let start = if of == owner
+    {
+        (incoming, u64::MAX)
+    }
+    else
+    {
+        (0, 0)
+    };
+    kept_cores(cores, kept)
+        .filter(|(_, core)| core.owner == of)
+        .fold(start, |(bytes, newest), (_, core)| {
+            (bytes.saturating_add(core.bytes), newest.max(core.seq))
+        })
+}
+
+/// The owner field's reader and the eviction choice, proved over every
+/// input up to small bounds: every owner id's field read back, every 33-byte
+/// ASCII field text judged by the field's form, and every directory of up to
+/// three cores of four owners evicted from as the rule says. The name
+/// reader's split of a name into its sequence number, owner field and label
+/// has no harness, since CBMC does not finish the symbolic execution of one
+/// symbolic 12-byte name, the shortest with an owner, within the harness
+/// time limit; the fuzz target, its replay test and the unit tests check it,
+/// and the property's checks (`crate::property`) past these bounds.
 #[cfg(kani)]
 mod proofs
 {
@@ -413,83 +447,176 @@ mod proofs
     use super::{Held, Owner};
     use crate::property;
 
-    /// Every owner's field is read back as the owner. Writing it pushes 32
-    /// digits, so an unwind bound of 34 covers its loops.
+    /// Every session owner's field, as [`Owner::field`] documents it (the
+    /// class's letter, then [`OwnerId::hex`]), is read back as the owner,
+    /// for every owner id of either class; the system's and none's fields
+    /// are read back and written back. The session field's text is built
+    /// here from those parts, since CBMC cannot bound the `String` growth of
+    /// [`Owner::field`] over a symbolic id within the harness time limit;
+    /// the unit tests and the fuzz target check that `Owner::field` writes
+    /// those parts. Its loops run at most 32 times, so a bound of 34 covers
+    /// them.
     #[kani::proof]
     #[kani::unwind(34)]
     fn every_owner_field_is_read_back()
     {
-        let class = if kani::any()
+        let interactive: bool = kani::any();
+        let (class, letter) = if interactive
         {
-            Class::Interactive
+            (Class::Interactive, b'i')
         }
         else
         {
-            Class::Server
+            (Class::Server, b's')
         };
-        let owner = Owner::Session {
-            class,
-            owner: OwnerId(kani::any()),
-        };
-        property::field_holds(&owner.field());
+        let id = OwnerId(kani::any());
+        let mut text = [letter; 33];
+        for (at, digit) in id.hex().into_iter().enumerate()
+        {
+            if let Some(slot) = text.get_mut(at.saturating_add(1))
+            {
+                *slot = digit;
+            }
+        }
+        // SAFETY: the class letter and the hexadecimal digits are ASCII, so
+        // the bytes are UTF-8.
+        let field = unsafe { core::str::from_utf8_unchecked(&text) };
+        assert_eq!(
+            Owner::parse(field),
+            Some(Owner::Session { class, owner: id })
+        );
         property::field_holds(&Owner::System.field());
         property::field_holds(&Owner::None.field());
     }
 
-    /// Every field text of a session owner's length is judged by the field's
-    /// form. Its loops run at most 33 times, so a bound of 34 covers them.
+    /// Every ASCII text of a session owner's field length, 33 bytes, is
+    /// judged by the field's form. Its loops run at most 33 times, so a
+    /// bound of 34 covers them.
     #[kani::proof]
     #[kani::unwind(34)]
     fn every_owner_field_text_is_judged_by_its_form()
     {
         let bytes: [u8; 33] = kani::any();
-        kani::assume(bytes.is_ascii());
-        if let Ok(field) = core::str::from_utf8(&bytes)
-        {
-            property::field_holds(field);
-        }
+        kani::assume(bytes.iter().all(u8::is_ascii));
+        // SAFETY: every byte is ASCII by the assumption above, so the bytes
+        // are UTF-8.
+        let field = unsafe { core::str::from_utf8_unchecked(&bytes) };
+        let _ = property::field_read_holds(field);
     }
 
-    /// Every name of up to 12 bytes, `1-sys-x.core` the shortest with an
-    /// owner, is judged by the name form. Its loops run at most 12 times, so
-    /// a bound of 14 covers them.
-    #[kani::proof]
-    #[kani::unwind(14)]
-    fn every_short_name_is_judged_by_its_form()
-    {
-        let bytes: [u8; 12] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        let name = bytes.get(..len).unwrap_or_default();
-        if let Ok(name) = core::str::from_utf8(name)
-        {
-            let _ = property::name_read_holds(name);
-        }
-    }
-
-    /// Every directory of up to three cores of the four owners
-    /// (`property::owner_of`), and every incoming core and budget, is
-    /// evicted from as the rule says. Its loops run at most three times a
-    /// step, so a bound of 5 covers them.
+    /// Every directory of up to three cores, each of any of the four owners
+    /// of `property::owner_of` with a sequence number and a size below 256,
+    /// and every incoming core and budget below 256, is evicted from as the
+    /// rule says: a core past the budget is refused, and otherwise
+    /// [`super::evict`] chooses what the rule chooses, computed here on the
+    /// cores' indices step by step. While the cores kept and the new one
+    /// exceed the budget, the oldest core (the lowest sequence number, the
+    /// first listed of two alike) leaves of the owner holding the most bytes,
+    /// the new core's owner counted with it; of two holding as many, the one
+    /// whose newest core is the newer, the new core the newest of all; of
+    /// two alike, the first listed. Each count of cores, from none to three,
+    /// is checked on its own. Its loops run at most four times, so a bound of
+    /// 5 covers them.
     #[kani::proof]
     #[kani::unwind(5)]
     fn every_small_directory_is_evicted_from_by_the_rule()
     {
-        let count: usize = kani::any();
-        kani::assume(count <= 3);
-        let mut cores = alloc::vec::Vec::new();
-        for _ in 0..count
+        let codes: [u8; 3] = core::array::from_fn(|_| kani::any::<u8>() & 3);
+        let seqs: [u8; 3] = kani::any();
+        let sizes: [u8; 3] = kani::any();
+        let owner_code: u8 = kani::any::<u8>() & 3;
+        let incoming: u8 = kani::any();
+        let budget: u8 = kani::any();
+        let cores: [Held; 3] = core::array::from_fn(|i| Held {
+            seq: u64::from(seqs[i]),
+            owner: property::owner_of(codes[i]),
+            bytes: u64::from(sizes[i]),
+        });
+        for count in 0..=cores.len()
         {
-            cores.push(Held {
-                seq: u64::from(kani::any::<u8>()),
-                owner: property::owner_of(kani::any()),
-                bytes: u64::from(kani::any::<u8>()),
-            });
+            let chosen = super::evict(
+                cores.get(..count).unwrap_or_default(),
+                property::owner_of(owner_code),
+                u64::from(incoming),
+                u64::from(budget),
+            );
+            let Some(room) = budget.checked_sub(incoming)
+            else
+            {
+                assert!(chosen.is_err(), "a core past the budget made room");
+                continue;
+            };
+            let mut kept = [true; 3];
+            let mut held: u16 = 0;
+            for i in 0..count
+            {
+                held += u16::from(sizes[i]);
+            }
+            let mut want = [0usize; 3];
+            let mut n = 0;
+            while held > u16::from(room) && n < count
+            {
+                let mut largest: Option<(u8, (u16, u16))> = None;
+                for i in 0..count
+                {
+                    if !kept[i]
+                    {
+                        continue;
+                    }
+                    let of = codes[i];
+                    let mut standing: (u16, u16) = if of == owner_code
+                    {
+                        (u16::from(incoming), u16::MAX)
+                    }
+                    else
+                    {
+                        (0, 0)
+                    };
+                    for j in 0..count
+                    {
+                        if kept[j] && codes[j] == of
+                        {
+                            standing.0 += u16::from(sizes[j]);
+                            standing.1 = standing.1.max(u16::from(seqs[j]));
+                        }
+                    }
+                    if largest.is_none_or(|(_, most)| standing > most)
+                    {
+                        largest = Some((of, standing));
+                    }
+                }
+                let Some((victim, _)) = largest
+                else
+                {
+                    break;
+                };
+                let mut oldest: Option<usize> = None;
+                for i in 0..count
+                {
+                    if kept[i] && codes[i] == victim && oldest.is_none_or(|o| seqs[i] < seqs[o])
+                    {
+                        oldest = Some(i);
+                    }
+                }
+                let Some(gone) = oldest
+                else
+                {
+                    break;
+                };
+                kept[gone] = false;
+                want[n] = gone;
+                n += 1;
+                held -= u16::from(sizes[gone]);
+            }
+            // Compared one index at a time: a slice comparison runs
+            // `memcmp`, whose loop the bound does not cover.
+            let chosen = chosen.unwrap_or_default();
+            assert!(chosen.len() == n, "not the rule's count of cores deleted");
+            for i in 0..n
+            {
+                assert!(chosen.get(i) == want.get(i), "not the rule's core deleted");
+            }
         }
-        let owner = property::owner_of(kani::any());
-        let incoming = u64::from(kani::any::<u8>());
-        let budget = u64::from(kani::any::<u8>());
-        property::evict_holds(&cores, owner, incoming, budget);
     }
 }
 
@@ -587,6 +714,51 @@ mod tests
         ]
         {
             assert_eq!(classify(name), None, "{name}");
+        }
+    }
+
+    /// A name at each boundary [`classify`] splits on: the suffix, the
+    /// `-` after the sequence number, and the `-` after the owner field,
+    /// each with the shortest text on either side of it.
+    #[test]
+    fn a_name_at_each_field_boundary_is_classified()
+    {
+        let entry = |kind, seq, owner| Some(Entry { kind, seq, owner });
+        for (name, want) in [
+            // The suffix: a stem of one field and nothing more.
+            (".core", None),
+            (".core.part", None),
+            ("1.core", None),
+            ("1-x.core.part", entry(Kind::Partial, 1, Owner::None)),
+            ("1-x.part", None),
+            // The sequence number's `-`: one digit and one byte of rest.
+            ("1-x.core", entry(Kind::Core, 1, Owner::None)),
+            ("0-x.core", entry(Kind::Core, 0, Owner::None)),
+            (
+                "18446744073709551615-x.core",
+                entry(Kind::Core, u64::MAX, Owner::None),
+            ),
+            ("18446744073709551616-x.core", None),
+            ("+1-x.core", None),
+            // The owner field's `-`: an empty field, no label, a label of
+            // one byte, and a label that holds its own `-`.
+            ("1--x.core", entry(Kind::Core, 1, Owner::None)),
+            ("1-sys.core", entry(Kind::Core, 1, Owner::None)),
+            ("1-sys-x.core", entry(Kind::Core, 1, Owner::System)),
+            ("1-none-x.core", entry(Kind::Core, 1, Owner::None)),
+            ("1-sys-a-b.core", entry(Kind::Core, 1, Owner::System)),
+            ("1-sys--.core", entry(Kind::Core, 1, Owner::System)),
+            (
+                "1-s0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b-x.core",
+                entry(Kind::Core, 1, BOB),
+            ),
+            (
+                "1-s0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0-x.core",
+                entry(Kind::Core, 1, Owner::None),
+            ),
+        ]
+        {
+            assert_eq!(classify(name), want, "{name}");
         }
     }
 

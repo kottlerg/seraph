@@ -1205,14 +1205,14 @@ least the stall after its write, with no core written.
 
 The `crash_origin` phase checks blocks and cores by their process's origin: a line on a log `SEND`
 past the call deadline is not sent (`std::os::seraph::log::emit_line_on`, the call crashd writes a
-block's lines with); a fault of a job of an
-operator session leaves its block in one new slot logd flags as a crash report's, under the
-session's origin, read whole from the history from `CRASH-BEGIN` to `CRASH-END`, and a core whose
-name carries the session's owner; a complete block a job writes on its own log cap (`crashme
-forge`) is that job's lines, in no flagged slot; faults of the session past its share of the
-4 MiB directory delete, at each dump, what `core_file::store::evict` chooses from the names and
-sizes alone, the system's cores first and then the session owner's, the system keeping a core
-throughout; and a process ended by `INTERRUPT` leaves no core and no flagged slot
+block's lines with); a fault of a job of an operator session leaves its block in one new slot logd
+flags as a crash report's, under the session's origin, read whole from the history from
+`CRASH-BEGIN` to `CRASH-END`, and a core whose name carries the session's owner; a complete block a
+job writes on its own log cap (`crashme forge`) is that job's lines, in no flagged slot; once faults
+of the system's have filled the 4 MiB directory, faults of the session past its share of it delete,
+at each dump, what `core_file::store::evict` chooses from the names and sizes alone, the system's
+cores first and then the session owner's, the system keeping a core throughout; and a process ended
+by `INTERRUPT` leaves no core and no flagged slot
 ([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md) § Eviction).
 
 In CI the svctest cell's `ci` boot passes `--crash-reports reports` to `cargo xtask run --runs 1`,

@@ -167,16 +167,28 @@ pub fn name_read_holds(name: &str) -> Option<Entry>
 /// `field`: a defect of the store.
 pub fn field_holds(field: &str)
 {
+    if let Some(owner) = field_read_holds(field)
+    {
+        assert_eq!(owner.field(), field, "{owner:?} written back");
+    }
+}
+
+/// [`Owner::parse`] reads `field` as the owner field's form says; what it
+/// read.
+///
+/// # Panics
+///
+/// When [`Owner::parse`] reads `field` otherwise: a defect of the store.
+#[must_use]
+pub fn field_read_holds(field: &str) -> Option<Owner>
+{
     let owner = Owner::parse(field);
     assert_eq!(
         owner,
         field_by_form(field),
         "{field:?} read against its form"
     );
-    if let Some(owner) = owner
-    {
-        assert_eq!(owner.field(), field, "{owner:?} written back");
-    }
+    owner
 }
 
 /// [`store::evict`] refuses a core larger than the budget and otherwise

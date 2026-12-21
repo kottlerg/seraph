@@ -710,7 +710,8 @@ history, then opens an operator session through `caps[15]` and requires: a fault
 badge over the job's identity, under the session's origin (operator profile, class `interactive`),
 whose history read through `caps[6]` holds the block from `CRASH-BEGIN` to `CRASH-END`, and one new
 core whose name carries the session's owner; a complete block its job writes on its own log cap
-(`crashme forge`) to sit only in unflagged slots; faults of its jobs, under the recipe's
+(`crashme forge`) to sit only in unflagged slots; faults of svctest's own `crashme vm` children,
+processes of the system, until a system core is evicted, then faults of its jobs, under the recipe's
 `CORE_DIR_BYTES`, to leave after each dump the listing before it less what
 `core_file::store::evict` chooses, until a system core and then a core of the session's owner have
 been evicted, the system keeping a core throughout; and crashme in its `oom-hold` mode, created by

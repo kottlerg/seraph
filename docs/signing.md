@@ -1097,6 +1097,18 @@ its binary's image object
 refusal is one reply, `SIGNATURE_REFUSED`, logged with the name and the verifier's reason, and
 creates nothing.
 
+**Retained bodies.** The executable of an app is the one image a create may load without reading it
+from its source. After procmgr has read an app's executable into frames only it maps, checked that
+copy against its seal line and loaded it, it can keep a copy of those checked bytes, in frames it
+alone maps, read-only from the end of the copy on
+([procmgr README](../services/procmgr/README.md#image-sharing) § Image Sharing, Retained bodies). A
+later create loads the kept body only when the line it found, in a seal verified for that create
+under its creator's anchors, names the same SHA-512 and length, so the rules above hold for it: it
+runs only bytes procmgr checked in a copy no other process can write, and a refusal never leads to
+a kept body. What such a create does not show is that the file still holds those bytes: it finds
+the file present and of the line's length, and does not read it. A create that asks for a private
+image always reads the file.
+
 A boot module keeps its trailer: `BootModule.size` is the length of the signed object, so procmgr
 verifies an image created from a boot module as it does one read from a file. A consumer of a data
 module the bootloader verified (the log-level configuration, the boot-time policy, or a platform

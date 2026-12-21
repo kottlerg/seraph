@@ -44,9 +44,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use svctest_fixtures::apps::{
-    APP_FIXTURES, AppDefect, HIDDEN_APP, HIDDEN_ENTRY, HIDDEN_EXEC, IDENTITY_APP, IDENTITY_ENTRY,
-    IDENTITY_EXEC, INTERPRETER_APP, INTERPRETER_ENTRY, INTERPRETER_EXEC, PREFIXED_APP,
-    PREFIXED_ENTRY, SCRIPT_APP, SCRIPT_ENTRY, SECOND_APP, SECOND_ENTRY, SECOND_EXEC,
+    APP_FIXTURES, AppDefect, AppFixture, HIDDEN_APP, HIDDEN_ENTRY, HIDDEN_EXEC, IDENTITY_APP,
+    IDENTITY_ENTRY, IDENTITY_EXEC, INTERPRETER_APP, INTERPRETER_ENTRY, INTERPRETER_EXEC,
+    PREFIXED_APP, PREFIXED_ENTRY, SCRIPT_APP, SCRIPT_ENTRY, SECOND_APP, SECOND_ENTRY, SECOND_EXEC,
     SECOND_PROGRAM, SHOWN_ENTRY, needs_fixture_chain,
 };
 
@@ -70,10 +70,11 @@ const UNLISTED: &str = "bin/not-in-the-seal";
 /// for store directories).
 const CREATOR_BADGE: u64 = 0xA9;
 
-/// How long [`expect_retained`] waits, at most, for procmgr to retain a body.
+/// How long [`RetainedProbe::await_retained`] waits, at most, for procmgr to
+/// retain the body. A test wait bound.
 const RETAIN_WAIT: Duration = Duration::from_secs(10);
 
-/// How long [`expect_retained`] waits between its tries.
+/// How long [`RetainedProbe::await_retained`] waits between its tries.
 const RETAIN_RETRY: Duration = Duration::from_millis(100);
 
 /// The label of a child's call for the store directories it creates from,
@@ -1790,7 +1791,7 @@ fn expect_fixture(
     {
         AppDefect::ChangedShared =>
         {
-            expect_retained(launch, apps, host, loaded);
+            expect_retained(host, loaded);
             return true;
         }
         AppDefect::BelowFloor =>
@@ -1863,47 +1864,105 @@ fn expect_fixture(
     )
 }
 
-/// The creates of the `ChangedShared` fixture `launch`, whose line names the
-/// body the identity app's creates have procmgr retain and whose file differs
-/// from it in one byte (services/procmgr/README.md § Image Sharing, Retained
-/// bodies). A private create reads the file and is refused `FILE_MISMATCH`; one
-/// that may share runs the retained body, twice over when `loaded` says so,
-/// so the second shows that the first wrote nothing into it.
-///
-/// procmgr retains no body while memmgr's level is low, so an earlier
-/// phase's shortage may have emptied the table and its end may not have
-/// reached procmgr yet: the identity app's create, which fills it, is made
-/// again until the fixture's create succeeds, for [`RETAIN_WAIT`] at most.
-fn expect_retained(launch: &Launch<'_>, apps: &Apps, host: &Host, loaded: Loaded)
+/// The two apps that show from outside procmgr whether it retains the body of
+/// the identity app's executable (services/procmgr/README.md § Image Sharing,
+/// Retained bodies): the identity app, whose creates have it retained, and the
+/// `ChangedShared` fixture, whose line names the same body and whose file
+/// differs from it in one byte. A create of the fixture that may share
+/// succeeds exactly when the body is retained, and is refused
+/// `FILE_MISMATCH` when it reads the file.
+pub(super) struct RetainedProbe
 {
-    let identity = Launch {
-        app: apps.identity,
-        identifier: IDENTITY_APP,
-        entry: IDENTITY_ENTRY,
-    };
-    let fill = || {
-        discard(
-            &create_app(&identity.app, &identity.target(), 0, None, &[]),
-            IDENTITY_APP,
-        );
-    };
-    let started = Instant::now();
-    loop
+    identity: App,
+    changed: App,
+    fixture: AppFixture,
+}
+
+impl RetainedProbe
+{
+    /// The two apps' rows, read from the fixtures set.
+    pub(super) fn new() -> Self
     {
-        fill();
+        let data = fixtures_set();
+        let set = Set::parse(data.bytes()).expect("app create: the fixtures set parses");
+        let fixture = APP_FIXTURES
+            .into_iter()
+            .find(|fixture| fixture.defect == AppDefect::ChangedShared)
+            .expect("app create: the catalogue lists the changed-shared fixture");
+        let get = |identifier| {
+            row(&set, identifier).unwrap_or_else(|| panic!("{PHASE}: no row of {identifier}"))
+        };
+        Self {
+            identity: get(IDENTITY_APP),
+            changed: get(fixture.identifier),
+            fixture,
+        }
+    }
+
+    /// Whether the body is retained: one create of the fixture that may
+    /// share, whose child is destroyed unstarted.
+    pub(super) fn retained(&self) -> bool
+    {
+        let launch = self.launch();
         let reply = create_app(&launch.app, &launch.target(), 0, None, &[]);
         if reply.label() == procmgr_errors::SUCCESS
         {
             discard(&reply, launch.identifier);
-            break;
+            return true;
         }
         expect_refused(&reply, procmgr_errors::FILE_MISMATCH, launch.identifier);
-        assert!(
-            started.elapsed() < RETAIN_WAIT,
-            "{PHASE}: procmgr retained no body of {IDENTITY_APP} in {RETAIN_WAIT:?}"
-        );
-        std::thread::sleep(RETAIN_RETRY);
+        false
     }
+
+    /// Have procmgr retain the body, by creates of the identity app. procmgr
+    /// retains none while memmgr's level is below normal, and learns that a
+    /// shortage has ended on a thread of its own, so the create is made again
+    /// until the body is retained, for [`RETAIN_WAIT`] at most.
+    pub(super) fn await_retained(&self)
+    {
+        let identity = Launch {
+            app: self.identity,
+            identifier: IDENTITY_APP,
+            entry: IDENTITY_ENTRY,
+        };
+        let started = Instant::now();
+        loop
+        {
+            discard(
+                &create_app(&identity.app, &identity.target(), 0, None, &[]),
+                IDENTITY_APP,
+            );
+            if self.retained()
+            {
+                return;
+            }
+            assert!(
+                started.elapsed() < RETAIN_WAIT,
+                "{PHASE}: procmgr retained no body of {IDENTITY_APP} in {RETAIN_WAIT:?}"
+            );
+            std::thread::sleep(RETAIN_RETRY);
+        }
+    }
+
+    fn launch(&self) -> Launch<'static>
+    {
+        Launch {
+            app: self.changed,
+            identifier: self.fixture.identifier,
+            entry: self.fixture.entry,
+        }
+    }
+}
+
+/// The creates of the `ChangedShared` fixture ([`RetainedProbe`]): one that
+/// may share runs the body procmgr retains, twice over when `loaded` says so,
+/// so the second shows that the first wrote nothing into it; a private one
+/// reads the file and is refused `FILE_MISMATCH`, though the body is retained.
+fn expect_retained(host: &Host, loaded: Loaded)
+{
+    let probe = RetainedProbe::new();
+    probe.await_retained();
+    let launch = probe.launch();
     expect_refused(
         &create_app(
             &launch.app,

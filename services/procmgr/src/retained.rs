@@ -33,8 +33,9 @@ use syscall_abi::PAGE_SIZE;
 use crate::image::RetainedBody;
 use crate::{image_cache, lock};
 
-/// The retained bodies. Its holder makes no IPC call and takes no other
-/// lock, so a body that leaves the table is dropped after the lock.
+/// The retained bodies. Its holder makes no IPC call but the one a growth of
+/// the table's entries can make for procmgr's heap, and takes no other lock,
+/// so a body that leaves the table is dropped after the lock.
 static BODIES: Mutex<RetainedBodies<Arc<RetainedBody>>> = Mutex::new(RetainedBodies::new());
 
 /// The retained body of `key`, for a create of `sharing`; `None` for a
@@ -79,7 +80,9 @@ pub fn keep(self_aspace: u64, key: &ImageKey, sharing: Sharing, body: &[u8], ipc
 }
 
 /// Start the thread that follows memmgr's level. Without it, or without a
-/// registration for pressure, no body is ever retained.
+/// registration for pressure, no body is ever retained. procmgr is not
+/// demand-paged, so the thread holds its whole stack from its spawn and takes
+/// no page when memory is short.
 pub fn start()
 {
     if std::thread::Builder::new()

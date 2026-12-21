@@ -1843,7 +1843,9 @@ impl<'a> ReadAppFileRequest<'a>
 ///
 /// procmgr verifies the directory's seal in the app role under the pin and
 /// the identifier, checks that its body's SHA-512 is the seal hash, and finds
-/// the entry, whose executable it reads once and checks against its line;
+/// the entry, whose executable it reads once and checks against its line, or
+/// takes from the verified bodies it retains by that line, unless the child
+/// is private;
 /// for an interpreted entry it verifies the interpreter's seal under the
 /// root pin and identifier the entry names, requires the entry it names to be
 /// marked `interpreter`, and runs that entry's executable. A hidden entry is

@@ -438,7 +438,9 @@ After bootstrap, every process is created by procmgr. The flow:
    that are not writable (text and read-only data) shared from its binary's image object, a
    memmgr memory object procmgr seals once per binary on its image store and releases with the
    last instance ([procmgr README](../services/procmgr/README.md#image-sharing) § Image
-   Sharing). Procmgr stages each other ELF segment's frames (every writable segment, and every
+   Sharing). A create from an app may take the verified body itself from a copy procmgr keeps
+   between creates, in place of the file's read (§ Image Sharing there, Retained bodies). Procmgr
+   stages each other ELF segment's frames (every writable segment, and every
    segment of a private or pinned image) through a transient procmgr-side scratch mapping,
    copying the segment bytes and applying the image's relocations, then
    maps the frames into the child's address space at procmgr-chosen VAs

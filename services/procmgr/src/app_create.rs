@@ -160,7 +160,7 @@ impl LoadedApp
 /// session creator's a tree creator stands for, and `given` that tree
 /// creator's set (`crate::trust::tree_create`).
 /// procmgr owns every transferred cap: the directories are deleted once
-/// the executable is read, and the rest as for `CREATE_FROM_FILE`
+/// the executable is found, and the rest as for `CREATE_FROM_FILE`
 /// (`crate::handle_create`); every cap of a refused request is deleted here,
 /// but those of a `BUSY` refusal, which carries them back
 /// ([`ClientWait::admit`]).
@@ -455,8 +455,8 @@ pub fn load(
 /// interpreter's directory `read` reads, for an interpreted entry of `app`:
 /// the seal there, verified under the triple's root pin and identifier
 /// ([`AppRead::found_seal`]), must hold an entry of the triple's name marked
-/// `interpreter` and itself uninterpreted, whose executable is read
-/// ([`executable`]). The child's identity is `app`'s, the entry's
+/// `interpreter` and itself uninterpreted, whose executable is retained or
+/// read ([`executable`]). The child's identity is `app`'s, the entry's
 /// identity, run by that entry.
 ///
 /// # Errors

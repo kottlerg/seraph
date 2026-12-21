@@ -404,8 +404,8 @@ tracking entry and the process's budget node, and returns a badged SEND cap
 on memmgr's endpoint that procmgr will install in the new process's
 `ProcessInfo.memmgr_endpoint_cap`. Privilege: procmgr-only. procmgr also
 registers one record that is no process, its image store, on whose SEND it
-requests the frames of the image objects it seals, so they are charged to a
-node of their own
+requests the frames of the image objects it seals and of the app bodies it
+retains, so they are charged to a node of their own
 ([services/procmgr/README.md](../../procmgr/README.md#image-sharing) § Image
 Sharing); memmgr treats it as any record.
 

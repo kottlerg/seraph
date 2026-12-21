@@ -962,7 +962,10 @@ link refuses the record ([signing.md](signing.md) § Certificate Format, Chains)
 prefix on an app-only certificate keeps the key to its party's identifiers in the seals it signs:
 `shared/objsig` passes over a record whose chain's prefixes exclude the seal's identifier or a group
 (`objsig::app::verify_seal`), and procmgr verifies seals so at a reader's request and at a create
-from an app ([signing.md](signing.md) § Seals and Sets). A machine root counts for the app role
+from an app ([signing.md](signing.md) § Seals and Sets). A body procmgr keeps between creates of an
+app loads only for a create whose own verified seal names its SHA-512 and length, from a copy
+mapped read-only in procmgr alone ([signing.md](signing.md) § Verifier Discipline, Retained bodies).
+A machine root counts for the app role
 alone, and only in the process trees given it: procmgr builds a tree's anchor set once, on
 sessiond's `TRUST_EXTEND`, from trust files of a provisioning statement it verified in the
 machine-configuration role under an admitted pin, and every child inherits it
@@ -983,8 +986,9 @@ each runs a file a person names, and no profile the image ships flags a tree, so
 creates an agent ([signing.md](signing.md) § Code with no signer). The code is `shared/objsig` (the
 formats and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
 `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs`,
-`services/procmgr/src/image.rs`, `services/procmgr/src/app_read.rs`,
-`services/procmgr/src/app_create.rs` and `services/procmgr/src/unsealed.rs`.
+`services/procmgr/src/image.rs`, `services/procmgr/src/retained.rs`,
+`services/procmgr/src/app_read.rs`, `services/procmgr/src/app_create.rs` and
+`services/procmgr/src/unsealed.rs`.
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
@@ -1068,6 +1072,14 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   the store's flash refuses a direct write from the running system and no aperture covers it.
   Measured on QEMU with the EDK2 and OVMF builds the project runs; hardware firmware and other
   builds are unverified, an x86_64 firmware with SMM included.
+- A create from an app that finds its executable's body kept by procmgr ([signing.md](signing.md)
+  § Verifier Discipline, Retained bodies) does not open or read the file. A creator whose directory
+  names the file but whose server would refuse to open it can so start it, execute without read, of
+  bytes its verified seal names; and a file changed on the disk at the same length is not noticed
+  until a create reads it, though its changed bytes never run. Whether the body was kept shows to
+  the creator, in the create's time and, since the child is charged no frames for the read, in a
+  create under a tight memory max that is refused `LIMIT` when it reads and succeeds when it does
+  not, so a creator can tell whether some process ran that executable lately.
 - An older signed provisioning statement or machine set restored while the system is off is
   accepted: a machine set's `sequence` holds within one boot, and a statement's floor, kept in
   machine state, is restored with it by the same writer; until the local signer's counter

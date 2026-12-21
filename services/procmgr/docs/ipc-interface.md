@@ -2170,7 +2170,8 @@ Create a suspended process from an entry of an app
 ([docs/application-model.md](../../../docs/application-model.md) § Identity, § Launching), named as
 a set's row names the app, by the pin of the root its seal chains to, its identifier and its seal
 hash, together with the entry's name, and passed as the app's directory in its store. procmgr reads
-the seal and the entry's executable from that directory, verified, on the child's account, loads the
+the seal and the entry's executable from that directory, verified, on the child's account, or loads
+the executable's body it retained from an earlier create (step 8), loads the
 executable as `CREATE_FROM_FILE` loads a verified body, and records the app's identity on the child
 (§ Label 40). A process created from an app may instead name a program of its own app by its seal
 path (**Own program**).
@@ -2180,7 +2181,7 @@ path (**Own program**).
 | Field | Value |
 |---|---|
 | label bits `[0..16]` | 39 |
-| label bits `[16..38]` | As for `CREATE_PROCESS`, save that `procmgr_labels::CREATE_APP_REFUSED`'s flags, `CREATE_PINNED`, `CREATE_DMA_HOLD`, `CREATE_PHYS_ACCESS`, `CREATE_RESERVE` and `CREATE_RESTORE`, are refused: an app is demand-paged, holds no device memory, sits outside the system reserve and is not restored. `CREATE_PRIVATE_IMAGE` keeps the child's text out of the image its entry's other instances share |
+| label bits `[16..38]` | As for `CREATE_PROCESS`, save that `procmgr_labels::CREATE_APP_REFUSED`'s flags, `CREATE_PINNED`, `CREATE_DMA_HOLD`, `CREATE_PHYS_ACCESS`, `CREATE_RESERVE` and `CREATE_RESTORE`, are refused: an app is demand-paged, holds no device memory, sits outside the system reserve and is not restored. `CREATE_PRIVATE_IMAGE` keeps the child's text out of the image its entry's other instances share, and has the executable read from its file (step 8) |
 | label bit 38 | `CREATE_APP_INTERPRETER`: the entry is interpreted, and cap[1] is its interpreter's app directory |
 | label bit 39 | `CREATE_APP_OWN_PROGRAM`: the app block names a program of the creator's own app (**Own program**) |
 | label bits 40, 41 and `[43..64]` | Reserved, zero (`CREATE_APP_RESERVED_MASK`), bits 40 and 41, the other create labels' `CREATE_FATAL` and `CREATE_SESSION_CREATOR`, among them |
@@ -2243,9 +2244,16 @@ procmgr serves it as follows:
 8. **The executable.** procmgr finds the executable's line as `READ_APP_FILE` finds a line
    (§ Label 38, step 6). A line in a role other than program is refused with `NOT_IN_SEAL`, and a
    line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` (16 MiB) with `INVALID_ARGUMENT`.
-   It reads the file once and checks it against the line as `READ_APP_FILE` does (step 7); a file
-   that differs is refused with `FILE_MISMATCH`. The directory caps are deleted once the read
-   ends, on every path.
+   It walks to the file and refuses one that is absent or not of the line's length with
+   `FILE_MISMATCH`. When it retains a body of the line's SHA-512 and length from an earlier create
+   ([README.md](../README.md#image-sharing) § Image Sharing, Retained bodies) and the child's image
+   is not private, it takes that body and neither opens nor reads the file, so a file whose bytes
+   changed at the same length is not noticed and the body the line names runs. Otherwise it reads
+   the file once and checks it against the line as `READ_APP_FILE` does (§ Label 38, step 7); a file
+   that differs is refused with `FILE_MISMATCH`. The read is into frames on the child's account,
+   and a retained body's are not, so a create refused `LIMIT` for the read's frames under a tight
+   max can succeed once the body is retained. The directory caps are deleted once the executable is
+   found or read, on every path.
 9. **Load.** The executable carries no signature of its own: its line in the verified seal stands
    for one. procmgr checks the release it declares (`RELEASE_NOT_SERVED`, § Image Verification),
    gives the child its creator's policy narrowed to the app role
@@ -2266,7 +2274,7 @@ app's own code, run under its identity. Its `ProcessInfo` names the program as t
 at the request's path.
 
 procmgr deletes every cap a refused request carried; of an admitted one, the directories once the
-executable is read, and the rest as for `CREATE_FROM_FILE` (§ Label 13).
+executable is found or read, and the rest as for `CREATE_FROM_FILE` (§ Label 13).
 
 **Reply (success):** data[0] as for `CREATE_FROM_FILE`, the max the child's budget node took;
 cap[0] the child's launcher handle, with every right of `procmgr_labels::LAUNCHER_RIGHTS`

@@ -4122,9 +4122,10 @@ fn create_signed(
 
 /// Create the child of an app: find its executable through the app's
 /// verified seal, retained or read on the child's `account`
-/// ([`app_create::load`]), which carries no signature of its own, give the child the app role alone as its
-/// policy (`process_table::sign_policy::app_child_roles`), check that the
-/// image serves the body's release, load it, naming its executable in its
+/// ([`app_create::load`]), which carries no signature of its own, give the
+/// child the app role alone as its policy
+/// (`process_table::sign_policy::app_child_roles`), check that the image
+/// serves the body's release, load it, naming its executable in its
 /// `ProcessInfo` (`app_create::LoadedApp::exec_name`), and record the app's
 /// identity on its entry (`process_table::ProcessTable::record_app`). A body
 /// this create read is then retained if it may be ([`retained::keep`]), and its

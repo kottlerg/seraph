@@ -366,7 +366,8 @@ The svctest fixtures crate holds the catalogue the boot and the image check shar
 (`svctest_fixtures::apps`): the sets' paths, the fixture apps' identifiers and entries, and
 `APP_FIXTURES`, each refusal fixture's identifier with the defect it shows. The pack writes each
 refusal fixture into the fixtures set and its store by a test-only path past the packer's own
-refusals: a seal signed below the floor (which loads); a seal with a changed file, a missing file,
+refusals: a seal signed below the floor (which loads); a seal with a changed file whose line names
+a body no other app has, one whose line names the body the fixture apps share, a missing file,
 a file whose length differs from its line, a sub-listing whose hash differs from its reference, and
 a line in a role other than program or data; set rows with the wrong root pin, identifier or seal
 hash; an interpreted entry whose interpreter the set does not name, and one naming an entry not

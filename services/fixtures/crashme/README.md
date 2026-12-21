@@ -12,8 +12,9 @@ svctest drives the fixture through the `crashd_faults`, `crashd_cores`, `crashd_
 `exception`, `registry-main`, `registry-worker`, and `debugger-tag` modes, through its `oom_policy`
 phase, in the `oom-touch` mode with 1024 pages, and, through the [`leader`](../leader/README.md)
 fixture of an operator session it opens, in the `oom-hold` mode, and through its `crash_origin`
-phase in the `vm` and `forge` modes in an operator session and in the `oom-hold` mode as an app
-it creates
+phase in the `vm` mode as a program it creates from the install path, as many times as the core
+budget takes, in the `vm` and `forge` modes in an operator session, and in the `oom-hold` mode as
+an app it creates
 ([services/svctest/README.md § Fixtures](../../svctest/README.md#fixtures)). The fixture installs at
 `/system/tests/fixtures/programs/crashme`. In sessions it runs as the fixtures set's app
 `test.seraph.crashme` (entry `crashme`, executable `bin/crashme`, job path

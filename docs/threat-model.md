@@ -1369,11 +1369,13 @@ configuration role ([signing.md](signing.md)).
   `services/crashd/core-file/fuzz/crashd-store/seeds/`: `store::classify` and `Owner::parse`
   against the property's own reading of the name and owner forms, each name `store::names` makes
   read back, and each core `store::evict` deletes against the rule recomputed at its step. The
-  `proofs` module of `services/crashd/core-file/src/store.rs` proves every owner field written read
-  back, every 33-byte owner field text and every name of up to 12 bytes judged by its form, and the
-  eviction from every directory of up to 3 cores by the rule. A pull request whose change can affect
-  it runs it locally (`cargo xtask fuzz crashd-store`), and `kani-fuzz.yml`'s `fuzz` job runs it
-  on each push to `master`.
+  `proofs` module of `services/crashd/core-file/src/store.rs` proves every owner id's field read
+  back, every 33-byte owner field text judged by the field's form, and the eviction from every
+  directory of up to 3 cores of four owners by the rule. `store::classify`'s split of a name into
+  its sequence number, owner field and label has no harness, since one symbolic name of 12 bytes
+  does not finish within the harness time limit; the target and the unit tests check it. A pull
+  request whose change can affect it runs it locally (`cargo xtask fuzz crashd-store`), and
+  `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
 - The profile, image-policy and grants decoders (`services/sessiond/config`), the grants decoder
   reading image grants, a provisioning statement's machine grants, which the view service decodes,
   and image policy's grants ceiling, have the

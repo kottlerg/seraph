@@ -13,9 +13,11 @@
 # against the default's 10000.
 #
 # The budget holds every core the crashd phases leave (about 2.3 MiB), so
-# their cores phase finds each one, and svctest's crash_origin phase has an
-# operator session's cores evict the system's, then its own, within a few
-# faults; that phase reads the budget from this line.
+# their cores phase finds each one. svctest's crash_origin phase fills it
+# with the cores of crashme children of its own, filed under the system,
+# until one evicts a system core, then has an operator session's cores evict
+# the system's, then its own; each loop is bounded by the budget over the
+# smallest core, and the phase reads the budget from this line.
 #
 # The stall sits beside oomd's svctest recipe (tests/oomd.svc), whose
 # cooldown is 1000 ms against the default's 5000. The stall keeps the

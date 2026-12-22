@@ -214,6 +214,10 @@ fn env_value<'a>(recipe: &'a str, key: &str) -> Option<&'a str>
 /// through its stop authority, by the key svcmgr listed it under before the
 /// fill, and the level falls back to `NORMAL`.
 ///
+/// In both cases procmgr, which retains an app's body before the fill, has
+/// released it once the level has fallen, and retains it again at the next
+/// create (`super::app_create::RetainedProbe`).
+///
 /// Between the fill and the fall of the level the phase allocates nothing and
 /// touches no new stack page: a fault of its own would be declined or held.
 fn oom_policy_phase(caps: &Caps)
@@ -232,6 +236,8 @@ fn oom_policy_phase(caps: &Caps)
         idle, 0,
         "{phase}: memhog holds {idle} pages before the fill"
     );
+    let retained = super::app_create::RetainedProbe::new();
+    retained.await_retained();
     let before = Lines::read(caps.logd_query);
 
     if config.mode == oomd_policy::Mode::Stop
@@ -250,6 +256,11 @@ fn oom_policy_phase(caps: &Caps)
         "{phase}: memhog's next instance holds {pages} pages"
     );
     let _ = syscall::cap_delete(fixture);
+    assert!(
+        !retained.retained(),
+        "{phase}: procmgr still held a body it retained before the shortage"
+    );
+    retained.await_retained();
 }
 
 /// The stop case of [`oom_policy_phase`].

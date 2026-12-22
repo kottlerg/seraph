@@ -495,13 +495,43 @@ impl AppRead<'_>
         shape: image::Shape,
     ) -> Result<image::ImageBuffer, u64>
     {
+        let node = self.sized_node(path, length)?;
+        self.read_node(node.disarm(), length, shape)
+    }
+
+    /// The node cap of the file at `path` of the directory, which must be
+    /// `length` bytes long by the size its lookup reports. The file is
+    /// neither opened nor read.
+    ///
+    /// # Errors
+    ///
+    /// `FILE_MISMATCH` when the directory holds no file at `path` or its
+    /// size is not `length`; else [`Self::lookup`]'s.
+    pub fn sized_node(&self, path: &[u8], length: u64) -> Result<CapGuard, u64>
+    {
         let (node, size) = self.lookup(path)?;
+        let node = CapGuard::new(node);
         if size != length
         {
-            let _ = syscall::cap_delete(node);
             return Err(procmgr_errors::FILE_MISMATCH);
         }
-        self.read_node(node, length, shape)
+        Ok(node)
+    }
+
+    /// Read the `len`-byte file `node` names, as [`Self::sized_node`] gave
+    /// it, into frames on the sender's account.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::read_node`]'s.
+    pub fn read_sized_node(
+        &self,
+        node: CapGuard,
+        len: u64,
+        shape: image::Shape,
+    ) -> Result<image::ImageBuffer, u64>
+    {
+        self.read_node(node.disarm(), len, shape)
     }
 
     /// Read the `len`-byte file the node cap `node` names, which the read

@@ -36,7 +36,8 @@ procmgr/
 │                                 thread registry and crash badges,
 │                                 the process tree (parent links,
 │                                 destroy marks, re-parenting), the
-│                                 image-sharing layout and cache, a
+│                                 image-sharing layout and cache, the
+│                                 policy of the retained bodies, a
 │                                 snapshot's listing and layout, an app
 │                                 request's checks, the seal cache and
 │                                 the client waits, the app identity a
@@ -58,12 +59,15 @@ procmgr/
 │   ├── death_queues.rs         # Death-queue ring capacity (`DEATH_EQ_CAPACITY`)
 │   ├── image.rs                # One copy of a create's object or of a verified
 │   │                           #   read's file, its verification, the read-only hand-over;
-│   │                           #   an image object's frames and its seal
+│   │                           #   an image object's frames and its seal, a
+│   │                           #   retained body's read-only copy
 │   ├── image_cache.rs          # The shared image objects, the image store, attachment
+│   ├── retained.rs             # The verified bodies of app executables kept between
+│   │                           #   creates, the thread that releases them
 │   ├── app_read.rs             # READ_APP_FILE: an app's seal and a file it lists, read
 │   │                           #   from the directory the sender passes, the seal cache
 │   ├── app_create.rs           # CREATE_FROM_APP, QUERY_IDENTITY and QUERY_ROOT: an
-│   │                           #   entry's executable read through its seal, the
+│   │                           #   entry's executable found through its seal, the
 │   │                           #   interpreter, a root's scope in the sender's tree
 │   ├── unsealed.rs             # CREATE_UNSEALED: an agent's file read once and loaded
 │   │                           #   with no signature check, its creator's identity
@@ -299,10 +303,11 @@ maps an attached page read-only on the instance's first fault on it
   shares an image only at a load bias that is a whole number of pages, which every bias it draws
   is (`process_layout::choose_image_bias`).
 - **Charging.** The object's frames are charged to the image store, a memmgr record procmgr
-  registers for them alone at startup (`REGISTER_PROCESS`): a top-level budget node outside the
-  system reserve, with no max, so a seal never draws on the reserve and the object outlives the
-  instance that sealed it. Each instance is charged the full size it attaches as well, as memmgr
-  charges every attacher, so a budget sees no saving from sharing; the saving shows as free RAM.
+  registers at startup (`REGISTER_PROCESS`) for them and the retained bodies (below) alone: a
+  top-level budget node outside the system reserve, with no max, so a seal never draws on the
+  reserve and the object outlives the instance that sealed it. Each instance is charged the full
+  size it attaches as well, as memmgr charges every attacher, so a budget sees no saving from
+  sharing; the saving shows as free RAM.
 - **Lifetime.** procmgr keeps one object per body while an instance attaches it. The last
   instance's teardown releases it (`OBJECT_RELEASE`), and memmgr frees its frames once no region
   attaches it.
@@ -327,6 +332,37 @@ maps an attached page read-only on the instance's first fault on it
   ([docs/fault-handling.md](../../docs/fault-handling.md) § Debugging). crashd's core leaves text
   the process did not touch to the binary
   ([services/crashd/docs/core-format.md](../crashd/docs/core-format.md#page-runs) § Page runs).
+
+**Retained bodies.** An image object lives as long as an instance attaches it and holds only the
+segments that are not writable, so it spares a program run again neither the read nor the hash of
+its file. For the executables of apps, procmgr therefore keeps the verified bodies themselves
+between creates (`src/retained.rs`), whether or not an instance runs:
+
+- **Key.** A body is kept under the SHA-512 and length of the seal line it was checked against,
+  the image object's key. A create from an app finds its line in a verified seal at every create,
+  so the lookup is made under a hash the creator's own roots signed.
+- **Fill.** A create that read an executable, checked it against its line and loaded it copies it
+  once more, into frames mapped in procmgr alone, and makes the mapping read-only before the body
+  can be found. The body's holders read it by shared reference and have no way to write it.
+- **Hit.** A create whose line names a retained body still walks the app's directory to the file
+  and requires the line's length of it, and then loads the retained bytes as those of a file just
+  read, without opening or reading it. The child's own pages, its relocations and its image object
+  are made as at any create.
+- **Private images.** A create that loads a private image, by `CREATE_PRIVATE_IMAGE` or its
+  tree's attribute, neither takes a retained body nor adds one.
+- **What is never kept.** An image created from a file or a boot module (`CREATE_FROM_FILE`,
+  `CREATE_PROCESS`), an unsealed agent's, and a file read for a client (`READ_APP_FILE`,
+  `READ_VERIFIED`).
+- **Bound.** At most 2,048 pages of bodies (`process_table::retained::RETAINED_PAGES_MAX`), those
+  of running programs included; the least recently used one goes first, and a body larger than the
+  bound is not kept. Any body may go at any time: the next create of its line reads the file again.
+- **Charging.** The frames are charged to the image store, so no session's budget holds them. The
+  copy a create reads into is the child's as before, so a create that finds its body retained takes
+  less of the child's budget while it is made.
+- **Memory shortage.** The pressure thread releases every body when memmgr's level is `Low` or
+  `Critical`, and none is kept until it is `Normal` again. A create that already holds a body
+  keeps its frames until it is done. Without an image store, the thread or its registration for the
+  signal, no body is kept.
 
 ---
 
@@ -517,12 +553,14 @@ child, whose release token would otherwise release it.
 procmgr serves its service endpoint on a pool of four request workers (`RECV_WORKERS`, the main
 thread among them), on the [`shared/recv-pool`](../../shared/recv-pool/README.md) crate, and reaps
 on a thread of its own, the reaper (`procmgr-reaper`), the only thread that waits on the death
-queues' wait set. A create that waits on a slow file server, on memmgr, or on the kernel holds one
-worker; the others go on serving, and the reaper goes on reaping. A file server is the creator's to
-choose, so each call on a caller-supplied file cap is bounded at `FILE_CAP_CALL_TIMEOUT_MS` (10 s),
-past which the create, or the verified read (`READ_VERIFIED`), fails with `IO_ERROR`, as it does
-for a sender other than the fatal services when the whole read passes `FILE_REQUEST_DEADLINE_MS`
-(30 s)
+queues' wait set. A third kind of thread, the pressure thread (`procmgr-pressure`), waits on
+memmgr's pressure signal and releases the retained bodies (§ Image Sharing, Retained bodies); it
+serves no request, and calls only memmgr and, when it ends, logd. A create that waits on a slow file
+server, on memmgr, or on the kernel holds one worker; the others go on serving, and the reaper goes
+on reaping. A file server is the creator's to choose, so each call on a caller-supplied file cap is
+bounded at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), past which the create, or the verified read
+(`READ_VERIFIED`), fails with `IO_ERROR`, as it does for a sender other than the fatal services when
+the whole read passes `FILE_REQUEST_DEADLINE_MS` (30 s)
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An agent's create
 (`CREATE_UNSEALED`) reads its file as `CREATE_FROM_FILE` does, under the same bounds. An app read
 (`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
@@ -579,6 +617,9 @@ The shared state is behind these locks:
   looks a seal's root up and copies it, or stores one, and the client-waits lock guards the count
   of requests waiting on servers their senders chose (`process_table::client_waits`), whose holder
   counts. Neither holder takes another lock or makes a call.
+- The retained-bodies lock guards the bodies kept between creates (`retained::BODIES`). Its holder
+  looks a body up, adds one, or takes one out, and takes no other lock. A body is copied before the
+  lock is taken and dropped after it is released, since each calls memmgr.
 - The logd-queue lock guards the cap on logd's death queue (`process::LOGD_DEATH_EQ`). Its holder
   makes one non-blocking syscall, a death forward's post or a `REGISTER_DEATH_EQ` swap, takes no
   other lock, and makes no IPC call, so a registration that replaces the queue never deletes a cap

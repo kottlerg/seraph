@@ -958,7 +958,11 @@ it checks that memhog stays running and the level stays `CRITICAL` past the grac
 2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
 one is open, and no stop, and then stops memhog itself through `caps[29]`, by the key svcmgr listed
 it under before the fill. In every case memhog's next instance answers `PROBE` with a new nonce and
-0 pages ([oomd](../oomd/README.md)).
+0 pages ([oomd](../oomd/README.md)). The phase also shows procmgr's release of the app bodies it
+retains: before the fill it has procmgr retain the identity app's body, so a create of
+`test.seraph.refuse.changed-shared` succeeds; after the level has fallen that create is refused
+`FILE_MISMATCH`, since it reads the file, until a create of the identity app has the body retained
+again.
 
 The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
 phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start as soon as sessiond
@@ -1382,7 +1386,12 @@ identity, interpreter, script, hidden, second, agents and prefixed apps, and the
 checks procmgr's answer: `test.seraph.refuse.below-floor`, a seal below the system floor, loads and
 reports its identity; `test.seraph.refuse.changed`, `.missing` and `.length`, a changed, missing or
 longer file, and `test.seraph.refuse.sub-listing`, a sub-listing that differs from its reference,
-are refused `FILE_MISMATCH`; `test.seraph.refuse.wrong-seal-hash` `SEAL_MISMATCH`;
+are refused `FILE_MISMATCH`; `test.seraph.refuse.changed-shared`, a changed file whose line names
+the body the identity app's executable has, is refused `FILE_MISMATCH` when its file is read, by
+`READ_APP_FILE` and by a create with `CREATE_PRIVATE_IMAGE`, and, once a create of the identity app
+has procmgr retain that body, is created and runs it, twice over
+([services/procmgr/README.md](../procmgr/README.md#image-sharing) § Image Sharing, Retained
+bodies); `test.seraph.refuse.wrong-seal-hash` `SEAL_MISMATCH`;
 `test.seraph.refuse.wrong-pin`, `.wrong-identifier` and `.line-role`, a seal under another root, of
 another identifier or with a line of another role, and `test.seraph.outside`,
 `test.seraph.prefixed.group` and `test.seraph.elsewhere.key`, an identifier, a group or a signing

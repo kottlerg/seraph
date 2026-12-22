@@ -12,13 +12,14 @@
 //! that instance and every later one (`memmgr_labels::ATTACH_OBJECT`), each
 //! over its own memmgr SEND, so each is charged the pages it attaches. The
 //! frames are granted and sealed on the image store, a memmgr record procmgr
-//! registers for them alone ([`register_store`]): a top-level budget node
-//! outside the system reserve, with no max, so a seal never draws on the
-//! reserve, and the object outlives the instance that sealed it. The
-//! cache ([`process_table::image_share::ImageCache`]) keeps one object per
-//! binary body while an instance attaches it; the last instance's teardown
-//! releases it (`memmgr_labels::OBJECT_RELEASE`), and memmgr frees its
-//! frames once no region attaches it.
+//! registers for them and the retained bodies (`crate::retained`) alone
+//! ([`register_store`]): a top-level budget node outside the system reserve,
+//! with no max, so a seal never draws on the reserve, and the object
+//! outlives the instance that sealed it. The cache
+//! ([`process_table::image_share::ImageCache`]) keeps one object per binary
+//! body while an instance attaches it; the last instance's teardown releases
+//! it (`memmgr_labels::OBJECT_RELEASE`), and memmgr frees its frames once no
+//! region attaches it.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -58,6 +59,14 @@ pub fn register_store(memmgr_ep: u64, ipc_buf: *mut u64)
         return;
     }
     let _ = STORE.set(store.cap);
+}
+
+/// Slot in procmgr's `CSpace` of the image store's memmgr SEND, or `None`
+/// when memmgr refused its registration: the account retained bodies are
+/// granted on too (`crate::retained`).
+pub fn store() -> Option<u64>
+{
+    STORE.get().copied()
 }
 
 /// One instance's reference to a cached object. Dropping it releases the
@@ -127,7 +136,7 @@ pub fn object_for(
     let bytes = buffer.bytes_mut();
     bytes.fill(0);
     fill(bytes);
-    let (handle, sealed) = buffer.seal().ok()?;
+    let (handle, sealed) = buffer.seal(ipc_buf).ok()?;
     if sealed != pages
     {
         release_object(handle, ipc_buf);

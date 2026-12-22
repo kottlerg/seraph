@@ -303,10 +303,11 @@ maps an attached page read-only on the instance's first fault on it
   shares an image only at a load bias that is a whole number of pages, which every bias it draws
   is (`process_layout::choose_image_bias`).
 - **Charging.** The object's frames are charged to the image store, a memmgr record procmgr
-  registers for them alone at startup (`REGISTER_PROCESS`): a top-level budget node outside the
-  system reserve, with no max, so a seal never draws on the reserve and the object outlives the
-  instance that sealed it. Each instance is charged the full size it attaches as well, as memmgr
-  charges every attacher, so a budget sees no saving from sharing; the saving shows as free RAM.
+  registers at startup (`REGISTER_PROCESS`) for them and the retained bodies (below) alone: a
+  top-level budget node outside the system reserve, with no max, so a seal never draws on the
+  reserve and the object outlives the instance that sealed it. Each instance is charged the full
+  size it attaches as well, as memmgr charges every attacher, so a budget sees no saving from
+  sharing; the saving shows as free RAM.
 - **Lifetime.** procmgr keeps one object per body while an instance attaches it. The last
   instance's teardown releases it (`OBJECT_RELEASE`), and memmgr frees its frames once no region
   attaches it.

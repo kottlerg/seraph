@@ -12,13 +12,14 @@
 //! that instance and every later one (`memmgr_labels::ATTACH_OBJECT`), each
 //! over its own memmgr SEND, so each is charged the pages it attaches. The
 //! frames are granted and sealed on the image store, a memmgr record procmgr
-//! registers for them alone ([`register_store`]): a top-level budget node
-//! outside the system reserve, with no max, so a seal never draws on the
-//! reserve, and the object outlives the instance that sealed it. The
-//! cache ([`process_table::image_share::ImageCache`]) keeps one object per
-//! binary body while an instance attaches it; the last instance's teardown
-//! releases it (`memmgr_labels::OBJECT_RELEASE`), and memmgr frees its
-//! frames once no region attaches it.
+//! registers for them and the retained bodies (`crate::retained`) alone
+//! ([`register_store`]): a top-level budget node outside the system reserve,
+//! with no max, so a seal never draws on the reserve, and the object
+//! outlives the instance that sealed it. The cache
+//! ([`process_table::image_share::ImageCache`]) keeps one object per binary
+//! body while an instance attaches it; the last instance's teardown releases
+//! it (`memmgr_labels::OBJECT_RELEASE`), and memmgr frees its frames once no
+//! region attaches it.
 
 use std::sync::{Mutex, OnceLock};
 

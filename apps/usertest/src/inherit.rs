@@ -185,7 +185,7 @@ pub fn check(resolver: u64) -> usize
 }
 
 /// A job of ceiling `ceiling`: its badge.
-fn job_of(resolver: u64, ceiling: &[&str]) -> Result<u64, String>
+pub(crate) fn job_of(resolver: u64, ceiling: &[&str]) -> Result<u64, String>
 {
     let ceiling = paths_of(ceiling)?;
     job_badge(resolver, &ceiling)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))
@@ -841,15 +841,16 @@ fn held_checks(
     Ok((walk, launch, cwd))
 }
 
-/// A wedged volume's server holds only its job's forwards: the volume
-/// `wedged` is an endpoint whose three receiver threads hold the forwards
-/// they receive unanswered, and the first process of a job granted it
+/// A wedged volume's server holds only its job's forwards: the volume `wedged`
+/// is an endpoint whose receiver threads hold the forwards they receive
+/// unanswered until the checks end, and the first process of a job granted it
 /// (`program-modes app`'s `wedged`) checks its further walk and launch are
-/// refused. While the forwards are held, the leader's walk of `/temp` and
-/// its launch of a child of another job answer, and, once a third job's walk
-/// holds the last forward launch views share, so does its launch with its
-/// working directory on `/files`; all within the view service's wait on the
-/// first forward. The count of failed cases.
+/// refused, and that a walk std sends again is answered once a held one ends.
+/// While the forwards are held, the leader's walk of `/temp` and its launch of
+/// a child of another job answer, and, once a third job's walk holds the last
+/// forward launch views share, so does its launch with its working directory on
+/// `/files`; all within the view service's wait on the first forward. The count
+/// of failed cases.
 pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
 {
     let Some(receive) = std::os::seraph::create_endpoint()
@@ -899,8 +900,9 @@ fn wedged_run(
     let (held_tx, held_rx) = mpsc::channel();
     let mut release = Vec::new();
     let mut threads = Vec::new();
-    // The job's first process's two forwards, and the third job's walk.
-    for _ in 0..3
+    // The job's first process's two forwards, the third job's walk, and the
+    // first process's walk that std sends again until one of them ends.
+    for _ in 0..4
     {
         let (go_tx, go_rx) = mpsc::channel();
         release.push(go_tx);

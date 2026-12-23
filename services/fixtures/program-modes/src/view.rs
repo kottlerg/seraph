@@ -27,6 +27,9 @@
 //! - `here:<dir>`: each name `<dir>` lists is reached at its name alone,
 //!   from the working directory, for one that takes no file.
 //! - `reads:<file>`: `<file>` reads whole, and holds a byte.
+//! - `opens:<n>`, the last check: this process's own program opens `<n>`
+//!   times, every open held, and the process then exits 0 without closing
+//!   one, as a killed client does.
 //! - `holds:<name>`: this process was given a capability named `<name>`, in
 //!   its granted table (services/viewd/docs/launch.md § Named capabilities);
 //!   `lacks:<name>`, that it was given none of that name.
@@ -65,6 +68,7 @@
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 /// Exit code: an argument names no check or does not parse, or none was given.
 const EXIT_USAGE: u8 = 3;
@@ -230,6 +234,7 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         }
         "cwd" => cwd(operand),
         "reads" => reads(operand),
+        "opens" => opens(operand),
         "env" => env(operand),
         "late" => late(operand),
         "exe" => exe(operand),
@@ -432,6 +437,39 @@ fn reads(path: &str) -> Result<(), String>
         Ok(_) => Err(format!("{path} reads empty")),
         Err(e) => Err(format!("{path} not read: {e}")),
     }
+}
+
+/// How long an `opens` check asks again for an open it is refused: the
+/// kernel frees a dead client's capabilities after its parent sees it end.
+const OPENS_WAIT: Duration = Duration::from_secs(5);
+
+/// Open this process's own program `count` times, holding every open, then
+/// end the process by the exit syscall, 0, without the exit hook in which
+/// std closes what is open: to the view service, a client that was killed.
+/// Returns only for a check that does not hold.
+fn opens(count: &str) -> Result<(), String>
+{
+    let count: usize = count.parse().map_err(|e| format!("no count: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut held = Vec::with_capacity(count);
+    let started = Instant::now();
+    while held.len() < count
+    {
+        match std::fs::File::open(&exe)
+        {
+            Ok(file) => held.push(file),
+            Err(e) if started.elapsed() >= OPENS_WAIT =>
+            {
+                return Err(format!(
+                    "{} opened {} times, not {count}: {e}",
+                    exe.display(),
+                    held.len()
+                ));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    syscall::process_exit(0)
 }
 
 /// Check the environment holds `<key>` at `<value>` for an `operand` of

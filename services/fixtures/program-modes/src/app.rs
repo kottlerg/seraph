@@ -68,9 +68,12 @@
 //!   with `/volumes/wedged/b` as its working directory, answered `CWD_ABSENT` once the server
 //!   answers, and destroy the child. Once its creator answers
 //!   ([`WEDGED_READY`]) that the server holds both forwards, check that a walk
-//!   to `/volumes/wedged/c` answers `OutOfResources` and that a second
+//!   to `/volumes/wedged/c` under a call deadline of 1 s fails
+//!   `ResourceBusy`, std having sent it again until then, and that a second
 //!   `LAUNCH_VIEW` of the entry with that working directory answers
-//!   `CWD_BUSY`, each within 5 s, and spawn this program with
+//!   `CWD_BUSY`, each within 5 s. Walk to `/volumes/wedged/d` with no deadline
+//!   on another thread, which std sends again until the server answered a held
+//!   forward and which then answers not found, and spawn this program with
 //!   `std::process::Command` on another thread, its working directory its
 //!   own app's tree, whose walk the held one keeps from being admitted; pass
 //!   its creator the call [`WEDGED_CHECKED`], which it answers once its own
@@ -196,6 +199,10 @@ const WEDGED_CHECKED: u64 = 14;
 /// How long a walk or a launch the `wedged` operation checks may take to be
 /// refused.
 const WEDGED_REFUSAL: Duration = Duration::from_secs(5);
+
+/// The call deadline of the walk the `wedged` operation makes past the
+/// bound: std sends it again until its next pause would reach it.
+const WEDGED_WALK_LEFT: Duration = Duration::from_secs(1);
 
 /// The bytes the `scratch` operation and its child write and read back.
 const SCRATCH_BYTES: [u8; 16] = *b"seraph-job-share";
@@ -800,10 +807,13 @@ fn wedged_checks(job: u64, directory: u64, target: &procmgr_labels::AppTarget<'_
     // Every step runs, so that the creator is always told the checks are
     // over and answers the held forwards.
     let started = Instant::now();
-    let walked = namespace_lookup_dir(root_dir_cap(), "volumes/wedged/c", 0xFFFF);
+    let deadline = started.checked_add(WEDGED_WALK_LEFT).unwrap_or(started);
+    let walked = std::os::seraph::with_call_deadline(deadline, || {
+        namespace_lookup_dir(root_dir_cap(), "volumes/wedged/c", 0xFFFF)
+    });
     let walk = match walked
     {
-        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => Ok(()),
         Ok(cap) =>
         {
             let _ = syscall::cap_delete(cap);
@@ -814,12 +824,13 @@ fn wedged_checks(job: u64, directory: u64, target: &procmgr_labels::AppTarget<'_
         }
         Err(e) => Err(fail(
             EXIT_VIEW,
-            &format!("wedged: the walk beyond the bound failed {e}, not OutOfResources"),
+            &format!("wedged: the walk beyond the bound failed {e}, not ResourceBusy"),
         )),
     };
     let walk = walk.and_then(|()| within(started, "the walk beyond the bound"));
-    let (launch, spawned, done) = std::thread::scope(|scope| {
+    let (launch, waited, spawned, done) = std::thread::scope(|scope| {
         let spawned = scope.spawn(waiting_spawn);
+        let waited = scope.spawn(waiting_walk);
         let started = Instant::now();
         let launch = wedged_launch(job, directory, target).and_then(|code| {
             if code == viewd_errors::CWD_BUSY
@@ -835,12 +846,15 @@ fn wedged_checks(job: u64, directory: u64, target: &procmgr_labels::AppTarget<'_
             }
         });
         let done = order(creator, &IpcMessage::new(WEDGED_CHECKED));
-        (launch, spawned.join(), done)
+        (launch, waited.join(), spawned.join(), done)
     });
     let done = done?;
     let spawned = spawned
         .map_err(|_| fail(EXIT_CALL, "wedged: the spawning thread panicked"))
         .and_then(|spawned| spawned);
+    let waited = waited
+        .map_err(|_| fail(EXIT_CALL, "wedged: the waiting thread panicked"))
+        .and_then(|waited| waited);
     for &cap in done.caps()
     {
         let _ = syscall::cap_delete(cap);
@@ -859,7 +873,27 @@ fn wedged_checks(job: u64, directory: u64, target: &procmgr_labels::AppTarget<'_
             &format!("wedged: WEDGED_READY answered {}", ready.label),
         ));
     }
-    walk.and(launch).and(spawned)
+    walk.and(launch).and(waited).and(spawned)
+}
+
+/// Walk to `/volumes/wedged/d` with no call deadline while the job's two
+/// forwards are held: std sends the walk, answered `Busy`, again until a held
+/// one ends, and the server then answers it not found.
+fn waiting_walk() -> Result<(), u8>
+{
+    match namespace_lookup_dir(root_dir_cap(), "volumes/wedged/d", 0xFFFF)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(
+            EXIT_VIEW,
+            &format!("wedged: the waiting walk failed {e}, not not found"),
+        )),
+        Ok(cap) =>
+        {
+            let _ = syscall::cap_delete(cap);
+            Err(fail(EXIT_VIEW, "wedged: the waiting walk succeeded"))
+        }
+    }
 }
 
 /// Spawn this process's own program with `std::process::Command`, running

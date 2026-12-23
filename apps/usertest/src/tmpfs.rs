@@ -19,14 +19,22 @@ use shmem::{SpscHeader, SpscReader, SpscWriter};
 
 const BYTES: &[u8] = b"session tmpfs";
 
+/// The namespace rights a bind in a directory needs, `LOOKUP` and
+/// `MUTATE_DIR` (`namespace_protocol::rights`; usertest does not depend on
+/// `namespace-protocol`), and no right the bound socket's cap would carry.
+const LOOKUP_AND_MUTATE: u64 = 1 | (1 << 6);
+
 /// The checks, each with the name its verdict is reported under.
-pub(crate) fn checks() -> [(&'static str, Result<(), String>); 4]
+pub(crate) fn checks() -> [(&'static str, Result<(), String>); 7]
 {
     [
         ("tmpfs /temp and /scratch", apart()),
         ("tmpfs /runtime", runtime_apart()),
         ("tmpfs socket", socket()),
         ("tmpfs fifo", fifo()),
+        ("tmpfs bind without a right to carry", rightless_bind()),
+        ("tmpfs create with a stray cap", stray_cap()),
+        ("tmpfs directory as a file", directory_as_file()),
     ]
 }
 
@@ -196,6 +204,122 @@ fn runtime_dir(caps: &mut Caps) -> Result<u64, String>
     namespace_lookup_dir(root_dir_cap(), "runtime", 0xFFFF)
         .map(|cap| caps.hold(cap))
         .map_err(|e| format!("/runtime not walked: {e}"))
+}
+
+/// A bind and a FIFO in `/runtime` through a cap whose rights leave the new
+/// node's cap none are refused `PERMISSION_DENIED`, and make nothing.
+fn rightless_bind() -> Result<(), String>
+{
+    let mut caps = Caps(Vec::new());
+    let dir = namespace_lookup_dir(root_dir_cap(), "runtime", LOOKUP_AND_MUTATE)
+        .map(|cap| caps.hold(cap))
+        .map_err(|e| format!("/runtime not walked: {e}"))?;
+    for (label, what) in [
+        (fs_labels::FS_BIND, "FS_BIND"),
+        (fs_labels::FS_MKFIFO, "FS_MKFIFO"),
+    ]
+    {
+        let msg = named(label, b"usertest.rightless").build();
+        refused(dir, &msg, fs_errors::PERMISSION_DENIED, what)?;
+        absent("/runtime/usertest.rightless", what)?;
+    }
+    Ok(())
+}
+
+/// A plain `FS_CREATE` in `/runtime` that carries a cap makes the file, and
+/// leaves the view service none of the cap: this process's is then the
+/// endpoint's sole reference.
+fn stray_cap() -> Result<(), String>
+{
+    const PATH: &str = "/runtime/usertest.stray";
+    let mut caps = Caps(Vec::new());
+    let dir = runtime_dir(&mut caps)?;
+    let endpoint = std::os::seraph::create_endpoint()
+        .map(|cap| caps.hold(cap))
+        .ok_or_else(|| "an endpoint was not made".to_string())?;
+    let stray = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+        .map(|cap| caps.hold(cap))
+        .map_err(|e| format!("copying the endpoint: {e}"))?;
+    let msg = named(fs_labels::FS_CREATE, b"usertest.stray")
+        .cap(stray)
+        .build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(dir, &msg, current_ipc_buf()) }
+        .map_err(|e| format!("FS_CREATE: call failed, {e}"))?;
+    for &cap in reply.caps()
+    {
+        caps.hold(cap);
+    }
+    if reply.label != fs_errors::SUCCESS
+    {
+        return Err(format!("FS_CREATE: refused, code {:#x}", reply.label));
+    }
+    let sole = syscall::cap_info(endpoint, syscall_abi::CAP_INFO_SOLE_REFERENCE)
+        .map_err(|e| format!("the endpoint's references: {e}"))?;
+    std::fs::remove_file(PATH).map_err(|e| format!("remove {PATH}: {e}"))?;
+    if sole == 1
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(String::from(
+            "the view service kept the cap of a plain create",
+        ))
+    }
+}
+
+/// An `FS_READ` on `/runtime`'s own cap is refused `INVALID_BADGE`, and the
+/// in-memory trees and the root carry no length as directories.
+fn directory_as_file() -> Result<(), String>
+{
+    let mut caps = Caps(Vec::new());
+    let dir = runtime_dir(&mut caps)?;
+    let msg = IpcMessage::builder(fs_labels::FS_READ)
+        .word(0, 0)
+        .word(1, 16)
+        .build();
+    refused(dir, &msg, fs_errors::INVALID_BADGE, "FS_READ of /runtime")?;
+    for path in ["/", "/apps", "/runtime", "/temp"]
+    {
+        let length = std::fs::metadata(path)
+            .map_err(|e| format!("stat {path}: {e}"))?
+            .len();
+        if length != 0
+        {
+            return Err(format!("{path} reads {length} bytes long"));
+        }
+    }
+    Ok(())
+}
+
+/// A request `label` naming `name` in a directory.
+fn named(label: u64, name: &[u8]) -> ipc::IpcMessageBuilder
+{
+    IpcMessage::builder(label | ((name.len() as u64) << 16)).bytes(0, name)
+}
+
+/// Call `cap` with `msg` (`what`) and check it is refused `code`.
+fn refused(cap: u64, msg: &IpcMessage, code: u64, what: &str) -> Result<(), String>
+{
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(cap, msg, current_ipc_buf()) }
+        .map_err(|e| format!("{what}: call failed, {e}"))?;
+    for &cap in reply.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    if reply.label == code
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!(
+            "{what}: answered {:#x}, not {code:#x}",
+            reply.label
+        ))
+    }
 }
 
 /// Receive one call on `receive` and answer it with its word 0 plus one:

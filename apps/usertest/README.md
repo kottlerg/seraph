@@ -104,8 +104,12 @@ file made in `/runtime` is absent from `/temp`; a socket bound in `/runtime` tak
 its path, answers a call on the binder's receive cap with the connection's nonzero badge, and
 reaches nobody once removed; and a FIFO made in `/runtime` carries bytes and a doorbell from its
 write end to its read end, and finds a new pipe at the open after an end closed it. std reads the
-socket and the FIFO, by path and in `/runtime`'s listing, as neither a file nor a directory. Each
-file the key `APP_FILES` names is read under `/apps`
+socket and the FIFO, by path and in `/runtime`'s listing, as neither a file nor a directory. A bind
+and a FIFO through a cap on `/runtime` whose rights leave the new node's cap none are refused
+`PERMISSION_DENIED` and make nothing; a create that carries a capability it does not take makes its
+file and leaves the view service no copy of it; an `FS_READ` of `/runtime` itself is refused
+`INVALID_BADGE`; and `/`, `/apps`, `/runtime` and `/temp` read 0 bytes long. Each file the key
+`APP_FILES` names is read under `/apps`
 ([services/viewd/docs/apps.md](../../services/viewd/docs/apps.md)): a file named with its length and
 seed is read whole, through page reads (`FS_READ_MEMORY`) and through inline reads, and found to
 hold the pattern the pack writes with that seed, its directory lists it, and the file and its
@@ -149,16 +153,16 @@ entries the launch grants, resolves the app's entry (`RESOLVE_APP`), creates it 
 (`CREATE_FROM_APP`) with the checks of `program-modes view`
 ([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md) §
 view) as its arguments, has the view service install the child's launch view on the job badge
-(`LAUNCH_VIEW`, a copy of the launcher handle with Send and Grant moved by the call), starts the
-child, and finds it exits 0. Every child's `/` lists `scratch`, its job's own tree, then `self`
-last; the lists below name the entries before them. The test profile's image grants
-(`rootfs/system/config/sessiond/usertest/usertest.grants`) grant the asks the default rules leave
-to consent of `test.seraph.asks.files`, `namespace-read`, `home` and `volume`, and of
-`test.seraph.nested` and `test.seraph.nested.files`, so their launches are granted, not
-referred; `temp`, `commands` and `runtime` are granted by the defaults, which no grant names
+(`LAUNCH_VIEW`, a copy of the launcher handle with Send moved by the call), starts the child, and
+finds it exits 0. Every child's `/` lists `scratch`, its job's own tree, then `self` last; the lists
+below name the entries before them. The test profile's image grants
+(`rootfs/system/config/sessiond/usertest/usertest.grants`) grant the asks the default rules leave to
+consent of `test.seraph.asks.files`, `namespace-read`, `home` and `volume`, and of
+`test.seraph.nested` and `test.seraph.nested.files`, so their launches are granted, not referred;
+`temp`, `commands` and `runtime` are granted by the defaults, which no grant names
 ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § The rules). They grant
-`test.seraph.asks.capability` the test seeds it asks, `pwrmgr.deny` and `pwrmgr.shutdown`, of
-which the test profile's `seeds` hands the session's view `pwrmgr.deny` alone
+`test.seraph.asks.capability` the test seeds it asks, `pwrmgr.deny` and `pwrmgr.shutdown`, of which
+the test profile's `seeds` hands the session's view `pwrmgr.deny` alone
 ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Named capabilities). The
 launches, in order:
 
@@ -226,9 +230,18 @@ of `test.seraph.asks.beyond` with `/settings/common`, whose `home` ask its image
 leader's badge, whose `/scratch` is not the job's, `CWD_REFUSED`; of `test.seraph.disagrees`, whose
 manifest disagrees with the seal's entry table, `MANIFEST_REFUSED`; of an endpoint usertest made and
 never answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under the 10 s the view
-service's call on it would wait; of `test.seraph.asks.none` on a copy of its launcher handle with
-Send alone, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused `INVALID_ARGUMENT` and mints no
-badge. A session with no `viewd.resolver` fails the one case `launch: no viewd.resolver`.
+service's call on it would wait; of `test.seraph.asks.none` on a launcher handle narrowed to every
+right but `LAUNCHER_RIGHT_NARROW`, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused
+`INVALID_ARGUMENT` and mints no badge. A session with no `viewd.resolver` fails the one case
+`launch: no viewd.resolver`.
+
+Then a launcher that revokes the handle it sent. 98 launches of `test.seraph.asks.none`, each the
+first of a job of its own, go to the view service from a second thread, and all but the first two
+have the copy of the launcher handle revoked while they are served: later into the launch when the
+revoke before failed its launch, and earlier when it did not, so that the revokes gather about the
+install at the launch's end. Each child whose launch failed is launched again on a handle nothing
+revokes and answers `SUCCESS`: an install a revoke left open would refuse it `NOT_ADMITTED`, and
+count against `INSTALLS_OPEN_MAX` while the child lives.
 
 Then the rules. `test.seraph.asks.beyond` asks `files` and `home`, and the test profile's image
 grants grant it `files` alone: launched with its own asks (`LAUNCH_ASKS`), naming no path, in a job
@@ -284,27 +297,34 @@ On a job whose ceiling is `/temp`, `LAUNCH_VIEW` of `test.seraph.asks.volume` wi
 `/volumes/media`, beyond the ceiling, it answers `PENDING`, and `REFERRAL_NEXT` reads the ticket
 with the volume's bit read-write, index 0 as the session's first volume, which the leader refuses.
 
+`apps: the opens of a client that ended make room` launches `test.seraph.asks.none` twice, one child
+after the other, each running `opens:200`: it opens its own program 200 times, of the 256 opens of
+the app trees the view service holds over every session, and ends by the exit syscall with them
+open, as a killed client does, so the second's fit only once the first's were ended.
+
 `volume: a wedged server holds only its job's forwards` places an endpoint of usertest's own as the
-volume `wedged`, whose three receiver threads each take one forwarded call and hold it unanswered. A
-job of ceiling `/volumes/wedged` starts a child of `test.seraph.asks.volume` with that path, running
+volume `wedged`, whose receiver threads each take one forwarded call and hold it unanswered. A job
+of ceiling `/volumes/wedged` starts a child of `test.seraph.asks.volume` with that path, running
 `program-modes app`'s `wedged`, which has two calls on the volume in flight: a walk of
 `/volumes/wedged/a`, and a `LAUNCH_VIEW` of an entry of `test.seraph.nested` (which any caller may
 launch, and which asks `volume:wedged`) naming `/volumes/wedged` with the working directory
 `/volumes/wedged/b`. usertest answers the child's call once two receivers hold a call (within 3 s).
-The child's further walk of the volume is answered `OutOfResources` and its further such
-`LAUNCH_VIEW` `CWD_BUSY`, each within 5 s, and its `std::process::Command` spawn of its own program
-in `/apps/test.seraph.asks.volume`, refused `CWD_BUSY` while the job's walk is held and sent again
-by std, starts once the receivers answer and exits 0. While the forwards are still held, the leader
-walks `/temp` within 5 s and runs `launch: a nested launch` below in a job of its own, whose child's
-`LAUNCH_VIEW` a jobs thread serves beside the one the wedged walk holds. A child of
-`test.seraph.asks.volume`, the first process of a third job granted `/volumes/wedged`, then walks
-`/volumes/wedged/z`, which the third receiver holds, so the launch views' three forwards are all
-held, and the leader's `LAUNCH_VIEW` of a child of `test.seraph.asks.files` with `/files` its
-working directory answers `SUCCESS` within 5 s: the walk to it is the view service's own. Every
-check ends within the view service's 10 s wait on the first held forward, or the case fails. Then
-the receivers answer the held calls `NotFound`, the child finds its first walk not found and its
-first launch `CWD_ABSENT`, and it and the third job's child exit 0. The case reports the leader's
-three checks as lines of their own.
+The child's further walk of the volume, `/volumes/wedged/c` under a call deadline of 1 s, fails
+`ResourceBusy`, std having sent it again until then, and its further such `LAUNCH_VIEW` is answered
+`CWD_BUSY`, each within 5 s; its walk of `/volumes/wedged/d` with no deadline, sent again until a
+receiver answers, is then taken by a fourth receiver and finds nothing; and its
+`std::process::Command` spawn of its own program in `/apps/test.seraph.asks.volume`, refused
+`CWD_BUSY` while the job's walk is held and sent again by std, starts once the receivers answer and
+exits 0. While the forwards are still held, the leader walks `/temp` within 5 s and runs
+`launch: a nested launch` below in a job of its own, whose child's `LAUNCH_VIEW` a jobs thread
+serves beside the one the wedged walk holds. A child of `test.seraph.asks.volume`, the first process
+of a third job granted `/volumes/wedged`, then walks `/volumes/wedged/z`, which the third receiver
+holds, so the launch views' three forwards are all held, and the leader's `LAUNCH_VIEW` of a child
+of `test.seraph.asks.files` with `/files` its working directory answers `SUCCESS` within 5 s: the
+walk to it is the view service's own. Every check ends within the view service's 10 s wait on the
+first held forward, or the case fails. Then the receivers answer the held calls `NotFound`, the
+child finds its first walk not found and its first launch `CWD_ABSENT`, and it and the third job's
+child exit 0. The case reports the leader's three checks as lines of their own.
 
 `launch: the cost of a LAUNCH_VIEW` times 8 `LAUNCH_VIEW`s of the leader's, each of a child of
 `test.seraph.asks.none` created for it as the first process of a job of its own and destroyed

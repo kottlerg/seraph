@@ -382,6 +382,10 @@ pub fn check() -> usize
         .saturating_add(check_rules(resolver))
         .saturating_add(check_referrals(resolver))
         .saturating_add(check_volumes(resolver))
+        .saturating_add(report(
+            "apps: the opens of a client that ended make room",
+            opens_of_ended_clients(resolver),
+        ))
         .saturating_add(crate::inherit::check(resolver))
         .saturating_add(crate::spawn::check(resolver))
         .saturating_add(report(
@@ -741,7 +745,7 @@ pub(crate) fn destroy(handle: u64)
 
 /// Launch the child `handle` names into `job` with `paths` and the working
 /// directory `cwd`: the code the view service answers. The call moves a
-/// copy of the launcher handle with the Send and Grant rights the view
+/// copy of the launcher handle with the Send right alone, all the view
 /// service asks of it; the handle stays.
 pub(crate) fn launch_view(
     job: u64,
@@ -749,19 +753,7 @@ pub(crate) fn launch_view(
     handle: u64,
 ) -> Result<u64, String>
 {
-    launch_view_with(job, (paths, cwd), handle, syscall::RIGHTS_EP_SEND_GRANT)
-}
-
-/// [`launch_view`] with a copy of the launcher handle that carries
-/// `rights`.
-fn launch_view_with(
-    job: u64,
-    (paths, cwd): (&Paths<'_>, Option<&str>),
-    handle: u64,
-    rights: u64,
-) -> Result<u64, String>
-{
-    let copy = syscall::cap_derive(handle, rights)
+    let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND)
         .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
     let Some(msg) = viewd_labels::launch_view_message(paths, cwd.map(str::as_bytes), copy)
     else
@@ -974,8 +966,12 @@ fn check_refusals(resolver: u64) -> usize
         unanswered(job),
     ));
     failed = failed.saturating_add(report(
-        "launch refused: a launcher without Grant",
-        send_only(resolver, job),
+        "launch refused: a launcher without the narrow right",
+        unnarrowable(resolver, job),
+    ));
+    failed = failed.saturating_add(report(
+        "launch: a launcher revoked during its launch leaves no install open",
+        revoked_launchers(resolver),
     ));
     let _ = syscall::cap_delete(job);
     failed.saturating_add(report(
@@ -1026,17 +1022,180 @@ fn unanswered(job: u64) -> Result<(), String>
     }
 }
 
-/// Launch a launch app's child into `job` on a copy of its launcher handle
-/// that carries Send alone: the view service, which moves a cap through the
-/// handle to observe the child, refuses it `NOT_ADMITTED`.
-fn send_only(resolver: u64, job: u64) -> Result<(), String>
+/// Launch a launch app's child into `job` on a launcher handle with every
+/// right but `LAUNCHER_RIGHT_NARROW`: the view service, which narrows the
+/// handle to one of its own, refuses it `NOT_ADMITTED`.
+fn unnarrowable(resolver: u64, job: u64) -> Result<(), String>
 {
     let paths = paths_of(&[])?;
     let handle = create_app(resolver, "test.seraph.asks.none", &["view"])?;
-    let verdict = launch_view_with(job, (&paths, None), handle, syscall::RIGHTS_EP_SEND)
-        .and_then(|code| expect(code, viewd_errors::NOT_ADMITTED));
+    let verdict = without_narrow(handle).and_then(|narrowed| {
+        let launched = launch_view(job, (&paths, None), narrowed);
+        let _ = syscall::cap_delete(narrowed);
+        launched.and_then(|code| expect(code, viewd_errors::NOT_ADMITTED))
+    });
     destroy(handle);
     verdict
+}
+
+/// A launcher handle of the child `handle` names with every right but
+/// `LAUNCHER_RIGHT_NARROW` (`NARROW`).
+fn without_narrow(handle: u64) -> Result<u64, String>
+{
+    let rights =
+        procmgr_labels::LAUNCHER_RIGHTS.raw() & !procmgr_labels::LAUNCHER_RIGHT_NARROW.raw();
+    let msg = IpcMessage::builder(procmgr_labels::NARROW)
+        .word(0, u64::from(procmgr_labels::LAUNCHER_HANDLE.code()))
+        .word(1, u64::from(rights))
+        .build();
+    let reply = ipc_call(handle, &msg, "NARROW")?;
+    if let (procmgr_errors::SUCCESS, &[narrowed]) = (reply.label, reply.caps())
+    {
+        return Ok(narrowed);
+    }
+    delete_caps(&reply);
+    Err(format!("NARROW replied {:#x}", reply.label))
+}
+
+/// The launches [`revoked_launchers`] revokes the launcher of.
+const REVOKED_LAUNCHES: u32 = 96;
+
+/// Launch children on launcher handles revoked while the view service serves
+/// the launch, and launch each child whose launch failed again, on a handle
+/// nothing revokes: it is answered `SUCCESS`. A child whose install a revoke
+/// left open is refused `NOT_ADMITTED` for as long as it lives, and counts
+/// against the installs open on the leader's root.
+///
+/// A revoke before the view service is done with the handle fails the launch,
+/// and one after does not. Each comes a step later than the last when the last
+/// failed its launch and a step earlier otherwise, the steps halved at each
+/// turn down to a sixty-fourth of a launch, so that they gather about the end
+/// of the launch, the rounds of its install, whatever the machine's speed.
+fn revoked_launchers(resolver: u64) -> Result<(), String>
+{
+    // The first launch reads what later ones find held.
+    revoked_launch(resolver, None)?;
+    let (_, took) = revoked_launch(resolver, None)?;
+    let part = |whole: Duration, parts: u32| whole.checked_div(parts).unwrap_or_default();
+    let least = part(took, 64);
+    let (mut after, mut step) = (part(took, 2), part(took, 4));
+    let mut before = None;
+    for _ in 0..REVOKED_LAUNCHES
+    {
+        let (code, _) = revoked_launch(resolver, Some(after))?;
+        let failed = code != viewd_errors::SUCCESS;
+        if before.is_some_and(|before| before != failed)
+        {
+            step = part(step, 2).max(least);
+        }
+        after = if failed
+        {
+            after.saturating_add(step)
+        }
+        else
+        {
+            after.saturating_sub(step)
+        };
+        before = Some(failed);
+    }
+    Ok(())
+}
+
+/// Launch a child, the first process of a job of its own, on a copy of its
+/// launcher handle, and `after` this long into the launch, when it is given,
+/// revoke the copy; then, when the launch failed, launch the child again,
+/// which must succeed. The first launch's code and how long it took. The
+/// child is destroyed, and its job with it.
+fn revoked_launch(resolver: u64, after: Option<Duration>) -> Result<(u64, Duration), String>
+{
+    let job = crate::inherit::job_of(resolver, &[])?;
+    let launched = create_app(resolver, "test.seraph.asks.none", &["view"]).and_then(|handle| {
+        let outcome = revoke_during(job, handle, after).and_then(|(code, took)| {
+            if code != viewd_errors::SUCCESS
+            {
+                let again = paths_of(&[])
+                    .and_then(|paths| launch_view(job, (&paths, None), handle))
+                    .and_then(|code| expect(code, viewd_errors::SUCCESS));
+                again.map_err(|e| {
+                    format!("revoked {after:?} into it, a launch answered {code:#x}; again, {e}")
+                })?;
+            }
+            Ok((code, took))
+        });
+        destroy(handle);
+        outcome
+    });
+    let _ = syscall::cap_delete(job);
+    launched
+}
+
+/// The launch of [`revoked_launch`] into `job` of the child `handle` names,
+/// with its handle's copy revoked: the view service's code, `NOT_ADMITTED`
+/// too for a launch whose copy was gone before it was sent, and how long the
+/// launch took.
+fn revoke_during(job: u64, handle: u64, after: Option<Duration>)
+-> Result<(u64, Duration), String>
+{
+    let sent = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND)
+        .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let launch = std::thread::spawn(move || {
+        let started = Instant::now();
+        let _ = started_tx.send(started);
+        let paths = paths_of(&[])?;
+        let code = launch_view(job, (&paths, None), sent);
+        Ok::<_, String>((code, started.elapsed()))
+    });
+    let mut revoked = Ok(());
+    if let (Some(after), Ok(started)) = (after, started_rx.recv())
+    {
+        // A sleep would end later than the moment asked for.
+        while started.elapsed() < after
+        {
+            std::thread::yield_now();
+        }
+        revoked = syscall::cap_revoke(sent);
+    }
+    let joined = launch.join();
+    let _ = syscall::cap_delete(sent);
+    revoked.map_err(|e| format!("revoking the launcher's copies failed ({e})"))?;
+    let (code, took) = joined.map_err(|_| "the launching thread panicked".to_string())??;
+    match (code, after)
+    {
+        (Ok(code), _) => Ok((code, took)),
+        // The revoke took the copy before the kernel took the call.
+        (Err(_), Some(_)) => Ok((viewd_errors::NOT_ADMITTED, took)),
+        (Err(reason), None) => Err(reason),
+    }
+}
+
+/// The launch whose child opens its own program 200 times, out of the 256
+/// opens the view service holds over every session, and ends without closing
+/// one.
+const OPENS_LEFT: Launch = Launch {
+    identifier: "test.seraph.asks.none",
+    ceiling: &[],
+    paths: &[],
+    cwd: None,
+    checks: &["opens:200"],
+    again: false,
+};
+
+/// Run [`OPENS_LEFT`] twice: the second child's opens fit only once the view
+/// service has ended those of the first.
+fn opens_of_ended_clients(resolver: u64) -> Result<(), String>
+{
+    let mut failed = 0usize;
+    for turn in ["first", "second"]
+    {
+        succeeds(resolver, &OPENS_LEFT, &mut failed)
+            .map_err(|reason| format!("the {turn} child: {reason}"))?;
+    }
+    match failed
+    {
+        0 => Ok(()),
+        failed => Err(format!("{failed} further cases of its launches failed")),
+    }
 }
 
 /// A job whose ceiling holds a path no entry names is refused

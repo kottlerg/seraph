@@ -315,8 +315,13 @@ impl io::Write for Stderr {
 /// input: a longer read refills the buffer from the stdin pipe.
 pub const STDIN_BUF_SIZE: usize = 512;
 
+/// Whether `err` means the stream does not exist, which std then reads as an
+/// empty or swallowing one. Never: a direction with no pipe attached answers
+/// so itself, with no error (`pipe_for`), and any error a pipe end returns,
+/// the peer's close among them, is the caller's to see, as for a pipe on any
+/// other target.
 pub fn is_ebadf(_err: &io::Error) -> bool {
-    true
+    false
 }
 
 /// Close all stdio pipe ends. Called from the process-exit path

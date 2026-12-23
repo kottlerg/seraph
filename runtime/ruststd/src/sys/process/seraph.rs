@@ -607,12 +607,17 @@ impl Command {
         self.cwd.as_ref().map(|cs| Path::new(cs))
     }
 
+    /// Create and start the child, its streams the `Command`'s, or
+    /// `default` for each it sets none. A caller that hands the child no input
+    /// passes `needs_stdin` false, and a stdin the `Command` leaves unset is
+    /// then empty rather than `default`.
     pub fn spawn(
         &mut self,
         default: Stdio,
-        _needs_stdin: bool,
+        needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
-        let effective_stdin = self.stdin.as_ref().unwrap_or(&default);
+        let default_stdin = if needs_stdin { &default } else { &Stdio::Null };
+        let effective_stdin = self.stdin.as_ref().unwrap_or(default_stdin);
         let effective_stdout = self.stdout.as_ref().unwrap_or(&default);
         let effective_stderr = self.stderr.as_ref().unwrap_or(&default);
         let want_stdin_pipe = matches!(effective_stdin, Stdio::MakePipe);
@@ -2050,31 +2055,26 @@ impl<'a> fmt::Debug for CommandArgs<'a> {
 // cannot see a half-populated layout.
 pub type ChildPipe = crate::boxed::Box<crate::sys::pipe::Pipe>;
 
-/// Drain `out` and `err` to their respective vectors. Sequential v1
-/// implementation: stdout first, then stderr. Children that fill the
-/// stderr ring before the parent finishes draining stdout can stall —
-/// notification-based wakeup unblocks them once the parent moves to stderr.
-/// True deadlock is impossible because each ring is bounded and
-/// `closed`-flag-aware; pathological children that depend on
-/// interleaved drain semantics are not supported.
+/// Drain `out` and `err` to their respective vectors, taking bytes from
+/// whichever has them (`Pipe::read_both`), so a child may write its two
+/// streams in any order and at any length.
 pub fn read_output(
     out: ChildPipe,
     stdout: &mut Vec<u8>,
     err: ChildPipe,
     stderr: &mut Vec<u8>,
 ) -> io::Result<()> {
-    out.read_to_end(stdout)?;
-    err.read_to_end(stderr)?;
-    Ok(())
+    crate::sys::pipe::seraph::Pipe::read_both([(&out, stdout), (&err, stderr)])
 }
 
 /// Spawn `cmd` with stdout and stderr piped, drain both to vectors,
 /// wait for the child to exit, return the status and captured output.
-/// Stdin defaults to no pipe (silent-drop / immediate EOF on the child
-/// side); callers that need to feed stdin should use `Command::spawn`
-/// directly.
+/// The child's stdin is empty: none unless the `Command` sets one, and a
+/// piped one is closed before the drain, since nothing writes to it.
+/// Callers that need to feed stdin should use `Command::spawn` directly.
 pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let (mut process, pipes) = cmd.spawn(Stdio::MakePipe, false)?;
+    drop(pipes.stdin);
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     match (pipes.stdout, pipes.stderr) {

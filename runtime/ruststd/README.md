@@ -952,6 +952,21 @@ ring's `closed` flag and rings the peer, and the spawner's death bridge (§ Runt
 the peer dead and rings both notifications, so a reader drains the ring to EOF and a writer fails
 with `BrokenPipe`.
 
+Any number of threads may share an end: each read or write takes the end's turn, a lock it holds
+until it returns, its wait included, so the ring keeps its one reader and one writer whether the
+threads use `std::io::stdout`, a `File` opened at `/dev/stdout` (§ Descriptors) or one
+`&ChildStdin`. A close takes no turn, so it never waits for a blocked read or write of the same
+end. A failed write to a standard stream is the program's to see, and `println!` and `eprintln!`
+panic on it, as upstream's do: a program whose reader has gone ends rather than run on with its
+output lost. A standard stream the spawner gave no pipe swallows what is written and reads as empty,
+with no error.
+
+`std::process::Command::output` reads the child's stdout and stderr as each has bytes, on the
+calling thread, which waits on both data notifications through a wait set of its own
+(`Pipe::read_both`), so a child may write either in any order and at any length. The child's stdin
+is empty: a stdin the `Command` leaves unset takes no pipe, and a piped one is closed before the
+read.
+
 `std::os::seraph::pipe::notification_sends` counts the notifications the calling thread's pipe
 ends have sent, and `std::os::seraph::pipe::waits` the times they found their ring empty or full
 and announced a wait, whether or not they then blocked; the svctest `pipestress` phase's doorbell

@@ -155,7 +155,8 @@ label, or a filesystem UUID. The model is:
   before the `/esp` and data auto-mounts. Each line names a role's
   partition by the disk it must be on and its unique partition GUID:
   `data <mount path> <disk> <GUID>`, any number at distinct paths other
-  than `/data` and `/data/machine` or a path below it, and
+  than `/data`, `/data/machine` or a path below it, and a path below
+  `/data/owners`, and
   `swap <disk> <GUID>`, at most one. The disk is `boot`, the boot disk
   wherever it is found, or `pci:SSSS:BB:DD.F`, the PCI location devmgr
   reports for a disk, which vfsd logs for each disk it holds after
@@ -190,9 +191,10 @@ label, or a filesystem UUID. The model is:
   serving any tree present there (or resolving as absent if none).
 - **`/data/owners` is never served from the root partition.** vfsd seals
   the node in its synthetic tree before the root mount: with no partition
-  mounted there (the mount skipped, being removed or restarted, or torn
-  down) it is an empty directory, and no lookup or listing reaches the root
-  filesystem through it, or through a name of `/data` that the root
+  mounted there (the mount skipped, being removed, or torn down) it is an
+  empty directory, while its mount is restarting a lookup of it fails
+  `IoError`, a mount below it is refused, and no lookup or listing reaches
+  the root filesystem through it, or through a name of `/data` that the root
   filesystem's FAT driver would match to it (another case, trailing dots or
   spaces, an 8.3 alias). Owners' files are therefore on the data partition
   or nowhere, whatever the root partition holds at that path. The root

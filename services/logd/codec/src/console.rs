@@ -58,14 +58,19 @@ pub struct Entry<'a>
     /// The sender's badge; `None` for an entry whose slot an external sink
     /// could not resolve ([sinks.md](../../docs/sinks.md) § External sinks).
     pub badge: Option<u64>,
-    /// The sender's name, empty for one that registered none.
+    /// The sender's name in its stored form
+    /// ([`crate::instance::stored_name`]), written as it is; empty for one that
+    /// registered none.
     pub name: &'a [u8],
     /// The instance number of the sender's name, which the `name` field shows
     /// with it ([`crate::instance::write_label`]); 0 for a sender with no name.
     pub instance: u32,
     /// The profile name of the sender's session, which the `name` field
     /// shows before the name, `[profile:name]`; `None` for a sender of the
-    /// system's origin, or of an origin an external sink could not resolve
+    /// system's origin, a previous boot's sender, and an entry whose slot an
+    /// external sink could not resolve; `Some(b"?")` for a sender of a
+    /// session's origin logd no longer keeps, so a session's program never
+    /// reads as a system service
     /// ([sinks.md](../../docs/sinks.md) § Session origin).
     pub profile: Option<&'a [u8]>,
     /// The owner the entry was retained under, which the `origin` field

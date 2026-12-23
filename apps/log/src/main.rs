@@ -13,6 +13,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use ipc::IpcMessage;
+use ipc::log_query::Subscribed;
 use log_cli::{
     Command, Error, Filter, Follow, Show, Slots, USAGE, authority, last, list_senders, list_sinks,
     parse_args, read_up, set_sink,
@@ -58,7 +59,7 @@ fn main() -> ExitCode
     let outcome = match command
     {
         Command::Show(show) => run_show(&show, &mut call),
-        Command::Senders => list_senders(&mut call).map(|lines| print_lines(&lines)),
+        Command::Senders => run_senders(&mut call),
         Command::Sinks => list_sinks(&mut call).map(|lines| print_lines(&lines)),
         Command::SinkSet { name, key, value } => set_sink(&name, &key, &value, &mut call),
         Command::Help => Ok(()),
@@ -104,6 +105,36 @@ fn emit(bytes: &[u8])
     let _ = out.write_all(bytes).and_then(|()| out.flush());
 }
 
+/// Subscribe `follower` for a read of one logd instance, whose end then says
+/// that the read may mix two instances' answers. With no free subscription
+/// the read goes on unchecked, `None`, and stderr says so.
+fn subscribe_for_read(
+    follower: &mut Follower,
+    call: &mut dyn FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
+) -> Result<Option<Subscribed>, Error>
+{
+    match follower.subscribe(call)
+    {
+        Ok(sub) => Ok(Some(sub)),
+        Err(log_follow::Error::Refused(ipc::log_query::QUERY_FULL)) =>
+        {
+            eprintln!("log: logd has no free subscription; a restart during the read goes unseen");
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// List the senders of the logd instance subscribed to before the first read.
+fn run_senders(call: &mut dyn FnMut(&IpcMessage) -> Result<IpcMessage, i64>) -> Result<(), Error>
+{
+    let mut follower = Follower::new().ok_or(Error::Call(SyscallError::OutOfMemory as i64))?;
+    let subscribed = subscribe_for_read(&mut follower, call)?.is_some();
+    let lines = list_senders(call, &mut || subscribed && follower.current_ended())?;
+    print_lines(&lines);
+    Ok(())
+}
+
 /// Show the history `show` asks for and, with `-f`, follow it.
 fn run_show(
     show: &Show,
@@ -117,19 +148,9 @@ fn run_show(
     }
     // A subscription names the instance the read is checked against, so a
     // logd that restarts during it ends the read with an error rather than
-    // mixing its entries, named through the old slots, into the output. With
-    // no free subscription the read goes on unchecked.
+    // mixing its entries, named through the old slots, into the output.
     let mut follower = Follower::new().ok_or(Error::Call(SyscallError::OutOfMemory as i64))?;
-    let sub = match follower.subscribe(call)
-    {
-        Ok(sub) => Some(sub),
-        Err(log_follow::Error::Refused(ipc::log_query::QUERY_FULL)) =>
-        {
-            eprintln!("log: logd has no free subscription; a restart during the read goes unseen");
-            None
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let sub = subscribe_for_read(&mut follower, call)?;
     // Read once subscribed, so they are the subscribed instance's.
     let mut slots = Slots::read(call)?;
     if let Some(sender) = show.sender.as_ref().filter(|s| !s.any_in(&slots))

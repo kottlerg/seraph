@@ -152,9 +152,14 @@ impl Default for Bounds
 
 /// Number of evicted slots logd retains, with their names, for its queries;
 /// their history counts toward the history's byte bound ([`Bounds`]). A retention tuning value
-/// that bounds no capacity: retiring a slot into a full set drops the oldest
-/// retired slot and its history, never a live one.
+/// that bounds no capacity: retiring a slot into a full set drops one retired
+/// slot and its history, never a live one, chosen by owner
+/// ([`SlotTable::retire`]).
 pub const RETIRED_SLOTS: usize = 64;
+
+/// The part of [`RETIRED_SLOTS`] reserved to the system's origin: a quarter,
+/// as of the history's bytes ([`SYSTEM_RESERVED_DIVISOR`]).
+const RETIRED_SYSTEM_RESERVED: usize = RETIRED_SLOTS / SYSTEM_RESERVED_DIVISOR;
 
 /// Number of evicted badges logd remembers, with or without a slot, so a
 /// sender's message the owner received before the sender's eviction
@@ -985,6 +990,27 @@ impl History
         }
     }
 
+    /// Whether a `hold` sink keeps an entry of `slot` ([`Self::kept`]). Only
+    /// an entry from such a sink's place on can be, so the walk ends there.
+    fn keeps_of(&self, slot: &Slot) -> bool
+    {
+        let holding = self.marks.iter().flatten().filter(|m| m.pace == Pace::Hold);
+        let Some(from) = holding.map(|mark| mark.from).min()
+        else
+        {
+            return false;
+        };
+        slot.seqs
+            .iter()
+            .rev()
+            .take_while(|&&seq| seq >= from)
+            .any(|&seq| {
+                self.entries
+                    .get(&seq)
+                    .is_some_and(|entry| self.kept(seq, entry))
+            })
+    }
+
     /// Drop every entry of `slot`, a slot leaving the table.
     fn forget(&mut self, slot: &Slot)
     {
@@ -1290,6 +1316,26 @@ fn new_slot(serials: &mut u64, badge: u64, origin: SlotOrigin, owner: OwnerKey) 
     }
 }
 
+/// A [`new_slot`] that is live in this instance: a crash report's sender's is
+/// named `ipc::log_labels::CRASH_REPORT_NAME`, numbered in `names`, from the
+/// start, whatever makes it, since no registration names it
+/// ([`SlotTable::register_origin_name`]).
+fn new_live_slot(
+    serials: &mut u64,
+    names: &mut NameCounters<Box<[NameCount]>>,
+    badge: u64,
+    origin: SlotOrigin,
+    owner: OwnerKey,
+) -> Slot
+{
+    let mut slot = new_slot(serials, badge, origin, owner);
+    if ipc::log_labels::is_crash_report(badge)
+    {
+        slot.set_name(ipc::log_labels::CRASH_REPORT_NAME, |name| names.next(name));
+    }
+    slot
+}
+
 /// The endpoint a slot's sender writes on: the master log endpoint, the
 /// system's origin, or a session's log endpoint, by the session reference
 /// logd gave the session's origin ([`SlotTable::open_session`]), with whether
@@ -1359,7 +1405,7 @@ pub struct SlotTable
     /// and the numbers of its entries), and its entries are in the history.
     pub slots: HashMap<u64, Slot>,
     /// Evicted slots, oldest first, at most [`RETIRED_SLOTS`], each badge at
-    /// most once.
+    /// most once; [`Self::retired_victim`] chooses the one a full set drops.
     retired: VecDeque<Retired>,
     /// The badges of the most recent evictions, oldest first, at most
     /// [`EVICTED_BADGES`], each at most once; a badge evicted with no live slot
@@ -1406,11 +1452,10 @@ impl SlotTable
     /// the history it retains its entries in.
     fn slot_with_history(&mut self, badge: u64) -> (&mut Slot, &mut History)
     {
-        let serials = &mut self.serials;
-        let slot = self
-            .slots
-            .entry(badge)
-            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM, OwnerKey::SYSTEM));
+        let (serials, names) = (&mut self.serials, &mut self.names.0);
+        let slot = self.slots.entry(badge).or_insert_with(|| {
+            new_live_slot(serials, names, badge, SlotOrigin::SYSTEM, OwnerKey::SYSTEM)
+        });
         (slot, &mut self.history)
     }
 
@@ -1418,18 +1463,17 @@ impl SlotTable
     /// the table's instance counts.
     fn slot_with_names(&mut self, badge: u64) -> (&mut Slot, &mut NameCounters<Box<[NameCount]>>)
     {
-        let serials = &mut self.serials;
-        let slot = self
-            .slots
-            .entry(badge)
-            .or_insert_with(|| new_slot(serials, badge, SlotOrigin::SYSTEM, OwnerKey::SYSTEM));
-        (slot, &mut self.names.0)
+        let (serials, names) = (&mut self.serials, &mut self.names.0);
+        let slot = self.slots.entry(badge).or_insert_with(|| {
+            new_live_slot(serials, names, badge, SlotOrigin::SYSTEM, OwnerKey::SYSTEM)
+        });
+        (slot, names)
     }
 
     /// The live slot of `badge` in `slots`, created of `origin` when absent,
     /// owned as its session's record in `origins` states, which then counts
-    /// it, and named `ipc::log_labels::CRASH_REPORT_NAME`, numbered in
-    /// `names`, when `badge` is a crash report's sender's; `None` when the
+    /// it, a crash report's sender's named in `names` ([`new_live_slot`]);
+    /// `None` when the
     /// live slot is of another origin, or `origin` names a session the table
     /// keeps no record of.
     fn live_slot<'a>(
@@ -1456,11 +1500,7 @@ impl SlotTable
         }
         let slot = slots
             .entry(badge)
-            .or_insert_with(|| new_slot(serials, badge, origin, owner));
-        if ipc::log_labels::is_crash_report(badge)
-        {
-            slot.set_name(ipc::log_labels::CRASH_REPORT_NAME, |name| names.next(name));
-        }
+            .or_insert_with(|| new_live_slot(serials, names, badge, origin, owner));
         Some(slot)
     }
 
@@ -1762,8 +1802,8 @@ impl SlotTable
     /// and by the resync. The badge joins the recent evictions
     /// ([`Self::sender_slot`]) whether or not it has a slot; an unknown badge
     /// returns `None`. A retired slot of the same badge is replaced; a full
-    /// set drops its oldest. A replaced or dropped retired slot's entries
-    /// leave the history.
+    /// set drops the one [`Self::retired_victim`] chooses. A replaced or
+    /// dropped retired slot's entries leave the history.
     pub fn retire(&mut self, badge: u64, cause: Eviction) -> Option<&Slot>
     {
         self.evicted.retain(|&b| b != badge);
@@ -1781,14 +1821,58 @@ impl SlotTable
             self.history.forget(&replaced.slot);
             self.release_origin(replaced.slot.origin.session);
         }
-        if self.retired.len() == RETIRED_SLOTS
-            && let Some(dropped) = self.retired.pop_front()
+        self.retired.push_back(Retired { badge, cause, slot });
+        if self.retired.len() > RETIRED_SLOTS
+            && let Some(at) = self.retired_victim()
+            && let Some(dropped) = self.retired.remove(at)
         {
             self.history.forget(&dropped.slot);
             self.release_origin(dropped.slot.origin.session);
         }
-        self.retired.push_back(Retired { badge, cause, slot });
         self.retired.back().map(|r| &r.slot)
+    }
+
+    /// The place of the retired slot a set past [`RETIRED_SLOTS`] drops, never
+    /// the newest, which was just retired. It is one of the owner holding the
+    /// most retired slots, the system's counted less its reserve
+    /// ([`RETIRED_SYSTEM_RESERVED`]) and any other owner taken before it at
+    /// equal counts, then the newest's owner, as [`History::victim`] ranks the
+    /// owners by their bytes: a session whose processes end one after another
+    /// drops its own retired slots, never another owner's while it holds more.
+    /// Of that owner's it is the oldest with no entry a `hold` sink shows and
+    /// has not written, else its oldest: such an entry never moves the choice
+    /// to another owner's slot, and the sink counts it as dropped.
+    fn retired_victim(&self) -> Option<usize>
+    {
+        let newest = self.retired.back()?.slot.owner;
+        let mut held: HashMap<OwnerKey, usize> = HashMap::new();
+        for r in &self.retired
+        {
+            let count = held.entry(r.slot.owner).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        let rank = |owner: OwnerKey| {
+            let count = held.get(&owner).copied().unwrap_or(0);
+            let system = owner == OwnerKey::SYSTEM;
+            let counted = if system
+            {
+                count.saturating_sub(RETIRED_SYSTEM_RESERVED)
+            }
+            else
+            {
+                count
+            };
+            (counted, !system, owner == newest)
+        };
+        let older = self.retired.len().saturating_sub(1);
+        let candidates = || self.retired.iter().take(older).enumerate();
+        let first = candidates().map(|(_, r)| rank(r.slot.owner)).max()?;
+        let mut ranked = candidates().filter(|(_, r)| rank(r.slot.owner) == first);
+        let oldest = ranked.clone().next().map(|(at, _)| at);
+        ranked
+            .find(|(_, r)| !self.history.keeps_of(&r.slot))
+            .map(|(at, _)| at)
+            .or(oldest)
     }
 
     /// The badge and the identity of the live or retired slot of serial
@@ -2458,6 +2542,94 @@ mod tests
         assert_eq!(seqs_of(&table, 1), [0u64; 0]);
         assert_eq!(table.history.len(), RETIRED_SLOTS);
         assert_eq!(table.history.bytes(), recount(&table));
+    }
+
+    // Defect caught: a session whose short-lived processes end one after
+    // another pushing every other owner's retired slots, a crash report's among
+    // them, out of the set, with their entries.
+    #[test]
+    fn a_full_set_of_retired_slots_drops_one_of_the_owner_holding_the_most()
+    {
+        let death = Eviction::Death { exit_reason: 0 };
+        let mut table = SlotTable::default();
+        let flood = table
+            .open_session(owned_origin(b"flood", Class::Interactive, 0xA))
+            .unwrap();
+        let quiet = table
+            .open_session(owned_origin(b"quiet", Class::Interactive, 0xB))
+            .unwrap();
+        let report = ipc::log_labels::crash_report_badge(ipc::log_badges::LOG_BADGE_FIRST_CHILD);
+        push(&mut table, 1, INFO, b"service");
+        push(&mut table, report, INFO, b"crash block");
+        push_of(&mut table, 2, of_session(quiet), b"other");
+        for badge in [1, report, 2]
+        {
+            table.retire(badge, death);
+        }
+        for badge in 1000..1000 + 2 * RETIRED_SLOTS as u64
+        {
+            push_of(&mut table, badge, of_session(flood), b"short");
+            table.retire(badge, death);
+        }
+        assert_eq!(table.retired.len(), RETIRED_SLOTS);
+        for badge in [1, report, 2]
+        {
+            assert_eq!(seqs_of(&table, badge).len(), 1, "{badge:#x}");
+        }
+        assert_eq!(table.history.len(), RETIRED_SLOTS);
+        // The system past its reserve gives way to no more than its reserve.
+        for badge in 1..=2 * RETIRED_SLOTS as u64
+        {
+            push(&mut table, 5000 + badge, INFO, b"service");
+            table.retire(5000 + badge, death);
+        }
+        let flooded = table
+            .retired
+            .iter()
+            .filter(|r| r.badge < 5000 && r.badge >= 1000);
+        assert_eq!(
+            flooded.count(),
+            (RETIRED_SLOTS - 1 - RETIRED_SYSTEM_RESERVED) / 2
+        );
+        assert_eq!(table.history.bytes(), recount(&table));
+    }
+
+    // Defect caught: a retired slot dropped with entries a `hold` sink still
+    // owes while its owner holds another the sinks have written, or such an
+    // entry moving the drop to another owner's slot.
+    #[test]
+    fn an_owners_unwritten_retired_slot_drops_after_its_written_ones()
+    {
+        let mut table = SlotTable::default();
+        let flood = table
+            .open_session(owned_origin(b"flood", Class::Interactive, 0xA))
+            .unwrap();
+        push(&mut table, 1, INFO, b"service");
+        table.retire(1, Eviction::Resync);
+        let full = 1000 + RETIRED_SLOTS as u64 - 1;
+        for badge in 1001..full
+        {
+            push_of(&mut table, badge, of_session(flood), b"written");
+        }
+        let owed = push_of(&mut table, 1000, of_session(flood), b"owed");
+        for badge in 1000..full
+        {
+            table.retire(badge, Eviction::Resync);
+        }
+        assert_eq!(table.retired.len(), RETIRED_SLOTS);
+        table.history_mut().set_mark(0, Some(hold(owed)));
+        push_of(&mut table, 3000, of_session(flood), b"next");
+        table.retire(3000, Eviction::Resync);
+        assert_eq!(seqs_of(&table, 1000), [owed]);
+        assert_eq!(seqs_of(&table, 1001), [0u64; 0]);
+        assert_eq!(table.history.evicted[0], 0);
+        // With an entry of every slot owed, the owner's oldest goes, counted.
+        table.history_mut().set_mark(0, Some(hold(0)));
+        push_of(&mut table, 3001, of_session(flood), b"next");
+        table.retire(3001, Eviction::Resync);
+        assert_eq!(seqs_of(&table, 1).len(), 1);
+        assert_eq!(seqs_of(&table, 1000), [0u64; 0]);
+        assert_eq!(table.history.evicted[0], 1);
     }
 
     // The defect caught: a child whose death post logd's full death queue
@@ -3353,6 +3525,10 @@ mod tests
         assert_eq!(table.name_of(first), (CRASH_REPORT_NAME, 1));
         table.install_from_handover(first, b"svc", 9);
         assert_eq!(table.name_of(first), (CRASH_REPORT_NAME, 1));
+        // The slot a line init-logd passed on makes is named too.
+        let third = crash_report_badge(child + 2);
+        table.install_history_line(third, 5, INFO, b"FAULT");
+        assert_eq!(table.name_of(third), (CRASH_REPORT_NAME, 3));
         let mut stored = [0u8; MAX_NAME_LEN];
         let len = stored_name(CRASH_REPORT_NAME, &mut stored);
         table.register_name(child, stored.get(..len).unwrap());
@@ -3796,16 +3972,21 @@ mod tests
         assert!(table.origin(session).is_some_and(|o| o.ended));
         let _ = table.retire(5, Eviction::Resync);
         assert!(table.origin(session).is_some(), "a retired slot keeps it");
-        // Later retirements push the retired slot out of the set.
+        // Later retirements of its owner push the retired slot out of the set.
+        let next = table.open_session(session_origin(b"bob")).unwrap();
+        let later = SlotOrigin {
+            session: next,
+            service: false,
+        };
         for badge in 100..100 + RETIRED_SLOTS as u64
         {
-            let _ = table.sender_slot(badge).unwrap();
+            let _ = table.origin_slot(badge, later).unwrap();
             let _ = table.retire(badge, Eviction::Resync);
         }
         assert!(table.origin(session).is_none());
         // An origin no slot is of goes at its end.
         let other = table.open_session(session_origin(b"carol")).unwrap();
-        assert_eq!(other, session + 1);
+        assert_eq!(other, next + 1);
         table.end_session(other);
         assert!(table.origin(other).is_none());
     }

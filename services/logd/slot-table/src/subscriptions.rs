@@ -29,10 +29,10 @@ pub const SINK_SUBSCRIBERS_MAX: usize = 4;
 /// Subscriptions one session's readers hold at once.
 pub const SESSION_SUBSCRIBERS_QUOTA: usize = 2;
 /// The session readers' pool at its bound: every session's quota. A reader
-/// within its session's quota finds the pool full only while
-/// `LOG_SESSIONS_MAX` sessions are open at their full quota and an ended
-/// session's subscriptions keep their indices, until the main thread drains
-/// their posts.
+/// within its session's quota finds the pool full only while the open
+/// sessions' subscriptions and those of ended sessions, which keep their
+/// indices until the main thread drains their posts, together hold every
+/// index, however few sessions are open.
 pub const READER_SUBSCRIBERS_MAX: usize = SESSION_SUBSCRIBERS_QUOTA * LOG_SESSIONS_MAX;
 /// The indices of the session readers' first chunk; each later chunk doubles
 /// the pool.

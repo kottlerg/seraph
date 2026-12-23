@@ -44,6 +44,7 @@
 //! services/fs/fat/docs/storage-layout.md § Components). A doubling the
 //! source refuses leaves the chains longer; only the first table must be had.
 
+#[cfg(test)]
 use alloc::vec::Vec;
 
 pub use crate::page::{PAGE_WORDS, Page, PageStore};
@@ -633,19 +634,29 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         }
     }
 
-    /// Every live session, the newest first. Stops early when the heap
-    /// cannot hold the list.
+    /// The sessions live. Walks the session list in place, as every walk of
+    /// it does, so no walk misses a session when the heap is short.
     #[must_use]
-    pub fn sessions(&self) -> Vec<Link>
+    pub fn session_count(&self) -> usize
+    {
+        let mut count = 0usize;
+        let mut at = self.sessions;
+        while let Some(s) = at
+        {
+            count = count.saturating_add(1);
+            at = Link::from_word(self.word(s, S_NEXT));
+        }
+        count
+    }
+
+    /// Every live session, the newest first, for a test to compare.
+    #[cfg(test)]
+    pub(crate) fn sessions(&self) -> Vec<Link>
     {
         let mut out = Vec::new();
         let mut at = self.sessions;
         while let Some(s) = at
         {
-            if out.try_reserve(1).is_err()
-            {
-                break;
-            }
             out.push(s);
             at = Link::from_word(self.word(s, S_NEXT));
         }
@@ -714,9 +725,9 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     }
 
     /// Whether the session `session` names has room for an open's record
-    /// without a page more.
-    #[must_use]
-    pub fn room_for_open(&self, session: Link) -> bool
+    /// without a page more, for a test to compare.
+    #[cfg(test)]
+    pub(crate) fn room_for_open(&self, session: Link) -> bool
     {
         self.find_slots(session, 2).is_some()
     }
@@ -921,10 +932,9 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         Link::from_word(self.word(open, O_SESSION))
     }
 
-    /// Every live open of the session `session`. Stops early when the heap
-    /// cannot hold the list.
-    #[must_use]
-    pub fn opens_of(&self, session: Link) -> Vec<Link>
+    /// Every live open of the session `session`, for a test to compare.
+    #[cfg(test)]
+    pub(crate) fn opens_of(&self, session: Link) -> Vec<Link>
     {
         let mut out = Vec::new();
         let mut at = Some(session.page());
@@ -935,14 +945,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
             {
                 let slot = starts.trailing_zeros();
                 starts &= starts.wrapping_sub(1);
-                if let Some(l) = Link::new(page, slot)
-                {
-                    if out.try_reserve(1).is_err()
-                    {
-                        return out;
-                    }
-                    out.push(l);
-                }
+                out.extend(Link::new(page, slot));
             }
             at = self.next_page(page);
         }
@@ -1075,18 +1078,15 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         }
     }
 
-    /// The pages the open `open` holds, the newest first.
-    #[must_use]
-    pub fn held(&self, open: Link) -> Vec<HeldPage>
+    /// The pages the open `open` holds, the newest first, for a test to
+    /// compare.
+    #[cfg(test)]
+    pub(crate) fn held(&self, open: Link) -> Vec<HeldPage>
     {
         let mut out = Vec::new();
         let mut at = Link::from_word(self.word(open, O_HELD));
         while let Some(l) = at
         {
-            if out.try_reserve(1).is_err()
-            {
-                break;
-            }
             out.push(self.read_held(l));
             at = Link::from_word(self.word(l, P_NEXT));
         }
@@ -1106,6 +1106,36 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
                 return Some(self.read_held(l));
             }
             at = Link::from_word(self.word(l, P_NEXT));
+        }
+        None
+    }
+
+    /// Mark one page of any open of any session not yet queued for eviction
+    /// as queued, and return it with its open's id: the newest session's
+    /// first, open by open in its pages, as [`Self::queue_for_eviction`]
+    /// takes each open's. Takes no memory.
+    pub fn queue_any_for_eviction(&mut self) -> Option<(u64, HeldPage)>
+    {
+        let mut session = self.sessions;
+        while let Some(s) = session
+        {
+            let mut at = Some(s.page());
+            while let Some(page) = at
+            {
+                let mut starts = self.header(page, H_OPENS);
+                while starts != 0
+                {
+                    let slot = starts.trailing_zeros();
+                    starts &= starts.wrapping_sub(1);
+                    if let Some(open) = Link::new(page, slot)
+                        && let Some(held) = self.queue_for_eviction(open)
+                    {
+                        return Some((self.id_of(open), held));
+                    }
+                }
+                at = self.next_page(page);
+            }
+            session = Link::from_word(self.word(s, S_NEXT));
         }
         None
     }
@@ -1213,6 +1243,34 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
             self.push_freed(page);
         }
         Some(fields)
+    }
+
+    /// End every session whose endpoint tag ([`Self::endpoint_of`]) and
+    /// fields `matches` accepts, as [`Self::end_session`] does each, whose
+    /// fields go to `ended`. Returns how many ended. Takes no memory, so none
+    /// is missed.
+    pub fn end_sessions_where(
+        &mut self,
+        matches: impl Fn(u64, &SessionFields) -> bool,
+        mut held: impl FnMut(HeldPage),
+        mut removed: impl FnMut(OpenFields),
+        mut ended: impl FnMut(SessionFields),
+    ) -> usize
+    {
+        let mut count = 0usize;
+        let mut at = self.sessions;
+        while let Some(session) = at
+        {
+            // Read before the session ends, which frees its record.
+            at = Link::from_word(self.word(session, S_NEXT));
+            if matches(self.endpoint_of(session), &self.session_fields(session))
+                && let Some(fields) = self.end_session(session, &mut held, &mut removed)
+            {
+                ended(fields);
+                count = count.saturating_add(1);
+            }
+        }
+        count
     }
 }
 
@@ -1655,6 +1713,94 @@ mod tests
         assert_eq!(p.sessions(), vec![c, a]);
         p.end_session(c, |_| (), |_| ()).unwrap();
         assert_eq!(p.sessions(), vec![a]);
+    }
+
+    // Defect caught: the end of an endpoint's sessions that skips one (a list
+    // cut short, a next session read from an ended one's record) or ends
+    // another endpoint's.
+    #[test]
+    fn the_sessions_of_an_endpoint_end_together_and_spare_the_others()
+    {
+        let mut p = pool(12);
+        let all: Vec<Link> = (0..12)
+            .map(|no| p.new_session(no, frame(no), u64::from(no), 0).unwrap())
+            .collect();
+        for (i, &s) in all.iter().enumerate()
+        {
+            // The oldest, the newest and two neighbours are tagged.
+            p.set_endpoint(s, if [0, 5, 6, 11].contains(&i) { 7 } else { 3 });
+            p.new_open(s, fields(40)).unwrap();
+        }
+        assert_eq!(p.session_count(), 12);
+        let mut ended = Vec::new();
+        let mut opens = 0;
+        let count = p.end_sessions_where(
+            |tag, _| tag == 7,
+            |_| {},
+            |_| opens += 1,
+            |fields| ended.push(fields.charge_cap),
+        );
+        assert_eq!((count, opens), (4, 4));
+        assert_eq!(ended, vec![11, 6, 5, 0]);
+        assert_eq!(p.session_count(), 8);
+        assert!(p.sessions().iter().all(|&s| p.endpoint_of(s) == 3));
+        let mut pages: Vec<u32> = core::iter::from_fn(|| p.take_freed())
+            .map(|f| f.page)
+            .collect();
+        pages.sort_unstable();
+        assert_eq!(pages, vec![0, 5, 6, 11]);
+        // Every session, by its fields.
+        let rest = p.end_sessions_where(|_, f| f.opens == 1, |_| {}, |_| {}, |_| {});
+        assert_eq!((rest, p.session_count(), p.live()), (8, 0, 0));
+    }
+
+    // Defect caught: an eviction search that stops at the first session or
+    // open, or queues one page twice.
+    #[test]
+    fn every_held_page_of_every_session_is_queued_once()
+    {
+        let mut p = pool(2);
+        let mut opens = Vec::new();
+        for no in 0..2
+        {
+            let s = p.new_session(no, frame(no), 1, 2).unwrap();
+            // The first open of each session holds nothing.
+            p.new_open(s, fields(1)).unwrap();
+            for cookie in 0..2
+            {
+                let open = p.new_open(s, fields(1)).unwrap();
+                p.hold(open, held(u64::from(no) * 10 + cookie), 4).unwrap();
+                opens.push((p.id_of(open), u64::from(no) * 10 + cookie));
+            }
+        }
+        let mut queued: Vec<(u64, u64)> = core::iter::from_fn(|| p.queue_any_for_eviction())
+            .map(|(open, page)| (open, page.cookie))
+            .collect();
+        queued.sort_unstable();
+        assert_eq!(queued, opens);
+    }
+
+    // Defect caught: a caller that finds room for a record, lets the pool go,
+    // and takes the room for granted: another thread's removal of a held page
+    // can take the page the room was in with it. An added page's room stays.
+    #[test]
+    fn room_can_leave_with_a_held_page_and_an_added_pages_room_stays()
+    {
+        let mut p = pool(3);
+        let s = p.new_session(0, frame(0), 1, 2).unwrap();
+        let opens: Vec<Link> = (0..OPENS_PER_PAGE)
+            .map(|_| p.new_open(s, fields(1)).unwrap())
+            .collect();
+        p.add_page(s, 1, frame(1)).unwrap();
+        p.hold(opens[0], held(1), 4).unwrap();
+        assert!(p.room_for_held(s));
+        assert_eq!(p.unhold(opens[0], |_| true).unwrap().1, Some(freed(1)));
+        assert!(!p.room_for_held(s));
+        assert_eq!(p.new_open(s, fields(1)), Err(PoolError::NeedPage));
+        p.add_page(s, 2, frame(2)).unwrap();
+        assert!(p.unhold(opens[0], |_| true).is_none());
+        assert!(p.room_for_held(s));
+        p.new_open(s, fields(1)).unwrap();
     }
 
     #[test]

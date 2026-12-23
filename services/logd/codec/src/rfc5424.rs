@@ -49,9 +49,10 @@ pub const HEADER_MAX: usize = 5
 const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// Write `entry` as one RFC 5424 message through `out`, its message
-/// written by `msg` and each byte of it that is not part of valid UTF-8
-/// written `\xNN` ([`Utf8Escape`]), so MSG is valid UTF-8; without the
-/// line's end. The PRI's facility is 0 (kernel) for the kernel's entries
+/// written by `msg` as the console format writes it, each control character
+/// and each byte that is not part of valid UTF-8 written `\xNN`
+/// ([`Utf8Escape::console`]), so MSG is valid UTF-8 and drives no terminal
+/// that shows it; without the line's end. The PRI's facility is 0 (kernel) for the kernel's entries
 /// and `facility` for every other. TIMESTAMP is the entry's wall time with
 /// microseconds and STRUCTURED-DATA [`TIME_QUALITY`] while the wall time is
 /// known and RFC 3339 can show it; both are `-` otherwise.
@@ -116,7 +117,7 @@ pub fn write(
     {
         out(b);
     }
-    let mut escape = Utf8Escape::new();
+    let mut escape = Utf8Escape::console();
     msg(&mut |b| escape.push(b, out));
     escape.finish(out);
 }
@@ -469,6 +470,31 @@ mod tests
         assert_eq!(escaped(b"\x80"), "\\x80");
         // A new lead byte ends a character begun and begins its own.
         assert_eq!(escaped(b"\xe2\xc3\xa9"), "\\xe2é");
+    }
+
+    // Defect caught: MSG carrying a sender's control characters as they are, so
+    // a serial sink in this format lets a sender drive the terminal or end the
+    // message early.
+    #[test]
+    fn msg_escapes_control_characters_as_the_console_does()
+    {
+        let entry = Entry {
+            us: 1,
+            wall: None,
+            level: LEVEL_INFO,
+            badge: Some(0x2a),
+            name: b"a",
+            instance: 1,
+            host: None,
+            profile: None,
+            origin: None,
+        };
+        let text = b"a\x1b[2J\r\n\x7f\xc2\x9bb";
+        let mut want = b"<30>1 - - a 2a - - ".to_vec();
+        want.extend_from_slice(&BOM);
+        crate::console::write_message(text, &mut |b| want.push(b));
+        assert!(want.ends_with(br"a\x1b[2J\x0d\x0a\x7f\xc2\x9bb"));
+        assert_eq!(message(&entry, 3, text), want);
     }
 
     // Defect caught: a header longer than the bound the line buffers are

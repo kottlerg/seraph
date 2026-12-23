@@ -332,7 +332,7 @@ fn check_follow()
     }
 }
 
-/// Every slot of logd's table, live and retired, read with `QUERY_SLOTS` on
+/// Every slot `query`'s scope shows, live and retired, read with `QUERY_SLOTS` on
 /// `query` across every page.
 fn slots(query: u64) -> Vec<SlotEntry>
 {

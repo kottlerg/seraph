@@ -387,7 +387,8 @@ jobs:
         # The svctest cell's `ci` set co-stages crasher (the restart-path
         # fixture), its worker-fault recipe (crasher-worker.svc) and its
         # boot-fault recipe (crasher-boot.svc, whose first launch dies before
-        # its bootstrap request on the token the data partition ships) and
+        # its bootstrap request on the token the root partition ships,
+        # /data/machine/state/crasher-boot/die-early) and
         # its one-shot recipe (crasher-once.svc, restart = never):
         # crasher is non-shutdown, so it shares the boot with
         # svctest without racing pwrmgr shutdown; its bounded faults
@@ -463,28 +464,24 @@ jobs:
         # cell's worst pass, over the boots of its image (the cell's boot, and
         # on usertest and ktest the log-level and mapredo boots whose checks
         # its boot carries); the worst passes are beside the values. The
-        # svctest worsts are of the 47 passing master runs from 2026-11-24
-        # 12:13 to 2026-11-26 07:34 UTC whose head stages the svctest boot
-        # with no program (42 passes a cell; the latest attempt of each). The
-        # usertest and ktest worsts are of the 174 build-test runs from
-        # 2026-11-17 22:44 to 2026-11-18 15:28 UTC (the latest attempt of
-        # each); the usertest budgets keep the worst of a boot that still ran
-        # the seven testers whose checks svctest's phases took over (crashme,
-        # deadline, debugger, pipestress, stdiotest, threadchurn,
-        # threadstack), an upper bound until CI's passes re-derive them.
+        # worsts are of the 16 passing master runs from 2026-12-20 09:30 to
+        # 2026-12-22 00:27 UTC, heads d03217b4d to 9d3370ef4 (11 of them
+        # booted the ktest cells), but for the x86_64 release ktest cell's:
+        # its worst there was 141.0 s, and it keeps the higher worst of the
+        # 174 build-test runs from 2026-11-17 22:44 to 2026-11-18 15:28 UTC.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
-            riscv64-debug-svctest)    budget=1380 ;;  # worst pass 448.2 s
-            riscv64-debug-usertest)   budget=540 ;;   # worst pass 168.4 s
-            riscv64-debug-ktest)      budget=300 ;;   # worst pass 81.9 s
-            riscv64-release-svctest)  budget=1020 ;;  # worst pass 327.3 s
-            riscv64-release-usertest) budget=240 ;;   # worst pass 66.4 s
-            riscv64-release-ktest)    budget=240 ;;   # worst pass 70.9 s
-            x86_64-debug-svctest)     budget=840 ;;   # worst pass 278.5 s
-            x86_64-debug-usertest)    budget=240 ;;   # worst pass 61.4 s
-            x86_64-debug-ktest)       budget=480 ;;   # worst pass 153.3 s
-            x86_64-release-svctest)   budget=660 ;;   # worst pass 219.4 s
-            x86_64-release-usertest)  budget=180 ;;   # worst pass 39.3 s
+            riscv64-debug-svctest)    budget=1980 ;;  # worst pass 646.0 s
+            riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s
+            riscv64-debug-ktest)      budget=420 ;;   # worst pass 121.1 s
+            riscv64-release-svctest)  budget=1200 ;;  # worst pass 395.4 s
+            riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s
+            riscv64-release-ktest)    budget=300 ;;   # worst pass 82.6 s
+            x86_64-debug-svctest)     budget=1260 ;;  # worst pass 403.1 s
+            x86_64-debug-usertest)    budget=240 ;;   # worst pass 69.4 s
+            x86_64-debug-ktest)       budget=540 ;;   # worst pass 167.0 s
+            x86_64-release-svctest)   budget=1020 ;;  # worst pass 326.1 s
+            x86_64-release-usertest)  budget=180 ;;   # worst pass 43.3 s
             x86_64-release-ktest)     budget=540 ;;   # worst pass 175.8 s
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
@@ -581,20 +578,17 @@ jobs:
         # its startup and fixture-check phases and the crash_endpoint phase,
         # which takes procmgr's crash endpoint (docs/testing.md § Gating). Its
         # log must hold no crash report. Its budget follows the cell's rule
-        # (docs/build-system.md § Continuous Integration) from an estimated
-        # worst: the svctest cell's worst time to the end of its
-        # svctest_fixtures phase plus its crash_endpoint phase, in the 8 master
-        # runs from 2026-11-22 to 2026-11-24, and 5 s for the firmware and the
-        # power-off; its logs go to their own directory, since a saved log is
+        # (docs/build-system.md § Continuous Integration) from its worst pass
+        # in the runs the cell's own budget is derived from; its logs go to their own directory, since a saved log is
         # named by its architecture, CPU count and run alone.
         run: |
           xtask mkdisk --arch ${{ matrix.arch }} --repack-only \
             --svctest crash-endpoint
           case "${{ matrix.arch }}-${{ matrix.profile }}" in
-            riscv64-debug)    budget=180 ;;  # worst pass 20.7 s (est.)
-            riscv64-release)  budget=120 ;;  # worst pass 13.0 s (est.)
-            x86_64-debug)     budget=120 ;;  # worst pass 14.6 s (est.)
-            x86_64-release)   budget=120 ;;  # worst pass 11.3 s (est.)
+            riscv64-debug)    budget=180 ;;  # worst pass 22.3 s
+            riscv64-release)  budget=120 ;;  # worst pass 14.9 s
+            x86_64-debug)     budget=120 ;;  # worst pass 10.0 s
+            x86_64-release)   budget=120 ;;  # worst pass 8.3 s
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
           xtask run \
@@ -609,13 +603,13 @@ jobs:
         # § Coverage tiers): on usertest the terminal, pstore-logd, wedge,
         # shutdown, signing, dma-confinement, rollback, enrolment, secureboot,
         # storage-roles, blk-stall and launch-stall cases, and vmgenid on
-        # x86_64; on ktest the kaslr and pstore cases; svctest has none. Each
+        # x86_64; on ktest the kaslr, pstore and varstore cases; svctest has none. Each
         # case boots its bundle's image unstaged, but for what the case stages
         # itself, so the plain repack first re-mirrors rootfs (dropping the
         # staged test recipes and restoring terminal.svc), installs the
         # repository's log-level configuration, and removes the knobs, keeping
-        # the recorded harness. The signing and rollback cases build their
-        # bootloaders in the cell's profile. Each case runs whatever another's
+        # the recorded harness. The signing, rollback and secureboot cases
+        # build their bootloaders in the cell's profile. Each case runs whatever another's
         # outcome, and the step fails naming the cases that failed. The cases
         # run in three lanes side by side, each on its own copy of the checkout,
         # since each boot keeps about one of the runner's four vCPUs busy

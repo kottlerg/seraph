@@ -21,8 +21,9 @@ log sink <name> <key> <value>
   a service's log level (`emergency` to `debug`).
 - `--sender` shows only one sender's entries: `name` every instance of a display name, `name#n`
   its n-th instance (`name#1` the one the console shows as `[name]`), `0x<hex>` every slot of a
-  badge, live or retired. A stored display name holds no `#`, so the `#` is always the
-  instance's ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Display names).
+  badge, live or retired, but not a previous boot's, which is selected by name. A stored display
+  name holds no `#`, so the `#` is always the instance's
+  ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Display names).
   A sender no slot matches is reported on stderr, and the history shown is empty.
 - `-n <count>` shows only the last `count` entries that pass the filters.
 - `-f` follows: after the history, `log` writes each entry logd retains, until it is killed.
@@ -34,7 +35,11 @@ log sink <name> <key> <value>
   entry's name, the scope the sender's tree gave the app's root (`system`, `machine`, `owner`, or
   `none`) and the root's label, last since it may hold spaces; `none` for a sender not created
   from an app, `pending` while logd still asks procmgr, and `-` for one logd could not learn. A
-  slot logd drops between the reads, and a previous boot's, shows `-`.
+  slot logd drops between the reads, and a previous boot's, shows `-`. An agent, whose program is
+  unsealed and whose identity is its creator's, shows `agent of` before it
+  ([docs/signing.md](../../docs/signing.md) § Showing scope). The identifier, the entry's name and
+  the label are a signer's text: a backslash, a double quote and every character outside
+  printable ASCII are written `\u{..}`, as the shell writes them.
 - `log sinks` writes one line per device sink: its name, its state (`served`, `unserved`,
   `stalled`), its cursor, the entries it dropped, and its settings in the recipe's syntax.
 - `log sink <name> <key> <value>` sets one key of a sink's settings, any key of the recipe syntax
@@ -73,10 +78,10 @@ writes a serial logd no longer holds as the unnamed sender `[?]`
 carries the session's profile, which `log` reads with `QUERY_ORIGIN` once per session reference, so
 its lines show `[profile:name]` as serial's do, and `[?:name]` for an origin logd no longer keeps
 ([sinks.md](../../services/logd/docs/sinks.md) § Session origin). `-n` walks the history newest
-first and stops once it holds the count; without `-n` the walk is oldest first. Without `-f`, `log`
-subscribes before it reads, so a logd that restarts during the read ends it with `logd restarted`
-rather than mixing the new instance's entries in; with no free subscription it says so on stderr and
-reads unchecked.
+first and stops once it holds the count; without `-n` the walk is oldest first. Without `-f`, and
+for `log senders`, `log` subscribes before it reads, so a logd that restarts during the read ends it
+with `logd restarted` rather than mixing the new instance's answers in; with no free subscription it
+says so on stderr and reads unchecked.
 
 | Exit | Meaning |
 |---|---|

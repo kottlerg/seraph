@@ -11,8 +11,11 @@
 //! `programs/`, which the sign leaves unsigned, and its manifest asks the narrowest part of the session
 //! namespace its program reads (§ Asks and declarations there): a reader of
 //! the files its operands name asks `namespace:read`, a writer `namespace`,
-//! and a program that reads no file nothing. The image grants under
-//! `/system/config/grants/` give the asks the default rules leave to consent.
+//! and a program that reads no file nothing, except `pwd`, which asks
+//! `namespace:read` so that its view holds the working directory it prints.
+//! The image grants under `/system/config/grants/` give the asks the default
+//! rules leave to consent, except `log`'s `logd.control`, which no session of
+//! the shipped profiles holds.
 //!
 //! Every entry presents `terminal`. Every entry but the runner's admits `any`
 //! caller: a leader's job and a job's own process both start them. The

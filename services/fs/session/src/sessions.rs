@@ -27,7 +27,9 @@ use namespace_protocol::{NodeId, OpenRef};
 use crate::Driver;
 use crate::charged::{self, Grant, PageWindow};
 use crate::paged::PageSource;
-use crate::pool::{Frame, HeldPage, Link, OPEN_STATE_WORDS, OpenFields, PoolError, SessionPool};
+use crate::pool::{
+    Frame, HeldPage, Link, OPEN_STATE_WORDS, OpenFields, PoolError, SessionFields, SessionPool,
+};
 
 /// Whether every copy outside the driver of the liveness cap whose parent
 /// is `liveness` (a session's) is gone: the driver's own cap is the only reference left to
@@ -63,6 +65,15 @@ fn release_open_fields(fields: OpenFields)
     {
         let _ = syscall::cap_delete(fields.release_cap);
     }
+}
+
+/// Revoke the copies of the liveness cap of a session the pool took out, and
+/// delete it and the session's handle.
+fn release_session_fields(fields: SessionFields)
+{
+    let _ = syscall::cap_revoke_all(fields.liveness_cap);
+    let _ = syscall::cap_delete(fields.liveness_cap);
+    let _ = syscall::cap_delete(fields.charge_cap);
 }
 
 /// Why a session could not take a record.
@@ -206,17 +217,9 @@ impl<I: PageSource> Sessions<I>
     /// held.
     pub fn pick_eviction_candidate(&mut self) -> Option<(OpenRef, HeldPage)>
     {
-        for session in self.sessions.sessions()
-        {
-            for open in self.sessions.opens_of(session)
-            {
-                if let Some(page) = self.sessions.queue_for_eviction(open)
-                {
-                    return Some((OpenRef(self.sessions.id_of(open)), page));
-                }
-            }
-        }
-        None
+        self.sessions
+            .queue_any_for_eviction()
+            .map(|(open, page)| (OpenRef(open), page))
     }
 
     /// When `page` is still held by the open `open` names (same cookie,
@@ -312,35 +315,22 @@ impl<I: PageSource> Sessions<I>
     /// sessions left. One `CAP_INFO_SOLE_REFERENCE` per live session.
     pub fn sweep_sessions(&mut self, driver: &impl Driver) -> usize
     {
-        let mut left = 0usize;
-        for session in self.sessions.sessions()
-        {
-            if sole_reference(self.sessions.session_fields(session).liveness_cap)
-            {
-                self.end_session(session, driver);
-            }
-            else
-            {
-                left = left.saturating_add(1);
-            }
-        }
-        left
+        self.end_sessions_where(|_, fields| sole_reference(fields.liveness_cap), driver);
+        self.sessions.session_count()
     }
 
     /// Live opens, in every session.
     pub fn live_opens(&self) -> usize
     {
-        let sessions = self.sessions.sessions().len();
-        self.sessions.live().saturating_sub(sessions)
+        self.sessions
+            .live()
+            .saturating_sub(self.sessions.session_count())
     }
 
     /// Release every open and end every session.
     pub fn release_all(&mut self, driver: &impl Driver)
     {
-        for session in self.sessions.sessions()
-        {
-            self.end_session(session, driver);
-        }
+        self.end_sessions_where(|_, _| true, driver);
     }
 
     // ── sessions ─────────────────────────────────────────────────────────
@@ -400,27 +390,6 @@ impl<I: PageSource> Sessions<I>
     fn session(&self, id: u64) -> Result<Link, SessionRefusal>
     {
         self.sessions.session(id).ok_or(SessionRefusal::Gone)
-    }
-
-    /// Whether the session `id` names can take an open's record now.
-    ///
-    /// # Errors
-    ///
-    /// `NeedPage` when it needs another page first, `Gone` when it is not
-    /// live.
-    pub fn room_for_open(&self, id: u64) -> Result<(), SessionRefusal>
-    {
-        let l = self.session(id)?;
-        if self.sessions.room_for_open(l)
-        {
-            Ok(())
-        }
-        else
-        {
-            Err(SessionRefusal::NeedPage(
-                self.sessions.session_fields(l).charge_cap,
-            ))
-        }
     }
 
     /// Whether the session of the open `open` names can take a held page's
@@ -559,17 +528,27 @@ impl<I: PageSource> Sessions<I>
     /// End every session started on the endpoint `endpoint` names, as the
     /// end of that endpoint does: every cap minted on it is revoked by then,
     /// so no request can reach the sessions again. Returns how many ended.
+    /// Takes no memory, so none is missed.
     pub fn end_sessions_on(&mut self, endpoint: u64, driver: &impl Driver) -> usize
     {
-        let mut ended = 0usize;
-        for session in self.sessions.sessions()
-        {
-            if self.sessions.endpoint_of(session) == endpoint
-            {
-                self.end_session(session, driver);
-                ended = ended.saturating_add(1);
-            }
-        }
+        self.end_sessions_where(|tag, _| tag == endpoint, driver)
+    }
+
+    /// End every session whose endpoint tag and fields `matches` accepts, as
+    /// [`Self::end_session`] does each. Returns how many ended.
+    fn end_sessions_where(
+        &mut self,
+        matches: impl Fn(u64, &SessionFields) -> bool,
+        driver: &impl Driver,
+    ) -> usize
+    {
+        let ended = self.sessions.end_sessions_where(
+            matches,
+            |page| release_held(page, driver),
+            release_open_fields,
+            release_session_fields,
+        );
+        self.release_freed();
         ended
     }
 
@@ -585,9 +564,7 @@ impl<I: PageSource> Sessions<I>
         );
         if let Some(fields) = ended
         {
-            let _ = syscall::cap_revoke_all(fields.liveness_cap);
-            let _ = syscall::cap_delete(fields.liveness_cap);
-            let _ = syscall::cap_delete(fields.charge_cap);
+            release_session_fields(fields);
         }
         self.release_freed();
     }

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use objsig::{AnchorSpec, BuiltinLock, KeyId, RoleSet, TrustStore, Usage};
 
-use crate::error::{Result, bail, err};
+use crate::error::{Context as _, Result, bail, err};
 
 /// How a deployer's store combines with the identity's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,19 +215,12 @@ pub fn with_floor(store: &[u8], security_floor: u32) -> Result<Vec<u8>>
 /// When `hex` is not [`objsig::enrol::MACHINE_ID_LEN`] bytes of hex digits.
 pub fn machine_id(hex: &str) -> Result<objsig::enrol::MachineId>
 {
-    const LEN: usize = objsig::enrol::MACHINE_ID_LEN;
-    let refused = || err!("{hex:?} is not {} hex digits", 2 * LEN);
-    if hex.len() != 2 * LEN
-    {
-        return Err(refused());
-    }
-    let mut id = [0u8; LEN];
-    for (byte, pair) in id.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0)
-    {
-        let pair = std::str::from_utf8(pair).map_err(|_| refused())?;
-        *byte = u8::from_str_radix(pair, 16).map_err(|_| refused())?;
-    }
-    Ok(id)
+    parse_hex(hex).with_context(|| {
+        format!(
+            "{hex:?} is not {} hex digits",
+            2 * objsig::enrol::MACHINE_ID_LEN
+        )
+    })
 }
 
 /// `store` with its built-in lock set to `lock`, its anchors, revoked key
@@ -262,6 +255,29 @@ pub fn encode(
         vec![0u8; TrustStore::encoded_len(anchors.len(), revoked.len()).map_err(refused)?];
     TrustStore::encode(security_floor, lock, anchors, revoked, &mut out).map_err(refused)?;
     Ok(out)
+}
+
+/// The `N` bytes that `text`, exactly `2 * N` hex digits of either case,
+/// names, as [`hex`] writes them; `None` for any other text, a sign among
+/// its characters included.
+pub fn parse_hex<const N: usize>(text: &str) -> Option<[u8; N]>
+{
+    let (pairs, []) = text.as_bytes().as_chunks::<2>()
+    else
+    {
+        return None;
+    };
+    if pairs.len() != N
+    {
+        return None;
+    }
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    let mut bytes = [0u8; N];
+    for (byte, &[high, low]) in bytes.iter_mut().zip(pairs)
+    {
+        *byte = u8::try_from((digit(high)? << 4) | digit(low)?).ok()?;
+    }
+    Some(bytes)
 }
 
 /// `bytes` (a key id, a pin) in lower-case hex.

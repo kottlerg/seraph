@@ -207,6 +207,15 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
     })
 }
 
+/// Start the session thread on `end_queue`, and give logd's state its table.
+/// The thread is started outside the state's borrow, since a failed start
+/// logs its line.
+fn start_sessions(end_queue: u64)
+{
+    let table = sessions::start(end_queue);
+    let _ = owned(|st| st.sessions = table);
+}
+
 fn main() -> !
 {
     let startup = startup_info();
@@ -337,7 +346,7 @@ fn main() -> !
     spawn_writers();
     let _ = owned(LogdState::sync_marks);
     // The session thread, spawned now for the same reason.
-    let _ = owned(|st| st.sessions = sessions::start(end_queue));
+    start_sessions(end_queue);
     // The identity asker, spawned now for the same reason; it asks procmgr
     // only once the owner queues an ask.
     let asker = spawn_asker(caps.procmgr_death_auth_send);
@@ -1673,17 +1682,18 @@ impl Owner
         Some(Self { gate })
     }
 
-    /// Open the gate: hand logd's state to the owner, which serves the log
-    /// endpoint from here, let logd's threads call it on `send`, and start
-    /// the writers and the kernel log reader (`klog`, its notification; 0
-    /// for none), which wait for that.
+    /// Open the gate: let logd's threads call the owner on `send`, hand it
+    /// logd's state, from which it serves the log endpoint, and start the
+    /// writers and the kernel log reader (`klog`, its notification; 0 for
+    /// none), which wait for that. `send` is published first, so a thread the
+    /// owner wakes with its first answer finds it.
     fn open(self, send: u64, klog: u64)
     {
+        internal::publish(send);
         if let Some(state) = OWNED.with_borrow_mut(Option::take)
         {
             let _ = self.gate.send(state);
         }
-        internal::publish(send);
         for sink in SINKS
         {
             if sink.writer.load(Ordering::Acquire)

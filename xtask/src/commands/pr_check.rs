@@ -1085,7 +1085,7 @@ pub fn embedded_paths(names: &str, embedded: &[String]) -> Vec<String>
 /// The files the tracked Rust sources at `head` embed, each a repository
 /// path, read from each source that names an embedding macro. `git grep`
 /// exits 1 when nothing matches, which is an empty result, not a failure.
-fn embedded_at(root: &Path, head: &str) -> Result<Vec<String>>
+pub fn embedded_at(root: &Path, head: &str) -> Result<Vec<String>>
 {
     let output = Command::new("git")
         .args([

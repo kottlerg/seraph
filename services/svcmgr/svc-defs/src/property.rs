@@ -596,7 +596,8 @@ mod tests
 
     // Defect caught: seeds that no longer reach a taken recipe naming a kind,
     // sessiond's with its stop endpoint and session creator (a seed that lost
-    // its selector byte is another service's), or a taken class file, so the fuzz target starts from refusals alone.
+    // its selector byte is another service's), or a taken class file, so the
+    // fuzz target starts from refusals alone.
     #[test]
     fn the_seeds_reach_a_kind_entry_and_a_class_file()
     {

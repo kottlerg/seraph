@@ -11,14 +11,14 @@
 //! and output renders on the framebuffer (#67) and mirrors to serial TX (#66).
 //! The terminal is an interface of sessiond (`session.rs`): it opens the
 //! session through the `sessiond.console` SEND, handing over the leader's
-//! pipes and death relay, and sessiond creates the leader (the shell its
-//! recipe names), so the terminal holds no process handle and no namespace.
+//! pipes and death relay, and sessiond creates the leader (the shell the
+//! session's image profile names), so the terminal holds no process handle and no namespace.
 //!
 //! Structure: one producer thread per input source (keyboard decodes key-downs
 //! to bytes; serial forwards received UART bytes) sends down a shared `mpsc`
 //! channel; per-session relay threads forward the leader's stdout/stderr down the
 //! same channel; a watcher thread per session posts the leader's end, read
-//! from its death relay; the single consumer thread (this `main`) owns the
+//! from its death relay, once those relays have forwarded all it wrote; the single consumer thread (this `main`) owns the
 //! output sink and the leader's stdin, applies the line discipline (local
 //! echo, single-line backspace, CR→LF), and opens a new session when the
 //! leader ends. The consumer's sole
@@ -136,6 +136,7 @@ fn run(client: &mut session::Client, rx: &Receiver<Msg>, tx: &Sender<Msg>, sink:
         let mut streams = client.open();
 
         let mut stdin = streams.take_stdin();
+        let mut pumps = Vec::new();
         for out in [
             streams.take_stdout().map(Pipe::Stdout),
             streams.take_stderr().map(Pipe::Stderr),
@@ -144,11 +145,22 @@ fn run(client: &mut session::Client, rx: &Receiver<Msg>, tx: &Sender<Msg>, sink:
         .flatten()
         {
             let relay_tx = tx.clone();
-            std::thread::spawn(move || out.pump(&relay_tx));
+            pumps.push(std::thread::spawn(move || out.pump(&relay_tx)));
         }
         let watch_tx = tx.clone();
         let watcher = std::thread::spawn(move || {
             let status = streams.wait();
+            // The end marks both rings' peer gone, so each pump ends once it
+            // has drained its ring: every byte of this session precedes its
+            // end on the channel, and none reaches the next session. An
+            // unread end marks nothing, so its pumps may never end.
+            if status.is_ok()
+            {
+                for pump in pumps
+                {
+                    let _ = pump.join();
+                }
+            }
             let _ = watch_tx.send(Msg::SessionEnded);
             status
         });

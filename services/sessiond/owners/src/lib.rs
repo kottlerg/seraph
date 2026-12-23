@@ -40,9 +40,10 @@ pub use registry::{Attached, Damaged, Refusal, Registry, admit_machine_profile};
 pub use report::{OWNER_LINE_MAX, OWNER_LINE_PREFIX, owner_lines};
 
 /// The registry's path, in sessiond's state directory
-/// (services/svcmgr/docs/service-definitions.md § `state`), which
-/// sessiond's recipes ask for; the file is absent until a statement's first
-/// machine profile is given an owner.
+/// (services/svcmgr/docs/service-definitions.md § `state`), which sessiond's
+/// recipes ask for; the file is absent until sessiond records its first owner,
+/// a machine profile's or a space's, the space defined by the image's spaces
+/// file or by a provisioning statement.
 pub const PATH: &str = "/data/machine/state/sessiond/owners";
 
 /// The size of one record in bytes. Every record lies within one 512-byte

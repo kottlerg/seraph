@@ -40,6 +40,9 @@ pub enum Refusal
     IdInUse,
     /// The file holding the new record could not be written.
     Unwritten,
+    /// The heap had no room for the new file or its record, so nothing was
+    /// written.
+    NoMemory,
     /// A machine profile has the name of an image profile.
     NamedAsImageProfile,
 }
@@ -100,9 +103,22 @@ impl Registry
     /// as a record that holds another record's owner is, and no new owner
     /// takes one, so no machine profile or space shares an image profile's
     /// storage.
-    pub fn reserve(&mut self, owners: impl IntoIterator<Item = OwnerId>)
+    ///
+    /// # Errors
+    ///
+    /// The reservation's error when the heap has no room for them: some are
+    /// then not reserved, so the registry may give no owner.
+    pub fn reserve(
+        &mut self,
+        owners: impl IntoIterator<Item = OwnerId>,
+    ) -> Result<(), TryReserveError>
     {
-        self.reserved.extend(owners);
+        for owner in owners
+        {
+            self.reserved.try_reserve(1)?;
+            self.reserved.push(owner);
+        }
+        Ok(())
     }
 
     /// The registry of a file sessiond could not read: no record is known,
@@ -162,8 +178,9 @@ impl Registry
     ///
     /// [`Registry::find`]'s refusals; [`Refusal::Full`] at [`RECORDS_MAX`]
     /// records; [`Refusal::IdInUse`] when `fresh` is a record's owner or
-    /// reserved;
-    /// [`Refusal::Unwritten`] when `write` fails, which leaves the registry as
+    /// reserved; [`Refusal::NoMemory`] when the heap has no room, asked for
+    /// before `write`, so a written record is always kept;
+    /// [`Refusal::Unwritten`] when `write` fails. Each leaves the registry as
     /// it was.
     pub fn attach<E>(
         &mut self,
@@ -185,12 +202,15 @@ impl Registry
             return Err(Refusal::IdInUse);
         }
         let record = Record { owner: fresh, key };
-        let mut file = Vec::with_capacity(
-            self.records
-                .len()
-                .saturating_add(1)
-                .saturating_mul(RECORD_SIZE),
-        );
+        let size = self
+            .records
+            .len()
+            .saturating_add(1)
+            .saturating_mul(RECORD_SIZE);
+        let mut file = Vec::new();
+        file.try_reserve_exact(size)
+            .map_err(|_| Refusal::NoMemory)?;
+        self.records.try_reserve(1).map_err(|_| Refusal::NoMemory)?;
         for each in self.records.iter().chain(core::iter::once(&record))
         {
             file.extend_from_slice(&encode(each));
@@ -636,7 +656,7 @@ mod tests
         let a = key(Kind::MachineProfile, "build", 7);
         let b = key(Kind::Space, "shared", 7);
         let mut registry = Registry::read(&file(&[record(1, a), record(2, b)])).unwrap();
-        registry.reserve([id(1)]);
+        registry.reserve([id(1)]).unwrap();
         assert_eq!(registry.find(&a), Err(Refusal::Conflict));
         assert_eq!(registry.find(&b), Ok(Some(id(2))));
         let mut written = Vec::new();

@@ -386,7 +386,7 @@ fn finds_hold(registry: &Registry, records: &[Record])
     // The first record's owner reserved, as an image profile's would be.
     let reserved = records.first().map(|record| record.owner);
     let mut reserving = registry.clone();
-    reserving.reserve(reserved);
+    assert!(reserving.reserve(reserved).is_ok(), "an owner not reserved");
     for record in records
     {
         let holders = records.iter().filter(|r| r.key == record.key).count();
@@ -429,7 +429,7 @@ fn makes_hold(registry: &Registry, records: &[Record], damage: &[Damaged], input
     // The first record's owner reserved, as an image profile's would be.
     let reserved = records.first().map(|record| record.owner);
     let mut reserving = registry.clone();
-    reserving.reserve(reserved);
+    assert!(reserving.reserve(reserved).is_ok(), "an owner not reserved");
     let key = absent_key(records);
     let fresh = absent_owner(records);
     let expected = if !damage.is_empty()

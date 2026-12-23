@@ -119,11 +119,13 @@ holds another record's identifier, or an image profile's owner, is refused for i
 - **Make** (`Registry::attach`). A key that has no owner is given a new one, its identifier drawn at
   random by sessiond: refused when the registry holds `RECORDS_MAX` records, or when the drawn
   identifier is a record's or an image profile's. sessiond writes the whole new file, every record
-  in file order then the new one, over the registry's file in place; the owner is given only
-  when the write succeeds, and a failed write leaves the registry as it was. A conflict on one key
-  does not refuse a new owner for another; only damage does.
+  in file order then the new one, over the registry's file in place; the owner is given only when
+  the write succeeds, and a failed write leaves the registry as it was. The room for the file and
+  the record is had before the write, so a heap without it refuses the key and nothing is written. A
+  conflict on one key does not refuse a new owner for another; only damage does.
 - **Image-profile names** (`admit_machine_profile`). A machine profile never takes the name of an
-  image profile, and is refused when it does.
+  image profile, taken or refused, and is refused when it does; when sessiond could not read the
+  names of the image's profiles, it takes no machine profile.
 
 Each refusal is a `Refusal`: sessiond refuses the session start, or the machine profile, and logs
 it with the registry's damage (`Registry::damage`), each damaged record by its index.

@@ -147,8 +147,8 @@ pub enum ElfError
     /// Program header table extends beyond the file data.
     PhdrTableOverflow,
     /// A `PT_LOAD` or `PT_TLS` segment references data beyond the file, or
-    /// a `PT_TLS` template's initialized part is larger than the template
-    /// (`p_filesz` past `p_memsz`); or, for [`plan`], the `PT_TLS` template
+    /// its file data is larger than its memory image (`p_filesz` past
+    /// `p_memsz`); or, for [`plan`], the `PT_TLS` template
     /// or the `PT_GNU_RELRO` span reaches outside the load span.
     SegmentOverflow,
     /// The `PT_DYNAMIC` segment or the relocation table it describes is
@@ -495,7 +495,8 @@ impl Iterator for LoadSegmentIter<'_>
 /// The step of [`load_segments`] at one program header: `None` for a header
 /// of another type than `PT_LOAD`; for a `PT_LOAD` header,
 /// `Err(`[`ElfError::SegmentOverflow`]`)` when its file data passes the end
-/// of an image of `data_len` bytes, else the segment it describes.
+/// of an image of `data_len` bytes or its `p_filesz` passes its `p_memsz`,
+/// else the segment it describes.
 fn load_segment_of(phdr: &Elf64Phdr, data_len: usize) -> Option<Result<LoadSegment, ElfError>>
 {
     if phdr.p_type != PT_LOAD
@@ -503,11 +504,12 @@ fn load_segment_of(phdr: &Elf64Phdr, data_len: usize) -> Option<Result<LoadSegme
         return None;
     }
 
-    // Validate that the file data for this segment is in bounds.
+    // The file data lies in the image, and in the mapping a loader sizes from
+    // `p_memsz` and copies it to.
     let seg_end = (phdr.p_offset as usize).checked_add(phdr.p_filesz as usize);
     match seg_end
     {
-        Some(end) if end <= data_len =>
+        Some(end) if end <= data_len && phdr.p_filesz <= phdr.p_memsz =>
         {}
         _ => return Some(Err(ElfError::SegmentOverflow)),
     }
@@ -533,7 +535,8 @@ fn load_segment_of(phdr: &Elf64Phdr, data_len: usize) -> Option<Result<LoadSegme
 /// # Errors
 ///
 /// Individual segments may yield `Err(`[`ElfError::SegmentOverflow`]`)` if
-/// their file data extends beyond the ELF image. The iterator yields
+/// their file data extends beyond the ELF image or past their `p_memsz`, so
+/// it would not fit the mapping sized to it. The iterator yields
 /// `Err(`[`ElfError::PhdrTableOverflow`]`)` and ends if a program header lies
 /// outside `data` (`ehdr` paired with data it was not validated against).
 #[must_use]
@@ -1747,8 +1750,8 @@ pub struct Plan<'a>
 /// Plan the load of the executable `data` holds for `expected_machine`:
 /// validate its header, then read its load span, its relocation table and
 /// each of its records, its RELRO span, its TLS template and its stack note,
-/// check that every `PT_LOAD` segment lies in the file ([`load_segments`]),
-/// in that order, and that the TLS template's initialised bytes and the
+/// check that every `PT_LOAD` segment lies in the file and that its file data
+/// fits its memory image ([`load_segments`]), in that order, and that the TLS template's initialised bytes and the
 /// RELRO span lie inside the load span (`ranges_in_span`). A loader that loads only an image
 /// its plan accepted reads no field of it that a parser here has not
 /// checked, so procmgr loads every image through this one function, a
@@ -2460,6 +2463,33 @@ mod tests
         ));
     }
 
+    /// Defect caught: a `PT_LOAD` segment whose file data is larger than its
+    /// memory image was yielded, and planned, so a loader that sizes the
+    /// mapping from `p_memsz` and copies `p_filesz` bytes writes past it.
+    #[test]
+    fn a_load_segment_past_its_memory_size_is_refused()
+    {
+        let mut img = vec![0u8; 0x400];
+        put(&mut img, 0, &ehdr_bytes(ET_EXEC, 1));
+        for (memsz, fits) in [(0x3ff, false), (0x400, true)]
+        {
+            put(
+                &mut img,
+                64,
+                &phdr_bytes(PT_LOAD, PF_R | PF_X, 0, 0, 0x400, memsz),
+            );
+            let (ehdr, _) = valid_executable(&img);
+            let first = load_segments(&ehdr, &img).next();
+            assert_eq!(matches!(first, Some(Ok(_))), fits, "memsz {memsz:#x}");
+            assert_eq!(
+                matches!(first, Some(Err(ElfError::SegmentOverflow))),
+                !fits,
+                "memsz {memsz:#x}"
+            );
+            assert_eq!(plan(&img, MACHINE).is_ok(), fits, "memsz {memsz:#x}");
+        }
+    }
+
     /// Defect caught: a `PT_TLS` template larger than its `p_memsz` was
     /// accepted, and init, sizing the block to `p_memsz`, skipped copying it
     /// and still started procmgr.
@@ -3045,6 +3075,22 @@ mod tests
                 "no seed reaches the parsers' ends for machine {machine:#x}"
             );
         }
+    }
+
+    // Defect caught: no seed whose every parser but the segments' passes and
+    // whose `PT_LOAD` file data passes its memory image, so the fuzz target
+    // never starts from the refusal the plan takes from `load_segments`.
+    #[test]
+    fn a_seed_reaches_the_refusal_of_a_segment_past_its_memory_size()
+    {
+        assert!(fuzz_inputs(&["seeds"]).iter().any(|img| {
+            validate_executable(img, EM_X86_64).is_ok_and(|(ehdr, _)| {
+                load_span(&ehdr, img).is_ok()
+                    && load_segments(&ehdr, img)
+                        .any(|segment| matches!(segment, Err(ElfError::SegmentOverflow)))
+                    && matches!(plan(img, EM_X86_64), Err(ElfError::SegmentOverflow))
+            })
+        }));
     }
 
     // Defect caught: a plan that refuses a valid image whose zero-filled TLS

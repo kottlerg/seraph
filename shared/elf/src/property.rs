@@ -11,8 +11,8 @@
 //! bootloader, init, procmgr and the kernel run these parsers on the bytes of
 //! an image a storage writer supplies, procmgr through the load plan
 //! ([`crate::plan`]) on an agent's image as well, which no signature names,
-//! and devmgr runs the header check and the streaming note locator on driver
-//! files it has not verified.
+//! and devmgr runs the header check and the streaming note locator on boot
+//! modules and on driver files procmgr has verified for it.
 //!
 //! Each check holds a parser to a model that reads the image's fields at
 //! their offsets with `from_le_bytes`, apart from the parser's own decoding,
@@ -556,20 +556,20 @@ pub(crate) fn segments_count_holds(ehdr: &Elf64Ehdr, data: &[u8])
 
 /// The second part of [`segments_holds`]: the item yielded for the n-th
 /// `PT_LOAD` header, which the first part shows is the n-th item, is a
-/// segment exactly when the header's file bytes lie inside the image, and a
-/// refusal is `SegmentOverflow`.
+/// segment exactly when the header's file bytes lie inside the image and are
+/// no more than its memory bytes, and a refusal is `SegmentOverflow`.
 pub(crate) fn segments_fit_holds(ehdr: &Elf64Ehdr, data: &[u8])
 {
     let mut segments = load_segments(ehdr, data);
     for p in phdrs(ehdr, data).filter(|p| p.ty == PT_LOAD)
     {
-        let fits = inside(p.offset, p.filesz, data.len());
+        let fits = inside(p.offset, p.filesz, data.len()) && p.filesz <= p.memsz;
         match segments.next()
         {
-            Some(Ok(_)) => assert!(fits, "a segment past the image was yielded"),
+            Some(Ok(_)) => assert!(fits, "a segment that does not fit was yielded"),
             Some(Err(e)) =>
             {
-                assert!(!fits, "a segment inside the image was refused");
+                assert!(!fits, "a segment that fits was refused");
                 assert_eq!(
                     e,
                     ElfError::SegmentOverflow,
@@ -1559,7 +1559,7 @@ pub(crate) fn phdr_steps_hold(
         return;
     };
     let p = phdr_at(bytes, 0);
-    let fits = inside(p.offset, p.filesz, data_len);
+    let fits = inside(p.offset, p.filesz, data_len) && p.filesz <= p.memsz;
 
     let load = crate::load_segment_of(&h, data_len);
     match load
@@ -1567,10 +1567,7 @@ pub(crate) fn phdr_steps_hold(
         None => assert!(p.ty != PT_LOAD, "a PT_LOAD header was skipped"),
         Some(Err(e)) =>
         {
-            assert!(
-                p.ty == PT_LOAD && !fits,
-                "a segment inside the image was refused"
-            );
+            assert!(p.ty == PT_LOAD && !fits, "a segment that fits was refused");
             assert_eq!(
                 e,
                 ElfError::SegmentOverflow,
@@ -1581,7 +1578,7 @@ pub(crate) fn phdr_steps_hold(
         {
             assert!(
                 p.ty == PT_LOAD && fits,
-                "a segment past the image was yielded"
+                "a segment that does not fit was yielded"
             );
             let same = s.vaddr == p.vaddr
                 && s.paddr == p.paddr
@@ -1598,16 +1595,12 @@ pub(crate) fn phdr_steps_hold(
     }
 
     let tls = crate::tls_segment_of(&h, data_len);
-    let tls_fits = fits && p.filesz <= p.memsz;
     match tls
     {
         None => assert!(p.ty != PT_TLS, "a PT_TLS header was skipped"),
         Some(Err(e)) =>
         {
-            assert!(
-                p.ty == PT_TLS && !tls_fits,
-                "a template that fits was refused"
-            );
+            assert!(p.ty == PT_TLS && !fits, "a template that fits was refused");
             assert_eq!(
                 e,
                 ElfError::SegmentOverflow,
@@ -1617,7 +1610,7 @@ pub(crate) fn phdr_steps_hold(
         Some(Ok(t)) =>
         {
             assert!(
-                p.ty == PT_TLS && tls_fits,
+                p.ty == PT_TLS && fits,
                 "a template that does not fit was taken"
             );
             let same = t.vaddr == p.vaddr

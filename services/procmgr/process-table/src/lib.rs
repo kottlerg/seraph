@@ -787,8 +787,8 @@ impl ProcessTable
     /// Settle the anchor-set records of `entry`, which its end took out of
     /// the table ([`trust_sets::TrustSets::settle`]): its hold of its set
     /// drops, the tree creators minted for it end, and its handles close,
-    /// their records returned for the caller to release.
-    pub fn settle_trust(&mut self, entry: &ProcessEntry) -> Vec<trust_sets::IndexRecord>
+    /// what they held returned for the caller to release.
+    pub fn settle_trust(&mut self, entry: &ProcessEntry) -> trust_sets::IndexHolds
     {
         self.trust.settle(entry.badge, entry.tree.trust_set)
     }
@@ -2342,13 +2342,16 @@ pub enum Headroom
 /// `CREATE_UNSEALED`), each of whose
 /// children takes several capabilities procmgr keeps, for `OBSERVE`, whose
 /// queue procmgr keeps for each of up to `observers::OBSERVERS_MAX` observers
-/// of every process, and for `INSTALL_VIEW`, whose caps procmgr keeps in the
+/// of every process, for `INSTALL_VIEW`, whose caps procmgr keeps in the
 /// view it stages, up to three and `process_abi::GRANTED_MAX` for each
-/// process an app's entry made ([`view`]); `None` for every other label.
+/// process an app's entry made ([`view`]), and for `OPEN_INDEX` and
+/// `TRUST_EXTEND`, whose caps procmgr keeps for each of up to
+/// [`trust_sets::INDEX_HANDLES_PER_PROCESS`] open indexes of every process and
+/// for each set a tree creator binds; `None` for every other label.
 /// `REGISTER_THREAD`, which keeps a Thread cap for each thread, is refused
 /// at its reservation instead, after its own checks
 /// ([`threads::ThreadRegistry::reserve_within`]); the rest keep no
-/// capability, or at most one per process or for the boot.
+/// capability, or a fixed few per process or for the boot.
 #[must_use]
 pub fn headroom_refusal(opcode: u64) -> Option<u64>
 {
@@ -2360,6 +2363,8 @@ pub fn headroom_refusal(opcode: u64) -> Option<u64>
             | ipc::procmgr_labels::CREATE_UNSEALED
             | ipc::procmgr_labels::OBSERVE
             | ipc::procmgr_labels::INSTALL_VIEW
+            | ipc::procmgr_labels::OPEN_INDEX
+            | ipc::procmgr_labels::TRUST_EXTEND
     )
     .then_some(ipc::procmgr_errors::OUT_OF_MEMORY)
 }
@@ -3963,12 +3968,12 @@ mod tests
     }
 
     #[test]
-    fn headroom_refusal_refuses_only_the_create_labels_observe_and_install_view()
+    fn headroom_refusal_refuses_only_the_labels_that_keep_caps_with_each_request()
     {
         use ipc::procmgr_errors::OUT_OF_MEMORY;
         use ipc::procmgr_labels::{
             CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, CREATE_UNSEALED, INSTALL_VIEW,
-            OBSERVE,
+            OBSERVE, OPEN_INDEX, TRUST_EXTEND,
         };
         let refused = [
             CREATE_PROCESS,
@@ -3977,6 +3982,8 @@ mod tests
             CREATE_UNSEALED,
             OBSERVE,
             INSTALL_VIEW,
+            OPEN_INDEX,
+            TRUST_EXTEND,
         ];
         for opcode in refused
         {
@@ -3987,7 +3994,7 @@ mod tests
             );
         }
         // Every other label, `REGISTER_THREAD` (refused at its reservation)
-        // and the ones that keep one cap per process or for the boot among
+        // and the ones that keep a few caps per process or for the boot among
         // them, and an unknown opcode, is served.
         for opcode in (0..=64).filter(|op| !refused.contains(op))
         {

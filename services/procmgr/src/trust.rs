@@ -37,8 +37,8 @@ use objsig::store::ANCHOR_LEN;
 use objsig::{AnchorSet, Role, RoleSet};
 use process_table::app_read::{APP_REQUEST_DEADLINE_MS, Deadline};
 use process_table::trust_sets::{
-    HeldRun, INDEX_ROOTS_MAX, IndexRecord, STATEMENT_PATH_MAX, TrustRefusal, admitted_roots,
-    install_path, takes_trust_file, trust_refusal,
+    HeldRun, INDEX_ROOTS_MAX, IndexHold, IndexRecord, STATEMENT_PATH_MAX, TrustRefusal,
+    admitted_roots, install_path, takes_trust_file, trust_refusal,
 };
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::sync::{Mutex, PoisonError};
@@ -142,11 +142,23 @@ fn release_kept(run: image::KeptRun, account: u64, ipc_buf: *mut u64)
 
 /// Release what a closed handle held: its index's run, back to its opener's
 /// account, procmgr's copy of that account's SEND, and its directory.
-pub fn release_index(record: &IndexRecord, ipc_buf: *mut u64)
+pub fn release_index(held: &IndexHold, ipc_buf: *mut u64)
 {
-    release_run(&record.run, record.account, ipc_buf);
-    let _ = syscall::cap_delete(record.account);
-    let _ = syscall::cap_delete(record.directory);
+    release_run(&held.run, held.account, ipc_buf);
+    let _ = syscall::cap_delete(held.account);
+    let _ = syscall::cap_delete(held.directory);
+}
+
+/// Close the handle `id` and release what it held; nothing when its opener's
+/// end closed it already. Called with no lock held. Whether it was open.
+fn close_index(ctx: &ProcmgrCtx, id: u64, ipc_buf: *mut u64) -> bool
+{
+    let closed = ctx.tables.lock().table.trust_mut().close_index(id);
+    if let Some(record) = &closed
+    {
+        release_index(&record.hold(), ipc_buf);
+    }
+    closed.is_some()
 }
 
 /// Return the runs of the sets whose last holder ended to memmgr, on
@@ -438,8 +450,9 @@ fn handle_open_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
 }
 
 /// Record the verified index `record` as a handle of its opener's, and
-/// answer `answer` with the handle minted on it; a refusal releases the
-/// record's run and caps.
+/// answer `answer` with the handle minted on it. A refusal releases the
+/// record's run and caps; so does a reply that cannot deliver the handle,
+/// whose record no one could then close before its opener's end.
 fn record_index(
     ctx: &ProcmgrCtx,
     record: &IndexRecord,
@@ -478,7 +491,7 @@ fn record_index(
         Ok(id) => id,
         Err(code) =>
         {
-            release_index(record, ipc_buf);
+            release_index(&record.hold(), ipc_buf);
             reply.set_status(code);
             return;
         }
@@ -491,19 +504,21 @@ fn record_index(
         syscall::RIGHTS_EP_SEND,
     )
     {
-        Ok(handle) => reply.set(
-            IpcMessage::builder(procmgr_errors::SUCCESS)
+        Ok(handle) =>
+        {
+            let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
                 .words(0, &answer.words())
                 .cap(handle)
-                .build(),
-        ),
+                .build();
+            if !crate::reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
+            {
+                let _ = syscall::cap_delete(handle);
+                close_index(ctx, id, ipc_buf);
+            }
+        }
         Err(code) =>
         {
-            let closed = ctx.tables.lock().table.trust_mut().close_index(id);
-            if let Some(record) = closed
-            {
-                release_index(&record, ipc_buf);
-            }
+            close_index(ctx, id, ipc_buf);
             reply.set_status(code);
         }
     }
@@ -749,16 +764,15 @@ fn handle_read_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
 /// (`process_table::request_badge`).
 fn handle_close_index(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let closed = ctx.tables.lock().table.trust_mut().close_index(id);
-    match closed
+    let code = if close_index(ctx, id, ipc_buf)
     {
-        Some(record) =>
-        {
-            release_index(&record, ipc_buf);
-            reply.set_status(procmgr_errors::SUCCESS);
-        }
-        None => reply.set_status(procmgr_errors::INVALID_BADGE),
+        procmgr_errors::SUCCESS
     }
+    else
+    {
+        procmgr_errors::INVALID_BADGE
+    };
+    reply.set_status(code);
 }
 
 /// Handle `TRUST_EXTEND` (wire layout: [`procmgr_labels::TRUST_EXTEND`]),
@@ -855,7 +869,9 @@ fn handle_trust_extend(
 }
 
 /// Record the set of `roots` roots kept in `run` for `minter`, and answer
-/// with a tree creator of `rights` minted on it; a refusal returns the run.
+/// with a tree creator of `rights` minted on it. A refusal returns the run; so
+/// does a reply that cannot deliver the tree creator, which no one could then
+/// release before the minter's end.
 fn record_set(
     ctx: &ProcmgrCtx,
     run: Option<HeldRun>,
@@ -901,19 +917,33 @@ fn record_set(
         syscall::RIGHTS_EP_SEND_GRANT,
     )
     {
-        Ok(creator) => reply.set(
-            IpcMessage::builder(procmgr_errors::SUCCESS)
+        Ok(creator) =>
+        {
+            let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
                 .word(0, roots as u64)
                 .cap(creator)
-                .build(),
-        ),
+                .build();
+            if !crate::reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
+            {
+                let _ = syscall::cap_delete(creator);
+                end_creator(ctx, id, ipc_buf);
+            }
+        }
         Err(code) =>
         {
-            let _ = ctx.tables.lock().table.trust_mut().release_creator(id);
-            release_freed(ctx, ipc_buf);
+            end_creator(ctx, id, ipc_buf);
             reply.set_status(code);
         }
     }
+}
+
+/// End the tree creator `id` and return the run of a set it was the last
+/// holder of; nothing when its minter's end ended it already. Called with no
+/// lock held.
+fn end_creator(ctx: &ProcmgrCtx, id: u64, ipc_buf: *mut u64)
+{
+    let _ = ctx.tables.lock().table.trust_mut().release_creator(id);
+    release_freed(ctx, ipc_buf);
 }
 
 /// The roots of the set the handle `id`'s machine trust directory gives:

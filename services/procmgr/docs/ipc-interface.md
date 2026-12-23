@@ -3023,7 +3023,7 @@ handle).
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | The sender has no memmgr SEND, the run or the handle could not be had, or the handle could not be minted |
+| 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), the sender has no memmgr SEND, the run or the handle could not be had, or the handle could not be minted |
 | 4 | `INVALID_BADGE` | No live process carries the badge |
 | 7 | `INVALID_ARGUMENT` | Words an `OpenIndexRequest` does not hold, or an index of no bytes or past `STATEMENT_INDEX_MAX` |
 | 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
@@ -3146,7 +3146,7 @@ procmgr serves it as follows:
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | The holder has no memmgr SEND, or a run, a record or a cap could not be had |
+| 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), the holder has no memmgr SEND, or a run, a record or a cap could not be had |
 | 4 | `INVALID_BADGE` | The handle is of another kind or closed, or the holder of the session creator no longer lives |
 | 7 | `INVALID_ARGUMENT` | A `data[0]` `trust_dirs` does not take, a cap that is no handle on procmgr's endpoint, or a node handle memmgr refuses |
 | 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |

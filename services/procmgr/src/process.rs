@@ -4334,6 +4334,11 @@ pub fn destroy_job(id: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) 
 
 /// What a destroy's hold of the table lock found of the process it names
 /// ([`destroy_subtree`]).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value lives on the stack of one destroy; a boxed tail would allocate on the \
+              teardown path, which must free memory when none is left"
+)]
 enum Target
 {
     /// It had ended and is reaped; its tail runs after the hold.
@@ -5009,7 +5014,7 @@ pub struct TeardownTail
     job_observers: Vec<Observer>,
     /// The child's verified-index handles, closed at its end, whose runs lie
     /// on its account (`process_table::ProcessTable::settle_trust`).
-    indexes: Vec<process_table::trust_sets::IndexRecord>,
+    indexes: process_table::trust_sets::IndexHolds,
     /// The runs of the sets whose last holder the end was.
     freed_sets: Vec<process_table::trust_sets::HeldRun>,
 }
@@ -5041,9 +5046,9 @@ impl TeardownTail
     {
         // The child's index runs come down from procmgr before memmgr
         // reclaims its account, and the sets it held last go back.
-        for record in &self.indexes
+        for held in self.indexes.iter().flatten()
         {
-            crate::trust::release_index(record, ipc_buf);
+            crate::trust::release_index(held, ipc_buf);
         }
         crate::trust::release_sets(&self.freed_sets, memmgr_ep, ipc_buf);
         if let Some((memmgr_badge, memmgr_send_cap)) = self.reclaim

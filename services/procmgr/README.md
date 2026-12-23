@@ -694,8 +694,10 @@ once. While the headroom is short of the mark and its top-up was refused, procmg
 `OUT_OF_MEMORY` the requests whose capabilities it keeps in a number that grows with requests:
 `CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP` and `CREATE_UNSEALED`, each child's caps,
 `OBSERVE`, an event queue for each of up to `OBSERVERS_MAX` observers of every process and every
-job, and `INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made, before
-they are served (`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread,
+job, `INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made,
+`OPEN_INDEX`, the caps of each of up to `INDEX_HANDLES_PER_PROCESS` open indexes of every process,
+and `TRUST_EXTEND`, those of each anchor set a tree creator binds, before they are served
+(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread,
 at its reservation, after the label's own checks, so a debugger's binding on the refused thread is
 taken back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
 capability, or a fixed few per process or for the boot, so the slots left and the IPC receive

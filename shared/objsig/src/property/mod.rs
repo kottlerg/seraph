@@ -548,12 +548,13 @@ struct AttributesReading<'a>
 
 /// The signed attributes `bytes` fills, read at their offsets: the domain
 /// tag `seraph/obj/v3`, `body_len`, `security_version`, `roles`,
-/// `body_hash`, `name_len` and `arch`, then the name, 99 to 65,535 bytes in
-/// all. A role set holds bits 1 to 13 only, at least one, and kernel (1), init
-/// (2), enrolment (9) or app (10) only alone; `arch` is 1 or 2.
+/// `body_hash`, `name_len` and `arch`, then the name, 99 to 355 bytes in all,
+/// a name of at most 256. A role set holds bits 1 to 13 only, at least one,
+/// and kernel (1), init (2), enrolment (9) or app (10) only alone; `arch` is 1
+/// or 2.
 fn attributes_reading(bytes: &[u8]) -> Result<AttributesReading<'_>, ParseError>
 {
-    if !(99..=65_535).contains(&bytes.len())
+    if !(99..=355).contains(&bytes.len())
     {
         return Err(ParseError::AttributesLength);
     }

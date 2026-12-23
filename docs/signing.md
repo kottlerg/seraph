@@ -316,7 +316,7 @@ The signature covers the encoded attributes and nothing else:
 | 24 | 4 | `security_version` |
 | 28 | 4 | `roles`: the set of roles the object may be loaded in (below) |
 | 32 | 64 | `body_hash`: the SHA-512 of the body |
-| 96 | 2 | `name_len`: 1 or more |
+| 96 | 2 | `name_len`: 1 to 256 |
 | 98 | 1 | `arch`: 1 = x86-64, 2 = riscv64 |
 | 99 | `name_len` | `name` |
 

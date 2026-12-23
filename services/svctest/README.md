@@ -1465,8 +1465,10 @@ running `identity ... agent`, finds that identity and the path its creator walke
 `ProcessInfo`. The create is refused `UNAUTHORIZED` from svctest, from the identity app's host,
 whose entry does not carry the attribute, from the leader, a job root whose entry carries it, and
 from a host of the agents app in a session of the `job-leader-sealed` profile, the same session with
-its tree left unmarked; on the agent's launcher handle by the request gate; and for a size of no
-bytes or past `READ_VERIFIED_IMAGE_MAX`, `INVALID_ARGUMENT`. `procmgr_interrupt` (`INTERRUPT`,
+its tree left unmarked; on the agent's launcher handle by the request gate; for a size of no
+bytes or past `READ_VERIFIED_IMAGE_MAX`, `INVALID_ARGUMENT`; and, before the create procmgr serves,
+of a copy of the file whose last segment states more pages in memory than `IMAGE_PAGES_MAX`,
+`INVALID_ELF`. `procmgr_interrupt` (`INTERRUPT`,
 `TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the `spin` and `job` operations of the
 same mode through a `job-leader` session's host, with `procmgr_app_create`'s launcher and
 job-control handles, and checks each default on a process with no handler, a handler's upcall and

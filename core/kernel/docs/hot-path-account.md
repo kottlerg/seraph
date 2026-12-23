@@ -101,7 +101,7 @@ only when the CPU's TSS does not already hold it at its generation (`gdt::load_i
 [capability-internals.md](capability-internals.md) § IoPort Bindings). Once the TSS holds the
 bound bench thread's bitmap, a row that switches twice (`ktest.ipc_round_trip`,
 `ktest.notification_roundtrip`, `ktest.context_switch_pair`) spends 7 instructions in
-`load_iopb` and copies nothing, so x86_64's context-switch pair, 1052, is below riscv64's 1289,
+`load_iopb` and copies nothing, so x86_64's context-switch pair, 1058, is below riscv64's 1295,
 which has no bitmap.
 
 A switch-in of a user thread makes its floating-point and vector state live
@@ -124,7 +124,7 @@ An IPC message is built in place in each thread's `ipc_msg`, and a rendezvous, a
 fault delivery copies only its counted data words and capability slots, so no row zeroes or
 moves a whole 576-byte `Message`. A server that replies and receives in one
 `SYS_IPC_REPLY_RECV` (`ktest.ipc_round_trip words=0 server=reply_recv`) serves the empty round
-trip in 2278 / 2615, against 2545 / 2831 for `SYS_IPC_REPLY` and then `SYS_IPC_RECV`: one kernel
+trip in 2284 / 2621, against 2551 / 2837 for `SYS_IPC_REPLY` and then `SYS_IPC_RECV`: one kernel
 entry and exit fewer per round trip.
 
 On riscv64 `__copy_user` copies a run whose user and kernel pointers are both 8-byte aligned
@@ -141,7 +141,7 @@ direct map (`AddressSpace::copy_user_bytes`), not through `__copy_user`: 5162 of
   the per-slot visit is a direct call, or inlined, with no retpoline thunk; the walk and its
   visitors are most of the 2791 / 4031 with all 32 pages accessed and the 2183 / 4103 with
   none, at `va=congruent`; 2791 / 3079 and 2183 / 2503 at `va=offset`.
-- `ktest.thread_lifecycle`: 29479 / 47183. Its two kernel entropy draws (the TCB's random
+- `ktest.thread_lifecycle`: 29494 / 47199. Its two kernel entropy draws (the TCB's random
   field, and the CSpace-id epoch redraw on free) take their bytes from the CPU's squeezed block
   ([entropy.md](entropy.md) § Draw API and consumers), 334 / 286 for both; the block's refill,
   three Keccak-f[1600] permutations, falls in one iteration of 17 and so outside the p50
@@ -170,13 +170,13 @@ the release count and a cut ranked on dev is mis-ranked:
 | Path (x86_64) | Dev | Release | Dev / release |
 |---|---:|---:|---:|
 | `ktest.null_syscall_roundtrip` | 180 | 145 | 1.24 |
-| `ktest.ipc_round_trip words=0` | 4039 | 2545 | 1.59 |
-| `ktest.notification_roundtrip` | 3373 | 2386 | 1.41 |
+| `ktest.ipc_round_trip words=0` | 4050 | 2551 | 1.59 |
+| `ktest.notification_roundtrip` | 3385 | 2392 | 1.42 |
 | `ktest.cap_info_lookup` | 439 | 357 | 1.23 |
 | `ktest.mem_map_unmap` | 2590 | 1920 | 1.35 |
 | `ktest.aspace_harvest_all_accessed pages=32 va=congruent` | 2914 | 2791 | 1.04 |
-| `ktest.thread_lifecycle` | 40050 | 29479 | 1.36 |
-| `ktest.context_switch_pair` | 1435 | 1052 | 1.36 |
+| `ktest.thread_lifecycle` | 39162 | 29494 | 1.33 |
+| `ktest.context_switch_pair` | 1445 | 1058 | 1.37 |
 | `ktest.tlb_shootdown_unmap` | 915 | 657 | 1.39 |
 
 Dev's excess is debug assertions (`debug_assert_kernel_entry_flags`, `read_rflags`), overflow
@@ -222,10 +222,10 @@ Not taken:
 
 | Configuration | Head | Taken | QEMU | Checked against |
 |---|---|---|---|---|
-| x86_64 dev | `fd8ea49b13c6` | 2026-12-10 | QEMU emulator version 11.1.3 | 1 icount boot(s) of the image without debuginfo |
-| x86_64 release | `fd8ea49b13c6` | 2026-12-10 | QEMU emulator version 11.1.3 | 1 icount boot(s) of the image without debuginfo |
-| riscv64 dev | `fd8ea49b13c6` | 2026-12-10 | QEMU emulator version 11.1.3 | 1 icount boot(s) of the image without debuginfo |
-| riscv64 release | `fd8ea49b13c6` | 2026-12-10 | QEMU emulator version 11.1.3 | 1 icount boot(s) of the image without debuginfo |
+| x86_64 dev | `d6630162a047` | 2026-12-23 | QEMU emulator version 11.1.3 | 1 icount boot(s) of the image without debuginfo |
+| x86_64 release | `d6630162a047` | 2026-12-23 | QEMU emulator version 11.1.3 | 1 icount boot(s) of the image without debuginfo |
+| riscv64 dev | `d6630162a047` | 2026-12-23 | QEMU emulator version 11.1.3 | 1 icount boot(s) of the image without debuginfo |
+| riscv64 release | `d6630162a047` | 2026-12-23 | QEMU emulator version 11.1.3 | 1 icount boot(s) of the image without debuginfo |
 
 #### Totals
 
@@ -234,104 +234,104 @@ Not taken:
 | `ktest.null_syscall_roundtrip cpus=1` | all | 180 | 145 | 196 | 184 |
 | `ktest.null_syscall_roundtrip cpus=1` | ktest | 17 | 10 | 9 | 3 |
 | `ktest.null_syscall_roundtrip cpus=1` | kernel | 163 | 135 | 187 | 181 |
-| `ktest.ipc_round_trip words=0 cpus=1` | all | 4039 | 2545 | 5165 | 2831 |
+| `ktest.ipc_round_trip words=0 cpus=1` | all | 4050 | 2551 | 5292 | 2837 |
 | `ktest.ipc_round_trip words=0 cpus=1` | ktest | 643 | 104 | 1420 | 78 |
-| `ktest.ipc_round_trip words=0 cpus=1` | kernel | 3396 | 2441 | 3745 | 2753 |
-| `ktest.ipc_round_trip words=1 cpus=1` | all | 4211 | 2683 | 5486 | 3210 |
+| `ktest.ipc_round_trip words=0 cpus=1` | kernel | 3407 | 2447 | 3872 | 2759 |
+| `ktest.ipc_round_trip words=1 cpus=1` | all | 4222 | 2689 | 5609 | 3216 |
 | `ktest.ipc_round_trip words=1 cpus=1` | ktest | 705 | 151 | 1574 | 238 |
-| `ktest.ipc_round_trip words=1 cpus=1` | kernel | 3506 | 2532 | 3912 | 2972 |
-| `ktest.ipc_round_trip words=6 cpus=1` | all | 4358 | 2746 | 5637 | 3223 |
+| `ktest.ipc_round_trip words=1 cpus=1` | kernel | 3517 | 2538 | 4035 | 2978 |
+| `ktest.ipc_round_trip words=6 cpus=1` | all | 4369 | 2752 | 5760 | 3229 |
 | `ktest.ipc_round_trip words=6 cpus=1` | ktest | 753 | 161 | 1620 | 228 |
-| `ktest.ipc_round_trip words=6 cpus=1` | kernel | 3605 | 2585 | 4017 | 2995 |
-| `ktest.ipc_round_trip words=7 cpus=1` | all | 4641 | 3029 | 5770 | 3302 |
+| `ktest.ipc_round_trip words=6 cpus=1` | kernel | 3616 | 2591 | 4140 | 3001 |
+| `ktest.ipc_round_trip words=7 cpus=1` | all | 4652 | 3035 | 5897 | 3308 |
 | `ktest.ipc_round_trip words=7 cpus=1` | ktest | 911 | 280 | 1672 | 234 |
-| `ktest.ipc_round_trip words=7 cpus=1` | kernel | 3730 | 2749 | 4098 | 3068 |
-| `ktest.ipc_round_trip words=16 cpus=1` | all | 5262 | 3348 | 6109 | 3497 |
+| `ktest.ipc_round_trip words=7 cpus=1` | kernel | 3741 | 2755 | 4225 | 3074 |
+| `ktest.ipc_round_trip words=16 cpus=1` | all | 5273 | 3354 | 6236 | 3503 |
 | `ktest.ipc_round_trip words=16 cpus=1` | ktest | 1235 | 302 | 1978 | 396 |
-| `ktest.ipc_round_trip words=16 cpus=1` | kernel | 4027 | 3046 | 4131 | 3101 |
-| `ktest.ipc_round_trip words=64 cpus=1` | all | 8574 | 5352 | 8467 | 5087 |
+| `ktest.ipc_round_trip words=16 cpus=1` | kernel | 4038 | 3052 | 4258 | 3107 |
+| `ktest.ipc_round_trip words=64 cpus=1` | all | 8585 | 5358 | 8594 | 5093 |
 | `ktest.ipc_round_trip words=64 cpus=1` | ktest | 2963 | 722 | 3614 | 1264 |
-| `ktest.ipc_round_trip words=64 cpus=1` | kernel | 5611 | 4630 | 4853 | 3823 |
-| `ktest.ipc_round_trip words=0 fpu=both cpus=1` | all | 4044 | 2550 | 5353 | 3003 |
+| `ktest.ipc_round_trip words=64 cpus=1` | kernel | 5622 | 4636 | 4980 | 3829 |
+| `ktest.ipc_round_trip words=0 fpu=both cpus=1` | all | 4055 | 2556 | 5480 | 3009 |
 | `ktest.ipc_round_trip words=0 fpu=both cpus=1` | ktest | 648 | 109 | 1426 | 84 |
-| `ktest.ipc_round_trip words=0 fpu=both cpus=1` | kernel | 3396 | 2441 | 3927 | 2919 |
-| `ktest.ipc_round_trip words=0 server=reply_recv cpus=1` | all | 3730 | 2278 | 4888 | 2615 |
+| `ktest.ipc_round_trip words=0 fpu=both cpus=1` | kernel | 3407 | 2447 | 4054 | 2925 |
+| `ktest.ipc_round_trip words=0 server=reply_recv cpus=1` | all | 3741 | 2284 | 5007 | 2621 |
 | `ktest.ipc_round_trip words=0 server=reply_recv cpus=1` | ktest | 639 | 101 | 1418 | 77 |
-| `ktest.ipc_round_trip words=0 server=reply_recv cpus=1` | kernel | 3091 | 2177 | 3470 | 2538 |
-| `ktest.ipc_round_trip words=0 aspace=same cpus=1` | all | 3703 | 2481 | 4548 | 2876 |
+| `ktest.ipc_round_trip words=0 server=reply_recv cpus=1` | kernel | 3102 | 2183 | 3589 | 2544 |
+| `ktest.ipc_round_trip words=0 aspace=same cpus=1` | all | 3714 | 2487 | 4675 | 2882 |
 | `ktest.ipc_round_trip words=0 aspace=same cpus=1` | ktest | 331 | 60 | 716 | 45 |
-| `ktest.ipc_round_trip words=0 aspace=same cpus=1` | kernel | 3358 | 2407 | 3820 | 2819 |
+| `ktest.ipc_round_trip words=0 aspace=same cpus=1` | kernel | 3369 | 2413 | 3947 | 2825 |
 | `ktest.ipc_round_trip words=0 aspace=same cpus=1` | other | 14 | 14 | 12 | 12 |
-| `ktest.ipc_round_trip words=0 aspace=cross cpus=1` | all | 3825 | 2537 | 4780 | 3078 |
+| `ktest.ipc_round_trip words=0 aspace=cross cpus=1` | all | 3860 | 2553 | 4951 | 3100 |
 | `ktest.ipc_round_trip words=0 aspace=cross cpus=1` | ktest | 331 | 60 | 716 | 45 |
-| `ktest.ipc_round_trip words=0 aspace=cross cpus=1` | kernel | 3480 | 2463 | 4052 | 3021 |
+| `ktest.ipc_round_trip words=0 aspace=cross cpus=1` | kernel | 3515 | 2479 | 4223 | 3043 |
 | `ktest.ipc_round_trip words=0 aspace=cross cpus=1` | other | 14 | 14 | 12 | 12 |
-| `ktest.ipc_round_trip words=0 iopb=none cpus=1` | all | 3870 | 2449 | | |
+| `ktest.ipc_round_trip words=0 iopb=none cpus=1` | all | 3881 | 2455 | | |
 | `ktest.ipc_round_trip words=0 iopb=none cpus=1` | ktest | 636 | 87 | | |
-| `ktest.ipc_round_trip words=0 iopb=none cpus=1` | kernel | 3234 | 2362 | | |
-| `ktest.notification_roundtrip cpus=1` | all | 3373 | 2386 | 3767 | 2874 |
+| `ktest.ipc_round_trip words=0 iopb=none cpus=1` | kernel | 3245 | 2368 | | |
+| `ktest.notification_roundtrip cpus=1` | all | 3385 | 2392 | 3873 | 2880 |
 | `ktest.notification_roundtrip cpus=1` | ktest | 46 | 46 | 34 | 32 |
-| `ktest.notification_roundtrip cpus=1` | kernel | 3327 | 2340 | 3733 | 2842 |
-| `ktest.cap_create_delete cpus=1` | all | 2107 | 1596 | 2421 | 2068 |
+| `ktest.notification_roundtrip cpus=1` | kernel | 3339 | 2346 | 3839 | 2848 |
+| `ktest.cap_create_delete cpus=1` | all | 2166 | 1646 | 2526 | 2110 |
 | `ktest.cap_create_delete cpus=1` | ktest | 23 | 19 | 15 | 13 |
-| `ktest.cap_create_delete cpus=1` | kernel | 2084 | 1577 | 2406 | 2055 |
+| `ktest.cap_create_delete cpus=1` | kernel | 2143 | 1627 | 2511 | 2097 |
 | `ktest.cap_info_lookup cpus=1` | all | 439 | 357 | 455 | 402 |
 | `ktest.cap_info_lookup cpus=1` | ktest | 19 | 12 | 9 | 3 |
 | `ktest.cap_info_lookup cpus=1` | kernel | 420 | 345 | 446 | 399 |
-| `ktest.mem_map_unmap cpus=1` | all | 2590 | 1920 | 2809 | 2349 |
+| `ktest.mem_map_unmap cpus=1` | all | 2590 | 1920 | 2810 | 2349 |
 | `ktest.mem_map_unmap cpus=1` | ktest | 31 | 30 | 23 | 21 |
-| `ktest.mem_map_unmap cpus=1` | kernel | 2559 | 1890 | 2786 | 2328 |
+| `ktest.mem_map_unmap cpus=1` | kernel | 2559 | 1890 | 2787 | 2328 |
 | `ktest.mem_protect_pair va=congruent cpus=1` | all | 1912 | 1526 | 2092 | 1794 |
 | `ktest.mem_protect_pair va=congruent cpus=1` | ktest | 31 | 32 | 23 | 21 |
 | `ktest.mem_protect_pair va=congruent cpus=1` | kernel | 1881 | 1494 | 2069 | 1773 |
 | `ktest.mem_protect_pair va=offset cpus=1` | all | 1912 | 1526 | 2036 | 1748 |
 | `ktest.mem_protect_pair va=offset cpus=1` | ktest | 31 | 32 | 23 | 21 |
 | `ktest.mem_protect_pair va=offset cpus=1` | kernel | 1881 | 1494 | 2013 | 1727 |
-| `ktest.aspace_harvest_all_accessed pages=32 va=congruent cpus=1` | all | 2914 | 2791 | 4297 | 4031 |
+| `ktest.aspace_harvest_all_accessed pages=32 va=congruent cpus=1` | all | 2914 | 2791 | 4439 | 4031 |
 | `ktest.aspace_harvest_all_accessed pages=32 va=congruent cpus=1` | ktest | 21 | 14 | 11 | 8 |
-| `ktest.aspace_harvest_all_accessed pages=32 va=congruent cpus=1` | kernel | 2893 | 2777 | 4286 | 4023 |
-| `ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=1` | all | 2306 | 2183 | 4387 | 4103 |
+| `ktest.aspace_harvest_all_accessed pages=32 va=congruent cpus=1` | kernel | 2893 | 2777 | 4428 | 4023 |
+| `ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=1` | all | 2306 | 2183 | 4529 | 4103 |
 | `ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=1` | ktest | 21 | 14 | 11 | 8 |
-| `ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=1` | kernel | 2285 | 2169 | 4376 | 4095 |
-| `ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=1` | all | 2914 | 2791 | 3299 | 3079 |
+| `ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=1` | kernel | 2285 | 2169 | 4518 | 4095 |
+| `ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=1` | all | 2914 | 2791 | 3441 | 3079 |
 | `ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=1` | ktest | 21 | 14 | 11 | 8 |
-| `ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=1` | kernel | 2893 | 2777 | 3288 | 3071 |
-| `ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=1` | all | 2306 | 2183 | 2723 | 2503 |
+| `ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=1` | kernel | 2893 | 2777 | 3430 | 3071 |
+| `ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=1` | all | 2306 | 2183 | 2865 | 2503 |
 | `ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=1` | ktest | 21 | 14 | 11 | 8 |
-| `ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=1` | kernel | 2285 | 2169 | 2712 | 2495 |
-| `ktest.fault_round_trip placement=same leg=delivery cpus=1` | all | 2151 | 1368 | 3118 | 1792 |
+| `ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=1` | kernel | 2285 | 2169 | 2854 | 2495 |
+| `ktest.fault_round_trip placement=same leg=delivery cpus=1` | all | 2157 | 1371 | 3189 | 1795 |
 | `ktest.fault_round_trip placement=same leg=delivery cpus=1` | ktest | 426 | 163 | 1129 | 316 |
-| `ktest.fault_round_trip placement=same leg=delivery cpus=1` | kernel | 1725 | 1205 | 1989 | 1476 |
-| `ktest.fault_round_trip placement=same leg=handler cpus=1` | all | 1707 | 1286 | 1838 | 1539 |
+| `ktest.fault_round_trip placement=same leg=delivery cpus=1` | kernel | 1731 | 1208 | 2060 | 1479 |
+| `ktest.fault_round_trip placement=same leg=handler cpus=1` | all | 1707 | 1286 | 1839 | 1539 |
 | `ktest.fault_round_trip placement=same leg=handler cpus=1` | ktest | 43 | 41 | 31 | 29 |
-| `ktest.fault_round_trip placement=same leg=handler cpus=1` | kernel | 1664 | 1245 | 1807 | 1510 |
-| `ktest.fault_round_trip placement=same leg=resume cpus=1` | all | 1585 | 1027 | 1850 | 1161 |
+| `ktest.fault_round_trip placement=same leg=handler cpus=1` | kernel | 1664 | 1245 | 1808 | 1510 |
+| `ktest.fault_round_trip placement=same leg=resume cpus=1` | all | 1590 | 1030 | 1912 | 1164 |
 | `ktest.fault_round_trip placement=same leg=resume cpus=1` | ktest | 198 | 56 | 331 | 51 |
-| `ktest.fault_round_trip placement=same leg=resume cpus=1` | kernel | 1387 | 971 | 1519 | 1110 |
-| `ktest.fault_round_trip placement=same leg=total cpus=1` | all | 5443 | 3681 | 6806 | 4492 |
+| `ktest.fault_round_trip placement=same leg=resume cpus=1` | kernel | 1392 | 974 | 1581 | 1113 |
+| `ktest.fault_round_trip placement=same leg=total cpus=1` | all | 5454 | 3687 | 6940 | 4498 |
 | `ktest.fault_round_trip placement=same leg=total cpus=1` | ktest | 667 | 260 | 1491 | 396 |
-| `ktest.fault_round_trip placement=same leg=total cpus=1` | kernel | 4776 | 3421 | 5315 | 4096 |
-| `ktest.thread_lifecycle cpus=1` | all | 40050 | 29479 | 55844 | 47183 |
+| `ktest.fault_round_trip placement=same leg=total cpus=1` | kernel | 4787 | 3427 | 5449 | 4102 |
+| `ktest.thread_lifecycle cpus=1` | all | 39162 | 29494 | 56657 | 47199 |
 | `ktest.thread_lifecycle cpus=1` | ktest | 84 | 84 | 69 | 67 |
-| `ktest.thread_lifecycle cpus=1` | kernel | 39966 | 29395 | 55775 | 47116 |
-| `ktest.context_switch_pair cpus=1` | all | 1435 | 1052 | 1610 | 1289 |
+| `ktest.thread_lifecycle cpus=1` | kernel | 39078 | 29410 | 56588 | 47132 |
+| `ktest.context_switch_pair cpus=1` | all | 1445 | 1058 | 1662 | 1295 |
 | `ktest.context_switch_pair cpus=1` | ktest | 23 | 16 | 13 | 7 |
-| `ktest.context_switch_pair cpus=1` | kernel | 1412 | 1036 | 1597 | 1282 |
-| `ktest.context_switch_pair iopb=none cpus=1` | all | 1431 | 1048 | | |
+| `ktest.context_switch_pair cpus=1` | kernel | 1422 | 1042 | 1649 | 1288 |
+| `ktest.context_switch_pair iopb=none cpus=1` | all | 1441 | 1054 | | |
 | `ktest.context_switch_pair iopb=none cpus=1` | ktest | 23 | 16 | | |
-| `ktest.context_switch_pair iopb=none cpus=1` | kernel | 1408 | 1032 | | |
-| `ktest.context_switch_pair iopb=bound cpus=1` | all | 1435 | 1052 | | |
+| `ktest.context_switch_pair iopb=none cpus=1` | kernel | 1418 | 1038 | | |
+| `ktest.context_switch_pair iopb=bound cpus=1` | all | 1445 | 1058 | | |
 | `ktest.context_switch_pair iopb=bound cpus=1` | ktest | 23 | 16 | | |
-| `ktest.context_switch_pair iopb=bound cpus=1` | kernel | 1412 | 1036 | | |
-| `ktest.thread_read_mem_page cpus=1` | all | 2515 | 2061 | 6667 | 6346 |
+| `ktest.context_switch_pair iopb=bound cpus=1` | kernel | 1422 | 1042 | | |
+| `ktest.thread_read_mem_page cpus=1` | all | 2515 | 2061 | 6679 | 6346 |
 | `ktest.thread_read_mem_page cpus=1` | ktest | 23 | 18 | 12 | 8 |
-| `ktest.thread_read_mem_page cpus=1` | kernel | 2492 | 2043 | 6655 | 6338 |
-| `ktest.event_post_recv cpus=1` | all | 845 | 648 | 957 | 766 |
+| `ktest.thread_read_mem_page cpus=1` | kernel | 2492 | 2043 | 6667 | 6338 |
+| `ktest.event_post_recv cpus=1` | all | 845 | 648 | 969 | 766 |
 | `ktest.event_post_recv cpus=1` | ktest | 26 | 27 | 18 | 16 |
-| `ktest.event_post_recv cpus=1` | kernel | 819 | 621 | 939 | 750 |
-| `ktest.wait_set_cycle cpus=1` | all | 4793 | 3585 | 5330 | 4359 |
+| `ktest.event_post_recv cpus=1` | kernel | 819 | 621 | 951 | 750 |
+| `ktest.wait_set_cycle cpus=1` | all | 4889 | 3572 | 5396 | 4319 |
 | `ktest.wait_set_cycle cpus=1` | ktest | 38 | 35 | 33 | 29 |
-| `ktest.wait_set_cycle cpus=1` | kernel | 4755 | 3550 | 5297 | 4330 |
+| `ktest.wait_set_cycle cpus=1` | kernel | 4851 | 3537 | 5363 | 4290 |
 | `ktest.tlb_shootdown_unmap cpus=1` | all | 915 | 657 | 965 | 807 |
 | `ktest.tlb_shootdown_unmap cpus=1` | ktest | 20 | 12 | 10 | 7 |
 | `ktest.tlb_shootdown_unmap cpus=1` | kernel | 895 | 645 | 955 | 800 |
@@ -359,9 +359,9 @@ Not taken:
 | `ktest.large_leaf_promote promote=no cpus=1` | all | 10604 | 6982 | 4673 | 3524 |
 | `ktest.large_leaf_promote promote=no cpus=1` | ktest | 22 | 15 | 12 | 9 |
 | `ktest.large_leaf_promote promote=no cpus=1` | kernel | 10582 | 6967 | 4661 | 3515 |
-| `ktest.timer_tick cpus=1` | all | 796 | 615 | 737 | 619 |
+| `ktest.timer_tick cpus=1` | all | 796 | 615 | 754 | 619 |
 | `ktest.timer_tick cpus=1` | ktest | 30 | 23 | 39 | 33 |
-| `ktest.timer_tick cpus=1` | kernel | 766 | 592 | 698 | 586 |
+| `ktest.timer_tick cpus=1` | kernel | 766 | 592 | 715 | 586 |
 | `ktest.empty_window cpus=1` | all | 13 | 6 | 7 | 1 |
 | `ktest.empty_window cpus=1` | ktest | 13 | 6 | 7 | 1 |
 
@@ -394,30 +394,30 @@ Not taken:
 | `compiler_builtins::mem::memcpy` | ktest | | | 686 | |
 | `memset` | ktest | 170 | | 428 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 226 | 146 | 238 | 170 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 232 | 152 | 266 | 176 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
 | `memcpy` | ktest | 160 | | 4 | |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 128 | | 134 | |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 64 | 54 | 91 | 40 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 86 | 25 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 82 | 25 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
 | `<ipc::IpcMessage>::stage_send` | ktest | 74 | | 70 | |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 68 | 32 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 69 | 32 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 45 | 11 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::sched::place_unpinned::<kernel::sched::KernelWake>` | kernel | 21 | 18 | 41 | 31 |
 | `kernel::syscall::dispatch_in_range` | kernel | 27 | 30 | 39 | 40 |
@@ -425,27 +425,28 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `kernel::syscall::ipc::wake_replied` | kernel | 35 | 30 | 37 | 31 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 36 | 28 |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 36 | 21 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 32 | 21 |
 | `memcpy` | kernel | 32 | 32 | 4 | 4 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 24 | 10 | 31 | 8 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
 | `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 30 | 30 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue_head` | kernel | 29 | 10 | 24 | 11 |
-| `kernel::percpu::current_scheduler` | kernel | 28 | | 21 | |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
+| `kernel::percpu::current_scheduler` | kernel | 28 | | 22 | |
 | `kernel::syscall::ipc::stage_reply_payload` | kernel | 27 | 22 | 28 | 22 |
-| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 25 | 27 |
+| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 23 | 27 |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 27 | | | |
 | `kernel::ipc::upcall::deliver` | kernel | 14 | | 27 | 22 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 22 | 24 | 26 | 16 |
+| `<kernel::sync::Spinlock>::lock_raw` | kernel | | | 26 | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 26 | 26 | 13 | 13 |
 | `ipc::ipc_call_timeout` | ktest | 18 | 26 | 20 | 18 |
-| 236 functions below 25 each |  | 1548 | 1016 | 1446 | 1001 |
+| 236 functions below 26 each |  | 1553 | 1016 | 1473 | 1001 |
 
 #### `ktest.ipc_round_trip words=1 cpus=1`
 
@@ -454,34 +455,34 @@ Not taken:
 | `compiler_builtins::mem::memcpy` | ktest | | | 798 | 112 |
 | `memset` | ktest | 170 | | 428 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 226 | 146 | 238 | 170 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 232 | 152 | 266 | 176 |
 | `memcpy` | ktest | 194 | 34 | 8 | 4 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
 | `compiler_builtins::mem::memcpy` | kernel | | | 64 | 177 |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 148 | | 154 | |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 67 | 56 | 91 | 40 |
 | `<ipc::IpcMessage>::stage_send` | ktest | 82 | | 88 | |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 86 | 25 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 82 | 25 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 68 | 32 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 69 | 32 |
 | `memcpy` | kernel | 33 | 67 | 4 | 8 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
 | `ipc::ipc_reply` | ktest | 5 | 30 | 6 | 56 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
-| `kernel::syscall::ipc::read_data_words` | kernel | 36 | 12 | 50 | 14 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::syscall::ipc::read_data_words` | kernel | 36 | 12 | 46 | 14 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 45 | 11 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::sched::place_unpinned::<kernel::sched::KernelWake>` | kernel | 21 | 18 | 41 | 31 |
 | `kernel::syscall::dispatch_in_range` | kernel | 27 | 30 | 39 | 40 |
@@ -489,24 +490,21 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `kernel::syscall::ipc::wake_replied` | kernel | 35 | 30 | 37 | 31 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 36 | 28 |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 36 | 21 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 32 | 21 |
 | `ipc::ipc_call_timeout` | ktest | 18 | 32 | 20 | 27 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 24 | 10 | 31 | 8 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
 | `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 30 | 30 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue_head` | kernel | 29 | 10 | 24 | 11 |
 | `kernel::syscall::ipc::stage_reply_payload` | kernel | 28 | 25 | 29 | 25 |
-| `kernel::percpu::current_scheduler` | kernel | 28 | | 21 | |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
-| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 25 | 27 |
-| `kernel::arch::current::cpu::read_rflags` | kernel | 27 | | | |
-| `kernel::ipc::upcall::deliver` | kernel | 14 | | 27 | 22 |
-| 245 functions below 27 each |  | 1660 | 1082 | 1531 | 1030 |
+| `kernel::percpu::current_scheduler` | kernel | 28 | | 22 | |
+| 249 functions below 28 each |  | 1715 | 1091 | 1634 | 1079 |
 
 #### `ktest.ipc_round_trip words=6 cpus=1`
 
@@ -515,35 +513,35 @@ Not taken:
 | `compiler_builtins::mem::memcpy` | ktest | | | 792 | 102 |
 | `memset` | ktest | 170 | | 428 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 226 | 146 | 238 | 170 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 232 | 152 | 266 | 176 |
 | `memcpy` | ktest | 204 | 44 | 8 | 4 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
 | `compiler_builtins::mem::memcpy` | kernel | | | 61 | 162 |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 148 | | 156 | |
 | `<ipc::IpcMessage>::stage_send` | ktest | 120 | | 138 | |
-| `kernel::syscall::ipc::read_data_words` | kernel | 92 | 12 | 120 | 14 |
+| `kernel::syscall::ipc::read_data_words` | kernel | 92 | 12 | 116 | 14 |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 67 | 56 | 91 | 40 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 86 | 25 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 82 | 25 |
 | `memcpy` | kernel | 38 | 82 | 4 | 8 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 68 | 32 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 69 | 32 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
 | `ipc::ipc_reply` | ktest | 5 | 30 | 6 | 56 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `<kernel::arch::current::trap_frame::TrapFrame>::set_msg_regs` | kernel | 52 | 46 | 52 | 46 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 45 | 11 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::sched::place_unpinned::<kernel::sched::KernelWake>` | kernel | 21 | 18 | 41 | 31 |
 | `kernel::syscall::dispatch_in_range` | kernel | 27 | 30 | 39 | 40 |
@@ -551,21 +549,21 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `kernel::syscall::ipc::wake_replied` | kernel | 35 | 30 | 37 | 31 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 36 | 28 |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 36 | 21 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 32 | 21 |
 | `ipc::ipc_call_timeout` | ktest | 18 | 32 | 20 | 27 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 24 | 10 | 31 | 8 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
 | `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 30 | 30 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue_head` | kernel | 29 | 10 | 24 | 11 |
 | `kernel::syscall::ipc::stage_reply_payload` | kernel | 28 | 25 | 29 | 25 |
-| `kernel::percpu::current_scheduler` | kernel | 28 | | 21 | |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
-| 247 functions below 28 each |  | 1696 | 1083 | 1569 | 1071 |
+| `kernel::percpu::current_scheduler` | kernel | 28 | | 22 | |
+| 248 functions below 28 each |  | 1701 | 1083 | 1620 | 1071 |
 
 #### `ktest.ipc_round_trip words=7 cpus=1`
 
@@ -574,36 +572,36 @@ Not taken:
 | `compiler_builtins::mem::memcpy` | ktest | | | 686 | |
 | `memset` | ktest | 170 | | 428 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 232 | 152 | 266 | 176 |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 256 | | 262 | |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 226 | 146 | 238 | 170 |
 | `__copy_user_fault_start` | kernel | 228 | 228 | | |
 | `<ipc::IpcMessage>::stage_send` | ktest | 214 | | 194 | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
 | `__copy_user_words` | kernel | | | 180 | 180 |
 | `memcpy` | ktest | 160 | | 4 | |
 | `ipc::ipc_call_timeout` | ktest | 18 | 106 | 20 | 91 |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 67 | 56 | 91 | 40 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 86 | 25 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 82 | 25 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
 | `ipc::ipc_reply` | ktest | 5 | 70 | 6 | 72 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 68 | 32 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 69 | 32 |
 | `compiler_builtins::mem::memcpy` | kernel | | | 66 | 65 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
 | `ipc::ipc_recv_timeout` | ktest | 14 | 47 | 15 | 31 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 45 | 11 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::syscall::dispatch_in_range` | kernel | 27 | 30 | 39 | 42 |
 | `kernel::sched::place_unpinned::<kernel::sched::KernelWake>` | kernel | 21 | 18 | 41 | 31 |
@@ -612,21 +610,20 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `kernel::syscall::ipc::wake_replied` | kernel | 35 | 30 | 37 | 31 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 36 | 28 |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 36 | 21 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
 | `__copy_user` | kernel | 12 | 12 | 32 | 32 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 32 | 21 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 24 | 10 | 31 | 8 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
 | `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 30 | 30 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue_head` | kernel | 29 | 10 | 24 | 11 |
 | `kernel::syscall::ipc::stage_reply_payload` | kernel | 28 | 25 | 29 | 25 |
-| `kernel::percpu::current_scheduler` | kernel | 28 | | 21 | |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
-| 249 functions below 28 each |  | 1710 | 1110 | 1590 | 1092 |
+| 251 functions below 29 each |  | 1743 | 1110 | 1663 | 1092 |
 
 #### `ktest.ipc_round_trip words=16 cpus=1`
 
@@ -638,34 +635,34 @@ Not taken:
 | `<ipc::IpcMessage>::from_delivery` | ktest | 418 | | 424 | |
 | `<ipc::IpcMessage>::stage_send` | ktest | 376 | | 338 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 226 | 146 | 238 | 170 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 232 | 152 | 266 | 176 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
 | `ipc::ipc_call_timeout` | ktest | 18 | 118 | 20 | 172 |
 | `__copy_user_block_start` | kernel | | | 160 | 160 |
 | `memcpy` | ktest | 160 | | 4 | |
 | `ipc::ipc_reply` | ktest | 5 | 87 | 6 | 126 |
 | `compiler_builtins::mem::memcpy` | kernel | | | 111 | 110 |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 67 | 56 | 91 | 40 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 86 | 25 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 82 | 25 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 68 | 32 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 69 | 32 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
 | `ipc::ipc_recv_timeout` | ktest | 14 | 40 | 15 | 58 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
 | `memcpy` | kernel | 48 | 48 | 4 | 4 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 45 | 11 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::syscall::dispatch_in_range` | kernel | 27 | 30 | 39 | 42 |
 | `kernel::sched::place_unpinned::<kernel::sched::KernelWake>` | kernel | 21 | 18 | 41 | 31 |
@@ -673,16 +670,13 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `kernel::syscall::ipc::wake_replied` | kernel | 35 | 30 | 37 | 31 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 36 | 28 |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 36 | 21 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 32 | 21 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 24 | 10 | 31 | 8 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
-| `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
-| `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 30 | 30 |
-| `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
-| 255 functions below 30 each |  | 1825 | 1164 | 1732 | 1181 |
+| 259 functions below 31 each |  | 1895 | 1209 | 1865 | 1245 |
 
 #### `ktest.ipc_round_trip words=64 cpus=1`
 
@@ -698,33 +692,33 @@ Not taken:
 | `ipc::ipc_reply` | ktest | 5 | 231 | 6 | 414 |
 | `compiler_builtins::mem::memcpy` | kernel | | | 351 | 350 |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 226 | 146 | 238 | 170 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 232 | 152 | 266 | 176 |
 | `ipc::ipc_recv_timeout` | ktest | 14 | 106 | 15 | 204 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
 | `memcpy` | ktest | 160 | | 4 | |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `memcpy` | kernel | 96 | 96 | 4 | 4 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 67 | 56 | 92 | 41 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 86 | 25 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 82 | 25 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 68 | 32 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 69 | 32 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 46 | 12 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::syscall::dispatch_in_range` | kernel | 27 | 30 | 39 | 42 |
-| 270 functions below 42 each |  | 2163 | 1428 | 2163 | 1521 |
+| 271 functions below 42 each |  | 2168 | 1428 | 2221 | 1521 |
 
 #### `ktest.ipc_round_trip words=0 fpu=both cpus=1`
 
@@ -733,32 +727,32 @@ Not taken:
 | `compiler_builtins::mem::memcpy` | ktest | | | 686 | |
 | `memset` | ktest | 170 | | 428 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 226 | 146 | 238 | 170 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 232 | 152 | 266 | 176 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
 | `memcpy` | ktest | 160 | | 4 | |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 128 | | 134 | |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 64 | 54 | 91 | 40 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 86 | 25 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 82 | 25 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
 | `<ipc::IpcMessage>::stage_send` | ktest | 74 | | 70 | |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 69 | 32 |
 | `kernel::arch::current::fpu::restore_fp_from` | kernel | | | 68 | 68 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 68 | 32 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 45 | 11 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 44 | 34 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::sched::place_unpinned::<kernel::sched::KernelWake>` | kernel | 21 | 18 | 41 | 31 |
 | `kernel::syscall::dispatch_in_range` | kernel | 27 | 30 | 39 | 40 |
@@ -766,28 +760,25 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `kernel::syscall::ipc::wake_replied` | kernel | 35 | 30 | 37 | 31 |
 | `kernel::arch::current::fpu::save_v_to` | kernel | | | 36 | 36 |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 36 | 21 |
 | `kernel::arch::current::fpu::restore_v_from` | kernel | | | 34 | 34 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 34 | 30 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 32 | 21 |
 | `memcpy` | kernel | 32 | 32 | 4 | 4 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 24 | 10 | 31 | 8 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
 | `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue_head` | kernel | 29 | 10 | 24 | 11 |
-| `kernel::percpu::current_scheduler` | kernel | 28 | | 21 | |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
+| `kernel::percpu::current_scheduler` | kernel | 28 | | 22 | |
 | `kernel::syscall::ipc::stage_reply_payload` | kernel | 27 | 22 | 28 | 22 |
-| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 25 | 27 |
+| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 23 | 27 |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 27 | | | |
 | `kernel::ipc::upcall::deliver` | kernel | 14 | | 27 | 22 |
-| `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 22 | 24 | 26 | 16 |
-| `<kernel::sync::Spinlock>::take_ticket` | kernel | 26 | 26 | 13 | 13 |
-| `ipc::ipc_call_timeout` | ktest | 18 | 26 | 20 | 18 |
-| 241 functions below 26 each |  | 1553 | 1021 | 1484 | 1029 |
+| 245 functions below 27 each |  | 1624 | 1097 | 1596 | 1076 |
 
 #### `ktest.ipc_round_trip words=0 server=reply_recv cpus=1`
 
@@ -798,59 +789,54 @@ Not taken:
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 196 | 196 |
 | `memcpy` | ktest | 160 | | 4 | |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 128 | | 134 | |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 116 | 76 | 133 | 88 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 126 | 126 | | |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 113 | 73 | 119 | 85 |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
+| `kernel::sched::schedule_dispatch::<true>` | kernel | 90 | 66 | 98 | 72 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 64 | 54 | 91 | 40 |
-| `kernel::sched::schedule_dispatch::<true>` | kernel | 87 | 63 | 85 | 69 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
 | `<ipc::IpcMessage>::stage_send` | ktest | 74 | | 70 | |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 30 | 28 | 72 | 21 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 30 | 28 | 73 | 21 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
 | `kernel::syscall::dispatch` | kernel | 25 | 38 | 24 | 64 |
-| `kernel::syscall::ipc::sys_ipc_reply_recv` | kernel | 30 | 34 | 61 | 29 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::syscall::ipc::sys_ipc_reply_recv` | kernel | 30 | 34 | 60 | 29 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 43 | 48 | 25 | 30 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 43 | 48 | 27 | 30 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 47 | 47 | 36 | 36 |
+| `kernel::sched::wake_passing` | kernel | 24 | 15 | 46 | 18 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 27 | 31 | 45 | 43 |
-| `kernel::sched::wake_passing` | kernel | 24 | 15 | 43 | 18 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::sched::place_unpinned::<kernel::sched::KernelWake>` | kernel | 21 | 18 | 41 | 31 |
 | `kernel::arch::current::fpu::scrub` | kernel | | | 40 | 39 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 40 | 31 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 37 | 23 | 34 | 20 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 20 | 15 | 36 | 34 |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 12 | 36 | 22 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 20 | 15 | 35 | 34 |
 | `kernel::arch::current::fpu::restore_fp_from` | kernel | | | 34 | 34 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 17 | 17 | 34 | 14 |
+| `kernel::sched::flip_passed` | kernel | 20 | 14 | 34 | 20 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 33 | 31 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 17 | 17 | 32 | 14 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 12 | 32 | 22 |
 | `memcpy` | kernel | 32 | 32 | 4 | 4 |
-| `kernel::sched::flip_passed` | kernel | 20 | 14 | 31 | 20 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 24 | 10 | 31 | 8 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
 | `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::schedule_passing` | kernel | 8 | 8 | 30 | 30 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `kernel::sched::schedule` | kernel | 8 | 8 | 29 | 29 |
 | `kernel::syscall::dispatch_in_range` | kernel | 22 | 25 | 26 | 29 |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
 | `kernel::syscall::ipc::stage_reply_payload` | kernel | 27 | 22 | 28 | 22 |
 | `kernel::ipc::upcall::deliver` | kernel | 14 | | 27 | 22 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 22 | 24 | 26 | 16 |
 | `ipc::ipc_call_timeout` | ktest | 18 | 26 | 20 | 18 |
-| `<kernel::sync::Spinlock>::take_ticket` | kernel | 24 | 24 | 12 | 12 |
-| `<kernel::syscall::Snapshot>::read` | kernel | 22 | 22 | 22 | 24 |
-| `kernel::percpu::current_scheduler` | kernel | 24 | | 18 | |
-| `kernel::percpu::per_cpu_ptr` | kernel | 24 | 8 | 18 | |
-| `kernel::sched::last_non_idle_tick` | kernel | 24 | 12 | 22 | 10 |
-| 241 functions below 24 each |  | 1483 | 922 | 1400 | 972 |
+| 247 functions below 25 each |  | 1606 | 988 | 1532 | 1018 |
 
 #### `ktest.ipc_round_trip words=0 aspace=same cpus=1`
 
@@ -858,30 +844,30 @@ Not taken:
 |---|---|---:|---:|---:|---:|
 | `compiler_builtins::mem::memcpy` | ktest | | | 343 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 226 | 146 | 238 | 170 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 232 | 152 | 266 | 176 |
 | `memset` | ktest | 85 | | 214 | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 64 | 54 | 91 | 40 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 85 | 24 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 32 | 30 | 81 | 24 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `memcpy` | ktest | 80 | | 2 | |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 70 | 34 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 71 | 34 |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 64 | | 67 | |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 45 | 11 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::arch::current::fpu::scrub` | kernel | | | 40 | 39 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 40 | 31 |
@@ -890,25 +876,26 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::dequeue` | kernel | 37 | 29 | 35 | 28 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `<ipc::IpcMessage>::stage_send` | ktest | 37 | | 35 | |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 36 | 21 |
 | `kernel::arch::current::fpu::restore_fp_from` | kernel | | | 34 | 34 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 33 | 31 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 32 | 21 |
 | `memcpy` | kernel | 32 | 32 | 4 | 4 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 27 | 10 | 31 | 10 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
 | `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue_head` | kernel | 29 | 10 | 24 | 11 |
-| `kernel::percpu::current_scheduler` | kernel | 28 | | 21 | |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
+| `kernel::percpu::current_scheduler` | kernel | 28 | | 22 | |
 | `kernel::syscall::ipc::stage_reply_payload` | kernel | 27 | 22 | 28 | 22 |
-| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 25 | 27 |
+| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 23 | 27 |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 27 | | | |
 | `kernel::ipc::upcall::deliver` | kernel | 14 | | 27 | 22 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 22 | 24 | 26 | 16 |
+| `<kernel::sync::Spinlock>::lock_raw` | kernel | | | 26 | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 26 | 26 | 13 | 13 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::finish_dequeue` | kernel | 20 | 12 | 24 | 12 |
 | `<kernel::syscall::Snapshot>::read` | kernel | 22 | 22 | 22 | 24 |
@@ -917,8 +904,7 @@ Not taken:
 | `kernel::sched::last_non_idle_tick` | kernel | 24 | 12 | 22 | 10 |
 | `seraph_enter_from_user` | kernel | 24 | 24 | | |
 | `ipc::ipc_reply` | ktest | 5 | 23 | 6 | 21 |
-| `kernel::arch::current::gdt::load_iopb` | kernel | 22 | 7 | | |
-| 230 functions below 22 each |  | 1349 | 872 | 1351 | 931 |
+| 231 functions below 23 each |  | 1376 | 879 | 1378 | 931 |
 
 #### `ktest.ipc_round_trip words=0 aspace=cross cpus=1`
 
@@ -926,32 +912,32 @@ Not taken:
 |---|---|---:|---:|---:|---:|
 | `compiler_builtins::mem::memcpy` | ktest | | | 343 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 294 | 294 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 238 | 150 | 254 | 178 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 248 | 154 | 290 | 184 |
 | `memset` | ktest | 85 | | 214 | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 36 | 34 | 107 | 36 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 36 | 34 | 113 | 36 |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
 | `kernel::syscall::dispatch` | kernel | 36 | 57 | 36 | 96 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `kernel::syscall::ipc::sys_ipc_call` | kernel | 64 | 54 | 91 | 40 |
 | `<kernel::mm::address_space::AddressSpace>::activate` | kernel | 10 | 6 | 40 | 88 |
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `memcpy` | ktest | 80 | | 2 | |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 78 | 49 | 72 | 43 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 70 | 34 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 39 | 38 | 71 | 34 |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 64 | | 67 | |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 51 | 51 | 39 | 39 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 33 | 49 | 48 |
 | `<kernel::cpu_mask::AtomicCpuMask>::words` | kernel | 48 | 8 | 32 | 10 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 26 | 30 |
-| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 45 | 11 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 45 | 45 | 28 | 30 |
 | `kernel::syscall::ipc::sys_ipc_reply` | kernel | 22 | 14 | 45 | 11 |
+| `kernel::syscall::ipc::sys_ipc_recv` | kernel | 17 | 15 | 44 | 11 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::arch::current::fpu::scrub` | kernel | | | 40 | 39 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 40 | 31 |
@@ -960,26 +946,27 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::dequeue` | kernel | 37 | 29 | 35 | 28 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `<ipc::IpcMessage>::stage_send` | ktest | 37 | | 35 | |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 36 | 21 |
 | `kernel::arch::current::fpu::restore_fp_from` | kernel | | | 34 | 34 |
 | `kernel::syscall::ipc::deliver_message` | kernel | 16 | 32 | 24 | 34 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 33 | 28 | 32 | 26 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 33 | 31 |
 | `kernel::ipc::recv_park::hint_of` | kernel | 32 | 33 | 31 | 30 |
-| `kernel::sched::lock_for_wake` | kernel | 24 | 14 | 32 | 21 |
 | `memcpy` | kernel | 32 | 32 | 4 | 4 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 27 | 10 | 31 | 10 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
 | `<kernel::ipc::message::Message>::data` | kernel | 30 | 18 | 19 | 20 |
 | `kernel::mm::tag_allocator::glue::tag_state_ptr` | kernel | | | 30 | 16 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue_head` | kernel | 29 | 10 | 24 | 11 |
-| `kernel::percpu::current_scheduler` | kernel | 28 | | 21 | |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
+| `kernel::percpu::current_scheduler` | kernel | 28 | | 22 | |
 | `kernel::syscall::ipc::stage_reply_payload` | kernel | 27 | 22 | 28 | 22 |
-| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 25 | 27 |
+| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 9 | 9 | 23 | 27 |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 27 | | | |
 | `kernel::ipc::upcall::deliver` | kernel | 14 | | 27 | 22 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 22 | 24 | 26 | 16 |
+| `<kernel::sync::Spinlock>::lock_raw` | kernel | | | 26 | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 26 | 26 | 13 | 13 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::finish_dequeue` | kernel | 20 | 12 | 24 | 12 |
 | `<kernel::syscall::Snapshot>::read` | kernel | 22 | 22 | 22 | 24 |
@@ -987,14 +974,13 @@ Not taken:
 | `kernel::percpu::per_cpu_ptr` | kernel | 24 | 8 | 18 | |
 | `kernel::sched::last_non_idle_tick` | kernel | 24 | 12 | 22 | 10 |
 | `seraph_enter_from_user` | kernel | 24 | 24 | | |
-| `ipc::ipc_reply` | ktest | 5 | 23 | 6 | 21 |
-| 245 functions below 23 each |  | 1419 | 913 | 1439 | 999 |
+| 249 functions below 24 each |  | 1449 | 948 | 1506 | 1036 |
 
 #### `ktest.ipc_round_trip words=0 iopb=none cpus=1`
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 246 | 159 | | |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 252 | 165 | | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 189 | 189 | | |
 | `memset` | ktest | 170 | | | |
 | `memcpy` | ktest | 160 | | | |
@@ -1042,71 +1028,74 @@ Not taken:
 | `kernel::ipc::recv_park::hint_of` | kernel | 18 | 21 | | |
 | `<kernel::ipc::WaitQueue>::push` | kernel | 20 | 10 | | |
 | `<kernel::syscall::Snapshot>::into_pinned` | kernel | 20 | 20 | | |
+| `kernel::arch::current::cpu::read_percpu_ptr::<kernel::sched::thread::ThreadControlBlock, 104>` | kernel | 19 | 16 | | |
 | `kernel::arch::current::speculation::index_mask` | kernel | 19 | 19 | | |
 | `kernel::sched::is_fair_level` | kernel | 19 | 18 | | |
 | `kernel::sched::turn::take_back` | kernel | 19 | 3 | | |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | | |
-| 215 functions below 19 each |  | 1337 | 927 | | |
+| 214 functions below 19 each |  | 1323 | 911 | | |
 
 #### `ktest.notification_roundtrip cpus=1`
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 392 | 392 |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 246 | 159 | 259 | 187 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 252 | 165 | 285 | 193 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 252 | 252 | | |
 | `kernel::syscall::pin_checked` | kernel | 160 | 112 | 168 | 148 |
 | `kernel::syscall::dispatch` | kernel | 48 | 76 | 48 | 128 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 84 | 48 | 100 | 52 |
 | `kernel::syscall::ipc::sys_notification_wait` | kernel | 48 | 34 | 94 | 30 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
-| `kernel::ipc::notification::notification_wait` | kernel | 82 | 21 | 85 | 17 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 82 | 71 |
+| `kernel::ipc::notification::notification_wait` | kernel | 82 | 21 | 91 | 17 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 51 | 33 | 80 | 71 |
 | `kernel::syscall::ipc::sys_notification_send` | kernel | 55 | 36 | 76 | 30 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 70 | 32 | 71 | 31 |
+| `kernel::ipc::notification::notification_send` | kernel | 60 | 43 | 67 | 52 |
 | `kernel::syscall::dispatch_in_range` | kernel | 67 | 49 | 52 | 51 |
-| `kernel::ipc::notification::notification_send` | kernel | 60 | 43 | 64 | 52 |
 | `kernel::syscall::finish_syscall_work` | kernel | 28 | 36 | 34 | 62 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 38 | 17 | 61 | 28 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 38 | 17 | 57 | 28 |
 | `kernel::ipc::upcall::deliver` | kernel | 28 | | 54 | 44 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 44 | 48 | 52 | 32 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
+| `kernel::sched::commit_blocked` | kernel | 32 | 16 | 49 | 21 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 48 | 45 | 36 | 36 |
 | `<kernel::syscall::Snapshot>::read` | kernel | 44 | 44 | 44 | 48 |
 | `<kernel::ipc::WaitQueue>::push` | kernel | 40 | 18 | 32 | 20 |
 | `<kernel::syscall::Snapshot>::into_pinned` | kernel | 40 | 40 | 40 | 36 |
 | `kernel::arch::current::fpu::scrub` | kernel | | | 40 | 39 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 40 | 31 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 23 | 21 | 38 | 6 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 22 | 27 | 37 | 38 |
 | `<kernel::sched::run_queue::RunQueue>::dequeue` | kernel | 37 | 29 | 35 | 28 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 36 | | | |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 36 | 36 | 22 | 25 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 36 | 36 | 24 | 25 |
 | `kernel::percpu::take_return_work` | kernel | 36 | 18 | 32 | 11 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 23 | 21 | 35 | 6 |
 | `<kernel::ipc::WaitQueue>::unlink` | kernel | 34 | 20 | 26 | 17 |
 | `kernel::arch::current::fpu::restore_fp_from` | kernel | | | 34 | 34 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 33 | 31 |
-| `kernel::sched::commit_blocked` | kernel | 32 | 16 | 33 | 21 |
 | `<kernel::cap::cspace::CSpace>::leaf_ptr` | kernel | 32 | 12 | 24 | 24 |
+| `kernel::arch::current::cpu::read_percpu_ptr::<kernel::sched::thread::ThreadControlBlock, 104>` | kernel | 30 | 24 | 32 | 24 |
 | `kernel::arch::current::speculation::index_mask` | kernel | 32 | 32 | 32 | 32 |
 | `seraph_enter_from_user` | kernel | 32 | 32 | | |
-| `kernel::arch::current::cpu::read_percpu_ptr::<kernel::sched::thread::ThreadControlBlock, 104>` | kernel | 28 | 24 | 30 | 24 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `<kernel::cap::slot_header::HeaderWord>::tag` | kernel | 28 | 28 | 24 | 24 |
 | `kernel::cap::object::release_ref` | kernel | 28 | | 28 | |
-| `kernel::percpu::current_scheduler` | kernel | 28 | | 21 | |
+| `kernel::percpu::current_scheduler` | kernel | 28 | | 22 | |
 | `kernel::syscall::finish_syscall_work::{closure#1}` | kernel | 24 | 24 | 26 | 22 |
 | `<kernel::cap::slot_header::HeaderWord>::live` | kernel | 24 | 24 | 24 | 24 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::finish_dequeue` | kernel | 20 | 12 | 24 | 12 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue_head` | kernel | 24 | 10 | 18 | 10 |
+| `<kernel::sync::Spinlock>::lock_raw` | kernel | | | 24 | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 24 | 24 | 12 | 12 |
 | `kernel::cap::object::reclaim_deferred_stack` | kernel | 14 | 6 | 24 | 6 |
 | `kernel::percpu::per_cpu_ptr` | kernel | 24 | 8 | 18 | |
 | `kernel::sched::last_non_idle_tick` | kernel | 24 | 12 | 22 | 10 |
+| `kernel::sched::preempt_if_outranked` | kernel | 15 | 15 | 24 | 13 |
 | `kernel::syscall::stamp_syscall_entry` | kernel | 24 | 16 | 20 | 12 |
-| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 8 | 8 | 22 | 22 |
+| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 8 | 8 | 20 | 22 |
 | `kernel::arch::current::gdt::load_iopb` | kernel | 22 | 7 | | |
 | `kernel::sched::running_thread_stopped` | kernel | 22 | 22 | 12 | 12 |
 | `kernel::syscall::lookup_cap::<kernel::cap::slot::NotificationCap>` | kernel | 12 | 12 | 22 | 20 |
@@ -1116,79 +1105,81 @@ Not taken:
 | `<kernel::cap::slot_header::HeaderWord>::closing` | kernel | 20 | 4 | 8 | 8 |
 | `<kernel::cap::slot_header::SlotHeader>::try_enter` | kernel | 16 | 8 | 20 | 20 |
 | `kernel::arch::nospec::select_ptr::<kernel::cap::cspace::CSpacePage>` | kernel | 16 | 16 | 20 | 20 |
-| `kernel::ipc::upcall::deliver_at_syscall` | kernel | 20 | 10 | 16 | 12 |
+| `kernel::ipc::upcall::deliver_at_syscall` | kernel | 20 | 10 | 14 | 12 |
 | `kernel::sched::requeue_local` | kernel | 11 | 20 | 9 | 17 |
 | `kernel::syscall::leave_syscall` | kernel | 20 | 12 | 18 | 10 |
-| `<kernel::arch::current::trap_frame::TrapFrame>::step_past_syscall` | kernel | | | 16 | 18 |
-| `<kernel::syscall::PinnedCap as core::ops::drop::Drop>::drop` | kernel | 2 | | 18 | |
-| `kernel::arch::current::fpu::switch_out_save` | kernel | 14 | 14 | 18 | 18 |
-| `kernel::sched::idle_wake_for` | kernel | 16 | | 18 | |
-| 133 functions below 18 each |  | 709 | 494 | 692 | 493 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::idle` | kernel | 17 | 15 | 19 | 15 |
+| 135 functions below 19 each |  | 713 | 478 | 744 | 501 |
 
 #### `ktest.cap_create_delete cpus=1`
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
-| `<kernel::cap::cspace::CSpace>::slot` | kernel | 182 | 120 | 239 | 173 |
+| `<kernel::cap::cspace::CSpace>::slot` | kernel | 184 | 120 | 252 | 173 |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 196 | 196 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 126 | 126 | | |
-| `kernel::syscall::cap::sys_cap_delete` | kernel | 63 | 39 | 81 | 65 |
+| `kernel::syscall::cap::sys_cap_delete` | kernel | 63 | 39 | 88 | 65 |
 | `<kernel::cap::cspace::CSpace>::leaf_ptr` | kernel | 80 | 30 | 60 | 60 |
+| `kernel::cap::object::dealloc_object_one` | kernel | 69 | 38 | 79 | 43 |
 | `kernel::syscall::dispatch` | kernel | 34 | 48 | 34 | 74 |
-| `kernel::cap::object::dealloc_object_one` | kernel | 65 | 33 | 73 | 38 |
+| `kernel::syscall::cap::sys_cap_create_notification` | kernel | 60 | 44 | 71 | 63 |
 | `kernel::cap::retype::retype_allocate` | kernel | 57 | 33 | 70 | 36 |
-| `kernel::syscall::cap::sys_cap_create_notification` | kernel | 64 | 46 | 70 | 59 |
 | `memset` | kernel | 37 | 37 | 70 | 70 |
-| `kernel::syscall::dispatch_cold` | kernel | 60 | 54 | 58 | 54 |
+| `kernel::syscall::dispatch_cold` | kernel | 60 | 55 | 58 | 55 |
 | `<kernel::cap::registry::CSpaceRegistry>::slot` | kernel | 36 | 30 | 33 | 55 |
 | `<kernel::cap::registry::CSpaceRegistry>::entry` | kernel | 54 | 19 | 48 | 24 |
 | `<kernel::cap::slot::SlotLink>::set` | kernel | 53 | 51 | 52 | 51 |
 | `kernel::arch::nospec::select_ptr::<kernel::cap::cspace::CSpacePage>` | kernel | 40 | 40 | 50 | 50 |
 | `kernel::cap::retype::retype_free` | kernel | 41 | 24 | 50 | 35 |
-| `<kernel::cap::registry::CSpaceRegistry>::lookup` | kernel | 36 | 18 | 48 | 16 |
 | `<kernel::cap::slot_header::SlotHeader>::load` | kernel | 19 | 13 | 42 | 28 |
 | `kernel::syscall::pin_checked` | kernel | 40 | 28 | 42 | 37 |
-| `kernel::cap::derivation::unlink_node` | kernel | 23 | 17 | 37 | 40 |
-| `kernel::cap::derivation::reparent_children` | kernel | 26 | 19 | 39 | 31 |
+| `kernel::cap::derivation::unlink_node` | kernel | 23 | 17 | 26 | 40 |
 | `kernel::arch::current::speculation::index_mask` | kernel | 38 | 38 | 38 | 38 |
+| `kernel::cap::derivation::resolve_slot` | kernel | 11 | 23 | 38 | 8 |
 | `<kernel::cap::cspace::CSpace>::pop_free_slot` | kernel | 19 | 23 | 30 | 37 |
 | `<kernel::cap::cspace::CSpace>::insert_cap` | kernel | 32 | 3 | 36 | 36 |
+| `<kernel::cap::registry::CSpaceRegistry>::lookup` | kernel | 36 | 18 | 26 | 16 |
 | `<kernel::cap::cspace::CSpace>::free_slot` | kernel | 33 | 27 | 34 | 34 |
+| `kernel::cap::derivation::reparent_children` | kernel | 26 | 19 | 27 | 31 |
 | `kernel::cap::object::dealloc_object::{closure#0}` | kernel | 1 | 17 | 3 | 31 |
 | `kernel::cap::cspace::load_at::<kernel::cap::cspace::CSpacePage>` | kernel | | | 20 | 30 |
 | `kernel::ipc::interrupt_all_waiters` | kernel | 17 | 16 | 29 | 30 |
+| `kernel::ipc::wait_set::detach_dying_source` | kernel | 18 | 10 | 30 | 2 |
 | `kernel::sched::check_lock_hold_preemptible` | kernel | 20 | 10 | 30 | 10 |
-| `<kernel::cap::slot_header::HeaderWord>::tag` | kernel | 29 | 17 | 27 | 14 |
+| `<kernel::cap::slot_header::HeaderWord>::tag` | kernel | 29 | 17 | 28 | 14 |
 | `<kernel::cap::object::MemoryObject>::read_lock` | kernel | 18 | 21 | 24 | 28 |
 | `kernel::arch::current::cpu::read_percpu_ptr::<kernel::sched::thread::ThreadControlBlock, 104>` | kernel | 13 | 27 | 12 | 12 |
 | `kernel::syscall::dispatch_in_range` | kernel | 26 | 26 | 26 | 26 |
 | `<kernel::cap::derivation::DerivationLock>::write_lock` | kernel | 20 | 11 | 25 | 13 |
-| `<kernel::cap::slot::SlotLink>::get` | kernel | 24 | 22 | 12 | 13 |
+| `<kernel::cap::slot::SlotLink>::get` | kernel | 24 | 22 | 21 | 13 |
 | `<kernel::cap::slot::SlotId>::with_epoch` | kernel | 3 | 9 | 3 | 23 |
-| `kernel::cap::derivation::resolve_slot` | kernel | 11 | 23 | 12 | 8 |
 | `<kernel::cap::retype::FreedClear>::clear` | kernel | 19 | 22 | 17 | 19 |
 | `<kernel::cap::retype::RetypeAllocator>::lock` | kernel | 14 | 15 | 20 | 22 |
+| `<kernel::sync::Spinlock>::wait_ticket` | kernel | 19 | 20 | 15 | 17 |
 | `kernel::cap::cspace::load_at::<kernel::cap::cspace::CSpacePage>::{closure#0}` | kernel | 10 | 20 | 10 | |
 | `kernel::cap::retype::round_to_class` | kernel | 11 | 20 | 10 | 17 |
 | `<kernel::cap::object::KernelObjectHeader>::dec_ref_in` | kernel | 11 | 8 | 19 | 12 |
+| `kernel::arch::current::cpu::restore_interrupts` | kernel | 10 | 10 | 19 | 19 |
 | `<kernel::cap::object::MemoryReadGuard>::acquire` | kernel | 10 | | 18 | |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 18 | | | |
 | `kernel::arch::current::interrupts::are_enabled` | kernel | 18 | 15 | 12 | 10 |
 | `kernel::cap::retype::credit_freed` | kernel | 14 | 10 | 18 | 15 |
-| `<kernel::cap::slot_header::HeaderWord>::generation` | kernel | 11 | 9 | 17 | 16 |
 | `<kernel::mm::frame_map::FrameMap>::counter` | kernel | 16 | 8 | 14 | 9 |
 | `seraph_enter_from_user` | kernel | 16 | 16 | | |
-| `<kernel::sync::Spinlock>::wait_ticket` | kernel | 15 | 15 | 12 | 12 |
-| `kernel::arch::current::cpu::restore_interrupts` | kernel | 10 | 10 | 15 | 15 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 15 | 15 | 10 | 9 |
 | `kernel::syscall::cap::resolve_delete_target` | kernel | 9 | 15 | 6 | 8 |
+| `<kernel::cap::slot_header::HeaderWord>::generation` | kernel | 10 | 9 | 14 | 13 |
+| `kernel::syscall::cap::insert_created::<kernel::cap::slot::NotificationCap>` | kernel | 6 | 3 | 14 | 5 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 11 | 12 | 13 | 8 |
+| `kernel::ipc::wait_set::member_source_lock` | kernel | 8 | 13 | 5 | 4 |
 | `<kernel::cap::slot_header::SlotHeader>::publish` | kernel | 12 | 3 | 11 | 6 |
 | `<kernel::mm::frame_map::FrameMap>::slot` | kernel | 12 | 8 | 11 | 10 |
+| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 6 | 6 | 9 | 12 |
 | `<kernel::syscall::Snapshot>::read` | kernel | 11 | 11 | 11 | 12 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 12 | 12 | 9 | 8 |
+| `kernel::ipc::wait_set::back_pointer` | kernel | 12 | 1 | 12 | 2 |
 | `kernel::mm::frame_map::frames_of` | kernel | 10 | 10 | 11 | 12 |
 | `kernel::syscall::stamp_syscall_entry` | kernel | 12 | 8 | 10 | 6 |
-| 110 functions below 12 each |  | 385 | 234 | 404 | 276 |
+| 113 functions below 12 each |  | 386 | 239 | 416 | 276 |
 
 #### `ktest.cap_info_lookup cpus=1`
 
@@ -1264,7 +1255,7 @@ Not taken:
 | `kernel::arch::current::paging::entry` | kernel | 2 | 2 | 55 | 55 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 44 | 48 | 52 | 32 |
 | `kernel::arch::current::paging::translate_user_page` | kernel | 27 | 4 | 51 | 15 |
-| `<kernel::mm::address_space::AddressSpace>::map_page_pooled` | kernel | 29 | 28 | 50 | 49 |
+| `<kernel::mm::address_space::AddressSpace>::map_page_pooled` | kernel | 29 | 28 | 49 | 49 |
 | `<kernel::mm::frame_map::FrameMap>::slot` | kernel | 48 | 26 | 44 | 22 |
 | `<kernel::syscall::Snapshot>::read` | kernel | 44 | 44 | 44 | 48 |
 | `kernel::arch::current::paging::table_at` | kernel | 33 | | 48 | |
@@ -1322,7 +1313,7 @@ Not taken:
 | `kernel::syscall::mem::map_range` | kernel | 15 | 11 | 13 | 10 |
 | `kernel::mm::frame_map::lowered` | kernel | 14 | 14 | 9 | 9 |
 | `kernel::syscall::lookup_cap::<kernel::cap::slot::MemoryCap>` | kernel | 6 | 6 | 14 | 14 |
-| 96 functions below 14 each |  | 439 | 361 | 482 | 353 |
+| 96 functions below 14 each |  | 439 | 361 | 484 | 353 |
 
 #### `ktest.mem_protect_pair va=congruent cpus=1`
 
@@ -1491,12 +1482,12 @@ Not taken:
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
+| `kernel::arch::current::paging::walk_leaf_tables::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | | | 458 | 375 |
 | `kernel::arch::current::paging::clear_user_accessed::<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}` | kernel | 224 | 224 | 452 | 422 |
-| `kernel::arch::current::paging::walk_leaf_tables::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | | | 430 | 375 |
 | `kernel::mm::address_space::harvest_bit` | kernel | 416 | 416 | 320 | 320 |
+| `kernel::arch::current::paging::walk_leaf_tables::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | | | 393 | 340 |
 | `<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}` | kernel | 288 | 288 | 384 | 384 |
 | `<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}::{closure#0}` | kernel | 64 | 64 | 352 | 352 |
-| `kernel::arch::current::paging::walk_leaf_tables::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | | | 345 | 340 |
 | `kernel::arch::current::paging::walk_leaf_slots::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | 317 | 321 | | |
 | `kernel::arch::current::paging::walk_leaf_slots::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | 295 | 312 | | |
 | `<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}` | kernel | 64 | 64 | 224 | 224 |
@@ -1511,26 +1502,27 @@ Not taken:
 | `kernel::syscall::mem::sys_aspace_harvest` | kernel | 76 | 71 | 83 | 79 |
 | `<kernel::arch::current::paging::PageTableEntry>::is_present` | kernel | 70 | 70 | | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 63 | 63 | | |
+| `boot_protocol::riscv_paging::level_shift` | kernel | | | 60 | |
 | `kernel::syscall::pin_checked` | kernel | 40 | 28 | 42 | 37 |
 | `kernel::syscall::dispatch` | kernel | 17 | 24 | 17 | 37 |
 | `kernel::arch::current::paging::clear_user_accessed::<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>` | kernel | 9 | 9 | 35 | 25 |
 | `kernel::arch::current::paging::names_table` | kernel | 30 | 34 | | |
 | `boot_protocol::x86_paging::next_level_boundary` | kernel | 33 | 30 | | |
-| `kernel::arch::current::paging::table_at` | kernel | 32 | | 18 | |
+| `kernel::arch::current::paging::table_at` | kernel | 32 | | 12 | |
 | `boot_protocol::riscv_paging::next_level_boundary` | kernel | | | 30 | 30 |
 | `kernel::syscall::dispatch_cold` | kernel | 30 | 27 | 30 | 28 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 21 | 12 | 25 | 13 |
 | `__copy_user_words` | kernel | | | 25 | 25 |
-| `kernel::arch::current::paging::entry` | kernel | 15 | 18 | 21 | 21 |
-| 88 functions below 21 each |  | 399 | 305 | 414 | 335 |
+| `kernel::arch::current::paging::entry` | kernel | 15 | 18 | 24 | 21 |
+| 88 functions below 22 each |  | 399 | 305 | 423 | 335 |
 
 #### `ktest.aspace_harvest_none_accessed pages=32 va=congruent cpus=1`
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
 | `kernel::arch::current::paging::napot_group_accessed::{closure#0}::{closure#0}` | kernel | | | 1536 | 1536 |
-| `kernel::arch::current::paging::walk_leaf_tables::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | | | 430 | 325 |
-| `kernel::arch::current::paging::walk_leaf_tables::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | | | 345 | 340 |
+| `kernel::arch::current::paging::walk_leaf_tables::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | | | 458 | 325 |
+| `kernel::arch::current::paging::walk_leaf_tables::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | | | 393 | 340 |
 | `kernel::arch::current::paging::walk_leaf_slots::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | 317 | 321 | | |
 | `kernel::arch::current::paging::walk_leaf_slots::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | 295 | 312 | | |
 | `memset` | kernel | 85 | 85 | 214 | 214 |
@@ -1546,27 +1538,28 @@ Not taken:
 | `kernel::syscall::mem::sys_aspace_harvest` | kernel | 76 | 71 | 83 | 79 |
 | `<kernel::arch::current::paging::PageTableEntry>::is_present` | kernel | 70 | 70 | | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 63 | 63 | | |
+| `boot_protocol::riscv_paging::level_shift` | kernel | | | 60 | |
 | `kernel::syscall::pin_checked` | kernel | 40 | 28 | 42 | 37 |
 | `kernel::syscall::dispatch` | kernel | 17 | 24 | 17 | 37 |
 | `kernel::arch::current::paging::clear_user_accessed::<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>` | kernel | 9 | 9 | 35 | 25 |
 | `kernel::arch::current::paging::names_table` | kernel | 30 | 34 | | |
 | `boot_protocol::x86_paging::next_level_boundary` | kernel | 33 | 30 | | |
-| `kernel::arch::current::paging::table_at` | kernel | 32 | | 18 | |
+| `kernel::arch::current::paging::table_at` | kernel | 32 | | 12 | |
 | `boot_protocol::riscv_paging::next_level_boundary` | kernel | | | 30 | 30 |
 | `kernel::syscall::dispatch_cold` | kernel | 30 | 27 | 30 | 28 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 21 | 12 | 25 | 13 |
 | `__copy_user_words` | kernel | | | 25 | 25 |
-| `kernel::arch::current::paging::entry` | kernel | 15 | 18 | 21 | 21 |
-| 88 functions below 21 each |  | 399 | 305 | 414 | 335 |
+| `kernel::arch::current::paging::entry` | kernel | 15 | 18 | 24 | 21 |
+| 88 functions below 22 each |  | 399 | 305 | 423 | 335 |
 
 #### `ktest.aspace_harvest_all_accessed pages=32 va=offset cpus=1`
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
-| `kernel::arch::current::paging::walk_leaf_tables::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | | | 430 | 325 |
+| `kernel::arch::current::paging::walk_leaf_tables::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | | | 458 | 325 |
 | `kernel::mm::address_space::harvest_bit` | kernel | 416 | 416 | 288 | 288 |
+| `kernel::arch::current::paging::walk_leaf_tables::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | | | 393 | 340 |
 | `<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}` | kernel | 288 | 288 | 384 | 384 |
-| `kernel::arch::current::paging::walk_leaf_tables::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | | | 345 | 340 |
 | `kernel::arch::current::paging::walk_leaf_slots::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | 317 | 321 | | |
 | `kernel::arch::current::paging::walk_leaf_slots::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | 295 | 312 | | |
 | `kernel::arch::current::paging::clear_user_accessed::<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}` | kernel | 224 | 224 | 160 | 160 |
@@ -1580,29 +1573,29 @@ Not taken:
 | `kernel::syscall::mem::sys_aspace_harvest` | kernel | 76 | 71 | 83 | 79 |
 | `<kernel::arch::current::paging::PageTableEntry>::is_present` | kernel | 70 | 70 | | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 63 | 63 | | |
+| `boot_protocol::riscv_paging::level_shift` | kernel | | | 60 | |
 | `kernel::syscall::pin_checked` | kernel | 40 | 28 | 42 | 37 |
 | `kernel::syscall::dispatch` | kernel | 17 | 24 | 17 | 37 |
 | `kernel::arch::current::paging::clear_user_accessed::<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>` | kernel | 9 | 9 | 35 | 25 |
 | `kernel::arch::current::paging::names_table` | kernel | 30 | 34 | | |
 | `boot_protocol::x86_paging::next_level_boundary` | kernel | 33 | 30 | | |
-| `kernel::arch::current::paging::table_at` | kernel | 32 | | 18 | |
+| `kernel::arch::current::paging::table_at` | kernel | 32 | | 12 | |
 | `boot_protocol::riscv_paging::next_level_boundary` | kernel | | | 30 | 30 |
 | `kernel::syscall::dispatch_cold` | kernel | 30 | 27 | 30 | 28 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 21 | 12 | 25 | 13 |
 | `__copy_user_words` | kernel | | | 25 | 25 |
-| `kernel::arch::current::paging::entry` | kernel | 15 | 18 | 21 | 21 |
+| `kernel::arch::current::paging::entry` | kernel | 15 | 18 | 24 | 21 |
 | `<kernel::mm::address_space::AddressSpace>::pt_lock` | kernel | 6 | 6 | 20 | 19 |
 | `<kernel::mm::address_space::AddressSpace>::clear_accessed` | kernel | 16 | 17 | 19 | 18 |
 | `<kernel::mm::address_space::AddressSpace>::read_accessed` | kernel | 15 | 16 | 17 | 18 |
-| `kernel::percpu::preempt_enable` | kernel | 16 | 2 | 14 | 6 |
-| 84 functions below 16 each |  | 346 | 264 | 344 | 274 |
+| 85 functions below 17 each |  | 362 | 266 | 367 | 280 |
 
 #### `ktest.aspace_harvest_none_accessed pages=32 va=offset cpus=1`
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
-| `kernel::arch::current::paging::walk_leaf_tables::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | | | 430 | 325 |
-| `kernel::arch::current::paging::walk_leaf_tables::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | | | 345 | 340 |
+| `kernel::arch::current::paging::walk_leaf_tables::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | | | 458 | 325 |
+| `kernel::arch::current::paging::walk_leaf_tables::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | | | 393 | 340 |
 | `kernel::arch::current::paging::walk_leaf_slots::<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::read_user_accessed<<kernel::mm::address_space::AddressSpace>::read_accessed::{closure#0}>::{closure#1}>` | kernel | 317 | 321 | | |
 | `kernel::arch::current::paging::walk_leaf_slots::<(), kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#0}, kernel::arch::current::paging::clear_user_accessed<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>::{closure#1}>` | kernel | 295 | 312 | | |
 | `memset` | kernel | 85 | 85 | 214 | 214 |
@@ -1617,17 +1610,18 @@ Not taken:
 | `kernel::syscall::mem::sys_aspace_harvest` | kernel | 76 | 71 | 83 | 79 |
 | `<kernel::arch::current::paging::PageTableEntry>::is_present` | kernel | 70 | 70 | | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 63 | 63 | | |
+| `boot_protocol::riscv_paging::level_shift` | kernel | | | 60 | |
 | `kernel::syscall::pin_checked` | kernel | 40 | 28 | 42 | 37 |
 | `kernel::syscall::dispatch` | kernel | 17 | 24 | 17 | 37 |
 | `kernel::arch::current::paging::clear_user_accessed::<<kernel::mm::address_space::AddressSpace>::clear_accessed::{closure#0}>` | kernel | 9 | 9 | 35 | 25 |
 | `kernel::arch::current::paging::names_table` | kernel | 30 | 34 | | |
 | `boot_protocol::x86_paging::next_level_boundary` | kernel | 33 | 30 | | |
-| `kernel::arch::current::paging::table_at` | kernel | 32 | | 18 | |
+| `kernel::arch::current::paging::table_at` | kernel | 32 | | 12 | |
 | `boot_protocol::riscv_paging::next_level_boundary` | kernel | | | 30 | 30 |
 | `kernel::syscall::dispatch_cold` | kernel | 30 | 27 | 30 | 28 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 21 | 12 | 25 | 13 |
 | `__copy_user_words` | kernel | | | 25 | 25 |
-| `kernel::arch::current::paging::entry` | kernel | 15 | 18 | 21 | 21 |
+| `kernel::arch::current::paging::entry` | kernel | 15 | 18 | 24 | 21 |
 | `<kernel::mm::address_space::AddressSpace>::pt_lock` | kernel | 6 | 6 | 20 | 19 |
 | `<kernel::mm::address_space::AddressSpace>::clear_accessed` | kernel | 16 | 17 | 19 | 18 |
 | `<kernel::mm::address_space::AddressSpace>::read_accessed` | kernel | 15 | 16 | 17 | 18 |
@@ -1635,10 +1629,7 @@ Not taken:
 | `<kernel::arch::current::paging::PageTableEntry>::phys_addr` | kernel | 12 | 12 | 15 | 15 |
 | `kernel::arch::current::speculation::index_mask` | kernel | 14 | 15 | 14 | 14 |
 | `kernel::arch::current::paging::is_user_large_leaf` | kernel | | | 14 | 14 |
-| `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 11 | 12 | 13 | 8 |
-| `kernel::percpu::preempt_disable` | kernel | 12 | 4 | 13 | 8 |
-| `kernel::syscall::dispatch_in_range` | kernel | 13 | 13 | 13 | 13 |
-| 78 functions below 13 each |  | 284 | 208 | 262 | 202 |
+| 81 functions below 14 each |  | 320 | 237 | 310 | 231 |
 
 #### `ktest.fault_round_trip placement=same leg=delivery cpus=1`
 
@@ -1647,42 +1638,42 @@ Not taken:
 | `compiler_builtins::mem::memcpy` | ktest | | | 764 | |
 | `memset` | ktest | 85 | 85 | 214 | 214 |
 | `memcpy` | ktest | 187 | | 6 | |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 113 | 73 | 118 | 84 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 116 | 76 | 132 | 87 |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 98 | 98 |
 | `compiler_builtins::mem::memcpy` | kernel | | | 94 | 91 |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 74 | | 77 | |
 | `ipc::ipc_reply_recv` | ktest | 16 | 24 | 16 | 57 |
 | `memcpy` | kernel | 56 | 56 | 6 | 6 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `kernel::ipc::fault::deliver_once` | kernel | 46 | 45 | 50 | 39 |
+| `kernel::sched::commit_blocked` | kernel | 32 | 15 | 49 | 17 |
 | `kernel::arch::current::context::switch` | kernel | 46 | 46 | 37 | 37 |
 | `kernel::ipc::fault::dispatch` | kernel | 16 | 12 | 43 | 26 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `kernel::arch::current::idt::isr_page_fault` | kernel | 40 | 40 | | |
 | `kernel::arch::current::paging::read_entry` | kernel | 40 | 8 | | |
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 20 | 15 | 36 | 34 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 15 | 14 | 37 | 10 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 36 | 22 | 34 | 20 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 15 | 14 | 35 | 10 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 20 | 15 | 35 | 34 |
 | `kernel::arch::current::fpu::restore_fp_from` | kernel | | | 34 | 34 |
-| `kernel::sched::commit_blocked` | kernel | 32 | 15 | 33 | 17 |
-| `kernel::sched::enqueue_and_wake_at` | kernel | 17 | 17 | 32 | 14 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 17 | 17 | 34 | 14 |
 | `kernel::syscall::finish_syscall_work` | kernel | 14 | 18 | 17 | 31 |
+| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 30 | 13 |
 | `kernel::sched::wake_linking::<0>` | kernel | 19 | 9 | 30 | 14 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 29 | 29 | | |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 28 | 25 | 21 | 19 |
-| `kernel::sched::run_return_work::<kernel::syscall::finish_syscall_work::{closure#0}, kernel::syscall::finish_syscall_work::{closure#1}>` | kernel | 18 | 7 | 28 | 13 |
 | `kernel::arch::current::paging::walk_to_4k_leaf::<kernel::mm::paging::phys_to_virt>` | kernel | 27 | 26 | | |
 | `kernel::ipc::upcall::deliver` | kernel | 14 | | 27 | 22 |
+| `kernel::arch::current::cpu::restore_interrupts` | kernel | 15 | 19 | 26 | 24 |
 | `kernel::ipc::message::copy_leading` | kernel | 26 | 10 | 21 | 14 |
 | `kernel::sched::mark_dispatched` | kernel | 23 | 9 | 26 | 11 |
-| `kernel::arch::current::cpu::restore_interrupts` | kernel | 15 | 19 | 25 | 24 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 24 | 21 | 13 | 14 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 24 | 21 | 15 | 14 |
 | `kernel::arch::current::paging::user_fault_is_spurious` | kernel | | | 24 | 8 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 22 | 17 |
 | `kernel::ipc::fault::class_of_kind` | kernel | 22 | 15 | 8 | 12 |
 | `kernel::arch::current::interrupts::handle_trap` | kernel | | | 18 | 20 |
-| `kernel::percpu::current_scheduler` | kernel | 20 | | 15 | |
+| `kernel::percpu::current_scheduler` | kernel | 20 | | 16 | |
 | `kernel::syscall::ipc::deliver_received` | kernel | 17 | 7 | 20 | 8 |
 | `<kernel::arch::current::trap_frame::TrapFrame>::set_msg_regs` | kernel | 19 | 16 | 19 | 16 |
 | `kernel::arch::current::interrupts::trap_dispatch` | kernel | | | 17 | 19 |
@@ -1690,6 +1681,7 @@ Not taken:
 | `ktest::bench::fault::serve_faults` | ktest | 19 | 16 | 15 | 18 |
 | `<kernel::ipc::message::Message>::caps` | kernel | 18 | 15 | 18 | 15 |
 | `<kernel::ipc::message::Message>::data` | kernel | 18 | 12 | 12 | 13 |
+| `kernel::sched::lock_for_wake` | kernel | 12 | 6 | 18 | 11 |
 | `ktest::bench::fault::resume_and_recv` | ktest | 18 | 13 | 15 | 14 |
 | `<kernel::sched::run_queue::RunQueue>::dequeue` | kernel | 17 | 13 | 16 | 13 |
 | `boot_protocol::x86_paging::table_index` | kernel | 17 | 9 | | |
@@ -1698,13 +1690,13 @@ Not taken:
 | `kernel::syscall::ipc::deliver_message` | kernel | 8 | 16 | 12 | 17 |
 | `kernel::syscall::ipc::sys_ipc_reply_recv` | kernel | | 1 | 17 | |
 | `boot_protocol::riscv_paging::level_shift` | kernel | | | 16 | 16 |
-| `kernel::sched::lock_for_wake` | kernel | 12 | 6 | 16 | 11 |
 | `kernel::arch::current::interrupts::page_fault_access` | kernel | | | 15 | 15 |
 | `kernel::arch::current::paging::names_table` | kernel | 6 | 15 | | |
+| `kernel::sched::link_woken_at::<0, false>` | kernel | 12 | 12 | 15 | 10 |
 | `kernel::sched::schedule_passing` | kernel | 8 | 8 | 15 | 15 |
 | `kernel::syscall::dispatch` | kernel | 8 | 8 | 5 | 15 |
 | `kernel::syscall::ipc::deliver_after_park` | kernel | 13 | 1 | 15 | 1 |
-| 185 functions below 15 each |  | 711 | 482 | 672 | 469 |
+| 185 functions below 15 each |  | 702 | 470 | 686 | 459 |
 
 #### `ktest.fault_round_trip placement=same leg=handler cpus=1`
 
@@ -1717,7 +1709,7 @@ Not taken:
 | `kernel::arch::current::paging::rv_walk_or_alloc_pooled` | kernel | | | 63 | 75 |
 | `kernel::arch::current::paging::user_walk_or_alloc_pooled` | kernel | 69 | 15 | | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 63 | 63 | | |
-| `<kernel::mm::address_space::AddressSpace>::map_page_pooled` | kernel | 29 | 28 | 50 | 49 |
+| `<kernel::mm::address_space::AddressSpace>::map_page_pooled` | kernel | 29 | 28 | 49 | 49 |
 | `<kernel::mm::frame_map::FrameMap>::counter` | kernel | 48 | 24 | 42 | 28 |
 | `boot_protocol::riscv_paging::level_shift` | kernel | | | 42 | 40 |
 | `kernel::arch::current::paging::read_entry` | kernel | 40 | 7 | | |
@@ -1773,6 +1765,7 @@ Not taken:
 | `kernel::arch::current::paging::user_va_top` | kernel | 12 | 5 | 9 | 11 |
 | `kernel::arch::nospec::mask_span_u64` | kernel | 12 | 12 | 9 | 9 |
 | `<kernel::mm::address_space::AddressSpace>::pt_lock` | kernel | 3 | 3 | 10 | 10 |
+| `kernel::arch::current::paging::descend_alloc::<kernel::arch::current::paging::map_user_page_pooled::{closure#0}>` | kernel | 9 | 4 | 10 | 4 |
 | `kernel::arch::current::paging::new_user_leaf` | kernel | 9 | 10 | | |
 | `ktest::bench::fault::serve_faults` | ktest | 10 | 7 | 2 | 2 |
 | `<boot_protocol::riscv_paging::PagingMode>::levels` | kernel | | | 2 | 9 |
@@ -1785,13 +1778,12 @@ Not taken:
 | `<kernel::syscall::Snapshot>::pin` | kernel | 9 | 6 | 9 | 3 |
 | `<kernel::syscall::UserFrame>::arg` | kernel | 9 | | 2 | |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 9 | | | |
-| `kernel::arch::current::paging::descend_alloc::<kernel::arch::current::paging::map_user_page_pooled::{closure#0}>` | kernel | 9 | 4 | 9 | 4 |
 | `kernel::cap::cspace::load_at::<kernel::cap::cspace::CSpacePage>` | kernel | | | 6 | 9 |
 | `kernel::mm::frame_map::lowered` | kernel | 9 | 9 | 6 | 6 |
 | `kernel::mm::frame_map::raised` | kernel | 9 | 9 | 6 | 6 |
 | `kernel::syscall::mem::caller_cspace` | kernel | 9 | 7 | 7 | 5 |
 | `syscall::arch::current::syscall6_continued` | ktest | 9 | 9 | 8 | 8 |
-| 72 functions below 9 each |  | 200 | 182 | 198 | 150 |
+| 72 functions below 9 each |  | 200 | 182 | 199 | 150 |
 
 #### `ktest.fault_round_trip placement=same leg=resume cpus=1`
 
@@ -1799,21 +1791,21 @@ Not taken:
 |---|---|---:|---:|---:|---:|
 | `memset` | ktest | 93 | | 239 | |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 97 | 97 |
-| `kernel::sched::schedule_dispatch::<true>` | kernel | 86 | 62 | 84 | 68 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
+| `kernel::sched::schedule_dispatch::<true>` | kernel | 89 | 65 | 97 | 71 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
+| `kernel::sched::commit_blocked` | kernel | 32 | 16 | 49 | 20 |
 | `kernel::arch::current::context::switch` | kernel | 46 | 46 | 37 | 37 |
-| `kernel::sched::wake_passing` | kernel | 24 | 15 | 43 | 19 |
-| `kernel::syscall::ipc::sys_ipc_reply_recv` | kernel | 30 | 31 | 43 | 28 |
+| `kernel::sched::wake_passing` | kernel | 24 | 15 | 46 | 19 |
 | `kernel::syscall::pin_checked` | kernel | 40 | 28 | 42 | 37 |
+| `kernel::syscall::ipc::sys_ipc_reply_recv` | kernel | 30 | 31 | 41 | 28 |
 | `kernel::arch::current::fpu::scrub` | kernel | | | 40 | 39 |
 | `kernel::arch::current::idt::isr_page_fault` | kernel | 40 | 40 | | |
 | `<ipc::IpcMessage>::stage_send` | ktest | 37 | | 35 | |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 15 | 14 | 36 | 10 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 15 | 14 | 35 | 10 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 34 | 34 | | |
-| `kernel::sched::commit_blocked` | kernel | 32 | 16 | 33 | 20 |
+| `kernel::sched::flip_passed` | kernel | 20 | 14 | 34 | 20 |
 | `kernel::ipc::fault::dispatch` | kernel | 18 | 17 | 32 | 31 |
-| `kernel::sched::flip_passed` | kernel | 20 | 14 | 31 | 20 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 25 | 30 | 14 | 17 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 25 | 30 | 16 | 17 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 27 | 27 | 21 | 21 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 17 | 17 | 27 | 25 |
 | `kernel::sched::mark_dispatched` | kernel | 23 | 9 | 26 | 11 |
@@ -1824,16 +1816,18 @@ Not taken:
 | `kernel::ipc::endpoint::endpoint_reply` | kernel | 20 | 7 | 8 | 8 |
 | `kernel::sched::turn::take_back` | kernel | 19 | 3 | 19 | 4 |
 | `kernel::arch::current::fpu::set_frame_units` | kernel | | | 18 | 14 |
+| `kernel::sched::lock_for_wake` | kernel | 12 | 6 | 18 | 11 |
 | `<kernel::ipc::recv_park::RecvParkTable>::publish` | kernel | 17 | 5 | 17 | 5 |
 | `kernel::sched::passes::<kernel::sched::KernelWake>` | kernel | 13 | 2 | 17 | 1 |
 | `kernel::syscall::dispatch` | kernel | 4 | 11 | 7 | 17 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 8 | 9 | 16 | 16 |
 | `kernel::arch::current::interrupts::trap_dispatch` | kernel | | | 10 | 16 |
-| `kernel::sched::lock_for_wake` | kernel | 12 | 6 | 16 | 11 |
 | `ktest::bench::fault::serve_faults` | ktest | 16 | 16 | 13 | 15 |
 | `<kernel::sched::KernelWake as kernel::sched::WakeView>::outranks_waker` | kernel | 15 | 4 | 10 | 3 |
 | `kernel::sched::schedule` | kernel | 8 | 8 | 15 | 15 |
 | `kernel::sched::schedule_passing` | kernel | | | 15 | 15 |
+| `kernel::syscall::ipc::preallocate_receive` | kernel | 6 | | 15 | 4 |
+| `<kernel::sync::Spinlock>::lock_raw` | kernel | | | 14 | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 14 | 14 | 7 | 7 |
 | `kernel::ipc::endpoint::release_unreplied_caller` | kernel | 14 | 4 | 14 | 4 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 11 | 12 | 13 | 8 |
@@ -1848,27 +1842,26 @@ Not taken:
 | `<kernel::ipc::recv_park::RecvParkTable>::choose` | kernel | 11 | 4 | 9 | 3 |
 | `kernel::sched::place_wake_of::<true, kernel::sched::KernelWake>` | kernel | 11 | 6 | 10 | 6 |
 | `kernel::syscall::ipc::deposit_reply` | kernel | 11 | 7 | 6 | 6 |
-| `kernel::syscall::ipc::preallocate_receive` | kernel | 6 | | 11 | 4 |
-| `kernel::syscall::ipc::receive_on` | kernel | 11 | 11 | 9 | 4 |
+| `kernel::syscall::ipc::receive_on` | kernel | 11 | 11 | 8 | 4 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::current` | kernel | 2 | 2 | 10 | 2 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::idle` | kernel | 8 | 7 | 10 | 8 |
 | `<kernel::syscall::Snapshot>::into_pinned` | kernel | 10 | 10 | 10 | 9 |
 | `kernel::arch::current::cpu::read_percpu_ptr::<kernel::percpu::PerCpuData, 96>` | kernel | 10 | 3 | 3 | 3 |
 | `kernel::arch::current::idt::page_fault_handler` | kernel | 10 | 8 | | |
-| `kernel::ipc::fault::deliver_once` | kernel | 10 | 1 | 9 | 1 |
+| `kernel::ipc::fault::deliver_once` | kernel | 10 | 1 | 10 | 1 |
 | `kernel::percpu::this_cpu_recv_parked` | kernel | 10 | | 7 | |
 | `kernel::sched::turn::lender_tag` | kernel | 4 | 3 | 10 | 6 |
-| `kernel::syscall::ipc::finish_reply::<kernel::syscall::ipc::KernelReply>` | kernel | 9 | 10 | 7 | 8 |
+| `kernel::syscall::ipc::finish_reply::<kernel::syscall::ipc::KernelReply>` | kernel | 9 | 10 | 8 | 8 |
 | `kernel::syscall::ipc::reply_to_fault` | kernel | 10 | 9 | 10 | 10 |
 | `<kernel::ipc::recv_park::RecvParkTable>::cpu` | kernel | 8 | 9 | 6 | 7 |
 | `<kernel::sched::WakeLink as core::cmp::PartialEq>::eq` | kernel | 9 | 1 | 2 | 1 |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 9 | | | |
-| `kernel::arch::current::fpu::switch_out_save` | kernel | 7 | 7 | 9 | 9 |
+| `kernel::arch::current::fpu::switch_out_save` | kernel | 9 | 7 | 9 | 9 |
 | `kernel::arch::current::gdt::load_iopb` | kernel | 9 | 2 | | |
 | `kernel::sched::idle_wake_for` | kernel | 8 | | 9 | |
 | `kernel::sched::scheduler_ptr` | kernel | 6 | 2 | 9 | 5 |
 | `kernel::syscall::thread::upcall_may_cancel` | kernel | 9 | 5 | 7 | 4 |
-| 144 functions below 9 each |  | 398 | 253 | 355 | 244 |
+| 144 functions below 9 each |  | 398 | 253 | 358 | 244 |
 
 #### `ktest.fault_round_trip placement=same leg=total cpus=1`
 
@@ -1880,40 +1873,40 @@ Not taken:
 | `memcpy` | ktest | 187 | | 6 | |
 | `kernel::syscall::pin_checked` | kernel | 160 | 112 | 168 | 148 |
 | `kernel::syscall::mem::sys_mem_map` | kernel | 121 | 119 | 145 | 140 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 116 | 76 | 133 | 88 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 126 | 126 | | |
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 113 | 73 | 119 | 85 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 84 | 48 | 100 | 52 |
+| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 98 | 37 |
+| `kernel::sched::schedule_dispatch::<true>` | kernel | 90 | 66 | 98 | 72 |
 | `compiler_builtins::mem::memcpy` | kernel | | | 94 | 91 |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
-| `kernel::sched::schedule_dispatch::<true>` | kernel | 87 | 63 | 85 | 69 |
 | `kernel::arch::current::idt::isr_page_fault` | kernel | 80 | 80 | | |
 | `kernel::arch::current::paging::read_entry` | kernel | 80 | 15 | | |
 | `<ipc::IpcMessage>::from_delivery` | ktest | 74 | | 77 | |
 | `kernel::arch::current::paging::rv_walk_or_alloc_pooled` | kernel | | | 63 | 75 |
 | `kernel::ipc::fault::dispatch` | kernel | 34 | 29 | 75 | 57 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 30 | 28 | 71 | 20 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 30 | 28 | 72 | 20 |
+| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 72 | 33 |
 | `kernel::arch::current::paging::user_walk_or_alloc_pooled` | kernel | 69 | 15 | | |
 | `kernel::syscall::dispatch` | kernel | 29 | 43 | 29 | 69 |
-| `kernel::ipc::endpoint::park_in_slot` | kernel | 49 | 34 | 68 | 33 |
-| `kernel::sched::commit_blocked` | kernel | 64 | 31 | 66 | 37 |
-| `kernel::syscall::ipc::sys_ipc_reply_recv` | kernel | 30 | 32 | 60 | 28 |
-| `kernel::ipc::fault::deliver_once` | kernel | 56 | 46 | 59 | 40 |
+| `kernel::ipc::fault::deliver_once` | kernel | 56 | 46 | 60 | 40 |
 | `boot_protocol::riscv_paging::level_shift` | kernel | | | 58 | 56 |
+| `kernel::syscall::ipc::sys_ipc_reply_recv` | kernel | 30 | 32 | 58 | 28 |
 | `kernel::arch::current::paging::walk_to_4k_leaf::<kernel::mm::paging::phys_to_virt>` | kernel | 54 | 57 | | |
 | `ipc::ipc_reply_recv` | ktest | 16 | 24 | 16 | 57 |
 | `memcpy` | kernel | 56 | 56 | 6 | 6 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 55 | 52 | 42 | 40 |
+| `kernel::arch::current::cpu::restore_interrupts` | kernel | 32 | 36 | 53 | 49 |
+| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 53 | 43 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 44 | 48 | 52 | 32 |
 | `boot_protocol::x86_paging::table_index` | kernel | 52 | 30 | | |
-| `kernel::arch::current::cpu::restore_interrupts` | kernel | 32 | 36 | 52 | 49 |
-| `kernel::ipc::endpoint::endpoint_call` | kernel | 41 | 33 | 52 | 43 |
 | `kernel::sched::mark_dispatched` | kernel | 46 | 18 | 52 | 22 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 49 | 51 | 27 | 31 |
-| `<kernel::mm::address_space::AddressSpace>::map_page_pooled` | kernel | 29 | 28 | 50 | 49 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 49 | 51 | 31 | 31 |
+| `<kernel::mm::address_space::AddressSpace>::map_page_pooled` | kernel | 29 | 28 | 49 | 49 |
 | `<kernel::mm::frame_map::FrameMap>::counter` | kernel | 48 | 24 | 42 | 28 |
 | `<kernel::syscall::Snapshot>::read` | kernel | 44 | 44 | 44 | 48 |
+| `kernel::sched::wake_passing` | kernel | 24 | 15 | 46 | 19 |
 | `ktest::bench::fault::serve_faults` | ktest | 45 | 39 | 30 | 35 |
-| `kernel::sched::wake_passing` | kernel | 24 | 15 | 43 | 19 |
 | `kernel::ipc::endpoint::bind_server` | kernel | 38 | 21 | 42 | 27 |
 | `<kernel::syscall::Snapshot>::into_pinned` | kernel | 40 | 40 | 40 | 36 |
 | `kernel::arch::current::fpu::scrub` | kernel | | | 40 | 39 |
@@ -1924,14 +1917,17 @@ Not taken:
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 37 | 7 | 34 | 8 |
 | `<ipc::IpcMessage>::stage_send` | ktest | 37 | | 35 | |
 | `<kernel::mm::frame_map::FrameMap>::slot` | kernel | 36 | 19 | 33 | 17 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 20 | 15 | 36 | 34 |
 | `kernel::arch::current::paging::table_at` | kernel | 16 | | 36 | |
+| `kernel::sched::lock_for_wake` | kernel | 24 | 12 | 36 | 22 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 20 | 15 | 35 | 34 |
 | `kernel::arch::current::interrupts::trap_dispatch` | kernel | | | 27 | 35 |
 | `kernel::cap::object::release_ref` | kernel | 35 | | 35 | |
 | `<kernel::syscall::mem::FramePins>::pin` | kernel | 29 | 27 | 34 | 31 |
 | `kernel::arch::current::fpu::restore_fp_from` | kernel | | | 34 | 34 |
 | `kernel::arch::current::speculation::index_mask` | kernel | 33 | 34 | 34 | 34 |
-| 352 functions below 34 each |  | 2674 | 1830 | 2799 | 2092 |
+| `kernel::sched::enqueue_and_wake_at` | kernel | 17 | 17 | 34 | 14 |
+| `kernel::sched::flip_passed` | kernel | 20 | 14 | 34 | 20 |
+| 350 functions below 34 each |  | 2618 | 1787 | 2759 | 2036 |
 
 #### `ktest.thread_lifecycle cpus=1`
 
@@ -1939,26 +1935,26 @@ Not taken:
 |---|---|---:|---:|---:|---:|
 | `memset` | kernel | 7139 | 7097 | 21349 | 21349 |
 | `kernel::arch::current::cpu::fill_words` | kernel | 2051 | 2051 | 2584 | 2566 |
-| `<kernel::cap::cspace::CSpace>::slot` | kernel | 1883 | 1176 | 2378 | 1948 |
+| `<kernel::cap::cspace::CSpace>::slot` | kernel | 1883 | 1176 | 2386 | 1948 |
 | `<kernel::cap::cspace::CSpace>::grow` | kernel | 2257 | 1813 | 2281 | 1828 |
-| `kernel::stack_depth::lowest_written::<kernel::stack_depth::used_bytes::{closure#0}>` | kernel | 1774 | 964 | 1195 | 1519 |
-| `kernel::stack_depth::used_bytes::{closure#0}` | kernel | 1580 | | 1553 | 316 |
+| `kernel::stack_depth::lowest_written::<kernel::stack_depth::used_bytes::{closure#0}>` | kernel | 1774 | 964 | 1394 | 1519 |
+| `kernel::stack_depth::used_bytes::{closure#0}` | kernel | 1580 | | 1714 | 316 |
 | `<kernel::cap::registry::CSpaceRegistry>::entry` | kernel | 1386 | 420 | 1232 | 459 |
-| `kernel::cap::derivation::resolve_slot` | kernel | 1030 | 665 | 1143 | 203 |
+| `kernel::cap::derivation::resolve_slot` | kernel | 289 | 665 | 1254 | 203 |
 | `<kernel::cap::registry::CSpaceRegistry>::slot` | kernel | 924 | 499 | 847 | 482 |
-| `<kernel::cap::registry::CSpaceRegistry>::lookup` | kernel | 760 | 594 | 907 | 529 |
-| `<kernel::cap::slot::SlotLink>::set` | kernel | 828 | 882 | 874 | 883 |
+| `<kernel::cap::slot::SlotLink>::set` | kernel | 828 | 882 | 884 | 883 |
+| `<kernel::cap::registry::CSpaceRegistry>::lookup` | kernel | 817 | 594 | 858 | 529 |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 837 | 837 |
 | `<kernel::cap::cspace::CSpace>::leaf_ptr` | kernel | 792 | 301 | 594 | 594 |
-| `kernel::cap::drain::drain_batch` | kernel | 661 | 654 | 547 | 538 |
+| `kernel::cap::drain::drain_batch` | kernel | 660 | 654 | 547 | 538 |
 | `kernel::cap::cspace::fill_sentinel::<kernel::cap::cspace::CSpacePage, 128>` | kernel | 448 | 177 | 641 | 385 |
+| `kernel::cap::drain::examine` | kernel | 565 | 392 | 397 | 393 |
 | `kernel::syscall::pin_checked` | kernel | 520 | 364 | 546 | 481 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 538 | 538 | | |
 | `kernel::arch::nospec::select_ptr::<kernel::cap::cspace::CSpacePage>` | kernel | 396 | 395 | 495 | 495 |
-| `<kernel::cap::slot_header::HeaderWord>::tag` | kernel | 492 | 351 | 421 | 218 |
+| `<kernel::cap::slot_header::HeaderWord>::tag` | kernel | 492 | 351 | 423 | 218 |
 | `<kernel::cap::slot_header::SlotHeader>::load` | kernel | 232 | 159 | 473 | 392 |
 | `kernel::cap::arena::sort_list::<kernel::cap::object::ArenaPage, kernel::cap::object::free_donation_group::{closure#1}, kernel::cap::object::free_donation_group::{closure#2}, kernel::cap::object::free_donation_group::{closure#3}, kernel::cap::object::free_donation_group::{closure#0}>` | kernel | 417 | 392 | 298 | 325 |
-| `kernel::cap::drain::examine` | kernel | 399 | 392 | 397 | 393 |
 | `kernel::arch::current::speculation::index_mask` | kernel | 350 | 350 | 350 | 350 |
 | `kernel::cap::cspace::fill_sentinel::<kernel::cap::cspace::DirPage<kernel::cap::cspace::CSpacePage>, 64>` | kernel | 224 | 88 | 320 | 194 |
 | `kernel::cap::cspace::fill_sentinel::<kernel::cap::cspace::DirPage<kernel::cap::cspace::DirPage<kernel::cap::cspace::CSpacePage>>, 63>` | kernel | 256 | 90 | 315 | 191 |
@@ -1966,18 +1962,20 @@ Not taken:
 | `kernel::syscall::dispatch` | kernel | 135 | 198 | 138 | 308 |
 | `kernel::cap::cspace::load_at::<kernel::cap::cspace::CSpacePage>` | kernel | | | 198 | 297 |
 | `<kernel::cap::cspace::CSpace>::for_each_object_by_leaf::<kernel::cap::object::dealloc_object_one::{closure#5}, kernel::cap::object::dealloc_object_one::{closure#4}>` | kernel | 268 | 261 | 296 | 233 |
-| 570 functions below 279 each |  | 12069 | 8300 | 12635 | 8870 |
+| `kernel::syscall::cap::sys_cap_create_thread` | kernel | 264 | 230 | 296 | 250 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 252 | 165 | 284 | 192 |
+| 569 functions below 283 each |  | 11184 | 7920 | 12426 | 8444 |
 
 #### `ktest.context_switch_pair cpus=1`
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 264 | 172 | 280 | 204 |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 270 | 178 | 304 | 210 |
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 196 | 196 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 126 | 126 | | |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | 74 | 74 |
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 82 | 18 | 76 | 20 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 40 | 30 | 72 | 68 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::dequeue_highest` | kernel | 40 | 30 | 70 | 68 |
 | `kernel::syscall::dispatch` | kernel | 24 | 38 | 24 | 64 |
 | `kernel::sched::schedule` | kernel | 16 | 16 | 58 | 58 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_body` | kernel | 48 | 16 | 52 | 30 |
@@ -1988,36 +1986,37 @@ Not taken:
 | `kernel::arch::current::fpu::restore_fp_from` | kernel | | | 34 | 34 |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | 33 | 31 |
 | `<kernel::sched::run_queue::RunQueue>::dequeue` | kernel | 32 | 24 | 30 | 24 |
-| `kernel::arch::current::cpu::current_cpu` | kernel | 22 | 20 | 30 | 4 |
+| `kernel::arch::current::cpu::current_cpu` | kernel | 22 | 20 | 32 | 4 |
 | `kernel::syscall::dispatch_in_range` | kernel | 28 | 28 | 20 | 26 |
 | `<kernel::sync::Spinlock>::wait_ticket` | kernel | 24 | 24 | 18 | 18 |
 | `kernel::percpu::per_cpu_ptr` | kernel | 24 | 8 | 18 | |
 | `kernel::sched::last_non_idle_tick` | kernel | 24 | 12 | 22 | 10 |
 | `kernel::arch::current::gdt::load_iopb` | kernel | 22 | 7 | | |
 | `<kernel::sched::Outgoing>::owned_by_another_cpu` | kernel | 20 | 20 | 12 | 6 |
+| `<kernel::sched::run_queue::PerCpuScheduler>::idle` | kernel | 16 | 14 | 18 | 14 |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 18 | | | |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 18 | 18 | 10 | 14 |
-| `kernel::arch::current::fpu::switch_out_save` | kernel | 14 | 14 | 18 | 18 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 18 | 18 | 12 | 14 |
+| `kernel::arch::current::fpu::switch_out_save` | kernel | 18 | 14 | 18 | 18 |
 | `kernel::sched::idle_wake_for` | kernel | 16 | | 18 | |
 | `kernel::arch::current::fpu::restore_v_from` | kernel | | | 17 | 17 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::idle` | kernel | 16 | 14 | 16 | 14 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::requeue_at_tail` | kernel | 12 | 6 | 16 | 8 |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 8 | 14 | 14 | 16 |
 | `kernel::sched::run_queue::queue_of` | kernel | 16 | 12 | 10 | 10 |
 | `seraph_enter_from_user` | kernel | 16 | 16 | | |
+| `<kernel::sched::run_queue::PerCpuScheduler>::current` | kernel | 2 | 2 | 14 | 2 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::set_current_level` | kernel | 10 | 14 | 8 | 8 |
 | `kernel::ipc::upcall::return_work_of` | kernel | 14 | 8 | 10 | 6 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::finish_dequeue` | kernel | 10 | 4 | 12 | 4 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::link_at` | kernel | 8 | | 12 | |
+| `<kernel::sync::Spinlock>::lock_raw` | kernel | | | 12 | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 12 | 12 | 6 | 6 |
 | `kernel::arch::current::gdt::current_tss` | kernel | 12 | 2 | | |
 | `kernel::sched::run_queue::queues_above_rank` | kernel | 8 | 12 | 10 | 10 |
 | `kernel::syscall::stamp_syscall_entry` | kernel | 12 | 8 | 10 | 6 |
-| `<kernel::sched::Outgoing>::requeue` | kernel | 10 | 10 | 8 | 8 |
-| `<kernel::sched::run_queue::PerCpuScheduler>::current` | kernel | 2 | 2 | 10 | 2 |
+| `<kernel::sched::Outgoing>::requeue` | kernel | 10 | 10 | 10 | 8 |
 | `<kernel::sync::Spinlock>::release_lock_only` | kernel | 4 | 4 | 10 | 10 |
 | `__x86_indirect_thunk_r11` | kernel | 10 | 10 | | |
-| `kernel::mm::stack_guard::live::flush_before_run` | kernel | 10 | 4 | 2 | 2 |
+| `kernel::mm::stack_guard::live::flush_before_run` | kernel | 10 | 4 | 4 | 2 |
 | `kernel::percpu::set_current_thread` | kernel | 10 | 2 | 8 | 2 |
 | `kernel::sched::run_limit::reset_current` | kernel | 10 | 2 | 8 | 2 |
 | `kernel::sched::watchdog_mark_non_idle` | kernel | 6 | 4 | 6 | 10 |
@@ -2034,13 +2033,13 @@ Not taken:
 | `kernel::sched::run_queue::queue_index` | kernel | | 4 | | 8 |
 | `kernel::sched::this_cpu_diag` | kernel | 8 | | 6 | |
 | `syscall::arch::current::syscall2` | ktest | 8 | 8 | 4 | 4 |
-| 47 functions below 8 each |  | 119 | 105 | 116 | 99 |
+| 47 functions below 8 each |  | 119 | 105 | 120 | 99 |
 
 #### `ktest.context_switch_pair iopb=none cpus=1`
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 264 | 172 | | |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 270 | 178 | | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 126 | 126 | | |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | | |
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 82 | 18 | | |
@@ -2059,6 +2058,7 @@ Not taken:
 | `kernel::arch::current::cpu::read_rflags` | kernel | 18 | | | |
 | `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 18 | 18 | | |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | | |
+| `kernel::arch::current::fpu::switch_out_save` | kernel | 18 | 14 | | |
 | `kernel::arch::current::gdt::load_iopb` | kernel | 18 | 6 | | |
 | `<kernel::sched::run_queue::PerCpuScheduler>::idle` | kernel | 16 | 14 | | |
 | `kernel::sched::idle_wake_for` | kernel | 16 | | | |
@@ -2067,7 +2067,6 @@ Not taken:
 | `seraph_enter_from_user` | kernel | 16 | 16 | | |
 | `<kernel::sched::run_queue::PerCpuScheduler>::set_current_level` | kernel | 10 | 14 | | |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 8 | 14 | | |
-| `kernel::arch::current::fpu::switch_out_save` | kernel | 14 | 14 | | |
 | `kernel::ipc::upcall::return_work_of` | kernel | 14 | 8 | | |
 | `<kernel::sched::run_queue::PerCpuScheduler>::requeue_at_tail` | kernel | 12 | 6 | | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 12 | 12 | | |
@@ -2097,7 +2096,7 @@ Not taken:
 
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
-| `kernel::sched::schedule_dispatch::<false>` | kernel | 264 | 172 | | |
+| `kernel::sched::schedule_dispatch::<false>` | kernel | 270 | 178 | | |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 126 | 126 | | |
 | `kernel::arch::current::context::switch` | kernel | 92 | 92 | | |
 | `<kernel::sched::run_queue::RunQueue>::enqueue` | kernel | 82 | 18 | | |
@@ -2117,6 +2116,7 @@ Not taken:
 | `kernel::arch::current::cpu::read_rflags` | kernel | 18 | | | |
 | `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 18 | 18 | | |
 | `kernel::arch::current::fpu::switch_in_restore` | kernel | 16 | 18 | | |
+| `kernel::arch::current::fpu::switch_out_save` | kernel | 18 | 14 | | |
 | `<kernel::sched::run_queue::PerCpuScheduler>::idle` | kernel | 16 | 14 | | |
 | `kernel::sched::idle_wake_for` | kernel | 16 | | | |
 | `kernel::sched::run_queue::queue_of` | kernel | 16 | 12 | | |
@@ -2124,7 +2124,6 @@ Not taken:
 | `seraph_enter_from_user` | kernel | 16 | 16 | | |
 | `<kernel::sched::run_queue::PerCpuScheduler>::set_current_level` | kernel | 10 | 14 | | |
 | `kernel::arch::current::cpu::restore_interrupts` | kernel | 8 | 14 | | |
-| `kernel::arch::current::fpu::switch_out_save` | kernel | 14 | 14 | | |
 | `kernel::ipc::upcall::return_work_of` | kernel | 14 | 8 | | |
 | `<kernel::sched::run_queue::PerCpuScheduler>::requeue_at_tail` | kernel | 12 | 6 | | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 12 | 12 | | |
@@ -2174,7 +2173,7 @@ Not taken:
 | `kernel::syscall::pin_checked` | kernel | 40 | 28 | 42 | 37 |
 | `kernel::syscall::dispatch` | kernel | 17 | 24 | 17 | 37 |
 | `boot_protocol::x86_paging::level_shift` | kernel | 36 | 21 | | |
-| 109 functions below 33 each |  | 656 | 452 | 712 | 583 |
+| 110 functions below 33 each |  | 656 | 452 | 724 | 583 |
 
 #### `ktest.event_post_recv cpus=1`
 
@@ -2185,10 +2184,10 @@ Not taken:
 | `kernel::syscall::pin_checked` | kernel | 80 | 56 | 84 | 74 |
 | `kernel::syscall::dispatch` | kernel | 24 | 38 | 24 | 64 |
 | `<kernel::cap::cspace::CSpace>::slot` | kernel | 42 | 24 | 50 | 26 |
-| `kernel::ipc::event_queue::event_queue_post` | kernel | 40 | 25 | 47 | 41 |
+| `kernel::ipc::event_queue::event_queue_post` | kernel | 40 | 25 | 50 | 41 |
 | `kernel::syscall::ipc::sys_event_recv` | kernel | 25 | 20 | 47 | 14 |
 | `kernel::syscall::ipc::sys_event_post` | kernel | 19 | 15 | 37 | 13 |
-| `kernel::ipc::event_queue::event_queue_recv` | kernel | 28 | | 31 | |
+| `kernel::ipc::event_queue::event_queue_recv` | kernel | 28 | | 35 | |
 | `kernel::syscall::dispatch_in_range` | kernel | 25 | 20 | 26 | 31 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 22 | 24 | 26 | 16 |
 | `<kernel::syscall::Snapshot>::read` | kernel | 22 | 22 | 22 | 24 |
@@ -2225,7 +2224,7 @@ Not taken:
 | `<kernel::cap::slot_header::HeaderWord>::generation` | kernel | 6 | 6 | 4 | 4 |
 | `<kernel::cap::slot_header::HeaderWord>::rights` | kernel | 6 | 6 | 2 | 2 |
 | `<kernel::cap::slot_header::SlotHeader>::load` | kernel | 2 | 2 | 4 | 6 |
-| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 2 | 2 | 5 | 6 |
+| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 2 | 2 | 6 | 6 |
 | `<kernel::syscall::PinnedCap as core::ops::drop::Drop>::drop` | kernel | | | 6 | |
 | `<kernel::syscall::Snapshot>::pin` | kernel | 6 | 4 | 6 | 2 |
 | `kernel::arch::current::interrupts::are_enabled` | kernel | 6 | | 4 | |
@@ -2236,6 +2235,7 @@ Not taken:
 | `kernel::sched::run_limit::reset_current` | kernel | 5 | 1 | 4 | 1 |
 | `syscall::arch::current::syscall2_ret3` | ktest | 4 | 5 | 4 | 4 |
 | `<kernel::arch::current::trap_frame::TrapFrame>::set_ipc_return_with_badge` | kernel | 4 | 3 | 3 | 4 |
+| `<kernel::sync::Spinlock>::lock_raw` | kernel | | | 4 | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 4 | 4 | 2 | 2 |
 | `<kernel::syscall::UserFrame>::arg` | kernel | | | 4 | |
 | `<kernel::syscall::UserFrame>::new` | kernel | 4 | | 2 | |
@@ -2250,62 +2250,66 @@ Not taken:
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 490 | 490 |
-| `<kernel::cap::cspace::CSpace>::slot` | kernel | 287 | 180 | 364 | 238 |
+| `<kernel::cap::cspace::CSpace>::slot` | kernel | 287 | 180 | 377 | 238 |
 | `kernel::arch::current::syscall::syscall_entry` | kernel | 315 | 315 | | |
 | `memset` | kernel | 112 | 112 | 255 | 255 |
 | `kernel::syscall::pin_checked` | kernel | 240 | 168 | 252 | 222 |
-| `kernel::ipc::wait_set::wait_set_drop::<kernel::cap::object::dealloc_object_one::{closure#8}>` | kernel | 173 | 179 | 213 | 207 |
 | `<kernel::ipc::wait_set::WaitSetState>::new` | kernel | 206 | 72 | 172 | 87 |
+| `kernel::ipc::wait_set::wait_set_drop` | kernel | 181 | 137 | 154 | 161 |
 | `kernel::syscall::dispatch` | kernel | 80 | 115 | 80 | 180 |
 | `<kernel::cap::cspace::CSpace>::leaf_ptr` | kernel | 120 | 45 | 90 | 90 |
+| `<kernel::ipc::wait_set::WaitSetState>::members` | kernel | 119 | 34 | 85 | 33 |
 | `kernel::syscall::dispatch_cold` | kernel | 116 | 106 | 116 | 110 |
-| `kernel::syscall::ipc::sys_wait_set_add` | kernel | 96 | 76 | 108 | 66 |
-| `kernel::syscall::ipc::sys_wait_set_remove` | kernel | 84 | 66 | 91 | 54 |
+| `kernel::syscall::ipc::sys_wait_set_add` | kernel | 88 | 74 | 105 | 64 |
+| `kernel::syscall::cap::sys_cap_delete` | kernel | 63 | 39 | 88 | 65 |
 | `kernel::arch::current::speculation::index_mask` | kernel | 82 | 84 | 84 | 84 |
-| `kernel::syscall::cap::sys_cap_delete` | kernel | 63 | 39 | 81 | 65 |
+| `kernel::syscall::ipc::sys_wait_set_remove` | kernel | 75 | 62 | 82 | 48 |
+| `kernel::syscall::cap::sys_cap_create_wait_set` | kernel | 74 | 49 | 81 | 67 |
 | `<kernel::cap::slot_header::SlotHeader>::enter` | kernel | 66 | 72 | 78 | 48 |
-| `kernel::syscall::cap::sys_cap_create_wait_set` | kernel | 74 | 49 | 78 | 67 |
 | `kernel::arch::nospec::select_ptr::<kernel::cap::cspace::CSpacePage>` | kernel | 60 | 60 | 75 | 75 |
 | `<kernel::syscall::Snapshot>::read` | kernel | 66 | 66 | 66 | 72 |
 | `kernel::cap::retype::retype_allocate` | kernel | 58 | 34 | 71 | 37 |
-| `kernel::cap::object::dealloc_object_one` | kernel | 60 | 33 | 70 | 39 |
+| `kernel::cap::object::dealloc_object_one` | kernel | 59 | 33 | 70 | 31 |
 | `kernel::syscall::dispatch_in_range` | kernel | 65 | 64 | 65 | 67 |
-| `<kernel::cap::slot_header::HeaderWord>::tag` | kernel | 64 | 52 | 57 | 44 |
+| `<kernel::cap::slot_header::HeaderWord>::tag` | kernel | 64 | 52 | 58 | 44 |
 | `<kernel::syscall::Snapshot>::into_pinned` | kernel | 60 | 60 | 60 | 54 |
-| `syscall_abi::wait_set_retype_bytes` | kernel | 52 | 15 | 56 | 22 |
+| `<kernel::ipc::wait_set::WaitSetMember>::is_occupied` | kernel | 41 | 58 | 39 | 23 |
+| `syscall_abi::wait_set_retype_bytes` | kernel | 52 | 16 | 56 | 25 |
 | `<kernel::cap::registry::CSpaceRegistry>::slot` | kernel | 36 | 30 | 33 | 55 |
 | `<kernel::cap::registry::CSpaceRegistry>::entry` | kernel | 54 | 19 | 48 | 24 |
 | `<kernel::cap::slot::SlotLink>::set` | kernel | 53 | 51 | 52 | 51 |
 | `<kernel::cap::slot_header::SlotHeader>::load` | kernel | 24 | 18 | 52 | 43 |
-| `<kernel::cap::object::KernelObjectHeader>::dec_ref_in` | kernel | 30 | 23 | 50 | 28 |
 | `kernel::cap::retype::retype_free` | kernel | 41 | 24 | 50 | 35 |
-| `<kernel::cap::registry::CSpaceRegistry>::lookup` | kernel | 36 | 18 | 48 | 16 |
 | `kernel::arch::current::cpu::read_percpu_ptr::<kernel::sched::thread::ThreadControlBlock, 104>` | kernel | 32 | 48 | 30 | 24 |
-| `kernel::syscall::ipc::wait_set_source` | kernel | 48 | 30 | 44 | 23 |
+| `kernel::syscall::ipc::wait_set_source` | kernel | 46 | 28 | 42 | 23 |
 | `kernel::arch::current::cpu::read_rflags` | kernel | 45 | | | |
 | `kernel::cap::cspace::load_at::<kernel::cap::cspace::CSpacePage>` | kernel | | | 30 | 45 |
+| `<kernel::cap::object::KernelObjectHeader>::dec_ref_in` | kernel | 26 | 20 | 44 | 24 |
 | `kernel::syscall::ipc::sys_wait_set_wait` | kernel | 23 | 15 | 44 | 13 |
-| `<kernel::cap::object::KernelObjectHeader>::inc_ref` | kernel | 43 | 8 | 33 | 15 |
-| `<kernel::ipc::wait_set::WaitSetMember>::is_occupied` | kernel | 41 | 42 | 23 | 23 |
 | `kernel::cap::object::release_ref` | kernel | 42 | | 42 | |
-| `kernel::cap::derivation::unlink_node` | kernel | 23 | 17 | 37 | 40 |
+| `kernel::cap::derivation::unlink_node` | kernel | 23 | 17 | 26 | 40 |
+| `kernel::ipc::wait_set::waitset_add` | kernel | 25 | 13 | 40 | 29 |
 | `seraph_enter_from_user` | kernel | 40 | 40 | | |
-| `kernel::cap::derivation::reparent_children` | kernel | 26 | 19 | 39 | 31 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 28 | 38 | 19 | 16 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 27 | 38 | 18 | 16 |
+| `kernel::cap::derivation::resolve_slot` | kernel | 11 | 23 | 38 | 8 |
 | `<kernel::cap::cspace::CSpace>::pop_free_slot` | kernel | 19 | 23 | 30 | 37 |
 | `<kernel::ipc::wait_set::WaitSetState>::pop_ready::<&kernel::ipc::wait_set::next_ready_member::{closure#0}>` | kernel | 36 | 21 | 37 | 23 |
 | `<kernel::cap::cspace::CSpace>::insert_cap` | kernel | 32 | 3 | 36 | 36 |
+| `<kernel::cap::registry::CSpaceRegistry>::lookup` | kernel | 36 | 18 | 26 | 16 |
 | `<kernel::cap::slot_header::HeaderWord>::live` | kernel | 36 | 36 | 36 | 36 |
-| `<kernel::sync::Spinlock>::wait_ticket` | kernel | 36 | 34 | 27 | 27 |
-| `kernel::ipc::wait_set::waitset_remove` | kernel | 36 | 18 | 18 | 13 |
+| `<kernel::ipc::wait_set::WaitSetState>::install::<kernel::ipc::wait_set::waitset_add::{closure#0}>` | kernel | 35 | 23 | 31 | 27 |
 | `<kernel::cap::cspace::CSpace>::free_slot` | kernel | 33 | 27 | 34 | 34 |
-| `kernel::arch::current::cpu::restore_interrupts` | kernel | 25 | 23 | 33 | 34 |
+| `<kernel::cap::object::KernelObjectHeader>::inc_ref` | kernel | 34 | 7 | 26 | 13 |
+| `<kernel::sync::Spinlock>::wait_ticket` | kernel | 34 | 33 | 27 | 27 |
+| `kernel::arch::current::cpu::restore_interrupts` | kernel | 26 | 24 | 32 | 33 |
 | `kernel::arch::current::interrupts::are_enabled` | kernel | 33 | 15 | 22 | 10 |
-| `kernel::ipc::wait_set::waitset_add` | kernel | 23 | 13 | 32 | 29 |
+| `kernel::ipc::wait_set::waitset_wait` | kernel | 26 | 4 | 32 | 4 |
 | `<kernel::cap::slot::Rights>::contains` | kernel | 13 | 19 | 31 | 31 |
 | `<kernel::cap::slot_header::HeaderWord>::closing` | kernel | 31 | 6 | 13 | 12 |
-| `<kernel::ipc::wait_set::WaitSetState>::install::<kernel::ipc::wait_set::waitset_add::{closure#0}>` | kernel | 30 | 23 | 31 | 27 |
+| `<kernel::ipc::wait_set::WaitSetState>::vacate_member` | kernel | 31 | 18 | 24 | 18 |
+| `kernel::cap::derivation::reparent_children` | kernel | 26 | 19 | 27 | 31 |
 | `kernel::cap::object::dealloc_object::{closure#0}` | kernel | 1 | 17 | 3 | 31 |
+| `kernel::ipc::wait_set::waitset_remove` | kernel | 26 | 18 | 31 | 13 |
 | `<kernel::cap::slot_header::SlotHeader>::try_enter` | kernel | 24 | 12 | 30 | 30 |
 | `kernel::cap::cspace::load_at::<kernel::cap::cspace::CSpacePage>::{closure#0}` | kernel | 15 | 30 | 15 | |
 | `kernel::ipc::interrupt_all_waiters` | kernel | 17 | 16 | 29 | 30 |
@@ -2313,12 +2317,10 @@ Not taken:
 | `kernel::syscall::stamp_syscall_entry` | kernel | 30 | 20 | 25 | 15 |
 | `<kernel::cap::object::MemoryObject>::read_lock` | kernel | 18 | 21 | 24 | 28 |
 | `<kernel::syscall::PinnedCap as core::ops::drop::Drop>::drop` | kernel | 22 | 8 | 28 | |
-| `kernel::ipc::wait_set::waitset_wait` | kernel | 26 | 4 | 28 | 4 |
 | `<kernel::cap::slot_header::HeaderWord>::generation` | kernel | 26 | 23 | 27 | 26 |
 | `<kernel::ipc::wait_set::WaitSetState>::push_ready` | kernel | 27 | 16 | 26 | 27 |
-| `<kernel::ipc::wait_set::WaitSetState>::vacate_member` | kernel | 27 | 18 | 18 | 18 |
 | `kernel::cap::retype::round_to_class` | kernel | 17 | 26 | 14 | 23 |
-| 146 functions below 26 each |  | 876 | 601 | 907 | 613 |
+| 147 functions below 26 each |  | 868 | 568 | 912 | 598 |
 
 #### `ktest.tlb_shootdown_unmap cpus=1`
 
@@ -2599,8 +2601,8 @@ Not taken:
 | Function | Image | x86_64 dev | x86_64 release | riscv64 dev | riscv64 release |
 |---|---|---:|---:|---:|---:|
 | `kernel::arch::current::interrupts::entry::trap_entry` | kernel | | | 97 | 97 |
+| `kernel::sched::timer_tick` | kernel | 67 | 30 | 85 | 29 |
 | `kernel::arch::current::idt::common_irq_trampoline` | kernel | 79 | 79 | | |
-| `kernel::sched::timer_tick` | kernel | 67 | 30 | 79 | 29 |
 | `kernel::arch::current::encoding::ticks_to_us` | kernel | | | 51 | 50 |
 | `kernel::arch::current::timer::us_at` | kernel | 37 | 38 | 27 | 22 |
 | `kernel::arch::current::interrupts::trap_dispatch` | kernel | | | 25 | 36 |
@@ -2614,8 +2616,8 @@ Not taken:
 | `kernel::arch::current::idt::irq_dispatch` | kernel | 15 | 24 | | |
 | `<kernel::sched::expiry_carry::CarryQueue<kernel::sched::CarriedTcb>>::retry_round::<kernel::sched::retry_carried::{closure#0}>` | kernel | 19 | | 22 | |
 | `kernel::sched::ticks_for_ms` | kernel | 19 | 14 | 22 | 18 |
+| `kernel::klog::tick` | kernel | 17 | 7 | 21 | 7 |
 | `kernel::entropy::vmgenid::split` | kernel | 20 | | | |
-| `kernel::klog::tick` | kernel | 17 | 7 | 20 | 7 |
 | `kernel::entropy::vmgenid::read_at::{closure#0}` | kernel | 19 | 12 | | |
 | `kernel::sched::sleep_list_for` | kernel | 17 | 4 | 14 | 7 |
 | `kernel::entropy::jitter::sample` | kernel | 9 | 10 | 15 | 16 |
@@ -2629,12 +2631,12 @@ Not taken:
 | `kernel::arch::current::interrupts::handle_trap` | kernel | | | 11 | 11 |
 | `kernel::arch::current::timer::read_tsc` | kernel | 11 | 11 | | |
 | `kernel::arch::current::timer::timer_isr` | kernel | 11 | 5 | | |
-| `kernel::sched::is_fair_level` | kernel | 11 | 10 | 7 | 6 |
+| `kernel::sched::is_fair_level` | kernel | 11 | 10 | 8 | 6 |
 | `kernel::sched::sweep_window` | kernel | 10 | 11 | 7 | 7 |
-| `kernel::sched::turn::charge_tick` | kernel | 8 | 8 | 11 | 11 |
+| `kernel::sched::turn::charge_tick` | kernel | 8 | 8 | 10 | 11 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::tick_outcome` | kernel | 7 | 10 | 7 | 10 |
 | `kernel::arch::current::cpu::current_cpu` | kernel | 9 | 2 | 5 | 2 |
-| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 9 | 9 | 5 | 4 |
+| `kernel::arch::current::cpu::save_and_disable_interrupts` | kernel | 9 | 9 | 6 | 4 |
 | `kernel::sched::sleep_check_wakeups` | kernel | 6 | 8 | 5 | 4 |
 | `kernel::sched::this_cpu_diag` | kernel | 8 | | 6 | |
 | `kernel::sched::try_pull_balance` | kernel | 7 | 7 | 8 | 6 |
@@ -2645,11 +2647,13 @@ Not taken:
 | `<bench::counters::Counters>::read` | ktest | 6 | | 7 | |
 | `bench::arch::current::cycles` | ktest | 7 | 6 | 1 | 1 |
 | `<kernel::sched::run_queue::PerCpuScheduler>::current` | kernel | 2 | 2 | 3 | 6 |
+| `<kernel::sync::Spinlock>::lock_raw` | kernel | | | 6 | |
 | `<kernel::sync::Spinlock>::take_ticket` | kernel | 6 | 6 | 3 | 3 |
 | `kernel::klog::load_cursor` | kernel | 6 | 6 | 6 | 6 |
+| `kernel::sched::current_marked_to_leave` | kernel | 3 | 3 | 6 | 4 |
 | `kernel::sched::marked_to_leave` | kernel | 6 | 5 | 6 | 5 |
 | `<kernel::klog::ring::Cursor>::seen` | kernel | 5 | 5 | 1 | 1 |
-| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 3 | 3 | 4 | 5 |
+| `<kernel::sync::Spinlock>::unlock_raw` | kernel | 3 | 3 | 5 | 5 |
 | `kernel::arch::current::idt::publish_user_frame` | kernel | 5 | 3 | | |
 | `kernel::arch::current::timer::handle_tick` | kernel | | | 5 | 4 |
 | `kernel::arch::current::entropy::read_cycle_counter` | kernel | 1 | 4 | 1 | 1 |
@@ -2657,7 +2661,6 @@ Not taken:
 | `kernel::arch::current::interrupts::apic_write` | kernel | 4 | 3 | | |
 | `kernel::arch::current::timer::read_time` | kernel | | | 4 | 4 |
 | `kernel::percpu::current_scheduler` | kernel | 4 | | 2 | |
-| `kernel::sched::current_marked_to_leave` | kernel | 3 | 3 | 4 | 4 |
 | `<kernel::cap::sole_reference::SoleReferenceTable>::work_pending` | kernel | 2 | 2 | 3 | 3 |
 | `<kernel::klog::ring::Cursor>::stalled` | kernel | 3 | 3 | 3 | 3 |
 | `<kernel::sched::CarriedTcb as core::cmp::PartialEq>::eq` | kernel | 1 | 3 | | |

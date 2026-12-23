@@ -712,8 +712,9 @@ frame-write phases assert on it.
 
 `Command::spawn` creates its child by where the program's path lies
 (`argv_env::app::classify`), for a spawner whose own app is the one procmgr recorded for it
-(`QUERY_IDENTITY`, `IDENTITY_OF_APP`, asked once and kept), none in a process no app's entry
-made:
+(`QUERY_IDENTITY`, `IDENTITY_OF_APP`, asked once and kept): the app whose entry made the process, an
+agent's creator's, and none in a process that holds no bundle. A spawner that cannot learn it fails
+the spawn with the query's error, since what a path creates depends on it:
 
 | Path | Created by | The child's view |
 |---|---|---|
@@ -802,8 +803,8 @@ session, and at the alias `/self/bundle`, where the view service places procmgr'
 `std::env::current_exe` is `/apps/<identifier>/<path>`, the app and seal path procmgr records in
 `ProcessInfo` for the executable it loaded (`exec_name`), the interpreter's for an interpreted
 entry; for an agent, the path it was created from (`agent_exec`); and it is `Unsupported` in a
-process neither an app's entry nor `CREATE_UNSEALED` made. An agent has no bundle of its own: its
-`/self` names are its creator's, from the view it shares.
+process neither an app's entry nor `CREATE_UNSEALED` made. An agent has no app of its own: its
+bundle, its other `/self` names and its `<own id>` are its creator's, from the view it shares.
 
 ---
 
@@ -881,9 +882,10 @@ the view service's `INSTALL_VIEW` wrote to `ProcessInfo` (`ProcessInfo::granted_
 app's process finds `viewd.job` (§ Spawning); no capability is inherited from a leader by default.
 `std::time::SystemTime::now` finds timed's endpoint with `bootstrap_cap`, under the floor's name
 `timed` (`process_abi::TIMED_NAME`), which a session's leader and every process its view service
-installs hold, and through the service registry only when no name holds it, which is only outside
-a session's tree: a process in a session's tree holds no registry, so a child a session process
-spawns from a file finds no `timed` unless its spawner serves it one in a named round.
+installs hold, an agent among them, and through the service registry only when no name holds it,
+which is only outside a session's tree, whose processes hold no registry. A child created with
+`CREATE_FROM_FILE` (§ Spawning) is given no view, so one without a registry finds no `timed` unless
+its spawner serves it one in a named round.
 An entry past the table's room, or under a name it holds already, is deleted on arrival. A failed
 round deletes every cap the rounds gave, and is logged; `main` runs without them. The capabilities
 stay the table's: a caller that deletes or moves one leaves its name naming an empty slot. The
@@ -1022,7 +1024,8 @@ program a job's launch or spawn made), std sets the compatibility variables of
 [docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Compatibility mapping at the first
 access to the environment that can learn them, each only when the environment the spawner passed
 does not hold it and the program has not set or removed it, from what the process's view holds
-(`argv_env::app::fixed_value`):
+(`argv_env::app::fixed_value`). An agent runs in its creator's view, so its values are its
+creator's.
 
 | Variable | Value |
 |---|---|
@@ -1037,9 +1040,8 @@ does not hold it and the program has not set or removed it, from what the proces
 
 A node is held when a walk from the process's root reaches it, and not held when the walk answers
 not found. A process whose granted table names no `viewd.job` (a service, a session's leader, or a
-program created from its file by a process with no identity) is given none, and so is an agent,
-which holds no app of its own, since the mapping describes a job's view of an app's entry; a program
-that moves or deletes the entry leaves its variables as they are. An access that cannot learn the
+program created from its file by a process with no identity) is given none; a program that moves or
+deletes the entry leaves its variables as they are. An access that cannot learn the
 values (the thread's call deadline passed, a walk or the identity query failed) sets none, and a
 later access asks again.
 
@@ -1048,7 +1050,7 @@ each variable that still holds the value the spawner's view gives and that the `
 set, whether std set it or a same-app parent passed it, so the child computes its own from its own
 view (`argv_env::app::dropped_across_apps`); a value the program changed is the program's and
 passes. Such a spawn fails with the error that leaves the spawner's values unknown. A same-app child
-shares the spawner's view and inherits the values as they are.
+or an agent shares the spawner's view and inherits the values as they are.
 
 ---
 
@@ -1499,7 +1501,8 @@ signals no more.
   over and a drop releases (`OBJECT_RELEASE`, made again while a stop interrupts it, since nothing
   else releases it). A process at no quiesce point is refused `ResourceBusy`, one whose space
   another capture holds (`SPACE_HELD`, which the caller may ask again on) `WouldBlock`, and one
-  procmgr could not mark (`NOT_RESTORABLE`) `Unsupported`. A request procmgr refuses `BUSY` is
+  procmgr could not mark (`NOT_RESTORABLE`) `Unsupported`; a launcher handle, which is no process
+  handle, is refused `PermissionDenied`. A request procmgr refuses `BUSY` is
   sent again after a pause (§ Verified data files).
 - `CommandExt::restore(object)` makes the next spawn of a `Command` a restore of the checkpoint
   whose handle `object` is (`CREATE_RESTORE`): the spawn sends a copy of the handle, which procmgr

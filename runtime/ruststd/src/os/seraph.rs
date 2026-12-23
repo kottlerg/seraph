@@ -987,34 +987,20 @@ pub(crate) fn process_info() -> Option<&'static process_abi::ProcessInfo> {
     (va != 0).then(|| unsafe { process_info_ref(va) })
 }
 
-/// The identifier of the app whose entry made this process, as procmgr
-/// recorded it (`QUERY_IDENTITY`, `IDENTITY_OF_APP`), once an answer was
-/// definite: `Some(None)` in a process no app's entry made.
+/// The identifier [`own_app`] answers, once procmgr's answer was definite:
+/// `Some(None)` in a process it records none on.
 // restore: none
 static OWN_APP: crate::sync::OnceLock<Option<String>> = crate::sync::OnceLock::new();
 
-/// The identifier of the app whose entry made this process, the name of its
-/// tree at `/apps/<identifier>` in its view; `None` in a process no app's
-/// entry made, which holds no bundle, or while procmgr does not answer, which
-/// the next call asks again ([`own_app`]).
-pub(crate) fn own_app_identifier() -> Option<&'static str> {
-    own_app().ok().flatten()
-}
-
-/// Whether this process is an agent (`procmgr_labels::CREATE_UNSEALED`),
-/// whose `ProcessInfo` names the path its creator walked to its executable
-/// (`process_abi::ProcessInfo::agent_exec`). An agent holds no bundle, so
-/// [`own_app_identifier`] knows no app of its own for it, though procmgr
-/// records its creator's identity on it: a file it spawns runs as an agent
-/// too (runtime/ruststd/README.md § Spawning).
-pub(crate) fn is_agent() -> bool {
-    process_info().is_some_and(|info| info.agent_exec().is_some())
-}
-
-/// The identifier of the app whose entry made this process, as
-/// [`own_app_identifier`], with the failure that left it unknown. A program
-/// of the process's own app (an own program) is recorded under the app's
-/// identifier too.
+/// The identifier of the app this process belongs to, as procmgr records it
+/// (`QUERY_IDENTITY`, `IDENTITY_OF_APP`): the app whose entry made it, a
+/// program of that app's own included, or for an agent
+/// (`procmgr_labels::CREATE_UNSEALED`) its creator's app, whose view, and so
+/// whose bundle and `/self`, it shares. It names the app's tree at
+/// `/apps/<identifier>` in the view, by which a working directory under
+/// `/self` is named in the session (`argv_env::app::write_canonical_cwd`).
+/// `None` in a process that holds no bundle: neither an app's entry nor an
+/// app's agent made it.
 ///
 /// # Errors
 ///
@@ -1030,29 +1016,6 @@ pub(crate) fn own_app() -> crate::io::Result<Option<&'static str>> {
     }
     let known = recorded_identifier()?;
     Ok(OWN_APP.get_or_init(|| known).as_deref())
-}
-
-/// The identifier of the app whose creator's agent this process is, as
-/// procmgr records it on the agent (`QUERY_IDENTITY`), once an answer was
-/// definite.
-// restore: none
-static AGENT_OF: crate::sync::OnceLock<Option<String>> = crate::sync::OnceLock::new();
-
-/// The identifier of the app whose `/self` this process's view holds, by
-/// which a working directory under `/self` is named in the session
-/// (`argv_env::app::write_canonical_cwd`): [`own_app_identifier`], or in an
-/// agent, which shares its creator's view, the creator's, which procmgr
-/// records on the agent (`QUERY_IDENTITY`). `None` in a process neither
-/// made, or while procmgr does not answer, which the next call asks again.
-pub(crate) fn view_app_identifier() -> Option<&'static str> {
-    if !is_agent() {
-        return own_app_identifier();
-    }
-    if let Some(known) = AGENT_OF.get() {
-        return known.as_deref();
-    }
-    let known = recorded_identifier().ok()?;
-    AGENT_OF.get_or_init(|| known).as_deref()
 }
 
 /// The identifier procmgr records on this process (`QUERY_IDENTITY`,
@@ -4411,10 +4374,10 @@ pub mod checkpoint {
     /// # Errors
     /// `ResourceBusy` when the process is at no quiesce point
     /// (`NOT_QUIESCED`); `NotFound` when it ended; `PermissionDenied` when
-    /// the cap is not a process handle; `QuotaExceeded` when the account's
-    /// max refused the frames; `Unsupported` when memmgr refused the
-    /// checkpoint mark, so no restore would accept the object
-    /// (`NOT_RESTORABLE`); `WouldBlock` when another capture holds the
+    /// the cap is not a process handle, which a launcher handle is not either;
+    /// `QuotaExceeded` when the account's max refused the frames;
+    /// `Unsupported` when memmgr refused the checkpoint mark, so no restore
+    /// would accept the object (`NOT_RESTORABLE`); `WouldBlock` when another capture holds the
     /// process's space, or the hold was interrupted, so the caller may ask
     /// again (`SPACE_HELD`); `OutOfMemory` otherwise; a failed call's error,
     /// `TimedOut` among them when the call deadline passed while procmgr
@@ -4449,7 +4412,7 @@ pub mod checkpoint {
             e::SUCCESS => None,
             e::NOT_QUIESCED => Some(io::ErrorKind::ResourceBusy),
             e::INVALID_BADGE => Some(io::ErrorKind::NotFound),
-            e::UNAUTHORIZED => Some(io::ErrorKind::PermissionDenied),
+            e::UNAUTHORIZED | ipc::gate::REQUEST_REFUSED => Some(io::ErrorKind::PermissionDenied),
             e::LIMIT => Some(io::ErrorKind::QuotaExceeded),
             e::NOT_RESTORABLE => Some(io::ErrorKind::Unsupported),
             e::SPACE_HELD => Some(io::ErrorKind::WouldBlock),
@@ -4596,12 +4559,14 @@ pub mod process {
     pub trait CommandExt {
         /// Override the namespace cap delivered to the child via
         /// `ProcessInfo.system_root_cap`. Cap ownership transfers to the
-        /// `Command` and is consumed by the next `spawn` (procmgr's
-        /// `CONFIGURE_NAMESPACE` handler installs a copy into the child's
-        /// `CSpace` at start time, and the source slot is `cap_delete`'d
-        /// post-IPC). Without this call, the child inherits the spawner's
-        /// `root_dir_cap()` by `cap_copy`. Passing `0` reverts to the
-        /// parent-inherit default.
+        /// `Command`: the next `spawn` sends it to procmgr, whose
+        /// `CONFIGURE_NAMESPACE` handler installs it for the child, and a
+        /// later one takes the default unless it is set again; a `spawn`
+        /// that fails before it is sent keeps it for the next. One replaced,
+        /// or still held when the `Command` is dropped, is deleted. Without this
+        /// call, the child inherits the spawner's `root_dir_cap()` by
+        /// `cap_copy`. Passing `0` reverts to the parent-inherit default and
+        /// deletes the override held.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn namespace_cap(&mut self, cap: u64) -> &mut Self;
 

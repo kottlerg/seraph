@@ -1309,10 +1309,11 @@ Store, On every boot). The shell shows an app before any process of it runs: its
 and the line it writes before it launches an app of a root not of the system scope take the scope
 and the label from procmgr's `QUERY_ROOT` for the root the view service resolved the command to,
 which answers from the same trust material
-([apps/shell/README.md](../apps/shell/README.md)).
-Design intent, not yet implemented: the other places that show the reply's fields, the `log` viewer
-(#2159) and the attention screen (#2166, v0.3.0), each of which shows an agent, whose reply carries
-`IDENTITY_AGENT`, as "agent of" its creator's identity.
+([apps/shell/README.md](../apps/shell/README.md)). `log senders` lists each sender with the
+identity logd learned of procmgr for it, an agent, whose reply carries `IDENTITY_AGENT`, as
+`agent of` its creator's ([apps/log/README.md](../apps/log/README.md) § Usage).
+Design intent, not yet implemented: the attention screen (#2166, v0.3.0), which shows the reply's
+fields and an agent the same way.
 
 A profile's `trust` rule names the scopes its launches accept: `trust = system machine owner`, all
 three by default in an interactive profile, system and machine in a server profile. The rule names

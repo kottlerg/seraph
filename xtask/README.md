@@ -992,8 +992,9 @@ file of the programs layer or another services-layer harness, and the autostarte
 and image policy (`system/config/sessiond/tests/`, whose profiles are led by test apps, most of
 them by `test.seraph.leader` of the fixtures set: `src/svctest_stage.rs`) over the image's, so a
 later `--repack-only` keeps the composition and the boot runs no program. In a sysroot that stages
-the svctest boot, the sign writes into that image policy, before it signs the configuration trees, the lines that admit the
-test statement when the pack writes it (§ Apps and sets): `machine-config = admit local` and the
+the svctest boot, the sign writes into that image policy, before it signs the configuration trees,
+the lines that admit the test statement when the pack writes it (§ Apps and sets):
+`machine-config = admit local` and the
 pin of the build's root, which signs the statement, and `machine-config.trust = 1`
 (`svctest_stage::write_machine_admit`), and beside it image policy's grants ceiling,
 `/system/config/sessiond/machine.grants`, which bounds the test statement's machine grants, and

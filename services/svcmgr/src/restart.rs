@@ -78,10 +78,10 @@ pub struct CreatedProcess
     pub process_handle: u64,
     pub thread_cap: u64,
     pub child_badge: u64,
-    /// The node handle of the child's budget node, the reply's last cap, when
-    /// the create asked for it (`procmgr_labels::CREATE_NODE_HANDLE`); `0`
-    /// otherwise. The caller releases it on every path that destroys the
-    /// child.
+    /// The node handle of the child's budget node, the reply's cap after the
+    /// thread and before the session creator ([`reply_tail_caps`]), when the
+    /// create asked for it (`procmgr_labels::CREATE_NODE_HANDLE`); `0`
+    /// otherwise. The caller releases it on every path that destroys the child.
     pub node_handle: u64,
     /// The session creator, a SEND|GRANT on procmgr of the session-creator kind
     /// over the child, the reply's last cap, when the create asked for it
@@ -283,12 +283,14 @@ fn create_msg(
 ///
 /// `label_bits` are the create label's fields beyond the opcode and
 /// `CREATE_ARGV_ENV`, which its caller builds from the recipe
-/// (`procmgr_labels::create_sched_bits` with the create flags): its scheduling fields, whose values above svcmgr's own band ceiling make
-/// procmgr reject the create with `INVALID_ARGUMENT`, and its create flags
+/// (`procmgr_labels::create_sched_bits` with the create flags): its scheduling
+/// fields, whose values above svcmgr's own band ceiling make procmgr reject the
+/// create with `INVALID_ARGUMENT`, and its create flags
 /// (`svcmgr_defs::create_flags`). With `CREATE_NODE_HANDLE` among them the
-/// reply's last cap is the child's node handle, returned in
-/// [`CreatedProcess::node_handle`]; a reply without it is logged and the
-/// child runs with none.
+/// reply carries the child's node handle after the thread, before the session
+/// creator when `CREATE_SESSION_CREATOR` is among them too
+/// ([`reply_tail_caps`]), returned in [`CreatedProcess::node_handle`]; a reply
+/// without it is logged and the child runs with none.
 pub fn walk_and_create_from_file(
     path: &str,
     blobs: StartupBlobs<'_>,
@@ -2217,10 +2219,23 @@ pub(crate) fn ensure_state_dir(name: &str, lines: FailureLine) -> bool
         }
         return false;
     };
-    match std::fs::create_dir(&dir)
+    // Looked up before it is made: the filesystem takes a cluster for a new
+    // directory before it finds the name taken, so on a full volume a create
+    // alone fails for a directory that is there.
+    let made = match std::fs::metadata(&dir)
+    {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::NotADirectory)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&dir)
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            outcome => outcome,
+        },
+        Err(e) => Err(e),
+    };
+    match made
     {
         Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
         Err(e) =>
         {
             if written

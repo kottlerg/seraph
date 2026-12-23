@@ -434,6 +434,24 @@ exits 0 with it.
 
 ---
 
+## Runtime
+
+Last, usertest checks what the runtime does only in a session (`src/runtime.rs`):
+
+- On a job whose ceiling holds `/files`, `/temp`, `/runtime` and `/commands`, it spawns
+  `/temp/usertest-runtime`, a copy of `test.seraph.nested`'s executable that no seal names, which
+  the runner creates as its agent. The agent's variables name what the runner's view holds: `HOME`
+  is `/files` and `XDG_RUNTIME_DIR` `/runtime`, with `XDG_CONFIG_HOME` `/scratch/config` and
+  `XDG_DATA_HOME` and `XDG_CACHE_HOME` `/scratch`. The agent spawns `/commands/nested`, an app of
+  its own whose view holds neither `/files` nor `/runtime`: its `HOME` is `/scratch`, the other
+  three are as the agent's, and it has no `XDG_RUNTIME_DIR`
+  ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Compatibility variables).
+- `std::os::seraph::checkpoint::take` on the launcher handle of a `/commands/temp` it started on a
+  job badge is refused `PermissionDenied`
+  ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Checkpoint).
+
+---
+
 ## Source Layout
 
 ```
@@ -445,6 +463,7 @@ apps/usertest/
     ├── inherit.rs # nested launches and INHERIT_VIEW, from a launch view's process
     ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals, referrals and rules
     ├── main.rs   # discovery + tester launches + summary marker
+    ├── runtime.rs # an agent's variables and its command's, a checkpoint on a launcher handle
     ├── spawn.rs  # spawns from a launch view's process and the compatibility variables
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```

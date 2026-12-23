@@ -111,4 +111,5 @@ pub fn dispatch(role: &str)
     phases::logd_flood::reentry_main(role);
     phases::critical_creates::reentry_main(role);
     phases::pipestress::reentry_main(role);
+    phases::std_runtime::reentry_main(role);
 }

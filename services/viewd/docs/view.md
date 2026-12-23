@@ -146,8 +146,8 @@ the rights of its entries at most. The view's own nodes serve walks, stats and l
 request gate refuses every other label), so the rights past those reach nothing on them.
 
 The view's own nodes are numbered: the root 0, `/apps` 1, `/commands` 2, `/settings` 3,
-`/containers` 4, `/groups` 5, `/self` 6, `/volumes` 7, and the name at index `j` of `/commands`
-`0x1000 + j`. A
+`/containers` 4, `/groups` 5, `/self` 6, `/volumes` 7, `/spaces` 8, and the name at index `j` of
+`/commands` `0x1000 + j`. A
 node id holds the node in its low 16 bits and, above them, the serial of the view it is of: 0 for
 the session view, and a launch view's own otherwise ([launch.md](launch.md) § The launch view's
 tree).
@@ -178,10 +178,11 @@ reply is the holding server's.
   as stale meanwhile is deleted only once no forward holds it, and its slot is never reused under a
   call that still names it.
 
-The view service holds at most one cap per forwarded entry: `5 × APPS_MAX + GROUPS_HELD_MAX + 7 +
-VOLUMES_MAX + SPACES_MAX` caps for a session at its bounds (an app's tree, settings, container,
-`state` and `cache`, each group, the seven entries of their own, and each volume's and each space's
-root).
+The view service holds at most one cap per forwarded entry: `5 × APPS_MAX + GROUPS_HELD_MAX + 5 +
+JOB_TREES + VOLUMES_MAX + SPACES_MAX` caps for a session at its bounds (an app's tree, settings,
+container, `state` and `cache`; each group; the five entries that are the session's alone, `/files`,
+`/settings/common`, `/temp`, `/runtime` and the leader's `/scratch`; each job's `/scratch`, one for
+each job tree id ([tmpfs.md](tmpfs.md) § A job's scratch); and each volume's and each space's root).
 
 ---
 

@@ -4,9 +4,11 @@
 // services/viewd/apps/src/check.rs
 
 //! The check of an app file's blocks against its seal line (docs/signing.md
-//! § Seals and Sets, § Verifier Discipline): [`FileCheck`], the only way to
-//! a [`Checked`] block, the form in which the view service hands a block
-//! over.
+//! § Seals and Sets, § Verifier Discipline): [`FileCheck`], whose
+//! [`FileCheck::block`] is the only way to a [`Checked`] block of such a file,
+//! the form in which the view service hands bytes over. A file of the seal
+//! itself has no line: [`SealFile::check`] checks it whole against what
+//! commits it.
 //!
 //! A line commits a file over one block to its hash tree's root, and a file
 //! of one block or none to its SHA-512, its length in both. A block of a
@@ -429,9 +431,10 @@ impl SealFile
     }
 }
 
-/// A block whose bytes checked against its line, or a seal file checked
-/// whole: what the view service hands over, and only [`FileCheck::block`]
-/// and [`SealFile::check`] make one.
+/// What the view service hands over: a block whose bytes checked against its
+/// line ([`FileCheck::block`]), or a seal file checked against what commits it
+/// ([`SealFile::check`]); nothing else makes one. A seal object's trailer is
+/// among its bytes unchecked: only its body is committed, by the seal hash.
 #[derive(Debug)]
 pub struct Checked<'b>
 {

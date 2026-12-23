@@ -121,6 +121,7 @@ viewd/
 │   │   │                  # REFERRALS, TICKET, INHERIT_VIEW, the ends
 │   │   ├── mod.rs         # Launches, the badges, the launch, the referrals, the event drain
 │   │   └── calls.rs       # QUERY_IDENTITY, the manifest's READ_APP_FILE, INSTALL_VIEW, OBSERVE
+│   ├── handed.rs          # The pages FS_READ_MEMORY hands over, for both file backends
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace/jobs threads
 │   ├── machine.rs         # The machine set and machine grants read through the statement's handle
 │   ├── resolve.rs         # RESOLVE_COMMAND, RESOLVE_APP: the seal read and checked, the reply
@@ -140,9 +141,10 @@ viewd/
     └── src/
         ├── lib.rs         # NodeRef, Bounds, Error, Kind, the Source of pages and objects
         ├── data.rs        # A file's data pages and its map of them
+        ├── generations.rs # What an id's ended trees leave its next one: each slot's generation
         ├── node.rs        # The node records and their slots
         ├── test_source.rs # The host tests' page source
-        └── tree.rs        # Tree: the directory, file and rendezvous operations, the held copies
+        └── tree.rs        # Tree: the directory, file and rendezvous operations
 ```
 
 ---

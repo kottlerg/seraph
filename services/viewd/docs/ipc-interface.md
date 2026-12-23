@@ -65,7 +65,7 @@ unbadged original, is refused `WrongKind` the same way.
 | `RESOLVE_APP` (3) | 2 | 4 to `RESOLVE_APP_MAX_WORDS` | 0 |
 | `JOB_BADGE` (4) | 2, `RESOLVER_RIGHT_JOBS` | 1 to `PATHS_MAX_WORDS` | 1 |
 | `LAUNCH_VIEW` (5) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
-| `ADOPT_LEADER` (6) | 1 | 2 to `ADOPT_MAX_WORDS` | 1 or 2 |
+| `ADOPT_LEADER` (6) | 1 | 2 to `ADOPT_MAX_WORDS` | 2 |
 | `REFERRALS` (7) | 2, `RESOLVER_RIGHT_JOBS` | 2 | 0 or 1 |
 | `TICKET` (8) | 3, `JOB_RIGHT_LAUNCH` | 1 | 0 or 1 |
 | `VOLUME_PLACER` (9) | 2, `RESOLVER_RIGHT_JOBS` | 0 | 0 |
@@ -380,18 +380,18 @@ naming one beyond the ceiling, or one only an ask the rules leave to consent cov
 to the leader instead (§ Label 7), and an ask the rules withhold counting as not asked
 ([docs/launch.md](launch.md) § The rules); with `LAUNCH_ASKS`, each part of the namespace the
 entry's own path asks name (`files`, `commands`, `home`, `temp`, `runtime`, `namespace`,
-`namespace:read`, `volume:<name>`) that the launcher's view holds, granted or referred as a named
-path of it is, and none the launcher's view does not hold, which is left out of the view rather than
-refused, beside the named paths, whose checks and refusals stand ([docs/launch.md](launch.md) § The
-grant); each `/apps/<identifier>` the launcher's view holds, passed down the job; and the app's own
-storage its entry declares, which a path may name only as the child's own. It walks the working
-directory, when the launch names one, in the child's composed view. It installs the view on the
-child through the view installer sessiond handed it (`INSTALL_VIEW`): the launch view's root, the
-app's tree as the bundle, the working directory, a copy of each floor entry its named table holds
-(`timed`), before what the launch grants, and a job badge naming the new view, minted on the jobs
-endpoint and without `JOB_RIGHT_LEADER`, as the granted entry `viewd.job`; and it observes the
-child, or for a job's first process its job, so the view, and at the job's end its badges, are
-freed.
+`namespace:read`, `volume:<name>`, `space:<name>`) that the launcher's view holds, granted or
+referred as a named path of it is, and none the launcher's view does not hold, which is left out of
+the view rather than refused, beside the named paths, whose checks and refusals stand
+([docs/launch.md](launch.md) § The grant); each `/apps/<identifier>` the launcher's view holds,
+passed down the job; and the app's own storage its entry declares, which a path may name only as the
+child's own. It walks the working directory, when the launch names one, in the child's composed
+view. It installs the view on the child through the view installer sessiond handed it
+(`INSTALL_VIEW`): the launch view's root, the app's tree as the bundle, the working directory, a
+copy of each floor entry its named table holds (`timed`), before what the launch grants, and a job
+badge naming the new view, minted on the jobs endpoint and without `JOB_RIGHT_LEADER`, as the
+granted entry `viewd.job`; and it observes the child, or for a job's first process its job, so the
+view, and at the job's end its badges, are freed.
 
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
 

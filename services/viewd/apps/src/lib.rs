@@ -16,7 +16,8 @@
 //! - [`FileCheck`]: the check of a file's blocks against its line, each by
 //!   its path in the file's hash tree, whose nodes it reads from the tree
 //!   file beside the file and checks before it keeps them ([`NodeCache`]);
-//!   the only way to the [`Checked`] form a block is handed over in.
+//!   the only way to the [`Checked`] form a block of such a file is handed
+//!   over in. A file of the seal itself is checked whole ([`SealFile::check`]).
 //! - [`action`]: what the app-tree endpoint does with each request the
 //!   fs-driver request gate admits: every operation that would change a tree
 //!   is refused.

@@ -16,11 +16,12 @@
 use ipc::viewd_labels::{EntryBy, ResolveAnswer};
 use ipc::{IpcMessage, viewd_errors};
 use objsig::app::seal::Seal;
-use objsig::app::store;
+use objsig::app::{SEAL_OBJECT_MAX, store};
 use std::os::seraph::root_dir_cap;
 use viewd_compose::App;
 use viewd_compose::resolve::{ByExec, Resolvable};
 
+use crate::apps::{Unread, read_bounded};
 use crate::tree::Viewd;
 use crate::walk::{self, Unreached};
 
@@ -189,8 +190,8 @@ pub(crate) fn resolve_app(
 /// # Errors
 ///
 /// `NOT_FOUND` when the view holds no such app; `IO_ERROR` when the seal
-/// cannot be read; `SEAL_MISMATCH` when it does not split or its body's
-/// hash is not the row's.
+/// cannot be read; `SEAL_MISMATCH` when it is longer than a seal object, no
+/// byte of it read, does not split, or its body's hash is not the row's.
 pub(crate) fn seal_object(viewd: &Viewd, index: usize) -> Result<Vec<u8>, u64>
 {
     let app: &App = viewd
@@ -198,11 +199,12 @@ pub(crate) fn seal_object(viewd: &Viewd, index: usize) -> Result<Vec<u8>, u64>
         .apps()
         .get(index)
         .ok_or(viewd_errors::NOT_FOUND)?;
-    let mut seal_path = viewd.app_directory(index).ok_or(viewd_errors::NOT_FOUND)?;
-    seal_path.push(b'/');
-    seal_path.extend_from_slice(store::SEAL.as_bytes());
-    let seal_path = String::from_utf8(seal_path).map_err(|_| viewd_errors::NOT_FOUND)?;
-    let object = std::fs::read(&seal_path).map_err(|_| viewd_errors::IO_ERROR)?;
+    let directory = viewd.app_directory(index).ok_or(viewd_errors::NOT_FOUND)?;
+    let object = read_bounded(&directory, store::SEAL, SEAL_OBJECT_MAX).map_err(|why| match why
+    {
+        Unread::Failed => viewd_errors::IO_ERROR,
+        Unread::TooLong => viewd_errors::SEAL_MISMATCH,
+    })?;
     let signed = objsig::trailer::split(&object).map_err(|_| viewd_errors::SEAL_MISMATCH)?;
     if crypto::sha512(signed.body()) != app.seal_hash
     {

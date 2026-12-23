@@ -11,8 +11,8 @@
 # here is a defect of master, recorded and fixed before the release
 # (docs/conventions.md § CI Gating). A pull request owes a local run of each
 # harness and fuzz target its change touches instead. A run that proves every
-# job takes about 2 hours 5 minutes (71 prove jobs, four side by side,
-# .github/workflows/kani.yml; run 50601983086), the fuzz job about 9 minutes.
+# job takes an estimated 2 hours 10 minutes (75 prove jobs, four side by side,
+# .github/workflows/kani.yml), the fuzz job about 9 minutes.
 
 name: kani-fuzz
 

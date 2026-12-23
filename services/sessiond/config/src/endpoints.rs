@@ -10,10 +10,13 @@
 //! its badge carries (docs/session-supervision.md § Per-session endpoints).
 //!
 //! An endpoint is named `<profile>:<endpoint>` system-wide, the server's
-//! profile then the endpoint's name; a client's SEND arrives in its leader's
-//! granted table under that name, and the server's RECV under
-//! `:<endpoint>`, which no profile's name begins. A right is a bit of the
-//! badge's rights field (`ipc::badge`), written as its number.
+//! profile then the endpoint's name. The server's RECV arrives in its leader's
+//! granted table under `:<endpoint>`, which no profile's name begins. Under
+//! `<profile>:<endpoint>` a client's leader is given its SEND when the server's
+//! `endpoint_restart` is `keep`, and when it is `revoke` a resolver, a SEND on
+//! sessiond's resolve endpoint on which `RESOLVE_ENDPOINT` returns that SEND
+//! (`ipc::sessiond_labels`). A right is a bit of the badge's rights field
+//! (`ipc::badge`), written as its number.
 
 use crate::ErrorKind;
 use crate::value::{self, tokens};
@@ -43,8 +46,9 @@ const _: () = assert!(
 /// `ipc::badge::RIGHTS_BITS` rights.
 pub const RIGHT_MAX: u32 = ipc::badge::RIGHTS_BITS - 1;
 
-/// The longest `<profile>:<endpoint>`: the name a client's SEND arrives
-/// under in its leader's granted table (`process_abi::GRANTED_NAME_MAX`).
+/// The longest `<profile>:<endpoint>`: the name a client's SEND, or its
+/// resolver, arrives under in its leader's granted table
+/// (`process_abi::GRANTED_NAME_MAX`).
 pub const ENDPOINT_NAME_MAX: usize = process_abi::GRANTED_NAME_MAX;
 
 /// The byte between an entry's parts.
@@ -75,14 +79,16 @@ pub struct Declared<'a>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Used<'a>
 {
-    /// `<profile>:<endpoint>`, the name the SEND arrives under.
+    /// `<profile>:<endpoint>`, the name the session's SEND arrives under, or
+    /// its resolver when the server's `endpoint_restart` is `revoke`.
     pub name: &'a str,
     /// The server's profile.
     pub profile: &'a str,
     /// The endpoint's name in that profile's `endpoints`.
     pub endpoint: &'a str,
-    /// The rights the session's badge carries, one bit per right; 0 when
-    /// the entry names none.
+    /// The rights the badge of the session's SEND carries, one bit per right; 0
+    /// when the entry names none. A resolver's badge carries the entry's index
+    /// instead, and its `RESOLVE_ENDPOINT` returns the SEND with these rights.
     pub rights: u16,
 }
 

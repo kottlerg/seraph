@@ -378,9 +378,10 @@ pub struct Profile<'a>
     pub(crate) clients: &'a str,
     /// `persist`, default `owner`.
     pub persist: Persist,
-    /// `seeds`: the seeds of `sessiond_labels::TEST_SEEDS` the leader
-    /// receives by name, bit `i` for the seed at index `i`, never
-    /// `pwrmgr.shutdown`'s; 0 when the key is absent.
+    /// `seeds`: the seeds of `sessiond_labels::TEST_SEEDS` the session's view
+    /// service receives by name and grants to a launch whose grant names them,
+    /// bit `i` for the seed at index `i`, never `pwrmgr.shutdown`'s; 0 when the
+    /// key is absent.
     pub seeds: u8,
     /// `on_exit`, default `end`.
     pub on_exit: OnExit,
@@ -442,9 +443,9 @@ impl<'a> Profile<'a>
     }
 
     /// Whether the profile names a test seed sessiond does not hold, `held`
-    /// being bit `i` for each `sessiond_labels::TEST_SEEDS[i]` it holds: a
-    /// seed its `seeds` gives the leader, or `pwrmgr.shutdown` for an
-    /// `on_exit = shutdown`. sessiond refuses such a profile at load: only
+    /// being bit `i` for each `sessiond_labels::TEST_SEEDS[i]` it holds: a seed
+    /// its `seeds` gives the session's view service, or `pwrmgr.shutdown` for
+    /// an `on_exit = shutdown`. sessiond refuses such a profile at load: only
     /// its usertest-image recipe seeds it with them.
     #[must_use]
     pub fn lacks_test_seeds(&self, held: u8) -> bool

@@ -35,10 +35,11 @@ of its own:
   the client kind with no right and the session's bootstrap identity, which procmgr installs as the
   view service's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`); sessiond
   revokes each once the view service's `INIT` is answered or has failed. The view service's one
-  request, gated by `BOOTSTRAP_TABLE`, is answered with the request endpoint's RECV
-  (`viewd_labels::REQUEST_NAME`) and the namespace endpoint (`viewd_labels::NAMESPACE_NAME`), its
-  one round, marked `DONE`; a request whose badge names no round owed is answered
-  `bootstrap_errors::NO_CHILD`.
+  request, gated by `BOOTSTRAP_TABLE`, is answered with a copy at receive, send and grant rights of
+  each of its four endpoints, the request endpoint (`viewd_labels::REQUEST_NAME`), the namespace
+  endpoint (`viewd_labels::NAMESPACE_NAME`), the tmpfs endpoint (`viewd_labels::TMPFS_NAME`) and the
+  apps endpoint (`viewd_labels::APPS_NAME`), its one round, marked `DONE`; a request whose badge
+  names no round owed is answered `bootstrap_errors::NO_CHILD`.
 - **The reader round endpoint**, which sessiond creates at start and the thread that makes a read
   receives on, through a wait set of its own with the reader's death queue
   ([docs/session-supervision.md](../../../docs/session-supervision.md#the-configuration-reader)
@@ -106,7 +107,9 @@ move is deleted, whatever the reply.
 - **Key.** A session is named by its key, to its interface and to a stop-authority holder alike: a
   value with bit 63 set, a generation and the session's table slot. A job is named, to a
   stop-authority holder, by the key procmgr's `LIST_JOBS` gave it, nonzero and below 2^47, so never
-  with bit 63 set. A key names one candidate and no other across sessiond's instances: each
+  with bit 63 set. The configuration reader, while one runs, is named by a key with bit 63 set and
+  the low 32 bits all ones, the slot of no session, its generation drawn at sessiond's start and
+  moved on by each run. A key names one candidate and no other across sessiond's instances: each
   instance starts its slots' generations at a random draw of its own, so a session key an earlier
   instance handed out names a session of a later one with a probability of about 2^-31, and procmgr
   draws every job's key afresh at each listing, unique among its live jobs, so a job key of an
@@ -269,19 +272,24 @@ On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.
   root until one destroys the job; procmgr's keys are unique among its live jobs, so no other root
   takes it. `SUCCESS`; `UNAVAILABLE` (3) when procmgr refuses otherwise than for a key no job of
   that root carries or a root that has ended.
-- Any other value, a session not started, or a key no session's job carries: `NO_CANDIDATE` (2).
+- The configuration reader's key, which names one run of it: sessiond destroys the reader, and the
+  read refuses the statement. `SUCCESS`.
+- Any other value, a session not started, a key no session's job carries, or a run of the
+  configuration reader that has ended: `NO_CANDIDATE` (2).
 
 ---
 
 ## Label 6: `LIST_CANDIDATES`
 
-On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
-§ Label 6 specifies the label for every source, a badge of another kind refused as for Label 5.
-The walk visits each started session in slot order, the session first, then each job its leader
-started, in the key order of procmgr's `LIST_JOBS` on the session's job root:
+On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 6
+specifies the label for every source, a badge of another kind refused as for Label 5. The walk
+visits the configuration reader first while one runs, then each started session in slot order, the
+session first, then each job its leader started, in the key order of procmgr's `LIST_JOBS` on the
+session's job root:
 
 | Candidate | Key | Rank | Pages | Name |
 |---|---|---|---|---|
+| The configuration reader | Its run's key, bit 63 set and the low 32 bits all ones, which no session's key is | `RANK_JOB` (0) | Its node's subtree pages | `sessiond-reader` |
 | A session | Its key | `rank_session(r)` (`2^32 + r`), `r` the rank image policy gives its profile, 0 (`RANK_SESSION`) for none | Its node's subtree pages (memmgr's `NODE_QUERY_USAGE`) | `session <slot>` |
 | A job | Its key in procmgr's listing, nonzero and below 2^47 | `rank_job(r)` (`r`), of its session's profile, 0 (`RANK_JOB`) for none | Its pages (procmgr's `LIST_JOBS`) | procmgr's name of the job's first process, or `job` when it has none |
 
@@ -381,10 +389,10 @@ while the service thread holds the pending reply. Without the argument every req
 
 ## Label 13: `RESOLVE_ENDPOINT`
 
-A client session's request, on a resolver its leader holds (§ Endpoints, the resolve endpoint),
-for a SEND on the endpoint of a server whose profile sets `endpoint_restart = revoke`. Such a
-server's originals are revoked at each end of its session that a restart follows, and fresh ones
-made, so a SEND a client took before the restart is dead and the client resolves again. sessiond
+A client session's request, on a resolver its leader holds (§ Endpoints, the resolve endpoint), for
+a SEND on the endpoint of a server whose profile sets `endpoint_restart = revoke`. Such a server's
+originals are revoked at each end of its session that a restart follows, and fresh ones take their
+place, so a SEND a client took before the restart is dead and the client resolves again. sessiond
 hands out a copy of the session's resolved parent for the `uses` entry the badge's right names,
 making the parent from the current original, with an identity drawn for the session after the
 server's last restart, when it holds none or the renewal revoked it. The parent is revoked at the
@@ -396,8 +404,8 @@ No data word and no cap.
 |---|---|
 | `SUCCESS` (0) | One cap: a `SEND|GRANT` on the endpoint, badged with the client kind, the rights of the session's `uses` entry and the identity drawn for it |
 | `NO_SESSION` (7) | The badge names no live session, or a `uses` entry the session holds no resolver for |
-| `ENDPOINT_CLOSED` (13) | The server's profile is closed, its restarts spent, or the endpoint was not made; no SEND on it is handed out again in this instance's life |
-| `CREATE_FAILED` (6) | The parent was not made |
+| `ENDPOINT_CLOSED` (13) | The server's profile is closed: its restarts are spent or the shutdown step dropped its start; no SEND on it is handed out again in this instance's life |
+| `CREATE_FAILED` (6) | The parent was not made, or the endpoint is not made, which the server's next session makes again |
 | `INVALID_ARGUMENT` (5) | The badge carries other than one right |
 
 ---

@@ -98,9 +98,10 @@ pub const fn bounds_view(memory_max: Option<u64>, services_share: Option<u64>) -
     }
 }
 
-/// The options of the create of a session's leader, or its view service, on
-/// the session creator: the view service's `CREATE_FROM_FILE`
-/// ([`Self::label`]) or the leader's `CREATE_FROM_APP` of an app's entry
+/// The options of a create sessiond makes on its session creator or on a
+/// session's tree creator: the `CREATE_FROM_FILE` of a session's view service
+/// and of the configuration reader ([`Self::label`]), the reader's on the
+/// session creator alone, or the `CREATE_FROM_APP` of a leader's app entry
 /// ([`Self::app_label`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaderCreate

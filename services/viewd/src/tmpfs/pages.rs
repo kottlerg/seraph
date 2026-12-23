@@ -26,7 +26,7 @@ use fs_session::charged::{Grant, PageWindow, release_page, request_page};
 use fs_session::page::{Page, PageStore};
 use fs_session::paged::{PageSource, SOURCE_WORDS};
 use shmem::SpscHeader;
-use viewd_tmpfs::{Bounds, DataPage, Error, Kind, NodeRef, Object, Source, Tree};
+use viewd_tmpfs::{Bounds, DataPage, Error, Generations, Kind, NodeRef, Object, Source, Tree};
 
 use super::rendezvous::{FifoObject, RING_CAPACITY, SocketObject};
 
@@ -88,8 +88,7 @@ pub(crate) struct JobScratch
 
 const _: () = assert!(JOB_TREE_BASE as usize + JOB_TREES <= 1 << 8);
 
-/// Nodes one tree holds at most, its root and its held copies included
-/// (docs/limits.md).
+/// Nodes one tree holds at most, its root included (docs/limits.md).
 pub(crate) const TREE_NODES: u32 = 4096;
 
 /// Pages the leader's `/scratch` and each job's hold at most, 16 MiB
@@ -113,9 +112,6 @@ const fn bounds(id: u8) -> Bounds
     }
 }
 
-/// The generation [`Pages::firsts`] keeps for a spent slot.
-const SPENT: u16 = u16::MAX;
-
 /// Pages charged to the node of a charge-only handle, mapped into a window
 /// of viewd's address space.
 pub(crate) struct Pages
@@ -138,11 +134,9 @@ pub(crate) struct Pages
     /// when they were given back: held, and charged, until no address space
     /// maps them, so an end cannot keep a page charged to no node.
     draining: Vec<Grant>,
-    /// The generation each slot of the next tree kept in these pages takes
-    /// first, by slot, [`SPENT`] for a slot it never takes: what the
-    /// ended trees of a job tree's id left ([`viewd_tmpfs::Tree::end`]).
-    /// Empty for every other tree, whose slots start at 0.
-    firsts: Vec<u16>,
+    /// What the ended trees of a job tree's id left the next tree kept in
+    /// these pages; that of no tree for every other tree.
+    generations: Generations,
 }
 
 impl Pages
@@ -159,7 +153,7 @@ impl Pages
             anchor: None,
             refusal: None,
             draining: Vec::new(),
-            firsts: Vec::new(),
+            generations: Generations::new(),
         }
     }
 
@@ -554,42 +548,25 @@ impl Source for Pages
 
     fn first_generation(&self, slot: u16) -> Option<u16>
     {
-        match self.firsts.get(usize::from(slot))
-        {
-            None => Some(0),
-            Some(&SPENT) => None,
-            Some(&first) => Some(first),
-        }
+        self.generations.first(slot)
     }
 }
 
 /// End `tree`, kept in `pages`: its pages and objects given back, and the
 /// generation each of its slots' next node would take kept in `pages` for
-/// the next tree of its id, the generation before [`SPENT`] kept as spent.
-/// `false` when that could not be kept, the id then no longer safe to reuse.
+/// the next tree of its id. `false` when no later tree takes the id: what
+/// this one left could not be kept, or too few slots are left unspent for the
+/// [`TREE_NODES`] a tree may hold.
 fn end_tree(tree: &mut Tree, pages: &mut Pages) -> bool
 {
-    let mut firsts = core::mem::take(&mut pages.firsts);
+    let mut generations = core::mem::take(&mut pages.generations);
     let mut kept = true;
-    tree.end(pages, |slot, next| {
-        let slot = usize::from(slot);
-        if slot >= firsts.len()
-        {
-            let more = slot.saturating_add(1).saturating_sub(firsts.len());
-            if firsts.try_reserve(more).is_err()
-            {
-                kept = false;
-                return;
-            }
-            firsts.resize(slot.saturating_add(1), 0);
-        }
-        if let Some(first) = firsts.get_mut(slot)
-        {
-            *first = next.filter(|&g| g != SPENT).unwrap_or(SPENT);
-        }
+    let whole = tree.end(pages, |slot, next| {
+        kept &= generations.keep(slot, next);
     });
-    pages.firsts = firsts;
-    kept
+    let enough = generations.unspent() >= TREE_NODES;
+    pages.generations = generations;
+    whole && kept && enough
 }
 
 /// The `fs_errors` code a tree's refusal `e` answers, `src` being the
@@ -621,8 +598,7 @@ struct JobTree
     pages: Option<Pages>,
     /// The `/scratch` of the job that holds the id, while one does.
     tree: Option<Tree>,
-    /// Whether no job takes the id again: every slot of it is spent, or what
-    /// an ended tree of it left could not be kept.
+    /// Whether no job takes the id again ([`end_tree`]).
     spent: bool,
     /// The trees of the id made so far.
     epoch: u32,
@@ -771,9 +747,9 @@ impl Trees
 
     /// Make the `/scratch` of a new job, charged through `handle`, the
     /// charge-only handle of the job's node, on a job tree id no job holds,
-    /// its sockets' and FIFOs' objects made beneath `anchor`. On a refusal, `None` when no id is free and the `fs_errors` code
-    /// otherwise; the pages taken are given back, and the handle is the
-    /// caller's.
+    /// its sockets' and FIFOs' objects made beneath `anchor`. On a refusal,
+    /// `None` when no id is free and the `fs_errors` code otherwise; the
+    /// pages taken are given back, and the handle is the caller's.
     pub(crate) fn start_job(&mut self, handle: u64, anchor: u64)
     -> Result<JobScratch, Option<u64>>
     {
@@ -805,14 +781,8 @@ impl Trees
                 Err(e) =>
                 {
                     let code = refusal_code(e, Some(&mut *pages));
-                    if !end_tree(&mut tree, pages) || e == Error::TooManyNodes
-                    {
-                        job.spent = true;
-                    }
-                    if e != Error::TooManyNodes
-                    {
-                        return Err(Some(code));
-                    }
+                    job.spent = !end_tree(&mut tree, pages);
+                    return Err(Some(code));
                 }
             }
         }
@@ -865,20 +835,5 @@ impl Trees
     pub(crate) fn code(&mut self, id: u8, e: Error) -> u64
     {
         refusal_code(e, self.pages_of(id))
-    }
-
-    /// Give back the page and the slot of the hold `hold`, packed as a node
-    /// id names; nothing when it names no live hold.
-    pub(crate) fn release_hold(&mut self, hold: u64)
-    {
-        let Some(hold) = NodeRef::unpack(hold)
-        else
-        {
-            return;
-        };
-        if let Some((tree, src)) = self.tree(hold.tree)
-        {
-            tree.release_hold(src, hold);
-        }
     }
 }

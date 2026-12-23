@@ -6,16 +6,16 @@
 //! A node's record: its words in the tree's paged array, and the fields read
 //! and written in them.
 //!
-//! A hold, the copy of a file's page an `FS_READ_MEMORY` hands out, takes a
-//! slot of its own in no directory: its header holds the kind `HOLD` and its
-//! generation, and words 5 to 7 its data page; its other words are 0.
+//! A record belongs to one slot of the tree, whose number it holds; the
+//! records' places in the array follow their slots' order, with no record for
+//! a slot the tree never took. A link names a record by its place.
 //!
 //! | Word | Live directory | Live file | Live socket or FIFO | Free slot |
 //! |---|---|---|---|---|
-//! | 0, the header | the kind (bits 0 to 7), the name's length (8 to 15), the generation (16 to 31), the parent's slot (32 to 47) | as a directory | as a directory | the kind `FREE`, the generation its next node takes, bit 48 set when the slot is retired |
+//! | 0, the header | the kind (bits 0 to 7), the name's length (8 to 15), the generation (16 to 31), the slot (32 to 47) | as a directory | as a directory | the kind `FREE`, the generation its next node takes, the slot, bit 48 set when the slot is retired |
 //! | 1 | the entries it holds | the size in bytes | the object's word 0 | 0 |
-//! | 2, the links | the next and the previous sibling (bits 0 to 15, 16 to 31), the first and the last child (32 to 47, 48 to 63), each a slot plus one, 0 for none | the siblings | the siblings | the next free slot plus one, in bits 0 to 15 |
-//! | 3 | the listing cursor: an index (bits 0 to 31) and the slot plus one it found (32 to 47) | the map's depth (bits 0 to 7) and its page (32 to 63) | the object's word 1 | 0 |
+//! | 2, the links | the next and the previous sibling (bits 0 to 15, 16 to 31), the first and the last child (32 to 47, 48 to 63), each a place plus one, 0 for none | the siblings | the siblings | the next free record's place plus one, in bits 0 to 15 |
+//! | 3 | the listing cursor: an index (bits 0 to 31) and the place plus one it found (32 to 47) | the map's depth (bits 0 to 7) and its page (32 to 63) | the object's word 1 | 0 |
 //! | 4 | the name's hash | the name's hash | the name's hash | 0 |
 //! | 5 to 7 | 0 | at depth 1, the one data page (`data::slot_words`) | the object's words 2 to 4 | 0 |
 //! | 8 to 39 | the name, little-endian | the name | the name | 0 |
@@ -62,10 +62,8 @@ const _: () = assert!(NAME_END + 2 == NODE_WORDS);
 const FREE: u64 = 0;
 const DIR: u64 = 1;
 const FILE: u64 = 2;
-/// The kind of a hold: a copy of a file's page handed out, in no directory.
-const HOLD: u64 = 3;
-const SOCKET: u64 = 4;
-const FIFO: u64 = 5;
+const SOCKET: u64 = 3;
+const FIFO: u64 = 4;
 /// The header bit of a retired slot: its generation is spent.
 const RETIRED: u64 = 1 << 48;
 
@@ -81,17 +79,18 @@ const fn with16(word: u64, shift: u32, value: u16) -> u64
     (word & !(0xFFFF << shift)) | ((value as u64) << shift)
 }
 
-/// A link field read as a slot: stored as the slot plus one, 0 for none.
+/// A link field read as a place: stored as the place plus one, 0 for none.
 fn link_of(word: u64, shift: u32) -> Option<u16>
 {
     field16(word, shift).checked_sub(1)
 }
 
-/// `word` with the link field at bit `shift` set to `slot`.
-fn with_link(word: u64, shift: u32, slot: Option<u16>) -> u64
+/// `word` with the link field at bit `shift` set to `place`.
+fn with_link(word: u64, shift: u32, place: Option<u16>) -> u64
 {
-    // A slot is below `crate::NODES_MAX` less one, so its successor fits.
-    with16(word, shift, slot.map_or(0, |s| s.saturating_add(1)))
+    // A place is at most its slot, below `crate::NODES_MAX`, so its successor
+    // fits.
+    with16(word, shift, place.map_or(0, |p| p.saturating_add(1)))
 }
 
 const NEXT: u32 = 0;
@@ -112,33 +111,14 @@ pub(crate) fn kind(rec: &[u64]) -> Option<Kind>
     }
 }
 
-/// Whether the record is a live hold.
-pub(crate) fn is_hold(rec: &[u64]) -> bool
-{
-    rec.get(HEADER).is_some_and(|w| w & 0xFF == HOLD)
-}
-
-/// Make `rec` a hold at `generation` of the data page whose slot words are
-/// `words`.
-pub(crate) fn make_hold(rec: &mut [u64], generation: u16, words: [u64; 3])
-{
-    rec.fill(0);
-    if let Some(w) = rec.get_mut(HEADER)
-    {
-        *w = with16(HOLD, 16, generation);
-    }
-    set_direct(rec, words);
-}
-
 /// The generation of the record's slot.
 pub(crate) fn generation(rec: &[u64]) -> u16
 {
     rec.get(HEADER).map_or(0, |&w| field16(w, 16))
 }
 
-/// The slot of the record's parent directory.
-#[cfg(test)]
-pub(crate) fn parent(rec: &[u64]) -> u16
+/// The slot the record belongs to.
+pub(crate) fn slot(rec: &[u64]) -> u16
 {
     rec.get(HEADER).map_or(0, |&w| field16(w, 32))
 }
@@ -149,10 +129,11 @@ pub(crate) fn retired(rec: &[u64]) -> bool
     rec.get(HEADER).is_some_and(|w| w & RETIRED != 0)
 }
 
-/// Make `rec` a live node of `kind` named `name` under `parent`, at
-/// `generation`, with no link and no data.
-pub(crate) fn make(rec: &mut [u64], kind: Kind, name: &[u8], parent: u16, generation: u16)
+/// Make `rec`, a free slot's record, a live node of `kind` named `name`, at
+/// the slot's generation, with no link and no data.
+pub(crate) fn make(rec: &mut [u64], kind: Kind, name: &[u8])
 {
+    let (slot, generation) = (slot(rec), generation(rec));
     rec.fill(0);
     let kind = match kind
     {
@@ -161,7 +142,7 @@ pub(crate) fn make(rec: &mut [u64], kind: Kind, name: &[u8], parent: u16, genera
         Kind::Socket => SOCKET,
         Kind::Fifo => FIFO,
     };
-    let header = with16(with16(kind, 16, generation), 32, parent);
+    let header = with16(with16(kind, 16, generation), 32, slot);
     if let Some(w) = rec.get_mut(HEADER)
     {
         *w = header;
@@ -169,18 +150,19 @@ pub(crate) fn make(rec: &mut [u64], kind: Kind, name: &[u8], parent: u16, genera
     set_name(rec, name);
 }
 
-/// Make `rec` a free slot whose next node takes `generation`, or a retired
-/// one when `generation` is `None`.
-pub(crate) fn free(rec: &mut [u64], generation: Option<u16>)
+/// Make `rec` the record of `slot`, free, whose next node takes
+/// `generation`, or retired when `generation` is `None`.
+pub(crate) fn free(rec: &mut [u64], slot: u16, generation: Option<u16>)
 {
     rec.fill(0);
     if let Some(w) = rec.get_mut(HEADER)
     {
-        *w = match generation
+        let header = match generation
         {
             Some(g) => with16(FREE, 16, g),
             None => FREE | RETIRED,
         };
+        *w = with16(header, 32, slot);
     }
 }
 
@@ -203,23 +185,23 @@ fn link(rec: &[u64], shift: u32) -> Option<u16>
     rec.get(LINKS).and_then(|&w| link_of(w, shift))
 }
 
-fn set_link(rec: &mut [u64], shift: u32, slot: Option<u16>)
+fn set_link(rec: &mut [u64], shift: u32, place: Option<u16>)
 {
     if let Some(w) = rec.get_mut(LINKS)
     {
-        *w = with_link(*w, shift, slot);
+        *w = with_link(*w, shift, place);
     }
 }
 
-/// The next sibling, or the next free slot of a free one.
+/// The place of the next sibling, or of the next free record of a free one.
 pub(crate) fn next(rec: &[u64]) -> Option<u16>
 {
     link(rec, NEXT)
 }
 
-pub(crate) fn set_next(rec: &mut [u64], slot: Option<u16>)
+pub(crate) fn set_next(rec: &mut [u64], place: Option<u16>)
 {
-    set_link(rec, NEXT, slot);
+    set_link(rec, NEXT, place);
 }
 
 pub(crate) fn prev(rec: &[u64]) -> Option<u16>
@@ -227,9 +209,9 @@ pub(crate) fn prev(rec: &[u64]) -> Option<u16>
     link(rec, PREV)
 }
 
-pub(crate) fn set_prev(rec: &mut [u64], slot: Option<u16>)
+pub(crate) fn set_prev(rec: &mut [u64], place: Option<u16>)
 {
-    set_link(rec, PREV, slot);
+    set_link(rec, PREV, place);
 }
 
 pub(crate) fn first(rec: &[u64]) -> Option<u16>
@@ -237,9 +219,9 @@ pub(crate) fn first(rec: &[u64]) -> Option<u16>
     link(rec, FIRST)
 }
 
-pub(crate) fn set_first(rec: &mut [u64], slot: Option<u16>)
+pub(crate) fn set_first(rec: &mut [u64], place: Option<u16>)
 {
-    set_link(rec, FIRST, slot);
+    set_link(rec, FIRST, place);
 }
 
 pub(crate) fn last(rec: &[u64]) -> Option<u16>
@@ -247,27 +229,27 @@ pub(crate) fn last(rec: &[u64]) -> Option<u16>
     link(rec, LAST)
 }
 
-pub(crate) fn set_last(rec: &mut [u64], slot: Option<u16>)
+pub(crate) fn set_last(rec: &mut [u64], place: Option<u16>)
 {
-    set_link(rec, LAST, slot);
+    set_link(rec, LAST, place);
 }
 
 /// A directory's listing cursor: the index of the entry last listed and its
-/// slot.
+/// record's place.
 pub(crate) fn cursor(rec: &[u64]) -> Option<(u32, u16)>
 {
     let word = rec.get(AUX).copied()?;
-    let slot = link_of(word, 32)?;
+    let place = link_of(word, 32)?;
     let index = (word & 0xFFFF_FFFF) as u32;
-    Some((index, slot))
+    Some((index, place))
 }
 
 pub(crate) fn set_cursor(rec: &mut [u64], cursor: Option<(u32, u16)>)
 {
     if let Some(w) = rec.get_mut(AUX)
     {
-        *w = cursor.map_or(0, |(index, slot)| {
-            with_link(u64::from(index), 32, Some(slot))
+        *w = cursor.map_or(0, |(index, place)| {
+            with_link(u64::from(index), 32, Some(place))
         });
     }
 }
@@ -415,13 +397,14 @@ mod tests
     fn a_record_keeps_its_fields_apart()
     {
         let mut rec = [0u64; NODE_WORDS];
-        make(&mut rec, Kind::File, b"notes.txt", 7, 9);
+        free(&mut rec, 7, Some(9));
+        make(&mut rec, Kind::File, b"notes.txt");
         set_next(&mut rec, Some(65_534));
         set_prev(&mut rec, Some(0));
         set_size(&mut rec, 12_345);
         assert_eq!(kind(&rec), Some(Kind::File));
         assert_eq!(generation(&rec), 9);
-        assert_eq!(parent(&rec), 7);
+        assert_eq!(slot(&rec), 7);
         assert_eq!(next(&rec), Some(65_534));
         assert_eq!(prev(&rec), Some(0));
         assert_eq!(first(&rec), None);
@@ -438,7 +421,7 @@ mod tests
     {
         let mut rec = [0u64; NODE_WORDS];
         let name = [b'n'; NAME_MAX];
-        make(&mut rec, Kind::Dir, &name, 0, 0);
+        make(&mut rec, Kind::Dir, &name);
         let mut out = [0u8; NAME_MAX];
         assert_eq!(usize::from(name_into(&rec, &mut out)), NAME_MAX);
         assert_eq!(out, name);
@@ -451,7 +434,8 @@ mod tests
     {
         let mut rec = [0u64; NODE_WORDS];
         let name = [b'n'; NAME_MAX];
-        make(&mut rec, Kind::Fifo, &name, 3, 5);
+        free(&mut rec, 3, Some(5));
+        make(&mut rec, Kind::Fifo, &name);
         set_next(&mut rec, Some(1));
         set_prev(&mut rec, Some(2));
         let made = Object {
@@ -460,28 +444,30 @@ mod tests
         set_object(&mut rec, made);
         assert_eq!(object(&rec), made);
         assert_eq!(kind(&rec), Some(Kind::Fifo));
-        assert_eq!((generation(&rec), parent(&rec)), (5, 3));
+        assert_eq!((generation(&rec), slot(&rec)), (5, 3));
         assert_eq!((next(&rec), prev(&rec)), (Some(1), Some(2)));
         assert!(named(&rec, &name, hash(&name)));
         // A rename rewrites the name's words alone.
         set_name(&mut rec, b"m");
         assert_eq!(object(&rec), made);
-        make(&mut rec, Kind::Socket, b"s", 0, 0);
+        make(&mut rec, Kind::Socket, b"s");
         assert_eq!(kind(&rec), Some(Kind::Socket));
         assert_eq!(object(&rec).words, [0; OBJECT_WORDS]);
     }
 
     #[test]
-    fn a_freed_slot_keeps_its_next_generation_or_is_retired()
+    fn a_freed_slot_keeps_its_number_and_next_generation_or_is_retired()
     {
         let mut rec = [0u64; NODE_WORDS];
-        make(&mut rec, Kind::File, b"x", 0, 3);
-        free(&mut rec, Some(4));
+        free(&mut rec, u16::MAX, Some(3));
+        make(&mut rec, Kind::File, b"x");
+        free(&mut rec, u16::MAX, Some(4));
         assert_eq!(kind(&rec), None);
-        assert_eq!(generation(&rec), 4);
+        assert_eq!((slot(&rec), generation(&rec)), (u16::MAX, 4));
         assert!(!retired(&rec));
-        free(&mut rec, None);
+        free(&mut rec, u16::MAX, None);
         assert!(retired(&rec));
+        assert_eq!(slot(&rec), u16::MAX);
         assert_eq!(kind(&rec), None);
     }
 }

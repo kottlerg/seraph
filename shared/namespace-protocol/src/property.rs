@@ -642,8 +642,8 @@ pub(crate) fn forward_reply_holds(
         {
             (0, (w0, w1, skip.saturating_add(w2)), 3, Some(cap))
         }
-        (1..=12, &[]) if carried == 0 && w0 == 0 => at(upstream.label, skip.saturating_sub(1)),
-        (1..=12, &[]) if carried != 0 && w0 < carried =>
+        (1..=13, &[]) if carried == 0 && w0 == 0 => at(upstream.label, skip.saturating_sub(1)),
+        (1..=13, &[]) if carried != 0 && w0 < carried =>
         {
             at(upstream.label, skip.saturating_add(w0))
         }

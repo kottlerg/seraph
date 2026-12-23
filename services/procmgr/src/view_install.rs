@@ -30,12 +30,14 @@ pub(crate) fn handle_badge(ctx: &ProcmgrCtx, cap: u64) -> Option<Badge>
         .map(Badge::from_raw)
 }
 
-/// Serve `MINT_VIEW_INSTALLER`, admitted by `procmgr_labels::HANDLE_TABLE`:
-/// a session creator with `SESSION_RIGHT_VIEW_INSTALLER`, one cap, no word.
-/// cap[0] names the installer's root and carries the authority to destroy it:
-/// a process handle, or a launcher handle with `LAUNCHER_RIGHT_DESTROY`. The
-/// reply's cap is a SEND of kind `VIEW_INSTALLER` whose identity is the
-/// root. cap[0] is deleted whatever the outcome.
+/// Serve `MINT_VIEW_INSTALLER`, admitted by `procmgr_labels::HANDLE_TABLE`: a
+/// session creator with `SESSION_RIGHT_VIEW_INSTALLER`, one cap, no word.
+/// cap[0] names the installer's root and carries the authority to destroy it: a
+/// process handle, or a launcher handle with `LAUNCHER_RIGHT_DESTROY`. The
+/// reply's cap is a SEND of kind `VIEW_INSTALLER` whose identity is the root,
+/// with the Identify right, by which its holder tells a handle of procmgr's
+/// from any other cap without calling it. cap[0] is deleted whatever the
+/// outcome.
 ///
 /// Refusals: `INVALID_ARGUMENT` for a cap that is no handle on procmgr's
 /// endpoint; then the table's checks (`ProcessTable::installer_root`):
@@ -67,7 +69,7 @@ fn mint(ctx: &ProcmgrCtx, handle: u64) -> Result<u64, u64>
         Badge::new(VIEW_INSTALLER, Rights::NONE, root).ok_or(procmgr_errors::INVALID_BADGE)?;
     syscall::cap_derive_badge(
         ctx.self_endpoint,
-        syscall::RIGHTS_EP_SEND_GRANT,
+        syscall::RIGHTS_EP_SEND_GRANT | syscall::RIGHTS_EP_IDENTIFY,
         installer.raw(),
     )
     .map_err(|_| procmgr_errors::OUT_OF_MEMORY)

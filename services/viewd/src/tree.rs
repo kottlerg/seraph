@@ -562,9 +562,17 @@ impl Viewd
     /// it, so the view is restricted before the leader runs.
     pub(crate) fn session_holdings(&self) -> Holdings
     {
+        self.holdings_over(self.launches.server_holdings())
+    }
+
+    /// [`Self::session_holdings`] over `server`, what a server session's view
+    /// holds once its leader is adopted, read by a caller that has the
+    /// launches' state locked, which `session_holdings` locks.
+    pub(crate) fn holdings_over(&self, server: Option<Holdings>) -> Holdings
+    {
         if self.server
         {
-            return self.launches.server_holdings().unwrap_or_default();
+            return server.unwrap_or_default();
         }
         Holdings::session(self.session())
     }
@@ -1035,8 +1043,9 @@ impl Tree<'_>
     ///
     /// # Errors
     ///
-    /// `OutOfResources` when the job's calls, or every launch view's, are at
-    /// their bound (`viewd_compose::forwards`): the walk is answered at once.
+    /// `Busy` when the job's calls, or every launch view's, are at their bound
+    /// (`viewd_compose::forwards`): the walk is answered at once, and its
+    /// client may send it again.
     fn admit(&mut self, target: Target) -> Result<(), NsError>
     {
         let Some(job) = self.job
@@ -1054,7 +1063,7 @@ impl Tree<'_>
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .admit(job)
-            .map_err(|_| NsError::OutOfResources)?;
+            .map_err(|_| NsError::Busy)?;
         self.admission = Some(Admission {
             viewd: self.viewd,
             admitted: Some(admitted),

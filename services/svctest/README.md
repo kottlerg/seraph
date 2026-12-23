@@ -1048,8 +1048,8 @@ and its `caps` finds sessiond's two test capabilities and the resolver in its gr
 creator endpoint; its `bundle share/changed 1` reads block 0 of the leader app's file whose block 1
 the app's store changes and is refused block 1 `IO_ERROR`, since its bundle is the view's
 `/apps/test.seraph.leader`, whose blocks the view service checks against the seal; its entry
-declares `storage` and `settings`, so its `ls /self` lists `bundle cache settings state`, its `ls
-/containers/test.seraph.leader` lists `cache state`, its `ls /groups` the app's group
+declares `storage` and `settings`, so its `ls /self` lists `bundle cache settings state`, its
+`ls /containers/test.seraph.leader` lists `cache state`, its `ls /groups` the app's group
 `test.seraph.leader.shared`, and a file it writes through `/self/state` reads back through the
 container; the session's resolver, which `HOLD_ROOTS` gives, answers `RESOLVE_APP` of that entry
 `SUCCESS` with one cap, and of an identifier or an entry no set names `NOT_FOUND`. A session of the
@@ -1069,25 +1069,27 @@ view's root, serve a directory while the session runs and none answers `NS_STAT`
 end. A session of the `scratch` profile, `persist = none`, writes and reads back `/files/kept`, and
 a second session of it reads it as missing: its owner storage is its view's, in memory
 ([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`). A session of `keep-client`,
-whose profile uses the endpoint `echo` of `app-server` (an app-led server, `leader = app
-test.seraph.server server`, which admits it by its own `clients`, restarted once, its endpoint
-originals kept), calls it; a stop of `app-server`'s session, found by its rank `rank_session(10)`,
-is followed within 5 s by a session under a new key, and the same client's call is answered with the
-same identity; before it, the `app-server` leader, asked by the client, finds that its root lists no
-`files` and that `/files` is not found, an ask its image grants leave out, and that `/temp`, one
-they grant, is found. A session of `revoke-client` resolves a SEND on `revoke-server`'s `echo`
-(`endpoint_restart = revoke`) and calls it; once a stop of `revoke-server`'s session, found by
-`rank_session(11)`, is followed by a session under a new key, the SEND fails, and a SEND resolved
-again is answered under a new identity (`src/phases/session_servers.rs`). sessiond logs the refusal
-of `unadmitted`, a client no profile admits, at load, and, of `other-hidden`, whose leader names an
-entry its app does not hold, that it is not started; `app-server`'s view service logs that it took
-`app-server.grants`. In a session of `administrator`, whose profile sets `administration = machine`
-and whose image grants name `crashd.read`, a job of the reader app (`test.seraph.reader`, the leader
-fixture under an entry that asks `crashd.read` and `logd.read`) reads the ELF magic of a core
-crashme left in `/data/machine/crash` through its `crashd.read`; in a session of
-`administrator-ungranted`, whose grants name `logd.read` alone, and of `unadministered`, whose
-profile sets no `administration` and whose grants name both, the job holds `logd.read` and no
-`crashd.read`, and finds `/data/machine/crash` absent (`src/phases/session_crash.rs`).
+whose profile uses the endpoint `echo` of `app-server` (an app-led server,
+`leader = app test.seraph.server server`, which admits it by its own `clients`, restarted once, its
+endpoint originals kept), calls it; a stop of `app-server`'s session, found by its rank
+`rank_session(10)`, is followed within 5 s by a session under a new key, and the same client's call
+is answered with the same identity; before it, the `app-server` leader, asked by the client, finds
+that its root lists no `files` and that `/files` is not found, an ask its image grants leave out,
+and that `/temp`, one they grant, is found, and resolves its own app on a job badge it mints, which
+its view service answers from the server session's view. A session of `revoke-client` resolves a
+SEND on `revoke-server`'s `echo` (`endpoint_restart = revoke`) and calls it; once a stop of
+`revoke-server`'s session, found by `rank_session(11)`, is followed by a session under a new key,
+the SEND fails, and a SEND resolved again is answered under a new identity
+(`src/phases/session_servers.rs`). sessiond logs the refusal of `unadmitted`, a client no profile
+admits, at load, and, of `other-hidden`, whose leader names an entry its app does not hold, that it
+is not started; `app-server`'s view service logs that it took `app-server.grants`. In a session of
+`administrator`, whose profile sets `administration = machine` and whose image grants name
+`crashd.read`, a job of the reader app (`test.seraph.reader`, the leader fixture under an entry that
+asks `crashd.read` and `logd.read`) reads the ELF magic of a core crashme left in
+`/data/machine/crash` through its `crashd.read`; in a session of `administrator-ungranted`, whose
+grants name `logd.read` alone, and of `unadministered`, whose profile sets no `administration` and
+whose grants name both, the job holds `logd.read` and no `crashd.read`, and finds
+`/data/machine/crash` absent (`src/phases/session_crash.rs`).
 
 The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the restart of
 `owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held

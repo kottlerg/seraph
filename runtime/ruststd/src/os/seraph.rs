@@ -401,6 +401,38 @@ pub(crate) unsafe fn deadline_call(
     unsafe { ipc::ipc_call_within(ep, msg, ipc_buf, call_time_left()) }
 }
 
+/// The pauses between the attempts of a request the view service does not
+/// admit while other calls wait on servers: a launch refused `CWD_BUSY`, and a
+/// path walk answered `Busy` (`viewd_labels::busy_pause`).
+pub(crate) struct BusyWait {
+    started: crate::time::Instant,
+    pause: u64,
+}
+
+impl BusyWait {
+    /// A wait that starts now, at the request's first attempt or refusal.
+    pub(crate) fn new() -> Self {
+        Self { started: crate::time::Instant::now(), pause: 0 }
+    }
+
+    /// Pause before the request is sent again; `false`, at once, when it is
+    /// not to be: `viewd_labels::BUSY_WAIT_MS` have passed since the start, or
+    /// the next pause would reach the thread's call deadline, so that the
+    /// refusal, not the deadline, ends the request.
+    pub(crate) fn pause(&mut self) -> bool {
+        let ms = |d: crate::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let left = call_time_left().map(ms);
+        let Some(pause) =
+            ipc::viewd_labels::busy_pause(self.pause, ms(self.started.elapsed()), left)
+        else {
+            return false;
+        };
+        self.pause = pause;
+        crate::thread::sleep(crate::time::Duration::from_millis(pause));
+        true
+    }
+}
+
 /// [`deadline_call`] of a request procmgr may refuse `BUSY` while the
 /// sender, or other senders, have requests waiting on servers they chose
 /// (`ipc::procmgr_busy`): sent again with the capabilities each refusal

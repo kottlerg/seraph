@@ -6,8 +6,8 @@
 //! The leader's side of a server-session endpoint
 //! (services/sessiond/README.md § Server endpoints): it serves
 //! [`SERVED`] when its granted table holds one, and its `call`, `give`,
-//! `probe` and `view` commands call an endpoint the table holds a SEND on,
-//! or the SEND its `resolve` command last resolved under the name.
+//! `probe`, `view` and `job` commands call an endpoint the table holds a
+//! SEND on, or the SEND its `resolve` command last resolved under the name.
 //!
 //! The endpoint's protocol, which only this fixture speaks:
 //!
@@ -19,6 +19,9 @@
 //! - [`VIEW`]: the reply's word 0 is 1 when the server's view lists
 //!   `files` at its root, word 1 how a lookup of `/files` answers, and
 //!   word 2 how a lookup of `/temp` answers ([`looked`]).
+//! - [`JOB`]: the reply's word 0 is the code the server's view service
+//!   answers a `RESOLVE_APP` of the server's own app with, on a job badge the
+//!   server mints for it ([`own_app_on_a_job`]).
 //!
 //! A name whose server's profile renews its endpoints
 //! (`endpoint_restart = revoke`) is granted as a resolver, on which
@@ -29,11 +32,12 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::thread;
 
-use ipc::IpcMessage;
 use ipc::badge::Badge;
+use ipc::{IpcMessage, viewd_labels};
 use std::os::seraph::current_ipc_buf;
 
 use crate::granted;
+use crate::job::{self, Jobs};
 
 /// The name the granted table holds the receive side of a declared endpoint
 /// `echo` under, the endpoint the leader serves.
@@ -47,6 +51,22 @@ const KEEP: u64 = 2;
 const PROBE: u64 = 3;
 /// What the server's view holds of `/files` and `/temp`.
 const VIEW: u64 = 4;
+/// How the server's view service resolves the server's own app on a job
+/// badge.
+const JOB: u64 = 5;
+
+/// The app of the server that answers [`JOB`], the `app-server` profile's
+/// leader (`rootfs/system/config/sessiond/tests/app-server.profile`).
+const SERVER_APP: &[u8] = b"test.seraph.server";
+/// The entry of [`SERVER_APP`] that serves.
+const SERVER_ENTRY: &[u8] = b"server";
+/// How long the server's view service may take to answer a [`JOB`]'s
+/// resolve, in ms: far over the time of an answer, and bounded, so that one
+/// that never comes is refused to the client instead of holding it.
+const JOB_RESOLVE_MS: u32 = 5000;
+/// The ceiling of the job a [`JOB`]'s badge is for: an entry the profile's
+/// image grants give the server's view, which does not hold the root.
+const JOB_CEILING: &[u8] = b"/temp";
 
 /// The reply label of a request served.
 const OK: u64 = 0;
@@ -55,6 +75,9 @@ const REFUSED: u64 = 1;
 
 /// The capabilities callers gave with [`KEEP`], in order.
 static KEPT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The jobs [`JOB`] mints its badges for.
+static JOBS: Mutex<Jobs> = Mutex::new(Jobs::new());
 
 /// The SEND each `resolve` last resolved, by the name it resolved.
 static RESOLVED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
@@ -139,6 +162,7 @@ fn answer(request: &IpcMessage) -> (u64, [u64; 3])
             });
             (OK, [u64::from(listed), looked("/files"), looked("/temp")])
         }
+        (JOB, _) => own_app_on_a_job().map_or((REFUSED, [0; 3]), |code| (OK, [code, 0, 0])),
         _ => (REFUSED, [0; 3]),
     }
 }
@@ -153,6 +177,27 @@ fn looked(path: &str) -> u64
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => NOT_FOUND,
         Err(_) => OTHER,
     }
+}
+
+/// The code the server's view service answers a `RESOLVE_APP` of the
+/// server's own app with, on a job badge minted for it, whose view is the
+/// server session's; `None` when no badge is minted, or no answer comes
+/// within [`JOB_RESOLVE_MS`].
+fn own_app_on_a_job() -> Option<u64>
+{
+    let badge = JOBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .mint(JOB_CEILING)
+        .ok()?;
+    let reply = viewd_labels::resolve_app_message(SERVER_APP, SERVER_ENTRY).and_then(|msg| {
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+        unsafe { ipc::ipc_call_timeout(badge, &msg, current_ipc_buf(), JOB_RESOLVE_MS) }.ok()
+    });
+    let _ = syscall::cap_delete(badge);
+    let reply = reply?;
+    job::delete_caps(&reply);
+    Some(reply.label)
 }
 
 /// The SEND `resolve` last resolved under `name`, or else the one the
@@ -303,6 +348,18 @@ pub fn view_line(name: &str) -> String
             how(reply.word(1)),
             how(reply.word(2))
         ),
+        Err(line) => line,
+    }
+}
+
+/// `job <name>`: ask the server of that endpoint how its view service
+/// resolves the server's own app on a job badge; `<name> job resolve=<hex>`,
+/// the view service's code, `0x0` for an app the badge's view lists.
+pub fn job_line(name: &str) -> String
+{
+    match call(name, &IpcMessage::new(JOB))
+    {
+        Ok(code) => format!("{name} job resolve={code:#x}"),
         Err(line) => line,
     }
 }

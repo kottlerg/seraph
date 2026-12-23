@@ -27,6 +27,8 @@
 //! (`viewd_apps::SealFile`). The last [`TREES_HELD`] trees reached are held;
 //! another is built again from the store, to the same node numbers.
 
+use std::fs::File;
+use std::io::Read;
 use std::sync::Arc;
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
@@ -248,16 +250,40 @@ fn verify(place: &Place) -> Result<(), u64>
 /// file of at most `max` bytes.
 fn read_store_file(place: &Place, name: &str, max: usize) -> Result<Vec<u8>, &'static str>
 {
-    let directory = core::str::from_utf8(&place.directory).map_err(|_| "a directory path")?;
-    let path = format!("{directory}/{name}");
-    let size = std::fs::metadata(&path)
-        .map_err(|_| "a seal file does not read")?
-        .len();
+    read_bounded(&place.directory, name, max).map_err(|why| match why
+    {
+        Unread::Failed => "a seal file does not read",
+        Unread::TooLong => "a seal file is longer than a seal's",
+    })
+}
+
+/// Why [`read_bounded`] read no file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unread
+{
+    /// The file is absent or does not read, or the heap cannot hold it.
+    Failed,
+    /// The file is longer than the bound: no byte of it was read.
+    TooLong,
+}
+
+/// The bytes of the file `name` of the store directory `directory`, which is
+/// read only when it holds at most `max` bytes, and never past the length
+/// checked.
+pub(crate) fn read_bounded(directory: &[u8], name: &str, max: usize) -> Result<Vec<u8>, Unread>
+{
+    let directory = core::str::from_utf8(directory).map_err(|_| Unread::Failed)?;
+    let file = File::open(format!("{directory}/{name}")).map_err(|_| Unread::Failed)?;
+    let size = file.metadata().map_err(|_| Unread::Failed)?.len();
     if usize::try_from(size).map_or(true, |size| size > max)
     {
-        return Err("a seal file is longer than a seal's");
+        return Err(Unread::TooLong);
     }
-    std::fs::read(path).map_err(|_| "a seal file does not read")
+    let mut bytes = Vec::new();
+    file.take(size)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unread::Failed)?;
+    Ok(bytes)
 }
 
 /// The tree of `place`'s seal, read from its store directory: the body

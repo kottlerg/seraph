@@ -146,8 +146,8 @@ the rights of its entries at most. The view's own nodes serve walks, stats and l
 request gate refuses every other label), so the rights past those reach nothing on them.
 
 The view's own nodes are numbered: the root 0, `/apps` 1, `/commands` 2, `/settings` 3,
-`/containers` 4, `/groups` 5, `/self` 6, `/volumes` 7, and the name at index `j` of `/commands`
-`0x1000 + j`. A
+`/containers` 4, `/groups` 5, `/self` 6, `/volumes` 7, `/spaces` 8, and the name at index `j` of
+`/commands` `0x1000 + j`. A
 node id holds the node in its low 16 bits and, above them, the serial of the view it is of: 0 for
 the session view, and a launch view's own otherwise ([launch.md](launch.md) § The launch view's
 tree).
@@ -178,10 +178,11 @@ reply is the holding server's.
   as stale meanwhile is deleted only once no forward holds it, and its slot is never reused under a
   call that still names it.
 
-The view service holds at most one cap per forwarded entry: `5 × APPS_MAX + GROUPS_HELD_MAX + 7 +
-VOLUMES_MAX + SPACES_MAX` caps for a session at its bounds (an app's tree, settings, container,
-`state` and `cache`, each group, the seven entries of their own, and each volume's and each space's
-root).
+The view service holds at most one cap per forwarded entry: `5 × APPS_MAX + GROUPS_HELD_MAX + 5 +
+JOB_TREES + VOLUMES_MAX + SPACES_MAX` caps for a session at its bounds (an app's tree, settings,
+container, `state` and `cache`; each group; the five entries that are the session's alone, `/files`,
+`/settings/common`, `/temp`, `/runtime` and the leader's `/scratch`; each job's `/scratch`, one for
+each job tree id ([tmpfs.md](tmpfs.md) § A job's scratch); and each volume's and each space's root).
 
 ---
 
@@ -263,21 +264,22 @@ admits, as a compile-time assertion holds.
 
 Once `INIT` has composed the view, four threads (`NAMESPACE_THREADS`) receive on the namespace
 endpoint. A walk forwarded to an entry, or walking to it, waits on the entry's server for up to
-`CALL_TIMEOUT_MS` (§ Forwarded walks), so a server that does not answer holds each thread that
-calls it. A launch view's call is made only once it is admitted (`viewd_compose::forwards`): while
-its job has fewer than two such calls in flight (`FORWARDS_PER_JOB`), and the launch views
-together fewer than three, the threads less the leader's share (`LEADER_SHARE`, 1). Otherwise the
-walk is answered `OutOfResources` at once and makes no call. Every forwarded entry's calls are
+`CALL_TIMEOUT_MS` (§ Forwarded walks), so a server that does not answer holds each thread that calls
+it. A launch view's call is made only once it is admitted (`viewd_compose::forwards`): while its job
+has fewer than two such calls in flight (`FORWARDS_PER_JOB`), and the launch views together fewer
+than three, the threads less the leader's share (`LEADER_SHARE`, 1). Otherwise the walk is answered
+`Busy` at once and makes no call: nothing was done, and its client sends it again, as std does with
+the pauses and the bound of a launch refused `CWD_BUSY` (below). Every forwarded entry's calls are
 counted but the tmpfs trees', whose thread serves from memory and calls no server a client reaches;
 the session view's are not counted, and neither is the walk of the leader's launch to its child's
 working directory, made in the child's launch view before its job has a process
 (`Launches::counts`). So one namespace thread is always free of the launch views' calls and serves
 the leader's walks, and one job's wedged server holds at most two threads.
 
-A jobs thread waits on a server only in the walk to a child's working directory: procmgr confirms
-the child on the installer before any call on the launcher's handle, the manifest and the seal are
-read from the session's own stores, and a resolve reads the app's seal from the session's own store
-and answers with the view service's own trees of the apps. A walk to a working directory outside the
+A jobs thread waits on a server only in the walk to a child's working directory: the kernel confirms
+that the launcher's handle is procmgr's before any call on it, the manifest and the seal are read
+from the session's own stores, and a resolve reads the app's seal from the session's own store and
+answers with the view service's own trees of the apps. A walk to a working directory outside the
 tmpfs trees (`/temp`, `/tmp`, `/runtime`, `/scratch`) is made only once it is admitted too
 (`LaunchWalks`): while its job has no other in flight (`WALKS_PER_JOB`, 1) and the jobs threads
 fewer than two, the threads less one (`LAUNCH_WALKS_MAX`); otherwise the launch is refused
@@ -294,11 +296,13 @@ on a job's server, nor at procmgr behind more than the jobs' reads already in fl
 launch is promised a thread, not a working directory: while two jobs' walks wait, or one of its own
 job's, a launch that names a working directory outside the tmpfs trees is refused `CWD_BUSY` until
 one ends, within `CALL_TIMEOUT_MS` of each call the walk makes. `CWD_BUSY` asks the launcher to send
-the request again, for `CWD_BUSY_WAIT_MS` (20 s) at most ([ipc-interface.md](ipc-interface.md) §
-Label 5: `LAUNCH_VIEW`), which std does with a pause doubling from 2 ms to 64 ms; a freed place goes
-to whichever launch asks first, not to the one that waited longest, so a launch can still be refused
-at the end of the wait, and std then fails the spawn `ResourceBusy`. Its walks through the namespace
-threads may be answered `OutOfResources` while the launch views' three calls are held.
+the request again, for `BUSY_WAIT_MS` (20 s) at most ([ipc-interface.md](ipc-interface.md) § Label
+5: `LAUNCH_VIEW`), which std does with a pause doubling from 2 ms to 64 ms; a freed place goes to
+whichever launch asks first, not to the one that waited longest, so a launch can still be refused at
+the end of the wait, and std then fails the spawn `ResourceBusy`. The walk to the working directory
+is made in the child's launch view, so past its admission among the jobs threads' walks it is a call
+of the launch views' too: one the namespace threads answer `Busy`, while the job's two calls or the
+launch views' three are held, refuses the launch `CWD_BUSY` as well.
 
 One more thread drains the ends of launched processes and jobs procmgr posts ([launch.md](launch.md)
 § Lifetimes). The view is read-only after `INIT` apart from the forwarded entries' caps, whose table

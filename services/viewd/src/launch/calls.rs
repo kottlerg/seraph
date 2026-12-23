@@ -7,12 +7,12 @@
 //! (`QUERY_IDENTITY`), the app's manifest under its recorded seal
 //! (`READ_APP_FILE`), the install of the child's view (`INSTALL_VIEW`), its
 //! job badge and named capabilities among it, and the observer of its end
-//! (`OBSERVE`). A call on the handle the launcher
-//! passed is bounded by `walk::CALL_TIMEOUT_MS` (`walk::call_left`): the
-//! handle is the caller's, and a cap that reaches no procmgr must not hold
-//! the request endpoint's one receiver or a jobs thread. Under the call
-//! deadline of an `ADOPT_LEADER`'s answer every call of these is bounded by
-//! what remains of it as well.
+//! (`OBSERVE`). The kernel confirms that the handle the launcher passed is
+//! procmgr's before any call on it, and every round names the child by a
+//! handle of the view service's own ([`Child`]). A call on either is bounded
+//! by `walk::CALL_TIMEOUT_MS` (`walk::call_left`). Under the call deadline of
+//! an `ADOPT_LEADER`'s answer every call of these is bounded by what remains
+//! of it as well.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
 use objsig::app::store;
@@ -45,46 +45,138 @@ fn delete_all(caps: &[u64])
     }
 }
 
-/// Check that `launcher` carries the Send and Grant rights `OBSERVE` moves
-/// a cap through it with, then on `installer` that it names a child
-/// procmgr's `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the installer's tree and has not
-/// started: an `INSTALL_VIEW` open that stages nothing, then its abort.
-/// procmgr checks the handle itself, so no call waits on a server the
-/// caller chose: every later call on `launcher` reaches procmgr.
+/// The handle a launch's rounds and its observer name the child by: a
+/// job-control handle carrying `JOB_RIGHT_OBSERVE` alone, which procmgr made
+/// for the view service (`NARROW`), so nothing the launcher revokes reaches
+/// it and an install once open can always be ended. Dropping it deletes it.
+pub(super) struct Child
+{
+    handle: u64,
+}
+
+impl Drop for Child
+{
+    fn drop(&mut self)
+    {
+        let _ = syscall::cap_delete(self.handle);
+    }
+}
+
+impl Child
+{
+    /// The handle of the child `launcher` names. The kernel confirms first
+    /// that `launcher` reaches the endpoint of `installer`, procmgr's
+    /// (`SYS_ENDPOINT_IDENTIFY`), so this call and every later one on
+    /// `launcher` waits on procmgr, never on a server the caller chose.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ADMITTED` for a cap on another endpoint and for a `NARROW` that
+    /// fails or is refused, as on a handle without Send,
+    /// `LAUNCHER_RIGHT_NARROW` or `LAUNCHER_RIGHT_OBSERVE`, or one naming no
+    /// live process, logged; `OUT_OF_MEMORY` when procmgr cannot make the
+    /// handle.
+    fn of(installer: u64, launcher: u64, ipc_buf: *mut u64) -> Result<Self, u64>
+    {
+        if syscall::endpoint_identify(installer, launcher) != Ok(true)
+        {
+            std::os::seraph::log!(warn: "launch: the launcher is no handle of procmgr's");
+            return Err(viewd_errors::NOT_ADMITTED);
+        }
+        let request = procmgr_labels::NarrowRequest {
+            kind: procmgr_labels::JOB_CONTROL_HANDLE,
+            rights: procmgr_labels::JOB_RIGHT_OBSERVE,
+        };
+        let msg = IpcMessage::builder(procmgr_labels::NARROW)
+            .words(0, &request.words())
+            .build();
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+        let reply =
+            unsafe { ipc::ipc_call_within(launcher, &msg, ipc_buf, Some(walk::call_left())) }
+                .map_err(|_| viewd_errors::NOT_ADMITTED)?;
+        match (reply.label, reply.caps())
+        {
+            (procmgr_errors::SUCCESS, &[handle]) => Ok(Self { handle }),
+            (code, caps) =>
+            {
+                delete_all(caps);
+                std::os::seraph::log!(warn: "launch: procmgr did not narrow the launcher, code {code:#x}");
+                Err(
+                    if code == procmgr_errors::OUT_OF_MEMORY
+                    {
+                        viewd_errors::OUT_OF_MEMORY
+                    }
+                    else
+                    {
+                        viewd_errors::NOT_ADMITTED
+                    },
+                )
+            }
+        }
+    }
+
+    /// End the install open on the child, its staged caps with it. The
+    /// handle itself moves, so no copy that cannot be made leaves the
+    /// install open.
+    fn abort(self, installer: u64, ipc_buf: *mut u64)
+    {
+        // The call deletes the handle.
+        let handle = core::mem::ManuallyDrop::new(self).handle;
+        let msg = procmgr_labels::install_step(handle, procmgr_labels::INSTALL_ABORT);
+        let _ = call_moving(installer, &msg, ipc_buf);
+    }
+}
+
+/// The child `launcher` names, once procmgr confirms on `installer` that it
+/// is one its `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the
+/// installer's tree and has not started: an `INSTALL_VIEW` open that stages
+/// nothing, then its abort, both on the view service's own handle
+/// ([`Child`]).
 ///
 /// # Errors
 ///
-/// `NOT_ADMITTED` when `launcher` lacks Send or Grant, logged, or when
-/// procmgr refuses the open, its code logged, as for
-/// a cap that is no procmgr handle, or a child that has started, that no
-/// app's entry made, or whose view an install holds or committed; `INSTALL_REFUSED` when it refuses the abort;
-/// `OUT_OF_MEMORY` when a copy of the launcher cannot be made; `IO_ERROR`
-/// when a call fails.
-pub(super) fn check_child(installer: u64, launcher: u64, ipc_buf: *mut u64) -> Result<(), u64>
+/// Those of [`Child::of`]; `NOT_ADMITTED` when procmgr refuses the open,
+/// its code logged, as for a child that has started, that no app's entry
+/// made, or whose view an install holds or committed; `INSTALL_REFUSED`
+/// when it refuses the abort; `OUT_OF_MEMORY` when a copy of the handle
+/// cannot be made; `IO_ERROR` when a call fails, after the install it may
+/// have opened is aborted.
+pub(super) fn check_child(installer: u64, launcher: u64, ipc_buf: *mut u64) -> Result<Child, u64>
 {
-    let rights = syscall::cap_info(launcher, syscall::CAP_INFO_TAG_RIGHTS)
-        .map_err(|_| viewd_errors::NOT_ADMITTED)?;
-    // The rights are the field's low 32 bits, the tag above them.
-    if rights & syscall::RIGHTS_EP_SEND_GRANT != syscall::RIGHTS_EP_SEND_GRANT
+    let child = Child::of(installer, launcher, ipc_buf)?;
+    let opener = copy(child.handle)?;
+    let msg = procmgr_labels::install_open(opener, None, None, None);
+    match call_moving(installer, &msg, ipc_buf)
     {
-        std::os::seraph::log!(warn: "launch: the launcher lacks Send or Grant");
-        return Err(viewd_errors::NOT_ADMITTED);
-    }
-    copy(launcher).and_then(|child| {
-        let msg = procmgr_labels::install_open(child, None, None, None);
-        call_moving(installer, &msg, ipc_buf).map_err(|failure| match failure
+        Ok(()) =>
+        {}
+        Err(Failure::Refused(code)) =>
         {
-            Failure::Refused(code) =>
-            {
-                std::os::seraph::log!(warn: "launch: procmgr refused the launcher, code {code:#x}");
-                viewd_errors::NOT_ADMITTED
-            }
-            Failure::Failed => viewd_errors::IO_ERROR,
-        })
-    })?;
-    let child = copy(launcher)?;
-    let msg = procmgr_labels::install_step(child, procmgr_labels::INSTALL_ABORT);
-    call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the check's abort", failure))
+            std::os::seraph::log!(warn: "launch: procmgr refused the launcher, code {code:#x}");
+            return Err(viewd_errors::NOT_ADMITTED);
+        }
+        Err(Failure::Failed) =>
+        {
+            child.abort(installer, ipc_buf);
+            return Err(viewd_errors::IO_ERROR);
+        }
+    }
+    let Ok(closer) = copy(child.handle)
+    else
+    {
+        child.abort(installer, ipc_buf);
+        return Err(viewd_errors::OUT_OF_MEMORY);
+    };
+    let msg = procmgr_labels::install_step(closer, procmgr_labels::INSTALL_ABORT);
+    match call_moving(installer, &msg, ipc_buf)
+    {
+        Ok(()) => Ok(child),
+        Err(failure) =>
+        {
+            child.abort(installer, ipc_buf);
+            Err(refused("the check's abort", failure))
+        }
+    }
 }
 
 /// `QUERY_IDENTITY` of the record `of` (`procmgr_labels::IDENTITY_OF_APP`
@@ -226,17 +318,19 @@ pub(super) fn read_manifest(
         std::os::seraph::log!(warn: "launch: the manifest's read was refused, code {:#x}", reply.label);
         return Err(viewd_errors::MANIFEST_REFUSED);
     };
-    let body = copy_run(run, &answer);
+    let (body, unmapped) = copy_run(run, &answer);
     let _ = syscall::cap_delete(run);
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer; the run's
-    // cap is deleted above and nothing of it is mapped.
-    let released = unsafe {
-        fs_session::charged::release_regions(
-            startup_info().memmgr_endpoint,
-            &[answer.region],
-            ipc_buf,
-        )
-    };
+    // cap is deleted above and, `unmapped` read first, nothing of it is
+    // mapped.
+    let released = unmapped
+        && unsafe {
+            fs_session::charged::release_regions(
+                startup_info().memmgr_endpoint,
+                &[answer.region],
+                ipc_buf,
+            )
+        };
     if !released
     {
         std::os::seraph::log!(warn: "launch: a manifest's run was not given back");
@@ -245,17 +339,22 @@ pub(super) fn read_manifest(
 }
 
 /// The bytes of the run `run` a `READ_APP_FILE` reply `answer` describes,
-/// copied out of a read-only mapping of it.
-fn copy_run(run: u64, answer: &procmgr_labels::ReadVerifiedReply) -> Result<Vec<u8>, u64>
+/// copied out of a read-only mapping of it, and whether nothing of the run is
+/// mapped any more, so that it may be given back.
+fn copy_run(run: u64, answer: &procmgr_labels::ReadVerifiedReply) -> (Result<Vec<u8>, u64>, bool)
 {
-    let len = usize::try_from(answer.body_len).map_err(|_| viewd_errors::MANIFEST_REFUSED)?;
-    if len > app_manifest::MANIFEST_MAX
+    let len = match usize::try_from(answer.body_len)
     {
-        return Err(viewd_errors::MANIFEST_REFUSED);
-    }
+        Ok(len) if len <= app_manifest::MANIFEST_MAX => len,
+        _ => return (Err(viewd_errors::MANIFEST_REFUSED), true),
+    };
     let aspace = startup_info().self_aspace;
     let pages = answer.pages;
-    let range = std::os::seraph::reserve_pages(pages).map_err(|_| viewd_errors::IO_ERROR)?;
+    let Ok(range) = std::os::seraph::reserve_pages(pages)
+    else
+    {
+        return (Err(viewd_errors::IO_ERROR), true);
+    };
     let va = range.va_start();
     // SAFETY: `range` is a fresh reservation owned here, VA no Rust object
     // occupies.
@@ -267,13 +366,17 @@ fn copy_run(run: u64, answer: &procmgr_labels::ReadVerifiedReply) -> Result<Vec<
         // success), and nothing writes it while the slice lives.
         unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec()
     });
-    if body.is_ok()
+    // A refused map can leave the pages before the failing one mapped, so the
+    // whole span is unmapped in either case, and stays reserved when that
+    // fails, so that no later reservation lands on a mapped page.
+    // SAFETY: the span is the reservation above; no reference into it outlives
+    // the copy.
+    let unmapped = unsafe { syscall::mem_unmap(aspace, va, pages) }.is_ok();
+    if unmapped
     {
-        // SAFETY: as above; no reference into the span outlives the copy.
-        let _ = unsafe { syscall::mem_unmap(aspace, va, pages) };
+        std::os::seraph::unreserve_pages(range);
     }
-    std::os::seraph::unreserve_pages(range);
-    body
+    (body, unmapped)
 }
 
 /// A copy of the handle or node cap `cap` for one request, which the request
@@ -338,10 +441,10 @@ pub(super) struct Failed
     pub(super) observed: bool,
 }
 
-/// Install the view `staged` of the child `launcher` names on `installer`
-/// (`INSTALL_VIEW`), with a copy of each of `granted`, the named
-/// capabilities granted, each name with the view's original, in the child's
-/// granted table ([`grant_named`]), binding the observer `correlator` on the event queue
+/// Install the view `staged` of `child` on `installer` (`INSTALL_VIEW`),
+/// with a copy of each of `granted`, the named capabilities granted, each
+/// name with the view's original, in the child's granted table
+/// ([`grant_named`]), binding the observer `correlator` on the event queue
 /// `queue` before the commit, so no install is committed whose end goes
 /// unposted. Every cap of `staged` is gone afterwards, and every copy made of
 /// `granted`.
@@ -349,11 +452,12 @@ pub(super) struct Failed
 /// # Errors
 ///
 /// `INSTALL_REFUSED` when procmgr refuses a round or the observer, its code
-/// logged, and `IO_ERROR` when a call fails, after the install is aborted; `OUT_OF_MEMORY` when a copy of
-/// the launcher cannot be made; each with whether the observer was bound.
+/// logged, and `IO_ERROR` when a call fails, after the install is aborted;
+/// `OUT_OF_MEMORY` when a copy of the child's handle cannot be made; each
+/// with whether the observer was bound.
 pub(super) fn install(
     installer: u64,
-    launcher: u64,
+    child: Child,
     staged: Staged,
     granted: &[(&[u8], u64)],
     (queue, correlator): (u64, u64),
@@ -366,49 +470,57 @@ pub(super) fn install(
         bundle,
         job,
     } = staged;
-    let opened = copy(launcher).and_then(|child| {
-        let msg = procmgr_labels::install_open(child, Some(root), cwd, Some(bundle));
-        call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the open", failure))
-    });
-    if let Err(code) = opened
+    let unobserved = |code| Failed {
+        code,
+        observed: false,
+    };
+    let Ok(opener) = copy(child.handle)
+    else
     {
         delete_all(&[root, bundle, job]);
         delete_all(cwd.as_slice());
-        return Err(Failed {
-            code,
-            observed: false,
-        });
+        return Err(unobserved(viewd_errors::OUT_OF_MEMORY));
+    };
+    let msg = procmgr_labels::install_open(opener, Some(root), cwd, Some(bundle));
+    if let Err(failure) = call_moving(installer, &msg, ipc_buf)
+    {
+        delete_all(&[job]);
+        // A call that failed may have opened the install.
+        if matches!(failure, Failure::Failed)
+        {
+            child.abort(installer, ipc_buf);
+        }
+        return Err(unobserved(refused("the open", failure)));
     }
     let names: [&[u8]; 1] = [ipc::viewd_labels::JOB_NAME.as_bytes()];
     let mut observed = false;
-    let outcome = copy(launcher)
-        .and_then(|child| {
-            let msg = procmgr_labels::install_grants(child, &names, &[job]);
+    let outcome = copy(child.handle)
+        .inspect_err(|_| delete_all(&[job]))
+        .and_then(|moved| {
+            let msg = procmgr_labels::install_grants(moved, &names, &[job]);
             if msg.is_none()
             {
-                delete_all(&[child, job]);
+                delete_all(&[moved, job]);
             }
             let msg = msg.ok_or(viewd_errors::OUT_OF_MEMORY)?;
             call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the grants", failure))
         })
-        .and_then(|()| grant_named(installer, launcher, granted, ipc_buf))
+        .and_then(|()| grant_named(installer, &child, granted, ipc_buf))
         .and_then(|()| {
-            observe(launcher, queue, correlator, ipc_buf).map_err(|(code, bound)| {
+            observe(child.handle, queue, correlator, ipc_buf).map_err(|(code, bound)| {
                 observed = bound;
                 code
             })
         })
         .inspect(|()| observed = true)
         .and_then(|()| {
-            let child = copy(launcher)?;
-            let msg = procmgr_labels::install_step(child, procmgr_labels::INSTALL_COMMIT);
+            let moved = copy(child.handle)?;
+            let msg = procmgr_labels::install_step(moved, procmgr_labels::INSTALL_COMMIT);
             call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the commit", failure))
         });
     if outcome.is_err()
-        && let Ok(child) = copy(launcher)
     {
-        let msg = procmgr_labels::install_step(child, procmgr_labels::INSTALL_ABORT);
-        let _ = call_moving(installer, &msg, ipc_buf);
+        child.abort(installer, ipc_buf);
     }
     outcome.map_err(|code| Failed { code, observed })
 }
@@ -418,19 +530,20 @@ pub(super) fn install(
 pub(super) type Granted<'a> = [(&'a [u8], u64)];
 
 /// Stage a copy of each of `granted`, the named capabilities a launch grants,
-/// each name with the view's original, in the install of the child
-/// `launcher` names on `installer`: `INSTALL_GRANTS` rounds of up to
+/// each name with the view's original, in the install of `child` on
+/// `installer`: `INSTALL_GRANTS` rounds of up to
 /// `procmgr_labels::INSTALL_GRANTS_MAX` copies, each copy at every right its
 /// original carries. A round moves its copies; those of a round not sent are
 /// deleted.
 ///
 /// # Errors
 ///
-/// `OUT_OF_MEMORY` when a copy, of an original or of the launcher, cannot be
-/// made, and `INSTALL_REFUSED` and `IO_ERROR` as for the job badge's round.
+/// `OUT_OF_MEMORY` when a copy, of an original or of the child's handle,
+/// cannot be made, and `INSTALL_REFUSED` and `IO_ERROR` as for the job
+/// badge's round.
 fn grant_named(
     installer: u64,
-    launcher: u64,
+    child: &Child,
     granted: &[(&[u8], u64)],
     ipc_buf: *mut u64,
 ) -> Result<(), u64>
@@ -450,12 +563,12 @@ fn grant_named(
             names.push(name);
             copies.push(copy);
         }
-        let child = copy(launcher).inspect_err(|_| delete_all(&copies))?;
-        let Some(msg) = procmgr_labels::install_grants(child, &names, &copies)
+        let moved = copy(child.handle).inspect_err(|_| delete_all(&copies))?;
+        let Some(msg) = procmgr_labels::install_grants(moved, &names, &copies)
         else
         {
             delete_all(&copies);
-            delete_all(&[child]);
+            delete_all(&[moved]);
             return Err(viewd_errors::OUT_OF_MEMORY);
         };
         call_moving(installer, &msg, ipc_buf)
@@ -486,13 +599,12 @@ fn refused(what: &str, failure: Failure) -> u64
 ///
 /// # Errors
 ///
-/// The code the launch answers, with whether the observer may be bound: a
-/// call that failed after it may have reached procmgr, as at its timeout or
-/// an interruption (`ipc::call_may_have_reached`), may have bound it, and
-/// procmgr then posts the end, so it counts as bound; procmgr's refusal, a
-/// call the kernel refused before delivering it, as on a launcher handle
-/// revoked meanwhile, and a call not made, past its deadline or for want of
-/// its cap, do not.
+/// The code the launch answers, with whether the observer may be bound: a call
+/// that failed after it may have reached procmgr, as at its timeout or an
+/// interruption (`ipc::call_may_have_reached`), may have bound it, and procmgr
+/// then posts the end, so it counts as bound; procmgr's refusal, a call the
+/// kernel refused before delivering it, and a call not made, past its deadline
+/// or for want of its cap, do not.
 fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Result<(), (u64, bool)>
 {
     let left = walk::call_left();

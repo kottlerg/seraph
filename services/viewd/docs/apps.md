@@ -45,7 +45,8 @@ against the seal hash, the identifier the seal states against the row's, and eac
 against its reference (`objsig::app::Listing::open`), so the lines it builds the tree from are those
 procmgr verified, and builds the tree (`viewd_apps::Index`). It refuses a seal object longer than
 `objsig::app::SEAL_OBJECT_MAX` (about 160 KiB), which no verifier admits, and a sub-listing longer
-than `objsig::app::LISTING_MAX` (64 KiB), before it reads them.
+than `objsig::app::LISTING_MAX` (64 KiB), before it reads them; the resolve labels' read of a seal
+is bounded the same way (`SEAL_MISMATCH`).
 
 A tree refuses a seal that lists more than `LINES_MAX` (1024) lines, or whose directories and
 files make more than `NODES_MAX` (4096) nodes, a seal whose paths put a file where a directory is,
@@ -158,7 +159,9 @@ request is served at a time (§ Threads and locks).
 
 The bounds of the opens are the view service's ([docs/limits.md](../../../docs/limits.md) § Other
 services): `OPENS_MAX` (256) opens of every session at once, and `HOLDS_PER_OPEN` (16) pages one
-open hands over at once; past each the request is refused `TOO_MANY_OPEN`.
+open hands over at once; past each the request is refused `TOO_MANY_OPEN`. An open that finds every
+place taken first ends the sessions whose client is gone (`fs_session::request::sweep_sessions`), so
+the opens of a client that was killed refuse nobody.
 
 An open's node pages go back when the open ends: at `FS_CLOSE`, at its session's end, or when the
 view service finds that a session sweep ended it. A handed-over page goes back at

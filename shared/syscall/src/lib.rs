@@ -685,7 +685,8 @@ pub fn cap_create_notification(memory_cap: u64) -> Result<u64, i64>
 ///
 /// # Errors
 /// As [`cap_create_endpoint`], and `InvalidCapability` if `anchor` is not a
-/// live Endpoint capability, or `InvalidState` if a revoke, move, IPC
+/// live Endpoint capability (a null handle, 0, is refused here, since the
+/// kernel reads it as no anchor and would insert a derivation root), or `InvalidState` if a revoke, move, IPC
 /// capability transfer, or range split is in flight on it. A refused call
 /// carves nothing and inserts nothing.
 #[expect(
@@ -696,6 +697,10 @@ pub fn cap_create_notification(memory_cap: u64) -> Result<u64, i64>
 #[inline]
 pub fn cap_create_endpoint_anchored(memory_cap: u64, anchor: u64) -> Result<u64, i64>
 {
+    if anchor == 0
+    {
+        return Err(SyscallError::InvalidCapability as i64);
+    }
     // SAFETY: syscall2 issues raw syscall instruction; no pointer arguments;
     // kernel retypes the Memory-cap region and returns the new capability handle (slot index
     // plus generation).
@@ -721,6 +726,10 @@ pub fn cap_create_endpoint_anchored(memory_cap: u64, anchor: u64) -> Result<u64,
 #[inline]
 pub fn cap_create_notification_anchored(memory_cap: u64, anchor: u64) -> Result<u64, i64>
 {
+    if anchor == 0
+    {
+        return Err(SyscallError::InvalidCapability as i64);
+    }
     // SAFETY: syscall2 issues raw syscall instruction; no pointer arguments;
     // kernel retypes the Memory-cap region and returns the new capability handle (slot index
     // plus generation).

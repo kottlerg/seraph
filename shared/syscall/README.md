@@ -6,10 +6,13 @@ Thin `no_std` wrappers that issue the architecture-specific instruction
 (`SYSCALL` on x86-64, `ECALL` on RISC-V) and return the kernel result, per the
 [syscall specification](../../core/kernel/docs/syscalls.md). All
 syscall numbers, error codes, and constants come from [`abi/syscall/`](../../abi/syscall/README.md).
-Beyond the inline-assembly invocation layer, a few wrappers do work in userspace. One rejects,
+Beyond the inline-assembly invocation layer, a few wrappers do work in userspace. Three reject,
 without issuing the syscall, an argument the kernel would misread: `cap_insert` returns
-`InvalidArgument` for a destination index of 0, which the kernel reads as "allocate a slot".
+`InvalidArgument` for a destination index of 0, which the kernel reads as "allocate a slot", and
+`cap_create_endpoint_anchored` and `cap_create_notification_anchored` return `InvalidCapability`
+for an anchor of 0, which it reads as "no anchor".
 Others compose calls: `cap_revoke_all` retries `cap_revoke` while it reports `Interrupted`,
+yielding the CPU before each retry,
 and `random_u64` draws through `getrandom` and returns `InvalidState` on a short count. Two
 untyped entries, `raw_syscall3` and `raw_syscall4`, pass three or four argument registers as
 given, for harness tests of the kernel's argument validation that need register values the

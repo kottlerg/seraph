@@ -150,6 +150,7 @@ pub fn anchored_create_links_under_anchor(ctx: &TestContext) -> TestResult
 /// An anchor a derive refuses as its source (a stale handle) is refused the
 /// same way, and an anchor that is not an Endpoint (a notification) is refused
 /// too, by both creates, each leaving no object, no slot and no debit behind.
+/// So is a null anchor, by the wrappers, since the kernel reads 0 as none.
 pub fn anchored_create_refusals_leave_nothing(ctx: &TestContext) -> TestResult
 {
     let stale =
@@ -164,12 +165,12 @@ pub fn anchored_create_refusals_leave_nothing(ctx: &TestContext) -> TestResult
     }
 
     let before = create_footprint(ctx)?;
-    for anchor in [stale, ntf_anchor]
+    for anchor in [stale, ntf_anchor, 0]
     {
         if syscall::cap_create_endpoint_anchored(ctx.memory_base, anchor) != Err(invalid)
             || syscall::cap_create_notification_anchored(ctx.memory_base, anchor) != Err(invalid)
         {
-            return Err("anchored: a stale or non-Endpoint anchor was not refused");
+            return Err("anchored: a stale, non-Endpoint or null anchor was not refused");
         }
     }
     if create_footprint(ctx)? != before

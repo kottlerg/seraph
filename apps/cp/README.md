@@ -15,7 +15,9 @@ source dest | source... directory
 - A target that holds the source's bytes already is left as it is, and the copy succeeds: `cp`
   compares a target of the source's length with it before it opens the target to write. Such a
   target can be the source under another spelling, which the paths do not tell (a filesystem may
-  match a name in either case, or by a short form), and truncating it would empty the source.
+  match a name in either case, or by a short form), and truncating it would empty the source. A
+  target whose state or bytes cannot be read, but for one that is not there, is an error line, and
+  nothing is written. A source that is a stream (`/dev/stdin`) is copied without the comparison.
 - `cp source... directory` copies each source into `directory` under the last component of its
   name, when the last operand is an existing directory; otherwise exactly two operands are required.
 - A source that is a directory is refused (`is a directory; cp copies files only`), and a source

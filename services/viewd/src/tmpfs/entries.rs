@@ -21,8 +21,30 @@ use super::backend::{ceiling, node_id, node_kind, node_ref};
 use super::files::reply_keeping_none;
 use super::{Request, Tmpfs, Undo};
 
+/// The rights the cap on a new entry of `kind` carries: those of the
+/// directory cap `request` came on, narrowed to the kind's ceiling;
+/// `PERMISSION_DENIED` when none is left, since no cap carries no right.
+pub(super) fn entry_rights(request: &Request<'_, '_>, kind: Kind) -> Result<NamespaceRights, u64>
+{
+    let rights = request.rights.intersect(ceiling(kind));
+    if rights.is_empty()
+    {
+        return Err(ipc::fs_errors::PERMISSION_DENIED);
+    }
+    Ok(rights)
+}
+
 impl Tmpfs
 {
+    /// Make the entry `name` of `kind` in the directory `request` names:
+    /// the new node, or the `fs_errors` code.
+    fn make(&self, request: &Request<'_, '_>, name: &[u8], kind: Kind) -> Result<NodeRef, u64>
+    {
+        let dir = node_ref(request.node).ok_or(ipc::fs_errors::INVALID_BADGE)?;
+        self.trees()
+            .apply(dir.tree, |tree, src| tree.create(src, dir, name, kind))
+    }
+
     /// A node cap on `node` carrying `rights`, minted on the tmpfs endpoint.
     pub(super) fn mint(&self, node: NodeRef, rights: NamespaceRights) -> Option<u64>
     {
@@ -156,33 +178,31 @@ impl Tmpfs
         }
     }
 
-    /// Make the entry `name` of `kind` in the directory `request` names:
-    /// the new node, or the `fs_errors` code.
-    pub(super) fn make(
+    /// Make the entry `name` of `kind` in the directory `request` names and
+    /// reply with its kind in word 0 and its node cap, which carries the
+    /// rights [`entry_rights`] gives it; a refusal's code otherwise, no entry
+    /// made. A cap that cannot be minted leaves the entry and answers
+    /// `IO_ERROR`.
+    pub(super) fn make_entry(
         &self,
         request: &Request<'_, '_>,
         name: &[u8],
         kind: Kind,
-    ) -> Result<NodeRef, u64>
-    {
-        let dir = node_ref(request.node).ok_or(ipc::fs_errors::INVALID_BADGE)?;
-        self.trees()
-            .apply(dir.tree, |tree, src| tree.create(src, dir, name, kind))
-    }
-
-    /// Reply with the node cap on `node`, a new entry of `kind`, carrying
-    /// the parent's rights narrowed to the kind's ceiling, and its kind in
-    /// word 0. A cap that cannot be minted leaves the entry and answers
-    /// `IO_ERROR`.
-    pub(super) fn reply_entry(
-        &self,
-        request: &Request<'_, '_>,
-        node: NodeRef,
-        kind: Kind,
         reply: &mut Reply,
     )
     {
-        match self.mint(node, request.rights.intersect(ceiling(kind)))
+        let made = entry_rights(request, kind)
+            .and_then(|rights| self.make(request, name, kind).map(|node| (node, rights)));
+        let (node, rights) = match made
+        {
+            Ok(made) => made,
+            Err(code) =>
+            {
+                reply.set_status(code);
+                return;
+            }
+        };
+        match self.mint(node, rights)
         {
             Some(cap) => reply.set_or_delete_caps(
                 IpcMessage::builder(ipc::fs_errors::SUCCESS)
@@ -212,11 +232,13 @@ impl Tmpfs
         {
             return self.create_open(request, name, how, reply);
         }
-        match self.make(request, name, Kind::File)
+        // A plain create takes no cap, and the gate admits the ones a
+        // create-open carries.
+        for &cap in request.admitted.caps()
         {
-            Ok(node) => self.reply_entry(request, node, Kind::File, reply),
-            Err(code) => reply.set_status(code),
+            let _ = syscall::cap_delete(cap);
         }
+        self.make_entry(request, name, Kind::File, reply);
         None
     }
 
@@ -233,12 +255,15 @@ impl Tmpfs
     ) -> Option<Undo>
     {
         // The open cap carries the rights a node cap on the new file would.
-        let rights = request.rights.intersect(ceiling(Kind::File));
-        if rights.is_empty()
+        let rights = match entry_rights(request, Kind::File)
         {
-            reply_keeping_none(request.admitted, ipc::fs_errors::PERMISSION_DENIED, reply);
-            return None;
-        }
+            Ok(rights) => rights,
+            Err(code) =>
+            {
+                reply_keeping_none(request.admitted, code, reply);
+                return None;
+            }
+        };
         let (session, release_send) = match request_session(request.msg, self.endpoint)
         {
             Ok(session) => session,
@@ -351,11 +376,7 @@ impl Tmpfs
                 return;
             }
         };
-        match self.make(request, name, Kind::Dir)
-        {
-            Ok(node) => self.reply_entry(request, node, Kind::Dir, reply),
-            Err(code) => reply.set_status(code),
-        }
+        self.make_entry(request, name, Kind::Dir, reply);
     }
 
     /// `FS_REMOVE`: the entry, a file, a socket, a FIFO or an empty
@@ -372,8 +393,6 @@ impl Tmpfs
         {
             Ok(node) =>
             {
-                // The trees' lock is given up: a close gives the open's held
-                // copies back to their tree.
                 self.sessions().close_node(node_id(node), self);
                 reply.set_status(ipc::fs_errors::SUCCESS);
             }

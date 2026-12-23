@@ -97,7 +97,15 @@ impl NamespaceBackend for Backend<'_>
         let dir = node_ref(dir).ok_or(NsError::NotFound)?;
         let (tree, src) = self.trees.tree(dir.tree).ok_or(NsError::NotFound)?;
         let (node, kind) = tree.lookup(src, dir, name).map_err(ns_error)?;
-        let size_hint = tree.stat(src, node).map_or(0, |stat| stat.size);
+        // A directory's size is its number of entries, no hint of bytes.
+        let size_hint = match kind
+        {
+            Kind::Dir => 0,
+            Kind::File | Kind::Socket | Kind::Fifo =>
+            {
+                tree.stat(src, node).map_or(0, |stat| stat.size)
+            }
+        };
         Ok(EntryView {
             target: EntryTarget::Local(node_id(node)),
             kind: node_kind(kind),

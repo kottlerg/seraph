@@ -15,7 +15,8 @@
 //! records in a paged array (`fs_session::paged::PagedWords`), a file's
 //! data in whole data pages, a file's map of them in index pages, and a
 //! rendezvous node's kernel objects in the pages its [`Object`] holds. The
-//! tree takes no heap.
+//! tree takes no heap; what the ended trees of an id leave the next one of it
+//! ([`Generations`]) does.
 //!
 //! The tree serves the operations of the fs-driver protocol that do not
 //! depend on the session machinery: a lookup, a listing by index, a stat, a
@@ -33,7 +34,8 @@
 //!   it was made. A tree that takes the id of one that ended starts each slot
 //!   at the generation the ended tree's next node in it would have taken
 //!   ([`Tree::end`], [`Source::first_generation`]), so the rule holds
-//!   across the trees of one id.
+//!   across the trees of one id. It passes over a slot an earlier tree spent
+//!   and holds no record for it, so it pays for its own nodes alone.
 //! - **Bounds.** A tree holds at most [`Bounds::nodes`] nodes and
 //!   [`Bounds::pages`] pages, its record, index, data and object pages
 //!   together; a
@@ -52,19 +54,25 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 mod data;
+mod generations;
 mod node;
 #[cfg(test)]
 mod test_source;
 mod tree;
 
 pub use data::{FILE_PAGES_MAX, PAGE_BYTES};
+pub use generations::Generations;
 pub use tree::Tree;
 
 use fs_session::paged::PageSource;
 
-/// The most nodes one tree holds, its root included: a slot is 16 bits.
-pub const NODES_MAX: u32 = 1 << 16;
+/// The most nodes one tree holds, its root included, and the slots it takes
+/// them from: a slot is 16 bits, and the highest is none, since a record links
+/// another by its place plus one in 16 bits, 0 being no link.
+pub const NODES_MAX: u32 = (1 << 16) - 1;
 
 /// The longest name an entry takes (`namespace_protocol::MAX_NAME_LEN`).
 pub const NAME_MAX: usize = namespace_protocol::MAX_NAME_LEN;
@@ -144,7 +152,7 @@ pub struct Bounds
 {
     /// Nodes held at most, the root included; at most [`NODES_MAX`].
     pub nodes: u32,
-    /// Pages held at most: record, index and data pages.
+    /// Pages held at most: record, index, data and object pages.
     pub pages: u32,
 }
 
@@ -156,7 +164,7 @@ pub struct NodeRef
 {
     /// The tree.
     pub tree: u8,
-    /// The slot of the node's record.
+    /// The node's slot.
     pub slot: u16,
     /// The slot's generation when the node was made.
     pub generation: u16,

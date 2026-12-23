@@ -1303,8 +1303,10 @@ narrowed to the socket's; `caps[1]` = a receive cap on the socket's
 endpoint. No other request hands out a receive cap on it: the binder
 alone answers the socket's connections.
 
-**Errors**: as `FS_MKDIR`'s, and `IO_ERROR` when the reply's caps cannot
-be made, the socket then removed again.
+**Errors**: as `FS_MKDIR`'s; `PERMISSION_DENIED` too when the badge
+carries neither `STAT` nor `WRITE`, so the socket's cap would carry no
+rights, no socket made; and `IO_ERROR` when the reply's caps cannot be
+made, the socket then removed again.
 
 ---
 
@@ -1333,7 +1335,9 @@ Make a FIFO, with its pipe. Same shape as `FS_MKDIR`.
 `caps[0]` = node cap for the FIFO, carrying the parent cap's rights
 narrowed to the FIFO's.
 
-**Errors**: as `FS_MKDIR`'s.
+**Errors**: as `FS_MKDIR`'s; `PERMISSION_DENIED` too when the badge
+carries none of `STAT`, `READ` and `WRITE`, so the FIFO's cap would carry
+no rights, no FIFO made.
 
 ---
 

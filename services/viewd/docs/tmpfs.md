@@ -19,7 +19,7 @@ the pages are `src/tmpfs/`.
 | The owner tree | 4 | `/files`, `/settings` | the session-scratch node | `TREE_NODES` nodes; the session-scratch node's max |
 | A job's scratch | 5 to 22, one a job | a launch view's `/scratch` | the job's node | `TREE_NODES` nodes, `SCRATCH_PAGES` pages; the job's node's max |
 
-`TREE_NODES` is 4096 nodes a tree, its root and its held copies included, and `SCRATCH_PAGES` 4096
+`TREE_NODES` is 4096 nodes a tree, its root included, and `SCRATCH_PAGES` 4096
 pages (16 MiB), the record, index, data and object pages of a `/scratch` together
 (`src/tmpfs/pages.rs`; [docs/limits.md](../../../docs/limits.md) § Other services). A job's tree
 lives as its job does (§ A job's scratch). The owner tree
@@ -40,7 +40,9 @@ The rules a tree keeps (`services/viewd/tmpfs/src/lib.rs`):
   on it names nothing, and a slot whose generation is spent is never used again. A tree that takes
   the id of an ended tree starts each slot at the generation after the last one the ended tree's
   slot took (`Tree::end`, `Source::first_generation`), so a cap on a node of the ended tree names
-  nothing in the later one.
+  nothing in the later one. It passes over each slot an ended tree spent and keeps no record for it,
+  so its record pages are those of its own nodes. A record links others by their places in the
+  record array, not by their slots.
 - **Bounds.** A create past the node bound is refused `NO_SPACE`, a page past the page bound or
   past its store's window `NO_SPACE`, and a page the node's max refuses `LIMIT`. A refused write
   or truncate leaves the file's bytes and size as they were.
@@ -122,20 +124,21 @@ fs-driver protocol's
 - **The un-badged kind.** `FS_MOUNT` and `FS_UNMOUNT` answer `UNKNOWN_OPCODE`: the tmpfs
   endpoint is no vfsd mount, and no copy of it is un-badged.
 
-A removal closes every open of the removed file, and its held copies go back to its tree; a
+A removal closes every open of the removed file, and the pages handed over on them go back; a
 removed socket or FIFO takes its kernel objects with it (§ Sockets and FIFOs).
 
 - **`FS_WRITE_MEMORY`.** The client's page is mapped read-only through a map-only copy of its
   cap, its bytes read once into the view service's heap (docs/coding-standards.md § Peer-Writable
   Memory), and unmapped before the tree is written; the page's cap goes back in every reply.
-- **`FS_READ_MEMORY`.** The reply's page is a copy of the file's page, taken from the tree's
-  node and counted in its bounds, held on the open under the request's cookie until
-  `FS_RELEASE_MEMORY`, the open's close or the session's end. A later write or truncate of the
-  file never changes a page a client has mapped, and a removed file's held copies outlive it only
-  until they are released. An open holds at most 16 copies (`HOLDS_PER_OPEN`); one more is
-  refused `TOO_MANY_OPEN`.
-- **An undelivered reply.** A reply that hands over an open, a session or a held copy and is not
-  delivered is undone: the open closed, the session ended, the copy released.
+- **`FS_READ_MEMORY`.** The reply's page is a page of its own holding a copy of the file's
+  (`src/handed.rs`, which the app trees' reads share). It is charged to the client's node, through
+  the charge-only handle of the open's session, and counts in no bound of the tree, so a client with
+  `READ` alone takes nothing from the tree's node, its pages or its slots. It is held on the open
+  under the request's cookie until `FS_RELEASE_MEMORY`, the open's close or the session's end. A
+  later write or truncate of the file never changes a page a client has mapped. An open holds at
+  most 16 such pages (`HOLDS_PER_OPEN`); one more is refused `TOO_MANY_OPEN`.
+- **An undelivered reply.** A reply that hands over an open, a session or a page and is not
+  delivered is undone: the open closed, the session ended, the page released.
 
 ---
 
@@ -192,17 +195,18 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
   `JOBS_MAX` + 2 ids: one for each job held, one for a `JOB_BADGE` whose job is not yet
   recorded, and one for a job whose record is freed and whose tree the drain thread is ending.
 - **Its end.** At the job's end ([launch.md](launch.md) § Lifetimes) the view service revokes the
-  job's badges, then, with the tmpfs sessions locked, closes every open of the tree's nodes in
-  every session, its held copies with them, and ends the tree: its sockets' and FIFOs' objects
-  ended, its pages given back, and the generation each slot takes next kept for the id's next
-  tree (§ Trees, Ids). It then deletes the job's charge handle and drops the cap the view held
+  job's badges, then, with the tmpfs sessions locked, closes every open of the tree's nodes in every
+  session, the pages handed over on them given back, and ends the tree: its sockets' and FIFOs'
+  objects ended, its pages given back, and the generation each slot takes next kept for the id's
+  next tree (§ Trees, Ids). It then deletes the job's charge handle and drops the cap the view held
   for the job's `/scratch`. A cap on a node of the tree answers not found from then on, in every
   process that holds one, and a walk to the `/scratch` of a view of the job finds it absent.
 - **Its id.** A job tree id is reused by later jobs. Each id keeps the next generation of each slot
-  an ended tree of it took, two bytes a slot in the view service's heap, charged to the session's
-  services node: at most `viewd_tmpfs::NODES_MAX` (65536) slots, 128 KiB an id, since a tree holds
-  `TREE_NODES` nodes at once but never takes again a slot whose generations it spent. An id whose
-  slots are all spent, or whose generations could not be kept, is not used again.
+  an ended tree of it took (`viewd_tmpfs::Generations`), two bytes a slot in the view service's
+  heap, charged to the session's services node: at most `viewd_tmpfs::NODES_MAX` (65535) slots,
+  128 KiB an id, since a tree holds `TREE_NODES` nodes at once but never takes again a slot whose
+  generations it spent. An id with fewer than `TREE_NODES` slots left unspent, or whose generations
+  could not be kept, is not used again, so a job that holds an id can hold `TREE_NODES` nodes.
 
 ---
 
@@ -210,14 +214,15 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
 
 One thread receives on the tmpfs endpoint, so the trees see one request at a time; the view
 service's request thread makes a job's tree on a `JOB_BADGE`, and the launch drain thread ends it at
-the job's end, each with the trees locked. The trees and the tmpfs sessions each sit under a lock,
-taken sessions first: a released held copy goes back to its tree with the sessions locked
-(`fs_session::Driver::release_backing`), so no handler takes the sessions' lock while it holds the
-trees'. An `FS_READ_MEMORY` holds the sessions' lock from the copy's make to its record on the open,
-and a job tree's end holds it from the close of the tree's opens to the end of the tree, so a tree
-never ends with a copy of its pages out that no open records. A namespace thread's walk to an
-in-memory tree is a forwarded call to the tmpfs endpoint, never a lock it shares with the tmpfs
-thread.
+the job's end, each with the trees locked. The tmpfs sessions, the trees and the handed-over pages
+each sit under a lock. A released page goes back with the sessions locked
+(`fs_session::Driver::release_backing`), and a job tree's end holds the sessions' lock from the
+close of the tree's opens to the end of the tree, so the order is sessions, then the trees or the
+handed-over pages, and no handler takes the sessions' lock while it holds another. A cap on a
+socket's or a FIFO's object is derived with the trees locked, in the step that reads the object, so
+the end of a job's tree either revokes it or has ended the object before the request reads it. A
+namespace thread's walk to an in-memory tree is a forwarded call to the tmpfs endpoint, never a lock
+it shares with the tmpfs thread.
 
 ---
 

@@ -5,25 +5,23 @@
 
 //! The file labels of the tmpfs backend: `FS_READ`, `FS_WRITE`,
 //! `FS_WRITE_MEMORY` and `FS_TRUNCATE` on a node cap or an open cap, and
-//! `FS_READ_MEMORY` on an open cap, which hands the client a held copy of the
-//! file's page (services/fs/docs/fs-driver-protocol.md).
+//! `FS_READ_MEMORY` on an open cap, which hands the client a page of its own
+//! holding a copy of the file's (services/fs/docs/fs-driver-protocol.md).
 
-use fs_session::charged::Grant;
-use fs_session::pool::HeldPage;
-use fs_session::request::fund_held_page;
+use std::sync::PoisonError;
+
+use fs_session::charged::{Grant, release_page};
 use ipc::IpcMessage;
 use ipc::gate::Admitted;
 use ipc::serve::Reply;
 use namespace_protocol::OpenRef;
 use namespace_protocol::driver::{self, DriverOp};
 use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP};
+use viewd_tmpfs::NodeRef;
 
 use super::backend::node_ref;
 use super::{Request, Tmpfs, Undo};
-
-/// Copies of file pages one open holds at most: a reader's window of pages
-/// mapped at once.
-const HOLDS_PER_OPEN: usize = 16;
+use crate::handed;
 
 /// Reply `code` holding none of the request's caps: an `FS_WRITE_MEMORY`
 /// source page goes back, as the protocol promises in every outcome, and
@@ -48,7 +46,7 @@ pub(super) fn reply_keeping_none(admitted: &Admitted<'_, DriverOp>, code: u64, r
 impl Tmpfs
 {
     /// `FS_READ`: up to `driver::READ_MAX` bytes from the offset, the count
-    /// in word 0 and the bytes after it.
+    /// in word 0 and the bytes after it. `INVALID_BADGE` on a directory.
     pub(super) fn read(&self, request: &Request<'_, '_>, reply: &mut Reply)
     {
         let (offset, max) = driver::decode_read(request.admitted);
@@ -71,6 +69,12 @@ impl Tmpfs
                     .bytes(1, out.get(..n).unwrap_or_default())
                     .build();
                 reply.set(answer);
+            }
+            // A directory's cap names no file to read
+            // (fs-driver-protocol.md § Label 2: `FS_READ`).
+            Err(ipc::fs_errors::IS_A_DIRECTORY) =>
+            {
+                reply.set_status(ipc::fs_errors::INVALID_BADGE);
             }
             Err(code) => reply.set_status(code),
         }
@@ -230,12 +234,13 @@ impl Tmpfs
         });
     }
 
-    /// `FS_READ_MEMORY` on `open`: a copy of the page of the file that holds
+    /// `FS_READ_MEMORY` on `open`: a page charged through the open's
+    /// session's handle, filled with a copy of the page of the file that holds
     /// the offset, held on the open under the request's cookie until it is
     /// released; the bytes of the file it holds from the offset in word 0,
     /// the cookie in word 1, the offset's place in the page in word 2, and a
-    /// map-only cap on the copy. At or past the file's end, no cap and no
-    /// byte. What to undo when the reply is not delivered.
+    /// map-only cap on it. At or past the file's end, no cap and no byte.
+    /// What to undo when the reply is not delivered.
     pub(super) fn read_memory(
         &self,
         request: &Request<'_, '_>,
@@ -252,92 +257,83 @@ impl Tmpfs
                 return None;
             }
         };
-        // The record of the held page takes a slot, and the session maybe a
-        // page: both before the copy is made.
-        if !super::pages::hold_headroom()
-        {
-            reply.set_status(ipc::fs_errors::TOO_MANY_OPEN);
-            return None;
-        }
-        if let Err(code) = fund_held_page(open, &self.sessions)
-        {
-            reply.set_status(code);
-            return None;
-        }
         let Some(file) = node_ref(request.node)
         else
         {
             reply.set_status(ipc::fs_errors::INVALID_BADGE);
             return None;
         };
-        // The sessions stay locked from the copy's make to its record, so
-        // the end of a job's tree, which closes its opens with the sessions
-        // locked, never finds a copy out that no open records.
-        let mut sessions = self.sessions();
-        let copied = self
-            .trees()
-            .apply(file.tree, |tree, src| tree.hold_copy(src, file, offset));
-        let (hold, page, valid) = match copied
+        match self.hand_over(open, file, offset, cookie)
         {
-            Ok(Some(held)) => held,
-            Ok(None) =>
+            Ok(page) =>
             {
-                reply.set(
-                    IpcMessage::builder(ipc::fs_errors::SUCCESS)
-                        .word(0, 0)
-                        .word(1, cookie)
-                        .build(),
-                );
-                return None;
+                // A reply the client's `CSpace` cannot take leaves the
+                // client's cap here, and the send deletes it; the loop then
+                // gives the page back.
+                reply.set_or_delete_caps(handed::answer(offset, cookie, page));
+                page.map(|_| Undo::Page { open, cookie })
             }
             Err(code) =>
             {
                 reply.set_status(code);
-                return None;
+                None
             }
-        };
-        let in_page = offset % PAGE_SIZE;
-        let bytes_valid = (valid as u64).saturating_sub(in_page);
-        let grant = Grant::from_words(page.words);
-        let caps = syscall::cap_derive(grant.cap, RIGHTS_MEM_MAP).and_then(|ancestor| {
-            syscall::cap_derive(ancestor, RIGHTS_MEM_MAP)
-                .map(|child| (ancestor, child))
-                .inspect_err(|_| {
-                    let _ = syscall::cap_delete(ancestor);
-                })
-        });
-        let Ok((ancestor, child)) = caps
+        }
+    }
+
+    /// [`Self::read_memory`]'s steps for the page of `file` at `offset`: the
+    /// bytes of the file the page holds and the client's cap on it, held on
+    /// `open` under `cookie`, or `None` at or past the file's end; the code
+    /// to answer otherwise, nothing kept.
+    fn hand_over(
+        &self,
+        open: OpenRef,
+        file: NodeRef,
+        offset: u64,
+        cookie: u64,
+    ) -> Result<Option<(usize, u64)>, u64>
+    {
+        let size = self
+            .trees()
+            .apply(file.tree, |tree, src| tree.stat(src, file))?
+            .size;
+        if offset >= size
+        {
+            return Ok(None);
+        }
+        let handle = handed::fund(open, &self.sessions)?;
+        let Some((grant, held)) = self.copy_out(file, offset, handle)?
         else
         {
-            self.trees().release_hold(hold.pack());
-            reply.set_status(ipc::fs_errors::TOO_MANY_OPEN);
-            return None;
+            return Ok(None);
         };
-        let entry = HeldPage {
-            cookie,
-            backing: hold.pack(),
-            ancestor_cap: ancestor,
-            eviction_queued: false,
-        };
-        let state = sessions.state(open).unwrap_or_default();
-        if !sessions.track(open, entry, HOLDS_PER_OPEN, state)
+        let child = self.handed.hand_over(grant, open, cookie, &self.sessions)?;
+        Ok(Some((held, child)))
+    }
+
+    /// A page charged through `handle` holding a copy of the page of `file` at
+    /// `offset`, mapped nowhere, and the bytes of the file it holds; `None`
+    /// at or past the file's end.
+    fn copy_out(
+        &self,
+        file: NodeRef,
+        offset: u64,
+        handle: u64,
+    ) -> Result<Option<(Grant, usize)>, u64>
+    {
+        let mut window = self.copies.lock().unwrap_or_else(PoisonError::into_inner);
+        let copied = handed::filled_page(&mut window, handle, |page| {
+            self.trees().apply(file.tree, |tree, src| {
+                tree.copy_page(src, file, offset, page)
+            })
+        });
+        drop(window);
+        let (grant, held) = copied?;
+        if held == 0
         {
-            let _ = syscall::cap_delete(child);
-            let _ = syscall::cap_delete(ancestor);
-            self.trees().release_hold(hold.pack());
-            reply.set_status(ipc::fs_errors::TOO_MANY_OPEN);
-            return None;
+            release_page(grant);
+            return Ok(None);
         }
-        drop(sessions);
-        let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-            .word(0, bytes_valid)
-            .word(1, cookie)
-            .word(2, in_page)
-            .cap(child)
-            .build();
-        // A reply the client's `CSpace` cannot take leaves the child here, and
-        // the send deletes it; the loop then gives the copy back.
-        reply.set_or_delete_caps(answer);
-        Some(Undo::Page { open, cookie })
+        Ok(Some((grant, held)))
     }
 }

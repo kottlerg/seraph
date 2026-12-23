@@ -271,7 +271,7 @@ enum Stop
 
 /// Run `command` to its end, or, with a `cap`, until the cap: its exit
 /// status, or `None` when the cap stopped it. The command runs in a process
-/// group of its own, which the cap kills whole ([`run_until`]), so the
+/// group of its own, capped or not, which the cap kills whole ([`run_until`]), so the
 /// search the target binary supervises in a child of itself stops with it.
 /// Outside the terminal's foreground group, the run does not receive Ctrl+C,
 /// so the wait polls `interrupted` (`crate::term::signal::interrupted`)
@@ -282,14 +282,9 @@ fn run_capped(
     interrupted: &dyn Fn() -> bool,
 ) -> Result<Option<ExitStatus>>
 {
-    let Some(cap) = cap
-    else
-    {
-        return Ok(Some(command.status()?));
-    };
     let started = Instant::now();
     let stop = || {
-        if started.elapsed() >= cap
+        if cap.is_some_and(|cap| started.elapsed() >= cap)
         {
             Some(Stop::Cap)
         }
@@ -1018,35 +1013,41 @@ mod tests
         assert!(ended.is_some_and(|s| s.success()));
     }
 
-    // Defect caught: Ctrl+C ignored by a capped run, whose process group the
-    // terminal's SIGINT does not reach, so the run holds until its cap and
-    // `--all` goes on to the next target; or the group left running after it.
+    // Defect caught: Ctrl+C ignored by a run, capped or not, whose process
+    // group the terminal's SIGINT does not reach, or taken as that target's
+    // failure alone, so `--all` goes on to the next target; or the group left
+    // running after it.
     #[test]
-    fn an_interrupted_capped_run_is_stopped_with_its_children_and_fails()
+    fn an_interrupted_run_is_stopped_with_its_children_and_fails()
     {
-        let dir = std::env::temp_dir().join(format!("xtask-fuzz-int-{}", std::process::id()));
-        // A failed earlier run of the same pid left its files.
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let pid_file = dir.join("pid");
-        // Interrupted once the grandchild has written its pid.
-        let interrupted = || fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n'));
-        let error = run_capped(
-            &mut parent_of_a_sleeper(&pid_file),
-            Some(Duration::from_secs(60)),
-            &interrupted,
-        )
-        .expect_err("an interrupted run fails");
-        assert!(error.to_string().contains("interrupted"), "{error}");
-        let pid = fs::read_to_string(&pid_file).unwrap();
-        sent_sigkill(pid.trim()).unwrap_or_else(|state| {
-            panic!("the child of the interrupted run was not killed: {state}")
-        });
-        assert!(
-            !dir.join("ended").exists(),
-            "the interrupted run ended on its own"
-        );
-        fs::remove_dir_all(&dir).unwrap();
+        for (name, cap) in [
+            ("capped", Some(Duration::from_secs(60))),
+            ("uncapped", None),
+        ]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("xtask-fuzz-int-{name}-{}", std::process::id()));
+            // A failed earlier run of the same pid left its files.
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("pid");
+            // Interrupted once the grandchild has written its pid.
+            let interrupted = || fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n'));
+            let error = run_capped(&mut parent_of_a_sleeper(&pid_file), cap, &interrupted)
+                .expect_err("an interrupted run fails");
+            assert!(error.to_string().contains("interrupted"), "{name}: {error}");
+            let pid = fs::read_to_string(&pid_file).unwrap();
+            sent_sigkill(pid.trim()).unwrap_or_else(|state| {
+                panic!("{name}: the child of the interrupted run was not killed: {state}")
+            });
+            assert!(
+                !dir.join("ended").exists(),
+                "{name}: the interrupted run ended on its own"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        let ended = run_capped(&mut Command::new("true"), None, &|| false).unwrap();
+        assert!(ended.is_some_and(|s| s.success()));
     }
 
     fn sh(script: &str) -> Command

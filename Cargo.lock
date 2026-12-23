@@ -694,6 +694,7 @@ dependencies = [
  "log",
  "log-follow",
  "logd-codec",
+ "shell-path",
  "syscall-abi",
 ]
 

@@ -27,12 +27,14 @@ use ipc::log_query::{
     SlotIdentity, Walk, reply_more, slot_identity_request,
 };
 use ipc::log_record::Record;
+use ipc::procmgr_labels::IDENTITY_AGENT;
 /// The IPC call on one of `log`'s authorities, and the slot table that names
 /// each entry's sender, shared with every program that follows the log.
 pub use log_follow::{Call, Slot, Slots};
 use log_follow::{Page, ask};
 use logd_codec::console::{self, Entry};
 use logd_codec::settings::{Fields, Time};
+use shell_path::escaped;
 
 /// The usage text `log` prints for `-h` and with a usage error.
 pub const USAGE: &str =
@@ -93,7 +95,9 @@ pub enum Follow
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sender
 {
-    /// `0x<hex>`: every slot with this badge, live or retired.
+    /// `0x<hex>`: every slot of this boot with this badge, live or retired. A
+    /// previous boot's slot is selected by name: its badge is that boot's,
+    /// which this boot gives to another process.
     Badge(u64),
     /// `name`: every instance of the display name.
     Name(Vec<u8>),
@@ -132,7 +136,7 @@ impl Sender
     {
         match self
         {
-            Self::Badge(badge) => slot.badge == *badge,
+            Self::Badge(badge) => slot.badge == *badge && slot.state != SLOT_PREVIOUS,
             Self::Name(name) => slot.name == *name,
             Self::Instance(name, n) => slot.name == *name && slot.instance == *n,
         }
@@ -594,7 +598,10 @@ pub fn sink_line(sink: &SinkView<'_>) -> String
 /// sender's tree gave the app's root and the root's label, last as it may
 /// hold spaces; `none` for a sender not created from an app, `pending`
 /// while logd asks procmgr, and `-` for one logd could not learn
-/// (services/logd/docs/sinks.md § Sender identity).
+/// (services/logd/docs/sinks.md § Sender identity). An agent's identity is its
+/// creator's, so `agent of` precedes it: the agent's own program is unsealed
+/// (docs/signing.md § Showing scope). The identifier, the entry and the label
+/// are a signer's text, escaped as the shell writes them.
 #[must_use]
 pub fn sender_line(slot: &Slot, identity: Option<SlotIdentity<'_>>) -> String
 {
@@ -614,16 +621,24 @@ pub fn sender_line(slot: &Slot, identity: Option<SlotIdentity<'_>>) -> String
     let identity = match identity
     {
         Some(SlotIdentity::Recorded {
+            flags,
             root,
             identifier,
             entry,
-            ..
         }) => format!(
-            "{} {} {} {}",
-            String::from_utf8_lossy(identifier),
-            String::from_utf8_lossy(entry),
+            "{}{} {} {} {}",
+            if flags & IDENTITY_AGENT == 0
+            {
+                ""
+            }
+            else
+            {
+                "agent of "
+            },
+            escaped(identifier),
+            escaped(entry),
             scope_name(root.scope),
-            String::from_utf8_lossy(root.label)
+            escaped(root.label)
         ),
         Some(SlotIdentity::NoApp) => "none".to_owned(),
         Some(SlotIdentity::Pending) => "pending".to_owned(),
@@ -651,12 +666,18 @@ fn scope_name(scope: u64) -> &'static str
 
 /// Every slot's [`sender_line`], live and retired, in ascending serial. A
 /// slot logd dropped between the reads, which `QUERY_SLOT_IDENTITY` refuses
-/// `QUERY_STALE`, or whose answer does not decode, shows `-`.
+/// `QUERY_STALE`, or whose answer does not decode, shows `-`. `ended` says,
+/// once every read is done, whether the logd instance they started on has
+/// ended: neither request names an instance, and a serial of one names another
+/// sender's slot in the next.
 ///
 /// # Errors
 /// The [`Error`] of the table's read, or of a call that fails or is refused
-/// otherwise.
-pub fn list_senders(call: &mut Call<'_>) -> Result<Vec<String>, Error>
+/// otherwise; `Refused(QUERY_STALE)` when the instance has ended.
+pub fn list_senders(
+    call: &mut Call<'_>,
+    ended: &mut dyn FnMut() -> bool,
+) -> Result<Vec<String>, Error>
 {
     let slots = Slots::read(call)?;
     let mut lines = Vec::new();
@@ -669,6 +690,10 @@ pub fn list_senders(call: &mut Call<'_>) -> Result<Vec<String>, Error>
             Err(e) => return Err(e.into()),
         };
         lines.push(line);
+    }
+    if ended()
+    {
+        return Err(Error::Refused(QUERY_STALE));
     }
     Ok(lines)
 }
@@ -894,6 +919,12 @@ mod tests
         assert!(!instance.matches(&first) && instance.matches(&second));
         let badge = Sender::Badge(7);
         assert!(badge.matches(&first) && badge.matches(&other) && !badge.matches(&second));
+        // A previous boot's slot is another process's, whatever its badge.
+        let previous = Slot {
+            state: SLOT_PREVIOUS,
+            ..first
+        };
+        assert!(!badge.matches(&previous) && name.matches(&previous));
         assert_eq!(badge.badge(), Some(7));
         assert_eq!(name.badge(), None);
         assert_eq!(
@@ -1108,7 +1139,7 @@ mod tests
             ),
             (3, SlotIdentity::Pending),
         ];
-        let lines = list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m))).unwrap();
+        let lines = list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m)), &mut || false).unwrap();
         assert_eq!(
             lines,
             vec![
@@ -1139,9 +1170,53 @@ mod tests
         assert_eq!(sender_line(&previous, None), "[gone] 2a previous -");
         logd.deny = true;
         assert_eq!(
-            list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m))),
+            list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m)), &mut || false),
             Err(Error::Refused(QUERY_DENIED))
         );
+    }
+
+    // Defect caught: an unsealed agent listed as the sealed app that created
+    // it, or a signer's text written with its control characters, which drive
+    // the terminal of whoever lists the senders.
+    #[test]
+    fn an_agent_is_listed_as_its_creators_and_a_signers_text_escaped()
+    {
+        use ipc::procmgr_labels::{IDENTITY_RECORDED, RootScope, TRUST_SCOPE_OWNER};
+        let slot = slot(0x2a, "helper", 1);
+        let identity = |flags| SlotIdentity::Recorded {
+            flags,
+            root: RootScope {
+                scope: TRUST_SCOPE_OWNER,
+                label: b"my\x1b[2J \"root\"",
+            },
+            identifier: b"org.example\n.editor",
+            entry: b"ed\\it",
+        };
+        let shown = "org.example\\u{a}.editor ed\\u{5c}it owner my\\u{1b}[2J \\u{22}root\\u{22}";
+        assert_eq!(
+            sender_line(&slot, Some(identity(IDENTITY_RECORDED))),
+            format!("[helper] 2a live {shown}")
+        );
+        assert_eq!(
+            sender_line(&slot, Some(identity(IDENTITY_RECORDED | IDENTITY_AGENT))),
+            format!("[helper] 2a live agent of {shown}")
+        );
+    }
+
+    // Defect caught: a listing that a logd restart cut in two printed, its
+    // later identities those of the next instance's senders of the same
+    // serials.
+    #[test]
+    fn a_listing_a_restart_cut_is_an_error()
+    {
+        let mut logd = Logd::new(table(), Vec::new());
+        let mut asked = 0;
+        let listed = list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m)), &mut || {
+            asked += 1;
+            true
+        });
+        assert_eq!(listed, Err(Error::Refused(QUERY_STALE)));
+        assert_eq!(asked, 1);
     }
 
     // Defect caught: a show run on the control authority or a sink setting on

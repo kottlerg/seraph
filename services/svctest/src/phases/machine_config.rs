@@ -25,9 +25,10 @@ use svctest_fixtures::statements::{
     SERVED_NAME, SPACE, SPACE_OWNER, UNBOUNDED_GRANT, UNHELD_SPACE, WRONG_ROLE,
 };
 
-use super::session_trust::{STATEMENT_FILES, Swapped, logged};
+use super::session_trust::{STATEMENT_FILES, Since, Swapped};
 use super::sessiond::{PROMPT, Session, hold_roots, operator};
 use crate::bootstrap::Caps;
+use crate::put_back::PutBack;
 use crate::runner::Phase;
 
 /// The phase's name, in its messages and skip lines.
@@ -85,6 +86,9 @@ pub fn phases() -> &'static [Phase]
 ///    step 4 recorded.
 /// 8. A second plain read judges the test statement as step 4 did and
 ///    applies nothing.
+///
+/// The phase leaves no `sequence` record, passed or failed ([`PutBack`]), so
+/// the next boot of the disk applies the test statement as a first one.
 fn machine_config_phase(caps: &Caps)
 {
     let index = format!("{CONFIG_DIR}/index");
@@ -98,12 +102,14 @@ fn machine_config_phase(caps: &Caps)
     assert_ne!(caps.logd_query, 0, "{PHASE}: no logd.query seed");
     let operator = operator(caps, PHASE);
     let query = caps.logd_query;
+    let _sequence = PutBack::removing(PHASE, sessiond_owners::sequence::PATH.to_owned());
     refused(
         operator,
         sl::READ_AS_REFUSE,
         sl::REFUSED_POLICY,
         "a read as refuse",
     );
+    let since = Since::now(query);
     let end = refused(
         operator,
         sl::READ_FAULT,
@@ -114,9 +120,8 @@ fn machine_config_phase(caps: &Caps)
         end, 0,
         "{PHASE}: the crashing reader's refusal carried no end"
     );
-    logged(
+    since.logged(
         PHASE,
-        query,
         "the machine's statement was refused: Reader(",
         "the crashing reader",
     );
@@ -128,20 +133,20 @@ fn machine_config_phase(caps: &Caps)
         let _wrong_role = Swapped::from(PHASE, statement, &["index"]);
         refused(operator, sl::READ_PLAIN, sl::REFUSED_INDEX, what);
     }
+    let since = Since::now(query);
     read(operator, 1);
     reader_origin(query);
-    plain_read_logged(query);
+    plain_read_logged(since);
+    let since = Since::now(query);
     owned_session(operator);
     let grants = format!("machine grants {GRANTS_DIR}/{OWNED_PROFILE}.grants");
-    logged(
+    since.logged(
         PHASE,
-        query,
         &format!("{grants} taken"),
         "the machine-owned session",
     );
-    logged(
+    since.logged(
         PHASE,
-        query,
         &format!("{grants}: {UNBOUNDED_GRANT} beyond the ceiling in every scope"),
         "the machine-owned session",
     );
@@ -160,21 +165,12 @@ fn machine_config_phase(caps: &Caps)
         );
     }
     read(operator, 0);
-    let path = sessiond_owners::sequence::PATH;
-    match std::fs::remove_file(path)
-    {
-        Ok(()) =>
-        {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
-        {}
-        Err(e) => panic!("{PHASE}: removing {path}: {e}"),
-    }
 }
 
 /// Step 4's refusals, each logged: of the machine profiles, `machine-ceiling`,
 /// `operator` and `machine-damaged`; of the spaces, `machine-image` and
-/// `machine-unheld`.
-fn plain_read_logged(query: u64)
+/// `machine-unheld`. `since` is of before the read.
+fn plain_read_logged(since: Since)
 {
     for (profile, why) in [
         (
@@ -188,9 +184,8 @@ fn plain_read_logged(query: u64)
         ),
     ]
     {
-        logged(
+        since.logged(
             PHASE,
-            query,
             &format!("machine profile {profile} refused: {why}"),
             "the plain read",
         );
@@ -206,12 +201,7 @@ fn plain_read_logged(query: u64)
         ),
     ]
     {
-        logged(
-            PHASE,
-            query,
-            why,
-            &format!("the plain read's space {space}"),
-        );
+        since.logged(PHASE, why, &format!("the plain read's space {space}"));
     }
 }
 

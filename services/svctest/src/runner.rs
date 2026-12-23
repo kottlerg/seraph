@@ -44,7 +44,9 @@ static MARKER_CLAIMED: AtomicBool = AtomicBool::new(false);
 /// and an allocation failure aborts through `handle_alloc_error` without
 /// running the panic hook. Each hook is therefore the last code its
 /// failing thread runs: the panic hook after std's default hook prints the
-/// panic, the allocation-error hook after it logs the failed size. Both
+/// panic, the allocation-error hook after it logs the failed size. The panic
+/// hook puts back the files the phase changed on the disk
+/// ([`crate::put_back`]), which allocates, so the other does not. Both then
 /// log `SOME TESTS FAILED` and request pwrmgr shutdown, so the run ends
 /// with the fail marker and a power-off (docs/testing.md § Cross-harness
 /// conventions) instead of an idle system. Install them in the parent run
@@ -55,7 +57,7 @@ pub fn install_failure_hooks()
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
-        fail_run();
+        fail_run(crate::put_back::on_failure);
     }));
     std::alloc::set_alloc_error_hook(alloc_error_hook);
 }
@@ -68,22 +70,25 @@ fn alloc_error_hook(layout: std::alloc::Layout)
         "memory allocation of {} failed",
         byte_size::ByteSize(layout.size() as u64)
     );
-    fail_run();
+    fail_run(|| ());
 }
 
-/// Log `SOME TESTS FAILED` and request pwrmgr shutdown, unless another
-/// path already claimed the marker. In that case the calling thread
-/// yields forever instead of returning: its caller aborts next, and the
-/// abort's fault would tear the process down while the claimant is still
-/// logging or sending `SHUTDOWN`. Exiting the thread is no substitute,
-/// since a main-thread exit also ends the process. The loop neither
-/// allocates nor panics, and the end of the process ends it: the
-/// claimant's power-off, its abort, or, when `report_pass` claimed and
-/// pwrmgr answers or fails the `SHUTDOWN`, the main thread's exit.
-fn fail_run()
+/// Run `put_back`, log `SOME TESTS FAILED` and request pwrmgr shutdown, unless
+/// another path already claimed the marker. `put_back` runs before the marker
+/// is logged, since `cargo xtask run` may end the guest a grace period after
+/// the marker. When another path claimed it, the calling thread yields forever
+/// instead of returning: its caller aborts next, and the abort's fault would
+/// tear the process down while the claimant is still logging or sending
+/// `SHUTDOWN`. Exiting the thread is no substitute, since a main-thread exit
+/// also ends the process. The loop neither allocates nor panics, and the end
+/// of the process ends it: the claimant's power-off, its abort, or, when
+/// `report_pass` claimed and pwrmgr answers or fails the `SHUTDOWN`, the main
+/// thread's exit.
+fn fail_run(put_back: fn())
 {
     if !MARKER_CLAIMED.swap(true, Ordering::AcqRel)
     {
+        put_back();
         std::os::seraph::log!("SOME TESTS FAILED");
         crate::phases::pwrmgr::request_shutdown(SHUTDOWN_CAP.load(Ordering::Acquire));
         return;

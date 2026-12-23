@@ -874,7 +874,7 @@ number of rights it defines:
 
 | Endpoint | Kinds (rights) | Kinds | Most rights |
 |---|---|---|---|
-| procmgr main | client (2: death event queue, which also lists the live badges and answers a sender's app identity; debug, which also mints a process's crash-report sender); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4); job root (2: list jobs, destroy a job) | 8 | 11 |
+| procmgr main | client (2: death event queue, which also lists the live badges and answers a sender's app identity; debug, which also mints a process's crash-report sender); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4); job root (2: list jobs, destroy a job); verified-index handle (0); tree creator (3: a session creator's but trust extension) | 10 | 11 |
 | procmgr crash endpoint | process binding (0); thread crash binding (0); debugger binding (0) | 3 | 0 |
 | memmgr | client (3: phys class, swap, pool status); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
@@ -892,7 +892,7 @@ number of rights it defines:
 | pwrmgr, acpid, crashd, swapd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
 
-The widths hold the largest of each with room: 8 kinds of 16, and 11 rights of 12 on an endpoint
+The widths hold the largest of each with room: 10 kinds of 16, and 11 rights of 12 on an endpoint
 whose server defines its rights. A server session's declared endpoint is the exception: its profile
 names its rights as bits of the field, so it may take all 12, and sessiond mints only the ones the
 profile declares. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved nonzero

@@ -323,7 +323,8 @@ const fn counted<const CODE: u8, const RIGHTS: u32>() -> KindRights
 const ENDPOINT_KINDS: &[&[KindRights]] = &[
     // procmgr's main endpoint: the client, the process handle, the release
     // token, the launcher handle, the job-control handle, the view installer,
-    // the session creator and the job root.
+    // the session creator, the job root, the verified-index handle and the
+    // tree creator.
     &[
         KindRights {
             kind: Kind::CLIENT,
@@ -356,6 +357,14 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         KindRights {
             kind: procmgr_labels::JOB_ROOT,
             rights: procmgr_labels::JOB_ROOT_RIGHTS,
+        },
+        KindRights {
+            kind: procmgr_labels::VERIFIED_INDEX,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: procmgr_labels::TREE_CREATOR,
+            rights: procmgr_labels::TREE_CREATOR_RIGHTS,
         },
     ],
     // procmgr's crash endpoint and a debugger's bindings: the process's own
@@ -400,8 +409,8 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
-    // sessiond's service endpoint: the client, with its operator, shutdown and
-    // console rights.
+    // sessiond's service endpoint: the client, with its operator, shutdown,
+    // console and remote rights.
     &[KindRights {
         kind: Kind::CLIENT,
         rights: sessiond_labels::CLIENT_RIGHTS,

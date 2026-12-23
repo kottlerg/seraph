@@ -44,7 +44,8 @@ pub const CREATE_PROCESS: u64 = 1;
 /// Replies `SUCCESS`; `INVALID_ARGUMENT` for one data word or a number past
 /// `u32::MAX`; `LOG_SOURCE_UNSET` for a process created on a session
 /// creator or a tree creator whose [`CONFIGURE_TREE`] has not committed a
-/// log source ([`TREE_LOG_SOURCE`]); and the codes of
+/// log source ([`TREE_LOG_SOURCE`]); `SPACE_HELD` for a member of a stopped
+/// job whose space the kernel refuses to hold; and the codes of
 /// `services/procmgr/docs/ipc-interface.md` § Label 2: `START_PROCESS`.
 pub const START_PROCESS: u64 = 2;
 
@@ -531,8 +532,10 @@ pub const RELEASE_TOKEN: Kind = Kind::new::<2>();
 /// when the process was gone already; a child whose create procmgr has
 /// not answered yet is left to that create, which is refused and tears
 /// the child down.
+/// On a handle that names a job (its identity the badge of a live job's first
+/// process), it destroys every process of the job, as [`DESTROY_JOB`] does.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Label 8:
-/// `DESTROY_PROCESS`.
+/// `DESTROY_PROCESS` and § Jobs.
 pub const DESTROY_PROCESS: u64 = 8;
 /// Query a process's state. Caller identifies the target via the badged
 /// `process_handle` (delivered by `ipc_recv` on procmgr's side). Reply
@@ -680,10 +683,11 @@ pub const CONFIGURE_NAMESPACE: u64 = 12;
 /// no room for cap[1] sends this request instead. Replies `SUCCESS`;
 /// `INVALID_BADGE` when the handle names no live process; `ALREADY_STARTED`
 /// once the child runs; `INVALID_ARGUMENT` without a cap, for a cap that is
-/// not an endpoint SEND, an unknown protocol, or a child that holds a creator
-/// endpoint; `OUT_OF_MEMORY` when the copy fails. procmgr deletes every cap
-/// the request carried. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 37:
+/// not an endpoint SEND, an unknown protocol, `CREATOR_ROUNDS_NAMED` on a
+/// restored child ([`CREATE_RESTORE`]), which resumes past the startup that
+/// reads its rounds, or a child that holds a creator endpoint; `OUT_OF_MEMORY`
+/// when the copy fails. procmgr deletes every cap the request carried.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 37:
 /// `CONFIGURE_CREATOR`.
 pub const CONFIGURE_CREATOR: u64 = 37;
 
@@ -697,10 +701,11 @@ pub const CONFIGURE_CREATOR: u64 = 37;
 pub const REGISTER_DEATH_EQ: u64 = 14;
 
 /// Right of a client badge on procmgr's main endpoint, right 0 of kind 0,
-/// that authorises `REGISTER_DEATH_EQ` and [`QUERY_LIVE_PROCESSES`]; a
-/// badge without it is refused. svcmgr mints it over identity 0 for logd.
-/// Who holds it is in `services/procmgr/docs/ipc-interface.md`
-/// § `REGISTER_DEATH_EQ` — install logd's death queue.
+/// that authorises `REGISTER_DEATH_EQ`, [`QUERY_LIVE_PROCESSES`] and
+/// [`QUERY_SENDER_IDENTITY`]; a badge without it is refused. svcmgr mints it
+/// over identity 0 for logd. Who holds it is in
+/// `services/procmgr/docs/ipc-interface.md` § `REGISTER_DEATH_EQ` — install
+/// logd's death queue.
 pub const DEATH_EQ_AUTHORITY: Rights = Rights::bit::<0>();
 
 /// List the badges of the live processes procmgr tracks, one page per
@@ -1000,12 +1005,13 @@ pub const VIEW_INSTALLER: Kind = Kind::new::<5>();
 /// create: its request gate serves [`CREATE_PROCESS`] and
 /// [`CREATE_FROM_FILE`] on it against [`HANDLE_TABLE`] and
 /// [`CREATE_FROM_APP`] against [`APP_TABLE`], each with no right, and
-/// [`MINT_VIEW_INSTALLER`] with [`SESSION_RIGHT_VIEW_INSTALLER`] and
-/// [`CONFIGURE_TREE`] with [`SESSION_RIGHT_CONFIGURE_TREE`], and refuses
-/// every other label on it. A [`CREATE_FROM_APP`] on a session
-/// creator carrying [`SESSION_RIGHT_HIDDEN_ENTRY`] may start an app's hidden
-/// entry, whatever the holder's own identity. svcmgr delivers it to the
-/// service whose recipe sets `session_creator = yes`, sessiond. Specified in
+/// [`MINT_VIEW_INSTALLER`] with [`SESSION_RIGHT_VIEW_INSTALLER`],
+/// [`CONFIGURE_TREE`] with [`SESSION_RIGHT_CONFIGURE_TREE`] and
+/// [`TRUST_EXTEND`] with [`SESSION_RIGHT_TRUST_EXTEND`], and refuses every
+/// other label on it. A [`CREATE_FROM_APP`] on a session creator carrying
+/// [`SESSION_RIGHT_HIDDEN_ENTRY`] may start an app's hidden entry, whatever
+/// the holder's own identity. svcmgr delivers it to the service whose recipe
+/// sets `session_creator = yes`, sessiond. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Session creator.
 pub const SESSION_CREATOR: Kind = Kind::new::<6>();
 
@@ -1346,11 +1352,10 @@ pub const MAKE_RESIDENT: u64 = 30;
 /// `SIGNATURE_REFUSED` when the copy does not verify; `LIMIT` when the max of
 /// the sender's budget node or of an ancestor refuses the run; `IO_ERROR`,
 /// `OUT_OF_MEMORY` and `MAP_FAILED` as for [`CREATE_FROM_FILE`]'s read;
-/// `procmgr_errors::BUSY`, after the checks above and before any read, when
-/// the sender has a request that waits on a server it chose in flight, or
-/// procmgr's total of such requests is, the reply carrying back the request's
-/// caps (`crate::procmgr_busy`).
-/// Specified in `services/procmgr/docs/ipc-interface.md` § `READ_VERIFIED`.
+/// `procmgr_errors::BUSY`, after the checks above and before any read, for the
+/// causes that code lists, the reply carrying back the request's caps
+/// (`crate::procmgr_busy`). Specified in
+/// `services/procmgr/docs/ipc-interface.md` § `READ_VERIFIED`.
 pub const READ_VERIFIED: u64 = 31;
 
 /// Give each page of a range of a process's memory-object attachments that
@@ -1403,11 +1408,10 @@ pub const MAKE_PRIVATE: u64 = 32;
 /// `OUT_OF_MEMORY` when the account refused otherwise or failed a call,
 /// granted a run procmgr refuses, or the object would take more grants than
 /// one seal names; `procmgr_errors::BUSY`, after the checks before the
-/// capture and before any call on the account, when the sender has a request
-/// that waits on a server it chose in flight, or procmgr's total of such
-/// requests is, the reply carrying back the request's caps
-/// (`crate::procmgr_busy`). Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 33: `SNAPSHOT`.
+/// capture and before any call on the account, for the causes that code lists,
+/// the reply carrying back the request's caps (`crate::procmgr_busy`).
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 33:
+/// `SNAPSHOT`.
 pub const SNAPSHOT: u64 = 33;
 
 /// Enter or end the sender's quiesce point, where it consents to a
@@ -1813,7 +1817,8 @@ impl<'a> ReadAppFileRequest<'a>
 
 /// Create a new process from an entry of an app, or from a program of the
 /// creator's own app (docs/process-lifecycle.md § Creation from an App).
-/// Sent on the creator's own procmgr cap, a client badge of kind 0;
+/// Sent on the creator's own procmgr cap, a client badge of kind 0, on a
+/// [`SESSION_CREATOR`] or on a [`TREE_CREATOR`], each with no right needed;
 /// procmgr's request gate ([`APP_TABLE`]) refuses any other kind, a word
 /// count outside [`CREATE_FROM_APP_MIN_WORDS`] to
 /// [`CREATE_FROM_APP_MAX_WORDS`], a cap count outside 1 to 4 and a label with
@@ -1850,10 +1855,10 @@ impl<'a> ReadAppFileRequest<'a>
 /// root pin and identifier the entry names, requires the entry it names to be
 /// marked `interpreter`, and runs that entry's executable. A hidden entry is
 /// created only for a creator whose recorded identity is the app's, or on a
-/// [`SESSION_CREATOR`] carrying [`SESSION_RIGHT_HIDDEN_ENTRY`], and
-/// [`CREATE_APP_OWN_PROGRAM`] only for a creator with a recorded identity,
-/// whose app it names. procmgr records the identity on the child
-/// ([`QUERY_IDENTITY`]).
+/// [`SESSION_CREATOR`] or [`TREE_CREATOR`] carrying
+/// [`SESSION_RIGHT_HIDDEN_ENTRY`], and [`CREATE_APP_OWN_PROGRAM`] only for a
+/// creator with a recorded identity, whose app it names. procmgr records the
+/// identity on the child ([`QUERY_IDENTITY`]).
 ///
 /// Reply: `data[0]` as for [`CREATE_FROM_FILE`], and the caps
 /// `[launcher_handle, node_handle?]`: a [`LAUNCHER_HANDLE`] badge with every
@@ -1865,8 +1870,8 @@ impl<'a> ReadAppFileRequest<'a>
 /// or sets a refused or reserved flag, or an executable's line of zero bytes
 /// or longer than [`READ_VERIFIED_IMAGE_MAX`]; `UNAUTHORIZED` from a creator
 /// whose signature policy does not hold the app role, for a hidden entry
-/// from another identity on no [`SESSION_CREATOR`] carrying
-/// [`SESSION_RIGHT_HIDDEN_ENTRY`], and for a program path from another
+/// from another identity on no [`SESSION_CREATOR`] or [`TREE_CREATOR`]
+/// carrying [`SESSION_RIGHT_HIDDEN_ENTRY`], and for a program path from another
 /// identity; `procmgr_errors::BUSY` as for [`READ_VERIFIED`];
 /// `SIGNATURE_REFUSED`, `procmgr_errors::SEAL_MISMATCH`,
 /// `procmgr_errors::FILE_MISMATCH`, `procmgr_errors::NOT_IN_SEAL` and
@@ -2098,7 +2103,8 @@ pub(crate) fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], 
 /// Caps as [`CREATE_FROM_FILE`]'s: `[file_cap, creator_endpoint?,
 /// charge_node?, argv_env?, death_relay?]`, the file a node cap on the
 /// creator's fs driver, which procmgr opens, reads once and closes, and
-/// deletes on every outcome; procmgr deletes every cap the create does not
+/// deletes on every outcome but a `procmgr_errors::BUSY` refusal, which
+/// carries every cap back; procmgr deletes every cap the create does not
 /// keep.
 ///
 /// procmgr admits the create when the creator's tree carries the unsealed
@@ -2665,8 +2671,13 @@ pub fn launcher_rights_for(kind: Kind, rights: Rights) -> Option<Rights>
 /// Refusals: `INVALID_BADGE` when the handle names no live process, or the
 /// process ended during the stop; `SPACE_HELD` when a hold procmgr did not
 /// take holds the space; `OUT_OF_MEMORY` when procmgr's `CSpace` refused
-/// the copy of the space's cap the hold names. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 41: `STOP`.
+/// the copy of the space's cap the hold names.
+///
+/// On a handle that names a job (its identity the badge of a live job's first
+/// process), it stops the job: every member, as one process is stopped, and
+/// each member started while the job is stopped. The job's own observers that
+/// asked for stops and continues are posted one stop of it too. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 41: `STOP` and § Jobs.
 pub const STOP: u64 = 41;
 
 /// Continue a stopped process: procmgr ends the stop and releases its hold of
@@ -2681,8 +2692,10 @@ pub const STOP: u64 = 41;
 /// with nothing posted; a release the kernel refuses, of a space whose teardown
 /// began, commits as made. `INVALID_BADGE` when the handle names no live
 /// process; `OUT_OF_MEMORY` when procmgr's `CSpace` refused the copy of the
-/// space's cap the release names, the process staying stopped. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 42: `CONTINUE`.
+/// space's cap the release names, the process staying stopped. On a handle
+/// that names a job it continues every member, as [`STOP`] stops them.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 42:
+/// `CONTINUE` and § Jobs.
 pub const CONTINUE: u64 = 42;
 
 /// Bind an observer of the process a handle names: `data[0]` is the
@@ -2692,15 +2705,19 @@ pub const CONTINUE: u64 = 42;
 /// continue of it too when the flags carry [`OBSERVE_TRANSITIONS`], one
 /// [`ObserverEvent`] each with the correlator as its tag, and drops the
 /// observer once the end is posted: an observer bound without the flag is
-/// posted one entry in its life. Sent on a launcher handle carrying
-/// [`LAUNCHER_RIGHT_OBSERVE`], a job-control handle carrying
-/// [`JOB_RIGHT_OBSERVE`], or a process handle, with one or two data words
-/// and one capability; procmgr's request gate ([`HANDLE_TABLE`]) refuses any
-/// other request.
+/// posted one entry in its life. On a handle that names a job (its identity
+/// the badge of a live job's first process) the observer is the job's, not the
+/// first process's: the end posted is the job's, after its last process ended,
+/// with cause [`OBSERVE_CAUSE_JOB_ENDED`] and code 0, and the stops and
+/// continues are the job's (§ Jobs of the document below). Sent on a launcher
+/// handle carrying [`LAUNCHER_RIGHT_OBSERVE`], a job-control handle carrying
+/// [`JOB_RIGHT_OBSERVE`], or a process handle, with one or two data words and
+/// one capability; procmgr's request gate ([`HANDLE_TABLE`]) refuses any other
+/// request.
 ///
 /// Replies `SUCCESS`. Refusals: `INVALID_ARGUMENT` when `cap[0]` is no event
 /// queue cap carrying POST, or the flags set a bit other than
-/// [`OBSERVE_TRANSITIONS`]; `LIMIT` when the process has
+/// [`OBSERVE_TRANSITIONS`]; `LIMIT` when the process, or the job, has
 /// `process_table::observers::OBSERVERS_MAX` observers already;
 /// `INVALID_BADGE` when the handle names no live process; `OUT_OF_MEMORY`
 /// when procmgr's heap or its `CSpace` refuses the observer. The cap of a
@@ -2733,7 +2750,10 @@ pub const STOP_SELF: u64 = 46;
 /// ([`HANDLE_TABLE`]) refuses any other request with
 /// `gate::REQUEST_REFUSED`. The upcall of a stopped process is delivered
 /// after its [`CONTINUE`] (docs/process-lifecycle.md § Stop and Capture
-/// Holds).
+/// Holds). On a handle that names a job (its identity the badge of a live
+/// job's first process) the interrupt is made on every member, and the reply
+/// says that a default applied when one member's did
+/// (`services/procmgr/docs/ipc-interface.md` § Jobs).
 ///
 /// Replies `SUCCESS` with `data[0]` [`INTERRUPT_POSTED`] when the upcall is
 /// posted or one is already pending, or [`INTERRUPT_DEFAULT_APPLIED`] when the
@@ -3476,50 +3496,51 @@ pub const DESTROY_JOB: u64 = 53;
 
 /// Open a verified-index handle on a machine's provisioning statement: sent
 /// on the sender's own procmgr cap, a client badge of kind 0, with any
-/// rights, `caps[0]` the statement's directory (deleted whatever the
-/// outcome) and the data words an [`OpenIndexRequest`] lays out: the
-/// `machine-config.trust` and `owner-trust.trust` counts, whether the
-/// machine's local root is admitted ([`INDEX_ADMIT_LOCAL`]), and the pins of
-/// the roots the statement may be signed under, 0 to [`INDEX_ADMIT_MAX`] with
-/// the local root and 1 to [`INDEX_ADMIT_MAX`] without it. procmgr admits the
-/// local root as the pin of the boot trust store's one anchor marked
-/// `MACHINE_LOCAL`, and nothing when the store holds none. It reads the
-/// directory's `index` once into frames on the sender's account, verifies it
-/// in the machine-configuration role under `/data/machine/config/index`,
-/// refuses it unless the root that verified it is one it admits, and parses it
-/// as a statement index
-/// (`objsig::Statement`). Reply (`SUCCESS`): `caps[0]` the handle, a SEND
-/// of kind [`VERIFIED_INDEX`], and the words an [`OpenIndexReply`] lays
-/// out: the index's `sequence` and the pin of the root that verified it.
-/// A process holds at most [`INDEX_HANDLES_PER_PROCESS`] handles at once;
-/// each is closed by [`CLOSE_INDEX`] or at its opener's end.
+/// rights, `caps[0]` the statement's directory (deleted on every outcome but a
+/// `BUSY` refusal, which carries it back) and the data words an
+/// [`OpenIndexRequest`] lays out: the `machine-config.trust` and
+/// `owner-trust.trust` counts, whether the machine's local root is admitted
+/// ([`INDEX_ADMIT_LOCAL`]), and the pins of the roots the statement may be
+/// signed under, 0 to [`INDEX_ADMIT_MAX`] with the local root and 1 to
+/// [`INDEX_ADMIT_MAX`] without it. procmgr admits the local root as the pin of
+/// the boot trust store's one anchor marked `MACHINE_LOCAL`, and nothing when
+/// the store holds none. It reads the directory's `index` once into frames on
+/// the sender's account, verifies it in the machine-configuration role under
+/// `/data/machine/config/index`, refuses it unless the root that verified it
+/// is one it admits, and parses it as a statement index (`objsig::Statement`).
+/// Reply (`SUCCESS`): `caps[0]` the handle, a SEND of kind [`VERIFIED_INDEX`],
+/// and the words an [`OpenIndexReply`] lays out: the index's `sequence` and
+/// the pin of the root that verified it. A process holds at most
+/// [`INDEX_HANDLES_PER_PROCESS`] handles at once; each is closed by
+/// [`CLOSE_INDEX`] or at its opener's end.
 ///
 /// Refusals: `INVALID_ARGUMENT` for words an [`OpenIndexRequest`] does not
 /// hold or an index past [`STATEMENT_INDEX_MAX`]; `LIMIT` when the sender
 /// holds [`INDEX_HANDLES_PER_PROCESS`] handles; `FILE_MISMATCH` when the
 /// directory holds no `index` file; `SIGNATURE_REFUSED` when the index does
 /// not verify or does not parse; `NOT_ADMITTED` when the root that verified
-/// it is none of the roots it admits; a read's codes. Specified in
+/// it is none of the roots it admits; `procmgr_errors::BUSY` as for
+/// [`READ_VERIFIED`]; a read's codes. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 54: `OPEN_INDEX`.
 pub const OPEN_INDEX: u64 = 54;
 
 /// Read a member file of a statement through a verified-index handle: sent on
 /// the sender's own procmgr cap, a client badge of kind 0, with any rights,
-/// `caps[0]` the handle (a copy the sender derived; deleted whatever the
-/// outcome) and a [`ReadMemberRequest`]: the member's relative name in a name
-/// block at word 0. procmgr finds the name's line in the index, reads the
-/// file once into one run of frames on the sender's account, verifies it in
-/// the machine-configuration role under `/data/machine/config/<name>` and a
-/// root among the handle's pins, checks the body's SHA-512 against the
-/// line's, and replies as [`READ_VERIFIED`] does
-/// ([`ReadVerifiedReply`]). Refusals: `INVALID_ARGUMENT` for a name block
-/// that is missing or past [`READ_MEMBER_NAME_MAX`], or a `caps[0]` that is
-/// no handle on procmgr's endpoint; `INVALID_BADGE` for a handle of another
-/// kind or one closed; `NOT_IN_INDEX` for a name the index does not hold;
-/// `SIGNATURE_REFUSED` when the file does not verify; `NOT_ADMITTED` when
-/// its root is none of the pins; `FILE_MISMATCH` when its body is not the
-/// line's; a read's codes. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 55: `READ_MEMBER`.
+/// `caps[0]` the handle (a copy the sender derived; deleted on every outcome
+/// but a `BUSY` refusal, which carries it back) and a [`ReadMemberRequest`]:
+/// the member's relative name in a name block at word 0. procmgr finds the
+/// name's line in the index, reads the file once into one run of frames on the
+/// sender's account, verifies it in the machine-configuration role under
+/// `/data/machine/config/<name>` and a root among the handle's pins, checks
+/// the body's SHA-512 against the line's, and replies as [`READ_VERIFIED`]
+/// does ([`ReadVerifiedReply`]). Refusals: `INVALID_ARGUMENT` for a name block
+/// that is missing or past [`READ_MEMBER_NAME_MAX`], or a `caps[0]` that is no
+/// handle on procmgr's endpoint; `INVALID_BADGE` for a handle of another kind
+/// or one closed; `NOT_IN_INDEX` for a name the index does not hold;
+/// `SIGNATURE_REFUSED` when the file does not verify; `NOT_ADMITTED` when its
+/// root is none of the pins; `FILE_MISMATCH` when its body is not the line's;
+/// `procmgr_errors::BUSY` as for [`READ_VERIFIED`]; a read's codes. Specified
+/// in `services/procmgr/docs/ipc-interface.md` § Label 55: `READ_MEMBER`.
 pub const READ_MEMBER: u64 = 55;
 
 /// Close a verified-index handle: sent on the handle ([`VERIFIED_INDEX`]),
@@ -3531,20 +3552,20 @@ pub const CLOSE_INDEX: u64 = 56;
 /// Build the anchor set of a process tree and mint its tree creator: sent on
 /// a session creator ([`SESSION_CREATOR`]) carrying
 /// [`SESSION_RIGHT_TRUST_EXTEND`], `caps[0]` a verified-index handle (a
-/// copy; deleted whatever the outcome), `caps[1]` a charge-only handle to
-/// the budget node the set is charged to (`memmgr_labels::NODE_CHARGE_ONLY`;
-/// it goes to memmgr with the set's grant, or is deleted), and
+/// copy; deleted on every outcome but a `BUSY` refusal), `caps[1]` a
+/// charge-only handle to the budget node the set is charged to
+/// (`memmgr_labels::NODE_CHARGE_ONLY`; it goes to memmgr with the set's grant,
+/// or is deleted, but for a `BUSY` refusal, which carries both caps back), and
 /// `data[0]` the statement's trust directories, a mask of
 /// [`TRUST_DIR_MACHINE`] ([`trust_dirs`]). procmgr reads each trust file of
-/// each directory through the handle as [`READ_MEMBER`] does, takes the
-/// root each holds (`objsig::parse_trust_file`), refuses a directory of more
-/// trust files than the handle's count for it, builds the set
-/// (`objsig::AnchorSet`), keeps it in frames charged to the node, and
-/// replies (`SUCCESS`) `caps[0]`, a SEND of kind [`TREE_CREATOR`], and
-/// `data[0]`, the roots in the set. A tree creator is served the session
-/// creator's creates, each child recorded with the set, and
-/// [`RELEASE_TREE_CREATOR`]; it is never served `TRUST_EXTEND`, so it never
-/// mints or widens a set.
+/// each directory through the handle as [`READ_MEMBER`] does, takes the root
+/// each holds (`objsig::parse_trust_file`), refuses a directory of more trust
+/// files than the handle's count for it, builds the set (`objsig::AnchorSet`),
+/// keeps it in frames charged to the node, and replies (`SUCCESS`) `caps[0]`,
+/// a SEND of kind [`TREE_CREATOR`], and `data[0]`, the roots in the set. A
+/// tree creator is served the session creator's creates, each child recorded
+/// with the set, and [`RELEASE_TREE_CREATOR`]; it is never served
+/// `TRUST_EXTEND`, so it never mints or widens a set.
 ///
 /// Refusals: `INVALID_ARGUMENT` for a `data[0]` [`trust_dirs`] does not
 /// take, or a cap that is no handle on procmgr's endpoint;
@@ -3552,8 +3573,9 @@ pub const CLOSE_INDEX: u64 = 56;
 /// a directory past its count or a set past `objsig::SET_MAX` roots, or when
 /// memmgr refuses the grant at a max; `TRUST_REFUSED` for a trust file that
 /// is no root of the app role, or whose root shares a boot-store root's key
-/// id under another key; a member read's codes. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 57: `TRUST_EXTEND`.
+/// id under another key; `procmgr_errors::BUSY` as for [`READ_VERIFIED`]; a
+/// member read's codes. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § Label 57: `TRUST_EXTEND`.
 pub const TRUST_EXTEND: u64 = 57;
 
 /// End a tree creator: sent on it ([`TREE_CREATOR`]), no word, no cap. The
@@ -5288,28 +5310,6 @@ mod proofs
         property::narrow_request_holds(&property::any_message::<3>());
     }
 
-    /// Every payload word: an observer's event is read exactly
-    /// (`property::observer_event_holds`). No loop runs, so no unwind bound
-    /// is needed.
-    #[kani::proof]
-    fn every_observer_event_is_read_exactly()
-    {
-        property::observer_event_holds(kani::any());
-    }
-
-    /// Every request of up to 3 data words is decoded as an `INTERRUPT`
-    /// exactly when its 2 words are a code below 2^32 and a default's code,
-    /// and read back as it was built (`property::interrupt_request_holds`).
-    /// The longest loop is the builder's walk of the 2 words, so an unwind
-    /// bound of 4 covers it.
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn every_interrupt_request_is_decoded_exactly()
-    {
-        property::interrupt_request_holds(&property::any_message::<3>());
-    }
-
-    /// Every request of up to 3 data words is decoded as an `EXIT_AS`
     /// Every request of up to 3 data words is decoded as an `OBSERVE` exactly
     /// when its flags word sets no bit but `OBSERVE_TRANSITIONS`, and read
     /// back as it was built (`property::observe_request_holds`). Unwind bound
@@ -5333,6 +5333,28 @@ mod proofs
         property::start_numbers_holds(&words[..count]);
     }
 
+    /// Every payload word: an observer's event is read exactly
+    /// (`property::observer_event_holds`). No loop runs, so no unwind bound
+    /// is needed.
+    #[kani::proof]
+    fn every_observer_event_is_read_exactly()
+    {
+        property::observer_event_holds(kani::any());
+    }
+
+    /// Every request of up to 3 data words is decoded as an `INTERRUPT`
+    /// exactly when its 2 words are a code below 2^32 and a default's code,
+    /// and read back as it was built (`property::interrupt_request_holds`).
+    /// The longest loop is the builder's walk of the 2 words, so an unwind
+    /// bound of 4 covers it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_interrupt_request_is_decoded_exactly()
+    {
+        property::interrupt_request_holds(&property::any_message::<3>());
+    }
+
+    /// Every request of up to 3 data words is decoded as an `EXIT_AS`
     /// exactly when its 2 words are an end's cause and a code below 2^32, read
     /// back as it was built, and given a voluntary reason or `EXIT_KILLED`
     /// (`property::exit_as_request_holds`). Unwind bound as for

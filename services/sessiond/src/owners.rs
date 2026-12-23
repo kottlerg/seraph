@@ -21,10 +21,10 @@ use crate::profiles::Loaded;
 const READ_MAX: usize = RECORDS_MAX * RECORD_SIZE;
 
 /// Log the owner of each profile in `loaded`, several to a line
-/// (`sessiond_owners::owner_lines`), then read the owner registry,
-/// log each record that did not decode, and return it with the image
-/// profiles' owners reserved. A registry that cannot be read is
-/// `Registry::unreadable`, which gives no owner.
+/// (`sessiond_owners::owner_lines`), then read the owner registry, log each
+/// record that did not decode, and return it with the image profiles' owners
+/// reserved. A registry that cannot be read, or beside which those owners
+/// cannot be reserved, is `Registry::unreadable`, which gives no owner.
 pub fn report(loaded: &Loaded) -> Registry
 {
     let owners = loaded
@@ -65,7 +65,14 @@ pub fn report(loaded: &Loaded) -> Registry
             Registry::unreadable()
         }
     };
-    registry.reserve(loaded.records.iter().map(|record| record.owner));
+    let owners = loaded.records.iter().map(|record| record.owner);
+    if registry.reserve(owners).is_err()
+    {
+        std::os::seraph::log!(
+            error: "no memory to reserve the image profiles' owners: the owner registry gives no owner"
+        );
+        return Registry::unreadable();
+    }
     registry
 }
 

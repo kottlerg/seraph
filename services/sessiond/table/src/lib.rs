@@ -76,7 +76,7 @@ pub const BOOTSTRAP_IDENTITY_BIT: u64 = 1u64 << 47;
 const BOOTSTRAP_GENERATION_MASK: u64 = 0x7FFF;
 
 /// The identity of the badges sessiond mints for a session's view service
-/// and configuration reader: [`BOOTSTRAP_IDENTITY_BIT`], the low 15 bits of
+/// and its leader's resolvers: [`BOOTSTRAP_IDENTITY_BIT`], the low 15 bits of
 /// the key's generation, and its slot in the low 32 bits, so
 /// [`Tables::session_of_identity`] finds the session from its slot, and a
 /// SEND of the slot's earlier session names it only when the two
@@ -85,6 +85,29 @@ const BOOTSTRAP_GENERATION_MASK: u64 = 0x7FFF;
 pub const fn bootstrap_identity(key: u64) -> u64
 {
     BOOTSTRAP_IDENTITY_BIT | (((key >> 32) & BOOTSTRAP_GENERATION_MASK) << 32) | (key & 0xFFFF_FFFF)
+}
+
+/// The key `LIST_CANDIDATES` lists run `run` of the statement reader under,
+/// for an instance whose random draw is `seed`: of a session's kind
+/// ([`SESSION_KEY_BIT`]) of the slot [`READER_SLOT`], which no table reaches,
+/// with the generation drawn from `seed` and moved on by each run. So a key
+/// names one run, and a stop decided on an earlier run, of this instance or,
+/// but for a chance of about 2^-31, of an earlier one, stops no later one.
+#[must_use]
+pub const fn reader_key(seed: u64, run: u64) -> u64
+{
+    let generation = seed.wrapping_add(run) & slots::GENERATION_MASK as u64;
+    SESSION_KEY_BIT | (generation << slots::GENERATION_SHIFT) | READER_SLOT
+}
+
+/// The slot of a statement reader's key ([`reader_key`]).
+const READER_SLOT: u64 = u32::MAX as u64;
+
+/// Whether `key` names a run of the statement reader ([`reader_key`]).
+#[must_use]
+pub const fn is_reader_key(key: u64) -> bool
+{
+    key & SESSION_KEY_BIT != 0 && key & 0xFFFF_FFFF == READER_SLOT
 }
 
 /// The slot of a key: the low 32 bits.
@@ -290,6 +313,33 @@ mod tests
         let identity = bootstrap_identity(key);
         assert_eq!(slot_of_key(identity), 9);
         assert_ne!(identity, bootstrap_identity(key + (1u64 << 32)));
+    }
+
+    // Defect caught: two runs of the statement reader listed under one key,
+    // so a stop oomd decided on one destroys the next; or a reader's key
+    // read as a job's, or as the key of a session a table holds.
+    #[test]
+    fn a_reader_key_names_one_run_and_no_session()
+    {
+        let keys = [
+            reader_key(7, 1),
+            reader_key(7, 2),
+            reader_key(8, 2),
+            reader_key(u64::MAX, 1),
+            reader_key(u64::from(slots::GENERATION_MASK), 2),
+        ];
+        assert_ne!(keys[0], keys[1], "the next run");
+        assert_ne!(keys[1], keys[2], "another instance's");
+        for key in keys
+        {
+            assert_eq!(Key::of(key), Key::Session(key));
+            assert!(is_reader_key(key));
+        }
+        let mut sessions = Slots::seeded(7);
+        let _ = sessions.adopt(Storage::with_capacity(1).unwrap());
+        assert!(!is_reader_key(sessions.insert(()).unwrap()));
+        assert!(sessions.get(keys[0]).is_none());
+        assert!(!is_reader_key(u64::from(u32::MAX)), "a job's key");
     }
 
     #[test]

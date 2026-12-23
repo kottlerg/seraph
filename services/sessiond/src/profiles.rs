@@ -106,8 +106,10 @@ pub struct Record
     /// Whether each restart keeps its endpoints or renews them, its
     /// `endpoint_restart` (`crate::endpoints`).
     pub endpoint_restart: EndpointRestart,
-    /// The test seeds its leader receives by name, bit `i` for
-    /// `sessiond_labels::TEST_SEEDS[i]`: its `seeds`.
+    /// The test seeds its sessions' view service receives by name
+    /// (`NAMED_CAPS`) and grants to a launch whose grant names them, bit `i`
+    /// for `sessiond_labels::TEST_SEEDS[i]`: its `seeds`. No leader receives
+    /// one.
     pub seeds: u8,
     /// What sessiond does when its leader ends: its `on_exit`.
     pub on_exit: OnExit,
@@ -127,13 +129,14 @@ pub struct Record
 /// An endpoint a profile uses.
 pub struct Use
 {
-    /// `<profile>:<endpoint>`, the name its SEND arrives under.
+    /// `<profile>:<endpoint>`, the name its SEND arrives under, or its resolver
+    /// when the server's `endpoint_restart` is `revoke`.
     pub name: String,
     /// The index of the record of the profile serving it.
     pub server: usize,
     /// The index of the endpoint in that record's `endpoints`.
     pub endpoint: usize,
-    /// The rights its badge carries.
+    /// The rights the badge of its SEND carries.
     pub rights: Rights,
 }
 
@@ -247,6 +250,11 @@ pub struct Texts
     pub policy: Vec<u8>,
     /// Each image profile's text, by its record's index.
     pub profiles: Vec<Vec<u8>>,
+    /// The name of every profile the signed index of [`PROFILES_DIR`] names,
+    /// taken or refused: a machine profile of one of them is refused
+    /// (`crate::machine`), so a refused image profile's name, which image
+    /// policy may bind, is not the statement's to take.
+    pub names: Vec<Label>,
 }
 
 /// The machine profiles sessiond applied, by their index less the image
@@ -344,7 +352,7 @@ pub fn load(held: u8) -> Loaded
             policy::decode(b"").unwrap_or_else(|_| unreachable_policy())
         }
     };
-    let files = read_profiles();
+    let (names, files) = read_profiles();
     let mut taken: Vec<(Profile<'_>, OwnerId)> = Vec::new();
     for (name, data) in &files
     {
@@ -371,7 +379,7 @@ pub fn load(held: u8) -> Loaded
     };
     if loaded.machine.is_some()
     {
-        loaded.texts = keep_texts(&loaded.records, policy_data.as_ref(), &files);
+        loaded.texts = keep_texts(&loaded.records, policy_data.as_ref(), &files, names);
     }
     read_grants(&mut loaded);
     let ceiling = read_machine_grants();
@@ -389,14 +397,22 @@ pub fn load(held: u8) -> Loaded
 
 /// Copies of image policy's text `policy` and of the text in `files` of each
 /// profile of `records`, by its index, which a statement's apply decodes
-/// again. A copy not made is logged, and leaves no text kept: no machine
-/// profile is taken then (`crate::machine`).
+/// again, with `names`, the image profiles' names. A copy not made, or names
+/// not known (`None`), is logged, and leaves no text kept: no machine profile
+/// is taken then (`crate::machine`).
 fn keep_texts(
     records: &[Record],
     policy: Option<&VerifiedData>,
     files: &[(String, VerifiedData)],
+    names: Option<Vec<Label>>,
 ) -> Texts
 {
+    let Some(names) = names
+    else
+    {
+        std::os::seraph::log!(warn: "the image profiles' names are not known: no machine profile is taken");
+        return Texts::default();
+    };
     let copy = |bytes: &[u8]| {
         let mut kept = Vec::new();
         kept.try_reserve_exact(bytes.len()).ok()?;
@@ -415,7 +431,11 @@ fn keep_texts(
         });
     if let (true, Some(policy)) = (kept, copy(policy.map_or(&[][..], VerifiedData::bytes)))
     {
-        Texts { policy, profiles }
+        Texts {
+            policy,
+            profiles,
+            names,
+        }
     }
     else
     {
@@ -686,16 +706,19 @@ pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>
     }
 }
 
-/// The profiles' files the signed index of [`PROFILES_DIR`] names, each
-/// with its profile's name; a file not read is logged and left out.
-fn read_profiles() -> Vec<(String, VerifiedData)>
+/// The names of the profiles whose files the signed index of
+/// [`PROFILES_DIR`] names, `None` when the index was not read or the names not
+/// kept, and those files, each with its profile's name; a file not read is
+/// logged and left out.
+fn read_profiles() -> (Option<Vec<Label>>, Vec<(String, VerifiedData)>)
 {
     let mut files = Vec::new();
     let Some(dir) = IndexedDir::open(PROFILES_DIR)
     else
     {
-        return files;
+        return (None, files);
     };
+    let mut names = Some(Vec::new());
     dir.report_unnamed();
     for file in dir.names()
     {
@@ -705,13 +728,22 @@ fn read_profiles() -> Vec<(String, VerifiedData)>
             std::os::seraph::log!(warn: "{PROFILES_DIR}/{file}: not a profile, not read");
             continue;
         };
+        // No machine profile has a name that is no label.
+        if let Some(label) = Label::new(name.as_bytes())
+        {
+            names = names.and_then(|mut names: Vec<Label>| {
+                names.try_reserve(1).ok()?;
+                names.push(label);
+                Some(names)
+            });
+        }
         if let Some(data) = dir.read(file)
             && files.try_reserve(1).is_ok()
         {
             files.push((String::from(name), data));
         }
     }
-    files
+    (names, files)
 }
 
 /// Read and decode the image grants the signed index of [`GRANTS_DIR`]

@@ -6,22 +6,22 @@
 //! sessiond: the supervisor of operator sessions
 //! (services/sessiond/README.md, docs/session-supervision.md).
 //!
-//! Every session is started from a profile: at start sessiond reads the
-//! image's profiles, image policy and image grants through procmgr's
-//! verified read and keeps the profiles it takes (`profiles`). An interface
-//! (the terminal) registers itself and opens a session of a profile image
-//! policy binds to its id through the SEND svcmgr publishes as
-//! `sessiond.operator` (`ipc::sessiond_labels`); sessiond starts each
-//! profile that starts at boot itself, in `requires` order, and restarts a
-//! server's session within its profile's limit. For each session sessiond
-//! makes a budget node under its own, outside the system reserve, with a
-//! services node and a jobs node under it (`sessiond_config::launch`), and
-//! creates the session's leader, the app entry its profile names, from the
-//! session's sets, charged to the jobs node and contained, so a leader's end destroys every process it
-//! started. An interface hands it the leader's stdio pipes and death relay,
-//! and sessiond starts the leader with its own namespace root. pwrmgr ends
-//! every session before the machine goes down
-//! (`sessiond_labels::END_SESSIONS`): sessiond posts each leader the
+//! Every session is started from a profile: at start sessiond reads the image's
+//! profiles, image policy and image grants through procmgr's verified read and
+//! keeps the profiles it takes (`profiles`). An interface (the terminal)
+//! registers itself and opens a session of a profile image policy binds to its
+//! id through the SEND svcmgr publishes as `sessiond.operator`
+//! (`ipc::sessiond_labels`); sessiond starts each profile that starts at boot
+//! itself, in `requires` order, and restarts a server's session within its
+//! profile's limit. For each session sessiond makes a budget node under its
+//! own, outside the system reserve, with a services node and a jobs node under
+//! it (`sessiond_config::launch`), and creates the session's leader, the app
+//! entry its profile names, from the session's sets, charged to the jobs node
+//! and contained, so a leader's end destroys every process it started. An
+//! interface hands it the leader's stdio pipes and death relay, and sessiond
+//! starts the leader, whose namespace root, its session view's root, was
+//! installed at its create. pwrmgr ends every session before the machine goes
+//! down (`sessiond_labels::END_SESSIONS`): sessiond posts each leader the
 //! terminate code and waits its profile's grace first.
 //!
 //! It holds vfsd's and logd's session minters, seeded as `vfsd.sessions` and
@@ -93,8 +93,11 @@
 //!   deleted by the thread whose unpin gives the entry back, once it is
 //!   retired and its last pin is gone (`sessiond_table::Slots`), so no thread
 //!   calls on a capability slot another thread deleted.
-//! - [`Sessiond::deaths`] holds the death queues and the wait set. Only the
-//!   service threads take it, and never with the tables' lock held.
+//! - [`Sessiond::deaths`] holds the death queues and the wait set. Every thread
+//!   that opens a session takes it, a service thread, the boot thread and the
+//!   thread that applies a statement, and a service thread to wait and to
+//!   drain; the stop thread never does, and no thread does with the tables'
+//!   lock held.
 //! - The stop thread takes no lock but the tables' and the configuration
 //!   reader's (`statement::Reader::running`), and waits otherwise only in its
 //!   calls to procmgr and memmgr, which never call sessiond. It holds the
@@ -260,9 +263,10 @@ struct Sessiond
     trust: trust::Trust,
     /// The configuration reader (`statement`).
     reader: statement::Reader,
-    /// The owner registry, read at start, to which each machine profile's
-    /// new owner is added (`machine`). Taken only by the thread that applies
-    /// a statement, with no other lock held.
+    /// The owner registry, read at start, to which each machine profile's new
+    /// owner is added (`machine`). Taken only by the thread that reads a
+    /// statement, under the reader's lock held for the whole read and no other
+    /// (`statement::Reader`).
     registry: Mutex<sessiond_owners::Registry>,
 }
 
@@ -504,7 +508,8 @@ fn main() -> !
         syscall::thread_exit();
     }
     spawn_resolve(sessiond);
-    // The boot sessions' leaders take their rounds from the service threads.
+    // After the view round thread, which each session's view service takes its
+    // round from.
     if let Err(e) = headroom::spawn(headroom::Thread::Boot, move || sessiond.run_boot())
     {
         std::os::seraph::log!(error: "boot thread not started, no session starts at boot: {e}");
@@ -619,7 +624,7 @@ impl Sessiond
             hold,
             view_rounds,
             trust,
-            reader: statement::Reader::new(),
+            reader: statement::Reader::new(seed),
             registry: Mutex::new(registry),
         })))
     }
@@ -640,8 +645,9 @@ impl Sessiond
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The death set, locked; a service thread's alone, never taken with the
-    /// tables' lock held. The tables' lock may be taken under it, so that an
+    /// The death set, locked; taken by a service thread and by any thread that
+    /// opens a session, never by the stop thread and never with the tables'
+    /// lock held. The tables' lock may be taken under it, so that an
     /// interface's slot and its wait-set member are given back together
     /// ([`Self::release_interface`]).
     fn deaths(&self) -> MutexGuard<'_, DeathSet>
@@ -791,20 +797,19 @@ impl Sessiond
         }
     }
 
-    /// Delete what an ended session's entry holds: its view service
-    /// destroyed and its endpoints revoked first (`view::end`), then
-    /// its vfsd endpoint closed, the parent revoked so every capability vfsd minted for the
+    /// Delete what an ended session's entry holds: its view service destroyed
+    /// and its endpoints revoked first (`view::end`), then its vfsd endpoint
+    /// closed, the parent revoked so every capability vfsd minted for the
     /// session dies, and the endpoint's original queued for the end thread's
     /// `END_SESSION` (`vfsd::Vfsd::close`); its log endpoint closed alike,
     /// every process's log capability ended with the parent's revoke and the
-    /// original queued for the log end thread (`logd::Logd::close`);
-    /// the parents of its copies on server-session endpoints, revoked so
-    /// every capability derived from them goes with them,
-    /// its tree creator, released (`trust::release`),
-    /// the leader's handle, main-thread cap and job-root capability, and its
-    /// budget nodes, released, the sub-nodes first. vfsd's page of the
-    /// session stays charged to the services node until vfsd frees it: a
-    /// node outlives its handle while a charge refers to it.
+    /// original queued for the log end thread (`logd::Logd::close`); the
+    /// parents of its copies on server-session endpoints, revoked so every
+    /// capability derived from them goes with them, its tree creator, released
+    /// (`trust::release`), the leader's handle and job-root capability, and its
+    /// budget nodes, released, the sub-nodes first. vfsd's page of the session
+    /// stays charged to the services node until vfsd frees it: a node outlives
+    /// its handle while a charge refers to it.
     fn finish(&self, session: &Session)
     {
         view::end(&session.view);
@@ -839,11 +844,11 @@ impl Sessiond
         }
     }
 
-    /// End the session in `slot`, retired and pinned for the caller (`why`,
-    /// for the log): destroy its leader, whose relay procmgr then posts, with
-    /// every process the leader started, give up the pin, charge the end to
-    /// its profile's restarts, and notify [`Self::changed`]. The entry's
-    /// caps are deleted by the last pin's holder ([`finish`]).
+    /// End the session in `slot`, retired and pinned for the caller (`why`, for
+    /// the log): destroy its leader, whose relay procmgr then posts, with every
+    /// process the leader started, give up the pin, charge the end to its
+    /// profile's restarts, and notify [`Self::changed`]. The entry's caps are
+    /// deleted by the last pin's holder ([`finish`]).
     fn end_retired(&self, slot: usize, why: &str)
     {
         let hung_up = self

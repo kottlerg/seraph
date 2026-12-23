@@ -139,10 +139,11 @@ impl ViewRounds
     }
 
     /// Owe the round of the view service whose creator endpoint carries
-    /// `identity`: copies of the RECV of `view`'s request endpoint and of its
-    /// namespace, tmpfs and apps endpoints. The view service's creator endpoint, a
-    /// SEND on the round endpoint badged with `identity`; `None`, nothing
-    /// left made, when a copy, the badge or the table's room cannot be made.
+    /// `identity`: copies, at receive, send and grant rights, of `view`'s
+    /// request, namespace, tmpfs and apps endpoints. The view service's creator
+    /// endpoint, a SEND on the round endpoint badged with `identity`; `None`,
+    /// nothing left made, when a copy, the badge or the table's room cannot be
+    /// made.
     fn owe(&self, identity: u64, view: &ViewCaps) -> Option<u64>
     {
         let badge = Badge::new(Kind::CLIENT, Rights::NONE, identity).map(Badge::raw)?;
@@ -794,16 +795,15 @@ fn hand_named(
                 left_ms(until),
             )
         };
+        // As for INIT's copies: a delivered request moved them, and their
+        // handles name nothing here, so only copies a failed call left are
+        // deleted.
+        delete(&copies);
         let reply = match reply
         {
             Ok(reply) => reply,
             Err(e) =>
             {
-                // As for INIT's: a call that ran out may have delivered the
-                // request and moved the copies, so they are not deleted here;
-                // each descends from a seed of sessiond's, which no session
-                // reaches past this failed start, or from a space's root,
-                // which ends with the session's vfsd session.
                 std::os::seraph::log!(warn: "a view service's {label} not answered: {e:?}");
                 return Err(0);
             }
@@ -925,21 +925,17 @@ fn init_on(
             left_ms(until),
         )
     };
+    // A delivered request moved the copies, whose handles name nothing here
+    // from then on, even once their slots hold another thread's capabilities:
+    // a handle carries its slot's generation. So this deletes only what a
+    // call that failed or ran out undelivered left.
+    delete_given();
     let reply = match reply
     {
         Ok(reply) => reply,
         Err(e) =>
         {
             std::os::seraph::log!(warn: "a view service's INIT not answered: {e:?}");
-            // A call that ran out may have delivered the request, which
-            // moved the copies, and their slots may hold another thread's
-            // capabilities by now, so the copies are not deleted here. An
-            // owner root the call left here descends from the session's
-            // owner root, which vfsd minted for the session, a charge
-            // handle names a node of the session, which its end releases,
-            // and the statement's handle is closed once this start is done,
-            // so the session's end, which this failure brings, leaves none
-            // able to reach anything.
             return Err(0);
         }
     };

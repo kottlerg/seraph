@@ -150,7 +150,8 @@ the authority for them, on `shared/svc-grammar`'s line grammar; each field's mea
   console, a profile with `persist = none` led by the shell, which sessiond opens for the terminal
   in place of the console profile while `/data/owners` is absent (§ Session end); and, in images
   that hold test features only, the test profile, in test images, led by usertest, and the services
-  layer's profiles, in services-layer images, led by the `leader` fixture
+  layer's profiles, in services-layer images, led by the `leader` fixture but for those
+  [services/sessiond/README.md](../services/sessiond/README.md) § Role lists
   ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions).
 - **Log scope.** A profile's `log_scope` names the log entries a reader of its sessions is shown
   through the session's read capability: the entries of the sessions of the session's owner by
@@ -388,7 +389,10 @@ by and writes it as one fixed-form record of 4096 bytes (`sessiond_config::recor
 does not decode, or that no record holds, is logged and skipped. It reads the statement's
 `spaces.conf` only when the index names it, decodes it as the image's spaces file is decoded, and
 writes each space as a record of its own, after the profiles' pages; a file that does not decode is
-logged and gives no space. The header, with the counts of both, is written last.
+logged and gives no space. A file procmgr refuses to read is logged and skipped too, but one refused
+for want of memory, the reader's node full or the pool spent, ends the reader with an exit of its
+own before the header, so the statement is refused rather than taken without that file. The header,
+with the counts of both, is written last.
 
 **No writer at decode.** The buffer's writable cap is held only by the reader, whose CSpace dies
 with it. sessiond keeps the allocation cap, revokes every cap derived from it

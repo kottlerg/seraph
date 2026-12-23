@@ -36,10 +36,11 @@
 //! next restart here ([`Restarts`]), and a boot profile whose start waits
 //! for a profile it requires to start is marked there.
 //!
-//! A session's view service and configuration reader are named by its
-//! bootstrap identity ([`crate::bootstrap_identity`]), which badges what
-//! sessiond gives them on its own endpoints; [`Tables::session_of_identity`]
-//! finds the session it names.
+//! A session's view service, and its leader's resolvers of revoke-shaped
+//! endpoints, are named by its bootstrap identity
+//! ([`crate::bootstrap_identity`]), which badges what sessiond gives them on
+//! its own endpoints; [`Tables::session_of_identity`] finds the session it
+//! names.
 //!
 //! The tables keep what vfsd last reported of `/data/owners`
 //! ([`Tables::owners_read`]): while no mount is there, a profile that uses
@@ -349,6 +350,11 @@ pub struct Restarts
     /// profile it requires has a started session and the owner storage it
     /// uses is present ([`Tables::hold_start`]).
     pub waiting: bool,
+    /// Whether the shutdown step dropped the profile's due restart, its held
+    /// start or a start of it taken before the step began, and
+    /// [`Tables::take_dropped`] has not reported it: the profile will not
+    /// start again, so its declared endpoints are to be closed.
+    pub dropped: bool,
 }
 
 impl Restarts
@@ -362,7 +368,19 @@ impl Restarts
             left: limit,
             due_ms: 0,
             waiting: false,
+            dropped: false,
         }
+    }
+
+    /// Drop the profile's start for the shutdown step: it will not start
+    /// again, so its slot of the restart reserve is given up, and the drop is
+    /// kept for [`Tables::take_dropped`].
+    const fn drop_start(&mut self)
+    {
+        self.due_ms = 0;
+        self.waiting = false;
+        self.reserved = false;
+        self.dropped = true;
     }
 }
 
@@ -406,8 +424,10 @@ pub struct Tables
     pub sessions: Slots<Session>,
     /// The interfaces, whose room is fixed when sessiond starts.
     pub interfaces: Slots<Interface>,
-    /// The restarts of each loaded profile, by its index; set when sessiond
-    /// has loaded its profiles and never grown after.
+    /// The restarts of each loaded profile, by its index: set at start for
+    /// the image profiles, and replaced once, under the tables' lock, when a
+    /// statement is applied, by a longer vector made outside it with the
+    /// machine profiles' entries after the image's.
     pub restarts: alloc::vec::Vec<Restarts>,
     limits: Limits,
     /// The live sessions of the console reserve's class.
@@ -545,19 +565,19 @@ impl Tables
     ///
     /// # Errors
     /// [`Refused::Closing`] once the shutdown step has begun, the start
-    /// dropped and the profile's slot of the restart reserve given up
-    /// ([`Restarts::reserved`]); [`Refused::Full`] when no slot is free to
-    /// it.
+    /// dropped, the profile's slot of the restart reserve given up
+    /// ([`Restarts::reserved`]) and the drop kept for
+    /// [`Self::take_dropped`]; [`Refused::Full`] when no slot is free to it,
+    /// which leaves its restarts as they were, for the caller to charge
+    /// ([`Self::charge_restart`]).
     pub fn open_boot(&mut self, profile: usize, rank: u32) -> Result<u64, Refused>
     {
         if self.closing
         {
-            // The start is dropped, and no session of the profile lives: it
-            // will not start again, so its slot of the restart reserve is
-            // given up.
+            // The start is dropped, and no session of the profile lives.
             if let Some(restarts) = self.restarts.get_mut(profile)
             {
-                restarts.reserved = false;
+                restarts.drop_start();
             }
             return Err(Refused::Closing);
         }
@@ -832,14 +852,15 @@ impl Tables
                 .is_none_or(|r| r.left == 0 && r.due_ms == 0)
     }
 
-    /// Charge an end of a session of the profile `profile` to its restarts
-    /// at `now_ms`: when the shutdown step has not begun and one is left,
-    /// spend it and make the next restart due `backoff_ms` later; whether a
-    /// restart is due. A stop is charged as any other end, so a stopped
-    /// server does not return at once to the memory it was stopped for. An
-    /// end after which the profile will not start again, none left and none
-    /// due or the shutdown step begun, gives up its slot of the restart
-    /// reserve ([`Restarts::reserved`]).
+    /// Charge an end of a session of the profile `profile`, or a start of it
+    /// refused for want of a slot ([`Refused::Full`]), to its restarts at
+    /// `now_ms`: when the shutdown step has not begun and one is left, spend
+    /// it and make the next restart due `backoff_ms` later; whether a restart
+    /// is due. A stop is charged as any other end, so a stopped server does
+    /// not return at once to the memory it was stopped for. A charge after
+    /// which the profile will not start again, none left and none due or the
+    /// shutdown step begun, gives up its slot of the restart reserve
+    /// ([`Restarts::reserved`]).
     pub fn charge_restart(&mut self, profile: usize, now_ms: u64, backoff_ms: u64) -> bool
     {
         let closing = self.closing;
@@ -899,16 +920,19 @@ impl Tables
     /// so the wait spends none. Nothing is held once the shutdown step has
     /// begun: the start is dropped, and the profile, which will not start
     /// again, gives up its slot of the restart reserve
-    /// ([`Restarts::reserved`]).
+    /// ([`Restarts::reserved`]) and is reported by [`Self::take_dropped`].
     pub fn hold_start(&mut self, profile: usize)
     {
         let closing = self.closing;
         if let Some(restarts) = self.restarts.get_mut(profile)
         {
-            restarts.waiting = !closing;
             if closing
             {
-                restarts.reserved = false;
+                restarts.drop_start();
+            }
+            else
+            {
+                restarts.waiting = true;
             }
         }
     }
@@ -952,8 +976,9 @@ impl Tables
     /// Begin the shutdown step: no open is admitted from now on, every
     /// restart due is dropped, its restart spent, and every start waiting
     /// for a profile it requires is dropped; a profile whose restart or
-    /// start is dropped will not start again, and gives up its slot of the
-    /// restart reserve ([`Restarts::reserved`]).
+    /// start is dropped will not start again, gives up its slot of the
+    /// restart reserve ([`Restarts::reserved`]) and is reported by
+    /// [`Self::take_dropped`].
     pub fn close(&mut self)
     {
         self.closing = true;
@@ -961,11 +986,24 @@ impl Tables
         {
             if restarts.due_ms != 0 || restarts.waiting
             {
-                restarts.reserved = false;
+                restarts.drop_start();
             }
-            restarts.due_ms = 0;
-            restarts.waiting = false;
         }
+    }
+
+    /// Take the first profile whose start the shutdown step dropped and that
+    /// was not reported yet: its index. It will not start again, also once
+    /// [`Self::reopen`] admits opens, so its declared endpoints are closed.
+    /// `None` when none is left.
+    pub fn take_dropped(&mut self) -> Option<usize>
+    {
+        let (profile, restarts) = self
+            .restarts
+            .iter_mut()
+            .enumerate()
+            .find(|(_, restarts)| restarts.dropped)?;
+        restarts.dropped = false;
+        Some(profile)
     }
 
     /// End the shutdown step: the power-off or reset it came before did not
@@ -1237,6 +1275,52 @@ mod tests
             t.reopen();
             t.open(other, 1, 0).unwrap();
         }
+    }
+
+    // Defect caught: a restart refused a slot on a full table forgotten, so
+    // the server never starts again and keeps the slot reserved for it.
+    #[test]
+    fn a_restart_refused_a_slot_is_charged_and_due_again()
+    {
+        let (mut t, _, _) = tables(1);
+        t.restarts = vec![Restarts::new(2)];
+        assert_eq!(t.open_boot(0, 0), Err(Refused::Full));
+        assert!(t.charge_restart(0, 10, 5));
+        assert_eq!(t.take_due_restart(15), Some(0), "due again");
+        assert_eq!(t.open_boot(0, 0), Err(Refused::Full));
+        assert!(t.charge_restart(0, 20, 5));
+        assert_eq!(t.take_due_restart(25), Some(0));
+        assert_eq!(t.open_boot(0, 0), Err(Refused::Full));
+        assert!(!t.charge_restart(0, 30, 5), "the limit is spent");
+        assert!(!t.restarts[0].reserved, "and its reserved slot given up");
+        assert!(t.restarts_spent(0));
+    }
+
+    // Defect caught: a profile whose start the shutdown step dropped never
+    // reported, so its declared endpoints stay open after a shutdown that
+    // did not take effect and its clients wait for a server that will not
+    // start; or one reported twice, or while its session still lives.
+    #[test]
+    fn a_dropped_start_is_reported_once()
+    {
+        let (mut t, _, _) = tables(8);
+        t.restarts = vec![Restarts::new(2); 5];
+        assert!(t.charge_restart(0, 10, 5));
+        t.hold_start(1);
+        let live = t.open_boot(2, 0).unwrap();
+        assert_eq!(t.take_dropped(), None, "the shutdown has not begun");
+        t.close();
+        assert_eq!(t.take_dropped(), Some(0), "a restart due");
+        assert_eq!(t.take_dropped(), Some(1), "a start held");
+        assert_eq!(t.take_dropped(), None);
+        // Starts taken before the shutdown step began.
+        assert_eq!(t.open_boot(3, 0), Err(Refused::Closing));
+        t.hold_start(4);
+        t.reopen();
+        assert_eq!(t.take_dropped(), Some(3));
+        assert_eq!(t.take_dropped(), Some(4));
+        assert_eq!(t.take_dropped(), None);
+        assert!(t.sessions.get(live).is_some());
     }
 
     // Defect caught: a profile that requires another opened while that

@@ -76,8 +76,8 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `entropy_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's entropy-contribution authority, an `EntropyControl` capability carrying `Contribute`, in the bootstrap slot after its `seed` caps and its debug- and stop-authority slots. One service holds it: the first recipe in launch order that sets it. Mutually exclusive with `log_sink`. A core role. See [`entropy_authority`](#entropy_authority). |
 | `pmu_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's performance-counter authority, a `PmuControl` capability carrying `Configure`, in the bootstrap slot after its `seed` caps and its debug-, stop- and entropy-authority slots. One service holds it: the first recipe in launch order that sets it. With no recipe holding it, svcmgr deletes its source once the recipes are read. Mutually exclusive with `log_sink`. A core role. See [`pmu_authority`](#pmu_authority). |
 | `session_creator` | no | `yes` or `no` (default `no`). Asks procmgr for a session creator over the service at each create (`CREATE_SESSION_CREATOR`), a `SEND\|GRANT` on procmgr of the session-creator kind, and delivers it in the bootstrap slot after its `seed` caps, its authority slots and its core-death slot. Mutually exclusive with `log_sink`. Not a core role. See [`session_creator`](#session_creator). |
-| `stop_source` | no | `program`. Makes the service a stop source of that class: svcmgr creates it contained and lists it, with a stop-badged SEND on its endpoint, to a stop-authority holder. A core role. Needs `provides` with every entry badged (no bare name), and `restart` other than `never`. See [`stop_source`](#stop_source). |
-| `stop_endpoint` | no | `yes` \| `no` (default `no`). Gives a stop source a stop endpoint apart from its service endpoint: svcmgr creates and holds it, serves its RECV after the seeds and authority caps, and lists the source with a stop-badged SEND on it. Needs `stop_source`. See [`stop_endpoint`](#stop_endpoint). |
+| `stop_source` | no | `program`. Makes the service a stop source of that class: svcmgr creates it contained and lists it, with a stop-badged SEND on its stop endpoint (`stop_endpoint = yes`) or its service endpoint, to a stop-authority holder. A core role. Needs `provides` with every entry badged (no bare name), and `restart` other than `never`. See [`stop_source`](#stop_source). |
+| `stop_endpoint` | no | `yes` \| `no` (default `no`). Gives a stop source a stop endpoint apart from its service endpoint: svcmgr creates and holds it, serves its RECV in the last bootstrap slot, after the seeds, the authority slots, the core-death slot and the session creator, and lists the source with a stop-badged SEND on it. Needs `stop_source`. See [`stop_endpoint`](#stop_endpoint). |
 | `oom_stop` | no | `yes` or `no` (default `no`). Opts the service in to being stopped by a stop-authority holder. Refused, as a parser error, on a recipe the eligibility rule refuses. See [`oom_stop`](#oom_stop). |
 | `reserve` | no | `yes` or `no` (default `no`). Creates the service inside memmgr's system reserve. A core role: the eligibility rule never stops it. See [`reserve`](#reserve). |
 | `private_image` | no | `yes` or `no` (default `no`). Loads the service's image private, so its text and read-only data are not shared with the binary's other instances. Not a core role. See [`private_image`](#private_image). |
@@ -172,7 +172,7 @@ The primary lever for confining a service to only what it needs.
 | Form | Effect |
 |---|---|
 | `none` | No namespace cap delivered. The child's `ProcessInfo.system_root_cap` stays zero; std-side absolute-path filesystem operations return `Unsupported` (see [Namespace Model](../../../docs/namespace-model.md#initial-capability-delivery)). Default tight choice for services with no filesystem dependency. |
-| `universal` | `cap_copy` of svcmgr's own root (the system universal root). Reserved for services that need genuine root authority. The recipes that declare it are `svctest` (the namespace tester), `sessiond`, and the `stopsrc` test fixture, which resolve and spawn programs; the recipes of the init-bootstrapped substrate services declare `none`, since init, not svcmgr, spawned them. |
+| `universal` | `cap_copy` of svcmgr's own root (the system universal root). Reserved for services that need genuine root authority. The recipes that declare it are `sessiond`'s, which resolves and starts programs, and those of five test services: `svctest` (the namespace tester), `stopsrc` and `reserve-creator`, which start programs, `hotplug-check-disk`, which mounts, writes and reads under `/data/owners`, and `ubench`, whose benchmarks start programs and write under `/data/owners`; the recipes of the init-bootstrapped substrate services declare `none`, since init, not svcmgr, spawned them. |
 | `subtree:<path>:<rights>` | Walk `<path>` from svcmgr's root requesting `<rights>` per hop, hand the resulting directory cap to the child. `<path>` is absolute, names a directory below the root, and is at most `ipc::MAX_PATH_LEN` (4096) bytes; longer is a parser error, and so is a path with no components (`subtree:/`, which no namespace server would attenuate; use `universal`). `<rights>` is a `+`-joined list of rights names (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `EXEC`, `MUTATE_DIR`, `ADMIN` — see [`shared/namespace-protocol/src/rights.rs`](../../../shared/namespace-protocol/src/rights.rs)). Unknown rights names are parser errors. Empty rights list is a parser error. |
 
 Example subtree clause:
@@ -234,19 +234,21 @@ svcmgr-launched services.
 
 Space-separated discovery-registry names. svcmgr resolves each name to a freshly-derived
 `RIGHTS_EP_SEND` cap on the published endpoint (`RIGHTS_EP_SEND_GRANT` for `devmgr.bind`, whose
-`BIND_DRIVERS` moves a directory cap and so needs `GRANT`, for `memmgr.swap`, whose swap labels
-move caps to memmgr, for `logd.query` and `logd.follow`, whose `LOG_SUBSCRIBE` moves a signal to
-logd, for `svcmgr.grant`, whose requests carry caps, and for each
-[`:grant`](#provides) name) and injects them positionally into the child's bootstrap rounds:
+`BIND_DRIVERS` moves a directory cap and so needs `GRANT`, for `memmgr.swap`, whose swap labels move
+caps to memmgr, for `logd.query` and `logd.follow`, whose `LOG_SUBSCRIBE` moves a signal to logd,
+for `svcmgr.grant`, whose requests carry caps, for the session-minter names `vfsd.sessions`,
+`logd.sessions` and their `.test` twins, whose `OPEN_SESSION` moves a session's caps to vfsd or
+logd, and for each [`:grant`](#provides) name) and injects them positionally into the child's
+bootstrap rounds:
 
 ```
 seed = rootfs.root pwrmgr.shutdown pwrmgr.deny
 ```
 
-becomes slots `[rootfs_root_send, pwrmgr_shutdown_send,
-pwrmgr_deny_send]` of the child's bootstrap rounds. A `provides`
-service's provider RECV takes slot 0, ahead of the seeds. A recipe may
-name any number of seeds.
+becomes slots `[rootfs_root_send, pwrmgr_shutdown_send, pwrmgr_deny_send]` of the child's bootstrap
+rounds. A `provides` service's provider RECV takes slot 0, ahead of the seeds. A recipe may name any
+number of seeds, each of at most `NAME_MAX` (64) bytes, the registry's bound on a name; a longer one
+is a parser error.
 
 A bootstrap round carries at most `MSG_CAP_SLOTS_MAX` (currently 4) caps, so svcmgr splits the slot
 list into windows of that many slots and serves one round per window, the last marked done
@@ -326,15 +328,15 @@ and rights of the provider's endpoint, which reads its badges in the kind and ri
 | Suffix | Badge | Use |
 |---|---|---|
 | *(none)* | `0` (unbadged) | Plain SEND, for an endpoint whose server gates no label on a badge: a consumer can badge an unbadged SEND itself. e.g. `timed`. |
-| `<kind>[+<right>]...[:grant]` | the kind and rights over identity `1` (`PROVIDED_IDENTITY`) | A kind and rights, each by the name the provider's row of svc-defs `PROVIDERS` gives it. `:grant` publishes the SEND with `GRANT`, so each recipe seeding the name receives `SEND\|GRANT`. e.g. `pwrmgr.shutdown:client+shutdown`, `sessiond.operator:client+operator:grant`. |
+| `<kind>[+<right>]...[:grant]` | the kind and rights over identity `1` (`PROVIDED_IDENTITY`) | A kind and rights, each by the name the provider's row of svc-defs `PROVIDERS` gives it. `:grant` publishes the SEND with `GRANT`, so each recipe seeding the name receives `SEND\|GRANT`. e.g. `pwrmgr.shutdown:client+shutdown`, `sessiond.operator:client+operator+remote:grant`. |
 
 `PROVIDERS` has a row for acpid (`client`, right `power`), crashd (`client`, right `live-core`),
-pwrmgr (`client`, right `shutdown`), sessiond (`client`, right `operator`), stopsrc (`client`, no
-named right) and swapd (`client`, right `redirect`). `<name>:client` mints badge `1`: the client
-kind, no rights, identity `1`, which no gated label is served on. The parser refuses an entry that
-names a number (a raw bit position), the stop kind (`stop`, which svcmgr alone mints), a kind or
-right the provider does not define (a provider with no row defines none), a right repeated, or an
-empty piece.
+pwrmgr (`client`, right `shutdown`), sessiond (`client`, rights `operator`, `shutdown`, `console`
+and `remote`), stopsrc (`client`, no named right) and swapd (`client`, right `redirect`).
+`<name>:client` mints badge `1`: the client kind, no rights, identity `1`, which no gated label is
+served on. The parser refuses an entry that names a number (a raw bit position), the stop kind
+(`stop`, which svcmgr alone mints), a kind or right the provider does not define (a provider with no
+row defines none), a right repeated, or an empty piece.
 
 A provided name is published seed-only ([ipc-interface.md § Label
 4](ipc-interface.md#label-4-query_endpoint)) when its badge has any kind or rights bit (bits 48 to
@@ -598,7 +600,7 @@ recipes set it, since sessiond creates each session's leader on it
 ([services/sessiond/README.md](../../sessiond/README.md)).
 
 ```
-provides        = sessiond.operator:client+operator:grant
+provides        = sessiond.operator:client+operator+remote:grant
 session_creator = yes
 ```
 
@@ -661,7 +663,7 @@ sessiond's recipe sets it: its stop thread is the stop endpoint's one receiver
 ([services/sessiond/README.md](../../sessiond/README.md)).
 
 ```
-provides      = sessiond.operator:client+operator:grant
+provides      = sessiond.operator:client+operator+remote:grant
 stop_source   = program
 stop_endpoint = yes
 ```
@@ -755,17 +757,18 @@ does not affect whether a stop-authority holder may stop the service.
 
 ## `state`
 
-`yes` gives the service a state directory on the root partition,
-`/data/machine/state/<name>` (`svcmgr_defs::state_dir`, `<name>` the recipe's file name
-without `.svc`), for the machine state the service keeps across its restarts and across boots
-([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § The machine's tree). Before
-each launch and each restart walks the service's namespace and `cwd`, svcmgr makes the directory
-when it is absent, through its own universal root; it uses no other authority, and a directory
-already there is kept with its contents. A launch or restart that can neither make nor find the
-directory fails as a failed namespace walk does. The namespace must reach the directory:
-`universal`, or a `subtree:` whose path is the directory or a directory above it, compared by
-whole components. Any other namespace, `none` included, is a parser error. A subtree on the
-directory itself confines the service to its own state:
+`yes` gives the service a state directory on the root partition, `/data/machine/state/<name>`
+(`svcmgr_defs::state_dir`, `<name>` the recipe's file name without `.svc`), for the machine state
+the service keeps across its restarts and across boots
+([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § The machine's tree). Before each
+launch and each restart walks the service's namespace and `cwd`, svcmgr looks the directory up and
+makes it when it is absent, through its own universal root, so a full volume fails no launch whose
+directory is there; it uses no other authority, and a directory already there is kept with its
+contents. A launch or restart that can neither make nor find the directory fails as a failed
+namespace walk does. The namespace must reach the directory: `universal`, or a `subtree:` whose path
+is the directory or a directory above it, compared by whole components. Any other namespace, `none`
+included, is a parser error. A subtree on the directory itself confines the service to its own
+state:
 
 ```
 namespace = subtree:/data/machine/state/crasher-worker:LOOKUP+STAT+READ+WRITE+MUTATE_DIR

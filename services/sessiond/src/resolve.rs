@@ -83,7 +83,8 @@ impl Sessiond
     ///
     /// # Errors
     /// `NO_SESSION` when no live session has the identity or the entry is no
-    /// resolver's, and the errors of `Endpoints::resolved_parent`.
+    /// resolver's, `CREATE_FAILED` when sessiond's `CSpace` is short and
+    /// cannot be topped up, and the errors of `Endpoints::resolved_parent`.
     fn resolve(&self, identity: u64, index: usize) -> Result<u64, u64>
     {
         let pinned = {
@@ -126,6 +127,11 @@ impl Sessiond
                 && let Ok(send) = syscall::cap_derive(parent, syscall::RIGHTS_EP_SEND_GRANT)
             {
                 return Ok(send);
+            }
+            // The entry keeps the new parent, so sessiond's slots grow with it.
+            if !crate::headroom::hold()
+            {
+                return Err(sl::CREATE_FAILED);
             }
             let made = self.endpoints.resolved_parent(used)?;
             parent = self.keep_resolved(key, index, parent, made);

@@ -148,26 +148,25 @@ images and the layer rules above are unchanged.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP`, from their store directories, and from the view service's trees of a
-  session's view for the creates whose seal procmgr reads from such a tree. The svctest
-  and ubench images' sessions are started by sessiond from the services layer's profiles and image
-  policy, which their staging puts over the image's, and are led by the `leader` fixture; the
-  ubench staging drops each profile that starts its session at boot, with its image grants.
-  The job-leader fixture app, the fixtures set's hidden entry, leads a session of the services
-  layer's `job-leader` profile, and svctest's phases that start an app child start it through it:
-  the leader binds a socket in its view's `/runtime`, which svctest reaches through the session's
-  view root (sessiond's `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own,
-  and has the session's view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or
-  a job's first process it launched does so as a member of its job
+  session's view for the creates whose seal procmgr reads from such a tree. The svctest and ubench
+  images' sessions are started by sessiond from the services layer's profiles and image policy,
+  which their staging puts over the image's, and are led by the `leader` fixture, but for those
+  [services/sessiond/README.md](../services/sessiond/README.md) § Role lists; the ubench staging
+  drops each profile that starts its session at boot, with its image grants. The job-leader fixture
+  app, the fixtures set's hidden entry, leads a session of the services layer's `job-leader`
+  profile, and svctest's phases that start an app child start it through it: the leader binds a
+  socket in its view's `/runtime`, which svctest reaches through the session's view root (sessiond's
+  `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own, and has the session's
+  view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or a job's first process
+  it launched does so as a member of its job
   ([services/svctest/README.md](../services/svctest/README.md) § Fixtures). svctest shows a
   program-role `CREATE_PROCESS` relayed through the job leader refused `SIGNATURE_REFUSED`. No
-  fixture holds a
-  session creator: sessiond is the kind's one holder, which the image check holds every image to
-  ([xtask/README.md](../xtask/README.md#the-image-check) § The image check), and what only a
-  second holder would reach, procmgr's refusals on the kind, is a host test of procmgr's deciding
-  logic.
-  svctest's server-session phases run a server fixture app of the services layer's test sets,
-  `test.seraph.server`, whose hidden entry `server` leads a server session. Every file these
-  sessions use is a test feature of the services layer.
+  fixture holds a session creator: sessiond is the kind's one holder, which the image check holds
+  every image to ([xtask/README.md](../xtask/README.md#the-image-check) § The image check), and what
+  only a second holder would reach, procmgr's refusals on the kind, is a host test of procmgr's
+  deciding logic. svctest's server-session phases run a server fixture app of the services layer's
+  test sets, `test.seraph.server`, whose hidden entry `server` leads a server session. Every file
+  these sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test
   images carry: sessiond starts the session at boot and launches usertest, the hidden entry
   `usertest` of the app `test.seraph.usertest`, as its leader (`leader = app test.seraph.usertest
@@ -2121,8 +2120,9 @@ of a missing right (`END_SESSIONS` and `RESUME_SESSIONS` among them), its stop e
 default service, which every svctest boot stages, and every svctest boot stages sessiond's test
 recipe in place of its default one, and the services layer's profiles and image policy over the
 image's, whose profiles name the `leader` fixture, the entry `leader` of `test.seraph.leader`, as
-the session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in
-both sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
+the session leader, but for those [services/sessiond/README.md](../services/sessiond/README.md) §
+Role lists. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
+sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
 `/system/tests/fixtures/programs/spawn-target` while memhog holds memory critical, which must
 succeed, and of a copy of it renamed into place on `/data/owners`. The build installs 128 empty
 files under `/system/tests/fixtures/cold-names/` on the root volume of every image that holds the

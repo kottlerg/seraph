@@ -77,9 +77,10 @@ pub const STATEMENT_GRANTS_DIR: &str = "grants";
 /// image defines no space.
 pub const SPACES_PATH: &str = "/system/config/sessiond/spaces.conf";
 
-/// The name of a provisioning statement's spaces file, among its members,
-/// under the statement's index; read only when image policy's
-/// `machine-config.sections` names `spaces`.
+/// The name of a provisioning statement's spaces file, among its members, under
+/// the statement's index. The configuration reader reads it whenever the index
+/// names it, since the reader sees no image policy; sessiond takes its spaces
+/// only when image policy's `machine-config.sections` names `spaces`.
 pub const STATEMENT_SPACES_NAME: &str = "spaces.conf";
 
 /// The longest file, in bytes: one verified read

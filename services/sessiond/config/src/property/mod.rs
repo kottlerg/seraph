@@ -1069,8 +1069,8 @@ pub(crate) fn log_scope_holds(value: &str)
     );
 }
 
-/// The index in [`Fields::lines`] of the profile key `key`, in the
-/// README's order of the keys.
+/// The index in [`Fields::lines`] of the profile key `key`, in the order of
+/// [`profile::KEYS`].
 fn profile_key(key: &str) -> Option<usize>
 {
     Some(match key
@@ -2706,6 +2706,7 @@ mod tests
     use std::path::Path;
 
     use super::*;
+    use crate::profile::LogScope;
 
     /// The checked-in fuzz inputs of the kinds given (`seeds`, `regressions`).
     fn fuzz_inputs(kinds: &[&str]) -> Vec<Vec<u8>>
@@ -2774,6 +2775,18 @@ mod tests
             profile::decode(name.as_bytes(), text).map_err(|e| e.kind)
                 == Err(ErrorKind::Value("administration"))
         }));
+    }
+
+    // Defect caught: a seed of `log_scope` or `unsealed` that lost its
+    // selector byte, so its first key is misread and no taken profile sets
+    // the key.
+    #[test]
+    fn the_seeds_reach_log_scope_and_unsealed()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        let profiles = || seeds.iter().filter_map(|seed| taken(seed).0);
+        assert!(profiles().any(|p| matches!(p.log_scope(), LogScope::Sessions(_))));
+        assert!(profiles().any(|p| p.unsealed));
     }
 
     // Defect caught: seeds that no longer reach a taken profile of each

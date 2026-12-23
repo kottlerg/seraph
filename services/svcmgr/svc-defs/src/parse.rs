@@ -158,32 +158,29 @@ fn parse_priority_value(lineno: usize, value: &str, key: &'static str) -> Result
 ///
 /// # Errors
 ///
-/// Returns a [`ParseError`] naming the offending line when the contents
-/// violate the grammar or a semantic rule: a service `name` that is empty or
-/// over `ipc::svcmgr_labels::NAME_MAX` bytes ([`ParseError::InvalidValue`]
-/// on line 0), a missing `=`, an unknown or
-/// duplicated key, a missing mandatory key, a malformed value, an
-/// inconsistent combination (`cwd` with `namespace = none`, a `cwd` of the
-/// root under `namespace = universal`, a `cwd` outside a
+/// Returns a [`ParseError`] naming the offending line when the contents violate
+/// the grammar or a semantic rule: a service `name` that is empty or over
+/// `ipc::svcmgr_labels::NAME_MAX` bytes ([`ParseError::InvalidValue`] on line
+/// 0), a missing `=`, an unknown or duplicated key, a missing mandatory key, a
+/// malformed value, an inconsistent combination (`cwd` with `namespace = none`,
+/// a `cwd` of the root under `namespace = universal`, a `cwd` outside a
 /// `namespace = subtree:` path or under one whose rights lack `LOOKUP`,
 /// `log_sink` with `seed`/`provides`, `debug_authority`, `stop_authority`,
-/// `entropy_authority`, `pmu_authority` or `session_creator`,
-/// a `shutdown_actuator` that names no `provides` entry of the recipe of the
-/// client kind carrying a right without `:grant` (`provides::actuates`)
-/// or sits on a `restart = never` service, `oom_stop = yes` on a recipe the
-/// stop rule refuses (`super::stop::stop_refusal`), `stop_source` on a
-/// recipe without `provides`, with an unbadged `provides` entry, or with
-/// `restart = never`, `stop_endpoint = yes` without `stop_source`,
-/// `state = yes` under a namespace that does not reach the state directory,
-/// `sched_max` below
-/// `priority`), a
-/// `binary` that is not a canonical install path of at most
-/// `procmgr_labels::CREATE_NAME_MAX` bytes, a subtree path over
-/// `ipc::MAX_PATH_LEN` or with no path components
-/// ([`ParseError::InvalidValue`]), or
-/// `argv` and `env` that together would not fit the child's argv/env region
-/// ([`ParseError::TooLarge`]). Every copy it makes is fallible: a heap that
-/// cannot hold one returns [`ParseError::OutOfMemory`].
+/// `entropy_authority`, `pmu_authority` or `session_creator`, a
+/// `shutdown_actuator` that names no `provides` entry of the recipe of the
+/// client kind carrying a right without `:grant` (`provides::actuates`) or sits
+/// on a `restart = never` service, `oom_stop = yes` on a recipe the stop rule
+/// refuses (`super::stop::stop_refusal`), `stop_source` on a recipe without
+/// `provides`, with an unbadged `provides` entry, or with `restart = never`,
+/// `stop_endpoint = yes` without `stop_source`, `state = yes` under a namespace
+/// that does not reach the state directory, `sched_max` below `priority`), a
+/// `seed` name over `ipc::svcmgr_labels::NAME_MAX` bytes, a `binary` that is
+/// not a canonical install path of at most `procmgr_labels::CREATE_NAME_MAX`
+/// bytes, a subtree path over `ipc::MAX_PATH_LEN` or with no path components
+/// ([`ParseError::InvalidValue`]), or `argv` and `env` that together would not
+/// fit the child's argv/env region ([`ParseError::TooLarge`]). Every copy it
+/// makes is fallible: a heap that cannot hold one returns
+/// [`ParseError::OutOfMemory`].
 #[expect(
     clippy::too_many_lines,
     reason = "one pass over the `key = value` grammar whose per-key `match` is a flat table of \
@@ -373,6 +370,15 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
                 }
                 seen_seed = true;
                 seed = owned_tokens(value)?;
+                if seed
+                    .iter()
+                    .any(|name| name.len() > ipc::svcmgr_labels::NAME_MAX)
+                {
+                    return Err(ParseError::InvalidValue(
+                        lineno,
+                        "seed name exceeds NAME_MAX",
+                    ));
+                }
             }
             "provides" =>
             {
@@ -1998,6 +2004,20 @@ sched_max = 12\n";
         let provider = parse_with("provides = p\nseed = a b c d e f\n")
             .expect("RECV + 6 seeds span two rounds");
         assert_eq!(provider.seed, ["a", "b", "c", "d", "e", "f"]);
+    }
+
+    // Defect caught: a seed name past the registry's bound taken, so the
+    // service launches with an empty slot for a name no registry can hold.
+    #[test]
+    fn a_seed_name_is_bounded_by_the_one_name_limit()
+    {
+        let at = "a".repeat(ipc::svcmgr_labels::NAME_MAX);
+        let taken = parse_with(&format!("seed = b {at}\n")).expect("a seed at NAME_MAX");
+        assert_eq!(taken.seed, ["b", at.as_str()]);
+        assert!(matches!(
+            parse_with(&format!("seed = b {at}a\n")),
+            Err(ParseError::InvalidValue(5, "seed name exceeds NAME_MAX"))
+        ));
     }
 
     #[test]

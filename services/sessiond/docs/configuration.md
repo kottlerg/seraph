@@ -338,19 +338,21 @@ applied holds none of the statement's spaces ([viewd](../../viewd/README.md)).
 ### Machine profiles
 
 A machine profile is a file `profiles/<name>.profile` of the provisioning statement
-([docs/session-supervision.md](../../../docs/session-supervision.md#the-configuration-reader)
-§ The configuration reader), in the grammar of § Image profiles, its name the file's stem. Image
-policy's `machine-config.sections` must name `profiles`, or sessiond refuses every machine profile
-of the statement; every key a machine profile sets must be one `machine-config.profile-fields`
-names, or sessiond refuses the profile, and `seeds` is never one. A machine profile is also
-refused when its name is an image profile's or another machine profile's of the statement, when
-image policy's rules over a profile refuse it, as they do an image profile, and when sessiond's own
-refusals of an image profile at load (a view service bounded by nothing, a leader with no set)
-refuse it. The rules that span the set (§ The set of profiles) judge the machine profiles together
-with the image profiles taken, so a machine profile may require an image profile and use its
-endpoints. A file that does not decode as an image profile's does, or that no record holds, is
-logged and skipped by the reader, and a statement holds at most `record::PROFILES_MAX` (16) machine
-profiles. The statement's spaces (§ Spaces) are records of the same buffer, after the profiles'.
+([docs/session-supervision.md](../../../docs/session-supervision.md#the-configuration-reader) § The
+configuration reader), in the grammar of § Image profiles, its name the file's stem. Image policy's
+`machine-config.sections` must name `profiles`, or sessiond refuses every machine profile of the
+statement; every key a machine profile sets must be one `machine-config.profile-fields` names, or
+sessiond refuses the profile, and `seeds` is never one. A machine profile is also refused when its
+name is an image profile's, taken or refused (when sessiond could not read the image profiles' index
+it takes no machine profile), or another machine profile's of the statement, when image policy's
+rules over a profile refuse it, as they do an image profile, and when sessiond's own refusals of an
+image profile at load (a view service bounded by nothing, a leader with no set, a test seed sessiond
+does not hold) refuse it. The rules that span the set (§ The set of profiles) judge the machine
+profiles together with the image profiles taken, so a machine profile may require an image profile
+and use its endpoints. A file that does not decode as an image profile's does, or that no record
+holds, is logged and skipped by the reader, and a statement holds at most `record::PROFILES_MAX`
+(16) machine profiles. The statement's spaces (§ Spaces) are records of the same buffer, after the
+profiles'.
 
 sessiond decodes no text of the statement. The configuration reader decodes each profile file and
 writes it as a fixed-form record into a buffer; sessiond decodes the records alone, under the

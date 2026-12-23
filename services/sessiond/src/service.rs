@@ -23,7 +23,7 @@ use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent
 use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
-use sessiond_config::profile::{Administration, LogScope, OnExit, Start};
+use sessiond_config::profile::{Administration, LogScope, OnExit, Restart, Start};
 use sessiond_table::{HangUp, Interface, OwnerStorage, Refused, Session, Storage, Tables};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
@@ -56,6 +56,17 @@ enum Waits
     Requirement,
     /// It uses owner storage, and no mount is at `/data/owners`.
     OwnerStorage,
+}
+
+/// Why a start at boot took no session slot.
+#[derive(Clone, Copy)]
+enum Untaken
+{
+    /// The start is held for a profile it requires or for owner storage, or
+    /// the shutdown step dropped it; why, for the log.
+    Unready(&'static str),
+    /// The session table has no slot for it and cannot grow.
+    Full,
 }
 
 /// The budget nodes of a session, made under sessiond's own node.
@@ -461,11 +472,9 @@ impl Sessiond
 
     /// Take a session slot of the profile `profile`, which starts at boot,
     /// with no interface, growing the session table when it has no slot free:
-    /// the key and the slot, pinned for the caller, or why none was taken. A
-    /// profile one of whose requirements has no started session, or whose
-    /// owner storage is absent, takes none and waits for it
-    /// ([`Tables::hold_start`]).
-    fn take_boot_slot(&self, profile: usize) -> Result<(u64, usize), &'static str>
+    /// the key and the slot, pinned for the caller, or why none was taken
+    /// ([`Untaken`]).
+    fn take_boot_slot(&self, profile: usize) -> Result<(u64, usize), Untaken>
     {
         let rank = self.loaded.record(profile).map_or(0, |r| r.rank);
         for _ in 0..GROW_TRIES
@@ -477,12 +486,14 @@ impl Sessiond
                     Some(Waits::Requirement) =>
                     {
                         tables.hold_start(profile);
-                        return Err("it waits for a profile it requires to start");
+                        return Err(Untaken::Unready(
+                            "it waits for a profile it requires to start",
+                        ));
                     }
                     Some(Waits::OwnerStorage) =>
                     {
                         tables.hold_start(profile);
-                        return Err("it waits for /data/owners to be mounted");
+                        return Err(Untaken::Unready("it waits for /data/owners to be mounted"));
                     }
                     None => (),
                 }
@@ -490,35 +501,44 @@ impl Sessiond
                 {
                     Ok(key) =>
                     {
-                        let slot = tables
-                            .sessions
-                            .pin(key)
-                            .ok_or("the session table is full")?;
+                        let slot = tables.sessions.pin(key).ok_or(Untaken::Full)?;
                         return Ok((key, slot));
                     }
-                    Err(Refused::Closing) => return Err("the machine is shutting down"),
-                    Err(_) => tables
-                        .room_wanted_boot(profile)
-                        .ok_or("the session table is full")?,
+                    Err(Refused::Closing) =>
+                    {
+                        return Err(Untaken::Unready("the machine is shutting down"));
+                    }
+                    Err(_) => tables.room_wanted_boot(profile).ok_or(Untaken::Full)?,
                 }
             };
-            self.grow(wanted).ok_or("the session table cannot grow")?;
+            self.grow(wanted).ok_or(Untaken::Full)?;
         }
-        Err("the session table is full")
+        Err(Untaken::Full)
     }
 
     /// Start a session of the profile `profile`, which starts at boot: its
     /// leader made with no relay and no stdio, then started at once. A
-    /// session not started is logged, and ended.
+    /// session not started is logged, and ended. A start refused a slot is
+    /// charged as an end is, so it comes again after the backoff while the
+    /// profile has a restart left, and closes the profile's endpoints
+    /// otherwise; one the shutdown step dropped closes them
+    /// ([`Self::close_dropped`]).
     pub(crate) fn start_boot(&self, profile: usize)
     {
         let name = self.loaded.record(profile).map_or("", |r| r.name.as_str());
         let (key, slot) = match self.take_boot_slot(profile)
         {
             Ok(taken) => taken,
-            Err(why) =>
+            Err(Untaken::Unready(why)) =>
             {
                 std::os::seraph::log!(warn: "profile {name} not started: {why}");
+                self.close_dropped();
+                return;
+            }
+            Err(Untaken::Full) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started: the session table is full and cannot grow");
+                self.charge_unopened(profile);
                 return;
             }
         };
@@ -534,7 +554,12 @@ impl Sessiond
             {
                 // vfsd's loss reached the open before sessiond read it: the
                 // start waits for the mount, as one held before its open does.
+                // The mount may have returned since, before the start was held,
+                // so its notice found no start to take: the boot thread is
+                // told to look again.
                 self.tables().hold_start(profile);
+                self.changed.notify_all();
+                self.close_dropped();
                 std::os::seraph::log!(warn: "profile {name} not started: it waits for /data/owners to be mounted");
                 return;
             }
@@ -661,6 +686,26 @@ impl Sessiond
         }
     }
 
+    /// Close the endpoints of each profile whose start the shutdown step
+    /// dropped ([`Tables::take_dropped`]): it will not start again, also when
+    /// the machine does not go down.
+    fn close_dropped(&self)
+    {
+        loop
+        {
+            let dropped = self.tables().take_dropped();
+            let Some(profile) = dropped
+            else
+            {
+                return;
+            };
+            if let Some(record) = self.loaded.record(profile)
+            {
+                self.close_endpoints(profile, record);
+            }
+        }
+    }
+
     /// Charge the end of a session of the profile `profile` to its
     /// restarts, logged when a restart is now due, and renew its endpoints
     /// when it restarts and its `endpoint_restart` is `revoke`
@@ -722,6 +767,34 @@ impl Sessiond
                 return;
             }
         }
+        self.charge(profile, record, restart);
+    }
+
+    /// Charge a start of the profile `profile` that was refused a session
+    /// slot to its restarts, as its session's end is charged but for the
+    /// renewal of its endpoints, which no session received on, and have the
+    /// boot thread wait for the restart it makes due.
+    fn charge_unopened(&self, profile: usize)
+    {
+        let Some(record) = self.loaded.record(profile)
+        else
+        {
+            return;
+        };
+        match record.restart.filter(|_| record.start == Start::Boot)
+        {
+            Some(restart) => self.charge(profile, record, restart),
+            None => self.close_endpoints(profile, record),
+        }
+        self.changed.notify_all();
+    }
+
+    /// Spend one of the restarts of the profile `profile`, whose record is
+    /// `record` and restart rule `restart`, and make the next start due after
+    /// its backoff, logged; with none left, or the shutdown step begun, close
+    /// its endpoints.
+    fn charge(&self, profile: usize, record: &crate::profiles::Record, restart: Restart)
+    {
         let now = crate::deadline::now_ms(self.epoch);
         let (left, spent) = {
             let mut tables = self.tables();
@@ -796,6 +869,7 @@ impl Sessiond
         {
             return Err(self.unmade_before(key, slot, relay, "sessiond's CSpace was not funded"));
         }
+        self.endpoints.replenish(profile, record);
         let options = LeaderCreate {
             private_image: record.private_image,
             relay: relay != 0,
@@ -821,9 +895,11 @@ impl Sessiond
             ..Session::default()
         };
         let opened = self.open_logd(key, slot, (record, class), &opened, relay)?;
+        let viewed = self.open_tree_view(key, slot, record, &opened, relay)?;
+        // Derived last, so no failure before leaves a parent no entry holds.
         let viewed = Session {
             held: self.endpoints.open(profile, record, key, slot),
-            ..self.open_tree_view(key, slot, record, &opened, relay)?
+            ..viewed
         };
         let handle = self
             .make_leader((profile, record), &viewed, relay, options)
@@ -1393,8 +1469,9 @@ impl Sessiond
         // The death set's lock is held across procmgr's OBSERVE, since the
         // observer posts to a queue the set may replace: a departure from
         // docs/ipc-design.md § Multi-threaded servers, taken because procmgr
-        // never calls sessiond, so the call cannot wait on a thread that
-        // waits for this lock; only the service threads take it.
+        // never calls sessiond, so the call cannot wait on a thread that waits
+        // for this lock; the threads that open sessions and the service threads
+        // take it, the stop thread never does.
         self.deaths()
             .bind_with(|queue| calls::observe(handle, queue, key))
     }
@@ -1569,6 +1646,7 @@ impl Sessiond
     {
         let start = crate::deadline::now_ms(self.epoch);
         self.tables().close();
+        self.close_dropped();
         let mut ended: u64 = 0;
         loop
         {
@@ -1939,8 +2017,8 @@ impl Sessiond
             .loaded
             .record(profile)
             .is_some_and(|record| record.on_exit == OnExit::Shutdown);
-        // A profile of `on_exit = shutdown` is taken only while sessiond
-        // holds the seed (`profiles::load`).
+        // A profile of `on_exit = shutdown` is taken only while sessiond holds
+        // the seed (`profiles::load`, `machine::judge`).
         let seed = self.named.shutdown_seed();
         if !shutdown || seed == 0
         {

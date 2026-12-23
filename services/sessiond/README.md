@@ -55,17 +55,19 @@ is started again `restart_backoff` after each end, a stop included, until the li
 once memory is no longer critical. One session slot is reserved for each such profile while it has
 no live session and may start again, so its restart finds a slot when the table cannot grow: any
 other open takes a slot only while the free slots after it cover the reserve's unused part, and a
-profile whose restarts are spent, or whose restart the shutdown step dropped, keeps none. A start,
-at boot or a restart, that finds a profile it `requires` with no started session waits, spending no
-restart, until that profile's session has started. An interface opens a profile by name:
-`OPEN_SESSION` is refused `PROFILE_REFUSED` when image policy binds no open profile of that name to
-the interface's id (`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`),
-and `NOT_READY` while a profile it `requires` has no started session. A profile that uses owner
-storage, opened while no mount is at `/data/owners`, is answered, whatever its requirements, with a
-session of the interface's recovery console, the profile image policy's `recovery.<id>` line names,
-and the reply's `data[1]` says so (`OPENED_RECOVERY`); sessiond logs `session <slot> of profile
-<recovery> opened as the recovery console in place of <profile>`, and each start `session <slot> of
-profile <name> started`.
+profile whose restarts are spent, or whose restart the shutdown step dropped, keeps none. A start
+that finds no slot on a table that cannot grow is charged to the profile's restarts as an end is,
+and comes again after `restart_backoff` while one is left. A start, at boot or a restart, that finds
+a profile it `requires` with no started session waits, spending no restart, until that profile's
+session has started. An interface opens a profile by name: `OPEN_SESSION` is refused
+`PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
+(`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`), and `NOT_READY` while
+a profile it `requires` has no started session. A profile that uses owner storage, opened while no
+mount is at `/data/owners`, is answered, whatever its requirements, with a session of the
+interface's recovery console, the profile image policy's `recovery.<id>` line names, and the reply's
+`data[1]` says so (`OPENED_RECOVERY`); sessiond logs `session <slot> of profile <recovery> opened as
+the recovery console in place of <profile>`, and each start `session <slot> of profile <name>
+started`.
 
 The test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk --svctest` and
 `mkdisk --ubench` stage over this one with the services layer's profiles and image policy from
@@ -74,10 +76,14 @@ test hooks: sessiond holds a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_N
 queue it carries is posted, so svctest can show the stop endpoint answering while a request is held;
 every leader's granted table carries a Notification and an `EventQueue` of sessiond's, under
 `HOLD_NOTIFICATION_NAME` and `HOLD_QUEUE_NAME`; and `HOLD_ROOTS` gives svctest copies of a session's
-vfsd roots, its view's root and its resolver, so it can show them dead once the session has ended.
-Every profile of the services layer is led by the hidden entry `leader` of the test app
-`test.seraph.leader` of the services layer's fixtures set, whose executable is the fixture
-([services/fixtures/leader/README.md](../fixtures/leader/README.md)).
+vfsd roots, its view's root and its resolver, so it can show them dead once the session has ended. A
+profile of the services layer is led by the hidden entry `leader` of the test app
+`test.seraph.leader` of the services layer's fixtures set, whose executable is the leader fixture
+([services/fixtures/leader/README.md](../fixtures/leader/README.md)), but for these: the `machine-*`
+image profiles name `test.seraph.machine leader`, the same executable in an app of the machine
+statement's trust; `job-leader` and `job-leader-sealed` name `test.seraph.hidden secret`;
+`app-server` names `test.seraph.server server`; and `other-hidden` names an entry its app does not
+hold, so its open is refused.
 
 For each session sessiond makes three budget nodes with memmgr's `CREATE_SUB_NODE`, outside the
 system reserve: the session's node under its own, capped at the profile's `memory_max`, and under it
@@ -173,17 +179,17 @@ sequence floor) and the buffer's capability with map and write rights (`READER_R
 reads the index and each file under `profiles/` with the suffix `.profile`, in index order, decodes
 each as an image profile's file is decoded, writes it as a fixed-form record, does the same for the
 statement's `spaces.conf` when the index names it, one record a space, and exits 0 once the header
-is written. A crash, another exit code, `READER_DEADLINE_MS` (10000) past, or a stop by oomd
-(the reader is a stop candidate under `READER_KEY`, at the job rank, listed first) destroys the
-reader and refuses the statement, logged. Only after the reader's exit of 0 does sessiond revoke
-every capability derived from its allocation, map the buffer read-only, copy it once into its own
-memory and decode the records under the parser rule (`record::decode`), so no writer lives at
-decode. It then judges each machine profile as an image profile is judged and within image policy's
-ceiling ([docs/configuration.md](docs/configuration.md) § Machine profiles). The first accepted read
-of a sessiond's start applies the machine profiles: it enters their restarts in the tables, makes
-their endpoints, records the statement as loaded and its machine trust, writes the statement's
-`sequence` as the floor when it is above it, and starts each boot profile among them; a later read
-judges and replies and applies nothing. The floor is
+is written. A crash, another exit code, `READER_DEADLINE_MS` (10000) past, or a stop by oomd (the
+reader is a stop candidate at the job rank, listed first, under a key that names that one run,
+`sessiond_table::reader_key`) destroys the reader and refuses the statement, logged. Only after the
+reader's exit of 0 does sessiond revoke every capability derived from its allocation, map the buffer
+read-only, copy it once into its own memory and decode the records under the parser rule
+(`record::decode`), so no writer lives at decode. It then judges each machine profile as an image
+profile is judged and within image policy's ceiling ([docs/configuration.md](docs/configuration.md)
+§ Machine profiles). The first accepted read of a sessiond's start applies the machine profiles: it
+enters their restarts in the tables, makes their endpoints, records the statement as loaded and its
+machine trust, writes the statement's `sequence` as the floor when it is above it, and starts each
+boot profile among them; a later read judges and replies and applies nothing. The floor is
 [docs/owner-registry.md](docs/owner-registry.md) § The sequence record's.
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
@@ -192,11 +198,11 @@ sessiond creates on the session's tree creator, or on the session creator for a 
 machine scope, once the session's vfsd root is minted, contained, in the session's services node and
 from `/system/services/viewd` (`src/view.rs`). sessiond creates its four endpoints, the request
 endpoint, the namespace endpoint, the tmpfs endpoint and the apps endpoint, and keeps their
-originals; gives it the request endpoint's RECV and the namespace, tmpfs and apps endpoints by name
-in one named round; installs the session's vfsd root as its namespace root; and starts it. The round
-is served on an endpoint of its own, the view round endpoint, by a thread of its own, since the
-opening thread holds its caller's reply and a receive of its own would release that caller. Before
-it sends `INIT`, sessiond makes the session-scratch node under the jobs node, with a max of
+originals; gives it a copy of each at receive, send and grant rights, by name in one named round;
+installs the session's vfsd root as its namespace root; and starts it. The round is served on an
+endpoint of its own, the view round endpoint, by a thread of its own, since the opening thread holds
+its caller's reply and a receive of its own would release that caller. Before it sends `INIT`,
+sessiond makes the session-scratch node under the jobs node, with a max of
 `sessiond_config::launch::scratch_quota` of the jobs node's (`src/scratch.rs`), which it releases
 with the session's other nodes. The opening thread first hands the view service a copy of the
 floor's capabilities it holds (`timed`), then of each test seed the profile's `seeds` names, and
@@ -304,10 +310,10 @@ lock across a call, and the stop thread takes no other lock but the configuratio
 the read holds only to set or clear the running reader, and calls only procmgr and memmgr, so a
 request on the service endpoint, however slow, delays a stop by at most one section under either
 lock. Each session's entry keeps its capabilities for the session's life, so sessiond holds its
-CSpace above a low-water mark of free slots (`src/headroom.rs`, docs/limits.md) and makes no session
-whose top-up memmgr refuses. The list and stop paths allocate nothing, and the stack they use is
-touched at start, so sessiond answers oomd while memory is critical. `src/main.rs` states these
-rules in full.
+CSpace above a low-water mark of free slots (`src/headroom.rs`, docs/limits.md) and makes no
+session, and no resolved parent of one, whose top-up memmgr refuses. The list and stop paths
+allocate nothing, and the stack they use is touched at start, so sessiond answers oomd while memory
+is critical. `src/main.rs` states these rules in full.
 
 Each profile sessiond takes is given its owner, derived from the pin of the root that verified the
 profile's file and the profile's name
@@ -409,23 +415,24 @@ past.
 
 At a session's end sessiond revokes and deletes each parent its entry holds, which removes the
 leader's copy and every capability derived from it, wherever it went: a copy of a client's SEND that
-the client gave its server dies with the client's session. When a session of a server profile ends
-and the profile will not start again, its restarts spent or the shutdown step begun, sessiond closes
-the profile: it marks it closed, then revokes and deletes the originals, which ends every client's
-SEND, and gives no session opened after a capability on them; a client's parent derived while the
-close runs is revoked by the thread that derived it once it finds the mark. A client opened before
-the close whose copy of that SEND cannot be derived receives the rest of its granted table without
-it.
+the client gave its server dies with the client's session. When a server profile will not start
+again, its restarts spent, or its session ended or its due or held start dropped once the shutdown
+step has begun, sessiond closes the profile: it marks it closed, then revokes and deletes the
+originals, which ends every client's SEND, and gives no session opened after a capability on them; a
+client's parent derived while the close runs is revoked by the thread that derived it once it finds
+the mark. A client opened before the close whose copy of that SEND cannot be derived receives the
+rest of its granted table without it.
 
 A server's restart keeps the originals, so its clients' SENDs reach its next session, when its
 profile's `endpoint_restart` is `keep`, the default. When it is `revoke`, each end of the server's
-session that a restart follows renews the profile's endpoints: sessiond replaces each original by a
-new endpoint, then revokes and deletes the old one, so every SEND a client held fails closed, and
-the next session receives its receive sides from the new originals. A client session of such an
-endpoint holds no SEND on it at its open: the leader's granted table carries, under
-`<profile>:<endpoint>`, a resolver, a SEND on sessiond's resolve endpoint badged with the session's
-bootstrap identity and the `uses` entry's index, on which `RESOLVE_ENDPOINT` hands it a SEND on the
-current original, with an identity drawn for the session after the server's last restart
+session that a restart follows renews the profile's endpoints: sessiond replaces each original by
+its spare, an endpoint it made while it made the profile's session, then revokes and deletes the old
+one, so every SEND a client held fails closed and the stop thread, which may run the renewal,
+creates nothing, and the next session receives its receive sides from the new originals. A client
+session of such an endpoint holds no SEND on it at its open: the leader's granted table carries,
+under `<profile>:<endpoint>`, a resolver, a SEND on sessiond's resolve endpoint badged with the
+session's bootstrap identity and the `uses` entry's index, on which `RESOLVE_ENDPOINT` hands it a
+SEND on the current original, with an identity drawn for the session after the server's last restart
 (`src/resolve.rs`; [docs/ipc-interface.md](docs/ipc-interface.md) § Label 13). The resolver and the
 SEND it hands out are revoked at the client's end.
 

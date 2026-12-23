@@ -1,4 +1,4 @@
-binary        = /system/services/sessiond
+binary        = /system/services/sessiond
 priority      = 10
 sched_max     = 10
 argv          = sessiond /programs/shell

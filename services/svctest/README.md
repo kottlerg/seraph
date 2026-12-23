@@ -373,9 +373,10 @@ services/svctest/
         │                      #   eviction by owner against `core_file::store::evict`; `INTERRUPT`
         ├── vfsd_sessions.rs   # vfsd's session-minter labels on `vfsd.sessions.test`: a session's
         │                      #   open and end, the dead caps of an ended session, its roots (a
-        │                      #   synthetic node, an anchor, an owner directory's first and
-        │                      #   second session), `RESET_SESSIONS`, and the owners watch across
-        │                      #   an unmount and remount of `/data/owners`
+        │                      #   synthetic node, an anchor and vfsd's refusals on it, an owner
+        │                      #   directory's first and second session), `RESET_SESSIONS`, and
+        │                      #   the owners watch across an unmount and remount of
+        │                      #   `/data/owners`
         └── vfsd_caps.rs       # Caps a request on vfsd's namespace endpoint carries, deleted
                                #   whatever its label, through a synthetic intermediate; the
                                #   node caps of fall-through lookup replies not delivered

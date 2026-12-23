@@ -327,8 +327,10 @@ role alone under the identifier, and writes the app's directory, named by the se
 the files, the
 signed seal and its sub-listings. A set (`encode_set`) holds a row per app, the identifier, the pin
 of the root its seal's chain ends in, the seal hash, and the command names of its unhidden
-`terminal` and `none` entries, refuses two rows of one identifier, and carries the `sequence`
-`APP_SET_SEQUENCE`, 1 ([docs/signing.md](../docs/signing.md) § Seals and Sets says who raises it).
+`terminal` and `none` entries, refuses two rows of one identifier, and carries a `sequence`:
+`APP_SET_SEQUENCE`, 1, in the image set and the test sets under `/system/tests/apps/`
+([docs/signing.md](../docs/signing.md) § Seals and Sets says who raises it), and the test
+statement's own in its machine set and the image set written from it.
 The pack signs each set with the configuration role under its install path, and writes its
 sub-listings beside it as `<set>.0` onwards. The pack rewrites each store whole, so it holds exactly
 the directories of its set's rows.
@@ -950,9 +952,9 @@ cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest
 | `--arch` | `x86_64` | Target architecture — must match the existing sysroot's arch tag |
 | `--repack-only` | `false` | Skip the `rootfs/` re-mirror and pack the sysroot as it stands, the repository's data files installed and its objects re-signed as every pack signs them — preserves a hand-staged service set the authoritative mirror would otherwise reconcile |
 | `--harness` | the recorded one | Record the harness whose bundle this and every later pack composes: `init` for the regular userspace init, `ktest` for the kernel-test harness |
-| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; and the trust request that enrols the machine local test root marked `MACHINE_LOCAL` staged in the ESP (`svctest_stage::stage_machine_local_request`), signed by the identity in the enrolment role, which every svctest boot applies on its fresh firmware variables, so the policy's `admit local` admits what that root signs; refused when a recipe the set needs is missing, and when another trust request is staged, which `cargo xtask trust-request --clear` removes ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets). Every pack of a sysroot that does not stage svctest clears that request and keeps any other |
-| `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, and logdisk's recipe, svctest's fixture recipes, and each staged profile that starts its session at boot with its image grants removed, whose work would run beside the measurements; refused when crashd's or oomd's staged recipe is svctest's test recipe, which an earlier svctest staging left and only the re-mirror replaces (a `--repack-only` pack); conflicts with `--svctest` |
-| `--usertest` | `false` | Stage the usertest boot, led by a session of the test profile: sessiond's usertest recipe, pwrmgr's and acpid's test recipes copied from `system/config/svcmgr/tests/` over the default ones in `system/config/svcmgr/services/`, the terminal's recipe removed, and the test profile copied from `system/config/sessiond/usertest/` into `system/config/profiles/`; refused when svctest's or ubench's recipe is staged, which an earlier staging left and only the re-mirror replaces, and under `--harness ktest`; conflicts with `--svctest` and `--ubench` |
+| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; and the trust request that enrols the machine local test root marked `MACHINE_LOCAL` staged in the ESP (`svctest_stage::stage_machine_local_request`), signed by the identity in the enrolment role, which every svctest boot applies on its fresh firmware variables, so the policy's `admit local` admits what that root signs; refused when a recipe the set needs is missing, when the bundle to be packed is ktest's, which launches no service, and when another trust request is staged, which `cargo xtask trust-request --clear` removes ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets). Every pack of a sysroot that does not stage svctest clears that request and keeps any other |
+| `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, and logdisk's recipe, svctest's fixture recipes, and each staged profile that starts its session at boot with its image grants removed, whose work would run beside the measurements; refused when crashd's or oomd's staged recipe is svctest's test recipe, which an earlier svctest staging left and only the re-mirror replaces (a `--repack-only` pack), and when the bundle to be packed is ktest's; conflicts with `--svctest` |
+| `--usertest` | `false` | Stage the usertest boot, led by a session of the test profile: sessiond's usertest recipe, pwrmgr's and acpid's test recipes copied from `system/config/svcmgr/tests/` over the default ones in `system/config/svcmgr/services/`, the terminal's recipe removed, and the test profile copied from `system/config/sessiond/usertest/` into `system/config/profiles/`; refused when svctest's or ubench's recipe is staged, which an earlier staging left and only the re-mirror replaces, and when the bundle to be packed is ktest's (`--harness ktest`, or recorded with no `--harness` given); conflicts with `--svctest` and `--ubench` |
 | `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array); `nopstore` makes the bootloader reserve no persistent-store region. Every knob not named is removed |
 | `--log-levels` | the repository's | Install `FILE` at `/system/config/init/log-levels.conf` in place of `services/init/log-levels.conf`; refused, before anything changes, unless init's parser (`services/init/log-levels`) accepts every line, since init ignores a line it refuses |
 | `--block-size` | `512` | Logical block size of the authored images: `4096` writes the GPT at 4096-byte LBAs and formats every FAT volume with 4096-byte sectors (a 4Kn disk) |
@@ -984,14 +986,13 @@ profile `system/config/profiles/usertest.profile`): an image boots one harness, 
 each recipe and how it is staged rather than leave one out, and the way back is a full `mkdisk`,
 then the one harness's staging.
 `--svctest` and `--ubench` remove from `system/config/svcmgr/services/` every recipe that names a
-file of the programs layer (the default sessiond among them) or another services-layer harness,
-and the autostarted terminal's `terminal.svc` by name, and stage sessiond's test recipe
+file of the programs layer or another services-layer harness, and the autostarted terminal's
+`terminal.svc` by name, and stage sessiond's test recipe
 (`system/config/svcmgr/tests/sessiond.svc`) over the default one and the services layer's profiles
-and image policy (`system/config/sessiond/tests/`, whose profiles name the test app
-`test.seraph.leader` of the fixtures set as the session leader) over the image's, so a later
-`--repack-only` keeps the
-composition and the boot runs no program. In a sysroot that stages the svctest boot, the sign
-writes into that image policy, before it signs the configuration trees, the lines that admit the
+and image policy (`system/config/sessiond/tests/`, whose profiles are led by test apps, most of
+them by `test.seraph.leader` of the fixtures set: `src/svctest_stage.rs`) over the image's, so a
+later `--repack-only` keeps the composition and the boot runs no program. In a sysroot that stages
+the svctest boot, the sign writes into that image policy, before it signs the configuration trees, the lines that admit the
 test statement when the pack writes it (§ Apps and sets): `machine-config = admit local` and the
 pin of the build's root, which signs the statement, and `machine-config.trust = 1`
 (`svctest_stage::write_machine_admit`), and beside it image policy's grants ceiling,
@@ -1143,13 +1144,13 @@ options it takes:
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
 | `shutdown` | x86_64 (11), riscv64 (10) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
-| `signing` | x86_64 (14), riscv64 (14) | init | usertest | `--release` |
+| `signing` | x86_64 (16), riscv64 (16) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
 | `rollback` | x86_64 (3), riscv64 (3) | init | usertest | `--release` |
 | `enrolment` | x86_64 (23), riscv64 (23) | init | usertest | none |
 | `secureboot` | x86_64 (5), riscv64 (5) | init | usertest | `--release` |
 | `hotplug` | x86_64 (4), riscv64 (3) | init | host run | none |
-| `storage-roles` | x86_64 (4), riscv64 (4) | init | usertest | none |
+| `storage-roles` | x86_64 (5), riscv64 (5) | init | usertest | none |
 | `blk-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 | `launch-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
 
@@ -1157,8 +1158,9 @@ Before a case runs, `test` checks that the case runs on the architecture, that t
 for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore`,
 `varstore` and `cet`, `init` for every other), and when it is not, names the
 `cargo xtask mkdisk --arch A --harness X` that records it. A case is a pure runner: it builds
-nothing but the `signing` case's revoking, role-scoped and chain bootloaders and the `rollback`
-case's raising one, boots the sysroot as the
+nothing but the `signing` case's revoking, role-scoped and chain bootloaders, the `rollback`
+case's raising one and the `secureboot` case's one whose lock requires Secure Boot, boots the
+sysroot as the
 last pack left it but for a staged trust request, which the runner sets aside (above), stages and
 removes only what it needs itself, and leaves the images in the layout it found them in; the
 sections below state each one's staging. A new host-driven QEMU test is a case, added to the
@@ -1250,8 +1252,8 @@ sequence is written to the guest UART over QEMU's bidirectional `-serial stdio`,
 with the same echo, prompt, and `shell built-ins:` assertions (the serial RX
 round, #291). On the serial line it then writes `hello`, `absent` and `commands`, each on a
 cleared transcript once the one before shows its output, and asserts `hello from seraph
-userspace`, `shell: command not found: absent`, and the listing line `hello: seraph.hello
-hello, system root` (the app round: the shell launches a base app's command through the view
+userspace`, `shell: command not found: absent`, and the listing's first line, `cat: seraph.commands
+cat, system root` (the app round: the shell launches a base app's command through the view
 service, refuses a name `/commands` does not hold, and lists the commands with their roots). It
 then kills the virtio-input driver through the stub, moving its
 main thread to program counter 0, waits for the terminal's
@@ -2390,7 +2392,7 @@ GitHub (`gh api`, `GET /repos/{owner}/{repo}/actions/artifacts` with the name) f
 `kani-pass-<key>`, and leaves the job out when the reply holds an artifact of exactly that name that
 has not expired and whose run's head repository is the repository itself; a failed request leaves
 the job in. It prints each job with its pass, and a job left out with the run that proved it. The
-jobs of a crate selected for a change to `build-test.yml` (above) stay in whatever is stored.
+jobs of a crate selected for a change to `kani-fuzz.yml` (above) stay in whatever is stored.
 
 For each selected crate it runs `cargo kani --tests -p <package>` (with `--harness` when given),
 which builds the crate in its host test configuration, as `cargo xtask test` does, and verifies each
@@ -2506,7 +2508,8 @@ The local fuzz runs a change owes are listed apart from the cells: no CI run of 
 fuzzes, so its author runs each owed target at the default count (`cargo xtask fuzz <target>`) and
 reports it in the PR body (docs/testing.md § Fuzzing). A target fuzzes the crate its checked-in
 inputs lie in (`<crate>/fuzz/<target>/`) and each crate of the `xtask/fuzz/targets` manifest its
-source names by path (`<crate>::`); a target placed in no crate is owed by every change. Every
+source names by path (`<crate>::`); a target placed in no crate is owed by every change. A file the
+change alters in comment and blank lines alone owes none, unless a source embeds its text. Every
 target is owed by a change to an input of every build, to a file of `xtask/fuzz/targets` but its
 Markdown, to an input of the build of the engine or of the wrapper shim, or to
 `src/commands/fuzz.rs`, `src/fuzz_targets.rs` or `src/rust_src.rs`, which list, build and run them;

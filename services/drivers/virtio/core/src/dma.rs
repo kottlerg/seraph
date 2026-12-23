@@ -58,6 +58,8 @@ pub unsafe fn map(
 /// be driven without them, so when the mapping fails, `on_failure` is called
 /// with the error (to log it) and the driver's process ends with
 /// `ipc::setup_failure::EXIT_SETUP_FAILED` ([`ipc::setup_failure::exit`]).
+/// That exit does not wait for a log sender, so a driver that runs one calls
+/// [`map`] and ends through std's exit.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.

@@ -438,7 +438,7 @@ interrupt, is logged before its reply as a warning that says where its time went
 here):
 
 ```text
-slow request: write blocks=1 sector=136304 badge=0x4000000000000003 time=35279 ms
+slow request: write blocks=1 sector=136304 badge=0x1000000000000003 time=35279 ms
     completion=interrupt waits=36 cause=device empty_at=35001 ms relay_at=35278 ms max_gap=1001 ms
 ```
 
@@ -477,7 +477,7 @@ guarantee. vfsd's 5 s bound on a filesystem driver's answer to
 follows it:
 
 ```text
-request in flight: write blocks=1 sector=136304 badge=0x4000000000000003 time=5000 ms
+request in flight: write blocks=1 sector=136304 badge=0x1000000000000003 time=5000 ms
 ```
 
 The line says the device had not completed the request: the request is in QEMU, which the guest

@@ -690,6 +690,12 @@ fn walk_components(
                 let _ = syscall::cap_delete(current_cap);
             }
             let base = ns_error_to_io(&reply);
+            // A request the gate refused was walked at no component; its
+            // reply's word is the refusal's reason.
+            if ipc::gate::refusal_of(&reply).is_some()
+            {
+                return Err(base);
+            }
             // An error reply names the failing component by its index in
             // the request's path.
             let name = walk.component(reply.word(0)).unwrap_or(b"<unknown>");

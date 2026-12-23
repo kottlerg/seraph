@@ -62,9 +62,9 @@ const FILES_DIR: &str = "/files/usertest-shell";
 /// and `plain`, which asks nothing.
 const TARGETS: &str = "/apps/test.seraph.shell.targets/bin";
 
-/// A command whose entry asks `temp` alone, so its view holds a part of the
-/// namespace and no `/files`.
-const TEMP_COMMAND: &str = "/commands/temp";
+/// An entry any caller may launch that asks `files` alone, so its view holds a
+/// part of the namespace and no `/commands`.
+const FILES_ENTRY: &str = "/apps/test.seraph.nested.files/bin/nested-files";
 
 /// The executable the tester copies to [`AGENT_FILE`]: the runner's tester,
 /// a file of usertest's app.
@@ -372,8 +372,8 @@ fn check_refusals(sh: &mut Shell)
 
     // Defect guarded: a launch whose working directory the child's view does
     // not hold started anyway, or its refusal not reported.
-    sh.turn(&format!("cd {FILES_DIR}\n"));
-    let out = sh.turn(&format!("{TEMP_COMMAND} view\n"));
+    sh.turn("cd /commands\n");
+    let out = sh.turn(&format!("{FILES_ENTRY} view\n"));
     if out.lines().any(|l| !l.starts_with("shell: running "))
     {
         fail(
@@ -452,7 +452,7 @@ fn check_error_lines(err: &str)
     {
         fail("no refusal line for an entry that presents display", err);
     }
-    if !error_of(TEMP_COMMAND, &|rest| rest.contains("CWD_ABSENT"))
+    if !error_of(FILES_ENTRY, &|rest| rest.contains("CWD_ABSENT"))
     {
         fail(
             "no CWD_ABSENT line for a launch with its working directory absent",

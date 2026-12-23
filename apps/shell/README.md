@@ -156,8 +156,9 @@ fed one line to prove stdin forwarding (`shouted: HELLO-STDIO`, `PASS`); `comman
 holds a line starting `hello: seraph.hello hello, system root `;
 `/apps/test.seraph.shell.targets/bin/display`, refused with a stderr line saying it presents
 display; `cd /files/usertest-shell`, then `echo` and `/apps/test.seraph.shell.targets/bin/plain`,
-which ask nothing and start at `/`, `pwd`, which starts in the directory, and `temp`, refused
-`CWD_ABSENT` and not started, since it asks `temp` alone, so its view holds no `/files`; and an
+which ask nothing and start at `/`, and `pwd`, which starts in the directory; `cd /commands`, then
+`/apps/test.seraph.nested.files/bin/nested-files`, refused `CWD_ABSENT` and not started, since it
+asks `files` alone, so its view holds no `/commands`; and an
 absent path (`/apps/test.seraph.shell.targets/bin/absent`), an absent bare name (`absent`), a file
 that is no program (`/scratch/test.txt`) and a line that is not UTF-8, each of which fails with an
 error line while the shell reads on. The shell exits cleanly at end-of-input. `ls /` lists `files`:

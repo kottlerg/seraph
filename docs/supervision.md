@@ -305,21 +305,21 @@ close, the rules are design intent for that code (§ Design Intent).
 ## Setup Failure
 
 A setup failure (a capability a process needs not delivered, an object it needs not created) never
-waits for a change: nothing repairs it, and a thread that waits by yielding in a loop in the
-RT class (levels 21–30) holds its CPU from every lower level ([Scheduler § Scheduling
+waits for a change: nothing repairs it, and a thread that waits by yielding in a loop in the RT
+class (levels 21–30) holds its CPU from every lower level ([Scheduler § Scheduling
 Classes](../core/kernel/docs/scheduler.md#scheduling-classes)), so on a one-CPU machine nothing
-below it runs again, logd included. devmgr, vfsd, virtio-blk, virtio-rng and virtio-input, and a
-VirtIO driver whose ring or buffer cannot be mapped for its device
-(`virtio_core::dma::map_or_exit`), log the reason and end the whole process with the voluntary
-exit code `EXIT_SETUP_FAILED` (`0x0F11`) through `ipc::setup_failure::exit`, which is
-`SYS_ASPACE_EXIT` from whichever thread fails, so a thread already started ends with the rest. The
-line comes first, at the level [logd IPC interface §
+below it runs again, logd included. devmgr, virtio-rng and virtio-input, and a VirtIO driver whose
+ring or buffer cannot be mapped for its device (`virtio_core::dma::map_or_exit`), log the reason and
+end the whole process with the voluntary exit code `EXIT_SETUP_FAILED` (`0x0F11`) through
+`ipc::setup_failure::exit`, which is `SYS_ASPACE_EXIT` from whichever thread fails, so a thread
+already started ends with the rest. vfsd, fatfs and virtio-blk, whose lines a log sender thread
+sends, log the reason and end with the same code through `std::process::exit`, which drains the
+sender first. The line comes first, at the level [logd IPC interface §
 Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since the exit cannot
-log. A process that ends is one its supervisor can act on, and its end releases its
-endpoints' last Receive right, so a call to it fails `NoReceiver` instead of waiting unreceived
-(§ Core Set and System Death). init's own setup failures end in its logged halt, and svcmgr's by a
-fault (a privileged halt instruction from user mode, `halt_loop` in
-`services/svcmgr/src/main.rs`).
+log. A process that ends is one its supervisor can act on, and its end releases its endpoints' last
+Receive right, so a call to it fails `NoReceiver` instead of waiting unreceived (§ Core Set and
+System Death). init's own setup failures end in its logged halt, and svcmgr's by a fault (a
+privileged halt instruction from user mode, `halt_loop` in `services/svcmgr/src/main.rs`).
 
 The code is voluntary, so a supervisor restarts the process for it only where its policy restarts
 a clean exit: devmgr restarts no driver that exited ([devmgr § Driver

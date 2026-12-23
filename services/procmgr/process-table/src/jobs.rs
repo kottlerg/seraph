@@ -1021,6 +1021,19 @@ mod tests
         create(&mut table, 0x40, HOLDER, CreateOn::SessionCreator);
         assert_eq!(table.opt_out(0x40), Ok(()));
         assert_eq!(table.opt_out(0x99), Err(procmgr_errors::INVALID_BADGE));
+        // Defect caught: a restore of a declared process refused to the
+        // un-badged creator as if it named no process.
+        assert_eq!(table.opt_out(0), Err(procmgr_errors::INVALID_BADGE));
+        assert_eq!(table.restores_declared(0), Ok(()));
+        assert_eq!(table.restores_declared(HOLDER), Ok(()));
+        assert_eq!(
+            table.restores_declared(LEADER),
+            Err(procmgr_errors::UNAUTHORIZED)
+        );
+        assert_eq!(
+            table.restores_declared(0x99),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
     }
 
     /// Record on `badge` the identity of an entry of `identifier`, whose

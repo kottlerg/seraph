@@ -3840,7 +3840,7 @@ fn create_child(
     if source
         .as_ref()
         .is_some_and(|s| s.layout().checkpoint.declarations != 0)
-        && let Err(code) = ctx.tables.lock().table.opt_out(sched.creator)
+        && let Err(code) = ctx.tables.lock().table.restores_declared(sched.creator)
     {
         return Err(code);
     }

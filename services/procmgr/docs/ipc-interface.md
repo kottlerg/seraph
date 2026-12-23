@@ -1028,7 +1028,9 @@ every failure. Every check precedes the copy, so a refused call installs nothing
 
 **Error codes:** 2 `OUT_OF_MEMORY` (mapping or `cap_copy` failed), 4 `INVALID_BADGE`, 5
 `ALREADY_STARTED`, 7 `INVALID_ARGUMENT` (no cap, a cap that is not an endpoint SEND, an unknown
-protocol, or a child that already holds a creator endpoint, from its create or an earlier call).
+protocol, `CREATOR_ROUNDS_NAMED` for a child `CREATE_RESTORE` made, which resumes past the startup
+that takes the named rounds, or a child that already holds a creator endpoint, from its create or an
+earlier call).
 
 ### Label 13: `CREATE_FROM_FILE`
 
@@ -2145,7 +2147,7 @@ map-only Memory cap. The sender maps it, reads it and releases it as a `READ_VER
 | 2 | `OUT_OF_MEMORY` | As for `READ_VERIFIED` (§ Label 31), or procmgr's heap could not hold a copy of the seal's root |
 | 4 | `INVALID_BADGE` | No live process carries the badge |
 | 7 | `INVALID_ARGUMENT` | No name block, a path not in the seal-path form, or a line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` |
-| 10 | `IO_ERROR` | A call on the directory or a cap its walks return failed, was refused for a reason other than an absent name, went unanswered within its bound, or the deadline left it no time; or a reply was malformed |
+| 10 | `IO_ERROR` | A call on the directory or a cap its walks return failed, was refused for a reason other than an absent name or a name that is no directory where the path walks on (`FILE_MISMATCH`), went unanswered within its bound, or the deadline left it no time; or a reply was malformed |
 | 11 | `MAP_FAILED` | As for `READ_VERIFIED` |
 | 13 | `UNAUTHORIZED` | The sender's signature policy does not hold the app role |
 | 18 | `SIGNATURE_REFUSED` | The tree's set no longer reads as one set, which a set `TRUST_EXTEND` built always does |
@@ -2944,7 +2946,7 @@ failed query, counts `0`.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | The key draw failed, gave no fresh key in 8 draws, or procmgr's heap refused the listing |
+| 2 | `OUT_OF_MEMORY` | The key draw failed, gave no fresh key in 8 draws, or procmgr's heap refused the listing or the list of a job's top members |
 | 4 | `INVALID_BADGE` | The root is no live job root |
 | 7 | `INVALID_ARGUMENT` | `data[0]` is other than 0 or 1, or the words are not its layout |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |

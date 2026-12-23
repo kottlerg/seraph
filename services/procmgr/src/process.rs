@@ -586,11 +586,16 @@ impl TableExt for ProcessTable
     {
         use process_table::creator::{CreatorTarget, check_target};
         let entry = self.find_mut_by_badge(badge);
+        let restored = entry.as_ref().is_some_and(|e| e.start_sp != 0);
         // The page is read only for a child that may take the endpoint.
-        check_target(entry.as_ref().map(|e| CreatorTarget {
-            started: e.started,
-            has_creator: false,
-        }))?;
+        check_target(
+            entry.as_ref().map(|e| CreatorTarget {
+                started: e.started,
+                has_creator: false,
+                restored,
+            }),
+            rounds,
+        )?;
         let Some(entry) = entry
         else
         {
@@ -602,10 +607,14 @@ impl TableExt for ProcessTable
         // SAFETY: the scratch mapping is writable for one page; the
         // ProcessInfo struct lives at offset 0 per the ABI.
         let pi = unsafe { process_abi::process_info_mut(scratch.va()) };
-        check_target(Some(CreatorTarget {
-            started: false,
-            has_creator: pi.creator_endpoint_cap != 0,
-        }))?;
+        check_target(
+            Some(CreatorTarget {
+                started: false,
+                has_creator: pi.creator_endpoint_cap != 0,
+                restored,
+            }),
+            rounds,
+        )?;
         let [slot] = copy_all_into_child(entry.cspace_cap, [(endpoint, syscall::RIGHTS_ALL)])
             .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
         pi.creator_endpoint_cap = slot;

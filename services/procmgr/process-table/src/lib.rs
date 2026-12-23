@@ -1234,8 +1234,7 @@ impl ProcessTable
     }
 
     /// Whether the live process `badge` may declare itself undebuggable or
-    /// core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`), or create a child
-    /// restored with either declaration.
+    /// core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`).
     ///
     /// # Errors
     /// `INVALID_BADGE` when no live entry holds the badge; `UNAUTHORIZED`
@@ -1251,6 +1250,21 @@ impl ProcessTable
             return Err(ipc::procmgr_errors::UNAUTHORIZED);
         }
         Ok(())
+    }
+
+    /// Whether `creator` may create a child restored with either declaration
+    /// of [`Self::opt_out`]. The un-badged creator, which no tree holds and so
+    /// no mark, may.
+    ///
+    /// # Errors
+    /// As [`Self::opt_out`]'s, for a badged creator.
+    pub fn restores_declared(&self, creator: u64) -> Result<(), u64>
+    {
+        if creator == 0
+        {
+            return Ok(());
+        }
+        self.opt_out(creator)
     }
 
     /// Mark the live entry whose badge matches as on the core path, the

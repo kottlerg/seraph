@@ -65,22 +65,21 @@ tree). A session's leader's root is its session view (§ Session view), which it
 composes: `/apps`, `/commands`, `/files` and `/settings`, `/temp`, `/runtime`, `/volumes`, which
 holds the roots placed in the session, and the leader's `/scratch`, its own `/self`, and its
 container and groups as its entry declares. `/temp`, `/runtime` and `/scratch` are trees in the view
-service's memory, charged to the session's nodes, as is the owner storage of a profile with
-`persist = none` (§ Owners; [services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)).
+service's memory, charged to the session's nodes, as is the owner storage of a profile with `persist
+= none` (§ Owners; [services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)).
 `/apps/<identifier>` is the app's tree, the files its seal lists and the seal's own, which the view
 service serves read-only from the app's store directory, every byte a reader reads checked against
 the seal first, but for a seal object's trailer
 ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). sessiond derives each image
-profile's owner and reads the owner registry at start, which no owner is recorded in yet. vfsd makes
-each such owner's directory, with `files/` and `settings/`, on the owner's first session, and
-sessiond holds its root and gives a copy to the session's view service, never to the leader (§
-Owners). A launch view (§ Launch view) is composed for each child a leader's jobs launch, with
-`/apps`, the entries granted, `/self`, the app's own settings, container and groups as its entry
-declares, the `/apps` trees its launcher passes, the working directory the launch names, `/tmp` as
-`/temp` at a second name, and its job's own `/scratch`, ended with the job; no app exists outside
-the test sets of a services-layer or test image ([Testing](testing.md) § Sysroot layout). ruststd
-sets the compatibility variables in a process that runs in a job's view, one whose granted table
-names `viewd.job`, and not in an app leader (§ Compatibility mapping).
+profile's owner, and reads the owner registry at start and records in it the owner of each machine
+profile and space it takes. vfsd makes each owner's directory, with `files/` and `settings/`, when
+its root is first asked for, and sessiond holds that root and gives a copy to the session's view
+service, never to the leader (§ Owners). A launch view (§ Launch view) is composed for each child a
+leader's jobs launch, with `/apps`, the entries granted, `/self`, the app's own settings, container
+and groups as its entry declares, the `/apps` trees its launcher passes, the working directory the
+launch names, `/tmp` as `/temp` at a second name, and its job's own `/scratch`, ended with the job.
+ruststd sets the compatibility variables in a process that runs in a job's view, one whose granted
+table names `viewd.job`, and not in an app leader (§ Compatibility mapping).
 
 ---
 

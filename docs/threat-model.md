@@ -314,7 +314,8 @@ service executes as built, since procmgr verified it.
   creates them. svcmgr alone sets the flag, for a service whose svcmgr recipe asks for it, which in
   every image is sessiond's alone (the image check,
   [xtask/README.md](../xtask/README.md#the-image-check) § The image check), and no create made on
-  one can ask for another. Its
+  one can ask for another (`services/procmgr/process-table/src/lib.rs`,
+  `services/procmgr/src/main.rs`, `shared/ipc/src/procmgr_labels.rs`). Its
   request gate serves it the create labels, as the create of the process it names, the mint of a
   view installer, `TRUST_EXTEND` (below), and `CONFIGURE_TREE`, which configures only a process the
   same creator created, before its start, so it carries no authority over that process's children
@@ -504,10 +505,10 @@ service executes as built, since procmgr verified it.
 
 **Gaps.**
 
-- Each server's dispatcher checks its own labels, word counts, versions and badges, but sessiond's,
-  logd's and a filesystem driver's per-session endpoint requests and logd's session-minter requests,
-  which the request gate checks; no shared layer checks the rest until the request gate's
-  conversions ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
+- Each server's dispatcher checks its own labels, word counts, versions and badges, but the requests
+  [shared/ipc/README.md](../shared/ipc/README.md) § Serving lists, which the request gate checks; no
+  shared layer checks the rest until the request gate's conversions
+  ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
   [#1918](https://github.com/kottlerg/seraph/issues/1918)), and no review has yet covered every
   label of every service against this attacker. The audit of this section
   ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
@@ -996,7 +997,7 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 
 - Owner tree sets: an owner root counts for the app role alone, and only in its owner's process
   trees, through the anchor set procmgr builds for a machine root
-  ([#2172](https://github.com/kottlerg/seraph/issues/2172)).
+  (`services/procmgr/src/trust.rs`; [#2172](https://github.com/kottlerg/seraph/issues/2172)).
 
 **Fuzz targets and proof harnesses.**
 
@@ -1330,10 +1331,12 @@ configuration role ([signing.md](signing.md)).
   its spaces file grants it to, by name: the image's file, signed in the configuration role, keeps
   a name it defines against a provisioning statement's space of that name, which sessiond refuses
   and logs, and a statement's spaces are judged only when image policy's `machine-config.sections`
-  names `spaces`. A session that uses no owner storage holds none, and a session holds the spaces
-  its profile was granted when it opened. The view service refuses a `SPACES` request that names
+  names `spaces` (`services/sessiond/src/spaces.rs`, `services/sessiond/config/src/spaces.rs`). A
+  session that uses no owner storage holds none, and a session holds the spaces its profile was
+  granted when it opened. The view service refuses a `SPACES` request that names
   one name twice or arrives after `INIT`, and places each root at `/spaces/<name>` of the
-  session's view, which lists only a space the session holds. A statement's space granted to an
+  session's view, which lists only a space the session holds
+  (`services/viewd/compose/src/spaces/mod.rs`). A statement's space granted to an
   image profile gives the provisioner storage it controls in that session's view, and nothing
   else.
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
@@ -1344,13 +1347,14 @@ configuration role ([signing.md](signing.md)).
 - A profile that sets `private_image` keeps its session's text out of the image shared across
   owners, so another owner cannot time its starts through that image, as built (`services/procmgr`,
   `services/sessiond`; [process-lifecycle.md](process-lifecycle.md) § Tree Attributes).
-- One owner's crashes cannot push another owner's cores out of `/data/machine/crash` below an
-  equal share: crashd names each core by the owner of its process's origin, which logd answers on
-  the crash report's `SEND`, and deletes the oldest core of the owner holding the most bytes first;
-  the name is the only record of the owner eviction reads, and a name crashd did not write is filed
-  under no owner and used for nothing but eviction, as built
-  ([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md) § Eviction;
-  `core_file::store`).
+- One owner's crashes push another owner's cores out of `/data/machine/crash` only while that other
+  holds more than an equal share, among the owners that hold a core, of what the byte budget leaves
+  beside the new core, so each keeps that share to within one core: crashd names each core by the
+  owner of its process's origin, which logd answers on the crash report's `SEND`, and deletes the
+  oldest core of the owner holding the most bytes first; the name is the only record of the owner
+  eviction reads, and a name crashd did not write is filed under no owner and used for nothing but
+  eviction, as built ([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md)
+  § Eviction; `services/crashd/core-file/src/store.rs`, `services/crashd/src/main.rs`).
 - The owner registry's records are fixed-size and checksummed, a record that fails to decode refuses
   its own owner's sessions alone, and no record holds an image profile's owner ([sessiond
   Owner Registry](../services/sessiond/docs/owner-registry.md); `services/sessiond`).

@@ -685,9 +685,7 @@ with the job-root mark, the no-opt-out mark and the unsealed mark (§ Label 51: 
 the private-image attribute (`CREATE_PRIVATE_IMAGE`), the session mark and the full pool status and
 service registry it withholds, and the anchor set, which procmgr builds on `TRUST_EXTEND` and
 sessiond asks for each session's tree whose profile's `trust` rule names the machine scope (§ Label
-57: `TRUST_EXTEND`; [Session Supervision](session-supervision.md) § The machine scope). Design
-intent, not yet implemented: the origin token by
-[#2161](https://github.com/kottlerg/seraph/issues/2161).
+57: `TRUST_EXTEND`; [Session Supervision](session-supervision.md) § The machine scope).
 
 A tree attribute is a value procmgr keeps for a process and gives every process that process
 creates, so it holds for a whole process tree; the job-root mark alone is the marked process's own
@@ -722,7 +720,7 @@ sessiond); its rights are minting a view installer, starting a profile's hidden 
   process of the tree, a session's profile having denied the opt-out from debug and core
   (`debug_opt_out = no`); the unsealed mark (`TREE_UNSEALED`), under which a process of the tree
   other than its job root may create agents (`CREATE_UNSEALED`), a session's profile having
-  allowed unsealed code (`unsealed = yes`); the log source and the origin token.
+  allowed unsealed code (`unsealed = yes`); and the log source.
 - **The per-tree log source.** procmgr mints each process's `log_send_cap` from its tree's log
   source: a session's leader and services from the session's source, which sessiond configures, and
   every other process of a session from its creator's. A process outside every session is minted

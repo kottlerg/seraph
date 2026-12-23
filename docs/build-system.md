@@ -557,9 +557,10 @@ but test-only artifacts also install under `system/services/drivers/`,
 `system/config/svcmgr/tests/`, `system/config/devmgr/tests/`, and `data/owners/`;
 [testing.md § Sysroot layout](testing.md#sysroot-layout) lists them.
 
-Non-ESP, non-`data/owners` directories (`system/kernel/`, `system/services/`, `programs/`,
+Non-ESP, non-`data/owners` directories (`system/kernel/`, `system/services/`, `system/apps/`,
 `system/tests/`, `system/config/`, `data/machine/`) populate the GPT image's root partition, which
-userspace services mount via vfsd / fatfs after boot. `data/owners/` populates a
+userspace services mount via vfsd / fatfs after boot. No image holds `programs/`: the pack seals
+its files into the base apps under `system/apps/`. `data/owners/` populates a
 dedicated `SERAPH_DATA` partition instead of the root partition; vfsd
 auto-mounts it at `/data/owners` and never serves that path from the root
 partition, so owners' storage is on the data partition or nowhere (see
@@ -739,11 +740,12 @@ boots
 ([xtask/README.md](../xtask/README.md#environment-variables)).
 
 **Secure Boot:** the `secureboot` case ([xtask/README.md](../xtask/README.md#the-secureboot-case))
-boots on a firmware pair of its own, one built with Secure Boot, found by
+on both architectures, and the `varstore` case on x86_64, boot on a second firmware pair, one built
+with Secure Boot, found by
 `SERAPH_OVMF_SECURE_CODE` with `SERAPH_OVMF_SECURE_VARS` and `SERAPH_RISCV_SECURE_CODE` with
 `SERAPH_RISCV_SECURE_VARS` or a per-platform default search; no other launch uses it. A firmware
-built without Secure Boot boots every image whatever keys its store holds, so the case fails on
-one, naming it. The builds tested, with the store's keys enrolled by `virt-fw-vars`:
+built without Secure Boot boots every image whatever keys its store holds, so the `secureboot` case
+fails on one, naming it. The builds tested, with the store's keys enrolled by `virt-fw-vars`:
 
 | Firmware | Secure Boot |
 |---|---|

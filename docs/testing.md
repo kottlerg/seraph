@@ -86,7 +86,9 @@ Each harness is launched as follows:
 
 `ktest` and `svctest` are authoritative for their own surface; the harness
 itself owns its phases. `usertest` is an orchestrator that runs the per-program
-tester binaries under `/system/tests/programs/` that its recipe names.
+testers the `TESTERS` key of its plan file (`/system/tests/usertest.conf`) names, each a hidden
+entry of its app `test.seraph.usertest` whose binary the build installs at
+`/system/tests/programs/<name>`.
 
 [`ubench`](../services/ubench/README.md), the userspace benchmark suite, is launched as
 `svctest` is, from a recipe staged into `/system/config/svcmgr/services/`, and measures rather than
@@ -345,7 +347,7 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 - A tester whose entry asks for no named capability holds only the floor's `timed`, which every
   launch's install carries ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
   § Named capabilities), and the testers of the command-line tools fail when they hold one of the
-  test seeds `pwrmgr.deny`, `logd.query` or `logd.control` (`apps/cli-tester`).
+  named capabilities `pwrmgr.deny`, `logd.read` or `logd.control` (`apps/cli-tester`).
 
 ---
 
@@ -2150,8 +2152,8 @@ order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` cas
 two boots, the `rollback` case's three boots, the `enrolment` case's twenty-three boots, the
 `secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
 the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
-case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
-reboot, the power button and the seven core deaths) and eight on riscv64.
+case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, eleven on x86_64 (the
+reboot, the power button, the seven core deaths and the two memmgr wedges) and ten on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots, the `pstore` case's three and the
 `varstore` case's, five on x86_64 and one on riscv64; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the

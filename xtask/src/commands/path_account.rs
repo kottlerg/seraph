@@ -13,8 +13,9 @@
 //! xtask/README.md (`cargo xtask path-account`) states the method and its
 //! checks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::ops::Range;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Command, Stdio};
@@ -343,7 +344,8 @@ fn text_symbols(data: &[u8]) -> Result<Vec<(u64, String)>>
     Ok(symbols)
 }
 
-/// The name of the text symbol at or before `vaddr`, with its offset.
+/// The name of the text symbol at or before `vaddr`, or `<unresolved>` when
+/// there is none.
 fn nearest_symbol(symbols: &[(u64, String)], vaddr: u64) -> String
 {
     let after = symbols.partition_point(|(address, _)| *address <= vaddr);
@@ -353,11 +355,26 @@ fn nearest_symbol(symbols: &[(u64, String)], vaddr: u64) -> String
         .map_or_else(|| "<unresolved>".to_owned(), |(_, name)| name.clone())
 }
 
+/// The bytes every ELF file begins with.
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+
+/// Whether the file at `path` is an ELF image. An unreadable file and one
+/// shorter than the magic are none.
+fn is_elf(path: &FsPath) -> bool
+{
+    let mut magic = [0u8; ELF_MAGIC.len()];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok_and(|()| magic == *ELF_MAGIC)
+}
+
 /// The file in the sysroot of the image a boot placed as `name`: the
 /// kernel's installed image, which keeps its symbols; a process's by the path
 /// procmgr was given (`/system/services/drivers/virtio-blk`), the filesystem
-/// service for a `fatfs:<mount>` instance, or else the file of that name
-/// under `system/services/`, `system/tests/` or `programs/`.
+/// service for a `fatfs:<mount>` instance, or else the ELF file of that name
+/// nearest the top of `system/services/`, `system/tests/` or `programs/`, in
+/// that order at one depth. The test applications lie deeper, and their
+/// programs and data files can have a service's name.
 fn image_file(ctx: &Context, name: &str) -> Result<PathBuf>
 {
     if name == KERNEL
@@ -372,29 +389,28 @@ fn image_file(ctx: &Context, name: &str) -> Result<PathBuf>
     {
         return Ok(ctx.sysroot.join("system/services/fs/fatfs"));
     }
-    let mut dirs: Vec<PathBuf> = ["system/services", "system/tests", "programs"]
+    let mut dirs: VecDeque<PathBuf> = ["system/services", "system/tests", "programs"]
         .iter()
         .map(|d| ctx.sysroot.join(d))
         .collect();
-    while let Some(dir) = dirs.pop()
+    while let Some(dir) = dirs.pop_front()
     {
+        let file = dir.join(name);
+        if file.is_file() && is_elf(&file)
+        {
+            return Ok(file);
+        }
         let Ok(entries) = std::fs::read_dir(&dir)
         else
         {
             continue;
         };
-        for entry in entries.flatten()
-        {
-            let path = entry.path();
-            if path.is_dir()
-            {
-                dirs.push(path);
-            }
-            else if entry.file_name() == name
-            {
-                return Ok(path);
-            }
-        }
+        dirs.extend(
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir()),
+        );
     }
     bail!("no image named {name} in {}", ctx.sysroot.display())
 }
@@ -1121,5 +1137,41 @@ mod tests
         assert_eq!(nearest_symbol(&symbols, 0x1ff), "a");
         assert_eq!(nearest_symbol(&symbols, 0x250), "b");
         assert_eq!(nearest_symbol(&symbols, 0x50), "<unresolved>");
+    }
+
+    /// A service placed by its bare name is found among the services, whatever
+    /// a test application's package holds under the same name.
+    #[test]
+    fn a_placed_service_is_its_own_image()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "seraph-path-account-image-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = Context {
+            root: root.clone(),
+            sysroot: root.join("sysroot"),
+            target_dir: root.join("target"),
+        };
+        let put = |path: &str, bytes: &[u8]| {
+            let file = ctx.sysroot.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            file
+        };
+        put("system/tests/apps/0a/share/timed", b"data");
+        put("system/tests/apps/0a/bin/usertest", b"\x7fELF app");
+        put("system/tests/apps/0a/bin/logd", b"\x7fELF app");
+        put("system/tests/ubench", b"text");
+        let timed = put("system/services/timed", b"\x7fELF timed");
+        let logd = put("system/services/logd", b"\x7fELF logd");
+        let usertest = put("system/tests/usertest", b"\x7fELF usertest");
+        assert_eq!(image_file(&ctx, "timed").unwrap(), timed);
+        assert_eq!(image_file(&ctx, "logd").unwrap(), logd);
+        assert_eq!(image_file(&ctx, "usertest").unwrap(), usertest);
+        // A file of the name that is no ELF image is none.
+        image_file(&ctx, "ubench").unwrap_err();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

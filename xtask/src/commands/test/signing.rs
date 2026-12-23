@@ -166,12 +166,16 @@ pub(super) const TERMINAL_READY: &str = "terminal: READY for injection";
 pub(super) const BOOT_FATAL: &str = "SERAPH BOOT FATAL: ";
 
 /// Text of every refusal line a verifier logs: the bootloader's and
-/// procmgr's (`services/procmgr/src/image.rs`), and svcmgr's and init's
-/// reports of a refused launch; and of devmgr's refusals of DMA under a
+/// procmgr's of a signed file (`services/procmgr/src/image.rs`) and of an
+/// app's seal (`services/procmgr/src/app_read.rs`), and svcmgr's
+/// (`services/svcmgr/src/restart.rs`) and init's
+/// (`services/init/src/service.rs`) reports of a refused launch; and of devmgr's refusals of DMA under a
 /// required confinement (`services/devmgr/src/bind.rs` and `iommu.rs`).
-const REFUSAL_MARKERS: [&str; 3] = [
+const REFUSAL_MARKERS: [&str; 5] = [
     "signature verification refused",
+    "seal verification refused",
     "signature did not verify",
+    "signature not verified",
     DMA_REFUSED,
 ];
 
@@ -1999,11 +2003,15 @@ mod tests
             panic!("an unowed refusal passed");
         };
         assert!(why.contains("/system/services/vfsd"));
-        let mut judge = Judge::new(&owed(&["x"]));
-        assert!(matches!(
-            judge.line("create: \"/system/services/logd\" refused: its signature did not verify"),
-            Verdict::Fail(_)
-        ));
+        for line in [
+            "create: \"/system/services/logd\" refused: its signature did not verify",
+            "/system/services/logd: CREATE_PROCESS refused, signature not verified",
+            "seal verification refused: seraph.shell: Failed(Revoked)",
+        ]
+        {
+            let mut judge = Judge::new(&owed(&["x"]));
+            assert!(matches!(judge.line(line), Verdict::Fail(_)), "{line}");
+        }
     }
 
     // Defect caught: the owed fatal line of the bootloader judged a death, or

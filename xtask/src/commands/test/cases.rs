@@ -134,7 +134,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(18),
+            weight: Some(33),
             run: terminal::run,
         },
         // Two boots with the default layout, a third with the `nokaslr` knob.
@@ -174,18 +174,19 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: None,
+            weight: Some(85),
             run: pstore_logd::run,
         },
         // The kernel, bundle, bundle-added, bundle-mixed, policy-missing,
         // revoked, rootfs, configuration, policy-key, policy-role,
-        // floor-roles, index, chain and prefix-module boots.
+        // floor-roles, index, chain, prefix-module, policy-boot-role and
+        // policy-machine-role boots.
         TestCase::Signing => Case {
-            arches: &[(Arch::X86_64, 14), (Arch::Riscv64, 14)],
+            arches: &[(Arch::X86_64, 16), (Arch::Riscv64, 16)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Release],
-            weight: Some(155),
+            weight: Some(290),
             run: signing::run,
         },
         // The boot with no IOMMU, refused, then the boot behind one.
@@ -194,7 +195,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(28),
+            weight: Some(50),
             run: dma_confinement::run,
         },
         // The floor written, raised, and refusing the older bootloader, on
@@ -204,7 +205,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Release],
-            weight: Some(30),
+            weight: Some(50),
             run: rollback::run,
         },
         // A version-1 store migrated, its key files restored, roots enrolled
@@ -229,7 +230,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Release],
-            weight: Some(60),
+            weight: Some(70),
             run: secureboot::run,
         },
         // An AP, then the BSP; on riscv64 then every CPU spinning, at the case's
@@ -239,7 +240,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(175),
+            weight: Some(190),
             run: wedge::run,
         },
         // The saved boot and its restore.
@@ -248,7 +249,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(8),
+            weight: Some(11),
             run: vmgenid::run,
         },
         // Device boots under each hotplug owner the architecture has (two on
@@ -261,14 +262,16 @@ pub fn case(case: TestCase) -> Case
             weight: None,
             run: hotplug::run,
         },
-        // The split layout's boot, then one beside each of a foreign disk above
-        // the boot disk's priority, one at it, and a copy of the boot disk.
+        // The split layout's boot, the boot with its data disk at a slot the
+        // storage statement does not name, then one beside each of a foreign
+        // disk above the boot disk's priority, one at it, and a copy of the
+        // boot disk.
         TestCase::StorageRoles => Case {
-            arches: &[(Arch::X86_64, 4), (Arch::Riscv64, 4)],
+            arches: &[(Arch::X86_64, 5), (Arch::Riscv64, 5)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(240),
+            weight: Some(125),
             run: storage_roles::run,
         },
         // One boot: a stalled disk, then a masked interrupt vector.
@@ -277,7 +280,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(60),
+            weight: Some(32),
             run: blk_stall::run,
         },
         // One boot: a stalled disk, then a killed service's retried restart.
@@ -286,7 +289,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(120),
+            weight: Some(50),
             run: launch_stall::run,
         },
         // The ktest boot on shadow stacks, then the corrupted return.
@@ -313,7 +316,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Cause],
-            weight: Some(175),
+            weight: Some(300),
             run: shutdown::run,
         },
         // The echo fixture's boot, then the GDB stub's.

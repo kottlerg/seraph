@@ -5310,6 +5310,29 @@ mod proofs
     }
 
     /// Every request of up to 3 data words is decoded as an `EXIT_AS`
+    /// Every request of up to 3 data words is decoded as an `OBSERVE` exactly
+    /// when its flags word sets no bit but `OBSERVE_TRANSITIONS`, and read
+    /// back as it was built (`property::observe_request_holds`). Unwind bound
+    /// as for `every_narrow_request_is_decoded_exactly`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_observe_request_is_decoded_exactly()
+    {
+        property::observe_request_holds(&property::any_message::<3>());
+    }
+
+    /// The numbers of every `START_PROCESS` request of up to 3 data words are
+    /// read exactly (`property::start_numbers_holds`); 3 words reach a request
+    /// one word too long. No loop runs, so no unwind bound is needed.
+    #[kani::proof]
+    fn every_start_request_has_its_numbers_read_exactly()
+    {
+        let words: [u64; 3] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::start_numbers_holds(&words[..count]);
+    }
+
     /// exactly when its 2 words are an end's cause and a code below 2^32, read
     /// back as it was built, and given a voluntary reason or `EXIT_KILLED`
     /// (`property::exit_as_request_holds`). Unwind bound as for

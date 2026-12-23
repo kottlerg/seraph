@@ -423,9 +423,10 @@ mod proofs
     }
 
     /// Every upstream reply to a forwarded walk is answered as README
-    /// § Forwarded entries says, for every walk shape a path allows, every
-    /// label and first three words, and up to two caps. The longest loop is the
-    /// builder's of two caps, so an unwind bound of 3 covers it.
+    /// § Forwarded entries says, for every walk shape a path allows, an entry
+    /// of every kind, every label and first three words, and up to two caps.
+    /// The longest loop is the builder's of two caps, so an unwind bound of 3
+    /// covers it.
     #[kani::proof]
     #[kani::unwind(3)]
     fn every_upstream_reply_to_a_forwarded_walk_is_answered_by_contract()
@@ -434,13 +435,10 @@ mod proofs
         let skip: u64 = kani::any();
         let carried: u64 = kani::any();
         kani::assume((1..=max).contains(&skip) && carried <= max);
-        let kind = if kani::any()
-        {
-            NodeKind::Dir
-        }
+        let Some(kind) = NodeKind::from_word(kani::any())
         else
         {
-            NodeKind::File
+            return;
         };
         let mut upstream = ipc::IpcMessage::builder(kani::any())
             .word(0, kani::any())

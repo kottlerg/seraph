@@ -378,16 +378,17 @@ requested rights, and refuses them empty (§ `NS_FORWARD`).
 
 ### Rights gate
 
-`gate(label, badge)` is the only public path from a badged request to its `NodeId` and rights. It
-looks the opcode up in the crate's per-label table, applies the requirement in the table above
-(`NS_FORWARD`, `FS_RELEASE_MEMORY`, `FS_CLOSE`, `FS_OPEN`, and `FS_SESSION` require only a non-empty
-rights mask),
-and returns `GateError::UnknownLabel` for an opcode the table does not list, `GateError::WrongKind`
-for a badge with a kind flag (an open's or a session's), or `GateError::PermissionDenied` when the
-badge lacks the requirement. `gate_open(label, badge)` applies the same table to an open-instance
-badge and returns the open it names (`OpenRef`) and its rights, with
-`GateError::WrongKind` for a node or session badge, or one with both kind flags. Unbadged
-service-level labels (`FS_MOUNT`, `FS_UNMOUNT`) are dispatched outside both.
+Two public paths lead from a badged request to its `NodeId` and rights: `gate(label, badge)` with
+`gate_open`, and `ipc::gate::gate` on `driver::TABLE` with `driver::holder` (§ Driver request
+table). A new badged label takes a row in both tables. `gate` looks the opcode up in the crate's
+per-label table, applies the requirement in the table above (`NS_FORWARD`, `FS_RELEASE_MEMORY`,
+`FS_CLOSE`, `FS_OPEN`, and `FS_SESSION` require only a non-empty rights mask), and returns
+`GateError::UnknownLabel` for an opcode the table does not list, `GateError::WrongKind` for a badge
+with a kind flag (an open's or a session's), or `GateError::PermissionDenied` when the badge lacks
+the requirement. `gate_open(label, badge)` applies the same table to an open-instance badge and
+returns the open it names (`OpenRef`) and its rights, with `GateError::WrongKind` for a node or
+session badge, or one with both kind flags. Unbadged service-level labels (`FS_MOUNT`, `FS_UNMOUNT`)
+are dispatched outside both.
 
 ### Driver request table
 

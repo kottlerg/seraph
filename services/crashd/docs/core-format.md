@@ -51,9 +51,11 @@ how the per-core budget follows from the dump's bound.
 While the complete cores and the new one exceed the directory budget, crashd deletes the oldest core
 of the owner holding the most bytes, counting only owners that hold a core and the new core's owner
 with the new core's bytes; of two owners holding as many, the one whose newest core is the newer,
-the new core being the newest of all (`core_file::store::evict`). One owner's cores so push
-another's out only while that other holds more, down to an equal share. A core larger than the
-budget on its own is not written.
+the new core being the newest of all (`core_file::store::evict`). An owner so loses a core only
+while it holds more than an equal share, among the owners that hold a core, of what the budget
+leaves beside the new core: each owner keeps that share to within one core. The new core comes
+first: one larger than a share can push out the core of an owner that holds less than it. A core
+larger than the budget on its own is not written.
 
 The name is the only record of a core's owner that eviction reads: crashd lists the directory on
 every dump and keeps nothing of it between dumps, so a crashd started over a directory another

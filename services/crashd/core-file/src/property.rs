@@ -194,7 +194,9 @@ pub fn field_read_holds(field: &str) -> Option<Owner>
 /// [`store::evict`] refuses a core larger than the budget and otherwise
 /// deletes cores of `cores` until the new one fits: each core once, each only
 /// while the cores left and the new one exceed the budget, each the oldest
-/// left of the owner the rule names at its step.
+/// left of the owner the rule names at its step, which holds more than an
+/// equal share, among the owners that hold a core, of what the budget leaves
+/// beside the new core.
 ///
 /// # Panics
 ///
@@ -236,6 +238,12 @@ pub fn evict_holds(cores: &[Held], owner: Owner, incoming: u64, budget: u64)
             named_owner(cores, &left, owner, incoming),
             "a core deleted from an owner the rule does not name"
         );
+        assert!(
+            standing_bytes(cores, &left, victim.owner, owner, incoming)
+                .saturating_mul(owners_holding(cores, &left))
+                > u128::from(budget.saturating_sub(incoming)),
+            "a core deleted from an owner within an equal share"
+        );
         let older = cores
             .iter()
             .zip(&left)
@@ -267,6 +275,40 @@ fn held_bytes(cores: &[Held], left: &[bool]) -> u128
         .sum()
 }
 
+/// The bytes `of` holds among the cores `left`, `owner` counted with
+/// `incoming` more.
+fn standing_bytes(cores: &[Held], left: &[bool], of: Owner, owner: Owner, incoming: u64) -> u128
+{
+    let own: u128 = cores
+        .iter()
+        .zip(left)
+        .filter(|(core, held)| **held && core.owner == of)
+        .map(|(core, _)| u128::from(core.bytes))
+        .sum();
+    if of == owner
+    {
+        own.saturating_add(u128::from(incoming))
+    }
+    else
+    {
+        own
+    }
+}
+
+/// How many owners hold one of the cores `left`.
+fn owners_holding(cores: &[Held], left: &[bool]) -> u128
+{
+    let mut owners: Vec<Owner> = Vec::new();
+    for (core, _) in cores.iter().zip(left).filter(|(_, held)| **held)
+    {
+        if !owners.contains(&core.owner)
+        {
+            owners.push(core.owner);
+        }
+    }
+    owners.iter().map(|_| 1u128).sum()
+}
+
 /// The owner the rule names among the cores `left`: the one holding the
 /// most bytes, `owner` counted with `incoming` more, of two holding as many
 /// the one with the newer newest core, `owner`'s newest the incoming core.
@@ -279,20 +321,7 @@ fn named_owner(cores: &[Held], left: &[bool], owner: Owner, incoming: u64) -> Op
             .filter(|(_, l)| **l)
             .map(|(core, _)| core)
     };
-    let bytes_of = |o: Owner| -> u128 {
-        let own: u128 = held()
-            .filter(|core| core.owner == o)
-            .map(|core| u128::from(core.bytes))
-            .sum();
-        if o == owner
-        {
-            own.saturating_add(u128::from(incoming))
-        }
-        else
-        {
-            own
-        }
-    };
+    let bytes_of = |o: Owner| standing_bytes(cores, left, o, owner, incoming);
     let newest_of = |o: Owner| -> u64 {
         if o == owner
         {

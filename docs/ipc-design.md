@@ -341,7 +341,9 @@ A namespace endpoint's badge keeps the namespace layout, whose node, open and se
 apart by its kind flags, are its kinds: a node badge's rights field is its bits 40 to 63, an open
 badge's its bits 40 to 47, and a session badge has none; the kind flags and the identifier bits are
 never read as rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
-§ Badge shape). An un-badged capability's badge, 0, is kind 0 with no rights.
+§ Badge shape). An un-badged capability's badge, 0, has no rights; it is kind 0 on a verb-gated
+endpoint, and on a namespace endpoint, whose kind 0 is a node capability, a service kind of its own
+(`namespace_protocol::driver::SERVICE`).
 
 ### Admission
 

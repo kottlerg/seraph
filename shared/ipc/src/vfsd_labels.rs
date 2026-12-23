@@ -96,8 +96,9 @@ pub const SEED_AUTHORITY: Rights = Rights::bit::<1>();
 /// Right of a client badge on vfsd's service endpoint, right 0 of kind 0,
 /// gating [`MOUNT`] and [`UNMOUNT`]: who may mount may unmount. init mints
 /// it, alone, onto the SEND it endows svcmgr with; svcmgr publishes that SEND
-/// seed-only as [`crate::published_names::VFSD_MOUNT`], which svctest alone
-/// seeds. The cap is badged, so its holder cannot add [`SEED_AUTHORITY`].
+/// seed-only as [`crate::published_names::VFSD_MOUNT`], which svctest's recipe
+/// and the hotplug-check disk fixture's seed. The cap is badged, so its holder
+/// cannot add [`SEED_AUTHORITY`].
 pub const MOUNT_AUTHORITY: Rights = Rights::bit::<0>();
 
 /// Right of a client badge on vfsd's service endpoint, right 2 of kind 0,
@@ -184,17 +185,19 @@ const _: () =
 // ── Session minter ─────────────────────────────────────────────────────────
 
 /// Open a session: `caps[0]` the RECV side of the session's endpoint,
-/// `caps[1]` a SEND on it from which vfsd mints every capability of the
-/// session, `caps[2]` a charge-only handle to the node the session's records
-/// are charged to; no data word. The minter keeps the endpoint's original and
-/// the SEND's parent, whose revoke ends every capability minted on the
-/// endpoint (docs/capability-model.md § Per-session endpoint pattern).
-/// Replies `SUCCESS` with `data[0]` the session's id ([`SessionId`]);
-/// `INVALID_ARGUMENT` when the request carries fewer than three caps;
-/// `TABLE_FULL` when vfsd holds its most sessions; `OUT_OF_MEMORY` when the
-/// session's record page cannot be charged to the node or mapped, or its
-/// receive thread cannot be made; `IO_ERROR` when the receive side does not
-/// join a wait set. A refused request's caps are deleted.
+/// `caps[1]` a `SEND|GRANT` on it, derived from the minter's parent, from
+/// which vfsd mints every capability of the session, `caps[2]` a charge-only
+/// handle to the node the session's records are charged to; no data word. The
+/// minter keeps the endpoint's original and the SEND's parent, whose revoke
+/// ends every capability minted on the endpoint (docs/capability-model.md §
+/// Per-session endpoint pattern). Replies `SUCCESS` with `data[0]` the
+/// session's id ([`SessionId`]); `INVALID_ARGUMENT` when the request carries
+/// fewer than three caps, or a `caps[1]` that is no `SEND|GRANT` on an
+/// endpoint; `TABLE_FULL` when vfsd holds its most sessions; `OUT_OF_MEMORY`
+/// when the session's record page cannot be charged to the node or mapped, its
+/// wait set or receive thread cannot be made, or vfsd's `CSpace` cannot be
+/// topped up; `IO_ERROR` when the receive side does not join a wait set. A
+/// refused request's caps are deleted.
 pub const OPEN_SESSION: u64 = 20;
 
 /// End the session `data[0]` names, after its minter revoked the SEND's

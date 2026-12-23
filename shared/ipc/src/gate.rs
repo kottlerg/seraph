@@ -317,7 +317,10 @@ pub struct Decoded
 
 /// How a table's endpoint lays out its badges: the decode of any badge into
 /// its kind, rights and identity. An un-badged capability's badge, 0, decodes
-/// to kind 0 with no rights.
+/// to the kind its layout gives an un-badged capability, with no rights: kind
+/// 0 under [`BadgeLayout`], and a kind of its own under a layout whose kind 0
+/// is a badged capability, as `SERVICE` is under
+/// `namespace_protocol::driver::DriverLayout`.
 pub trait Layout
 {
     /// The fields of `badge`.
@@ -1038,9 +1041,6 @@ mod proofs
     }
 
     /// As [`every_service_request_is_decided_by_the_first_failing_check`],
-    /// over the bootstrap table's one row.
-    #[kani::proof]
-    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
     /// over the resolve table's one row.
     #[kani::proof]
     #[kani::unwind(50)]
@@ -1054,6 +1054,9 @@ mod proofs
         );
     }
 
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over the bootstrap table's one row.
+    #[kani::proof]
     #[kani::unwind(50)]
     fn every_bootstrap_request_is_decided_by_the_first_failing_check()
     {

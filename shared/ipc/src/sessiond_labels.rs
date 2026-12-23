@@ -24,20 +24,21 @@
 //! it, and one thread of sessiond's alone receives on it. Its two round
 //! endpoints, which it creates, serve [`crate::bootstrap::REQUEST`] on a
 //! client badge with no right, by [`BOOTSTRAP_TABLE`]: the view services'
-//! and the configuration reader's, whose one process holds a SEND on it whose
-//! badge's identity names its session, and asks it for its named rounds
-//! ([`crate::bootstrap::pack_named`]). Its resolve endpoint, which it creates
-//! when it holds the key it draws clients' identities under, serves
-//! [`RESOLVE_ENDPOINT`] on a client badge, by [`RESOLVE_TABLE`]: the resolvers
-//! a client session's leader holds of the endpoints of server profiles that
-//! revoke their endpoints at each restart, each badge's identity naming the
-//! session by its bootstrap identity and its one right naming the profile's
-//! `uses` entry by its index; one thread of sessiond's alone receives on it.
-//! Each gate refuses every request its table has no row for, the other
-//! endpoints' labels among them, with [`crate::gate::REQUEST_REFUSED`], and
-//! deletes its capabilities; the reply codes below answer the refusals the
-//! handlers make on a request's content. The interface labels avoid the stop
-//! labels' values.
+//! and the configuration reader's, on which each such process holds a SEND and
+//! asks for its named rounds ([`crate::bootstrap::pack_named`]). The identity
+//! of a view service's badge names its session; that of the configuration
+//! reader's, which belongs to no session, names its run. Its resolve endpoint,
+//! which it creates when it holds the key it draws clients' identities under,
+//! serves [`RESOLVE_ENDPOINT`] on a client badge, by [`RESOLVE_TABLE`]: the
+//! resolvers a client session's leader holds of the endpoints of server
+//! profiles that revoke their endpoints at each restart, each badge's identity
+//! naming the session by its bootstrap identity and its one right naming the
+//! profile's `uses` entry by its index; one thread of sessiond's alone
+//! receives on it. Each gate refuses every request its table has no row for,
+//! the other endpoints' labels among them, with
+//! [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities; the reply
+//! codes below answer the refusals the handlers make on a request's content.
+//! The interface labels avoid the stop labels' values.
 //!
 //! An interface is of one kind, which the rights of the badge it registered
 //! on name ([`interface_id`]): image policy binds profiles to that kind's id,
@@ -46,10 +47,11 @@
 //! An interface names itself by a nonce, a random nonzero value it draws and
 //! registers ([`REGISTER_INTERFACE`]); the nonce confers nothing beyond the
 //! badge the call carries. A session is named, to its interface and to a
-//! stop-authority holder alike, by its key: a value with bit 63 set, which
-//! no procmgr process badge carries, so a stop-authority holder's key names
-//! a session or, without that bit, a job (a child of a session's leader) by
-//! its process badge.
+//! stop-authority holder alike, by its key: a value with bit 63 set. A
+//! stop-authority holder's key without that bit names a job of a session, by
+//! the nonzero key below 2^47 that procmgr drew for it in the latest listing
+//! of the session's jobs (`procmgr_labels::LIST_JOBS`): each listing's first
+//! page draws fresh keys, and none is a process badge.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -163,12 +165,14 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// sessions or no slot is free to it (the table cannot grow, or the free slots
 /// are the console's reserve); [`SHUTTING_DOWN`] from [`END_SESSIONS`] until
 /// a [`RESUME_SESSIONS`]; [`INVALID_ARGUMENT`] without a cap;
-/// [`CREATE_FAILED`] when the node, the leader or the session's vfsd
-/// endpoint or root is not made, with `data[0]` the label of memmgr's,
-/// procmgr's or vfsd's refusal, or 0 for a step of
-/// sessiond's own (a derivation). On every
-/// refusal no leader exists: the relay is deleted, or posted when a leader
-/// made was destroyed again (a death binding failed).
+/// [`CREATE_FAILED`] when the node, the leader, the session's vfsd endpoint or
+/// root or its view service is not made, or the view service refuses or does
+/// not answer a request (to resolve or adopt the leader among them), with
+/// `data[0]` the label of memmgr's, procmgr's, vfsd's or the view service's
+/// (`viewd_errors`) refusal, or 0 for a step of sessiond's own (a derivation)
+/// and for a call that went unanswered. On every refusal no leader exists: the
+/// relay is deleted, or posted when a leader made was destroyed again (a death
+/// binding failed).
 pub const OPEN_SESSION: u64 = 2;
 
 /// [`OPEN_SESSION`]'s `data[1]` on [`SUCCESS`]: the session is of the
@@ -302,10 +306,12 @@ pub const HOLD_ARG: &str = "hold";
 /// sessiond's `argv[1]` in the usertest image, whose recipe seeds it, after
 /// `vfsd.sessions`, `logd.sessions` and `timed`, with [`TEST_SEEDS`] in
 /// that order: sessiond then takes those seeds under their names, a profile's
-/// `seeds` key gives them to its leader by name, and its `on_exit = shutdown`
-/// powers the system off with `pwrmgr.shutdown` when its leader exits
-/// (docs/testing.md § Test-image exception). Without the argument sessiond
-/// takes no such seed and refuses a profile that names one.
+/// `seeds` key names those its sessions' view service receives and grants to a
+/// launch whose image grant names them ([`TEST_SEEDS`]; no leader receives
+/// one), and its `on_exit = shutdown` powers the system off with
+/// `pwrmgr.shutdown` when its leader exits (docs/testing.md § Test-image
+/// exception). Without the argument sessiond takes no such seed and refuses a
+/// profile that names one.
 pub const TEST_SEEDS_ARG: &str = "test-seeds";
 
 /// The seeds sessiond takes under [`TEST_SEEDS_ARG`], by name, in the order
@@ -414,11 +420,11 @@ pub const READER_INDEX_NAME: &str = "sessiond.statement";
 /// on `sessiond_config::record::BUFFER_SIZE` bytes, charged to its node.
 pub const READER_RECORDS_NAME: &str = "sessiond.records";
 
-/// The code sessiond posts to the leader of every session that holds owner
-/// storage through `procmgr_labels::INTERRUPT` when vfsd reports
-/// `/data/owners` torn down: the session is hung up, and its leader has its
-/// profile's `hangup_grace` before sessiond ends it. The ASCII of `hang`,
-/// below 2^32 as an interrupt code is.
+/// The code sessiond posts through `procmgr_labels::INTERRUPT` to the leader
+/// of every session it hangs up: each session that holds owner storage when
+/// vfsd reports `/data/owners` torn down, and any session whose view service
+/// ends. The leader has its profile's `hangup_grace` before sessiond ends the
+/// session. The ASCII of `hang`, below 2^32 as an interrupt code is.
 pub const HANGUP_CODE: u64 = 0x6861_6e67;
 
 /// The reply label of a handled request.
@@ -432,7 +438,11 @@ pub const MEMORY_CRITICAL: u64 = 3;
 pub const TABLE_FULL: u64 = 4;
 /// A request's words or caps are out of protocol.
 pub const INVALID_ARGUMENT: u64 = 5;
-/// memmgr, procmgr or vfsd refused a step; `data[0]` carries its error.
+/// A step was not made. For [`OPEN_SESSION`], memmgr, procmgr, vfsd or the
+/// session's view service refused it, and `data[0]` carries that server's
+/// error, or 0 for a step of sessiond's own or a call that went unanswered.
+/// For [`RESOLVE_ENDPOINT`], no SEND was made, or the endpoint is not made
+/// at present; the client may ask again.
 pub const CREATE_FAILED: u64 = 6;
 /// The key names no session of the interface that has not started.
 pub const NO_SESSION: u64 = 7;
@@ -455,8 +465,9 @@ pub const SHUTTING_DOWN: u64 = 8;
 /// reports the partition mounted again.
 pub const OWNERS_ABSENT: u64 = 11;
 /// [`RESOLVE_ENDPOINT`]: the endpoint's server profile is closed, its
-/// restarts spent, or the endpoint was not made; no SEND on it is handed out
-/// again in this instance's life.
+/// restarts spent; no SEND on it is handed out again in this instance's life.
+/// An endpoint of an open profile that sessiond could not make is
+/// [`CREATE_FAILED`] instead, since the server's next restart makes it again.
 pub const ENDPOINT_CLOSED: u64 = 13;
 
 /// Resolve a server session's endpoint again, on the resolver a client
@@ -468,7 +479,9 @@ pub const ENDPOINT_CLOSED: u64 = 13;
 /// session's `uses` entry and an identity drawn for the session after the
 /// server's last restart, and revoked at the session's end and at the
 /// server's next restart. [`NO_SESSION`] when the session has ended,
-/// [`ENDPOINT_CLOSED`], and [`CREATE_FAILED`] when no SEND was made.
+/// [`ENDPOINT_CLOSED`] when the server's profile is closed, and
+/// [`CREATE_FAILED`] when the endpoint is not made at present or no SEND on it
+/// was made.
 pub const RESOLVE_ENDPOINT: u64 = 13;
 
 /// The rights a resolver's client badge on the resolve endpoint may carry:

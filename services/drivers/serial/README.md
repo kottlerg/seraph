@@ -103,9 +103,9 @@ only the notification of an accepted `SERIAL_REGISTER_RX_NOTIFY`.
 
 ### Label 1: `SERIAL_WRITE_BYTES`
 
-Write a run of bytes to the UART. The label carries the payload byte length in bits 16-31,
-mirroring `stream_labels::STREAM_BYTES`, and the flag `SERIAL_WRITE_SENT` in bit 32; the bytes
-are packed into the data words. Gated by `WRITE_AUTHORITY`.
+Write a run of bytes to the UART. The label carries the payload byte length in bits 16-31 and the
+flag `SERIAL_WRITE_SENT` in bit 32; the bytes are packed into the data words. Gated by
+`WRITE_AUTHORITY`.
 
 - **Plain.** With the line, the driver appends the bytes to its transmit ring, whole and after
   the bytes of every write answered before, and replies; the transmitter drains the ring into the

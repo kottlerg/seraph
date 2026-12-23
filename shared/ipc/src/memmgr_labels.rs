@@ -122,9 +122,10 @@ pub const fn register_rights(flags: u64) -> Option<Rights>
 /// Right of a client badge on memmgr's endpoint, right 0 of kind 0, that
 /// marks a phys-class process ([`REGISTER_PHYS_CLASS`]): its grants keep
 /// `RIGHTS_MEM_PHYS`. memmgr mints each process badge of kind 0 over 48
-/// random bits, carrying this right for a phys-class process and no right for
-/// any other. init mints procmgr's badge on memmgr's endpoint of kind 0 with
-/// no right, so procmgr's own grants lack `RIGHTS_MEM_PHYS`.
+/// random bits, carrying this right for a phys-class process alone; the only
+/// other right it can carry is [`POOL_STATUS`] ([`register_rights`]). init
+/// mints procmgr's badge on memmgr's endpoint of kind 0 with no right, so
+/// procmgr's own grants lack `RIGHTS_MEM_PHYS`.
 pub const PHYS_CLASS: Rights = Rights::bit::<0>();
 /// Right of a client badge on memmgr's endpoint, right 1 of kind 0: the
 /// authority to serve the swap labels ([`SWAP_REGISTER`] to
@@ -1045,8 +1046,8 @@ pub const REGISTER_DONATION_END: u64 = 34;
 /// `data[1]` the object's flags ([`OBJECT_CHECKPOINT`]) and `data[2]` its
 /// pages; `INVALID_ARGUMENT` (no cap, a cap that is no live object handle,
 /// a first page past the object's end, or a destination page count missing
-/// for a cap); `UNAUTHORIZED` (a badge that is a handle or the swap
-/// authority); or `OUT_OF_MEMORY_BEST_EFFORT` (the kernel did not write a
+/// for a cap); `UNAUTHORIZED` (a badge that is a node handle or an object
+/// handle); or `OUT_OF_MEMORY_BEST_EFFORT` (the kernel did not write a
 /// destination page). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 35: `OBJECT_READ`.
 pub const OBJECT_READ: u64 = 35;
@@ -1082,7 +1083,7 @@ pub const OBJECT_CHECKPOINT: u64 = 1 << 0;
 /// a region or not above the one before, mask bits past a chunk, a cap that
 /// is no live object handle, object pages past its end, or a named page
 /// holding no data in a chunk that is not resident); `UNAUTHORIZED`
-/// (a badge that is a handle or the swap authority); `LIMIT`,
+/// (a badge that is a node handle or an object handle); `LIMIT`,
 /// `OUT_OF_MEMORY_BEST_EFFORT` or `QUOTA` as for the fault that would back
 /// the page, and `OUT_OF_MEMORY_BEST_EFFORT` when the request's own draws
 /// evicted a chunk it names, the pages before staying backed; the

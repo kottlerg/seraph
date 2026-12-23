@@ -26,9 +26,8 @@ use crate::badge::{Badge, Kind, Rights};
 /// Write bytes to the framebuffer (text rendered through the
 /// embedded 9×20 bitmap font).
 ///
-/// Wire format mirrors [`serial_labels::SERIAL_WRITE_BYTES`] and
-/// [`stream_labels::STREAM_BYTES`]: the payload byte length rides
-/// bits 16-31 of the label, the bytes are packed via
+/// Wire format, as [`serial_labels::SERIAL_WRITE_BYTES`]'s: the payload
+/// byte length rides bits 16-31 of the label, the bytes are packed via
 /// `.bytes(0, …)` into the data words, and the receiver reads
 /// `byte_len.div_ceil(8)` words. Reply: empty body, status code in
 /// the reply label.

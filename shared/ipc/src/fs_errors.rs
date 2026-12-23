@@ -84,8 +84,9 @@ pub const INVALID_ARGUMENT: u64 = 15;
 /// refused the page a session needs (`FS_SESSION`, `FS_OPEN` and
 /// `FS_READ_MEMORY` in a session) as exhaustion, the free pool at the growth
 /// floor its node may not take (`memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS` or
-/// `OUT_OF_MEMORY_BEST_EFFORT`), not by a max (`LIMIT`); or the driver's
-/// own memory was refused, for want of memory or by a max of the driver's
+/// `OUT_OF_MEMORY_BEST_EFFORT`) or memmgr's own metadata not growing
+/// (`memmgr_errors::QUOTA`), not by a max (`LIMIT`); or the driver's own
+/// memory was refused, for want of memory or by a max of the driver's
 /// own node: its heap cannot grow for a buffer the request needs, or memmgr
 /// refuses a page of its node table (`FS_CREATE`, a create that opens,
 /// `FS_MKDIR`, `FS_RENAME`) or the liveness Notification's object, or the

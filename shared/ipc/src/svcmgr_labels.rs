@@ -104,9 +104,9 @@ pub fn unpack_name(words: &[u64], len: usize) -> Option<[u8; NAME_MAX]>
 ///
 /// Namespace-policy descriptor: hand the child a `cap_copy` of
 /// svcmgr's own root cap at full rights. Reserved for the services
-/// that need genuine root authority; today the `sessiond` recipe and the
-/// `svctest`, `usertest`, `stopsrc`, `hotplug-check-disk` and
-/// `reserve-creator` test recipes select it.
+/// that need genuine root authority: the `sessiond` recipe and the
+/// `svctest`, `stopsrc`, `hotplug-check-disk`, `reserve-creator` and
+/// `ubench` test recipes select it.
 pub const NS_POLICY_UNIVERSAL: u8 = 0;
 /// Namespace-policy descriptor: do not deliver any namespace
 /// cap. The child's `ProcessInfo.system_root_cap` stays zero
@@ -243,7 +243,8 @@ pub const fn served_on(opcode: u64, badge: u64) -> bool
 }
 
 /// List the stop sources: the running services whose recipes set
-/// `stop_source`, each with its class and a SEND on its service endpoint
+/// `stop_source`, each with its class and a SEND, on its stop endpoint when its
+/// recipe sets `stop_endpoint` and on its service endpoint otherwise,
 /// badged [`crate::stop_labels::STOP_BADGE`], of the stop kind, through which
 /// the holder lists and stops that source's candidates. Served only on a badge
 /// of the stop kind (`svcmgr_errors::UNAUTHORIZED` otherwise).

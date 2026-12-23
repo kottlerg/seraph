@@ -33,35 +33,38 @@
 //! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST), and
 //! each provider name whose badge has a bit from 48 to 63 set (a kind or a
 //! right) or whose entry carries `:grant` (today the entries carrying a right,
-//! `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`, `sessiond.operator`
-//! and `crashd.core`) resolve only through a recipe's
-//! `seed = ...` line, and `QUERY_ENDPOINT` answers them `UNKNOWN_NAME`. A
-//! client-kind entry with no rights, such as `stopsrc.ctl:client` in an svctest
-//! image, is public. A name resolves to a SEND
-//! without `GRANT`, apart from [`published_names::DEVMGR_BIND`](crate::published_names::DEVMGR_BIND), which its
-//! seeds receive with `GRANT`, since `devmgr_labels::BIND_DRIVERS` moves a cap
-//! to devmgr, [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP), whose seeds move caps to memmgr,
-//! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS) and
-//! [`published_names::VFSD_SESSIONS_TEST`](crate::published_names::VFSD_SESSIONS_TEST), whose
-//! seeds move caps to vfsd (`OPEN_SESSION`, `WATCH_OWNERS`),
-//! [`published_names::LOGD_SESSIONS`](crate::published_names::LOGD_SESSIONS) and
-//! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST), whose
-//! seeds move a session's endpoint and charge to logd (`OPEN_SESSION`),
+//! `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`, `sessiond.operator`,
+//! `sessiond.console`, `sessiond.shutdown` and `crashd.core`) resolve only
+//! through a recipe's `seed = ...` line, and `QUERY_ENDPOINT` answers them
+//! `UNKNOWN_NAME`. A client-kind entry with no rights, such as
+//! `stopsrc.ctl:client` in an svctest image, is public. A name resolves to a
+//! SEND without `GRANT`, apart from
+//! [`published_names::DEVMGR_BIND`](crate::published_names::DEVMGR_BIND),
+//! which its seeds receive with `GRANT`, since `devmgr_labels::BIND_DRIVERS`
+//! moves a cap to devmgr,
+//! [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP),
+//! whose seeds move caps to memmgr,
+//! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS)
+//! and
+//! [`published_names::VFSD_SESSIONS_TEST`](crate::published_names::VFSD_SESSIONS_TEST),
+//! whose seeds move caps to vfsd (`OPEN_SESSION`, `WATCH_OWNERS`),
+//! [`published_names::LOGD_SESSIONS`](crate::published_names::LOGD_SESSIONS)
+//! and
+//! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST),
+//! whose seeds move a session's endpoint and charge to logd (`OPEN_SESSION`),
 //! [`published_names::LOGD_QUERY`](crate::published_names::LOGD_QUERY) and
-//! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW), whose seeds move
-//! a subscription's signal to logd,
-//! and `sessiond.operator` and `crashd.core` (entries with `:grant`), whose seeds move
-//! caps to sessiond and crashd;
-//! `QUERY_ENDPOINT` never yields `GRANT`.
-//! [`published_names::VFSD_DENY`](crate::published_names::VFSD_DENY) carries no authority but is seed-only
-//! too, as svctest's test twin, and so is
-//! [`published_names::SVCMGR_GRANT`](crate::published_names::SVCMGR_GRANT), whose seeds keep
-//! `GRANT`. `svcmgr`, `timed`, any name published through
-//! [`svcmgr_labels::PUBLISH_ENDPOINT`](crate::svcmgr_labels::PUBLISH_ENDPOINT), and
-//! `pwrmgr.deny` and `acpid.deny`, which only an svctest image or a test
-//! image publishes, and `sessiond.deny`, which only an svctest or ubench
-//! image publishes, are public
-//! (services/svcmgr/docs/ipc-interface.md § Label 4).
+//! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW),
+//! whose seeds move a subscription's signal to logd, and `sessiond.operator`,
+//! `sessiond.console` and `crashd.core` (entries with `:grant`), whose seeds
+//! move caps to sessiond and crashd; `QUERY_ENDPOINT` never yields `GRANT`.
+//! [`published_names::VFSD_DENY`](crate::published_names::VFSD_DENY) carries
+//! no authority but is seed-only too, as svctest's test twin, and so is
+//! [`published_names::SVCMGR_GRANT`](crate::published_names::SVCMGR_GRANT),
+//! whose seeds keep `GRANT`. `svcmgr`, `timed`, any name published through
+//! [`svcmgr_labels::PUBLISH_ENDPOINT`](crate::svcmgr_labels::PUBLISH_ENDPOINT),
+//! and `pwrmgr.deny` and `acpid.deny`, which only an svctest image or a test
+//! image publishes, and `sessiond.deny`, which only an svctest or ubench image
+//! publishes, are public (services/svcmgr/docs/ipc-interface.md § Label 4).
 
 /// Badged SEND on vfsd's namespace endpoint at its synthetic root:
 /// the namespace root, which crosses mounts. The fs drivers behind
@@ -180,8 +183,10 @@ pub const MEMMGR_SWAP: &[u8] = b"memmgr.swap";
 /// § Subscriptions). svcmgr mints it from its master-log source. Seed-only,
 /// its seeds keeping `GRANT`, since a subscription moves its signal to logd;
 /// seeded by svctest, whose logd phases read slots and history and follow
-/// the journal through it, by usertest, which hands copies to the log
-/// tester and the `log` command, and by the `pstore-writer` fixture.
+/// the journal through it, by the `pstore-writer` fixture, and by sessiond's
+/// usertest-image recipe, though no profile takes it, so no session holds it:
+/// a session's processes read the log through its `logd.read`
+/// (`log_labels::READER_BADGE`).
 pub const LOGD_QUERY: &[u8] = b"logd.query";
 
 /// `SEND|GRANT` on the master log endpoint badged
@@ -198,8 +203,9 @@ pub const LOGD_FOLLOW: &[u8] = b"logd.follow";
 /// which read and change the sinks' settings
 /// (`services/logd/docs/ipc-interface.md` § Sink control). svcmgr mints it
 /// from its master-log source. Seed-only; seeded by svctest, whose
-/// `logd_control` phase steers a sink through it, and by usertest, which
-/// hands copies to the log tester and the `log` command.
+/// `logd_control` phase steers a sink through it, and by sessiond's
+/// usertest-image recipe for the test profile's view service, which grants it
+/// to the log tester's launch and to `log`'s.
 pub const LOGD_CONTROL: &[u8] = b"logd.control";
 
 /// SEND on the master log endpoint badged
@@ -211,12 +217,28 @@ pub const LOGD_CONTROL: &[u8] = b"logd.control";
 /// (`services/logd/docs/ipc-interface.md` § Flush barrier).
 pub const LOGD_FLUSH: &[u8] = b"logd.flush";
 
-/// SEND on sessiond's service endpoint with a client badge carrying
-/// `sessiond_labels::OPERATOR_AUTHORITY`: the interface labels, through
-/// which an interface opens operator sessions
-/// (services/sessiond/docs/ipc-interface.md). Seed-only; seeded by the
-/// terminal, and by svctest, whose sessiond phases open sessions through it.
+/// `SEND|GRANT` on sessiond's service endpoint with a client badge carrying
+/// `sessiond_labels::OPERATOR_AUTHORITY` and `REMOTE_AUTHORITY`: the interface
+/// labels, through which an interface opens operator sessions as one image
+/// policy knows as `remote` (services/sessiond/docs/ipc-interface.md).
+/// Seed-only, its seeds keeping `GRANT`; seeded by svctest alone, whose
+/// sessiond phases open sessions through it.
 pub const SESSIOND_OPERATOR: &[u8] = b"sessiond.operator";
+
+/// `SEND|GRANT` on sessiond's service endpoint with a client badge carrying
+/// `sessiond_labels::OPERATOR_AUTHORITY` and `CONSOLE_AUTHORITY`: the
+/// interface labels as the local console, whose opens may take the slots
+/// sessiond reserves for local-console logins
+/// (services/sessiond/docs/ipc-interface.md). Seed-only, its seeds keeping
+/// `GRANT`; seeded by the terminal.
+pub const SESSIOND_CONSOLE: &[u8] = b"sessiond.console";
+
+/// SEND on sessiond's service endpoint with a client badge carrying
+/// `sessiond_labels::SHUTDOWN_AUTHORITY`: `END_SESSIONS`, which ends every
+/// session before a power-off or reset, and `RESUME_SESSIONS`, which admits
+/// opens again when the act did not take effect
+/// (services/sessiond/docs/ipc-interface.md). Seed-only; seeded by pwrmgr.
+pub const SESSIOND_SHUTDOWN: &[u8] = b"sessiond.shutdown";
 
 /// SEND on sessiond's service endpoint with a client badge carrying no
 /// right, so sessiond's gate refuses every operator label: the public

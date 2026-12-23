@@ -27,11 +27,12 @@ use crate::badge::{Badge, Kind, Rights};
 
 /// Write bytes to the transport (the UART, or the debug port).
 ///
-/// Wire format mirrors [`stream_labels::STREAM_BYTES`]: the payload byte
-/// length rides bits 16-31 of the label, the bytes are packed via
-/// `.bytes(0, …)` into the data words, and the receiver reads
-/// `byte_len.div_ceil(8)` words. The caller's badge must carry
-/// [`WRITE_AUTHORITY`]. Reply: empty body, status code in the reply label.
+/// The payload byte length rides bits 16-31 of the label, the bytes are packed
+/// via `.bytes(0, …)` into the data words, and the receiver reads
+/// `byte_len.div_ceil(8)` words. The length field is not
+/// [`stream_labels::STREAM_BYTES`]'s, which is 10 bits wide with other fields
+/// above it. The caller's badge must carry [`WRITE_AUTHORITY`]. Reply: empty
+/// body, status code in the reply label.
 ///
 /// The reply means the bytes are queued in order behind every earlier
 /// write: the serial driver answers once they are in its transmit ring, and

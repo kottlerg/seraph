@@ -553,7 +553,7 @@ cargo xtask run --test-devices
 
 `mkdisk --svctest` and `mkdisk --ubench` (the two conflict) stage a services-layer image: they
 remove from `/system/config/svcmgr/services/` every recipe that names a file of the programs layer
-(the default sessiond among them), and the autostarted terminal's `terminal.svc` by name, and stage
+and the autostarted terminal's `terminal.svc` by name, and stage
 sessiond's test recipe
 (`tests/sessiond.svc`) over the default one, and the services layer's profiles and image policy,
 from `/system/config/sessiond/tests/`, over the image's, whose profiles name the entry `leader` of
@@ -3340,7 +3340,7 @@ fails as the search did, on any host. The run exits non-zero.
 | Tier | Where | When | Runs |
 |---|---|---|---|
 | Master | CI, the `fuzz` job of `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run), each tag push and manual dispatch; it gates nothing, and a failure is a defect of `master`, recorded and fixed before the release ([conventions.md § CI Gating](conventions.md#ci-gating)) | `cargo xtask fuzz --self-test`, then every target side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes |
-| Pull request | developer host | a pull request whose change reaches a target: the target, its checked-in inputs, or the code of a crate it fuzzes, the engine, the targets' crate or the fuzz driver, as `cargo xtask cells` lists them (`==> local fuzz runs owed`) | `cargo xtask fuzz <target>` for each, at the default count, reported with its outcome and head in the PR body's `## Validation` section; no CI run of a pull request fuzzes |
+| Pull request | developer host | a pull request whose change reaches a target: the target, its checked-in inputs, or the code of a crate it fuzzes, the engine, the targets' crate or the fuzz driver, as `cargo xtask cells` lists them (`==> local fuzz runs owed`), which leaves out a file the change alters in comment and blank lines alone (§ Coverage tiers, Documentation-only and comment-only changes) | `cargo xtask fuzz <target>` for each, at the default count, reported with its outcome and head in the PR body's `## Validation` section; no CI run of a pull request fuzzes |
 | Campaign | CI, `fuzz.yml` | a manual dispatch, one of them in the release host runs before each tag (§ Coverage tiers) | every target for 30 minutes, one job per target side by side, from a seed that changes each run, over the checked-in inputs and the target's working corpus of an earlier run when the Actions cache still holds one; failing inputs upload as an artifact |
 | Local | developer host | at will | `cargo xtask fuzz <target>` with `--runs` or `--time` |
 
@@ -3442,8 +3442,8 @@ a `WEIGHTS` entry that names no harness of a split crate. Dealt by position inst
 path, a crate's slow harnesses fall together by chance: ipc's 96 harnesses, 4413 s in `build-test`
 run 49513072415, gave a largest shard of 406 s at 17 shards and 827 s at 18, and a few more
 harnesses could move either past 600 s. Dealt by weight, its 120 harnesses, 6495 s in `build-test`
-run 50116663585, took 312 to 400 s in 18 shards; its 123 harnesses, 7042 s in `build-test` run
-50439695817, take 281 to 401 s in 20 shards, which leaves about 1950 s of new harnesses before its
+run 50116663585, took 312 to 400 s in 18 shards; its 132 harnesses, 7916 s in `kani-fuzz.yml` run
+50935159438, take 363 to 439 s in 20 shards, which leaves about 1080 s of new harnesses before its
 mean shard reaches 450 s. Every
 run closes with each harness's time and each crate's sum, a shard job's labelled with its shard
 (`<package> k/n`), so a split crate's sum is the total over its shard jobs, and names each harness
@@ -3543,19 +3543,19 @@ summing to 82 minutes. The slowest, devmgr-firmware's proof of the AML IRQ descr
 byte, took 306 s, and the next slowest 234 s. The small AML descriptors are proved one per harness,
 since all four in one CBMC problem took 29 minutes. The time limit of 10 minutes was about twice the
 slowest harness of that run: room for a slower runner, and a harness past it costs the run no more
-than the limit. The slowest harnesses of `build-test` run 49823436782, devmgr-firmware's AML IRQ
-descriptor proof at 386 s and ipc's
-`procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_decoded_exactly` at 346 s,
+than the limit. The slowest harnesses of `kani-fuzz.yml` run 50935159438, ipc's
+`sessiond_labels::proofs::every_open_is_read_exactly` at 390 s and
+`svcmgr_labels::proofs::every_stop_source_round_trips` at 373 s,
 leave it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS`
-give, a `prove` job holds at most 417 s of harnesses by the times the weights were taken from
-(`build-test` run 49823436782, run 50425065174 for sessiond-config, run 50116663585 for
-devmgr-firmware and fatfs-parse, run 50425469333 for objsig's two layout proofs of version 1, and
-run 50439695817 for ipc): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's
-1380 s in four of 311 to 365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in
-three of 281 to 325 s, fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 7042 s in twenty of 281
-to 401 s, objsig's 2279
-s in six of 361 to 409 s, and sessiond-config's 3007 s in nine of 276 to 385 s. Each job adds about
-1.5 minutes of setup and build. The whole set runs as 71 jobs side by side. In the matrix's measured
+give, a `prove` job holds at most 439 s of harnesses by the times the weights were taken from
+(`kani-fuzz.yml` run 50935159438 for app-manifest, devmgr-firmware, fatfs-parse, ipc and
+sessiond-config; `build-test` run 49823436782 for boot-firmware, elf and objsig, but run 50425469333
+for objsig's two layout proofs of version 1): app-manifest's 1371 s in four shards of 314 to 389 s,
+boot-firmware's 1380 s in four of 311 to 365 s, devmgr-firmware's 1685 s in five of 297 to 363 s,
+elf's 911 s in three of 281 to 325 s, fatfs-parse's 1261 s in three of 411 to 436 s, ipc's 7916 s in
+twenty of 363 to 439 s, objsig's 2279 s in six of 361 to 409 s, and sessiond-config's 4201 s in
+twelve of 307 to 418 s. Each job adds about
+1.5 minutes of setup and build. The whole set runs as 75 jobs side by side. In the matrix's measured
 run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last
 end, as runners came free beside the rest of the run, which ended a minute later.
 

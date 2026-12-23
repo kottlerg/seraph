@@ -324,15 +324,17 @@ exactly. A key may repeat; a reader sees each occurrence, in order.
 ### `stream_labels::STREAM_REGISTER_NAME` (11)
 
 Register or update the display name for the sender identified by
-`msg.badge`. Inline bytes carry the name; the label's upper 16
-bits carry the name length. Long names truncate at `MAX_NAME_LEN`
+`msg.badge`. Inline bytes carry the name; bits 16-25 of the label
+(`stream_labels::length_bits`) carry the name length. Long names truncate at `MAX_NAME_LEN`
 (48 bytes).
 
 Two senders may register one name. logd numbers each instance of a name
 as its slot registers it, and the console shows the first instance as
 `[name]` and the n-th as `[name#n]` ([sinks.md](sinks.md) § Display
-names); `QUERY_SLOTS` returns the number. logd stores a `#` of the name
-as `_`, so a label's `#` is always its number's. A registration of the
+names); `QUERY_SLOTS` returns the number. logd stores each
+`#` of the name, and each byte of it outside printable US-ASCII, as `_`
+([sinks.md](sinks.md) § Display names), so a label's `#` is always its
+number's and no name drives a reader's terminal. A registration of the
 name the slot holds changes nothing; one of another name takes that
 name's next number and counts in the slot's name generation.
 
@@ -473,15 +475,20 @@ than any other ([README](../README.md) § Role, Reserve service).
 
 ### Retired slots
 
-An evicted slot (§ Death-notification cascade, § Death-queue resync) leaves the
-badge table and joins logd's retired slots, a FIFO of at most `RETIRED_SLOTS`
-(64) entries ([`lib.rs`](../slot-table/src/lib.rs)); retiring one into a full FIFO drops
-its oldest, with its entries. A retired slot keeps its badge, its display name, its entries,
-and how it was evicted: by a death, with the death entry's exit reason, or by a
-resync. A badge retired again replaces its older retired slot and its entries, so a badge
-appears at most once among them. procmgr may hand a dead process's badge to a
-new one, so a live slot and a retired slot can share a badge, unless the badge
-is among logd's most recent evictions (§ Wait-set).
+An evicted slot (§ Death-notification cascade, § Death-queue resync) leaves the badge table and
+joins logd's retired slots, a set of at most `RETIRED_SLOTS` (64)
+([`lib.rs`](../slot-table/src/lib.rs)). Retiring one into a full set drops another, with its
+entries, of the owner that holds the most of them, the slot just retired counted: the system's count
+is taken less a reserve of a quarter of the set, and at equal counts any other owner gives way
+before the system, and the retired slot's owner before another. So a session whose processes end one
+after another drops its own retired slots, not the system's or another owner's. Of that owner's
+slots it drops the oldest with no entry a `hold` sink shows and has not written, else its oldest,
+whose unwritten entries count as that sink's drops ([sinks.md](sinks.md) § Drops). A retired slot
+keeps its badge, its display name, its entries, and how it was evicted: by a death, with the death
+entry's exit reason, or by a resync. A badge retired again replaces its older retired slot and its
+entries, so a badge appears at most once among them. procmgr may hand a dead process's badge to a
+new one, so a live slot and a retired slot can share a badge, unless the badge is among logd's most
+recent evictions (§ Wait-set).
 
 ## Queries
 
@@ -643,19 +650,20 @@ The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a reference logd ke
 
 ### `log_labels::QUERY_SLOT_IDENTITY` (23)
 
-The app identity of a live or retired slot, named by the slot serial its `QUERY_SLOTS` entry
-carries ([sinks.md](sinks.md) § Sender identity). It is served on the badges `QUERY_SLOTS` is,
-which already lists every slot to its caller, and narrows to no session's slots. The owner answers
-from the slot, and queues the slot's ask when the queue was full when the slot was made and has room
-now, answering it pending; it calls no other service.
+The app identity of a live or retired slot, named by the slot serial its `QUERY_SLOTS` entry carries
+([sinks.md](sinks.md) § Sender identity). It is served on the badges `QUERY_SLOTS` is and under the
+same scope: a session's reader is answered `QUERY_STALE` for a slot its read scope does not show (§
+Session readers), any other client for no slot logd holds. The owner answers from the slot, and
+queues the slot's ask when the queue was full when the slot was made and has room now, answering it
+pending; it calls no other service.
 
 | Request word | Content |
 |---|---|
 | `data[0]` | `LOG_LABELS_VERSION` |
 | `data[1]` | the slot serial; 0, which no slot has: `QUERY_INVALID` |
 
-The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a serial no live or retired slot
-holds, a previous slot's among them:
+The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a serial no live or retired slot the
+caller's scope shows holds, a previous slot's among them:
 
 | Word | Content |
 |---|---|

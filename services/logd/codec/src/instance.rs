@@ -10,7 +10,8 @@
 //! format).
 //!
 //! A receiver stores a requested name in its stored form ([`stored_name`]),
-//! which holds no `#`, so a label's `#` is always its number's, and counts
+//! which holds printable ASCII alone and no `#`, so no name moves a reader's
+//! cursor or ends its line and a label's `#` is always its number's, and counts
 //! instances per stored name in a [`NameCounters`] over the receiver's life.
 //! init-logd hands its counts to logd at the handover, so logd's numbering
 //! continues init-logd's
@@ -31,8 +32,9 @@ pub const NAME_COUNTERS: usize = 256;
 /// digits.
 pub const SUFFIX_MAX: usize = 1 + 10;
 
-/// The byte a `#` of a requested name is stored as.
-const HASH_STORED_AS: u8 = b'_';
+/// The byte each byte of a requested name that [`stored_name`] does not keep
+/// is stored as.
+const STORED_AS: u8 = b'_';
 
 /// The first number the overflow counter gives: never 1, which shows bare, so
 /// a name drawn from it is numbered from its first instance.
@@ -49,7 +51,10 @@ pub const CRASH_REPORT_NAME_TAKEN: &[u8] = b"crash-report_";
 /// Write into `out` the stored form of the name a sender requested, and
 /// return its length: its first [`MAX_NAME_LEN`] bytes, `kernel` taken as
 /// `kernel_` ([`crate::kernel::stored_name`]), `crash-report` as
-/// [`CRASH_REPORT_NAME_TAKEN`], and each `#` written `_`.
+/// [`CRASH_REPORT_NAME_TAKEN`], and each `#`, space, control byte and byte
+/// outside ASCII written `_`. A name is the sender's own text, and every line
+/// and every listing shows it: a control character in it would drive the
+/// reader's terminal, or end the line and forge another sender's.
 pub fn stored_name(requested: &[u8], out: &mut [u8; MAX_NAME_LEN]) -> usize
 {
     let requested = requested.get(..MAX_NAME_LEN).unwrap_or(requested);
@@ -64,7 +69,14 @@ pub fn stored_name(requested: &[u8], out: &mut [u8; MAX_NAME_LEN]) -> usize
     let mut len = 0usize;
     for (dst, &b) in out.iter_mut().zip(requested)
     {
-        *dst = if b == b'#' { HASH_STORED_AS } else { b };
+        *dst = if b.is_ascii_graphic() && b != b'#'
+        {
+            b
+        }
+        else
+        {
+            STORED_AS
+        };
         // At most `MAX_NAME_LEN` bytes are copied.
         len = len.saturating_add(1);
     }
@@ -315,6 +327,29 @@ mod tests
         let mut c = counters::<4>();
         assert_eq!(c.next(&stored(b"a_2")), 1);
         assert_eq!(c.next(&stored(b"a#2")), 2);
+    }
+
+    // Defect caught: a name stored with its control bytes, so a sender ends its
+    // line and forges another sender's, or drives the terminal of whoever reads
+    // the log; or a byte of a cut or invalid character kept, so a label is not
+    // UTF-8.
+    #[test]
+    fn a_stored_name_is_printable_ascii()
+    {
+        assert_eq!(
+            stored(b"x]\r\n[    6.308457] NOTICE [svcmgr"),
+            b"x]__[____6.308457]_NOTICE_[svcmgr"
+        );
+        assert_eq!(stored(b"\x1b[2J\x7f\x07"), b"_[2J__");
+        assert_eq!(stored(b"a\xc2\x9b2J\xff\xe2\x82"), b"a__2J___");
+        for b in 0..=u8::MAX
+        {
+            assert!(stored(&[b]).iter().all(u8::is_ascii_graphic), "{b:#x}");
+        }
+        let session = stored(b"\x1b]0;t\x07\n");
+        let mut line = Vec::new();
+        crate::prefix::write_name(Some(b"operator"), &session, 2, &mut |b| line.push(b));
+        assert_eq!(line, b"[operator:_]0;t__#2]");
     }
 
     // Defect caught: a name first seen with the table full refused or shown

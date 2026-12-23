@@ -18,11 +18,14 @@ use core::fmt::Write;
 
 use ipc::log_flush::{FLUSH_DENIED, FlushAnswer};
 use ipc::log_labels::{
-    HANDOVER_PULL, HANDOVER_RELEASE, LOG_FLUSH, LOG_SUBSCRIBE, OPEN_SESSION, QUERY_HISTORY,
-    QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS, RESET_SESSIONS, SESSION_NOT_SERVED, SINK_LIST,
-    SINK_SET, served_on,
+    CRASH_ORIGIN, HANDOVER_PULL, HANDOVER_RELEASE, LOG_FLUSH, LOG_SUBSCRIBE, OPEN_SESSION,
+    QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS, RESET_SESSIONS,
+    SESSION_NOT_SERVED, SINK_LIST, SINK_SET, served_on,
 };
-use ipc::log_query::{QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH};
+use ipc::log_query::{
+    CrashOrigin, QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH, crash_origin_reply,
+    decode_crash_origin_request,
+};
 use ipc::log_record::RECORD_MAX_BYTES;
 use ipc::stream_labels::{length_bits, level_bits, level_of};
 use ipc::{IpcMessage, LOG_LABELS_VERSION};
@@ -121,6 +124,10 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 /// * `HANDOVER_PULL` and `HANDOVER_RELEASE`: [`HANDOVER_REFUSED`].
 /// * `OPEN_SESSION` and `RESET_SESSIONS`: `SESSION_NOT_SERVED`, which a
 ///   session minter reads as no logd serving it yet, and asks again.
+/// * `CRASH_ORIGIN`: `QUERY_DENIED` on a badge that is no crash report's,
+///   `QUERY_VERSION_MISMATCH` for another version, and otherwise the system's
+///   origin, the answer that holds: every sender init-logd receives from is on
+///   the master log endpoint.
 /// * Any other label, `GET_LOG_CAP` included, the empty reply: no protocol
 ///   is spoken with it, and `GET_LOG_CAP`'s caller finds no capability in it.
 #[must_use]
@@ -157,6 +164,14 @@ pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
         }
         HANDOVER_PULL | HANDOVER_RELEASE => IpcMessage::new(HANDOVER_REFUSED),
         OPEN_SESSION | RESET_SESSIONS => IpcMessage::new(SESSION_NOT_SERVED),
+        CRASH_ORIGIN if !served_on(CRASH_ORIGIN, msg.badge) =>
+        {
+            ipc::log_query::refusal(QUERY_DENIED)
+        }
+        CRASH_ORIGIN => decode_crash_origin_request(msg)
+            .map_or_else(ipc::log_query::refusal, |()| {
+                crash_origin_reply(&CrashOrigin::System)
+            }),
         _ => IpcMessage::new(0),
     }
 }
@@ -960,6 +975,37 @@ mod tests
         );
         let status = reply_status(super::unserved_reply(false, &unserved).label);
         assert_eq!(status, QUERY_DENIED);
+    }
+
+    /// Defect caught: a crash report's `CRASH_ORIGIN` got the empty reply, from
+    /// which crashd reads no origin and files a system process's core under no
+    /// owner.
+    #[test]
+    fn init_logd_answers_a_crash_report_the_systems_origin()
+    {
+        use ipc::log_labels::crash_report_badge;
+        use ipc::log_query::{
+            QUERY_DENIED, QUERY_VERSION_MISMATCH, crash_origin, crash_origin_request, reply_status,
+        };
+
+        let child = ipc::log_badges::LOG_BADGE_FIRST_CHILD;
+        let asked = badged(crash_origin_request(), crash_report_badge(child));
+        for drain_begun in [false, true]
+        {
+            assert_eq!(
+                crash_origin(&super::unserved_reply(drain_begun, &asked)),
+                Some(CrashOrigin::System)
+            );
+        }
+        let other = badged(crash_origin_request(), child);
+        let status = reply_status(super::unserved_reply(false, &other).label);
+        assert_eq!(status, QUERY_DENIED);
+        let old = badged(
+            ipc::IpcMessage::new(ipc::log_labels::CRASH_ORIGIN),
+            crash_report_badge(child),
+        );
+        let status = reply_status(super::unserved_reply(false, &old).label);
+        assert_eq!(status, QUERY_VERSION_MISMATCH);
     }
 
     /// Defect caught: a log sender's `HANDOVER_RELEASE` got the empty reply,

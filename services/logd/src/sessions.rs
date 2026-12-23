@@ -67,7 +67,8 @@ static SERVING: AtomicU64 = AtomicU64::new(NOT_SERVING);
 /// wait set made and the session thread spawned. The thread calls the owner
 /// only for a session the owner opened, after the gate. Without either the
 /// table has no slot, and every `OPEN_SESSION` is refused
-/// `SESSION_NO_MEMORY`.
+/// `SESSION_NO_MEMORY`, and the failure is logged, so no borrow of logd's
+/// state is held across this call.
 pub fn start(end_queue: u64) -> Sessions
 {
     let set = create_set();

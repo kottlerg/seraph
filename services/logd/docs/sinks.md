@@ -208,7 +208,10 @@ each in its format, and writes it to its output.
   own lines a sink has still to write; the kernel's slot and logd's own, which no window paces at
   all, keep the entries a `hold` sink shows and has not written. A crash report's slot keeps at
   least `crash_report::MAX_LINES` entries, so the crash block in it is held whole
-  ([ipc-interface.md](ipc-interface.md) § History).
+  ([ipc-interface.md](ipc-interface.md) § History). A full set of retired slots drops one with its
+  entries, those a `hold` sink still owes counted as dropped; it takes a slot with none owed first,
+  among the slots of the owner that holds the most of them
+  ([ipc-interface.md](ipc-interface.md) § Retired slots).
 - A `skip` sink holds no sender and keeps no entry: what the history evicts before it is read is
   counted as dropped.
 - A crash-report block reaches the history whole and in order, except a line crashd sends after
@@ -461,11 +464,11 @@ The default console line, the same on serial and the framebuffer:
   C1 control (U+0080 to U+009F) as each of its two UTF-8 bytes, so no line can move a reader's
   cursor, clear its screen or start a terminal's control sequence. A byte that is not part of a
   UTF-8 character, a lone 0x80 to 0x9f byte among them, is written as `\xNN` too, and every other
-  character as it is. The other fields are written as they are. Serial, the framebuffer, logdisk
+  character as it is. The sender's name is written in its stored form, printable ASCII alone (§
+  Display names), and the other fields hold no byte of a sender's. Serial, the framebuffer, logdisk
   and `log` share the one writer (`logd_codec::console`), and init-logd writes each sender's text
-  line and record and each kernel line on serial before the handover through its
-  `write_message` and `write_record`, so a line written before real-logd serves is escaped the
-  same way.
+  line and record and each kernel line on serial before the handover through its `write_message` and
+  `write_record`, so a line written before real-logd serves is escaped the same way.
 - **Kernel lines** take the same shape, with the name `kernel` and the record's severity.
 - **Patterns.** Every pattern xtask or CI matches on a console line changes with the format, in the
   same PR as the line it matches.
@@ -493,9 +496,12 @@ line reaches the screen rarely.
 
 - logd numbers each instance of a display name when its slot registers the name, counting up per
   name over the life of the logd instance; the first shows as `[name]`, the n-th as `[name#n]`. A
-  `#` in a registered name is stored, and so shown, as `_`, and is counted under that stored name,
-  so a label's `#` is always its number's and no label equals another's. A slot that registers the
-  name it holds keeps its number; one that registers another name takes that name's next number.
+  `#` in a registered name, and each byte of it outside printable US-ASCII (33 to 126), is stored,
+  and so shown, as `_` (`logd_codec::instance::stored_name`), and the name is counted in that
+  stored form: a label's `#` is always its number's, no label equals another's, and no name can end
+  its line, move a reader's cursor or start a terminal's control sequence, wherever it is shown. A
+  slot that registers the name it holds keeps its number; one that registers another name takes
+  that name's next number.
 - init-logd numbers the same way, and the handover carries each slot's number and init-logd's
   counts ([handover-protocol.md](handover-protocol.md) § `COUNT` (5)), so logd continues
   init-logd's numbering. One host-tested type, `logd_codec::instance::NameCounters`, holds the rule
@@ -506,7 +512,8 @@ line reaches the screen rarely.
   then shows.
 - `QUERY_SLOTS` returns each slot's number ([ipc-interface.md](ipc-interface.md)
   § `log_labels::QUERY_SLOTS` (16)), so a reader tells one instance from another.
-- The rfc5424 format's APP-NAME is the name without its number (§ The rfc5424 format).
+- The rfc5424 format's APP-NAME is the label without its number, a session's sender's with its
+  session's profile (§ The rfc5424 format).
 - A restarted logd numbers afresh; its restart line marks the boundary.
 
 ## Session origin
@@ -636,11 +643,11 @@ A sink in the `rfc5424` format writes each entry as one RFC 5424 message:
 | VERSION | `1` |
 | TIMESTAMP | `us` plus the boot wall offset, RFC 3339 UTC with microseconds; `-` while no offset is known, for a time past 9999-12-31 and for a `previous` entry |
 | HOSTNAME | `LOGD_HOSTNAME` (or the external sink's own setting), `-` when unset |
-| APP-NAME | the slot's display name without the instance number; each byte outside printable US-ASCII (33 to 126) written `_`, at most 48 bytes; `-` for an unnamed sender |
+| APP-NAME | the sender's label without the instance number: its display name, `profile:name` for a sender of a session's origin, `profile:?` for one that registered no name and `?:name` for one whose origin logd no longer keeps (§ Session origin); each byte outside printable US-ASCII (33 to 126) written `_`, at most 48 bytes; `-` for an unnamed sender of the system's origin |
 | PROCID | the badge in lower-case hex; it tells instances of one name apart; `-` when the sink cannot resolve the entry's slot (§ External sinks) |
 | MSGID | `-` |
 | STRUCTURED-DATA | `[timeQuality tzKnown="1" isSynced="0"]` beside a TIMESTAMP while the offset comes from an unsynchronised clock, `-` beside a `-` TIMESTAMP and once the clock is synchronised |
-| MSG | the byte order mark, then the console format's message field, each byte of an invalid UTF-8 sequence written `\xNN` as the record renderer writes it, so MSG is valid UTF-8 |
+| MSG | the byte order mark, then the message as the console format writes it, each control character and each byte that is not part of a UTF-8 character `\xNN` (§ The console format), so MSG is valid UTF-8 and drives no terminal that shows it |
 
 timed sets its offset once, from the RTC, and synchronises to no external source
 ([services/timed/README.md](../../timed/README.md)), so every message with a TIMESTAMP carries
@@ -841,7 +848,7 @@ carries 0, and one of no origin carries 0 and is marked `unowned`. Each `previou
 serial of its slot, so every sink, external ones through `QUERY_SLOTS` (§ Queries, follow and
 control), names it as it names any entry, and the rfc5424 PROCID, the previous boot's badge, tells
 that boot's instances of one name apart. Previous slots are kept beside the retired slots, outside
-their `RETIRED_SLOTS` FIFO and their one-slot-per-badge rule ([ipc-interface.md](ipc-interface.md)
+their `RETIRED_SLOTS` bound and their one-slot-per-badge rule ([ipc-interface.md](ipc-interface.md)
 § Retired slots). Their entries take no per-slot bound, since the ring holds the end of the previous
 boot and one sender may fill it, and are bounded by the history's byte bound. A previous slot is
 listed while it holds an entry. A `previous` entry's `us` is the previous boot's clock and is never
@@ -934,8 +941,9 @@ capability space.
   subscription, so the owner makes no object. A reader within its quota is refused when logd
   cannot make the chunk, and `QUERY_FULL` while the pool's bound is reached briefly: an ended
   session's subscriptions keep their indices until the main thread drains their posts, at the
-  latest after the deleting CPU's next timer tick (below), so with `LOG_SESSIONS_MAX` sessions open
-  at their full quota in that window the pool holds no free index
+  latest after the deleting CPU's next timer tick (below), so once the open sessions'
+  subscriptions and the undrained ones of ended sessions together hold every index, however few
+  sessions are open, the pool holds no free one until a drain
   ([ipc-interface.md](ipc-interface.md) § Session readers;
   [docs/limits.md](../../../docs/limits.md), the `READER_SUBSCRIBERS_MAX` row).
 - **A session's end.** When a session ends, logd revokes the subscriber's copies of the token of

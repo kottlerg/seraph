@@ -134,7 +134,8 @@ pub fn derive(seeded: u64, recv: u64) -> Option<(u64, u64)>
     }
 }
 
-/// Let logd's threads call the owner on `send`: done once the owner serves.
+/// Let logd's threads call the owner on `send`: done just before the owner
+/// gets logd's state. A call made before the owner receives waits for it.
 pub fn publish(send: u64)
 {
     OWNER.store(send, Ordering::Release);

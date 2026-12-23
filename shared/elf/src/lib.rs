@@ -148,8 +148,8 @@ pub enum ElfError
     PhdrTableOverflow,
     /// A `PT_LOAD` or `PT_TLS` segment references data beyond the file, or
     /// its file data is larger than its memory image (`p_filesz` past
-    /// `p_memsz`); or, for [`plan`], the `PT_TLS` template
-    /// or the `PT_GNU_RELRO` span reaches outside the load span.
+    /// `p_memsz`); or, for [`plan`], the `PT_TLS` template or the
+    /// `PT_GNU_RELRO` span reaches outside the load span.
     SegmentOverflow,
     /// The `PT_DYNAMIC` segment or the relocation table it describes is
     /// malformed: bad bounds or entry size, size cap exceeded, table not
@@ -1751,11 +1751,12 @@ pub struct Plan<'a>
 /// validate its header, then read its load span, its relocation table and
 /// each of its records, its RELRO span, its TLS template and its stack note,
 /// check that every `PT_LOAD` segment lies in the file and that its file data
-/// fits its memory image ([`load_segments`]), in that order, and that the TLS template's initialised bytes and the
-/// RELRO span lie inside the load span (`ranges_in_span`). A loader that loads only an image
-/// its plan accepted reads no field of it that a parser here has not
-/// checked, so procmgr loads every image through this one function, a
-/// verified image and an agent's alike (services/procmgr/README.md).
+/// fits its memory image ([`load_segments`]), in that order, and that the TLS
+/// template's initialised bytes and the RELRO span lie inside the load span
+/// (`ranges_in_span`). A loader that loads only an image its plan accepted
+/// reads no field of it that a parser here has not checked, so procmgr loads
+/// every image through this one function, a verified image and an agent's alike
+/// (services/procmgr/README.md).
 ///
 /// # Errors
 ///
@@ -3355,8 +3356,8 @@ mod proofs
 
     /// The item `load_segments` yields for each `PT_LOAD` header of a table of
     /// at most two is a segment exactly when the header's file bytes fit the
-    /// image, and otherwise `SegmentOverflow`: the second part of
-    /// `property::segments_holds`, beside
+    /// image and its memory bytes, and otherwise `SegmentOverflow`: the second
+    /// part of `property::segments_holds`, beside
     /// `every_load_segment_is_its_header`. Unwind bound 3, as there.
     #[kani::proof]
     #[kani::unwind(3)]

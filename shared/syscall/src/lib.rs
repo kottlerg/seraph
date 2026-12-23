@@ -686,9 +686,9 @@ pub fn cap_create_notification(memory_cap: u64) -> Result<u64, i64>
 /// # Errors
 /// As [`cap_create_endpoint`], and `InvalidCapability` if `anchor` is not a
 /// live Endpoint capability (a null handle, 0, is refused here, since the
-/// kernel reads it as no anchor and would insert a derivation root), or `InvalidState` if a revoke, move, IPC
-/// capability transfer, or range split is in flight on it. A refused call
-/// carves nothing and inserts nothing.
+/// kernel reads it as no anchor and would insert a derivation root), or
+/// `InvalidState` if a revoke, move, IPC capability transfer, or range split is
+/// in flight on it. A refused call carves nothing and inserts nothing.
 #[expect(
     clippy::cast_sign_loss,
     reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
@@ -2018,9 +2018,10 @@ pub fn cap_revoke(slot: u64) -> Result<(), i64>
 /// [`cap_revoke`], retried while the kernel reports `Interrupted` (the
 /// multi-batch liveness backstop), after a yield of the CPU, which also
 /// resets the thread's run count, so a caller under a run limit may revoke a
-/// subtree of any size — each retry continues clearing the surviving subtree, so the loop finishes on a fixed subtree, however large,
-/// and once concurrent derivation stops. The call sites that must fully clear
-/// a subtree before releasing its root (teardown/reclaim paths) use this form.
+/// subtree of any size — each retry continues clearing the surviving subtree,
+/// so the loop finishes on a fixed subtree, however large, and once concurrent
+/// derivation stops. The call sites that must fully clear a subtree before
+/// releasing its root (teardown/reclaim paths) use this form.
 ///
 /// Retries are bounded: each `Interrupted` round already represents about
 /// 10^6 kernel-side edits, so 2^20 rounds cover a fixed subtree of about

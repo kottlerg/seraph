@@ -12,16 +12,17 @@
 //! The terminal is an interface of sessiond (`session.rs`): it opens the
 //! session through the `sessiond.console` SEND, handing over the leader's
 //! pipes and death relay, and sessiond creates the leader (the shell the
-//! session's image profile names), so the terminal holds no process handle and no namespace.
+//! session's image profile names), so the terminal holds no process handle and
+//! no namespace.
 //!
 //! Structure: one producer thread per input source (keyboard decodes key-downs
 //! to bytes; serial forwards received UART bytes) sends down a shared `mpsc`
 //! channel; per-session relay threads forward the leader's stdout/stderr down the
 //! same channel; a watcher thread per session posts the leader's end, read
-//! from its death relay, once those relays have forwarded all it wrote; the single consumer thread (this `main`) owns the
-//! output sink and the leader's stdin, applies the line discipline (local
-//! echo, single-line backspace, CR→LF), and opens a new session when the
-//! leader ends. The consumer's sole
+//! from its death relay, once those relays have forwarded all it wrote; the
+//! single consumer thread (this `main`) owns the output sink and the leader's
+//! stdin, applies the line discipline (local echo, single-line backspace,
+//! CR→LF), and opens a new session when the leader ends. The consumer's sole
 //! ownership of the sink is why no locking is needed, and its source-agnostic
 //! discipline is why a new input source is just another producer.
 //!

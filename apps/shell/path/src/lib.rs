@@ -6,8 +6,9 @@
 //! The shell's pure logic: lexical path resolution, the path a command runs,
 //! the refusal of a `display` entry and the start of one that asks no part of
 //! the namespace, read from its app's manifest, what a leader does with a job a
-//! launch was refused on, and the text of the lines that show an app's identity with its root's scope and label,
-//! all without namespace I/O or IPC, so it is host-reachable, per
+//! launch was refused on, and the text of the lines that show an app's
+//! identity with its root's scope and label, all without namespace I/O or IPC,
+//! so it is host-reachable, per
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
 
 #![cfg_attr(not(test), no_std)]

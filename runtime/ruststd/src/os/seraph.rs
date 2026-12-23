@@ -866,10 +866,11 @@ pub extern "C" fn _start(info_ptr: u64) -> ! {
 /// `Restored`. `_start` runs it below the restore stack pointer, on the
 /// restored stack, once it has registered the IPC buffer and read `startup`
 /// from the new `ProcessInfo`. It runs on the process's one thread, and no
-/// runtime lock is held: the quiesce point holds none, and the threads of
-/// the captured process are not in this one. Every runtime static the
-/// restore must not keep as captured is reset here or by a function called
-/// here, which the `src-restore-class` rule of `cargo xtask lint-docs` checks
+/// runtime lock is held: the quiesce point holds none, nor does a runtime
+/// thread at its wait, where the point has every one of them, the log sender
+/// by a drain (`checkpoint::quiesce`), and the threads of the captured
+/// process are not in this one. Every runtime static the restore must not
+/// keep as captured is reset here or by a function called here, which the `src-restore-class` rule of `cargo xtask lint-docs` checks
 /// (runtime/ruststd/README.md § Restore classes).
 // restore: entry
 fn restore_entry(info: &process_abi::ProcessInfo, startup: StartupInfo) -> ! {
@@ -2731,11 +2732,12 @@ pub mod log {
     }
 
     /// Hold the calling thread's log lines until the returned [`LogHold`] is
-    /// dropped: each `log!`, `emit_line` and `log!` with fields the thread
-    /// makes meanwhile is queued, in order, and the drop of the outermost hold
-    /// sends the queue, so the thread makes no log call, which may wait on the
-    /// log receiver for `::log::LOG_CALL_TIMEOUT_MS` when logd is not
-    /// receiving, until then.
+    /// dropped: each `log!`, with fields or without, the thread makes
+    /// meanwhile is queued, in order, and the drop of the outermost hold sends
+    /// the queue, so none of them makes a log call, which may wait on the log
+    /// receiver for `::log::LOG_CALL_TIMEOUT_MS` when logd is not receiving,
+    /// until then. [`emit_line`] and [`emit_line_on`] are not held: each
+    /// sends its line at once, ahead of the held ones, and may wait so.
     ///
     /// It serves the rule that a server makes no log call while it holds a
     /// lock its request path needs: a server takes a hold with the lock and
@@ -2845,9 +2847,10 @@ pub mod log {
         sending: bool,
     }
 
-    /// The process's log sender, leaked once it runs; null before
-    /// [`send_from_thread`] starts it, and in a process a restore created,
-    /// whose captured sender thread is not in it ([`rebind_log_sender`]).
+    /// The process's log sender, one reference to its `Arc` that is never
+    /// given back; null before [`send_from_thread`] starts it, and in a process
+    /// a restore created, whose captured sender thread is not in it
+    /// ([`rebind_log_sender`]).
     // restore: rebound
     static SENDER: crate::sync::atomic::AtomicPtr<Sender> =
         crate::sync::atomic::AtomicPtr::new(crate::ptr::null_mut());
@@ -2867,8 +2870,9 @@ pub mod log {
     /// The running log sender, if any.
     fn sender() -> Option<&'static Sender> {
         let raw = SENDER.load(crate::sync::atomic::Ordering::Acquire);
-        // SAFETY: a non-null `SENDER` came from `Box::into_raw` in
-        // `send_from_thread` and is never freed.
+        // SAFETY: a non-null `SENDER` came from `Arc::into_raw` in
+        // `send_from_thread`, whose reference is never given back, so the
+        // `Sender` is never freed.
         (!raw.is_null()).then(|| unsafe { &*raw })
     }
 
@@ -2896,21 +2900,27 @@ pub mod log {
     }
 
     /// Wait, for at most `bound_ms`, until the sender has sent every queued
-    /// message and is sending none (`::log::SenderDrain`); return at once on
-    /// the sender's thread and on one inside a use of the queue.
-    fn sender_drain(bound_ms: u32) {
+    /// message and is sending none, and return whether the time ran out first
+    /// (`::log::SenderDrain`); `false` at once without a sender, on the
+    /// sender's thread and on one inside a use of the queue. A sender that has
+    /// sent everything is at its wait for the next message, or does nothing
+    /// before it but park: it holds no lock but its own queue's, which a
+    /// restore drops with the queue ([`rebind_log_sender`]), and allocates
+    /// nothing ([`sender_main`]), which a quiesce point needs
+    /// (`super::checkpoint::quiesce`).
+    pub(super) fn sender_drain(bound_ms: u32) -> bool {
         let Some(sender) = sender() else {
-            return;
+            return false;
         };
         if IS_SENDER.get() || IN_SENDER_QUEUE.get() {
-            return;
+            return false;
         }
         let end = crate::time::Instant::now()
             + crate::time::Duration::from_millis(u64::from(bound_ms));
         let mut state = sender.state.lock().unwrap_or_else(crate::sync::PoisonError::into_inner);
         while !state.queue.is_empty() || state.sending {
             let Some(left) = end.checked_duration_since(crate::time::Instant::now()) else {
-                return;
+                return true;
             };
             state = sender
                 .idle
@@ -2918,13 +2928,17 @@ pub mod log {
                 .unwrap_or_else(crate::sync::PoisonError::into_inner)
                 .0;
         }
+        false
     }
 
     /// The log sender's thread: wait for a queued message, send it
     /// (`::log::send_next`), and again. It signals its spawner right before
     /// its first wait, with the queue empty, since nothing queues on it until
-    /// the spawn has returned and the source is installed.
-    fn sender_main(sender: &'static Sender, started: crate::os::seraph::thread::StartSignal) {
+    /// the spawn has returned and the source is installed. What that wait
+    /// needs, the thread's park notification, it has by then, so the wait
+    /// takes no memory from the heap (`runtime/ruststd/README.md` § Runtime
+    /// threads).
+    fn sender_main(sender: &Sender, started: crate::os::seraph::thread::StartSignal) {
         IS_SENDER.set(true);
         let ipc_buf = current_ipc_buf();
         if ipc_buf.is_null() {
@@ -2933,6 +2947,8 @@ pub mod log {
             drop(started);
             return;
         }
+        // A park of no time makes the notification and does not block.
+        crate::thread::park_timeout(crate::time::Duration::ZERO);
         let mut started = Some(started);
         loop {
             let mut state =
@@ -2983,30 +2999,24 @@ pub mod log {
             not_started(format_args!("no memory for its queue"));
             return;
         };
-        let raw = Box::into_raw(Box::new(Sender {
+        let sender = crate::sync::Arc::new(Sender {
             state: crate::sync::Mutex::new(SenderState { queue, sending: false }),
             more: crate::sync::Condvar::new(),
             idle: crate::sync::Condvar::new(),
-        }));
-        let addr = raw.addr();
+        });
+        let threads = crate::sync::Arc::clone(&sender);
         let spawned = crate::os::seraph::thread::runtime_spawn("seraph-log-sender", move |started| {
-            // SAFETY: `addr` is `raw`, a live `Sender` that is freed only
-            // when this spawn fails, after this thread has ended.
-            let sender: &'static Sender = unsafe { &*crate::ptr::with_exposed_provenance(addr) };
-            sender_main(sender, started);
+            sender_main(&threads, started);
         });
         match spawned {
             Ok(_detached) => {
-                SENDER.store(raw, crate::sync::atomic::Ordering::Release);
+                SENDER.store(
+                    crate::sync::Arc::into_raw(sender).cast_mut(),
+                    crate::sync::atomic::Ordering::Release,
+                );
                 ::log::install_sender(sender_source, sender_drain);
             }
-            Err(err) => {
-                // SAFETY: `raw` came from `Box::into_raw` above, and the
-                // spawn's failure means the thread never ran or has ended, so
-                // nothing else refers to it.
-                drop(unsafe { Box::from_raw(raw) });
-                not_started(format_args!("{err}"));
-            }
+            Err(err) => not_started(format_args!("{err}")),
         }
     }
 
@@ -3913,7 +3923,11 @@ pub mod checkpoint {
     /// `std::process::Child`, [`super::VerifiedData`], [`Checkpoint`],
     /// [`super::process::ArgvEnvCap`] or [`super::process::SessionStdio`] is
     /// held, no `std::process::Command` holds a cap it has not sent (a cap
-    /// override or bootstrap caps), and no other pipe is open. While it waits
+    /// override or bootstrap caps), and no other pipe is open. A process with
+    /// a log sender ([`super::log::send_from_thread`]) first gives it
+    /// `::log::LOG_CALL_TIMEOUT_MS` of `timeout` to send what it holds, and
+    /// is refused when it has not, since the sender would write the process's
+    /// memory through the point. While it waits
     /// the thread writes no memory but its own stack below this call's resume
     /// record and its IPC buffer, and it returns only after procmgr ended the
     /// point.
@@ -3924,14 +3938,16 @@ pub mod checkpoint {
     /// rebinding).
     ///
     /// # Errors
-    /// `ResourceBusy` when a value above is held; `InvalidInput` off the
-    /// main thread; `Unsupported` for a process that is not demand-paged or
-    /// whose heap grows by grants, outside the regions a restore makes
-    /// again, or that procmgr refuses as one no restore can reproduce (created pinned,
-    /// phys-class or with a DMA hold); `OutOfMemory` when the Notification
+    /// `ResourceBusy` when a value above is held, or the log sender still
+    /// holds a line; `InvalidInput` off the main thread; `Unsupported` for
+    /// a process that is not demand-paged or whose heap grows by grants,
+    /// outside the regions a restore makes again, or that procmgr refuses as
+    /// one no restore can reproduce (created pinned, phys-class or with a DMA
+    /// hold); `OutOfMemory` when the Notification
     /// cannot be had; a failed call's error.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn quiesce(timeout: Duration) -> io::Result<Quiesced> {
+        let begun = Instant::now();
         let info = super::startup_info();
         if super::current_thread_cap() != info.self_thread {
             return Err(io::const_error!(
@@ -3958,6 +3974,17 @@ pub mod checkpoint {
                 "seraph: quiesce with a thread, file, child, pipe or other capability held"
             ));
         }
+        // The main thread is the only one that logs, so a sender that has sent
+        // everything stays at its wait until this call returns.
+        let drain_ms = u32::try_from(timeout.as_millis())
+            .unwrap_or(u32::MAX)
+            .min(::log::LOG_CALL_TIMEOUT_MS);
+        if super::log::sender_drain(drain_ms) {
+            return Err(io::const_error!(
+                io::ErrorKind::ResourceBusy,
+                "seraph: quiesce with log lines the log sender has not sent"
+            ));
+        }
         let notification = crate::sys::alloc::seraph::object_slab_retype(
             syscall_abi::NOTIFICATION_RETYPE_BYTES,
             |slab| syscall::cap_create_notification(slab).ok(),
@@ -3975,7 +4002,7 @@ pub mod checkpoint {
             procmgr: info.procmgr_endpoint,
             notification,
             notify,
-            timeout,
+            timeout: timeout.saturating_sub(begun.elapsed()),
             ipc_buf: super::current_ipc_buf(),
             outcome: None,
         };

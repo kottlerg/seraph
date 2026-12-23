@@ -1187,7 +1187,9 @@ starts the fs release handler, which serves the filesystem drivers' `FS_RELEASE_
 (`src/os/seraph.rs`), which leaves them out of the application's thread count (§ Checkpoint) and
 returns only once the new thread is at its wait: the thread's main signals its spawner right before
 its first blocking wait, and runs nothing between the signal and the wait but the signal's own store
-and wake.
+and wake. What the wait itself needs it makes before the signal: the log sender, which waits on a
+condition variable, makes its park notification (§ Synchronization primitives) by a park of no time,
+so the wait takes no memory from the heap.
 
 Every page a runtime thread touches on its way to its wait is therefore charged to the process
 before `Command::spawn`, the first open, or `send_from_thread` returns: its demand stack's top chunk
@@ -1361,7 +1363,10 @@ process waits on the log receiver. It is called once, at the start; there is no 
   what the queue holds, at most `log::SENDER_BYTES`.
 - **Panic and exit.** A panic, and the process's exit (`main`'s return or `std::process::exit`),
   move the thread's held lines to the queue, give the sender up to `LOG_CALL_TIMEOUT_MS` to send
-  what it holds, and send the rest from the calling thread; then the panic's message follows. Only
+  what it holds, less when the calling thread's call deadline is nearer, and send the rest from the
+  calling thread; then the panic's message follows. A drain that ran out makes the process's later
+  ones wait `LOG_CALL_UNANSWERED_TIMEOUT_MS` (10 ms) until a log call is answered, so a panic, whose
+  message is several log messages, waits out a silent receiver once. Only
   the message the sender is sending when that bound ends, which the receiver has left unanswered
   that long, can arrive after them.
 - **Cost.** One runtime thread, with its IPC buffer page and a spawned thread's stack
@@ -1455,22 +1460,23 @@ signals no more.
 ([docs/checkpoint-restore.md](../../docs/checkpoint-restore.md) § Quiesce point, § Checkpoint,
 § Restore entry and handle rebinding):
 
-- `quiesce(timeout)` quiesces the process at the call, for its controller to take a checkpoint
-  of it. It is refused, capturing nothing, off the main thread (`InvalidInput`), in a process that
-  is not demand-paged, whose heap grows by grants since its demand floor could not be registered,
-  or that procmgr refuses as one no restore can reproduce (`Unsupported`), and
-  while a value holding a capability of the process is alive (`ResourceBusy`, below). Otherwise it
-  saves the caller's callee-saved registers, stack pointer and return address in a resume record
-  on its stack, creates a Notification, sends procmgr `QUIESCE` with a Notify-only derivation of
-  it and a stack address below the resume record as the restore stack pointer, waits on the
-  Notification for at most `timeout` (without bound for a `timeout` past `Instant`'s range), and
-  then sends the `QUIESCE` that ends the point, made again while it is interrupted, so the thread
-  returns only after procmgr has ended it. Both calls are made outside any call deadline (§ Call
-  deadline), and a failed entry is followed by an end, since it may have reached procmgr. It
-  returns `Quiesced::Captured` when the Notification was signalled, its controller then holding a
-  complete checkpoint of the point, and `Quiesced::NotCaptured` otherwise. In a process a restore
-  created, the restore entry resumes the record and `quiesce` returns `Quiesced::Restored` with a
-  `RollbackNotice`, whose `quiesced_at` is the monotonic time of the point.
+- `quiesce(timeout)` quiesces the process at the call, for its controller to take a checkpoint of
+  it. It is refused, capturing nothing, off the main thread (`InvalidInput`), in a process that is
+  not demand-paged, whose heap grows by grants since its demand floor could not be registered, or
+  that procmgr refuses as one no restore can reproduce (`Unsupported`), and while a value holding a
+  capability of the process is alive or the log sender holds a line it could not send in time
+  (`ResourceBusy`, below). Otherwise it saves the caller's callee-saved registers, stack pointer and
+  return address in a resume record on its stack, creates a Notification, sends procmgr `QUIESCE`
+  with a Notify-only derivation of it and a stack address below the resume record as the restore
+  stack pointer, waits on the Notification for what is left of `timeout` (without bound for a
+  `timeout` past `Instant`'s range), and then sends the `QUIESCE` that ends the point, made again
+  while it is interrupted, so the thread returns only after procmgr has ended it. Both calls are
+  made outside any call deadline (§ Call deadline), and a failed entry is followed by an end, since
+  it may have reached procmgr. It returns `Quiesced::Captured` when the Notification was signalled,
+  its controller then holding a complete checkpoint of the point, and `Quiesced::NotCaptured`
+  otherwise. In a process a restore created, the restore entry resumes the record and `quiesce`
+  returns `Quiesced::Restored` with a `RollbackNotice`, whose `quiesced_at` is the monotonic time of
+  the point.
 - `take(process_handle)` sends procmgr `CHECKPOINT` on a process handle
   ([Child process handles](#child-process-handles)), with a copy of the caller's own memmgr
   endpoint as the account the checkpoint is charged to, and returns a `Checkpoint`: the object's
@@ -1489,22 +1495,24 @@ signals no more.
   no checkpoint of the binary (`Unsupported`).
 
 `quiesce` is refused while any std value that holds a capability of the process is alive, the
-process's own stdio pipes aside, which `_start` attaches for the life of the process and the
-restore entry replaces. Such a value names a slot or a server's request that a restore does not
-reproduce. A thread the application spawned, until its cleanup has run (`src/sys/thread/seraph.rs`),
-an open `std::fs::File`, a held `std::process::Child` and an open pipe end are such values, and so
-are, among others, the `JoinHandle` of a thread that has ended until it is joined or dropped, a
+process's own stdio pipes aside, which `_start` attaches for the life of the process and the restore
+entry replaces. Such a value names a slot or a server's request that a restore does not reproduce. A
+thread the application spawned, until its cleanup has run (`src/sys/thread/seraph.rs`), an open
+`std::fs::File`, a held `std::process::Child` and an open pipe end are such values, and so are,
+among others, the `JoinHandle` of a thread that has ended until it is joined or dropped, a
 `std::fs::ReadDir`, a `VerifiedData` and a `Checkpoint`. A thread detached by dropping its
 `JoinHandle` holds nothing once it has ended. Each value counts itself through a field of the
 runtime's `checkpoint::Held` type: the count is taken when the value is made and released when it is
-dropped, so it cannot drift from the values alive. A value the application forgets
-(`mem::forget`) keeps its count, and every later `quiesce` of the process is refused; that is
-accepted, as the leak of the capability is. The runtime's own threads, the fs release handler and
-a child's death bridge, are spawned through `thread::runtime_spawn` and not counted: their spawn
-returns once they are at their wait (§ Runtime threads), and they are idle there whenever the counts
-are zero. The filesystem session table (§ Filesystem sessions)
-keeps its sessions' caps past a quiesce point in a `rebound` static, which the restore entry
-forgets.
+dropped, so it cannot drift from the values alive. A value the application forgets (`mem::forget`)
+keeps its count, and every later `quiesce` of the process is refused; that is accepted, as the leak
+of the capability is. The runtime's own threads (§ Runtime threads) are spawned through
+`thread::runtime_spawn` and not counted: their spawn returns once they are at their wait. The fs
+release handler and a child's death bridge are idle there whenever the counts are zero. The log
+sender (§ Log sender) is not while it holds a line, and would then write the process's memory
+through the point, so `quiesce` first gives it `LOG_CALL_TIMEOUT_MS`, or `timeout` when that is
+shorter, to send what it holds, and is refused when it has not. The filesystem session table
+(§ Filesystem sessions) keeps its sessions' caps past a quiesce point in a `rebound` static, which
+the restore entry forgets.
 
 ### Restore classes
 

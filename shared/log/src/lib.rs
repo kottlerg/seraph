@@ -5,7 +5,7 @@
 
 //! System log primitives for Seraph userspace.
 //!
-//! Four parts:
+//! Five parts:
 //!
 //! * **Wire-format helpers ([`write_bytes`], [`write_args`],
 //!   [`write_record`], [`register_name`]):** thin no-allocation wrappers
@@ -122,6 +122,17 @@ pub const LOG_CALL_UNANSWERED_TIMEOUT_MS: u32 = 10;
 // restore: rebound
 static RECEIVER_UNANSWERED: AtomicBool = AtomicBool::new(false);
 
+/// Whether a drain of the log sender has waited its whole bound in vain
+/// ([`drain_within`]): the sender still held a message the receiver had not
+/// taken. Set by a drain that ran out at its own bound, cleared when a log
+/// call of the process is answered, the sender's among them, and when the process
+/// is told that a new receiver has started ([`receiver_restarted`]). While
+/// set, a drain waits [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] instead of
+/// [`LOG_CALL_TIMEOUT_MS`], so a panic, whose message is several log
+/// messages with a drain before each, waits out a silent receiver once.
+// restore: rebound
+static DRAIN_RAN_OUT: AtomicBool = AtomicBool::new(false);
+
 /// The source of the time left of the calling thread's call deadline, as
 /// std's `_start` installs it ([`install_time_left`]): null until then, else
 /// a `fn() -> Option<Duration>` stored as a pointer.
@@ -181,13 +192,13 @@ impl Bound
 }
 
 /// The bound on a log call while [`RECEIVER_UNANSWERED`] reads `unanswered`,
-/// with `left` of the calling thread's call deadline to run (`None` for
-/// none): the earlier of the two, or `None`, no call, once the deadline has
-/// passed.
+/// or on a drain while [`DRAIN_RAN_OUT`] does, with `left` of the calling
+/// thread's call deadline to run (`None` for none): the earlier of the two,
+/// or `None`, no call, once the deadline has passed.
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "`unanswered` is the value of `RECEIVER_UNANSWERED`, which the function maps to a \
-              bound"
+    reason = "`unanswered` is the value of `RECEIVER_UNANSWERED` or `DRAIN_RAN_OUT`, which the \
+              function maps to a bound"
 )]
 fn call_bound(unanswered: bool, left: Option<Duration>) -> Option<Bound>
 {
@@ -241,13 +252,14 @@ fn unanswered_after<T>(unanswered: bool, bound: Bound, outcome: &Result<T, i64>)
 pub fn receiver_restarted()
 {
     RECEIVER_UNANSWERED.store(false, Ordering::Relaxed);
+    DRAIN_RAN_OUT.store(false, Ordering::Relaxed);
 }
 
 /// One call made by `call` with the bound [`call_bound`] selects from
 /// [`RECEIVER_UNANSWERED`] and `left` of the calling thread's call deadline,
-/// then [`RECEIVER_UNANSWERED`] updated from the outcome. The reply when the
-/// call was answered; `None`, with no call made, once the deadline has
-/// passed.
+/// then [`RECEIVER_UNANSWERED`] updated from the outcome, and
+/// [`DRAIN_RAN_OUT`] cleared by an answer. The reply when the call was
+/// answered; `None`, with no call made, once the deadline has passed.
 fn bounded<T>(left: Option<Duration>, call: impl FnOnce(u32) -> Result<T, i64>) -> Option<T>
 {
     let unanswered = RECEIVER_UNANSWERED.load(Ordering::Relaxed);
@@ -257,6 +269,10 @@ fn bounded<T>(left: Option<Duration>, call: impl FnOnce(u32) -> Result<T, i64>) 
         unanswered_after(unanswered, bound, &outcome),
         Ordering::Relaxed,
     );
+    if outcome.is_ok()
+    {
+        DRAIN_RAN_OUT.store(false, Ordering::Relaxed);
+    }
     outcome.ok()
 }
 
@@ -359,9 +375,9 @@ pub fn set_no_wait()
     NO_WAIT.store(true, Ordering::Relaxed);
 }
 
-/// Lines the process dropped because logd refused them [`WINDOW_FULL`],
-/// not yet reported. The next log call sends the count first, as a notice of
-/// the process's ([`drop_notice`]).
+/// Lines the process dropped on its installed log cap because logd refused
+/// them [`WINDOW_FULL`], not yet reported. The next log call on that cap sends
+/// the count first, as a notice of the process's ([`drop_notice`]).
 // restore: none
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -476,10 +492,9 @@ fn queues(pace: Pace, owner: Owner) -> bool
 /// each call bounded ([`bounded_call`]), the process's registered name
 /// ([`REGISTERED_NAME`]) sent again when the receiver answers that it has
 /// lost it, and a message refused [`WINDOW_FULL`] sent again after the
-/// receiver's hint, or dropped and left to `owner` ([`settle`]). The count
-/// of earlier drops goes first ([`drop_notice`]), and back to the count when
-/// it is not answered; a text message goes after the end of the line a
-/// dropped one cut, or not at all ([`TextLine::deliver`]). A queued message,
+/// receiver's hint, or dropped. On the process's installed log cap it goes
+/// in the process's own stream ([`send_in_stream`]); on any other cap, another
+/// sender's, it goes alone, a drop of it counted nowhere. A queued message,
 /// emitted at `emitted_us`, carries its age, set again at each of its calls
 /// ([`log_call_once`]). Returns what became of the message.
 ///
@@ -503,33 +518,62 @@ unsafe fn send_message(
     {
         pace
     };
-    let dropped = DROPPED.swap(0, Ordering::Relaxed);
+    let stream = (cap == BADGEED_CAP.load(Ordering::Acquire)).then_some((&DROPPED, &TEXT_LINE));
+    // SAFETY: the caller's contract covers `ipc_buf`.
+    send_in_stream(stream, msg, owner, emitted_us, |m, emitted| unsafe {
+        log_call_once(cap, m, ipc_buf, pace, emitted)
+    })
+}
+
+/// Send `msg`, emitted at `emitted_us` when it was queued, through `call`,
+/// which delivers one message given its emit time.
+///
+/// `stream` is the state of the process's own stream, the count of its drops
+/// ([`DROPPED`]) and its open line ([`TEXT_LINE`]), for a message on the
+/// installed log cap. The count of earlier drops then goes first
+/// ([`drop_notice`]), and back to the count when it is not answered; a text
+/// message goes after the end of the line a dropped one cut, or not at all
+/// ([`TextLine::deliver`]); and a dropped message is left to `owner`
+/// ([`settle`]). `None` is a message on another sender's cap, which the
+/// receiver keeps apart from the process's: it is sent alone, since a notice
+/// or a line's end sent there would go into that sender's stream.
+fn send_in_stream(
+    stream: Option<(&AtomicU64, &TextLine)>,
+    msg: &IpcMessage,
+    owner: Owner,
+    emitted_us: Option<u64>,
+    mut call: impl FnMut(&IpcMessage, Option<u64>) -> Outcome,
+) -> Outcome
+{
+    let Some((count, line)) = stream
+    else
+    {
+        return call(msg, emitted_us);
+    };
+    let dropped = count.swap(0, Ordering::Relaxed);
     if dropped > 0
     {
         let notice = drop_notice(dropped, msg.label & SENDER_NAMED);
-        // SAFETY: the caller's contract covers `ipc_buf`.
-        if unsafe { log_call_once(cap, &notice, ipc_buf, pace, None) } != Outcome::Answered
+        if call(&notice, None) != Outcome::Answered
         {
-            DROPPED.fetch_add(dropped, Ordering::Relaxed);
+            count.fetch_add(dropped, Ordering::Relaxed);
         }
     }
-    // SAFETY: the caller's contract covers `ipc_buf`.
-    let send = |m: &IpcMessage| unsafe { log_call_once(cap, m, ipc_buf, pace, emitted_us) };
     let outcome = if msg.label & 0xFFFF == STREAM_BYTES
     {
-        TEXT_LINE.deliver(msg, || send(&line_end(msg)), || send(msg))
+        line.deliver(msg, |m| call(m, emitted_us))
     }
     else
     {
-        send(msg)
+        call(msg, emitted_us)
     };
-    settle(outcome, owner, msg, &DROPPED);
+    settle(outcome, owner, msg, count);
     outcome
 }
 
-/// The receiver's end of the process's text, as far as the library knows: logd
-/// holds one partial line per sender, which the next `STREAM_BYTES` message of
-/// any thread of the process continues.
+/// The receiver's end of the process's text on its installed log cap, as far
+/// as the library knows: logd holds one partial line per sender, which the next
+/// `STREAM_BYTES` message of any thread of the process continues.
 // restore: none
 static TEXT_LINE: TextLine = TextLine::new();
 
@@ -556,23 +600,18 @@ impl TextLine
     }
 
     /// Deliver the text message `msg` through `call`. A cut line is first
-    /// ended through `end`, a lone newline sent at the message's pace; when
+    /// ended through `call` too, with a lone newline ([`line_end`]); when
     /// that is not answered, the message is not sent, since it would join the
-    /// cut line, and the result is `end`'s: [`Outcome::Dropped`] for a window still full,
+    /// cut line, and the result is the newline's: [`Outcome::Dropped`] for a window still full,
     /// [`Outcome::Failed`] for a failed call. A message dropped while the line
     /// is open cuts it. Each thread of a process sends into the one line, so
     /// the state is the process's; two threads that race leave at worst an
     /// empty line or a line not ended, as their text interleaved in it does.
-    fn deliver(
-        &self,
-        msg: &IpcMessage,
-        end: impl FnOnce() -> Outcome,
-        call: impl FnOnce() -> Outcome,
-    ) -> Outcome
+    fn deliver(&self, msg: &IpcMessage, mut call: impl FnMut(&IpcMessage) -> Outcome) -> Outcome
     {
         if self.cut.load(Ordering::Relaxed)
         {
-            match end()
+            match call(&line_end(msg))
             {
                 Outcome::Answered =>
                 {
@@ -582,7 +621,7 @@ impl TextLine
                 refused @ (Outcome::Dropped | Outcome::Failed) => return refused,
             }
         }
-        let outcome = call();
+        let outcome = call(msg);
         match outcome
         {
             Outcome::Answered => self.open.store(!ends_line(msg), Ordering::Relaxed),
@@ -1199,10 +1238,11 @@ fn with_held(f: &mut dyn FnMut(&mut HeldQueue)) -> bool
 pub type SenderSource = fn(&mut dyn FnMut(&mut SenderQueue)) -> bool;
 
 /// Wait, for at most the given milliseconds, until the log sender has sent
-/// every message queued before the call and is not sending one; return at
-/// once on the sender's own thread. std installs `std::os::seraph::log`'s
-/// ([`install_sender`]).
-pub type SenderDrain = fn(u32);
+/// every message queued before the call and is not sending one, and return
+/// whether the time ran out first; return `false` at once on a thread that
+/// cannot wait for it, the sender's own among them. std installs
+/// `std::os::seraph::log`'s ([`install_sender`]).
+pub type SenderDrain = fn(u32) -> bool;
 
 /// The installed [`SenderSource`]: null while the process has no log sender,
 /// else the function, stored as a pointer.
@@ -1253,9 +1293,9 @@ fn sender_installed() -> bool
     !SENDER_SOURCE.load(Ordering::Acquire).is_null()
 }
 
-/// Wait for the log sender through the installed [`SenderDrain`] for at most
-/// `bound_ms`; nothing when the process has no log sender.
-fn drain_sender(bound_ms: u32)
+/// Wait for the log sender through the installed [`SenderDrain`], as
+/// [`drain_within`] bounds it; nothing when the process has no log sender.
+fn drain_sender()
 {
     let raw = SENDER_DRAIN.load(Ordering::Acquire);
     if raw.is_null()
@@ -1264,7 +1304,26 @@ fn drain_sender(bound_ms: u32)
     }
     // SAFETY: as for `with_sender`: `install_sender` stores a `SenderDrain`.
     let drain = unsafe { core::mem::transmute::<*mut (), SenderDrain>(raw) };
-    drain(bound_ms);
+    drain_within(&DRAIN_RAN_OUT, time_left(), drain);
+}
+
+/// Wait for the log sender through `drain`: [`LOG_CALL_TIMEOUT_MS`] at most,
+/// [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] while an earlier drain has `ran_out`
+/// ([`DRAIN_RAN_OUT`]), and no longer than the `left` of the calling thread's
+/// call deadline, past which it does not wait. A drain that runs out at its
+/// own bound sets `ran_out`; one the deadline cut says nothing of the
+/// receiver and leaves it as it was.
+fn drain_within(ran_out: &AtomicBool, left: Option<Duration>, drain: impl FnOnce(u32) -> bool)
+{
+    let Some(bound) = call_bound(ran_out.load(Ordering::Relaxed), left)
+    else
+    {
+        return;
+    };
+    if drain(bound.ms()) && matches!(bound, Bound::Receiver(_))
+    {
+        ran_out.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Send the messages `queue`, the calling thread's held queue, holds, in
@@ -1398,7 +1457,8 @@ fn send_until_taken(mut send: impl FnMut() -> Outcome, mut pause: impl FnMut()) 
 /// sender has not sent, before a message that goes past both, at `pace`: the
 /// panic path's ([`log_call`]) and an exit's ([`flush_sender`]). With a log
 /// sender, the held lines join its queue, the sender is given
-/// [`LOG_CALL_TIMEOUT_MS`] to send the queue, and what it has not sent by then
+/// [`LOG_CALL_TIMEOUT_MS`] to send the queue, less when an earlier drain has
+/// waited that long in vain ([`drain_within`]), and what it has not sent by then
 /// is sent from the calling thread, under the queue's lock, so no later line of
 /// any thread goes before it; only the message the sender is sending when the
 /// bound ends, one the receiver has left unanswered that long, can arrive
@@ -1413,7 +1473,7 @@ unsafe fn flush_queues(ipc_buf: *mut u64, pace: Pace)
         let _ = with_held(&mut |queue| {
             let _ = with_sender(&mut |sender| queue.move_into(sender));
         });
-        drain_sender(LOG_CALL_TIMEOUT_MS);
+        drain_sender();
         // SAFETY: the caller's contract covers `ipc_buf`.
         let _ = with_sender(&mut |sender| unsafe { send_held(sender, ipc_buf, pace) });
     }
@@ -1622,6 +1682,7 @@ pub fn rebind_log(cap: u64)
 {
     BADGEED_CAP.store(cap, Ordering::Release);
     RECEIVER_UNANSWERED.store(false, Ordering::Relaxed);
+    DRAIN_RAN_OUT.store(false, Ordering::Relaxed);
     SENDER_SOURCE.store(core::ptr::null_mut(), Ordering::Release);
     SENDER_DRAIN.store(core::ptr::null_mut(), Ordering::Release);
 }
@@ -2187,70 +2248,139 @@ mod tests
     #[test]
     fn a_line_a_dropped_message_cut_is_ended_before_more_text()
     {
-        use core::cell::Cell;
+        use core::cell::RefCell;
         let line = TextLine::new();
         let text = |bytes: &[u8]| {
             IpcMessage::builder(stream_label(bytes.len(), LEVEL_INFO))
                 .bytes(0, bytes)
                 .build()
         };
-        let (open, whole) = (text(b"ab"), text(b"c\n"));
-        let ends = &Cell::new(0);
-        let end = |outcome| {
-            move || {
-                ends.set(ends.get() + 1);
-                outcome
+        let (open, whole) = (text(b"ab"), text(b"cd\n"));
+        // The length each call's message carries, in order: 1 for a line's
+        // end.
+        let calls = &RefCell::new(Vec::new());
+        let with = |outcomes: &'static [Outcome]| {
+            calls.borrow_mut().clear();
+            let mut outcomes = outcomes.iter();
+            move |m: &IpcMessage| {
+                calls.borrow_mut().push(length_of(m.label));
+                *outcomes.next().unwrap()
             }
         };
+        let made = || calls.borrow().clone();
         // A chunk that leaves the line open, then the last one, dropped.
         assert_eq!(
-            line.deliver(&open, end(Outcome::Answered), || Outcome::Answered),
+            line.deliver(&open, with(&[Outcome::Answered])),
             Outcome::Answered
         );
+        assert_eq!(made(), [2]);
         assert_eq!(
-            line.deliver(&whole, end(Outcome::Answered), || Outcome::Dropped),
+            line.deliver(&whole, with(&[Outcome::Dropped])),
             Outcome::Dropped
         );
-        assert_eq!(ends.get(), 0);
+        assert_eq!(made(), [3]);
         // The window is still full: the newline is refused, and the next
         // text is not sent, so it joins nothing.
-        let sent = Cell::new(false);
-        let call = || {
-            sent.set(true);
-            Outcome::Answered
-        };
         assert_eq!(
-            line.deliver(&whole, end(Outcome::Dropped), call),
+            line.deliver(&whole, with(&[Outcome::Dropped])),
             Outcome::Dropped
         );
-        assert!(!sent.get());
+        assert_eq!(made(), [1]);
         assert_eq!(
-            line.deliver(&whole, end(Outcome::Failed), || Outcome::Answered),
+            line.deliver(&whole, with(&[Outcome::Failed])),
             Outcome::Failed
         );
+        assert_eq!(made(), [1]);
         // The newline is taken, then the text goes, and the line is ended
         // once.
         assert_eq!(
-            line.deliver(&whole, end(Outcome::Answered), call),
+            line.deliver(&whole, with(&[Outcome::Answered, Outcome::Answered])),
             Outcome::Answered
         );
-        assert!(sent.get());
-        assert_eq!(ends.get(), 3);
+        assert_eq!(made(), [1, 3]);
         assert_eq!(
-            line.deliver(&whole, end(Outcome::Answered), || Outcome::Answered),
+            line.deliver(&whole, with(&[Outcome::Answered])),
             Outcome::Answered
         );
-        assert_eq!(ends.get(), 3);
+        assert_eq!(made(), [3]);
         // A message dropped while no line is open cuts nothing.
         assert_eq!(
-            line.deliver(&whole, end(Outcome::Answered), || Outcome::Dropped),
+            line.deliver(&whole, with(&[Outcome::Dropped])),
             Outcome::Dropped
         );
         assert_eq!(
-            line.deliver(&whole, end(Outcome::Answered), || Outcome::Answered),
+            line.deliver(&whole, with(&[Outcome::Answered])),
             Outcome::Answered
         );
-        assert_eq!(ends.get(), 3);
+        assert_eq!(made(), [3]);
+    }
+
+    // Defect caught: a line on another sender's cap (crashd's crash report
+    // SEND) carrying the process's drop notice, or the end of a line the
+    // process's own text left cut, into that sender's stream, so the process's
+    // own stream never showed the drops and its next text joined the cut
+    // line; or a drop on that cap counted as the process's.
+    #[test]
+    fn a_message_on_another_cap_takes_nothing_of_the_process_s_stream()
+    {
+        let (count, line) = (AtomicU64::new(2), TextLine::new());
+        line.open.store(true, Ordering::Relaxed);
+        line.cut.store(true, Ordering::Relaxed);
+        let msg = line_message("x", LEVEL_NOTICE, 0);
+        let mut sent = Vec::new();
+        for outcome in [Outcome::Answered, Outcome::Dropped]
+        {
+            let result = send_in_stream(None, &msg, Owner::Library, None, |m, _| {
+                sent.push(m.label);
+                outcome
+            });
+            assert_eq!(result, outcome);
+        }
+        assert_eq!(sent, [msg.label, msg.label]);
+
+        // The process's own next message carries both, then goes itself.
+        sent.clear();
+        send_in_stream(Some((&count, &line)), &msg, Owner::Library, None, |m, _| {
+            sent.push(m.label);
+            Outcome::Answered
+        });
+        let notice = drop_notice(2, 0).label;
+        assert_eq!(sent, [notice, line_end_label(msg.label), msg.label]);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert!(!line.cut.load(Ordering::Relaxed));
+    }
+
+    // Defect caught: a panic whose message is several log messages waiting the
+    // whole drain bound before each while logd is not receiving, so the
+    // process holds its locks past the bounds of the calls that wait on it.
+    #[test]
+    fn a_drain_that_ran_out_shortens_the_next_until_a_call_is_answered()
+    {
+        let ran_out = AtomicBool::new(false);
+        let bound_of = |left: Option<Duration>, runs_out: bool| {
+            let mut given = None;
+            drain_within(&ran_out, left, |ms| {
+                given = Some(ms);
+                runs_out
+            });
+            given
+        };
+        assert_eq!(bound_of(None, false), Some(LOG_CALL_TIMEOUT_MS));
+        // A call deadline bounds a drain, whose end then says nothing of the
+        // receiver, and one that has passed makes none.
+        assert_eq!(bound_of(Some(Duration::from_millis(30)), true), Some(30));
+        assert_eq!(bound_of(Some(Duration::ZERO), true), None);
+        assert_eq!(bound_of(None, true), Some(LOG_CALL_TIMEOUT_MS));
+        for runs_out in [true, false]
+        {
+            assert_eq!(
+                bound_of(None, runs_out),
+                Some(LOG_CALL_UNANSWERED_TIMEOUT_MS)
+            );
+        }
+        // What an answered call, or a receiver known to have started, does.
+        ran_out.store(false, Ordering::Relaxed);
+        assert_eq!(bound_of(None, false), Some(LOG_CALL_TIMEOUT_MS));
     }
 
     #[test]

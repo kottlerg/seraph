@@ -111,8 +111,12 @@ dropped, so a count cannot drift from the values alive. A thread detached by dro
 keeps its count, and every later quiesce of the process is refused; that is accepted, as the leak
 of the capability it holds is.
 
-The runtime's own threads (the fs release handler, a child's death bridge) are idle at their wait
-when these hold, and hold no lock of the runtime's; the restore discards them.
+The runtime's own threads are at their wait at the point, hold no lock of the runtime's, and are
+discarded by the restore. The fs release handler and a child's death bridge are idle there whenever
+the conditions above hold. A process's log sender
+([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Log sender) is there once it has sent
+every line it holds: the runtime waits for that before it sends `QUIESCE`, for a log call's bound at
+most, and the call is refused when a line is left, as when the log receiver does not answer.
 
 At the call the runtime saves the caller's callee-saved registers, its stack pointer and its return
 address in a resume record in its own memory, creates a Notification for this call, and sends

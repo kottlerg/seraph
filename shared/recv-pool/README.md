@@ -24,7 +24,13 @@ slot sends it alone, so a call waiting on the endpoint stays queued for the next
 
 `log_recv_failure` is the default `RecvGuard` diagnostic hook of a std service, for a pool or
 any other blocking receive loop: it logs the first failure of a streak at warn and the fatal one at
-error, in the words every service uses for them.
+error, in the words every service uses for them. After the fatal line it ends the process itself
+with `EXIT_RECV_WEDGE`, through `std::process::exit`, so a process with a log sender
+([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Log sender) sends its queued lines
+first. The line and the exit share one call deadline of `log::LOG_CALL_TIMEOUT_MS` (5 s), and the
+exit waits for the sender no longer than that constant: a wedged or absent logd delays the end by at
+most that bound, and the lines unsent by then are lost. logd itself uses no `log_recv_failure` and
+starts no log sender: its own hook writes to the serial console, and the guard then ends it at once.
 
 `IpcBuf` is the calling thread's registered IPC buffer page, obtained only through
 `IpcBuf::current()` and neither `Send` nor `Sync`, so a handler can reach no page but its own
@@ -38,7 +44,7 @@ opens the gate when it takes the endpoint over.
 
 The crate spawns `std` threads and reads each thread's page through `std::os::seraph`, so its
 contents compile only for seraph and no host test reaches them; svctest's `recv_pool` phase
-exercises it. It depends on `shared/ipc` and `shared/syscall`.
+exercises it. It depends on `shared/ipc`, `shared/log` and `shared/syscall`.
 
 ---
 

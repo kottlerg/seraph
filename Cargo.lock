@@ -995,6 +995,7 @@ name = "recv-pool"
 version = "0.1.6"
 dependencies = [
  "ipc",
+ "log",
  "syscall",
 ]
 

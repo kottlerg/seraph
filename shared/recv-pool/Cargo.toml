@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 ipc = { path = "../ipc" }
+log = { path = "../log" }
 syscall = { path = "../syscall" }
 
 [lints]

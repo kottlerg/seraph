@@ -41,7 +41,7 @@ pub const DEFAULT_RUNS: u64 = 200_000;
 /// instead of holding it for hours (docs/testing.md § Fuzzing).
 pub const DEFAULT_CAP_SECS: u64 = 960;
 
-/// How often a capped run is checked for its end.
+/// How often a run is checked for its end, its cap and Ctrl+C.
 const CAP_POLL: Duration = Duration::from_millis(200);
 
 /// The engine's crate, which the wrapper builds without the coverage flags.

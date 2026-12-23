@@ -80,6 +80,14 @@
 //!   checks ran and the server answered the held forwards; check the first
 //!   walk answers not found and the spawn's child exits 0, std having sent
 //!   its refused `INHERIT_VIEW` again until the held walk ended.
+//! - `wedged-walks <pin> <seal hash> <identifier> <entry>`: the first process
+//!   of a job as `wedged`'s. Walk to `/volumes/wedged/a` and to
+//!   `/volumes/wedged/b`, each on a thread of its own, which hold the job's
+//!   two forwards and no walk of a launch; once its creator answers
+//!   ([`WEDGED_READY`]) that the server holds both, check that a `LAUNCH_VIEW`
+//!   of the entry with the working directory `/volumes/wedged/c` answers
+//!   `CWD_BUSY` within 5 s; pass its creator the call [`WEDGED_CHECKED`], and
+//!   check both walks answer not found.
 //! - `scratch-member`: the child of `scratch`. Read back the file the first
 //!   process wrote in `/scratch`, write in its working directory
 //!   `/scratch/d`, check its granted table holds `viewd.job`, and call the
@@ -188,17 +196,22 @@ const BUNDLE_READY: u64 = 11;
 /// checked it, before the operation starts its child.
 const SCRATCH_HELD: u64 = 12;
 
-/// The label of the `wedged` operation's call that its creator answers once
-/// the volume's server holds both forwards the operation's threads made.
+/// The label of the `wedged` and `wedged-walks` operations' call that their
+/// creator answers once the volume's server holds both forwards the
+/// operation's threads made.
 const WEDGED_READY: u64 = 13;
 
-/// The label of the `wedged` operation's call that its creator answers once
-/// its own checks ran and the server answered the held forwards.
+/// The label of the `wedged` and `wedged-walks` operations' call that their
+/// creator answers once its own checks, which `wedged` alone has, ran and the
+/// server is to answer the held forwards.
 const WEDGED_CHECKED: u64 = 14;
 
 /// How long a walk or a launch the `wedged` operation checks may take to be
 /// refused.
 const WEDGED_REFUSAL: Duration = Duration::from_secs(5);
+
+/// The working directory of the `wedged` operation's launches.
+const WEDGED_CWD: &[u8] = b"/volumes/wedged/b";
 
 /// The call deadline of the walk the `wedged` operation makes past the
 /// bound: std sends it again until its next pause would reach it.
@@ -241,6 +254,7 @@ pub fn main() -> ExitCode
         Some((&"granted", rest)) => granted(rest),
         Some((&"scratch", rest)) => scratch(rest),
         Some((&"wedged", rest)) => wedged(rest),
+        Some((&"wedged-walks", rest)) => wedged_walks(rest),
         Some((&"scratch-member", [])) => scratch_member(),
         Some((&"text", [sharing])) => text(sharing),
         Some((&"spin", [])) => spin(),
@@ -739,7 +753,7 @@ fn wedged(operands: &[&str]) -> Result<(), u8>
                 let _ = syscall::cap_delete(cap);
             })
         });
-        let launch = scope.spawn(|| wedged_launch(job, first_directory, &target));
+        let launch = scope.spawn(|| wedged_launch(job, first_directory, &target, WEDGED_CWD));
         let checked = wedged_checks(job, second_directory, &target);
         let walked = walk.join();
         let launched = launch.join();
@@ -771,26 +785,104 @@ fn wedged(operands: &[&str]) -> Result<(), u8>
 }
 
 /// Create the entry of `target` from `directory`, `LAUNCH_VIEW` it on `job`
-/// naming `/volumes/wedged`, with `/volumes/wedged/b` as its working directory, and destroy it without
-/// starting it: the code the view service answers.
+/// naming `/volumes/wedged`, with `cwd` as its working directory, and destroy
+/// it without starting it: the code the view service answers.
 fn wedged_launch(
     job: u64,
     directory: u64,
     target: &procmgr_labels::AppTarget<'_>,
+    cwd: &[u8],
 ) -> Result<u64, u8>
 {
     let (label, caps) = create_child(directory, target, None, &["app", "spin"])?;
     let handle = created_handle(label, &caps, "wedged")?;
     let answered = copy_handle(handle, syscall::RIGHTS_EP_SEND_GRANT).and_then(|launcher| {
-        launch_view_naming(
-            job,
-            launcher,
-            (&[b"/volumes/wedged"], Some(b"/volumes/wedged/b")),
-            "wedged",
-        )
+        launch_view_naming(job, launcher, (&[b"/volumes/wedged"], Some(cwd)), "wedged")
     });
     discard(handle);
     answered
+}
+
+/// The `wedged-walks` operation; see the module documentation.
+fn wedged_walks(operands: &[&str]) -> Result<(), u8>
+{
+    let &[pin, seal_hash, identifier, entry] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "wedged-walks: not an entry"));
+    };
+    let target = entry_target([pin, seal_hash, identifier, entry], "wedged-walks")?;
+    let job = job_badge("wedged-walks")?;
+    let creator = creator_endpoint("wedged-walks")?;
+    let &[directory, spare] = directories(2, "wedged-walks")?.as_slice()
+    else
+    {
+        return Err(fail(EXIT_CALL, "wedged-walks: not two directories"));
+    };
+    let _ = syscall::cap_delete(spare);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| held_walk("volumes/wedged/a"));
+        let second = scope.spawn(|| held_walk("volumes/wedged/b"));
+        let checked = told(creator, WEDGED_READY, "WEDGED_READY").and_then(|()| {
+            let started = Instant::now();
+            let code = wedged_launch(job, directory, &target, b"/volumes/wedged/c")?;
+            if code != viewd_errors::CWD_BUSY
+            {
+                return Err(fail(
+                    EXIT_VIEW,
+                    &format!("wedged-walks: the launch replied {code:#x}, not CWD_BUSY"),
+                ));
+            }
+            within(started, "the launch beside two walks")
+        });
+        // Whatever the check found, the creator is told, and answers the walks.
+        let done = told(creator, WEDGED_CHECKED, "WEDGED_CHECKED");
+        let walked = [first.join(), second.join()]
+            .into_iter()
+            .try_for_each(|walk| {
+                walk.map_err(|_| fail(EXIT_CALL, "wedged-walks: a walking thread panicked"))?
+            });
+        checked.and(done).and(walked)
+    })
+}
+
+/// Walk to `path`, which the wedged server holds and then answers not found.
+fn held_walk(path: &str) -> Result<(), u8>
+{
+    match namespace_lookup_dir(root_dir_cap(), path, 0xFFFF)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(
+            EXIT_VIEW,
+            &format!("the held walk of {path} failed: {e}"),
+        )),
+        Ok(cap) =>
+        {
+            let _ = syscall::cap_delete(cap);
+            Err(fail(
+                EXIT_VIEW,
+                &format!("the held walk of {path} succeeded"),
+            ))
+        }
+    }
+}
+
+/// Call `creator` with `label` (`what`), and check it answers success.
+fn told(creator: u64, label: u64, what: &str) -> Result<(), u8>
+{
+    let answer = order(creator, &IpcMessage::new(label))?;
+    for &cap in answer.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    if answer.label == procmgr_errors::SUCCESS
+    {
+        return Ok(());
+    }
+    Err(fail(
+        EXIT_CALL,
+        &format!("{what} answered {}", answer.label),
+    ))
 }
 
 /// The checks of the `wedged` operation made while the two forwards are
@@ -832,7 +924,7 @@ fn wedged_checks(job: u64, directory: u64, target: &procmgr_labels::AppTarget<'_
         let spawned = scope.spawn(waiting_spawn);
         let waited = scope.spawn(waiting_walk);
         let started = Instant::now();
-        let launch = wedged_launch(job, directory, target).and_then(|code| {
+        let launch = wedged_launch(job, directory, target, WEDGED_CWD).and_then(|code| {
             if code == viewd_errors::CWD_BUSY
             {
                 within(started, "the launch beyond the bound")

@@ -24,8 +24,13 @@ const BYTES: &[u8] = b"session tmpfs";
 /// `namespace-protocol`), and no right the bound socket's cap would carry.
 const LOOKUP_AND_MUTATE: u64 = 1 | (1 << 6);
 
+/// `NS_LOOKUP`, and the kind its reply gives a directory
+/// (shared/namespace-protocol/README.md § `NS_LOOKUP`).
+const NS_LOOKUP: u64 = 20;
+const NS_KIND_DIR: u64 = 1;
+
 /// The checks, each with the name its verdict is reported under.
-pub(crate) fn checks() -> [(&'static str, Result<(), String>); 7]
+pub(crate) fn checks() -> [(&'static str, Result<(), String>); 8]
 {
     [
         ("tmpfs /temp and /scratch", apart()),
@@ -35,6 +40,7 @@ pub(crate) fn checks() -> [(&'static str, Result<(), String>); 7]
         ("tmpfs bind without a right to carry", rightless_bind()),
         ("tmpfs create with a stray cap", stray_cap()),
         ("tmpfs directory as a file", directory_as_file()),
+        ("tmpfs directory's size hint", directory_size_hint()),
     ]
 }
 
@@ -269,8 +275,7 @@ fn stray_cap() -> Result<(), String>
     }
 }
 
-/// An `FS_READ` on `/runtime`'s own cap is refused `INVALID_BADGE`, and the
-/// in-memory trees and the root carry no length as directories.
+/// An `FS_READ` on `/runtime`'s own cap is refused `INVALID_BADGE`.
 fn directory_as_file() -> Result<(), String>
 {
     let mut caps = Caps(Vec::new());
@@ -280,17 +285,43 @@ fn directory_as_file() -> Result<(), String>
         .word(1, 16)
         .build();
     refused(dir, &msg, fs_errors::INVALID_BADGE, "FS_READ of /runtime")?;
-    for path in ["/", "/apps", "/runtime", "/temp"]
-    {
-        let length = std::fs::metadata(path)
-            .map_err(|e| format!("stat {path}: {e}"))?
-            .len();
-        if length != 0
-        {
-            return Err(format!("{path} reads {length} bytes long"));
-        }
-    }
     Ok(())
+}
+
+/// `NS_LOOKUP` of a directory in `/runtime` that holds an entry gives it the
+/// size hint 0: a count of entries is no hint of bytes.
+fn directory_size_hint() -> Result<(), String>
+{
+    const NAME: &str = "usertest.sized";
+    let mut caps = Caps(Vec::new());
+    let runtime = runtime_dir(&mut caps)?;
+    let path = format!("/runtime/{NAME}");
+    let entry = format!("{path}/entry");
+    std::fs::create_dir(&path).map_err(|e| format!("{path} not made: {e}"))?;
+    let looked = std::fs::write(&entry, BYTES)
+        .map_err(|e| format!("{entry} not written: {e}"))
+        .and_then(|()| {
+            let msg = IpcMessage::builder(NS_LOOKUP | ((NAME.len() as u64) << 16))
+                .word(0, 0xFFFF)
+                .bytes(1, NAME.as_bytes())
+                .build();
+            // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+            let reply = unsafe { ipc::ipc_call(runtime, &msg, current_ipc_buf()) }
+                .map_err(|e| format!("NS_LOOKUP of {path}: call failed, {e}"))?;
+            for &cap in reply.caps()
+            {
+                caps.hold(cap);
+            }
+            match (reply.label, reply.word(0), reply.word(1))
+            {
+                (0, NS_KIND_DIR, 0) => Ok(()),
+                (label, kind, size) => Err(format!(
+                    "NS_LOOKUP of {path}: label {label:#x}, kind {kind}, size hint {size}"
+                )),
+            }
+        });
+    let removed = std::fs::remove_dir_all(&path).map_err(|e| format!("remove {path}: {e}"));
+    looked.and(removed)
 }
 
 /// A request `label` naming `name` in a directory.

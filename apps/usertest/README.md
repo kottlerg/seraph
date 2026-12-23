@@ -108,8 +108,8 @@ socket and the FIFO, by path and in `/runtime`'s listing, as neither a file nor 
 and a FIFO through a cap on `/runtime` whose rights leave the new node's cap none are refused
 `PERMISSION_DENIED` and make nothing; a create that carries a capability it does not take makes its
 file and leaves the view service no copy of it; an `FS_READ` of `/runtime` itself is refused
-`INVALID_BADGE`; and `/`, `/apps`, `/runtime` and `/temp` read 0 bytes long. Each file the key
-`APP_FILES` names is read under `/apps`
+`INVALID_BADGE`; and `NS_LOOKUP` of a directory in `/runtime` that holds a file gives it the size
+hint 0. Each file the key `APP_FILES` names is read under `/apps`
 ([services/viewd/docs/apps.md](../../services/viewd/docs/apps.md)): a file named with its length and
 seed is read whole, through page reads (`FS_READ_MEMORY`) and through inline reads, and found to
 hold the pattern the pack writes with that seed, its directory lists it, and the file and its
@@ -324,7 +324,12 @@ of `test.seraph.asks.files` with `/files` its working directory answers `SUCCESS
 walk to it is the view service's own. Every check ends within the view service's 10 s wait on the
 first held forward, or the case fails. Then the receivers answer the held calls `NotFound`, the
 child finds its first walk not found and its first launch `CWD_ABSENT`, and it and the third job's
-child exit 0. The case reports the leader's three checks as lines of their own.
+child exit 0. The case reports the leader's three checks as lines of their own. A second first
+process, of a job of its own granted the volume and running `wedged-walks`, then holds that job's
+two forwards with walks of `/volumes/wedged/a` and `/volumes/wedged/b` on two receivers, no launch's
+walk among them: its `LAUNCH_VIEW` with the working directory `/volumes/wedged/c` is answered
+`CWD_BUSY` within 5 s, both walks then finding nothing
+(`volume wedged: a launch beside two held walks is answered CWD_BUSY`).
 
 `launch: the cost of a LAUNCH_VIEW` times 8 `LAUNCH_VIEW`s of the leader's, each of a child of
 `test.seraph.asks.none` created for it as the first process of a job of its own and destroyed

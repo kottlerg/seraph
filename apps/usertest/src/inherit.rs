@@ -41,6 +41,11 @@ const SCRATCH_HELD: u64 = 12;
 const WEDGED_READY: u64 = 13;
 const WEDGED_CHECKED: u64 = 14;
 
+/// The operations of `program-modes app` the wedged volume's first processes
+/// run: a walk and a launch in flight, and two walks.
+const WEDGED: &str = "wedged";
+const WEDGED_WALKS: &str = "wedged-walks";
+
 /// The `NsError::NotFound` label, the error reply a namespace server gives
 /// (usertest does not depend on `namespace-protocol`).
 const NS_NOT_FOUND: u64 = 1;
@@ -720,14 +725,16 @@ fn leader_cwd_launch(resolver: u64) -> Result<(), String>
     verdict
 }
 
-/// Serve the calls of the wedged volume's first process `creator`, until
-/// [`WEDGED_CHECKED`] is answered: the leader's checks' verdicts.
+/// Serve the calls of the wedged volume's first process `creator`, running
+/// `operation`, until [`WEDGED_CHECKED`] is answered: the verdicts of the
+/// leader's checks, which it makes for `wedged` alone.
 fn serve_wedged(
     creator: &Creator,
     resolver: u64,
+    operation: &str,
     held: &mpsc::Receiver<Instant>,
     release: &mut Vec<mpsc::Sender<()>>,
-) -> Result<LeaderChecks, String>
+) -> Result<Option<LeaderChecks>, String>
 {
     let mut directories = false;
     let mut first_held = None;
@@ -779,7 +786,15 @@ fn serve_wedged(
             }
             WEDGED_CHECKED if directories =>
             {
-                let checks = held_checks(resolver, held, release, first_held);
+                let checks = if operation == WEDGED
+                {
+                    held_checks(resolver, held, release, first_held).map(Some)
+                }
+                else
+                {
+                    release.clear();
+                    Ok(None)
+                };
                 answer(&IpcMessage::new(procmgr_errors::SUCCESS))?;
                 return checks;
             }
@@ -849,8 +864,10 @@ fn held_checks(
 /// While the forwards are held, the leader's walk of `/temp` and its launch of
 /// a child of another job answer, and, once a third job's walk holds the last
 /// forward launch views share, so does its launch with its working directory on
-/// `/files`; all within the view service's wait on the first forward. The count
-/// of failed cases.
+/// `/files`; all within the view service's wait on the first forward. Then the
+/// first process of another job (`wedged-walks`) holds its two forwards with
+/// plain walks, so its launch, admitted among the walks of launches, meets the
+/// forwards' bound and is answered `CWD_BUSY`. The count of failed cases.
 pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
 {
     let Some(receive) = std::os::seraph::create_endpoint()
@@ -862,7 +879,7 @@ pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
         );
     };
     let mut failed = 0usize;
-    let (verdict, checks) = wedged_run(resolver, placer, receive);
+    let (verdict, checks, walks) = wedged_run(resolver, placer, receive);
     let _ = syscall::cap_delete(receive);
     if let Some((walk, launch, cwd)) = checks
     {
@@ -877,32 +894,53 @@ pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
                 cwd,
             ));
     }
-    failed.saturating_add(report(
-        "volume: a wedged server holds only its job's forwards",
-        verdict,
-    ))
+    failed
+        .saturating_add(report(
+            "volume wedged: a launch beside two held walks is answered CWD_BUSY",
+            walks,
+        ))
+        .saturating_add(report(
+            "volume: a wedged server holds only its job's forwards",
+            verdict,
+        ))
 }
 
 /// The body of [`wedged_forwards`] with the server's endpoint `receive`:
-/// the first process's verdict and the leader's checks, when they ran.
+/// the first process's verdict, the leader's checks, when they ran, and the
+/// verdict of the first process that holds two walks.
 fn wedged_run(
     resolver: u64,
     placer: u64,
     receive: u64,
-) -> (Result<(), String>, Option<LeaderChecks>)
+) -> (Result<(), String>, Option<LeaderChecks>, Result<(), String>)
 {
     let added = add_volume(placer, b"wedged", Some(receive))
         .and_then(|code| expect(code, viewd_errors::SUCCESS));
     if let Err(reason) = added
     {
-        return (Err(reason), None);
+        return (Err(reason.clone()), None, Err(reason));
     }
+    // The job's first process's two forwards, the third job's walk, and the
+    // first process's walk that std sends again until one of them ends.
+    let (verdict, checks) = wedged_round(resolver, receive, 4, WEDGED);
+    let (walks, _) = wedged_round(resolver, receive, 2, WEDGED_WALKS);
+    (verdict, checks, walks)
+}
+
+/// Hold `count` forwards on `receive`, each on a thread of its own, while the
+/// first process of a job runs `operation`: its verdict, and the leader's
+/// checks, when they ran.
+fn wedged_round(
+    resolver: u64,
+    receive: u64,
+    count: usize,
+    operation: &str,
+) -> (Result<(), String>, Option<LeaderChecks>)
+{
     let (held_tx, held_rx) = mpsc::channel();
     let mut release = Vec::new();
     let mut threads = Vec::new();
-    // The job's first process's two forwards, the third job's walk, and the
-    // first process's walk that std sends again until one of them ends.
-    for _ in 0..4
+    for _ in 0..count
     {
         let (go_tx, go_rx) = mpsc::channel();
         release.push(go_tx);
@@ -913,7 +951,7 @@ fn wedged_run(
     }
     drop(held_tx);
     let mut checks = None;
-    let outcome = wedged_child(resolver, &held_rx, &mut release, &mut checks);
+    let outcome = wedged_child(resolver, operation, &held_rx, &mut release, &mut checks);
     release.clear();
     let joined = threads.into_iter().try_for_each(|thread| {
         thread
@@ -928,10 +966,11 @@ fn wedged_run(
     (verdict, checks)
 }
 
-/// Start the first process of the job granted `/volumes/wedged`, serve it
-/// and check it exits 0.
+/// Start the first process of the job granted `/volumes/wedged`, running
+/// `operation`, serve it and check it exits 0.
 fn wedged_child(
     resolver: u64,
+    operation: &str,
     held: &mpsc::Receiver<Instant>,
     release: &mut Vec<mpsc::Sender<()>>,
     checks: &mut Option<LeaderChecks>,
@@ -947,7 +986,7 @@ fn wedged_child(
         let (directory, pin, seal_hash) = resolve_app(resolver, nested)?;
         let _ = syscall::cap_delete(directory);
         let (pin, seal_hash) = (hex(&pin), hex(&seal_hash));
-        let argv = ["app", "wedged", &pin, &seal_hash, nested, "nested"];
+        let argv = ["app", operation, &pin, &seal_hash, nested, "nested"];
         let creator = Creator::new()?;
         let handle = create_launch_start(
             resolver,
@@ -956,9 +995,9 @@ fn wedged_child(
             (target, &["/volumes/wedged"]),
             &argv,
         )?;
-        match serve_wedged(&creator, resolver, held, release)
+        match serve_wedged(&creator, resolver, operation, held, release)
         {
-            Ok(done) => *checks = Some(done),
+            Ok(done) => *checks = done,
             Err(reason) =>
             {
                 release.clear();

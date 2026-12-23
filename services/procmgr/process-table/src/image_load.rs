@@ -4,13 +4,14 @@
 // services/procmgr/process-table/src/image_load.rs
 
 //! The bounds on the image of a child, checked from its program headers
-//! before procmgr acquires anything for it. An image's headers are its
-//! author's to write, an agent's as much as a signed binary's, and a segment's
-//! size in memory costs its file nothing, so what a load costs procmgr is
-//! bounded here and not by the file's size: its lists of the segments and of
-//! a segment's pages, the capability its `CSpace` holds of each page of the
-//! segment being loaded, and the pass over the relocation table each writable
-//! segment takes.
+//! before its segments are loaded. By then the create has read the image and
+//! registered the child with memmgr; a refusal retires the registration. An
+//! image's headers are its author's to write, an agent's as much as a signed
+//! binary's, and a segment's size in memory costs its file nothing, so what a
+//! load costs procmgr is bounded here and not by the file's size: its lists of
+//! the segments and of a segment's pages, the capability its `CSpace` holds of
+//! each page of the segment being loaded, and the pass over the relocation
+//! table each writable segment takes.
 
 /// The most `PT_LOAD` segments of an image a child is created from
 /// (docs/limits.md § 2.4 Userspace Compile-Time Constants).

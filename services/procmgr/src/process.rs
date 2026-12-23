@@ -3445,7 +3445,7 @@ pub fn create_process_from_bytes(
     // A restore takes the checkpoint's bootstrap layout, and only a
     // checkpoint of this body whose executable pages are all this image's
     // own (docs/checkpoint-restore.md § Restore creation); both are checked
-    // before anything is acquired for the child.
+    // before the load acquires anything for the child.
     let layout = match restore
     {
         None => choose_child_layout(),

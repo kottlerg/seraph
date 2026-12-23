@@ -24,9 +24,12 @@
 //! the close has deleted fails on the handle's generation.
 //!
 //! A profile whose `endpoint_restart` is `revoke` is renewed at each end
-//! of its session that a restart follows: each original is replaced by a new
-//! endpoint, and the old one revoked and deleted, so every SEND a client held
-//! is dead (docs/supervision.md § Restart Shapes). A client session holds no
+//! of its session that a restart follows: each original is replaced by its
+//! spare, an endpoint made for it beforehand, and the old one revoked and
+//! deleted, so every SEND a client held is dead (docs/supervision.md § Restart
+//! Shapes). The spares are made while a session of the profile is made
+//! (`Endpoints::replenish`), so a renewal, which the stop thread may run,
+//! creates nothing. A client session holds no
 //! SEND on such an endpoint at its open: its entry's used parent is its
 //! resolver, a SEND on sessiond's resolve endpoint badged with the session's
 //! bootstrap identity and the `uses` entry's index, which its leader's granted
@@ -72,6 +75,10 @@ struct Declared
     /// Its current original; 0 when it was not made, and once the
     /// profile is closed.
     original: AtomicU64,
+    /// The endpoint the next renewal puts in the original's place, of a
+    /// profile that renews its endpoints; 0 when none is made, from a renewal
+    /// until the next session's making, and once the profile is closed.
+    spare: AtomicU64,
 }
 
 /// A profile's endpoints.
@@ -108,8 +115,12 @@ pub struct Endpoints
 
 impl Endpoints
 {
-    /// Make each endpoint `records` declare, with the key `key` for the
-    /// clients' identities. An endpoint not made is logged, and neither its
+    /// The slots [`Self::replenish`] takes at most: an original and a spare
+    /// for each endpoint a profile declares.
+    pub const REPLENISH_SLOTS: u64 = 2 * SERVED_MAX as u64;
+
+    /// Make each endpoint `records` declare, no spare yet, with the key `key`
+    /// for the clients' identities. An endpoint not made is logged, and neither its
     /// server's sessions nor its clients are given a capability on it; with
     /// no key none is made, since identities drawn under a key that is not
     /// secret would let two servers correlate a client.
@@ -210,7 +221,7 @@ impl Endpoints
             else
             {
                 std::os::seraph::log!(
-                    warn: "session {slot}: {} not served, its server is closed",
+                    warn: "session {slot}: {} not served, its server is closed or its endpoint not made",
                     used.name
                 );
                 continue;
@@ -270,9 +281,9 @@ impl Endpoints
     /// identity drawn for it ([`derived`]).
     ///
     /// # Errors
-    /// `ENDPOINT_CLOSED` when the server's profile is closed or the endpoint
-    /// was not made, `CREATE_FAILED` when no identity is left or the derive
-    /// fails.
+    /// `ENDPOINT_CLOSED` when the server's profile is closed, `CREATE_FAILED`
+    /// when the endpoint is not made, which the server's next restart makes
+    /// again, no identity is left or the derive fails.
     pub fn resolved_parent(&self, used: &Use) -> Result<u64, u64>
     {
         let server = self
@@ -310,9 +321,9 @@ impl Endpoints
         }
     }
 
-    /// Close the profile `profile`, whose session ended with no restart
-    /// left: its originals revoked, ending every capability derived from
-    /// them, and deleted; `false` when it declares none or was closed
+    /// Close the profile `profile`, which will not start again: its
+    /// originals revoked, ending every capability derived from them, and
+    /// deleted, its spares with them; `false` when it declares none or was closed
     /// already.
     pub fn close(&self, profile: usize) -> bool
     {
@@ -327,10 +338,13 @@ impl Endpoints
         }
         for declared in &closing.declared
         {
-            let original = declared.original.swap(0, Ordering::SeqCst);
-            if original != 0
+            for endpoint in [&declared.original, &declared.spare]
             {
-                release(original);
+                let made = endpoint.swap(0, Ordering::SeqCst);
+                if made != 0
+                {
+                    release(made);
+                }
             }
         }
         true
@@ -338,11 +352,14 @@ impl Endpoints
 
     /// Renew the endpoints of the profile `profile`, whose session ended and
     /// which restarts, when its `endpoint_restart` is `revoke`: each original
-    /// replaced by a new endpoint, then the old one revoked and deleted, which
+    /// replaced by its spare, then the old one revoked and deleted, which
     /// ends the RECV its ended session held and every SEND a client held on
     /// it. `false` when the profile keeps its endpoints, declares none, or
-    /// is closed. An endpoint not made again is logged and left 0: its
-    /// clients' resolves answer `ENDPOINT_CLOSED`.
+    /// is closed. Nothing is created here, since the stop thread runs it for
+    /// a session it stops, on a machine short of memory. An endpoint with no
+    /// spare is logged and left 0: its clients' resolves answer
+    /// `CREATE_FAILED` until the profile's next session is made
+    /// ([`Self::replenish`]).
     pub fn renew(&self, profile: usize, record: &Record) -> bool
     {
         let Some(renewed) = self.profile(profile)
@@ -356,12 +373,12 @@ impl Endpoints
         }
         for (declared, endpoint) in renewed.declared.iter().zip(&record.endpoints)
         {
-            let made = self.keyed.then(std::os::seraph::create_endpoint).flatten();
-            if made.is_none()
+            let spare = declared.spare.swap(0, Ordering::SeqCst);
+            if spare == 0
             {
-                std::os::seraph::log!(error: "endpoint {}:{endpoint} not made again", record.name);
+                std::os::seraph::log!(error: "endpoint {}:{endpoint} had no spare", record.name);
             }
-            let old = declared.original.swap(made.unwrap_or(0), Ordering::SeqCst);
+            let old = declared.original.swap(spare, Ordering::SeqCst);
             if old != 0
             {
                 release(old);
@@ -369,6 +386,56 @@ impl Endpoints
         }
         true
     }
+
+    /// Make what the endpoints of the profile `profile`, whose record is
+    /// `record` and a session of which is being made, lack when its
+    /// `endpoint_restart` is `revoke`: an original a renewal left unmade, and
+    /// the spare the next renewal takes. One not made is logged, and the
+    /// next session's making tries again.
+    pub fn replenish(&self, profile: usize, record: &Record)
+    {
+        let Some(own) = self.profile(profile).filter(|own| own.revoke && self.keyed)
+        else
+        {
+            return;
+        };
+        for (declared, endpoint) in own.declared.iter().zip(&record.endpoints)
+        {
+            if !(fill(own, &declared.original) && fill(own, &declared.spare))
+            {
+                std::os::seraph::log!(
+                    error: "endpoint {}:{endpoint} or its spare not made",
+                    record.name
+                );
+            }
+        }
+    }
+}
+
+/// Put a new endpoint in `slot`, an original or a spare of `owner`, when it
+/// holds none and the profile is not closed; `false` when none could be made.
+fn fill(owner: &Profile, slot: &AtomicU64) -> bool
+{
+    if slot.load(Ordering::SeqCst) != 0 || owner.closed.load(Ordering::SeqCst)
+    {
+        return true;
+    }
+    let Some(made) = std::os::seraph::create_endpoint()
+    else
+    {
+        return false;
+    };
+    let put = |from, to| {
+        slot.compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    };
+    // The close sets its mark before it empties the slots, so an endpoint put
+    // in after it emptied this one finds the mark and is taken out again.
+    if !put(0, made) || (owner.closed.load(Ordering::SeqCst) && put(made, 0))
+    {
+        release(made);
+    }
+    true
 }
 
 /// Each endpoint `records` declare, made by `create`, which makes none when
@@ -394,6 +461,7 @@ fn declare(records: &[Record], create: &dyn Fn() -> Option<u64>) -> Vec<Profile>
                     Declared {
                         name: format!(":{endpoint}"),
                         original: AtomicU64::new(original),
+                        spare: AtomicU64::new(0),
                     }
                 })
                 .collect();
@@ -438,8 +506,8 @@ const DERIVE_TRIES: usize = 4;
 /// it, and the revoke that follows the replacement ends the capability.
 ///
 /// # Errors
-/// `ENDPOINT_CLOSED` when the profile is closed or the endpoint not made,
-/// `CREATE_FAILED` when the derive fails, or the original keeps changing.
+/// `ENDPOINT_CLOSED` when the profile is closed, `CREATE_FAILED` when the
+/// endpoint is not made, the derive fails, or the original keeps changing.
 fn derived(
     owner: &Profile,
     declared: &Declared,
@@ -449,10 +517,17 @@ fn derived(
 {
     for _ in 0..DERIVE_TRIES
     {
+        // The original is read before the mark, which the close sets before
+        // it empties the original, so an original the close emptied is
+        // answered as closed, not as one that was not made.
         let original = declared.original.load(Ordering::SeqCst);
-        if original == 0 || owner.closed.load(Ordering::SeqCst)
+        if owner.closed.load(Ordering::SeqCst)
         {
             return Err(ipc::sessiond_labels::ENDPOINT_CLOSED);
+        }
+        if original == 0
+        {
+            return Err(ipc::sessiond_labels::CREATE_FAILED);
         }
         let made = match badge
         {

@@ -621,9 +621,10 @@ pub fn configure_pipe(handle: u64, direction: u64, capacity: u64, ring: [u64; 3]
     }
 }
 
-/// `CONFIGURE_CREATOR` on the leader `handle` names: `endpoint`, a SEND the
-/// call moves, as its creator endpoint, serving the rounds protocol
-/// `rounds`; procmgr's error, or 0 when the call failed.
+/// `CONFIGURE_CREATOR` on the process `handle` names, a view service or the
+/// configuration reader: `endpoint`, a SEND the call moves, as its creator
+/// endpoint, serving the rounds protocol `rounds`; procmgr's error, or 0 when
+/// the call failed.
 #[inline(never)]
 pub fn configure_creator(handle: u64, endpoint: u64, rounds: u32) -> Result<(), u64>
 {

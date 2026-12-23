@@ -12,7 +12,7 @@ use sessiond_table::Session;
 use std::os::seraph::{CSpaceHeadroom, startup_info};
 use syscall_abi::MSG_CAP_SLOTS_MAX;
 
-use crate::{Sessiond, calls, logd, trust, vfsd, view};
+use crate::{Sessiond, calls, endpoints, logd, trust, vfsd, view};
 
 /// A kind of sessiond thread, each of which takes slots of sessiond's
 /// `CSpace`: each thread but the main one, the stop thread, is spawned
@@ -129,12 +129,16 @@ const THREADS: u64 = {
 /// the vfsd and logd opens', the statement's, the space roots, up to
 /// [`sessiond_config::spaces::SPACES_MAX`], held through the view service's
 /// start, its start's, the app leader's create, view install, tree
-/// configuration and observation, and its adoption by the view service; and
-/// the caps of the request that asked for the session and of a reply. Each
+/// configuration and observation, and its adoption by the view service; the
+/// endpoints a `revoke` profile's session replenishes; and the caps of the
+/// request that asked for the session and of a reply. Each
 /// other kind of [`Thread`] takes fewer slots at once than a session's
 /// making: a logd restart's three copies of a session's at a time, an end's
 /// badged SEND, a round's reply, the statement reader's process, its
-/// rounds and its handle, or a resolve's parent and copy.
+/// rounds and its handle, or a resolve's parent and copy. A resolved parent
+/// stays in its session's entry, which [`Session::CAPS`] counts, but is made
+/// after the session, so a resolve that makes one holds the mark too
+/// (`crate::resolve`).
 const REQUEST_SLOTS: u64 = Session::CAPS as u64
     + logd::Logd::KEPT_SLOTS
     + vfsd::Vfsd::OPEN_SLOTS
@@ -148,26 +152,27 @@ const REQUEST_SLOTS: u64 = Session::CAPS as u64
     + calls::CONFIGURE_TREE_SLOTS
     + calls::OBSERVE_SLOTS
     + view::ADOPT_SLOTS
+    + endpoints::Endpoints::REPLENISH_SLOTS
     + 2 * MSG_CAP_SLOTS_MAX as u64;
 
 /// General-allocation headroom of sessiond's `CSpace` below which it tops
 /// the pool up: a session's making for each thread that can take slots
-/// while one tops up. About 1340 slots.
+/// while one tops up. About 1540 slots.
 const CSPACE_LOW_WATER: u64 = THREADS * REQUEST_SLOTS;
 
-/// Headroom a top-up funds: twice the mark, about 48 slot pages, so a top-up
-/// comes only after about 30 more sessions.
+/// Headroom a top-up funds: twice the mark, about 55 slot pages, so a top-up
+/// comes only after about 35 more sessions.
 const CSPACE_TOPUP_SLOTS: u64 = 2 * CSPACE_LOW_WATER;
 
 /// sessiond's `CSpace` headroom, shared by every sessiond thread.
 static HEADROOM: CSpaceHeadroom = CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_TOPUP_SLOTS);
 
-/// Hold sessiond's `CSpace` above [`CSPACE_LOW_WATER`] before a session is
-/// made. A run of failed top-ups is logged once, whichever thread's top-up
-/// failed.
+/// Hold sessiond's `CSpace` above [`CSPACE_LOW_WATER`] before a session, or a
+/// session's resolved parent, is made. A run of failed top-ups is logged once,
+/// whichever thread's top-up failed.
 ///
 /// Returns `false` when the `CSpace` was short of the mark and its top-up
-/// was refused: the session is then not made, so the slots left, and the IPC
+/// was refused: the caller then makes nothing, so the slots left, and the IPC
 /// receive reserve the next top-up's reply needs, stay free.
 #[must_use]
 pub fn hold() -> bool

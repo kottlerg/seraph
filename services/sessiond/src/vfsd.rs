@@ -10,11 +10,12 @@
 //!
 //! vfsd never calls sessiond, and each of its waits on a filesystem driver is
 //! bounded, so a thread of sessiond's waits in these calls on nothing of
-//! sessiond's own. Only the service threads and the end thread call vfsd: a
-//! session's end on any thread, the stop thread's included, revokes the
-//! session's capabilities with a syscall and posts the session to the end
-//! queue ([`Vfsd::close`]), and the end thread alone tells vfsd
-//! ([`Vfsd::serve_ends`]).
+//! sessiond's own. Once sessiond serves, only the threads that open sessions
+//! call vfsd (the service threads, the boot thread and the thread that applies
+//! a statement), and the end thread: a session's end on any thread, the stop
+//! thread's included, revokes the session's capabilities with a syscall and
+//! posts the session to the end queue ([`Vfsd::close`]), and the end thread
+//! alone tells vfsd ([`Vfsd::serve_ends`]).
 
 use ipc::vfsd_labels::{
     self as vl, MinterRequest, OwnersNotice, OwnersState, RootPath, SessionId, minter_message,

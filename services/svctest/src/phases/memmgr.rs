@@ -2035,6 +2035,29 @@ pub(crate) fn take_pages(pages: u64) -> Vec<(u64, u64)>
     held
 }
 
+/// Take grants into `held` until memmgr's level reads `Low` with at most 1/16
+/// of the pool free, within [`PRESSURE_WAIT`]; returns the free pages read.
+/// Each round takes the free pages down to `target`. Others give pages back at
+/// the level's fall (fatfs its clean cache, procmgr its retained bodies), and
+/// what they give can lift the level out of `Low` again.
+pub(crate) fn hold_low(held: &mut Vec<(u64, u64)>, target: u64) -> u64
+{
+    let start = std::time::Instant::now();
+    loop
+    {
+        let (total, free, level) = pool_pressure_status();
+        if level == ipc::memmgr_labels::PRESSURE_LOW && free <= total / 16
+        {
+            return free;
+        }
+        assert!(
+            start.elapsed() < PRESSURE_WAIT,
+            "level {level} with {free} of {total} pages free, not held at Low"
+        );
+        held.extend(take_pages(free.saturating_sub(target)));
+    }
+}
+
 /// Spawn a helper thread that waits for the level to change
 /// ([`std::os::seraph::wait_memory_pressure`]) on the runtime's Notification
 /// `sig`, and stop and start it [`PRESSURE_WAITER_STOPS`] times, each time
@@ -2170,7 +2193,8 @@ fn draw_room_bit_alone(sig: u64)
 /// 3. A registration of a second Notification replaces the runtime's. svctest
 ///    then takes grants until the free pages outside `promised` sit below the
 ///    low threshold and above the reserve: the second Notification receives its bit, the level
-///    reads `Low`, and the runtime's Notification receives nothing.
+///    reads `Low`, once svctest has taken the pages others gave back at its
+///    fall, and the runtime's Notification receives nothing.
 /// 4. A helper thread waits on the runtime's Notification
 ///    ([`std::os::seraph::wait_memory_pressure`]). svctest stops and starts
 ///    the helper, each time once `SYS_THREAD_READ_REGS` reads it parked in
@@ -2227,7 +2251,7 @@ pub fn pressure_phase(_: &Caps)
         ipc::memmgr_errors::SUCCESS,
         "REGISTER_PRESSURE replacing the runtime's"
     );
-    let held = take_pages(free.saturating_sub(target));
+    let mut held = take_pages(free.saturating_sub(target));
     let wait_ms = u64::try_from(PRESSURE_WAIT.as_millis()).unwrap_or(u64::MAX - 1);
     let bits = syscall::notification_wait_timeout(own_sig, wait_ms)
         .expect("wait on the second Notification");
@@ -2235,12 +2259,7 @@ pub fn pressure_phase(_: &Caps)
         bits, PRESSURE_OWN_BIT,
         "bits on the second Notification at Low"
     );
-    let (_, low_free, level) = pool_pressure_status();
-    assert_eq!(
-        level,
-        ipc::memmgr_labels::PRESSURE_LOW,
-        "level with {low_free} of {total} pages free"
-    );
+    let low_free = hold_low(&mut held, target);
     assert_eq!(
         take_bits(runtime_sig),
         0,
@@ -2259,6 +2278,8 @@ pub fn pressure_phase(_: &Caps)
         ipc::memmgr_errors::SUCCESS,
         "REGISTER_PRESSURE restoring the runtime's"
     );
+    // The changes of level before that, of which there may be several.
+    let _ = take_bits(own_sig);
     for (cap, id) in held
     {
         release_grant(cap, id);

@@ -20,7 +20,9 @@ use crate::ipc_util::fs::{
     fs_close, fs_create, fs_open, fs_read_bytes, fs_release_memory, fs_write_inline,
 };
 use crate::ipc_util::ns::ns_lookup;
-use crate::phases::memmgr::{memory_usage, pool_pressure_status, release_grant, take_pages};
+use crate::phases::memmgr::{
+    hold_low, memory_usage, pool_pressure_status, release_grant, take_pages,
+};
 
 /// The file's name, and its 8.3 entry as the root directory holds it.
 const NAME: &[u8] = b"PRESSURE.BIN";
@@ -403,8 +405,8 @@ impl Drop for MappedPage
 
 /// Take grants until memmgr's free pages outside `promised`, which its level
 /// reads, sit at 6/128 of the pool, below the low threshold (1/16) and above
-/// the reserve (2/128), then wait for the level to read `Low`; returns the
-/// grants.
+/// the reserve (2/128), and take those others give back until the level reads
+/// `Low` ([`hold_low`]); returns the grants.
 fn drive_low() -> Vec<(u64, u64)>
 {
     let (total, free, level) = pool_pressure_status();
@@ -419,13 +421,8 @@ fn drive_low() -> Vec<(u64, u64)>
         free > low_exit,
         "fs_pressure: free pool {free} of {total} pages too low to drive the level and back"
     );
-    let held = take_pages(free.saturating_sub(target));
-    let (_, low_free, level) = pool_pressure_status();
-    assert_eq!(
-        level,
-        ipc::memmgr_labels::PRESSURE_LOW,
-        "fs_pressure: level with {low_free} of {total} pages free"
-    );
+    let mut held = take_pages(free.saturating_sub(target));
+    hold_low(&mut held, target);
     held
 }
 

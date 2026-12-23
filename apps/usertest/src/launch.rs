@@ -5,12 +5,12 @@
 
 //! The launch checks: usertest, the leader of its session, launches the
 //! programs set's launch apps (`test.seraph.asks.*`, `test.seraph.declares.*`)
-//! through the view service and checks each child's view, then the refusals
-//! of a launch and of a job, then the referrals of a launch beyond its job's
-//! ceiling, and of an ask the default rules leave to consent, which usertest
-//! answers as the leader, then what the test profile's image grants grant and
-//! withhold, then the volume usertest places under `/volumes` and the
-//! launches that name it.
+//! through the view service and checks each child's view, then what the test
+//! profile's image grants grant and withhold, and the referral of an ask the
+//! default rules leave to consent, which usertest answers as the leader, then
+//! the refusals of a launch and of a job, then the referrals of a launch
+//! beyond its job's ceiling, then the volume usertest places under
+//! `/volumes` and the launches that name it.
 //! The cases follow apps/usertest/README.md § Launch views.
 
 use ipc::viewd_labels::{
@@ -378,8 +378,8 @@ pub fn check() -> usize
             .saturating_add(report(&what, verdict));
     }
     failed
-        .saturating_add(check_refusals(resolver))
         .saturating_add(check_rules(resolver))
+        .saturating_add(check_refusals(resolver))
         .saturating_add(check_referrals(resolver))
         .saturating_add(check_volumes(resolver))
         .saturating_add(crate::inherit::check(resolver))
@@ -858,11 +858,17 @@ const OTHER_JOB_SCRATCH: Launch = Launch {
 };
 
 /// Launch a child in a job of its own, whose `/scratch` is empty and
-/// takes a write, and check it runs to a clean exit.
+/// takes a write, and check it runs to a clean exit. A case [`succeeds`]
+/// reports beside its verdict fails this one too.
 pub(crate) fn other_job_scratch(resolver: u64) -> Result<(), String>
 {
-    let mut extra = 0usize;
-    succeeds(resolver, &OTHER_JOB_SCRATCH, &mut extra)
+    let mut failed = 0usize;
+    succeeds(resolver, &OTHER_JOB_SCRATCH, &mut failed)?;
+    match failed
+    {
+        0 => Ok(()),
+        failed => Err(format!("{failed} further cases of its launch failed")),
+    }
 }
 
 /// The part of [`succeeds`] that holds `job`.
@@ -1270,9 +1276,17 @@ fn check_rules(resolver: u64) -> usize
 /// Launch [`BEYOND_APP`] with its own asks into a job whose ceiling holds
 /// `/files` and `/settings/common`: the child holds `/files` and no
 /// `/settings`, the launch is not referred, and the view service logged
-/// the withheld `home`.
+/// the withheld `home`. The refusals launch the app too, and log the same
+/// line, so this runs before them, and finds no such line before its launch.
 fn beyond_grant(resolver: u64) -> Result<(), String>
 {
+    let withheld = format!("{BEYOND_APP} beyond: ask home beyond its grant, withheld");
+    if viewd_lines(resolver)?.contains(&withheld)
+    {
+        return Err(format!(
+            "logd's history holds {withheld:?} before the launch"
+        ));
+    }
     let ceiling = paths_of(&["/files", "/settings/common"])?;
     let job =
         job_badge(resolver, &ceiling)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
@@ -1292,10 +1306,7 @@ fn beyond_grant(resolver: u64) -> Result<(), String>
             return Err(reason);
         }
         run(handle)?;
-        logged(
-            resolver,
-            &format!("{BEYOND_APP} beyond: ask home beyond its grant, withheld"),
-        )
+        logged(resolver, &withheld)
     })();
     let _ = syscall::cap_delete(job);
     outcome
@@ -1367,29 +1378,35 @@ fn launch_asks(job: u64, handle: u64) -> Result<IpcMessage, String>
 /// grants grant it.
 const LOG_COMMAND: &str = "/commands/log";
 
-/// Whether the view service's last [`LOG_LINES`] lines in logd's history hold
-/// one holding `text`, within [`LOG_WAIT`]. usertest, an app leading its
-/// session, holds no named capability of its own, so each read runs
-/// [`LOG_COMMAND`] on a job of its own and searches what it shows.
+/// The view service's last [`LOG_LINES`] lines in logd's history. usertest, an
+/// app leading its session, holds `timed` and `viewd.resolver` by name and no
+/// `logd.read`, so each read runs [`LOG_COMMAND`] on a job of its own and
+/// returns what it shows.
+fn viewd_lines(resolver: u64) -> Result<String, String>
+{
+    let job = job_badge(resolver, &paths_of(&[])?)?
+        .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+    let output = Command::new(LOG_COMMAND)
+        .args(["--sender", "viewd", "-n", LOG_LINES])
+        .job_badge(job)
+        .stderr(Stdio::null())
+        .output();
+    let _ = syscall::cap_delete(job);
+    let output = output.map_err(|e| format!("{LOG_COMMAND} not spawned: {e}"))?;
+    if !output.status.success()
+    {
+        return Err(format!("{LOG_COMMAND} exited {}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether [`viewd_lines`] holds one holding `text`, within [`LOG_WAIT`].
 fn logged(resolver: u64, text: &str) -> Result<(), String>
 {
     let started = Instant::now();
     loop
     {
-        let job = job_badge(resolver, &paths_of(&[])?)?
-            .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
-        let output = Command::new(LOG_COMMAND)
-            .args(["--sender", "viewd", "-n", LOG_LINES])
-            .job_badge(job)
-            .stderr(Stdio::null())
-            .output();
-        let _ = syscall::cap_delete(job);
-        let output = output.map_err(|e| format!("{LOG_COMMAND} not spawned: {e}"))?;
-        if !output.status.success()
-        {
-            return Err(format!("{LOG_COMMAND} exited {}", output.status));
-        }
-        if String::from_utf8_lossy(&output.stdout).contains(text)
+        if viewd_lines(resolver)?.contains(text)
         {
             return Ok(());
         }
@@ -1401,7 +1418,7 @@ fn logged(resolver: u64, text: &str) -> Result<(), String>
     }
 }
 
-/// How many of the view service's last lines [`logged`] reads.
+/// How many of the view service's last lines [`viewd_lines`] reads.
 const LOG_LINES: &str = "64";
 
 /// Send `REFERRALS` `request` on `resolver`: the code the view service

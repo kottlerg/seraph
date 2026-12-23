@@ -159,12 +159,16 @@ impl Sharing
     }
 }
 
-/// What names one binary's object in the cache: the SHA-512 of its signed body
-/// and the body's length, both from the signature record that verified it.
+/// What names one binary's object in the cache: the SHA-512 of the body a
+/// create loads and the body's length. Each comes from what vouches for the
+/// body: the signature record of a signed object, or the line of an app's
+/// verified seal for its executable. An agent's body
+/// (`ipc::procmgr_labels::CREATE_UNSEALED`), which nothing vouches for, is
+/// named from its bytes ([`Self::of_body`]) and never enters the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageKey
 {
-    /// The body's SHA-512 (`objsig::Attributes::body_hash`).
+    /// The body's SHA-512.
     pub hash: [u8; 64],
     /// The body's length in bytes.
     pub len: u64,
@@ -172,8 +176,9 @@ pub struct ImageKey
 
 impl ImageKey
 {
-    /// The key of `body`, which no signature record names (an agent's,
-    /// `ipc::procmgr_labels::CREATE_UNSEALED`): its SHA-512 and its length,
+    /// The key of `body`, which neither a signature record nor a seal names
+    /// (an agent's, `ipc::procmgr_labels::CREATE_UNSEALED`): its SHA-512 and
+    /// its length,
     /// computed from the bytes procmgr read.
     #[must_use]
     pub fn of_body(body: &[u8]) -> Self
@@ -223,7 +228,8 @@ struct Entry
 
 /// The image objects procmgr holds, one per binary body, each kept while an
 /// instance attaches it. The table is procmgr's alone, behind its own lock,
-/// which no IPC call is made under.
+/// under which only the growth of its entries can make an IPC call, the heap's
+/// to memmgr.
 #[derive(Debug, Default)]
 pub struct ImageCache
 {

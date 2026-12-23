@@ -257,13 +257,15 @@ const FALLTHROUGH_NAME: &[u8] = b"system";
 
 /// Fall-through lookups the child makes with no slot free for the reply's
 /// node cap. Each such reply, left with the cap in vfsd's `CSpace`, would
-/// keep a slot there. vfsd funds no growth of its `CSpace` but a thread
-/// spawn's, which tops it up by 128 slots when fewer than 32 are free
-/// (`runtime/ruststd/src/sys/thread/seraph.rs`), over the 335 slots procmgr
-/// seeds it with (`CSPACE_RETYPE_PAGES`), so far fewer slots than this are
-/// free when the phase runs (269 in an x86_64 svctest boot: 66 of the 335 in
-/// use). Kept caps would spend them, then the IPC receive reserve, after
-/// which vfsd's receive fails and vfsd, a critical service, exits.
+/// keep a slot there, so the count is above the slots vfsd can have free here:
+/// at most the headroom one top-up leaves, below three times
+/// `CSPACE_LOW_WATER` (`services/vfsd/src/headroom.rs`; about 680 slots, so
+/// about 2040), and the slots ended sessions gave back, ten or fewer for each
+/// of the 65 sessions `vfsd_session_driver_sets` holds at once. vfsd tops its
+/// `CSpace` up at a session's operations and at a thread's spawn, and a lookup
+/// makes neither, so nothing refills it while the child runs. Kept caps would
+/// spend the free slots, then the IPC receive reserve, after which vfsd's
+/// receive fails and vfsd, a critical service, exits.
 const UNDELIVERED_LOOKUPS: u32 = 4096;
 
 /// The child's `NS_LOOKUP` of [`FALLTHROUGH_NAME`] on `root`, bounded by

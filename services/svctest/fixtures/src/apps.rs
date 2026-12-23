@@ -11,14 +11,15 @@
 //! programs layer's test set, of the apps usertest launches, lies beside them
 //! and is xtask's alone.
 //!
-//! The build writes every app of the catalogue, and only a test image holds a
-//! test set. The image check reads the catalogue to accept a store entry that
-//! is broken exactly as its fixture lists and to refuse every other broken
-//! one. svctest finds a fixture by its identifier: it reads the row of that
-//! identifier from its set ([`TestSet::set_path`]), opens the directory the
-//! row's seal hash names in the set's store ([`TestSet::store_path`]), and
-//! creates from the fixture's entry with the row's root pin, identifier and
-//! seal hash.
+//! The build writes every app of the catalogue, and only an image that holds
+//! test features (a services-layer image or a test image, docs/testing.md §
+//! Harnesses) holds a test set. The image check reads the catalogue to accept
+//! a store entry that is broken exactly as its fixture lists and to refuse
+//! every other broken one. svctest finds a fixture by its identifier: it reads
+//! the row of that identifier from its set ([`TestSet::set_path`]), opens the
+//! directory the row's seal hash names in the set's store
+//! ([`TestSet::store_path`]), and creates from the fixture's entry with the
+//! row's root pin, identifier and seal hash.
 
 /// The directory of the test sets and their stores.
 pub const TEST_APPS_DIR: &str = "/system/tests/apps";
@@ -239,10 +240,10 @@ pub enum AppDefect
     /// retains a body of it, so every create reads the file and refuses it.
     ChangedFile,
     /// The executable differs from its line in one byte, its length kept, and
-    /// its line's body is the one every app of the set but the leaders' and
-    /// the crashme app's runs: while procmgr retains that body, a create that
-    /// may share runs it without reading the file, and one that may not reads
-    /// the file and refuses it.
+    /// its line's body is the program-modes binary's, the body of
+    /// [`IDENTITY_APP`]'s executable: while procmgr retains that body, as after
+    /// a create of that app, a create that may share runs it without reading
+    /// the file, and one that may not reads the file and refuses it.
     ChangedShared,
     /// The executable is absent from the app's directory.
     MissingFile,

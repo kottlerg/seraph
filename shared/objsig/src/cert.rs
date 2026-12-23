@@ -160,7 +160,7 @@ impl CertificateBody<'_>
 
     /// Write into the start of `out` the certificate of this body with the
     /// issuer's `signature` over the bytes [`Self::encode_signed`] writes;
-    /// returns its length, the version's [`Version::len`].
+    /// returns its length, the version's [`Version::encoded_len`].
     ///
     /// # Errors
     ///

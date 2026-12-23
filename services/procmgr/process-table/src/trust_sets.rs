@@ -218,7 +218,36 @@ impl IndexRecord
             .get(..self.pin_count)
             .is_some_and(|pins| pins.contains(pin))
     }
+
+    /// What the record holds for its close to release.
+    #[must_use]
+    pub const fn hold(&self) -> IndexHold
+    {
+        IndexHold {
+            run: self.run,
+            account: self.account,
+            directory: self.directory,
+        }
+    }
 }
+
+/// What a closed verified-index handle leaves for procmgr to release off the
+/// table lock ([`IndexRecord::hold`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexHold
+{
+    /// The verified index's run ([`IndexRecord::run`]).
+    pub run: HeldRun,
+    /// The account the run goes back to ([`IndexRecord::account`]).
+    pub account: u64,
+    /// procmgr's cap on the statement's directory
+    /// ([`IndexRecord::directory`]).
+    pub directory: u64,
+}
+
+/// What the handles of one process leave at its end, at most
+/// `procmgr_labels::INDEX_HANDLES_PER_PROCESS` ([`TrustSets::settle`]).
+pub type IndexHolds = [Option<IndexHold>; INDEX_HANDLES_PER_PROCESS];
 
 /// The most roots a verified-index handle admits: an `OPEN_INDEX` request's
 /// [`INDEX_ADMIT_MAX`] pins and the machine's local root.
@@ -375,23 +404,24 @@ impl<T> Slots<T>
     fn remove(&mut self, id: u64) -> Option<T>
     {
         let slot = self.slot_of(id)?;
-        let (generation, held) = self.slots.get_mut(slot)?;
-        *generation = generation.wrapping_add(1);
-        held.take()
+        self.slots.get_mut(slot).and_then(Self::take)
     }
 
-    /// The ids of the live records `keep` selects.
-    fn ids_where(&self, keep: impl Fn(&T) -> bool) -> Vec<u64>
+    /// Take the first live record `which` selects, moving its slot to the
+    /// next generation; allocates nothing.
+    fn remove_first(&mut self, which: impl Fn(&T) -> bool) -> Option<T>
     {
         self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, (generation, held))| {
-                held.as_ref()
-                    .filter(|value| keep(value))
-                    .map(|_| Self::id(slot, *generation))
-            })
-            .collect()
+            .iter_mut()
+            .find(|(_, held)| held.as_ref().is_some_and(&which))
+            .and_then(Self::take)
+    }
+
+    /// Take the record `slot` holds, moving the slot to its next generation.
+    fn take((generation, held): &mut (u64, Option<T>)) -> Option<T>
+    {
+        *generation = generation.wrapping_add(1);
+        held.take()
     }
 
     fn live(&self) -> impl Iterator<Item = &T>
@@ -622,23 +652,25 @@ impl TrustSets
 
     /// Settle what the ended process `badge` held: end the tree creators
     /// minted for it and drop the hold of its own set `set`, and close its
-    /// handles, whose records are returned for the caller to release their
-    /// runs and directories.
-    pub fn settle(&mut self, badge: u64, set: Option<u64>) -> Vec<IndexRecord>
+    /// handles, whose runs and directories are returned for the caller to
+    /// release. Allocates nothing, so a process's end is served with no memory
+    /// left.
+    pub fn settle(&mut self, badge: u64, set: Option<u64>) -> IndexHolds
     {
-        for id in self.creators.ids_where(|c| c.minter == badge)
+        while let Some(creator) = self.creators.remove_first(|c| c.minter == badge)
         {
-            let _ = self.release_creator(id);
+            self.release_set(creator.set);
         }
         if let Some(set) = set
         {
             self.release_set(set);
         }
-        self.indexes
-            .ids_where(|record| record.opener == badge)
-            .into_iter()
-            .filter_map(|id| self.indexes.remove(id))
-            .collect()
+        // `open_index` gives a process no more handles than the array holds.
+        core::array::from_fn(|_| {
+            self.indexes
+                .remove_first(|record| record.opener == badge)
+                .map(|record| record.hold())
+        })
     }
 
     /// Take the runs of the sets whose last holder ended, to return to
@@ -836,7 +868,10 @@ mod tests
         sets.release_creator(creator).unwrap();
         assert_eq!(sets.release_creator(creator), Err(TrustRefusal::NotFound));
         assert_eq!(sets.take_freed(), []);
-        assert_eq!(sets.settle(41, Some(set)), []);
+        assert_eq!(
+            sets.settle(41, Some(set)),
+            [None; INDEX_HANDLES_PER_PROCESS]
+        );
         assert_eq!(sets.take_freed(), []);
         assert_eq!(sets.set(set).unwrap().holders(), 1);
         let _ = sets.settle(42, Some(set));
@@ -981,14 +1016,23 @@ mod tests
     fn a_process_end_ends_its_creators_and_closes_its_handles()
     {
         let mut sets = TrustSets::default();
-        let mine = sets.add_set(None, 0, 40, Rights::NONE).unwrap();
+        let mine = [(); 3].map(|()| sets.add_set(None, 0, 40, Rights::NONE).unwrap());
         let other = sets.add_set(Some(run(3)), 1, 50, Rights::NONE).unwrap();
-        let handle = sets.open_index(index(40)).unwrap();
         let kept = sets.open_index(index(50)).unwrap();
-        let closed = sets.settle(40, None);
-        assert_eq!(closed.len(), 1);
-        assert!(sets.index(handle).is_none());
-        assert!(sets.creator(mine).is_none());
+        let handles = [(); INDEX_HANDLES_PER_PROCESS].map(|()| sets.open_index(index(40)).unwrap());
+        // Every handle a process may hold is closed, and what each held is
+        // the caller's to release.
+        let held = IndexHold {
+            run: run(1),
+            account: 4,
+            directory: 2,
+        };
+        assert_eq!(
+            sets.settle(40, None),
+            [Some(held); INDEX_HANDLES_PER_PROCESS]
+        );
+        assert!(handles.iter().all(|&handle| sets.index(handle).is_none()));
+        assert!(mine.iter().all(|&creator| sets.creator(creator).is_none()));
         assert!(sets.index(kept).is_some());
         assert!(sets.creator(other).is_some());
         // A set of no root frees no run.

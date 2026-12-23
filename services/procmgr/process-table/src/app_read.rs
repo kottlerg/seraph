@@ -193,12 +193,13 @@ pub const fn line_is_readable(length: u64, max: u64) -> bool
 
 /// The code a refused `NS_LOOKUP` of an app's file, the seal or a
 /// sub-listing is answered with: `FILE_MISMATCH` when the server answers
-/// that the name is absent, which is an object the seal names and the
-/// directory lacks; `IO_ERROR` for every other refusal.
+/// that the name is absent, or that a component the path passes through is not
+/// a directory, either of which is an object the seal names and the directory
+/// does not hold there; `IO_ERROR` for every other refusal.
 #[must_use]
 pub fn lookup_refusal(label: u64) -> u64
 {
-    if label == NsError::NotFound as u64
+    if label == NsError::NotFound as u64 || label == NsError::NotADirectory as u64
     {
         ipc::procmgr_errors::FILE_MISMATCH
     }
@@ -456,12 +457,14 @@ mod tests
 
     // Defect caught: a directory server's malformed reply, or a refusal
     // other than an absent name, reported as an app whose store differs
-    // from its seal; or an absent file reported as a failed call.
+    // from its seal; or an absent file, or one whose directory is a file in
+    // the store, reported as a failed call.
     #[test]
-    fn only_an_absent_object_is_a_file_mismatch()
+    fn only_an_object_the_store_lacks_is_a_file_mismatch()
     {
         use ipc::procmgr_errors::{FILE_MISMATCH, IO_ERROR};
         assert_eq!(lookup_refusal(NsError::NotFound as u64), FILE_MISMATCH);
+        assert_eq!(lookup_refusal(NsError::NotADirectory as u64), FILE_MISMATCH);
         assert_eq!(lookup_refusal(NsError::PermissionDenied as u64), IO_ERROR);
         assert_eq!(lookup_refusal(u64::MAX), IO_ERROR);
         assert_eq!(walk_step_refusal(StepError::ConsumedOutOfRange), IO_ERROR);

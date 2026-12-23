@@ -213,16 +213,19 @@ fn answer_one(receive: u64) -> Result<u64, String>
     Ok(msg.badge)
 }
 
-/// Whether a call on `send` still reaches a receiver within two seconds.
-fn reaches(send: u64) -> bool
+/// Whether `cap`'s slot holds nothing, as a revoke leaves it: a rights query
+/// answers `InvalidCapability`.
+fn is_gone(cap: u64) -> bool
 {
-    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
-    unsafe { ipc::ipc_call_timeout(send, &IpcMessage::new(0), current_ipc_buf(), 2000) }.is_ok()
+    syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS)
+        == Err(syscall_abi::SyscallError::InvalidCapability as i64)
 }
 
 /// Bind a socket in `/runtime`, connect to it by its path, call it and
-/// answer the call on the binder's receive cap, then remove it: the
-/// connection's cap reaches nobody after.
+/// answer the call on the binder's receive cap, then remove it: the remove
+/// revokes the connection's cap and the binder's. Both slots are probed, not
+/// called on, since a call on a live cap no thread receives for would only
+/// time out.
 fn socket() -> Result<(), String>
 {
     const PATH: &str = "/runtime/usertest.sock";
@@ -259,11 +262,12 @@ fn socket() -> Result<(), String>
     }
     std::fs::remove_file(PATH).map_err(|e| format!("remove {PATH}: {e}"))?;
     absent(PATH, "the remove")?;
-    if reaches(send)
+    for (cap, whose) in [(send, "the connection's"), (receive, "the binder's")]
     {
-        return Err(String::from(
-            "a connection reached the socket after its remove",
-        ));
+        if !is_gone(cap)
+        {
+            return Err(format!("{whose} cap outlived the socket's remove"));
+        }
     }
     Ok(())
 }

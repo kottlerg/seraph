@@ -46,8 +46,13 @@ pub const PAUSE_FIRST_MS: u64 = 1;
 
 /// The longest pause between two attempts of one request. Each pause after
 /// a refusal doubles the one before, up to this, so a request waiting out a
-/// stalled server asks about 60 times a second, and finds a freed place at
-/// most this long after it frees, unless another request takes it first.
+/// stalled server asks about 60 times a second, and finds a place its tree
+/// may take at most this long after it may take it. A freed place goes to the
+/// trees queued before its own, and is kept for one whose senders stopped
+/// asking until procmgr drops it from the queue, so a place can stand empty
+/// for that time (`WAITER_EXPIRY_MS`, 256 ms, of
+/// `services/procmgr/process-table/src/client_waits.rs`) while the request is
+/// refused.
 pub const PAUSE_MAX_MS: u64 = 16;
 
 /// The pause after a refusal that followed a pause of `last_ms`, `0` for

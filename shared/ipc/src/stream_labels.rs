@@ -3,8 +3,11 @@
 
 // shared/ipc/src/stream_labels.rs
 
-//! IPC labels for the system log stream: the badged SEND cap on the master
-//! log endpoint each process holds (`ProcessInfo.log_send_cap`).
+//! IPC labels for the system log stream: the badged SEND cap each process
+//! holds (`ProcessInfo.log_send_cap`) on the log endpoint of its tree, logd's
+//! master log endpoint outside every session, and the session's own log
+//! endpoint, whose request gate is `log_labels::SESSION_TABLE`, for a process
+//! of a session.
 //!
 //! Text is a byte stream. The producer issues
 //! `ipc_call(cap, label=STREAM_BYTES | length_bits(byte_len) | level_bits(level), …)`
@@ -284,8 +287,11 @@ pub const WINDOW_FULL: u64 = 3;
 pub const STREAM_REGISTER_NAME: u64 = 11;
 /// [`STREAM_REGISTER_NAME`] reply label: the sender is of a session's origin
 /// and the name is one a sender of the system's origin registered in this
-/// logd instance, so the slot keeps the name it had
-/// (`services/logd/docs/sinks.md` § Display names).
+/// logd instance, or the sender's badge is a crash report's
+/// (`log_labels::CRASH_REPORT`), whose slot logd names itself, on any endpoint
+/// and for any name; the slot keeps the name it had
+/// (`services/logd/docs/sinks.md` § Display names;
+/// `services/logd/docs/ipc-interface.md` § Crash reports).
 pub const NAME_REFUSED: u64 = 4;
 
 /// One log record: a message and its fields, framed apart

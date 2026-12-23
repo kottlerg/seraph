@@ -295,8 +295,9 @@ maps an attached page read-only on the instance's first fault on it
 ([services/memmgr/docs/memory-pool.md](../memmgr/docs/memory-pool.md#memory-objects)
 § Memory objects), so no instance can write it.
 
-- **Key.** An object is the image of one verified body: the body's hash and length as the
-  signature check returned them (§ Responsibilities, Image verification). Every instance of the
+- **Key.** An object is the image of one verified body: the body's hash and length, as the
+  signature check returned them (§ Responsibilities, Image verification) or, for an app's
+  executable, as the line of its verified seal states them. Every instance of the
   same signed bytes shares it, whatever path or name it was created under, and a binary replaced
   by other bytes gets an object of its own.
 - **Placement.** The object's bytes depend on where each segment lies in its pages, so procmgr
@@ -617,6 +618,9 @@ The shared state is behind these locks:
   looks a seal's root up and copies it, or stores one, and the client-waits lock guards the count
   of requests waiting on servers their senders chose (`process_table::client_waits`), whose holder
   counts. Neither holder takes another lock or makes a call.
+- The image-cache lock guards the shared images' objects (`image_cache::CACHE`). Its holder looks an
+  image up, adds one, or takes one out, takes no other lock, and makes no call but the one a growth
+  of its entries can make for procmgr's heap.
 - The retained-bodies lock guards the bodies kept between creates (`retained::BODIES`). Its holder
   looks a body up, adds one, or takes one out, and takes no other lock. A body is copied before the
   lock is taken and dropped after it is released, since each calls memmgr.
@@ -694,12 +698,16 @@ once. While the headroom is short of the mark and its top-up was refused, procmg
 `OUT_OF_MEMORY` the requests whose capabilities it keeps in a number that grows with requests:
 `CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP` and `CREATE_UNSEALED`, each child's caps,
 `OBSERVE`, an event queue for each of up to `OBSERVERS_MAX` observers of every process and every
-job, and `INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made, before
-they are served (`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread,
+job, `INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made,
+`OPEN_INDEX`, the caps of each of up to `INDEX_HANDLES_PER_PROCESS` open indexes of every process,
+and `TRUST_EXTEND`, those of each anchor set a tree creator binds, before they are served
+(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread,
 at its reservation, after the label's own checks, so a debugger's binding on the refused thread is
 taken back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
-capability, or at most one per process or for the boot, so the slots left and the IPC receive
-reserve the next top-up's reply needs stay free.
+capability, or a fixed few per process or for the boot, so the slots left and the IPC receive
+reserve the next top-up's reply needs stay free. A segment load holds a capability of each of the
+segment's pages until the segment is mapped, up to `IMAGE_PAGES_MAX` of them, so it holds the
+headroom again before every 16 pages (`loader`).
 
 ---
 

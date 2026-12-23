@@ -8,7 +8,7 @@
 //! ([docs/signing.md](../../../docs/signing.md) § Signed Attributes).
 
 use crate::wire::{Reader, Writer};
-use crate::{Arch, EncodeError, ParseError, RoleSet};
+use crate::{Arch, EncodeError, NAME_MAX, ParseError, RoleSet};
 
 /// The domain tag the attributes begin with: `seraph/obj/v3`, padded with
 /// NUL bytes to 16. Attributes of another version carry another tag and do
@@ -18,8 +18,9 @@ pub const DOMAIN: [u8; 16] = *b"seraph/obj/v3\0\0\0";
 /// The length of the attributes' fixed part, before the name.
 pub const FIXED_LEN: usize = 99;
 
-/// The longest attributes a record holds: its `attrs_len` is a `u16`.
-pub const MAX_LEN: usize = u16::MAX as usize;
+/// The longest attributes a record holds: the fixed part and the longest name,
+/// [`NAME_MAX`] bytes, so a record's length is bounded in the format.
+pub const MAX_LEN: usize = FIXED_LEN + NAME_MAX;
 
 /// The length of a body hash, a SHA-512 digest.
 pub const HASH_LEN: usize = 64;
@@ -39,8 +40,8 @@ pub struct Attributes<'a>
     /// The SHA-512 of the body.
     pub body_hash: [u8; HASH_LEN],
     /// The slot name (`kernel`, `init`, or `trust-request` for an enrolment
-    /// record), install path, or app identifier, compared byte for byte
-    /// ([`crate::name_is_canonical`]).
+    /// record), install path, or app identifier, 1 to [`NAME_MAX`] bytes,
+    /// compared byte for byte ([`crate::name_is_canonical`]).
     pub name: &'a [u8],
 }
 
@@ -51,7 +52,8 @@ impl<'a> Attributes<'a>
     /// # Errors
     ///
     /// The [`ParseError`] of the first rule `bytes` breaks:
-    /// `AttributesLength`, `AttributesDomain`, `Roles`, `Arch` or
+    /// `AttributesLength` (longer than [`MAX_LEN`], a name past [`NAME_MAX`]
+    /// bytes, among them), `AttributesDomain`, `Roles`, `Arch` or
     /// `EmptyName`.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ParseError>
     {
@@ -98,8 +100,8 @@ impl<'a> Attributes<'a>
     /// # Errors
     ///
     /// `EmptyName` for an empty name; `Roles` for a role set
-    /// [`RoleSet::is_signable`] refuses; `TooLong` when the encoding would be
-    /// longer than [`MAX_LEN`].
+    /// [`RoleSet::is_signable`] refuses; `TooLong` for a name longer than
+    /// [`NAME_MAX`], whose encoding would be longer than [`MAX_LEN`].
     pub fn encoded_len(&self) -> Result<usize, EncodeError>
     {
         if self.name.is_empty()
@@ -213,7 +215,7 @@ mod tests
                 assert_eq!(Attributes::parse(&encoded(&attrs)), Ok(attrs));
             }
         }
-        let long = vec![b'n'; MAX_LEN - FIXED_LEN];
+        let long = vec![b'n'; 256];
         let attrs = sample(&long);
         assert_eq!(Attributes::parse(&encoded(&attrs)), Ok(attrs));
     }
@@ -236,7 +238,15 @@ mod tests
             },
             ParseError::AttributesLength,
         );
-        refuse(&|b| b.resize(MAX_LEN + 1, 0), ParseError::AttributesLength);
+        // A name of 257 bytes, one past the longest, that fills the rest as
+        // its length says.
+        refuse(
+            &|b| {
+                b.resize(MAX_LEN + 1, b'x');
+                b[96..98].copy_from_slice(&257u16.to_le_bytes());
+            },
+            ParseError::AttributesLength,
+        );
         refuse(&|b| b[0] = b'S', ParseError::AttributesDomain);
         refuse(&|b| b[15] = 1, ParseError::AttributesDomain);
         refuse(&|b| b[28] = 0, ParseError::Roles);
@@ -334,7 +344,7 @@ mod tests
             };
             assert_eq!(attrs.encoded_len(), Err(EncodeError::Roles));
         }
-        let long = vec![b'n'; MAX_LEN - FIXED_LEN + 1];
+        let long = vec![b'n'; 257];
         assert_eq!(sample(&long).encoded_len(), Err(EncodeError::TooLong));
         let mut short = [0u8; FIXED_LEN];
         assert_eq!(
@@ -355,7 +365,7 @@ mod proofs
     /// Every input of at most 103 bytes holds the attributes' contract: 103
     /// bytes hold the fixed part (99 bytes), a name of up to 3 and one byte
     /// more, so each refusal, a name of each length against `name_len`, and
-    /// attributes taken are reached. The refusal of a length past 65,535 is
+    /// attributes taken are reached. The refusal of a length past 355 is
     /// one compare, which the unit tests check at the bound.
     #[kani::proof]
     #[kani::unwind(65)]

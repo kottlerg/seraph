@@ -297,7 +297,7 @@ pub fn root_usage<'s>(anchors: &impl Anchors<'s>, pin: &crate::enrol::Pin) -> Op
         .map(|anchor| anchor.usage)
 }
 
-/// The anchors of a tree that hold a root ([`root_holder`]).
+/// The anchors of a tree that hold a root they trust ([`root_holder`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holder
 {
@@ -311,14 +311,20 @@ pub enum Holder
 /// there: the boot store when it holds it, whatever the set lists, since a
 /// set root the store holds verifies as the store's ([`AnchorSet::parse`]);
 /// the tree's set when only the set holds it; `None` when neither holds an
-/// anchor of its key id whose key is the pinned one. The anchor's label is
-/// the one its holder keeps: the store's for a store root, the trust file's
-/// for a set root.
+/// anchor of its key id whose key is the pinned one, and when the boot store
+/// revokes its key id, which no scope then trusts (docs/signing.md § Scopes):
+/// nothing verifies under a revoked root, so no holder answers for it. The
+/// anchor's label is the one its holder keeps: the store's for a store root,
+/// the trust file's for a set root.
 #[must_use]
 pub fn root_holder<'s>(scoped: &Scoped<'s>, pin: &crate::enrol::Pin)
 -> Option<(Holder, Anchor<'s>)>
 {
     let id = crate::enrol::pin_key_id(pin);
+    if scoped.is_revoked(&id)
+    {
+        return None;
+    }
     let pinned = |anchor: &Anchor<'s>| crate::enrol::pin(anchor.key) == *pin;
     match scoped.store.anchor(&id)
     {
@@ -669,5 +675,28 @@ mod tests
             root_holder(&alone, &crate::enrol::pin(&keys().stranger.public)),
             None
         );
+    }
+
+    // Defect caught: a root the boot store revokes, whether the store or the
+    // set holds its anchor, answered as trusted, so an app no verification
+    // takes is composed in a view and stands in a live app's place.
+    #[test]
+    fn a_revoked_root_has_no_holder()
+    {
+        let store_bytes = store(
+            0,
+            &[(&keys().root, ROOT), (&keys().second_root, ROOT)],
+            &[keys().root.id(), keys().stranger.id()],
+        );
+        let store = TrustStore::parse(&store_bytes).unwrap();
+        let held = roots(&[&keys().stranger.public]);
+        let set = AnchorSet::parse(&held, &store, 1).unwrap();
+        let scoped = Scoped { store, set };
+        let holder = |key: &PublicKey| {
+            root_holder(&scoped, &crate::enrol::pin(key)).map(|(holder, _)| holder)
+        };
+        assert_eq!(holder(&keys().root.public), None);
+        assert_eq!(holder(&keys().stranger.public), None);
+        assert_eq!(holder(&keys().second_root.public), Some(Holder::Store));
     }
 }

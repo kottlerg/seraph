@@ -552,7 +552,14 @@ fn argv_restore(object: u64) -> u64
     let builder = procmgr_labels::with_create_name(builder, label, BINARY.as_bytes())
         .expect("the binary's name fits");
     let msg = builder.cap(copy()).cap(copy()).build();
-    crate::ipc_util::procmgr_call(startup_info().procmgr_endpoint, &msg)
+    let reply = crate::ipc_util::procmgr_call(startup_info().procmgr_endpoint, &msg);
+    // A cap a refused transfer left here is freed; a moved one's handle is
+    // stale (docs/ipc-design.md § Message Format).
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    reply
         .unwrap_or_else(|e| panic!("CREATE_FROM_FILE: ipc_call failed ({e})"))
         .label
 }

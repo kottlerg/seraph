@@ -64,7 +64,7 @@ pub struct Caps
     /// `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint
     /// (`vfsd.swap`), in slot 14.
     pub vfsd_swap: u64,
-    /// `OPERATOR_AUTHORITY`-badged SEND on sessiond's service endpoint
+    /// `OPERATOR_AUTHORITY`-badged `SEND|GRANT` on sessiond's service endpoint
     /// (`sessiond.operator`), in slot 15; `0` in a boot that stages no
     /// sessiond.
     pub sessiond_operator: u64,
@@ -101,11 +101,12 @@ pub struct Caps
     /// (`devmgr.class.block`), in slot 25, whose `QUERY_DEVICE` answers with a
     /// `MOUNT_AUTHORITY`-badged whole-disk cap.
     pub block_class: u64,
-    /// SEND of vfsd's session-minter kind on its service endpoint
-    /// (`vfsd.sessions.test`), in slot 26.
+    /// `SEND|GRANT` of vfsd's session-minter kind on its service endpoint
+    /// (`vfsd.sessions.test`), in slot 26; its `OPEN_SESSION` moves caps.
     pub vfsd_sessions_test: u64,
-    /// SEND of logd's session-minter kind over identity 1 on the master log
-    /// endpoint (`logd.sessions.test`), in slot 27.
+    /// `SEND|GRANT` of logd's session-minter kind over identity 1 on the master
+    /// log endpoint (`logd.sessions.test`), in slot 27; its `OPEN_SESSION`
+    /// moves caps.
     pub logd_sessions_test: u64,
     /// `DEBUG_AUTHORITY`-badged `SEND|GRANT` on procmgr, which the recipe's
     /// `debug_authority = yes` delivers in slot 28, after the seeds.

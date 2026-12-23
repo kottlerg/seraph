@@ -101,9 +101,9 @@ pub const TMPFS_NAME: &str = "viewd.tmpfs";
 /// trees (`/apps/<identifier>`) and from which it mints their node, open
 /// and session caps.
 pub const APPS_NAME: &str = "viewd.apps";
-/// The name under which a session's leader finds, in its named bootstrap
-/// rounds, a SEND of the [`RESOLVER`] kind on its view service's request
-/// endpoint.
+/// The name under which a session's leader finds, in its granted table, which
+/// sessiond's install of its view fills, a SEND of the [`RESOLVER`] kind on
+/// its view service's request endpoint.
 pub const RESOLVER_NAME: &str = "viewd.resolver";
 
 /// The name under which a launch view's process finds its job badge in its
@@ -544,8 +544,9 @@ pub const VIEW_MACHINE_GRANTS: u64 = 1 << 5;
 /// `docs/application-model.md` § Server preset): the session view holds no
 /// more than its leader's entry is composed to at [`ADOPT_LEADER`], as a
 /// launch with [`LAUNCH_ASKS`] from the whole session composes a child's,
-/// with every ask the session's grants leave to consent withheld, and
-/// nothing before it.
+/// with every ask the session's grants leave to consent withheld. Before
+/// `ADOPT_LEADER` it holds only `/apps`, read-only and listing every app,
+/// which sessiond walks to the leader's bundle.
 pub const VIEW_SERVER: u64 = 1 << 6;
 /// Every [`INIT`] flag; a request setting any other bit is refused.
 pub const VIEW_FLAGS: u64 =

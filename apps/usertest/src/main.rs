@@ -303,9 +303,14 @@ fn check_floor() -> usize
 }
 
 /// Bytes an inline read takes at a time: fewer than an inline `FS_READ`
-/// reply carries (`namespace_protocol::driver::READ_MAX`), and no divisor of
-/// a block, so the reads cross the blocks' bounds.
+/// reply carries (`namespace_protocol::driver::READ_MAX`). std sends such a
+/// read as an `FS_READ` when it lies in one page and as an `FS_READ_MEMORY`
+/// when it crosses into the next, so no `FS_READ` of std's crosses a block's
+/// bound; [`reads_across_blocks`] sends one that does.
 const INLINE_READ: usize = 200;
+
+/// The view service's block, in bytes.
+const BLOCK: usize = 4096;
 
 /// Read each file `files` names under `/apps`, the view's app trees, which
 /// the view service serves from the store, each block checked against the
@@ -382,8 +387,9 @@ fn timed_read(path: &str, len: usize, seed: u8) -> Result<(), String>
 
 /// Find the file at `path` listed in its directory, and read it whole
 /// twice: in one read, which takes a file of more than an inline reply's
-/// bytes as pages (`FS_READ_MEMORY`), and in reads of [`INLINE_READ`] bytes
-/// (`FS_READ`).
+/// bytes as pages (`FS_READ_MEMORY`), and in reads of [`INLINE_READ`] bytes,
+/// each an `FS_READ` but one that crosses a page's end; then read across each
+/// of its blocks' bounds ([`reads_across_blocks`]).
 fn reads_as_sealed(path: &str, len: usize, seed: u8) -> Result<(), String>
 {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("/", path));
@@ -407,7 +413,92 @@ fn reads_as_sealed(path: &str, len: usize, seed: u8) -> Result<(), String>
         }
         inline.extend_from_slice(buf.get(..n).unwrap_or_default());
     }
-    as_sealed(&inline, len, seed, "read inline")
+    as_sealed(&inline, len, seed, "read inline")?;
+    reads_across_blocks(path, len, seed)
+}
+
+/// Read the last [`INLINE_READ`] bytes before each block bound inside the
+/// file at `path` and the first ones after it in one `FS_READ`, sent on an
+/// open cap of the file (`FS_OPEN`,
+/// services/fs/docs/fs-driver-protocol.md): the view service checks both
+/// blocks and answers bytes of each. A file of one block has no bound to
+/// cross.
+fn reads_across_blocks(path: &str, len: usize, seed: u8) -> Result<(), String>
+{
+    if len <= BLOCK
+    {
+        return Ok(());
+    }
+    let (node, _) = std::os::seraph::namespace_lookup_file(
+        std::os::seraph::root_dir_cap(),
+        path.trim_start_matches('/'),
+    )
+    .map_err(|e| format!("not walked: {e}"))?;
+    let open = open_cap(node);
+    let _ = syscall::cap_delete(node);
+    let open = open?;
+    let verdict = (BLOCK..len).step_by(BLOCK).try_for_each(|bound| {
+        let from = bound.saturating_sub(INLINE_READ);
+        let end = bound.saturating_add(INLINE_READ).min(len);
+        let request = ipc::IpcMessage::builder(ipc::fs_labels::FS_READ)
+            .word(0, from as u64)
+            .word(1, end.saturating_sub(from) as u64)
+            .build();
+        let reply = launch::ipc_call(open, &request, "FS_READ")?;
+        launch::delete_caps(&reply);
+        if reply.label != ipc::fs_errors::SUCCESS
+        {
+            return Err(format!(
+                "FS_READ across byte {bound} replied {:#x}",
+                reply.label
+            ));
+        }
+        let read = usize::try_from(reply.word(0))
+            .ok()
+            .and_then(|n| n.checked_add(8))
+            .and_then(|to| reply.data_bytes().get(8..to))
+            .ok_or_else(|| format!("FS_READ across byte {bound}: a count past its bytes"))?;
+        let sealed: Vec<u8> = (from..end).map(|index| pattern_byte(index, seed)).collect();
+        if read == sealed.as_slice()
+        {
+            Ok(())
+        }
+        else
+        {
+            Err(format!(
+                "FS_READ across byte {bound} read {} bytes, not the {} sealed ones",
+                read.len(),
+                sealed.len()
+            ))
+        }
+    });
+    let closed = launch::ipc_call(
+        open,
+        &ipc::IpcMessage::new(ipc::fs_labels::FS_CLOSE),
+        "FS_CLOSE",
+    );
+    let _ = syscall::cap_delete(open);
+    verdict.and(closed.map(|_| ()))
+}
+
+/// `FS_OPEN` of the file `node` names in usertest's own session with its
+/// driver: the open cap, which the caller owns.
+fn open_cap(node: u64) -> Result<u64, String>
+{
+    let session = std::os::seraph::fs::session_for(node).map_err(|e| format!("no session: {e}"))?;
+    let request = ipc::IpcMessage::builder(ipc::fs_labels::FS_OPEN)
+        .cap(session)
+        .build();
+    let reply = launch::ipc_call(node, &request, "FS_OPEN")?;
+    match (reply.label, reply.caps())
+    {
+        (ipc::fs_errors::SUCCESS, &[open]) => Ok(open),
+        (label, _) =>
+        {
+            launch::delete_caps(&reply);
+            Err(format!("FS_OPEN replied {label:#x}"))
+        }
+    }
 }
 
 /// Find that the file at `path` and its directory refuse every change: a
@@ -434,17 +525,16 @@ fn refuses_changes(path: &str) -> Result<(), String>
     }
 }
 
-/// Find the file at `path` named and its read refused, as the view service
-/// refuses a file whose bytes do not check against its seal.
+/// Find the file at `path` named and its open refused, as the view service
+/// refuses a file whose length, or whose tree file, does not check against
+/// its seal: a file that opens fails the case, whatever its read then
+/// answers.
 fn refused(path: &str) -> Result<(), String>
 {
     std::fs::metadata(path).map_err(|e| format!("not found where its seal names it: {e}"))?;
-    match std::fs::read(path)
+    match std::fs::File::open(path)
     {
-        Ok(bytes) => Err(format!(
-            "read {} bytes, where its check refuses it",
-            bytes.len()
-        )),
+        Ok(_) => Err("opened, where its check refuses it".to_string()),
         Err(_) => Ok(()),
     }
 }
@@ -458,7 +548,7 @@ fn block_refused(path: &str, block: u64) -> Result<(), String>
 {
     use std::io::{Seek, SeekFrom};
 
-    let block_len = 4096;
+    let block_len = BLOCK;
     let mut file = std::fs::File::open(path).map_err(|e| format!("not opened: {e}"))?;
     let mut first = vec![0u8; block_len];
     file.read_exact(&mut first)
@@ -782,8 +872,9 @@ impl Supervised for TesterRun
 }
 
 /// Drain a child stream and emit each line through the log under
-/// `[<tester>:<stream>]`. Truncates lines at the log buffer; binary
-/// output is silently dropped past the first NUL.
+/// `[<tester>:<stream>]`. A line of any length is forwarded whole, which logd
+/// splits where it is longer than one of its own; bytes that are not UTF-8 are
+/// replaced, and logd shows a control byte, NUL among them, as `\xNN`.
 fn forward_lines<R: std::io::Read>(tester: &str, stream: &str, mut r: R)
 {
     // A read chunk, not a line limit: the loop reads until EOF and `line`

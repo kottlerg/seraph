@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/procmgr/process-table/tests/retained_release.rs
+// services/procmgr/process-table/tests/allocation_free.rs
 
-//! The release of procmgr's retained bodies under memory pressure allocates
-//! nothing (services/procmgr/README.md § Image Sharing, Retained bodies). A
-//! test of its own binary, since it counts the calls of the process's
-//! allocator.
+//! What procmgr does to give memory back allocates nothing, so it is served
+//! with none left: the release of its retained bodies under memory pressure
+//! (services/procmgr/README.md § Image Sharing, Retained bodies), and the
+//! settling of an ended process's verified-index handles and tree creators
+//! (`TrustSets::settle`). Tests of a binary of their own, since they count the
+//! calls of the process's allocator.
 
 #[cfg(test)]
 mod tests
@@ -17,6 +19,7 @@ mod tests
 
     use procmgr_process_table::image_share::{ImageKey, Sharing};
     use procmgr_process_table::retained::{Offer, RetainedBodies};
+    use procmgr_process_table::trust_sets::{HeldRun, INDEX_ROOTS_MAX, IndexRecord, TrustSets};
 
     thread_local! {
         /// Allocations the current thread made, which the test harness's own
@@ -88,5 +91,42 @@ mod tests
         }
         let after = ALLOCATIONS.with(Cell::get);
         assert_eq!((released, after), (64, before));
+    }
+
+    // Defect caught: a list grown to settle an ended process's records, whose
+    // refusal by the heap ends procmgr, and every process with it, when a
+    // process that filled the memory ends.
+    #[test]
+    fn the_end_of_a_process_settles_its_trust_records_with_no_allocation()
+    {
+        let mut sets = TrustSets::new();
+        let run = HeldRun::default();
+        for _ in 0..8
+        {
+            sets.add_set(Some(run), 1, 40, ipc::badge::Rights::NONE)
+                .unwrap();
+        }
+        while sets
+            .open_index(IndexRecord {
+                opener: 40,
+                run,
+                directory: 2,
+                account: 3,
+                pins: [[0; 64]; INDEX_ROOTS_MAX],
+                pin_count: 0,
+                machine_count: 0,
+                owner_count: 0,
+                sequence: 0,
+                verifier: [0; 64],
+                digest: [0; 64],
+            })
+            .is_ok()
+        {}
+        let opened = sets.handles_of(40);
+        let before = ALLOCATIONS.with(Cell::get);
+        let closed = sets.settle(40, None).iter().flatten().count();
+        let after = ALLOCATIONS.with(Cell::get);
+        assert_eq!((closed, after), (opened, before));
+        assert_eq!((sets.sets(), sets.take_freed().len()), (0, 8));
     }
 }

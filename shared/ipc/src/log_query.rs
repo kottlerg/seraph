@@ -42,8 +42,10 @@ use crate::{IpcMessage, LOG_LABELS_VERSION};
 
 /// Reply status: the page follows.
 pub const QUERY_OK: u64 = 0;
-/// Reply status: the request's badge is not a client badge carrying a right
-/// that authorises its label (`crate::log_labels::served_on`).
+/// Reply status: the kind and rights of the request's badge do not authorise
+/// its label on the master log endpoint (`crate::log_labels::served_on`), or
+/// the request arrived on the endpoint of a session logd no longer serves or,
+/// for a read, holds no read scope for.
 pub const QUERY_DENIED: u64 = 1;
 /// Reply status: `data[0]` is not the receiver's
 /// [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION).
@@ -51,11 +53,16 @@ pub const QUERY_VERSION_MISMATCH: u64 = 2;
 /// Reply status: a request word holds a value the label does not define, or
 /// the request carries other capabilities than the label takes.
 pub const QUERY_INVALID: u64 = 3;
-/// Reply status: an ascending [`QUERY_HISTORY`] walk names an instance epoch
-/// that is not the answering logd's: the logd instance the caller followed is
-/// gone, and with it the `seq` numbering of its cursor. init-logd, which
-/// serves no query, refuses every authorised one so before the handover
-/// (`services/logd/docs/handover-protocol.md` § Answers before the release).
+/// Reply status, whose meaning its request decides. An ascending
+/// [`QUERY_HISTORY`] walk names an instance epoch that is not the answering
+/// logd's: the logd instance the caller followed is gone, and with it the
+/// `seq` numbering of its cursor. A [`QUERY_ORIGIN`] names a session
+/// reference logd keeps no origin of, or a [`QUERY_SLOT_IDENTITY`] a serial no
+/// live or retired slot holds, or either one that a session reader's scope
+/// hides: the instance still answers, and the caller's cursor stands.
+/// init-logd, which serves no query, refuses every authorised one so before
+/// the handover (`services/logd/docs/handover-protocol.md` § Answers before
+/// the release).
 pub const QUERY_STALE: u64 = 4;
 /// Reply status: the [`LOG_SUBSCRIBE`] pool the request's badge draws from is
 /// full.

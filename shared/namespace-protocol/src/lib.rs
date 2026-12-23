@@ -895,11 +895,11 @@ fn walk_path<B: NamespaceBackend>(
 fn mint_node_cap(endpoint: u64, node: NodeId, rights: NamespaceRights) -> Result<u64, NsError>
 {
     // SEND_GRANT lets the holder attach caps to IPC requests through the
-    // node cap (e.g. the release-endpoint SEND that travels in `caps[0]` of
-    // `FS_OPEN`, or `FS_WRITE_MEMORY`'s source page), across a mount as on
-    // this server. It does not widen authority: the recipient still
-    // validates every received cap. SEND-only would force the kernel to
-    // reject any cap-bearing IPC.
+    // node cap (e.g. the session cap and the release-endpoint SEND that travel
+    // in `caps[0]` and `caps[1]` of `FS_OPEN`, or `FS_WRITE_MEMORY`'s source
+    // page), across a mount as on this server. It does not widen authority:
+    // the recipient still validates every received cap. SEND-only would force
+    // the kernel to reject any cap-bearing IPC.
     syscall::cap_derive_badge(
         endpoint,
         syscall_abi::RIGHTS_EP_SEND_GRANT,
@@ -1839,6 +1839,23 @@ mod tests
         for bytes in &inputs
         {
             property::namespace_protocol_holds(bytes);
+        }
+    }
+
+    // Defect caught: a forwarded entry of a kind answered as another when the
+    // entry ends the path.
+    #[test]
+    fn a_forwarded_entry_of_every_kind_is_answered_by_contract()
+    {
+        let upstream = ipc::IpcMessage::builder(0)
+            .word(0, 0)
+            .word(1, 0)
+            .word(2, 0)
+            .cap(7)
+            .build();
+        for kind in NodeKind::ALL
+        {
+            property::forward_reply_holds(2, 0, kind, 5, &upstream);
         }
     }
 

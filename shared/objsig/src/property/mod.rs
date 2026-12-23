@@ -30,7 +30,7 @@ use crate::enrol::{self, EnrolError, EnrolledStore, Layout, Lists, Lock, TrustRe
 use crate::index::{Digest, Index, IndexError, Names};
 use crate::store::{self, ANCHOR_LEN, BuiltinLock, Enrolment, TrustStore};
 use crate::trailer::{self, MAX_CERTIFICATES, Record, RecordParts};
-use crate::{KeyId, ParseError, StoreError, key_id};
+use crate::{KeyId, ParseError, StoreError, Usage, key_id};
 
 /// Check the contract of every parser of the crate on `input`: read as a
 /// signed object, as signed attributes, as a certificate (its first 5,409 or
@@ -548,12 +548,13 @@ struct AttributesReading<'a>
 
 /// The signed attributes `bytes` fills, read at their offsets: the domain
 /// tag `seraph/obj/v3`, `body_len`, `security_version`, `roles`,
-/// `body_hash`, `name_len` and `arch`, then the name, 99 to 65,535 bytes in
-/// all. A role set holds bits 1 to 13 only, at least one, and kernel (1), init
-/// (2), enrolment (9) or app (10) only alone; `arch` is 1 or 2.
+/// `body_hash`, `name_len` and `arch`, then the name, 99 to 355 bytes in all,
+/// a name of at most 256. A role set holds bits 1 to 13 only, at least one,
+/// and kernel (1), init (2), enrolment (9) or app (10) only alone; `arch` is 1
+/// or 2.
 fn attributes_reading(bytes: &[u8]) -> Result<AttributesReading<'_>, ParseError>
 {
-    if !(99..=65_535).contains(&bytes.len())
+    if !(99..=355).contains(&bytes.len())
     {
         return Err(ParseError::AttributesLength);
     }
@@ -823,9 +824,11 @@ pub(crate) fn anchor_parts_holds(raw: &[u8; ANCHOR_LEN]) -> (u32, u32, &[u8; 32]
 
 /// [`store::anchor_checks`] judges an anchor's words and label field, of any
 /// length, as a reading of them does: a usage of no foreign bit, flags of no
-/// bit but `LOCAL` and `MACHINE_LOCAL` and not both, then a label in its
-/// form; and decodes those it takes as that usage, those flags and label, the
-/// label in its place. Returns whether the anchor is `MACHINE_LOCAL`.
+/// bit but `LOCAL` and `MACHINE_LOCAL` and not both, for a `MACHINE_LOCAL`
+/// anchor a usage of no role but machine-configuration, owner-trust and
+/// boot-configuration (`CERTIFY` aside), then a label in its form; and decodes
+/// those it takes as that usage, those flags and label, the label in its
+/// place. Returns whether the anchor is `MACHINE_LOCAL`.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's step"
@@ -897,14 +900,23 @@ pub(crate) fn in_order_holds(previous: Option<KeyId>, id: KeyId) -> Result<KeyId
     expected
 }
 
+/// Whether a decoded anchor's usage, `local` and `machine_local` are those the
+/// usage and flags `words` hold: the usage bit for bit, `LOCAL` flag 1 and
+/// `MACHINE_LOCAL` flag 2.
+fn words_hold(words: (u32, u32), decoded: (Usage, bool, bool)) -> bool
+{
+    let (usage, local, machine_local) = decoded;
+    usage.to_bits() == words.0 && local == (words.1 == 1) && machine_local == (words.1 == 2)
+}
+
 /// The step of the walk of a store's anchors, as the loops of
 /// [`TrustStore::parse`] and `enrol::parse_blob` take it: the anchor's
 /// parts, their checks, then the order of `id` after `previous`; returns
 /// `id` and whether the anchor is `MACHINE_LOCAL`, which the walk judges
 /// next ([`one_machine_local_holds`]). And
 /// the lookups' walk ([`store::decoded`]) decodes an anchor the checks take
-/// as those fields, the key and the label at their places, and skips one
-/// they refuse.
+/// as those fields, the usage and the flags as its words hold them and the key
+/// and the label at their places, and skips one they refuse.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's next step"
@@ -926,7 +938,12 @@ pub(crate) fn anchor_holds(
     if let (Some(anchor), Some(label)) = (decoded, label_reading(field))
     {
         assert!(
-            ptr::eq(anchor.key.as_slice(), range(raw, 0, 1984)) && ptr::eq(anchor.label, label),
+            ptr::eq(anchor.key.as_slice(), range(raw, 0, 1984))
+                && words_hold(
+                    (usage, flags),
+                    (anchor.usage, anchor.local, anchor.machine_local),
+                )
+                && ptr::eq(anchor.label, label),
             "an anchor decoded as other fields"
         );
     }
@@ -1335,6 +1352,10 @@ pub(crate) fn pinned_holds(
             entry.pin == bytes_at::<64>(raw, 0)
                 && entry.key_id == bytes_at::<16>(raw, 0)
                 && entry.key.is_none()
+                && words_hold(
+                    (usage, flags),
+                    (entry.usage, entry.local, entry.machine_local),
+                )
                 && ptr::eq(entry.label, label),
             "a pinned anchor decoded as other fields"
         );
@@ -1473,7 +1494,8 @@ fn blob_walk(bytes: &[u8], magic: [u8; 8]) -> Result<Layout<'_>, EnrolError>
 /// refuses the others with the walk's refusal; a store it takes holds the
 /// walk's version, lock and revoked key ids, each found, and its anchors in
 /// order: each of a version-1 store with its key in place and the pin its
-/// SHA-512, each pinned one with its pin in place and no key.
+/// SHA-512, each pinned one with its pin in place and no key, and each with
+/// the usage and the flags its words hold.
 pub(crate) fn enrolled_store_holds(bytes: &[u8])
 {
     match (EnrolledStore::parse(bytes), blob_walk(bytes, *b"SRPHENRL"))
@@ -1491,6 +1513,7 @@ pub(crate) fn enrolled_store_holds(bytes: &[u8])
             let mut pinned = walked.lists.pinned.iter();
             for entry in store.entries()
             {
+                let decoded = (entry.usage, entry.local, entry.machine_local);
                 let as_read = if let Some(raw) = anchors.next()
                 {
                     entry
@@ -1498,6 +1521,7 @@ pub(crate) fn enrolled_store_holds(bytes: &[u8])
                         .is_some_and(|key| ptr::eq(key.as_slice(), range(raw, 0, 1984)))
                         && entry.key_id == anchor_key_id(raw)
                         && entry.pin == crypto::sha512(range(raw, 0, 1984))
+                        && words_hold((u32_at(raw, 1984), u32_at(raw, 1988)), decoded)
                 }
                 else
                 {
@@ -1505,6 +1529,7 @@ pub(crate) fn enrolled_store_holds(bytes: &[u8])
                         entry.key.is_none()
                             && entry.pin == bytes_at::<64>(raw, 0)
                             && entry.key_id == bytes_at::<16>(raw, 0)
+                            && words_hold((u32_at(raw, 64), u32_at(raw, 68)), decoded)
                     })
                 };
                 assert!(as_read, "an anchor taken as another");
@@ -1580,7 +1605,11 @@ pub(crate) fn trust_request_holds(bytes: &[u8])
             {
                 assert!(
                     ptr::eq(anchor.key.as_slice(), range(raw, 0, 1984))
-                        && anchor.key_id == anchor_key_id(raw),
+                        && anchor.key_id == anchor_key_id(raw)
+                        && words_hold(
+                            (u32_at(raw, 1984), u32_at(raw, 1988)),
+                            (anchor.usage, anchor.local, anchor.machine_local),
+                        ),
                     "an anchor taken as another"
                 );
                 count = count.saturating_add(1);

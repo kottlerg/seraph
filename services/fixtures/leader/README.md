@@ -8,18 +8,22 @@ the shell on a services-layer image.
 ## Role
 
 sessiond starts a session's leader as its profile's `leader` line names it, an app, and passes it no
-argument. A services-layer image holds no program, so every profile of the services layer
-(`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) names a hidden
-entry `leader` whose executable is this fixture's: `leader = app test.seraph.leader leader`, the
-fixtures set's app (`xtask/src/apps/test_sets.rs`, whose entry declares `storage` and `settings`, so
-its session view holds its `/self`, its container and its group), and, in the two `machine-`
-profiles, the test statement's app `test.seraph.machine`. `job-leader` names the hidden entry of the
-fixtures set's app `test.seraph.hidden`, a program-modes binary
-([services/fixtures/program-modes/README.md](../program-modes/README.md) § job leader). The leader
-speaks the protocol svctest's `sessiond_operator` and `oom_policy` phases drive, and finds every
-named capability in its granted table. It is its own binary because the services layer has no
-shell. Its executable is `/apps/test.seraph.leader/bin/leader` in its view, packed from
-the program the build installs at `/system/tests/fixtures/programs/leader`.
+argument. A services-layer image holds no program, so the profiles of the services layer
+(`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) name a hidden
+entry of a test app. All but `job-leader`, `job-leader-sealed` and `other-hidden` name one whose
+executable is this fixture's: `leader = app test.seraph.leader leader`, the fixtures set's app
+(`xtask/src/apps/test_sets.rs`, whose entry declares `storage` and `settings`, so its session view
+holds its `/self`, its container and its group); in `app-server`, the entry `server` of the fixtures
+set's app `test.seraph.server`; and in `machine-leader`, `machine-unadmitted` and
+`machine-excluded`, the entry `leader` of the test statement's app `test.seraph.machine`.
+`job-leader` and `job-leader-sealed` name the hidden entry of the fixtures set's app
+`test.seraph.hidden`, a program-modes binary
+([services/fixtures/program-modes/README.md](../program-modes/README.md) § job leader), and
+`other-hidden` an entry that `test.seraph.server` does not hold, so no leader of it starts. The
+leader speaks the protocol svctest's `sessiond_operator` and `oom_policy` phases drive, and finds
+every named capability in its granted table. It is its own binary because the services layer has no
+shell. Its executable is `/apps/test.seraph.leader/bin/leader` in its view, packed from the program
+the build installs at `/system/tests/fixtures/programs/leader`.
 
 A leader given no stdin, that of a session sessiond starts at boot, which no interface hands
 streams, parks for good: its session lasts until sessiond or a stop source ends it. A leader whose

@@ -34,6 +34,7 @@ use svctest_fixtures::statements::{
 
 use super::sessiond::{PROMPT, Session, hold_roots, operator};
 use crate::bootstrap::Caps;
+use crate::put_back::PutBack;
 use crate::runner::Phase;
 
 /// The phase's name, in its messages and skip lines.
@@ -89,7 +90,8 @@ fn config_path(name: &str) -> String
 ///    service does not resolve it. The leader's identity names the system
 ///    scope and the boot store's label.
 ///
-/// The test statement is put back after each step.
+/// The test statement is put back after each step ([`Swapped`]), and each line
+/// a step expects is one logged since the step began ([`Since`]).
 fn session_trust_phase(caps: &Caps)
 {
     let index = config_path("index");
@@ -134,27 +136,22 @@ fn session_trust_phase(caps: &Caps)
 }
 
 /// The test statement's files `names`, each replaced by the file of the same
-/// name of the refusal statement `name` until the value is dropped, which
-/// writes each back; a failure fails `phase`.
+/// name of the refusal statement `name` until the value is dropped or the run
+/// fails ([`PutBack`]); a failure fails `phase`.
 pub(super) struct Swapped
 {
-    phase: &'static str,
-    held: Vec<(String, Vec<u8>)>,
+    _put_back: PutBack,
 }
 
 impl Swapped
 {
     pub(super) fn from(phase: &'static str, name: &str, names: &[&str]) -> Self
     {
-        let mut held = Vec::with_capacity(names.len());
+        let put_back = PutBack::new(phase);
         for file in names
         {
-            let path = config_path(file);
-            let bytes =
-                std::fs::read(&path).unwrap_or_else(|e| panic!("{phase}: reading {path}: {e}"));
-            held.push((path, bytes));
+            put_back.keep(config_path(file));
         }
-        let swapped = Self { phase, held };
         for file in names
         {
             let source = format!("{}/{name}/{file}", fixture::REFUSALS_DIR);
@@ -163,43 +160,66 @@ impl Swapped
             let path = config_path(file);
             std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{phase}: writing {path}: {e}"));
         }
-        swapped
+        Self {
+            _put_back: put_back,
+        }
     }
 }
 
-impl Drop for Swapped
+/// The part of logd's history logged after one point of a phase. A step takes
+/// it before it does what it expects a line of, so a line an earlier step or
+/// phase had logged does not stand in for the step's own.
+#[derive(Clone, Copy)]
+pub(super) struct Since
 {
-    fn drop(&mut self)
+    query: u64,
+    /// The newest entry at the point, by its logd-wide sequence number;
+    /// `None` when the history held none.
+    newest: Option<u64>,
+}
+
+impl Since
+{
+    /// What logd, read through `query`, holds after now.
+    pub(super) fn now(query: u64) -> Self
     {
-        for (path, bytes) in &self.held
+        let mut newest = None;
+        super::procmgr::logd_history_each(query, None, |entry| {
+            newest = Some(entry.seq);
+            false
+        });
+        Self { query, newest }
+    }
+
+    /// Wait until a line logged since the point holds `text`; fails `phase`
+    /// after [`LOG_WAIT`].
+    pub(super) fn logged(self, phase: &str, text: &str, what: &str)
+    {
+        let started = Instant::now();
+        loop
         {
-            if let Err(e) = std::fs::write(path, bytes)
+            let mut found = false;
+            super::procmgr::logd_history_each(self.query, None, |entry| {
+                if self.newest.is_some_and(|newest| entry.seq <= newest)
+                {
+                    return false;
+                }
+                found = entry
+                    .bytes
+                    .windows(text.len())
+                    .any(|w| w == text.as_bytes());
+                !found
+            });
+            if found
             {
-                std::os::seraph::log!(error: "phase={}: writing back {path}: {e}", self.phase);
+                return;
             }
+            assert!(
+                started.elapsed() < LOG_WAIT,
+                "{phase}: {what}: the log holds no {text:?} of this step"
+            );
+            std::thread::sleep(Duration::from_millis(100));
         }
-    }
-}
-
-/// Wait until logd's history holds a line holding `text`; fails `phase`
-/// after [`LOG_WAIT`].
-pub(super) fn logged(phase: &str, query: u64, text: &str, what: &str)
-{
-    let started = Instant::now();
-    loop
-    {
-        let history = super::procmgr::logd_history(query, None);
-        if history
-            .iter()
-            .any(|(_, bytes)| bytes.windows(text.len()).any(|w| w == text.as_bytes()))
-        {
-            return;
-        }
-        assert!(
-            started.elapsed() < LOG_WAIT,
-            "{phase}: {what}: the log holds no {text:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -244,6 +264,7 @@ fn untrusted_line() -> String
 /// `NOT_FOUND`, which `CREATE_FAILED` carries.
 fn refused_leader(operator: u64, query: u64, profile: &str, why: &str)
 {
+    let since = Since::now(query);
     match Session::try_open_profile(operator, profile.as_bytes(), PHASE)
     {
         Ok(session) =>
@@ -263,7 +284,7 @@ fn refused_leader(operator: u64, query: u64, profile: &str, why: &str)
             );
         }
     }
-    logged(PHASE, query, &untrusted_line(), why);
+    since.logged(PHASE, &untrusted_line(), why);
 }
 
 /// `RESOLVE_APP` of `entry` of `identifier` on `resolver`: its reply label.
@@ -285,11 +306,11 @@ fn resolve(resolver: u64, identifier: &str, entry: &str) -> u64
 /// Step 1: the machine app leads a session whose tree is given its root.
 fn machine_leader(operator: u64, query: u64)
 {
+    let since = Since::now(query);
     let mut session = Session::open_profile(operator, MACHINE_PROFILE.as_bytes(), PHASE);
     session.expect(PROMPT, PHASE);
-    logged(
+    since.logged(
         PHASE,
-        query,
         &format!("machine set of sequence {SEQUENCE} composed"),
         "the machine-led session",
     );
@@ -329,11 +350,11 @@ fn machine_leader(operator: u64, query: u64)
 /// Step 2: a set older than the boot has seen composes none of its apps.
 fn older_refused(operator: u64, query: u64)
 {
+    let since = Since::now(query);
     let mut session = Session::open_profile(operator, b"app-leader", PHASE);
     session.expect(PROMPT, PHASE);
-    logged(
+    since.logged(
         PHASE,
-        query,
         &format!("machine set refused: its sequence {OLDER_SEQUENCE} is below {SEQUENCE}"),
         "the older statement",
     );
@@ -350,8 +371,9 @@ fn older_refused(operator: u64, query: u64)
 /// holds `line`, sessiond's account of why, under `what`.
 fn unadmitted(operator: u64, query: u64, line: &str, what: &str)
 {
+    let since = Since::now(query);
     refused_leader(operator, query, UNADMITTED_PROFILE, &format!("with {what}"));
-    logged(PHASE, query, line, what);
+    since.logged(PHASE, line, what);
 }
 
 /// Step 5: the machine app is refused as the leader of a session whose
@@ -370,9 +392,10 @@ fn excluded(operator: u64, query: u64)
 /// machine app, whose root only the machine scope gives.
 fn system_trust(operator: u64, query: u64)
 {
+    let since = Since::now(query);
     let mut session = Session::open_profile(operator, SYSTEM_TRUST_PROFILE.as_bytes(), PHASE);
     session.expect(PROMPT, PHASE);
-    logged(PHASE, query, &untrusted_line(), "the system-trust session");
+    since.logged(PHASE, &untrusted_line(), "the system-trust session");
     let apps = apps_listed(&mut session);
     assert!(
         apps.iter().any(|name| name == LEADER_APP) && !apps.iter().any(|name| name == MACHINE_APP),

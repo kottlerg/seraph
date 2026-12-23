@@ -132,9 +132,8 @@ fn handle_request(
     out: &mut Reply,
 )
 {
-    // Label encoding mirrors `serial_labels::SERIAL_WRITE_BYTES` and
-    // `stream_labels::STREAM_BYTES`: opcode in bits 0-15, payload byte
-    // length in bits 16-31.
+    // Label encoding (`fb_labels::FB_WRITE_BYTES`): opcode in bits 0-15,
+    // payload byte length in bits 16-31.
     let reply = if !authority::authorized(msg.label, msg.badge)
     {
         IpcMessage::new(fb_errors::UNAUTHORIZED)

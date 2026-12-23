@@ -881,7 +881,9 @@ pub mod class_badge
     use super::{CLASS, CLASS_RIGHTS};
     use crate::badge::{Badge, Rights};
 
-    /// Slots a class badge can name: devmgr's class-table bound.
+    /// Slots the badge encoding can name. devmgr's class table is bounded
+    /// lower, by `MAX_CLASSES` (64) of
+    /// `services/devmgr/firmware/src/classes.rs`.
     pub const MAX_SLOTS: usize = 0xFFFF;
 
     /// The badge naming class slot `slot` with driver-endpoint rights

@@ -86,9 +86,8 @@ whatever the label or badge.
 ### Label 1: `FB_WRITE_BYTES`
 
 Write a run of UTF-8 bytes to the framebuffer. The label carries the
-payload byte length in its high bits, mirroring
-`serial_labels::SERIAL_WRITE_BYTES` and `stream_labels::STREAM_BYTES`;
-the bytes are packed into the data words.
+payload byte length in bits 16-31, as `serial_labels::SERIAL_WRITE_BYTES`
+does; the bytes are packed into the data words.
 
 The driver feeds each byte to its `text::Utf8Decoder`:
 

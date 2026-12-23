@@ -13,12 +13,18 @@ pub const SUCCESS: u64 = 0;
 pub const INVALID_ARGUMENT: u64 = 1;
 /// A second `INIT`: the view is initialised once.
 pub const ALREADY_INIT: u64 = 2;
-/// A `RESOLVE_COMMAND` before `INIT`.
+/// A request that needs the view, before `INIT` composed it.
 pub const NOT_INIT: u64 = 3;
 /// A set `INIT` names cannot be read or does not verify in the
 /// configuration role under its install path.
 pub const SET_REFUSED: u64 = 4;
-/// `/commands` holds no such name.
+/// What the request names is not there: for `RESOLVE_COMMAND` and
+/// `RESOLVE_APP`, a command, an app or an entry the view does not hold, an
+/// interpreter that is no app of the view under the seal's root, or an absent
+/// store directory; for `REFERRALS`, no pending ticket after the one named,
+/// which ends the leader's read of the queue, or a refused ticket that is not
+/// pending; for `TICKET`, a ticket the badge's job and view do not hold, one
+/// already answered among them.
 pub const NOT_FOUND: u64 = 5;
 /// The app's seal is not the one its set names: its body's SHA-512 is not
 /// the row's seal hash.
@@ -43,10 +49,13 @@ pub const LEADER_ONLY: u64 = 13;
 /// A `LAUNCH_VIEW` child whose manifest cannot be read, does not decode,
 /// disagrees with its seal, or has no entry of the child's.
 pub const MANIFEST_REFUSED: u64 = 14;
-/// A `LAUNCH_VIEW` on a job badge whose job or view has ended.
+/// A request on a job badge whose job or launch view has ended.
 pub const STALE_JOB: u64 = 15;
-/// A `JOB_BADGE` or `LAUNCH_VIEW` past the jobs, the job trees or the launch
-/// views the view service holds (`docs/limits.md`).
+/// A request past a bound of the view service's (`docs/limits.md`): the named
+/// capabilities or spaces of `INIT`'s rounds, the jobs or job trees of
+/// `JOB_BADGE`, the launch views, observed processes, observers or groups of
+/// `LAUNCH_VIEW`, the groups of `ADOPT_LEADER`, the volumes of `ADD_VOLUME`,
+/// and the observed processes or observers of `INHERIT_VIEW`.
 pub const LIMIT: u64 = 16;
 /// A `LAUNCH_VIEW` before `ADOPT_LEADER`: the view service holds no
 /// installer.
@@ -86,8 +95,8 @@ pub const REFERRAL_TIMED_OUT: u64 = 27;
 /// once, for the session's life.
 pub const ALREADY_PLACED: u64 = 28;
 /// An `INHERIT_VIEW` on the leader's job badge, which names the session
-/// view, or of a child procmgr does not record as a program of the badge's
-/// view's own app.
+/// view, or of a child procmgr records neither as a program of the badge's
+/// view's own app nor as an agent of a process of it.
 pub const NOT_INHERITABLE: u64 = 29;
 /// A `RESOLVE_APP` with `RESOLVE_BY_EXEC` naming an executable two or more
 /// of the app's entries run: the path names no one entry.

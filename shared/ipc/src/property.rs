@@ -34,6 +34,8 @@
 //! and a view service its `QUERY_ROOT` answer ([`RootScope::decode`]),
 //! procmgr a `QUERY_ROOT` request's pin ([`QueryRootRequest::decode`]) and a
 //! `QUERY_SENDER_IDENTITY` request's words ([`SenderIdentityRequest::decode`]),
+//! an `OBSERVE` request's words ([`ObserveRequest::decode`]), a
+//! `START_PROCESS` request's numbers ([`start_numbers`]) and a create's
 //! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
@@ -129,12 +131,13 @@ use crate::procmgr_labels::{
     CREATE_MEMORY_MAX, CREATE_NAME_MAX, EVENTS_MAX, EXIT_AS_WORDS, ExitAsRequest, IDENTITY_FLAGS,
     IDENTITY_RECORDED, IDENTITY_REPLY_MAX_WORDS, IDENTITY_TARGET_WORD, INTERRUPT_WORDS,
     IdentityAnswer, InterruptRequest, LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE,
-    LIST_PROCESSES_WORDS_PER_ENTRY, NARROW_WORDS, NarrowRequest, QUERY_ROOT_WORDS,
-    QueryRootRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
-    READ_VERIFIED_REPLY_WORDS, ROOT_SCOPE_WORDS, ReadAppFileRequest, ReadVerifiedReply,
-    ReadVerifiedRequest, RootScope, SENDER_IDENTITY_WORDS, SenderIdentityRequest,
-    TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM, TakenEvents, create_name,
-    pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry, unpack_list_entry,
+    LIST_PROCESSES_WORDS_PER_ENTRY, NARROW_WORDS, NarrowRequest, OBSERVE_TRANSITIONS,
+    ObserveRequest, QUERY_ROOT_WORDS, QueryRootRequest, READ_APP_FILE_MAX_WORDS,
+    READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD, READ_VERIFIED_REPLY_WORDS, ROOT_SCOPE_WORDS,
+    ReadAppFileRequest, ReadVerifiedReply, ReadVerifiedRequest, RootScope, SENDER_IDENTITY_WORDS,
+    SenderIdentityRequest, TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM, TakenEvents,
+    create_name, pack_child_entry, pack_list_entry, read_verified_name, start_numbers,
+    unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_labels::{
     INDEX_ADMIT_LOCAL, INDEX_ADMIT_MAX, LocalRoot, OPEN_INDEX_MAX_WORDS, OPEN_INDEX_REPLY_WORDS,
@@ -3000,20 +3003,13 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
     );
 }
 
-/// The request gate's checks on `msg`, badged `badge`: each table of
-/// sessiond's, its service endpoint's, its stop endpoint's and its round
-/// endpoints', vfsd's session-minter table, logd's session-minter table and
-/// its session-endpoint table, procmgr's app table and its handle table, an
-/// fs driver's per-session endpoint table, and the view service's table,
-/// decides it
-/// as [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
-/// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
-/// two rights sets intersect as [`rights_intersect_holds`] says.
-fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
+/// [`request_gate_holds`] of every request-gate table on `msg`, badged
+/// `badge`, with `more` further rights.
+fn request_tables_hold(msg: &IpcMessage, badge: u64, more: u16)
 {
-    let more = u16::from_le_bytes([byte(shape, 6), byte(shape, 7)]);
     request_gate_holds(&sessiond_labels::SERVICE_TABLE, msg, badge, more);
     request_gate_holds(&sessiond_labels::STOP_TABLE, msg, badge, more);
+    request_gate_holds(&sessiond_labels::RESOLVE_TABLE, msg, badge, more);
     request_gate_holds(&sessiond_labels::BOOTSTRAP_TABLE, msg, badge, more);
     request_gate_holds(&vfsd_labels::MINTER_TABLE, msg, badge, more);
     request_gate_holds(&crate::log_labels::MINTER_TABLE, msg, badge, more);
@@ -3022,6 +3018,21 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     request_gate_holds(&crate::procmgr_labels::HANDLE_TABLE, msg, badge, more);
     request_gate_holds(&fs_labels::ENDPOINT_TABLE, msg, badge, more);
     request_gate_holds(&crate::viewd_labels::TABLE, msg, badge, more);
+}
+
+/// The request gate's checks on `msg`, badged `badge`: each table of
+/// sessiond's, its service endpoint's, its stop endpoint's, its resolve
+/// endpoint's and its round endpoints', vfsd's session-minter table, logd's
+/// session-minter table and its session-endpoint table, procmgr's app table
+/// and its handle table, an fs driver's per-session endpoint table, and the
+/// view service's table, decides it as [`request_gate_holds`] says, a badge
+/// holding `shape`'s bytes 6 and 7 as rights too admitted as one without
+/// them, and `shape`'s bytes 2 to 5 read as two rights sets intersect as
+/// [`rights_intersect_holds`] says.
+fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
+{
+    let more = u16::from_le_bytes([byte(shape, 6), byte(shape, 7)]);
+    request_tables_hold(msg, badge, more);
     minter_requests_hold(msg, badge);
     fs_endpoint_requests_hold(msg);
     // Four session-minter requests carry no data word, so no input whose
@@ -3042,6 +3053,11 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     {
         log_minter_requests_hold(msg, minter);
     }
+    // A reader's request holds its version, not a badge, in `data[0]`: each
+    // is also checked on the reader's badge.
+    let reader = crate::log_labels::READER_BADGE;
+    request_gate_holds(&crate::log_labels::SESSION_TABLE, msg, reader, more);
+    log_session_endpoint_holds(msg, reader);
     // A request-endpoint request carries no badge in its words either: each
     // is also checked on both request-endpoint badges.
     viewd_requests_hold(msg, badge);
@@ -4149,11 +4165,8 @@ pub(crate) fn minter_request_decodes(
 /// with one of its two codes; what it reads, sent again as
 /// [`crate::log_labels::minter_message`] builds it, is read back the same,
 /// its profile name of the name form; and a message
-/// [`crate::log_labels::SESSION_TABLE`] admits is a stream label on a
-/// process's or a session service's badge with no cap, or [`END_SESSION`] on
-/// the minter's kind.
-///
-/// [`END_SESSION`]: crate::log_labels::END_SESSION
+/// [`crate::log_labels::SESSION_TABLE`] admits on `badge` is as
+/// [`log_session_endpoint_holds`] says.
 pub(crate) fn log_minter_requests_hold(msg: &IpcMessage, badge: u64)
 {
     use crate::log_labels::{MINTER_TABLE, decode_minter, minter_message};
@@ -5453,10 +5466,10 @@ pub(crate) fn trust_dirs_holds(req: &IpcMessage)
 
 /// The checks of procmgr's app and handle requests and replies:
 /// `CREATE_FROM_APP`'s app block, `QUERY_IDENTITY`'s answer, a launcher's
-/// `NARROW`, `INTERRUPT`, `EXIT_AS`, an `INSTALL_VIEW` round, a
-/// `CONFIGURE_TREE` round, `LIST_JOBS`, `TAKE_EVENTS`'s reply, an
-/// `OPEN_INDEX` request and reply, a `READ_MEMBER` request, a
-/// `TRUST_EXTEND` request's directories, a `QUERY_ROOT` request and
+/// `NARROW`, `OBSERVE`, a `START_PROCESS`'s numbers, `INTERRUPT`, `EXIT_AS`,
+/// an `INSTALL_VIEW` round, a `CONFIGURE_TREE` round, `LIST_JOBS`,
+/// `TAKE_EVENTS`'s reply, an `OPEN_INDEX` request and reply, a `READ_MEMBER`
+/// request, a `TRUST_EXTEND` request's directories, a `QUERY_ROOT` request and
 /// reply, and a `QUERY_SENDER_IDENTITY` request.
 fn app_requests_hold(msg: &IpcMessage)
 {
@@ -5472,6 +5485,8 @@ fn app_requests_hold(msg: &IpcMessage)
     sender_identity_request_holds(msg);
     root_scope_holds(msg);
     narrow_request_holds(msg);
+    observe_request_holds(msg);
+    start_numbers_holds(msg.words());
     interrupt_request_holds(msg);
     exit_as_request_holds(msg);
     install_round_holds(msg);
@@ -5513,6 +5528,69 @@ pub(crate) fn narrow_request_holds(req: &IpcMessage)
             "a NARROW request was not read back as it was built"
         );
     }
+}
+
+/// [`ObserveRequest::decode`] takes a request exactly when word 1 sets no bit
+/// but [`OBSERVE_TRANSITIONS`], a word the request does not carry read as 0,
+/// and reads word 0 as the correlator and that bit as whether the observer
+/// asks for the stops and continues; what it reads, sent again as
+/// [`ObserveRequest::words`] writes it, is read back the same.
+pub(crate) fn observe_request_holds(req: &IpcMessage)
+{
+    let expected = match req.word(1)
+    {
+        flags @ (0 | OBSERVE_TRANSITIONS) => Some(ObserveRequest {
+            correlator: req.word(0),
+            transitions: flags != 0,
+        }),
+        _ => None,
+    };
+    let decoded = ObserveRequest::decode(req);
+    assert!(
+        decoded == expected,
+        "an OBSERVE request was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        let words = read.words();
+        let again = IpcMessage::builder(req.label)
+            .word(0, words[0])
+            .word(1, words[1])
+            .build();
+        assert!(
+            ObserveRequest::decode(&again) == Some(read)
+                && words[0] == req.word(0)
+                && words[1] == req.word(1),
+            "an OBSERVE request was not read back as it was built"
+        );
+    }
+}
+
+/// [`start_numbers`] reads no number for no word and the pair for two words
+/// that each fit a `u32`, in their order, and refuses every other request
+/// `INVALID_ARGUMENT`.
+pub(crate) fn start_numbers_holds(words: &[u64])
+{
+    let small = |word: u64| word >> 32 == 0;
+    let read = start_numbers(words);
+    let holds = match (words, read)
+    {
+        ([], Ok(None)) => true,
+        (&[number, parent], Ok(Some(pair))) =>
+        {
+            small(number)
+                && small(parent)
+                && u64::from(pair.0) == number
+                && u64::from(pair.1) == parent
+        }
+        (&[number, parent], Err(code)) =>
+        {
+            code == crate::procmgr_errors::INVALID_ARGUMENT && !(small(number) && small(parent))
+        }
+        (&[_] | &[_, _, _, ..], Err(code)) => code == crate::procmgr_errors::INVALID_ARGUMENT,
+        _ => false,
+    };
+    assert!(holds, "a START_PROCESS's numbers were read otherwise");
 }
 
 /// [`ObserverEvent::decode`] takes a payload exactly when bits 49..64 are
@@ -7685,8 +7763,9 @@ mod tests
     }
 
     // Defect caught: seeds that no longer reach the launcher's
-    // START_PROCESS row with the two words of a spawner's numbers, so the
-    // search starts from no numbered start the row admits.
+    // START_PROCESS row with the two words of a spawner's numbers, or the
+    // decoder's read of two numbers, so the search starts from no numbered
+    // start the row admits or none past the numbers' form.
     #[test]
     fn the_seeds_reach_a_numbered_start()
     {
@@ -7703,6 +7782,30 @@ mod tests
                 && msg.words().len() == 2
                 && crate::gate::gate_with(&HANDLE_TABLE, &msg, |_| {})
                     .is_ok_and(|admitted| admitted.kind().code() == launcher)
+        }));
+        assert!(named_seeds().iter().any(|(_, bytes)| {
+            let msg = input_message(bytes);
+            msg.label == START_PROCESS
+                && matches!(
+                    crate::procmgr_labels::start_numbers(msg.words()),
+                    Ok(Some(_))
+                )
+        }));
+    }
+
+    // Defect caught: no seed that reaches the row of sessiond's resolve
+    // endpoint, so the search starts from no input its gate admits.
+    #[test]
+    fn the_seeds_reach_the_resolve_row()
+    {
+        assert!(named_seeds().iter().any(|(_, bytes)| {
+            let msg = input_message(bytes);
+            // `ipc_holds` reads an absent `data[0]` as badge 0.
+            let msg = IpcMessage {
+                badge: word_of(&msg, 0),
+                ..msg
+            };
+            crate::gate::gate_with(&crate::sessiond_labels::RESOLVE_TABLE, &msg, |_| {}).is_ok()
         }));
     }
 
@@ -7757,8 +7860,8 @@ mod tests
     fn the_seeds_reach_the_job_rows_and_decoders()
     {
         use crate::procmgr_labels::{
-            HANDLE_TABLE, HandleOp, LogSource, OBSERVE_CAUSE_JOB_ENDED, ObserverEvent, TreeRound,
-            list_jobs_after, unpack_job_entry,
+            HANDLE_TABLE, HandleOp, LogSource, OBSERVE, OBSERVE_CAUSE_JOB_ENDED, ObserveRequest,
+            ObserverEvent, TreeRound, list_jobs_after, unpack_job_entry,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -7819,6 +7922,9 @@ mod tests
             m.words().iter().any(|&w| {
                 ObserverEvent::decode(w).is_some_and(|e| e.cause == OBSERVE_CAUSE_JOB_ENDED)
             })
+        }));
+        assert!(seeds.iter().any(|m| {
+            m.label == OBSERVE && ObserveRequest::decode(m).is_some_and(|r| r.transitions)
         }));
         assert!(seeds.iter().any(|m| {
             let mut name = [0u8; NAME_MAX];
@@ -8044,6 +8150,19 @@ mod tests
         {
             assert!(seeds.iter().any(|m| admitted(m, badge, op)), "{op:?}");
         }
+        // An INIT that names several sets and no machine set, so its set
+        // paths are read.
+        assert!(seeds.iter().any(|m| {
+            let m = IpcMessage {
+                badge: SESSIOND_BADGE,
+                ..*m
+            };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                admitted.op() == ViewOp::Init
+                    && decode_init(&admitted)
+                        .is_ok_and(|init| init.sets().count() >= 2 && init.machine.is_none())
+            })
+        }));
         // A launch naming a working directory.
         assert!(seeds.iter().any(|m| {
             let m = IpcMessage {

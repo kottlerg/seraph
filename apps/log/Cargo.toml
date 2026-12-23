@@ -27,6 +27,8 @@ log = { path = "../../shared/log" }
 log-follow = { path = "../../shared/log-follow" }
 # The console format logd's sinks write, which `log` writes too.
 logd-codec = { path = "../../services/logd/codec" }
+# `escaped`: a signer's text as the shell writes it for a terminal.
+shell-path = { path = "../shell/path" }
 
 [target.'cfg(target_os = "seraph")'.dependencies]
 # `SyscallError::OutOfMemory`, the error of a follower memmgr funds no

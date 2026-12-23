@@ -143,38 +143,31 @@ jobs:
 
       - name: Burn in ${{ matrix.tester }} (20 iterations, 2 parallel)
         # Per-cell boot budget, for HANG classification, derived as
-        # docs/build-system.md § Continuous Integration states from each
-        # cell's worst pass over the 20 2-way runs of burn-in run
-        # 44345038387 (2026-11-19, the boot image of master 151fedff5's
-        # tree, every budget raised to 1800 s for the run); the worst passes
-        # are beside the values. The svctest cells' worsts are over their
-        # passes alone, which svctest's oom_policy failures (#1292) thinned
-        # to 5 (riscv64 debug), 9 (riscv64 release), 10 (x86_64 debug) and 8
-        # (x86_64 release) of 20. The svctest worsts marked (est.) are the
-        # larger of two estimates until a burn-in re-derives them: that worst
-        # plus the largest sum of the seven testers whose checks svctest's
-        # phases took over, in build-test.yml's usertest logs of 8 master runs
-        # (2026-11-22 to 2026-11-24), scaled by the ratio of measured to
-        # estimated worst that build-test.yml's validate cells showed for the
-        # same arch and profile (1.36 x86_64 debug, 1.36 x86_64 release, 1.33
-        # riscv64 release); and the validate cell's measured single-boot
-        # worst, which a 2-way burn-in boot does not beat. The usertest
-        # budgets keep the worst of a boot that ran the seven testers, an
-        # upper bound until a burn-in re-derives them.
+        # docs/build-system.md § Continuous Integration states from an
+        # estimate of each cell's worst 2-way pass, until a burn-in of this
+        # tree re-derives them: the worst single boot of the cell in
+        # build-test.yml's validate job (its budgets' comment names the runs;
+        # the x86_64 release ktest cell's is 141.0 s), scaled up by the ratio
+        # of the cell's worst pass in burn-in run 48802239855 (v0.1.6) to its
+        # validate worst in the master runs about that tag, where that ratio
+        # was over 1: 1.17 for x86_64 debug svctest, 1.26 for riscv64 debug
+        # ktest and 1.41 for riscv64 release ktest. A ratio under 1 scales
+        # nothing, so a budget stays at or above three times what one boot
+        # takes. The estimates are beside the values.
         run: |
           case "${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.tester }}" in
-            riscv64-debug-svctest)    budget=1380 ;; # worst pass 448.2 s (est.)
-            riscv64-debug-usertest)   budget=360 ;;  # worst pass 114.1 s
-            riscv64-debug-ktest)      budget=480 ;;  # worst pass 140.8 s
-            riscv64-release-svctest)  budget=1020 ;; # worst pass 327.3 s (est.)
-            riscv64-release-usertest) budget=240 ;;  # worst pass 74.2 s
-            riscv64-release-ktest)    budget=300 ;;  # worst pass 83.0 s
-            x86_64-debug-svctest)     budget=840 ;;  # worst pass 278.5 s (est.)
-            x86_64-debug-usertest)    budget=240 ;;  # worst pass 76.3 s
-            x86_64-debug-ktest)       budget=420 ;;  # worst pass 127.0 s
-            x86_64-release-svctest)   budget=780 ;;  # worst pass 240.1 s (est.)
-            x86_64-release-usertest)  budget=180 ;;  # worst pass 48.5 s
-            x86_64-release-ktest)     budget=420 ;;  # worst pass 121.6 s
+            riscv64-debug-svctest)    budget=1980 ;;  # worst pass 646.0 s (est.)
+            riscv64-debug-usertest)   budget=360 ;;   # worst pass 104.7 s (est.)
+            riscv64-debug-ktest)      budget=480 ;;   # worst pass 152.8 s (est.)
+            riscv64-release-svctest)  budget=1200 ;;  # worst pass 395.4 s (est.)
+            riscv64-release-usertest) budget=180 ;;   # worst pass 59.6 s (est.)
+            riscv64-release-ktest)    budget=360 ;;   # worst pass 116.9 s (est.)
+            x86_64-debug-svctest)     budget=1440 ;;  # worst pass 470.6 s (est.)
+            x86_64-debug-usertest)    budget=240 ;;   # worst pass 69.4 s (est.)
+            x86_64-debug-ktest)       budget=540 ;;   # worst pass 167.0 s (est.)
+            x86_64-release-svctest)   budget=1020 ;;  # worst pass 326.1 s (est.)
+            x86_64-release-usertest)  budget=180 ;;   # worst pass 43.3 s (est.)
+            x86_64-release-ktest)     budget=480 ;;   # worst pass 141.0 s (est.)
             *) echo "no budget for this cell" >&2; exit 1 ;;
           esac
           # The svctest boots attach the test devices its devmgr phases drive.

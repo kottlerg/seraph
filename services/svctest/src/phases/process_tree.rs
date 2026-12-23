@@ -92,12 +92,18 @@ const QUIET_MS: u64 = 100;
 /// Exit reason of a `/system/tests/fixtures/programs/spawn-target` that runs to its end.
 const SPAWN_TARGET_EXIT_REASON: u64 = 0;
 
-/// Call `target` with `msg` and return the reply.
+/// Call `target` with `msg` and return the reply. The caps `msg` carries are
+/// gone afterwards: a moved one's handle is stale, and one a refused transfer
+/// left here is deleted (docs/ipc-design.md § Message Format).
 fn call(target: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 {
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(target, msg, std::os::seraph::current_ipc_buf()) }
-        .unwrap_or_else(|e| panic!("process_tree: {what}: ipc_call failed ({e})"))
+    let reply = unsafe { ipc::ipc_call(target, msg, std::os::seraph::current_ipc_buf()) };
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    reply.unwrap_or_else(|e| panic!("process_tree: {what}: ipc_call failed ({e})"))
 }
 
 /// Call `target` with `msg` and assert procmgr replies `want`.

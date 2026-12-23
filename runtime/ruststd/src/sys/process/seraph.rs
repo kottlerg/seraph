@@ -159,18 +159,20 @@ pub struct Command {
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
     /// Per-spawn override for the child's `ProcessInfo.system_root_cap`.
-    /// Zero means "use the parent-inherit default" — `Command::spawn`
+    /// None means "use the parent-inherit default" — `Command::spawn`
     /// `cap_copy`s the spawner's own `root_dir_cap()` and delivers
-    /// that. Non-zero caps are delivered to procmgr via
+    /// that. An override is delivered to procmgr via
     /// `CONFIGURE_NAMESPACE` between `CREATE_FROM_FILE` and
-    /// `START_PROCESS`; the wire transfers ownership, so the slot is
-    /// consumed by the spawn call (success or wire-level error).
-    namespace_cap: u64,
+    /// `START_PROCESS`; the wire transfers ownership, so the spawn that
+    /// sends it takes it out of the `Command`, whatever the call's outcome.
+    /// A spawn that fails before that leaves it for the next, so a retry
+    /// never gives the child the default in its place.
+    namespace_cap: CapOverride,
     /// Per-spawn override for the child's `ProcessInfo.current_dir_cap`.
-    /// Zero defers to the cwd source chain (`self.cwd` path walk,
+    /// None defers to the cwd source chain (`self.cwd` path walk,
     /// then `current_dir_cap()` parent inherit, then zero). Same
     /// ownership contract as `namespace_cap`.
-    cwd_dir_cap: u64,
+    cwd_dir_cap: CapOverride,
     /// When set, spawn ORs `procmgr_labels::CREATE_PINNED` into the
     /// `CREATE_FROM_FILE` label so procmgr leaves the child eager-mapped with
     /// no system pager. Set via `CommandExt::pinned`. Defaults to off — the
@@ -209,11 +211,6 @@ pub struct Command {
     /// on, borrowed: the caller keeps it. Zero (the default) takes the
     /// process's own `viewd.job`. Set via `CommandExt::job_badge`.
     job: u64,
-    /// Counted while `namespace_cap` or `cwd_dir_cap` holds a cap this
-    /// `Command` owns, which a quiesce point refuses
-    /// (docs/checkpoint-restore.md § Quiesce point); a spawn ends it once it
-    /// has sent both.
-    overrides_held: Option<crate::os::seraph::checkpoint::Held<{ crate::os::seraph::checkpoint::CAP }>>,
 }
 
 impl Command {
@@ -226,8 +223,8 @@ impl Command {
             stdin: None,
             stdout: None,
             stderr: None,
-            namespace_cap: 0,
-            cwd_dir_cap: 0,
+            namespace_cap: CapOverride::none(),
+            cwd_dir_cap: CapOverride::none(),
             pinned: false,
             private_image: false,
             restore: 0,
@@ -236,32 +233,21 @@ impl Command {
             bootstrap: BootstrapCaps::new(Vec::new()),
             descriptors: Descriptors::new(),
             job: 0,
-            overrides_held: None,
         }
     }
 
     /// Install a per-spawn override for the child's
     /// `ProcessInfo.system_root_cap`. Called by the seraph-specific
     /// `CommandExt::namespace_cap` trait method; transfers ownership of
-    /// the cap to this `Command` (consumed by the next `spawn`).
+    /// the cap to this `Command` ([`CapOverride`]).
     pub fn set_namespace_cap(&mut self, cap: u64) {
-        self.namespace_cap = cap;
-        self.count_overrides();
+        self.namespace_cap.set(cap);
     }
 
     /// Install a per-spawn override for the child's
     /// `ProcessInfo.current_dir_cap`. Called by `CommandExt::cwd_dir_cap`.
     pub fn set_cwd_dir_cap(&mut self, cap: u64) {
-        self.cwd_dir_cap = cap;
-        self.count_overrides();
-    }
-
-    /// Count the cap overrides while either holds a cap (`overrides_held`).
-    fn count_overrides(&mut self) {
-        let owned = self.namespace_cap != 0 || self.cwd_dir_cap != 0;
-        if owned != self.overrides_held.is_some() {
-            self.overrides_held = owned.then(crate::os::seraph::checkpoint::Held::new);
-        }
+        self.cwd_dir_cap.set(cap);
     }
 
     /// Restore the checkpoint `object` names on the next spawn, or create
@@ -420,7 +406,7 @@ impl Command {
     /// override (the child's root is not the one the path is read from), a
     /// relative or non-UTF-8 path, or no cwd cap or recorded path to inherit.
     fn child_working_dir(&self, inherited: Option<&Path>) -> Option<OsString> {
-        if self.cwd_dir_cap != 0 || self.namespace_cap != 0 {
+        if self.cwd_dir_cap.is_set() || self.namespace_cap.is_set() {
             return None;
         }
         let path = match self.cwd.as_ref() {
@@ -464,22 +450,16 @@ impl Command {
         ipc_ptr: *mut u64,
     ) -> io::Result<()> {
         let parent_root = crate::os::seraph::root_dir_cap();
-        let ns_cap_to_send: u64 = if self.namespace_cap != 0 {
-            let cap = self.namespace_cap;
-            self.namespace_cap = 0;
-            self.count_overrides();
-            cap
+        let ns_cap_to_send: u64 = if self.namespace_cap.is_set() {
+            self.namespace_cap.take()
         } else {
             match syscall::cap_copy(parent_root, cspace, syscall::RIGHTS_EP_SEND_GRANT) {
                 Ok(slot) => slot,
                 Err(_) => 0,
             }
         };
-        let cwd_resolution: io::Result<u64> = if self.cwd_dir_cap != 0 {
-            let cap = self.cwd_dir_cap;
-            self.cwd_dir_cap = 0;
-            self.count_overrides();
-            Ok(cap)
+        let cwd_resolution: io::Result<u64> = if self.cwd_dir_cap.is_set() {
+            Ok(self.cwd_dir_cap.take())
         } else if let Some(cwd_os) = self.cwd.as_ref() {
             match cwd_os.to_str() {
                 None => Err(io::Error::new(
@@ -579,7 +559,7 @@ impl Command {
     /// the session namespace: the `Command::cwd` path, else the spawner's
     /// recorded one when it is absolute, each under `/self` named by its
     /// session name for `own`, the app whose `/self` the spawner's view
-    /// holds (`os::seraph::view_app_identifier`,
+    /// holds (`os::seraph::own_app`,
     /// `argv_env::app::write_canonical_cwd`). The view service walks it in
     /// the child's view and refuses a path it does not hold; std never
     /// substitutes another. `None` when std knows no path: the child gets no
@@ -607,12 +587,17 @@ impl Command {
         self.cwd.as_ref().map(|cs| Path::new(cs))
     }
 
+    /// Create and start the child, its streams the `Command`'s, or
+    /// `default` for each it sets none. A caller that hands the child no input
+    /// passes `needs_stdin` false, and a stdin the `Command` leaves unset is
+    /// then empty rather than `default`.
     pub fn spawn(
         &mut self,
         default: Stdio,
-        _needs_stdin: bool,
+        needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
-        let effective_stdin = self.stdin.as_ref().unwrap_or(&default);
+        let default_stdin = if needs_stdin { &default } else { &Stdio::Null };
+        let effective_stdin = self.stdin.as_ref().unwrap_or(default_stdin);
         let effective_stdout = self.stdout.as_ref().unwrap_or(&default);
         let effective_stderr = self.stderr.as_ref().unwrap_or(&default);
         let want_stdin_pipe = matches!(effective_stdin, Stdio::MakePipe);
@@ -689,12 +674,16 @@ impl Command {
         // a file on a named badge is run by the runner entry. A bare name is
         // searched in `PATH`. The target holds the caps the create sends,
         // which its drop deletes on any return before.
-        let own = crate::os::seraph::own_app_identifier();
+        // What the path is depends on the spawner's own app: a program of it, a
+        // file run as its agent or a file. An app the process cannot learn
+        // (procmgr does not answer) fails the spawn, since the child would be
+        // created as another kind.
+        let own = crate::os::seraph::own_app()?;
         let mut target = self.target(path_str, own, ipc_ptr)?;
         let view = target.view();
         if view.is_some()
-            && (self.namespace_cap != 0
-                || self.cwd_dir_cap != 0
+            && (self.namespace_cap.is_set()
+                || self.cwd_dir_cap.is_set()
                 || !bootstrap.0.is_empty()
                 || restore != 0
                 || self.pinned)
@@ -709,7 +698,7 @@ impl Command {
         }
         descriptors.check(&target, !bootstrap.0.is_empty(), restore != 0)?;
         let app_cwd = match view {
-            Some(_) => self.app_working_dir(crate::os::seraph::view_app_identifier())?,
+            Some(_) => self.app_working_dir(own)?,
             None => None,
         };
 
@@ -747,7 +736,7 @@ impl Command {
         // child inherits it, so a concurrent `set_current_dir` cannot give the
         // child one directory's cap and another's `PWD`. A created app's child
         // is given its working directory by path instead.
-        let mut inherited_cwd = (view.is_none() && self.cwd_dir_cap == 0 && self.cwd.is_none())
+        let mut inherited_cwd = (view.is_none() && !self.cwd_dir_cap.is_set() && self.cwd.is_none())
             .then(|| InheritedCwd::take(info.self_cspace));
         let working_dir = match view {
             Some(_) => app_cwd.clone().map(OsString::from),
@@ -1234,6 +1223,47 @@ impl Drop for InheritedCwd {
     fn drop(&mut self) {
         if self.cap != 0 {
             let _ = syscall::cap_delete(self.cap);
+        }
+    }
+}
+
+/// A cap a `Command` gives its child in place of a default
+/// (`CommandExt::namespace_cap`, `CommandExt::cwd_dir_cap`), which it owns
+/// until a spawn sends it ([`CapOverride::take`]): one replaced, reverted or
+/// still held when the `Command` drops is deleted. While it holds one it is
+/// counted for a quiesce point to refuse (docs/checkpoint-restore.md
+/// § Quiesce point).
+struct CapOverride(u64, Option<crate::os::seraph::checkpoint::Held<{ crate::os::seraph::checkpoint::CAP }>>);
+
+impl CapOverride {
+    fn none() -> Self {
+        CapOverride(0, None)
+    }
+
+    /// Hold `cap`, deleting the one held before; `0` holds none.
+    fn set(&mut self, cap: u64) {
+        if cap == self.0 {
+            return;
+        }
+        *self =
+            CapOverride(cap, (cap != 0).then(crate::os::seraph::checkpoint::Held::new));
+    }
+
+    fn is_set(&self) -> bool {
+        self.0 != 0
+    }
+
+    /// The cap, now the caller's, or `0`; the override holds none after.
+    fn take(&mut self) -> u64 {
+        self.1 = None;
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for CapOverride {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let _ = syscall::cap_delete(self.0);
         }
     }
 }
@@ -2050,31 +2080,26 @@ impl<'a> fmt::Debug for CommandArgs<'a> {
 // cannot see a half-populated layout.
 pub type ChildPipe = crate::boxed::Box<crate::sys::pipe::Pipe>;
 
-/// Drain `out` and `err` to their respective vectors. Sequential v1
-/// implementation: stdout first, then stderr. Children that fill the
-/// stderr ring before the parent finishes draining stdout can stall —
-/// notification-based wakeup unblocks them once the parent moves to stderr.
-/// True deadlock is impossible because each ring is bounded and
-/// `closed`-flag-aware; pathological children that depend on
-/// interleaved drain semantics are not supported.
+/// Drain `out` and `err` to their respective vectors, taking bytes from
+/// whichever has them (`Pipe::read_both`), so a child may write its two
+/// streams in any order and at any length.
 pub fn read_output(
     out: ChildPipe,
     stdout: &mut Vec<u8>,
     err: ChildPipe,
     stderr: &mut Vec<u8>,
 ) -> io::Result<()> {
-    out.read_to_end(stdout)?;
-    err.read_to_end(stderr)?;
-    Ok(())
+    crate::sys::pipe::seraph::Pipe::read_both([(&out, stdout), (&err, stderr)])
 }
 
 /// Spawn `cmd` with stdout and stderr piped, drain both to vectors,
 /// wait for the child to exit, return the status and captured output.
-/// Stdin defaults to no pipe (silent-drop / immediate EOF on the child
-/// side); callers that need to feed stdin should use `Command::spawn`
-/// directly.
+/// The child's stdin is empty: none unless the `Command` sets one, and a
+/// piped one is closed before the drain, since nothing writes to it.
+/// Callers that need to feed stdin should use `Command::spawn` directly.
 pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let (mut process, pipes) = cmd.spawn(Stdio::MakePipe, false)?;
+    drop(pipes.stdin);
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     match (pipes.stdout, pipes.stderr) {
@@ -2245,7 +2270,7 @@ impl Target {
             // An agent's view is its creator's, installed through the
             // creator's own `viewd.job`, so the badge is looked up before the
             // walk, and a process without one creates nothing.
-            let agent_job = if own.is_some() || crate::os::seraph::is_agent() {
+            let agent_job = if own.is_some() {
                 Some(crate::os::seraph::bootstrap_cap(viewd_labels::JOB_NAME).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -2628,8 +2653,18 @@ fn await_referral(job: u64, ticket: u64, ipc_ptr: *mut u64) -> io::Result<()> {
         };
         let mut code = ask(Some(signal))?;
         if code == viewd_errors::PENDING {
+            // An upcall or a stop and restart of this thread interrupts the
+            // wait, which goes on for what is left of the bound.
             let bound = viewd_labels::REFERRAL_TIMEOUT_MS.saturating_mul(2);
-            let _ = syscall::notification_wait_timeout(notification, bound);
+            let started = crate::time::Instant::now();
+            let mut left = bound;
+            while left != 0
+                && syscall::notification_wait_timeout(notification, left)
+                    == Err(SyscallError::Interrupted as i64)
+            {
+                let waited = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                left = bound.saturating_sub(waited);
+            }
             code = ask(None)?;
         }
         Err(match code {

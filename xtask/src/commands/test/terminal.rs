@@ -135,14 +135,18 @@ const SERIAL_INPUT: &[u8] = b"helpx\x7f\r";
 /// no child ends on its output alone, since its line comes on the shell's
 /// stderr and the prompt on its stdout, in either order. `hello` is the
 /// command of the base app `seraph.hello`, which prints its greeting;
-/// `absent` names no command; `commands` lists `hello` with its app's
-/// identity, under the image's root.
+/// `absent` names no command; `commands` lists each command with its app's
+/// identity, under the image's root. Its turn waits for the listing's first
+/// line, `cat`'s, which the terminal's first write holds whole: the shell
+/// writes the listing at once, the terminal relays at most 512 bytes of it a
+/// write (`services/terminal/src/output.rs`), and a log line can fall
+/// between two writes.
 const APP_TURNS: &[(&[u8], &str, bool)] = &[
     (b"hello\r", "hello from seraph userspace", true),
     (b"absent\r", "shell: command not found: absent", false),
     (
         b"commands\r",
-        "hello: seraph.hello hello, system root",
+        "cat: seraph.commands cat, system root",
         false,
     ),
 ];
@@ -363,13 +367,21 @@ impl Test<'_>
         let saw_echo = is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
         if let Round::Apps(turn) = self.round
         {
-            let (input, want, _) = APP_TURNS.get(turn).copied().unwrap_or((b"", "", false));
             bail!(
-                "terminal interactive test: incomplete within {}s (failed at {}: wrote {:?}, \
-                 never saw {want:?})",
+                "terminal interactive test: incomplete within {}s (failed at {}: {})",
                 TIMEOUT.as_secs(),
                 self.round.name(),
-                String::from_utf8_lossy(input)
+                turn_failure(
+                    turn,
+                    if self.turn_shown
+                    {
+                        Missing::Prompt
+                    }
+                    else
+                    {
+                        Missing::Output
+                    }
+                )
             );
         }
         bail!(
@@ -560,19 +572,48 @@ impl Test<'_>
     }
 }
 
+/// What a turn of the app round still waited for when it ran out of time.
+#[derive(Clone, Copy)]
+enum Missing
+{
+    /// The command's output.
+    Output,
+    /// The shell's prompt after that output.
+    Prompt,
+}
+
+/// Why the app round's turn `turn`, which still waited for `missing`, did
+/// not end.
+fn turn_failure(turn: usize, missing: Missing) -> String
+{
+    let (input, want, _) = APP_TURNS.get(turn).copied().unwrap_or((b"", "", false));
+    let input = String::from_utf8_lossy(input);
+    match missing
+    {
+        Missing::Output => format!("wrote {input:?}, never saw {want:?}"),
+        Missing::Prompt =>
+        {
+            format!("wrote {input:?}, saw {want:?}, and the shell's prompt never came after it")
+        }
+    }
+}
+
 /// What the serial reader hands the test.
 enum Serial
 {
     /// A whole line, its line end removed.
     Line(String),
-    /// The shell's prompt, which ends no line, ending the unfinished one.
+    /// The shell's prompt, which ends no line, opening the line that follows
+    /// or ending the unfinished one.
     Prompt,
 }
 
 /// Read QEMU's serial `stdout` into `tx`: each whole line, and
-/// [`Serial::Prompt`] once for an unfinished line that ends in the shell's
-/// [`PROMPT`], since the prompt ends no line and a line reader would hold it
-/// until the next output. Ends with the stream or the receiver.
+/// [`Serial::Prompt`] once for a line that starts with the shell's [`PROMPT`],
+/// before the line itself when one read brings both (a log line can follow
+/// the prompt at once), or for an unfinished one that ends in it, since the
+/// prompt ends no line and a line reader would hold it until the next output.
+/// Ends with the stream or the receiver.
 fn read_serial(mut stdout: impl Read, tx: &mpsc::Sender<Serial>)
 {
     let mut pending: Vec<u8> = Vec::new();
@@ -594,7 +635,12 @@ fn read_serial(mut stdout: impl Read, tx: &mpsc::Sender<Serial>)
             {
                 line.pop();
             }
+            let opened = !prompted && line.starts_with(PROMPT.as_bytes());
             prompted = false;
+            if opened && tx.send(Serial::Prompt).is_err()
+            {
+                return;
+            }
             if tx
                 .send(Serial::Line(String::from_utf8_lossy(&line).into_owned()))
                 .is_err()
@@ -602,7 +648,8 @@ fn read_serial(mut stdout: impl Read, tx: &mpsc::Sender<Serial>)
                 return;
             }
         }
-        if !prompted && pending.ends_with(PROMPT.as_bytes())
+        if !prompted
+            && (pending.starts_with(PROMPT.as_bytes()) || pending.ends_with(PROMPT.as_bytes()))
         {
             prompted = true;
             if tx.send(Serial::Prompt).is_err()
@@ -640,7 +687,7 @@ mod tests
     use std::io::Read;
     use std::sync::mpsc;
 
-    use super::{Serial, read_serial};
+    use super::{APP_TURNS, Missing, Serial, read_serial, turn_failure};
 
     /// A reader that hands out one chunk per read, as a pipe does.
     struct Chunks(VecDeque<&'static [u8]>);
@@ -692,5 +739,59 @@ mod tests
         );
         // Output that ends in the prompt's text inside a line is no prompt.
         assert_eq!(events(&[b"cost: $ 5\n"]), ["cost: $ 5"]);
+    }
+
+    // Defect caught: a prompt that a log line follows in the same read, whole
+    // or not, never handed, so the turn waits for a prompt the shell does not
+    // print again.
+    #[test]
+    fn the_reader_hands_a_prompt_that_other_output_follows()
+    {
+        assert_eq!(
+            events(&[b"hello from seraph userspace\n$ [1.0] log line\n"]),
+            [
+                "hello from seraph userspace",
+                "<prompt>",
+                "$ [1.0] log line"
+            ]
+        );
+        assert_eq!(
+            events(&[b"$ [1.0] log", b" line\nnext\n"]),
+            ["<prompt>", "$ [1.0] log line", "next"]
+        );
+    }
+
+    // Defect caught: a shell that never prompts after a child's output
+    // reported as output that never came.
+    #[test]
+    fn a_turn_s_failure_says_whether_its_output_came()
+    {
+        assert!(turn_failure(0, Missing::Output).contains("never saw \"hello from"));
+        let shown = turn_failure(0, Missing::Prompt);
+        assert!(!shown.contains("never saw"), "{shown}");
+        assert!(shown.contains("prompt never came"), "{shown}");
+    }
+
+    // Defect caught: the `commands` turn waiting for a line of the listing
+    // that is not its first, which the terminal can split across two writes
+    // with a log line between them.
+    #[test]
+    fn the_commands_turn_waits_for_the_listing_s_first_line()
+    {
+        let first = crate::apps::base::BASE_APPS
+            .iter()
+            .flat_map(|app| {
+                app.entries
+                    .iter()
+                    .map(move |entry| (entry.name, app.identifier))
+            })
+            .min()
+            .map(|(name, app)| format!("{name}: {app} {name}, system root"))
+            .unwrap();
+        let (_, want, _) = APP_TURNS
+            .iter()
+            .find(|(input, ..)| *input == b"commands\r")
+            .unwrap();
+        assert_eq!(*want, first);
     }
 }

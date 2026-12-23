@@ -14,8 +14,8 @@ first argument.
 | Mode | Recipe | Argv |
 |---|---|---|
 | [`crasher`](#crasher) | `crasher.svc` | `service-modes crasher selftest` |
-| [`crasher`](#crasher) | `crasher-boot.svc` | `service-modes crasher boot-fault` |
-| [`crasher`](#crasher) | `crasher-worker.svc` | `service-modes crasher worker-fault` |
+| [`crasher`](#crasher) | `crasher-boot.svc` | `service-modes crasher boot-fault state` |
+| [`crasher`](#crasher) | `crasher-worker.svc` | `service-modes crasher worker-fault state` |
 | [`crasher`](#crasher) | `crasher-once.svc` | `service-modes crasher worker-fault` |
 | [`fault`](#fault) | a service-role recipe whose process must die before it serves | `service-modes fault` |
 | [`memhog`](#memhog) | `memhog.svc` | `service-modes memhog` |
@@ -44,48 +44,58 @@ svcmgr respawns it under `restart = always`. A surface that fails to round-trip,
 on restart, is logged with a `FATAL:` prefix, which the `run --runs` fail regex catches to fail the
 run. The deliberate `USERSPACE FAULT` does not count as a failure.
 
-A second role, selected by argv `service-modes crasher worker-fault`, checks that svcmgr routes the
-fault of a thread other than the main thread. Its recipe,
-`rootfs/system/config/svcmgr/tests/crasher-worker.svc`
-(`restart = on_failure`, `critical = no`, `namespace = none`, `provides = crasher.worker`,
-`oom_stop = yes`), is
-co-staged with `svctest` wherever `crasher.svc` is. The role takes the provided name's service
-endpoint from bootstrap slot 0, logs `worker-fault: serving`, and serves
-`ipc::restart_probe_labels`: `PROBE_INSTANCE` replies a per-instance random nonce in word 0, and
-`PROBE_FAULT_WORKER` replies, then receives nothing more while a worker thread takes a terminal
-fault after `FAULT_DELAY_MS` (200 ms), logging `worker-fault: worker thread faulting`. The role
-starts that thread before it serves and lets it go on the request, so the fault takes no memory
-when it is asked for, and one asked for while memory is critical still happens. An instance that
-cannot start the thread (memmgr refuses its IPC buffer's grant while memory is critical) logs
-`worker-fault: worker thread not started` at warn level and tries again every 50 ms,
-serving once it runs. procmgr
-tears the process down, and svcmgr restarts it through its address-space observer; svctest's
-`svcmgr_worker_fault_restart` phase, which skips when the staged fixture set does not declare
-`crasher-worker`, reads a new nonce from
-the restarted instance. `oom_stop = yes` makes it a service of that boot a stop-authority holder may
-stop, as the `memhog` fixture does ([memhog](#memhog)): svctest's `svcmgr_stop_service`
-phase lists it, has svcmgr stop it, and reads the restarted instance's nonce the same way. A role
-that lacks its endpoint or nonce logs `FATAL: worker-fault: ...`.
+A second role, selected by argv `service-modes crasher worker-fault [state]`, checks that svcmgr
+routes the fault of a thread other than the main thread. Its recipe,
+`rootfs/system/config/svcmgr/tests/crasher-worker.svc` (`argv = service-modes crasher worker-fault
+state`, `restart = on_failure`, `critical = no`, `namespace =
+subtree:/data/machine/state/crasher-worker:LOOKUP+STAT+READ+WRITE+MUTATE_DIR`, `state = yes`,
+`provides = crasher.worker`, `oom_stop = yes`), is co-staged with `svctest` wherever `crasher.svc`
+is. The role takes the provided name's service endpoint from bootstrap slot 0, logs `worker-fault:
+serving`, and serves `ipc::restart_probe_labels`: `PROBE_INSTANCE` replies a per-instance random
+nonce in word 0, and `PROBE_FAULT_WORKER` replies, then receives nothing more while a worker thread
+takes a terminal fault after `FAULT_DELAY_MS` (200 ms), logging `worker-fault: worker thread
+faulting`. The role starts that thread before it serves and lets it go on the request, so the fault
+takes no memory when it is asked for, and one asked for while memory is critical still happens. An
+instance that cannot start the thread (memmgr refuses its IPC buffer's grant while memory is
+critical) logs `worker-fault: worker thread not started` at warn level and tries again every 50 ms,
+serving once it runs. procmgr tears the process down, and svcmgr restarts it through its
+address-space observer; svctest's `svcmgr_worker_fault_restart` phase, which skips when the staged
+fixture set does not declare `crasher-worker`, reads a new nonce from the restarted instance.
+`oom_stop = yes` makes it a service of that boot a stop-authority holder may stop, as the `memhog`
+fixture does ([memhog](#memhog)): svctest's `svcmgr_stop_service` phase lists it, has svcmgr stop
+it, and reads the restarted instance's nonce the same way. A role that lacks its endpoint or nonce
+logs `FATAL: worker-fault: ...`.
 
-A third role, selected by argv `service-modes crasher boot-fault`, checks that svcmgr routes the
-death of a service that dies before its bootstrap request. Its recipe,
-`rootfs/system/config/svcmgr/tests/crasher-boot.svc` (`restart = on_failure`, `critical = no`,
-`namespace = subtree:/data/machine/state/crasher-boot:LOOKUP+STAT+MUTATE_DIR`, `provides =
-crasher.boot`), is co-staged with `svctest` wherever `crasher.svc` is. Before it asks for its
-bootstrap round, an instance removes the token `/die-early` of its namespace
-(`/data/machine/state/crasher-boot/die-early`): when the
-removal succeeds it logs `boot-fault: token taken` and
-faults its main thread; when the token is not there it serves as the `worker-fault` role does, on
-`crasher.boot`. Any other failure of the removal logs `FATAL: boot-fault: ...`. The root partition
-ships the token (`rootfs/data/machine/state/crasher-boot/die-early`), so the first launch dies so,
-and svctest's `svcmgr_boot_death` phase writes it again before it faults a serving instance's
-worker, so a restart dies so too.
+With the argument `state` after the role, an instance of this role or of the next records its nonce
+before it serves: it writes the nonce, little-endian, to its namespace's `/instance`, the recipe's
+state directory (`state = yes`), and reads it back. svctest's `svcmgr_worker_fault_restart` and
+`svcmgr_boot_death` phases read the file and find the serving instance's nonce. The recipe's
+namespace must hold `READ` and `WRITE`. Like the worker thread's start, the first file access takes
+memory memmgr refuses while memory is critical, so an instance whose write or read-back fails logs
+`worker-fault: /instance not recorded: <error>` at warn level, once, and tries again every 50 ms,
+serving once the record holds. A file that reads back with other bytes
+(`FATAL: worker-fault: /instance read back changed`) and an access refused for want of a right
+(`FATAL: worker-fault: /instance refused: <error>`) end the instance's main thread, unserving.
+
+A third role, selected by argv `service-modes crasher boot-fault [state]`, checks that svcmgr routes
+the death of a service that dies before its bootstrap request. Its recipe,
+`rootfs/system/config/svcmgr/tests/crasher-boot.svc` (`argv = service-modes crasher boot-fault
+state`, `restart = on_failure`, `critical = no`, `namespace =
+subtree:/data/machine/state/crasher-boot:LOOKUP+STAT+READ+WRITE+MUTATE_DIR`, `state = yes`,
+`provides = crasher.boot`), is co-staged with `svctest` wherever `crasher.svc` is. Before it asks
+for its bootstrap round, an instance removes the token `/die-early` of its namespace
+(`/data/machine/state/crasher-boot/die-early`): when the removal succeeds it logs `boot-fault: token
+taken` and faults its main thread; when the token is not there it serves as the `worker-fault` role
+does, on `crasher.boot`. Any other failure of the removal logs `FATAL: boot-fault: ...`. The root
+partition ships the token (`rootfs/data/machine/state/crasher-boot/die-early`), so the first launch
+dies so, and svctest's `svcmgr_boot_death` phase writes it again before it faults a serving
+instance's worker, so a restart dies so too.
 
 The `worker-fault` role also runs under a second recipe,
-`rootfs/system/config/svcmgr/tests/crasher-once.svc` (`restart = never`, `critical = no`,
-`namespace = none`, `provides = crasher.once`), co-staged with `svctest` wherever `crasher.svc` is.
-svctest's `svcmgr_one_shot_death` phase faults its instance's worker and checks that svcmgr logs the
-death and the decision not to restart it.
+`rootfs/system/config/svcmgr/tests/crasher-once.svc` (run without `state`, `restart = never`,
+`critical = no`, `namespace = none`, `provides = crasher.once`), co-staged with `svctest` wherever
+`crasher.svc` is. svctest's `svcmgr_one_shot_death` phase faults its instance's worker and checks
+that svcmgr logs the death and the decision not to restart it.
 
 ---
 

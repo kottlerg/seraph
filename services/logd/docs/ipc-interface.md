@@ -327,15 +327,17 @@ exactly. A key may repeat; a reader sees each occurrence, in order.
 ### `stream_labels::STREAM_REGISTER_NAME` (11)
 
 Register or update the display name for the sender identified by
-`msg.badge`. Inline bytes carry the name; the label's upper 16
-bits carry the name length. Long names truncate at `MAX_NAME_LEN`
+`msg.badge`. Inline bytes carry the name; bits 16-25 of the label
+(`stream_labels::length_bits`) carry the name length. Long names truncate at `MAX_NAME_LEN`
 (48 bytes).
 
 Two senders may register one name. logd numbers each instance of a name
 as its slot registers it, and the console shows the first instance as
 `[name]` and the n-th as `[name#n]` ([sinks.md](sinks.md) § Display
-names); `QUERY_SLOTS` returns the number. logd stores a `#` of the name
-as `_`, so a label's `#` is always its number's. A registration of the
+names); `QUERY_SLOTS` returns the number. logd stores each
+`#` of the name, and each byte of it outside printable US-ASCII (32 to 126), as `_`
+([sinks.md](sinks.md) § Display names), so a label's `#` is always its
+number's and no name drives a reader's terminal. A registration of the
 name the slot holds changes nothing; one of another name takes that
 name's next number and counts in the slot's name generation.
 
@@ -476,15 +478,20 @@ than any other ([README](../README.md) § Role, Reserve service).
 
 ### Retired slots
 
-An evicted slot (§ Death-notification cascade, § Death-queue resync) leaves the
-badge table and joins logd's retired slots, a FIFO of at most `RETIRED_SLOTS`
-(64) entries ([`lib.rs`](../slot-table/src/lib.rs)); retiring one into a full FIFO drops
-its oldest, with its entries. A retired slot keeps its badge, its display name, its entries,
-and how it was evicted: by a death, with the death entry's exit reason, or by a
-resync. A badge retired again replaces its older retired slot and its entries, so a badge
-appears at most once among them. procmgr may hand a dead process's badge to a
-new one, so a live slot and a retired slot can share a badge, unless the badge
-is among logd's most recent evictions (§ Wait-set).
+An evicted slot (§ Death-notification cascade, § Death-queue resync) leaves the badge table and
+joins logd's retired slots, a set of at most `RETIRED_SLOTS` (64)
+([`lib.rs`](../slot-table/src/lib.rs)). Retiring one into a full set drops another, with its
+entries, of the owner that holds the most of them, the slot just retired counted: the system's count
+is taken less a reserve of a quarter of the set, and at equal counts any other owner gives way
+before the system, and the retired slot's owner before another. So a session whose processes end one
+after another drops its own retired slots, not the system's or another owner's. Of that owner's
+slots it drops the oldest with no entry a `hold` sink shows and has not written, else its oldest,
+whose unwritten entries count as that sink's drops ([sinks.md](sinks.md) § Drops). A retired slot
+keeps its badge, its display name, its entries, and how it was evicted: by a death, with the death
+entry's exit reason, or by a resync. A badge retired again replaces its older retired slot and its
+entries, so a badge appears at most once among them. procmgr may hand a dead process's badge to a
+new one, so a live slot and a retired slot can share a badge, unless the badge is among logd's most
+recent evictions (§ Wait-set).
 
 ## Queries
 
@@ -505,7 +512,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (17) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (18) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -646,19 +653,20 @@ The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a reference logd ke
 
 ### `log_labels::QUERY_SLOT_IDENTITY` (23)
 
-The app identity of a live or retired slot, named by the slot serial its `QUERY_SLOTS` entry
-carries ([sinks.md](sinks.md) § Sender identity). It is served on the badges `QUERY_SLOTS` is,
-which already lists every slot to its caller, and narrows to no session's slots. The owner answers
-from the slot, and queues the slot's ask when the queue was full when the slot was made and has room
-now, answering it pending; it calls no other service.
+The app identity of a live or retired slot, named by the slot serial its `QUERY_SLOTS` entry carries
+([sinks.md](sinks.md) § Sender identity). It is served on the badges `QUERY_SLOTS` is and under the
+same scope: a session's reader is answered `QUERY_STALE` for a slot its read scope does not show (§
+Session readers), any other client for no slot logd holds. The owner answers from the slot, and
+queues the slot's ask when the queue was full when the slot was made and has room now, answering it
+pending; it calls no other service.
 
 | Request word | Content |
 |---|---|
 | `data[0]` | `LOG_LABELS_VERSION` |
 | `data[1]` | the slot serial; 0, which no slot has: `QUERY_INVALID` |
 
-The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a serial no live or retired slot
-holds, a previous slot's among them:
+The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a serial no live or retired slot the
+caller's scope shows holds, a previous slot's among them:
 
 | Word | Content |
 |---|---|
@@ -817,23 +825,23 @@ against `log_labels::MINTER_TABLE`; the wire format is `ipc::log_labels`'s `mint
 init-logd answers both labels `SESSION_NOT_SERVED` (5), on which the minter asks again
 ([`handover-protocol.md`](handover-protocol.md) § Answers before the release).
 
-- **`OPEN_SESSION` (24).** `caps[0]` the endpoint's receive side, `caps[1]` an un-badged
-  `SEND|GRANT` on it, `caps[2]` a charge-only handle to the node the session's services are charged
-  to; `data[0]` the class (0 interactive, 1 server) in bits 0-7 and the profile name's length in
-  bits 8-15, the session's read scope in bits 16, 17 and 24-31 (below), `data[1]` and `data[2]`
-  the owner's id, the profile name from `data[3]`, of sessiond's name form and at most
-  `PROFILE_NAME_MAX` (64) bytes, and the read scope's owners from `data[11]`, two words each. The
-  read scope (`log_labels::Scope`, § Session readers) shows the system's origin's entries when bit
-  16 is set, every entry when bit 17 is, and the entries of the owners whose count, at most
-  `LOG_SCOPE_OWNERS_MAX` (8), bits 24-31 hold. logd joins the receive side to
-  its session wait set and serves the endpoint from then on (§ Session endpoints), and replies
-  `data[0]` the session's id (`SessionId`: slot in bits 0-15, generation in bits 16-47). Refused
-  `SESSION_INVALID` (1) for fewer than three caps, a malformed word, a bit of `data[0]` it does not
-  define, or more owners than eight or than the request's words carry, `SESSION_FULL` (2) while
-  logd serves `LOG_SESSIONS_MAX` (1024) sessions, the most its session wait set holds, and
-  `SESSION_NO_MEMORY` (3) when the receive side does not join it; a refused request's caps are
-  deleted. logd keeps the SEND and the handle with the session, for the session's reader
-  capabilities and their charges.
+- **`OPEN_SESSION` (24).** `caps[0]`, its one capability, the endpoint's receive side; `data[0]` the
+  class (0 interactive, 1 server) in bits 0-7 and the profile name's length in bits 8-15, the
+  session's read scope in bits 16, 17 and 24-31 (below), `data[1]` and `data[2]` the owner's id, the
+  profile name from `data[3]`, of sessiond's name form and at most `PROFILE_NAME_MAX` (64) bytes,
+  and the read scope's owners from `data[11]`, two words each. The read scope (`log_labels::Scope`,
+  § Session readers) shows the system's origin's entries when bit 16 is set, every entry when bit 17
+  is, and the entries of the owners whose count, at most `LOG_SCOPE_OWNERS_MAX` (8), bits 24-31
+  hold. logd joins the receive side to its session wait set and serves the endpoint from then on
+  (§ Session endpoints), and replies `data[0]` the session's id (`SessionId`: slot in bits 0-15,
+  generation in bits 16-47). Refused `SESSION_INVALID` (1) for no cap, a malformed word, a bit of
+  `data[0]` it does not define, or more owners than eight or than the request's words carry,
+  `SESSION_FULL` (2) while logd serves `LOG_SESSIONS_MAX` (1024) sessions, the most its session wait
+  set holds, and `SESSION_NO_MEMORY` (3) when the receive side does not join it; a refused request's
+  caps are deleted. logd mints nothing on the endpoint, so it is handed no SEND, and its memory for
+  the session is its own, charged to no node of the session: `LOG_SESSIONS_MAX` bounds the records
+  and `LOG_SCOPE_OWNERS_MAX` the scope each holds ([docs/limits.md](../../../docs/limits.md) § init
+  and logd).
 - **`RESET_SESSIONS` (25).** No word and no cap. Ends every session of the calling minter, as
   `END_SESSION` ends one but without its drain, and replies `data[0]` the sessions ended: a
   restarted minter's first request, since the sessions an earlier instance opened are not its own.
@@ -846,8 +854,8 @@ init-logd answers both labels `SESSION_NOT_SERVED` (5), on which the minter asks
   queued on them while no logd ran are served by the next, apart from those of the session whose
   `END_SESSION` was in flight.
 
-The session's minter keeps the endpoint's original and the parent of every other SEND on it; the
-SEND logd holds descends from the original, so the parent's revoke at the session's end ends every
+The session's minter keeps the endpoint's original and the parent of every SEND on it; logd's
+receive side descends from the original, so the parent's revoke at the session's end ends every
 process's capability on the endpoint and leaves logd's.
 
 ## Session endpoints

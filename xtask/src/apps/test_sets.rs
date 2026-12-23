@@ -1218,11 +1218,13 @@ fn programs_set(signing: &Signing<'_>, body: &[u8], usertest: Vec<Packed>) -> Re
 /// so no grant line names it.
 pub const TESTER_BASE_ASK: &str = "commands";
 
-/// The consent asks the tester `name`'s entry makes beside
-/// [`TESTER_BASE_ASK`], the asks the test profile's image grants name for it:
-/// those its subject's entry asks for, so the rules folded along a tester's
+/// The asks the tester `name`'s entry takes from its subject: every ask of
+/// the subject's entry, so the rules folded along a tester's
 /// job pass the subject the grant the test profile gives it, and
-/// `pwrmgr.deny` for hello's, the capability hello's tester checks.
+/// `pwrmgr.deny` for hello's, the capability hello's tester checks. They may
+/// hold [`TESTER_BASE_ASK`] itself and asks the default rules grant, as the
+/// runner's do; the test profile's image grants name only those the default
+/// rules leave to consent.
 #[must_use]
 pub fn tester_asks(name: &str) -> Option<&'static str>
 {

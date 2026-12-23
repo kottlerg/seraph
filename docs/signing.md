@@ -480,11 +480,14 @@ No identifier holds two rows. The `sequence` is the rollback floor of the set's 
 boot: the view service refuses a machine set below the highest this boot has seen (§ Scopes, The
 machine set), and by design intent an owner's set below the highest this boot has seen for that
 owner (application-model.md § Stores and sets; #2172).
-Every set the build signs carries the `sequence` 1 (`APP_SET_SEQUENCE` in
-`xtask/src/apps/mod.rs`): the image set and the test sets change only with the image, so a boot
+The image set and the test sets under `/system/tests/apps/` carry the `sequence` 1
+(`APP_SET_SEQUENCE` in `xtask/src/apps/mod.rs`): they change only with the image, so a boot
 holds one of each and their `sequence` orders nothing, their rollback being the image's (§ Rollback
-Floor). The change that has the build sign a set a boot can accept in place of an earlier one of
-its scope, as a machine accepts a machine set, gives such a set a `sequence` that each later
+Floor). The machine sets the build signs for svctest, which a boot does accept in place of one
+another, carry the test statement's `sequence`, 2, and the older statement's, 1 (`SEQUENCE` and
+`OLDER_SEQUENCE` in `services/svctest/fixtures/src/statements.rs`).
+A change that has the build sign another set a boot can accept in place of an earlier one of
+its scope gives such a set a `sequence` that each later
 release of it raises, in place of the constant.
 A set's role and name follow its scope: the image set, `/system/config/apps.set`, is signed in the
 configuration role under its install path; the machine set is a file of the provisioning
@@ -1312,10 +1315,11 @@ Store, On every boot). The shell shows an app before any process of it runs: its
 and the line it writes before it launches an app of a root not of the system scope take the scope
 and the label from procmgr's `QUERY_ROOT` for the root the view service resolved the command to,
 which answers from the same trust material
-([apps/shell/README.md](../apps/shell/README.md)).
-Design intent, not yet implemented: the other places that show the reply's fields, the `log` viewer
-(#2159) and the attention screen (#2166, v0.3.0), each of which shows an agent, whose reply carries
-`IDENTITY_AGENT`, as "agent of" its creator's identity.
+([apps/shell/README.md](../apps/shell/README.md)). `log senders` lists each sender with the
+identity logd learned of procmgr for it, an agent, whose reply carries `IDENTITY_AGENT`, as
+`agent of` its creator's ([apps/log/README.md](../apps/log/README.md) § Usage).
+Design intent, not yet implemented: the attention screen (#2166, v0.3.0), which shows the reply's
+fields and an agent the same way.
 
 A profile's `trust` rule names the scopes its launches accept: `trust = system machine owner`, all
 three by default in an interactive profile, system and machine in a server profile. The rule names

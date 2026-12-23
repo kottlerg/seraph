@@ -148,7 +148,9 @@ on `/` once root is already mounted, on a path that is already a mount
 point, at `/data` or at or below `/data/machine`, which stay on the root
 filesystem
 ([`namespace-composition.md`](namespace-composition.md#kept-nodes)
-§ Kept nodes), or on a path with a component the namespace protocol cannot
+§ Kept nodes), below `/data/owners`
+([`namespace-composition.md`](namespace-composition.md#sealed-nodes)
+§ Sealed nodes), or on a path with a component the namespace protocol cannot
 name, is rejected (`TABLE_FULL`) before any partition is registered or
 driver spawned. Before the role lookup vfsd queries devmgr for the block devices
 it served since vfsd's last query (from the first instance ordinal not yet
@@ -405,13 +407,24 @@ of node:
   that directory at the anchor's rights, and relays each request on the anchor to it: `NS_LOOKUP`,
   and `NS_FORWARD` with a path, as an `NS_FORWARD` at the rights the caller's badge and request
   allow; `NS_STAT` and `NS_READDIR` as they came, without caps; `NS_FORWARD` with no path is
-  answered on the session's endpoint; any other label is relayed with its caps only when the
+  answered on the session's endpoint, and `NS_LOOKUP` with no name refused as on any node; any
+  other label is relayed with its caps only when the
   caller's badge carries exactly the anchor's rights, and is refused `PermissionDenied` otherwise. A
   held cap that has died (its driver restarted, or its mount was removed) is walked to again once,
-  on the session's endpoint to the driver; a request whose walk finds no directory is answered
-  `NotFound`. Each relay is bounded by vfsd's fall-through bound; a relay not answered within it is
-  answered `IoError`, and the caps it carried are revoked wherever they went: vfsd relays
+  on the session's endpoint to the driver. Each relay is bounded by vfsd's fall-through bound; the
+  caps of a relay not answered within it are revoked wherever they went: vfsd relays
   derivations of the caller's caps, never the caps themselves.
+
+A driver's answer to a relay comes back as it is. vfsd's own refusal of a request on an anchor is in
+the codes of the request's protocol (`vfsd_session::refusal::refusal_label`): `NsError` for the
+`NS_*` labels, `fs_errors` for any other.
+
+| Refusal | `NS_*` | Other labels |
+|---|---|---|
+| The caller's badge carries other rights than the anchor's | — | `PERMISSION_DENIED` |
+| No anchor of the session at the index, or the walk to a dead cap's directory learned that none is there | `NotFound` | `NOT_FOUND` |
+| That walk met a bound (§ Bounds, or the driver's own) | `OutOfResources` | `TOO_MANY_OPEN` |
+| That walk failed otherwise, or met a mount being restarted; the relay was not sent, was cut off, or was not answered within the bound | `IoError` | `IO_ERROR` |
 
 vfsd reaches each filesystem driver for a session on an endpoint it makes for that session and
 that driver at the session's first reach of it, and mints every cap of the session on the
@@ -494,14 +507,15 @@ hold, is an anchor (§ Sessions), which vfsd walks to on the session's endpoint 
 the mount or the fall-through it starts at. A session's second root of the same path and rights
 reuses its anchor.
 
-**Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT` for rights
-outside the namespace rights, an empty path, one longer than 240 bytes or than its data words, or
-one that is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners` and
-below, which only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path, the walk
-or the narrowing to the rights fails or goes unanswered within vfsd's bound, or the session's
-endpoint to its driver cannot be made; `TABLE_FULL` when the session holds 16 anchors,
-or reaches 8 drivers and the path needs another, or the driver serves its most per-session
-endpoints, or vfsd's `CSpace` cannot be topped up for the anchor; `IO_ERROR` when the mint fails.
+**Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT` for rights outside
+the namespace rights, an empty path, one longer than 240 bytes or than its data words, or one that
+is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners` and below, which
+only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path, the mount the path meets is
+being restarted, the walk or the narrowing to the rights fails or goes unanswered within vfsd's
+bound, or the session's endpoint to its driver cannot be made; `TABLE_FULL` when the session holds
+16 anchors, or reaches 8 drivers and the path needs another, or the driver serves its most
+per-session endpoints or answers the walk `OutOfResources`, or vfsd's `CSpace` cannot be topped up
+for the anchor; `IO_ERROR` when the mint fails.
 
 ---
 
@@ -513,10 +527,10 @@ each little-endian, named by 32 lower-case hexadecimal digits. When the director
 creates it with `files/` and `settings/` first; a directory that lacks either is given it
 ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Owners). The root is an anchor.
 
-**Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT`; `NO_MOUNT` while
-no mount is at `/data/owners`; `TABLE_FULL`, as for `PATH_ROOT`; `IO_ERROR` when the session's
-endpoint to the driver cannot be made, the driver refuses or does not answer a lookup or a
-creation within vfsd's bound, or the narrowing or the mint fails.
+**Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT`; `NO_MOUNT` while no
+mount is at `/data/owners`; `TABLE_FULL`, as for `PATH_ROOT`; `IO_ERROR` when the session's endpoint
+to the driver cannot be made, its mount begins a restart meanwhile, the driver refuses or does not
+answer a lookup or a creation within vfsd's bound, or the narrowing or the mint fails.
 
 ---
 

@@ -7,14 +7,18 @@
 //! (`svctest_fixtures::statements`): a provisioning statement under
 //! `/data/machine/config/` naming the machine set and one trust file, the
 //! machine store under `/data/machine/apps/` holding the machine app the
-//! trust file's root seals, and under `/system/tests/statements/` the
-//! statements procmgr refuses, which svctest's `procmgr_trust` phase opens,
-//! and the older statement its `session_trust` phase puts in place of the
-//! test statement (docs/signing.md § Scopes); the machine set signed as an
+//! trust file's root seals; under `/system/tests/statements/` the
+//! statements procmgr or sessiond refuses, which svctest's `procmgr_trust`
+//! phase opens and its `session_trust` and `machine_config` phases put in
+//! place of the test statement (docs/signing.md § Scopes), and two statements
+//! `procmgr_trust` opens to tell two admissions apart: `local-signed/`,
+//! which procmgr admits under `local`, and `build-signed/`, which it admits
+//! under the build root's pin alone; the machine set signed as an
 //! image set (`fixture::IMAGE_SET`), which a services-layer profile names;
-//! and the owner registry beside the statement, which records the owner of
-//! one of its machine profiles and holds one damaged record, which svctest's
-//! `machine_config` phase reads through sessiond.
+//! and the owner registry beside the statement, which records the owners of
+//! three of its machine profiles (`machine-owned`, `machine-server` and
+//! `machine-client`) and of its space `machine-files` and holds one damaged
+//! record, and which svctest's `machine_config` phase reads through sessiond.
 //!
 //! The pack writes them when the sysroot installs the programs the machine
 //! app's programs copy (`test_sets::PROGRAM_SOURCE` and

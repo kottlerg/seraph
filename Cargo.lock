@@ -694,6 +694,7 @@ dependencies = [
  "log",
  "log-follow",
  "logd-codec",
+ "shell-path",
  "syscall-abi",
 ]
 
@@ -994,6 +995,7 @@ name = "recv-pool"
 version = "0.1.6"
 dependencies = [
  "ipc",
+ "log",
  "syscall",
 ]
 
@@ -1545,6 +1547,7 @@ name = "vfsd-session"
 version = "0.1.6"
 dependencies = [
  "ipc",
+ "namespace-protocol",
 ]
 
 [[package]]

@@ -49,11 +49,15 @@
 //!   driver under a live session; vfsd restarts it, the directory walked to
 //!   from the session's owner root on the dead driver stays dead, and the
 //!   session's next walk from that root and its next `OWNER_ROOT` succeed on
-//!   a fresh endpoint to the new driver. svctest's cwd is set to
-//!   `/data/owners` again.
+//!   a fresh endpoint to the new driver. Until then vfsd refuses a request on
+//!   that root `IoError`, at least once, and never `NotFound`, which would
+//!   say the directory is gone. svctest's cwd is set to `/data/owners` again.
 //! - `vfsd_session_roots`: `PATH_ROOT` of a synthetic directory is served
 //!   by vfsd, `/data/owners` within it an empty directory; a root inside a
-//!   filesystem is an anchor whose requests vfsd relays to the driver;
+//!   filesystem is an anchor whose requests vfsd relays to the driver, and
+//!   vfsd refuses there an `NS_LOOKUP` of no name `InvalidName`, and an
+//!   `FS_CREATE` on a cap of fewer rights than the anchor's in the
+//!   filesystem protocol's code, `PERMISSION_DENIED`;
 //!   `/data/owners` and below are refused `UNAUTHORIZED`, a relative path
 //!   and rights outside the namespace rights `INVALID_ARGUMENT`, a missing
 //!   directory `NOT_FOUND`. `OWNER_ROOT` makes the owner's directory with
@@ -67,7 +71,8 @@
 //! - `vfsd_owners_watch`: a watch's Notification is set `OWNERS_LOST` when
 //!   `/data/owners` is force-unmounted and `OWNERS_RETURNED` when it is
 //!   mounted again; `OWNERS_STATE` reads the mount absent between, with the
-//!   losses counted one up, and `OWNER_ROOT` replies `NO_MOUNT` then. The
+//!   losses counted one up, `OWNER_ROOT` replies `NO_MOUNT` then, and an
+//!   owner root made before it, whose directory no walk finds, `NotFound`. The
 //!   phase waits for sessiond to read the unmount before it mounts again,
 //!   and for it to read the mount before it ends
 //!   (`unmount::await_sessiond_unmount`, `unmount::await_sessiond_mount`),
@@ -88,7 +93,7 @@ use ipc::vfsd_labels::{
     MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId, OwnersState, RootPath, SessionId,
     minter_message,
 };
-use namespace_protocol::NamespaceRights;
+use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
 
 use super::fs_sessions::{charge_handle, sub_node};
 use super::node_handle::{expect, handle_of, node_usage, notification};
@@ -97,8 +102,8 @@ use super::unmount::{
     mount_data, new_data_driver, set_cwd_to_owners,
 };
 use crate::bootstrap::Caps;
-use crate::ipc_util::fs::{fs_open_in, fs_session};
-use crate::ipc_util::ns::{ns_lookup, ns_stat};
+use crate::ipc_util::fs::{fs_create, fs_open_in, fs_session};
+use crate::ipc_util::ns::{ns_forward, ns_lookup, ns_stat};
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -149,8 +154,34 @@ const UNSERVED_BOUND_MS: u32 = 500;
 /// leave the node. A test wait bound.
 const SETTLE_WAIT: Duration = Duration::from_secs(30);
 
-/// The max of the node each session's record page is charged to, in pages.
-const NODE_MAX: u64 = 4;
+/// The filesystem driver instances one session reaches on endpoints of its
+/// own (docs/limits.md § vfsd and namespace, `MAX_SESSION_DRIVERS`).
+const SESSION_DRIVERS: u64 = 8;
+
+/// The pages a session's first reach of a driver charges its node: the
+/// contiguous run its [`SESSION_DRIVERS`] endpoints are retyped from, at this
+/// boot's retype class of an endpoint, which the CPU count sets (one page up to
+/// 1760 CPUs, eight above;
+/// services/vfsd/docs/namespace-composition.md § Per-session driver endpoints).
+fn run_pages(what: &str) -> u64
+{
+    let endpoint = std::os::seraph::endpoint_retype_bytes()
+        .unwrap_or_else(|| panic!("{what}: the kernel gave no endpoint retype size"));
+    SESSION_DRIVERS
+        .saturating_mul(syscall_abi::retype_class_bytes(endpoint))
+        .div_ceil(syscall_abi::PAGE_SIZE)
+}
+
+/// The max of the node [`driver_caps_phase`]'s filesystem session is charged
+/// to, in pages: above the page its session and its open take.
+const FS_NODE_MAX: u64 = 4;
+
+/// The max of the node each session is charged to, in pages: its record page
+/// and its endpoints' run.
+fn node_max(what: &str) -> u64
+{
+    run_pages(what).saturating_add(1)
+}
 
 /// Every namespace right, the rights each root asks for.
 const ALL: u32 = NamespaceRights::ALL.raw();
@@ -239,7 +270,7 @@ fn open_with(minter: u64, rights: u64, want: u64, what: &str) -> Option<Session>
     let reply = expect(
         std::os::seraph::startup_info().memmgr_endpoint,
         memmgr_labels::CREATE_SUB_NODE,
-        &[NODE_MAX],
+        &[node_max(what)],
         ipc::memmgr_errors::SUCCESS,
         what,
     );
@@ -518,6 +549,7 @@ fn roots_phase(caps: &Caps)
     assert_dir(system, "config", "the /system anchor root");
     let again = path_root(minter, &session, "/system", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
     assert_live_dir(again, "a second /system anchor root");
+    assert_anchor_refusals(system);
     for cap in [system, again]
     {
         let _ = syscall::cap_delete(cap);
@@ -552,6 +584,32 @@ fn roots_phase(caps: &Caps)
     end(minter, &second_session, phase);
     end(minter, &session, phase);
     std::os::seraph::log!("{phase}: vfsd served and refused each root as its path asks");
+}
+
+/// vfsd's own refusals on the anchor root `anchor`, of every right: an
+/// `NS_LOOKUP` of no name, and an `FS_CREATE` on a cap of the anchor at fewer
+/// rights, each in the codes of the request's protocol
+/// (services/vfsd/docs/vfs-ipc-interface.md § Sessions).
+fn assert_anchor_refusals(anchor: u64)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let empty = ns_lookup(anchor, b"", u64::from(ALL), ipc_buf);
+    assert_eq!(
+        empty,
+        Err(NsError::InvalidName.as_label()),
+        "an NS_LOOKUP of no name on an anchor"
+    );
+    let fewer = NamespaceRights::from_raw(rights::LOOKUP | rights::STAT);
+    let (narrow, _, _) = ns_forward(anchor, b"", forward_rights_word(fewer, fewer), ipc_buf)
+        .unwrap_or_else(|(e, _)| panic!("an NS_FORWARD of no path on an anchor replied {e:#x}"));
+    assert_live_dir(narrow, "the anchor at fewer rights");
+    let created = fs_create(narrow, b"SVCTEST.TMP", ipc_buf);
+    let _ = syscall::cap_delete(narrow);
+    assert_eq!(
+        created,
+        Err(ipc::fs_errors::PERMISSION_DENIED),
+        "an FS_CREATE on an anchor's cap of fewer rights"
+    );
 }
 
 /// See the module documentation.
@@ -619,15 +677,16 @@ fn driver_caps_phase(caps: &Caps)
     let run = node_usage(session.node, phase)
         .2
         .saturating_sub(opened_pages);
-    assert!(
-        (1..NODE_MAX).contains(&run),
-        "{phase}: the first reach of a driver charged {run} pages to the session's node"
+    assert_eq!(
+        run,
+        run_pages(phase),
+        "{phase}: the pages the first reach of a driver charged to the session's node"
     );
     let (file, _, _) = ns_lookup(tests, b"svctest", u64::from(ALL), ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of svctest replied {e:#x}"));
     let fs_node = sub_node(
         std::os::seraph::startup_info().memmgr_endpoint,
-        NODE_MAX,
+        FS_NODE_MAX,
         phase,
     );
     let (fs_session_cap, liveness) = fs_session(file, charge_handle(fs_node, phase), ipc_buf)
@@ -773,7 +832,12 @@ fn driver_restart_phase(caps: &Caps)
         driver,
         "vfsd_session_driver_restart: the /data/owners fatfs",
     );
-    let after = owner_root_after_restart(minter, &session, authority, &seen, phase);
+    let (after, refused) =
+        owner_root_after_restart(minter, &session, root, authority, &seen, phase);
+    assert_ne!(
+        refused, 0,
+        "{phase}: no request on the owner root met the restart"
+    );
     assert!(
         !answered(before, UNSERVED_BOUND_MS),
         "{phase}: the files directory from the dead driver is still served"
@@ -790,23 +854,39 @@ fn driver_restart_phase(caps: &Caps)
     }
     end(minter, &session, phase);
     set_cwd_to_owners();
-    std::os::seraph::log!("{phase}: the session's next walk reached the restarted driver");
+    std::os::seraph::log!(
+        "{phase}: the session's next walk reached the restarted driver, {refused} requests \
+         refused IoError before it"
+    );
 }
 
 /// `OWNER_ROOT` on `session` once a driver of [`OWNERS`] other than the
-/// `seen` ones is listed and the call succeeds, within [`RESTART_WAIT`].
+/// `seen` ones is listed and the call succeeds, within [`RESTART_WAIT`], and
+/// how many `NS_STAT` of `root`, an owner root of the session, vfsd refused
+/// until then, each of which must be `IoError`.
 fn owner_root_after_restart(
     minter: u64,
     session: &Session,
+    root: u64,
     authority: u64,
     seen: &[u64],
     phase: &str,
-) -> u64
+) -> (u64, u32)
 {
     let begun = Instant::now();
     let mut last = None;
+    let mut refused = 0u32;
     loop
     {
+        if let Err(e) = ns_stat(root, std::os::seraph::current_ipc_buf())
+        {
+            assert_eq!(
+                e,
+                NsError::IoError.as_label(),
+                "{phase}: an NS_STAT of the owner root while its driver restarts"
+            );
+            refused = refused.saturating_add(1);
+        }
         if new_data_driver(authority, seen).is_some()
         {
             let request = MinterRequest::OwnerRoot {
@@ -817,7 +897,7 @@ fn owner_root_after_restart(
             let reply = call(minter, &minter_message(&request), "OWNER_ROOT");
             if reply.label == vfsd_errors::SUCCESS
             {
-                return root_of(&reply, "OWNER_ROOT after the restart");
+                return (root_of(&reply, "OWNER_ROOT after the restart"), refused);
             }
             for &cap in reply.caps()
             {
@@ -876,6 +956,7 @@ fn owners_watch_phase(caps: &Caps)
         "{phase}: OWNERS_STATE reads {OWNERS} absent"
     );
     let session = open(minter, phase);
+    let root = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
 
     force_unmount_data(caps);
     await_notice(sig, OWNERS_LOST, "the unmount of /data/owners");
@@ -889,6 +970,12 @@ fn owners_watch_phase(caps: &Caps)
         "{phase}: OWNERS_STATE after the unmount"
     );
     owner_root(minter, &session, OWNER, vfsd_errors::NO_MOUNT);
+    assert_eq!(
+        ns_stat(root, std::os::seraph::current_ipc_buf()),
+        Err(NsError::NotFound.as_label()),
+        "{phase}: an owner root while {OWNERS} is unmounted"
+    );
+    let _ = syscall::cap_delete(root);
     await_sessiond_unmount(caps, phase);
 
     mount_data(caps, OWNERS);

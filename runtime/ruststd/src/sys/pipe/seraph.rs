@@ -42,8 +42,8 @@ use crate::cell::Cell;
 use crate::fmt;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
 use crate::os::seraph::{current_ipc_buf, try_startup_info};
-use crate::sync::Arc;
 use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::sys::reserve::{ReservedRange, reserve_pages, unreserve_pages};
 use shmem::{SpscHeader, SpscReader, SpscWriter};
@@ -258,6 +258,11 @@ pub struct Pipe {
     /// requested the grant (`create_for_child`); child-side ends map a
     /// page they do not own.
     ring_release: Option<Arc<RingRelease>>,
+    /// Held by the thread that uses this end's half of the ring, for the
+    /// whole of its read or write, its waits included ([`Pipe::turn`]), so
+    /// the end is the ring's one reader or one writer however many threads
+    /// share it. [`Pipe::close`] and the accessors do not take it.
+    turn: Mutex<()>,
     /// The end among the open ones (`os::seraph::checkpoint::PIPE`).
     _held: crate::os::seraph::checkpoint::Held<{ crate::os::seraph::checkpoint::PIPE }>,
 }
@@ -266,13 +271,21 @@ pub struct Pipe {
 // pointer indirection, no Cell. Send across threads is fine; the SPSC
 // header is accessed via atomics.
 unsafe impl Send for Pipe {}
-// SAFETY: Read/Write traits operate via atomics on the shared header.
-// Concurrent reads (or concurrent writes) from the same Pipe end break
-// the SPSC invariant — callers (BufReader/BufWriter, ChildStdin/...)
-// hold &mut Pipe in practice. Sync is asserted to match upstream Pipe's
-// trait surface; misuse is a usage bug, not a soundness hole at the
-// type level.
+// SAFETY: every use of the ring half through `&Pipe` holds `turn`, so two
+// threads that share an end read, or write, one after the other; what they
+// reach without it, the header's flag words and `peer_dead`, is atomic, and
+// the other fields change only through `&mut Pipe`.
 unsafe impl Sync for Pipe {}
+
+/// What one look at a ring gave its reader ([`Pipe::take`]).
+enum Taken {
+    /// So many bytes, at least one.
+    Bytes(usize),
+    /// None, and none will come.
+    End,
+    /// None yet.
+    Empty,
+}
 
 impl Pipe {
     /// Give up this end in the process a restore created, where its caps
@@ -302,18 +315,25 @@ impl Pipe {
 
     /// The writer half over this pipe's ring, or `InvalidData` when the
     /// ring header's capacity is not the [`RING_CAPACITY`] this end mapped
-    /// (a peer rewrote it).
-    fn writer(&self) -> io::Result<SpscWriter<'_>> {
+    /// (a peer rewrote it). `_turn` is this end's.
+    fn writer<'a>(&'a self, _turn: &'a MutexGuard<'_, ()>) -> io::Result<SpscWriter<'a>> {
         // SAFETY: ring_vaddr names the one page this Pipe maps read-write
         // for its lifetime (the borrow of `self` bounds the half's), holding
-        // an initialised header plus RING_CAPACITY body bytes; this Pipe
-        // holds exclusive access to the writer half (callers honour the
-        // SPSC single-writer invariant via &mut on Stdio wrappers).
+        // an initialised header plus RING_CAPACITY body bytes; the guard
+        // shows that this thread has the end's turn, so no other writer half
+        // of this end is in use, and the ring has one writing end.
         unsafe { SpscWriter::from_raw(self.ring_vaddr, RING_CAPACITY) }.ok_or(BAD_RING)
     }
 
-    /// The reader half over this pipe's ring; refused as for [`Self::writer`].
-    fn reader(&self) -> io::Result<SpscReader<'_>> {
+    /// This end's turn at its half of the ring, once the thread that has it
+    /// gives it up.
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The reader half over this pipe's ring; `_turn` and refused as for
+    /// [`Self::writer`].
+    fn reader<'a>(&'a self, _turn: &'a MutexGuard<'_, ()>) -> io::Result<SpscReader<'a>> {
         // SAFETY: as above, single-reader half.
         unsafe { SpscReader::from_raw(self.ring_vaddr, RING_CAPACITY) }.ok_or(BAD_RING)
     }
@@ -486,6 +506,7 @@ impl Pipe {
                 reserved_va: Some(reserved),
                 peer_dead: None,
                 ring_release: Some(Arc::new(RingRelease::new(ring_region_id))),
+                turn: Mutex::new(()),
                 _held: crate::os::seraph::checkpoint::Held::new(),
             },
             PipeCaps {
@@ -548,6 +569,7 @@ impl Pipe {
             reserved_va: Some(reserved),
             peer_dead: None,
             ring_release: None,
+            turn: Mutex::new(()),
             _held: crate::os::seraph::checkpoint::Held::new(),
         })
     }
@@ -612,6 +634,33 @@ impl Pipe {
         ))
     }
 
+    /// Read what `reader`, this end's half, holds into `buf`, which has
+    /// room, without waiting.
+    fn take(&self, reader: &mut SpscReader<'_>, buf: &mut [u8]) -> Taken {
+        // Order matters: observe the EOF flags BEFORE draining the ring.
+        // Each flag is Release-stored after the closing thread's last ring
+        // write (`closed`: the peer's `Pipe::close`, run by its `Drop` or
+        // stdio's `close_all`; `peer_dead`: child death -> procmgr's
+        // teardown and relay post -> bridge), so a drain performed after
+        // observing a set flag sees every byte the closing thread wrote
+        // before the flag, and an empty one means none remain. The reverse
+        // order loses bytes the peer writes between the drain and the
+        // flag load. Bytes another thread writes after a concurrent
+        // close may go unseen (module doc).
+        let eof = self.header().is_closed() || self.peer_dead();
+        let n = reader.read(buf);
+        if n > 0 {
+            // Ring the writer only when it announced a wait for space.
+            if reader.take_waiting_writer() {
+                ring_doorbell(self.space_notification);
+            }
+            return Taken::Bytes(n);
+        }
+        // An end with no wakeup notification attached (silent-drop init path)
+        // reads as ended rather than spin.
+        if eof || self.data_notification == 0 { Taken::End } else { Taken::Empty }
+    }
+
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         if self.role != Role::Reader {
             return Err(io::Error::other(
@@ -621,34 +670,13 @@ impl Pipe {
         if buf.is_empty() {
             return Ok(0);
         }
+        let turn = self.turn();
         loop {
-            // Order matters: observe the EOF flags BEFORE draining the ring.
-            // Each flag is Release-stored after the closing thread's last ring
-            // write (`closed`: the peer's `Pipe::close`, run by its `Drop` or
-            // stdio's `close_all`; `peer_dead`: child death -> procmgr's
-            // teardown and relay post -> bridge), so a drain performed after
-            // observing a set flag sees every byte the closing thread wrote
-            // before the flag, and an empty one means none remain. The reverse
-            // order loses bytes the peer writes between the drain and the
-            // flag load. Bytes another thread writes after a concurrent
-            // close may go unseen (module doc).
-            let eof = self.header().is_closed() || self.peer_dead();
-            let mut reader = self.reader()?;
-            let n = reader.read(buf);
-            if n > 0 {
-                // Ring the writer only when it announced a wait for space.
-                if reader.take_waiting_writer() {
-                    ring_doorbell(self.space_notification);
-                }
-                return Ok(n);
-            }
-            if eof {
-                return Ok(0);
-            }
-            if self.data_notification == 0 {
-                // No wakeup notification attached — fall back to immediate EOF
-                // rather than spin (silent-drop init path).
-                return Ok(0);
+            let mut reader = self.reader(&turn)?;
+            match self.take(&mut reader, buf) {
+                Taken::Bytes(n) => return Ok(n),
+                Taken::End => return Ok(0),
+                Taken::Empty => {}
             }
             // Block until the writer rings the data notification, peer closes, or
             // the death bridge fires. `Interrupted` (this thread was stopped
@@ -710,7 +738,70 @@ impl Pipe {
         }
     }
 
+    /// Read two reader ends to their ends, each into its vector, taking
+    /// bytes from whichever has them, so a peer that fills one ring while the
+    /// other stays open is never left waiting for space. The calling thread
+    /// waits on both ends' data notifications through a wait set of its own.
+    ///
+    /// # Errors
+    /// `OutOfMemory` when the wait set cannot be had, before anything is
+    /// read; a rewritten ring header's or a failed wait's error, with what was
+    /// read so far in the vectors.
+    pub fn read_both(ends: [(&Pipe, &mut Vec<u8>); 2]) -> io::Result<()> {
+        let [(first, first_out), (second, second_out)] = ends;
+        if first.role != Role::Reader || second.role != Role::Reader {
+            return Err(io::Error::other("seraph pipe: read on non-Reader end"));
+        }
+        let wait_set = DataWaitSet::over([first, second])?;
+        let turns = (first.turn(), second.turn());
+        let mut readers = [first.reader(&turns.0)?, second.reader(&turns.1)?];
+        let mut outs = [first_out, second_out];
+        let pipes = [first, second];
+        let mut open = [true; 2];
+        let mut chunk = [0u8; 512];
+        while open != [false; 2] {
+            let mut took = false;
+            for i in 0..2 {
+                if !open[i] {
+                    continue;
+                }
+                match pipes[i].take(&mut readers[i], &mut chunk) {
+                    Taken::Bytes(n) => {
+                        outs[i].extend_from_slice(&chunk[..n]);
+                        took = true;
+                    }
+                    Taken::End => {
+                        open[i] = false;
+                        took = true;
+                    }
+                    Taken::Empty => {}
+                }
+            }
+            if took {
+                continue;
+            }
+            // Every open ring is empty. Announce the wait on each, as `read`
+            // does on its one, and wait only when none gained bytes meanwhile.
+            count_wait();
+            let mut wait = true;
+            for i in (0..2).filter(|&i| open[i]) {
+                wait &= readers[i].prepare_wait();
+            }
+            let waited = if wait { wait_set.wait() } else { Ok(()) };
+            for i in (0..2).filter(|&i| open[i]) {
+                readers[i].end_wait();
+            }
+            waited?;
+        }
+        Ok(())
+    }
+
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.write_in_turn(&self.turn(), buf)
+    }
+
+    /// [`Pipe::write`], in this end's `turn`.
+    fn write_in_turn(&self, turn: &MutexGuard<'_, ()>, buf: &[u8]) -> io::Result<usize> {
         if self.role != Role::Writer {
             return Err(io::Error::other(
                 "seraph pipe: write on non-Writer end",
@@ -732,7 +823,7 @@ impl Pipe {
                     "seraph pipe: peer died abnormally",
                 ));
             }
-            let mut writer = self.writer()?;
+            let mut writer = self.writer(turn)?;
             let n = writer.write(buf);
             if n > 0 {
                 // Ring the reader only when it announced a wait for bytes.
@@ -772,9 +863,16 @@ impl Pipe {
     }
 
     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let turn = self.turn();
         let mut total = 0;
         for b in bufs {
-            let n = self.write(b)?;
+            let n = match self.write_in_turn(&turn, b) {
+                Ok(n) => n,
+                // Bytes an earlier buffer wrote are reported; the next write
+                // meets the failure again.
+                Err(_) if total > 0 => break,
+                Err(e) => return Err(e),
+            };
             total += n;
             if n < b.len() {
                 break;
@@ -855,6 +953,53 @@ impl Drop for Pipe {
                 crate::sys::alloc::seraph::slab_release_fresh(rr.region_id());
             }
         }
+    }
+}
+
+/// A wait set over the data notifications of two reader ends, for
+/// [`Pipe::read_both`]; dropping it deletes it.
+struct DataWaitSet<'a> {
+    cap: u64,
+    ends: [&'a Pipe; 2],
+}
+
+impl<'a> DataWaitSet<'a> {
+    fn over(ends: [&'a Pipe; 2]) -> io::Result<Self> {
+        const NO_SET: io::Error =
+            io::const_error!(io::ErrorKind::OutOfMemory, "seraph pipe: no wait set for two pipes");
+        let cap = crate::sys::alloc::seraph::object_slab_retype(
+            syscall_abi::wait_set_retype_bytes(2),
+            |slab| syscall::wait_set_create(slab, 2).ok(),
+        )
+        .ok_or(NO_SET)?;
+        let set = Self { cap, ends };
+        for (badge, end) in (0u64..).zip(ends) {
+            syscall::wait_set_add(cap, end.data_notification, badge).map_err(|_| NO_SET)?;
+        }
+        Ok(set)
+    }
+
+    /// Wait until either end's data notification is rung, and consume it:
+    /// the caller looks at both rings afterwards, so a ring that lands before
+    /// the look is seen there and one after it ends the next wait. A wait
+    /// interrupted returns as one that was rung.
+    fn wait(&self) -> io::Result<()> {
+        match syscall::wait_set_wait(self.cap) {
+            Ok(badge) => {
+                if let Some(end) = usize::try_from(badge).ok().and_then(|i| self.ends.get(i)) {
+                    let _ = syscall::notification_try_wait(end.data_notification);
+                }
+                Ok(())
+            }
+            Err(e) if e == SyscallError::Interrupted as i64 => Ok(()),
+            Err(_) => Err(io::Error::other("seraph pipe: wait on two pipes failed")),
+        }
+    }
+}
+
+impl Drop for DataWaitSet<'_> {
+    fn drop(&mut self) {
+        let _ = syscall::cap_delete(self.cap);
     }
 }
 

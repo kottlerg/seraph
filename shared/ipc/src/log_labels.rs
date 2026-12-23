@@ -376,23 +376,20 @@ pub const fn follows(badge: u64) -> bool
 
 // ── Session minter ─────────────────────────────────────────────────────────
 
-/// Open a session's log endpoint, on `logd.sessions`: `caps[0]` the
-/// endpoint's receive side, `caps[1]` an un-badged SEND with GRANT on it,
-/// `caps[2]` a charge-only handle to the node the session's services are
-/// charged to; `data[0]` the origin class ([`Class`]) in bits 0 to 7 and the
+/// Open a session's log endpoint, on `logd.sessions`: `caps[0]`, its one
+/// cap, the endpoint's receive side; `data[0]` the origin class ([`Class`]) in bits 0 to 7 and the
 /// profile name's length in bits 8 to 15, `data[1]` and `data[2]` the
 /// owner's id ([`OwnerId`]), and the profile name ([`ProfileName`]) from
 /// `data[3]` on; the session's read scope ([`Scope`]) as `data[0]` bit 16
 /// `system`, bit 17 `all` and bits 24 to 31 the count of its owners, at most
 /// [`LOG_SCOPE_OWNERS_MAX`], each owner's id in two words from `data[11]` on,
-/// past the longest name's. logd serves the endpoint from here: each line on it carries
-/// the session's origin (`services/logd/docs/sinks.md` § Session origin). The
+/// past the longest name's. logd serves the endpoint from here: each line on
+/// it carries the session's origin (`services/logd/docs/sinks.md` § Session origin). The
 /// minter keeps the endpoint's original, from which it sends [`END_SESSION`],
-/// and the SEND's parent, whose revoke ends every capability on the endpoint
-/// but logd's (docs/capability-model.md § Per-session endpoint pattern).
+/// and the parent of every SEND on it, whose revoke ends each of them and
+/// leaves logd's receive side (docs/capability-model.md § Per-session endpoint pattern).
 /// Replies [`SESSION_OK`] with `data[0]` the session's id ([`SessionId`]);
-/// [`SESSION_INVALID`] when the request carries fewer than three caps, a
-/// class but 0 or 1, a profile name that is not of the name form or longer
+/// [`SESSION_INVALID`] when the request carries no cap, a class but 0 or 1, a profile name that is not of the name form or longer
 /// than its words, a bit of `data[0]` the request does not define, or more
 /// owners than [`LOG_SCOPE_OWNERS_MAX`] or than its words hold;
 /// [`SESSION_FULL`] when logd holds
@@ -413,16 +410,16 @@ pub const OPEN_SESSION: u64 = 24;
 pub const RESET_SESSIONS: u64 = 25;
 
 /// End the session whose log endpoint carries it, sent in-band on the
-/// endpoint by its minter with [`END_BADGE`], after it revoked the SEND's
-/// parent: logd serves every line queued on the endpoint before it, then
-/// takes the receive side out of its session wait set and deletes it with
-/// the session's other caps, and replies [`SESSION_OK`]. The session's
+/// endpoint by its minter with [`END_BADGE`], after it revoked the parent of
+/// every process's SEND: logd serves every line queued on the endpoint before it, then
+/// takes the receive side out of its session wait set and deletes it, and
+/// replies [`SESSION_OK`]. The session's
 /// origin stays while a retained line refers to it. No data word and no cap.
 pub const END_SESSION: u64 = 26;
 
 /// [`OPEN_SESSION`] and [`RESET_SESSIONS`] done; [`END_SESSION`] served.
 pub const SESSION_OK: u64 = 0;
-/// [`OPEN_SESSION`]: a cap is missing, or a word is malformed.
+/// [`OPEN_SESSION`]: the receive side is missing, or a word is malformed.
 pub const SESSION_INVALID: u64 = 1;
 /// [`OPEN_SESSION`]: logd holds [`LOG_SESSIONS_MAX`] sessions.
 pub const SESSION_FULL: u64 = 2;
@@ -449,8 +446,8 @@ pub const PROFILE_NAME_MAX: usize = 64;
 /// The badge sessiond mints on a session's log endpoint's original to send
 /// [`END_SESSION`]: [`SESSION_MINTER`] with no rights over identity 0. A
 /// process of the session holds only a badged SEND, from which no badge is
-/// derived, so none can end the session; procmgr and logd, which hold an
-/// un-badged SEND on the endpoint, are trusted not to mint the badge.
+/// derived, so none can end the session; procmgr, which holds an un-badged
+/// SEND on the endpoint, is trusted not to mint the badge.
 pub const END_BADGE: u64 = Badge::with_identity_bits(SESSION_MINTER, Rights::NONE, 0).raw();
 
 /// The badge sessiond mints a session's read capability with on the
@@ -660,8 +657,8 @@ const OPEN_SCOPE_SYSTEM: u64 = 1 << 16;
 /// [`OPEN_SESSION`]'s `data[0]` bit of the scope's `all`.
 const OPEN_SCOPE_ALL: u64 = 1 << 17;
 
-/// The session-minter rows. [`OPEN_SESSION`] admits fewer caps than it
-/// takes, since the kernel delivers a request whose transfer failed after the
+/// The session-minter rows. [`OPEN_SESSION`] admits no cap, though it takes
+/// one, since the kernel delivers a request whose transfer failed after the
 /// sender was committed with none (docs/ipc-design.md § Receive-Failure
 /// Policy): [`decode_minter`] then refuses it [`SESSION_INVALID`].
 const MINTER_ROWS: [Row<MinterOp>; 2] = [
@@ -672,7 +669,7 @@ const MINTER_ROWS: [Row<MinterOp>; 2] = [
         kind: SESSION_MINTER,
         rights: Need::Nothing,
         words: Count::between(4, OPEN_MAX_WORDS),
-        caps: Count::between(0, 3),
+        caps: Count::between(0, 1),
     },
     Row {
         op: MinterOp::Reset,
@@ -730,10 +727,6 @@ pub struct Open
 {
     /// The endpoint's receive side.
     pub receive: u64,
-    /// The un-badged SEND with GRANT on the endpoint.
-    pub send: u64,
-    /// The charge-only handle to the session's services' node.
-    pub charge: u64,
     /// The session's origin class.
     pub class: Class,
     /// The session's owner.
@@ -764,16 +757,11 @@ pub enum MinterRequest
 ///
 /// # Errors
 /// [`SESSION_UNAUTHORIZED`] when the identity names no [`Minter`];
-/// [`SESSION_INVALID`] for an [`OPEN_SESSION`] with fewer than three caps,
-/// a class but 0 or 1, a profile name that is not of the name form or longer
-/// than its words, a bit of `data[0]` it does not define, or more owners
-/// than [`LOG_SCOPE_OWNERS_MAX`] or than its words hold. The caller deletes the request's caps on an error.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the request read in place and the returned `MinterRequest` (248 B) with its read \
-              scope's owners; on its caller's stack, 32 KiB at the smallest (a std service's \
-              thread)"
-)]
+/// [`SESSION_INVALID`] for an [`OPEN_SESSION`] with no cap, a class but 0
+/// or 1, a profile name that is not of the name form or longer than its
+/// words, a bit of `data[0]` it does not define, or more owners than
+/// [`LOG_SCOPE_OWNERS_MAX`] or than its words hold. The caller deletes the
+/// request's cap on an error.
 pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, MinterRequest), u64>
 {
     let minter = Minter::from_identity(admitted.identity()).ok_or(SESSION_UNAUTHORIZED)?;
@@ -781,7 +769,7 @@ pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, Minte
     {
         MinterOp::Open =>
         {
-            let &[receive, send, charge] = admitted.caps()
+            let &[receive] = admitted.caps()
             else
             {
                 return Err(SESSION_INVALID);
@@ -823,8 +811,6 @@ pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, Minte
             };
             MinterRequest::Open(Open {
                 receive,
-                send,
-                charge,
                 class,
                 owner: OwnerId::from_words(admitted.word(1), admitted.word(2)),
                 profile,
@@ -874,7 +860,7 @@ pub fn minter_message(request: &MinterRequest) -> IpcMessage
                 _ => builder.build(),
             };
             // A name shorter than its last word pads it with zeros.
-            msg.replace_caps(&[open.receive, open.send, open.charge]);
+            msg.replace_caps(&[open.receive]);
             msg
         }
         MinterRequest::Reset => IpcMessage::new(RESET_SESSIONS),
@@ -1151,8 +1137,6 @@ mod tests
     {
         Open {
             receive: 0x31,
-            send: 0x32,
-            charge: 0x33,
             class: Class::Server,
             owner: OwnerId([7; 16]),
             profile: ProfileName::new(b"svc-test.1").unwrap(),
@@ -1240,17 +1224,23 @@ mod tests
         );
     }
 
-    // Defect caught: an OPEN_SESSION read with an unknown minter, a missing
-    // cap, an unknown class or a name outside the name form.
+    // Defect caught: an OPEN_SESSION read with an unknown minter, no receive
+    // side, a cap past it, an unknown class or a name outside the name form.
     #[test]
     fn malformed_minter_requests_are_refused()
     {
         let good = minter_message(&MinterRequest::Open(open()));
         let other = Badge::new(SESSION_MINTER, Rights::NONE, 2).unwrap().raw();
         assert_eq!(admit(&good, other), Err(SESSION_UNAUTHORIZED));
+        let mut no_cap = good;
+        no_cap.replace_caps(&[]);
+        assert_eq!(admit(&no_cap, SESSION_MINTER_BADGE), Err(SESSION_INVALID));
         let mut two_caps = good;
         two_caps.replace_caps(&[0x31, 0x32]);
-        assert_eq!(admit(&two_caps, SESSION_MINTER_BADGE), Err(SESSION_INVALID));
+        assert_eq!(
+            admit(&two_caps, SESSION_MINTER_BADGE),
+            Err(crate::gate::Refusal::CapCount.code())
+        );
         let with_head = |head: u64| {
             let mut words = [0u64; 5];
             words.copy_from_slice(good.words().get(..5).unwrap());

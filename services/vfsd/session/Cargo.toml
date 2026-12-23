@@ -11,6 +11,8 @@ publish.workspace = true
 # The session minter's wire types (`Minter`, `SessionId`, `RootPath`) and
 # bounds the records are sized by.
 ipc = { path = "../../../shared/ipc" }
+# `NsError`, the namespace protocol's codes (`refusal`).
+namespace-protocol = { path = "../../../shared/namespace-protocol" }
 
 [lints]
 workspace = true

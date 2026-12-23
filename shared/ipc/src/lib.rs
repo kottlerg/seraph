@@ -358,7 +358,7 @@ pub mod log_badges;
 
 /// Wire-protocol version of [`log_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const LOG_LABELS_VERSION: u32 = 17;
+pub const LOG_LABELS_VERSION: u32 = 18;
 pub mod log_labels;
 
 // ── Bootstrap protocol ──────────────────────────────────────────────────────

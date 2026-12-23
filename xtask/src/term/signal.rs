@@ -23,8 +23,9 @@
 //! subprocess orchestrator: every long-running step but three is a
 //! subprocess that receives SIGINT directly from the tty. The three, the
 //! host-lock admission wait (`--wait-host`, `crate::host_lock::admit`),
-//! the `compare-images` scratch-worktree lock wait, and the capped fuzz run, whose target runs in a process
-//! group of its own that the tty's SIGINT does not reach
+//! the `compare-images` scratch-worktree lock wait, and the fuzz run,
+//! capped or not, whose target runs in a process group of its own that the
+//! tty's SIGINT does not reach
 //! (`crate::commands::fuzz`), poll [`interrupted`] between their sleeps
 //! and fail when it is set, the fuzz run killing its group first, so the
 //! handler never visibly blocks the user from terminating.

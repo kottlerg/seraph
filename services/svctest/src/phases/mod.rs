@@ -216,6 +216,7 @@ pub mod setup_failure;
 pub mod shmem;
 pub mod snapshot;
 pub mod startup;
+pub mod std_runtime;
 pub mod superpage;
 pub mod svcmgr;
 pub mod swap;
@@ -292,6 +293,14 @@ fn logd_session_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(crash_reports::phases());
 }
 
+/// The phases of a child's pipes and of std's use of them, in order.
+fn stdio_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(pipes::phases());
+    out.extend_from_slice(pipestress::phases());
+    out.extend_from_slice(std_runtime::phases());
+}
+
 /// The phases after the startup and fixture-check ones, in order.
 fn ordered() -> Vec<Phase>
 {
@@ -336,8 +345,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(job_control::phases());
     out.extend_from_slice(restore::phases());
     out.extend_from_slice(shmem::phases());
-    out.extend_from_slice(pipes::phases());
-    out.extend_from_slice(pipestress::phases());
+    stdio_phases(&mut out);
     out.extend_from_slice(namespace::early());
     // fs_opens runs while the data partition's cache is still cold (its
     // eviction phase's CSpace case needs slots not yet provisioned) and writes

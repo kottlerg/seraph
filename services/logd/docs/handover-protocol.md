@@ -158,6 +158,7 @@ host-tested):
 | `SINK_LIST`, `SINK_SET` | `QUERY_DENIED` on a badge without `LOG_CONTROL_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
 | `LOG_FLUSH` | `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`, `FLUSH_VERSION_MISMATCH` or `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` before real-logd's first `HANDOVER_PULL` or `HANDOVER_RELEASE`, and `FLUSH_PENDING` (token 0, which asks the client for a new flush, and a 10 ms retry hint) from then on |
 | `HANDOVER_PULL`, `HANDOVER_RELEASE` on a log sender's SEND | `HANDOVER_REFUSED` |
+| `CRASH_ORIGIN` | `QUERY_DENIED` on a badge that is no crash report's, `QUERY_VERSION_MISMATCH` for another version, otherwise the system's origin (`CrashOrigin::System`): every sender init-logd receives from is on the master log endpoint |
 | `OPEN_SESSION`, `RESET_SESSIONS` | `SESSION_NOT_SERVED`, on which the session minter asks again |
 | `GET_LOG_CAP`, and a label no protocol defines | the empty reply, which carries no capability |
 
@@ -204,8 +205,8 @@ changed after the slot pass began (see
 | 3 | the instance number init-logd gave the name ([sinks.md](sinks.md) § Display names), at most `u32::MAX` |
 | 4..  | name bytes (packed via `IpcMessage::builder.bytes(4, ...)`, offset 32 in `data_bytes`) |
 
-The reply label's upper 16 bits carry the name length again (stream-
-protocol convention). Real-logd installs each slot into its own
+Bits 16-25 of the reply label (`ipc::stream_labels::length_bits`) carry the
+name length again, as on every chunk. Real-logd installs each slot into its own
 hash-keyed badge table via
 [`SlotTable::install_from_handover`](../slot-table/src/lib.rs), under the
 number init-logd gave it, and raises its own count of the name to that

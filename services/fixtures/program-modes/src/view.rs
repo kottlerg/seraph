@@ -19,7 +19,9 @@
 //!   whose hash is not its line's (services/viewd/docs/apps.md § Block checks).
 //! - `writable:<dir>`: a file made in `<dir>` takes 16 bytes, reads them back
 //!   and is removed.
-//! - `readonly:<dir>`: `<dir>` lists, and a file made in it is refused.
+//! - `readonly:<dir>`: `<dir>` lists, and a file made in it is refused:
+//!   `PermissionDenied`, or `Unsupported` where the directory's server serves
+//!   no create, as the view service's own directories.
 //! - `same:<a>:<b>`: `<a>` and `<b>` list the same names, and a file made in
 //!   `<a>`, when one can be, reads back in `<b>`: one directory at two names.
 //! - `cwd:<dir>`: a file made in `<dir>` reads back at its name alone, from
@@ -535,7 +537,17 @@ fn readonly(dir: &str) -> Result<(), String>
     let path = probe_path(dir);
     match std::fs::File::create(&path)
     {
-        Err(_) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "{path} refused {e:?}, not PermissionDenied or Unsupported"
+        )),
         Ok(file) =>
         {
             drop(file);

@@ -579,15 +579,17 @@ sessiond makes each session's budget node with `CREATE_SUB_NODE` under its own n
 node's handle ([memmgr IPC Interface § Node
 Handles](../services/memmgr/docs/ipc-interface.md#node-handles)). Under it, it makes two nodes: the
 services node, whose max is the profile's `services_share`, and the jobs node, whose max is
-`memory_max` less that share. The session's services, and every server's records for the session
-(vfsd's, the fs drivers', logd's), are charged to the services node; the leader is charged to the
-jobs node with `CREATE_CHARGE_NODE`, and every job within it. Under the jobs node sessiond makes the
-session-scratch node, whose max is the session-scratch quota, a quarter of the jobs node's max
-(`sessiond_config::launch::scratch_quota`); the view service charges `/temp`, `/runtime` and
-in-memory owner storage to it, and the leader's `/scratch` to the jobs node, through charge-only
-handles `INIT` carries, and each job's `/scratch` to the node the leader charges the job to, through
-the charge-only handle its `JOB_BADGE` carries. A job at the jobs node's max therefore leaves the
-session's services running, and a full `/temp` leaves the jobs three quarters of their node.
+`memory_max` less that share. The session's services, and the file servers' records for the session
+(vfsd's, the fs drivers'), are charged to the services node; the leader is charged to the jobs node
+with `CREATE_CHARGE_NODE`, and every job within it. logd's records for the session stay on logd's
+own node, bounded in number and size ([limits.md](limits.md) § init and logd). Under the jobs node
+sessiond makes the session-scratch node, whose max is the session-scratch quota, a quarter of the
+jobs node's max (`sessiond_config::launch::scratch_quota`); the view service charges `/temp`,
+`/runtime` and in-memory owner storage to it, and the leader's `/scratch` to the jobs node, through
+charge-only handles `INIT` carries, and each job's `/scratch` to the node the leader charges the job
+to, through the charge-only handle its `JOB_BADGE` carries. A job at the jobs node's max therefore
+leaves the session's services running, and a full `/temp` leaves the jobs three quarters of their
+node.
 
 Every process of the session is charged within the session node's subtree, so a program's pages
 count in its job, its session and sessiond, and never in an interface's subtree: svcmgr's stop list
@@ -599,8 +601,9 @@ reserve ([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-po
 
 A session's usage is its node's subtree pages, which sessiond reads with `NODE_QUERY_USAGE`; a
 job's is the subtree pages procmgr's child list reports. State a server holds on a session's behalf
-and charges to no node of the session (an interface's buffers, a compositor's surfaces) is charged
-to the session's services node once a server charges per-client state to its client (#1100).
+and charges to no node of the session (an interface's buffers, a compositor's surfaces), logd's
+records apart, is charged to the session's services node once a server charges per-client state to
+its client (#1100).
 
 ---
 

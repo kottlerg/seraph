@@ -23,7 +23,8 @@
 //! refused from a creator the rule does not admit: svctest, which has no
 //! identity in an unmarked tree, the identity app's host, whose entry does
 //! not carry `runs-unsealed`, the job leader, a job root whose entry
-//! carries it; on a launcher handle, by procmgr's request gate; and from a
+//! carries it; of a copy of the file with a segment too large in memory;
+//! on a launcher handle, by procmgr's request gate; and from a
 //! host of the agents app in a session of the `job-leader-sealed` profile,
 //! whose tree its profile leaves unmarked (`unmarked_tree`).
 //! procmgr's table tests show the rule's other cases
@@ -31,8 +32,9 @@
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::Set;
+use process_table::image_load::IMAGE_PAGES_MAX;
 use std::os::seraph::process::ArgvEnvCap;
-use std::os::seraph::{current_ipc_buf, startup_info};
+use std::os::seraph::{current_ipc_buf, namespace_lookup_file, root_dir_cap, startup_info};
 use svctest_fixtures::apps::{AGENT_APP, AGENT_ENTRY};
 
 use crate::bootstrap::Caps;
@@ -54,6 +56,10 @@ const AGENT_FILE: &[u8] = b"program-modes";
 /// The path a create names for [`AGENT_FILE`]: the one its creator walked.
 const AGENT_PATH: &str = "/system/tests/fixtures/programs/program-modes";
 
+/// The copy of [`AGENT_FILE`] the phase writes, with one segment raised past
+/// procmgr's bound on an image's pages.
+const LARGE_PATH: &str = "/data/owners/svctest/large-agent";
+
 /// The argument an agent's argv starts with, before its mode.
 const ARGV0: &str = "program-modes";
 
@@ -69,9 +75,10 @@ const AGENT_ARGS: [&str; 6] = [
 ];
 
 /// The agents of the phase: through `leader`, a host of the agents app
-/// creates an agent, which svctest reads the identity of, has the view
-/// service refuse to launch and to install `identity_host`'s view on,
-/// install the host's view on, and runs; the
+/// is refused an agent of an image past `IMAGE_PAGES_MAX` and then
+/// creates one of the file itself, which svctest reads the identity of,
+/// has the view service refuse to launch and to install
+/// `identity_host`'s view on, install the host's view on, and runs; the
 /// create is refused from svctest, from `identity_host`, from `leader`
 /// itself, and on a launcher handle, and a size past procmgr's bound is
 /// refused. `set` is the fixtures set.
@@ -82,7 +89,9 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
         identifier: AGENT_APP,
         entry: AGENT_ENTRY,
     };
-    let host = Host::start_as(leader.relay(), AGENT_APP, AGENT_ENTRY, PHASE);
+    let host = Host::start_as(leader, AGENT_APP, AGENT_ENTRY, PHASE);
+    large_image(&host);
+    // The create after that refusal, which procmgr serves.
     let reply = create_agent(host.relay(), None, &AGENT_ARGS);
     let handle = created(&reply, "the agent");
     expect_identity(
@@ -162,6 +171,58 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
     host.close(PHASE);
 }
 
+/// An agent of a copy of [`AGENT_FILE`] whose last `PT_LOAD` segment states
+/// more pages in memory than `IMAGE_PAGES_MAX`, all but the file's own bytes
+/// zeroes no file backs, is refused `INVALID_ELF` through `host`.
+fn large_image(host: &Host)
+{
+    let mut image =
+        std::fs::read(AGENT_PATH).unwrap_or_else(|e| panic!("{PHASE}: reading {AGENT_PATH}: {e}"));
+    let bytes = (IMAGE_PAGES_MAX + 1) * syscall_abi::PAGE_SIZE;
+    *last_load_memsz(&image)
+        .and_then(|at| image.get_mut(at..)?.first_chunk_mut())
+        .unwrap_or_else(|| panic!("{PHASE}: {AGENT_PATH} holds no PT_LOAD segment")) =
+        bytes.to_le_bytes();
+    std::fs::write(LARGE_PATH, &image)
+        .unwrap_or_else(|e| panic!("{PHASE}: writing {LARGE_PATH}: {e}"));
+    let (file, size) = namespace_lookup_file(root_dir_cap(), LARGE_PATH)
+        .unwrap_or_else(|e| panic!("{PHASE}: look up {LARGE_PATH}: {e}"));
+    let reply = create_agent_of(host.relay(), file, size, LARGE_PATH, &[]);
+    std::fs::remove_file(LARGE_PATH)
+        .unwrap_or_else(|e| panic!("{PHASE}: removing {LARGE_PATH}: {e}"));
+    expect_refused(
+        &reply,
+        procmgr_errors::INVALID_ELF,
+        "CREATE_UNSEALED of an image past IMAGE_PAGES_MAX",
+    );
+}
+
+/// The offset in the ELF64 file `image` of the `p_memsz` of its last
+/// `PT_LOAD` program header.
+fn last_load_memsz(image: &[u8]) -> Option<usize>
+{
+    /// The offsets of `e_phoff`, `e_phentsize` and `e_phnum` in the file
+    /// header, and of `p_memsz` in a program header.
+    const PHOFF: usize = 32;
+    const PHENTSIZE: usize = 54;
+    const PHNUM: usize = 56;
+    const MEMSZ: usize = 40;
+    /// The `p_type` of a loaded segment.
+    const PT_LOAD: u32 = 1;
+    let half = |at: usize| {
+        let bytes = image.get(at..)?.first_chunk()?;
+        Some(usize::from(u16::from_le_bytes(*bytes)))
+    };
+    let table = u64::from_le_bytes(*image.get(PHOFF..)?.first_chunk()?);
+    let table = usize::try_from(table).ok()?;
+    let entry = half(PHENTSIZE)?;
+    (0..half(PHNUM)?)
+        .rev()
+        .filter_map(|index| table.checked_add(index.checked_mul(entry)?))
+        .find(|&at| image.get(at..).and_then(<[u8]>::first_chunk) == Some(&PT_LOAD.to_le_bytes()))?
+        .checked_add(MEMSZ)
+}
+
 /// The same create refused in a tree no profile marked: a session of the
 /// `job-leader-sealed` profile, the job-leader session with `unsealed` left
 /// at its default, whose host of the agents app is refused `UNAUTHORIZED`.
@@ -169,7 +230,7 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
 pub(super) fn unmarked_tree(caps: &Caps)
 {
     let leader = JobLeader::open_profile(caps, SEALED_PROFILE, PHASE);
-    let host = Host::start_as(leader.relay(), AGENT_APP, AGENT_ENTRY, PHASE);
+    let host = Host::start_as(&leader, AGENT_APP, AGENT_ENTRY, PHASE);
     expect_refused(
         &create_agent(host.relay(), None, &[]),
         procmgr_errors::UNAUTHORIZED,
@@ -180,10 +241,8 @@ pub(super) fn unmarked_tree(caps: &Caps)
 }
 
 /// Send `CREATE_UNSEALED` of [`AGENT_FILE`], named [`AGENT_PATH`], through
-/// `endpoint` (procmgr's, a relay to it, or a handle), with the size `size`
-/// in place of the file's when given and an argv of [`ARGV0`] and `args`;
-/// procmgr's reply. The caps the request carries are gone afterwards,
-/// whatever the outcome.
+/// `endpoint`, with the size `size` in place of the file's when given
+/// ([`create_agent_of`]); procmgr's reply.
 fn create_agent(endpoint: u64, size: Option<u64>, args: &[&str]) -> Reply
 {
     let programs = super::procmgr::fixture_programs_dir();
@@ -191,6 +250,15 @@ fn create_agent(endpoint: u64, size: Option<u64>, args: &[&str]) -> Reply
         crate::ipc_util::ns::ns_lookup(programs, AGENT_FILE, 0xFFFF, current_ipc_buf())
             .unwrap_or_else(|e| panic!("{PHASE}: look up {AGENT_PATH}: {e:#x}"));
     let _ = syscall::cap_delete(programs);
+    create_agent_of(endpoint, file, size.unwrap_or(file_size), AGENT_PATH, args)
+}
+
+/// Send `CREATE_UNSEALED` of the file cap `file` with the size `size`, named
+/// `path`, through `endpoint` (procmgr's, a relay to it, or a handle), with an
+/// argv of [`ARGV0`] and `args`; procmgr's reply. `file` and the argv's cap
+/// are gone afterwards, whatever the outcome.
+fn create_agent_of(endpoint: u64, file: u64, size: u64, path: &str, args: &[&str]) -> Reply
+{
     let mut blob = format!("{ARGV0}\0");
     for arg in args
     {
@@ -203,10 +271,10 @@ fn create_agent(endpoint: u64, size: Option<u64>, args: &[&str]) -> Reply
         .expect("a nonempty argv builds a cap");
     let label = procmgr_labels::CREATE_UNSEALED | procmgr_labels::CREATE_ARGV_ENV;
     let builder = IpcMessage::builder(label)
-        .word(0, size.unwrap_or(file_size))
+        .word(0, size)
         .words(1, &argv_env.header_words());
-    let msg = procmgr_labels::with_unsealed_path(builder, label, AGENT_PATH.as_bytes())
-        .unwrap_or_else(|| panic!("{PHASE}: {AGENT_PATH} does not encode"))
+    let msg = procmgr_labels::with_unsealed_path(builder, label, path.as_bytes())
+        .unwrap_or_else(|| panic!("{PHASE}: {path} does not encode"))
         .cap(file)
         .cap(argv_env.cap())
         .build();

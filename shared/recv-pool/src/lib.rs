@@ -24,7 +24,8 @@
 //!
 //! [`log_recv_failure`] is the guard's default diagnostic hook for a std
 //! service, a pool's or any other blocking receive loop's: it logs the two
-//! lines of a failure streak in the words every service uses for them.
+//! lines of a failure streak in the words every service uses for them, and
+//! ends the process after the fatal one.
 //!
 //! The crate spawns `std` threads, so it compiles only for seraph.
 
@@ -32,19 +33,42 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use ipc::IpcMessage;
-use ipc::recv_guard::{RecvFailureStage, RecvGuard};
+use ipc::recv_guard::{EXIT_RECV_WEDGE, RecvFailureStage, RecvGuard};
 use ipc::serve::{Reply, next_request};
 
 /// The default `RecvGuard` diagnostic hook: the first failure of a streak at
-/// warn, the fatal one, after which the guard ends the process, at error.
+/// warn, and the fatal one at error, after which it ends the process itself,
+/// with [`EXIT_RECV_WEDGE`], and does not return ([`end_wedged`]).
 pub fn log_recv_failure(stage: RecvFailureStage, err: i64)
 {
     match stage
     {
         RecvFailureStage::First => std::os::seraph::log!(warn: "receive failing, err={err}"),
-        RecvFailureStage::Fatal => std::os::seraph::log!(error: "receive wedged, err={err}"),
+        RecvFailureStage::Fatal => end_wedged(err),
+    }
+}
+
+/// Log the fatal line and end the process through `std::process::exit`,
+/// which gives a process whose log sender sends its lines
+/// (`std::os::seraph::log::send_from_thread`) the time to send them, this one
+/// last; the guard's own exit would leave them unsent. The line and the exit
+/// share one deadline of [`log::LOG_CALL_TIMEOUT_MS`], so a log receiver that
+/// answers nothing holds the end back no longer than that, whatever number of
+/// lines is queued: the lines unsent by then are lost.
+fn end_wedged(err: i64) -> !
+{
+    let end = || {
+        std::os::seraph::log!(error: "receive wedged, err={err}");
+        std::process::exit(EXIT_RECV_WEDGE.cast_signed())
+    };
+    let bound = Duration::from_millis(u64::from(log::LOG_CALL_TIMEOUT_MS));
+    match Instant::now().checked_add(bound)
+    {
+        Some(deadline) => std::os::seraph::with_call_deadline(deadline, end),
+        None => end(),
     }
 }
 

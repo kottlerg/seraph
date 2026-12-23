@@ -78,7 +78,7 @@ the `stopsrc` fixture
 ([services/fixtures/service-modes/README.md#stopsrc](../fixtures/service-modes/README.md#stopsrc)),
 which the svctest boot stages: stopsrc restarts, so the source oomd finds started after oomd, and
 starts a job. svctest also opens an operator session whose leader, the `leader` fixture, runs
-`/system/tests/fixtures/programs/crashme oom-hold 512`, a job larger than stopsrc's 64-page one.
+`/apps/test.seraph.crashme/bin/crashme oom-hold 512`, a job larger than stopsrc's 64-page one.
 memhog fills the pool up to the reserve; oomd stops the crashme job after the grace, then stopsrc's
 job, then the session or sessions, then memhog, a cooldown apart; the session's relay gives the
 leader's end. The level falls to `NORMAL`, memhog's next instance is idle, and oomd has logged one

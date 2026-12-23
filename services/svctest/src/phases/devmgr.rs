@@ -272,6 +272,13 @@ fn class_kind_deny_phase(caps: &Caps)
         (dl::BIND_DRIVERS, "BIND_DRIVERS"),
         (dl::MINT_CLASS_SEND, "MINT_CLASS_SEND"),
         (dl::ACPI_REGION_GRANT, "ACPI_REGION_GRANT"),
+        (dl::QUERY_HOST_BRIDGE, "QUERY_HOST_BRIDGE"),
+        (dl::QUERY_ACPI_RESOURCES, "QUERY_ACPI_RESOURCES"),
+        (dl::ACPI_PCI_CONFIG, "ACPI_PCI_CONFIG"),
+        (dl::OSC_RESULT, "OSC_RESULT"),
+        (dl::BRIDGE_WINDOWS, "BRIDGE_WINDOWS"),
+        (dl::PRT_TABLE, "PRT_TABLE"),
+        (dl::ACPI_HOTPLUG, "ACPI_HOTPLUG"),
     ]
     {
         assert_denies(caps.serial_class, label, name, "the client kind");

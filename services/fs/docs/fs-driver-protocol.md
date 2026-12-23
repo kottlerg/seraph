@@ -503,12 +503,15 @@ deletes the handle ([Refusals](#refusals-memory-bounds-and-failures)).
 **Session cap.** A session cap names its session to `FS_OPEN` and carries no
 request of its own: a filesystem label sent on it is answered
 `INVALID_BADGE`, and an `NS_*` label `NsError::NotSupported`. Whoever holds
-a copy can open, with any file node cap of the driver it holds, in the
-session, charged to the session's node. Its `IDENTIFY` right lets the client
+a copy can open in the session, charged to the session's node, with any file
+node cap it holds on the endpoint the session was started on. A node cap of
+the same driver on another endpoint
+([§ Per-session endpoints](#per-session-endpoints)) needs a session started
+through a cap on that one. The session cap's `IDENTIFY` right lets the client
 ask the kernel whether a node cap it holds is on the same endpoint
 (`SYS_ENDPOINT_IDENTIFY`,
 [core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_endpoint_identify-73)), so
-a client with sessions on several drivers finds the one a file's driver keeps without asking any
+a client with several sessions finds the one a file's node cap opens in without asking any
 server; the copy an `FS_OPEN` carries needs only `SEND`.
 
 **Pages and records.** A session's pages hold its records and nothing of the
@@ -1460,10 +1463,12 @@ write.
 A driver also ends on its own before or outside its service, with codes
 that are not `fs_labels` constants:
 
-- the reason `0` when its bootstrap round, its page-cache setup, or the
-  spawn of its eviction worker fails, before it serves any request;
+- `EXIT_SETUP_FAILED` (`0x0F11`), when its setup fails, before it serves any
+  request, or when a receive thread it starts has no IPC buffer page
+  ([docs/supervision.md § Setup Failure](../../../docs/supervision.md#setup-failure));
 - ruststd's startup-failure codes (`0x0F01..=0x0F02`), before `main`;
-- `EXIT_RECV_WEDGE` (`0x0F10`), when its receive loop wedges
+- `EXIT_RECV_WEDGE` (`0x0F10`), when a receive loop or an endpoint wait set
+  of it wedges
   ([docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure
   Policy).
 

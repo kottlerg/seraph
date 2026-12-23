@@ -80,6 +80,15 @@ const POINT_BOUND: Duration = Duration::from_secs(10);
 /// first reaches procmgr after the place is free is admitted at once.
 const TAKE_HEAD_START: Duration = Duration::from_millis(50);
 
+/// What [`AccountStall::start`] waits for, whichever comes first.
+enum Reached
+{
+    /// procmgr's first call on the account, its label.
+    Account(u64),
+    /// The request's answer, its label.
+    Answer(u64),
+}
+
 /// A capture held by its account: a thread of svctest serves the endpoint a
 /// SEND on which is the request's account, and holds procmgr's first call on
 /// it unanswered until told to refuse it.
@@ -98,7 +107,8 @@ impl AccountStall
     /// `target`, sending it again while procmgr refuses it `BUSY`
     /// (`crate::ipc_util::procmgr_call`) or `NOT_QUIESCED`. Return once the
     /// server holds procmgr's `REQUEST_MEMORY_CAPS`, so the request is
-    /// admitted and in flight.
+    /// admitted and in flight. A request answered before procmgr calls the
+    /// account fails the phase with the answer's label.
     fn start(
         target: u64,
         build: impl Fn(u64) -> IpcMessage + Send + 'static,
@@ -110,7 +120,8 @@ impl AccountStall
         let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
             .unwrap_or_else(|e| panic!("{PHASE}: {what}: deriving the account's SEND failed: {e}"));
 
-        let (held_tx, held_rx) = mpsc::channel::<u64>();
+        let (held_tx, held_rx) = mpsc::channel::<Reached>();
+        let answered_tx = held_tx.clone();
         let (refuse_tx, refuse_rx) = mpsc::channel::<()>();
         let server = std::thread::Builder::new()
             .name("stalled-account".into())
@@ -125,7 +136,7 @@ impl AccountStall
                     let _ = syscall::cap_delete(cap);
                 }
                 held_tx
-                    .send(req.label)
+                    .send(Reached::Account(req.label))
                     .unwrap_or_else(|_| panic!("{PHASE}: {what}: the account's report failed"));
                 refuse_rx
                     .recv()
@@ -163,6 +174,9 @@ impl AccountStall
                     if reply.label != procmgr_errors::NOT_QUIESCED || start.elapsed() > POINT_BOUND
                     {
                         let _ = syscall::cap_delete(send);
+                        // Once the account was called, `start` has returned
+                        // and nothing receives this.
+                        let _ = answered_tx.send(Reached::Answer(reply.label));
                         break reply.label;
                     }
                     std::thread::sleep(Duration::from_millis(5));
@@ -170,9 +184,15 @@ impl AccountStall
             })
             .unwrap_or_else(|e| panic!("{PHASE}: {what}: request thread spawn failed: {e}"));
 
-        let label = held_rx
-            .recv()
-            .unwrap_or_else(|_| panic!("{PHASE}: {what}: the account never received a call"));
+        let label = match held_rx.recv()
+        {
+            Ok(Reached::Account(label)) => label,
+            Ok(Reached::Answer(code)) =>
+            {
+                panic!("{PHASE}: {what}: replied {code} before procmgr called the account")
+            }
+            Err(e) => panic!("{PHASE}: {what}: the account never received a call: {e}"),
+        };
         assert_eq!(
             label,
             memmgr_labels::REQUEST_MEMORY_CAPS,

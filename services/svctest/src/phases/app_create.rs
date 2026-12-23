@@ -951,7 +951,8 @@ impl Apps
 ///     creates an agent from a file no seal lists (`CREATE_UNSEALED`),
 ///     recorded as an agent of its app, which runs and finds that identity
 ///     and the path it was created from; the create is refused from svctest,
-///     from the identity app, from the job leader and on a launcher handle
+///     from the identity app, from the job leader, of an image past
+///     procmgr's bound on its pages and on a launcher handle
 ///     (`super::app_agents`).
 /// 11. Each refusal fixture is created and answered as its defect says, and
 ///     every launch app is created again, twice over: more seals than

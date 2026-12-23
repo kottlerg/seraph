@@ -305,13 +305,13 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_mins(2);
 pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 {
     validate_sysroot_for_launch(ctx, args.arch)?;
-    if let Some(harness) = staged_harness(&ctx.sysroot)
+    if let Some((harness, staged)) = staged_harness(&ctx.sysroot)
     {
         bail!(
-            "the hotplug case boots its fixture with no harness beside it, and {} stages {}'s \
-             recipe, whose phases would run through the root driver's stop and the losses the \
+            "the hotplug case boots its fixture with no harness beside it, and {} stages {}, \
+             whose phases would run through the root driver's stop and the losses the \
              case makes: restore the default staging with `cargo xtask mkdisk --arch {}` first",
-            ctx.sysroot.join(SERVICES).display(),
+            ctx.sysroot.join(staged).display(),
             harness.name(),
             args.arch
         );
@@ -358,22 +358,18 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     Ok(())
 }
 
-/// The directory of the sysroot whose recipes svcmgr starts at boot.
-const SERVICES: &str = "system/config/svcmgr/services";
-
 /// The harness a supervisor launches (`ImageHarness::SUPERVISED`) whose
 /// staging file ([`ImageHarness::staged`]) the sysroot at `sysroot` holds,
-/// if any. Such a harness runs beside the fixture in every boot of the case: its phases look up paths at `/` while
+/// if any, with that file's path relative to it. Such a harness runs beside the fixture in every boot of the case: its phases look up paths at `/` while
 /// the storage boots stop the root mount's driver and remove the boot disk,
 /// and its failure shuts the system down before the host has read the loss
 /// it waits for, so the case's verdict would hang on the order of two
 /// unrelated tasks. The case refuses such a sysroot.
-fn staged_harness(sysroot: &Path) -> Option<ImageHarness>
+fn staged_harness(sysroot: &Path) -> Option<(ImageHarness, &'static str)>
 {
-    ImageHarness::SUPERVISED.into_iter().find(|harness| {
-        harness
-            .staged()
-            .is_some_and(|staged| sysroot.join(staged).is_file())
+    ImageHarness::SUPERVISED.into_iter().find_map(|harness| {
+        let staged = harness.staged()?;
+        sysroot.join(staged).is_file().then_some((harness, staged))
     })
 }
 
@@ -1031,26 +1027,42 @@ mod tests
 
     // Defect caught: the case booted beside a staged harness, whose phase
     // failed at the root driver's stop and shut the system down before vfsd's
-    // loss of its root was read, failing the case by the order of two tasks.
+    // loss of its root was read, failing the case by the order of two tasks;
+    // or a refusal that names a file other than the one that stages it, as
+    // usertest's profile named as a recipe of svcmgr's directory.
     #[test]
     fn a_sysroot_staging_a_harness_is_named()
     {
         let root =
             std::env::temp_dir().join(format!("xtask-hotplug-staged-{}", std::process::id()));
-        let services = root.join(SERVICES);
-        std::fs::create_dir_all(&services).unwrap();
-        std::fs::write(
-            services.join("vfsd.svc"),
-            "binary = /system/services/vfsd\n",
-        )
-        .unwrap();
+        let write = |path: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x\n").unwrap();
+            path
+        };
+        write("system/config/svcmgr/services/vfsd.svc");
+        write("system/config/profiles/console.profile");
         assert_eq!(staged_harness(&root), None);
-        std::fs::write(
-            services.join("svctest.svc"),
-            "binary = /system/tests/svctest\n",
-        )
-        .unwrap();
-        assert_eq!(staged_harness(&root), Some(ImageHarness::Svctest));
+        for (harness, staged) in [
+            (
+                ImageHarness::Svctest,
+                "system/config/svcmgr/services/svctest.svc",
+            ),
+            (
+                ImageHarness::Usertest,
+                "system/config/profiles/usertest.profile",
+            ),
+            (
+                ImageHarness::Ubench,
+                "system/config/svcmgr/services/ubench.svc",
+            ),
+        ]
+        {
+            let path = write(staged);
+            assert_eq!(staged_harness(&root), Some((harness, staged)));
+            std::fs::remove_file(&path).unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

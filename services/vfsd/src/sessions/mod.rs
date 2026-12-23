@@ -55,6 +55,7 @@ use namespace_protocol::{
 };
 use root_backend::{SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
+use session::refusal::refusal_label;
 use session::{
     Anchor, Anchors, MAX_SESSIONS, MAX_SETS, Owners, PAGE_BYTES, SESSIONS_PER_SET, Serving, Table,
     Watches, anchor_index, anchor_node, set_of,
@@ -733,8 +734,7 @@ fn anchored_root(
 ///
 /// # Errors
 ///
-/// `Some` as [`enter`] answers it, `None` when the walk or the narrowing
-/// fails.
+/// As [`enter`], for the narrowing too.
 fn anchor_cap(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -746,7 +746,7 @@ fn anchor_cap(
     let full = enter(rt, id, path, ipc_buf)?;
     let narrowed = narrow(full, rights, ipc_buf);
     let _ = syscall::cap_delete(full);
-    narrowed.ok_or(None)
+    narrowed.map_err(walk_failure)
 }
 
 /// A full-rights driver cap of session `id` on the directory at `path` of
@@ -759,10 +759,11 @@ fn anchor_cap(
 ///
 /// # Errors
 ///
-/// `Some` when the session's endpoint to the driver is not there, or the
-/// mount's endpoint yields no SEND or badge to reach it on
-/// ([`Unreached::Failed`], logged); `None` when the tree has no filesystem
-/// at `path` or the walk fails.
+/// `None` when there is no such directory: the tree has no filesystem at
+/// `path`, or the driver answers the walk so. `Some` when that was not
+/// learned: the session's endpoint to the driver is not there, the mount is
+/// being restarted, the mount's endpoint yields no SEND or badge to reach it
+/// on ([`Unreached::Failed`], logged), or the walk fails ([`walk_failure`]).
 fn enter(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -777,6 +778,7 @@ fn enter(
         {
             WalkStart::Mount(idx) => (idx, None),
             WalkStart::Fallthrough(idx) => (0, Some(backend.fallthrough_of(idx))),
+            WalkStart::Restarting => return Err(Some(Unreached::Failed)),
         };
         let mount = backend.mounted(node).ok_or(None)?;
         drop(backend);
@@ -813,7 +815,27 @@ fn enter(
     }
     let end = crate::walk_root_mount_path(start, &rest, ipc_buf);
     let _ = syscall::cap_delete(start);
-    end.ok_or(None)
+    end.map_err(walk_failure)
+}
+
+/// How a walk that ended with `error` failed, as [`enter`] answers it:
+/// `None` for a directory that is not there, `Some` for a bound or a failure,
+/// which says nothing of the directory.
+const fn walk_failure(error: NsError) -> Option<Unreached>
+{
+    match error
+    {
+        NsError::NotFound | NsError::NotADirectory | NsError::InvalidName => None,
+        NsError::OutOfResources => Some(Unreached::Limit),
+        NsError::PermissionDenied
+        | NsError::IsADirectory
+        | NsError::InvalidOffset
+        | NsError::InvalidMemoryCap
+        | NsError::InvalidCookie
+        | NsError::Evicted
+        | NsError::IoError
+        | NsError::NotSupported => Some(Unreached::Failed),
+    }
 }
 
 /// A SEND of session `id` on its endpoint to `driver`, carrying `badge`;
@@ -873,22 +895,27 @@ const fn ns_error(unreached: Unreached) -> NsError
 }
 
 /// The cap of the node `cap` addresses, at `rights` within its own.
-fn narrow(cap: u64, rights: NamespaceRights, ipc_buf: *mut u64) -> Option<u64>
+///
+/// # Errors
+///
+/// The driver's error, or `IoError` when it does not answer, or answers with
+/// no cap or no known code.
+fn narrow(cap: u64, rights: NamespaceRights, ipc_buf: *mut u64) -> Result<u64, NsError>
 {
     let msg = IpcMessage::builder(ns_labels::NS_FORWARD)
         .word(0, forward_rights_word(rights, rights))
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let reply =
-        unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }.ok()?;
+    let reply = unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
+        .map_err(|_| NsError::IoError)?;
     let first = reply.caps().first().copied();
     if reply.label != 0
     {
         delete_caps(reply.caps());
-        return None;
+        return Err(NsError::from_label(reply.label).unwrap_or(NsError::IoError));
     }
     delete_caps(reply.caps().get(1..).unwrap_or_default());
-    first
+    first.ok_or(NsError::IoError)
 }
 
 /// [`vfsd_labels::OWNER_ROOT`].
@@ -961,7 +988,7 @@ fn owner_directory(
     }
     let narrowed = narrow(dir, rights, ipc_buf);
     let _ = syscall::cap_delete(dir);
-    narrowed.ok_or(vfsd_errors::IO_ERROR)
+    narrowed.map_err(|_| vfsd_errors::IO_ERROR)
 }
 
 /// The directory `name` in the directory `parent` addresses, made when
@@ -1097,7 +1124,8 @@ fn request_pages(handle: u64, pages: u64, ipc_buf: *mut u64) -> Result<(u64, u64
         {}
         memmgr_errors::LIMIT
         | memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS
-        | memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT => return Err(vfsd_errors::OUT_OF_MEMORY),
+        | memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT
+        | memmgr_errors::QUOTA => return Err(vfsd_errors::OUT_OF_MEMORY),
         _ => return Err(vfsd_errors::IO_ERROR),
     }
     let cap = reply.caps().first().copied();
@@ -1160,9 +1188,12 @@ fn set_loop(rt: &'static VfsdRuntime, set: u64)
     serve_set(rt, set, ipc_buf);
 }
 
-/// [`set_loop`]'s loop, on the thread's registered IPC buffer `ipc_buf`.
+/// [`set_loop`]'s loop, on the thread's registered IPC buffer `ipc_buf`. The
+/// wait goes through a receive guard (docs/ipc-design.md § Receive-Failure
+/// Policy), so one that keeps failing ends vfsd instead of spinning.
 fn serve_set(rt: &'static VfsdRuntime, set: u64, ipc_buf: *mut u64) -> !
 {
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::in_wait_set();
     // The session whose request was served last, marked served in the state
     // from before its caps are read until it is answered.
@@ -1180,11 +1211,16 @@ fn serve_set(rt: &'static VfsdRuntime, set: u64, ipc_buf: *mut u64) -> !
                 drop_session(&record, caps, ipc_buf);
             }
         }
-        let Ok(token) = syscall::wait_set_wait(set)
-        else
+        let token = match syscall::wait_set_wait(set)
         {
-            continue;
+            Ok(token) => token,
+            Err(e) =>
+            {
+                guard.on_failure(e);
+                continue;
+            }
         };
+        guard.on_success();
         let Ok(slot) = u16::try_from(token)
         else
         {
@@ -1365,11 +1401,13 @@ impl NamespaceBackend for NoEntries
 }
 
 /// Serve a request on anchor `index` of session `id`: its own
-/// `NS_FORWARD` with no path here; a walk relayed to the held cap as an
+/// `NS_FORWARD` with no path, and an `NS_LOOKUP` with none, which names
+/// nothing, here; a walk relayed to the held cap as an
 /// `NS_FORWARD` bounded by the caller's rights; an `NS_STAT` or
 /// `NS_READDIR` the caller's rights admit relayed as it came; any other label
 /// relayed as it came, caps included, only from a cap of the anchor's whole
-/// rights.
+/// rights. vfsd's own refusal is in the codes of the request's protocol
+/// ([`refusal_label`]).
 fn serve_anchor(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -1399,7 +1437,7 @@ fn serve_anchor(
     else
     {
         delete_caps(recv.caps());
-        reply.set(IpcMessage::new(NsError::NotFound.as_label()));
+        reply.set_status(refusal_label(recv.label, NsError::NotFound));
         return;
     };
     let opcode = recv.label & 0xFFFF;
@@ -1407,7 +1445,7 @@ fn serve_anchor(
     let mut lent = Lent::default();
     let relayed = match opcode
     {
-        ns_labels::NS_FORWARD if path_len == 0 =>
+        ns_labels::NS_LOOKUP | ns_labels::NS_FORWARD if path_len == 0 =>
         {
             delete_caps(recv.caps());
             namespace_protocol::dispatch_request(&mut NoEntries, recv, mint, reply);
@@ -1455,14 +1493,14 @@ fn serve_anchor(
             if namespace_protocol::is_kind_flagged(recv.badge) || rights != u64::from(anchor.rights)
             {
                 delete_caps(recv.caps());
-                reply.set(IpcMessage::new(NsError::PermissionDenied.as_label()));
+                reply.set_status(refusal_label(recv.label, NsError::PermissionDenied));
                 return;
             }
             let Some(caps) = Lent::of(recv.caps())
             else
             {
                 delete_caps(recv.caps());
-                reply.set(IpcMessage::new(NsError::IoError.as_label()));
+                reply.set_status(refusal_label(recv.label, NsError::IoError));
                 return;
             };
             lent = caps;
@@ -1499,8 +1537,9 @@ fn answer_relay(
     reply.set_or_delete_caps(match outcome
     {
         Ok(answer) => answer,
-        Err(Unanswered::Expired) => expired(),
-        Err(Unanswered::Unsent) => IpcMessage::new(NsError::NotFound.as_label()),
+        // A walk is relayed under another namespace label than it came with,
+        // so the codes are the same protocol's.
+        Err(unanswered) => IpcMessage::new(refusal_label(relayed.label, unanswered.error())),
     });
 }
 
@@ -1524,6 +1563,35 @@ enum Unanswered
     Expired,
     /// No call was made, or the call was refused or cut off.
     Unsent,
+    /// The held cap was gone and the walk to the anchor's directory did not
+    /// reach it.
+    Unreached(Unreached),
+    /// The held cap was gone and the walk found no directory at the anchor's
+    /// path.
+    Absent,
+}
+
+impl Unanswered
+{
+    /// The error the request is answered with: `NotFound` only for a
+    /// directory a walk learned is not there. A call its bound ended is
+    /// logged.
+    fn error(self) -> NsError
+    {
+        match self
+        {
+            Self::Expired =>
+            {
+                std::os::seraph::log!(
+                    warn: "session: a driver did not answer a relay within {FALLTHROUGH_TIMEOUT_MS} ms"
+                );
+                NsError::IoError
+            }
+            Self::Unsent => NsError::IoError,
+            Self::Unreached(unreached) => ns_error(unreached),
+            Self::Absent => NsError::NotFound,
+        }
+    }
 }
 
 /// Call anchor `index`'s held cap with `msg`, bounded by
@@ -1566,11 +1634,8 @@ fn relay(
             break;
         }
         let rights = NamespaceRights::from_raw(anchor.rights);
-        let Ok(fresh) = anchor_cap(rt, id, anchor.path.as_bytes(), rights, ipc_buf)
-        else
-        {
-            return Err(Unanswered::Unsent);
-        };
+        let fresh = anchor_cap(rt, id, anchor.path.as_bytes(), rights, ipc_buf)
+            .map_err(|why| why.map_or(Unanswered::Absent, Unanswered::Unreached))?;
         let sessions = &rt.sessions;
         let mut state = sessions.lock();
         let open = state.table.at(id.slot).is_some_and(|(now, _)| now == id);
@@ -1676,13 +1741,4 @@ impl Lent
         delete_caps(&self.hold);
         delete_caps(&self.kept);
     }
-}
-
-/// The answer to a relay [`FALLTHROUGH_TIMEOUT_MS`] ended, logged.
-fn expired() -> IpcMessage
-{
-    std::os::seraph::log!(
-        warn: "session: a driver did not answer a relay within {FALLTHROUGH_TIMEOUT_MS} ms"
-    );
-    IpcMessage::new(NsError::IoError.as_label())
 }

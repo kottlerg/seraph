@@ -4,9 +4,12 @@
 // services/fixtures/leader/src/main.rs
 
 //! The session leader of the services layer's sessions: the leader every
-//! profile of the services layer names
-//! (`rootfs/system/config/sessiond/tests/`), so its sessions run no program
-//! (services/fixtures/leader/README.md).
+//! profile of the services layer (`rootfs/system/config/sessiond/tests/`)
+//! names but `job-leader` and `job-leader-sealed`, whose leader is a
+//! program-modes binary that takes none of the commands below
+//! (services/fixtures/program-modes/README.md § job leader), and
+//! `other-hidden`, whose leader never starts. So those sessions need no
+//! program of the image (services/fixtures/leader/README.md § Role).
 //!
 //! It reads `\n`-terminated lines from stdin and prints the prompt
 //! [`PROMPT`] before each command. `echo <args...>` prints its arguments

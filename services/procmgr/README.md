@@ -295,8 +295,9 @@ maps an attached page read-only on the instance's first fault on it
 ([services/memmgr/docs/memory-pool.md](../memmgr/docs/memory-pool.md#memory-objects)
 § Memory objects), so no instance can write it.
 
-- **Key.** An object is the image of one verified body: the body's hash and length as the
-  signature check returned them (§ Responsibilities, Image verification). Every instance of the
+- **Key.** An object is the image of one verified body: the body's hash and length, as the
+  signature check returned them (§ Responsibilities, Image verification) or, for an app's
+  executable, as the line of its verified seal states them. Every instance of the
   same signed bytes shares it, whatever path or name it was created under, and a binary replaced
   by other bytes gets an object of its own.
 - **Placement.** The object's bytes depend on where each segment lies in its pages, so procmgr
@@ -617,6 +618,9 @@ The shared state is behind these locks:
   looks a seal's root up and copies it, or stores one, and the client-waits lock guards the count
   of requests waiting on servers their senders chose (`process_table::client_waits`), whose holder
   counts. Neither holder takes another lock or makes a call.
+- The image-cache lock guards the shared images' objects (`image_cache::CACHE`). Its holder looks an
+  image up, adds one, or takes one out, takes no other lock, and makes no call but the one a growth
+  of its entries can make for procmgr's heap.
 - The retained-bodies lock guards the bodies kept between creates (`retained::BODIES`). Its holder
   looks a body up, adds one, or takes one out, and takes no other lock. A body is copied before the
   lock is taken and dropped after it is released, since each calls memmgr.

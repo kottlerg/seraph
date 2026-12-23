@@ -695,13 +695,16 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
 /// creator chooses who observes the child; and a release token is served
 /// `RELEASE_HOLD` alone.
 ///
-/// procmgr's app labels, every request on a launcher handle, a job-control
-/// handle or a session creator, and every `NARROW` are checked against
-/// their request-gate rows (`process_table::request_gate`) before anything
-/// reads them: their badge kind, rights, word count and cap count, so such a
-/// handle is served only the labels of `procmgr_labels::HANDLE_TABLE`, each
-/// with its right, and a session creator only the creates. A refused
-/// request's caps are deleted.
+/// procmgr's app labels, every label of `procmgr_labels::HANDLE_GATED_LABELS`
+/// and every request on a handle of a kind `procmgr_labels::HANDLE_TABLE` names
+/// other than a process handle (a launcher handle, a job-control handle, a view
+/// installer, a session creator, a job root, a verified-index handle, a tree
+/// creator) are checked against their request-gate rows
+/// (`process_table::request_gate`) before anything reads them: their badge
+/// kind, rights, word count and cap count. So such a handle is served only the
+/// labels of those rows, each with its right: a session creator the creates
+/// and, each with its right, `MINT_VIEW_INSTALLER`, `CONFIGURE_TREE` and
+/// `TRUST_EXTEND`. A refused request's caps are deleted.
 fn gate_refused(label: u64, req: &IpcMessage, reply: &mut Reply) -> bool
 {
     let refused = match process_table::request_gate(label, req.badge)
@@ -982,7 +985,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::CONFIGURE_TREE =>
         {
             // Admitted by `procmgr_labels::HANDLE_TABLE`: a session creator
-            // with the configure-tree right, one word, one cap.
+            // with the configure-tree right, one word or two, one cap or two.
             job_tree::handle_configure_tree(&req, ctx, reply);
         }
 
@@ -2023,7 +2026,8 @@ fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u6
 /// Handle `LIST_CHILDREN` — reply with one page of the children of the
 /// process the handle names, each with its name and its subtree's pages
 /// (`services/procmgr/docs/ipc-interface.md` § Label 27: `LIST_CHILDREN`).
-/// `dispatch_ipc` has refused it on any cap but a process handle.
+/// `dispatch_ipc` has refused it on any cap but a process handle and a
+/// launcher handle carrying `procmgr_labels::LAUNCHER_RIGHT_LIST_CHILDREN`.
 ///
 /// The page is read under the table lock: each child's badge, its name, and a
 /// copy of procmgr's memmgr SEND for it, badged with the child's memmgr

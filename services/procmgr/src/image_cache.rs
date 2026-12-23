@@ -28,7 +28,8 @@ use process_table::image_share::{ImageCache, ImageKey, ImageRef, Inserted};
 
 use crate::image::ImageBuffer;
 
-/// The cached objects. Its holder makes no IPC call and takes no other lock.
+/// The cached objects. Its holder makes no IPC call but the one a growth of
+/// the table's entries can make for procmgr's heap, and takes no other lock.
 static CACHE: Mutex<ImageCache> = Mutex::new(ImageCache::new());
 
 /// Slot in procmgr's `CSpace` of the image store's memmgr SEND, set once at

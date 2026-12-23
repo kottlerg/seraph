@@ -188,10 +188,12 @@ pub struct TreePlace
     /// The id of the process's tree, under which the bound on the requests
     /// waiting on servers their senders chose shares its places
     /// ([`crate::client_waits`]): a fresh one when the process was created on
-    /// a session creator, or by a fatal service or the un-badged creator, else
-    /// its creator's ([`ProcessTable::reserve_badge`]), so a session is one
-    /// tree, and so is each process a fatal service started with everything it
-    /// creates. A counter of the table's, from 1, never reused in a boot and
+    /// a session creator or a tree creator, or by a fatal service or the
+    /// un-badged creator, else its creator's ([`ProcessTable::reserve_badge`]).
+    /// So a session is two trees, its leader's with everything the leader
+    /// creates and its view service's, since both are created on the session's
+    /// creator; and each process a fatal service started is one with everything
+    /// it creates. A counter of the table's, from 1, never reused in a boot and
     /// never on the wire; a re-parenting changes no id.
     /// [`ProcessTable::insert`] sets it from the create's reservation.
     pub id: u64,

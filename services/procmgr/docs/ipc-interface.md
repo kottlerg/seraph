@@ -43,14 +43,14 @@ these refusals is `UNAUTHORIZED`, made before the label is served, and deletes t
 carried ([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern). A
 launcher handle gets none of them: its request gate decides every request on it first, and refuses
 one with `ipc::gate::REQUEST_REFUSED` (below). `READ_APP_FILE`, which names its sender too, and
-`CREATE_FROM_APP` are refused on a badge of any kind but the process's own, and `CREATE_FROM_APP`
-but on a session creator too (§ Session creator), by procmgr's request gate instead, with
-`ipc::gate::REQUEST_REFUSED` (§ Label 38, § Label 39); `QUERY_IDENTITY` is served on the process's
-own badge, on a process handle and on a launcher handle alone (§ Label 40), and `QUERY_ROOT` on the
-process's own badge alone (§ Label 59). `MINT_VIEW_INSTALLER`
-and `CONFIGURE_TREE` are served on a session creator alone, `INSTALL_VIEW` on a view installer
-alone, and `LIST_JOBS` and `DESTROY_JOB` on a job root alone, by the request gate too (§ Label 49,
-§ Label 50, § Label 51, § Jobs).
+`CREATE_FROM_APP` are refused on a badge of any kind but the process's own, `CREATE_FROM_APP`
+being served on a session creator and a tree creator too (§ Session creator, § Tree creator), by
+procmgr's request gate instead, with `ipc::gate::REQUEST_REFUSED` (§ Label 38, § Label 39);
+`QUERY_IDENTITY` is served on the process's own badge, on a process handle and on a launcher handle
+alone (§ Label 40), and `QUERY_ROOT` on the process's own badge alone (§ Label 59).
+`MINT_VIEW_INSTALLER` and `CONFIGURE_TREE` are served on a session creator alone, `INSTALL_VIEW` on
+a view installer alone, and `LIST_JOBS` and `DESTROY_JOB` on a job root alone, by the request gate
+too (§ Label 49, § Label 50, § Label 51, § Jobs).
 
 A **launcher handle**, the one handle a `CREATE_FROM_APP` reply carries (§ Label 39), is badged with
 a badge of kind `procmgr_labels::LAUNCHER_HANDLE` (kind 3) whose identity is the child's process
@@ -73,11 +73,11 @@ label's right too. No right of a launcher reaches the child's namespace, its mem
 
 | Right | Bit | Label it is served |
 |---|---|---|
-| `LAUNCHER_RIGHT_START` | 0 | `START_PROCESS` (§ Label 2): no data word, no cap |
+| `LAUNCHER_RIGHT_START` | 0 | `START_PROCESS` (§ Label 2): no data word or two, no cap |
 | `LAUNCHER_RIGHT_DESTROY` | 1 | `DESTROY_PROCESS` (§ Label 8): no data word, no cap |
 | `LAUNCHER_RIGHT_QUERY` | 2 | `QUERY_PROCESS` (§ Label 9): no data word, no cap; and `QUERY_IDENTITY` (§ Label 40) |
 | `LAUNCHER_RIGHT_CONFIGURE_PIPE` | 3 | `CONFIGURE_PIPE` (§ Label 11), before the start: two data words, three caps |
-| `LAUNCHER_RIGHT_OBSERVE` | 4 | `OBSERVE` (§ Label 44): one data word, one cap |
+| `LAUNCHER_RIGHT_OBSERVE` | 4 | `OBSERVE` (§ Label 44): one or two data words, one cap |
 | `LAUNCHER_RIGHT_LIST_CHILDREN` | 5 | `LIST_CHILDREN` (§ Label 27): one or two data words, no cap |
 | `LAUNCHER_RIGHT_DESTROY_CHILD` | 6 | `DESTROY_CHILD` (§ Label 28): one data word, no cap |
 | `LAUNCHER_RIGHT_STOP` | 7 | `STOP` (§ Label 41): no data word, no cap |
@@ -103,7 +103,7 @@ serves the label of each right it carries and refuses any other request with
 | `JOB_RIGHT_STOP` | 0 | `STOP` (§ Label 41): no data word, no cap |
 | `JOB_RIGHT_CONTINUE` | 1 | `CONTINUE` (§ Label 42): no data word, no cap |
 | `JOB_RIGHT_INTERRUPT` | 2 | `INTERRUPT` (§ Label 43): two data words, no cap |
-| `JOB_RIGHT_OBSERVE` | 3 | `OBSERVE` (§ Label 44): one data word, one cap |
+| `JOB_RIGHT_OBSERVE` | 3 | `OBSERVE` (§ Label 44): one or two data words, one cap |
 
 A process handle is served `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE` too, with the same
 data words and caps, and a badge of any other kind none of them. They add no authority class to the
@@ -305,15 +305,17 @@ bounds these requests per client and per process tree as well
   of their requests ends within its bounds. A sender outside the set, a system-reserve driver or
   service among them, is one of the other senders.
 - **One place per tree.** Of the other senders' places, the senders of one process tree hold one at
-  most. A tree is a process that a fatal service creates, or that a create on a session creator
-  makes (§ Session creator), with every process it and its descendants create: procmgr gives such a
-  process a tree id of its own (`jobs::TreePlace::id`, drawn from a counter never reused in a boot
-  and never on the wire), and every other create gives the child its creator's. A session is one
-  tree, and so is each service svcmgr starts, each driver devmgr starts and each filesystem driver
-  vfsd starts, with everything it creates. A badge that names no process, the debug authority's
+  most. A tree is a process that a fatal service creates, or that a create on a session creator or
+  a tree creator makes (§ Session creator, § Tree creator), with every process it and its
+  descendants create: procmgr gives such a process a tree id of its own (`jobs::TreePlace::id`,
+  drawn from a counter never reused in a boot and never on the wire), and every other create gives
+  the child its creator's. A session is two trees, its leader's, with everything the leader and its
+  descendants create, and its view service's, so a session can hold two places. Each service svcmgr
+  starts, each driver devmgr starts and each filesystem driver vfsd starts is one, with everything
+  it creates. A badge that names no process, the debug authority's
   that carries every `SNAPSHOT`, is one tree of its own. The cost is by design: the requests of the
   ten labels of one tree are served one at a time, one refused `BUSY` while another sender of its
-  tree has one in flight, even with a place free, so a session's processes that spawn at once take
+  tree has one in flight, even with a place free, so a session's jobs that spawn at once take
   turns, each resent after `ipc::procmgr_busy`'s pause.
 - **Order.** A tree whose request is refused for want of a free place is queued, one entry per
   tree, in the order of its first refusal, and the free places are kept for the queued trees,
@@ -808,7 +810,6 @@ procmgr deletes its own afterwards. A view with no cap copies nothing.
 |---|---|
 | endpoint | Process handle (badged endpoint from the create reply's cap[0]), or a launcher handle carrying `LAUNCHER_RIGHT_START` (§ Messages) |
 | label | 2 |
-
 | data[0], data[1] | Optional, both or neither: the number the creator gives the child, then its own number, each fitting a `u32` |
 
 The process is identified by the badge embedded in the endpoint capability.
@@ -978,9 +979,12 @@ caps, a zero cap, an unknown direction, or a direction already configured).
 ### Label 12: `CONFIGURE_NAMESPACE`
 
 Install the namespace caps a created, not yet started child receives. Sent on
-the process handle. procmgr holds no namespace cap of its own; this call is the
+the process handle. procmgr holds no namespace cap of its own. This call is the
 only path that installs `ProcessInfo.system_root_cap` and
-`ProcessInfo.current_dir_cap`, and without it both stay zero.
+`ProcessInfo.current_dir_cap` in a child `CREATE_PROCESS` or `CREATE_FROM_FILE`
+made, and without it both stay zero there. A child `CREATE_FROM_APP` or
+`CREATE_UNSEALED` made has no process handle to send it on, and takes both from
+its committed view at the start (§ Label 2, § Label 50).
 
 **Request:**
 
@@ -2205,8 +2209,8 @@ gives the executable's length. The limits are the seal format's
 procmgr serves it as follows:
 
 1. **Gate.** procmgr's request gate (`procmgr_labels::APP_TABLE`) admits the label on a client
-   badge (kind 0) and on a session creator (kind 6; § Session creator), with any rights, 2 to 63
-   data words and 1 to 4 caps, before any other check; it
+   badge (kind 0), on a session creator (kind 6; § Session creator) and on a tree creator (kind 9;
+   § Tree creator), with any rights, 2 to 63 data words and 1 to 4 caps, before any other check; it
    refuses every other request, a request on a process handle and a label with any of bits 48 to 63
    set among them, with `ipc::gate::REQUEST_REFUSED` and deletes its caps.
 2. **Checks.** A refused or reserved label bit, or caps that do not match the flags, is refused
@@ -2296,6 +2300,7 @@ creator endpoint the create carries, when it carries one, is the child's way to 
 | Code | Name | Meaning |
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | As for `CREATE_FROM_FILE`, or procmgr's heap could not hold the child's identity or a copy of a seal's root |
+| 4 | `INVALID_BADGE` | The tree creator the create came on has ended (§ Tree creator), or no live process carries the badge |
 | 7 | `INVALID_ARGUMENT` | Step 2's checks, `CREATE_FROM_FILE`'s that apply, or an executable's line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` |
 | 10 | `IO_ERROR` | As for `READ_APP_FILE` (§ Label 38) |
 | 13 | `UNAUTHORIZED` | The creator's signature policy does not hold the app role; a hidden entry from a creator whose identity is not the app's, on no session creator carrying `SESSION_RIGHT_HIDDEN_ENTRY`; an own program from a creator with no recorded identity |
@@ -2820,8 +2825,9 @@ two caps, and `procmgr_labels::TreeRound::decode` reads the round: one word and 
 procmgr deletes cap[0] whatever the outcome, and cap[1] on a refusal.
 The holder configures only a process its own session creator created: the process's parent is the
 holder, the process badge the creator's identity names, and the create was made on the creator. A
-start ends the configuration: what the rounds staged without a commit is dropped, and no round
-follows.
+start ends the configuration, and no round follows it. Since procmgr refuses the start
+`LOG_SOURCE_UNSET` until a commit applied a log source, and a commit applies all that is staged, a
+start drops no staged round, and a refused start leaves the staged rounds to be committed.
 
 **Reply (success):** `SUCCESS`. A commit that applies the job-root mark carries cap[0], the
 process's job root (§ Job root), minted under procmgr's table lock before the commit applies, so a
@@ -2832,8 +2838,8 @@ staged, carries no cap.
 
 | Code | Name | Meaning |
 |---|---|---|
-| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no session creator, no `SESSION_RIGHT_CONFIGURE_TREE`, or not one data word and one cap |
-| 7 | `INVALID_ARGUMENT` | `data[0]` is no round, or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no session creator, no `SESSION_RIGHT_CONFIGURE_TREE`, or not one or two data words and one or two caps |
+| 7 | `INVALID_ARGUMENT` | `data[0]` is no round, the words and caps are not the round's, or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
 | 4 | `INVALID_BADGE` | The process is not live, or a destroy has begun on it |
 | 13 | `UNAUTHORIZED` | The holder's session creator did not create the process |
 | 5 | `ALREADY_STARTED` | The process has started |
@@ -3218,7 +3224,8 @@ the pin up in the boot store and in the set, with no allocation and no call to a
 **Reply (success):** `procmgr_labels::RootScope` in `ROOT_SCOPE_WORDS` (5) data words: `data[0]`
 the scope, `TRUST_SCOPE_SYSTEM` (1) for a root of the boot store, whatever else holds it,
 `TRUST_SCOPE_MACHINE` (2) for a root of the tree's anchor set, from a trust file of the machine's
-statement (§ Label 57), or zero for a root neither holds; `data[1..5]` the root's label, at most
+statement (§ Label 57), or zero for a root neither holds and for one the boot store revokes,
+under which nothing is verified; `data[1..5]` the root's label, at most
 `ROOT_LABEL_MAX` (32) bytes, NUL-padded, empty for no scope. No tree's set holds an owner's root, so
 no reply names `TRUST_SCOPE_OWNER` (4).
 
@@ -3787,7 +3794,7 @@ process's own origin, in a slot logd keeps apart from the process's and flags as
 |---|---|
 | label | `procmgr_labels::CRASH_REPORTER` (63) |
 | caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
-| `data[0]` | The process badge of the target |
+| `data[0]` | The process badge of the target, or the crash badge of a registered thread of it (Label 22) |
 | caps | None |
 
 procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge carrying
@@ -3814,7 +3821,7 @@ keys to the same slot.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_BADGE` | No live process carries the badge |
+| 4 | `INVALID_BADGE` | No live process carries the badge, or a registered thread of one |
 | 2 | `OUT_OF_MEMORY` | The derivation failed |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: another badge kind, no `DEBUG_AUTHORITY`, not one data word, or a cap |
 

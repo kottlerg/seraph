@@ -134,8 +134,10 @@ pub struct ProcessEntry
     /// The child's process badge: the table key, the correlator of its death
     /// observers, the identity of its process handle (of kind
     /// `procmgr_labels::PROCESS_HANDLE`, [`request_badge`]), the badge of
-    /// the procmgr, registry, and log SENDs procmgr mints for it, and the
-    /// source badge logd keys its stream by. Drawn at random and accepted
+    /// the procmgr, registry, and log SENDs procmgr mints for it (a session
+    /// service's log SEND carries it as the identity of a badge of kind
+    /// `log_labels::SESSION_SERVICE`, [`jobs::LogStart::Service`]), and the
+    /// identity logd keys its stream by. Drawn at random and accepted
     /// only by [`badge_is_acceptable`], so it is a badge of kind 0 with no
     /// rights, its value its identity.
     pub badge: u64,
@@ -302,9 +304,11 @@ pub struct ProcessEntry
     /// reason, so every answer and post procmgr makes for one process carries
     /// one reason, whatever ended the process after the query read it.
     pub ended_with: Option<u64>,
-    /// The SHA-512 and length of the verified body the child was created
-    /// from, whether its image is shared or private, which a checkpoint
-    /// records (docs/checkpoint-restore.md § Checkpoint).
+    /// The SHA-512 and length of the body the child was created from, whether
+    /// its image is shared or private, which a checkpoint records
+    /// (docs/checkpoint-restore.md § Checkpoint). Where they come from is
+    /// [`image_share::ImageKey`]'s to say; an agent's body is one no
+    /// signature vouches for.
     pub image_key: image_share::ImageKey,
     /// Whether the child may quiesce, and the quiesce point it is at
     /// (`QUIESCE`, [`quiesce`]). A teardown deletes the point's
@@ -2767,8 +2771,9 @@ pub fn resync_exit_reason(
 
 /// Whether a candidate badge may be handed out as a process badge.
 ///
-/// A process badge is also the death-EQ correlator procmgr binds and the logd
-/// source badge, so it must clear every reserved value:
+/// A process badge is also the death-EQ correlator procmgr binds and the
+/// identity logd keys the process's stream by, so it must clear every reserved
+/// value:
 /// - **below `min`** — the reserved log-badge range. `log_badges` reserves
 ///   `0..LOG_BADGE_FIRST_CHILD` for system specials: the kernel's `0`
 ///   "no correlator" death sentinel, init (`1`), procmgr (`2`), and `3..16`.

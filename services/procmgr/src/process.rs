@@ -6,8 +6,9 @@
 //! Process table, creation, and lifecycle management.
 //!
 //! Manages the process table and provides the function that creates a
-//! process from a verified in-memory ELF image ([`crate::image`] reads and
-//! verifies it), as well as starting suspended processes.
+//! process from an in-memory ELF image, which its caller read and, for every
+//! create but an agent's (`CREATE_UNSEALED`), verified ([`crate::image`]), as
+//! well as starting suspended processes.
 
 use crate::image_cache::{self, Executable, ImageGuard};
 use crate::loader::{self, ScratchMapping};
@@ -716,8 +717,8 @@ pub struct CreatorEndpoint
 }
 
 /// The binary a create loads (`create_process_from_bytes`): the key that
-/// names it by its verified body, which the child's entry keeps, and the
-/// executable its `ProcessInfo` names.
+/// names it by its body ([`ImageKey`]), which the child's entry keeps, and
+/// the executable its `ProcessInfo` names.
 #[derive(Clone, Copy)]
 pub struct Image<'a>
 {
@@ -847,13 +848,11 @@ impl MemmgrRegistration
 ///
 /// Procmgr's own service endpoint plus the log-cap derivation source.
 ///
-/// The child receives a badged SEND copy of `procmgr_endpoint` so it
-/// can call `REQUEST_MEMORY_CAPS` / `CREATE_PROCESS`, and a
-/// freshly-derived badged SEND cap on the log endpoint (badge = the
-/// child's process badge) so `seraph::log!` writes go directly to logd
-/// with the kernel-attached identity. `log_send_source` is procmgr's
-/// un-badged SEND cap on the log endpoint, used as the source for
-/// each per-child `cap_derive_badge`.
+/// The child receives a SEND on `procmgr_endpoint` badged with its process
+/// badge, so it can call procmgr, and, unless its start installs it, a SEND
+/// derived from `log_send_source` and badged the same way, so `seraph::log!`
+/// writes go directly to the logd its tree logs to with the kernel-attached
+/// identity.
 ///
 /// Stdio caps (stdin, stdout, stderr) are intentionally NOT part of this
 /// struct: they are not a universal property of processes, and each can
@@ -864,13 +863,13 @@ impl MemmgrRegistration
 pub struct UniversalCaps
 {
     pub procmgr_endpoint: u64,
-    /// Un-badged SEND cap on the system log endpoint, sourced from
-    /// the slot procmgr received during init bootstrap. Used as the
-    /// `cap_derive_badge` source for minting a badged SEND per child
-    /// (badge = child's process badge). Zero when procmgr has no log
-    /// endpoint (e.g. a future no-log boot mode); children born in
-    /// that case receive zero in `pi.log_send_cap` and silent-drop
-    /// `seraph::log!`.
+    /// The un-badged SEND the child's log SEND is derived from
+    /// (`child_log_source`): a copy of the creator's session log source when
+    /// it has one, else procmgr's own on the system's master log endpoint.
+    /// Zero for a child whose log SEND its start installs
+    /// ([`start_log_source`]), and when procmgr has no log endpoint: the
+    /// create then leaves `pi.log_send_cap` zero, and a child never given one
+    /// drops what it logs.
     pub log_send_source: u64,
     /// Badged SEND cap on memmgr's service endpoint, freshly minted by
     /// `memmgr_labels::REGISTER_PROCESS` for this child. The cap lives in
@@ -1722,9 +1721,10 @@ unsafe fn populate_child_info(
         0
     };
 
-    // Badged SEND cap on the system log endpoint: derived from the
-    // procmgr-held un-badged source cap with badge = child's process
-    // badge. Child's std `_start` installs it via
+    // Badged SEND cap on the log endpoint of the child's tree, the system's
+    // or its session's: derived from the un-badged source cap with badge =
+    // child's process badge; none when the child's start installs it
+    // (`UniversalCaps::log_send_source`). Child's std `_start` installs it via
     // `::log::install_badged_cap`; `seraph::log!` writes ride it
     // directly with no discovery roundtrip. Logd attributes the
     // writes by the kernel-delivered badge, which equals procmgr's
@@ -3211,10 +3211,13 @@ fn relro_page_range(va: u64, size: u64, bias: u64) -> Option<(u64, u64)>
     Some((start & !0xFFF, end & !0xFFF))
 }
 
-/// A verified binary's body that this image serves: a valid executable for
+/// A binary's body that this image serves: a valid executable for
 /// this machine whose release note declares a release from
 /// `process_abi::MIN_SERVED_RELEASE` to `process_abi::RELEASE`
-/// (docs/ipc-design.md § Interface Versions). [`ServedBody::check`] is its
+/// (docs/ipc-design.md § Interface Versions). It proves nothing of who made
+/// the body: the caller of a signed binary's create verified it before, and
+/// an agent's (`procmgr_labels::CREATE_UNSEALED`) is its creator's own bytes,
+/// so the load trusts no field of any body. [`ServedBody::check`] is its
 /// only constructor and [`create_process_from_bytes`] loads nothing else, so
 /// every create, whatever its label, passes the check before a child exists.
 #[derive(Clone, Copy)]
@@ -3225,8 +3228,8 @@ pub struct ServedBody<'a>
 
 impl<'a> ServedBody<'a>
 {
-    /// Check the verified `body` of the binary signed as `name`: validate it
-    /// as an executable for this machine, then its release note
+    /// Check `body`, the binary the log names `name`: validate it as an
+    /// executable for this machine, then its release note
     /// (`elf::check_release`). A refused note logs one warning naming
     /// `name`, the cause and the releases this image serves.
     ///
@@ -3342,12 +3345,12 @@ unsafe fn main_thread_tls(
 
 /// Create a process from an in-memory ELF byte slice (suspended).
 ///
-/// `binary` names the binary by its verified body, which the child's
-/// entry keeps, and the executable of a child an app's entry made, which
-/// its `ProcessInfo` names. Under [`Sharing::Shared`], a demand-paged child attaches its segments
-/// that are not writable shared from the binary's image object
-/// ([`share_image`]), and has its writable segments loaded private; any
-/// other child, or one whose object cannot be had, has every segment loaded
+/// `binary` names the binary by its body, which the child's entry keeps, and
+/// the executable of a child an app's entry made, which its `ProcessInfo`
+/// names. Under [`Sharing::Shared`], a demand-paged child attaches its
+/// segments that are not writable shared from the binary's image object
+/// ([`share_image`]), and has its writable segments loaded private; any other
+/// child, or one whose object cannot be had, has every segment loaded
 /// private (services/procmgr/README.md § Image Sharing).
 ///
 /// # Errors
@@ -3871,7 +3874,7 @@ struct SharedImage
     object: ImageGuard,
 }
 
-/// The image object of the binary whose verified body is `module_bytes`,
+/// The image object of the binary whose body is `module_bytes`,
 /// for a child placed at `bias` whose `PT_LOAD` segments are `segments`:
 /// the cached object of the body `image_key` names, or one sealed now, its
 /// pages filled as the private loader fills the same segments (zeroed, then

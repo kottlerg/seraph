@@ -29,8 +29,9 @@
 //! wait for it ends too.
 //!
 //! The other senders share their places by process tree
-//! ([`Standing::Other`], `jobs::TreePlace::id`): a session, or the
-//! processes one fatal service started with everything they create. A tree
+//! ([`Standing::Other`], `jobs::TreePlace::id`): a session's leader with
+//! everything it creates, a session's view service, or a process one fatal
+//! service started with everything it creates. A tree
 //! holds one place at most, so a tree's second request is refused
 //! ([`WaitRefusal::TreeBusy`]) even with a place free. A tree refused for
 //! want of a free place is queued, one entry per tree, oldest first, and a

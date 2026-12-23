@@ -1547,6 +1547,7 @@ name = "vfsd-session"
 version = "0.1.6"
 dependencies = [
  "ipc",
+ "namespace-protocol",
 ]
 
 [[package]]

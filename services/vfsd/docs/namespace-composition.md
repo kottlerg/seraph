@@ -86,8 +86,13 @@ the tree whatever the state of its mount, and its name never falls
 through. It never holds a fall-through cap. With no mount crossed on it,
 it is an empty synthetic directory: a walk below it stays in vfsd and ends
 `NotFound`, and a listing of it is empty. That holds alike when the mount
-was skipped at boot, is restarting or being removed, or was torn down; the
-crate's host tests show that one state.
+was skipped at boot, is being removed, or was torn down; the crate's host
+tests show that one state. While the mount is restarting, a lookup of the
+node is answered `IoError`, as of any restarting mount (§ Driver restart),
+and a capability already held on the node, or a session's endpoint, serves
+the empty directory. No mount is installed below a sealed node:
+`can_install` and `install` refuse the path (`TABLE_FULL`, as for a kept
+node), so nothing below it is ever crossed or falls through.
 
 The relay from the parent honours the seal too. The root filesystem's FAT
 driver matches a name whatever its case, ignores trailing dots and spaces,
@@ -506,9 +511,12 @@ SEND's parent ends each of them, and serves every request on the endpoint itself
   `FALLTHROUGH_TIMEOUT_MS`: a walk as an `NS_FORWARD` at the rights the caller's badge and request
   allow, `NS_STAT` and `NS_READDIR` as they came; any other label with its caps only on a badge that
   carries exactly the anchor's rights. A held cap that has died (its driver restarted, or its mount
-  was removed) is walked to again once, the same way; a request whose walk finds no directory is
-  answered `NotFound`, and one not answered within the bound `IoError`, the caps it carried revoked
-  wherever they went.
+  was removed) is walked to again once, the same way. A request is answered `NotFound` only when
+  that walk learns that no directory is there; one whose walk meets a bound is answered
+  `OutOfResources`, and one whose walk fails otherwise or meets a mount being restarted, or that is
+  not answered within the bound, `IoError`, the caps it carried revoked wherever they went. A
+  filesystem request reads each in `fs_errors`' codes
+  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Sessions).
 
 A path that ends on a synthetic node with no mount on it is a root on that node; one that reaches a
 mount, or a name the tree does not hold, is an anchor (`VfsdRootBackend::session_root`).
@@ -520,7 +528,8 @@ set, and the set's receive thread serves its sessions' requests in turn; a set a
 made at the first session of their group and kept. A relay holds the thread up to
 `FALLTHROUGH_TIMEOUT_MS`, so a session's request queued behind relays of its set's other sessions
 waits up to that bound for each. The session state's lock (`Sessions::state`) is held across no
-IPC and never together with `root_backend`'s.
+IPC. It is taken inside `root_backend`'s where one step needs both, a request on a synthetic node
+and the owners notices of a mount's change, and never the other way round.
 
 vfsd tells each owners watch when the mount at `/data/owners` is removed, by an `UNMOUNT`, its
 driver's death with its restart budget spent, a restart that fails or its disk's loss (§ Unmount,
@@ -568,7 +577,8 @@ request served for an ended session reaches no row.
   (`FS_END_SESSION_ENDPOINT`), bounded, and none again in the same request after one call to it
   failed, then revokes and deletes each original and gives the run back
   ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). An endpoint a driver was not told of
-  stays in its wait set until that driver dies.
+  dies with its original and leaves the driver's wait set, but keeps its slot of the driver's
+  `MAX_SESSION_ENDPOINTS` until that driver dies.
 - **Teardown.** A driver's teardown (an unmount, a death, a restart) ends every session's endpoint
   to its instance after the driver's service endpoint is revoked: vfsd revokes and deletes each
   original, which ends the driver's receive side and every capability minted on the endpoint, and
@@ -609,32 +619,30 @@ and `OWNER_ROOT` `TABLE_FULL` ([vfs-ipc-interface.md](vfs-ipc-interface.md)).
 
 vfsd holds two un-badged endpoints:
 
-- **Service endpoint** — `MOUNT`, `UNMOUNT`, `GET_SYSTEM_ROOT_CAP`,
-  `GET_SWAP_PARTITION`, and the session minters' labels (§ Session endpoints), whose walks and
-  owner-directory creation call only filesystem drivers, within their bounds, and memmgr.
-  Multi-threaded recv (`SERVICE_THREAD_COUNT`
-  handlers) so that independent requests proceed while one handler
-  waits on a fatfs spawn. The count is a concurrency knob, not a
-  correctness bound: no service-endpoint request waits on another's
-  IPC, since what a `MOUNT` handler blocks on (the worker pool,
-  procmgr's `CREATE_FROM_FILE`, whose `FS_READ_MEMORY`s go to the fs driver
-  that minted the file cap, the `/system/services/fs/fatfs` walk the namespace
-  dispatcher serves, the new driver's bootstrap round, which its death ends, and the `FS_MOUNT`
-  probe, within a bound) and what an `UNMOUNT`
-  handler blocks on (the driver's `FS_UNMOUNT` and its death, each
-  within a bound, procmgr's `DESTROY_PROCESS`, and the root-mount walk
-  for a fall-through cap) never calls the service endpoint, and neither
-  does the discovery of new disks a `MOUNT` and each
-  `GET_SWAP_PARTITION` run before their role lookup: devmgr's
-  `QUERY_DEVICE` and `QUERY_DEVICE_LOCATION`, the GPT reads of each new disk on its block driver
-  (through the scratch page registered as a region for the disk), and
-  the forced unmount of a mount on a new disk found withdrawn, which
-  blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION` also waits for
-  the discovery lock, held across one discovery, and for the swap lock,
-  which its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` and
-  one `REGISTER_PARTITION` call to the block driver and one discovery.
-  Neither devmgr, nor memmgr, nor a block driver calls vfsd. A request
-  past the last free handler waits in the endpoint queue.
+- **Service endpoint** — `MOUNT`, `UNMOUNT`, `GET_SYSTEM_ROOT_CAP`, `GET_SWAP_PARTITION`, and the
+  session minters' labels (§ Session endpoints), whose walks and owner-directory creation call only
+  filesystem drivers, within their bounds, and memmgr. Multi-threaded recv (`SERVICE_THREAD_COUNT`
+  handlers) so that independent requests proceed while one handler waits on a fatfs spawn. The count
+  is a concurrency knob, not a correctness bound: nothing a handler waits on, its own IPC or a lock
+  held across another request's, calls the service endpoint, since what a `MOUNT` handler blocks on
+  (the worker pool, procmgr's `CREATE_FROM_FILE`, whose `FS_READ_MEMORY`s go to the fs driver that
+  minted the file cap, the `/system/services/fs/fatfs` walk the namespace dispatcher serves, the new
+  driver's bootstrap round, which its death ends, and the `FS_MOUNT` probe, within a bound) and what
+  an `UNMOUNT` handler blocks on (the driver's `FS_UNMOUNT` and its death, each within a bound,
+  procmgr's `DESTROY_PROCESS`, and the root-mount walk for a fall-through cap) never calls the
+  service endpoint, and neither does the discovery of new disks a `MOUNT` and each
+  `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE` and
+  `QUERY_DEVICE_LOCATION`, the GPT reads of each new disk on its block driver (through the scratch
+  page registered as a region for the disk), and the forced unmount of a mount on a new disk found
+  withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION` also waits for the discovery
+  lock, held across one discovery, and for the swap lock, which its holder keeps across a hand-out:
+  one `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver and one
+  discovery. A `PATH_ROOT` or `OWNER_ROOT` that reaches a driver waits for `Sessions::making` (§
+  Per-session driver endpoints), held across one request to memmgr and one `FS_ADD_SESSION_ENDPOINT`
+  call, so a driver that does not answer delays each such request, those to other drivers included,
+  by up to `FALLTHROUGH_TIMEOUT_MS` for each making ahead of it. None of devmgr, memmgr, the block
+  drivers and the filesystem drivers calls vfsd's service endpoint. A request past the last free
+  handler waits in the endpoint queue.
 - **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`, `NS_READDIR`.
   Single dispatcher thread; the `NamespaceBackend` methods are
   in-memory walks of one node's children or ancestors, and the only

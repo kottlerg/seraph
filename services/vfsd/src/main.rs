@@ -48,16 +48,17 @@ use worker_pool::WorkerPool;
 
 /// Number of threads that recv on the service endpoint. A concurrency
 /// knob that bounds no capacity: a request that finds every handler busy
-/// waits in the endpoint's queue for the next free thread. No
-/// service-endpoint request waits on another one's IPC, so the count cannot
-/// deadlock: what a `MOUNT` handler blocks on (the worker pool, procmgr's
+/// waits in the endpoint's queue for the next free thread. Nothing a handler
+/// blocks on, its own IPC or a lock another request holds across its IPC,
+/// calls the service endpoint, so the count cannot deadlock: not what a
+/// `MOUNT` handler blocks on (the worker pool, procmgr's
 /// `CREATE_FROM_FILE`, whose binary reads go to the fs driver that minted
 /// the file cap, the `NS_LOOKUP` walk the namespace thread serves, the
 /// driver's bootstrap round, which its death ends, and its `FS_MOUNT` probe,
 /// within `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
 /// driver's `FS_UNMOUNT` and its death, each within a bound, procmgr's
-/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap)
-/// never calls the service endpoint, and neither does the read of the
+/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap),
+/// nor the read of the
 /// storage statement after a runtime root `MOUNT` (the `NS_LOOKUP` walk to
 /// it and procmgr's `READ_VERIFIED`, whose read goes to the root fs
 /// driver) nor the discovery of new
@@ -68,8 +69,18 @@ use worker_pool::WorkerPool;
 /// an `UNMOUNT` does. A `GET_SWAP_PARTITION` handler also waits for the
 /// discovery lock, held across one discovery, and for the swap lock, which
 /// its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` and one
-/// `REGISTER_PARTITION` call to the block driver and one discovery; none of
-/// devmgr, memmgr and the block drivers calls vfsd.
+/// `REGISTER_PARTITION` call to the block driver and one discovery. A session
+/// minter's request (`sessions::serve_minter`) blocks on memmgr and on
+/// filesystem drivers, each driver call within [`FALLTHROUGH_TIMEOUT_MS`]:
+/// the calls of its own walk, of an owner directory's creation or of a
+/// session's end. A `PATH_ROOT` or `OWNER_ROOT` whose walk reaches a driver
+/// also waits for `Sessions::making`, which each request ahead of it, on this
+/// endpoint or a session's, keeps across one request to memmgr and one
+/// `FS_ADD_SESSION_ENDPOINT` call: a driver that does not answer thus holds
+/// every such request up, those to other drivers included, by that bound for
+/// each one ahead, and enough of them hold every handler. None of devmgr,
+/// memmgr, the block drivers and the filesystem drivers calls vfsd's service
+/// endpoint.
 const SERVICE_THREAD_COUNT: usize = 4;
 
 /// Bound on a fall-through call the namespace thread makes to the root
@@ -131,7 +142,7 @@ pub struct VfsdCaps
 
 /// Pull vfsd's bootstrap caps and boot device record from init. Every failure
 /// is logged at error before `None` is returned, so the caller ends the process
-/// through `ipc::setup_failure::exit` with nothing more to log.
+/// through [`setup_failed`] with nothing more to log.
 fn bootstrap_caps(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Option<VfsdCaps>
 {
     if info.creator_endpoint == 0
@@ -310,6 +321,15 @@ impl core::fmt::Display for Where
 
 // ── Entry point ────────────────────────────────────────────────────────────
 
+/// End vfsd for a setup failure the caller has logged, with
+/// `EXIT_SETUP_FAILED` (docs/supervision.md § Setup Failure): through
+/// `std::process::exit`, since the log sender still holds the line, which an
+/// exit by system call would lose.
+fn setup_failed() -> !
+{
+    std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "vfsd's main is the in-order startup transcript — bootstrap caps, worker pool, block \
@@ -352,7 +372,7 @@ fn main() -> !
     let Some(mut caps) = bootstrap_caps(info, ipc_buf)
     else
     {
-        ipc::setup_failure::exit();
+        setup_failed();
     };
 
     std::os::seraph::log!("starting");
@@ -361,7 +381,7 @@ fn main() -> !
     if caps.service_ep == 0 || caps.block_class == 0
     {
         std::os::seraph::log!(error: "missing required endpoints");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
 
     // Spawn the worker pool before any MOUNT can arrive.
@@ -369,7 +389,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: worker pool setup failed");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
     caps.bootstrap_ep = pool.bootstrap_ep();
 
@@ -379,7 +399,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: block class watch setup failed");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
 
     // Allocate a single scratch page for GPT block reads. vfsd reuses it
@@ -392,7 +412,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: GPT scratch allocation failed");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
 
     // Hold every block device devmgr serves and parse each one's GPT: the
@@ -403,7 +423,7 @@ fn main() -> !
     if disks.is_empty()
     {
         std::os::seraph::log!(error: "no block device available");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
     // The boot disk is fixed from the disks held now: the root and `/esp`
     // resolve on it alone, and every other role on it unless the storage
@@ -422,7 +442,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: namespace endpoint creation failed");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
 
     // Vfsd-internal system-root cap. Used for vfsd's own walks (e.g.
@@ -438,7 +458,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: internal system-root cap derive failed");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
 
     let tree = storage_layout_tree();
@@ -448,7 +468,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(emergency: "FATAL: session table setup failed");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
 
     let boot_module_cap = caps.fatfs_module_cap;
@@ -477,7 +497,7 @@ fn main() -> !
         .is_err()
     {
         std::os::seraph::log!(emergency: "FATAL: namespace thread spawn failed");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
 
     // Self-mount the root filesystem (and the ESP) before any service
@@ -501,7 +521,7 @@ fn main() -> !
             .is_err()
         {
             std::os::seraph::log!(emergency: "FATAL: service helper thread spawn failed");
-            ipc::setup_failure::exit();
+            setup_failed();
         }
     }
 
@@ -1598,8 +1618,9 @@ fn self_mount(rt: &VfsdRuntime, ipc_buf: *mut u64) -> bool
 /// the statement names at its path, and, unless the statement names one for
 /// [`OWNERS_PATH`], the boot disk's data partition there. Each auto-mount is
 /// best-effort ([`auto_mount_role`]); a skipped mount at [`OWNERS_PATH`]
-/// leaves its sealed node empty, and a statement line at `/data` or at or
-/// below [`MACHINE_PATH`] is refused ([`storage_layout_tree`]).
+/// leaves its sealed node empty, and a statement line at `/data`, at or
+/// below [`MACHINE_PATH`], or below [`OWNERS_PATH`] is refused
+/// ([`storage_layout_tree`]).
 fn after_root_mount(rt: &VfsdRuntime, ipc_buf: *mut u64)
 {
     if rt.statement.get().is_none()
@@ -1642,8 +1663,9 @@ const MACHINE_PATH: &[u8] = b"/data/machine";
 /// Discovery). Owners' storage is never served from the root filesystem,
 /// whether its mount was skipped at boot, is being removed or restarted, or
 /// was torn down; and machine state is never moved off it, since no mount is
-/// installed at `/data` or at or below `/data/machine`, whether the storage
-/// statement or a runtime `MOUNT` asks for it. A tree that cannot hold the
+/// installed at `/data`, at or below `/data/machine`, or below
+/// `/data/owners`, whether the storage statement or a runtime `MOUNT` asks
+/// for it. A tree that cannot hold the
 /// seal or the keep ends vfsd, which serves no root without them.
 fn storage_layout_tree() -> VfsdRootBackend
 {
@@ -1651,12 +1673,12 @@ fn storage_layout_tree() -> VfsdRootBackend
     if !tree.seal(OWNERS_PATH)
     {
         std::os::seraph::log!(emergency: "FATAL: /data/owners not sealed");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
     if !tree.keep(MACHINE_PATH)
     {
         std::os::seraph::log!(emergency: "FATAL: /data/machine not kept");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
     tree
 }
@@ -2679,7 +2701,7 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
             );
             continue;
         }
-        if let Some(cap) = walk_root_mount_path(root_mount_cap, &path, ipc_buf)
+        if let Ok(cap) = walk_root_mount_path(root_mount_cap, &path, ipc_buf)
         {
             let stored = rt.root_backend.lock().set_fallthrough_cap(node_idx, cap);
             if !stored
@@ -2712,17 +2734,23 @@ pub(crate) fn next_instance() -> u64
 /// Walk `root_mount_cap` to `path` (a `/`-prefixed slash-separated
 /// component list) via per-component `NS_LOOKUP`. Each intermediate
 /// cap is dropped as the walk descends; only the final cap survives,
-/// returned to the caller. Returns `None` on any walk failure or if
-/// any intermediate is not a directory. Each lookup is bounded by
+/// returned to the caller. Each lookup is bounded by
 /// [`FALLTHROUGH_TIMEOUT_MS`], since the walk also runs on the watch thread
 /// (`finish_unmount` of a driver's teardown), which a root fs that stops
 /// answering must not hold.
-fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64) -> Option<u64>
+///
+/// # Errors
+///
+/// `NotFound` for an empty path, or when a component names a file; the
+/// driver's own error when it refuses a lookup; `IoError` when a lookup is
+/// not answered, or answered with no cap or no known code.
+fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
+-> Result<u64, NsError>
 {
     let stripped = path.trim_prefix(b"/");
     if stripped.is_empty()
     {
-        return None;
+        return Err(NsError::NotFound);
     }
     let mut current_cap: u64 = root_mount_cap;
     let mut current_owned = false;
@@ -2751,11 +2779,11 @@ fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64) -> 
         let Ok(reply) = reply
         else
         {
-            return None;
+            return Err(NsError::IoError);
         };
         if reply.label != 0
         {
-            return None;
+            return Err(NsError::from_label(reply.label).unwrap_or(NsError::IoError));
         }
         // word(0) is the entry kind; word(1) the size hint. We require
         // a directory at every walk step; a file at an intermediate
@@ -2767,19 +2795,19 @@ fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64) -> 
             {
                 let _ = syscall::cap_delete(cap);
             }
-            return None;
+            return Err(NsError::NotFound);
         }
-        let &next = reply.caps().first()?;
+        let &next = reply.caps().first().ok_or(NsError::IoError)?;
         current_cap = next;
         current_owned = true;
     }
     if current_owned
     {
-        Some(current_cap)
+        Ok(current_cap)
     }
     else
     {
-        None
+        Err(NsError::NotFound)
     }
 }
 

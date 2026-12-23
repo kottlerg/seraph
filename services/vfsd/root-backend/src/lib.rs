@@ -42,7 +42,12 @@
 //! fall-through cap; and no relay to a fall-through directory carries a name a
 //! FAT driver could resolve to it or to a node above it
 //! ([`VfsdRootBackend::relay_refused`]). A skipped mount, a mount being
-//! removed or restarted, and a torn-down mount leave it in that one state.
+//! removed, and a torn-down mount leave it in that one state. While its mount
+//! is restarted the node stays visible and a lookup of it is answered
+//! `IoError`, as of any restarting mount, never from the root filesystem; a
+//! session endpoint ([`SessionTree`]) serves the empty directory then too. No
+//! mount is installed below it, so nothing below it can fall through or be
+//! crossed.
 //!
 //! A *kept* node ([`VfsdRootBackend::keep`]; vfsd keeps `/data/machine`)
 //! stays on the root filesystem: no mount is installed on it, below it, or on
@@ -505,8 +510,9 @@ impl VfsdRootBackend
     /// synthetic intermediates when they do not exist: from now on it is
     /// visible whatever its mount's state, never holds a fall-through cap,
     /// and no relay may name it or a node above it
-    /// ([`Self::relay_refused`]). A mount may still be installed on it, and
-    /// lookups cross that mount while it is mounted. A seal is never undone.
+    /// ([`Self::relay_refused`]). A mount may still be installed on it, never
+    /// below it, and lookups cross that mount while it is mounted. A seal is
+    /// never undone.
     ///
     /// Returns `true` when the node is sealed, already or now; `false`,
     /// leaving the tree unchanged, for the root, a component that fails
@@ -947,7 +953,7 @@ impl VfsdRootBackend
     /// not yet mounted (for `/`), every component passes
     /// [`validate_name`], the final node holds no mount (one restarting or
     /// being removed included), the path is not kept ([`Self::keep`]), below a
-    /// kept node or above one, and the pool can index every node the install would
+    /// kept node or above one, nor below a sealed one ([`Self::seal`]), and the pool can index every node the install would
     /// create. The MOUNT path checks this before it registers a
     /// partition or spawns a driver, so a mount `install` would reject
     /// acquires nothing; only an allocation failure in `install` itself
@@ -982,6 +988,13 @@ impl VfsdRootBackend
         for component in components
         {
             validate_name(component).ok()?;
+            // The path goes on below a sealed node.
+            if existing
+                .and_then(|idx| self.node(idx))
+                .is_some_and(|node| node.sealed)
+            {
+                return None;
+            }
             existing = existing.and_then(|idx| self.find_child(idx, component));
             match existing
             {
@@ -1364,6 +1377,8 @@ impl NamespaceBackend for VfsdRootBackend
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkStart
 {
+    /// Nowhere yet: the mount the path meets is being restarted.
+    Restarting,
     /// The root of the mount on the node at this pool index.
     Mount(u32),
     /// The root filesystem's directory the node at this pool index falls
@@ -1455,9 +1470,9 @@ impl VfsdRootBackend
     /// through the visible synthetic nodes: the first node with a mount
     /// lookups cross is [`WalkStart::Mount`]; a name no visible node has,
     /// on a node with a fall-through, is [`WalkStart::Fallthrough`] unless
-    /// the relay refuses it ([`Self::relay_refused`]). `None` when the
-    /// path ends on a synthetic node, meets a mount being restarted, or
-    /// meets a name nothing serves.
+    /// the relay refuses it ([`Self::relay_refused`]); a mount being
+    /// restarted is [`WalkStart::Restarting`]. `None` when the path ends on a
+    /// synthetic node or meets a name nothing serves.
     #[must_use]
     pub fn walk_start(&self, path: &[u8]) -> Option<(WalkStart, usize)>
     {
@@ -1477,7 +1492,7 @@ impl VfsdRootBackend
             }
             if node.holds_live_mount()
             {
-                return None;
+                return Some((WalkStart::Restarting, consumed.saturating_add(1)));
             }
             cur = child;
         }
@@ -2484,6 +2499,31 @@ mod tests
         assert!(b.has_local_child(0, b"a"));
     }
 
+    // Defect caught: a mount below the sealed node, where a name under
+    // `/data/owners` is crossed, or falls through to the root filesystem,
+    // while owners' storage is unmounted.
+    #[test]
+    fn a_sealed_path_refuses_a_mount_below_it_and_takes_one_on_it()
+    {
+        let mut b = VfsdRootBackend::new();
+        let (sealed, data) = sealed_tree(&mut b);
+        for mounted in [false, true]
+        {
+            for path in [&b"/data/owners/x"[..], b"/data/owners/x/y"]
+            {
+                assert!(!b.can_install(path), "{path:?}, mounted: {mounted}");
+                assert!(b.install(path, mount(CAP + 1)).is_none(), "{path:?}");
+            }
+            assert_eq!(b.local_child_count(sealed), 0);
+            if !mounted
+            {
+                assert_sealed_and_empty(&mut b, sealed, data);
+                assert!(b.can_install(b"/data/owners/"));
+                assert!(b.install(SEALED, mount(CAP + 2)).is_some());
+            }
+        }
+    }
+
     /// The path vfsd seals in these tests, as it seals `/data/owners`.
     const SEALED: &[u8] = b"/data/owners";
 
@@ -2864,8 +2904,14 @@ mod tests
         assert_eq!(b.begin_restart(store, 0), Ok(mount(CAP + 3)));
         assert_eq!(
             b.walk_start(b"/srv/store/a"),
-            None,
-            "a mount being restarted"
+            Some((WalkStart::Restarting, 2)),
+            "a mount being restarted read as a name nothing serves"
+        );
+        assert_eq!(b.begin_restart(sealed, 0), Ok(mount(CAP + 4)));
+        assert_eq!(
+            b.walk_start(b"/data/owners/x"),
+            Some((WalkStart::Restarting, 2)),
+            "the sealed mount being restarted"
         );
     }
 }

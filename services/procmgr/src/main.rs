@@ -1887,8 +1887,9 @@ fn handle_bind_death_observer(req: &IpcMessage, table: &process::ProcessTable, r
 
 /// Serve `INTERRUPT`, admitted by `procmgr_labels::HANDLE_TABLE` with two
 /// words and no cap on a handle carrying the right of the label's name, or a
-/// process handle. A default that destroyed the process is answered as a
-/// `DESTROY_PROCESS` is, after the teardowns it waited for.
+/// process handle. A default that destroyed a process is answered as a
+/// `DESTROY_PROCESS` is, after the teardowns it waited for, whatever the
+/// answer.
 fn serve_interrupt(
     req: &IpcMessage,
     job: Option<u64>,
@@ -1897,24 +1898,22 @@ fn serve_interrupt(
     reply: &mut Reply,
 )
 {
-    match job_control::handle_interrupt(req, job, &ctx.tables, ctx.memmgr_ep, ipc_buf)
+    let served = job_control::handle_interrupt(req, job, &ctx.tables, ctx.memmgr_ep, ipc_buf);
+    let msg = match served.answer
     {
-        job_control::Interrupted::Served { outcome, destroyed } =>
-        {
-            let msg = IpcMessage::builder(procmgr_errors::SUCCESS)
-                .word(0, outcome)
-                .build();
-            if destroyed
-            {
-                let _ = reply_now(reply, &msg, ctx.self_endpoint, ipc_buf);
-                reap_checks(ctx);
-            }
-            else
-            {
-                reply.set(msg);
-            }
-        }
-        job_control::Interrupted::Refused(code) => reply.set_status(code),
+        Ok(outcome) => IpcMessage::builder(procmgr_errors::SUCCESS)
+            .word(0, outcome)
+            .build(),
+        Err(code) => IpcMessage::builder(code).build(),
+    };
+    if served.destroyed
+    {
+        let _ = reply_now(reply, &msg, ctx.self_endpoint, ipc_buf);
+        reap_checks(ctx);
+    }
+    else
+    {
+        reply.set(msg);
     }
 }
 
@@ -2009,42 +2008,16 @@ fn destroy_named(sender: u64, badge: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
     }
 }
 
-/// Serve `START_PROCESS` on the process `badge` names: the start makes
-/// syscalls only, under the table lock (`process::start_process`). A process
-/// whose job's last verb was a `STOP` starts held: its space is held, as
-/// `STOP` holds it, before its thread starts, which the kernel then defers
-/// until the release; and a `CONTINUE` of the job that came between that
-/// hold and the start is made after it, so the process ends in the state the
-/// job's last verb set. `numbers` are the start's, which the process's
-/// `ProcessInfo` takes. Returns the reply code.
+/// Serve `START_PROCESS` on the process `badge` names, held when its job is
+/// stopped (`job_control::start_in_job`): the start makes syscalls only, under
+/// the table lock (`process::start_process`). `numbers` are the start's, which
+/// the process's `ProcessInfo` takes. Returns the reply code.
 #[inline(never)]
 fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u64
 {
-    let held = ctx.tables.lock().table.job_stopped(badge);
-    if held
-    {
-        let _ = job_control::transition(
-            &ctx.tables,
-            badge,
-            HoldEvent::Stop(StopCause::Requested),
-            None,
-        );
-    }
-    let started = process::start_process(
-        badge,
-        numbers,
-        &mut ctx.tables.lock().table,
-        (ctx.self_aspace, ctx.log_ep),
-    );
-    if held && !ctx.tables.lock().table.job_stopped(badge)
-    {
-        let _ = job_control::transition(&ctx.tables, badge, HoldEvent::Continue, None);
-    }
-    match started
-    {
-        Ok(()) => procmgr_errors::SUCCESS,
-        Err(code) => code,
-    }
+    job_control::start_in_job(&ctx.tables, badge, |table| {
+        process::start_process(badge, numbers, table, (ctx.self_aspace, ctx.log_ep))
+    })
 }
 
 /// Handle `LIST_CHILDREN` — reply with one page of the children of the

@@ -182,7 +182,8 @@ impl Tables
     }
 
     /// Wait, with the lock `state` holds released, until a commit of a
-    /// process's holds, or the end of a verb on a job, wakes the waiters
+    /// process's holds, or the end of a verb on a job (a start of a member a
+    /// stop holds among them), wakes the waiters
     /// ([`Tables::notify_holds`]), and return the lock taken again.
     pub fn wait_holds<'a>(&self, state: MutexGuard<'a, TableState>) -> MutexGuard<'a, TableState>
     {
@@ -5087,31 +5088,37 @@ impl TeardownTail
 
 /// Start a previously created (suspended) process.
 ///
-/// Patches the child's `ProcessInfo.system_root_cap` slot from the
-/// per-process namespace cap installed via `CONFIGURE_NAMESPACE`. If
-/// no cap was installed, the slot stays zero — the child runs without
-/// namespace authority. Patches `ProcessInfo.log_send_cap` of a process
+/// Patches the child's `ProcessInfo.system_root_cap` and `current_dir_cap`
+/// from the caps installed via `CONFIGURE_NAMESPACE`. A child an app's entry
+/// or `CREATE_UNSEALED` made takes both, its bundle cap and its granted table
+/// from the view committed for it instead ([`deliver_view`]). A slot no cap
+/// was given for stays zero — the child runs without
+/// that authority. Patches `ProcessInfo.log_send_cap` of a process
 /// created on a session creator or a tree creator from the log source its
 /// tree configuration committed ([`start_log_source`]), which its create
 /// left zero. Writes `numbers`, the start's number of the child
 /// and of its spawner, into `ProcessInfo.number` and `parent_number`,
-/// unchecked and kept nowhere else; a start without them leaves both zero. `finalize_creation` already bound the child's
-/// main thread to one of procmgr's death queues, so this just configures
-/// the thread and kicks it.
+/// unchecked and kept nowhere else; a start without them leaves both zero.
+/// `finalize_creation` already bound the child's main thread to one of
+/// procmgr's death queues, so this just configures the thread and kicks it.
 ///
 /// # Errors
 /// Returns the `START_PROCESS` reply code (`services/procmgr/docs/ipc-interface.md`
-/// § Label 2):
+/// § Label 2), the refusals of
+/// `process_table::ProcessTable::start_refusal` first, in its order:
 /// - `procmgr_errors::INVALID_BADGE` (4) — no process in `table` carries
 ///   `badge`, or a destroy of it has begun.
 /// - `procmgr_errors::ALREADY_STARTED` (5) — the process was started before.
+/// - `procmgr_errors::VIEW_PENDING` (30) — an app's entry or
+///   `CREATE_UNSEALED` made the process, and no view is committed for it.
 /// - `procmgr_errors::LOG_SOURCE_UNSET` (35) — the process was created on a
 ///   session creator or a tree creator and its tree configuration has not
 ///   committed a log source (`procmgr_labels::TREE_LOG_SOURCE`).
-/// - `procmgr_errors::OUT_OF_MEMORY` (2) — a namespace or cwd override is
-///   pending, the start carries numbers, or it installs the log cap, and the
-///   scratch mapping of the child's `ProcessInfo` page, the mint of the log
-///   cap, or the `cap_copy` of a cap into the child's `CSpace` failed.
+/// - `procmgr_errors::OUT_OF_MEMORY` (2) — a namespace or cwd override or a
+///   view's caps are pending, the start carries numbers, or it installs the
+///   log cap, and the scratch mapping of the child's `ProcessInfo` page, the
+///   mint of the log cap, or the copy of a cap into the child's `CSpace`
+///   failed.
 /// - `procmgr_errors::THREAD_CONFIGURE_FAILED` (3) —
 ///   `thread_configure_with_tls` of the child's main thread failed.
 /// - `procmgr_errors::THREAD_START_FAILED` (6) — `thread_start` of the
@@ -5124,23 +5131,10 @@ pub fn start_process(
     (self_aspace, log_ep): (u64, u64),
 ) -> Result<(), u64>
 {
-    let view_ready = table.view_ready(badge);
+    table.start_refusal(badge)?;
     let entry = table
         .find_mut_by_badge(badge)
         .ok_or(procmgr_errors::INVALID_BADGE)?;
-
-    if entry.doomed
-    {
-        return Err(procmgr_errors::INVALID_BADGE);
-    }
-    if entry.started
-    {
-        return Err(procmgr_errors::ALREADY_STARTED);
-    }
-    if !view_ready
-    {
-        return Err(procmgr_errors::VIEW_PENDING);
-    }
     let log = start_log_source(entry, badge, log_ep)?;
 
     if numbers.is_some()

@@ -839,14 +839,15 @@ which changes nothing.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | Installing the namespace caps or the view's caps in the child failed |
+| 2 | `OUT_OF_MEMORY` | Installing the namespace caps, the view's caps, the log cap or the numbers in the child failed; or, in a stopped job (§ Jobs), procmgr's `CSpace` refused the copy of the space's cap the hold names, and nothing changed |
 | 3 | `THREAD_CONFIGURE_FAILED` | `thread_configure_with_tls` failed |
-| 4 | `INVALID_BADGE` | No process with the given badge exists |
+| 4 | `INVALID_BADGE` | No live process carries the given badge, or a destroy has marked it |
 | 5 | `ALREADY_STARTED` | Process was already started |
 | 6 | `THREAD_START_FAILED` | `thread_start` failed with an error other than `Interrupted`, which procmgr retries |
 | 7 | `INVALID_ARGUMENT` | The data words are not none or two numbers that each fit a `u32` (**Numbers** above) |
-| 35 | `LOG_SOURCE_UNSET` | The process was created on a session creator or a tree creator, and its `CONFIGURE_TREE` has not committed a log source (§ Label 51); nothing was started |
+| 20 | `SPACE_HELD` | The process's job is stopped (§ Jobs), and the kernel refused the hold of its space, as for `STOP` (§ Label 41); nothing was started and nothing changed, so the start may be sent again |
 | 30 | `VIEW_PENDING` | `CREATE_FROM_APP` or `CREATE_UNSEALED` made the process, and no view installer has committed its view (§ Label 50) |
+| 35 | `LOG_SOURCE_UNSET` | The process was created on a session creator or a tree creator, and its `CONFIGURE_TREE` has not committed a log source (§ Label 51); nothing was started |
 
 ### Label 3: `RELEASE_HOLD`
 
@@ -2443,9 +2444,9 @@ process's observers that asked for stops and continues (§ Label 44) as a stop w
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | procmgr's `CSpace` refused the copy of the space's cap the hold names; nothing changed |
+| 2 | `OUT_OF_MEMORY` | procmgr's `CSpace` refused the copy of the space's cap the hold names, or, for a job, its heap the list of members; nothing changed, but for a job as § Jobs says |
 | 4 | `INVALID_BADGE` | The handle names no live process, one a destroy has marked, or one that ended during the stop |
-| 20 | `SPACE_HELD` | A hold procmgr did not take holds the space, or the hold was interrupted; nothing changed |
+| 20 | `SPACE_HELD` | A hold procmgr did not take holds the space, or the hold was interrupted; nothing changed, but for a job as § Jobs says |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
 Only procmgr's own cap of a space carries `RIGHTS_AS_HOLD`, so no other holder takes a hold, and
@@ -2480,7 +2481,7 @@ of a space whose teardown began, commits as made: the continue is answered `SUCC
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | procmgr's `CSpace` refused the copy of the space's cap the release names; the process stays stopped |
+| 2 | `OUT_OF_MEMORY` | procmgr's `CSpace` refused the copy of the space's cap the release names, or, for a job, its heap the list of members; the process stays stopped (for a job, § Jobs) |
 | 4 | `INVALID_BADGE` | The handle names no live process, one a destroy has marked, or one that ended during the continue |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
@@ -2528,8 +2529,8 @@ follows the teardowns it waited for, as a `DESTROY_PROCESS` reply does.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | The stop default: as for `STOP` |
-| 4 | `INVALID_BADGE` | The handle names no live process, or one a destroy has marked |
+| 2 | `OUT_OF_MEMORY` | The stop default: as for `STOP`; or, for a job, procmgr's heap refused the list of its members |
+| 4 | `INVALID_BADGE` | The handle names no live process, or one a destroy has marked, or a job with no member left to interrupt |
 | 7 | `INVALID_ARGUMENT` | `data[0]` is 2^32 or more, or `data[1]` names no default |
 | 20 | `SPACE_HELD` | The stop default: as for `STOP` |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
@@ -2890,17 +2891,24 @@ right it needs on that handle; every other label names the first process, and is
   verb; the job's observers that asked for them (§ Label 44) are posted one stop or continue,
   cause `OBSERVE_CAUSE_REQUESTED`, when the verb changed the job's state. A verb on a job waits for
   the one before it on the same job to end, so each member ends a verb in the state the job's last
-  verb set. A member started while its job is stopped starts held: `START_PROCESS` holds its
-  space, as `STOP` holds it, before its thread starts.
+  verb set. A member the verb failed on (`SPACE_HELD`, `OUT_OF_MEMORY`) leaves the others to be
+  acted on, and the reply is the first such code: the job's state is recorded and that member's is
+  not made, so the same verb sent again acts on it. A member started while its job is stopped starts
+  held: `START_PROCESS` holds its space, as `STOP` holds it, before its thread starts, and answers
+  the hold's refusal with nothing started (§ Label 2). Such a start is a verb on the job too, so the
+  job's next verb waits for it and acts on the started member.
 - `INTERRUPT` (§ Label 43) is made on each member no destroy has marked, as on one process; the
-  reply is `INTERRUPT_DEFAULT_APPLIED` when a member's default applied, else `INTERRUPT_POSTED`.
+  reply is `INTERRUPT_DEFAULT_APPLIED` when a member's default applied, else `INTERRUPT_POSTED`. A
+  member whose stop default failed leaves the others to be interrupted, and the reply is the first
+  such code; with no member left to interrupt it is `INVALID_BADGE`.
 - `OBSERVE` (§ Label 44) binds an observer of the job, of which the job takes at most
   `OBSERVERS_MAX` (8): it is posted the job's end, an end with cause `OBSERVE_CAUSE_JOB_ENDED` (6)
   and code 0, after the end of its last process, and each stop and continue of the job before it
   when it asked for them.
 - `DESTROY_PROCESS` (§ Label 8) destroys the job as `DESTROY_JOB` does (§ Label 53).
 
-A member that ends while a verb on its job acts is passed over. Each verb on a job holds procmgr's
+A member that ends while a verb on its job acts, or that a destroy marks meanwhile, is passed over
+and makes no refusal. Each verb on a job holds procmgr's
 table lock for its plan and for each member's own transition, never across a member's kernel call.
 
 ### Label 52: `LIST_JOBS`

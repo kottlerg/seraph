@@ -59,8 +59,10 @@ pub struct Job
     /// then on starts held.
     pub stopped: bool,
     /// Whether a `STOP` or `CONTINUE` of the job is acting on its members
-    /// ([`ProcessTable::begin_job_verb`]); the next waits for its end, so
-    /// every member ends a verb in the state the job's last verb set.
+    /// ([`ProcessTable::begin_job_verb`]), or a start of a member is holding it
+    /// for the job's stop ([`ProcessTable::begin_start`]); the next waits for
+    /// its end, so every member ends a verb in the state the job's last verb
+    /// set.
     busy: bool,
     /// The first process's name, which a listing carries after its end.
     pub name: ProcessName,
@@ -90,6 +92,75 @@ pub enum JobVerbKind
     Stop,
     /// `CONTINUE`: the job is not stopped.
     Continue,
+}
+
+/// How a member is started ([`ProcessTable::begin_start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartStep
+{
+    /// Start it, under the same hold of the table lock.
+    Start,
+    /// A verb of its job is acting: wait for its end and ask again.
+    Wait,
+    /// Its job is stopped: hold its space as `STOP` does, start it only once
+    /// that hold is made, and then end the verb this began on the job, whose
+    /// id it is ([`ProcessTable::end_job_verb`]).
+    Hold(u64),
+}
+
+/// The answer to a verb made on each member of a job, from the reply code
+/// the verb ended with on each. A member it answers `INVALID_BADGE` for ended
+/// or is being destroyed, and is passed over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemberAnswers
+{
+    /// Whether a member was served.
+    served: bool,
+    /// The first other code a member was refused with.
+    refused: Option<u64>,
+}
+
+impl MemberAnswers
+{
+    /// Count the member the verb ended with `code` on.
+    pub fn add(&mut self, code: u64)
+    {
+        match code
+        {
+            procmgr_errors::SUCCESS => self.served = true,
+            procmgr_errors::INVALID_BADGE =>
+            {}
+            code =>
+            {
+                self.refused.get_or_insert(code);
+            }
+        }
+    }
+
+    /// The answer to a `STOP` or a `CONTINUE`: the first code a member was
+    /// refused with, so no caller takes a job for stopped while a member
+    /// runs, else `SUCCESS`, with no member left too, since the job's state
+    /// is recorded.
+    #[must_use]
+    pub fn state_verb(self) -> u64
+    {
+        self.refused.unwrap_or(procmgr_errors::SUCCESS)
+    }
+
+    /// The answer to an `INTERRUPT`: the first code a member was refused
+    /// with, else `SUCCESS` when a member was interrupted.
+    ///
+    /// # Errors
+    /// That code, and `INVALID_BADGE` when no member was left to interrupt.
+    pub fn interrupt(self) -> Result<(), u64>
+    {
+        match self.refused
+        {
+            Some(code) => Err(code),
+            None if self.served => Ok(()),
+            None => Err(procmgr_errors::INVALID_BADGE),
+        }
+    }
 }
 
 /// Whether a handle of kind `kind` names a job when its identity is a live
@@ -474,8 +545,8 @@ impl ProcessTable
         }))
     }
 
-    /// End the verb [`Self::begin_job_verb`] began on the job `id`; a job
-    /// that has ended since changes nothing.
+    /// End the verb [`Self::begin_job_verb`] or [`Self::begin_start`] began on
+    /// the job `id`; a job that has ended since changes nothing.
     pub fn end_job_verb(&mut self, id: u64)
     {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id && id != 0)
@@ -511,16 +582,57 @@ impl ProcessTable
         doomed
     }
 
-    /// Whether the job of the live process `badge` was stopped by its last
-    /// job verb, so its start starts it held.
-    #[must_use]
-    pub fn job_stopped(&self, badge: u64) -> bool
+    /// Whether the process `badge` may be started.
+    ///
+    /// # Errors
+    /// The `START_PROCESS` refusal, in this order: `INVALID_BADGE` for no
+    /// live process, or one a destroy has marked; `ALREADY_STARTED`;
+    /// `VIEW_PENDING` ([`Self::view_ready`]); `LOG_SOURCE_UNSET`
+    /// ([`TreePlace::log_at_start`]).
+    pub fn start_refusal(&self, badge: u64) -> Result<(), u64>
     {
-        self.find_by_badge(badge).is_some_and(|entry| {
-            self.jobs
-                .iter()
-                .any(|j| j.id == entry.tree.job && entry.tree.job != 0 && j.stopped)
-        })
+        let entry = self
+            .find_by_badge(badge)
+            .filter(|entry| !entry.doomed)
+            .ok_or(procmgr_errors::INVALID_BADGE)?;
+        if entry.started
+        {
+            return Err(procmgr_errors::ALREADY_STARTED);
+        }
+        if !self.view_ready(badge)
+        {
+            return Err(procmgr_errors::VIEW_PENDING);
+        }
+        entry.tree.log_at_start().map(|_| ())
+    }
+
+    /// How `START_PROCESS` starts the process `badge`, whose job's last verb
+    /// says whether it starts held ([`StartStep`]). A start that holds it is
+    /// one more verb of the job, so no `STOP` or `CONTINUE` of the job acts
+    /// between the hold and the start.
+    ///
+    /// # Errors
+    /// As [`Self::start_refusal`]'s, before anything of the job is read, so a
+    /// refused start changes nothing.
+    pub fn begin_start(&mut self, badge: u64) -> Result<StartStep, u64>
+    {
+        self.start_refusal(badge)?;
+        let id = self.find_by_badge(badge).map_or(0, |entry| entry.tree.job);
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id && id != 0)
+        else
+        {
+            return Ok(StartStep::Start);
+        };
+        if job.busy
+        {
+            return Ok(StartStep::Wait);
+        }
+        if !job.stopped
+        {
+            return Ok(StartStep::Start);
+        }
+        job.busy = true;
+        Ok(StartStep::Hold(id))
     }
 
     /// The observers of the job `id`, for the post of a job verb.
@@ -1411,7 +1523,6 @@ mod tests
                 changed: true,
             }))
         );
-        assert!(table.job_stopped(0x31));
         assert_eq!(table.begin_job_verb(0x30, JobVerbKind::Continue), Ok(None));
         table.end_job_verb(a);
         let again = table.begin_job_verb(0x30, JobVerbKind::Stop);
@@ -1422,13 +1533,107 @@ mod tests
                 .begin_job_verb(0x30, JobVerbKind::Continue)
                 .is_ok_and(|v| v.is_some_and(|v| v.changed))
         );
-        assert!(!table.job_stopped(0x31));
-        assert!(!table.job_stopped(LEADER));
         assert_eq!(
             table.begin_job_verb(0x31, JobVerbKind::Stop),
             Err(procmgr_errors::INVALID_BADGE)
         );
         assert_eq!(table.next_job_member(a), Some(0x30));
+    }
+
+    // Defect caught: a member of a stopped job started with no hold of its
+    // space, or started while a verb of its job acts, so a CONTINUE between
+    // the hold and the start leaves it held in a running job.
+    #[test]
+    fn a_start_in_a_stopped_job_is_a_verb_of_the_job_that_holds_first()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        let a = job_of(&table, 0x30);
+        assert_eq!(table.begin_start(0x31), Ok(StartStep::Start));
+        // LEADER, a job root, is in no job.
+        assert_eq!(job_of(&table, LEADER), 0);
+        assert!(
+            table
+                .begin_job_verb(0x30, JobVerbKind::Stop)
+                .is_ok_and(|v| v.is_some())
+        );
+        assert_eq!(table.begin_start(0x31), Ok(StartStep::Wait));
+        table.end_job_verb(a);
+        assert_eq!(table.begin_start(0x31), Ok(StartStep::Hold(a)));
+        assert_eq!(table.begin_job_verb(0x30, JobVerbKind::Continue), Ok(None));
+        table.end_job_verb(a);
+        assert!(
+            table
+                .begin_job_verb(0x30, JobVerbKind::Continue)
+                .is_ok_and(|v| v.is_some())
+        );
+        table.end_job_verb(a);
+        assert_eq!(table.begin_start(0x31), Ok(StartStep::Start));
+    }
+
+    // Defect caught: a start the label refuses holding the process's space,
+    // or marking its job busy with no verb to end.
+    #[test]
+    fn a_refused_start_changes_nothing_of_the_job()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        create(&mut table, 0x32, 0x30, CreateOn::Other);
+        create(&mut table, 0x33, 0x30, CreateOn::Other);
+        create(&mut table, 0x34, 0x30, CreateOn::SessionCreator);
+        let a = job_of(&table, 0x30);
+        assert!(matches!(
+            table.begin_job_verb(0x30, JobVerbKind::Stop),
+            Ok(Some(_))
+        ));
+        table.end_job_verb(a);
+        if let Some(entry) = table.find_mut_by_badge(0x31)
+        {
+            entry.started = true;
+        }
+        if let Some(entry) = table.find_mut_by_badge(0x32)
+        {
+            entry.doomed = true;
+        }
+        for (badge, code) in [
+            (0x99, procmgr_errors::INVALID_BADGE),
+            (0x31, procmgr_errors::ALREADY_STARTED),
+            (0x32, procmgr_errors::INVALID_BADGE),
+            (0x34, procmgr_errors::LOG_SOURCE_UNSET),
+        ]
+        {
+            assert_eq!(table.begin_start(badge), Err(code), "{badge:#x}");
+        }
+        assert_eq!(table.begin_start(0x33), Ok(StartStep::Hold(a)));
+    }
+
+    // Defect caught: a STOP, a CONTINUE or an INTERRUPT of a job answered
+    // SUCCESS while a member's refusal left it running, or refused because a
+    // member ended meanwhile; an INTERRUPT of a job with no member left
+    // answered as posted.
+    #[test]
+    fn a_job_verb_answers_the_first_refusal_of_a_live_member()
+    {
+        use procmgr_errors::{INVALID_BADGE, OUT_OF_MEMORY, SPACE_HELD, SUCCESS};
+        let answers = |codes: &[u64]| {
+            let mut answers = MemberAnswers::default();
+            for &code in codes
+            {
+                answers.add(code);
+            }
+            (answers.state_verb(), answers.interrupt())
+        };
+        assert_eq!(answers(&[SUCCESS, INVALID_BADGE]), (SUCCESS, Ok(())));
+        assert_eq!(
+            answers(&[SUCCESS, SPACE_HELD, INVALID_BADGE, OUT_OF_MEMORY, SUCCESS]),
+            (SPACE_HELD, Err(SPACE_HELD))
+        );
+        for none_left in [&[][..], &[INVALID_BADGE, INVALID_BADGE]]
+        {
+            assert_eq!(answers(none_left), (SUCCESS, Err(INVALID_BADGE)));
+        }
     }
 
     // Defect caught: a process's own SEND, or a kind that names no child,

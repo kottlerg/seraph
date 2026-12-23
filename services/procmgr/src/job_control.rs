@@ -21,7 +21,7 @@ use ipc::{IpcMessage, procmgr_errors};
 use process_table::ProcessEntry;
 use process_table::ends::End;
 use process_table::holds::{HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, StopCause};
-use process_table::jobs::JobVerbKind;
+use process_table::jobs::{JobVerbKind, MemberAnswers, StartStep};
 use process_table::observers::Observer;
 use syscall_abi::SyscallError;
 
@@ -206,8 +206,13 @@ pub fn post_job_end(observers: &[Observer])
 /// posted the stop or the continue, cause `OBSERVE_CAUSE_REQUESTED`, when it
 /// changed the job's state ([`post`]); then each member makes the event as
 /// `STOP` or `CONTINUE` makes it on one process ([`transition`]), its own
-/// observers posted as for that verb. A member that ended meanwhile is passed over. Returns the reply
-/// code: `SUCCESS`, or `INVALID_BADGE` when the job has ended.
+/// observers posted as for that verb. A member that ended meanwhile is passed
+/// over, and one the event failed on leaves the rest to act. Returns the reply
+/// code: `INVALID_BADGE` when the job has ended; `OUT_OF_MEMORY` when the heap
+/// cannot hold the members, with nothing changed; the first failure of a
+/// member's event (`SPACE_HELD` of a `STOP`, `OUT_OF_MEMORY`), with the job's
+/// state recorded, so the same verb asked again acts on that member; else
+/// `SUCCESS` ([`MemberAnswers::state_verb`]).
 #[inline(never)]
 pub fn job_stop_or_continue(tables: &Tables, first: u64, verb: JobVerbKind) -> u64
 {
@@ -244,13 +249,69 @@ pub fn job_stop_or_continue(tables: &Tables, first: u64, verb: JobVerbKind) -> u
             }
         }
     };
+    let mut answers = MemberAnswers::default();
     for &member in &begun.members
     {
-        let _ = transition(tables, member, event, None);
+        answers.add(transition(tables, member, event, None).code());
     }
-    tables.lock().table.end_job_verb(begun.id);
+    end_verb(tables, begun.id);
+    answers.state_verb()
+}
+
+/// End the verb begun on the job `id`, and wake what waited for it. Called
+/// with no lock held.
+fn end_verb(tables: &Tables, id: u64)
+{
+    tables.lock().table.end_job_verb(id);
     tables.notify_holds();
-    procmgr_errors::SUCCESS
+}
+
+/// Serve `START_PROCESS` on the process `badge` names, by `start`, which
+/// starts it under the table lock. A process whose job's last verb was a
+/// `STOP` starts held: its space is held, as `STOP` holds it, before its
+/// thread starts, which the kernel then defers until the release. The start
+/// is a verb of the job until its thread has started
+/// (`process_table::ProcessTable::begin_start`), so the job's next verb acts
+/// on the started process, which ends in the state that verb sets.
+///
+/// Returns the reply code: `start`'s, or a refused hold's (`SPACE_HELD`,
+/// `OUT_OF_MEMORY`), which starts nothing, so no member of a stopped job runs.
+/// A `start` that fails past the hold leaves the process stopped, as its job
+/// is.
+pub fn start_in_job(
+    tables: &Tables,
+    badge: u64,
+    start: impl FnOnce(&mut process_table::ProcessTable) -> Result<(), u64>,
+) -> u64
+{
+    let mut state = tables.lock();
+    let job = loop
+    {
+        match state.table.begin_start(badge)
+        {
+            Ok(StartStep::Start) =>
+            {
+                return start(&mut state.table)
+                    .err()
+                    .unwrap_or(procmgr_errors::SUCCESS);
+            }
+            Ok(StartStep::Wait) => state = tables.wait_holds(state),
+            Ok(StartStep::Hold(job)) => break job,
+            Err(code) => return code,
+        }
+    };
+    drop(state);
+    let held = transition(tables, badge, HoldEvent::Stop(StopCause::Requested), None).code();
+    let code = if held == procmgr_errors::SUCCESS
+    {
+        start(&mut tables.lock().table).err().unwrap_or(held)
+    }
+    else
+    {
+        held
+    };
+    end_verb(tables, job);
+    code
 }
 
 /// Handle `STOP`, `CONTINUE` or `STOP_SELF` (`event`) on the process
@@ -265,17 +326,26 @@ pub fn handle_stop_or_continue(tables: &Tables, badge: u64, event: HoldEvent) ->
 
 /// How an `INTERRUPT` was served ([`handle_interrupt`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interrupted
+pub struct Interrupted
 {
-    /// Answered `SUCCESS` with the outcome word: `INTERRUPT_POSTED` or
-    /// `INTERRUPT_DEFAULT_APPLIED`; `destroyed` when the default destroyed
-    /// the process.
-    Served
+    /// The outcome word of a `SUCCESS`, `INTERRUPT_POSTED` or
+    /// `INTERRUPT_DEFAULT_APPLIED`; or the code of a refusal.
+    pub answer: Result<u64, u64>,
+    /// Whether its default destroyed a process, of a job a refusal answers
+    /// too.
+    pub destroyed: bool,
+}
+
+impl Interrupted
+{
+    /// Refused with `code`, no process destroyed.
+    const fn refused(code: u64) -> Self
     {
-        outcome: u64, destroyed: bool
-    },
-    /// Refused with the code.
-    Refused(u64),
+        Self {
+            answer: Err(code),
+            destroyed: false,
+        }
+    }
 }
 
 /// Handle `INTERRUPT` on the process the handle names
@@ -299,7 +369,10 @@ pub enum Interrupted
 /// On a handle naming a job (`job`, its id), the interrupt is made on each
 /// member no destroy has marked, as on one process, and the reply's outcome
 /// is `INTERRUPT_DEFAULT_APPLIED` when any member's default applied, else
-/// `INTERRUPT_POSTED`; a member that ended meanwhile is passed over.
+/// `INTERRUPT_POSTED`. A member that ended meanwhile is passed over, and one
+/// whose default failed leaves the rest to be interrupted; its code, the first
+/// one, is then the answer, and `INVALID_BADGE` when no member was left to
+/// interrupt ([`MemberAnswers::interrupt`]).
 pub fn handle_interrupt(
     req: &IpcMessage,
     job: Option<u64>,
@@ -311,7 +384,7 @@ pub fn handle_interrupt(
     let Some(request) = InterruptRequest::decode(req)
     else
     {
-        return Interrupted::Refused(procmgr_errors::INVALID_ARGUMENT);
+        return Interrupted::refused(procmgr_errors::INVALID_ARGUMENT);
     };
     let Some(job) = job
     else
@@ -322,25 +395,25 @@ pub fn handle_interrupt(
     let members = match members
     {
         Ok(members) => members,
-        Err(code) => return Interrupted::Refused(code),
+        Err(code) => return Interrupted::refused(code),
     };
     let mut outcome = INTERRUPT_POSTED;
     let mut destroyed = false;
+    let mut answers = MemberAnswers::default();
     for member in members
     {
-        if let Interrupted::Served {
-            outcome: made,
-            destroyed: ended,
-        } = interrupt_one(member, request, tables, memmgr_ep, ipc_buf)
+        let one = interrupt_one(member, request, tables, memmgr_ep, ipc_buf);
+        if one.answer == Ok(INTERRUPT_DEFAULT_APPLIED)
         {
-            if made == INTERRUPT_DEFAULT_APPLIED
-            {
-                outcome = INTERRUPT_DEFAULT_APPLIED;
-            }
-            destroyed |= ended;
+            outcome = INTERRUPT_DEFAULT_APPLIED;
         }
+        destroyed |= one.destroyed;
+        answers.add(one.answer.err().unwrap_or(procmgr_errors::SUCCESS));
     }
-    Interrupted::Served { outcome, destroyed }
+    Interrupted {
+        answer: answers.interrupt().map(|()| outcome),
+        destroyed,
+    }
 }
 
 /// Make the `INTERRUPT` `request` on the one process `badge` names, as
@@ -358,7 +431,7 @@ fn interrupt_one(
         let Some(entry) = state.table.find_mut_by_badge(badge).filter(|e| !e.doomed)
         else
         {
-            return Interrupted::Refused(procmgr_errors::INVALID_BADGE);
+            return Interrupted::refused(procmgr_errors::INVALID_BADGE);
         };
         entry.events.push(request.code);
         let posted = syscall::thread_post_upcall(
@@ -377,8 +450,8 @@ fn interrupt_one(
         {}
         Err(_) => return apply_default(badge, request, tables, memmgr_ep, ipc_buf),
     }
-    Interrupted::Served {
-        outcome: INTERRUPT_POSTED,
+    Interrupted {
+        answer: Ok(INTERRUPT_POSTED),
         destroyed: false,
     }
 }
@@ -393,8 +466,8 @@ fn apply_default(
     ipc_buf: *mut u64,
 ) -> Interrupted
 {
-    let applied = Interrupted::Served {
-        outcome: INTERRUPT_DEFAULT_APPLIED,
+    let applied = Interrupted {
+        answer: Ok(INTERRUPT_DEFAULT_APPLIED),
         destroyed: request.default == InterruptDefault::Destroy,
     };
     match request.default
@@ -406,7 +479,7 @@ fn apply_default(
             match transition(tables, badge, event, None).code()
             {
                 procmgr_errors::SUCCESS => applied,
-                code => Interrupted::Refused(code),
+                code => Interrupted::refused(code),
             }
         }
         InterruptDefault::Destroy =>
@@ -417,7 +490,7 @@ fn apply_default(
             }
             else
             {
-                Interrupted::Refused(procmgr_errors::INVALID_BADGE)
+                Interrupted::refused(procmgr_errors::INVALID_BADGE)
             }
         }
     }

@@ -479,11 +479,14 @@ No identifier holds two rows. The `sequence` is the rollback floor of the set's 
 boot: the view service refuses a machine set below the highest this boot has seen (§ Scopes, The
 machine set), and by design intent an owner's set below the highest this boot has seen for that
 owner (application-model.md § Stores and sets; #2172).
-Every set the build signs carries the `sequence` 1 (`APP_SET_SEQUENCE` in
-`xtask/src/apps/mod.rs`): the image set and the test sets change only with the image, so a boot
+The image set and the test sets under `/system/tests/apps/` carry the `sequence` 1
+(`APP_SET_SEQUENCE` in `xtask/src/apps/mod.rs`): they change only with the image, so a boot
 holds one of each and their `sequence` orders nothing, their rollback being the image's (§ Rollback
-Floor). The change that has the build sign a set a boot can accept in place of an earlier one of
-its scope, as a machine accepts a machine set, gives such a set a `sequence` that each later
+Floor). The machine sets the build signs for svctest, which a boot does accept in place of one
+another, carry the test statement's `sequence`, 2, and the older statement's, 1 (`SEQUENCE` and
+`OLDER_SEQUENCE` in `services/svctest/fixtures/src/statements.rs`).
+A change that has the build sign another set a boot can accept in place of an earlier one of
+its scope gives such a set a `sequence` that each later
 release of it raises, in place of the constant.
 A set's role and name follow its scope: the image set, `/system/config/apps.set`, is signed in the
 configuration role under its install path; the machine set is a file of the provisioning

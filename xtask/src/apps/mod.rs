@@ -40,8 +40,12 @@ use objsig::{EncodeError, Role, RoleSet};
 use crate::error::{Context, Result, bail, ensure, err};
 use crate::signing::Signer;
 
-/// The `sequence` of every set a build writes: the rollback floor of its
-/// apps within one boot (docs/application-model.md § Stores and sets).
+/// The `sequence` of the image set and of each test set under
+/// `/system/tests/apps/`: the rollback floor of their apps within one boot
+/// (docs/application-model.md § Stores and sets). The test statement's
+/// machine set, and the image set written from it, carry
+/// `svctest_fixtures::statements::SEQUENCE`, and the older statement's
+/// `OLDER_SEQUENCE` ([`statements`]).
 pub const APP_SET_SEQUENCE: u64 = 1;
 
 /// The image store, relative to the sysroot.
@@ -672,6 +676,10 @@ pub fn tree_file_path(bytes: &[u8]) -> Result<Option<String>>
 pub fn tree_file(bytes: &[u8]) -> Result<Vec<u8>>
 {
     let length = u64::try_from(bytes.len()).context("a file longer than u64")?;
+    ensure!(
+        Line::has_tree(length),
+        "a file of one block or none has no tree file"
+    );
     let geometry = app::tree::Geometry::new(length).context("an empty file has no tree file")?;
     let len = app::tree::stored::file_len(&geometry)
         .and_then(|len| usize::try_from(len).ok())

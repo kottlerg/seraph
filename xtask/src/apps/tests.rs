@@ -432,6 +432,7 @@ fn a_sysroot_without_every_file_of_a_test_set_holds_not_that_set()
         }
         checked(&files, &dirs, Fixtures::All).unwrap();
     }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 // Defect caught: the image check skipping a services-layer test set absent
@@ -557,11 +558,28 @@ fn usertest_packs_as_an_app_whose_testers_ask_their_subjects_asks()
             .ask_tokens()
             .iter()
             .collect();
-        let expected: Vec<&[u8]> = test_sets::tester_entry_asks(tester)
+        // Built here from the base apps' table, not by the function the pack
+        // takes the asks from.
+        let subject = if tester == "hello"
+        {
+            Some("pwrmgr.deny")
+        }
+        else
+        {
+            base::BASE_APPS
+                .iter()
+                .flat_map(|app| app.entries)
+                .find(|entry| entry.name == tester)
+                .unwrap_or_else(|| panic!("no base entry {tester}"))
+                .asks
+        };
+        let expected: BTreeSet<&[u8]> = subject
             .into_iter()
+            .flat_map(str::split_ascii_whitespace)
+            .chain(["commands"])
             .map(str::as_bytes)
             .collect();
-        assert_eq!(asks, expected, "{tester}");
+        assert_eq!(asks, Vec::from_iter(expected), "{tester}");
         let runner = tester == test_sets::RUNNER_TESTER;
         assert_eq!(entry.runs_unsealed, runner, "{tester}");
         assert_eq!(
@@ -614,14 +632,13 @@ fn the_testers_of_usertests_plan_are_granted_their_consent_asks()
         .collect();
     // A grant line names the asks the default rules leave to consent alone
     // (docs/application-model.md § Asks and declarations).
-    let granted_by_default = ["designated", "commands", "temp", "runtime", "pty"];
     let mut asked: Vec<(String, String)> = testers
         .iter()
         .filter_map(|tester| {
             test_sets::tester_asks(tester).map(|asks| {
                 let consent: Vec<&str> = asks
                     .split_ascii_whitespace()
-                    .filter(|ask| !granted_by_default.contains(ask))
+                    .filter(|ask| !GRANTED_BY_DEFAULT.contains(ask))
                     .collect();
                 ((*tester).to_owned(), consent.join(" "))
             })
@@ -719,6 +736,75 @@ fn the_base_apps_pack_into_the_image_set_and_pass_the_image_check()
             .any(|dir| dir.starts_with(&format!("/{}/", super::IMAGE_STORE))),
         "a services-layer sysroot's image store holds a base app"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Defect caught: a tree file of no bytes made for a file of one block, which
+// no seal line names, or one made for an empty file.
+#[test]
+fn a_file_of_one_block_or_none_has_no_tree_file()
+{
+    let block = objsig::app::tree::BLOCK_LEN;
+    for length in [0, 1, block]
+    {
+        let bytes = vec![7; length];
+        assert_eq!(super::tree_file_path(&bytes).unwrap(), None, "{length}");
+        assert!(super::tree_file(&bytes).is_err(), "{length}");
+    }
+    let bytes = vec![7; block + 1];
+    assert!(super::tree_file_path(&bytes).unwrap().is_some());
+    assert_ne!(super::tree_file(&bytes).unwrap(), [] as [u8; 0]);
+}
+
+/// The asks the default rules leave to no consent
+/// (docs/application-model.md § Asks and declarations), which no grant line
+/// names.
+const GRANTED_BY_DEFAULT: [&str; 5] = ["designated", "commands", "temp", "runtime", "pty"];
+
+// Defect caught: a base app's entry whose consent asks a shipped profile's
+// image grants leave out, so the command runs without what it asks for in
+// every session of that profile (`log` with no authority to read), or a grant
+// of what no entry asks.
+#[test]
+fn the_shipped_grants_give_each_base_entry_its_consent_asks()
+{
+    // No shipped session holds sink control, so no shipped grant names it.
+    let ungranted = "logd.control";
+    let mut asked: Vec<String> = Vec::new();
+    for app in base::BASE_APPS
+    {
+        for entry in app.entries
+        {
+            let consent: Vec<&str> = entry
+                .asks
+                .into_iter()
+                .flat_map(str::split_ascii_whitespace)
+                .filter(|ask| !GRANTED_BY_DEFAULT.contains(ask) && *ask != ungranted)
+                .collect();
+            if !consent.is_empty()
+            {
+                asked.push(format!(
+                    "{} {} {}",
+                    app.identifier,
+                    entry.name,
+                    consent.join(" ")
+                ));
+            }
+        }
+    }
+    asked.sort_unstable();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for profile in ["console", "recovery"]
+    {
+        let path = root.join(format!("rootfs/system/config/grants/{profile}.grants"));
+        let text = fs::read_to_string(&path).unwrap();
+        let mut granted: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("grant = "))
+            .collect();
+        granted.sort_unstable();
+        assert_eq!(granted, asked, "{profile}");
+    }
 }
 
 /// The image check of `files` and `dirs` as an image holding every set.

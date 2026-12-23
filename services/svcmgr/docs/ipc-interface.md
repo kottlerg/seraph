@@ -368,9 +368,10 @@ carries.
 
 Every stop source serves this label with this layout, and a source of the program class lists its
 jobs at `stop_labels::rank_job(r)` (r) and its sessions at `stop_labels::rank_session(r)` (2^32 + r
-for r < 2^32). r is 0 for every session today, so `RANK_JOB` is `rank_job(0)` (0) and `RANK_SESSION`
-is `rank_session(0)` (2^32, 4294967296); `stop_labels::RANK_ABOVE_SESSIONS` (2^33) is above every
-session rank. Its cursor is its own.
+for r < 2^32). sessiond lists a session and its jobs at the r that image policy's `rank.<profile>`
+gives the session's profile, 0 when it gives none; `RANK_JOB` is `rank_job(0)` (0) and
+`RANK_SESSION` is `rank_session(0)` (2^32, 4294967296), the ranks of a profile of r 0;
+`stop_labels::RANK_ABOVE_SESSIONS` (2^33) is above every session rank. Its cursor is its own.
 
 **Request:**
 

@@ -70,12 +70,12 @@ pub struct ServiceEntry
     /// stays valid across the crash and cached client caps keep resolving.
     pub provided_endpoint: u64,
     /// Persistent stop endpoint svcmgr created for a `stop_endpoint = yes`
-    /// service: the source half, held like [`Self::provided_endpoint`] for
-    /// the service's life. Each instance receives a RECV derivation in the
-    /// slot after its seeds and authority caps, and
-    /// `svcmgr_labels::LIST_STOP_SOURCES` hands a stop-authority holder its
-    /// stop-badged SEND on this endpoint in place of the service endpoint.
-    /// Zero for every other service.
+    /// service: the source half, held like [`Self::provided_endpoint`] for the
+    /// service's life. Each instance receives a RECV derivation in its last
+    /// bootstrap slot, after its seeds, its authority caps, its core-death RECV
+    /// and its session creator, and `svcmgr_labels::LIST_STOP_SOURCES` hands a
+    /// stop-authority holder its stop-badged SEND on this endpoint in place of
+    /// the service endpoint. Zero for every other service.
     pub stop_endpoint: u64,
     /// VFS path used to respawn this service via svcmgr-side walk +
     /// `CREATE_FROM_FILE`. The sole restart source: every restartable
@@ -258,8 +258,10 @@ pub struct RestartRecipe
     pub session_creator: bool,
     /// The `stop_source = <class>` service's class: each instance is created
     /// contained (`svcmgr_defs::create_flags`), and while it runs, a
-    /// stop-authority holder finds it, with a stop-badged SEND on its service
-    /// endpoint, through `svcmgr_labels::LIST_STOP_SOURCES` (`crate::stop`).
+    /// stop-authority holder finds it, with a stop-badged SEND on its stop
+    /// endpoint when it has one ([`ServiceEntry::stop_endpoint`]) and on its
+    /// service endpoint otherwise, through `svcmgr_labels::LIST_STOP_SOURCES`
+    /// (`crate::stop`).
     pub stop_source: Option<svcmgr_defs::stop::StopClass>,
     /// The recognised shutdown actuator: each instance is created pinned
     /// (`svcmgr_defs::create_flags`), and a receive-only derivation of the

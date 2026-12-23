@@ -22,8 +22,9 @@
 //! Beside the lines, the app's directory holds the seal's own files
 //! ([`SealFile`]): `seal`, the seal object, and `seal.<i>` for each of its
 //! sub-listings, at the names the store keeps them under
-//! (`objsig::app::store`), which no line's path can take
-//! (`objsig::app::store::is_reserved`).
+//! (`objsig::app::store`). The store's writer refuses a line at one of these
+//! names (`objsig::app::store::is_reserved`), but the seal's parser accepts
+//! it: a seal that carries one builds no index.
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -347,7 +348,8 @@ impl Index
     /// # Errors
     ///
     /// As [`IndexError`] says; `Conflict` too for two seal files of one
-    /// name, or a line of a seal file's name, which no parsed seal holds.
+    /// name, or a line of a seal file's name, which the seal's parser accepts
+    /// and only the store's writer refuses.
     pub fn build(mut lines: Vec<FileLine>, seal_files: Vec<SealFile>) -> Result<Self, IndexError>
     {
         if lines.len() > LINES_MAX

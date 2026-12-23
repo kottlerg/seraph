@@ -50,9 +50,11 @@ mod backend;
 mod files;
 mod trees;
 
+pub(crate) use self::trees::{Unread, read_bounded};
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use fs_session::charged::{Grant, PageWindow};
+use fs_session::charged::PageWindow;
 use fs_session::sessions::Sessions;
 use fs_session::sweep::SweepSchedule;
 use ipc::IpcMessage;
@@ -64,6 +66,7 @@ use viewd_apps::{Action, AppNode, Held};
 
 use self::files::OpenFile;
 use self::trees::Trees;
+use crate::handed::Handed;
 use crate::tmpfs::pages::Pages;
 
 /// Pages the window of the session pages and the window of the session index
@@ -119,13 +122,6 @@ struct State
     window: PageWindow,
 }
 
-/// The pages `FS_READ_MEMORY` replies have handed over, by the backing word
-/// of their held-page records: the slot's index.
-struct Handed
-{
-    grants: Vec<Option<Grant>>,
-}
-
 /// The app trees of one session's view.
 pub(crate) struct Apps
 {
@@ -136,7 +132,8 @@ pub(crate) struct Apps
     places: Vec<Place>,
     sessions: Mutex<Sessions<Pages>>,
     state: Mutex<State>,
-    handed: Mutex<Handed>,
+    /// The pages `FS_READ_MEMORY` replies have handed over.
+    handed: Handed,
 }
 
 impl Apps
@@ -169,7 +166,7 @@ impl Apps
                 opens: Vec::new(),
                 window: window(NODE_WINDOW_PAGES),
             }),
-            handed: Mutex::new(Handed { grants: Vec::new() }),
+            handed: Handed::new(),
         }));
         std::thread::Builder::new()
             .spawn(move || apps.serve())
@@ -212,11 +209,6 @@ impl Apps
     fn state(&self) -> MutexGuard<'_, State>
     {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn handed(&self) -> MutexGuard<'_, Handed>
-    {
-        self.handed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Serve the apps endpoint for viewd's lifetime. A receive that keeps
@@ -342,7 +334,7 @@ impl Apps
                 None
             }
             (Action::Session, _) => self.start_session(&request, sweeps, reply),
-            (Action::Open, _) => self.open(&request, reply),
+            (Action::Open, _) => self.open(&request, sweeps, reply),
             (Action::Read, _) =>
             {
                 self.read(&request, open, reply);
@@ -448,13 +440,7 @@ impl fs_session::Driver for Apps
 {
     fn release_backing(&self, backing: u64)
     {
-        let grant = usize::try_from(backing)
-            .ok()
-            .and_then(|slot| self.handed().grants.get_mut(slot)?.take());
-        if let Some(grant) = grant
-        {
-            fs_session::charged::release_page(grant);
-        }
+        self.handed.release(backing);
     }
 
     fn fund_headroom(&self) -> bool

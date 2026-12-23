@@ -39,7 +39,8 @@ pub const fn refusal_label(request: u64, error: NsError) -> u64
         | NsError::InvalidMemoryCap
         | NsError::InvalidCookie
         | NsError::Evicted
-        | NsError::NotSupported => fs_errors::IO_ERROR,
+        | NsError::NotSupported
+        | NsError::Busy => fs_errors::IO_ERROR,
     }
 }
 
@@ -64,6 +65,7 @@ mod tests
             (NsError::PermissionDenied, fs_errors::PERMISSION_DENIED),
             (NsError::OutOfResources, fs_errors::TOO_MANY_OPEN),
             (NsError::IoError, fs_errors::IO_ERROR),
+            (NsError::Busy, fs_errors::IO_ERROR),
         ]
         {
             assert_eq!(refusal_label(lookup, error), error.as_label());

@@ -21,8 +21,9 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, viewd_errors};
 
 use crate::granted;
 
-/// The ceiling of every job the leader starts: the root, its whole view.
-const CEILING: &[u8] = b"/";
+/// The ceiling of every job a command starts: the root, the leader's whole
+/// view.
+pub const CEILING: &[u8] = b"/";
 
 /// The memory node the leader's jobs are charged to.
 pub struct Jobs
@@ -39,16 +40,17 @@ impl Jobs
         Self { node: None }
     }
 
-    /// Mint a job badge on the leader's resolver, which one launch spends.
+    /// Mint a job badge on the leader's resolver, which one launch spends, of
+    /// a job with the ceiling `ceiling`, a session path the leader's view holds.
     ///
     /// # Errors
     ///
     /// When the leader holds no resolver, a call fails, or a reply refuses.
-    pub fn mint(&mut self) -> io::Result<u64>
+    pub fn mint(&mut self, ceiling: &[u8]) -> io::Result<u64>
     {
         let resolver = granted(viewd_labels::RESOLVER_NAME)
             .ok_or_else(|| io::Error::other("no viewd.resolver"))?;
-        let paths = Paths::new(&[CEILING]).ok_or_else(|| io::Error::other("the job's ceiling"))?;
+        let paths = Paths::new(&[ceiling]).ok_or_else(|| io::Error::other("the job's ceiling"))?;
         let charge = self.charge()?;
         let reply = call(
             resolver,
@@ -120,7 +122,7 @@ fn call(cap: u64, msg: &IpcMessage, what: &str) -> io::Result<IpcMessage>
 }
 
 /// Delete every cap `reply` carries.
-fn delete_caps(reply: &IpcMessage)
+pub fn delete_caps(reply: &IpcMessage)
 {
     for &cap in reply.caps()
     {

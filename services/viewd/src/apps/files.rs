@@ -33,11 +33,10 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use fs_session::charged::{Grant, PageWindow, release_page, request_page};
+use fs_session::charged::{Grant, PageWindow, release_page};
 use fs_session::page::PageStore;
-use fs_session::pool::HeldPage;
 use fs_session::request::{
-    OpenRequest, Started, fund_held_page, record_open, request_session, start_session,
+    OpenRequest, Started, record_open, request_session, start_session, sweep_sessions,
 };
 use fs_session::sweep::SweepSchedule;
 use ipc::IpcMessage;
@@ -46,22 +45,18 @@ use namespace_protocol::driver;
 use namespace_protocol::{NodeId, OpenRef};
 use objsig::app::store;
 use objsig::app::tree::BLOCK_LEN;
-use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP};
+use syscall_abi::PAGE_SIZE;
 use viewd_apps::{
     AppNode, Checked, Digest, Fault, FileCheck, FileLine, HeapCache, Kind, NodeCache, SealFile,
     Sha512Tree, Walk,
 };
 
 use super::{Apps, Request, State, Undo, reply_keeping_none};
-use crate::tmpfs::pages::hold_headroom;
+use crate::handed::{self, take_page};
 
 /// Opens of the view's app trees at once, in every session; an open past
 /// it refused `TOO_MANY_OPEN` (docs/limits.md).
 pub(super) const OPENS_MAX: usize = 256;
-
-/// Pages one open hands over at once: a reader's window of pages mapped at
-/// once, as the tmpfs backend's.
-const HOLDS_PER_OPEN: usize = 16;
 
 /// Words of one hash in a node.
 const HASH_WORDS: usize = 8;
@@ -546,7 +541,12 @@ impl Apps
     /// its tree charged through the session's handle, and an open in the
     /// session the request's session cap names, with the release SEND it
     /// carries; its open cap in the reply.
-    pub(super) fn open(&self, request: &Request<'_, '_>, reply: &mut Reply) -> Option<Undo>
+    pub(super) fn open(
+        &self,
+        request: &Request<'_, '_>,
+        sweeps: &mut SweepSchedule,
+        reply: &mut Reply,
+    ) -> Option<Undo>
     {
         let (app, served) = match self.served(request.node)
         {
@@ -572,7 +572,7 @@ impl Apps
             service: self.endpoint,
             release_send,
         };
-        match self.open_file(session, app, served, open)
+        match self.open_file(session, app, served, open, sweeps)
         {
             Ok((id, cap)) =>
             {
@@ -599,10 +599,14 @@ impl Apps
         app: usize,
         served: Served,
         open: OpenRequest,
+        sweeps: &mut SweepSchedule,
     ) -> Result<(u64, u64), u64>
     {
         if self.state().opens.len() >= OPENS_MAX
         {
+            // The opens of clients that are gone are ended only by a sweep,
+            // whose schedule counts new sessions, not opens.
+            sweep_sessions(&self.sessions, sweeps, self);
             self.drop_ended_opens();
         }
         if self.state().opens.len() >= OPENS_MAX
@@ -915,28 +919,17 @@ impl Apps
         };
         if offset >= length
         {
-            reply.set(
-                IpcMessage::builder(ipc::fs_errors::SUCCESS)
-                    .word(0, 0)
-                    .word(1, cookie)
-                    .build(),
-            );
+            reply.set(handed::answer(offset, cookie, None));
             return None;
         }
         match self.hand_over(open, offset, cookie)
         {
-            Ok((valid, child)) =>
+            Ok(page) =>
             {
-                let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-                    .word(0, valid)
-                    .word(1, cookie)
-                    .word(2, offset % PAGE_SIZE)
-                    .cap(child)
-                    .build();
                 // A reply the client's `CSpace` cannot take leaves the child
                 // here, and the send deletes it; the loop then gives the page
                 // back.
-                reply.set_or_delete_caps(answer);
+                reply.set_or_delete_caps(handed::answer(offset, cookie, Some(page)));
                 Some(Undo::Page { open, cookie })
             }
             Err(code) =>
@@ -948,25 +941,11 @@ impl Apps
     }
 
     /// [`Self::read_memory`]'s steps for the block at `offset`: the bytes
-    /// of the file the page holds from the offset and the client's cap on the
-    /// page, held on `open` under `cookie`; the code to answer otherwise,
-    /// nothing kept.
-    fn hand_over(&self, open: OpenRef, offset: u64, cookie: u64) -> Result<(u64, u64), u64>
+    /// of the file the page holds and the client's cap on the page, held on
+    /// `open` under `cookie`; the code to answer otherwise, nothing kept.
+    fn hand_over(&self, open: OpenRef, offset: u64, cookie: u64) -> Result<(usize, u64), u64>
     {
-        // The record of the held page takes a slot, and the session maybe a
-        // page: both before the page is taken.
-        if !hold_headroom()
-        {
-            return Err(ipc::fs_errors::TOO_MANY_OPEN);
-        }
-        fund_held_page(open, &self.sessions)?;
-        let handle = {
-            let sessions = self.sessions();
-            sessions
-                .session_of(open)
-                .and_then(|id| sessions.charge_handle(id))
-        }
-        .ok_or(ipc::fs_errors::INVALID_BADGE)?;
+        let handle = handed::fund(open, &self.sessions)?;
         let index = offset / BLOCK;
         let mut buffer = block_buffer()?;
         // A seal file is read and checked whole before the opens are locked;
@@ -1002,56 +981,16 @@ impl Apps
                 file.checked_block(window, index, &mut buffer, self, app)?
                     .bytes()
             };
-            let (grant, no) = take_page(window, handle)?;
-            let filled = window.page_mut(no).map(|page| fill(page, block));
             let len = block.len();
-            let unmapped = window.unmap(no);
+            let filled = handed::filled_page(window, handle, |page| {
+                fill(page, block);
+                Ok(len)
+            });
             drop(state);
-            if !unmapped || filled.is_none()
-            {
-                std::os::seraph::log!(warn: "apps: a read's page could not be unmapped; it stays held");
-                return Err(ipc::fs_errors::IO_ERROR);
-            }
-            (grant, len)
+            filled?
         };
-        let caps = syscall::cap_derive(grant.cap, RIGHTS_MEM_MAP).and_then(|ancestor| {
-            syscall::cap_derive(ancestor, RIGHTS_MEM_MAP)
-                .map(|child| (ancestor, child))
-                .inspect_err(|_| {
-                    let _ = syscall::cap_delete(ancestor);
-                })
-        });
-        let Ok((ancestor, child)) = caps
-        else
-        {
-            release_page(grant);
-            return Err(ipc::fs_errors::TOO_MANY_OPEN);
-        };
-        let backing = self.hand(grant);
-        let tracked = backing.is_some_and(|backing| {
-            let entry = HeldPage {
-                cookie,
-                backing,
-                ancestor_cap: ancestor,
-                eviction_queued: false,
-            };
-            let mut sessions = self.sessions();
-            let state = sessions.state(open).unwrap_or_default();
-            sessions.track(open, entry, HOLDS_PER_OPEN, state)
-        });
-        if !tracked
-        {
-            let _ = syscall::cap_delete(child);
-            let _ = syscall::cap_delete(ancestor);
-            match backing
-            {
-                Some(backing) => fs_session::Driver::release_backing(self, backing),
-                None => release_page(grant),
-            }
-            return Err(ipc::fs_errors::TOO_MANY_OPEN);
-        }
-        let in_page = usize::try_from(offset % PAGE_SIZE).unwrap_or(0);
-        Ok((len.saturating_sub(in_page) as u64, child))
+        let child = self.handed.hand_over(grant, open, cookie, &self.sessions)?;
+        Ok((len, child))
     }
 
     /// The app and the seal file of `open`; `None` for an open of a line's
@@ -1071,43 +1010,5 @@ impl Apps
         };
         drop(state);
         Ok(seal)
-    }
-
-    /// Hold `grant` as a handed-over page: its backing word, or `None` when
-    /// the table cannot grow.
-    fn hand(&self, grant: Grant) -> Option<u64>
-    {
-        let mut handed = self.handed();
-        if !handed.grants.iter().any(Option::is_none)
-        {
-            handed.grants.try_reserve(1).ok()?;
-            handed.grants.push(None);
-        }
-        let slot = handed.grants.iter().position(Option::is_none)?;
-        *handed.grants.get_mut(slot)? = Some(grant);
-        drop(handed);
-        u64::try_from(slot).ok()
-    }
-}
-
-/// A page charged through `handle`, mapped in `window`: its grant and its
-/// number; the code of the refusal otherwise, nothing kept.
-fn take_page(window: &mut PageWindow, handle: u64) -> Result<(Grant, u32), u64>
-{
-    if !hold_headroom()
-    {
-        return Err(ipc::fs_errors::TOO_MANY_OPEN);
-    }
-    // SAFETY: the IPC buffer is the apps thread's registered one, the only
-    // thread that takes these pages.
-    let grant = unsafe { request_page(handle, std::os::seraph::current_ipc_buf()) }?;
-    match window.map(grant.cap)
-    {
-        Ok(no) => Ok((grant, no)),
-        Err(code) =>
-        {
-            release_page(grant);
-            Err(code)
-        }
     }
 }

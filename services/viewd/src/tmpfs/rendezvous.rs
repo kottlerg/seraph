@@ -21,6 +21,11 @@
 //! are created beneath viewd's copy of the tmpfs endpoint
 //! ([`super::pages::Pages`]), so the session's end, which revokes sessiond's
 //! original of that endpoint, ends them and those caps too.
+//!
+//! Every cap handed out on an object is derived with the trees locked, in the
+//! step that reads the object from its record: the end of a job's tree, on
+//! another thread, then either revokes that cap or has ended the object
+//! before.
 
 use fs_session::charged::Grant;
 use ipc::IpcMessage;
@@ -29,7 +34,8 @@ use namespace_protocol::driver::{self, DriverOp};
 use shmem::SpscHeader;
 use viewd_tmpfs::{Error, Kind, OBJECT_WORDS, Object};
 
-use super::backend::{ceiling, node_kind, node_ref};
+use super::backend::{node_kind, node_ref};
+use super::entries::entry_rights;
 use super::files::reply_keeping_none;
 use super::{Request, Tmpfs};
 
@@ -133,6 +139,27 @@ impl FifoObject
             ring_no: w[6] as u32,
         }
     }
+
+    /// The caps an open of `end` hands out: the ring page, the notification
+    /// the end waits on and the one it rings; `None`, none made, when one
+    /// cannot be.
+    fn end_caps(&self, end: FifoEnd) -> Option<[u64; 3]>
+    {
+        let (waits, rings) = match end
+        {
+            FifoEnd::Read => (self.data, self.space),
+            FifoEnd::Write => (self.space, self.data),
+        };
+        let ring = syscall::cap_derive(self.ring.cap, syscall_abi::RIGHTS_MEM_MAP_RW).ok();
+        let wait = syscall::cap_derive(waits, syscall_abi::RIGHTS_NTF_WAIT).ok();
+        let notify = syscall::cap_derive(rings, syscall_abi::RIGHTS_NTF_NOTIFY).ok();
+        if let (Some(ring), Some(wait), Some(notify)) = (ring, wait, notify)
+        {
+            return Some([ring, wait, notify]);
+        }
+        delete_made(&[ring, wait, notify]);
+        None
+    }
 }
 
 /// The end of a FIFO an open asks for.
@@ -210,39 +237,34 @@ impl Tmpfs
             reply.set_status(ipc::fs_errors::INVALID_BADGE);
             return;
         };
-        let made = self.trees().apply(dir.tree, |tree, src| {
-            let node = tree.create(src, dir, name, Kind::Socket)?;
-            let (_, object) = tree.object(src, node)?;
-            Ok((node, SocketObject::of(object)))
+        let made = entry_rights(request, Kind::Socket).and_then(|rights| {
+            self.trees().apply(dir.tree, |tree, src| {
+                let node = tree.create(src, dir, name, Kind::Socket)?;
+                let (_, object) = tree.object(src, node)?;
+                let endpoint = SocketObject::of(object).endpoint;
+                let cap = self.mint(node, rights);
+                let receive = syscall::cap_derive(endpoint, syscall_abi::RIGHTS_EP_RECEIVE).ok();
+                if let (Some(cap), Some(receive)) = (cap, receive)
+                {
+                    return Ok(Some((cap, receive)));
+                }
+                delete_made(&[cap, receive]);
+                // Removing the socket revokes and deletes its endpoint.
+                tree.remove(src, dir, name).map(|_| None)
+            })
         });
-        let (node, socket) = match made
+        match made
         {
-            Ok(made) => made,
-            Err(code) =>
-            {
-                reply.set_status(code);
-                return;
-            }
-        };
-        let cap = self.mint(node, request.rights.intersect(ceiling(Kind::Socket)));
-        let receive = syscall::cap_derive(socket.endpoint, syscall_abi::RIGHTS_EP_RECEIVE).ok();
-        if let (Some(cap), Some(receive)) = (cap, receive)
-        {
-            reply.set_or_delete_caps(
+            Ok(Some((cap, receive))) => reply.set_or_delete_caps(
                 IpcMessage::builder(ipc::fs_errors::SUCCESS)
                     .word(0, node_kind(Kind::Socket) as u64)
                     .cap(cap)
                     .cap(receive)
                     .build(),
-            );
-            return;
+            ),
+            Ok(None) => reply.set_status(ipc::fs_errors::IO_ERROR),
+            Err(code) => reply.set_status(code),
         }
-        delete_made(&[cap, receive]);
-        // Removing the socket revokes and deletes its endpoint.
-        let _ = self
-            .trees()
-            .apply(dir.tree, |tree, src| tree.remove(src, dir, name));
-        reply.set_status(ipc::fs_errors::IO_ERROR);
     }
 
     /// `FS_CONNECT` on a socket's node cap: a send cap on its endpoint,
@@ -255,7 +277,7 @@ impl Tmpfs
             reply_keeping_none(request.admitted, ipc::fs_errors::INVALID_BADGE, reply);
             return;
         };
-        let next = self.trees().apply(node.tree, |tree, src| {
+        let derived = self.trees().apply(node.tree, |tree, src| {
             let (kind, object) = tree.object(src, node)?;
             if kind != Kind::Socket
             {
@@ -265,29 +287,21 @@ impl Tmpfs
             // A number is used once, whether or not its cap is made.
             socket.connections = socket.connections.checked_add(1).ok_or(Error::NoSpace)?;
             tree.set_object(src, node, socket.object())?;
-            Ok(socket)
+            Ok(syscall::cap_derive_badge(
+                socket.endpoint,
+                syscall_abi::RIGHTS_EP_SEND_GRANT,
+                socket.connections,
+            ))
         });
-        let socket = match next
+        match derived
         {
-            Ok(socket) => socket,
-            Err(code) =>
-            {
-                reply_keeping_none(request.admitted, code, reply);
-                return;
-            }
-        };
-        match syscall::cap_derive_badge(
-            socket.endpoint,
-            syscall_abi::RIGHTS_EP_SEND_GRANT,
-            socket.connections,
-        )
-        {
-            Ok(send) => reply.set_or_delete_caps(
+            Ok(Ok(send)) => reply.set_or_delete_caps(
                 IpcMessage::builder(ipc::fs_errors::SUCCESS)
                     .cap(send)
                     .build(),
             ),
-            Err(_) => reply.set_status(ipc::fs_errors::IO_ERROR),
+            Ok(Err(_)) => reply.set_status(ipc::fs_errors::IO_ERROR),
+            Err(code) => reply_keeping_none(request.admitted, code, reply),
         }
     }
 
@@ -303,11 +317,7 @@ impl Tmpfs
                 return;
             }
         };
-        match self.make(request, name, Kind::Fifo)
-        {
-            Ok(node) => self.reply_entry(request, node, Kind::Fifo, reply),
-            Err(code) => reply.set_status(code),
-        }
+        self.make_entry(request, name, Kind::Fifo, reply);
     }
 
     /// `FS_OPEN_FIFO_READ` (`end` [`FifoEnd::Read`]) or `FS_OPEN_FIFO_WRITE` on a
@@ -322,52 +332,31 @@ impl Tmpfs
             reply_keeping_none(request.admitted, ipc::fs_errors::INVALID_BADGE, reply);
             return;
         };
-        let pipe = self.trees().apply(node.tree, |tree, src| {
+        let opened = self.trees().apply(node.tree, |tree, src| {
             let (kind, object) = tree.object(src, node)?;
             if kind != Kind::Fifo
             {
                 return Err(Error::WrongKind);
             }
-            let fifo = FifoObject::of(object);
+            let mut fifo = FifoObject::of(object);
             if src.ring_closed(&fifo)
             {
-                return tree.renew(src, node).map(FifoObject::of);
+                fifo = tree.renew(src, node).map(FifoObject::of)?;
             }
-            Ok(fifo)
+            Ok(fifo.end_caps(end))
         });
-        let fifo = match pipe
+        match opened
         {
-            Ok(fifo) => fifo,
-            Err(code) =>
-            {
-                reply_keeping_none(request.admitted, code, reply);
-                return;
-            }
-        };
-        let (waits, rings) = if end == FifoEnd::Write
-        {
-            (fifo.space, fifo.data)
-        }
-        else
-        {
-            (fifo.data, fifo.space)
-        };
-        let ring = syscall::cap_derive(fifo.ring.cap, syscall_abi::RIGHTS_MEM_MAP_RW).ok();
-        let wait = syscall::cap_derive(waits, syscall_abi::RIGHTS_NTF_WAIT).ok();
-        let notify = syscall::cap_derive(rings, syscall_abi::RIGHTS_NTF_NOTIFY).ok();
-        if let (Some(ring), Some(wait), Some(notify)) = (ring, wait, notify)
-        {
-            reply.set_or_delete_caps(
+            Ok(Some([ring, wait, notify])) => reply.set_or_delete_caps(
                 IpcMessage::builder(ipc::fs_errors::SUCCESS)
                     .word(0, u64::from(RING_CAPACITY))
                     .cap(ring)
                     .cap(wait)
                     .cap(notify)
                     .build(),
-            );
-            return;
+            ),
+            Ok(None) => reply.set_status(ipc::fs_errors::IO_ERROR),
+            Err(code) => reply_keeping_none(request.admitted, code, reply),
         }
-        delete_made(&[ring, wait, notify]);
-        reply.set_status(ipc::fs_errors::IO_ERROR);
     }
 }

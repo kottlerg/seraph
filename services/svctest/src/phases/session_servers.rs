@@ -125,12 +125,21 @@ pub(super) fn keep_across_restart(operator: u64, send: u64, phase: &str)
 
 /// A client of `app-server` asks the server's leader what its view holds:
 /// only what the profile's asks and the image grants allow
-/// ([`SERVER_VIEW`]).
+/// ([`SERVER_VIEW`]); and to resolve its own app on a job badge it mints,
+/// which its view service answers from the server session's view.
 pub(super) fn server_view(operator: u64, phase: &str)
 {
     let mut client = Session::open_profile(operator, CLIENT_PROFILE, phase);
     client.send(&format!("view {USED}"), phase);
     client.expect(&format!("{USED} {SERVER_VIEW}"), phase);
+    // Defect caught: a view service that takes its launches' state again to
+    // read a server session's holdings, and so never answers.
+    client.send(&format!("job {USED}"), phase);
+    let resolved = client.line_after(&format!("{USED} "), phase);
+    assert_eq!(
+        resolved, "job resolve=0x0",
+        "{phase}: app-server's leader resolved its own app on a job badge otherwise"
+    );
     client.close(phase);
 }
 

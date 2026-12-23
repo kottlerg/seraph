@@ -834,7 +834,8 @@ const fn walk_failure(error: NsError) -> Option<Unreached>
         | NsError::InvalidCookie
         | NsError::Evicted
         | NsError::IoError
-        | NsError::NotSupported => Some(Unreached::Failed),
+        | NsError::NotSupported
+        | NsError::Busy => Some(Unreached::Failed),
     }
 }
 

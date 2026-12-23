@@ -23,21 +23,27 @@
 //! trees ([`backend`]); the `FS_*` labels to the handlers of [`files`],
 //! [`entries`] and [`rendezvous`]. The sessions, opens and held pages are
 //! `fs_session`'s, as every driver keeps them: their records in pages each
-//! session's client pays for. An `FS_READ_MEMORY` hands the client a copy of
-//! the file's page, held until it is released, so a later write never
-//! changes a page a client has mapped.
+//! session's client pays for. An `FS_READ_MEMORY` hands the client a page of
+//! its own, charged to its node through its session's handle and holding a
+//! copy of the file's page ([`crate::handed`]), so a later write never changes
+//! a page a client has mapped, and a reader takes nothing from the tree.
 //!
 //! # Threads and locks
 //!
-//! One thread serves the endpoint. The trees and the sessions each sit under
-//! a lock, taken sessions first: a released held page gives its copy back to
-//! its tree with the sessions locked (`fs_session::Driver::release_backing`),
-//! so no handler takes the sessions while it holds the trees. An
-//! `FS_READ_MEMORY` holds the sessions from the copy's make to its record,
-//! and the end of a job's `/scratch` from the close of its opens to the end
-//! of its tree ([`Tmpfs::end_job`]), so a tree never ends with a copy of
-//! its pages out that no open records. A `JOB_BADGE` makes a job's tree on
-//! the request thread, and the drain thread ends it (`crate::launch`).
+//! One thread serves the endpoint. The sessions, the trees and the
+//! handed-over pages ([`Handed`]) each sit under a lock. A released
+//! handed-over page gives its page back with the sessions locked
+//! (`fs_session::Driver::release_backing`), and the end of a job's
+//! `/scratch` ends its tree with them locked ([`Tmpfs::end_job`]), so the
+//! order is sessions, then the trees or the handed-over pages; no handler
+//! takes the sessions with another lock held. The window a page is filled in
+//! has a lock of its own, taken before the trees'.
+//!
+//! A `JOB_BADGE` makes a job's tree on the request thread, and the drain
+//! thread ends it (`crate::launch`), its sockets' and FIFOs' objects with it.
+//! A cap on such an object is therefore derived with the trees locked
+//! ([`rendezvous`]): the end of the tree either revokes it or has ended the
+//! object before the request reads it.
 
 mod backend;
 mod entries;
@@ -58,6 +64,7 @@ use namespace_protocol::{NamespaceRights, NodeId, OpenRef};
 use viewd_tmpfs::NodeRef;
 
 use self::pages::{JobScratch, OwnerStorage, Pages, Trees};
+use crate::handed::Handed;
 
 /// Pages each tree window of viewd's address space reserves: the pages
 /// its trees hold at once, the node's max binding first while it is below
@@ -88,6 +95,29 @@ enum Undo
     Session(u64),
 }
 
+/// The trees of [`Tmpfs::start`], each in a window of the address space
+/// `aspace`; the `viewd_errors` code otherwise.
+fn make_trees(
+    endpoint: u64,
+    charges: [u64; 2],
+    owner: OwnerStorage,
+    aspace: u64,
+) -> Result<Trees, u64>
+{
+    let [scratch, jobs] = charges.map(|charge| {
+        Pages::new(
+            PageWindow::reserve(TREE_WINDOW_PAGES, aspace),
+            charge,
+            ipc::fs_errors::NO_SPACE,
+        )
+        .anchored(endpoint)
+    });
+    Trees::new(scratch, jobs, owner).map_err(|code| {
+        std::os::seraph::log!(error: "tmpfs: the trees were not made, code {code:#x}");
+        ipc::viewd_errors::OUT_OF_MEMORY
+    })
+}
+
 /// The tmpfs backend of one session's view.
 pub(crate) struct Tmpfs
 {
@@ -96,6 +126,11 @@ pub(crate) struct Tmpfs
     endpoint: u64,
     trees: Mutex<Trees>,
     sessions: Mutex<Sessions<Pages>>,
+    /// The pages `FS_READ_MEMORY` replies have handed over.
+    handed: Handed,
+    /// The page of viewd's address space an `FS_READ_MEMORY` maps the page it
+    /// hands over at, while it fills it.
+    copies: Mutex<PageWindow>,
     /// The page of viewd's address space an `FS_WRITE_MEMORY` maps its
     /// source page at.
     copy_va: u64,
@@ -118,18 +153,8 @@ impl Tmpfs
     {
         let aspace = std::os::seraph::startup_info().self_aspace;
         let window = |pages| PageWindow::reserve(pages, aspace);
-        let [scratch, jobs] = charges;
-        let trees = Trees::new(
-            Pages::new(window(TREE_WINDOW_PAGES), scratch, ipc::fs_errors::NO_SPACE)
-                .anchored(endpoint),
-            Pages::new(window(TREE_WINDOW_PAGES), jobs, ipc::fs_errors::NO_SPACE)
-                .anchored(endpoint),
-            owner,
-        )
-        .map_err(|code| {
-            std::os::seraph::log!(error: "tmpfs: the trees were not made, code {code:#x}");
-            ipc::viewd_errors::OUT_OF_MEMORY
-        })?;
+        let [scratch, _] = charges;
+        let trees = make_trees(endpoint, charges, owner, aspace)?;
         let copy_va = std::os::seraph::reserve_pages(1)
             .map(|range| range.va_start())
             .map_err(|_| ipc::viewd_errors::OUT_OF_MEMORY)?;
@@ -144,6 +169,8 @@ impl Tmpfs
                     ipc::fs_errors::TOO_MANY_OPEN,
                 ),
             )),
+            handed: Handed::new(),
+            copies: Mutex::new(window(1)),
             copy_va,
         }));
         std::thread::Builder::new()
@@ -179,11 +206,10 @@ impl Tmpfs
     }
 
     /// End the job's `/scratch` `scratch`: every open of its
-    /// nodes closed in every session, its held copies with them, then every
-    /// page and object of the tree given back and the handle it was charged
-    /// through deleted. The sessions stay locked throughout, so no copy of
-    /// one of its pages is handed out meanwhile ([`files`]); a node or open
-    /// cap on it names nothing from then on.
+    /// nodes closed in every session, the pages handed over on it given back,
+    /// then every page and object of the tree given back and the handle it was
+    /// charged through deleted. A node or open cap on it names nothing from
+    /// then on.
     pub(crate) fn end_job(&self, scratch: JobScratch)
     {
         let Some(root) = self.trees().job_root(scratch)
@@ -360,9 +386,9 @@ impl Tmpfs
         self.dispatch(&request, open, sweeps, reply)
     }
 
-    /// `FS_RELEASE_MEMORY` of the copy held under `cookie` on `open`, or
+    /// `FS_RELEASE_MEMORY` of the page held under `cookie` on `open`, or
     /// `FS_CLOSE` of `open` when `cookie` is `None`: `INVALID_BADGE` when
-    /// it names no live open or held copy.
+    /// it names no live open or held page.
     fn end_open(&self, open: OpenRef, cookie: Option<u64>, reply: &mut Reply)
     {
         let ended = match cookie
@@ -511,7 +537,7 @@ impl fs_session::Driver for Tmpfs
 {
     fn release_backing(&self, backing: u64)
     {
-        self.trees().release_hold(backing);
+        self.handed.release(backing);
     }
 
     fn fund_headroom(&self) -> bool

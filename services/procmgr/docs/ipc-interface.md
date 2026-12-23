@@ -2708,9 +2708,11 @@ deletes cap[0] whatever the outcome. Destroy authority is the bound: an installe
 over the root's subtree that the root's destroyer did not hold, since a destroy ends what a view
 could only shape.
 
-**Reply (success):** cap[0] the installer, a `SEND|GRANT` badged with a badge of kind
-`procmgr_labels::VIEW_INSTALLER` (kind 5, no rights) whose identity is the root's process badge.
-An installer is served `INSTALL_VIEW` alone; the request gate refuses any other label on it with
+**Reply (success):** cap[0] the installer, a `SEND|GRANT` with the Identify right
+(`RIGHTS_EP_IDENTIFY`), by which its holder tells a handle on procmgr's endpoint from any other cap
+before it calls it (`SYS_ENDPOINT_IDENTIFY`), badged with a badge of kind
+`procmgr_labels::VIEW_INSTALLER` (kind 5, no rights) whose identity is the root's process badge. An
+installer is served `INSTALL_VIEW` alone; the request gate refuses any other label on it with
 `ipc::gate::REQUEST_REFUSED`. It stays valid while its root lives: once the root has ended, its
 rounds are refused `INVALID_BADGE`.
 

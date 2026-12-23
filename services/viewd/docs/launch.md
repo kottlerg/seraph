@@ -46,13 +46,17 @@ the view service's copy of it ([ipc-interface.md](ipc-interface.md)).
 session paths of the entries to grant, whether to grant the launched entry's own path asks too
 (`LAUNCH_ASKS`), and the child's working directory, if any. The view service, in order:
 
-1. **Checks the child.** The launcher handle must carry the Send and Grant rights, since the view
-   service moves a cap through it to observe the child, and a handle without them is refused
-   `NOT_ADMITTED`. On the installer, procmgr confirms that the launcher handle names a child its
-   `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the leader's tree that has not started: an
-   `INSTALL_VIEW` open that stages nothing, then its abort. Any other cap, and a child whose view an
-   install holds or committed, is refused `NOT_ADMITTED`, so every later call on the handle reaches
-   procmgr, and none waits on a server the caller chose.
+1. **Checks the child.** The kernel confirms that the launcher handle is on procmgr's endpoint,
+   which the installer carries the Identify right to ask (`SYS_ENDPOINT_IDENTIFY`), so no call on
+   the handle waits on a server the caller chose. The view service then has procmgr narrow it
+   (`NARROW`) to a job-control handle carrying `JOB_RIGHT_OBSERVE` alone, by which every round of an
+   install and the observer name the child. The launcher can revoke the handle it sent and not this
+   one, so an install the view service opens is always one it can abort, and none stays open against
+   the session's `INSTALLS_OPEN_MAX`. On this handle, and on the installer, procmgr confirms that
+   the child is one its `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the leader's tree that has
+   not started: an `INSTALL_VIEW` open that stages nothing, then its abort. Any other cap, a
+   launcher handle without the Send right, `LAUNCHER_RIGHT_NARROW` or `LAUNCHER_RIGHT_OBSERVE`, and
+   a child whose view an install holds or committed, is refused `NOT_ADMITTED`.
 2. **Reads the identity.** procmgr's `QUERY_IDENTITY` names the app and the entry the child was
    created from, by root pin, seal hash and identifier, and its interpreter for an interpreted
    entry. A set row of the session must map each, so the child is an app of the view; a child
@@ -406,9 +410,9 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |
 | Ticket serials | 2^64 - 1 per session | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | `EVENTS` | 256 event queue entries, and as many observers bound on the queue whose end the view service has not received | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
-| `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `OutOfResources` |
-| Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `OutOfResources` |
-| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `CWD_BUSY`, sent again for `CWD_BUSY_WAIT_MS` (20 s) at most |
+| `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `Busy`, sent again for `BUSY_WAIT_MS` (20 s) at most |
+| Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `Busy`, sent again for `BUSY_WAIT_MS` (20 s) at most |
+| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `CWD_BUSY`, sent again for `BUSY_WAIT_MS` (20 s) at most |
 
 A job whose first process was never launched is never observed, and holds its place until the
 session ends. The view service binds each observer with no flags, so procmgr posts it its end

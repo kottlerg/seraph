@@ -986,15 +986,14 @@ pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
     .union(JOB_RIGHT_INTERRUPT)
     .union(JOB_RIGHT_OBSERVE);
 
-/// Kind of a view installer on procmgr's main endpoint, kind 5, with no
-/// rights: the SEND|GRANT a [`MINT_VIEW_INSTALLER`] reply carries, whose
-/// identity is the process badge of the root it was minted over. procmgr's
-/// request gate checks every request on a badge of this kind against
+/// Kind of a view installer on procmgr's main endpoint, kind 5, with no rights:
+/// the SEND|GRANT, with the Identify right, a [`MINT_VIEW_INSTALLER`] reply
+/// carries, whose identity is the process badge of the root it was minted over.
+/// procmgr's request gate checks every request on a badge of this kind against
 /// [`HANDLE_TABLE`]: it is served [`INSTALL_VIEW`] for every process
-/// [`CREATE_FROM_APP`] or [`CREATE_UNSEALED`] made whose parent chain
-/// reaches the root, the root included, and no other label. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 49:
-/// `MINT_VIEW_INSTALLER`.
+/// [`CREATE_FROM_APP`] or [`CREATE_UNSEALED`] made whose parent chain reaches
+/// the root, the root included, and no other label. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 49: `MINT_VIEW_INSTALLER`.
 pub const VIEW_INSTALLER: Kind = Kind::new::<5>();
 
 /// Kind of a session creator on procmgr's main endpoint, kind 6: the
@@ -3054,13 +3053,13 @@ impl ExitAsRequest
 /// data word and one capability, a handle naming the root that carries the
 /// authority to destroy it: a process handle ([`PROCESS_HANDLE`]), or a
 /// launcher handle ([`LAUNCHER_HANDLE`]) carrying [`LAUNCHER_RIGHT_DESTROY`].
-/// procmgr deletes the handle. The reply carries the installer: a SEND|GRANT
-/// of kind [`VIEW_INSTALLER`], with no rights, whose identity is the root's
-/// process badge. `UNAUTHORIZED` for a launcher handle without the right, a
-/// job-control handle, or a handle of any other kind; `INVALID_ARGUMENT` for
-/// a cap that is no handle on procmgr's endpoint; `INVALID_BADGE` when the
-/// root names no live process. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 49:
+/// procmgr deletes the handle. The reply carries the installer: a SEND|GRANT of
+/// kind [`VIEW_INSTALLER`], with the Identify right on the endpoint and no
+/// right of its kind, whose identity is the root's process badge.
+/// `UNAUTHORIZED` for a launcher handle without the right, a job-control
+/// handle, or a handle of any other kind; `INVALID_ARGUMENT` for a cap that is
+/// no handle on procmgr's endpoint; `INVALID_BADGE` when the root names no live
+/// process. Specified in `services/procmgr/docs/ipc-interface.md` § Label 49:
 /// `MINT_VIEW_INSTALLER`.
 pub const MINT_VIEW_INSTALLER: u64 = 49;
 

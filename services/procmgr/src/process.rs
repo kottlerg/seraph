@@ -6,8 +6,9 @@
 //! Process table, creation, and lifecycle management.
 //!
 //! Manages the process table and provides the function that creates a
-//! process from a verified in-memory ELF image ([`crate::image`] reads and
-//! verifies it), as well as starting suspended processes.
+//! process from an in-memory ELF image, which its caller read and, for every
+//! create but an agent's (`CREATE_UNSEALED`), verified ([`crate::image`]), as
+//! well as starting suspended processes.
 
 use crate::image_cache::{self, Executable, ImageGuard};
 use crate::loader::{self, ScratchMapping};
@@ -182,7 +183,8 @@ impl Tables
     }
 
     /// Wait, with the lock `state` holds released, until a commit of a
-    /// process's holds, or the end of a verb on a job, wakes the waiters
+    /// process's holds, or the end of a verb on a job (a start of a member a
+    /// stop holds among them), wakes the waiters
     /// ([`Tables::notify_holds`]), and return the lock taken again.
     pub fn wait_holds<'a>(&self, state: MutexGuard<'a, TableState>) -> MutexGuard<'a, TableState>
     {
@@ -585,11 +587,16 @@ impl TableExt for ProcessTable
     {
         use process_table::creator::{CreatorTarget, check_target};
         let entry = self.find_mut_by_badge(badge);
+        let restored = entry.as_ref().is_some_and(|e| e.start_sp != 0);
         // The page is read only for a child that may take the endpoint.
-        check_target(entry.as_ref().map(|e| CreatorTarget {
-            started: e.started,
-            has_creator: false,
-        }))?;
+        check_target(
+            entry.as_ref().map(|e| CreatorTarget {
+                started: e.started,
+                has_creator: false,
+                restored,
+            }),
+            rounds,
+        )?;
         let Some(entry) = entry
         else
         {
@@ -601,10 +608,14 @@ impl TableExt for ProcessTable
         // SAFETY: the scratch mapping is writable for one page; the
         // ProcessInfo struct lives at offset 0 per the ABI.
         let pi = unsafe { process_abi::process_info_mut(scratch.va()) };
-        check_target(Some(CreatorTarget {
-            started: false,
-            has_creator: pi.creator_endpoint_cap != 0,
-        }))?;
+        check_target(
+            Some(CreatorTarget {
+                started: false,
+                has_creator: pi.creator_endpoint_cap != 0,
+                restored,
+            }),
+            rounds,
+        )?;
         let [slot] = copy_all_into_child(entry.cspace_cap, [(endpoint, syscall::RIGHTS_ALL)])
             .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
         pi.creator_endpoint_cap = slot;
@@ -706,8 +717,8 @@ pub struct CreatorEndpoint
 }
 
 /// The binary a create loads (`create_process_from_bytes`): the key that
-/// names it by its verified body, which the child's entry keeps, and the
-/// executable its `ProcessInfo` names.
+/// names it by its body ([`ImageKey`]), which the child's entry keeps, and
+/// the executable its `ProcessInfo` names.
 #[derive(Clone, Copy)]
 pub struct Image<'a>
 {
@@ -837,13 +848,11 @@ impl MemmgrRegistration
 ///
 /// Procmgr's own service endpoint plus the log-cap derivation source.
 ///
-/// The child receives a badged SEND copy of `procmgr_endpoint` so it
-/// can call `REQUEST_MEMORY_CAPS` / `CREATE_PROCESS`, and a
-/// freshly-derived badged SEND cap on the log endpoint (badge = the
-/// child's process badge) so `seraph::log!` writes go directly to logd
-/// with the kernel-attached identity. `log_send_source` is procmgr's
-/// un-badged SEND cap on the log endpoint, used as the source for
-/// each per-child `cap_derive_badge`.
+/// The child receives a SEND on `procmgr_endpoint` badged with its process
+/// badge, so it can call procmgr, and, unless its start installs it, a SEND
+/// derived from `log_send_source` and badged the same way, so `seraph::log!`
+/// writes go directly to the logd its tree logs to with the kernel-attached
+/// identity.
 ///
 /// Stdio caps (stdin, stdout, stderr) are intentionally NOT part of this
 /// struct: they are not a universal property of processes, and each can
@@ -854,13 +863,13 @@ impl MemmgrRegistration
 pub struct UniversalCaps
 {
     pub procmgr_endpoint: u64,
-    /// Un-badged SEND cap on the system log endpoint, sourced from
-    /// the slot procmgr received during init bootstrap. Used as the
-    /// `cap_derive_badge` source for minting a badged SEND per child
-    /// (badge = child's process badge). Zero when procmgr has no log
-    /// endpoint (e.g. a future no-log boot mode); children born in
-    /// that case receive zero in `pi.log_send_cap` and silent-drop
-    /// `seraph::log!`.
+    /// The un-badged SEND the child's log SEND is derived from
+    /// (`child_log_source`): a copy of the creator's session log source when
+    /// it has one, else procmgr's own on the system's master log endpoint.
+    /// Zero for a child whose log SEND its start installs
+    /// ([`start_log_source`]), and when procmgr has no log endpoint: the
+    /// create then leaves `pi.log_send_cap` zero, and a child never given one
+    /// drops what it logs.
     pub log_send_source: u64,
     /// Badged SEND cap on memmgr's service endpoint, freshly minted by
     /// `memmgr_labels::REGISTER_PROCESS` for this child. The cap lives in
@@ -1712,9 +1721,10 @@ unsafe fn populate_child_info(
         0
     };
 
-    // Badged SEND cap on the system log endpoint: derived from the
-    // procmgr-held un-badged source cap with badge = child's process
-    // badge. Child's std `_start` installs it via
+    // Badged SEND cap on the log endpoint of the child's tree, the system's
+    // or its session's: derived from the un-badged source cap with badge =
+    // child's process badge; none when the child's start installs it
+    // (`UniversalCaps::log_send_source`). Child's std `_start` installs it via
     // `::log::install_badged_cap`; `seraph::log!` writes ride it
     // directly with no discovery roundtrip. Logd attributes the
     // writes by the kernel-delivered badge, which equals procmgr's
@@ -3201,10 +3211,13 @@ fn relro_page_range(va: u64, size: u64, bias: u64) -> Option<(u64, u64)>
     Some((start & !0xFFF, end & !0xFFF))
 }
 
-/// A verified binary's body that this image serves: a valid executable for
+/// A binary's body that this image serves: a valid executable for
 /// this machine whose release note declares a release from
 /// `process_abi::MIN_SERVED_RELEASE` to `process_abi::RELEASE`
-/// (docs/ipc-design.md § Interface Versions). [`ServedBody::check`] is its
+/// (docs/ipc-design.md § Interface Versions). It proves nothing of who made
+/// the body: the caller of a signed binary's create verified it before, and
+/// an agent's (`procmgr_labels::CREATE_UNSEALED`) is its creator's own bytes,
+/// so the load trusts no field of any body. [`ServedBody::check`] is its
 /// only constructor and [`create_process_from_bytes`] loads nothing else, so
 /// every create, whatever its label, passes the check before a child exists.
 #[derive(Clone, Copy)]
@@ -3215,8 +3228,8 @@ pub struct ServedBody<'a>
 
 impl<'a> ServedBody<'a>
 {
-    /// Check the verified `body` of the binary signed as `name`: validate it
-    /// as an executable for this machine, then its release note
+    /// Check `body`, the binary the log names `name`: validate it as an
+    /// executable for this machine, then its release note
     /// (`elf::check_release`). A refused note logs one warning naming
     /// `name`, the cause and the releases this image serves.
     ///
@@ -3332,24 +3345,25 @@ unsafe fn main_thread_tls(
 
 /// Create a process from an in-memory ELF byte slice (suspended).
 ///
-/// `binary` names the binary by its verified body, which the child's
-/// entry keeps, and the executable of a child an app's entry made, which
-/// its `ProcessInfo` names. Under [`Sharing::Shared`], a demand-paged child attaches its segments
-/// that are not writable shared from the binary's image object
-/// ([`share_image`]), and has its writable segments loaded private; any
-/// other child, or one whose object cannot be had, has every segment loaded
+/// `binary` names the binary by its body, which the child's entry keeps, and
+/// the executable of a child an app's entry made, which its `ProcessInfo`
+/// names. Under [`Sharing::Shared`], a demand-paged child attaches its
+/// segments that are not writable shared from the binary's image object
+/// ([`share_image`]), and has its writable segments loaded private; any other
+/// child, or one whose object cannot be had, has every segment loaded
 /// private (services/procmgr/README.md § Image Sharing).
 ///
 /// # Errors
-/// `INVALID_ELF` when the image fails validation, its relocations do not
-/// all land, its stack note is out of range, its `PT_TLS` reaches past the
-/// image, or its TLS block is oversized, overaligned, or smaller than its
-/// template ([`alloc_main_tls_memory`], [`prepare_main_tls_from_bytes`]);
+/// `INVALID_ELF` when the image fails validation or is past a bound on what
+/// procmgr loads ([`image_segments`]), its relocations do not all land, its
+/// stack note is out of range, its `PT_TLS` reaches past the image, or its TLS
+/// block is oversized, overaligned, or smaller than its template
+/// ([`alloc_main_tls_memory`], [`prepare_main_tls_from_bytes`]);
 /// `LIMIT` when the max of the child's budget node or of an ancestor refuses
 /// a charge on the child's account (a kernel object's slab, a page, an
 /// attachment); `OUT_OF_MEMORY` when a kernel object, memory cap, badge,
 /// page, or the table entry cannot be had otherwise; a segment load's
-/// `LIMIT` or `OUT_OF_MEMORY` (its pages),
+/// `LIMIT` or `OUT_OF_MEMORY` (its pages, or the room procmgr lists them in),
 /// `MAP_FAILED` (a scratch or child mapping), or `INSUFFICIENT_RIGHTS` (a
 /// rights derivation) ([`loader::load_elf_segment_into_child`]); an attachment's
 /// `LIMIT`, `OUT_OF_MEMORY` or `MAP_FAILED` ([`image_cache::attach`]); and the main
@@ -3393,6 +3407,7 @@ pub fn create_process_from_bytes(
     // image is fully linked and any vestigial table is ignored), and every
     // segment inside the file. The plan is unbiased.
     let plan = elf::plan(module_bytes, machine).map_err(|_| procmgr_errors::INVALID_ELF)?;
+    let segments = image_segments(&plan.ehdr, module_bytes)?;
     let bias = image_bias(plan.span, plan.kind, restore)?;
     let entry = plan
         .entry
@@ -3427,14 +3442,10 @@ pub fn create_process_from_bytes(
         align: s.align,
     });
 
-    // The plan checked every segment, so the collect refuses none.
-    let segments = elf::load_segments(&plan.ehdr, module_bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| procmgr_errors::INVALID_ELF)?;
     // A restore takes the checkpoint's bootstrap layout, and only a
     // checkpoint of this body whose executable pages are all this image's
     // own (docs/checkpoint-restore.md § Restore creation); both are checked
-    // before anything is acquired for the child.
+    // before the load acquires anything for the child.
     let layout = match restore
     {
         None => choose_child_layout(),
@@ -3714,6 +3725,28 @@ pub fn create_process_from_bytes(
     Ok(result)
 }
 
+/// The `PT_LOAD` segments of the image `module_bytes`, whose validated header
+/// is `ehdr`, once they are known to be within what procmgr loads: every list
+/// of them, and every count of their pages, is then bounded
+/// (`process_table::image_load`).
+///
+/// # Errors
+/// `INVALID_ELF` for an image past a bound of `process_table::image_load`,
+/// or one with a segment outside the file.
+fn image_segments(ehdr: &elf::Elf64Ehdr, module_bytes: &[u8])
+-> Result<Vec<elf::LoadSegment>, u64>
+{
+    // A segment outside the file counts as nothing here and is refused by
+    // the collect.
+    process_table::image_load::check(
+        elf::load_segments(ehdr, module_bytes)
+            .map(|segment| segment.map_or((0, 0), |s| (s.vaddr, s.memsz))),
+    )?;
+    elf::load_segments(ehdr, module_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| procmgr_errors::INVALID_ELF)
+}
+
 /// The load bias of an image of `kind` whose load span before the bias is
 /// `(span_min, span_end)`: a restored image takes its checkpoint's bias, a
 /// fully linked one 0, a position-independent one a chosen bias.
@@ -3841,7 +3874,7 @@ struct SharedImage
     object: ImageGuard,
 }
 
-/// The image object of the binary whose verified body is `module_bytes`,
+/// The image object of the binary whose body is `module_bytes`,
 /// for a child placed at `bias` whose `PT_LOAD` segments are `segments`:
 /// the cached object of the body `image_key` names, or one sealed now, its
 /// pages filled as the private loader fills the same segments (zeroed, then
@@ -4314,6 +4347,11 @@ pub fn destroy_job(id: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) 
 
 /// What a destroy's hold of the table lock found of the process it names
 /// ([`destroy_subtree`]).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value lives on the stack of one destroy; a boxed tail would allocate on the \
+              teardown path, which must free memory when none is left"
+)]
 enum Target
 {
     /// It had ended and is reaped; its tail runs after the hold.
@@ -4989,7 +5027,7 @@ pub struct TeardownTail
     job_observers: Vec<Observer>,
     /// The child's verified-index handles, closed at its end, whose runs lie
     /// on its account (`process_table::ProcessTable::settle_trust`).
-    indexes: Vec<process_table::trust_sets::IndexRecord>,
+    indexes: process_table::trust_sets::IndexHolds,
     /// The runs of the sets whose last holder the end was.
     freed_sets: Vec<process_table::trust_sets::HeldRun>,
 }
@@ -5021,9 +5059,9 @@ impl TeardownTail
     {
         // The child's index runs come down from procmgr before memmgr
         // reclaims its account, and the sets it held last go back.
-        for record in &self.indexes
+        for held in self.indexes.iter().flatten()
         {
-            crate::trust::release_index(record, ipc_buf);
+            crate::trust::release_index(held, ipc_buf);
         }
         crate::trust::release_sets(&self.freed_sets, memmgr_ep, ipc_buf);
         if let Some((memmgr_badge, memmgr_send_cap)) = self.reclaim
@@ -5062,31 +5100,37 @@ impl TeardownTail
 
 /// Start a previously created (suspended) process.
 ///
-/// Patches the child's `ProcessInfo.system_root_cap` slot from the
-/// per-process namespace cap installed via `CONFIGURE_NAMESPACE`. If
-/// no cap was installed, the slot stays zero — the child runs without
-/// namespace authority. Patches `ProcessInfo.log_send_cap` of a process
+/// Patches the child's `ProcessInfo.system_root_cap` and `current_dir_cap`
+/// from the caps installed via `CONFIGURE_NAMESPACE`. A child an app's entry
+/// or `CREATE_UNSEALED` made takes both, its bundle cap and its granted table
+/// from the view committed for it instead ([`deliver_view`]). A slot no cap
+/// was given for stays zero — the child runs without
+/// that authority. Patches `ProcessInfo.log_send_cap` of a process
 /// created on a session creator or a tree creator from the log source its
 /// tree configuration committed ([`start_log_source`]), which its create
 /// left zero. Writes `numbers`, the start's number of the child
 /// and of its spawner, into `ProcessInfo.number` and `parent_number`,
-/// unchecked and kept nowhere else; a start without them leaves both zero. `finalize_creation` already bound the child's
-/// main thread to one of procmgr's death queues, so this just configures
-/// the thread and kicks it.
+/// unchecked and kept nowhere else; a start without them leaves both zero.
+/// `finalize_creation` already bound the child's main thread to one of
+/// procmgr's death queues, so this just configures the thread and kicks it.
 ///
 /// # Errors
 /// Returns the `START_PROCESS` reply code (`services/procmgr/docs/ipc-interface.md`
-/// § Label 2):
+/// § Label 2), the refusals of
+/// `process_table::ProcessTable::start_refusal` first, in its order:
 /// - `procmgr_errors::INVALID_BADGE` (4) — no process in `table` carries
 ///   `badge`, or a destroy of it has begun.
 /// - `procmgr_errors::ALREADY_STARTED` (5) — the process was started before.
+/// - `procmgr_errors::VIEW_PENDING` (30) — an app's entry or
+///   `CREATE_UNSEALED` made the process, and no view is committed for it.
 /// - `procmgr_errors::LOG_SOURCE_UNSET` (35) — the process was created on a
 ///   session creator or a tree creator and its tree configuration has not
 ///   committed a log source (`procmgr_labels::TREE_LOG_SOURCE`).
-/// - `procmgr_errors::OUT_OF_MEMORY` (2) — a namespace or cwd override is
-///   pending, the start carries numbers, or it installs the log cap, and the
-///   scratch mapping of the child's `ProcessInfo` page, the mint of the log
-///   cap, or the `cap_copy` of a cap into the child's `CSpace` failed.
+/// - `procmgr_errors::OUT_OF_MEMORY` (2) — a namespace or cwd override or a
+///   view's caps are pending, the start carries numbers, or it installs the
+///   log cap, and the scratch mapping of the child's `ProcessInfo` page, the
+///   mint of the log cap, or the copy of a cap into the child's `CSpace`
+///   failed.
 /// - `procmgr_errors::THREAD_CONFIGURE_FAILED` (3) —
 ///   `thread_configure_with_tls` of the child's main thread failed.
 /// - `procmgr_errors::THREAD_START_FAILED` (6) — `thread_start` of the
@@ -5099,23 +5143,10 @@ pub fn start_process(
     (self_aspace, log_ep): (u64, u64),
 ) -> Result<(), u64>
 {
-    let view_ready = table.view_ready(badge);
+    table.start_refusal(badge)?;
     let entry = table
         .find_mut_by_badge(badge)
         .ok_or(procmgr_errors::INVALID_BADGE)?;
-
-    if entry.doomed
-    {
-        return Err(procmgr_errors::INVALID_BADGE);
-    }
-    if entry.started
-    {
-        return Err(procmgr_errors::ALREADY_STARTED);
-    }
-    if !view_ready
-    {
-        return Err(procmgr_errors::VIEW_PENDING);
-    }
     let log = start_log_source(entry, badge, log_ep)?;
 
     if numbers.is_some()

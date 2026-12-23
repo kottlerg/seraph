@@ -183,6 +183,11 @@ pub fn derive_memory_for_prot(memory_cap: u64, prot: u64) -> Option<u64>
     }
 }
 
+/// The pages of a segment loaded between two holds of procmgr's `CSpace`
+/// headroom: each request worker takes at most these many slots, and the few of
+/// the rest of its request, between two holds, well inside the low-water mark.
+const HEADROOM_PAGES: u64 = 16;
+
 /// Load one ELF segment span into the child: allocate `num_pages` fresh
 /// memory caps, map them contiguously writable at a transient scratch range,
 /// zero the span, run `fill` over the whole span once, then map every page
@@ -199,6 +204,10 @@ pub fn derive_memory_for_prot(memory_cap: u64, prot: u64) -> Option<u64>
 /// path, success included: the mappings own no cap-refcount on the underlying
 /// `MemoryObject` — memmgr's outer pins the pages until `PROCESS_DIED` — so
 /// retained slots would accumulate across an unbounded create/destroy loop.
+/// While the span is written procmgr holds one slot for each of its pages, up to
+/// `process_table::image_load::IMAGE_PAGES_MAX`, so the load holds its
+/// `CSpace`'s headroom again before every [`HEADROOM_PAGES`] pages
+/// (services/procmgr/README.md § `CSpace` headroom).
 ///
 /// `fill` receives the zeroed writable span and writes the segment bytes and
 /// relocation values in (in-memory slice copy or VFS stream); it is
@@ -210,6 +219,13 @@ pub fn derive_memory_for_prot(memory_cap: u64, prot: u64) -> Option<u64>
 /// inside it are mapped read-only instead of `prot`, sealing the GOT and
 /// `.data.rel.ro` after the relocation values were written via the scratch
 /// span.
+///
+/// # Errors
+/// `LIMIT` or `OUT_OF_MEMORY` as memmgr refuses a page
+/// ([`crate::memmgr_alloc_page`]); `OUT_OF_MEMORY` when the scratch range, the
+/// list of the pages or the `CSpace` headroom cannot be had; `MAP_FAILED` for a
+/// span that overflows, or a refused scratch or child mapping;
+/// `INSUFFICIENT_RIGHTS` for a page cap that derives no cap of `prot`.
 ///
 /// # Safety
 /// `child_aspace` must name a child's address space, never procmgr's own:
@@ -306,11 +322,21 @@ pub(crate) unsafe fn load_elf_segment_into_child(
         range: Some(range),
         self_aspace,
         mapped: 0,
-        caps: Vec::with_capacity(num_pages as usize),
+        caps: Vec::new(),
     };
+    let own_slots = std::os::seraph::startup_info().self_cspace;
 
     for i in 0..num_pages
     {
+        // The slots a page takes are had before the page, so a load too large
+        // for procmgr's memory is refused and drains neither the headroom of
+        // the other workers nor the reserve a top-up's reply lands in.
+        if (i.is_multiple_of(HEADROOM_PAGES)
+            && crate::hold_cspace_headroom(own_slots) == process_table::Headroom::Short)
+            || scratch.caps.try_reserve(1).is_err()
+        {
+            return Err(procmgr_errors::OUT_OF_MEMORY);
+        }
         let memory_cap = match crate::memmgr_alloc_page(child_memmgr_send, ipc_buf)
         {
             Ok(cap) => cap,

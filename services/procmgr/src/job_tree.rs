@@ -110,7 +110,8 @@ fn configure(req: &IpcMessage, ctx: &ProcmgrCtx, handle: u64) -> Result<Option<u
 /// no lock. A member that ends meanwhile counts `0`. `INVALID_ARGUMENT` for
 /// a layout `procmgr_labels::list_jobs_after` refuses; `INVALID_BADGE` when
 /// the root no longer lives; `OUT_OF_MEMORY` when the key draw or the heap
-/// fails.
+/// fails, the list of a job's members among them, so no live job is listed
+/// with `0` pages for want of procmgr's memory.
 #[inline(never)]
 pub fn handle_list_jobs(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
@@ -140,7 +141,15 @@ pub fn handle_list_jobs(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     for (index, (key, id, name)) in page.iter().take(count).enumerate()
     {
-        let pages = job_pages(*id, ipc_buf, ctx);
+        let pages = match job_pages(*id, ipc_buf, ctx)
+        {
+            Ok(pages) => pages,
+            Err(code) =>
+            {
+                reply.set_status(code);
+                return;
+            }
+        };
         // `LIST_JOBS_PAGE` entries fit the data words after the count.
         let _ = procmgr_labels::pack_job_entry(&mut words, index, *key, name.as_bytes(), pages);
     }
@@ -157,16 +166,14 @@ pub fn handle_list_jobs(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
 }
 
 /// The pages of the job `id`: the sum of its top members' subtree pages
-/// ([`handle_list_jobs`]); `0` for a job whose members the heap cannot list.
-fn job_pages(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx) -> u64
+/// ([`handle_list_jobs`]).
+///
+/// # Errors
+/// `OUT_OF_MEMORY` when the heap cannot list the members.
+fn job_pages(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx) -> Result<u64, u64>
 {
-    let tops = ctx
-        .tables
-        .lock()
-        .table
-        .job_top_members(id)
-        .unwrap_or_default();
-    tops.into_iter().fold(0u64, |sum, member| {
+    let tops = ctx.tables.lock().table.job_top_members(id)?;
+    Ok(tops.into_iter().fold(0u64, |sum, member| {
         let usage = {
             let state = ctx.tables.lock();
             state
@@ -184,7 +191,7 @@ fn job_pages(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx) -> u64
             let _ = syscall::cap_delete(usage);
         }
         sum.saturating_add(pages)
-    })
+    }))
 }
 
 /// Serve `DESTROY_JOB`, admitted by `procmgr_labels::HANDLE_TABLE`: a job

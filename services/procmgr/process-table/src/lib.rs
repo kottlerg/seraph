@@ -65,6 +65,7 @@ pub mod ends;
 pub mod events;
 pub mod fs_reads;
 pub mod holds;
+pub mod image_load;
 pub mod image_share;
 pub mod init_reap;
 pub mod jobs;
@@ -133,8 +134,10 @@ pub struct ProcessEntry
     /// The child's process badge: the table key, the correlator of its death
     /// observers, the identity of its process handle (of kind
     /// `procmgr_labels::PROCESS_HANDLE`, [`request_badge`]), the badge of
-    /// the procmgr, registry, and log SENDs procmgr mints for it, and the
-    /// source badge logd keys its stream by. Drawn at random and accepted
+    /// the procmgr, registry, and log SENDs procmgr mints for it (a session
+    /// service's log SEND carries it as the identity of a badge of kind
+    /// `log_labels::SESSION_SERVICE`, [`jobs::LogStart::Service`]), and the
+    /// identity logd keys its stream by. Drawn at random and accepted
     /// only by [`badge_is_acceptable`], so it is a badge of kind 0 with no
     /// rights, its value its identity.
     pub badge: u64,
@@ -301,9 +304,11 @@ pub struct ProcessEntry
     /// reason, so every answer and post procmgr makes for one process carries
     /// one reason, whatever ended the process after the query read it.
     pub ended_with: Option<u64>,
-    /// The SHA-512 and length of the verified body the child was created
-    /// from, whether its image is shared or private, which a checkpoint
-    /// records (docs/checkpoint-restore.md § Checkpoint).
+    /// The SHA-512 and length of the body the child was created from, whether
+    /// its image is shared or private, which a checkpoint records
+    /// (docs/checkpoint-restore.md § Checkpoint). Where they come from is
+    /// [`image_share::ImageKey`]'s to say; an agent's body is one no
+    /// signature vouches for.
     pub image_key: image_share::ImageKey,
     /// Whether the child may quiesce, and the quiesce point it is at
     /// (`QUIESCE`, [`quiesce`]). A teardown deletes the point's
@@ -786,8 +791,8 @@ impl ProcessTable
     /// Settle the anchor-set records of `entry`, which its end took out of
     /// the table ([`trust_sets::TrustSets::settle`]): its hold of its set
     /// drops, the tree creators minted for it end, and its handles close,
-    /// their records returned for the caller to release.
-    pub fn settle_trust(&mut self, entry: &ProcessEntry) -> Vec<trust_sets::IndexRecord>
+    /// what they held returned for the caller to release.
+    pub fn settle_trust(&mut self, entry: &ProcessEntry) -> trust_sets::IndexHolds
     {
         self.trust.settle(entry.badge, entry.tree.trust_set)
     }
@@ -1233,8 +1238,7 @@ impl ProcessTable
     }
 
     /// Whether the live process `badge` may declare itself undebuggable or
-    /// core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`), or create a child
-    /// restored with either declaration.
+    /// core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`).
     ///
     /// # Errors
     /// `INVALID_BADGE` when no live entry holds the badge; `UNAUTHORIZED`
@@ -1250,6 +1254,21 @@ impl ProcessTable
             return Err(ipc::procmgr_errors::UNAUTHORIZED);
         }
         Ok(())
+    }
+
+    /// Whether `creator` may create a child restored with either declaration
+    /// of [`Self::opt_out`]. The un-badged creator, which no tree holds and so
+    /// no mark, may.
+    ///
+    /// # Errors
+    /// As [`Self::opt_out`]'s, for a badged creator.
+    pub fn restores_declared(&self, creator: u64) -> Result<(), u64>
+    {
+        if creator == 0
+        {
+            return Ok(());
+        }
+        self.opt_out(creator)
     }
 
     /// Mark the live entry whose badge matches as on the core path, the
@@ -2341,13 +2360,16 @@ pub enum Headroom
 /// `CREATE_UNSEALED`), each of whose
 /// children takes several capabilities procmgr keeps, for `OBSERVE`, whose
 /// queue procmgr keeps for each of up to `observers::OBSERVERS_MAX` observers
-/// of every process, and for `INSTALL_VIEW`, whose caps procmgr keeps in the
+/// of every process, for `INSTALL_VIEW`, whose caps procmgr keeps in the
 /// view it stages, up to three and `process_abi::GRANTED_MAX` for each
-/// process an app's entry made ([`view`]); `None` for every other label.
+/// process an app's entry made ([`view`]), and for `OPEN_INDEX` and
+/// `TRUST_EXTEND`, whose caps procmgr keeps for each of up to
+/// [`trust_sets::INDEX_HANDLES_PER_PROCESS`] open indexes of every process and
+/// for each set a tree creator binds; `None` for every other label.
 /// `REGISTER_THREAD`, which keeps a Thread cap for each thread, is refused
 /// at its reservation instead, after its own checks
 /// ([`threads::ThreadRegistry::reserve_within`]); the rest keep no
-/// capability, or at most one per process or for the boot.
+/// capability, or a fixed few per process or for the boot.
 #[must_use]
 pub fn headroom_refusal(opcode: u64) -> Option<u64>
 {
@@ -2359,6 +2381,8 @@ pub fn headroom_refusal(opcode: u64) -> Option<u64>
             | ipc::procmgr_labels::CREATE_UNSEALED
             | ipc::procmgr_labels::OBSERVE
             | ipc::procmgr_labels::INSTALL_VIEW
+            | ipc::procmgr_labels::OPEN_INDEX
+            | ipc::procmgr_labels::TRUST_EXTEND
     )
     .then_some(ipc::procmgr_errors::OUT_OF_MEMORY)
 }
@@ -2747,8 +2771,9 @@ pub fn resync_exit_reason(
 
 /// Whether a candidate badge may be handed out as a process badge.
 ///
-/// A process badge is also the death-EQ correlator procmgr binds and the logd
-/// source badge, so it must clear every reserved value:
+/// A process badge is also the death-EQ correlator procmgr binds and the
+/// identity logd keys the process's stream by, so it must clear every reserved
+/// value:
 /// - **below `min`** — the reserved log-badge range. `log_badges` reserves
 ///   `0..LOG_BADGE_FIRST_CHILD` for system specials: the kernel's `0`
 ///   "no correlator" death sentinel, init (`1`), procmgr (`2`), and `3..16`.
@@ -3962,12 +3987,12 @@ mod tests
     }
 
     #[test]
-    fn headroom_refusal_refuses_only_the_create_labels_observe_and_install_view()
+    fn headroom_refusal_refuses_only_the_labels_that_keep_caps_with_each_request()
     {
         use ipc::procmgr_errors::OUT_OF_MEMORY;
         use ipc::procmgr_labels::{
             CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, CREATE_UNSEALED, INSTALL_VIEW,
-            OBSERVE,
+            OBSERVE, OPEN_INDEX, TRUST_EXTEND,
         };
         let refused = [
             CREATE_PROCESS,
@@ -3976,6 +4001,8 @@ mod tests
             CREATE_UNSEALED,
             OBSERVE,
             INSTALL_VIEW,
+            OPEN_INDEX,
+            TRUST_EXTEND,
         ];
         for opcode in refused
         {
@@ -3986,7 +4013,7 @@ mod tests
             );
         }
         // Every other label, `REGISTER_THREAD` (refused at its reservation)
-        // and the ones that keep one cap per process or for the boot among
+        // and the ones that keep a few caps per process or for the boot among
         // them, and an unknown opcode, is served.
         for opcode in (0..=64).filter(|op| !refused.contains(op))
         {

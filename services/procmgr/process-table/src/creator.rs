@@ -36,6 +36,10 @@ pub struct CreatorTarget
     /// Whether its `ProcessInfo` already names a creator endpoint, from its
     /// create or an earlier `CONFIGURE_CREATOR`.
     pub has_creator: bool,
+    /// Whether a `procmgr_labels::CREATE_RESTORE` create made it: it resumes
+    /// past the startup that reads `ProcessInfo.creator_rounds`, on the
+    /// protocol its checkpoint records.
+    pub restored: bool,
 }
 
 /// The value `ProcessInfo.creator_rounds` takes for a well-formed request.
@@ -57,19 +61,22 @@ pub fn check_request(request: CreatorRequest) -> Result<u32, u64>
     }
 }
 
-/// Whether the endpoint may be installed on `target`.
+/// Whether an endpoint that serves the protocol `rounds`
+/// ([`check_request`]) may be installed on `target`.
 ///
 /// # Errors
 /// `INVALID_BADGE` when no child is named, `ALREADY_STARTED` once it
-/// runs, and `INVALID_ARGUMENT` when it holds a creator endpoint.
-pub fn check_target(target: Option<CreatorTarget>) -> Result<(), u64>
+/// runs, and `INVALID_ARGUMENT` when it holds a creator endpoint, or when
+/// `rounds` is `CREATOR_ROUNDS_NAMED` and it is a restore, which a create
+/// is refused too ([`create_rounds`]).
+pub fn check_target(target: Option<CreatorTarget>, rounds: u32) -> Result<(), u64>
 {
     let target = target.ok_or(procmgr_errors::INVALID_BADGE)?;
     if target.started
     {
         return Err(procmgr_errors::ALREADY_STARTED);
     }
-    if target.has_creator
+    if target.has_creator || (target.restored && rounds == CREATOR_ROUNDS_NAMED)
     {
         return Err(procmgr_errors::INVALID_ARGUMENT);
     }
@@ -114,6 +121,7 @@ mod tests
     const FRESH: CreatorTarget = CreatorTarget {
         started: false,
         has_creator: false,
+        restored: false,
     };
 
     // Defect guarded: a creator endpoint installed from a missing cap, from a
@@ -183,24 +191,47 @@ mod tests
 
     // Defect guarded: an endpoint installed on a process the handle does not
     // name, on a running child whose runtime has read its `ProcessInfo`, or
-    // over the creator endpoint its create carried, so the child holds two.
+    // over the creator endpoint its create carried, so the child holds two; or
+    // the named protocol recorded for a restored child, which never reads it,
+    // so its creator waits to serve rounds nothing asks for.
     #[test]
     fn a_target_is_a_named_unstarted_child_without_a_creator()
     {
-        assert_eq!(check_target(Some(FRESH)), Ok(()));
-        assert_eq!(check_target(None), Err(procmgr_errors::INVALID_BADGE));
+        let restored = CreatorTarget {
+            restored: true,
+            ..FRESH
+        };
+        for rounds in [CREATOR_ROUNDS_OWN, CREATOR_ROUNDS_NAMED]
+        {
+            assert_eq!(check_target(Some(FRESH), rounds), Ok(()));
+            assert_eq!(
+                check_target(None, rounds),
+                Err(procmgr_errors::INVALID_BADGE)
+            );
+            assert_eq!(
+                check_target(
+                    Some(CreatorTarget {
+                        started: true,
+                        ..restored
+                    }),
+                    rounds
+                ),
+                Err(procmgr_errors::ALREADY_STARTED)
+            );
+            assert_eq!(
+                check_target(
+                    Some(CreatorTarget {
+                        has_creator: true,
+                        ..FRESH
+                    }),
+                    rounds
+                ),
+                Err(procmgr_errors::INVALID_ARGUMENT)
+            );
+        }
+        assert_eq!(check_target(Some(restored), CREATOR_ROUNDS_OWN), Ok(()));
         assert_eq!(
-            check_target(Some(CreatorTarget {
-                started: true,
-                ..FRESH
-            })),
-            Err(procmgr_errors::ALREADY_STARTED)
-        );
-        assert_eq!(
-            check_target(Some(CreatorTarget {
-                has_creator: true,
-                ..FRESH
-            })),
+            check_target(Some(restored), CREATOR_ROUNDS_NAMED),
             Err(procmgr_errors::INVALID_ARGUMENT)
         );
     }

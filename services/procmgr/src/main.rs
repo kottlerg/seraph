@@ -653,8 +653,9 @@ static HEADROOM: std::os::seraph::CSpaceHeadroom =
     std::os::seraph::CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_TOPUP_SLOTS);
 
 /// Keep procmgr's own `CSpace` above [`CSPACE_LOW_WATER`] general slots.
-/// Each request runs it before it is served; a worker that finds another
-/// topping up goes on, since the low-water mark leaves room for every
+/// Each request runs it before it is served, and a segment load before each
+/// few pages of the segment (`loader::load_elf_segment_into_child`); a worker
+/// that finds another topping up goes on, since the low-water mark leaves room for every
 /// worker's request. A failed top-up is retried on the next request, and the
 /// log names only the first failure of a streak.
 ///
@@ -694,13 +695,16 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
 /// creator chooses who observes the child; and a release token is served
 /// `RELEASE_HOLD` alone.
 ///
-/// procmgr's app labels, every request on a launcher handle, a job-control
-/// handle or a session creator, and every `NARROW` are checked against
-/// their request-gate rows (`process_table::request_gate`) before anything
-/// reads them: their badge kind, rights, word count and cap count, so such a
-/// handle is served only the labels of `procmgr_labels::HANDLE_TABLE`, each
-/// with its right, and a session creator only the creates. A refused
-/// request's caps are deleted.
+/// procmgr's app labels, every label of `procmgr_labels::HANDLE_GATED_LABELS`
+/// and every request on a handle of a kind `procmgr_labels::HANDLE_TABLE` names
+/// other than a process handle (a launcher handle, a job-control handle, a view
+/// installer, a session creator, a job root, a verified-index handle, a tree
+/// creator) are checked against their request-gate rows
+/// (`process_table::request_gate`) before anything reads them: their badge
+/// kind, rights, word count and cap count. So such a handle is served only the
+/// labels of those rows, each with its right: a session creator the creates
+/// and, each with its right, `MINT_VIEW_INSTALLER`, `CONFIGURE_TREE` and
+/// `TRUST_EXTEND`. A refused request's caps are deleted.
 fn gate_refused(label: u64, req: &IpcMessage, reply: &mut Reply) -> bool
 {
     let refused = match process_table::request_gate(label, req.badge)
@@ -981,7 +985,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::CONFIGURE_TREE =>
         {
             // Admitted by `procmgr_labels::HANDLE_TABLE`: a session creator
-            // with the configure-tree right, one word, one cap.
+            // with the configure-tree right, one word or two, one cap or two.
             job_tree::handle_configure_tree(&req, ctx, reply);
         }
 
@@ -1886,8 +1890,9 @@ fn handle_bind_death_observer(req: &IpcMessage, table: &process::ProcessTable, r
 
 /// Serve `INTERRUPT`, admitted by `procmgr_labels::HANDLE_TABLE` with two
 /// words and no cap on a handle carrying the right of the label's name, or a
-/// process handle. A default that destroyed the process is answered as a
-/// `DESTROY_PROCESS` is, after the teardowns it waited for.
+/// process handle. A default that destroyed a process is answered as a
+/// `DESTROY_PROCESS` is, after the teardowns it waited for, whatever the
+/// answer.
 fn serve_interrupt(
     req: &IpcMessage,
     job: Option<u64>,
@@ -1896,24 +1901,22 @@ fn serve_interrupt(
     reply: &mut Reply,
 )
 {
-    match job_control::handle_interrupt(req, job, &ctx.tables, ctx.memmgr_ep, ipc_buf)
+    let served = job_control::handle_interrupt(req, job, &ctx.tables, ctx.memmgr_ep, ipc_buf);
+    let msg = match served.answer
     {
-        job_control::Interrupted::Served { outcome, destroyed } =>
-        {
-            let msg = IpcMessage::builder(procmgr_errors::SUCCESS)
-                .word(0, outcome)
-                .build();
-            if destroyed
-            {
-                let _ = reply_now(reply, &msg, ctx.self_endpoint, ipc_buf);
-                reap_checks(ctx);
-            }
-            else
-            {
-                reply.set(msg);
-            }
-        }
-        job_control::Interrupted::Refused(code) => reply.set_status(code),
+        Ok(outcome) => IpcMessage::builder(procmgr_errors::SUCCESS)
+            .word(0, outcome)
+            .build(),
+        Err(code) => IpcMessage::builder(code).build(),
+    };
+    if served.destroyed
+    {
+        let _ = reply_now(reply, &msg, ctx.self_endpoint, ipc_buf);
+        reap_checks(ctx);
+    }
+    else
+    {
+        reply.set(msg);
     }
 }
 
@@ -2008,48 +2011,23 @@ fn destroy_named(sender: u64, badge: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
     }
 }
 
-/// Serve `START_PROCESS` on the process `badge` names: the start makes
-/// syscalls only, under the table lock (`process::start_process`). A process
-/// whose job's last verb was a `STOP` starts held: its space is held, as
-/// `STOP` holds it, before its thread starts, which the kernel then defers
-/// until the release; and a `CONTINUE` of the job that came between that
-/// hold and the start is made after it, so the process ends in the state the
-/// job's last verb set. `numbers` are the start's, which the process's
-/// `ProcessInfo` takes. Returns the reply code.
+/// Serve `START_PROCESS` on the process `badge` names, held when its job is
+/// stopped (`job_control::start_in_job`): the start makes syscalls only, under
+/// the table lock (`process::start_process`). `numbers` are the start's, which
+/// the process's `ProcessInfo` takes. Returns the reply code.
 #[inline(never)]
 fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u64
 {
-    let held = ctx.tables.lock().table.job_stopped(badge);
-    if held
-    {
-        let _ = job_control::transition(
-            &ctx.tables,
-            badge,
-            HoldEvent::Stop(StopCause::Requested),
-            None,
-        );
-    }
-    let started = process::start_process(
-        badge,
-        numbers,
-        &mut ctx.tables.lock().table,
-        (ctx.self_aspace, ctx.log_ep),
-    );
-    if held && !ctx.tables.lock().table.job_stopped(badge)
-    {
-        let _ = job_control::transition(&ctx.tables, badge, HoldEvent::Continue, None);
-    }
-    match started
-    {
-        Ok(()) => procmgr_errors::SUCCESS,
-        Err(code) => code,
-    }
+    job_control::start_in_job(&ctx.tables, badge, |table| {
+        process::start_process(badge, numbers, table, (ctx.self_aspace, ctx.log_ep))
+    })
 }
 
 /// Handle `LIST_CHILDREN` — reply with one page of the children of the
 /// process the handle names, each with its name and its subtree's pages
 /// (`services/procmgr/docs/ipc-interface.md` § Label 27: `LIST_CHILDREN`).
-/// `dispatch_ipc` has refused it on any cap but a process handle.
+/// `dispatch_ipc` has refused it on any cap but a process handle and a
+/// launcher handle carrying `procmgr_labels::LAUNCHER_RIGHT_LIST_CHILDREN`.
 ///
 /// The page is read under the table lock: each child's badge, its name, and a
 /// copy of procmgr's memmgr SEND for it, badged with the child's memmgr
@@ -3866,7 +3844,7 @@ fn create_child(
     if source
         .as_ref()
         .is_some_and(|s| s.layout().checkpoint.declarations != 0)
-        && let Err(code) = ctx.tables.lock().table.opt_out(sched.creator)
+        && let Err(code) = ctx.tables.lock().table.restores_declared(sched.creator)
     {
         return Err(code);
     }

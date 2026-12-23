@@ -76,7 +76,8 @@ pub enum AppFile
 /// # Errors
 ///
 /// The first entry with no outcome, or an outcome that is neither
-/// `refused`, `absent`, `block-refused:<block>` nor `<length>:<seed>`.
+/// `refused`, `absent`, `block-refused:<block>`, `timed:<length>:<seed>` nor
+/// `<length>:<seed>`.
 pub fn app_files(value: &str) -> Result<Vec<(String, AppFile)>, String>
 {
     value
@@ -87,18 +88,14 @@ pub fn app_files(value: &str) -> Result<Vec<(String, AppFile)>, String>
                 .split_once(':')
                 .filter(|(path, _)| !path.is_empty())
                 .ok_or_else(|| entry.to_string())?;
-            let file = match outcome
+            let file = match (outcome, outcome.strip_prefix("block-refused:"))
             {
-                "refused" => AppFile::Refused,
-                "absent" => AppFile::Absent,
-                reads if reads.starts_with("block-refused:") =>
-                {
-                    let block = reads.trim_start_matches("block-refused:");
-                    AppFile::BlockRefused {
-                        block: block.parse().map_err(|_| entry.to_string())?,
-                    }
-                }
-                reads =>
+                ("refused", _) => AppFile::Refused,
+                ("absent", _) => AppFile::Absent,
+                (_, Some(block)) => AppFile::BlockRefused {
+                    block: block.parse().map_err(|_| entry.to_string())?,
+                },
+                (reads, None) =>
                 {
                     let (timed, reads) = reads
                         .strip_prefix("timed:")
@@ -872,6 +869,10 @@ mod tests
         assert_eq!(
             app_files("e/b:block-refused:x").unwrap_err(),
             "e/b:block-refused:x"
+        );
+        assert_eq!(
+            app_files("e/b:block-refused:block-refused:1").unwrap_err(),
+            "e/b:block-refused:block-refused:1"
         );
         assert_eq!(app_files("a/s").unwrap_err(), "a/s");
         assert_eq!(app_files("a/s:timed:100").unwrap_err(), "a/s:timed:100");

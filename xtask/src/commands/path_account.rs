@@ -344,7 +344,8 @@ fn text_symbols(data: &[u8]) -> Result<Vec<(u64, String)>>
     Ok(symbols)
 }
 
-/// The name of the text symbol at or before `vaddr`, with its offset.
+/// The name of the text symbol at or before `vaddr`, or `<unresolved>` when
+/// there is none.
 fn nearest_symbol(symbols: &[(u64, String)], vaddr: u64) -> String
 {
     let after = symbols.partition_point(|(address, _)| *address <= vaddr);

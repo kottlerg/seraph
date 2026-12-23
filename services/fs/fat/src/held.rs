@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use ipc::{fs_labels, ns_labels};
+use fat_parse::labels::label_name;
 
 use crate::cache;
 
@@ -72,39 +72,11 @@ impl Drop for HeldRequest
         let (block_time, block_calls) = cache::block_call_totals();
         std::os::seraph::log!(
             warn: "slow request: {} label={} held={} ms block_time={} ms block_calls={}",
-            label_name(self.opcode),
+            label_name(self.opcode).unwrap_or("an unknown label"),
             self.opcode,
             held.as_millis(),
             block_time.saturating_sub(self.block_time).as_millis(),
             block_calls.wrapping_sub(self.block_calls)
         );
-    }
-}
-
-/// The name of the label with opcode `opcode` that fatfs serves.
-fn label_name(opcode: u64) -> &'static str
-{
-    match opcode
-    {
-        fs_labels::FS_READ => "FS_READ",
-        fs_labels::FS_CLOSE => "FS_CLOSE",
-        fs_labels::FS_WRITE => "FS_WRITE",
-        fs_labels::FS_READ_MEMORY => "FS_READ_MEMORY",
-        fs_labels::FS_RELEASE_MEMORY => "FS_RELEASE_MEMORY",
-        fs_labels::FS_MOUNT => "FS_MOUNT",
-        fs_labels::FS_WRITE_MEMORY => "FS_WRITE_MEMORY",
-        fs_labels::FS_CREATE => "FS_CREATE",
-        fs_labels::FS_REMOVE => "FS_REMOVE",
-        fs_labels::FS_MKDIR => "FS_MKDIR",
-        fs_labels::FS_RENAME => "FS_RENAME",
-        fs_labels::FS_TRUNCATE => "FS_TRUNCATE",
-        fs_labels::FS_OPEN => "FS_OPEN",
-        fs_labels::FS_SESSION => "FS_SESSION",
-        fs_labels::FS_UNMOUNT => "FS_UNMOUNT",
-        ns_labels::NS_LOOKUP => "NS_LOOKUP",
-        ns_labels::NS_FORWARD => "NS_FORWARD",
-        ns_labels::NS_STAT => "NS_STAT",
-        ns_labels::NS_READDIR => "NS_READDIR",
-        _ => "an unknown label",
     }
 }

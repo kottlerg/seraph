@@ -292,7 +292,8 @@ impl PageStore for PageWindow
 /// node or an ancestor, `INVALID_ARGUMENT` for a handle memmgr refuses,
 /// `OUT_OF_MEMORY` when memmgr refuses the page for want of memory (the
 /// free pool at a floor the node may not take, as outside the system reserve
-/// while memory is critical), `TOO_MANY_OPEN` when the driver's `CSpace` has no
+/// while memory is critical, or memmgr's own arena that cannot grow,
+/// `QUOTA`), `TOO_MANY_OPEN` when the driver's `CSpace` has no
 /// slot for the copy, and `IO_ERROR` when the call fails or the reply
 /// carries no usable page.
 pub unsafe fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<Grant, u64>
@@ -324,7 +325,9 @@ pub unsafe fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<Grant, u64>
         {}
         memmgr_errors::LIMIT => return Err(fs_errors::LIMIT),
         memmgr_errors::INVALID_ARGUMENT => return Err(fs_errors::INVALID_ARGUMENT),
-        memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS | memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT =>
+        memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS
+        | memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT
+        | memmgr_errors::QUOTA =>
         {
             return Err(fs_errors::OUT_OF_MEMORY);
         }

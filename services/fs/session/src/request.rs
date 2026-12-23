@@ -18,7 +18,7 @@
 //! minted on is an argument, so the steps hold none of the driver's endpoints, and each
 //! memmgr call is made on the calling thread's IPC buffer.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::IpcMessage;
 use namespace_protocol::{NamespaceRights, NodeId, OpenRef, pack_open, pack_session, session_id};
@@ -259,19 +259,21 @@ pub fn record_open<I: PageSource>(
     {
         return Err(open.refuse(ipc::fs_errors::TOO_MANY_OPEN));
     }
-    let room = sessions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .room_for_open(session);
-    if let Err(refusal) = room.or_else(|r| take_page(session, r, sessions))
+    loop
     {
-        return Err(open.refuse(refusal_code(refusal)));
+        let recorded = sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open_in_session(session, open.node_id, open.release_send);
+        // Asked again after a page is added: only this thread records an
+        // open, so the second try finds the added page's room.
+        match recorded
+        {
+            Ok(id) => return Ok(id),
+            Err(refusal) => take_page(session, refusal, sessions)
+                .map_err(|refusal| open.refuse(refusal_code(refusal)))?,
+        }
     }
-    let recorded = sessions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .open_in_session(session, open.node_id, open.release_send);
-    recorded.map_err(|refusal| open.refuse(refusal_code(refusal)))
 }
 
 /// When `refusal` asks for a page, take the session `session` names one,
@@ -315,14 +317,18 @@ pub const fn refusal_code(refusal: SessionRefusal) -> u64
     {
         SessionRefusal::Gone => ipc::fs_errors::INVALID_BADGE,
         SessionRefusal::Refused(code) => code,
-        // A page was just added, or none can be: the driver is spent.
+        // No step answers `NeedPage`: each takes the page and asks again
+        // ([`take_page`]).
         SessionRefusal::NeedPage(_) | SessionRefusal::Spent => ipc::fs_errors::TOO_MANY_OPEN,
     }
 }
 
 /// Before a memory-cap read on `open`, make room in its session for the
-/// record of the page the read holds ([`take_page`]). `Ok` for an open that
-/// is not live, which the read refuses.
+/// record of the page the read holds ([`take_page`]), as
+/// [`lock_with_held_room`] does, for a driver whose held pages no other
+/// thread takes off: the room then stays until the read uses it, though the
+/// sessions are unlocked. `Ok` for an open that is not live, which the read
+/// refuses.
 ///
 /// # Errors
 /// The `fs_errors` code to answer.
@@ -331,17 +337,33 @@ pub fn fund_held_page<I: PageSource>(
     sessions: &Mutex<Sessions<I>>,
 ) -> Result<(), u64>
 {
-    let (room, session) = {
-        let sessions_g = sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        (sessions_g.room_for_held(open), sessions_g.session_of(open))
-    };
-    match (room, session)
+    lock_with_held_room(open, sessions).map(drop)
+}
+
+/// The driver's sessions, locked, with room in the session of `open` for the
+/// record of one held page, taking the session a page with the sessions
+/// unlocked when it needs one ([`take_page`]). The room stays while the lock
+/// is held: once it is let go, another thread that takes a held page off
+/// (`Sessions::take_held`) can take the room's page with it. An open that is
+/// not live needs no room; the read refuses it.
+///
+/// # Errors
+/// The `fs_errors` code to answer.
+pub fn lock_with_held_room<I: PageSource>(
+    open: OpenRef,
+    sessions: &Mutex<Sessions<I>>,
+) -> Result<MutexGuard<'_, Sessions<I>>, u64>
+{
+    loop
     {
-        (Err(refusal), Some(session)) =>
+        let locked = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Err(refusal), Some(session)) = (locked.room_for_held(open), locked.session_of(open))
+        else
         {
-            take_page(session, refusal, sessions).map_err(refusal_code)
-        }
-        _ => Ok(()),
+            return Ok(locked);
+        };
+        drop(locked);
+        take_page(session, refusal, sessions).map_err(refusal_code)?;
     }
 }
 

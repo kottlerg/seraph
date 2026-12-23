@@ -145,7 +145,7 @@ use fs_session::endpoints::{
     ENDPOINTS_PER_SET, Endpoints, MAX_ENDPOINT_SETS, Refusal as EndpointRefusal, set_of, tag_of,
 };
 use fs_session::request::{
-    OpenRequest, Started, fund_held_page, record_open, request_session, start_session,
+    OpenRequest, Started, lock_with_held_room, record_open, request_session, start_session,
     sweep_sessions,
 };
 use fs_session::sweep::SweepSchedule;
@@ -208,7 +208,8 @@ fn main() -> !
     let Some(caps) = bootstrap_caps(info, ipc_buf)
     else
     {
-        syscall::thread_exit();
+        std::os::seraph::log!(error: "no bootstrap round");
+        setup_failed();
     };
 
     // Every store that grows with what clients do is charged to a sub-node
@@ -218,7 +219,7 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(error: "the charge node was refused");
-        syscall::thread_exit();
+        setup_failed();
     };
 
     let cache = match PageCache::init(
@@ -233,7 +234,7 @@ fn main() -> !
         Err(e) =>
         {
             std::os::seraph::log!(error: "page-cache init failed: {e:?}");
-            syscall::thread_exit();
+            setup_failed();
         }
     };
 
@@ -269,7 +270,7 @@ fn main() -> !
             .is_err()
         {
             std::os::seraph::log!(error: "eviction worker spawn failed");
-            syscall::thread_exit();
+            setup_failed();
         }
     }
 
@@ -284,13 +285,13 @@ fn main() -> !
     else
     {
         std::os::seraph::log!(error: "the endpoint table was refused");
-        syscall::thread_exit();
+        setup_failed();
     };
     let Ok(wake) = syscall::cap_derive(caps.service, syscall::RIGHTS_EP_SEND)
     else
     {
         std::os::seraph::log!(error: "the wake cap was refused");
-        syscall::thread_exit();
+        setup_failed();
     };
     let shared = share(Shared {
         caps,
@@ -304,6 +305,15 @@ fn main() -> !
     // Every helper's spawn has returned with its stack held (module docs,
     // Helper start), so the driver serves from here.
     service_loop(shared, ipc_buf);
+}
+
+/// End the driver for a setup failure the caller has logged, with
+/// `EXIT_SETUP_FAILED` (docs/supervision.md § Setup Failure): through
+/// `std::process::exit`, since the log sender still holds the line, which an
+/// exit by system call would lose.
+fn setup_failed() -> !
+{
+    std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
 }
 
 // ── Helper start ───────────────────────────────────────────────────────────
@@ -691,6 +701,10 @@ fn service_loop(sh: &'static Shared, ipc_buf: *mut u64) -> !
             Ok(msg) => msg,
             Err(e) =>
             {
+                // The guard sleeps, and at a wedge ends the driver after its
+                // line: with the lock free, so the receive threads serve
+                // meanwhile and the line is not held.
+                drop(d);
                 guard.on_failure(e);
                 continue;
             }
@@ -756,14 +770,19 @@ fn between_turns(
 /// reported it is not served, and neither is one whose caller left before the
 /// receive. A request that found the block device gone wakes the service
 /// loop, which ends the driver (module docs, Dispatch), and the thread ends.
+/// The set is never deleted while the driver runs, so its wait fails only
+/// when the thread is interrupted, which is waited out, or for good, which
+/// ends the driver (docs/ipc-design.md § Receive-Failure Policy): one thread's
+/// end alone would leave the set's endpoints unserved.
 fn set_loop(sh: &'static Shared, set: u64) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
         std::os::seraph::log!(error: "endpoint thread has no registered IPC buffer");
-        syscall::thread_exit();
+        setup_failed();
     }
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::in_wait_set();
     let mut pending: Option<Undo> = None;
     loop
@@ -773,12 +792,11 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
             Ok(token) => token,
             Err(e) =>
             {
-                // The set is never deleted while the driver runs, so a wait
-                // that fails would fail again.
-                std::os::seraph::log!(error: "endpoint wait set failed, {e}");
-                syscall::thread_exit();
+                guard.on_failure(e);
+                continue;
             }
         };
+        guard.on_success();
         let mut d = sh.lock();
         let found = u16::try_from(token).ok().and_then(|slot| {
             d.endpoints.get(slot).map(|(_, held)| Ep {
@@ -945,6 +963,14 @@ fn serve(
         drop_caps(msg.caps());
         let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
         namespace_protocol::dispatch_request(&mut backend, msg, ep.mint, reply);
+        return;
+    }
+
+    // A label fatfs does not serve is answered so whatever the cap's kind and
+    // rights: the rights table below also lists other servers' labels.
+    if fat_parse::labels::label_name(opcode).is_none()
+    {
+        reply_dropping_caps(msg, opcode, ipc::fs_errors::UNKNOWN_OPCODE, reply);
         return;
     }
 
@@ -1131,15 +1157,26 @@ fn serve(
         return;
     }
     // A memory-cap read in a session first makes room for the record of
-    // the page it holds, taking the session a page with the lock released.
-    if opcode == fs_labels::FS_READ_MEMORY
-        && let Some(open) = open_ref
-        && let Err(code) = fund_held_page(open, opens)
+    // the page it holds, taking the session a page with the lock released, and
+    // reads under the lock the room was found under: the eviction worker, which
+    // holds that lock alone, could otherwise take a held page off and the
+    // room's page with it.
+    let mut opens_g = match open_ref
     {
-        reply_err(code, reply);
-        return;
-    }
-    let mut opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(open) if opcode == fs_labels::FS_READ_MEMORY =>
+        {
+            match lock_with_held_room(open, opens)
+            {
+                Ok(locked) => locked,
+                Err(code) =>
+                {
+                    reply_err(code, reply);
+                    return;
+                }
+            }
+        }
+        _ => opens.lock().unwrap_or_else(PoisonError::into_inner),
+    };
     match (opcode, open_ref)
     {
         (fs_labels::FS_READ_MEMORY, Some(open)) =>
@@ -1337,9 +1374,10 @@ enum CapKind
 /// (`FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) need an open cap;
 /// `FS_OPEN` and directory mutation need a node cap; the stateless file
 /// labels take either. `FS_SESSION` needs a node cap
-/// (services/fs/docs/fs-driver-protocol.md § Label 23). Any other opcode
-/// passes, so the rights gate answers it `UNKNOWN_OPCODE`. A misdirected
-/// label is answered `INVALID_BADGE`.
+/// (services/fs/docs/fs-driver-protocol.md § Label 23). A misdirected label is
+/// answered `INVALID_BADGE`. Any other label fatfs serves passes: a stateless
+/// file label, and one that is served unbadged alone, which the rights gate
+/// answers `UNKNOWN_OPCODE`.
 fn label_accepts(opcode: u64, kind: CapKind) -> bool
 {
     match opcode
@@ -2121,9 +2159,12 @@ enum Undo
 /// After a send of the loop's reply: undo `pending` when the reply it
 /// belongs to was not delivered, and clear it either way. A no-op when
 /// nothing is pending, or when the reply is still set (a send that found none
-/// to send leaves it). It runs before the loop's work after the send, so no
-/// request is served, and no sweep or release made, between a reply and its
-/// undo.
+/// to send leaves it). It runs before the sending thread's own work after the
+/// send, but the service loop sends without the driver lock and settles once
+/// it has it again, so another dispatching thread can serve a request, sweep
+/// the sessions or give pages back between the reply and its undo. An undo
+/// does nothing for what has gone meanwhile: ids of opens and sessions are
+/// never used again, and a page is looked up by its cookie in its own open.
 fn settle_pending(
     pending: &mut Option<Undo>,
     reply: &Reply,

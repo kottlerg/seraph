@@ -27,7 +27,8 @@
 //! page cache's eviction victim ([`lru_victim`]) and the idle pages it keeps
 //! when it gives the others back ([`keep_most_recent`]), and its index from a
 //! cached page to its slot ([`page_index::PageIndex`]), and names the
-//! driver's errors and the fs protocol's answer to each ([`FatError`]).
+//! driver's errors and the fs protocol's answer to each ([`FatError`]), and
+//! the labels it serves ([`labels::label_name`]).
 //! This crate performs no I/O and holds no filesystem state: the `fatfs` service reads sectors over
 //! a block-device IPC, hands the bytes here, and keeps the
 //! geometry/cache/mutation engine on its side.
@@ -44,6 +45,7 @@ use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 pub mod dir_walk;
 mod error;
 pub mod file_write;
+pub mod labels;
 pub mod node_slab;
 pub mod page_index;
 #[cfg(any(test, kani, fuzzing))]

@@ -3558,10 +3558,10 @@ elf's 911 s in three of 281 to 325 s, fatfs-parse's 1261 s in three of 411 to 43
 twenty of 363 to 439 s, objsig's 2279 s in six of 361 to 409 s, and sessiond-config's 4201 s in
 twelve of 307 to 418 s. Each job adds about
 1.5 minutes of setup and build. The whole set is 75 jobs, at most four side by side
-(`max-parallel` in `kani.yml`); at that bound the 71 jobs of run 50601983086 took about 2 hours
-5 minutes. Before the bound, the 19 jobs of `build-test` run 45811677579 took 22.5 minutes from the
-first start to the last end, as runners came free beside the rest of the run, which ended a minute
-later.
+(`max-parallel` in `kani.yml`), an estimated 2 hours 10 minutes at the 6.9 minutes a job took in
+run 50601983086. Before the bound, the 19 jobs of `build-test` run 45811677579 took 22.5 minutes
+from the first start to the last end, as runners came free beside the rest of the run, which ended a
+minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

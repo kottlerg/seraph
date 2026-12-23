@@ -279,8 +279,10 @@ has verified (step 4), ahead of the memory-map reads of steps 6 and 7. The enrol
 the variable `TrustStore`; before writing it the bootloader queries the firmware's largest variable,
 where `QueryVariableInfo` answers, and refuses the request when the store would not fit. A variable
 service the firmware lacks or fails is a warning, a logged state, a refused request or a boot with
-no persistent-store region, not a halt; only a floor that refuses the bootloader, a malformed floor,
-or a malformed enrolled store is fatal.
+no persistent-store region, not a halt, unless the effective lock requires Secure Boot: a failed or
+missing `SecureBoot` read is a state other than `on`, which that lock refuses
+(`BootError::SecureBootRequired`). The other fatal outcomes are a floor that refuses the bootloader,
+a malformed floor, and a malformed enrolled store.
 
 ---
 

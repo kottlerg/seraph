@@ -67,9 +67,10 @@ Authority). crashd:
    report's `SEND` on the process's log source
    ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 63: `CRASH_REPORTER`),
    under the report's bound;
-4. logs the block ([block-format.md](block-format.md)) on that `SEND`, so logd keeps it in the
-   crash report's slot under the process's origin, stopping at the first line logd does not take
-   within the report's bound ([Bounds](#bounds)); the lines from that one on follow the decline
+4. logs the block ([block-format.md](block-format.md)) on that `SEND`, so logd keeps it in the crash
+   report's slot under the process's origin, stopping at the first line logd does not take within
+   the report's bound ([Bounds](#bounds)), which includes a line logd refuses because the process
+   has ended meanwhile, by another thread's exit; the lines from that one on follow the decline
    (step 9). Without the `SEND` the lines go on crashd's own log cap;
 5. when its policy names the process ([Core Dump](#core-dump)), asks logd for the owner of the
    crash report's origin on the `SEND` (`CRASH_ORIGIN`), which names the core
@@ -90,7 +91,7 @@ Authority). crashd:
    under `[crashd]`, so the block reaches the log whole, short of a line logd does not take within
    that log call's bound ([block-format.md](block-format.md#delivery) § Delivery), then deletes the
    `SEND`. The process has died by then, and logd retires the crash report's slot at the death,
-   after which it drops a line on the `SEND` and answers it as taken
+   after which it refuses a line on the `SEND` (`CRASH_REPORT_ENDED`)
    ([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash reports), so these lines are
    kept outside the flagged slot.
 
@@ -412,6 +413,7 @@ serving a `CREATE_FROM_FILE` read); a log write is refused while a sink that hol
 written enough of crashd's earlier lines, and is sent again after logd's retry hint ([logd IPC
 interface](../../logd/docs/ipc-interface.md#hold-window) § Hold window) when the hint ends before
 the deadline, and otherwise handed back to crashd, uncounted (`std::os::seraph::log::emit_line`),
+as is at once a line refused because the process has ended (`CRASH_REPORT_ENDED`),
 which stops the block's logging there with the deadline not yet passed; the wait for the log lasts
 until the sink holding the log has written the block, or that sink stalls (`SINK_STALL_MS`). A fault
 of logd's owner thread leaves logd unable to answer the wait: it ends at

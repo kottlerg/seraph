@@ -517,8 +517,9 @@ enum Dump
 /// and the dump's line are logged before the decline, so the kernel's serial
 /// diagnostic of the kill, which the decline triggers, does not land among
 /// them. The block's logging stops at the first line the log does not take
-/// within the deadline: its call failed, or logd refused it past crashd's
-/// window with less of the deadline left than the wait for room. That line and
+/// within the deadline: its call failed, or logd refused it, past crashd's
+/// window with less of the deadline left than the wait for room or because
+/// another thread's exit had ended the process. That line and
 /// the ones after it follow the teardown wait, when nothing can wait on the
 /// faulting thread any more, on crashd's own log cap, so the block reaches the
 /// log whole, short of a line the log does not take within that log call's own
@@ -559,10 +560,10 @@ fn handle_fault(
             };
             let mut lines = BlockLines::of(&report);
             // The block's logging stops at the first line the log does not
-            // take: its call failed at the deadline, or logd refused it past
+            // take: its call failed at the deadline, or logd refused it, past
             // crashd's window with less of the deadline left than the wait for
-            // room, so the deadline may not have passed yet. That line and the
-            // rest follow the decline.
+            // room or because the process has ended, so the deadline may not
+            // have passed yet. That line and the rest follow the decline.
             let _ = lines.send_until_refused(|line| report_line(reporter, line));
             // The owner a core is filed under, asked after the block so the
             // block has the deadline first; a report that ran out writes no core.
@@ -622,8 +623,8 @@ fn handle_fault(
 
     // The lines the log did not take within the bound, from the first on,
     // on crashd's own log cap: the process has died, and logd retires the
-    // crash report's slot at the death, after which it drops a line on the
-    // SEND and answers it as taken. A reader counts once a line whose failed
+    // crash report's slot at the death, after which it refuses every line on
+    // the SEND. A reader counts once a line whose failed
     // call had landed.
     for line in lines.owed()
     {

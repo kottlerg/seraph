@@ -324,8 +324,13 @@ pub enum StoreError
 /// owner holding the most bytes leaves, among the owners that hold a core,
 /// the new core's owner counted with the new core's bytes; of two owners
 /// holding as many, the one whose newest core is the newer, the new core the
-/// newest of all. One owner's cores so push another's out only while that
-/// other holds more, down to an equal share.
+/// newest of all.
+///
+/// An owner so loses a core only while it holds more than an equal share,
+/// among the owners that hold a core, of what the budget leaves beside the new
+/// core: each owner keeps that share to within one core. The new core comes
+/// first: one larger than a share can push out the core of an owner that holds
+/// less than it.
 ///
 /// # Errors
 ///
@@ -974,6 +979,16 @@ mod tests
             let run = std::panic::catch_unwind(|| crate::property::core_store_holds(&input));
             assert!(run.is_ok(), "{name} breaks the contract");
         }
+    }
+
+    // Defect caught: a core of an owner that holds none refused, or making
+    // room past what it needs, where it is larger than an equal share of the
+    // budget: the owners that hold less than it lose to it one core.
+    #[test]
+    fn a_core_larger_than_a_share_takes_one_core_of_an_owner_holding_less()
+    {
+        let cores = [held(1, ALICE, 32), held(2, BOB, 32)];
+        assert_eq!(evict(&cores, Owner::System, 50, 100), Ok(vec![1]));
     }
 
     // Defect caught: no seed whose scenario makes the rule delete a core of

@@ -253,22 +253,34 @@ impl Journal
     ///
     /// # Errors
     /// The error of the directory's listing, of the file's creation, or of a
-    /// deletion.
+    /// deletion. A first line that cannot be written, on a full partition for
+    /// one, is no error: nothing logged is lost, and the next write goes to a
+    /// new file as after any failed write.
     pub fn open(dir: &Path, rotation: Rotation, first: &'static [u8]) -> io::Result<Self>
     {
         let newest = numbers(dir)?.into_iter().max().unwrap_or(0);
+        Self::start(dir, rotation, first, newest.saturating_add(1))
+    }
+
+    /// Start at the file numbered `number` in `dir` ([`Journal::open`]).
+    fn start(dir: &Path, rotation: Rotation, first: &'static [u8], number: u64)
+    -> io::Result<Self>
+    {
         let mut journal = Self {
             dir: dir.to_path_buf(),
             rotation,
             first,
-            number: newest.saturating_add(1),
+            number,
             size: 0,
             file: None,
             cut: false,
         };
         journal.file()?;
-        journal.begin()?;
+        // The deletions come first: on a full partition they free the space
+        // the first line takes.
         journal.prune()?;
+        // A failure sets `cut`, which is all it asks for.
+        let _ = journal.begin();
         Ok(journal)
     }
 
@@ -338,7 +350,9 @@ impl Journal
 
     /// Go on in a new file, numbered one more, and delete the files past
     /// the count kept. The number is taken only once the file exists, so a
-    /// creation that fails leaves no gap in the numbers.
+    /// creation that fails leaves no gap in the numbers. The deletions come
+    /// before the first line, so a full partition gains the space it takes,
+    /// and no failed write keeps files past the count.
     fn rotate(&mut self) -> io::Result<()>
     {
         self.file = None;
@@ -351,8 +365,11 @@ impl Journal
         self.size = file.metadata()?.len();
         self.file = Some(file);
         self.cut = false;
+        // The first line is written whether or not a deletion failed: the
+        // next page goes on in this file.
+        let pruned = self.prune();
         self.begin()?;
-        self.prune()
+        pruned
     }
 
     /// Delete each of the sink's files numbered at or below the file
@@ -981,6 +998,46 @@ mod tests
             &lines(48, 3, 40)[..]
         );
         assert!(!dir.join("5.log").exists());
+    }
+
+    // Defect caught: on a full partition, a start that fails for its layout
+    // line alone, so logdisk exits and spends its restarts; or a start or a
+    // rotation whose failed layout line skips the deletion of the files past
+    // the count, which would free the space, so every page adds a file and the
+    // sink never recovers.
+    #[test]
+    fn a_full_partition_neither_fails_a_start_nor_keeps_files_past_the_count()
+    {
+        let dir = dir("full");
+        let rotation = Rotation {
+            files: 2,
+            file_bytes: 4096,
+        };
+        let full = |n: u64| {
+            std::os::unix::fs::symlink("/dev/full", dir.join(format!("{n}.log"))).unwrap();
+        };
+        let held = || {
+            let mut held = numbers(&dir).unwrap();
+            held.sort_unstable();
+            held
+        };
+        for n in 1..=3
+        {
+            fs::write(dir.join(format!("{n}.log")), "kept\n").unwrap();
+        }
+        full(4);
+        let mut journal = Journal::start(&dir, rotation, LAYOUT_LINE, 4).unwrap();
+        assert_eq!(held(), vec![3, 4]);
+        full(5);
+        assert!(journal.append(&lines(0, 1, 100)).is_err());
+        assert_eq!(held(), vec![4, 5]);
+        // Space again: the next page goes to a new file after its layout.
+        journal.append(&lines(1, 1, 100)).unwrap();
+        assert_eq!(held(), vec![5, 6]);
+        assert_eq!(
+            fs::read(dir.join("6.log")).unwrap(),
+            [LAYOUT_LINE, &lines(1, 1, 100)[..]].concat()
+        );
     }
 
     /// An output that keeps what it is written, or refuses it.

@@ -8,9 +8,11 @@
 //!
 //! Secure Boot is the firmware's: when the platform enables it, the firmware
 //! verifies this bootloader against its db before running it. The bootloader
-//! neither needs it nor enforces it
-//! ([docs/platform-requirements.md](../../../docs/platform-requirements.md)):
-//! it reads the state and reports it. [`read_state`] reads the two variables
+//! needs it on no machine
+//! ([docs/platform-requirements.md](../../../docs/platform-requirements.md))
+//! unless the effective lock requires it: `enrolment::settle_lock` refuses the
+//! boot on every state but [`State::On`] under `secure_boot_required`, so
+//! what this module reads decides that boot. [`read_state`] reads the two variables
 //! the UEFI specification defines for it under [`EFI_GLOBAL_VARIABLE_GUID`],
 //! `SecureBoot` and, when that is 0, `SetupMode`, through
 //! [`VariableServices`] before `ExitBootServices`; [`log_state`] logs one
@@ -182,7 +184,8 @@ pub fn read_state(vars: &mut impl VariableServices) -> State
 }
 
 /// Log `state` as one line, `boot: Secure Boot: on`, `off (...)` or
-/// `unknown (...)`. No state stops the boot.
+/// `unknown (...)`. It stops no boot: `enrolment::settle_lock` decides
+/// whether the lock admits the state.
 pub fn log_state(state: State)
 {
     match state

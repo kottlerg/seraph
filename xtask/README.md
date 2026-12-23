@@ -585,9 +585,9 @@ and the distro ships standard firmware packages.
 | `SERAPH_OVMF_VARS` | Direct path to the OVMF variable-store template of the same build (`OVMF_VARS.fd`). See the pairing rule of `SERAPH_RISCV_CODE`. |
 | `SERAPH_RISCV_CODE` | Direct path to `RISCV_VIRT_CODE.fd`. Must be set together with `SERAPH_RISCV_VARS` — partial overrides are rejected (a custom code image paired against the system vars template corrupts NVRAM state). |
 | `SERAPH_RISCV_VARS` | Direct path to `RISCV_VIRT_VARS.fd`. See pairing rule above. |
-| `SERAPH_OVMF_SECURE_CODE` | Direct path to an OVMF code image built with Secure Boot and SMM, for the Secure Boot boots (`cargo xtask test secureboot`) alone. Set together with `SERAPH_OVMF_SECURE_VARS`. CI sets the pair to Arch's `edk2-ovmf` images, as it does the default pair. |
+| `SERAPH_OVMF_SECURE_CODE` | Direct path to an OVMF code image built with Secure Boot and SMM, for the boots of `cargo xtask test secureboot` and `cargo xtask test varstore` alone. Set together with `SERAPH_OVMF_SECURE_VARS`. CI sets the pair to Arch's `edk2-ovmf` images, as it does the default pair. |
 | `SERAPH_OVMF_SECURE_VARS` | Direct path to the variable-store template of the same build. |
-| `SERAPH_RISCV_SECURE_CODE` | Direct path to a `RISCV_VIRT_CODE.fd` built with Secure Boot, for the Secure Boot boots alone. Set together with `SERAPH_RISCV_SECURE_VARS`. CI sets the pair to Arch's `edk2-riscv64` images ([docs/build-system.md](../docs/build-system.md) § QEMU and Firmware). |
+| `SERAPH_RISCV_SECURE_CODE` | Direct path to a `RISCV_VIRT_CODE.fd` built with Secure Boot, for the boots of `cargo xtask test secureboot` alone. Set together with `SERAPH_RISCV_SECURE_VARS`. CI sets the pair to Arch's `edk2-riscv64` images ([docs/build-system.md](../docs/build-system.md) § QEMU and Firmware). |
 | `SERAPH_RISCV_SECURE_VARS` | Direct path to the variable-store template of the same build. |
 | `SERAPH_ACCEL` | One of `auto` / `tcg` / `kvm` / `hvf` / `whpx` / `nvmm`. `auto` (the default) runs per-host detection. Cross-arch guests (e.g. riscv64 on x86) always resolve to `tcg`; an explicit non-`tcg`/`auto` override in that case emits a stderr warning. Unrecognized values also warn and fall through to detection. |
 
@@ -601,9 +601,9 @@ Default firmware search paths per host:
   `/usr/share/OVMF/OVMF_CODE.fd` with `OVMF_VARS.fd` (older Debian and Ubuntu)
 - **Linux** RISC-V, the first directory holding both `RISCV_VIRT_CODE.fd` and `RISCV_VIRT_VARS.fd`:
   `/usr/share/edk2/riscv`, `/usr/share/edk2-riscv`, `/usr/share/qemu-efi-riscv64`
-- **Linux** Secure Boot, for the `secureboot` case alone: OVMF's SMM build with the template of
-  its default pair, `/usr/share/OVMF/OVMF_CODE_4M.secboot.fd` (Debian, Ubuntu),
-  `/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd` (Fedora) or
+- **Linux** Secure Boot, for the `secureboot` case and, on x86_64, the `varstore` case alone: OVMF's
+  SMM build with the template of its default pair, `/usr/share/OVMF/OVMF_CODE_4M.secboot.fd`
+  (Debian, Ubuntu), `/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd` (Fedora) or
   `/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd` (Arch); RISC-V `/usr/share/edk2/riscv64`
   (Arch's `edk2-riscv64`, the one distribution build known to have Secure Boot). On macOS and
   BSD, QEMU's `edk2-x86_64-secure-code.fd` with `edk2-i386-vars.fd`, and no RISC-V default

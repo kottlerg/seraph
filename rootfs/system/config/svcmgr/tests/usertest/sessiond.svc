@@ -9,10 +9,13 @@
 # position, so the seed line lists exactly these, which an xtask host test
 # checks against the table. The test profile
 # (/system/config/sessiond/usertest/usertest.profile, staged into
-# /system/config/profiles/) names the last three in its `seeds` key, so
-# usertest, its session's leader, receives them by name for its testers,
-# and sets `on_exit = shutdown`, so sessiond powers the system off with
-# pwrmgr.shutdown when usertest exits (services/sessiond/docs/configuration.md).
+# /system/config/profiles/) names pwrmgr.deny and logd.control in its
+# `seeds` key, so its session's view service holds them by name and grants
+# each to a launch whose entry asks for it and whose image grants give it;
+# usertest, the session's leader, receives none, and no profile names
+# logd.query. The profile sets `on_exit = shutdown`, so sessiond powers the
+# system off with pwrmgr.shutdown when usertest exits
+# (services/sessiond/docs/configuration.md).
 # Seeding a negative-test twin (pwrmgr.deny) makes this recipe a test
 # feature, which the image check refuses in a default image.
 #

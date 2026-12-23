@@ -37,7 +37,7 @@ fn main()
     let mut first = true;
     for operand in operands
     {
-        let bytes = match std::fs::read(resolve(operand))
+        let bytes = match resolve(operand).and_then(std::fs::read)
         {
             Ok(bytes) => bytes,
             Err(e) =>

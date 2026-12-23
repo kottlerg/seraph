@@ -49,7 +49,6 @@ Issue that builds it; the PR that builds a part removes its row.
 
 | Part | Issue |
 |---|---|
-| An app sender's identity in its lines' origin (§ Per-session endpoints) | #2159 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
 | Accounts as owners (§ Profiles and Interfaces) | #2170 (v0.5.0) |
 | Desktop sessions (§ Profiles and Interfaces) | #1239 (v0.6.0) |
@@ -121,8 +120,8 @@ the authority for them, on `shared/svc-grammar`'s line grammar; each field's mea
   the configuration role, binds each interface to the profiles it may open (`interface.<id>` lines),
   names each interface's recovery console (`recovery.<id>` lines, § Session end), gives each
   profile its rank `r` (§ Stop Sources), clamps the shutdown grace
-  (`shutdown_grace_max`), and sets the ceiling of what a provisioning statement may configure, or
-  refuses every statement (`refuse`).
+  (`shutdown_grace_max`), and sets the ceiling of what a provisioning statement may configure
+  (`machine-config`): with no such line, no provisioning statement is admitted.
 - **Validation at load.** sessiond refuses a profile that starts at boot and that image policy binds
   to an interface or names a recovery console, a recovery console that uses owner storage, one with
   a restart limit without a backoff or a backoff without a limit, one whose `services_share` is not
@@ -370,17 +369,16 @@ not depend on the statement is affected. The image's console profile starts befo
 sessiond's read at boot runs on a thread of its own after the image's boot profiles start, and not
 at all under the services-layer hold, so the console never waits for it.
 
-**Lifecycle and budget.** sessiond makes a node of `READER_PAGES_MAX` (1024) pages under its own
-and creates the reader on the session-creator capability, charged to that node ([Limits](limits.md)
+**Lifecycle and budget.** sessiond makes a node of `READER_PAGES_MAX` (1024) pages under its own and
+creates the reader on the session-creator capability, charged to that node ([Limits](limits.md)
 states how the bound is sized). sessiond opens the statement's verified index (`OPEN_INDEX`) and
 allocates the record buffer, `BUFFER_SIZE` bytes (25 pages: a header page, one page for each of up
 to `PROFILES_MAX` (16) profiles and one for each of up to `SPACES_MAX` (8) spaces), charged to the
-reader's node. It hands the reader two caps on two
-named rounds of a round endpoint of the reader's run: a copy of the verified-index handle
-(`READER_INDEX_NAME`) and the buffer's cap with map and write rights (`READER_RECORDS_NAME`). The
-reader exits 0 once its header is written; any other exit, a crash, the deadline
-`READER_DEADLINE_MS` (10000 ms) or oomd's stop refuses the statement, logged. On every outcome
-sessiond deletes its buffer cap and releases the reader's node.
+reader's node. It hands the reader two caps in one named round, marked `DONE`, of a round endpoint
+of the reader's run: a copy of the verified-index handle (`READER_INDEX_NAME`) and the buffer's cap
+with map and write rights (`READER_RECORDS_NAME`). The reader exits 0 once its header is written;
+any other exit, a crash, the deadline `READER_DEADLINE_MS` (10000 ms) or oomd's stop refuses the
+statement, logged. On every outcome sessiond deletes its buffer cap and releases the reader's node.
 
 **Caps and output.** The reader reads the index (procmgr's `READ_INDEX`), then each file the index
 lists under `profiles/` with the suffix `.profile`, in index order, up to `PROFILES_MAX`, through

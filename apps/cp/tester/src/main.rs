@@ -7,8 +7,9 @@
 //! tester protocol): a file copied and its source left alone, an existing
 //! target overwritten, several sources into a directory, a directory source
 //! refused, a missing operand count a usage error, a file onto itself
-//! refused without truncating it, and a missing source reported with no
-//! target made.
+//! refused without truncating it and kept under another spelling of its name,
+//! an empty operand refused, and a missing source reported with no target
+//! made.
 
 use cli_tester::Tester;
 
@@ -17,6 +18,11 @@ fn content(t: &Tester, name: &str) -> Option<Vec<u8>>
 {
     std::fs::read(t.path(name)).ok()
 }
+
+/// A file of the owner's files, on a filesystem that matches a name in either
+/// case, and the same file in the other case.
+const FILE: &str = "/files/cp-t.txt";
+const FILE_OTHER_CASE: &str = "/files/CP-T.TXT";
 
 fn main()
 {
@@ -85,18 +91,19 @@ fn main()
         &run,
     );
 
-    // Defect guarded: a file copied onto itself truncated before it is read.
-    let run = t.run(&["a.txt", "a.txt"]);
-    t.check(
-        run.code == Some(1),
-        "a file onto itself does not exit 1",
-        &run,
-    );
-    t.check(
-        content(&t, "a.txt").as_deref() == Some(b"alpha".as_slice()),
-        "a file copied onto itself lost its bytes",
-        &run,
-    );
+    check_onto_itself(&t);
+
+    // Defect guarded: an empty target taken for the working directory or the
+    // root, or an empty source copied.
+    for operands in [["a.txt", ""], ["", "e.txt"]]
+    {
+        let run = t.run(&operands);
+        t.check(
+            run.code == Some(1) && !run.err.is_empty(),
+            "an empty operand is not an error",
+            &run,
+        );
+    }
 
     // Defect guarded: a target created for a source that cannot be opened,
     // or a missing source that exits 0.
@@ -113,4 +120,47 @@ fn main()
     );
 
     t.pass();
+}
+
+/// Check a file copied onto itself, under its name and another spelling of it.
+fn check_onto_itself(t: &Tester)
+{
+    // Defect guarded: a file copied onto itself truncated before it is read.
+    let run = t.run(&["a.txt", "a.txt"]);
+    t.check(
+        run.code == Some(1),
+        "a file onto itself does not exit 1",
+        &run,
+    );
+    t.check(
+        content(t, "a.txt").as_deref() == Some(b"alpha".as_slice()),
+        "a file copied onto itself lost its bytes",
+        &run,
+    );
+
+    // Defect guarded: a file copied onto itself under another spelling of its
+    // name, which the paths do not tell, truncated before it is read.
+    t.check_state(
+        std::fs::write(FILE, b"alpha").is_ok(),
+        "the file of /files cannot be written",
+    );
+    t.check_state(
+        std::fs::metadata(FILE_OTHER_CASE).is_ok(),
+        "/files does not match a name in either case",
+    );
+    let run = t.run(&[FILE, FILE_OTHER_CASE]);
+    t.check(
+        run.code == Some(0),
+        "a target that holds the source's bytes exits non-zero",
+        &run,
+    );
+    t.check(
+        std::fs::read(FILE).is_ok_and(|b| b == b"alpha"),
+        "a file copied onto its other spelling lost its bytes",
+        &run,
+    );
+    t.check_state(
+        std::fs::remove_file(FILE).is_ok(),
+        "the file of /files cannot be removed",
+    );
 }

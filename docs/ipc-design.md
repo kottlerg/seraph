@@ -301,11 +301,11 @@ services it with the ordinary receive/reply cycle. See [Fault Handling](fault-ha
 ## Request Contract
 
 Implementation status: the gate, its table type, the refusal reply and the capability-deletion
-rule below are implemented in `shared/ipc` (`ipc::gate`), and sessiond serves its requests through
-them ([shared/ipc/README.md](../shared/ipc/README.md) § Serving). Every other server moving to them
-is design intent; not yet implemented
+rule below are implemented in `shared/ipc` (`ipc::gate`), and the servers and requests
+[shared/ipc/README.md](../shared/ipc/README.md) § Serving lists are served through them. Every other
+request moving to them is design intent; not yet implemented
 ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-[#1918](https://github.com/kottlerg/seraph/issues/1918)). Until its server moves, a protocol's
+[#1918](https://github.com/kottlerg/seraph/issues/1918)). Until its labels move, a protocol's
 dispatcher checks its own labels, word counts and badges
 ([threat-model.md](threat-model.md) § IPC Handlers), and the namespace protocol checks its badged
 labels against its rights table

@@ -28,7 +28,16 @@ struct Mode
 /// Remove `operand`; whether it succeeded. The error line is written here.
 fn remove_one(operand: &str, mode: &Mode) -> bool
 {
-    let path = resolve(operand);
+    let path = match resolve(operand)
+    {
+        Ok(path) => path,
+        Err(e) if mode.force && e.kind() == ErrorKind::NotFound => return true,
+        Err(e) =>
+        {
+            report(TOOL, operand, &e);
+            return false;
+        }
+    };
     if rm::refused(operand, &path)
     {
         report(TOOL, operand, &"refusing to remove '.', '..' or '/'");

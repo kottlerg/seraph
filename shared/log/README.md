@@ -51,7 +51,10 @@ neither counted nor preceded by either.
 level, under the same bounds and resend as `emit`, and returns whether the line is settled: true
 when logd took it, or when nothing was to be sent (no log cap installed, or the level filtered
 out); false when its call failed, which may have landed, or when logd refused it `WINDOW_FULL` and
-the library did not send it again within the call's bound or deadline. A line refused so is handed
+the library did not send it again within the call's bound or deadline, or refused it
+`CRASH_REPORT_ENDED`, as it does every line on a crash report's `SEND` once the report's process
+has ended ([logd IPC interface](../../services/logd/docs/ipc-interface.md) § Crash reports). A line
+refused is handed
 back to the caller uncounted, no part of the drop count, for a sender that owes a run of lines whole
 and sends it again: crashd, the one caller, for its report blocks
 ([crashd operation](../../services/crashd/docs/operation.md) § Bounds). It is sent at once, past a

@@ -1,7 +1,9 @@
 # test-dma: the test-only `test-dma` fixture on QEMU's `edu` device.
 #
 # The fixture checks no right, so the class grants its client kind with
-# none. svcmgr publishes it seed-only as `devmgr.class.test-dma`, which only
-# svctest seeds. Test-only: this directory is not scanned; the svctest recipe
-# copies the file into /system/config/devmgr/classes/ (docs/testing.md).
+# none. svcmgr publishes it seed-only as `devmgr.class.test-dma`, which
+# svctest's and the hotplug-check fixture's recipes seed. Test-only: this
+# directory is not scanned; `cargo xtask mkdisk --svctest` and the `hotplug`
+# case of `cargo xtask test` each copy the file into
+# /system/config/devmgr/classes/ (docs/testing.md).
 grants = client

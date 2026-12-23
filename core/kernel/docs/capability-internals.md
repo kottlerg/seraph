@@ -775,14 +775,14 @@ is unchanged. Scoping and attenuation semantics are in
 Per-type vocabularies (bit positions within each type's own space):
 
 ```text
-Memory        MAP=0  WRITE=1  EXECUTE=2  RETYPE=3
+Memory        MAP=0  WRITE=1  EXECUTE=2  RETYPE=3  PHYS=4
 AddressSpace  MAP=0  READ=1   CONTROL=2  HOLD=3
 Endpoint      SEND=0 RECEIVE=1 GRANT=2 IDENTIFY=3
 Notification  NOTIFY=0 WAIT=1
 EventQueue    POST=0 RECV=1
-Interrupt     NOTIFY=0
+Interrupt     NOTIFY=0 MINT=1
 Mmio          MAP=0  WRITE=1
-Thread        CONTROL=0 OBSERVE=1
+Thread        CONTROL=0 OBSERVE=1 UPCALL=2
 CSpace        INSERT=0 DELETE=1 DERIVE=2 REVOKE=3
 WaitSet       MODIFY=0 WAIT=1
 IoPort        USE=0
@@ -1393,9 +1393,12 @@ stops the loop. Every batch that reports more work performed a full budget of
 edits, so the loop terminates against any fixed subtree; a concurrent deriver
 can extend the work only by spending its own slots and syscalls. A liveness
 backstop (`MAX_REVOKE_BATCHES`) bounds the loop unconditionally and returns
-`Interrupted` once that many batches have run: about 2.7 × 10^8 edits, which a
-fixed subtree of some 1.3 × 10^8 nodes (9 to 18 GiB of slots) also exceeds, as
-does sustained concurrent re-derivation. Revoked nodes stay revoked, so a retry
+`Interrupted` once that many batches (4096) have run: about 10^6 edits, some
+0.2 s at an assumed 200 ns an edit, which a fixed subtree of more than about
+5 × 10^5 nodes also exceeds, as does sustained concurrent re-derivation. The
+syscall does not reset the caller's run count ([Scheduler § Run
+Limit](scheduler.md#run-limit)), so the bound is what returns a thread under a run
+limit to user space, where it yields before it retries. Revoked nodes stay revoked, so a retry
 continues from the surviving subtree, and a fixed subtree of any size is cleared
 by finitely many retries.
 

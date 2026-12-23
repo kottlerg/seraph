@@ -15,7 +15,8 @@ for position-independent executables: `rela_table` locates the table through `PT
 Non-`RELATIVE` relocation formats are rejected, never skipped. `plan` composes these for a loader in
 one call: it validates the header, computes the load span, locates and validates the relocation
 table of an `ET_DYN` image, reads the RELRO span, the stack note and the `PT_TLS` segment, and
-refuses a RELRO span, or a TLS template's initialised bytes (its `filesz` from its address), that
+refuses a `PT_LOAD` segment whose file data lies outside the file or is larger than its memory
+image, and a RELRO span, or a TLS template's initialised bytes (its `filesz` from its address), that
 lies outside the load span, returning the first refusal; procmgr plans every create's load through
 it, an agent's image no signature names among them ([docs/signing.md](../../docs/signing.md) §
 Verifier Discipline). Does not allocate or perform I/O; the parsers read an image held in memory,

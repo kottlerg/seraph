@@ -15,9 +15,10 @@
 //! - **EDK2 RISC-V (riscv64)**: `RISCV_VIRT_CODE.fd` and
 //!   `RISCV_VIRT_VARS.fd`.
 //!
-//! The Secure Boot boots (`cargo xtask test secureboot`) take a pair of their
-//! own ([`find_secure_boot_firmware`]): a build that enforces Secure Boot,
-//! which neither architecture's default pair is on every host (x86-64's
+//! The boots of `cargo xtask test secureboot`, and on x86-64 those of
+//! `cargo xtask test varstore`, take a pair of their own
+//! ([`find_secure_boot_firmware`]): a build that enforces Secure Boot, which
+//! neither architecture's default pair is on every host (x86-64's
 //! default OVMF is built without Secure Boot, and only some RISC-V EDK2
 //! builds have it; docs/build-system.md § QEMU and Firmware).
 //!

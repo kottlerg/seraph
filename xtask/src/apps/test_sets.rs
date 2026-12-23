@@ -165,8 +165,9 @@ pub const TESTERS_DIR: &str = "testers";
 pub const STDIOTEST_APP: &str = "test.seraph.stdiotest";
 
 /// The app of [`PROGRAMS`] whose entries the shell's tester has the shell
-/// refuse: `display`, which presents `display`, and `plain`, which asks
-/// nothing, so its view holds no `/files` to start in.
+/// launch: `display`, which presents `display`, so the shell refuses it, and
+/// `plain`, which asks nothing, so its view holds no `/files` and it starts
+/// at `/`.
 pub const SHELL_TARGETS_APP: &str = "test.seraph.shell.targets";
 
 /// The library app's data file of less than a block, and its length.

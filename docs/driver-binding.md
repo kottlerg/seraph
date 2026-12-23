@@ -53,7 +53,8 @@ No shared crate, no resident binary's source, and no central table in the core g
 number of drivers. Adding a driver is installing its binary, which the drivers directory's
 signed index then names ([signing.md](signing.md) § Configuration, Directory index), so the
 deployer's signature, not the directory's contents alone, decides which installed drivers
-bind; adding a device class is adding its protocol and its class file (§ Device Classes).
+bind; adding a device class is adding its protocol and its class file, and, for a class whose
+class file grants rights, its row in svcmgr's class table (§ Device Classes).
 The build (`xtask`) and the source tree grow with each module, and MAY list modules by name:
 they build packages, and a deployment chooses which to install.
 
@@ -445,7 +446,8 @@ driver runs three steps in order:
 A device class is a name (`block`, `serial`, `audio`) shared by the drivers that serve one
 service protocol and the consumers that speak it. devmgr does not interpret the name: it
 interns each class name a declaration or a class file gives it into a bounded runtime table,
-and no source or shared crate lists the classes.
+and its source lists no class. svcmgr's class-file parser lists those whose class file may grant
+rights (`svc-defs`' `class::CLASSES`), each with its protocol's right names.
 
 A class's access policy is configuration, set where every other access is set, never by a
 driver:
@@ -514,9 +516,13 @@ location names the device. vfsd keeps each disk's location
 
 The class's protocol (its labels, message layouts, and right positions) is the contract
 between its drivers and its consumers, and is the one artefact both compile against. It is
-per class, never per driver, and neither devmgr nor svcmgr reads it. The existing protocols
-live in `shared/ipc`; a new class's protocol SHOULD be a crate of its own, so adding a class
-edits no existing crate.
+per class, never per driver. devmgr reads none of it but the union of the classes' right positions,
+which bounds what a class file may grant (`devmgr_labels::CLASS_RIGHTS`). svcmgr reads each class's
+right names alone, from `class::CLASSES` in `services/svcmgr/svc-defs`: a class with no row there
+can grant `client` with no right, and a class file of it that names a right is refused. So adding a
+class whose drivers gate a request on a right also adds its row there, and extends `CLASS_RIGHTS`
+when the class defines a right position the union lacks. The existing protocols live in
+`shared/ipc`; a new class's protocol SHOULD be a crate of its own.
 
 ---
 

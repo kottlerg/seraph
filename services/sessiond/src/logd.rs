@@ -57,10 +57,6 @@ struct Session
 {
     /// The endpoint's original.
     endpoint: u64,
-    /// A charge-only handle to the session's services node, from which each
-    /// open's copy is derived; memmgr refuses it once the node is released,
-    /// which the session's end does before `END_SESSION` is answered.
-    charge: u64,
     class: Class,
     owner: OwnerId,
     profile: ProfileName,
@@ -164,27 +160,20 @@ impl Logd
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Slots sessiond keeps for each session on its side of logd, beyond its
-    /// entry's: the charge handle each open's copy is derived from.
-    pub const KEPT_SLOTS: u64 = 1;
-
-    /// Slots [`Self::open`] takes beyond what it keeps: the receive copy, the
-    /// `SEND|GRANT` and the charge handle's copy `OPEN_SESSION` moves.
-    pub const OPEN_SLOTS: u64 = 3;
+    /// Slots [`Self::open`] takes beyond what its session's entry keeps: the
+    /// receive copy `OPEN_SESSION` moves.
+    pub const OPEN_SLOTS: u64 = 1;
 
     /// Open a session's log endpoint with logd, of origin class `class`, the
-    /// owner `owner`, the profile `profile` and the read scope `scope`,
-    /// logd's memory for it charged to the node `node`: make the endpoint and keep the original, derive the
-    /// `SEND|GRANT` parent and a charge-only handle to the node, and hand logd
-    /// the receive copy, a `SEND|GRANT` on the original and a copy of the
-    /// handle (`OPEN_SESSION`). logd's code on a failure (0 for a step of
+    /// owner `owner`, the profile `profile` and the read scope `scope`: make
+    /// the endpoint and keep the original, derive the `SEND|GRANT` parent,
+    /// and hand logd a receive copy (`OPEN_SESSION`). logd's code on a failure (0 for a step of
     /// sessiond's own, or a call that failed), nothing left made.
     pub fn open(
         &self,
         class: Class,
         owner: [u8; 16],
         profile: &str,
-        node: u64,
         scope: Scope,
     ) -> Result<Opened, u64>
     {
@@ -196,13 +185,8 @@ impl Logd
             delete(endpoint);
             return Err(0);
         };
-        let charge = crate::vfsd::charge_handle(node).inspect_err(|_| {
-            delete(parent);
-            delete(endpoint);
-        })?;
         let session = Session {
             endpoint,
-            charge,
             class,
             owner: OwnerId(owner),
             profile,
@@ -220,10 +204,8 @@ impl Logd
             Err(code) =>
             {
                 drop(sessions);
-                for cap in [charge, parent, endpoint]
-                {
-                    delete(cap);
-                }
+                delete(parent);
+                delete(endpoint);
                 Err(code)
             }
         }
@@ -263,7 +245,7 @@ impl Logd
     /// `END_SESSION` on its endpoint, on a SEND of `log_labels::END_BADGE`
     /// minted from the original, which logd answers once it has served every
     /// line queued before it; then forget the session and delete its
-    /// original and its charge handle. A session no logd serves, since a
+    /// original. A session no logd serves, since a
     /// next logd refused it, is forgotten with no call. The restart thread
     /// answers the `END_SESSION` in flight when logd ends ([`answer_end`]).
     /// Never returns.
@@ -285,57 +267,57 @@ impl Logd
             let endpoint = entry.payload;
             // A session no logd serves is forgotten with no call: its
             // `END_SESSION` would wait unanswered.
-            let charge = self
-                .take_end(endpoint)
-                .unwrap_or_else(|| self.end_served(endpoint));
-            delete(charge);
+            if self.take_end(endpoint)
+            {
+                self.end_served(endpoint);
+            }
             delete(endpoint);
         }
     }
 
     /// Take the end of the session whose endpoint's original is `endpoint`,
-    /// under the sessions' lock. A session no logd serves leaves the list in
-    /// that hold, so no restart opens it again, and its charge handle is
-    /// returned for the caller to delete with no `END_SESSION`. `None` for a
-    /// session the current logd serves, whose `END_SESSION` the caller sends:
+    /// under the sessions' lock: whether the caller sends its `END_SESSION`.
+    /// A session no logd serves leaves the list in that hold, so no restart
+    /// opens it again, and takes none. One the current logd serves does:
     /// its endpoint is stored in `ending` in that hold, so a restart of logd
     /// before the session is forgotten answers that `END_SESSION`
     /// ([`answer_end`]) rather than open the session again.
-    fn take_end(&self, endpoint: u64) -> Option<u64>
+    fn take_end(&self, endpoint: u64) -> bool
     {
         let mut sessions = self.sessions();
-        match sessions.iter().position(|s| s.endpoint == endpoint)
+        let served = match sessions.iter().position(|s| s.endpoint == endpoint)
         {
             Some(at) if !sessions.get(at).is_some_and(|s| s.served) =>
             {
-                Some(sessions.swap_remove(at).charge)
+                sessions.swap_remove(at);
+                false
             }
             _ =>
             {
                 self.end_returned.store(false, Ordering::SeqCst);
                 self.ending.store(endpoint, Ordering::SeqCst);
-                None
+                true
             }
-        }
+        };
+        drop(sessions);
+        served
     }
 
     /// End the session whose endpoint's original is `endpoint`, which the
     /// current logd serves and whose end [`Self::take_end`] stored in
     /// `ending`: send its `END_SESSION`, then forget it and clear `ending` in
-    /// one hold of the sessions' lock. Its charge handle, for the caller to
-    /// delete.
-    fn end_served(&self, endpoint: u64) -> u64
+    /// one hold of the sessions' lock.
+    fn end_served(&self, endpoint: u64)
     {
         Self::send_end(endpoint);
         self.end_returned.store(true, Ordering::SeqCst);
         let mut sessions = self.sessions();
-        let charge = sessions
-            .iter()
-            .position(|s| s.endpoint == endpoint)
-            .map_or(0, |at| sessions.swap_remove(at).charge);
+        if let Some(at) = sessions.iter().position(|s| s.endpoint == endpoint)
+        {
+            sessions.swap_remove(at);
+        }
         self.ending.store(0, Ordering::SeqCst);
         drop(sessions);
-        charge
     }
 
     /// Send `END_SESSION` on the endpoint whose original is `endpoint`, on a
@@ -368,8 +350,8 @@ impl Logd
     /// what an earlier logd left on the next (`RESET_SESSIONS`, retried until
     /// it is answered), keep the receive copy of the next logd's end queue
     /// it replies, and open every session sessiond holds again on it, with a
-    /// new receive copy, SEND and charge handle each, apart from the one
-    /// whose `END_SESSION` is in flight, which it answers ([`answer_end`]):
+    /// new receive copy each, apart from the one whose `END_SESSION` is in
+    /// flight, which it answers ([`answer_end`]):
     /// the logd that ended may have taken that `END_SESSION`, and a next logd
     /// would then keep the session with none to end it. Ends the thread when
     /// logd gave no end queue: no session then outlives logd.
@@ -511,45 +493,24 @@ fn answer_end(endpoint: u64, end_returned: &AtomicBool)
     }
 }
 
-/// Send `OPEN_SESSION` for `session` on the minter `minter`, with copies of
-/// what it holds: logd's id of the session, or logd's code (0 when a copy
-/// was not made or the call failed).
+/// Send `OPEN_SESSION` for `session` on the minter `minter`, with a receive
+/// copy of its endpoint: logd's id of the session, or logd's code (0 when the
+/// copy was not made or the call failed).
 fn send_open(minter: u64, session: &Session) -> Result<u64, u64>
 {
-    let copies = (
-        syscall::cap_derive(session.endpoint, syscall::RIGHTS_EP_RECEIVE),
-        syscall::cap_derive(session.endpoint, syscall::RIGHTS_EP_SEND_GRANT),
-        syscall::cap_derive(session.charge, syscall::RIGHTS_EP_SEND),
-    );
-    let (Ok(receive), Ok(send), Ok(charge)) = copies
-    else
-    {
-        for cap in [
-            copies.0.unwrap_or(0),
-            copies.1.unwrap_or(0),
-            copies.2.unwrap_or(0),
-        ]
-        {
-            delete(cap);
-        }
-        return Err(0);
-    };
+    let receive =
+        syscall::cap_derive(session.endpoint, syscall::RIGHTS_EP_RECEIVE).map_err(|_| 0u64)?;
     let msg = minter_message(&MinterRequest::Open(Open {
         receive,
-        send,
-        charge,
         class: session.class,
         owner: session.owner,
         profile: session.profile,
         scope: session.scope,
     }));
     let reply = call(minter, &msg);
-    // The caps logd received have stale handles, whose delete the kernel
-    // refuses; a call that failed before delivery left them here.
-    for cap in [receive, send, charge]
-    {
-        delete(cap);
-    }
+    // The copy logd received has a stale handle, whose delete the kernel
+    // refuses; a call that failed before delivery left it here.
+    delete(receive);
     let reply = reply.map_err(|_| 0u64)?;
     delete_caps(&reply);
     match (reply.label, SessionId::from_word(reply.word(0)))

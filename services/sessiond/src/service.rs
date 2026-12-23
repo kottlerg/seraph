@@ -834,23 +834,23 @@ impl Sessiond
     /// in `slot`, busy and pinned for the caller, in this order: its budget
     /// nodes; its vfsd endpoint and root, its record charged to the services
     /// node (`vfsd::Vfsd::open`), and its owner root ([`Self::open_vfsd`]);
-    /// its log endpoint, of the origin class `class`, logd's memory for it
-    /// charged to the services node ([`Self::open_logd`]); its tree creator, when the profile's `trust` rule names the machine
+    /// its log endpoint, of the origin class `class` ([`Self::open_logd`]);
+    /// its tree creator, when the profile's `trust` rule names the machine
     /// scope, image policy admits the machine's statement and procmgr takes it
-    /// (`crate::trust`); its view service, started and its
-    /// view composed, with the machine set when the tree holds the statement
+    /// (`crate::trust`); its view service, started and its view composed, with
+    /// the machine set when the tree holds the statement
     /// (`Sessiond::start_view`), and its log source the session's endpoint
-    /// with the service flag; and its leader, with the death relay `relay`
-    /// (0 for none), charged to the jobs node ([`Self::make_leader`]); the
-    /// view service and the leader on the tree creator when there is one. The
-    /// view comes before the leader, since an app leader is created from the
-    /// row the view resolves and installed with the view's root. Then
-    /// configure the leader's tree (a job root, the no-opt-out mark when the
-    /// profile denies the opt-out, the unsealed mark when it allows unsealed
-    /// code, and its log source the session's endpoint), fill the entry with what was made and the job-root
-    /// capability, and observe the leader; the pin is given up whatever the
-    /// outcome. On an error nothing is left made, and the relay is deleted or
-    /// posted ([`Unmade`]).
+    /// with the service flag; and its leader, with the death relay `relay` (0
+    /// for none), charged to the jobs node ([`Self::make_leader`]); the view
+    /// service and the leader on the tree creator when there is one. The view
+    /// comes before the leader, since an app leader is created from the row
+    /// the view resolves and installed with the view's root. Then configure
+    /// the leader's tree (a job root, the no-opt-out mark when the profile
+    /// denies the opt-out, the unsealed mark when it allows unsealed code, and
+    /// its log source the session's endpoint), fill the entry with what was
+    /// made and the job-root capability, and observe the leader; the pin is
+    /// given up whatever the outcome. On an error nothing is left made, and
+    /// the relay is deleted or posted ([`Unmade`]).
     #[inline(never)]
     fn create_leader(
         &self,
@@ -1077,9 +1077,8 @@ impl Sessiond
     }
 
     /// Open the session `key`'s log endpoint, of the profile `record` and the
-    /// origin class `class`, logd's memory for it charged to the services
-    /// node of `opened`, what was made for the session so far
-    /// (`logd::Logd::open`): `opened` with the endpoint. When it fails, the
+    /// origin class `class` (`logd::Logd::open`): `opened`, what was made for
+    /// the session so far, with the endpoint. When it fails, the
     /// relay `relay` (0 for none) is deleted, what `opened` holds deleted,
     /// the session ended and its slot `slot` released, and the code
     /// `CREATE_FAILED` carries is 0: logd's code is logged.
@@ -1096,7 +1095,6 @@ impl Sessiond
             class,
             record.owner.to_bytes(),
             &record.name,
-            opened.services_node,
             self.read_scope(record),
         )
         {

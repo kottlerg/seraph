@@ -253,40 +253,23 @@ fn delete_caps(caps: &[u64])
     }
 }
 
-/// The caps logd holds for a session: its receive side, the SEND and the
-/// charge-only handle its `OPEN_SESSION` moved.
-#[derive(Clone, Copy)]
-struct Caps
-{
-    receive: u64,
-    send: u64,
-    charge: u64,
-}
-
-impl Caps
-{
-    fn delete(self)
-    {
-        delete_caps(&[self.receive, self.send, self.charge]);
-    }
-}
-
 /// What a slot of the session table holds.
 enum State
 {
     Free,
-    /// An open session: its minter, its caps, its origin's session
-    /// reference in the slot table, and its readers' scope.
+    /// An open session: its minter, the endpoint's receive side its
+    /// `OPEN_SESSION` moved, its origin's session reference in the slot
+    /// table, and its readers' scope.
     Open
     {
         minter: Minter,
-        caps: Caps,
+        receive: u64,
         origin: u32,
         scope: Scope,
     },
     /// A session a `RESET_SESSIONS` ended while the session thread was at
-    /// its slot: its caps, left for [`Sessions::reap`].
-    Dropping(Caps),
+    /// its slot: its receive side, left for [`Sessions::reap`].
+    Dropping(u64),
 }
 
 /// One slot of the session table, with the generation of its last session.
@@ -331,7 +314,7 @@ impl Sessions
     }
 
     /// Open a session of `minter` from `open`, its origin kept in `table`:
-    /// its id, or the refusal code, the caps then left to the caller.
+    /// its id, or the refusal code, the receive side then left to the caller.
     fn open(&mut self, table: &mut SlotTable, minter: Minter, open: &Open)
     -> Result<SessionId, u64>
     {
@@ -371,11 +354,7 @@ impl Sessions
         slot.generation = id.generation;
         slot.state = State::Open {
             minter,
-            caps: Caps {
-                receive: open.receive,
-                send: open.send,
-                charge: open.charge,
-            },
+            receive: open.receive,
             origin,
             scope: open.scope,
         };
@@ -415,43 +394,45 @@ impl Sessions
     }
 
     /// Take slot `index`'s session out of the wait set and clear its receive
-    /// side, its origin ended in `table`; its caps, or `None` for a slot
-    /// with no open session.
-    fn leave(&mut self, table: &mut SlotTable, index: usize) -> Option<Caps>
+    /// side, its origin ended in `table`; that receive side, or `None` for a
+    /// slot with no open session.
+    fn leave(&mut self, table: &mut SlotTable, index: usize) -> Option<u64>
     {
         let slot = self.slots.get_mut(index)?;
-        let State::Open { caps, origin, .. } = slot.state
+        let State::Open {
+            receive, origin, ..
+        } = slot.state
         else
         {
             return None;
         };
         slot.state = State::Free;
-        let _ = syscall::wait_set_remove(self.set, caps.receive);
-        if let Some(receive) = RECEIVES.get(index)
+        let _ = syscall::wait_set_remove(self.set, receive);
+        if let Some(held) = RECEIVES.get(index)
         {
-            receive.store(0, Ordering::SeqCst);
+            held.store(0, Ordering::SeqCst);
         }
         table.end_session(origin);
-        Some(caps)
+        Some(receive)
     }
 
     /// End slot `slot`'s session on its `END_SESSION`, inside the session
     /// thread's `SESSION_END` call: by the endpoint's order every message
-    /// queued before it has been served. Its caps are deleted, so a SEND to
-    /// it is dead once its minter deletes its own.
+    /// queued before it has been served. Its receive side is deleted, so a
+    /// SEND to it is dead once its minter deletes its own.
     pub fn end(&mut self, table: &mut SlotTable, slot: u64)
     {
-        if let Some(caps) = usize::try_from(slot)
+        if let Some(receive) = usize::try_from(slot)
             .ok()
             .and_then(|index| self.leave(table, index))
         {
-            caps.delete();
+            delete_caps(&[receive]);
         }
     }
 
     /// End every session of `minter` (its `RESET_SESSIONS`): each leaves the
-    /// wait set, and its caps are deleted, or left for [`Self::reap`] when the
-    /// session thread is at its slot. The sessions ended.
+    /// wait set, and its receive side is deleted, or left for
+    /// [`Self::reap`] when the session thread is at its slot. The sessions ended.
     fn reset(&mut self, table: &mut SlotTable, minter: Minter) -> u64
     {
         let mut ended = 0u64;
@@ -464,7 +445,7 @@ impl Sessions
             {
                 continue;
             }
-            let Some(caps) = self.leave(table, index)
+            let Some(receive) = self.leave(table, index)
             else
             {
                 continue;
@@ -473,18 +454,18 @@ impl Sessions
             if SERVING.load(Ordering::SeqCst) == index as u64
                 && let Some(slot) = self.slots.get_mut(index)
             {
-                slot.state = State::Dropping(caps);
+                slot.state = State::Dropping(receive);
                 self.dropping = self.dropping.saturating_add(1);
             }
             else
             {
-                caps.delete();
+                delete_caps(&[receive]);
             }
         }
         ended
     }
 
-    /// Delete the caps a reset left, and free their slots, for each slot the
+    /// Delete the receive sides a reset left, and free their slots, for each slot the
     /// session thread is no longer at.
     pub fn reap(&mut self)
     {
@@ -492,14 +473,15 @@ impl Sessions
         self.reap_where(|index| serving != index as u64);
     }
 
-    /// Delete every cap a reset left, and free their slots, from inside a
+    /// Delete every receive side a reset left, and free their slots, from inside a
     /// call of the session thread's, made past its receive.
     pub fn reap_in_call(&mut self)
     {
         self.reap_where(|_| true);
     }
 
-    /// Delete the caps a reset left of each slot `free` takes, and free it.
+    /// Delete the receive side a reset left of each slot `free` takes, and
+    /// free it.
     fn reap_where(&mut self, free: impl Fn(usize) -> bool)
     {
         if self.dropping == 0
@@ -508,10 +490,10 @@ impl Sessions
         }
         for (index, slot) in self.slots.iter_mut().enumerate()
         {
-            if let State::Dropping(caps) = slot.state
+            if let State::Dropping(receive) = slot.state
                 && free(index)
             {
-                caps.delete();
+                delete_caps(&[receive]);
                 slot.state = State::Free;
                 self.dropping = self.dropping.saturating_sub(1);
             }
@@ -548,8 +530,8 @@ pub fn sender(sessions: &Sessions, slot: u16, badge: u64) -> Option<(u64, SlotOr
 }
 
 /// Serve a session minter's request `msg` on the master log endpoint,
-/// leaving its reply in `reply`: `OPEN_SESSION` opens a session from the
-/// caps it moved, kept on success; `RESET_SESSIONS` ends every session of its
+/// leaving its reply in `reply`: `OPEN_SESSION` opens a session on the
+/// receive side it moved, kept on success; `RESET_SESSIONS` ends every session of its
 /// minter, its reply to sessiond's minter carrying a RECV copy of logd's end
 /// queue. A refused request's caps are deleted.
 pub fn serve_minter(

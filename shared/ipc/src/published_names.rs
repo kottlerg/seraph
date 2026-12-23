@@ -51,7 +51,7 @@
 //! [`published_names::LOGD_SESSIONS`](crate::published_names::LOGD_SESSIONS)
 //! and
 //! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST),
-//! whose seeds move a session's endpoint and charge to logd (`OPEN_SESSION`),
+//! whose seeds move a session's receive side to logd (`OPEN_SESSION`),
 //! [`published_names::LOGD_QUERY`](crate::published_names::LOGD_QUERY) and
 //! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW),
 //! whose seeds move a subscription's signal to logd, and `sessiond.operator`,
@@ -278,7 +278,7 @@ pub const VFSD_SESSIONS_TEST: &[u8] = b"vfsd.sessions.test";
 /// (docs/capability-model.md § Kind and rights pattern). logd serves the
 /// session-minter labels on it (`log_labels::MINTER_TABLE`). svcmgr mints it
 /// from its master-log source. Seed-only, its seeds keeping `GRANT`, since
-/// `OPEN_SESSION` moves caps to logd; seeded by sessiond's recipes only
+/// `OPEN_SESSION` moves a cap to logd; seeded by sessiond's recipes only
 /// (svctest seeds `LOGD_SESSIONS_TEST` in its place).
 pub const LOGD_SESSIONS: &[u8] = b"logd.sessions";
 
@@ -287,7 +287,7 @@ pub const LOGD_SESSIONS: &[u8] = b"logd.sessions";
 /// identity 1, whose sessions logd keeps apart from sessiond's, so a test can
 /// open, end and reset its own without touching sessiond's. svcmgr mints it
 /// from its master-log source. Seed-only, its seeds keeping `GRANT`, since
-/// `OPEN_SESSION` moves caps to logd, and seeded only by a test recipe
+/// `OPEN_SESSION` moves a cap to logd, and seeded only by a test recipe
 /// (svctest's), which a recipe seeding it is judged to be
 /// (xtask/src/layers.rs).
 pub const LOGD_SESSIONS_TEST: &[u8] = b"logd.sessions.test";

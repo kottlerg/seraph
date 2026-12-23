@@ -1022,29 +1022,33 @@ wherever the capability went:
   request on a capability minted from them carries capabilities, with the receive-only copy, and a
   charge-only handle to a budget node of the session when the server charges its records of the
   session to one. A server that keeps each session's endpoint in a fixed slot under a fixed total
-  is handed none: a filesystem driver
-  ([fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md) § Per-session endpoints).
+  is handed no such handle: a filesystem driver
+  ([fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md) § Per-session endpoints) and
+  logd. logd, which mints nothing on the endpoint, is handed no SEND either: the receive-only copy
+  is all it holds ([services/logd/docs/ipc-interface.md](../services/logd/docs/ipc-interface.md)
+  § Session minter).
 - The server mints every capability it issues for the session from the SEND it was handed, and
   receives on its sessions' receive-only copies through wait sets. It cannot mint from the receive
   side: a derivation keeps only rights its source holds (§ Derivation and the Derivation Tree).
-- At the session's end the creator revokes the parent, which reaches the server's SEND and every
-  capability minted from it in every CSpace (§ Revocation), and tells the server, which takes the
-  receive side, outside the parent's subtree and so still live, out of its wait set and frees its
-  records of the session. No revoke waits on the server. The creator then deletes the original.
+- At the session's end the creator revokes the parent, which reaches the server's SEND, when it
+  holds one, and every capability minted from it in every CSpace (§ Revocation), and tells the
+  server, which takes the receive side, outside the parent's subtree and so still live, out of its
+  wait set and frees its records of the session. No revoke waits on the server. The creator then
+  deletes the original.
 - A kernel object the server creates for the session, such as an endpoint it serves the session on
   or a notification of a pipe, is in the same revoke's reach when the server creates it anchored
   under the session's SEND (§ Object Creation), its own wait set holding it or not, since a wait-set
   member keeps no object alive; one it creates as a root outlives the session, with every capability
   made from it.
 - A restarted server whose session capabilities name nothing its restart loses is handed its live
-  sessions' receive sides again, each a fresh receive-only copy with a fresh SEND from the parent,
-  and the capabilities clients hold outlive the restart: a server session that keeps its records
-  (the default), and logd, whose log capabilities name only their session's record, which the
-  creator hands the new instance with the receive side. A server whose state its restart loses (a
-  filesystem driver) is restarted revoke and re-resolve: the creator revokes the original, so every
-  capability minted for the session fails closed, and makes a fresh endpoint for the new instance
-  when the session next reaches it
-  ([storage.md](storage.md) § Failure and Revocation Invariants).
+  sessions' receive sides again, each a fresh receive-only copy, with a fresh SEND from the parent
+  when the server is handed one, and the capabilities clients hold outlive the restart: a server
+  session that keeps its records (the default), and logd, whose log capabilities name only their
+  session's record, which the creator hands the new instance with the receive side. A server whose
+  state its restart loses (a filesystem driver) is restarted revoke and re-resolve: the creator
+  revokes the original, so every capability minted for the session fails closed, and makes a fresh
+  endpoint for the new instance when the session next reaches it ([storage.md](storage.md) § Failure
+  and Revocation Invariants).
 
 A server session's declared endpoint serves many client sessions, so its creator holds the original
 for the server's profile, across the profile's sessions, and splits it the other way: each server

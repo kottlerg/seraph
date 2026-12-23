@@ -2503,16 +2503,16 @@ fn app_request(
 }
 
 /// Give the created app's child whose launcher handle is `handle` its view
-/// through `view` (runtime/ruststd/README.md § Spawning): `INHERIT_VIEW` for
-/// a program of the spawner's own app, else `LAUNCH_VIEW` naming no path and
-/// granting the entry's own asks (`LAUNCH_ASKS`) from the spawner's view;
-/// each naming the working directory `cwd` when given. A launch referred to
-/// the job's leader waits for the referral's end ([`await_referral`]). A
-/// request refused `CWD_BUSY`, its walk to the working directory not
-/// admitted while other walks wait on servers, is sent again after
-/// a pause for `viewd_labels::BUSY_WAIT_MS` at most, and not once its next
-/// pause would reach the thread's call deadline ([`BusyWait`]), so the
-/// refusal, not the deadline, ends the spawn.
+/// through `view` (runtime/ruststd/README.md § Spawning): `INHERIT_VIEW` for a
+/// program of the spawner's own app, else `LAUNCH_VIEW` naming no path and
+/// granting the entry's own asks (`LAUNCH_ASKS`) from the spawner's view; each
+/// naming the working directory `cwd` when given. A launch referred to the
+/// job's leader waits for the referral's end ([`await_referral`]). A request
+/// refused `CWD_BUSY`, its walk to the working directory not admitted while
+/// other walks wait on servers, is sent again after a pause for
+/// `viewd_labels::BUSY_WAIT_MS` at most, and not once its next pause would
+/// reach the thread's call deadline ([`BusyWait`]), so the refusal, not the
+/// deadline, ends the spawn.
 ///
 /// # Errors
 ///

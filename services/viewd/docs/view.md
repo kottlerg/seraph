@@ -276,10 +276,10 @@ working directory, made in the child's launch view before its job has a process
 (`Launches::counts`). So one namespace thread is always free of the launch views' calls and serves
 the leader's walks, and one job's wedged server holds at most two threads.
 
-A jobs thread waits on a server only in the walk to a child's working directory: procmgr confirms
-the child on the installer before any call on the launcher's handle, the manifest and the seal are
-read from the session's own stores, and a resolve reads the app's seal from the session's own store
-and answers with the view service's own trees of the apps. A walk to a working directory outside the
+A jobs thread waits on a server only in the walk to a child's working directory: the kernel confirms
+that the launcher's handle is procmgr's before any call on it, the manifest and the seal are read
+from the session's own stores, and a resolve reads the app's seal from the session's own store and
+answers with the view service's own trees of the apps. A walk to a working directory outside the
 tmpfs trees (`/temp`, `/tmp`, `/runtime`, `/scratch`) is made only once it is admitted too
 (`LaunchWalks`): while its job has no other in flight (`WALKS_PER_JOB`, 1) and the jobs threads
 fewer than two, the threads less one (`LAUNCH_WALKS_MAX`); otherwise the launch is refused
@@ -296,13 +296,13 @@ on a job's server, nor at procmgr behind more than the jobs' reads already in fl
 launch is promised a thread, not a working directory: while two jobs' walks wait, or one of its own
 job's, a launch that names a working directory outside the tmpfs trees is refused `CWD_BUSY` until
 one ends, within `CALL_TIMEOUT_MS` of each call the walk makes. `CWD_BUSY` asks the launcher to send
-the request again, for `BUSY_WAIT_MS` (20 s) at most ([ipc-interface.md](ipc-interface.md) §
-Label 5: `LAUNCH_VIEW`), which std does with a pause doubling from 2 ms to 64 ms; a freed place goes
-to whichever launch asks first, not to the one that waited longest, so a launch can still be refused
-at the end of the wait, and std then fails the spawn `ResourceBusy`. The walk to the working
-directory is made in the child's launch view, so past its admission among the jobs threads' walks it
-is a call of the launch views' too: one the namespace threads answer `Busy`, while the job's two
-calls or the launch views' three are held, refuses the launch `CWD_BUSY` as well.
+the request again, for `BUSY_WAIT_MS` (20 s) at most ([ipc-interface.md](ipc-interface.md) § Label
+5: `LAUNCH_VIEW`), which std does with a pause doubling from 2 ms to 64 ms; a freed place goes to
+whichever launch asks first, not to the one that waited longest, so a launch can still be refused at
+the end of the wait, and std then fails the spawn `ResourceBusy`. The walk to the working directory
+is made in the child's launch view, so past its admission among the jobs threads' walks it is a call
+of the launch views' too: one the namespace threads answer `Busy`, while the job's two calls or the
+launch views' three are held, refuses the launch `CWD_BUSY` as well.
 
 One more thread drains the ends of launched processes and jobs procmgr posts ([launch.md](launch.md)
 § Lifetimes). The view is read-only after `INIT` apart from the forwarded entries' caps, whose table

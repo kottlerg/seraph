@@ -211,29 +211,29 @@ pub const JOB_BADGE: u64 = 4;
 /// [`LAUNCH_ASKS`] when the launch grants the entry's own path asks too, then
 /// the paths laid out as [`JOB_BADGE`]'s, then, with [`LAUNCH_CWD`], the
 /// working directory's session path as one name block of 1 to [`CWD_PATH_MAX`]
-/// bytes, and nothing after; cap[0] the child's launcher handle, carrying
-/// `procmgr_labels::LAUNCHER_RIGHT_QUERY` and
-/// `procmgr_labels::LAUNCHER_RIGHT_OBSERVE` with the Send and Grant rights,
-/// which the view service deletes on every path. Reply `SUCCESS` with no word
-/// and no cap: the child's view is installed, and it may start.
-/// `INVALID_ARGUMENT` as for [`JOB_BADGE`], `NOT_INIT` before [`INIT`],
-/// `NOT_ADOPTED` before [`ADOPT_LEADER`], `STALE_JOB` for a badge whose job or
-/// view has ended, `JOB_LAUNCHED` on the leader's job badge once its job's
-/// first process was launched, `NOT_DECLARED` for a path of an app's own
-/// storage that is not the child's own or that its entry does not declare,
-/// `CWD_REFUSED` for a working directory under `/self`, or under `/scratch` on
-/// the leader's job badge, `CWD_ABSENT` for one the child's view does not hold,
-/// `CWD_BUSY` for one outside the tmpfs trees whose walk the view service
-/// does not admit while other walks wait on servers, its bound on the
-/// launches' walks checked once the request decodes and its badge resolves,
-/// before any refusal or referral that needs procmgr or the composition,
-/// which may be sent again for [`BUSY_WAIT_MS`],
-/// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one procmgr
-/// does not confirm as an unstarted child of the leader's tree whose view no
-/// install holds, an agent's (`procmgr_labels::IDENTITY_AGENT`), which runs
-/// only under its creator's view ([`INHERIT_VIEW`]), or an identity no set
-/// row of the session maps, `LEADER_ONLY`
-/// for an entry whose `callers` is `leader` on a badge without
+/// bytes, and nothing after; cap[0] the child's launcher handle with the Send
+/// right, carrying `procmgr_labels::LAUNCHER_RIGHT_QUERY`,
+/// `procmgr_labels::LAUNCHER_RIGHT_OBSERVE` and
+/// `procmgr_labels::LAUNCHER_RIGHT_NARROW`, which the view service deletes on
+/// every path. Reply `SUCCESS` with no word and no cap: the child's view is
+/// installed, and it may start. `INVALID_ARGUMENT` as for [`JOB_BADGE`],
+/// `NOT_INIT` before [`INIT`], `NOT_ADOPTED` before [`ADOPT_LEADER`],
+/// `STALE_JOB` for a badge whose job or view has ended, `JOB_LAUNCHED` on the
+/// leader's job badge once its job's first process was launched, `NOT_DECLARED`
+/// for a path of an app's own storage that is not the child's own or that its
+/// entry does not declare, `CWD_REFUSED` for a working directory under `/self`,
+/// or under `/scratch` on the leader's job badge, `CWD_ABSENT` for one the
+/// child's view does not hold, `CWD_BUSY` for one outside the tmpfs trees whose
+/// walk the view service does not admit while other walks wait on servers, its
+/// bound on the launches' walks checked once the request decodes and its badge
+/// resolves, before any refusal or referral that needs procmgr or the
+/// composition, which may be sent again for [`BUSY_WAIT_MS`], `NOT_ADMITTED`
+/// for a cap that is no launcher handle of procmgr's, one revoked or without
+/// Send or a right above, or one procmgr does not confirm as an unstarted child
+/// of the leader's tree whose view no install holds, an agent's
+/// (`procmgr_labels::IDENTITY_AGENT`), which runs only under its creator's view
+/// ([`INHERIT_VIEW`]), or an identity no set row of the session maps,
+/// `LEADER_ONLY` for an entry whose `callers` is `leader` on a badge without
 /// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a seal whose hash is not the
 /// set row's or a manifest that does not decode or disagrees with the seal,
 /// `NOT_IN_VIEW` and `NOT_ASKED` for a path the caller's view does not hold or
@@ -244,9 +244,8 @@ pub const JOB_BADGE: u64 = 4;
 /// ([`REFERRALS`]), the view is not installed, and [`TICKET`] reads the
 /// referral's end; `REFERRALS_FULL` for such a launch while its job holds the
 /// most tickets, `LIMIT` past the launch views the view service holds or the
-/// observers of ends it awaits,
-/// `INSTALL_REFUSED` when procmgr refuses the install or the observer,
-/// `IO_ERROR` and `OUT_OF_MEMORY`. Specified in
+/// observers of ends it awaits, `INSTALL_REFUSED` when procmgr refuses the
+/// install or the observer, `IO_ERROR` and `OUT_OF_MEMORY`. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
 pub const LAUNCH_VIEW: u64 = 5;
 /// Hand the view service the view installer over the session's leader,
@@ -479,21 +478,22 @@ pub const REFERRAL_TIMEOUT_MS: u64 = 5000;
 /// holds frees its place within it (`docs/limits.md`). A freed place goes to
 /// whichever request asks first, so the bound is not a promise of admission.
 pub const BUSY_WAIT_MS: u64 = 20_000;
-/// The pause before a request not admitted is sent the first time again: a walk the view service serves from its own trees ends in
-/// milliseconds.
+/// The pause before a request not admitted is sent the first time again: a walk
+/// the view service serves from its own trees ends in milliseconds.
 pub const BUSY_PAUSE_FIRST_MS: u64 = 2;
-/// The longest pause between two attempts of a request not admitted: each pause doubles the one before up to this, so a request
-/// waiting out a stalled server asks about 16 times a second.
+/// The longest pause between two attempts of a request not admitted: each pause
+/// doubles the one before up to this, so a request waiting out a stalled server
+/// asks about 16 times a second.
 pub const BUSY_PAUSE_MAX_MS: u64 = 64;
 
-/// The pause before a request not admitted is sent again, after a
-/// pause of `last_ms` (0 before the first) and `waited_ms` since its first
-/// attempt, for a caller with `deadline_ms` left to its own deadline, `None`
-/// for one with none: [`BUSY_PAUSE_FIRST_MS`], then twice the pause
-/// before up to [`BUSY_PAUSE_MAX_MS`], cut to what remains of
-/// [`BUSY_WAIT_MS`]. `None` once the bound has passed, or when the
-/// deadline would pass before the pause ends: the request is not sent
-/// again, and the refusal stands, rather than a resend the deadline ends.
+/// The pause before a request not admitted is sent again, after a pause of
+/// `last_ms` (0 before the first) and `waited_ms` since its first attempt, for
+/// a caller with `deadline_ms` left to its own deadline, `None` for one with
+/// none: [`BUSY_PAUSE_FIRST_MS`], then twice the pause before up to
+/// [`BUSY_PAUSE_MAX_MS`], cut to what remains of [`BUSY_WAIT_MS`]. `None` once
+/// the bound has passed, or when the deadline would pass before the pause ends:
+/// the request is not sent again, and the refusal stands, rather than a resend
+/// the deadline ends.
 #[must_use]
 pub fn busy_pause(last_ms: u64, waited_ms: u64, deadline_ms: Option<u64>) -> Option<u64>
 {

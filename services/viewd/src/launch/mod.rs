@@ -43,18 +43,19 @@
 //! observer on a handle that names a job to the job, so its view lives
 //! until the job ends.
 //!
-//! `INHERIT_VIEW` on a job badge naming a launch view installs that view
-//! on a same-app child of its holder: a program of the view's own app that
-//! procmgr records as such (`procmgr_labels::IDENTITY_OWN_PROGRAM`), or an
-//! agent of a process of that app (`procmgr_labels::IDENTITY_AGENT`), which
-//! `LAUNCH_VIEW` refuses, since its record names its creator's entry. The
-//! child is observed itself, and a view lives while any process it is
-//! installed on runs (`viewd_compose::launch::Lifetime`), so it outlives
-//! its launcher while a same-app descendant runs; the view of a job's first
-//! process still ends with its job. The launcher handle must carry Send and Grant, as the observer's
-//! post cap moves through it. Before any call on it, procmgr confirms on the
-//! installer that it names a child of the leader's tree that has not
-//! started, so no call waits on a server the caller chose.
+//! `INHERIT_VIEW` on a job badge naming a launch view installs that view on a
+//! same-app child of its holder: a program of the view's own app that procmgr
+//! records as such (`procmgr_labels::IDENTITY_OWN_PROGRAM`), or an agent of a
+//! process of that app (`procmgr_labels::IDENTITY_AGENT`), which `LAUNCH_VIEW`
+//! refuses, since its record names its creator's entry. The child is observed
+//! itself, and a view lives while any process it is installed on runs
+//! (`viewd_compose::launch::Lifetime`), so it outlives its launcher while a
+//! same-app descendant runs; the view of a job's first process still ends with
+//! its job. Before any call on the launcher handle, the kernel confirms that it
+//! is procmgr's, so no call waits on a server the caller chose. procmgr then
+//! makes the view service a handle of its own to the child ([`calls::Child`]),
+//! which the launcher cannot revoke, and confirms on it that the child is one
+//! of the leader's tree that has not started.
 //!
 //! A launch whose paths lie beyond its job's ceiling, or are covered only by an
 //! ask the rules leave to consent, is referred to the leader instead
@@ -488,14 +489,13 @@ impl Launches
     }
 
     /// Refuse a launch of the job `by_job` names whose walk to the working
-    /// directory `cwd` [`Self::walk_cwd`] would not admit now, once the
-    /// request decodes and its badge resolves and before the launch calls
-    /// procmgr, so that a launcher that sends it again while other walks wait
-    /// costs the jobs threads one short request each time. A launch the later steps
-    /// would refuse or refer is therefore answered `CWD_BUSY` first, and
-    /// meets that answer once a walk ends. The admission of the walk itself
-    /// still decides for a launch that reaches it: a place taken meanwhile
-    /// refuses it there.
+    /// directory `cwd` [`Self::walk_cwd`] would not admit now, once the request
+    /// decodes and its badge resolves and before the launch calls procmgr, so
+    /// that a launcher that sends it again while other walks wait costs the
+    /// jobs threads one short request each time. A launch the later steps would
+    /// refuse or refer is therefore answered `CWD_BUSY` first, and meets that
+    /// answer once a walk ends. The admission of the walk itself still decides
+    /// for a launch that reaches it: a place taken meanwhile refuses it there.
     ///
     /// # Errors
     ///
@@ -1030,7 +1030,7 @@ fn inherit(
     }
     let app = records.view_app(job, serial)?;
     records.check_walk(cwd, Some(job))?;
-    calls::check_child(installer, launcher, ipc_buf)?;
+    let child = calls::check_child(installer, launcher, ipc_buf)?;
     let identity = calls::identity(launcher, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?;
     if !identity
         .as_ref()
@@ -1044,7 +1044,7 @@ fn inherit(
     let floor: Vec<(&[u8], u64)> = viewd.named().floor().collect();
     install(
         viewd,
-        (installer, launcher),
+        (installer, child),
         (
             serial,
             compose::correlator(serial, Joined::Inherited),
@@ -1437,7 +1437,7 @@ fn launch(
     let first = admitted_is_leader(admitted);
     let by_job = (!first).then_some(caller.job);
     records.check_walk(cwd, by_job)?;
-    calls::check_child(installer, launcher, ipc_buf)?;
+    let child = calls::check_child(installer, launcher, ipc_buf)?;
     let (identity, own, interpreter) = launched_app(viewd, launcher, ipc_buf)?;
     // A job's launch is served on a jobs thread, whose read yields to the
     // leader's and sessiond's on the main thread.
@@ -1494,7 +1494,7 @@ fn launch(
     let (serial, job_badge) = records.make_view(caller.job, served, ends)?;
     let outcome = install(
         viewd,
-        (installer, launcher),
+        (installer, child),
         (
             serial,
             compose::correlator(serial, Joined::Launched),
@@ -1852,30 +1852,29 @@ fn stated<'a>(
     })
 }
 
-/// Install the launch view `serial` on the child `launcher` names, through
-/// `installer`, granting it `job_badge` and a copy of each of `named`, the
-/// named capabilities its launch grants, each with the view's original: its
-/// root the view's, its bundle the
-/// tree of the app `own`, its working directory the directory at `cwd`
-/// below the view's root when it names one, and its end posted under
-/// `tag` (`compose::correlator`). A job's launch, `by_job` naming the job,
-/// walks to a working directory that may wait on a server outside the view
-/// service (`crate::tree::may_wait_outside`) only once the jobs threads'
-/// walks admit it (`viewd_compose::forwards::LaunchWalks`), and its calls
-/// through forwarded entries are counted against the job; the leader's,
-/// made before the job has a process, is counted in neither
-/// (`Launches::counts`), and one under a tmpfs tree's root waits on no server
-/// outside.
+/// Install the launch view `serial` on `child` through `installer`, granting it
+/// `job_badge` and a copy of each of `named`, the named capabilities its launch
+/// grants, each with the view's original: its root the view's, its bundle the
+/// tree of the app `own`, its working directory the directory at `cwd` below
+/// the view's root when it names one, and its end posted under `tag`
+/// (`compose::correlator`). A job's launch, `by_job` naming the job, walks to a
+/// working directory that may wait on a server outside the view service
+/// (`crate::tree::may_wait_outside`) only once the jobs threads' walks admit it
+/// (`viewd_compose::forwards::LaunchWalks`), and its calls through forwarded
+/// entries are counted against the job; the leader's, made before the job has a
+/// process, is counted in neither (`Launches::counts`), and one under a tmpfs
+/// tree's root waits on no server outside.
 ///
 /// # Errors
 ///
-/// `CWD_ABSENT` for a working directory the view does not hold, `CWD_BUSY`
-/// when its walk, or a forward of it, is not admitted, `LIMIT` when the event queue's observers
-/// are all held ([`Observers`]), `IO_ERROR` when the walk fails, and those
-/// of `calls::install`, each with whether the child's observer was bound.
+/// `CWD_ABSENT` for a working directory the view does not hold, `CWD_BUSY` when
+/// its walk, or a forward of it, is not admitted, `LIMIT` when the event
+/// queue's observers are all held ([`Observers`]), `IO_ERROR` when the walk
+/// fails, and those of `calls::install`, each with whether the child's observer
+/// was bound.
 fn install(
     viewd: &Viewd,
-    (installer, launcher): (u64, u64),
+    (installer, child): (u64, calls::Child),
     (serial, tag, job_badge, own): (u32, u64, u64, usize),
     (cwd, by_job, named): (Option<&[u8]>, Option<u32>, &calls::Granted<'_>),
     ipc_buf: *mut u64,
@@ -1950,7 +1949,7 @@ fn install(
     }
     let outcome = calls::install(
         installer,
-        launcher,
+        child,
         calls::Staged {
             root,
             cwd,

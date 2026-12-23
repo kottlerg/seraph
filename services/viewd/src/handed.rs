@@ -4,11 +4,11 @@
 // services/viewd/src/handed.rs
 
 //! The pages an `FS_READ_MEMORY` of viewd's file backends hands over
-//! ([`crate::tmpfs`], [`crate::apps`]): each a page of its own, filled with
-//! a copy of the file's bytes, charged through the charge-only handle of the
+//! ([`crate::tmpfs`], [`crate::apps`]): each a page of its own, filled with a
+//! copy of the file's bytes, charged through the charge-only handle of the
 //! open's session, so the reader's node pays for what the reader holds and a
-//! read takes nothing from the file's own store. The page is held here, unmapped,
-//! from the reply until the open's release of it.
+//! read takes nothing from the file's own store. The page is held here,
+//! unmapped, from the reply until the open's release of it.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

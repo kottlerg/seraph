@@ -367,31 +367,34 @@ holds as `viewd.job`, which launches into the same job.
 |---|---|
 | `data[0]` | The count of paths, 0 to `PATHS_MAX` (9), as `JOB_BADGE`'s; with `LAUNCH_CWD` (bit 32) set, a working directory follows the paths; with `LAUNCH_ASKS` (bit 33) set, the launched entry's own path asks are granted beside the paths |
 | `data[1]` on | One name block per path, as `JOB_BADGE`'s; then, with `LAUNCH_CWD`, the working directory's name block, 1 to `CWD_PATH_MAX` (496) bytes |
-| cap[0] | The child's launcher handle, carrying `LAUNCHER_RIGHT_QUERY` and `LAUNCHER_RIGHT_OBSERVE`, with the Send and Grant rights, since `OBSERVE` moves a cap through it; the view service deletes it on every path |
+| cap[0] | The child's launcher handle, with the Send right, carrying `LAUNCHER_RIGHT_QUERY`, `LAUNCHER_RIGHT_OBSERVE` and `LAUNCHER_RIGHT_NARROW`; the view service deletes it on every path |
 
-The view service has procmgr confirm on its installer that the launcher handle names a child
-`CREATE_FROM_APP` or `CREATE_UNSEALED` made in the leader's tree that has not started (an
-`INSTALL_VIEW` open that stages nothing, then its abort), so no call on the handle waits on a server
-the caller chose. It asks procmgr for the identity the child was created with (`QUERY_IDENTITY`),
-maps it to an app of the view, reads the app's manifest under the recorded seal (`READ_APP_FILE`)
-and checks it against the seal, and composes the grant: each root entry held by the launcher's view,
-asked by the launched entry under an ask the rules grant, and within the job's ceiling, a launch
-naming one beyond the ceiling, or one only an ask the rules leave to consent covers, being referred
-to the leader instead (§ Label 7), and an ask the rules withhold counting as not asked
-([docs/launch.md](launch.md) § The rules); with `LAUNCH_ASKS`, each part of the namespace the
-entry's own path asks name (`files`, `commands`, `home`, `temp`, `runtime`, `namespace`,
-`namespace:read`, `volume:<name>`, `space:<name>`) that the launcher's view holds, granted or
-referred as a named path of it is, and none the launcher's view does not hold, which is left out of
-the view rather than refused, beside the named paths, whose checks and refusals stand
-([docs/launch.md](launch.md) § The grant); each `/apps/<identifier>` the launcher's view holds,
-passed down the job; and the app's own storage its entry declares, which a path may name only as the
-child's own. It walks the working directory, when the launch names one, in the child's composed
-view. It installs the view on the child through the view installer sessiond handed it
-(`INSTALL_VIEW`): the launch view's root, the app's tree as the bundle, the working directory, a
-copy of each floor entry its named table holds (`timed`), before what the launch grants, and a job
-badge naming the new view, minted on the jobs endpoint and without `JOB_RIGHT_LEADER`, as the
-granted entry `viewd.job`; and it observes the child, or for a job's first process its job, so the
-view, and at the job's end its badges, are freed.
+The view service has the kernel confirm that the launcher handle is on procmgr's endpoint
+(`SYS_ENDPOINT_IDENTIFY` with its installer), so no call on the handle waits on a server the caller
+chose. It narrows the handle (`NARROW`) to a job-control handle of its own, carrying
+`JOB_RIGHT_OBSERVE` alone, which a revoke by the caller does not reach, and names the child by it in
+every round of an install and in `OBSERVE`, so it can always end an install it opened. On it procmgr
+confirms that the child is one `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the leader's tree that
+has not started (an `INSTALL_VIEW` open that stages nothing, then its abort). The view service asks
+procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps it to an app of the
+view, reads the app's manifest under the recorded seal (`READ_APP_FILE`) and checks it against the
+seal, and composes the grant: each root entry held by the launcher's view, asked by the launched
+entry under an ask the rules grant, and within the job's ceiling, a launch naming one beyond the
+ceiling, or one only an ask the rules leave to consent covers, being referred to the leader instead
+(§ Label 7), and an ask the rules withhold counting as not asked ([docs/launch.md](launch.md) § The
+rules); with `LAUNCH_ASKS`, each part of the namespace the entry's own path asks name (`files`,
+`commands`, `home`, `temp`, `runtime`, `namespace`, `namespace:read`, `volume:<name>`,
+`space:<name>`) that the launcher's view holds, granted or referred as a named path of it is, and
+none the launcher's view does not hold, which is left out of the view rather than refused, beside
+the named paths, whose checks and refusals stand ([docs/launch.md](launch.md) § The grant); each
+`/apps/<identifier>` the launcher's view holds, passed down the job; and the app's own storage its
+entry declares, which a path may name only as the child's own. It walks the working directory, when
+the launch names one, in the child's composed view. It installs the view on the child through the
+view installer sessiond handed it (`INSTALL_VIEW`): the launch view's root, the app's tree as the
+bundle, the working directory, a copy of each floor entry its named table holds (`timed`), before
+what the launch grants, and a job badge naming the new view, minted on the jobs endpoint and without
+`JOB_RIGHT_LEADER`, as the granted entry `viewd.job`; and it observes the child, or for a job's
+first process its job, so the view, and at the job's end its badges, are freed.
 
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
 
@@ -410,7 +413,7 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `NOT_ADOPTED` | sessiond has not handed the view service its installer (`ADOPT_LEADER`) |
 | `STALE_JOB` | The badge's job or launch view has ended |
 | `JOB_LAUNCHED` | The leader's badge, of a job whose first process was launched |
-| `NOT_ADMITTED` | The launcher handle lacks the Send or Grant right, procmgr does not confirm it as a child `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the leader's tree that has not started and whose view no install holds or committed, procmgr recorded no app identity for the child or records it as an agent (`IDENTITY_AGENT`), whose record names its creator's entry and which runs only under its creator's view (`INHERIT_VIEW`), or no set row of the session maps the app or its interpreter |
+| `NOT_ADMITTED` | The launcher handle is not on procmgr's endpoint, was revoked, or lacks the Send right, `LAUNCHER_RIGHT_QUERY`, `LAUNCHER_RIGHT_OBSERVE` or `LAUNCHER_RIGHT_NARROW`, procmgr does not confirm it as a child `CREATE_FROM_APP` or `CREATE_UNSEALED` made in the leader's tree that has not started and whose view no install holds or committed, procmgr recorded no app identity for the child or records it as an agent (`IDENTITY_AGENT`), whose record names its creator's entry and which runs only under its creator's view (`INHERIT_VIEW`), or no set row of the session maps the app or its interpreter |
 | `MANIFEST_REFUSED` | The app's seal in its store does not split or its hash is not the set row's, the manifest's read was refused, or it does not decode, disagrees with the seal, or states no such entry |
 | `LEADER_ONLY` | The entry's `callers` is `leader` and the badge lacks `JOB_RIGHT_LEADER` |
 | `NOT_IN_VIEW` | The launcher's view does not hold a path, an `/apps/<identifier>` or a volume among them |
@@ -589,7 +592,7 @@ runs.
 | `data[1]` on | With `LAUNCH_CWD`, the working directory's name block, 1 to `CWD_PATH_MAX` (496) bytes |
 | cap[0] | The child's launcher handle, as for `LAUNCH_VIEW`; the view service deletes it on every path |
 
-The view service has procmgr confirm the launcher handle as for `LAUNCH_VIEW`, then asks procmgr
+The view service confirms and narrows the launcher handle as for `LAUNCH_VIEW`, then asks procmgr
 for the child's identity (`QUERY_IDENTITY`): the child is admitted only when procmgr records it
 as a program of its creator's own app (`IDENTITY_OWN_PROGRAM`) or as an agent of its creator
 (`IDENTITY_AGENT`), and the app the record names, mapped by a set row of the session, is the

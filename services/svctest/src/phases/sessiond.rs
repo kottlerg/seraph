@@ -1030,7 +1030,8 @@ impl Session
 ///   revoked at a client's end and at the server's last
 ///   ([`super::session_endpoints::server_endpoints`]).
 /// - A server's leader started from its profile's hidden entry finds in its
-///   view only what the profile's asks and its image grants allow
+///   view only what the profile's asks and its image grants allow, and
+///   resolves its own app on a job badge it mints
 ///   ([`super::session_servers::server_view`]).
 /// - A restart of a server whose profile keeps its endpoint originals
 ///   serves its clients' SENDs under their identities

@@ -20,13 +20,16 @@
 //! entry, a device gone): such a launch is retried within the bound all the
 //! same, and given up at its end.
 //!
-//! A provider whose first launch waits to be retried has published none of
-//! its names, so a consumer launched meanwhile would resolve its seed from
-//! that provider to nothing for the life of its instance. A first launch
-//! whose seed names a name a waiting launch before it provides is held
-//! ([`held_by`]), and is made once no launch before it holds it
-//! ([`first_released`]): its provider has launched, or its retries are given
-//! up and the seed is unresolved, as for any provider whose launch failed.
+//! A provider whose first launch waits to be retried has published none of its
+//! names, beyond those a seed cycle reserved for its seeds on the endpoint
+//! created for it ahead of its launch ([`crate::seed_cycle`]), which stay while
+//! it waits and go with the endpoint when it is given up; a consumer launched
+//! meanwhile would resolve its seed of any other name of that provider to
+//! nothing for the life of its instance. A first launch whose seed names a name
+//! a waiting launch before it provides is held ([`held_by`]), and is made once
+//! no launch before it holds it ([`first_released`]): its provider has
+//! launched, or its retries are given up and the seed is unresolved, as for any
+//! provider whose launch failed.
 
 use crate::Definition;
 use crate::memory_wait::Timer;

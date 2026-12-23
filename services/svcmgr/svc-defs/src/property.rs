@@ -52,6 +52,7 @@ pub fn svcmgr_defs_holds(input: &[u8])
     for token in rest.split(u8::is_ascii_whitespace)
     {
         entry_holds(service, token);
+        canonical_holds(service, token);
     }
     let Ok(text) = core::str::from_utf8(rest)
     else
@@ -157,9 +158,7 @@ fn entry_reading(service: &str, token: &[u8]) -> Result<Entry, Refusal>
 
 /// [`provides::entry`] reads `token` as the grammar does: the same name, badge
 /// and `GRANT`, or the same refusal; an entry naming a kind is never of the
-/// stop kind, and its badge has identity 1; and the canonical text of a kind
-/// entry (its kind, then its rights in the table's order) reads back to the
-/// same badge.
+/// stop kind, and its badge has identity 1.
 pub(crate) fn entry_holds(service: &str, token: &[u8])
 {
     let got = provides::entry(service, token);
@@ -172,6 +171,52 @@ pub(crate) fn entry_holds(service: &str, token: &[u8])
     assert!(
         entry.badge >> 60 != u64::from(ipc::stop_labels::STOP_AUTHORITY.code()),
         "an entry minted the stop kind"
+    );
+}
+
+/// The canonical text of a taken kind entry `token` (its name, its kind, its
+/// rights in the table's order, then `:grant` when it has it) reads back to
+/// the same entry: no two kinds of a provider share a code, and no two rights
+/// of a kind a bit or a name. Apart from [`entry_holds`], since it allocates.
+fn canonical_holds(service: &str, token: &[u8])
+{
+    let Ok(entry) = provides::entry(service, token)
+    else
+    {
+        return;
+    };
+    if entry.badge == 0
+    {
+        return;
+    }
+    let kind = PROVIDERS
+        .iter()
+        .filter(|p| p.service == service)
+        .flat_map(|p| p.kinds)
+        .find(|k| u64::from(k.kind.code()) == entry.badge >> 60);
+    assert!(kind.is_some(), "a badge of a kind the provider lacks");
+    let Some(kind) = kind
+    else
+    {
+        return;
+    };
+    let mut text = token.get(..entry.name_len).unwrap_or_default().to_vec();
+    text.push(b':');
+    text.extend_from_slice(kind.name.as_bytes());
+    let held = ((entry.badge >> IDENTITY_BITS) & 0x0FFF) as u16;
+    for right in kind.rights.iter().filter(|r| held & r.right.raw() != 0)
+    {
+        text.push(b'+');
+        text.extend_from_slice(right.name.as_bytes());
+    }
+    if entry.grant
+    {
+        text.extend_from_slice(b":grant");
+    }
+    assert_eq!(
+        provides::entry(service, &text),
+        Ok(entry),
+        "the canonical text of an entry read otherwise"
     );
 }
 
@@ -239,6 +284,13 @@ fn definition_holds(service: &str, def: &Definition)
             "a provides badge no entry mints"
         );
         assert!(!p.grant || p.badge != 0, "GRANT on an unbadged entry");
+    }
+    for name in &def.seed
+    {
+        assert!(
+            !name.is_empty() && name.len() <= NAME_MAX,
+            "a seed name out of its bound"
+        );
     }
     if def.stop_source.is_some()
     {
@@ -543,7 +595,8 @@ mod tests
     }
 
     // Defect caught: seeds that no longer reach a taken recipe naming a kind,
-    // or a taken class file, so the fuzz target starts from refusals alone.
+    // sessiond's with its stop endpoint and session creator (a seed that lost
+    // its selector byte is another service's), or a taken class file, so the fuzz target starts from refusals alone.
     #[test]
     fn the_seeds_reach_a_kind_entry_and_a_class_file()
     {
@@ -563,6 +616,16 @@ mod tests
                     .any(|p| p.badge != 0 && provides::provider(service).is_some())
             }),
             "no seed is a taken recipe naming a kind"
+        );
+        assert!(
+            seeds.iter().filter_map(taken).any(|(def, service)| {
+                *service == *"sessiond"
+                    && def.stop_endpoint
+                    && def.session_creator
+                    && def.reserve
+                    && def.provides.iter().any(|p| p.grant)
+            }),
+            "no seed is a taken recipe of sessiond"
         );
         assert!(
             seeds.iter().any(|bytes| {

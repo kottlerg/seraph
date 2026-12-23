@@ -496,7 +496,7 @@ line reaches the screen rarely.
 
 - logd numbers each instance of a display name when its slot registers the name, counting up per
   name over the life of the logd instance; the first shows as `[name]`, the n-th as `[name#n]`. A
-  `#` in a registered name, and each byte of it outside printable US-ASCII (33 to 126), is stored,
+  `#` in a registered name, and each byte of it outside printable US-ASCII (32 to 126), is stored,
   and so shown, as `_` (`logd_codec::instance::stored_name`), and the name is counted in that
   stored form: a label's `#` is always its number's, no label equals another's, and no name can end
   its line, move a reader's cursor or start a terminal's control sequence, wherever it is shown. A

@@ -51,8 +51,8 @@ pub const CRASH_REPORT_NAME_TAKEN: &[u8] = b"crash-report_";
 /// Write into `out` the stored form of the name a sender requested, and
 /// return its length: its first [`MAX_NAME_LEN`] bytes, `kernel` taken as
 /// `kernel_` ([`crate::kernel::stored_name`]), `crash-report` as
-/// [`CRASH_REPORT_NAME_TAKEN`], and each `#`, space, control byte and byte
-/// outside ASCII written `_`. A name is the sender's own text, and every line
+/// [`CRASH_REPORT_NAME_TAKEN`], and each `#`, control byte and byte outside
+/// ASCII written `_`; a space stays. A name is the sender's own text, and every line
 /// and every listing shows it: a control character in it would drive the
 /// reader's terminal, or end the line and forge another sender's.
 pub fn stored_name(requested: &[u8], out: &mut [u8; MAX_NAME_LEN]) -> usize
@@ -69,7 +69,7 @@ pub fn stored_name(requested: &[u8], out: &mut [u8; MAX_NAME_LEN]) -> usize
     let mut len = 0usize;
     for (dst, &b) in out.iter_mut().zip(requested)
     {
-        *dst = if b.is_ascii_graphic() && b != b'#'
+        *dst = if matches!(b, b' '..=b'~') && b != b'#'
         {
             b
         }
@@ -338,14 +338,19 @@ mod tests
     {
         assert_eq!(
             stored(b"x]\r\n[    6.308457] NOTICE [svcmgr"),
-            b"x]__[____6.308457]_NOTICE_[svcmgr"
+            b"x]__[    6.308457] NOTICE [svcmgr"
         );
         assert_eq!(stored(b"\x1b[2J\x7f\x07"), b"_[2J__");
         assert_eq!(stored(b"a\xc2\x9b2J\xff\xe2\x82"), b"a__2J___");
         for b in 0..=u8::MAX
         {
-            assert!(stored(&[b]).iter().all(u8::is_ascii_graphic), "{b:#x}");
+            assert!(
+                stored(&[b]).iter().all(|s| (b' '..=b'~').contains(s)),
+                "{b:#x}"
+            );
         }
+        // A space ends no line and drives no terminal, so it stays.
+        assert_eq!(stored(b"a b exit_reason=0x0"), b"a b exit_reason=0x0");
         let session = stored(b"\x1b]0;t\x07\n");
         let mut line = Vec::new();
         crate::prefix::write_name(Some(b"operator"), &session, 2, &mut |b| line.push(b));

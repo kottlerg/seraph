@@ -332,7 +332,7 @@ Two senders may register one name. logd numbers each instance of a name
 as its slot registers it, and the console shows the first instance as
 `[name]` and the n-th as `[name#n]` ([sinks.md](sinks.md) § Display
 names); `QUERY_SLOTS` returns the number. logd stores each
-`#` of the name, and each byte of it outside printable US-ASCII, as `_`
+`#` of the name, and each byte of it outside printable US-ASCII (32 to 126), as `_`
 ([sinks.md](sinks.md) § Display names), so a label's `#` is always its
 number's and no name drives a reader's terminal. A registration of the
 name the slot holds changes nothing; one of another name takes that

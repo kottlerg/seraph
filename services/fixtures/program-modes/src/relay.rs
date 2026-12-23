@@ -82,10 +82,12 @@ const EXIT_SETUP: u8 = 11;
 /// Exit code: a receive on the relay's endpoint failed.
 const EXIT_RELAY: u8 = 12;
 
-/// The rights asked for on `/runtime`: the walk, and the bind of a socket
-/// in it.
-const RUNTIME_RIGHTS: u64 =
-    (namespace_protocol::rights::LOOKUP | namespace_protocol::rights::MUTATE_DIR) as u64;
+/// The rights asked for on `/runtime`: the walk, the bind of a socket in it,
+/// and `STAT` for the socket's cap to carry, since a bind whose socket cap
+/// would carry no right is refused.
+const RUNTIME_RIGHTS: u64 = (namespace_protocol::rights::LOOKUP
+    | namespace_protocol::rights::MUTATE_DIR
+    | namespace_protocol::rights::STAT) as u64;
 
 /// The job badges a relay launches on.
 enum Badge

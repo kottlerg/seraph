@@ -18,8 +18,8 @@
 //! stands, except that the repository's data files (the log-level
 //! configuration, or the file `--log-levels` names, and the platform tables)
 //! are installed over their copies in either case. A normal re-mirror is
-//! authoritative over the rootfs-managed subtrees (`config/`, `data/`): it
-//! restores recipes that exist in `rootfs/` and removes sysroot ones that do
+//! authoritative over the rootfs-managed subtrees (`system/config/`,
+//! `system/tests/data/`, `data/`): it restores recipes that exist in `rootfs/` and removes sysroot ones that do
 //! not. `--repack-only` lets a test boot compose a service
 //! set that diverges from `rootfs/` — e.g. a default recipe removed, or a test
 //! recipe hand-staged — by packing the staged sysroot without that pass.
@@ -29,6 +29,7 @@ use std::path::Path;
 use crate::argparse::ValueEnum as _;
 use crate::error::{Context as _, Result, bail};
 
+use crate::bundle::Harness;
 use crate::cli::MkdiskArgs;
 use crate::context::Context as BuildContext;
 use crate::disk;
@@ -51,16 +52,26 @@ use crate::util::step;
 ///
 /// # Errors
 ///
-/// When the sysroot was built for another architecture, the `--log-levels`
-/// file cannot be read or holds a line init's parser refuses, and as
-/// [`sysroot::install_rootfs`], [`svctest_stage::stage`],
+/// When the sysroot was built for another architecture, a harness of the init
+/// image is staged under the ktest bundle ([`check_staging`]), the
+/// `--log-levels` file cannot be read or holds a line init's parser refuses,
+/// and as [`sysroot::recorded_harness`], [`sysroot::install_rootfs`], [`svctest_stage::stage`],
 /// [`svctest_stage::stage_ubench`], [`svctest_stage::stage_usertest`], [`esp::set_knobs`]
 /// and [`disk::create_disk_image`] fail.
 pub fn run(ctx: &BuildContext, args: &MkdiskArgs) -> Result<()>
 {
     sysroot::check_arch(ctx, args.arch)?;
-    // Read and checked before anything changes, so a refused file leaves the
-    // sysroot as it was.
+    // Checked before anything changes, so a refusal leaves the sysroot as it
+    // was.
+    if let Some(option) = staging_option(args)
+    {
+        let bundle = match args.harness
+        {
+            Some(harness) => harness,
+            None => sysroot::recorded_harness(ctx)?,
+        };
+        check_staging(option, bundle)?;
+    }
     let levels = args
         .log_levels
         .as_deref()
@@ -119,6 +130,46 @@ pub fn run(ctx: &BuildContext, args: &MkdiskArgs) -> Result<()>
     Ok(())
 }
 
+/// The option of `args` that stages a harness init's services launch, if one
+/// is given.
+fn staging_option(args: &MkdiskArgs) -> Option<&'static str>
+{
+    if args.svctest.is_some()
+    {
+        Some("--svctest")
+    }
+    else if args.ubench
+    {
+        Some("--ubench")
+    }
+    else if args.usertest
+    {
+        Some("--usertest")
+    }
+    else
+    {
+        None
+    }
+}
+
+/// Refuse `option`, which stages a harness init's services launch, for an
+/// image whose bundle is `bundle`'s, when that is ktest's: its boot launches
+/// no service, so what the option stages would never run.
+///
+/// # Errors
+/// When `bundle` is ktest.
+fn check_staging(option: &str, bundle: Harness) -> Result<()>
+{
+    if bundle == Harness::Ktest
+    {
+        bail!(
+            "{option} stages a harness of the init image, and the image would boot ktest, which \
+             launches no service: give `--harness init` with it"
+        );
+    }
+    Ok(())
+}
+
 /// The log-level configuration at `path`, refused unless init's parser
 /// accepts every line of it: init would report and ignore a refused line, so
 /// the boot would run at levels the file does not state.
@@ -172,6 +223,23 @@ fn knob_names(knobs: &[Knob]) -> String
 mod tests
 {
     use super::*;
+
+    // Defect caught: a harness of the init image staged into a sysroot whose
+    // bundle is ktest's, recorded or named, so the pack boots ktest and the
+    // staged harness never runs.
+    #[test]
+    fn a_staging_for_a_ktest_bundle_is_refused()
+    {
+        for option in ["--svctest", "--ubench", "--usertest"]
+        {
+            check_staging(option, Harness::Init).unwrap();
+            let error = check_staging(option, Harness::Ktest)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(option), "{error}");
+            assert!(error.contains("--harness init"), "{error}");
+        }
+    }
 
     // Defect caught: a configuration with a mistyped service or level packed,
     // so init ignores that line and the boot runs at levels the file does not

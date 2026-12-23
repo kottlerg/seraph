@@ -9,8 +9,8 @@
 //! case changes.
 //!
 //! A lane's copy holds the source tree (the files `git ls-files` lists,
-//! untracked ones not ignored included), which the `signing` and
-//! `rollback` cases build their bootloaders from, and [`LANE_STATE`], the
+//! untracked ones not ignored included), which the `signing`, `rollback` and
+//! `secureboot` cases build their bootloaders from, and [`LANE_STATE`], the
 //! state the cases read and write. Each case of a lane runs as its own
 //! `xtask test <case> --lane-root <copy>` process, which resolves every path
 //! from the copy. The weights of the registry only balance the lanes:
@@ -54,8 +54,8 @@ pub const DEFAULT_WEIGHT: u32 = 60;
 /// (`disk.img`, `disk-data.img`), the symbols store crash reports are read
 /// against, the trust store every pack signs under
 /// (`target/xtask/signing`), and the UEFI targets' build output with the
-/// host's build-script units, which the `signing` and `rollback` cases
-/// rebuild their bootloaders from and into. A path absent from the checkout
+/// host's build-script units, which the `signing`, `rollback` and
+/// `secureboot` cases rebuild their bootloaders from and into. A path absent from the checkout
 /// is not copied.
 pub const LANE_STATE: &[&str] = &[
     "sysroot",

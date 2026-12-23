@@ -274,7 +274,7 @@ mod tests
         assert_eq!(lock.machine_id[15], 0xff);
         assert_eq!((lock.generation, lock.lock_root), (7, None));
         assert_eq!(keys.len(), 0);
-        for bad in ["00", &"0".repeat(31), &"g".repeat(32)]
+        for bad in ["00", &"0".repeat(31), &"g".repeat(32), &"+f".repeat(16)]
         {
             assert!(parse_machine_id(bad).is_err(), "{bad}");
         }

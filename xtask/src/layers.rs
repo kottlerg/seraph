@@ -603,8 +603,8 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         "data/machine/state/sessiond/owners",
         Layer::Services,
         Role::Test,
-        "the owner registry beside the test statement, which records one of its machine \
-         profiles' owners and holds one damaged record",
+        "the owner registry beside the test statement, which records the owners of three of \
+         its machine profiles and of its space and holds one damaged record",
     ),
     (
         "data/machine/state/crasher-boot/",
@@ -672,7 +672,9 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         "system/tests/statements/",
         Layer::Services,
         Role::Test,
-        "the statements procmgr refuses, which svctest's procmgr_trust phase opens",
+        "the statements procmgr or sessiond refuses and the two procmgr admits only by the \
+         root that signed them, which svctest's procmgr_trust, session_trust and \
+         machine_config phases open",
     ),
     (
         "system/tests/drivers/",
@@ -722,8 +724,11 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
 /// well as by their row ([`recipe`]).
 const RECIPES: &str = "system/config/svcmgr/";
 
-/// The directory of the image profiles, which are judged by the leader they
-/// name as well as by their row ([`recipe`]).
+/// The directory of the image profiles, which are judged by the install paths
+/// they name (their `sets`) as well as by their row ([`recipe`]). A profile's
+/// leader is an app identifier, which names no install path and so places
+/// nothing: a profile a base app leads needs a row of its own in the programs
+/// layer.
 const PROFILES: &str = "system/config/profiles/";
 
 /// The install row of `path`, relative to the sysroot, by its name alone.
@@ -743,7 +748,8 @@ pub fn install_row(path: &str) -> Option<Install>
 /// Place the installed file at `path`, relative to the sysroot, as an image
 /// holds it: its install row and, for a recipe (a `.svc` file under
 /// `system/config/svcmgr/`) or an image profile (a `.profile` file under
-/// `system/config/profiles/`), what its text names ([`recipe`]), the higher
+/// `system/config/profiles/`), the install paths its text names ([`recipe`]; a profile's leader is an
+/// app identifier and names none), the higher
 /// layer and the test role winning. `read` gives the file's bytes, a signed
 /// object or not; it is called for a recipe or a profile alone.
 ///
@@ -849,9 +855,14 @@ fn is_test_twin(name: &str) -> bool
 }
 
 /// The published names, besides the negative-test twins, only a test recipe
-/// may seed: vfsd's test session minter, whose sessions a test opens, ends and resets beside sessiond's
-/// (`ipc::vfsd_labels::SESSION_MINTER_TEST_BADGE`).
-const TEST_ONLY_SEEDS: &[&[u8]] = &[ipc::published_names::VFSD_SESSIONS_TEST];
+/// may seed: the test session minters of vfsd and logd, whose sessions a test
+/// opens, ends and resets beside sessiond's
+/// (`ipc::vfsd_labels::SESSION_MINTER_TEST_BADGE`,
+/// `ipc::published_names::LOGD_SESSIONS_TEST`).
+const TEST_ONLY_SEEDS: &[&[u8]] = &[
+    ipc::published_names::LOGD_SESSIONS_TEST,
+    ipc::published_names::VFSD_SESSIONS_TEST,
+];
 
 /// Whether the recipe line `line` is a `seed` line naming one of
 /// [`TEST_ONLY_SEEDS`] or a negative-test twin (`pwrmgr.deny`, as
@@ -1663,8 +1674,8 @@ sets = /system/config/apps.set
         }
     }
 
-    // Defect caught: a recipe outside the test recipes seeding vfsd's test
-    // session minter, so a default image's service could open, end or reset
+    // Defect caught: a recipe outside the test recipes seeding vfsd's or
+    // logd's test session minter, so a default image's service could open, end or reset
     // sessions beside sessiond's; or a recipe seeding sessiond's minter, or
     // naming the test minter in a comment, taken as a test feature.
     #[test]
@@ -1689,6 +1700,14 @@ seed = vfsd.sessions logd.sessions
             judged(
                 "binary = /system/services/sessiond
 seed = logd.sessions vfsd.sessions.test
+"
+            ),
+            Role::Test
+        );
+        assert_eq!(
+            judged(
+                "binary = /system/services/sessiond
+seed = logd.sessions.test
 "
             ),
             Role::Test

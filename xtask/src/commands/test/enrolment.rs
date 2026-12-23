@@ -906,7 +906,8 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
                 &enrolled_3,
                 Status::Trusted,
                 [
-                    "boot: trust request: refused: it does not parse (".to_owned(),
+                    "boot: trust request: refused: it does not parse (Anchor(AnchorFlags))"
+                        .to_owned(),
                     BUNDLE_VERIFIED.to_owned(),
                 ],
             ),
@@ -1149,13 +1150,14 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
 
 /// An unsigned request adding `root` marked both `LOCAL` and
 /// `MACHINE_LOCAL`, which no encoder writes: the request adding it marked
-/// `LOCAL`, its flags word then given both bits.
+/// `LOCAL` with the usage [`Root::machine_local`] narrows it to, which either
+/// mark allows, its flags word then given both bits, its only malformation.
 fn both_flags(root: &Root) -> Result<Vec<u8>>
 {
     let local = Root {
         local: true,
         machine_local: false,
-        ..root.clone()
+        ..root.clone().machine_local()
     };
     let mut bytes = request::build(
         &request::Contents {
@@ -1526,17 +1528,24 @@ mod tests
     }
 
     // Defect caught: the request that should carry both flags carrying
-    // another word, so the boot refuses it for another reason or applies it.
+    // another word, or malformed in more than its flags, so the boot refuses
+    // it for another reason or applies it.
     #[test]
     fn both_flags_marks_the_anchor_local_and_machine_local()
     {
         let bytes = both_flags(&root("h")).unwrap();
         let at = objsig::enrol::REQUEST_HEADER_LEN + objsig::composite::PUBLIC_KEY_LEN + 4;
         assert_eq!(bytes[at..at + 4], 3u32.to_le_bytes());
-        objsig::enrol::TrustRequest::parse(&bytes).unwrap_err();
-        let mut one = bytes.clone();
-        one[at] = 1;
-        objsig::enrol::TrustRequest::parse(&one).unwrap();
+        assert_eq!(
+            objsig::enrol::TrustRequest::parse(&bytes).unwrap_err(),
+            objsig::enrol::EnrolError::Anchor(objsig::StoreError::AnchorFlags)
+        );
+        for flag in [objsig::store::FLAG_LOCAL, objsig::store::FLAG_MACHINE_LOCAL]
+        {
+            let mut one = bytes.clone();
+            one[at..at + 4].copy_from_slice(&flag.to_le_bytes());
+            objsig::enrol::TrustRequest::parse(&one).unwrap();
+        }
     }
 
     // Defect caught: the request the `machine-local-usage` boot stages

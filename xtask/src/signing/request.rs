@@ -69,11 +69,12 @@ pub fn anchor_keys(bytes: &[u8], index: usize) -> Result<Vec<PublicKey>>
 }
 
 /// A request of `contents`, signed by `signer` in the enrolment role, or
-/// unsigned when it is `None`. An anchor two stores hold is added once, a
+/// unsigned when it is `None`. An anchor two stores hold alike is added once, a
 /// key id named twice revoked once, and a key given twice carried once.
 ///
 /// # Errors
-/// When a store does not parse, the request is empty or past a bound, or the
+/// When a store does not parse, two stores hold one key with different usage,
+/// flags or labels, the request is empty or past a bound, or the
 /// signature cannot be made (an identity whose certificate lacks the
 /// enrolment role).
 pub fn build(contents: &Contents, signer: Option<&Signer>) -> Result<Vec<u8>>
@@ -95,7 +96,16 @@ pub fn build(contents: &Contents, signer: Option<&Signer>) -> Result<Vec<u8>>
         anchors.extend(store.anchors().map(AnchorSpec::from));
     }
     anchors.sort_by_key(|anchor| objsig::key_id(anchor.key));
-    anchors.dedup_by_key(|anchor| objsig::key_id(anchor.key));
+    anchors.dedup();
+    if let Some(pair) = anchors
+        .array_windows::<2>()
+        .find(|[one, other]| objsig::key_id(one.key) == objsig::key_id(other.key))
+    {
+        bail!(
+            "the trust stores hold the anchor {} with different usage, flags or labels",
+            super::store::hex(&objsig::key_id(pair[0].key))
+        );
+    }
     let mut revoked = contents.revoke.clone();
     revoked.sort_unstable();
     revoked.dedup();
@@ -206,19 +216,12 @@ pub fn is_request(bytes: &[u8]) -> bool
 /// When `hex` is not that many hex digit pairs.
 pub fn parse_key_id(hex: &str) -> Result<KeyId>
 {
-    let mut id = [0u8; objsig::KEY_ID_LEN];
-    let digits = objsig::KEY_ID_LEN.saturating_mul(2);
-    ensure!(
-        hex.len() == digits && hex.is_ascii(),
-        "the key id {hex:?} is not {digits} hex digits"
-    );
-    for (byte, pair) in id.iter_mut().zip(hex.as_bytes().chunks(2))
-    {
-        let pair = std::str::from_utf8(pair).context("a key id that is not ASCII")?;
-        *byte = u8::from_str_radix(pair, 16)
-            .map_err(|_| err!("the key id {hex:?} holds a character that is no hex digit"))?;
-    }
-    Ok(id)
+    super::store::parse_hex(hex).with_context(|| {
+        format!(
+            "the key id {hex:?} is not {} hex digits",
+            2 * objsig::KEY_ID_LEN
+        )
+    })
 }
 
 /// Stage `request` in the sysroot's ESP, so the next pack's image carries it.
@@ -395,8 +398,55 @@ mod tests
         assert!(!is_machine_local_test(b"not a request"));
     }
 
+    // Defect caught: two stores that hold one key with different roles, flags
+    // or labels, of which the request silently enrols the first named.
+    #[test]
+    fn an_anchor_two_stores_hold_differently_is_refused()
+    {
+        let key = objsig::composite::public_key(&[7; objsig::composite::SEED_LEN]);
+        let store = |role: Role, local: bool, label: &'static str| {
+            super::super::store::encode(
+                0,
+                objsig::BuiltinLock::NONE,
+                &[AnchorSpec {
+                    key: &key,
+                    usage: objsig::Usage {
+                        roles: RoleSet::of(&[role]),
+                        certify: false,
+                    },
+                    local,
+                    machine_local: false,
+                    label,
+                }],
+                &[],
+            )
+            .unwrap()
+        };
+        let add = |other: Vec<u8>| {
+            let contents = Contents {
+                add: vec![store(Role::Data, false, "one"), other],
+                ..Contents::default()
+            };
+            build(&contents, None)
+        };
+        add(store(Role::Data, false, "one")).unwrap();
+        for other in [
+            store(Role::Service, false, "one"),
+            store(Role::Data, true, "one"),
+            store(Role::Data, false, "two"),
+        ]
+        {
+            let error = add(other).unwrap_err().to_string();
+            assert!(
+                error.contains("different usage, flags or labels"),
+                "{error}"
+            );
+        }
+    }
+
     // Defect caught: a key id read from the bootloader's log taken with a
-    // digit lost, so the request revokes another key.
+    // digit lost, or with a sign read as a digit, so the request revokes
+    // another key.
     #[test]
     fn a_key_id_is_its_hex_digits()
     {
@@ -405,5 +455,6 @@ mod tests
         assert_eq!(id[15], 0xff);
         parse_key_id("0001").unwrap_err();
         parse_key_id("000102030405060708090a0b0c0d0eZZ").unwrap_err();
+        parse_key_id("000102030405060708090a0b0c0d0e+f").unwrap_err();
     }
 }

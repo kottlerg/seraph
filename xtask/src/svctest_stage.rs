@@ -11,9 +11,13 @@
 //! another services-layer harness is removed, and the terminal's with them;
 //! sessiond's svctest recipe is staged over the default one, and the services
 //! layer's image profiles, image grants and image policy, from
-//! `system/config/sessiond/tests/`, over the image's ([`stage_profiles`]): each of their sessions is led by
+//! `system/config/sessiond/tests/`, over the image's ([`stage_profiles`]). Most of their sessions are led by
 //! the test app `test.seraph.leader` of the fixtures set
-//! (`/system/tests/apps/fixtures.set`). A pack of a sysroot
+//! (`/system/tests/apps/fixtures.set`); `machine-leader`, `machine-excluded`
+//! and `machine-unadmitted` name the test statement's machine app
+//! `test.seraph.machine`, `job-leader` and `job-leader-sealed` the entry
+//! `secret` of `test.seraph.hidden`, and `app-server` and `other-hidden`
+//! `test.seraph.server`. A pack of a sysroot
 //! so staged writes a services-layer image ([`services_layer`], `crate::layers::Image`), which
 //! holds no file of the programs layer, so the image runs no program.
 //!

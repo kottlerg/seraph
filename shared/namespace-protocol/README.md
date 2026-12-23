@@ -435,6 +435,13 @@ driver on either gate gives a label the same rights.
 | 10 | `IoError` | Backend storage failed |
 | 11 | `NotSupported` | Operation not implemented on this server, an `NS_FORWARD` rights word with a reserved bit set, or a walk that reaches a forwarded entry on a server that does not forward |
 | 12 | `OutOfResources` | Server resource exhaustion |
+| 13 | `Busy` | The server does not admit the request while others wait; nothing was done, and the same request may be sent again |
+
+A server answers `Busy` only where a repeat of the request can pass without the client freeing
+anything, and `OutOfResources` otherwise. The view service answers it for a launch view's walk whose
+forward it does not admit ([view.md](../../services/viewd/docs/view.md) § Threads). std sends such a
+walk again within a bound ([runtime/ruststd/README.md](../../runtime/ruststd/README.md)
+§ Namespace capabilities).
 
 Reordering or renumbering breaks the wire contract. The crate's
 `tests::error_codes_match_protocol_specification` test guards against

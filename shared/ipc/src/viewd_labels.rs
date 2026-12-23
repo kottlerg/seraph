@@ -224,10 +224,10 @@ pub const JOB_BADGE: u64 = 4;
 /// `CWD_REFUSED` for a working directory under `/self`, or under `/scratch` on
 /// the leader's job badge, `CWD_ABSENT` for one the child's view does not hold,
 /// `CWD_BUSY` for one outside the tmpfs trees whose walk the view service
-/// does not admit while other walks wait on servers, checked once the
-/// request decodes and its badge resolves, before any refusal or referral
-/// that needs procmgr or the composition, which may be sent again for
-/// [`CWD_BUSY_WAIT_MS`],
+/// does not admit while other walks wait on servers, its bound on the
+/// launches' walks checked once the request decodes and its badge resolves,
+/// before any refusal or referral that needs procmgr or the composition,
+/// which may be sent again for [`BUSY_WAIT_MS`],
 /// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one procmgr
 /// does not confirm as an unstarted child of the leader's tree whose view no
 /// install holds, an agent's (`procmgr_labels::IDENTITY_AGENT`), which runs
@@ -469,43 +469,43 @@ pub const REFERRALS_PER_JOB: usize = 4;
 /// `PENDING`, then reads the end (`docs/limits.md`).
 pub const REFERRAL_TIMEOUT_MS: u64 = 5000;
 
-/// Milliseconds from its first attempt that a client sends again a
-/// [`LAUNCH_VIEW`] or an [`INHERIT_VIEW`] refused `CWD_BUSY`, pausing
-/// [`cwd_busy_pause`] between attempts: twice the view service's bound on
-/// one call of a walk to a working directory, a walk ending at the first call
-/// its server does not answer, so that a walk a stalled server holds frees
-/// its place within it (`docs/limits.md`). A freed place goes to whichever
-/// request asks first, so the bound is not a promise of admission.
-pub const CWD_BUSY_WAIT_MS: u64 = 20_000;
-/// The pause before a request refused `CWD_BUSY` is sent the first time
-/// again: a walk the view service serves from its own trees ends in
+/// Milliseconds from its first attempt that a client sends again what the
+/// view service did not admit while other calls wait on servers, pausing
+/// [`busy_pause`] between attempts: a [`LAUNCH_VIEW`] or an
+/// [`INHERIT_VIEW`] refused `CWD_BUSY`, and a walk of a launch view answered
+/// `Busy` (`shared/namespace-protocol/README.md` § Errors). Twice the view
+/// service's bound on one call it makes to a server, a walk ending at the
+/// first call its server does not answer, so that a call a stalled server
+/// holds frees its place within it (`docs/limits.md`). A freed place goes to
+/// whichever request asks first, so the bound is not a promise of admission.
+pub const BUSY_WAIT_MS: u64 = 20_000;
+/// The pause before a request not admitted is sent the first time again: a walk the view service serves from its own trees ends in
 /// milliseconds.
-pub const CWD_BUSY_PAUSE_FIRST_MS: u64 = 2;
-/// The longest pause between two attempts of a request refused
-/// `CWD_BUSY`: each pause doubles the one before up to this, so a request
+pub const BUSY_PAUSE_FIRST_MS: u64 = 2;
+/// The longest pause between two attempts of a request not admitted: each pause doubles the one before up to this, so a request
 /// waiting out a stalled server asks about 16 times a second.
-pub const CWD_BUSY_PAUSE_MAX_MS: u64 = 64;
+pub const BUSY_PAUSE_MAX_MS: u64 = 64;
 
-/// The pause before a request refused `CWD_BUSY` is sent again, after a
+/// The pause before a request not admitted is sent again, after a
 /// pause of `last_ms` (0 before the first) and `waited_ms` since its first
 /// attempt, for a caller with `deadline_ms` left to its own deadline, `None`
-/// for one with none: [`CWD_BUSY_PAUSE_FIRST_MS`], then twice the pause
-/// before up to [`CWD_BUSY_PAUSE_MAX_MS`], cut to what remains of
-/// [`CWD_BUSY_WAIT_MS`]. `None` once the bound has passed, or when the
+/// for one with none: [`BUSY_PAUSE_FIRST_MS`], then twice the pause
+/// before up to [`BUSY_PAUSE_MAX_MS`], cut to what remains of
+/// [`BUSY_WAIT_MS`]. `None` once the bound has passed, or when the
 /// deadline would pass before the pause ends: the request is not sent
 /// again, and the refusal stands, rather than a resend the deadline ends.
 #[must_use]
-pub fn cwd_busy_pause(last_ms: u64, waited_ms: u64, deadline_ms: Option<u64>) -> Option<u64>
+pub fn busy_pause(last_ms: u64, waited_ms: u64, deadline_ms: Option<u64>) -> Option<u64>
 {
     let next = if last_ms == 0
     {
-        CWD_BUSY_PAUSE_FIRST_MS
+        BUSY_PAUSE_FIRST_MS
     }
     else
     {
-        last_ms.saturating_mul(2).min(CWD_BUSY_PAUSE_MAX_MS)
+        last_ms.saturating_mul(2).min(BUSY_PAUSE_MAX_MS)
     };
-    let left = CWD_BUSY_WAIT_MS.saturating_sub(waited_ms);
+    let left = BUSY_WAIT_MS.saturating_sub(waited_ms);
     let pause = next.min(left);
     (left > 0 && deadline_ms.is_none_or(|deadline| pause < deadline)).then_some(pause)
 }
@@ -3951,22 +3951,22 @@ mod tests
     // after the walk that held it back ended, or ends `TimedOut` at the
     // deadline rather than with the refusal.
     #[test]
-    fn a_cwd_busy_wait_doubles_its_pause_and_ends_at_its_bound_or_deadline()
+    fn a_busy_wait_doubles_its_pause_and_ends_at_its_bound_or_deadline()
     {
         let mut last = 0;
         let mut pauses = [0; 8];
         for pause in &mut pauses
         {
-            last = cwd_busy_pause(last, 0, None).unwrap();
+            last = busy_pause(last, 0, None).unwrap();
             *pause = last;
         }
         assert_eq!(pauses, [2, 4, 8, 16, 32, 64, 64, 64]);
-        assert_eq!(cwd_busy_pause(64, CWD_BUSY_WAIT_MS - 10, None), Some(10));
-        assert_eq!(cwd_busy_pause(64, CWD_BUSY_WAIT_MS, None), None);
-        assert_eq!(cwd_busy_pause(64, u64::MAX, None), None);
-        assert_eq!(cwd_busy_pause(4, 0, Some(9)), Some(8));
-        assert_eq!(cwd_busy_pause(4, 0, Some(8)), None);
-        assert_eq!(cwd_busy_pause(64, 0, Some(5)), None);
-        assert_eq!(cwd_busy_pause(0, 0, Some(0)), None);
+        assert_eq!(busy_pause(64, BUSY_WAIT_MS - 10, None), Some(10));
+        assert_eq!(busy_pause(64, BUSY_WAIT_MS, None), None);
+        assert_eq!(busy_pause(64, u64::MAX, None), None);
+        assert_eq!(busy_pause(4, 0, Some(9)), Some(8));
+        assert_eq!(busy_pause(4, 0, Some(8)), None);
+        assert_eq!(busy_pause(64, 0, Some(5)), None);
+        assert_eq!(busy_pause(0, 0, Some(0)), None);
     }
 }

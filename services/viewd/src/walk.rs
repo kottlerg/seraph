@@ -33,18 +33,35 @@ pub(crate) enum Unreached
 {
     /// A component is absent, or not a directory.
     Absent,
+    /// The view service did not admit a call of the walk
+    /// ([`NsError::Busy`]), which may be made again: a walk of a launch view
+    /// alone.
+    Busy,
     /// A call failed, did not answer in time, or answered something else.
     Failed,
 }
 
 impl Unreached
 {
+    /// Why the walk whose lookup was answered the error `label` reached
+    /// nothing.
+    fn of(label: u64) -> Self
+    {
+        match NsError::from_label(label)
+        {
+            Some(NsError::NotFound | NsError::NotADirectory) => Self::Absent,
+            Some(NsError::Busy) => Self::Busy,
+            _ => Self::Failed,
+        }
+    }
+
     /// The namespace error a walk of the view answers with.
     pub(crate) const fn ns_error(self) -> NsError
     {
         match self
         {
             Self::Absent => NsError::NotFound,
+            Self::Busy => NsError::Busy,
             Self::Failed => NsError::IoError,
         }
     }
@@ -104,17 +121,7 @@ pub(crate) fn directory(
             {
                 let _ = syscall::cap_delete(cap);
             }
-            break Err(
-                if reply.label == NsError::NotFound.as_label()
-                    || reply.label == NsError::NotADirectory.as_label()
-                {
-                    Unreached::Absent
-                }
-                else
-                {
-                    Unreached::Failed
-                },
-            );
+            break Err(Unreached::of(reply.label));
         }
         let Some(cap) = first_cap(&reply)
         else

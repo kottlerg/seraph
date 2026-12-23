@@ -552,6 +552,15 @@ starts programs only
 ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md#image-verification)
 § Image Verification).
 
+A process of a job walks its job's launch view, whose view service forwards at most two calls of a
+job, and three of all jobs, to other servers at once, and answers a walk past them `NsError::Busy`
+([services/viewd/docs/view.md](../../services/viewd/docs/view.md) § Threads). Every `std::fs` path
+walk sends such a request again, pausing as a spawn refused `CWD_BUSY` does (§ Working directory):
+for `viewd_labels::BUSY_WAIT_MS` (20 s) at most from the walk's first such answer, and not once the
+next pause would reach the thread's call deadline (§ Call deadline). It then fails
+`ErrorKind::ResourceBusy`, so threads that open files at once wait for each other, and an open fails
+this way only when other walks take each freed place, or a server holds the places, past the wait.
+
 A cap on an unmounted filesystem is dead: vfsd's `UNMOUNT` revokes the
 driver's endpoint, which frees every cap derived from it in every
 `CSpace`
@@ -786,14 +795,15 @@ view service walks the path in the child's view: a path the view holds is the ch
 directory, and one it does not is refused `CWD_ABSENT`, `NotFound` here, with nothing started. std
 never substitutes another directory. A path outside the tmpfs trees is walked only while the view
 service's jobs threads have a walk to spare, one a job and two a session at once, and is refused
-`CWD_BUSY` otherwise (services/viewd/docs/view.md § Threads): std sends the request again, pausing 2
-ms and then twice as long each time, at most 64 ms, for `viewd_labels::CWD_BUSY_WAIT_MS` (20 s) at
-most, and stops early when the next pause would reach the thread's call deadline (§ Call deadline);
-either way the spawn then fails `ResourceBusy`. A request sent again that the deadline ends fails
-`TimedOut`, as any call does. A walk a stalled server holds ends within the wait, but a freed place
-goes to whichever spawn asks first, so a spawn can wait the whole bound and still fail. The child's
-`PWD` is the path named, so its `std::env::current_dir` answers it. A spawner with no recorded path
-names none, and the child has no working directory.
+`CWD_BUSY` otherwise (services/viewd/docs/view.md § Threads), as is one its view's namespace threads
+answer `Busy` (§ Namespace capabilities): std sends the request again, pausing 2 ms and then twice
+as long each time, at most 64 ms, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, and stops early
+when the next pause would reach the thread's call deadline (§ Call deadline); either way the spawn
+then fails `ResourceBusy`. A request sent again that the deadline ends fails `TimedOut`, as any call
+does. A walk a stalled server holds ends within the wait, but a freed place goes to whichever spawn
+asks first, so a spawn can wait the whole bound and still fail. The child's `PWD` is the path named,
+so its `std::env::current_dir` answers it. A spawner with no recorded path names none, and the child
+has no working directory.
 
 ### The own app's files
 

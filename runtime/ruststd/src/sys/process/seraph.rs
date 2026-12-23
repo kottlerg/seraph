@@ -91,7 +91,9 @@ use crate::thread::JoinHandle;
 use super::CommandEnvs;
 use super::env::{CommandEnv, CommandResolvedEnvs};
 
-use crate::os::seraph::{call_failed, deadline_call, destroy_process_call, procmgr_busy_call};
+use crate::os::seraph::{
+    BusyWait, call_failed, deadline_call, destroy_process_call, procmgr_busy_call,
+};
 use ipc::{procmgr_errors, procmgr_labels, viewd_errors, viewd_labels};
 
 /// Sentinel `event_post` payload used by `Process::Drop` to unblock the
@@ -2508,9 +2510,9 @@ fn app_request(
 /// the job's leader waits for the referral's end ([`await_referral`]). A
 /// request refused `CWD_BUSY`, its walk to the working directory not
 /// admitted while other walks wait on servers, is sent again after
-/// `viewd_labels::cwd_busy_pause` for `viewd_labels::CWD_BUSY_WAIT_MS` at
-/// most, and not once its next pause would reach the thread's call
-/// deadline, so the refusal, not the deadline, ends the spawn.
+/// a pause for `viewd_labels::BUSY_WAIT_MS` at most, and not once its next
+/// pause would reach the thread's call deadline ([`BusyWait`]), so the
+/// refusal, not the deadline, ends the spawn.
 ///
 /// # Errors
 ///
@@ -2521,8 +2523,7 @@ fn app_request(
 /// call's error.
 fn install_view(view: AppView, handle: u64, cwd: Option<&str>, ipc_ptr: *mut u64) -> io::Result<()> {
     let cwd = cwd.map(str::as_bytes);
-    let started = crate::time::Instant::now();
-    let mut pause = 0;
+    let mut busy = BusyWait::new();
     loop {
         let (code, ticket) = view_request(view, handle, cwd, ipc_ptr)?;
         match (code, ticket) {
@@ -2530,15 +2531,7 @@ fn install_view(view: AppView, handle: u64, cwd: Option<&str>, ipc_ptr: *mut u64
             (_, Some(ticket)) if !view.inherit => {
                 return await_referral(view.job, ticket, ipc_ptr);
             }
-            (viewd_errors::CWD_BUSY, _) => {
-                let ms = |d: crate::time::Duration| {
-                    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-                };
-                let left = crate::os::seraph::call_time_left().map(ms);
-                pause = viewd_labels::cwd_busy_pause(pause, ms(started.elapsed()), left)
-                    .ok_or_else(|| map_viewd_error(code))?;
-                crate::thread::sleep(crate::time::Duration::from_millis(pause));
-            }
+            (viewd_errors::CWD_BUSY, _) if busy.pause() => {}
             (code, _) => return Err(map_viewd_error(code)),
         }
     }

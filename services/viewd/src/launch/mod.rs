@@ -137,7 +137,7 @@ const _: () = assert!(EVENTS as usize >= PROCESSES_MAX);
 // ends at the first call its server does not answer, so a walk a stalled
 // server holds frees its place within one bound; the protocol's wait covers
 // two, a freed place taken once by another launch first.
-const _: () = assert!(vl::CWD_BUSY_WAIT_MS >= 2 * crate::walk::CALL_TIMEOUT_MS as u64);
+const _: () = assert!(vl::BUSY_WAIT_MS >= 2 * crate::walk::CALL_TIMEOUT_MS as u64);
 
 // The tickets' bounds are the protocol's, and a session holds at most a
 // job's quota for each job it holds.
@@ -1870,7 +1870,7 @@ fn stated<'a>(
 /// # Errors
 ///
 /// `CWD_ABSENT` for a working directory the view does not hold, `CWD_BUSY`
-/// when its walk is not admitted, `LIMIT` when the event queue's observers
+/// when its walk, or a forward of it, is not admitted, `LIMIT` when the event queue's observers
 /// are all held ([`Observers`]), `IO_ERROR` when the walk fails, and those
 /// of `calls::install`, each with whether the child's observer was bound.
 fn install(
@@ -1925,7 +1925,12 @@ fn install(
         )
         {
             Some(Ok(cap)) => Some(cap),
-            None => return Err(fail(&staged, viewd_errors::CWD_BUSY)),
+            // Not admitted among the jobs threads' walks, or among the
+            // launch views' forwards once it reached the child's view.
+            None | Some(Err(crate::walk::Unreached::Busy)) =>
+            {
+                return Err(fail(&staged, viewd_errors::CWD_BUSY));
+            }
             Some(Err(crate::walk::Unreached::Absent)) =>
             {
                 return Err(fail(&staged, viewd_errors::CWD_ABSENT));

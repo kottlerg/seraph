@@ -67,6 +67,11 @@ pub enum NsError
     /// Server cannot satisfy the request due to resource exhaustion
     /// (table full, allocator failure, …).
     OutOfResources = 12,
+    /// The server did not admit the request while others wait: nothing was
+    /// done, and the same request may be sent again once one of them ends.
+    /// The view service answers it for a launch view's walk it cannot
+    /// forward now (`services/viewd/docs/view.md` § Threads).
+    Busy = 13,
 }
 
 impl NsError
@@ -97,6 +102,7 @@ impl NsError
             10 => Self::IoError,
             11 => Self::NotSupported,
             12 => Self::OutOfResources,
+            13 => Self::Busy,
             _ => return None,
         })
     }
@@ -126,6 +132,7 @@ mod tests
         assert_eq!(NsError::IoError.as_label(), 10);
         assert_eq!(NsError::NotSupported.as_label(), 11);
         assert_eq!(NsError::OutOfResources.as_label(), 12);
+        assert_eq!(NsError::Busy.as_label(), 13);
     }
 
     #[test]
@@ -136,7 +143,7 @@ mod tests
             match NsError::from_label(label)
             {
                 Some(error) => assert_eq!(error.as_label(), label),
-                None => assert!(label == 0 || label > 12, "label {label} has an error"),
+                None => assert!(label == 0 || label > 13, "label {label} has an error"),
             }
         }
         assert_eq!(NsError::from_label(u64::MAX), None);
@@ -160,6 +167,7 @@ mod tests
             NsError::IoError,
             NsError::NotSupported,
             NsError::OutOfResources,
+            NsError::Busy,
         ]
         {
             assert_ne!(err.as_label(), 0);

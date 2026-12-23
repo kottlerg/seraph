@@ -36,13 +36,15 @@ pub(crate) const DIRECTORY_RIGHTS: namespace_protocol::NamespaceRights =
             | namespace_protocol::rights::EXEC,
     );
 
-/// The error code of a walk to a store directory that reached none.
+/// The error code of a walk to a store directory that reached none. The walk
+/// starts at the session's vfsd root, which no launch view's bound holds
+/// back, so `Busy` there is a server out of its contract.
 const fn walk_error(unreached: Unreached) -> u64
 {
     match unreached
     {
         Unreached::Absent => viewd_errors::NOT_FOUND,
-        Unreached::Failed => viewd_errors::IO_ERROR,
+        Unreached::Busy | Unreached::Failed => viewd_errors::IO_ERROR,
     }
 }
 

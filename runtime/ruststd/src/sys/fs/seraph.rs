@@ -103,7 +103,7 @@ use crate::vec::Vec;
 use crate::sys::time::SystemTime;
 use crate::sys::{unsupported, unsupported_err};
 
-use crate::os::seraph::deadline_call;
+use crate::os::seraph::{BusyWait, deadline_call};
 use crate::string::String;
 use crate::sys::stdio::seraph::{Stderr, Stdin, Stdout};
 use argv_env::dev::{DESCRIPTOR_PREFIX, DevPath, Stream, dev_path};
@@ -580,6 +580,10 @@ const NS_DEFINED_RIGHTS: u64 = {
 /// `root_cap`, with the endpoint rights it carries, when `requested_rights` includes every right in
 /// [`NS_DEFINED_RIGHTS`], and `InvalidInput` otherwise, since no hop
 /// narrows the anchor; file walks reject it with `InvalidInput`.
+///
+/// A request answered `Busy`, which the view service did not admit, is sent
+/// again after a pause ([`BusyWait`], one wait for the whole walk); one still
+/// not admitted at the wait's end fails `ResourceBusy`.
 fn walk_components(
     root_cap: u64,
     path_str: &str,
@@ -654,6 +658,7 @@ fn walk_components(
     let mut current_owns = false;
     let mut size_hint: u64 = 0;
     let mut leaf_kind = NodeKind::Dir;
+    let mut busy: Option<BusyWait> = None;
 
     while let Some(request) = walk.request()
     {
@@ -683,6 +688,10 @@ fn walk_components(
                 return Err(err);
             }
         };
+        if reply.label == NsError::Busy.as_label() && busy.get_or_insert_with(BusyWait::new).pause()
+        {
+            continue;
+        }
         if reply.label != 0
         {
             if current_owns
@@ -2481,6 +2490,8 @@ fn ns_error_to_io(label: u64) -> io::Error
             io::const_error!(io::ErrorKind::Unsupported, "ns: not supported"),
         l if l == NsError::OutOfResources.as_label() =>
             io::const_error!(io::ErrorKind::OutOfMemory, "ns: server out of resources"),
+        l if l == NsError::Busy.as_label() =>
+            io::const_error!(io::ErrorKind::ResourceBusy, "ns: request not admitted"),
         _ => io::Error::other("ns: unknown error"),
     }
 }

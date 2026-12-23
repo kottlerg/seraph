@@ -354,7 +354,7 @@ impl Drop for SettleBatch
 {
     fn drop(&mut self)
     {
-        let _ = syscall::cap_revoke(self.driver_ep);
+        let _ = syscall::cap_revoke_all(self.driver_ep);
         let _ = syscall::cap_delete(self.driver_ep);
     }
 }

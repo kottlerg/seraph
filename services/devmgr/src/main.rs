@@ -2635,7 +2635,7 @@ impl ServedDriver
     {
         if self.ep != 0
         {
-            let _ = syscall::cap_revoke(self.ep);
+            let _ = syscall::cap_revoke_all(self.ep);
             let _ = syscall::cap_delete(self.ep);
         }
         if let Some(dev_caps) = &self.dev_caps

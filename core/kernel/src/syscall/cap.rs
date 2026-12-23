@@ -2709,15 +2709,17 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 
 /// Liveness backstop for `sys_cap_revoke`: the maximum number of batches one
 /// syscall runs before returning `Interrupted`. At `MAX_REVOKE_EDITS` edits
-/// per batch this covers ~2.7 × 10^8 edits (~1.3 × 10^8 revoked nodes), which
-/// a subtree can exceed: at a 72-byte slot per node, some 9 to 18 GiB of slots
-/// hold one that large. The bound is still correct, because the backstop loses
-/// no work: every node a batch revokes stays revoked, so a caller that retries
-/// after `Interrupted` resumes on the remaining subtree, and a fixed subtree of
-/// any size is revoked by finitely many retries. Only sustained concurrent
-/// re-derivation can keep a retry from finishing.
+/// per batch this covers about 10^6 edits (at least half as many revoked nodes),
+/// about 0.2 s at an assumed 200 ns an edit, so a caller under a run limit
+/// (core/kernel/docs/scheduler.md § Run Limit), whose count this syscall does
+/// not reset, gets back to user space to yield long before a limit of seconds.
+/// A subtree can exceed the bound, which loses no work: every node a batch
+/// revokes stays revoked, so a caller that retries after `Interrupted` resumes
+/// on the remaining subtree, and a fixed subtree of any size is revoked by
+/// finitely many retries. Only sustained concurrent re-derivation can keep a
+/// retry from finishing.
 #[cfg(not(test))]
-const MAX_REVOKE_BATCHES: u32 = 1 << 20;
+const MAX_REVOKE_BATCHES: u32 = 1 << 12;
 
 /// Pin `slot_idx` of `cspace` for the duration of a multi-batch revoke
 /// (see `CapabilitySlot::pinned`).

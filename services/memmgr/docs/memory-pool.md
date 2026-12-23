@@ -1040,7 +1040,10 @@ under G is held to a batch, a span or an index: a run joins the pool's ordered i
 merged with its neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`, and a region's
 unmap and cut in spans of `REGION_SPAN_CHUNKS`; a grant is found by its region id in its record's
 grant tree, in O(log g) of the caller's g grants; a size class's walk and a record's lists are
-bounded or indexed; a walk of a budget chain (a charge, its admission and a fault's reservation, a
+bounded or indexed; the revokes of a dead process's charge-only grants, whose length the lendees
+choose, run under no lock with a yield after each and after each kernel call within one, so at most
+one call's `MAX_REVOKE_BATCHES`, about 0.2 s at an assumed 200 ns an edit, counts at a time
+(§ Reclamation); a walk of a budget chain (a charge, its admission and a fault's reservation, a
 resident count, a reclaim rate or floor, a limit event, the free of a chain) visits at most
 `MAX_NODE_DEPTH` (256) nodes (§ Distribution policy), reading at most 8 slots a node, so an eviction
 slice's 512 rate walks read at most about 655 000 slots, about 7 ms at an assumed 10 ns a slot; a
@@ -1688,7 +1691,8 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
 2. Recheck the deferred list.
 3. Revoke the derivations of each grant charged through a charge-only node handle among the first
    `TEARDOWN_STEPS` (64) frames of the record's frame list, the frames the batch can reach, each
-   revoke made whole (`cap_revoke` repeated while it reports `Interrupted`), and then mark each
+   revoke made whole (`cap_revoke` repeated, after a yield, while it reports `Interrupted`) and
+   followed by a yield, so none nears the run limit (§ Concurrency, Run limit), and then mark each
    grant revoked; a revoke the kernel refuses is marked too, and the quiescence check keeps its
    frame deferred while a derivation remains. Each grant is marked as being revoked under G first,
    and the revokes run with neither G nor the dead process's stripe held, as a grant's zero does

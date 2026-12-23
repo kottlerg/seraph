@@ -1091,7 +1091,7 @@ fn release_write_frame(frame: WriteFrame, aspace: u64)
         return;
     }
     crate::sys::reserve::unreserve_pages(frame.range);
-    let _ = syscall::cap_revoke(frame.cap);
+    let _ = syscall::cap_revoke_all(frame.cap);
     let _ = syscall::cap_delete(frame.cap);
     release_frame_run(frame.region_id);
 }
@@ -1258,7 +1258,7 @@ fn write_frame_chunk(
     let lent_away = !lent_kept && reply.is_ok();
     if lent_away
     {
-        let _ = syscall::cap_revoke(frame.cap);
+        let _ = syscall::cap_revoke_all(frame.cap);
     }
     // `Interrupted` and `WouldBlock` (the thread's call deadline passed) are
     // the errors a call can return after the driver received the message;

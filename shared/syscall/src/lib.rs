@@ -2004,7 +2004,7 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 ///   transfer, or a range split is already in flight on this slot, or the kernel found a
 ///   corrupted derivation link (the revoke is incomplete).
 /// - `Interrupted` (-16) — the kernel's liveness backstop tripped: the
-///   subtree was larger than one call covers (about 1.3 × 10^8 nodes), or
+///   subtree was larger than one call covers (about 5 × 10^5 nodes), or
 ///   concurrent derivation kept extending it; everything revoked so far stays
 ///   revoked, and a retry continues (see [`cap_revoke_all`]).
 pub fn cap_revoke(slot: u64) -> Result<(), i64>
@@ -2016,14 +2016,15 @@ pub fn cap_revoke(slot: u64) -> Result<(), i64>
 }
 
 /// [`cap_revoke`], retried while the kernel reports `Interrupted` (the
-/// multi-batch liveness backstop) — each retry continues clearing the
-/// surviving subtree, so the loop finishes on a fixed subtree, however large,
+/// multi-batch liveness backstop), after a yield of the CPU, which also
+/// resets the thread's run count, so a caller under a run limit may revoke a
+/// subtree of any size — each retry continues clearing the surviving subtree, so the loop finishes on a fixed subtree, however large,
 /// and once concurrent derivation stops. The call sites that must fully clear
 /// a subtree before releasing its root (teardown/reclaim paths) use this form.
 ///
-/// Retries are bounded: each `Interrupted` round already represents ~10^8
-/// kernel-side edits, so 4096 rounds cover a fixed subtree of about 5 × 10^11
-/// nodes (some 36 TB of 72-byte slots), and exhausting the bound means an
+/// Retries are bounded: each `Interrupted` round already represents about
+/// 10^6 kernel-side edits, so 2^20 rounds cover a fixed subtree of about
+/// 5 × 10^11 nodes (some 36 TB of 72-byte slots), and exhausting the bound means an
 /// adversarial deriver is outpacing revocation — the caller gets the
 /// final `Interrupted` back rather than this wrapper spinning forever.
 ///
@@ -2031,7 +2032,7 @@ pub fn cap_revoke(slot: u64) -> Result<(), i64>
 /// As for [`cap_revoke`]; `Interrupted` only after the retry bound.
 pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
 {
-    const MAX_RETRIES: u32 = 4096;
+    const MAX_RETRIES: u32 = 1 << 20;
     let mut last = Ok(());
     for _ in 0..MAX_RETRIES
     {
@@ -2039,7 +2040,9 @@ pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
         match last
         {
             Err(e) if e == SyscallError::Interrupted as i64 =>
-            {}
+            {
+                thread_yield()?;
+            }
             other => return other,
         }
     }

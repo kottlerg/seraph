@@ -159,8 +159,8 @@ subcommands! {
         /// Mirror `rootfs/` into the sysroot, re-synthesise test fixtures,
         /// choose the harness, the bootloader knobs and the log-level
         /// configuration the image boots, and regenerate `disk.img` without
-        /// invoking cargo. The mirror is authoritative over `system/config/`+`data/`
-        /// (deletions in `rootfs/` are pruned); use `--repack-only` to pack a
+        /// invoking cargo. The mirror is authoritative over `system/config/`,
+        /// `system/tests/data/` and `data/` (deletions in `rootfs/` are pruned); use `--repack-only` to pack a
         /// hand-staged sysroot without it (the repository's data files, the
         /// log-level configuration among them, are installed either way; pack
         /// another configuration with `--log-levels`). Every pack re-signs
@@ -823,14 +823,18 @@ args! {
         #[arg(long, default_value = "30", requires = "runs")]
         pub timeout: u64,
 
-        /// Regex marking a successful run of `--runs`. On match, with no
-        /// svcmgr line before it giving up or losing the harness, no svcmgr
+        /// Regex marking a successful run of `--runs`. On match, with no line
+        /// before it that the harness is lost (svcmgr's, giving up or losing
+        /// svctest, ubench or, for a usertest image, sessiond; or sessiond's
+        /// for the end of the session usertest leads), no svcmgr
         /// refusal of a configuration file anywhere in the log, and every
         /// `--require`, `--crash-reports` and `--whole-lines` check holding,
         /// the log is discarded and the run is classified PASS. The default is the
         /// terminal marker `[<harness>] ALL TESTS PASSED`
         /// ([`docs/testing.md`](../../docs/testing.md)) of the one harness the
-        /// image boots, as its pack recorded it, or `[ktest] SELECTED TESTS
+        /// image boots, as its pack recorded it, for usertest
+        /// `[<profile>:usertest] ALL TESTS PASSED`, with its session's
+        /// profile before its name, or `[ktest] SELECTED TESTS
         /// PASSED` for a focused ktest, which `--runs` takes only with
         /// `--ktest-only-ok`; an image that boots no harness, or several, has
         /// none, and `--runs` then needs this option. Override for other rootfs
@@ -899,7 +903,9 @@ args! {
         pub hold_on_hang: bool,
 
         /// Grace window of `--runs`, in seconds, after the first `--fail`
-        /// match, svcmgr's line for the harness's failed launch or death, or
+        /// match, svcmgr's line for the failed launch or death of the harness
+        /// (of sessiond, for a usertest image), sessiond's line for the end of
+        /// the session usertest leads, or
         /// svcmgr's refusal of a configuration file (xtask/README.md, rules 1
         /// to 3 of the outcome precedence) before the run is `SIGKILLed`. A kernel fault dump is
         /// multi-line and may be followed by secondary-CPU faults; killing on
@@ -994,7 +1000,8 @@ args! {
         /// `SVCTEST_FIXTURES`, with `SVCTEST_PHASES` for a set that selects
         /// phases, which svctest checks the image against. The pack then
         /// leaves the programs layer out of the image. Refused when a recipe
-        /// the set needs is missing.
+        /// the set needs is missing, and when the bundle to be packed is
+        /// ktest's.
         #[arg(long, value_name = "SET")]
         pub svctest: Option<SvctestSet>,
 
@@ -1007,7 +1014,8 @@ args! {
         /// image grants, and sessiond's test recipe staged over its default.
         /// Refused when
         /// crashd's or oomd's staged recipe is svctest's test recipe, which
-        /// an earlier svctest staging left and only the re-mirror replaces.
+        /// an earlier svctest staging left and only the re-mirror replaces,
+        /// and when the bundle to be packed is ktest's.
         /// The pack then leaves the programs layer out of the image.
         #[arg(long, conflicts_with = "svctest")]
         pub ubench: bool,
@@ -1021,7 +1029,7 @@ args! {
         /// `system/config/profiles/`, and its image grants into
         /// `system/config/grants/`. Refused when svctest's or ubench's
         /// recipe is staged, which an earlier staging left and only the
-        /// re-mirror replaces.
+        /// re-mirror replaces, and when the bundle to be packed is ktest's.
         #[arg(long, conflicts_with_all = ["svctest", "ubench"])]
         pub usertest: bool,
 

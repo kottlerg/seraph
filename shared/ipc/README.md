@@ -138,10 +138,19 @@ rows that contradict one another or claim a shared label. The gate returns a `ga
 request, the only form in which a handler reads it, or a `gate::Refused` one whose capabilities it
 has deleted and whose `reply` the loop sends: `REQUEST_REFUSED` with the reason, or
 `FAULT_REPLY_KILL` for a fault message. A protocol whose labels a stop source serves takes its rows
-from `stop_labels::rows`. sessiond serves this way, a table for each kind of its endpoints
-(`sessiond_labels::SERVICE_TABLE`, `STOP_TABLE`, `RESOLVE_TABLE` and `BOOTSTRAP_TABLE`, the last on
-its round endpoints); the other servers move to
-the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
+from `stop_labels::rows`. The requests served this way are:
+
+- sessiond's, a table for each kind of its endpoints (`sessiond_labels::SERVICE_TABLE`,
+  `STOP_TABLE`, `RESOLVE_TABLE` and `BOOTSTRAP_TABLE`, the last on its round endpoints);
+- the view service's (`viewd_labels::TABLE`);
+- procmgr's of an app's creation and on a process handle (`procmgr_labels::APP_TABLE`,
+  `HANDLE_TABLE`);
+- logd's on its session minter and its sessions' endpoints (`log_labels::MINTER_TABLE`,
+  `SESSION_TABLE`);
+- vfsd's on its session minter (`vfsd_labels::MINTER_TABLE`);
+- a filesystem driver's on its per-session endpoints (`fs_labels::ENDPOINT_TABLE`).
+
+Every other request moves to the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
 [#1918](https://github.com/kottlerg/seraph/issues/1918).
 
 ---

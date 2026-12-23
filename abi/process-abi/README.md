@@ -165,10 +165,11 @@ account). A reader treats fields that name bytes outside the region as no blob.
 
 ### Fixed CSpace slot conventions
 
-The fields listed above are the only well-known slots. Service-specific
-capabilities (device handles, BAR/IRQ caps, block-device endpoints, registry
-caps, …) are delivered by the creator to the child over the `ipc::bootstrap`
-protocol on `creator_endpoint_cap`, not through `ProcessInfo`.
+The fields listed above are the only well-known slots. A capability of one service or device (a
+device handle, a BAR or IRQ cap, a block-device endpoint, a registry cap) reaches a process in one
+of two ways. A process whose view an installer committed, as an app's is, finds it by name in the
+`granted` table. Every other process requests it of its creator over the `ipc::bootstrap` protocol
+on `creator_endpoint_cap`.
 
 | Slot | Content |
 |---|---|

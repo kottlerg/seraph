@@ -20,11 +20,13 @@
 //! procmgr, memmgr (the heap bootstraps from it), and service-registry
 //! endpoints; the stdio ring memory and notification caps that back
 //! `std::io`; the namespace root and current-directory caps; the log
-//! endpoint; and the pager endpoint. It also carries the IPC buffer, the TLS
-//! template, argv/env, and the main-thread layout. Service-specific
-//! capabilities (device caps, block-device endpoints, etc.) are requested by
-//! the child at startup over IPC on the creator endpoint — see
-//! `ipc::bootstrap`.
+//! endpoint; the pager endpoint; an app's bundle directory; and the named
+//! capabilities of the granted table. It also carries the IPC buffer, the TLS
+//! template, argv/env, and the main-thread layout. A capability of one service
+//! or device reaches a process in one of two ways: a process whose view an
+//! installer committed, as an app's is, finds it by name in
+//! [`ProcessInfo::granted`]; every other process requests it at startup over
+//! IPC on the creator endpoint (`ipc::bootstrap`).
 
 // Under `rustc-dep-of-std` (build-std), use the core facade and no_core
 // so this crate can sit inside std's dep graph. Mirrors abi/syscall and
@@ -595,9 +597,10 @@ pub const ARGV_ENV_MAX_BYTES: u64 = ARGV_ENV_MAX_PAGES * 4096;
 ///
 /// All slot indices refer to the process's own `CSpace`, and each cap field is
 /// a `u64`, the width of a capability handle. Only the cap slots named by
-/// this struct's fields are delivered through this page; service-specific
-/// capabilities come from the creator over IPC at startup (see
-/// `ipc::bootstrap`).
+/// this struct's fields are delivered through this page. A capability of one
+/// service or device is among them, by name in [`Self::granted`], in a process
+/// whose view an installer committed; in every other process it comes from the
+/// creator over IPC at startup (see `ipc::bootstrap`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ProcessInfo

@@ -15,6 +15,7 @@
 //! is a usage line and [`EXIT_USAGE`], before any operand runs.
 
 use std::fmt::Display;
+use std::io;
 
 /// The exit status of a tool one of whose operands failed.
 pub const EXIT_FAILURE: i32 = 1;
@@ -138,30 +139,30 @@ fn operands(args: &[String]) -> Result<&[String], String>
 /// path reaches the parent of the working directory. With no working
 /// directory path to join (`std::env::current_dir` fails), a relative operand
 /// is returned as it is, and opens through the working directory's capability.
-#[must_use]
-pub fn resolve(operand: &str) -> String
+///
+/// # Errors
+///
+/// `NotFound` for an empty operand, which names no file: joined to the
+/// working directory it would name that directory.
+pub fn resolve(operand: &str) -> io::Result<String>
 {
-    if operand.starts_with('/')
+    let cwd = std::env::current_dir().ok();
+    match absolute_in(cwd.as_ref().and_then(|c| c.to_str()), operand)
     {
-        return shell_path::resolve_path("/", operand);
-    }
-    match std::env::current_dir()
-    {
-        Ok(cwd) => match cwd.to_str()
-        {
-            Some(cwd) => shell_path::resolve_path(cwd, operand),
-            None => operand.to_owned(),
-        },
-        Err(_) => operand.to_owned(),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(operand.to_owned()),
+        resolved => resolved,
     }
 }
 
-/// `operand` resolved as [`resolve`] does, but only to an absolute path:
-/// `None` for a relative operand when the working directory's path is
-/// unknown. A tool that compares two operands' paths (`cp`, `mv`) uses this,
-/// since a relative path and an absolute one can name the same file.
-#[must_use]
-pub fn absolute(operand: &str) -> Option<String>
+/// `operand` resolved as [`resolve`] does, but only to an absolute path. A
+/// tool that compares two operands' paths (`cp`, `mv`) uses this, since a
+/// relative path and an absolute one can name the same file.
+///
+/// # Errors
+///
+/// `NotFound` for an empty operand, and `InvalidInput` for a relative one
+/// when the working directory's path is unknown.
+pub fn absolute(operand: &str) -> io::Result<String>
 {
     let cwd = std::env::current_dir().ok();
     absolute_in(cwd.as_ref().and_then(|c| c.to_str()), operand)
@@ -169,15 +170,31 @@ pub fn absolute(operand: &str) -> Option<String>
 
 /// [`absolute`] against the working directory path `cwd`, `None` when it
 /// is unknown.
-#[must_use]
-pub fn absolute_in(cwd: Option<&str>, operand: &str) -> Option<String>
+///
+/// # Errors
+///
+/// Those of [`absolute`].
+pub fn absolute_in(cwd: Option<&str>, operand: &str) -> io::Result<String>
 {
+    if operand.is_empty()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "an empty path names no file",
+        ));
+    }
     if operand.starts_with('/')
     {
-        return Some(shell_path::resolve_path("/", operand));
+        return Ok(shell_path::resolve_path("/", operand));
     }
     cwd.filter(|c| c.starts_with('/'))
         .map(|c| shell_path::resolve_path(c, operand))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "relative, and the working directory's path is unknown",
+            )
+        })
 }
 
 /// Write `<tool>: <subject>: <error>` on stderr.
@@ -293,13 +310,28 @@ mod tests
     #[test]
     fn an_operand_is_absolute_only_against_a_known_working_directory()
     {
-        assert_eq!(absolute_in(None, "f.txt"), None);
-        assert_eq!(absolute_in(Some("rel"), "f.txt"), None);
-        assert_eq!(absolute_in(None, "/d/./f.txt"), Some("/d/f.txt".to_owned()));
+        let refused = |cwd| absolute_in(cwd, "f.txt").unwrap_err().kind();
+        assert_eq!(refused(None), io::ErrorKind::InvalidInput);
+        assert_eq!(refused(Some("rel")), io::ErrorKind::InvalidInput);
+        assert_eq!(absolute_in(None, "/d/./f.txt").unwrap(), "/d/f.txt");
+        assert_eq!(absolute_in(Some("/d/x"), "../f.txt").unwrap(), "/d/f.txt");
+    }
+
+    // Defect guarded: an empty operand joined to the working directory, so
+    // `rm -r ""` removes it.
+    #[test]
+    fn an_empty_operand_names_no_file()
+    {
         assert_eq!(
-            absolute_in(Some("/d/x"), "../f.txt"),
-            Some("/d/f.txt".to_owned())
+            absolute_in(Some("/d"), "").unwrap_err().kind(),
+            io::ErrorKind::NotFound
         );
+        assert_eq!(
+            absolute_in(None, "").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(resolve("").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(absolute("").unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     // Defect guarded: an absolute operand passed on with a `..` the
@@ -307,6 +339,6 @@ mod tests
     #[test]
     fn an_absolute_operand_is_collapsed()
     {
-        assert_eq!(resolve("/data/../programs/./ls"), "/programs/ls");
+        assert_eq!(resolve("/data/../programs/./ls").unwrap(), "/programs/ls");
     }
 }

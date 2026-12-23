@@ -35,7 +35,7 @@ fn main()
     let mut total = Counts::default();
     for operand in parsed.operands
     {
-        let bytes = match std::fs::read(resolve(operand))
+        let bytes = match resolve(operand).and_then(std::fs::read)
         {
             Ok(bytes) => bytes,
             Err(e) =>

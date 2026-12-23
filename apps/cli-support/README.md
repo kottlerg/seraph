@@ -18,6 +18,8 @@ learns its working directory's path from its spawner
 path, a relative operand opens through the working directory's capability as it is. `absolute` is
 `resolve` for a tool that compares two operands' paths (`cp`, `mv`): with no working directory
 path it refuses a relative operand, since a relative path and an absolute one can name one file.
+Both refuse an empty operand as a file that does not exist, in every tool, since joined to the
+working directory it would name that directory.
 
 No tool reads standard input: there are no pipes, and the shell has no end-of-input key, so a
 command waiting on input would hold the shell. A file operand is required where POSIX would read

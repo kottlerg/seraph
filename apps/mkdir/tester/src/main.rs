@@ -40,6 +40,22 @@ fn main()
         &run,
     );
 
+    // Defect guarded: -p refusing a directory whose parent takes no new
+    // directory: an entry of the view's root, and the root itself.
+    for existing in ["/scratch", "..", "/"]
+    {
+        let run = t.run(&["-p", existing]);
+        t.check(
+            run.code == Some(0),
+            &format!("-p {existing} exits non-zero"),
+            &run,
+        );
+    }
+
+    // Defect guarded: an empty operand taken for the working directory.
+    let run = t.run(&["-p", ""]);
+    t.check(run.code == Some(1), "-p '' does not exit 1", &run);
+
     // Defect guarded: a missing parent made without -p.
     let run = t.run(&["x/y"]);
     t.check(

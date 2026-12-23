@@ -32,7 +32,7 @@ fn entries(path: &str) -> std::io::Result<Vec<String>>
 /// What to list for `operand`: its names if a directory, else nothing.
 fn group(operand: &str) -> std::io::Result<Group>
 {
-    let path = resolve(operand);
+    let path = resolve(operand)?;
     let names = if std::fs::metadata(&path)?.is_dir()
     {
         Some(entries(&path)?)

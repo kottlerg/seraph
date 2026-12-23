@@ -45,6 +45,15 @@ fn main()
         &run,
     );
 
+    // Defect guarded: an empty operand taken for the working directory, an
+    // existing directory left without error.
+    let run = t.run(&[""]);
+    t.check(
+        run.code == Some(1),
+        "an empty operand does not exit 1",
+        &run,
+    );
+
     // Defect guarded: no operand accepted.
     let run = t.run(&[]);
     t.check(run.code == Some(2), "no operand is not a usage error", &run);

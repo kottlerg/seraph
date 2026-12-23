@@ -42,7 +42,7 @@ fn main()
     let mut any = false;
     for operand in files
     {
-        let bytes = match std::fs::read(resolve(operand))
+        let bytes = match resolve(operand).and_then(std::fs::read)
         {
             Ok(bytes) => bytes,
             Err(e) =>

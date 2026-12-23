@@ -101,5 +101,21 @@ fn main()
         &run,
     );
 
+    // Defect guarded: an empty operand taken for the working directory, which
+    // -r then removes.
+    let run = t.run(&["-r", ""]);
+    t.check(run.code == Some(1), "rm -r '' does not exit 1", &run);
+    let run = t.run(&["-rf", ""]);
+    t.check(
+        run.code == Some(0) && run.err.is_empty(),
+        "rm -rf '' is not passed as an operand that does not exist",
+        &run,
+    );
+    t.check(
+        std::fs::metadata(t.dir()).is_ok(),
+        "rm -r '' removed the working directory",
+        &run,
+    );
+
     t.pass();
 }

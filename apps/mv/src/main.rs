@@ -7,9 +7,10 @@
 //! target. Within one directory a move is a rename. Seraph's filesystems
 //! rename only within a directory, so a file moved to another directory is
 //! copied there and then removed, and a directory moved to another directory
-//! is an error. A source that is the target itself, or that cannot be moved,
-//! is an error line, and the sources after it are still moved. No standard
-//! input is read (apps/mv/README.md).
+//! is an error. A target that exists and is not a directory is never replaced.
+//! A source whose path is the target's, or that cannot be moved, is an error
+//! line, and the sources after it are still moved. No standard input is read
+//! (apps/mv/README.md).
 
 use std::fs::File;
 
@@ -22,23 +23,23 @@ const SYNOPSIS: &str = "source dest | source... directory";
 /// line is written here.
 fn move_one(source: &str, target: &str) -> bool
 {
-    let (Some(from), Some(to)) = (absolute(source), absolute(target))
-    else
+    let from = match absolute(source)
     {
-        let relative = if source.starts_with('/')
+        Ok(path) => path,
+        Err(e) =>
         {
-            target
+            report(TOOL, source, &e);
+            return false;
         }
-        else
+    };
+    let to = match absolute(target)
+    {
+        Ok(path) => path,
+        Err(e) =>
         {
-            source
-        };
-        report(
-            TOOL,
-            relative,
-            &"relative, and the working directory's path is unknown",
-        );
-        return false;
+            report(TOOL, target, &e);
+            return false;
+        }
     };
     if from == to
     {
@@ -75,11 +76,14 @@ fn move_one(source: &str, target: &str) -> bool
 }
 
 /// Move the file `from` to `to` in another directory: copy its bytes, then
-/// remove it. The source is removed only once the copy is whole.
+/// remove it. The source is removed only once the copy is whole. A target
+/// that exists is `AlreadyExists` before anything is written, as a rename's
+/// is: it may be the source itself under another spelling, which a copy would
+/// empty and the removal then lose.
 fn copy_then_remove(from: &str, to: &str) -> std::io::Result<()>
 {
     let mut reader = File::open(from)?;
-    let mut writer = File::create(to)?;
+    let mut writer = File::create_new(to)?;
     std::io::copy(&mut reader, &mut writer)?;
     writer.sync_all()?;
     std::fs::remove_file(from)
@@ -93,8 +97,11 @@ fn main()
     {
         usage(TOOL, SYNOPSIS)
     };
-    let is_dir =
-        |operand: &str| std::fs::metadata(cli_support::resolve(operand)).is_ok_and(|m| m.is_dir());
+    let is_dir = |operand: &str| {
+        cli_support::resolve(operand)
+            .and_then(std::fs::metadata)
+            .is_ok_and(|m| m.is_dir())
+    };
     let Ok(pairs) = mv::plan(parsed.operands, is_dir)
     else
     {

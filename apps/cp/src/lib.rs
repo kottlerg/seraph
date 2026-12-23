@@ -3,7 +3,39 @@
 
 // apps/cp/src/lib.rs
 
-//! The operand plan of `cp`: which target each source is copied to.
+//! The operand plan of `cp`, which target each source is copied to, and the
+//! comparison that finds a target that needs no copy.
+
+use std::io::Read;
+
+/// The bytes [`same_bytes`] compares at a time.
+const BLOCK: usize = 64 * 1024;
+
+/// Whether `a` and `b` hold the same bytes to their ends.
+///
+/// # Errors
+///
+/// The first error of a read of either.
+pub fn same_bytes(mut a: impl Read, mut b: impl Read) -> std::io::Result<bool>
+{
+    let limit = u64::try_from(BLOCK).unwrap_or(u64::MAX);
+    let (mut left, mut right) = (Vec::with_capacity(BLOCK), Vec::with_capacity(BLOCK));
+    loop
+    {
+        left.clear();
+        right.clear();
+        a.by_ref().take(limit).read_to_end(&mut left)?;
+        b.by_ref().take(limit).read_to_end(&mut right)?;
+        if left != right
+        {
+            return Ok(false);
+        }
+        if left.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+}
 
 /// The last non-empty component of `path`; trailing slashes are ignored, and
 /// a path of slashes alone has none.
@@ -62,6 +94,23 @@ mod tests
     fn args(list: &[&str]) -> Vec<String>
     {
         list.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    // Defect guarded: a difference past the first block missed, a stream that
+    // ends early taken for the same bytes, or a short read taken for a
+    // difference.
+    #[test]
+    fn bytes_are_the_same_only_to_both_ends()
+    {
+        let long: Vec<u8> = (0..=u8::MAX).cycle().take(BLOCK * 2 + 3).collect();
+        let (head, tail) = long.split_at(7);
+        assert!(same_bytes(&long[..], head.chain(tail)).unwrap());
+        assert!(same_bytes(&[][..], &[][..]).unwrap());
+        let mut last = long.clone();
+        *last.last_mut().unwrap() ^= 1;
+        assert!(!same_bytes(&long[..], &last[..]).unwrap());
+        assert!(!same_bytes(&long[..], &long[..BLOCK]).unwrap());
+        assert!(!same_bytes(&long[..BLOCK], &long[..]).unwrap());
     }
 
     // Defect guarded: two operands with no directory planned to anywhere but

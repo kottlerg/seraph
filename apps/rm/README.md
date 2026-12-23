@@ -17,6 +17,7 @@ base app `seraph.commands`, which a session finds as `/commands/rm`.
   operand exit `0`; without `-f`, no operand is a usage error.
 - An operand whose last component is `.` or `..`, or that resolves to `/`, is refused
   (`refusing to remove '.', '..' or '/'`) before anything is removed.
+- An empty operand is one that does not exist.
 - It writes nothing to stdout. A failed operand is an error line `rm: <operand>: <error>` on stderr
   and the operands after it are still removed.
 - Exit `0` when every operand was removed or passed by `-f`, `1` when one failed or was refused,
@@ -35,7 +36,8 @@ directory `/scratch/rm-t`, runs `/commands/rm` in it, and checks:
 - a directory is refused without `-r` and removed with it, with its nested files;
 - a missing operand exits `1`, and under `-f` exits `0` with no stderr;
 - `-f` alone exits `0`, and no operand exits `2`;
-- `rm -rf .` and `rm -rf ..` exit `1` and remove nothing, `/scratch` surviving the second.
+- `rm -rf .` and `rm -rf ..` exit `1` and remove nothing, `/scratch` surviving the second;
+- `rm -r ""` exits `1` and `rm -rf ""` exits `0`, and neither removes the working directory.
 
 When every check passes it prints `[rm-tester] PASS` and exits `0`.
 

@@ -517,6 +517,9 @@ fn format_hint(dir: &Path) -> String
 fn load_seed(dir: &Path, work_tree: &Path, public: &PublicKey) -> Result<Seed>
 {
     let path = dir.join(SEED_FILE);
+    // Refused before the hinted read: the hint's advice, to remove the
+    // directory, is not for a good key that lies in the work tree.
+    refuse_inside(&path, work_tree)?;
     let seed = read_seed(&path, work_tree).with_context(|| format_hint(dir))?;
     ensure!(
         seed.public_key() == *public,
@@ -1348,9 +1351,15 @@ mod tests
                 let (held, moved) = (dir.join(&seed), tree.join("seed"));
                 fs::rename(&held, &moved).unwrap();
                 std::os::unix::fs::symlink(&moved, &held).unwrap();
+                let error = match Identity::load(&dir, None, &tree, &mut no_draw)
+                {
+                    Ok(_) => panic!("{} read out of the work tree", seed.display()),
+                    Err(error) => format!("{error:#}"),
+                };
                 assert!(
-                    Identity::load(&dir, None, &tree, &mut no_draw).is_err(),
-                    "{}",
+                    error.contains("lies inside the work tree")
+                        && !error.contains("composite signature format"),
+                    "{}: {error}",
                     seed.display()
                 );
                 fs::remove_file(&held).unwrap();

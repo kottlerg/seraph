@@ -2258,14 +2258,16 @@ pub const ROOT_SCOPE_WORDS: usize = 1 + ROOT_LABEL_MAX / 8;
 /// The scope a process's tree gives a root and the root's label, as
 /// [`QUERY_IDENTITY`] and [`QUERY_ROOT`] answer them: the boot store's
 /// anchor makes the root a system root, whatever else lists it, and the tree's
-/// anchor set a machine root; a root neither holds has no scope.
+/// anchor set a machine root; a root neither holds, or that the boot store
+/// revokes, has no scope.
 ///
 /// On the wire: one word, the scope, then the label in [`ROOT_LABEL_MAX`]
 /// bytes, NUL-padded, in little-endian words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootScope<'a>
 {
-    /// One bit of [`TRUST_SCOPES`], or 0 when the tree holds no such root.
+    /// One bit of [`TRUST_SCOPES`], or 0 when the tree holds no such root or
+    /// the boot store revokes it.
     pub scope: u64,
     /// The root's label: the boot store anchor's for a system root, the
     /// trust file's for a machine root; 1 to [`ROOT_LABEL_MAX`] bytes with
@@ -2277,7 +2279,7 @@ pub struct RootScope<'a>
 
 impl<'a> RootScope<'a>
 {
-    /// No scope: the tree holds no such root.
+    /// No scope: the tree holds no such root, or the boot store revokes it.
     pub const NONE: RootScope<'static> = RootScope {
         scope: 0,
         label: &[],
@@ -3571,15 +3573,16 @@ pub const RELEASE_TREE_CREATOR: u64 = 58;
 ///
 /// Replies `SUCCESS` with the [`RootScope`] in its [`ROOT_SCOPE_WORDS`]
 /// data words: the boot store's root a system root, a root of the sender's
-/// tree's anchor set a machine root, and no scope when neither holds it.
-/// procmgr reads the sender's own tree only, so the answer does not differ by
-/// whether another tree holds the root; it allocates nothing, and its work is
-/// bounded by `objsig::SET_MAX` roots: the set read once, then a lookup in
-/// the store and one in the set. `UNAUTHORIZED` when the sender's signature
-/// policy does not hold the app role, as for [`READ_APP_FILE`];
-/// `INVALID_BADGE` when no live process has the badge; `SIGNATURE_REFUSED`
-/// when the tree's set no longer reads as one set. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 59: `QUERY_ROOT`.
+/// tree's anchor set a machine root, and no scope when neither holds it or the
+/// boot store revokes it. procmgr reads the sender's own tree only, so the
+/// answer does not differ by whether another tree holds the root; it allocates
+/// nothing, and its work is bounded by `objsig::SET_MAX` roots: the set read
+/// once, then a lookup in the store and one in the set. `UNAUTHORIZED` when
+/// the sender's signature policy does not hold the app role, as for
+/// [`READ_APP_FILE`]; `INVALID_BADGE` when no live process has the badge;
+/// `SIGNATURE_REFUSED` when the tree's set no longer reads as one set.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 59:
+/// `QUERY_ROOT`.
 pub const QUERY_ROOT: u64 = 59;
 
 /// Read a statement's index through a verified-index handle: sent on the

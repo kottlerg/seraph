@@ -8,8 +8,8 @@
 /// Request handled.
 pub const SUCCESS: u64 = 0;
 /// ELF image validation failed, or the image holds more loadable segments or
-/// pages than a create loads (docs/limits.md § procmgr, `LOAD_SEGMENTS_MAX`,
-/// `IMAGE_PAGES_MAX`).
+/// pages than a create loads (`LOAD_SEGMENTS_MAX` and `IMAGE_PAGES_MAX` of
+/// `services/procmgr/process-table/src/image_load.rs`).
 pub const INVALID_ELF: u64 = 1;
 /// Out of memory during process creation.
 pub const OUT_OF_MEMORY: u64 = 2;

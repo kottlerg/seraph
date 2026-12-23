@@ -441,8 +441,10 @@ pub const INVALID_ARGUMENT: u64 = 5;
 /// A step was not made. For [`OPEN_SESSION`], memmgr, procmgr, vfsd or the
 /// session's view service refused it, and `data[0]` carries that server's
 /// error, or 0 for a step of sessiond's own or a call that went unanswered.
-/// For [`RESOLVE_ENDPOINT`], no SEND was made, or the endpoint is not made
-/// at present; the client may ask again.
+/// For [`SESSION_STDIO`] and [`START_SESSION`], procmgr refused it, `data[0]`
+/// carries procmgr's error, or 0 for a failed call, and the session is ended.
+/// For [`RESOLVE_ENDPOINT`], no SEND was made, or the endpoint is not made at
+/// present; the client may ask again.
 pub const CREATE_FAILED: u64 = 6;
 /// The key names no session of the interface that has not started.
 pub const NO_SESSION: u64 = 7;

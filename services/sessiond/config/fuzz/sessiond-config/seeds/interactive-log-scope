@@ -1,2 +1,2 @@
-leader = app test.seraph.a main
+leader = app test.seraph.a main
 log_scope = sessions base console

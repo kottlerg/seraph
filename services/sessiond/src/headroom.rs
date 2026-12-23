@@ -124,23 +124,21 @@ const THREADS: u64 = {
 
 /// Slots one session's making takes at most, each term the named count of
 /// a step's slots, summed whether or not the step gives its slots back before
-/// the next: every capability the entry keeps ([`Session::CAPS`]) and
-/// those sessiond keeps for it on logd's side, then those taken on the way,
-/// the vfsd and logd opens', the statement's, the space roots, up to
+/// the next: every capability the entry keeps ([`Session::CAPS`]), then
+/// those taken on the way, the vfsd and logd opens', the statement's, the space roots, up to
 /// [`sessiond_config::spaces::SPACES_MAX`], held through the view service's
 /// start, its start's, the app leader's create, view install, tree
 /// configuration and observation, and its adoption by the view service; the
 /// endpoints a `revoke` profile's session replenishes; and the caps of the
 /// request that asked for the session and of a reply. Each
 /// other kind of [`Thread`] takes fewer slots at once than a session's
-/// making: a logd restart's three copies of a session's at a time, an end's
+/// making: a logd restart's receive copy of one session's endpoint at a time, an end's
 /// badged SEND, a round's reply, the statement reader's process, its
 /// rounds and its handle, or a resolve's parent and copy. A resolved parent
 /// stays in its session's entry, which [`Session::CAPS`] counts, but is made
 /// after the session, so a resolve that makes one holds the mark too
 /// (`crate::resolve`).
 const REQUEST_SLOTS: u64 = Session::CAPS as u64
-    + logd::Logd::KEPT_SLOTS
     + vfsd::Vfsd::OPEN_SLOTS
     + logd::Logd::OPEN_SLOTS
     + trust::Trust::OPEN_SLOTS
@@ -157,11 +155,11 @@ const REQUEST_SLOTS: u64 = Session::CAPS as u64
 
 /// General-allocation headroom of sessiond's `CSpace` below which it tops
 /// the pool up: a session's making for each thread that can take slots
-/// while one tops up. About 1540 slots.
+/// while one tops up. About 1510 slots.
 const CSPACE_LOW_WATER: u64 = THREADS * REQUEST_SLOTS;
 
-/// Headroom a top-up funds: twice the mark, about 55 slot pages, so a top-up
-/// comes only after about 35 more sessions.
+/// Headroom a top-up funds: twice the mark, about 54 slot pages, so a top-up
+/// comes only after about 34 more sessions.
 const CSPACE_TOPUP_SLOTS: u64 = 2 * CSPACE_LOW_WATER;
 
 /// sessiond's `CSpace` headroom, shared by every sessiond thread.

@@ -339,12 +339,10 @@ session minter, its `logd.sessions` seed, once the session's budget nodes are ma
 view service and leader are created (`OPEN_SESSION`,
 [services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Session minter): it creates
 the endpoint and keeps its original, derives from it a `SEND|GRANT` parent it keeps, and hands logd
-the receive side, a `SEND|GRANT` derived from the original, and a charge-only handle to the
-session's services node, to which logd charges the session's record. A refused open fails the
-session's open (`CREATE_FAILED`), logd's code logged. The open carries the session's read scope,
-which sessiond resolves from the profile's `log_scope`: its own owner, the system's origin, every
-entry, or the owners of the profiles `sessions` names, which it reads from the profiles it has
-loaded and logs a name it holds none of
+the receive side alone. A refused open fails the session's open (`CREATE_FAILED`), logd's code
+logged. The open carries the session's read scope, which sessiond resolves from the profile's
+`log_scope`: its own owner, the system's origin, every entry, or the owners of the profiles
+`sessions` names, which it reads from the profiles it has loaded and logs a name it holds none of
 ([services/sessiond/docs/configuration.md](docs/configuration.md) § Image profiles). sessiond
 derives from the parent a `SEND|GRANT` badged `log_labels::READER_BADGE` and hands it the view
 service before `INIT` as the named capability `logd.read`, and
@@ -363,9 +361,8 @@ no name a system service registered.
 At a session's end, on whichever thread ends it, sessiond revokes and deletes the parent, which ends
 every process's capability on the endpoint, and posts the original to its end queue, with no call
 and no lock. The log end thread receives it, sends `END_SESSION` on the original under the minter's
-end badge, which logd answers after every line queued before it, and deletes the original and the
-charge handle. sessiond keeps each session it opened on logd, ending ones included, until logd
-answers its end.
+end badge, which logd answers after every line queued before it, and deletes the original. sessiond
+keeps each session it opened on logd, ending ones included, until logd answers its end.
 
 logd's end does not end the sessions' endpoints, which sessiond holds. logd's first
 `RESET_SESSIONS`, at sessiond's start, replies a receive copy of logd's end queue, to which

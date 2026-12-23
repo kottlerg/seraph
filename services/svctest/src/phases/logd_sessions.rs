@@ -12,16 +12,16 @@
 //!
 //! The session is opened as docs/capability-model.md § Per-session endpoint
 //! pattern describes: svctest makes the endpoint and keeps its original, hands
-//! logd a receive-only copy and a `SEND|GRANT` derived from the original, and
-//! a charge-only handle to a node of its own. It keeps a `SEND|GRANT` parent,
+//! logd a receive-only copy derived from it. It keeps a `SEND|GRANT` parent,
 //! from which it derives the badged senders of the session's processes and
 //! services.
 //!
 //! - `logd_sessions`: `RESET_SESSIONS` through the test minter replies
 //!   `SESSION_OK` with no cap, since the end-queue copy goes to sessiond's
 //!   minter only. `OPEN_SESSION` replies `SESSION_OK` and a session id, and
-//!   `SESSION_INVALID` for a request of two caps, a profile name longer than
-//!   its bound and a class code outside the two; on `logd.query`, a client
+//!   `SESSION_INVALID` for a request of no cap, a profile name longer than
+//!   its bound and a class code outside the two; the gate refuses a request
+//!   of a second cap by its count; on `logd.query`, a client
 //!   badge, the gate refuses it by kind. A process's badge on the
 //!   session endpoint registers a name and sends a line, and a service's badge
 //!   sends a line; `QUERY_SLOTS` shows both slots under one session
@@ -69,7 +69,6 @@ use ipc::stream_labels::{
     level_bits,
 };
 
-use super::fs_sessions::{charge_handle, sub_node};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -88,9 +87,6 @@ pub(super) const CALL_BOUND_MS: u32 = 5000;
 /// How long a line on an endpoint logd no longer receives on waits for an
 /// answer: a test wait bound, long against logd's answer to a session line.
 const UNSERVED_BOUND_MS: u32 = 200;
-
-/// The max of the node the session's services are charged to, in pages.
-const NODE_MAX: u64 = 4;
 
 /// The session's owner.
 const OWNER: OwnerId = OwnerId([0x5e; 16]);
@@ -188,19 +184,13 @@ pub(super) struct Fresh
     pub(super) original: u64,
     /// The `SEND|GRANT` parent the badged senders derive from.
     pub(super) parent: u64,
-    /// The node the session's services are charged to.
-    node: u64,
     /// The receive side handed logd.
     receive: u64,
-    /// The `SEND|GRANT` handed logd.
-    send: u64,
-    /// The charge-only handle handed logd.
-    charge: u64,
 }
 
 impl Fresh
 {
-    /// A new endpoint with the caps an `OPEN_SESSION` carries.
+    /// A new endpoint with the receive side an `OPEN_SESSION` carries.
     pub(super) fn new(phase: &str) -> Self
     {
         let original = std::os::seraph::create_endpoint()
@@ -209,50 +199,32 @@ impl Fresh
             .unwrap_or_else(|e| panic!("{phase}: deriving the receive side failed ({e})"));
         let parent = syscall::cap_derive(original, syscall::RIGHTS_EP_SEND_GRANT)
             .unwrap_or_else(|e| panic!("{phase}: deriving the SEND parent failed ({e})"));
-        let send = syscall::cap_derive(original, syscall::RIGHTS_EP_SEND_GRANT)
-            .unwrap_or_else(|e| panic!("{phase}: deriving the SEND handed logd failed ({e})"));
-        let node = sub_node(
-            std::os::seraph::startup_info().memmgr_endpoint,
-            NODE_MAX,
-            phase,
-        );
-        let charge = charge_handle(node, phase);
         Self {
             original,
             parent,
-            node,
             receive,
-            send,
-            charge,
         }
     }
 
-    /// Delete every cap the phase made for the session. The ones a call moved
-    /// are stale handles, whose delete is refused harmlessly.
+    /// Delete every cap the phase made for the session. A receive side a call
+    /// moved is a stale handle, whose delete is refused harmlessly.
     pub(super) fn delete(&self)
     {
-        for cap in [
-            self.receive,
-            self.send,
-            self.charge,
-            self.parent,
-            self.original,
-            self.node,
-        ]
+        for cap in [self.receive, self.parent, self.original]
         {
             let _ = syscall::cap_delete(cap);
         }
     }
 }
 
-/// A valid `OPEN_SESSION` over `fresh`'s caps.
+/// A valid `OPEN_SESSION` over `fresh`'s receive side.
 fn open_request(fresh: &Fresh, phase: &str) -> IpcMessage
 {
     let scope = Scope::new(&[OWNER]).unwrap_or_else(|| panic!("{phase}: no read scope"));
     open_request_as(fresh, Class::Server, OWNER, PROFILE, scope, phase)
 }
 
-/// A valid `OPEN_SESSION` over `fresh`'s caps for a session of `class`,
+/// A valid `OPEN_SESSION` over `fresh`'s receive side for a session of `class`,
 /// `owner` and `profile`, whose readers see `scope`.
 fn open_request_as(
     fresh: &Fresh,
@@ -265,8 +237,6 @@ fn open_request_as(
 {
     minter_message(&MinterRequest::Open(Open {
         receive: fresh.receive,
-        send: fresh.send,
-        charge: fresh.charge,
         class,
         owner,
         profile: ProfileName::new(profile).unwrap_or_else(|| panic!("{phase}: no profile name")),
@@ -274,7 +244,7 @@ fn open_request_as(
     }))
 }
 
-/// An `OPEN_SESSION` over `fresh`'s caps built by hand: `head` is data word
+/// An `OPEN_SESSION` over `fresh`'s receive side built by hand: `head` is data word
 /// 0, `profile` the bytes from word 3.
 fn crafted_open(fresh: &Fresh, head: u64, profile: &[u8]) -> IpcMessage
 {
@@ -284,7 +254,7 @@ fn crafted_open(fresh: &Fresh, head: u64, profile: &[u8]) -> IpcMessage
         .words(1, &[low, high])
         .bytes(3, profile)
         .build();
-    msg.replace_caps(&[fresh.receive, fresh.send, fresh.charge]);
+    msg.replace_caps(&[fresh.receive]);
     msg
 }
 
@@ -505,14 +475,27 @@ fn check_reset_carries_no_cap(minter: u64, phase: &str)
     );
 }
 
-/// The `OPEN_SESSION` requests logd refuses `SESSION_INVALID`, and its
-/// refusal by kind on `query`, a client badge.
+/// The `OPEN_SESSION` requests logd refuses `SESSION_INVALID`, the gate's
+/// refusal of one with a second cap, and its refusal by kind on `query`, a
+/// client badge.
 fn check_open_refusals(minter: u64, query: u64, phase: &str)
 {
+    let none = Fresh::new(phase);
+    let mut msg = open_request(&none, phase);
+    msg.replace_caps(&[]);
+    minter_call(minter, &msg, SESSION_INVALID, "OPEN_SESSION with no cap");
+    none.delete();
+    // A SEND on the endpoint beside its receive side.
     let two = Fresh::new(phase);
     let mut msg = open_request(&two, phase);
-    msg.replace_caps(&[two.receive, two.send]);
-    minter_call(minter, &msg, SESSION_INVALID, "OPEN_SESSION with two caps");
+    msg.replace_caps(&[two.receive, two.parent]);
+    let reply = call(minter, &msg, "OPEN_SESSION with two caps");
+    assert_eq!(
+        refusal_of(&reply),
+        Some(Refusal::CapCount),
+        "{phase}: OPEN_SESSION with two caps: logd replied {:#x}",
+        reply.label
+    );
     two.delete();
     // A profile length past the bound, over words that hold the bound.
     let long = Fresh::new(phase);

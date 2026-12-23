@@ -1077,9 +1077,8 @@ impl Sessiond
     }
 
     /// Open the session `key`'s log endpoint, of the profile `record` and the
-    /// origin class `class`, logd's memory for it charged to the services
-    /// node of `opened`, what was made for the session so far
-    /// (`logd::Logd::open`): `opened` with the endpoint. When it fails, the
+    /// origin class `class` (`logd::Logd::open`): `opened`, what was made for
+    /// the session so far, with the endpoint. When it fails, the
     /// relay `relay` (0 for none) is deleted, what `opened` holds deleted,
     /// the session ended and its slot `slot` released, and the code
     /// `CREATE_FAILED` carries is 0: logd's code is logged.
@@ -1096,7 +1095,6 @@ impl Sessiond
             class,
             record.owner.to_bytes(),
             &record.name,
-            opened.services_node,
             self.read_scope(record),
         )
         {

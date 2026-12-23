@@ -87,9 +87,11 @@ torn down, and svctest unmounts it.
   existed. A file of the rfc5424 format starts with no such line, since a collector reads each of
   its lines as a syslog message alone. The line counts towards the file's size, and a line that
   would take a new file past `LOGDISK_FILE_BYTES` after it still has that file to itself.
-- A new file takes its number only once it exists. Once it does, every file numbered at or below
-  the newest less `LOGDISK_FILES` is deleted. No file is renamed, so the numbers kept are
-  consecutive whenever logdisk stops.
+- A new file takes its number only once it exists. Once it does, every file numbered at or below the
+  newest less `LOGDISK_FILES` is deleted, before the layout line is written, so on a full partition
+  the deletion frees the space the line takes. A start whose layout line cannot be written does not
+  fail: its first page goes to a new file, as after any failed write. No file is renamed, so the
+  numbers kept are consecutive whenever logdisk stops.
 - The FAT driver writes through to the device on every write
   ([services/fs/fat/docs/crash-safety.md](../fs/fat/docs/crash-safety.md)), so a line is on disk
   once its write is answered.
@@ -146,7 +148,8 @@ and the drop count, from the walk's gaps and from a failed write.
 
 The host tests of `src/lib.rs` cover the settings and the rotation's bounds, the files' names, the
 rotation at the size bound with the deletion of the oldest files, a new start's new file beside a
-torn one, a failed write's next page in a new file with no number skipped, the walk against
+torn one, a failed write's next page in a new file with no number skipped, a start and a rotation
+on a full partition, the walk against
 `shared/log-follow`'s fake logd with every gap reported once before the next line, a page read again
 or lost to a failed write, the `relayed` and `previous` settings, a `previous` entry's lack of wall
 time, the layout line at the head of each new console-format file and none in rfc5424, and the

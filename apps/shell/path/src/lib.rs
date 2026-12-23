@@ -4,9 +4,9 @@
 // apps/shell/path/src/lib.rs
 
 //! The shell's pure logic: lexical path resolution, the path a command runs,
-//! the refusal of a `display` entry read from its app's manifest, what a
-//! leader does with a job a launch was refused on, and the text
-//! of the lines that show an app's identity with its root's scope and label,
+//! the refusal of a `display` entry and the start of one that asks no part of
+//! the namespace, read from its app's manifest, what a leader does with a job a
+//! launch was refused on, and the text of the lines that show an app's identity with its root's scope and label,
 //! all without namespace I/O or IPC, so it is host-reachable, per
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
 
@@ -19,7 +19,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use app_manifest::Manifest;
+use app_manifest::{Ask, Manifest};
 use ipc::procmgr_labels::{TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM};
 use objsig::app::Presents;
 
@@ -147,6 +147,26 @@ pub fn display_entry<'a>(manifest: &'a [u8], exec: &str) -> Option<&'a [u8]>
         .entries()
         .find(|entry| entry.exec == exec.as_bytes())?;
     (entry.presents == Presents::Display).then_some(entry.name)
+}
+
+/// Whether the entry `entry` of the app whose manifest is `manifest` asks no
+/// part of the namespace. Its view then holds its own app, its declarations
+/// and its job's `/scratch` alone (docs/application-model.md § Base
+/// environment), so the shell starts it at `/`, which every view holds:
+/// started in the shell's working directory it would be refused wherever that
+/// is not one of those. `false` for a manifest that does not decode or names
+/// no such entry, which leaves the launch to the view service.
+#[must_use]
+pub fn asks_no_namespace(manifest: &[u8], entry: &[u8]) -> bool
+{
+    Manifest::decode(manifest)
+        .ok()
+        .and_then(|decoded| decoded.entry(entry))
+        .is_some_and(|entry| {
+            entry
+                .asks()
+                .all(|ask| matches!(ask, Ask::Pty | Ask::Capability(_)))
+        })
 }
 
 /// The name of the trust scope `scope`, one bit of procmgr's
@@ -428,6 +448,39 @@ mod tests
         assert_eq!(display_entry(MANIFEST_TEXT, "bin/term"), None);
         assert_eq!(display_entry(MANIFEST_TEXT, "bin/other"), None);
         assert_eq!(display_entry(b"entry = \n", "bin/view"), None);
+    }
+
+    // Defect caught: an entry that asks nothing started in a directory its view
+    // does not hold, which refuses the launch, or one that asks a part of the
+    // namespace, or that the manifest does not describe, moved out of the
+    // working directory.
+    #[test]
+    fn only_an_entry_that_asks_no_namespace_starts_at_the_root()
+    {
+        let asks = |asks: &str| {
+            let text = format!("entry = e\nexec = bin/e\npresents = none\n{asks}");
+            asks_no_namespace(text.as_bytes(), b"e")
+        };
+        assert!(asks(""));
+        assert!(asks("asks = logd.read\n"));
+        assert!(asks("asks = pty\n"));
+        for part in [
+            "designated",
+            "files",
+            "namespace",
+            "namespace:read",
+            "home",
+            "commands",
+            "temp",
+            "runtime",
+            "volume:v",
+            "space:s",
+        ]
+        {
+            assert!(!asks(&format!("asks = {part}\n")), "{part}");
+        }
+        assert!(!asks("asks = nothing-known\n"));
+        assert!(!asks_no_namespace(MANIFEST_TEXT, b"other"));
     }
 
     // Defect caught: a label shown with a control character, an escape

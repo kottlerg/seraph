@@ -55,7 +55,11 @@ shell/
   and its recorded path, in lockstep, so each external command starts in it and
   reads its path from `std::env::current_dir` (the runtime passes it to the child,
   [runtime/ruststd/README.md](../../runtime/ruststd/README.md)); the tools resolve
-  their relative operands against it.
+  their relative operands against it. An app's entry whose manifest asks no part of
+  the namespace (no ask but `pty` and named capabilities) starts at `/` instead:
+  its view holds the shell's working directory in few places, and a launch in a
+  directory the view does not hold is refused (`CWD_ABSENT`). An entry that asks
+  a part of the namespace that leaves the working directory out is refused so.
 - **External commands**: a bare name `<cmd>` resolves to `/commands/<cmd>`, the command of an
   app of the session's sets; a command holding a `/` is a path, resolved against the working
   directory as every path argument is, and runs what it names: an app's executable under
@@ -97,7 +101,9 @@ shell/
 ## Architecture
 
 A dedicated reader thread owns the process stdin lock and feeds lines to the
-main loop over an `mpsc` channel; the main loop never reads stdin directly. When
+main loop over an `mpsc` channel; the main loop never reads stdin directly. A line
+is the bytes read, which a child receives unchanged; at the prompt, one that is not
+UTF-8 is an error line, and only the end of stdin ends the shell. When
 an external command runs, a per-child waiter thread posts the child's exit onto
 the same channel and two pump threads relay the child's stdout/stderr to the
 shell's own stdout/stderr. The main loop then forwards subsequent input lines to
@@ -140,28 +146,28 @@ shell holds no capabilities but those its session gives its leader.
 
 ## Testing
 
-Per-program tester at `tester/` (crate `shell-tester`), installed to
-`/system/tests/programs/shell` and run by the `usertest` orchestrator. It writes
-`/scratch/test.txt` (`shell-tester-marker`) and makes `/files/usertest-shell`, launches
-`/commands/shell` in its job over piped stdio, and drives it a command at a time, reading to each
-next prompt before it writes the next line: `echo hello-shell`; `pwd` (`/`); `cd /scratch`, then
-`pwd`, `ls` (`test.txt`), `cat test.txt` and `ls ..` (`scratch`); `cd ..` and `cd scratch`
-relative, then `pwd`; `hello`; `/apps/test.seraph.stdiotest/bin/stdiotest`, fed one line to prove
-stdin forwarding (`shouted: HELLO-STDIO`, `PASS`); `commands`, whose output holds a line starting
-`hello: seraph.hello hello, system root `; `/apps/test.seraph.shell.targets/bin/display`, refused
-with a stderr line saying it presents display; `cd /files/usertest-shell`, then
-`/apps/test.seraph.shell.targets/bin/plain`, refused `CWD_ABSENT` since `plain` asks nothing, so its
-view holds no `/files`, and nothing started; and an absent path
-(`/apps/test.seraph.shell.targets/bin/absent`), an absent bare name (`absent`) and a file that is no
-program (`/scratch/test.txt`), each of which fails with an error line while the shell reads on. The
-shell exits cleanly at end-of-input. `ls /` lists `files`: a command the shell launches takes the
-rules folded along the job's path, under which the shell's `namespace` grant covers a reader's
-`namespace:read`. It exits non-zero on any mismatch. The terminal interactive
-path (the `$ ` prompt rendered via the terminal) and the leader's launches (`hello` through
-`/commands`, a name `/commands` does not hold, and `commands`) are covered by
-`cargo xtask test terminal`. The pure parts (the command path, the app path and its manifest,
-the display decision, the identity lines and the label escape) are host tests of `shell-path`.
-See [docs/testing.md](../../docs/testing.md).
+Per-program tester at `tester/` (crate `shell-tester`), installed to `/system/tests/programs/shell`
+and run by the `usertest` orchestrator. It writes `/scratch/test.txt` (`shell-tester-marker`) and
+makes `/files/usertest-shell`, launches `/commands/shell` in its job over piped stdio, and drives it
+a command at a time, reading to each next prompt before it writes the next line: `echo hello-shell`;
+`pwd` (`/`); `cd /scratch`, then `pwd`, `ls` (`test.txt`), `cat test.txt` and `ls ..` (`scratch`);
+`cd ..` and `cd scratch` relative, then `pwd`; `hello`; `/apps/test.seraph.stdiotest/bin/stdiotest`,
+fed one line to prove stdin forwarding (`shouted: HELLO-STDIO`, `PASS`); `commands`, whose output
+holds a line starting `hello: seraph.hello hello, system root `;
+`/apps/test.seraph.shell.targets/bin/display`, refused with a stderr line saying it presents
+display; `cd /files/usertest-shell`, then `echo` and `/apps/test.seraph.shell.targets/bin/plain`,
+which ask nothing and start at `/`, `pwd`, which starts in the directory, and `temp`, refused
+`CWD_ABSENT` and not started, since it asks `temp` alone, so its view holds no `/files`; and an
+absent path (`/apps/test.seraph.shell.targets/bin/absent`), an absent bare name (`absent`), a file
+that is no program (`/scratch/test.txt`) and a line that is not UTF-8, each of which fails with an
+error line while the shell reads on. The shell exits cleanly at end-of-input. `ls /` lists `files`:
+a command the shell launches takes the rules folded along the job's path, under which the shell's
+`namespace` grant covers a reader's `namespace:read`. It exits non-zero on any mismatch. The
+terminal interactive path (the `$ ` prompt rendered via the terminal) and the leader's launches
+(`hello` through `/commands`, a name `/commands` does not hold, and `commands`) are covered by
+`cargo xtask test terminal`. The pure parts (the command path, the app path and its manifest, the
+display decision, the start at `/`, the identity lines and the label escape) are host tests of
+`shell-path`. See [docs/testing.md](../../docs/testing.md).
 
 ## Relevant Design Documents
 

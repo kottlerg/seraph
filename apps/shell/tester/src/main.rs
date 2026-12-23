@@ -58,9 +58,13 @@ const FIXTURE_TEXT: &str = "shell-tester-marker\n";
 const FILES_DIR: &str = "/files/usertest-shell";
 
 /// The directory of the executables of the test app whose entries are the
-/// shell's refusal targets: `display`, which presents `display`, and
-/// `plain`, which asks nothing.
+/// shell's targets: `display`, which presents `display` and which it refuses,
+/// and `plain`, which asks nothing.
 const TARGETS: &str = "/apps/test.seraph.shell.targets/bin";
+
+/// A command whose entry asks `temp` alone, so its view holds a part of the
+/// namespace and no `/files`.
+const TEMP_COMMAND: &str = "/commands/temp";
 
 /// The executable the tester copies to [`AGENT_FILE`]: the runner's tester,
 /// a file of usertest's app.
@@ -120,10 +124,14 @@ impl Shell
     /// next prompt, the prompt left out.
     fn turn(&mut self, input: &str) -> String
     {
+        self.turn_bytes(input.as_bytes())
+    }
+
+    /// [`Self::turn`] with `input` as bytes, which need not be UTF-8.
+    fn turn_bytes(&mut self, input: &[u8]) -> String
+    {
         let stdin = self.stdin.as_mut().expect("the shell's stdin is open");
-        stdin
-            .write_all(input.as_bytes())
-            .expect("write a command line");
+        stdin.write_all(input).expect("write a command line");
         stdin.flush().expect("flush a command line");
         self.read_to_prompt()
     }
@@ -194,6 +202,7 @@ fn main()
     check_paths(&mut sh);
     check_launches(&mut sh);
     check_agent(&mut sh);
+    check_directories(&mut sh);
     check_refusals(&mut sh);
     check_failed_commands(&mut sh);
     let (err, ok) = sh.finish();
@@ -325,6 +334,28 @@ fn check_agent(sh: &mut Shell)
     );
 }
 
+/// The turns that start an entry that asks nothing from a directory its view
+/// does not hold: a command, and an app's entry by its path, which checks its
+/// own working directory and writes a line on stderr when it differs
+/// ([`check_error_lines`]).
+fn check_directories(sh: &mut Shell)
+{
+    sh.turn(&format!("cd {FILES_DIR}\n"));
+
+    // Defect guarded: an entry that asks no part of the namespace started in
+    // the shell's working directory, which its view does not hold, so `echo`
+    // and `date` fail anywhere but in a directory every view holds.
+    let out = sh.turn("echo from-files\n");
+    expect_line(&out, "from-files", "echo did not run from /files");
+    sh.turn(&format!("{TARGETS}/plain view pwd:/\n"));
+
+    // Defect guarded: an entry that asks the namespace moved out of the
+    // working directory with it.
+    let out = sh.turn("pwd\n");
+    expect_line(&out, FILES_DIR, "pwd did not run in the working directory");
+    sh.turn("cd /scratch\n");
+}
+
 /// The turns the shell refuses before a child starts: an entry that
 /// presents `display`, and a launch whose working directory the child's
 /// view does not hold. Their error lines are [`check_error_lines`]'s.
@@ -340,11 +371,9 @@ fn check_refusals(sh: &mut Shell)
     }
 
     // Defect guarded: a launch whose working directory the child's view does
-    // not hold started anyway, or its refusal not reported. `plain` asks
-    // nothing, so its view holds no `/files`.
-    let plain = format!("{TARGETS}/plain");
+    // not hold started anyway, or its refusal not reported.
     sh.turn(&format!("cd {FILES_DIR}\n"));
-    let out = sh.turn(&format!("{plain} view\n"));
+    let out = sh.turn(&format!("{TEMP_COMMAND} view\n"));
     if out.lines().any(|l| !l.starts_with("shell: running "))
     {
         fail(
@@ -377,6 +406,20 @@ fn check_failed_commands(sh: &mut Shell)
             "the shell did not read on after a failed command",
         );
     }
+
+    // Defect guarded: a line that is not UTF-8 taken for the end of input,
+    // which ends the shell.
+    let out = sh.turn_bytes(b"\xc3\n");
+    if !out.is_empty()
+    {
+        fail("a line that is not UTF-8 wrote output", &out);
+    }
+    let out = sh.turn("echo after-not-utf8\n");
+    expect_line(
+        &out,
+        "after-not-utf8",
+        "the shell did not read on after a line that is not UTF-8",
+    );
 }
 
 /// The shell's stderr `err` holds an error line for each failed or refused
@@ -389,9 +432,10 @@ fn check_error_lines(err: &str)
     for line in [
         "shell: command not found: absent".to_owned(),
         format!("shell: command not found: {absent}"),
+        "shell: the command line is not UTF-8".to_owned(),
     ]
     {
-        expect_line(err, &line, "an error line for a missing program is missing");
+        expect_line(err, &line, "an error line for a failed command is missing");
     }
     let error_of = |cmd: &str, holds: &dyn Fn(&str) -> bool| {
         err.lines().any(|l| {
@@ -408,15 +452,20 @@ fn check_error_lines(err: &str)
     {
         fail("no refusal line for an entry that presents display", err);
     }
-    if !error_of(&plain, &|rest| rest.contains("CWD_ABSENT"))
+    if !error_of(TEMP_COMMAND, &|rest| rest.contains("CWD_ABSENT"))
     {
         fail(
             "no CWD_ABSENT line for a launch with its working directory absent",
             err,
         );
     }
+    if error_of(&plain, &|_| true)
+    {
+        fail("an entry that asks nothing did not start from /files", err);
+    }
+    // A refused program started, or `plain` started elsewhere than at `/`.
     if err.lines().any(|l| l.starts_with("program-modes"))
     {
-        fail("a refused launch started its program", err);
+        fail("a program started that should not have, or not at /", err);
     }
 }

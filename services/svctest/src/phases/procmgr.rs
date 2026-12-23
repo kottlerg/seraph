@@ -1458,22 +1458,23 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 ///   places, and the order in which waiting trees take freed places; svctest
 ///   has no fatal sender.
 ///
-/// The last two checks are skipped, by a line that names the fixture, under a
-/// fixture set that does not stage it. The servers then refuse the held
-/// `FS_SESSION`s, the held creates fail with `IO_ERROR`, and svctest's own
-/// two requests are admitted again. Last, a
-/// second stalled create ([`ReadStall`]): its file server answers
-/// `FS_SESSION` and `FS_OPEN`, lends the first page of
+/// The last check alone is skipped, by a line that names the fixture, under a
+/// fixture set that does not stage `reserve-creator`; the `job-leader` profile
+/// is part of the services layer, so the check before it always runs. The
+/// servers then refuse the held `FS_SESSION`s, the held creates fail with
+/// `IO_ERROR`, and svctest's own two requests are admitted again. Last, a
+/// second stalled create ([`ReadStall`]): its file server answers `FS_SESSION`
+/// and `FS_OPEN`, lends the first page of
 /// `/system/tests/fixtures/programs/spawn-target` through `FS_READ_MEMORY`,
 /// then leaves the read of the second page unanswered, and that create must
 /// fail with `IO_ERROR` once procmgr's bound on the call passes
-/// (`FILE_CAP_CALL_TIMEOUT_MS`, services/procmgr/docs/ipc-interface.md
-/// § Label 13). While it is held, [`CONCURRENT_SPAWNERS`] threads each spawn
-/// `/system/tests/fixtures/programs/spawn-target` [`SPAWNS_PER_THREAD`]
-/// times, at once: std's spawn sends its create again while procmgr refuses
-/// it, so every child must start once the stall ends and exit cleanly. A
-/// closer thread answers procmgr's `FS_CLOSE`, so the close does not wait out
-/// a second bound.
+/// (`FILE_CAP_CALL_TIMEOUT_MS`, services/procmgr/docs/ipc-interface.md § Label
+/// 13). While it is held, [`CONCURRENT_SPAWNERS`] threads each spawn
+/// `/system/tests/fixtures/programs/spawn-target` [`SPAWNS_PER_THREAD`] times,
+/// at once: std's spawn sends its create again while procmgr refuses it, so
+/// every child must start once the stall ends and exit cleanly. A closer
+/// thread answers procmgr's `FS_CLOSE`, so the close does not wait out a
+/// second bound.
 pub fn procmgr_concurrent_spawn_phase(caps: &Caps)
 {
     use std::process::{Command, Stdio};

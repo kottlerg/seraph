@@ -177,14 +177,14 @@ impl Host
     /// passes (`phase`, for the messages).
     pub(super) fn start(leader: &JobLeader, phase: &str) -> Self
     {
-        Self::start_as(leader.relay(), IDENTITY_APP, IDENTITY_ENTRY, phase)
+        Self::start_as(leader, IDENTITY_APP, IDENTITY_ENTRY, phase)
     }
 
     /// [`Host::start`], the host the entry `entry` of the fixtures set's
-    /// app `identifier`, whose executable is program-modes, created through
-    /// `at`: a leader's relay, or procmgr's endpoint for a host in svctest's
-    /// own tree, outside every session.
-    pub(super) fn start_as(at: u64, identifier: &str, entry: &str, phase: &str) -> Self
+    /// app `identifier`, whose executable is program-modes. The leader's
+    /// relay launches the host before it answers the create, so its start finds
+    /// a committed view.
+    pub(super) fn start_as(leader: &JobLeader, identifier: &str, entry: &str, phase: &str) -> Self
     {
         let data = fixtures_set();
         let set = Set::parse(data.bytes())
@@ -196,7 +196,7 @@ impl Host
         };
         let creator = Creator::granting();
         let reply = create_app_at(
-            at,
+            leader.relay(),
             &launch.app,
             &launch.target(),
             (0, None, Some(&creator)),

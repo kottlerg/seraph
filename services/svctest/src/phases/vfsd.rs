@@ -8,14 +8,15 @@
 //! and the swap-partition refusals (§ Label 14); the hand-out itself is
 //! swapd's, so svctest never makes one.
 //!
-//! svctest holds three SENDs on vfsd's service endpoint, all seed-only:
+//! svctest holds four SENDs on vfsd's service endpoint, all seed-only:
 //! `vfsd.mount`, a client badge carrying `MOUNT_AUTHORITY`, `vfsd.deny`, a
-//! client badge with no right, and `vfsd.swap`, a client badge carrying
-//! `SWAP_AUTHORITY`. Every `MOUNT` case
+//! client badge with no right, `vfsd.swap`, a client badge carrying
+//! `SWAP_AUTHORITY`, and `vfsd.sessions.test`, a session-minter badge, which
+//! the `vfsd_sessions` and session-minter phases use. Every `MOUNT` case
 //! leaves the mount table as it found it: the deny case and the rejection
-//! cases (a mounted path, a mounted partition at a fresh path, a short
-//! path) install nothing and spawn no driver, which each checks through the
-//! replies and the mounted filesystems afterwards.
+//! cases (a mounted path, a mounted partition at a fresh path, a short path)
+//! install nothing and spawn no driver, which each checks through the replies
+//! and the mounted filesystems afterwards.
 
 use super::unmount::data_named_for_data_path;
 use crate::bootstrap::Caps;

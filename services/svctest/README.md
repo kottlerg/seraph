@@ -40,6 +40,7 @@ services/svctest/
     ├── main.rs                # Child-mode check, no-debug, bootstrap, phases, markers, shutdown
     ├── bootstrap.rs           # Decodes the creator-endpoint bootstrap rounds into `Caps`
     ├── runner.rs              # `Phase` type, per-phase log envelope, failure hooks, markers
+    ├── put_back.rs            # Files a phase changes on the disk, put back when it ends or fails
     ├── reentry.rs             # argv-role dispatch into each phase module's child mode
     ├── thread_util.rs         # Thread-control helpers shared across phase modules
     ├── arch/
@@ -401,7 +402,9 @@ or an IPC error, is logged and svctest exits, leaving the system idle.
 A failing phase panics. svctest's targets abort on panic, so nothing unwinds to the runner.
 Instead, `runner::install_failure_hooks` installs two hooks. The panic hook runs after std's
 default hook prints the panic. The allocation-error hook runs when a heap request fails, which
-aborts without a panic; it logs the failed size. Each then logs `SOME TESTS FAILED`, the
+aborts without a panic; it logs the failed size. The panic hook next puts back the files the
+failing phase had changed on the disk (`src/put_back.rs`), its calls bounded at 5 s in all; the
+allocation-error hook, which must not allocate, does not. Each then logs `SOME TESTS FAILED`, the
 failure marker of [docs/testing.md § Reporting marker](../../docs/testing.md#reporting-marker),
 and sends the same `SHUTDOWN`, so a failed run also ends in a power-off. The hooks cover any
 thread of the parent run; child modes keep std's default hooks. Whichever path claims the
@@ -977,16 +980,18 @@ registry (`svctest_fixtures::statements::REGISTRY_RECORDS`, four records and one
 logged `owner registry read, records=4 damaged=1`; in any other, none, logged absent. In both,
 sessiond must have logged the owner of `operator` that svctest derives from the pin of the root that
 verified `operator`'s profile and the profile's name ([sessiond](../sessiond/README.md)). It then
-reads the log again, waiting up to 30 s from its start for the boot sessions of the services
-layer's `echo-server`, `required`, `dependent` and `server` profiles and `required`'s image grants
-taken, and fails unless sessiond started the boot session of `required` before that of `dependent`,
-which requires it though its file is read after. logd retains a sender's newest entries only,
-`logd_slot_table::PER_SLOT_HISTORY_MIN` (32) at the floor of its per-slot bound, the bound of the
-512 MiB CI cells ([logd](../logd/README.md)), and nothing orders the first read before the boot
-sessions' lines, one each. The phase therefore reads the history oldest first, and fails on every
-boot, with the count and the bound, when sessiond's start and its boot sessions' lines together
-reach that count, and when the read holds that many of sessiond's entries, where logd may have
-dropped the oldest of its start. A line missing from fewer entries was never logged.
+reads the log again, waiting up to 30 s from its start for the boot sessions of the services layer's
+`echo-server`, `required`, `dependent`, `server`, `app-server`, `revoke-server` and `owner-server`
+profiles, for the three lines of `other-hidden`'s refused start, and for `required`'s and
+`app-server`'s image grants taken, and fails unless sessiond started the boot session of `required`
+before that of `dependent`, which requires it though its file is read after. logd retains a sender's
+newest entries only, `logd_slot_table::PER_SLOT_HISTORY_MIN` (32) at the floor of its per-slot
+bound, the bound of the 512 MiB CI cells ([logd](../logd/README.md)), and nothing orders the first
+read before the boot profiles' lines, one for each started and three for `other-hidden`. The phase
+therefore reads the history oldest first, and fails on every boot, with the count and the bound,
+when sessiond's start and its boot profiles' lines together reach that count, and when the read
+holds that many of sessiond's entries, where logd may have dropped the oldest of its start. A line
+missing from fewer entries was never logged.
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and no
@@ -1008,7 +1013,7 @@ the leader answering. The leader's exit gives status 0 on the relay and its key 
 sessiond no longer lists it; a second session stopped whole gives `EXIT_KILLED`
 ([sessiond](../sessiond/README.md)). The phase shows the stop endpoint answering `LIST_CANDIDATES`
 while a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_NONCE` is held (the services-layer recipe
-gives sessiond `argv[2]` `hold`, under which such a registration waits until svctest posts the end
+gives sessiond `argv[1]` `hold`, under which such a registration waits until svctest posts the end
 queue it carries), and 20 sessions (`MANY_SESSIONS`, more than the 16 a fixed table held) run at
 once, each ending on its leader's exit. A leader's `caps` finds by name, in its granted table, the
 Notification and the `EventQueue` the services-layer sessiond gives every leader
@@ -1139,11 +1144,12 @@ of the `machine-excluded` profile, the same leader and set under `trust = system
 same way, with the same log line: its rule excludes the machine scope, so sessiond gives its tree
 none. A session of the `system-trust` profile (`trust = system`), led by the leader fixture's app
 and whose sets are the fixtures set and that machine set, lists the leader's app and not the machine
-app in `/apps`, lists no `machine` in `/commands`, answers a `look` of
-`/apps/test.seraph.machine` `NotFound` and `identity` with the system scope and the build root's
-label (`local build root`), and its view's `RESOLVE_APP` of the machine app is `NOT_FOUND`. Each
-step writes the test statement's files back when it ends, passed or failed. An image without the
-test statement skips it.
+app in `/apps`, lists no `machine` in `/commands`, answers a `look` of `/apps/test.seraph.machine`
+`NotFound` and `identity` with the system scope and the build root's label (`local build root`), and
+its view's `RESOLVE_APP` of the machine app is `NOT_FOUND`. Each log line a step names is one logged
+since the step began. The test statement's files are written back when each step ends, by the step
+when it passes and by svctest's panic hook when it fails. An image without the test statement skips
+it.
 
 ---
 

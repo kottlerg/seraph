@@ -296,8 +296,11 @@ pub trait Page
 
     /// Take `entry`, of the slot `slot` (`None`: logd no longer holds it),
     /// with `missing` entries between it and the entry before it, or the
-    /// walk's cursor for the first: on an unfiltered walk, entries the history
-    /// evicted before the reader reached them.
+    /// walk's cursor for the first. On an unfiltered walk on an authority
+    /// that reads the whole history (`logd.query`, `logd.follow`) they are
+    /// entries the history evicted before the reader reached them; on a
+    /// session's `logd.read` they are also the entries its read scope hides,
+    /// so such a reader must not report them as lost.
     fn add(&mut self, entry: &HistoryEntryView<'_>, slot: Option<&Slot>, missing: u64);
 
     /// Write what the page holds: its entries are the instance's.

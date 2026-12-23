@@ -30,12 +30,13 @@ builds.
   ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Session origin).
 - `read_up` walks the history oldest first from a cursor, with the instance's epoch, each page's
   request made by the caller (a filter of its own, or none). It hands each entry to the caller's
-  `Page` with its slot and the number of `seq`s missing between it and the entry before it, or
-  the cursor for the first: on an unfiltered walk, the entries the history evicted before the
-  reader reached them. A page is written, and the cursor moved past it, only once it is the
-  instance's: `QUERY_SLOTS` carries no epoch, so a page whose senders read the table again is
-  confirmed by asking its request again with the epoch. A walk that fails resumes after the last
-  page it wrote.
+  `Page` with its slot and the number of `seq`s missing between it and the entry before it, or the
+  cursor for the first: on an unfiltered walk on an authority that reads the whole history
+  (`logd.query`, `logd.follow`), the entries the history evicted before the reader reached them; on
+  a session's `logd.read`, also those its read scope hides, which are no loss. A page is written,
+  and the cursor moved past it, only once it is the instance's: `QUERY_SLOTS` carries no epoch, so a
+  page whose senders read the table again is confirmed by asking its request again with the epoch. A
+  walk that fails resumes after the last page it wrote.
 - `Follower` holds the Notification logd signals, the event queue the subscription token's
   sole-reference observer posts to, and the wait set of the two. `subscribe` ends the
   subscription held and makes a new one; `wait` returns on a signal, or once the current

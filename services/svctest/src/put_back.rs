@@ -12,7 +12,7 @@
 //! back whatever is still recorded ([`on_failure`]). An allocation failure and
 //! a fault of svctest's own process put nothing back.
 
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 /// The bound on the calls with which the panic hook puts files back: a bound
@@ -45,9 +45,9 @@ impl File
 
 /// The files recorded and not yet put back, oldest first. No call is made and
 /// nothing panics under the lock.
-static RECORDED: Mutex<Vec<File>> = Mutex::new(Vec::new());
+static RECORDED: Mutex<Vec<Arc<File>>> = Mutex::new(Vec::new());
 
-fn recorded() -> MutexGuard<'static, Vec<File>>
+fn recorded() -> MutexGuard<'static, Vec<Arc<File>>>
 {
     RECORDED.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -78,17 +78,17 @@ impl PutBack
     {
         let bytes =
             std::fs::read(&path).unwrap_or_else(|e| panic!("{}: reading {path}: {e}", self.phase));
-        recorded().push(File {
+        recorded().push(Arc::new(File {
             path,
             bytes: Some(bytes),
-        });
+        }));
     }
 
     /// A value that has recorded that no file is to be left at `path`.
     pub fn removing(phase: &'static str, path: String) -> Self
     {
         let put_back = Self::new(phase);
-        recorded().push(File { path, bytes: None });
+        recorded().push(Arc::new(File { path, bytes: None }));
         put_back
     }
 }
@@ -97,11 +97,19 @@ impl Drop for PutBack
 {
     fn drop(&mut self)
     {
-        let files = recorded().split_off(self.older);
-        for file in files.iter().rev()
+        // A file stays recorded until it is back, so the panic hook tries it and
+        // the older ones again when it cannot be put back here.
+        loop
         {
+            let file = recorded().get(self.older..).and_then(<[_]>::last).cloned();
+            let Some(file) = file
+            else
+            {
+                break;
+            };
             file.put()
                 .unwrap_or_else(|e| panic!("{}: putting back {}: {e}", self.phase, file.path));
+            recorded().pop();
         }
     }
 }

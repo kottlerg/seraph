@@ -399,18 +399,18 @@ concurrent group run at once, each on a thread of its own, and are joined before
 `SHUTDOWN` on the authority-badged pwrmgr cap. On success the platform powers off; a reply,
 or an IPC error, is logged and svctest exits, leaving the system idle.
 
-A failing phase panics. svctest's targets abort on panic, so nothing unwinds to the runner.
-Instead, `runner::install_failure_hooks` installs two hooks. The panic hook runs after std's
-default hook prints the panic. The allocation-error hook runs when a heap request fails, which
-aborts without a panic; it logs the failed size. The panic hook next puts back the files the
-failing phase had changed on the disk (`src/put_back.rs`), its calls bounded at 5 s in all; the
-allocation-error hook, which must not allocate, does not. Each then logs `SOME TESTS FAILED`, the
-failure marker of [docs/testing.md § Reporting marker](../../docs/testing.md#reporting-marker),
-and sends the same `SHUTDOWN`, so a failed run also ends in a power-off. The hooks cover any
-thread of the parent run; child modes keep std's default hooks. Whichever path claims the
-marker first logs it, so a run logs exactly one. A failing thread that finds the marker already
-claimed yields until the run ends instead of aborting, so its abort cannot cut off the
-claimant's marker or `SHUTDOWN`.
+A failing phase panics. svctest's targets abort on panic, so nothing unwinds to the runner. Instead,
+`runner::install_failure_hooks` installs two hooks. The panic hook runs after std's default hook
+prints the panic. The allocation-error hook runs when a heap request fails, which aborts without a
+panic; it logs the failed size. The panic hook next puts back the files on the disk that the
+`session_trust` and `machine_config` phases had recorded as changed (`src/put_back.rs`), its calls
+bounded at 5 s in all; the allocation-error hook, which must not allocate, does not. Any other file
+a phase makes stays when the phase fails. Each then logs `SOME TESTS FAILED`, the failure marker of
+[docs/testing.md § Reporting marker](../../docs/testing.md#reporting-marker), and sends the same
+`SHUTDOWN`, so a failed run also ends in a power-off. The hooks cover any thread of the parent run;
+child modes keep std's default hooks. Whichever path claims the marker first logs it, so a run logs
+exactly one. A failing thread that finds the marker already claimed yields until the run ends
+instead of aborting, so its abort cannot cut off the claimant's marker or `SHUTDOWN`.
 
 Some failures still end the run idle. A panic or allocation failure during the declaration or the
 bootstrap rounds (a refused `DECLARE_NO_DEBUG` among them) logs `SOME TESTS FAILED` but sends no

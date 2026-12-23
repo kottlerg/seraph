@@ -562,9 +562,17 @@ impl Viewd
     /// it, so the view is restricted before the leader runs.
     pub(crate) fn session_holdings(&self) -> Holdings
     {
+        self.holdings_over(self.launches.server_holdings())
+    }
+
+    /// [`Self::session_holdings`] over `server`, what a server session's view
+    /// holds once its leader is adopted, read by a caller that has the
+    /// launches' state locked, which `session_holdings` locks.
+    pub(crate) fn holdings_over(&self, server: Option<Holdings>) -> Holdings
+    {
         if self.server
         {
-            return self.launches.server_holdings().unwrap_or_default();
+            return server.unwrap_or_default();
         }
         Holdings::session(self.session())
     }

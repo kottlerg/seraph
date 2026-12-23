@@ -226,17 +226,19 @@ pub(super) fn read_manifest(
         std::os::seraph::log!(warn: "launch: the manifest's read was refused, code {:#x}", reply.label);
         return Err(viewd_errors::MANIFEST_REFUSED);
     };
-    let body = copy_run(run, &answer);
+    let (body, unmapped) = copy_run(run, &answer);
     let _ = syscall::cap_delete(run);
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer; the run's
-    // cap is deleted above and nothing of it is mapped.
-    let released = unsafe {
-        fs_session::charged::release_regions(
-            startup_info().memmgr_endpoint,
-            &[answer.region],
-            ipc_buf,
-        )
-    };
+    // cap is deleted above and, `unmapped` read first, nothing of it is
+    // mapped.
+    let released = unmapped
+        && unsafe {
+            fs_session::charged::release_regions(
+                startup_info().memmgr_endpoint,
+                &[answer.region],
+                ipc_buf,
+            )
+        };
     if !released
     {
         std::os::seraph::log!(warn: "launch: a manifest's run was not given back");
@@ -245,17 +247,22 @@ pub(super) fn read_manifest(
 }
 
 /// The bytes of the run `run` a `READ_APP_FILE` reply `answer` describes,
-/// copied out of a read-only mapping of it.
-fn copy_run(run: u64, answer: &procmgr_labels::ReadVerifiedReply) -> Result<Vec<u8>, u64>
+/// copied out of a read-only mapping of it, and whether nothing of the run is
+/// mapped any more, so that it may be given back.
+fn copy_run(run: u64, answer: &procmgr_labels::ReadVerifiedReply) -> (Result<Vec<u8>, u64>, bool)
 {
-    let len = usize::try_from(answer.body_len).map_err(|_| viewd_errors::MANIFEST_REFUSED)?;
-    if len > app_manifest::MANIFEST_MAX
+    let len = match usize::try_from(answer.body_len)
     {
-        return Err(viewd_errors::MANIFEST_REFUSED);
-    }
+        Ok(len) if len <= app_manifest::MANIFEST_MAX => len,
+        _ => return (Err(viewd_errors::MANIFEST_REFUSED), true),
+    };
     let aspace = startup_info().self_aspace;
     let pages = answer.pages;
-    let range = std::os::seraph::reserve_pages(pages).map_err(|_| viewd_errors::IO_ERROR)?;
+    let Ok(range) = std::os::seraph::reserve_pages(pages)
+    else
+    {
+        return (Err(viewd_errors::IO_ERROR), true);
+    };
     let va = range.va_start();
     // SAFETY: `range` is a fresh reservation owned here, VA no Rust object
     // occupies.
@@ -267,13 +274,17 @@ fn copy_run(run: u64, answer: &procmgr_labels::ReadVerifiedReply) -> Result<Vec<
         // success), and nothing writes it while the slice lives.
         unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec()
     });
-    if body.is_ok()
+    // A refused map can leave the pages before the failing one mapped, so the
+    // whole span is unmapped in either case, and stays reserved when that
+    // fails, so that no later reservation lands on a mapped page.
+    // SAFETY: the span is the reservation above; no reference into it outlives
+    // the copy.
+    let unmapped = unsafe { syscall::mem_unmap(aspace, va, pages) }.is_ok();
+    if unmapped
     {
-        // SAFETY: as above; no reference into the span outlives the copy.
-        let _ = unsafe { syscall::mem_unmap(aspace, va, pages) };
+        std::os::seraph::unreserve_pages(range);
     }
-    std::os::seraph::unreserve_pages(range);
-    body
+    (body, unmapped)
 }
 
 /// A copy of the handle or node cap `cap` for one request, which the request
@@ -382,6 +393,7 @@ pub(super) fn install(
     let names: [&[u8]; 1] = [ipc::viewd_labels::JOB_NAME.as_bytes()];
     let mut observed = false;
     let outcome = copy(launcher)
+        .inspect_err(|_| delete_all(&[job]))
         .and_then(|child| {
             let msg = procmgr_labels::install_grants(child, &names, &[job]);
             if msg.is_none()

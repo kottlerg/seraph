@@ -71,7 +71,8 @@
 //!
 //! The jobs and views sit under one lock, held for a lookup or a change and
 //! never across a call; the badges are minted and revoked under it, which
-//! are syscalls, not calls.
+//! are syscalls, not calls. What is read of the state with the lock held is
+//! read from the state the caller locked: the lock is not reentrant.
 
 mod calls;
 
@@ -1157,7 +1158,8 @@ fn view_in(
     if view == 0
     {
         let apps = viewd.launches().server_apps().map(<[usize]>::to_vec);
-        return Ok((viewd.session_holdings(), apps));
+        let server = state.server.as_ref().map(|server| server.holdings);
+        return Ok((viewd.holdings_over(server), apps));
     }
     let launched = state
         .views

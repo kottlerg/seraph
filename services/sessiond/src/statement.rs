@@ -48,11 +48,6 @@ use crate::profiles::{Machine, Record};
 use crate::trust::{self, Opened};
 use crate::{Sessiond, calls, machine};
 
-/// The stop key the configuration reader is listed under: of a session's
-/// kind (`sessiond_table::SESSION_KEY_BIT`), at generation 0 and the slot
-/// `u32::MAX`, which no table reaches, so no session's key is it.
-pub const READER_KEY: u64 = sessiond_table::SESSION_KEY_BIT | u32::MAX as u64;
-
 /// The reader's install path.
 const READER_PATH: &str = "/system/services/sessiond-reader";
 
@@ -174,6 +169,8 @@ pub struct Running
     pub handle: u64,
     /// Its budget node.
     pub node: u64,
+    /// The stop key its run is listed under (`sessiond_table::reader_key`).
+    pub key: u64,
 }
 
 /// The configuration reader's rounds, held for a whole run, and the reader
@@ -183,6 +180,8 @@ pub struct Reader
     /// Held for a whole read, from the open to the apply, so reads and
     /// applies are made one at a time.
     serial: Mutex<()>,
+    /// This instance's random draw, which its runs' stop keys start from.
+    seed: u64,
     /// Boxed, so the death set's ring adds nothing to sessiond's state on
     /// the stack of its start.
     rounds: Mutex<Option<Box<Rounds>>>,
@@ -196,8 +195,9 @@ impl Reader
 {
     /// Make the round endpoint, the death queue and the wait set, and reserve
     /// the mapping's range; a part not made is logged, and every read is then
-    /// refused `Unmade`.
-    pub fn new() -> Self
+    /// refused `Unmade`. The runs' stop keys start from `seed`, a random draw
+    /// of this instance's.
+    pub fn new(seed: u64) -> Self
     {
         let rounds = std::os::seraph::create_endpoint().and_then(|endpoint| {
             let deaths = DeathSet::new(
@@ -230,6 +230,7 @@ impl Reader
         }
         Self {
             serial: Mutex::new(()),
+            seed,
             rounds: Mutex::new(rounds),
             running: Mutex::new(Running::default()),
         }
@@ -322,7 +323,11 @@ impl Reader
             // machine's statement for sessiond, not for a session.
             .and_then(|()| calls::state_log_source(creator, handle, LogSource::System));
         let outcome = configured.map_err(Refusal::Unmade).and_then(|()| {
-            *self.running() = Running { handle, node };
+            *self.running() = Running {
+                handle,
+                node,
+                key: sessiond_table::reader_key(self.seed, identity),
+            };
             calls::start(handle).map_err(Refusal::Unmade)?;
             let now = Instant::now();
             let deadline = now
@@ -548,7 +553,7 @@ impl Buffer
         // SAFETY: `va` begins `BUFFER_PAGES` pages reserved for this mapping
         // alone (`Rounds::va`), unmapped between runs, where no Rust object
         // or IPC page lies.
-        unsafe {
+        let mapped = unsafe {
             std::os::seraph::mem_map_funded(
                 self.cap,
                 aspace,
@@ -557,8 +562,14 @@ impl Buffer
                 BUFFER_PAGES,
                 syscall::MAP_READ,
             )
+        };
+        if let Err(code) = mapped
+        {
+            // A map refused partway leaves the pages before the refusal.
+            // SAFETY: the reserved range, which no Rust reference reaches.
+            let _ = unsafe { syscall::mem_unmap(aspace, va, BUFFER_PAGES) };
+            return Err(Refusal::Unmade(code.unsigned_abs()));
         }
-        .map_err(|code| Refusal::Unmade(code.unsigned_abs()))?;
         // SAFETY: the mapping above covers `BUFFER_SIZE` bytes at `va`, read
         // only, until the unmap below; no reference is formed over it, and
         // every read of it is a copy through `PeerMemory`.
@@ -696,6 +707,7 @@ impl Sessiond
             &self.loaded,
             &buffer,
             (sequence, &pin),
+            self.named.test_seeds_held(),
             &mut self.registry(),
         )
         .map_err(|unjudged| {

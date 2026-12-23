@@ -11,9 +11,8 @@
 //! run takes to clear them before it deletes them.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, stop_labels as stop};
-use sessiond_table::{Key, Page, Place, SESSION_NAME_MAX, session_name};
+use sessiond_table::{Key, Page, Place, SESSION_NAME_MAX, is_reader_key, session_name};
 
-use crate::statement::READER_KEY;
 use crate::{Sessiond, calls};
 
 /// What a walk of the started sessions reads of one, under a pin on its slot.
@@ -117,13 +116,14 @@ impl Sessiond
     /// destroys every process of the job, through the job root of the
     /// session whose listing gave the key (`DESTROY_JOB`); procmgr's keys
     /// are unique among its live jobs, so the job roots of the other
-    /// sessions refuse it.
+    /// sessions refuse it. The configuration reader's key destroys the run it
+    /// was listed for.
     #[inline(never)]
     pub(crate) fn stop(&self, key: u64) -> IpcMessage
     {
-        if key == READER_KEY
+        if is_reader_key(key)
         {
-            return self.stop_reader();
+            return self.stop_reader(key);
         }
         match Key::of(key)
         {
@@ -201,8 +201,14 @@ impl Sessiond
                 Some(pages) =>
                 {
                     let name = b"sessiond-reader";
-                    let _ =
-                        stop::pack_candidate(words, index, READER_KEY, stop::RANK_JOB, pages, name);
+                    let _ = stop::pack_candidate(
+                        words,
+                        index,
+                        running.key,
+                        stop::RANK_JOB,
+                        pages,
+                        name,
+                    );
                     Walk::More
                 }
                 None => Walk::Unavailable,
@@ -213,13 +219,14 @@ impl Sessiond
         walk
     }
 
-    /// `STOP_CANDIDATE` of the configuration reader: destroyed under its
-    /// lock, so its run, which ends on its observed end, refuses the
-    /// statement.
-    fn stop_reader(&self) -> IpcMessage
+    /// `STOP_CANDIDATE` of the configuration reader's run listed under `key`:
+    /// destroyed under its lock, so its run, which ends on its observed end,
+    /// refuses the statement; `NO_CANDIDATE` once that run has ended, also
+    /// while a later one runs.
+    fn stop_reader(&self, key: u64) -> IpcMessage
     {
         let running = self.reader.running();
-        if running.handle == 0
+        if running.handle == 0 || running.key != key
         {
             return IpcMessage::new(stop::NO_CANDIDATE);
         }

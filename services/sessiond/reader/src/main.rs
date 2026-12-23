@@ -11,19 +11,22 @@
 //! writes its records into ([`sl::READER_RECORDS_NAME`]).
 //!
 //! The reader reads the statement's index through the handle, then each file
-//! the index names under `profiles/` with the suffix `.profile`, in the
-//! index's order, up to `record::PROFILES_MAX`, each through the same
-//! handle, which compares the file with its index line. It decodes each file
-//! by every rule an image profile's file is decoded by, and writes the profile
-//! as a fixed-form record (`sessiond_config::record`); a file that does not
-//! decode, or that no record holds, is logged and skipped. When the index
-//! names the spaces file (`sessiond_config::STATEMENT_SPACES_NAME`), it reads
-//! that file the same way, decodes it by every rule the image's spaces file
-//! is decoded by (`sessiond_config::spaces`), and writes each space as a
-//! space record; a file that does not decode is logged and gives no space. The header goes
-//! last, so a reader that dies before it leaves a buffer sessiond refuses.
-//! It exits 0 once the header is written, and with one of the codes below
-//! otherwise; sessiond reads the buffer only after an exit of 0.
+//! the index names under `profiles/` with the suffix `.profile`, in the index's
+//! order, up to `record::PROFILES_MAX`, each through the same handle, which
+//! compares the file with its index line. It decodes each file by every rule an
+//! image profile's file is decoded by, and writes the profile as a fixed-form
+//! record (`sessiond_config::record`); a file that does not decode, or that no
+//! record holds, is logged and skipped. When the index names the spaces file
+//! (`sessiond_config::STATEMENT_SPACES_NAME`), it reads that file the same way,
+//! decodes it by every rule the image's spaces file is decoded by
+//! (`sessiond_config::spaces`), and writes each space as a space record; a file
+//! that does not decode is logged and gives no space. A read procmgr refuses
+//! otherwise is logged and its file skipped the same way, but one refused for
+//! want of memory ends the reader, so sessiond never takes a statement short of
+//! a file the reader could not hold. The header goes last, so a reader that
+//! dies before it leaves a buffer sessiond refuses. It exits 0 once the header
+//! is written, and with one of the codes below otherwise; sessiond reads the
+//! buffer only after an exit of 0.
 
 use ipc::sessiond_labels as sl;
 use objsig::index::Statement;
@@ -43,6 +46,8 @@ const UNMAPPED: i32 = 2;
 const NO_INDEX: i32 = 3;
 /// Exit code: the index is no statement's.
 const NO_STATEMENT: i32 = 4;
+/// Exit code: a member's read was refused for want of memory.
+const NO_MEMORY: i32 = 5;
 
 fn main()
 {
@@ -95,7 +100,7 @@ fn read() -> Result<(), i32>
             );
             break;
         };
-        if write_profile(handle, name, stem, slot)
+        if write_profile(handle, name, stem, slot)?
         {
             count = count.saturating_add(1);
         }
@@ -109,7 +114,7 @@ fn read() -> Result<(), i32>
         .index
         .contains(sessiond_config::STATEMENT_SPACES_NAME.as_bytes())
     {
-        write_spaces(handle, spaces)
+        write_spaces(handle, spaces)?
     }
     else
     {
@@ -131,8 +136,8 @@ fn read() -> Result<(), i32>
 
 /// Read the statement's spaces file through `handle` and write each of its
 /// spaces as a record into the slots `slots`: the count written, 0, logged,
-/// when the file is not read or does not decode.
-fn write_spaces(handle: u64, slots: &mut [u8]) -> usize
+/// when the file is not read or does not decode; `Err` as [`unread`]'s.
+fn write_spaces(handle: u64, slots: &mut [u8]) -> Result<usize, i32>
 {
     let name = sessiond_config::STATEMENT_SPACES_NAME;
     let file = match std::os::seraph::read_member(handle, name)
@@ -141,7 +146,7 @@ fn write_spaces(handle: u64, slots: &mut [u8]) -> usize
         Err(error) =>
         {
             std::os::seraph::log!(warn: "{name}: read refused ({error}), no space written");
-            return 0;
+            return unread(&error).map(|()| 0);
         }
     };
     let spaces = match sessiond_config::spaces::decode(file.bytes())
@@ -154,7 +159,7 @@ fn write_spaces(handle: u64, slots: &mut [u8]) -> usize
                 error.line,
                 error.kind
             );
-            return 0;
+            return Ok(0);
         }
     };
     let mut count = 0usize;
@@ -169,7 +174,27 @@ fn write_spaces(handle: u64, slots: &mut [u8]) -> usize
         }
         count = count.saturating_add(1);
     }
-    count
+    Ok(count)
+}
+
+/// Whether the reader goes on past a member whose read was refused with
+/// `error`: `Err`, the exit code [`NO_MEMORY`], for a refusal for want of
+/// memory, the reader's node full or the pool spent, which says nothing about
+/// the file. A reader that skipped the file would hand sessiond a statement
+/// short of it, applied for the rest of the boot.
+fn unread(error: &std::io::Error) -> Result<(), i32>
+{
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::QuotaExceeded | std::io::ErrorKind::OutOfMemory
+    )
+    {
+        Err(NO_MEMORY)
+    }
+    else
+    {
+        Ok(())
+    }
 }
 
 /// The pages charged to this process's budget node, the buffer's included,
@@ -203,15 +228,21 @@ fn profile_stem(name: &[u8]) -> Option<&[u8]>
 }
 
 /// Read the file `name` of the statement and write it as a record into
-/// `slot`: `false`, logged, when it is not read or not written.
-fn write_profile(handle: u64, name: &[u8], stem: &[u8], slot: &mut [u8; RECORD_SIZE]) -> bool
+/// `slot`: `false`, logged, when it is not read or not written; `Err` as
+/// [`unread`]'s.
+fn write_profile(
+    handle: u64,
+    name: &[u8],
+    stem: &[u8],
+    slot: &mut [u8; RECORD_SIZE],
+) -> Result<bool, i32>
 {
     let shown = String::from_utf8_lossy(name);
     let Ok(path) = core::str::from_utf8(name)
     else
     {
         std::os::seraph::log!(warn: "{shown}: name not UTF-8, skipped");
-        return false;
+        return Ok(false);
     };
     let file = match std::os::seraph::read_member(handle, path)
     {
@@ -219,19 +250,19 @@ fn write_profile(handle: u64, name: &[u8], stem: &[u8], slot: &mut [u8; RECORD_S
         Err(error) =>
         {
             std::os::seraph::log!(warn: "{shown}: read refused ({error}), skipped");
-            return false;
+            return unread(&error).map(|()| false);
         }
     };
     match record::encode_file(stem, file.bytes(), slot)
     {
-        Ok(()) => true,
+        Ok(()) => Ok(true),
         Err(refusal) =>
         {
             // A refused file leaves the slot for the next one; zero what the
             // encoder wrote so no byte of it reaches a later record's slot.
             slot.fill(0);
             std::os::seraph::log!(warn: "{shown}: refused ({refusal:?}), skipped");
-            false
+            Ok(false)
         }
     }
 }

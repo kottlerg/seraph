@@ -15,7 +15,8 @@
 //!
 //! - image policy's `machine-config.sections` names `profiles`, and its
 //!   `machine-config.profile-fields` names every key the profile sets;
-//! - its name is no image profile's and no other machine profile's;
+//! - its name is no image profile's, taken or refused, and no other machine
+//!   profile's;
 //! - image policy's rules over a profile, and sessiond's own, as for an image
 //!   profile (`crate::profiles`);
 //! - its owner is the one the owner registry records for its name under the
@@ -60,8 +61,9 @@ pub enum Unjudged
 
 /// Judge the records of `buffer`, a private copy of the reader's, of the
 /// statement of `sequence` verified under the root `pin`, beside the image
-/// profiles of `loaded`, each new owner recorded in `registry`: its profile
-/// records, then its space records (`crate::spaces::statement`).
+/// profiles of `loaded`, sessiond holding the test seeds `held` (bit `i` for
+/// `sessiond_labels::TEST_SEEDS[i]`), each new owner recorded in `registry`:
+/// its profile records, then its space records (`crate::spaces::statement`).
 ///
 /// # Errors
 /// [`Unjudged`]; a refused profile is logged and counted instead.
@@ -69,6 +71,7 @@ pub fn judge(
     loaded: &Loaded,
     buffer: &[u8; BUFFER_SIZE],
     (sequence, pin): (u64, &[u8; PIN_LEN]),
+    held: u8,
     registry: &mut Registry,
 ) -> Result<Judged, Unjudged>
 {
@@ -103,7 +106,7 @@ pub fn judge(
             loaded,
             (&image, &policy, &machine),
             (rest, count),
-            source,
+            (source, held),
             registry,
         )
     }
@@ -144,26 +147,23 @@ pub fn judge(
 /// Judge the first `count` profile records of `rest`, the buffer past its
 /// header, beside the image profiles `image` of `loaded`, under image
 /// policy `policy` and its `machine` admission, each new owner keyed by
-/// `source` and recorded in `registry`: the records taken, and the indices
+/// `source` and recorded in `registry`, sessiond holding the test seeds
+/// `held`: the records taken, and the indices
 /// of the machine boot profiles in start order.
 fn judge_profiles(
     loaded: &Loaded,
     (image, policy, machine): (&[Profile<'_>], &Policy<'_>, &MachineConfig<'_>),
     (rest, count): (&[u8], usize),
-    source: Source,
+    (source, held): (Source, u8),
     registry: &mut Registry,
 ) -> (Vec<Record>, Vec<usize>)
 {
-    let labels: Vec<Label> = loaded
-        .records
-        .iter()
-        .filter_map(|record| Label::new(record.name.as_bytes()))
-        .collect();
     let judge = Judge {
         policy,
         machine,
-        labels: &labels,
+        labels: &loaded.texts.names,
         source,
+        held,
     };
     let mut taken: Vec<(Profile<'_>, OwnerId)> = Vec::new();
     for (index, chunk) in rest
@@ -187,10 +187,13 @@ struct Judge<'a>
 {
     policy: &'a Policy<'a>,
     machine: &'a MachineConfig<'a>,
-    /// The image profiles' names.
+    /// The name of every image profile, taken or refused.
     labels: &'a [Label],
     /// The statement's origin and root, which key a machine profile's owner.
     source: Source,
+    /// The test seeds sessiond holds, bit `i` for
+    /// `sessiond_labels::TEST_SEEDS[i]`.
+    held: u8,
 }
 
 impl Judge<'_>
@@ -247,6 +250,11 @@ impl Judge<'_>
         if profile.sets().next().is_none()
         {
             refuse(format_args!("its app leader has no set to start from"));
+            return None;
+        }
+        if profile.lacks_test_seeds(self.held)
+        {
+            refuse(format_args!("it needs a test seed sessiond does not hold"));
             return None;
         }
         if !launch::bounds_view(profile.memory_max, profile.services_share)

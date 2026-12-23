@@ -417,8 +417,11 @@ impl Signer
     }
 
     /// The build's trust store with its floor set to `security_floor`: under
-    /// a higher floor, a store that refuses every record [`Self::sign`] makes
-    /// (`RecordFailure::SecurityFloor`), as a later build's would.
+    /// a higher floor, a store that refuses each record [`Self::sign`] makes
+    /// in a role set the floor binds (`objsig::RoleSet::binds_floor`), as a
+    /// later build's would (`RecordFailure::SecurityFloor`). A record of the
+    /// app, machine-configuration, owner-trust or boot-configuration role
+    /// alone still verifies under it.
     ///
     /// # Errors
     ///
@@ -491,7 +494,8 @@ impl Signer
     /// # Errors
     ///
     /// The errors of [`Self::sign`]; when the signing key's certificate does
-    /// not allow `security_version`, or it is below the build's floor.
+    /// not allow `security_version`, or it is below the build's floor and the
+    /// floor binds `roles` (`objsig::RoleSet::binds_floor`).
     pub fn sign_at(
         &self,
         object: &[u8],

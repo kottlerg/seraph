@@ -517,8 +517,7 @@ fn format_hint(dir: &Path) -> String
 fn load_seed(dir: &Path, work_tree: &Path, public: &PublicKey) -> Result<Seed>
 {
     let path = dir.join(SEED_FILE);
-    refuse_inside(&path, work_tree)?;
-    let seed = Seed(*read_exact::<SEED_LEN>(&path).with_context(|| format_hint(dir))?);
+    let seed = read_seed(&path, work_tree).with_context(|| format_hint(dir))?;
     ensure!(
         seed.public_key() == *public,
         "{} is not the secret key of the signing key {CERT_FILE} or {PUB_FILE} names",
@@ -527,13 +526,26 @@ fn load_seed(dir: &Path, work_tree: &Path, public: &PublicKey) -> Result<Seed>
     Ok(seed)
 }
 
+/// The secret key in the seed file `path`: every seed the identity holds is
+/// read through here, so none is read out of the work tree.
+///
+/// # Errors
+///
+/// When `path`, its links followed, lies inside `work_tree`, cannot be read,
+/// or does not hold 64 bytes.
+fn read_seed(path: &Path, work_tree: &Path) -> Result<Seed>
+{
+    refuse_inside(path, work_tree)?;
+    Ok(Seed(*read_exact::<SEED_LEN>(path)?))
+}
+
 /// The prefix fixture keys in `dir`'s [`FIXTURE_DIR`], [`FixtureKey::ALL`]
 /// in order; `None` when it does not exist.
 ///
 /// # Errors
 ///
-/// When it lies inside `work_tree`, or exists and a key's seed or chain is
-/// missing, does not parse, or does not match: two certificates, the key's
+/// When it, or a key's seed file, lies inside `work_tree`, or it exists and a
+/// key's seed or chain is missing, does not parse, or does not match: two certificates, the key's
 /// public key the second's subject and its prefix the key's.
 fn load_fixtures(dir: &Path, work_tree: &Path) -> Result<Option<[FixtureSigner; 2]>>
 {
@@ -546,7 +558,7 @@ fn load_fixtures(dir: &Path, work_tree: &Path) -> Result<Option<[FixtureSigner; 
     let load = |key: FixtureKey| -> Result<FixtureSigner> {
         let seed_path = fixtures.join(format!("{}.seed", key.stem()));
         let cert_path = fixtures.join(format!("{}.cert", key.stem()));
-        let seed = Seed(*read_exact::<SEED_LEN>(&seed_path)?);
+        let seed = read_seed(&seed_path, work_tree)?;
         let certificates =
             fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
         let links = chain_links(&certificates)
@@ -581,8 +593,8 @@ fn load_fixtures(dir: &Path, work_tree: &Path) -> Result<Option<[FixtureSigner; 
 ///
 /// # Errors
 ///
-/// When the directory lies inside `work_tree`, or its seed is missing or
-/// does not hold 64 bytes.
+/// When the directory or its seed file lies inside `work_tree`, or the seed
+/// is missing or does not hold 64 bytes.
 fn load_machine_root(dir: &Path, work_tree: &Path) -> Result<Option<MachineRoot>>
 {
     let root = dir.join(MACHINE_ROOT_DIR);
@@ -591,7 +603,7 @@ fn load_machine_root(dir: &Path, work_tree: &Path) -> Result<Option<MachineRoot>
         return Ok(None);
     }
     refuse_inside(&root, work_tree)?;
-    let seed = Seed(*read_exact::<SEED_LEN>(&root.join(MACHINE_ROOT_SEED))?);
+    let seed = read_seed(&root.join(MACHINE_ROOT_SEED), work_tree)?;
     let public = Box::new(seed.public_key());
     Ok(Some(MachineRoot { seed, public }))
 }
@@ -1325,9 +1337,26 @@ mod tests
 
             let dir = root.join("keys");
             generate(&dir, &mut counter(1)).unwrap();
-            fs::rename(dir.join(SEED_FILE), tree.join("seed")).unwrap();
-            std::os::unix::fs::symlink(tree.join("seed"), dir.join(SEED_FILE)).unwrap();
-            Identity::load(&dir, None, &tree, &mut no_draw).unwrap_err();
+            Identity::load(&dir, None, &tree, &mut no_draw).unwrap();
+            for seed in [
+                PathBuf::from(SEED_FILE),
+                Path::new(FIXTURE_DIR).join(format!("{}.seed", FixtureKey::Inside.stem())),
+                Path::new(FIXTURE_DIR).join(format!("{}.seed", FixtureKey::Elsewhere.stem())),
+                Path::new(MACHINE_ROOT_DIR).join(MACHINE_ROOT_SEED),
+            ]
+            {
+                let (held, moved) = (dir.join(&seed), tree.join("seed"));
+                fs::rename(&held, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &held).unwrap();
+                assert!(
+                    Identity::load(&dir, None, &tree, &mut no_draw).is_err(),
+                    "{}",
+                    seed.display()
+                );
+                fs::remove_file(&held).unwrap();
+                fs::rename(&moved, &held).unwrap();
+            }
+            Identity::load(&dir, None, &tree, &mut no_draw).unwrap();
         }
         let _ = fs::remove_dir_all(&root);
     }

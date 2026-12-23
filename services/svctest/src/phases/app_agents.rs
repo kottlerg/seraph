@@ -82,7 +82,7 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
         identifier: AGENT_APP,
         entry: AGENT_ENTRY,
     };
-    let host = Host::start_as(leader.relay(), AGENT_APP, AGENT_ENTRY, PHASE);
+    let host = Host::start_as(leader, AGENT_APP, AGENT_ENTRY, PHASE);
     let reply = create_agent(host.relay(), None, &AGENT_ARGS);
     let handle = created(&reply, "the agent");
     expect_identity(
@@ -169,7 +169,7 @@ pub(super) fn agents(set: &Set<'_>, leader: &JobLeader, identity_host: &Host)
 pub(super) fn unmarked_tree(caps: &Caps)
 {
     let leader = JobLeader::open_profile(caps, SEALED_PROFILE, PHASE);
-    let host = Host::start_as(leader.relay(), AGENT_APP, AGENT_ENTRY, PHASE);
+    let host = Host::start_as(&leader, AGENT_APP, AGENT_ENTRY, PHASE);
     expect_refused(
         &create_agent(host.relay(), None, &[]),
         procmgr_errors::UNAUTHORIZED,

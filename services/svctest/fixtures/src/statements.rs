@@ -5,38 +5,45 @@
 
 //! The test statement and the refusal statements: the provisioning
 //! statement the build writes under `/data/machine/config/` into every image
-//! that holds the test features, and the statements under
-//! [`REFUSALS_DIR`] procmgr refuses, which svctest's `procmgr_trust` phase
-//! opens through procmgr's verified-index handle (docs/signing.md § Scopes;
-//! services/procmgr/docs/ipc-interface.md § Label 54: `OPEN_INDEX`), with the
-//! older statement [`OLDER`] beside them, which svctest's `session_trust`
-//! phase puts in place of the test statement, as it does [`UNSIGNED`]'s index.
+//! that holds the test features, and the statements under [`REFUSALS_DIR`],
+//! which svctest's `procmgr_trust` phase opens through procmgr's
+//! verified-index handle (docs/signing.md § Scopes;
+//! services/procmgr/docs/ipc-interface.md § Label 54: `OPEN_INDEX`): procmgr
+//! refuses the index of [`UNSIGNED`], [`WRONG_ROLE`] and [`BOOT_ROLE`], and
+//! opens that of [`LOCAL_SIGNED`] and [`BUILD_SIGNED`] under the roots that
+//! admit each. Beside them lie [`OLDER`] and [`BAD_USAGE`], whose indexes
+//! procmgr opens and which svctest's `session_trust` phase puts in place of
+//! the test statement, as it does [`UNSIGNED`]'s index.
 //!
 //! The test statement's index, of [`SEQUENCE`], is signed by the build's key
-//! in the machine-configuration role under `/data/machine/config/index`, and
-//! names two files: the machine set [`SET_NAME`], which holds one row, the
-//! machine app [`MACHINE_APP`]; and the trust file [`TRUST_NAME`], whose
-//! root is the machine test root, a key no store holds, which seals that app.
-//! So the app verifies only in a process tree given the statement's roots.
-//! The services layer's image policy admits the build's root for it, and
-//! svctest's `session_trust` phase opens sessions led by the machine app.
-//! The build writes the statement only when its signing identity holds the
-//! machine test root, as one xtask generates always does, and the phase
-//! skips when the image holds none.
+//! in the machine-configuration role under `/data/machine/config/index`. It
+//! names the files of the sections below, the machine set [`SET_NAME`], which
+//! holds one row, the machine app [`MACHINE_APP`], and the trust file
+//! [`TRUST_NAME`], whose root is the machine test root, a key no store holds,
+//! which seals that app. So the app verifies only in a process tree given the
+//! statement's roots. The services layer's image policy admits the build's
+//! root for it, and svctest's `session_trust` phase opens sessions led by the
+//! machine app. The build writes the statement only when its signing identity
+//! holds the machine test root, as one xtask generates always does, and the
+//! phase skips when the image holds none.
 //!
-//! The statement also sets the section `profiles`: four machine profiles,
-//! each a file [`PROFILES_DIR`]`/<name>.profile`, which svctest's
-//! `machine_config` phase has sessiond read through its configuration reader
-//! (`sessiond_labels::READ_STATEMENT`): [`OWNED_PROFILE`], which sessiond
-//! takes, with the owner the owner registry the build writes beside the
-//! statement records for it, [`OWNED_OWNER`]; [`DAMAGED_PROFILE`], which
-//! the registry's damaged record refuses; [`CEILING_PROFILE`], which sets a
-//! key image policy's `machine-config.profile-fields` does not name; and
-//! [`IMAGE_NAMED_PROFILE`], an image profile's name. And it sets the
-//! section `grants`: the machine grants of [`OWNED_PROFILE`], a file
-//! [`GRANTS_DIR`]`/<name>.grants` ([`OWNED_GRANTS`]), which the view
-//! service of a session of that profile takes under the grants ceiling the
-//! build writes beside image policy ([`GRANTS_CEILING`]).
+//! The statement also sets the section `profiles`: six machine profiles, each
+//! a file [`PROFILES_DIR`]`/<name>.profile`, which svctest's `machine_config`
+//! phase has sessiond read through its configuration reader
+//! (`sessiond_labels::READ_STATEMENT`). sessiond takes three, each with the
+//! owner that the owner registry the build writes beside the statement
+//! records for it: [`OWNED_PROFILE`] ([`OWNED_OWNER`]), [`SERVER_PROFILE`]
+//! ([`SERVER_OWNER`]) and [`CLIENT_PROFILE`] ([`CLIENT_OWNER`]). It refuses
+//! three: [`DAMAGED_PROFILE`], which the registry's damaged record refuses;
+//! [`CEILING_PROFILE`], which sets a key image policy's
+//! `machine-config.profile-fields` does not name; and
+//! [`IMAGE_NAMED_PROFILE`], an image profile's name. And it sets the section
+//! `grants`: the machine grants of [`OWNED_PROFILE`], a file
+//! [`GRANTS_DIR`]`/<name>.grants` ([`OWNED_GRANTS`]), which the view service
+//! of a session of that profile takes under the grants ceiling the build
+//! writes beside image policy ([`GRANTS_CEILING`]). Its spaces file
+//! [`SPACES_NAME`] ([`STATEMENT_SPACES`]) defines three spaces, of which a
+//! view holds [`SPACE`] alone.
 
 /// The test statement's directory, the machine's provisioning statement's.
 pub const CONFIG_DIR: &str = "/data/machine/config";
@@ -134,8 +141,9 @@ pub const LOCAL_PIN_NAME: &str = "local.pin";
 pub const PROFILES_DIR: &str = "profiles";
 
 /// The test statement's machine profile that sessiond takes: led by the
-/// leader fixture's app, with the keys [`PROFILE_FIELDS`] names, and bound
-/// to the services layer's interface.
+/// leader fixture's app, its body [`PROFILE_TEXT`], whose keys are all among
+/// those [`PROFILE_FIELDS`] names, and bound to the services layer's
+/// interface.
 pub const OWNED_PROFILE: &str = "machine-owned";
 
 /// The owner the build's owner registry records for [`OWNED_PROFILE`] under
@@ -227,8 +235,8 @@ machine-grant = test.seraph.machine leader pty
 pub const PROFILE_FIELDS: &str =
     "clients endpoints leader memory_max preset services_share sets start uses";
 
-/// The body of each of the test statement's machine profiles but
-/// [`CEILING_PROFILE`]'s.
+/// The body of [`OWNED_PROFILE`], [`DAMAGED_PROFILE`] and
+/// [`IMAGE_NAMED_PROFILE`].
 pub const PROFILE_TEXT: &str = "leader = app test.seraph.leader leader
 sets = /system/tests/apps/fixtures.set
 memory_max = 128M

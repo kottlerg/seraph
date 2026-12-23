@@ -1,6 +1,6 @@
 # shared/log
 
-System log primitives for Seraph userspace. Three parts: no-allocation wire-format helpers
+System log primitives for Seraph userspace. Five parts: no-allocation wire-format helpers
 (`write_bytes`, `write_args`, `write_record`, `register_name`) over the labels in
 `ipc::stream_labels`, with the caller supplying its badged SEND cap, IPC buffer, and the line's
 level, and `build_record`, which stages a log record (`ipc::log_record`); a process-global cache
@@ -10,7 +10,8 @@ carry `ipc::stream_labels::SENDER_NAMED` and a log call sends the name again, th
 message once, when the receiver answers `NAME_UNKNOWN`, as a restarted logd does, and keeps no name
 the receiver refuses (`NAME_REFUSED`)
 ([logd IPC interface](../../services/logd/docs/ipc-interface.md)
-§ `stream_labels::STREAM_REGISTER_NAME`); and the
+§ `stream_labels::STREAM_REGISTER_NAME`); the queue of a thread's held lines and that of the
+process's log sender, both below; and the
 process-global level filter (`set_max_level`, `max_level`, `enabled`, `parse_level`,
 `LEVEL_ENV_KEY`), with `level_entry`, which writes the `SERAPH_LOG` entry `parse_level` reads back
 (`LEVEL_ENTRY_MAX` bytes at most). The only installer of either is std's `_start`, which installs
@@ -43,6 +44,8 @@ holds the start of its line, from an earlier message of the process, cuts that l
 ends it with a lone newline before the process's next text, and drops that text, counted, while
 logd refuses the newline too, so no text joins the cut line. A message whose call fails, one the
 receiver leaves unanswered for its bound among them, is not counted: the receiver may have taken it.
+The count and the cut line are the installed cap's stream's: a message sent on another cap is
+neither counted nor preceded by either.
 `emit_line`, which std exposes as
 `std::os::seraph::log::emit_line(level, line) -> bool`, sends one line, cut to one message, at a
 level, under the same bounds and resend as `emit`, and returns whether the line is settled: true
@@ -75,8 +78,11 @@ and a held thread's queue joins it when its hold ends; the sender sends them one
 (`send_next`), so no thread of the process waits on the receiver. A message whose call the receiver
 leaves unanswered is kept and sent again every `SENDER_RETRY_MS` until a call is answered, so the
 lines logged while the receiver is down wait in the queue. A panic, and an exit
-(`flush_sender`), give the sender `LOG_CALL_TIMEOUT_MS` to send what it holds and send the rest
-themselves. Every queued message, held or the sender's, keeps the time it was emitted and goes out
+(`flush_sender`), give the sender `LOG_CALL_TIMEOUT_MS` to send what it holds, less under a nearer
+call deadline, and send the rest themselves; once that time has run out, each later wait of the
+process for its sender takes `LOG_CALL_UNANSWERED_TIMEOUT_MS` until a call is answered, so a panic,
+whose message is several log messages, waits out a silent receiver once.
+Every queued message, held or the sender's, keeps the time it was emitted and goes out
 with its age in its label (`ipc::stream_labels::age_bits`), so the receiver stamps it with that
 time. std's `std::os::seraph::log::send_from_thread` starts the sender and installs its source.
 `receiver_restarted`, which std exposes as `std::os::seraph::log::receiver_restarted`, returns

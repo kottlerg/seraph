@@ -388,7 +388,7 @@ fn start(node_cap: u64, ipc_buf: *mut u64) -> io::Result<Entry>
             }
             else
             {
-                super::map_fs_error(label)
+                super::map_fs_error(&reply)
             })
         }
     }

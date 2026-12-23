@@ -327,42 +327,57 @@ fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64, record: NonceRecord) ->
 
 /// Write `nonce` to [`INSTANCE_FILE`], little-endian, and read it back, so a
 /// reader of the state directory finds the serving instance's nonce before
-/// the instance answers a request. A write or a read-back that fails logs
-/// `FATAL:` and ends the thread.
+/// the instance answers a request. The process's first file access starts a
+/// thread and opens a session, which take memory memmgr refuses while memory
+/// is critical, so a write or a read-back that fails is tried again every
+/// [`RETRY_MS`], as the worker's start is ([`start_fault_worker_retrying`]),
+/// the first failure logged. Not `OutOfMemory` alone is retried, since std
+/// reports a thread not started as `Other`. A read-back of other bytes, and a
+/// refusal for want of a right, which no wait mends, log `FATAL:` and end the
+/// thread.
 fn record_instance(nonce: u64)
 {
     let bytes = nonce.to_le_bytes();
-    if let Err(e) = std::fs::write(INSTANCE_FILE, bytes)
+    let mut logged = false;
+    loop
     {
-        std::os::seraph::log!("FATAL: worker-fault: {INSTANCE_FILE} not written: {e}");
-        syscall::thread_exit();
-    }
-    match std::fs::read(INSTANCE_FILE)
-    {
-        Ok(read) if read == bytes =>
-        {}
-        Ok(_) =>
+        match std::fs::write(INSTANCE_FILE, bytes).and_then(|()| std::fs::read(INSTANCE_FILE))
         {
-            std::os::seraph::log!("FATAL: worker-fault: {INSTANCE_FILE} read back changed");
-            syscall::thread_exit();
+            Ok(read) if read == bytes => return,
+            Ok(_) =>
+            {
+                std::os::seraph::log!("FATAL: worker-fault: {INSTANCE_FILE} read back changed");
+                syscall::thread_exit();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                std::os::seraph::log!("FATAL: worker-fault: {INSTANCE_FILE} refused: {e}");
+                syscall::thread_exit();
+            }
+            Err(e) if !logged =>
+            {
+                std::os::seraph::log!(
+                    warn: "worker-fault: {INSTANCE_FILE} not recorded: {e}"
+                );
+                logged = true;
+            }
+            Err(_) =>
+            {}
         }
-        Err(e) =>
-        {
-            std::os::seraph::log!("FATAL: worker-fault: {INSTANCE_FILE} not read back: {e}");
-            syscall::thread_exit();
-        }
+        let _ = syscall::thread_sleep(RETRY_MS);
     }
 }
 
-/// How long the role sleeps between attempts to start the fault worker.
-const WORKER_RETRY_MS: u64 = 50;
+/// How long the role sleeps between attempts to record its nonce, and to
+/// start the fault worker.
+const RETRY_MS: u64 = 50;
 
 /// Start the fault worker ([`start_fault_worker`]), trying again every
-/// [`WORKER_RETRY_MS`] until it starts. A thread's IPC buffer is a memmgr
-/// grant made at once, which memmgr refuses outside the reserve while memory
-/// is critical, and an instance svcmgr restarts can start in that window:
-/// it waits for the memory, as its held demand faults would, and serves once
-/// the worker runs, so a request queued on the endpoint meanwhile is answered
+/// [`RETRY_MS`] until it starts. A thread's IPC buffer is a memmgr grant made
+/// at once, which memmgr refuses outside the reserve while memory is
+/// critical, and an instance svcmgr restarts can start in that window: it
+/// waits for the memory, as its held demand faults would, and serves once the
+/// worker runs, so a request queued on the endpoint meanwhile is answered
 /// then. The first refusal is logged.
 fn start_fault_worker_retrying() -> thread::Thread
 {
@@ -378,7 +393,7 @@ fn start_fault_worker_retrying() -> thread::Thread
             std::os::seraph::log!(warn: "worker-fault: worker thread not started");
             logged = true;
         }
-        let _ = syscall::thread_sleep(WORKER_RETRY_MS);
+        let _ = syscall::thread_sleep(RETRY_MS);
     }
 }
 

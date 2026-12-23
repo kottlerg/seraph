@@ -227,6 +227,9 @@ impl Region
             .cap(lent)
             .build();
         let reply = call(partition, &msg, what);
+        // A cap a refused transfer left here is freed; a moved one's handle
+        // is stale (docs/ipc-design.md § Message Format).
+        let _ = syscall::cap_delete(lent);
         let region = Self {
             cap: 0,
             liveness: 0,
@@ -909,6 +912,8 @@ fn retype_while_mapped(partition: u64)
         .cap(lent)
         .build();
     let reply = call(partition, &register, what);
+    // As in `Region::register`.
+    let _ = syscall::cap_delete(lent);
     for &returned in reply.caps()
     {
         let _ = syscall::cap_delete(returned);

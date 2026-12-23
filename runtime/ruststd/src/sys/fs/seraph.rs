@@ -698,7 +698,13 @@ fn walk_components(
             {
                 let _ = syscall::cap_delete(current_cap);
             }
-            let base = ns_error_to_io(reply.label);
+            let base = ns_error_to_io(&reply);
+            // A request the gate refused was walked at no component; its
+            // reply's word is the refusal's reason.
+            if ipc::gate::refusal_of(&reply).is_some()
+            {
+                return Err(base);
+            }
             // An error reply names the failing component by its index in
             // the request's path.
             let name = walk.component(reply.word(0)).unwrap_or(b"<unknown>");
@@ -927,7 +933,7 @@ fn write_inline(
         .map_err(|e| call_error(file_cap, e, "seraph fs: FS_WRITE ipc_call failed"))?;
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply.label));
+        return Err(map_fs_error(&reply));
     }
     let written = reply.word(0) as usize;
     if written > payload.len()
@@ -1291,7 +1297,7 @@ fn write_frame_chunk(
     })?;
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(ChunkError::Settled(map_fs_error(reply.label)));
+        return Err(ChunkError::Settled(map_fs_error(&reply)));
     }
     let n = reply.word(0) as usize;
     if n > chunk.len()
@@ -1388,7 +1394,7 @@ fn file_open(
     }
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply.label));
+        return Err(map_fs_error(&reply));
     }
     opened.ok_or_else(|| io::Error::other("seraph fs: FS_OPEN reply carries no open cap"))
 }
@@ -1404,7 +1410,7 @@ fn file_truncate_zero(file_cap: u64, ipc_buf: *mut u64) -> io::Result<()>
         .map_err(|e| call_error(file_cap, e, "seraph fs: FS_TRUNCATE ipc_call failed"))?;
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply.label));
+        return Err(map_fs_error(&reply));
     }
     Ok(())
 }
@@ -1501,7 +1507,7 @@ fn create_and_open_in(
     }
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply.label));
+        return Err(map_fs_error(&reply));
     }
     let open = opened
         .ok_or_else(|| io::Error::other("seraph fs: FS_CREATE reply carries no open cap"))?;
@@ -2071,7 +2077,7 @@ impl NodeFile
             .map_err(|e| call_error(self.file_cap, e, "seraph fs: FS_READ ipc_call failed"))?;
         if reply.label != fs_errors::SUCCESS
         {
-            return Err(map_fs_error(reply.label));
+            return Err(map_fs_error(&reply));
         }
         let bytes_read = reply.word(0) as usize;
         let payload = reply
@@ -2107,7 +2113,7 @@ impl NodeFile
             })?;
         if reply.label != fs_errors::SUCCESS
         {
-            return Err(map_fs_error(reply.label));
+            return Err(map_fs_error(&reply));
         }
         let Some((memory_cap, memory_data_offset, bytes_valid)) =
             self.checked_frame_reply(&reply, cookie)?
@@ -2461,10 +2467,16 @@ fn next_cookie() -> Option<u64>
 /// table in `shared/namespace-protocol/README.md`. Each protocol
 /// error maps to a distinct `io::ErrorKind`; unknown labels surface
 /// as `Other` so a forward-compatible server adding a new wire code
-/// does not silently convert into the wrong kind on older clients.
-fn ns_error_to_io(label: u64) -> io::Error
+/// does not silently convert into the wrong kind on older clients. A
+/// refusal of the request by the server's gate maps by its reason
+/// ([`gate_refusal`]).
+fn ns_error_to_io(reply: &ipc::IpcMessage) -> io::Error
 {
-    match label
+    if let Some(refused) = gate_refusal(reply)
+    {
+        return refused;
+    }
+    match reply.label
     {
         l if l == NsError::NotFound.as_label() =>
             io::const_error!(io::ErrorKind::NotFound, "ns: name not found"),
@@ -2541,9 +2553,35 @@ fn call_error(cap: u64, code: i64, what: &'static str) -> io::Error
     call_failed(cap, what)
 }
 
-fn map_fs_error(label: u64) -> io::Error
+/// The error of a request the server's gate refused before any handler saw
+/// it (`ipc::gate::refusal_of`), by the reason the refusal carries; `None`
+/// for any other reply. A badge without the right the operation needs is
+/// `PermissionDenied`, as a server's own refusal for rights is.
+fn gate_refusal(reply: &ipc::IpcMessage) -> Option<io::Error>
 {
-    match label
+    use ipc::gate::Refusal;
+    Some(match ipc::gate::refusal_of(reply)?
+    {
+        Refusal::MissingRight =>
+            io::const_error!(io::ErrorKind::PermissionDenied, "fs: permission denied"),
+        Refusal::UnknownLabel =>
+            io::const_error!(io::ErrorKind::Unsupported, "fs: the server has no such operation"),
+        Refusal::WrongKind =>
+            io::const_error!(io::ErrorKind::Unsupported, "fs: not an operation of this node"),
+        Refusal::WordCount | Refusal::CapCount =>
+            io::const_error!(io::ErrorKind::InvalidInput, "fs: malformed request"),
+    })
+}
+
+/// The error a filesystem server's reply reports, by its `fs_errors` label
+/// or, for a request its gate refused, by the reason ([`gate_refusal`]).
+fn map_fs_error(reply: &ipc::IpcMessage) -> io::Error
+{
+    if let Some(refused) = gate_refusal(reply)
+    {
+        return refused;
+    }
+    match reply.label
     {
         fs_errors::NOT_FOUND =>
             io::const_error!(io::ErrorKind::NotFound, "fs: not found"),
@@ -2700,7 +2738,7 @@ fn remove_leaf(path: &Path, expected: NodeKind) -> io::Result<()>
     let reply = reply?;
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply.label));
+        return Err(map_fs_error(&reply));
     }
     Ok(())
 }
@@ -2724,7 +2762,7 @@ pub fn mkdir(path: &Path) -> io::Result<()>
     let reply = reply?;
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply.label));
+        return Err(map_fs_error(&reply));
     }
     if let Some(&cap) = reply.caps().first()
     {
@@ -2810,7 +2848,7 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()>
     let reply = reply?;
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply.label));
+        return Err(map_fs_error(&reply));
     }
     Ok(())
 }
@@ -2892,7 +2930,7 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()>
     let reply = reply?;
     if reply.label != fs_errors::SUCCESS
     {
-        return Err(map_fs_error(reply.label));
+        return Err(map_fs_error(&reply));
     }
     Ok(())
 }
@@ -2952,7 +2990,7 @@ fn drain_dir_recursive(dir_cap: u64, ipc_buf: *mut u64) -> io::Result<()>
             .map_err(|e| call_error(dir_cap, e, "seraph fs: FS_REMOVE ipc_call failed"))?;
         if reply.label != fs_errors::SUCCESS
         {
-            return Err(map_fs_error(reply.label));
+            return Err(map_fs_error(&reply));
         }
         idx = 0;
     }
@@ -2984,7 +3022,7 @@ fn ns_readdir_one(
     }
     if reply.label != 0
     {
-        return Err(ns_error_to_io(reply.label));
+        return Err(ns_error_to_io(&reply));
     }
     let kind_word = reply.word(0);
     let name_len = reply.word(1) as usize;
@@ -3086,7 +3124,7 @@ fn node_stat(node_cap: u64, ipc_buf: *mut u64) -> io::Result<FileAttr>
         .map_err(|e| call_error(node_cap, e, "seraph fs: NS_STAT ipc_call failed"))?;
     if reply.label != 0
     {
-        return Err(ns_error_to_io(reply.label));
+        return Err(ns_error_to_io(&reply));
     }
     let size = reply.word(0);
     let mtime_us = reply.word(1);

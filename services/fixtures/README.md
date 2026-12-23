@@ -42,7 +42,7 @@ The other program fixtures keep a binary of their own, each for a reason the sha
   release note broken as `svctest_fixtures::RELEASE_FIXTURES` lists and no other byte changed,
   which procmgr must refuse ([abi/process-abi/README.md](../../abi/process-abi/README.md)
   § Release note).
-- `leader`: the services layer's profiles name it, and sessiond starts it with no argument.
+- `leader`: most of the services layer's profiles name it, and sessiond starts it with no argument.
 - `crashme`: its name is what the crash-report check, crashd's `CORE_DUMP` list and the symbolizer
   key on.
 - `debugger`, `fsbench` and `stdiotest`: another harness runs them too, as the debug-port case's

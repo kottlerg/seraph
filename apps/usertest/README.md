@@ -101,26 +101,26 @@ which crosses into the owner's storage. The session's in-memory trees are checke
 ([services/viewd/docs/tmpfs.md](../../services/viewd/docs/tmpfs.md)): a file made in `/temp` is
 absent from `/scratch` and one made in `/scratch` from `/temp`; `/temp` holds no `runtime`, and a
 file made in `/runtime` is absent from `/temp`; a socket bound in `/runtime` takes a connection by
-its path, answers a call on the binder's receive cap with the connection's nonzero badge, and
-reaches nobody once removed; and a FIFO made in `/runtime` carries bytes and a doorbell from its
-write end to its read end, and finds a new pipe at the open after an end closed it. std reads the
-socket and the FIFO, by path and in `/runtime`'s listing, as neither a file nor a directory. A bind
-and a FIFO through a cap on `/runtime` whose rights leave the new node's cap none are refused
-`PERMISSION_DENIED` and make nothing; a create that carries a capability it does not take makes its
-file and leaves the view service no copy of it; an `FS_READ` of `/runtime` itself is refused
-`INVALID_BADGE`; and `NS_LOOKUP` of a directory in `/runtime` that holds a file gives it the size
-hint 0. Each file the key `APP_FILES` names is read under `/apps`
+its path, answers a call on the binder's receive cap with the connection's nonzero badge, and once
+removed leaves neither cap in its slot, revoked; and a FIFO made in `/runtime` carries bytes and a
+doorbell from its write end to its read end, and finds a new pipe at the open after an end closed
+it. std reads the socket and the FIFO, by path and in `/runtime`'s listing, as neither a file nor a
+directory. A bind and a FIFO through a cap on `/runtime` whose rights leave the new node's cap none
+are refused `PERMISSION_DENIED` and make nothing; a create that carries a capability it does not
+take makes its file and leaves the view service no copy of it; an `FS_READ` of `/runtime` itself is
+refused `INVALID_BADGE`; and `NS_LOOKUP` of a directory in `/runtime` that holds a file gives it the
+size hint 0. Each file the key `APP_FILES` names is read under `/apps`
 ([services/viewd/docs/apps.md](../../services/viewd/docs/apps.md)): a file named with its length and
-seed is read whole, through page reads (`FS_READ_MEMORY`) and through inline reads, and found to
-hold the pattern the pack writes with that seed, its directory lists it, and the file and its
-directory refuse every change; a file marked `refused`, the one a broken copy of the library app
-breaks or whose tree file it breaks, is found refused at its open; a file marked
-`block-refused:<n>`, the one the changed copy changes a block of, opens and serves its block 0, and
-its block n is found refused at its read, since each block is checked alone when it is read; a file
-marked `absent`, one in a copy's store directory that its seal does not name, is not found. The view
-holds no `/system` and no `/programs`, and `/self/bundle` and `/apps/test.seraph.usertest` list the
-same, the plan file reading the same through both. The command-line testers make their fixture
-directories in their job's `/scratch`.
+seed is read whole, through page reads (`FS_READ_MEMORY`) and through inline reads, and across each
+of its blocks' bounds in one `FS_READ`, and found to hold the pattern the pack writes with that
+seed, its directory lists it, and the file and its directory refuse every change; a file marked
+`refused`, the one a broken copy of the library app breaks or whose tree file it breaks, is found
+refused at its open; a file marked `block-refused:<n>`, the one the changed copy changes a block of,
+opens and serves its block 0, and its block n is found refused at its read, since each block is
+checked alone when it is read; a file marked `absent`, one in a copy's store directory that its seal
+does not name, is not found. The view holds no `/system` and no `/programs`, and `/self/bundle` and
+`/apps/test.seraph.usertest` list the same, the plan file reading the same through both. The
+command-line testers make their fixture directories in their job's `/scratch`.
 
 ---
 
@@ -216,10 +216,24 @@ launches, in order:
   ([services/viewd/docs/apps.md](../../services/viewd/docs/apps.md) § Block checks), and
   `/self/bundle/share/unnamed` is absent.
 
-The refusals share one job whose ceiling is `/temp`, and each created child is destroyed unstarted.
-`LAUNCH_VIEW` of `test.seraph.asks.none` with `/files` is refused `NOT_ASKED`, since the caller's
-view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.temp` with
-`/nowhere`, `INVALID_ARGUMENT`; of `test.seraph.declares.storage` with
+Then the rules. `test.seraph.asks.beyond` asks `files` and `home`, and the test profile's image
+grants grant it `files` alone: launched with its own asks (`LAUNCH_ASKS`), naming no path, in a job
+whose ceiling is `/files` and `/settings/common`, it is not referred, its `/` lists `apps` and
+`files`, `/files` takes a file and `/settings` is absent, and logd's history, which usertest reads
+by running `/commands/log --sender viewd -n 64` on a job of its own and searching its stdout within
+`LOG_WAIT` since it holds no `logd.read`, holds the view service's line that its `home` ask is
+withheld beyond its image grant, and held none before the launch. The refusals below launch the same
+app and log the same line, so the rules come first. `test.seraph.asks.consent` asks `files`, which
+no grant names: launched with its own asks in a job whose ceiling is `/files`, the launch answers
+`PENDING` with a ticket though the ceiling holds `/files`, `REFERRAL_NEXT` reads it with `/files`
+read-write, the app's identifier and its entry, the leader refuses it and `TICKET` answers
+`REFERRAL_REFUSED`; launched again naming no path, its `/` lists `apps` alone and `/files` is
+absent.
+
+Then the refusals, which share one job whose ceiling is `/temp`, and each created child is destroyed
+unstarted. `LAUNCH_VIEW` of `test.seraph.asks.none` with `/files` is refused `NOT_ASKED`, since the
+caller's view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.temp`
+with `/nowhere`, `INVALID_ARGUMENT`; of `test.seraph.declares.storage` with
 `/settings/test.seraph.declares.settings`, another app's settings, and of
 `test.seraph.declares.settings` with its own `/containers/<id>`, which it does not declare,
 `NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.absent`, a tree the caller's view
@@ -242,18 +256,6 @@ revoke before failed its launch, and earlier when it did not, so that the revoke
 install at the launch's end. Each child whose launch failed is launched again on a handle nothing
 revokes and answers `SUCCESS`: an install a revoke left open would refuse it `NOT_ADMITTED`, and
 count against `INSTALLS_OPEN_MAX` while the child lives.
-
-Then the rules. `test.seraph.asks.beyond` asks `files` and `home`, and the test profile's image
-grants grant it `files` alone: launched with its own asks (`LAUNCH_ASKS`), naming no path, in a job
-whose ceiling is `/files` and `/settings/common`, it is not referred, its `/` lists `apps` and
-`files`, `/files` takes a file and `/settings` is absent, and logd's history, which usertest reads
-by running `/commands/log --sender viewd -n 64` on a job of its own and searching its stdout within
-`LOG_WAIT` since it holds no `logd.read`, holds the view service's line that its `home` ask is
-withheld beyond its image grant. `test.seraph.asks.consent` asks `files`, which no grant names:
-launched with its own asks in a job whose ceiling is `/files`, the launch answers `PENDING` with a
-ticket though the ceiling holds `/files`, `REFERRAL_NEXT` reads it with `/files` read-write, the
-app's identifier and its entry, the leader refuses it and `TICKET` answers `REFERRAL_REFUSED`;
-launched again naming no path, its `/` lists `apps` alone and `/files` is absent.
 
 The referrals share a second job whose ceiling is `/temp`; usertest, the leader, answers them on its
 resolver, and each child it creates is destroyed unstarted at the end. It hands over its signal
@@ -459,6 +461,24 @@ exits 0 with it.
 
 ---
 
+## Runtime
+
+Last, usertest checks what the runtime does only in a session (`src/runtime.rs`):
+
+- On a job whose ceiling holds `/files`, `/temp`, `/runtime` and `/commands`, it spawns
+  `/temp/usertest-runtime`, a copy of `test.seraph.nested`'s executable that no seal names, which
+  the runner creates as its agent. The agent's variables name what the runner's view holds: `HOME`
+  is `/files` and `XDG_RUNTIME_DIR` `/runtime`, with `XDG_CONFIG_HOME` `/scratch/config` and
+  `XDG_DATA_HOME` and `XDG_CACHE_HOME` `/scratch`. The agent spawns `/commands/nested`, an app of
+  its own whose view holds neither `/files` nor `/runtime`: its `HOME` is `/scratch`, the other
+  three are as the agent's, and it has no `XDG_RUNTIME_DIR`
+  ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Compatibility variables).
+- `std::os::seraph::checkpoint::take` on the launcher handle of a `/commands/temp` it started on a
+  job badge is refused `PermissionDenied`
+  ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Checkpoint).
+
+---
+
 ## Source Layout
 
 ```
@@ -470,6 +490,7 @@ apps/usertest/
     ├── inherit.rs # nested launches and INHERIT_VIEW, from a launch view's process
     ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals, referrals and rules
     ├── main.rs   # discovery + tester launches + summary marker
+    ├── runtime.rs # an agent's variables and its command's, a checkpoint on a launcher handle
     ├── spawn.rs  # spawns from a launch view's process and the compatibility variables
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```

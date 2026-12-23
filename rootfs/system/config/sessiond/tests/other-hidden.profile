@@ -2,7 +2,8 @@
 #
 # The leader is an entry of the server fixture's app test.seraph.server that
 # the app does not hold, so sessiond takes the profile and starts it at boot,
-# and procmgr refuses its leader's create (services/svctest/src/phases/sessiond.rs).
+# and its view service resolves no such entry, so sessiond sends no create and
+# does not start it (services/svctest/src/phases/sessiond.rs).
 leader = app test.seraph.server leader
 sets = /system/tests/apps/fixtures.set
 preset = server

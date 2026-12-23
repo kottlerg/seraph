@@ -23,8 +23,9 @@
 //! and `HEAD` (`affected::changed_files`). `build-test.yml` builds its
 //! validate, build and bench matrices from `--github-output`.
 //!
-//! The report also names the fuzz targets the change reaches, each a local
-//! run a pull request owes (docs/testing.md § Fuzzing). No `build-test` run
+//! The report also names the fuzz targets the change reaches by more than
+//! comments, each a local run a pull request owes (docs/testing.md
+//! § Fuzzing). No `build-test` run
 //! holds a Kani or a fuzz job: `kani-fuzz.yml` runs them on `master`
 //! (docs/conventions.md § CI Gating).
 
@@ -33,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 use crate::affected::{self, Workspace};
 use crate::cli::{CellsArgs, Tester};
+use crate::commands::pr_check;
 use crate::context::Context as BuildContext;
 use crate::error::{Context as _, Result, bail};
 use crate::fuzz_targets;
@@ -326,6 +328,49 @@ fn target_crates(source: &str, deps: &[(String, String)], workspace: &Workspace)
     crates
 }
 
+/// The files of `changed`, the change from `base` ([`affected::changed_files`]),
+/// that can owe a local fuzz run: all but those it changes in comment and
+/// blank lines alone, for which docs/testing.md § Coverage tiers
+/// (Documentation-only and comment-only changes) owes none.
+fn fuzz_changed(root: &Path, base: &str, changed: &[String]) -> Result<Vec<String>>
+{
+    let merge_base = affected::merge_base(root, base)?;
+    let diff = affected::git(
+        root,
+        &[
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &merge_base,
+            "--",
+        ],
+    )?;
+    let embedded = pr_check::embedded_at(root, "HEAD")?;
+    Ok(beyond_comments(changed, &diff, &embedded))
+}
+
+/// `files`, a change's, without those `diff`, the same change as a unified diff
+/// made with `--no-renames`, alters in comment and blank lines alone. A file
+/// of `embedded`, whose text a source embeds verbatim, stays whatever its
+/// lines, and so does one the diff shows no line of.
+fn beyond_comments(files: &[String], diff: &str, embedded: &[String]) -> Vec<String>
+{
+    let changes = pr_check::diff_changes(diff);
+    files
+        .iter()
+        .filter(|file| {
+            let mut own = changes.iter().filter(|c| c.path == **file).peekable();
+            embedded.contains(file) || own.peek().is_none() || own.any(|c| c.code)
+        })
+        .cloned()
+        .collect()
+}
+
 /// The fuzz targets of `targets` the change `changed` owes a local run of.
 /// Every target, when the change is an input of every build, of
 /// [`FUZZ_EVERY`], of the targets' package (Markdown aside), or of the
@@ -417,7 +462,11 @@ fn select(root: &Path, base: Option<(String, String)>) -> Result<Selection>
     };
     let changed = affected::changed_files(root, &commit)?;
     let workspace = Workspace::load(root)?;
-    let fuzz = fuzz_owed(&workspace, &fuzz_targets(root, &workspace)?, &changed)?;
+    let fuzz = fuzz_owed(
+        &workspace,
+        &fuzz_targets(root, &workspace)?,
+        &fuzz_changed(root, &commit, &changed)?,
+    )?;
     let (placed, owed) = place_change(&workspace, changed, |file| {
         if root.join(file).exists()
         {
@@ -1488,6 +1537,42 @@ mod tests
             );
             assert_eq!(owed.args(), "--all", "{file}");
         }
+    }
+
+    // Defect caught: a change of a fuzzed crate's comments alone owing every
+    // target the crate reaches, against the rule that owes a comment-only
+    // change no local run; or a file changed in code, embedded in a build,
+    // of an unknown type, or absent from the diff dropped with it.
+    #[test]
+    fn a_file_changed_in_comments_alone_owes_no_fuzz_target()
+    {
+        let (ws, targets) = fuzz_workspace();
+        let files = [
+            "services/vfsd/gpt/src/lib.rs",
+            "services/logd/codec/src/lib.rs",
+            "services/vfsd/gpt/fuzz/gpt/seeds/a",
+            "services/vfsd/gpt/src/table.toml",
+            "Cargo.lock",
+        ]
+        .map(str::to_owned);
+        let hunk = |path: &str, lines: &str| {
+            format!(
+                "diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n\
+                 @@ -1 +1 @@\n{lines}"
+            )
+        };
+        let diff = [
+            hunk(&files[0], "-/// Old.\n+/// New.\n+\n"),
+            hunk(&files[1], "-// old\n+let x = 1;\n"),
+            hunk(&files[2], "+# seed\n"),
+            hunk(&files[3], "+# note\n"),
+        ]
+        .concat();
+        let embedded = [files[3].clone()];
+        assert_eq!(beyond_comments(&files, &diff, &embedded), files[1..]);
+        let kept = beyond_comments(&files[..2], &diff, &[]);
+        let owed = fuzz_owed(&ws, &targets, &kept).unwrap();
+        assert_eq!(owed.args(), "pstore");
     }
 
     // Defect caught: a target the selection cannot place in a crate left

@@ -26,16 +26,16 @@
 // code files two or more units touched (no other code file is reviewed line by
 // line), one lens over every Markdown document and instruction file the range
 // touched, and the whole-range lenses, in parallel. Verify puts every defect
-// that can block (one no open Issue names) to two independent refuters as
-// soon as its reviewer completes; the reality refuter also judges whether the
+// that can block (one no open Issue names) to two independent refuters once
+// every reviewer has returned; the reality refuter also judges whether the
 // defect was already present at the previous release, which sets it apart as
 // predating the range. A defect an open Issue names is a known issue and
 // takes no refuters. Audit runs the `release-auditor` with the known-issue
 // candidates. Synthesize renders one report and drafts the release notes from
 // docs/releases/TEMPLATE.md. The script computes the verdict line itself:
-// `RELEASE BLOCKED` when a reviewer failed, the run reached its agent ceiling,
-// a confirmed defect stands that no open Issue names and that does not predate
-// the range, or the audit fails; `RELEASE READY` otherwise. The confirmed
+// `RELEASE BLOCKED` when a reviewer failed, a confirmed defect stands that no
+// open Issue names and that does not predate the range, or the audit fails;
+// `RELEASE READY` otherwise. The confirmed
 // defects go to the maintainer as one list, each with a recommendation.
 //
 // The ledger is the union of the saved run records of the range's PRs and of
@@ -57,11 +57,13 @@
 //                step 5): Scope, then the `release-auditor`.
 //   host_runs    path of the release host-run report; the audit requires it
 //                once the head carries the version bump.
-//   max_agents   the agent ceiling (default 250). A run whose plan exceeds it
-//                stops before it reviews; a run that reaches it during
-//                verification stops verifying, leaves the rest unverified,
-//                and is `RELEASE BLOCKED` until the maintainer decides how to
-//                go on.
+//   max_agents   the ceiling of the plan (default 250): every agent but the
+//                refuters. A run whose plan exceeds it stops before it
+//                reviews. Verification is outside it: the total is the plan
+//                plus two agents per defect that can block, which no plan
+//                can know (fewer when that would pass the runtime's own
+//                limit, RUNTIME_AGENTS below); the report's last line states
+//                the agents used.
 //   tree         scope mode only: the absolute path of the working tree the
 //                scope is read in, instead of the session's. It lets a branch
 //                that changes this script or `cargo xtask release-scope` run
@@ -124,6 +126,13 @@ const DEDUP_LINE_SLACK = 3 // lines apart at which two findings in one file are 
 const VERIFY_LENSES = ['reality', 'authority']
 // Agents a full run makes after Verify: audit, synthesize, and notes.
 const AFTER_VERIFY = 3
+// The most agents the Workflow runtime starts in one run, as the harness's
+// `workflow-authoring` skill states it. When the plan plus two refuters per
+// defect would pass it, a pair of refuters takes several defects. SPARE_AGENTS
+// of them stay unused, since a script cannot see what the runtime has counted
+// and the agents after Verify must start.
+const RUNTIME_AGENTS = 1000
+const SPARE_AGENTS = 20
 // The sections release-auditor's Output lists; the audit must return each.
 const AUDIT_SECTION_NAMES = [
     'milestone state', 'version', 'release notes', 'known issues', 'host runs',
@@ -206,8 +215,9 @@ const FINDINGS_SCHEMA = {
 
 const VERDICT_SCHEMA = {
     type: 'object',
-    required: ['refuted', 'predates', 'confidence', 'evidence'],
+    required: ['defect', 'refuted', 'predates', 'confidence', 'evidence'],
     properties: {
+        defect: { type: 'integer', description: 'The number the prompt gives the defect.' },
         refuted: { type: 'boolean' },
         predates: {
             type: 'boolean',
@@ -217,6 +227,18 @@ const VERDICT_SCHEMA = {
         },
         confidence: { enum: ['high', 'medium', 'low'] },
         evidence: { type: 'string' },
+    },
+}
+
+const VERDICTS_SCHEMA = {
+    type: 'object',
+    required: ['verdicts'],
+    properties: {
+        verdicts: {
+            type: 'array',
+            items: VERDICT_SCHEMA,
+            description: 'One verdict per defect of the prompt.',
+        },
     },
 }
 
@@ -745,18 +767,42 @@ const ISSUES_BLOCK = [
 
 const LEDGER_COMMAND = 'cargo xtask review-ledger --release ' + VERSION + ' --from ' + FROM
 
+// The names a file of the range had in the diffs of the units that changed it
+// before a later unit renamed it. A PR's own review, and so its ledger entries,
+// name the file as that PR's diff does.
+const earlier_names = new Map()
+for (const u of scope.units) {
+    for (const [at_head, own] of u.own_paths) {
+        if (!earlier_names.has(at_head)) earlier_names.set(at_head, [])
+        const names = earlier_names.get(at_head)
+        if (!names.includes(own)) names.push(own)
+    }
+}
+const names_before = (path) => earlier_names.get(path) || []
+
 const ledger_note = (paths) =>
     '\nLedger: the findings the PRs\' own reviews and this release\'s earlier runs recorded or ' +
     'dropped, or that a decision settled, each with the head of the run that reported it. ' +
     (paths
         ? 'Read the entries for your files: `' + LEDGER_COMMAND + ' ' +
-            paths.map((p) => '--file ' + p).join(' ') + '`. '
+            paths.flatMap((p) => [p, ...names_before(p)]).map((p) => '--file ' + p).join(' ') +
+            '`. '
         : 'Read the entries for the files you report on: `' + LEDGER_COMMAND +
-            ' --file <path>`. ') +
+            ' --file <path>`' +
+            (earlier_names.size
+                ? ', with one more `--file` for each earlier name listed below. '
+                : '. ')) +
+    'An entry under an earlier name of a file is an entry of that file. ' +
     'Report a defect an entry already states with `ledger` true when the hunk it anchors to ' +
-    'is unchanged since the run the entry names (`git diff <run> ' + scope.head + ' -- ' +
-    '<file>`); the workflow lists it and does not count it. Report it with `ledger` false when ' +
-    'that hunk changed, or when `<run>` does not resolve.'
+    'is unchanged since the run the entry names (`git diff -M <run> ' + scope.head + ' -- ' +
+    '<the entry\'s file> <file>`, which follows a rename); the workflow lists it and does not ' +
+    'count it. Report it with `ledger` false when that hunk changed, or when `<run>` does not ' +
+    'resolve.' +
+    (paths || !earlier_names.size
+        ? ''
+        : '\n\nFiles the range renamed after a PR of it changed them, each with its earlier ' +
+            'names:\n' +
+            bullets([...earlier_names], ([p, names]) => '- ' + p + ': ' + names.join(', ')))
 
 // A PR that changed a file under a name a later PR renamed: the name its own
 // diff holds, which the shard's reviewer reads that PR's change under.
@@ -877,7 +923,8 @@ const lens_prompt = (lens) =>
     ].join('\n')
 
 // The agents the run makes before Verify (the scope's and the reviewers), and
-// after it; Verify adds two per defect that can block, which no plan can know.
+// after it: the plan `max_agents` bounds. Verify adds two per defect that can
+// block, outside that bound, a number no plan can know.
 const review_agents = shards.length + lenses.length
 const fixed_agents = scope_agents + review_agents + AFTER_VERIFY
 
@@ -907,8 +954,8 @@ const plan = {
 log(
     TAG + ' ' + MODE + ': ' + scope.units.length + ' units, ' + scope.range_files.length +
         ' range files, ' + shard_files.length + ' multi-PR code files in ' + shards.length +
-        ' shards, ' + lenses.length + ' lenses; ' + fixed_agents + ' agents before ' +
-        'verification, 2 per defect that can block, ceiling ' + MAX_AGENTS,
+        ' shards, ' + lenses.length + ' lenses; ' + fixed_agents + ' agents planned (ceiling ' +
+        MAX_AGENTS + '); the total is the plan plus 2 per defect that can block',
 )
 
 if (MODE === 'scope') {
@@ -925,22 +972,42 @@ if (MODE === 'scope') {
 
 if (fixed_agents > MAX_AGENTS) {
     return {
-        error: 'the run needs ' + fixed_agents + ' agents before verification, over the ' +
+        error: 'the run plans ' + fixed_agents + ' agents before verification, over the ' +
             'ceiling of ' + MAX_AGENTS + '; ask the maintainer, then run with a higher ' +
             'max_agents',
         plan,
     }
 }
 
-function verify_prompt(f, lens) {
+const refuter_pairs = Math.floor(
+    (RUNTIME_AGENTS - SPARE_AGENTS - fixed_agents) / VERIFY_LENSES.length,
+)
+if (refuter_pairs < 1) {
+    return {
+        error: 'the run plans ' + fixed_agents + ' agents before verification, which leaves no ' +
+            'pair of refuters of the ' + RUNTIME_AGENTS + ' agents the runtime allows one run',
+        plan,
+    }
+}
+
+// The prompt of one refuter over the defects `group` holds, numbered from 1.
+function verify_prompt(group, lens) {
     const finding = [
-        'Defect under test (release candidate ' + TAG + ', head ' + scope.head + '):',
-        '- location: ' + f.file + ':' + f.line,
-        '- PRs: ' + (f.prs.length ? f.prs.map((n) => '#' + n).join(', ') : '(none named)'),
-        '- claim: ' + f.claim,
-        '- cited authority: ' + f.authority,
-        '- evidence: ' + f.evidence,
-        '- proposed fix: ' + f.fix,
+        'Defects under test (release candidate ' + TAG + ', head ' + scope.head + '), each ' +
+            'judged on its own, with one verdict each, `defect` being its number:',
+        ...group.flatMap((f, i) => [
+            '',
+            'Defect ' + (i + 1),
+            '- location: ' + f.file + ':' + f.line,
+            ...(names_before(f.file).length
+                ? ['- earlier names of the file in the range: ' + names_before(f.file).join(', ')]
+                : []),
+            '- PRs: ' + (f.prs.length ? f.prs.map((n) => '#' + n).join(', ') : '(none named)'),
+            '- claim: ' + f.claim,
+            '- cited authority: ' + f.authority,
+            '- evidence: ' + f.evidence,
+            '- proposed fix: ' + f.fix,
+        ]),
     ].join('\n')
     const tree =
         'The working tree is checked out at the head; `git diff ' + scope.from_sha + ' ' +
@@ -948,7 +1015,7 @@ function verify_prompt(f, lens) {
         '(a missing check or statement) is exhibited by the place where it should be.'
     if (lens === 'reality') {
         return [
-            'You are an independent skeptic. Try to refute this review finding on the facts. ' +
+            'You are an independent skeptic. Try to refute each review finding on the facts. ' +
                 tree,
             '',
             finding,
@@ -961,12 +1028,15 @@ function verify_prompt(f, lens) {
                 'refute it; say so, with confidence low. Evidence must cite file:line. When the ' +
                 'defect stands, also judge whether it was already present at the previous ' +
                 'release ' + FROM + ': read the same place there (`git show ' + scope.from_sha +
-                ':<path>`) and set predates=true when it exhibits the same defect. ' +
-                'Structured output only.',
+                ':<path>`) and set predates=true when it exhibits the same defect. A path ' +
+                'absent there may be a file the range renamed: before you judge, read the file ' +
+                'under the name it had there, one of its earlier names above or the name ' +
+                '`git diff --name-status -M -l0 ' + scope.from_sha + ' ' + scope.head +
+                '` pairs it with. Structured output only.',
         ].join('\n')
     }
     return [
-        'You are an independent skeptic. Try to refute this review finding on its authority. ' +
+        'You are an independent skeptic. Try to refute each review finding on its authority. ' +
             tree,
         '',
         finding,
@@ -982,26 +1052,20 @@ function verify_prompt(f, lens) {
     ].join('\n')
 }
 
-// ─── Phase: Review, with Verify per reviewer as it completes ───
+// ─── Phase: Review ───
 
 phase('Review')
 
 const seen = []
 const ledgered = []
-let ceiling_reached = false
-// The agents the run has committed to: every one the plan counts (the scope's, the
-// reviewers whether started or not, and those after Verify), and each pair of
-// refuters as it is granted, so the ceiling holds however the runtime orders
-// the reviewers and the refuters.
-let committed_agents = fixed_agents
 
 // A later finding from another agent in the same file within DEDUP_LINE_SLACK
 // lines is the same defect: the nearest such record keeps its claim and
-// evidence and absorbs the later one, its PRs, and, before its verification
-// starts, a later reporter's Issue. A record absorbs at most one finding per
-// agent, so one agent's own adjacent findings stay distinct. A finding flagged
-// as already in the ledger becomes a `ledgered` record, or joins the ledgered
-// record at its anchor: listed, never verified or counted.
+// evidence and absorbs the later one, its PRs, and a later reporter's Issue.
+// A record absorbs at most one finding per agent, so one agent's own adjacent
+// findings stay distinct. A finding flagged as already in the ledger becomes a
+// `ledgered` record, or joins the ledgered record at its anchor: listed, never
+// verified or counted.
 const nearest = (list, f, source) =>
     list
         .filter(
@@ -1013,7 +1077,7 @@ const nearest = (list, f, source) =>
 
 const new_record = (f, source) => ({
     ...f, prs: [...new Set(f.prs)], sources: [source], duplicates: 0, status: 'pending',
-    predates: false, votes: [], verify_started: false, annotations: [], verification: null,
+    predates: false, votes: [], annotations: [],
 })
 
 function absorb(dup, f, source) {
@@ -1022,17 +1086,14 @@ function absorb(dup, f, source) {
     for (const n of f.prs) if (!dup.prs.includes(n)) dup.prs.push(n)
     dup.evidence += '\n[also reported by ' + source + ': ' + f.claim + '] ' + f.evidence
     if (!dup.issue && f.issue) {
-        if (dup.verify_started) {
-            dup.annotations.push(source + ' named #' + f.issue + ' after verification began')
-        } else {
-            dup.issue = f.issue
-            dup.annotations.push('#' + f.issue + ' adopted from ' + source)
-        }
+        dup.issue = f.issue
+        dup.annotations.push('#' + f.issue + ' adopted from ' + source)
     }
 }
 
+// Join a reviewer's findings to the records; returns the number of new ones.
 function dedup(findings, source) {
-    const fresh = []
+    let fresh = 0
     for (const f of findings) {
         f.file = normalize(f.file)
         if (f.issue && !open_issue_numbers.has(f.issue)) {
@@ -1057,49 +1118,85 @@ function dedup(findings, source) {
         }
         const record = new_record(f, source)
         seen.push(record)
-        fresh.push(record)
+        fresh += 1
     }
     return fresh
 }
 
-// Verification writes into the record itself, so annotations dedup adds later
-// still reach the report. A defect an open Issue names cannot block and takes
-// no refuters; one the ceiling leaves no room for stays unverified.
-function verify_one(f) {
-    if (f.issue) {
-        f.status = 'known'
-        return Promise.resolve(f)
+const review_items = [
+    ...shards.map((s) => ({ kind: 'shard', label: s.label, shard: s })),
+    ...lenses.map((l) => ({ kind: 'lens', label: 'lens:' + l.name, lens: l })),
+]
+
+// The findings join in the order of the items, not of completion, so the same
+// results give the same records on resume.
+const reviewed = await parallel(
+    review_items.map((item) => () =>
+        run(item.kind === 'shard' ? shard_prompt(item.shard) : lens_prompt(item.lens), {
+            agentType: REVIEWER, label: item.label, phase: 'Review', schema: FINDINGS_SCHEMA,
+        })),
+)
+review_items.forEach((item, i) => {
+    const result = reviewed[i]
+    if (!result) {
+        failed_review.push(item.label)
+        log(item.label + ': no result (agent failed or was stopped)')
+        return
     }
-    if (f.verification) return f.verification
-    if (committed_agents + VERIFY_LENSES.length > MAX_AGENTS) {
-        ceiling_reached = true
-        f.status = 'unverified'
-        f.annotations.push('not verified: the run reached its ceiling of ' + MAX_AGENTS)
-        return Promise.resolve(f)
-    }
-    committed_agents += VERIFY_LENSES.length
-    f.verify_started = true
-    f.verification = parallel(
-        VERIFY_LENSES.map((lens) => () => {
-            // The 1-based record index keeps the label unique when two records
-            // share a location.
-            const index = seen.indexOf(f) + 1
-            const label = 'verify:' + lens + ':' + f.file + ':' + f.line + '#' + index
-            return run(verify_prompt(f, lens), {
-                agentType: INVESTIGATOR, label, phase: 'Verify', schema: VERDICT_SCHEMA,
-            }).then(
-                (v) => (v ? { ...v, lens } : null),
-                () => null,
-            ).then((v) => {
-                if (!v) {
-                    failed_other.push(label)
-                    log(label + ': no result (agent failed or was stopped)')
-                }
-                return v
-            })
-        }),
-    ).then((votes) => {
-        const valid = votes.filter(Boolean)
+    const fresh = dedup(result.findings, item.label)
+    log(item.label + ': ' + result.findings.length + ' findings, ' + fresh + ' new')
+})
+
+// ─── Phase: Verify ───
+
+phase('Verify')
+
+// A defect an open Issue names cannot block and takes no refuters. Every other
+// one is put to two: a pair of its own while the runtime's limit leaves room
+// for a pair per defect, else the defects are spread evenly over the pairs it
+// leaves room for, in file order, so that a group is as small as it can be.
+const all = seen.filter((f) => f.status !== 'ledgered')
+for (const f of all) if (f.issue) f.status = 'known'
+const blockable = all
+    .filter((f) => !f.issue)
+    .sort((x, y) => (x.file < y.file ? -1 : x.file > y.file ? 1 : x.line - y.line))
+const group_count = Math.min(blockable.length, refuter_pairs)
+const group_size = group_count ? Math.ceil(blockable.length / group_count) : 0
+const cut_at = (i) => Math.floor((i * blockable.length) / group_count)
+const groups = Array.from({ length: group_count }, (_, i) =>
+    blockable.slice(cut_at(i), cut_at(i + 1)))
+const verify_agents = groups.length * VERIFY_LENSES.length
+log(
+    'Verify: ' + blockable.length + ' defects that can block, ' + verify_agents + ' refuters' +
+        (group_size > 1 ? ', in groups of up to ' + group_size : ''),
+)
+
+// One lens's votes on a group: one per defect, null where none came back.
+async function votes_of(group, lens) {
+    // The 1-based record index keeps the label unique when two records share a
+    // location.
+    const label_of = (f) =>
+        'verify:' + lens + ':' + f.file + ':' + f.line + '#' + (seen.indexOf(f) + 1)
+    const label = label_of(group[0]) + (group.length > 1 ? '+' + (group.length - 1) : '')
+    const out = await run(verify_prompt(group, lens), {
+        agentType: INVESTIGATOR, label, phase: 'Verify', schema: VERDICTS_SCHEMA,
+    }).catch(() => null)
+    return group.map((f, i) => {
+        const found = out && out.verdicts.find((v) => v.defect === i + 1)
+        if (!found) {
+            failed_other.push(label_of(f))
+            log(label_of(f) + ': no verdict (agent failed, was stopped, or left it out)')
+            return null
+        }
+        const { defect, ...vote } = found
+        return { ...vote, lens }
+    })
+}
+
+await parallel(groups.map((group) => async () => {
+    const by_lens = await Promise.all(VERIFY_LENSES.map((lens) => votes_of(group, lens)))
+    group.forEach((f, i) => {
+        const valid = by_lens.map((votes) => votes[i]).filter(Boolean)
         const refutes = valid.filter((v) => v.refuted).length
         const all_refute = refutes === valid.length && valid.length >= VERIFY_LENSES.length
         if (valid.length === 0) f.status = 'unverified'
@@ -1108,49 +1205,9 @@ function verify_one(f) {
         else f.status = 'confirmed'
         f.predates = valid.some((v) => v.lens === 'reality' && !v.refuted && v.predates)
         f.votes = valid
-        return f
     })
-    return f.verification
-}
+}))
 
-const review_items = [
-    ...shards.map((s) => ({ kind: 'shard', label: s.label, shard: s })),
-    ...lenses.map((l) => ({ kind: 'lens', label: 'lens:' + l.name, lens: l })),
-]
-
-// The pipeline skips the remaining stages of an item whose stage value is
-// null, so a failure is wrapped rather than passed through.
-const reviewed = await pipeline(
-    review_items,
-    (item) =>
-        run(item.kind === 'shard' ? shard_prompt(item.shard) : lens_prompt(item.lens), {
-            agentType: REVIEWER, label: item.label, phase: 'Review', schema: FINDINGS_SCHEMA,
-        }).then((result) => ({ result }), () => ({ result: null })),
-    ({ result }, item) => {
-        if (!result) {
-            failed_review.push(item.label)
-            log(item.label + ': no result (agent failed or was stopped)')
-            return { item, findings: [] }
-        }
-        const fresh = dedup(result.findings, item.label)
-        log(item.label + ': ' + result.findings.length + ' findings, ' + fresh.length + ' new')
-        return parallel(fresh.map((f) => () => verify_one(f))).then((verified) => ({
-            item,
-            findings: verified.filter(Boolean),
-        }))
-    },
-)
-
-// Whatever the runtime did with a failed item, a missing slot is a failed
-// reviewer. Reconcile by index so no failure slips past the accounting.
-review_items.forEach((item, i) => {
-    if (!reviewed[i] && !failed_review.includes(item.label)) {
-        failed_review.push(item.label)
-        log(item.label + ': no result (dropped by the pipeline)')
-    }
-})
-
-const all = reviewed.filter(Boolean).flatMap((r) => r.findings)
 const dropped = all.filter((f) => f.status === 'dropped')
 // Only a confirmed defect that no open Issue names and that does not predate
 // the range blocks the release; it is recommended for a fix before the tag.
@@ -1172,7 +1229,6 @@ log(
         predating.length + ' predating the range, ' + known.length + ' named by an open ' +
         'Issue, ' + undecided.length + ' contested or unverified, ' + dropped.length +
         ' dropped, ' + ledgered.length + ' in the ledger' +
-        (ceiling_reached ? '; the ceiling of ' + MAX_AGENTS + ' was reached' : '') +
         (failed_review.length ? '; failed reviewers: ' + failed_review.join(', ') : ''),
 )
 
@@ -1192,11 +1248,10 @@ const audit_verdict = outcome.verdict
 
 // ─── Verdicts (computed here, not by an agent) ───
 
-// A failed reviewer leaves part of the composition unreviewed, and a run at
-// its ceiling leaves defects unverified, which block in themselves, as does a
-// blocking defect or a failed audit.
+// A failed reviewer leaves part of the composition unreviewed, which blocks in
+// itself, as does a blocking defect or a failed audit.
 const verdict =
-    failed_review.length > 0 || ceiling_reached || findings.length > 0 || outcome.failed
+    failed_review.length > 0 || findings.length > 0 || outcome.failed
         ? 'RELEASE BLOCKED'
         : 'RELEASE READY'
 
@@ -1204,10 +1259,6 @@ const notes_lines = [...outcome.notes]
 if (failed_review.length) {
     notes_lines.push('Incomplete run: ' + failed_review.join(', ') +
         ' returned no result; treated as blocking.')
-}
-if (ceiling_reached) {
-    notes_lines.push('The run reached its ceiling of ' + MAX_AGENTS + ' agents; the defects ' +
-        'it could not verify are unverified, and the maintainer decides how to go on.')
 }
 const failed_verifiers = failed_other.filter((l) => l.startsWith('verify:'))
 if (failed_verifiers.length) {
@@ -1248,7 +1299,8 @@ const stats = {
     dropped: dropped.length,
     ledgered: ledgered.length,
     max_agents: MAX_AGENTS,
-    ceiling_reached,
+    verify_agents,
+    max_defects_per_refuter: group_size,
     get failed() {
         return [...failed_review, ...failed_other]
     },
@@ -1262,12 +1314,15 @@ const RENDER_EVIDENCE_CHARS = 400
 const RENDER_VOTE_CHARS = 240
 const clip = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s)
 function for_render(f) {
-    const { annotations, verification, ...rest } = f
+    const { annotations, ...rest } = f
     return {
         ...rest,
         evidence: clip(f.evidence, RENDER_EVIDENCE_CHARS) +
             annotations.map((a) => '\n[' + a + ']').join(''),
-        votes: f.votes.map((v) => ({ ...v, evidence: clip(v.evidence, RENDER_VOTE_CHARS) })),
+        // The report renders the votes of an undecided defect alone.
+        votes: undecided.includes(f)
+            ? f.votes.map((v) => ({ ...v, evidence: clip(v.evidence, RENDER_VOTE_CHARS) }))
+            : [],
     }
 }
 
@@ -1367,6 +1422,11 @@ const body = synthesized
         'are in the `findings`, `predating`, `recorded`, `undecided`, `ledgered`, `dropped`, ' +
         'and `audit` fields.\n'
 
+notes_lines.push('Agents used: ' + agent_calls + ', of which ' + verify_agents +
+    ' refuters of the ' + blockable.length + ' defects that can block' +
+    (group_size > 1 ? ', in groups of up to ' + group_size : '') + '.')
+log(notes_lines[notes_lines.length - 1])
+
 // The two verdict lines stand alone so they can be surfaced verbatim; notes
 // follow on their own lines.
 const report =
@@ -1375,22 +1435,17 @@ const report =
 
 stats.agents = agent_calls
 
-const plain = (f) => {
-    const { verification, ...rest } = f
-    return rest
-}
-
 return {
     verdict,
     audit_verdict,
     report,
     notes: drafted ? drafted.notes : null,
-    findings: findings.map(plain),
-    predating: predating.map(plain),
-    recorded: recorded.map(plain),
-    undecided: undecided.map(plain),
-    ledgered: ledgered.map(plain),
-    dropped: dropped.map(plain),
+    findings: findings,
+    predating: predating,
+    recorded: recorded,
+    undecided: undecided,
+    ledgered: ledgered,
+    dropped: dropped,
     audit,
     known_issues,
     plan,

@@ -768,9 +768,10 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    moved to a later milestone first, as the maintainer decides), run the
    release review once on `master` before the version bump: the
    `release-review` workflow (`.claude/workflows/release-review.js`) in
-   `full` mode, from the previous release tag. Its `scope` mode states the
-   run's agent count first, and a run that reaches the ceiling it is given
-   stops and asks the maintainer before it goes on. It reviews the
+   `full` mode, from the previous release tag. Its `scope` mode first states
+   the agents the run plans, and a run whose plan exceeds the ceiling it is
+   given does not start. The verification below is outside the plan and the
+   ceiling, so the cost of a run is not known in advance. It reviews the
    composition of the PRs merged since that tag and reports defects only
    (§ Findings): each code file two or more of them touched line by line,
    one lens over the documents and instruction files the range touched,
@@ -782,26 +783,27 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    Workflow, read with `cargo xtask review-ledger --release`. A defect an
    open Issue names (an Issue's body, an item of a rolling Issue, or a
    finding listed in an Issue comment) is not a blocker; it is a known
-   issue of the release. Every other defect is put to two independent
-   refuters, and one both refute on evidence is dropped. A defect present
-   at the previous release tag predates the range: it is reported apart,
-   and is a known issue unless the maintainer decides otherwise. The
-   workflow computes the verdict: `RELEASE BLOCKED` when a reviewer
-   returned no result, when the run reached its ceiling, when the audit
+   issue of the release. Every other defect, however many there are, is
+   put to two independent refuters, and one both refute on evidence is
+   dropped. A defect present at the previous release tag predates the
+   range: it is reported apart, and is a known issue unless the
+   maintainer decides otherwise. The workflow computes the verdict:
+   `RELEASE BLOCKED` when a reviewer returned no result, when the audit
    fails, or when a confirmed defect stands that no open Issue names and
-   that does not predate the range; `RELEASE READY` otherwise. Its release
-   audit checks the milestone state, the version, the release notes, the
-   known issues, and the release host runs.
+   that does not predate the range; `RELEASE READY` otherwise. Its
+   release audit checks the milestone state, the version, the release
+   notes, the known issues, and the release host runs.
 2. The run's confirmed defects go to the maintainer as one list, each with
    a recommendation: fix before the tag, or ship as a known issue. A
    defect the maintainer decides to ship gets an open Issue that names it.
-   The defects the maintainer decides to fix go into one fix PR through
-   the normal PR workflow, and each audit failure into its fix. The fix
-   PR's review checks that each listed defect is fixed and that its fix
-   has a test ([coding-standards.md](coding-standards.md) § D. Testing
-   Invariants), and judges the fix's own hunks as § Rounds judges a delta
-   run's own change; it raises no new finding on the surrounding code. The
-   release review is not run again over the fix. A refuted, contested, or
+   The defects the maintainer decides to fix go into release fix PRs
+   through the normal PR workflow, and each audit failure into its fix.
+   A release fix PR names the listed defects it fixes; its review checks
+   that each of them is fixed and that its fix has a test
+   ([coding-standards.md](coding-standards.md) § D. Testing Invariants),
+   and judges the fix's own hunks as § Rounds judges a delta run's own
+   change; it raises no new finding on the surrounding code. The release
+   review is not run again over the fixes. A refuted, contested, or
    unverified finding goes to the maintainer with the list, and is
    recorded only as they decide.
 3. The run returns the draft of `docs/releases/v<X>.<Y>.<Z>.md`, built from

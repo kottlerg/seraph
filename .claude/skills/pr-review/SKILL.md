@@ -44,8 +44,8 @@ Give the reviewer, in addition:
   and the merge bases at `since` and at the head (`git merge-base <sha> origin/master` for
   each). It judges only those fixes and the delta's own change (docs/conventions.md § Rounds),
   and, when a sync owes the run, how the sync composes with the PR's change: say so;
-- for the fix PR of a release review (docs/conventions.md § Release Production step 2), the
-  list of defects it fixes, and that this run is the release fix verification.
+- for a release fix PR (docs/conventions.md § Release Production step 2), the list of defects it
+  fixes, and that this run is the release fix verification.
 
 While the PR body's `## Validation` section reports a run as pending, make the run with
 `pr-reviewer` alone (docs/conventions.md § Pre-merge review): the audit would fail on that item

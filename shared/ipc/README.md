@@ -142,7 +142,8 @@ from `stop_labels::rows`. The requests served this way are:
 
 - sessiond's, a table for each kind of its endpoints (`sessiond_labels::SERVICE_TABLE`,
   `STOP_TABLE`, `RESOLVE_TABLE` and `BOOTSTRAP_TABLE`, the last on its round endpoints);
-- the view service's (`viewd_labels::TABLE`);
+- the view service's on its request, jobs and namespace endpoints (`viewd_labels::TABLE`), and on
+  its tmpfs and apps endpoints (`namespace_protocol::driver::TABLE`);
 - procmgr's of an app's creation and on a process handle (`procmgr_labels::APP_TABLE`,
   `HANDLE_TABLE`);
 - logd's on its session minter and its sessions' endpoints (`log_labels::MINTER_TABLE`,

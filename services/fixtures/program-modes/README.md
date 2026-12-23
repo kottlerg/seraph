@@ -1013,7 +1013,7 @@ Each argument after `program-modes view` is one check:
 | `notfound:<path>` | `metadata(<path>)` fails with `NotFound`, the error of a lookup the namespace answers not found, not of a refusal |
 | `unreadable:<file>` | `read(<file>)` fails, at its open or at a read: the view service answers `IO_ERROR` to the open of a file whose store copy is not as long as its seal's line, and to the read of a block whose hash is not its line's ([services/viewd/docs/apps.md](../../viewd/docs/apps.md) § Block checks) |
 | `writable:<dir>` | A file `<dir>/launch-probe` is created, takes 16 bytes, reads them back equal, and is removed |
-| `readonly:<dir>` | `read_dir(<dir>)` succeeds and creating `<dir>/launch-probe` fails |
+| `readonly:<dir>` | `read_dir(<dir>)` succeeds and creating `<dir>/launch-probe` fails with `PermissionDenied`, or with `Unsupported` where the directory's server serves no create, as the view service's own directories |
 | `same:<a>:<b>` | `<a>` and `<b>` list the same names, and when `<a>/launch-probe` can be created, it reads back equal at `<b>/launch-probe` and is removed: one directory at two names |
 | `cwd:<dir>` | `<dir>/launch-probe` is created and reads back equal at `launch-probe`, a path relative to the working directory, then is removed |
 | `here:<dir>` | `read_dir(<dir>)` lists at least one name, and `metadata(<name>)` of each, a path relative to the working directory, succeeds: the working directory is `<dir>`, for one that takes no file |

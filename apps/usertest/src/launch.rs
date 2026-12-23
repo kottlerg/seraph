@@ -384,6 +384,7 @@ pub fn check() -> usize
         .saturating_add(check_volumes(resolver))
         .saturating_add(crate::inherit::check(resolver))
         .saturating_add(crate::spawn::check(resolver))
+        .saturating_add(crate::runtime::check(resolver))
         .saturating_add(report(
             "launch: the cost of a LAUNCH_VIEW",
             launch_cost(resolver),

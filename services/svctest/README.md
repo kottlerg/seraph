@@ -239,6 +239,9 @@ services/svctest/
         │                      #   then one cold at the floor, served by lent chunks
         ├── shmem.rs           # Kernel shared-memory objects
         ├── pipes.rs           # Kernel pipes: piped stdio, death-bridge EOF; `stdiotest` output
+        ├── std_runtime.rs     # std's runtime in children: `Command::output` past the rings and of
+        │                      #   a stdin reader, two writers of one stdout, a closed stdout, the
+        │                      #   caps a `Command` holds, a quiesce and restore with a log sender
         ├── namespace.rs       # vfsd namespace protocol, sandboxing, startup cwd
         ├── fs_ipc.rs          # Raw `FS_*` IPC against vfsd and fatfs
         ├── fs_opens.rs        # Per-open fatfs state: dead-open reclaim, close, eviction routing
@@ -1218,6 +1221,11 @@ unmatched token falls through to the normal run.
 | `fair-load-flood`           | `fair_load`    | `fair_load` (seven threads calling logd)    |
 | `fair-load-mixed`           | `fair_load`    | `fair_load` (seven threads calling logd, beside svctest's own spinners) |
 | `pipestress-spawner`        | `pipestress`   | `pipestress` (spawn-drain loop, doorbell trial) |
+| `std-output-child`          | `std_runtime`  | `std_output` (writes both streams past their rings) |
+| `std-stdin-child`           | `std_runtime`  | `std_output` (reads its stdin to the end)     |
+| `std-shared-child`          | `std_runtime`  | `std_shared_stdout` (two threads write its stdout) |
+| `std-closed-child`          | `std_runtime`  | `std_closed_stdout` (writes a stdout nobody reads) |
+| `std-sender-child`          | `std_runtime`  | `std_log_sender_quiesce` (quiesces with a log sender, reports its restore) |
 | `reboot`                    | `pwrmgr`       | the `reboot.svc` test recipe (`shutdown` case) |
 
 ---

@@ -712,8 +712,9 @@ frame-write phases assert on it.
 
 `Command::spawn` creates its child by where the program's path lies
 (`argv_env::app::classify`), for a spawner whose own app is the one procmgr recorded for it
-(`QUERY_IDENTITY`, `IDENTITY_OF_APP`, asked once and kept), none in a process no app's entry
-made:
+(`QUERY_IDENTITY`, `IDENTITY_OF_APP`, asked once and kept): the app whose entry made the process, an
+agent's creator's, and none in a process that holds no bundle. A spawner that cannot learn it fails
+the spawn with the query's error, since what a path creates depends on it:
 
 | Path | Created by | The child's view |
 |---|---|---|
@@ -802,8 +803,8 @@ session, and at the alias `/self/bundle`, where the view service places procmgr'
 `std::env::current_exe` is `/apps/<identifier>/<path>`, the app and seal path procmgr records in
 `ProcessInfo` for the executable it loaded (`exec_name`), the interpreter's for an interpreted
 entry; for an agent, the path it was created from (`agent_exec`); and it is `Unsupported` in a
-process neither an app's entry nor `CREATE_UNSEALED` made. An agent has no bundle of its own: its
-`/self` names are its creator's, from the view it shares.
+process neither an app's entry nor `CREATE_UNSEALED` made. An agent has no app of its own: its
+bundle, its other `/self` names and its `<own id>` are its creator's, from the view it shares.
 
 ---
 
@@ -881,9 +882,10 @@ the view service's `INSTALL_VIEW` wrote to `ProcessInfo` (`ProcessInfo::granted_
 app's process finds `viewd.job` (§ Spawning); no capability is inherited from a leader by default.
 `std::time::SystemTime::now` finds timed's endpoint with `bootstrap_cap`, under the floor's name
 `timed` (`process_abi::TIMED_NAME`), which a session's leader and every process its view service
-installs hold, and through the service registry only when no name holds it, which is only outside
-a session's tree: a process in a session's tree holds no registry, so a child a session process
-spawns from a file finds no `timed` unless its spawner serves it one in a named round.
+installs hold, an agent among them, and through the service registry only when no name holds it,
+which is only outside a session's tree, whose processes hold no registry. A child created with
+`CREATE_FROM_FILE` (§ Spawning) is given no view, so one without a registry finds no `timed` unless
+its spawner serves it one in a named round.
 An entry past the table's room, or under a name it holds already, is deleted on arrival. A failed
 round deletes every cap the rounds gave, and is logged; `main` runs without them. The capabilities
 stay the table's: a caller that deletes or moves one leaves its name naming an empty slot. The
@@ -952,6 +954,21 @@ ring's `closed` flag and rings the peer, and the spawner's death bridge (§ Runt
 the peer dead and rings both notifications, so a reader drains the ring to EOF and a writer fails
 with `BrokenPipe`.
 
+Any number of threads may share an end: each read or write takes the end's turn, a lock it holds
+until it returns, its wait included, so the ring keeps its one reader and one writer whether the
+threads use `std::io::stdout`, a `File` opened at `/dev/stdout` (§ Descriptors) or one
+`&ChildStdin`. A close takes no turn, so it never waits for a blocked read or write of the same
+end. A failed write to a standard stream is the program's to see, and `println!` and `eprintln!`
+panic on it, as upstream's do: a program whose reader has gone ends rather than run on with its
+output lost. A standard stream the spawner gave no pipe swallows what is written and reads as empty,
+with no error.
+
+`std::process::Command::output` reads the child's stdout and stderr as each has bytes, on the
+calling thread, which waits on both data notifications through a wait set of its own
+(`Pipe::read_both`), so a child may write either in any order and at any length. The child's stdin
+is empty: a stdin the `Command` leaves unset takes no pipe, and a piped one is closed before the
+read.
+
 `std::os::seraph::pipe::notification_sends` counts the notifications the calling thread's pipe
 ends have sent, and `std::os::seraph::pipe::waits` the times they found their ring empty or full
 and announced a wait, whether or not they then blocked; the svctest `pipestress` phase's doorbell
@@ -1007,7 +1024,8 @@ program a job's launch or spawn made), std sets the compatibility variables of
 [docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Compatibility mapping at the first
 access to the environment that can learn them, each only when the environment the spawner passed
 does not hold it and the program has not set or removed it, from what the process's view holds
-(`argv_env::app::fixed_value`):
+(`argv_env::app::fixed_value`). An agent runs in its creator's view, so its values are its
+creator's.
 
 | Variable | Value |
 |---|---|
@@ -1022,9 +1040,8 @@ does not hold it and the program has not set or removed it, from what the proces
 
 A node is held when a walk from the process's root reaches it, and not held when the walk answers
 not found. A process whose granted table names no `viewd.job` (a service, a session's leader, or a
-program created from its file by a process with no identity) is given none, and so is an agent,
-which holds no app of its own, since the mapping describes a job's view of an app's entry; a program
-that moves or deletes the entry leaves its variables as they are. An access that cannot learn the
+program created from its file by a process with no identity) is given none; a program that moves or
+deletes the entry leaves its variables as they are. An access that cannot learn the
 values (the thread's call deadline passed, a walk or the identity query failed) sets none, and a
 later access asks again.
 
@@ -1033,7 +1050,7 @@ each variable that still holds the value the spawner's view gives and that the `
 set, whether std set it or a same-app parent passed it, so the child computes its own from its own
 view (`argv_env::app::dropped_across_apps`); a value the program changed is the program's and
 passes. Such a spawn fails with the error that leaves the spawner's values unknown. A same-app child
-shares the spawner's view and inherits the values as they are.
+or an agent shares the spawner's view and inherits the values as they are.
 
 ---
 
@@ -1187,7 +1204,9 @@ starts the fs release handler, which serves the filesystem drivers' `FS_RELEASE_
 (`src/os/seraph.rs`), which leaves them out of the application's thread count (§ Checkpoint) and
 returns only once the new thread is at its wait: the thread's main signals its spawner right before
 its first blocking wait, and runs nothing between the signal and the wait but the signal's own store
-and wake.
+and wake. What the wait itself needs it makes before the signal: the log sender, which waits on a
+condition variable, makes its park notification (§ Synchronization primitives) by a park of no time,
+so the wait takes no memory from the heap.
 
 Every page a runtime thread touches on its way to its wait is therefore charged to the process
 before `Command::spawn`, the first open, or `send_from_thread` returns: its demand stack's top chunk
@@ -1361,7 +1380,10 @@ process waits on the log receiver. It is called once, at the start; there is no 
   what the queue holds, at most `log::SENDER_BYTES`.
 - **Panic and exit.** A panic, and the process's exit (`main`'s return or `std::process::exit`),
   move the thread's held lines to the queue, give the sender up to `LOG_CALL_TIMEOUT_MS` to send
-  what it holds, and send the rest from the calling thread; then the panic's message follows. Only
+  what it holds, less when the calling thread's call deadline is nearer, and send the rest from the
+  calling thread; then the panic's message follows. A drain that ran out makes the process's later
+  ones wait `LOG_CALL_UNANSWERED_TIMEOUT_MS` (10 ms) until a log call is answered, so a panic, whose
+  message is several log messages, waits out a silent receiver once. Only
   the message the sender is sending when that bound ends, which the receiver has left unanswered
   that long, can arrive after them.
 - **Cost.** One runtime thread, with its IPC buffer page and a spawned thread's stack
@@ -1455,22 +1477,23 @@ signals no more.
 ([docs/checkpoint-restore.md](../../docs/checkpoint-restore.md) § Quiesce point, § Checkpoint,
 § Restore entry and handle rebinding):
 
-- `quiesce(timeout)` quiesces the process at the call, for its controller to take a checkpoint
-  of it. It is refused, capturing nothing, off the main thread (`InvalidInput`), in a process that
-  is not demand-paged, whose heap grows by grants since its demand floor could not be registered,
-  or that procmgr refuses as one no restore can reproduce (`Unsupported`), and
-  while a value holding a capability of the process is alive (`ResourceBusy`, below). Otherwise it
-  saves the caller's callee-saved registers, stack pointer and return address in a resume record
-  on its stack, creates a Notification, sends procmgr `QUIESCE` with a Notify-only derivation of
-  it and a stack address below the resume record as the restore stack pointer, waits on the
-  Notification for at most `timeout` (without bound for a `timeout` past `Instant`'s range), and
-  then sends the `QUIESCE` that ends the point, made again while it is interrupted, so the thread
-  returns only after procmgr has ended it. Both calls are made outside any call deadline (§ Call
-  deadline), and a failed entry is followed by an end, since it may have reached procmgr. It
-  returns `Quiesced::Captured` when the Notification was signalled, its controller then holding a
-  complete checkpoint of the point, and `Quiesced::NotCaptured` otherwise. In a process a restore
-  created, the restore entry resumes the record and `quiesce` returns `Quiesced::Restored` with a
-  `RollbackNotice`, whose `quiesced_at` is the monotonic time of the point.
+- `quiesce(timeout)` quiesces the process at the call, for its controller to take a checkpoint of
+  it. It is refused, capturing nothing, off the main thread (`InvalidInput`), in a process that is
+  not demand-paged, whose heap grows by grants since its demand floor could not be registered, or
+  that procmgr refuses as one no restore can reproduce (`Unsupported`), and while a value holding a
+  capability of the process is alive or the log sender holds a line it could not send in time
+  (`ResourceBusy`, below). Otherwise it saves the caller's callee-saved registers, stack pointer and
+  return address in a resume record on its stack, creates a Notification, sends procmgr `QUIESCE`
+  with a Notify-only derivation of it and a stack address below the resume record as the restore
+  stack pointer, waits on the Notification for what is left of `timeout` (without bound for a
+  `timeout` past `Instant`'s range), and then sends the `QUIESCE` that ends the point, made again
+  while it is interrupted, so the thread returns only after procmgr has ended it. Both calls are
+  made outside any call deadline (§ Call deadline), and a failed entry is followed by an end, since
+  it may have reached procmgr. It returns `Quiesced::Captured` when the Notification was signalled,
+  its controller then holding a complete checkpoint of the point, and `Quiesced::NotCaptured`
+  otherwise. In a process a restore created, the restore entry resumes the record and `quiesce`
+  returns `Quiesced::Restored` with a `RollbackNotice`, whose `quiesced_at` is the monotonic time of
+  the point.
 - `take(process_handle)` sends procmgr `CHECKPOINT` on a process handle
   ([Child process handles](#child-process-handles)), with a copy of the caller's own memmgr
   endpoint as the account the checkpoint is charged to, and returns a `Checkpoint`: the object's
@@ -1478,7 +1501,8 @@ signals no more.
   over and a drop releases (`OBJECT_RELEASE`, made again while a stop interrupts it, since nothing
   else releases it). A process at no quiesce point is refused `ResourceBusy`, one whose space
   another capture holds (`SPACE_HELD`, which the caller may ask again on) `WouldBlock`, and one
-  procmgr could not mark (`NOT_RESTORABLE`) `Unsupported`. A request procmgr refuses `BUSY` is
+  procmgr could not mark (`NOT_RESTORABLE`) `Unsupported`; a launcher handle, which is no process
+  handle, is refused `PermissionDenied`. A request procmgr refuses `BUSY` is
   sent again after a pause (§ Verified data files).
 - `CommandExt::restore(object)` makes the next spawn of a `Command` a restore of the checkpoint
   whose handle `object` is (`CREATE_RESTORE`): the spawn sends a copy of the handle, which procmgr
@@ -1489,22 +1513,24 @@ signals no more.
   no checkpoint of the binary (`Unsupported`).
 
 `quiesce` is refused while any std value that holds a capability of the process is alive, the
-process's own stdio pipes aside, which `_start` attaches for the life of the process and the
-restore entry replaces. Such a value names a slot or a server's request that a restore does not
-reproduce. A thread the application spawned, until its cleanup has run (`src/sys/thread/seraph.rs`),
-an open `std::fs::File`, a held `std::process::Child` and an open pipe end are such values, and so
-are, among others, the `JoinHandle` of a thread that has ended until it is joined or dropped, a
+process's own stdio pipes aside, which `_start` attaches for the life of the process and the restore
+entry replaces. Such a value names a slot or a server's request that a restore does not reproduce. A
+thread the application spawned, until its cleanup has run (`src/sys/thread/seraph.rs`), an open
+`std::fs::File`, a held `std::process::Child` and an open pipe end are such values, and so are,
+among others, the `JoinHandle` of a thread that has ended until it is joined or dropped, a
 `std::fs::ReadDir`, a `VerifiedData` and a `Checkpoint`. A thread detached by dropping its
 `JoinHandle` holds nothing once it has ended. Each value counts itself through a field of the
 runtime's `checkpoint::Held` type: the count is taken when the value is made and released when it is
-dropped, so it cannot drift from the values alive. A value the application forgets
-(`mem::forget`) keeps its count, and every later `quiesce` of the process is refused; that is
-accepted, as the leak of the capability is. The runtime's own threads, the fs release handler and
-a child's death bridge, are spawned through `thread::runtime_spawn` and not counted: their spawn
-returns once they are at their wait (§ Runtime threads), and they are idle there whenever the counts
-are zero. The filesystem session table (§ Filesystem sessions)
-keeps its sessions' caps past a quiesce point in a `rebound` static, which the restore entry
-forgets.
+dropped, so it cannot drift from the values alive. A value the application forgets (`mem::forget`)
+keeps its count, and every later `quiesce` of the process is refused; that is accepted, as the leak
+of the capability is. The runtime's own threads (§ Runtime threads) are spawned through
+`thread::runtime_spawn` and not counted: their spawn returns once they are at their wait. The fs
+release handler and a child's death bridge are idle there whenever the counts are zero. The log
+sender (§ Log sender) is not while it holds a line, and would then write the process's memory
+through the point, so `quiesce` first gives it `LOG_CALL_TIMEOUT_MS`, or `timeout` when that is
+shorter, to send what it holds, and is refused when it has not. The filesystem session table
+(§ Filesystem sessions) keeps its sessions' caps past a quiesce point in a `rebound` static, which
+the restore entry forgets.
 
 ### Restore classes
 

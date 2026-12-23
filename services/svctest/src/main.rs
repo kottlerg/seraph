@@ -17,6 +17,8 @@
 //! * [`bootstrap`] — typed `Caps` from the creator-endpoint round.
 //! * [`runner`] — `Phase` struct + uniform log envelope; the failure
 //!   hooks and the run's terminal marker.
+//! * [`put_back`] — files a phase changes on the disk, put back when it ends
+//!   or the run fails.
 //! * [`reentry`] — argv-driven child-mode dispatch into the phase
 //!   modules that own each role.
 //! * [`ipc_util`] — raw-IPC helpers shared across phases.
@@ -41,6 +43,7 @@ mod arch;
 mod bootstrap;
 mod ipc_util;
 mod phases;
+mod put_back;
 mod reentry;
 mod runner;
 mod thread_util;

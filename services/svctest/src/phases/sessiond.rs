@@ -134,8 +134,14 @@ const REQUIRED_GRANTS_TAKEN: &str = "image grants /system/config/grants/required
 const APP_SERVER_GRANTS_TAKEN: &str = "image grants /system/config/grants/app-server.grants taken";
 
 /// What sessiond logs of the boot profile `other-hidden`, whose leader names
-/// an entry the app does not hold, when procmgr refuses the leader's create.
-const OTHER_HIDDEN_REFUSED: &str = "profile other-hidden not started, code=";
+/// an entry the app does not hold: its view service answers the
+/// `RESOLVE_APP` of the entry `NOT_FOUND`, so sessiond sends no create, ends
+/// the session and does not start the profile, one line each.
+const OTHER_HIDDEN_REFUSED: [&str; 3] = [
+    "an app leader (test.seraph.server leader) was not made",
+    " ended: its leader was not made",
+    "profile other-hidden not started, code=",
+];
 
 /// What sessiond logs once it has started a boot session, after the
 /// session's number and `of profile <name>`.
@@ -143,8 +149,8 @@ const STARTED_AT_BOOT: &str = " started at boot";
 
 /// The services layer's profiles whose sessions sessiond starts at boot, one
 /// line each ([`STARTED_AT_BOOT`]): the ones whose file says `start = boot`
-/// and which sessiond takes (`bound-boot` and `restart-unbounded` it
-/// refuses, and `other-hidden`'s leader create procmgr refuses
+/// and which sessiond takes and starts (`bound-boot` and `restart-unbounded`
+/// it refuses, and `other-hidden` it cannot start
 /// ([`OTHER_HIDDEN_REFUSED`])).
 const BOOT_PROFILES: [&str; 7] = [
     "echo-server",
@@ -189,6 +195,13 @@ const BOOT_POLL: Duration = Duration::from_millis(100);
 fn holds(bytes: &[u8], text: &str) -> bool
 {
     bytes.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+/// Whether the entry `bytes` is one sessiond logs of a boot profile, started
+/// or not, which its boot thread may log before sessiond's start is done.
+fn of_boot_profile(bytes: &[u8]) -> bool
+{
+    holds(bytes, STARTED_AT_BOOT) || OTHER_HIDDEN_REFUSED.iter().any(|text| holds(bytes, text))
 }
 
 /// One entry of logd's history as the profiles phase reads it.
@@ -303,8 +316,9 @@ fn assert_logged(entries: &[&Logged], text: &str, phase: &str)
 /// logd retains a sender's newest entries only, at least
 /// [`PER_SLOT_HISTORY_MIN`] of them. The phase reads sessiond's start (the
 /// first four items) once sessiond has logged its last line ([`LOAD_DONE`]),
-/// and nothing orders that read before the lines of the boot sessions, one
-/// each ([`BOOT_PROFILES`]), so sessiond's start and those lines together
+/// and nothing orders that read before the lines of the boot profiles, one for
+/// each started ([`BOOT_PROFILES`]) and three for the one that is not
+/// ([`OTHER_HIDDEN_REFUSED`]), so sessiond's start and those lines together
 /// must stay below the bound. The phase fails on every boot, with the count
 /// and the bound, when they reach it, and when the read shows sessiond's slot
 /// at the bound, where logd may have dropped its oldest line; a line missing from a
@@ -345,15 +359,17 @@ fn profiles_phase(caps: &Caps)
     );
     let start = sessiond
         .iter()
-        .filter(|entry| entry.seq <= done.seq && !holds(&entry.bytes, STARTED_AT_BOOT))
+        .filter(|entry| entry.seq <= done.seq && !of_boot_profile(&entry.bytes))
         .count();
-    let boot = BOOT_PROFILES.len();
+    let boot = BOOT_PROFILES
+        .len()
+        .saturating_add(OTHER_HIDDEN_REFUSED.len());
     assert!(
         start.saturating_add(boot) < PER_SLOT_HISTORY_MIN,
-        "{phase}: sessiond's start holds {start} lines and its {boot} boot sessions log one \
-         each, which reach the {PER_SLOT_HISTORY_MIN} entries logd retains of a sender at its per-slot \
-         bound's floor (512 MiB of RAM or less): a read after the boot sessions' lines may find \
-         the oldest lines of the start dropped"
+        "{phase}: sessiond's start holds {start} lines and its boot profiles log {boot}, which \
+         reach the {PER_SLOT_HISTORY_MIN} entries logd retains of a sender at its per-slot bound's floor \
+         (512 MiB of RAM or less): a read after the boot profiles' lines may find the oldest \
+         lines of the start dropped"
     );
     for refusal in LOAD_REFUSALS
     {
@@ -374,7 +390,7 @@ fn profiles_phase(caps: &Caps)
                 .all(|name| seen(&format!("of profile {name}{STARTED_AT_BOOT}")))
                 && seen(REQUIRED_GRANTS_TAKEN)
                 && seen(APP_SERVER_GRANTS_TAKEN)
-                && seen(OTHER_HIDDEN_REFUSED)
+                && OTHER_HIDDEN_REFUSED.iter().all(|text| seen(text))
         },
     );
     let first = |name: &str| {

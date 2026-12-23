@@ -149,8 +149,34 @@ const UNSERVED_BOUND_MS: u32 = 500;
 /// leave the node. A test wait bound.
 const SETTLE_WAIT: Duration = Duration::from_secs(30);
 
-/// The max of the node each session's record page is charged to, in pages.
-const NODE_MAX: u64 = 4;
+/// The filesystem driver instances one session reaches on endpoints of its
+/// own (docs/limits.md § vfsd and namespace, `MAX_SESSION_DRIVERS`).
+const SESSION_DRIVERS: u64 = 8;
+
+/// The pages a session's first reach of a driver charges its node: the
+/// contiguous run its [`SESSION_DRIVERS`] endpoints are retyped from, at this
+/// boot's retype class of an endpoint, which the CPU count sets (one page up to
+/// 1760 CPUs, eight above;
+/// services/vfsd/docs/namespace-composition.md § Per-session driver endpoints).
+fn run_pages(what: &str) -> u64
+{
+    let endpoint = std::os::seraph::endpoint_retype_bytes()
+        .unwrap_or_else(|| panic!("{what}: the kernel gave no endpoint retype size"));
+    SESSION_DRIVERS
+        .saturating_mul(syscall_abi::retype_class_bytes(endpoint))
+        .div_ceil(syscall_abi::PAGE_SIZE)
+}
+
+/// The max of the node [`driver_caps_phase`]'s filesystem session is charged
+/// to, in pages: above the page its session and its open take.
+const FS_NODE_MAX: u64 = 4;
+
+/// The max of the node each session is charged to, in pages: its record page
+/// and its endpoints' run.
+fn node_max(what: &str) -> u64
+{
+    run_pages(what).saturating_add(1)
+}
 
 /// Every namespace right, the rights each root asks for.
 const ALL: u32 = NamespaceRights::ALL.raw();
@@ -239,7 +265,7 @@ fn open_with(minter: u64, rights: u64, want: u64, what: &str) -> Option<Session>
     let reply = expect(
         std::os::seraph::startup_info().memmgr_endpoint,
         memmgr_labels::CREATE_SUB_NODE,
-        &[NODE_MAX],
+        &[node_max(what)],
         ipc::memmgr_errors::SUCCESS,
         what,
     );
@@ -619,15 +645,16 @@ fn driver_caps_phase(caps: &Caps)
     let run = node_usage(session.node, phase)
         .2
         .saturating_sub(opened_pages);
-    assert!(
-        (1..NODE_MAX).contains(&run),
-        "{phase}: the first reach of a driver charged {run} pages to the session's node"
+    assert_eq!(
+        run,
+        run_pages(phase),
+        "{phase}: the pages the first reach of a driver charged to the session's node"
     );
     let (file, _, _) = ns_lookup(tests, b"svctest", u64::from(ALL), ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of svctest replied {e:#x}"));
     let fs_node = sub_node(
         std::os::seraph::startup_info().memmgr_endpoint,
-        NODE_MAX,
+        FS_NODE_MAX,
         phase,
     );
     let (fs_session_cap, liveness) = fs_session(file, charge_handle(fs_node, phase), ipc_buf)

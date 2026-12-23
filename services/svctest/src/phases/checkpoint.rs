@@ -244,7 +244,8 @@ impl Quiescer
 }
 
 /// A raw `CHECKPOINT` on `cap`, carrying `account` as `caps[0]`, and the
-/// reply's label; the reply carries no cap on a refusal.
+/// reply's label; the reply carries no cap on a refusal. The account is gone
+/// afterwards, moved or deleted.
 fn raw_checkpoint(cap: u64, account: Option<u64>) -> u64
 {
     let b = IpcMessage::builder(procmgr_labels::CHECKPOINT);
@@ -253,7 +254,14 @@ fn raw_checkpoint(cap: u64, account: Option<u64>) -> u64
         Some(account) => b.cap(account).build(),
         None => b.build(),
     };
-    call(cap, &msg, "CHECKPOINT").label
+    let label = call(cap, &msg, "CHECKPOINT").label;
+    // An account a refused transfer left here is freed; a moved one's handle
+    // is stale (docs/ipc-design.md § Message Format).
+    if let Some(account) = account
+    {
+        let _ = syscall::cap_delete(account);
+    }
+    label
 }
 
 /// The phase; see the module documentation.

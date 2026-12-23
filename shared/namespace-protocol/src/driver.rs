@@ -587,8 +587,8 @@ pub fn decode_read_memory(admitted: &Admitted<'_, DriverOp>) -> Result<(u64, u64
 ///
 /// # Errors
 ///
-/// `fs_errors::INVALID_ARGUMENT` for a length past [`WRITE_MAX`] or past
-/// the words the request carries.
+/// `fs_errors::INVALID_ARGUMENT` for a length of zero, past [`WRITE_MAX`] or
+/// past the words the request carries.
 pub fn decode_write<'a>(admitted: &'a Admitted<'_, DriverOp>) -> Result<(u64, &'a [u8]), u64>
 {
     let payload = write_payload(admitted.label(), admitted.data_bytes())?;
@@ -599,7 +599,7 @@ pub fn decode_write<'a>(admitted: &'a Admitted<'_, DriverOp>) -> Result<(u64, &'
 fn write_payload(label: u64, data: &[u8]) -> Result<&[u8], u64>
 {
     let len = label_length(label);
-    if len > WRITE_MAX
+    if len == 0 || len > WRITE_MAX
     {
         return Err(fs_errors::INVALID_ARGUMENT);
     }
@@ -977,6 +977,10 @@ mod tests
             Ok(&data[8..])
         );
         assert_eq!(
+            write_payload(fs_labels::FS_WRITE, &data),
+            Err(fs_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(
             write_payload(fs_labels::FS_WRITE | (9 << 16), &data),
             Err(fs_errors::INVALID_ARGUMENT)
         );
@@ -1061,7 +1065,7 @@ mod proofs
     }
 
     /// A write's payload is the label's length of bytes after the offset
-    /// word, and no more than [`WRITE_MAX`].
+    /// word, at least one and no more than [`WRITE_MAX`].
     #[kani::proof]
     #[kani::unwind(20)]
     fn a_write_payload_is_its_labels_length()
@@ -1071,8 +1075,8 @@ mod proofs
         let label = fs_labels::FS_WRITE | ((len as u64) << 16);
         match write_payload(label, &data)
         {
-            Ok(payload) => assert!(payload.len() == len && len <= 8),
-            Err(_) => assert!(len > 8),
+            Ok(payload) => assert!(payload.len() == len && (1..=8).contains(&len)),
+            Err(_) => assert!(len == 0 || len > 8),
         }
     }
 

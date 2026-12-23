@@ -8,19 +8,24 @@
 //! candidates the source would stop, and the stop of one, named by its key.
 //! svcmgr serves it on its own endpoint for the service class; every other
 //! source is a service whose recipe sets `stop_source`, which serves it on
-//! the endpoint its recipe provides, and svcmgr hands the holder of its stop
-//! authority a SEND on that endpoint badged [`STOP_BADGE`], of the stop kind
+//! the endpoint its recipe provides or, when the recipe sets `stop_endpoint =
+//! yes`, on the stop endpoint svcmgr creates for it, whose RECV it receives in
+//! its last bootstrap slot. svcmgr hands the holder of its stop authority a
+//! SEND on that endpoint badged [`STOP_BADGE`], of the stop kind
 //! [`STOP_AUTHORITY`] (`svcmgr_labels::LIST_STOP_SOURCES`).
 //!
 //! A source serves both labels only on a badge of the stop kind
 //! ([`is_stop_badge`]), and its own labels avoid [`STOP_CANDIDATE`] and
-//! [`LIST_CANDIDATES`]. A key names one candidate and no other across the source's instances: the
-//! endpoint persists across the source's restarts, and a stopper can hold a
-//! key it listed past one, so a source draws its keys from a value of each
-//! instance's own (svcmgr's carry the service's instance; sessiond seeds its
-//! slot generations, and a job's key is its process badge, which procmgr
-//! never hands out twice), and a key an earlier instance handed out names a
-//! candidate of a later one with a probability of at most about 2^-31.
+//! [`LIST_CANDIDATES`]. A key names one candidate and no other across the
+//! source's instances: the endpoint persists across the source's restarts, and
+//! a stopper can hold a key it listed past one, so a source draws its keys
+//! from a value of each instance's own (svcmgr's carry the service's instance;
+//! sessiond seeds its slot generations, and a job's key is a random value
+//! procmgr draws), and a key an earlier instance handed out names a candidate
+//! of a later one with a probability of at most about 2^-31. A key need not
+//! outlive its listing: sessiond's key of a job, which procmgr's `LIST_JOBS`
+//! draws afresh at each listing's first page, names no job once another
+//! listing starts, so a stopper stops by the keys of its latest walk.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -59,10 +64,11 @@ pub const fn is_stop_badge(badge: u64) -> bool
 /// Stop the candidate whose key is `data[0]`, through the authority the
 /// source holds over it. The reply is [`SUCCESS`] once it is stopped,
 /// [`NO_CANDIDATE`] when the key names no current candidate (it is gone,
-/// or never was one), [`UNAVAILABLE`] when the source cannot stop it now,
-/// and [`UNAUTHORIZED`] on a badge of another kind than [`STOP_AUTHORITY`],
-/// or the request gate's `REQUEST_REFUSED` from a source that serves
-/// through it ([`rows`]). A refusal changes nothing.
+/// never was one, or still runs under the key of a later listing),
+/// [`UNAVAILABLE`] when the source cannot stop it now, and [`UNAUTHORIZED`] on
+/// a badge of another kind than [`STOP_AUTHORITY`], or the request gate's
+/// `REQUEST_REFUSED` from a source that serves through it ([`rows`]). A
+/// refusal changes nothing.
 pub const STOP_CANDIDATE: u64 = 5;
 
 /// List the candidates the source would stop, one page per call.

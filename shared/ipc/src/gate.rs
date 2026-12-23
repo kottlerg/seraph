@@ -317,7 +317,10 @@ pub struct Decoded
 
 /// How a table's endpoint lays out its badges: the decode of any badge into
 /// its kind, rights and identity. An un-badged capability's badge, 0, decodes
-/// to kind 0 with no rights.
+/// to the kind its layout gives an un-badged capability, with no rights: kind
+/// 0 under [`BadgeLayout`], and a kind of its own under a layout whose kind 0
+/// is a badged capability, as `SERVICE` is under
+/// `namespace_protocol::driver::DriverLayout`.
 pub trait Layout
 {
     /// The fields of `badge`.
@@ -995,8 +998,9 @@ mod tests
 
 /// Proofs of the gate's contract (`crate::property`, docs/testing.md
 /// § Bounded verification) over sessiond's tables, the pilot's: its service
-/// endpoint's, its stop endpoint's and its round endpoints'; over
-/// vfsd's session-minter table; over procmgr's handle table; and over an fs
+/// endpoint's, its stop endpoint's, its resolve endpoint's and its round
+/// endpoints'; over vfsd's session-minter table; over logd's session-minter
+/// and session-endpoint tables; over procmgr's handle table; and over an fs
 /// driver's per-session endpoint table.
 #[cfg(kani)]
 mod proofs
@@ -1030,6 +1034,20 @@ mod proofs
     {
         property::request_gate_holds(
             &sessiond_labels::STOP_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over the resolve table's one row.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_resolve_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &sessiond_labels::RESOLVE_TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),

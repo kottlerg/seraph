@@ -1067,7 +1067,7 @@ mod proofs
     /// `certificates` (empty past the record's count) back to back as its
     /// chain, and attributes of any of at most 103 bytes (the fixed part, a
     /// name of up to 3 and one more: every refusal of `Attributes::parse` but
-    /// the one of a length past 65,535, a compare the unit tests check at the
+    /// the one of a length past 355, a compare the unit tests check at the
     /// bound), decode into the record of their decodes, or the first refusal.
     fn record_decodes_its_fields<const N: usize>(
         chain: &[u8],

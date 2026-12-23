@@ -184,7 +184,7 @@ enum Request<'a>
 /// here, so no request leaves a slot of the driver's `CSpace` taken.
 fn parse(msg: &IpcMessage) -> Request<'_>
 {
-    // Label encoding mirrors `stream_labels::STREAM_BYTES`: opcode in bits
+    // Label encoding (`serial_labels::SERIAL_WRITE_BYTES`): opcode in bits
     // 0-15, payload byte length in bits 16-31.
     let op = msg.label & 0xFFFF;
     // Gate (docs/capability-model.md § Kind and rights pattern): writes need a

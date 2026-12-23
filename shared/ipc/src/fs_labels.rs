@@ -362,8 +362,9 @@ pub const FS_MKFIFO: u64 = 29;
 /// `FS_OPEN_FIFO_READ` lists them.
 pub const FS_OPEN_FIFO_READ: u64 = 30;
 /// Open a FIFO's write end: as [`FS_OPEN_FIFO_READ`], with the badge
-/// carrying `WRITE`, and the reply's `caps[1]` the data notification
-/// (`NOTIFY`) and `caps[2]` the space notification (`WAIT`). Specified
+/// carrying `WRITE`, and the reply's `caps[1]` the space notification (`WAIT`)
+/// and `caps[2]` the data notification (`NOTIFY`): in both opens `caps[1]` is
+/// the notification the end waits on and `caps[2]` the one it rings. Specified
 /// in `services/fs/docs/fs-driver-protocol.md` § Label 31:
 /// `FS_OPEN_FIFO_WRITE`.
 pub const FS_OPEN_FIFO_WRITE: u64 = 31;

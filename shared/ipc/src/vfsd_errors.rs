@@ -17,7 +17,10 @@ pub const NO_FS_MODULE: u64 = 3;
 pub const SPAWN_FAILED: u64 = 4;
 /// I/O error or mount failed at the driver.
 pub const IO_ERROR: u64 = 5;
-/// Mount table full.
+/// The mount table is full, or a session-minter request is past one of vfsd's
+/// session bounds: `vfsd_labels::MAX_SESSIONS`, `MAX_ANCHORS`,
+/// `MAX_OWNER_WATCHES`, or the filesystem drivers or driver endpoints a
+/// session reaches (`services/vfsd/docs/vfs-ipc-interface.md` § Bounds).
 pub const TABLE_FULL: u64 = 6;
 /// Caller's badge is not served the label (`vfsd_labels::served_on`): it is
 /// not a client badge carrying the label's right (e.g. `SEED_AUTHORITY` for
@@ -25,9 +28,9 @@ pub const TABLE_FULL: u64 = 6;
 /// minter, and a `PATH_ROOT` at or below `/data/owners`, are refused it too.
 pub const UNAUTHORIZED: u64 = 9;
 /// Caller's compiled `VFSD_LABELS_VERSION` does not match the receiver's.
-/// The handshake-checked entry point (`GET_SYSTEM_ROOT_CAP`) and
-/// `UNMOUNT` carry the caller's version as `data[0]`; mismatch here
-/// means the caller was built against a different revision of
+/// The handshake-checked entry point (`GET_SYSTEM_ROOT_CAP`),
+/// `GET_SWAP_PARTITION` and `UNMOUNT` carry the caller's version as `data[0]`;
+/// mismatch here means the caller was built against a different revision of
 /// `shared/ipc`.
 pub const LABEL_VERSION_MISMATCH: u64 = 10;
 /// `UNMOUNT` without `UNMOUNT_FORCE` found files open on the mount,

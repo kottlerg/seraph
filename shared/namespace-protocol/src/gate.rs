@@ -5,18 +5,23 @@
 
 //! Per-label rights gate for badged namespace endpoints.
 //!
-//! [`gate`] is the only public path from a `(label, badge)` pair to a
-//! [`NodeId`] outside this crate. Servers call it before dispatching
-//! any badged message; it looks up the operation's rights requirement
-//! in [`RIGHTS_TABLE`], unpacks the badge, and returns
-//! `Ok((node_id, rights))` only when the badge's rights mask satisfies
-//! the requirement. [`gate_open`] is its counterpart for open-instance
-//! badges; [`gate`] refuses every kind-flagged badge (`README.md` § Badge
-//! shape).
+//! Two public paths lead from a `(label, badge)` pair to a [`NodeId`]
+//! outside this crate, and a server takes one of them before it dispatches
+//! any badged message. The first is [`gate`]: it looks up the operation's
+//! rights requirement in [`RIGHTS_TABLE`], unpacks the badge, and returns
+//! `Ok((node_id, rights))` only when the badge's rights mask satisfies the
+//! requirement. [`gate_open`] is its counterpart for open-instance badges;
+//! [`gate`] refuses every kind-flagged badge (`README.md` § Badge shape).
+//! The second is `ipc::gate::gate` on [`crate::driver::TABLE`], whose
+//! admitted request [`crate::driver::holder`] reads the node or the open of
+//! (`README.md` § Driver request table).
 //!
-//! Adding a new badged label requires one row in [`RIGHTS_TABLE`]
-//! next to the wire-protocol definition; an unmatched opcode replies
-//! [`GateError::UnknownLabel`] (mapped to the wire's `UNKNOWN_OPCODE`).
+//! Adding a new badged label requires one row in [`RIGHTS_TABLE`] next to
+//! the wire-protocol definition, and, in `driver.rs`, its
+//! [`crate::driver::DriverOp`], a row in `ROWS` for each kind it is sent on
+//! and an entry in `LABELS`. A label without a row is refused by the gate
+//! that lacks it: [`GateError::UnknownLabel`] here (mapped to the wire's
+//! `UNKNOWN_OPCODE`), `ipc::gate::REQUEST_REFUSED` there.
 
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;

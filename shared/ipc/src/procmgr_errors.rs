@@ -7,7 +7,9 @@
 
 /// Request handled.
 pub const SUCCESS: u64 = 0;
-/// ELF image validation failed.
+/// ELF image validation failed, or the image holds more loadable segments or
+/// pages than a create loads (`LOAD_SEGMENTS_MAX` and `IMAGE_PAGES_MAX` of
+/// `services/procmgr/process-table/src/image_load.rs`).
 pub const INVALID_ELF: u64 = 1;
 /// Out of memory during process creation.
 pub const OUT_OF_MEMORY: u64 = 2;
@@ -73,6 +75,10 @@ pub const END_QUEUE_PRESENT: u64 = 19;
 /// `procmgr_labels::SNAPSHOT` or `procmgr_labels::CHECKPOINT` refused: the
 /// target's address space is held already, by another capture of it, or the
 /// hold was interrupted; nothing was captured, and the sender may ask again.
+/// `procmgr_labels::STOP` or `STOP_SELF` refused: a hold procmgr did not take
+/// holds the space. `procmgr_labels::START_PROCESS` refused: the process is a
+/// member of a stopped job, and the kernel refused the hold it would start
+/// under; it is not started.
 pub const SPACE_HELD: u64 = 20;
 /// A charge procmgr made for the request on a process's memmgr account (the
 /// child's for a create, the sender's for a request on its own account) was
@@ -80,7 +86,15 @@ pub const SPACE_HELD: u64 = 20;
 /// child's `REGISTER_PROCESS` by the depth bound of the budget chain
 /// (`memmgr_errors::LIMIT`): the request asks for more than the node the
 /// creator chose allows, where `OUT_OF_MEMORY` is the system's own
-/// shortage. Nothing the request took is kept.
+/// shortage. Also the refusal of a request past one of procmgr's own bounds,
+/// which no node's max moves: the observers of a process or a job
+/// (`process_table::observers::OBSERVERS_MAX`), the open installs of an
+/// installer root and the granted entries of a view
+/// (`process_table::view::INSTALLS_OPEN_MAX`, `GRANTED_MAX`), the
+/// verified-index handles of a process
+/// (`procmgr_labels::INDEX_HANDLES_PER_PROCESS`), and the trust files of a
+/// directory and the roots of an anchor set (the handle's count,
+/// `objsig::SET_MAX`). Nothing the request took is kept.
 pub const LIMIT: u64 = 21;
 /// `procmgr_labels::CHECKPOINT` refused: the process is at no quiesce point
 /// (`procmgr_labels::QUIESCE`), or left it before the capture's hold;
@@ -130,11 +144,14 @@ pub const INTERPRETER_REFUSED: u64 = 28;
 /// `procmgr_labels::READ_APP_FILE`, `procmgr_labels::CREATE_FROM_APP`,
 /// `procmgr_labels::SNAPSHOT`, `procmgr_labels::CHECKPOINT`,
 /// `procmgr_labels::OPEN_INDEX`, `procmgr_labels::READ_MEMBER` or
-/// `procmgr_labels::TRUST_EXTEND` refused by procmgr's bound on the requests that wait on servers their
-/// senders chose: the sender has such a request in flight already, or the
-/// bound's total is in flight. Nothing was done; the reply carries back every
-/// capability the request delivered, in the order it carried them, and no
-/// data word, and the sender may send the request again with them
+/// `procmgr_labels::TRUST_EXTEND` refused by procmgr's bound on the requests
+/// that wait on servers their senders chose: the sender has such a request in
+/// flight already, the bound's total is in flight, or, for a sender other than
+/// the fatal services, another process of its tree has one in flight, the
+/// places such senders share are taken, or the free ones are no more than the
+/// trees queued before its own. Nothing was done; the reply carries back every
+/// capability the request delivered, in the order it carried them, and no data
+/// word, and the sender may send the request again with them
 /// (`crate::procmgr_busy`).
 pub const BUSY: u64 = 29;
 /// `procmgr_labels::START_PROCESS`, or a launcher's start, of a process
@@ -143,8 +160,10 @@ pub const BUSY: u64 = 29;
 /// committed (`procmgr_labels::INSTALL_VIEW`). Nothing was started; the
 /// start may be sent again once the view is committed.
 pub const VIEW_PENDING: u64 = 30;
-/// `procmgr_labels::INSTALL_VIEW`: a round of an install already committed.
-/// A child's view is installed once; nothing changed.
+/// `procmgr_labels::INSTALL_VIEW`: a round of an install already committed;
+/// or `procmgr_labels::CONFIGURE_TREE`: a round of a tree configuration
+/// already committed. A child's view is installed once and a tree configured
+/// once; nothing changed.
 pub const COMMITTED: u64 = 31;
 /// `procmgr_labels::OPEN_INDEX` or `procmgr_labels::READ_MEMBER` refused:
 /// the root that verified the statement index, or the member file, is none

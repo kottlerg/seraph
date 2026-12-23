@@ -170,7 +170,7 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
         DriverOp::Write =>
         {
             assert_eq!(opcode, fs::FS_WRITE);
-            let held = length <= 504 && 8 + length <= bytes.len();
+            let held = (1..=504).contains(&length) && 8 + length <= bytes.len();
             match decode_write(&admitted)
             {
                 Ok((offset, payload)) =>
@@ -675,9 +675,10 @@ pub(crate) fn forward_reply_holds(
 
 /// [`forward_reply_holds`] on a walk and an upstream reply read from fuzz
 /// words: `shape` gives the walk's `skip` (bits 0..16), `carried` (bits
-/// 16..32) and entry kind (bit 32), and the upstream's cap count (bits
-/// 33..35, at most 3); `cap` is each cap's handle, `label` the upstream's
-/// label, and `data` its words 0..3 then the entry's size hint.
+/// 16..32) and entry kind (bit 32 set for a directory, or a FIFO with bit 35
+/// set too; clear for a file, or a socket with bit 35 set), and the upstream's
+/// cap count (bits 33..35, at most 3); `cap` is each cap's handle, `label` the
+/// upstream's label, and `data` its words 0..3 then the entry's size hint.
 pub(crate) fn forward_reply_holds_on(shape: u64, cap: u64, label: u64, data: &[u64])
 {
     let max = u64::try_from(MAX_LOOKUP_PATH_LEN).unwrap_or(u64::MAX);
@@ -688,13 +689,12 @@ pub(crate) fn forward_reply_holds_on(shape: u64, cap: u64, label: u64, data: &[u
     let carried = ((shape >> 16) & 0xFFFF)
         .checked_rem(max.saturating_add(1))
         .unwrap_or(0);
-    let kind = if (shape >> 32) & 1 == 0
+    let kind = match ((shape >> 35) & 1, (shape >> 32) & 1)
     {
-        NodeKind::File
-    }
-    else
-    {
-        NodeKind::Dir
+        (0, 0) => NodeKind::File,
+        (0, _) => NodeKind::Dir,
+        (_, 0) => NodeKind::Socket,
+        _ => NodeKind::Fifo,
     };
     let caps = ((shape >> 33) & 3).min(3);
     let size_hint = data.get(3).copied().unwrap_or(0);

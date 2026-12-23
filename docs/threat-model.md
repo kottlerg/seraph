@@ -469,15 +469,17 @@ service executes as built, since procmgr verified it.
   (`QueryRootRequest::decode`), its `QUERY_SENDER_IDENTITY` request
   (`SenderIdentityRequest::decode`) and the root scope the answers carry (`RootScope::decode`), its
   `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT` and `EXIT_AS` requests
-  (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `INSTALL_VIEW` round
-  (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`) and `LIST_JOBS` request
-  (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply (`unpack_job_entry`), a
+  (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `OBSERVE` request
+  (`ObserveRequest::decode`), a `START_PROCESS` request's numbers (`start_numbers`), its
+  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round
+  (`TreeRound::decode`) and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a
+  `LIST_JOBS` reply (`unpack_job_entry`), a
   process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its
   events (`ObserverEvent::decode`), logd's sink control and flush requests and a client's decode of
   their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot device record,
   a stop source's candidates, procmgr's process and child list entries, a PCI function word, a
   `MINT_CLASS_SEND` request's class name, an input event word, the reason a `QUERY_PROCESS` answer
-  gives, the request gate's decision on sessiond's three tables, logd's session-minter and
+  gives, the request gate's decision on sessiond's four tables, logd's session-minter and
   session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each
   minter request, procmgr's app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the
   view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its

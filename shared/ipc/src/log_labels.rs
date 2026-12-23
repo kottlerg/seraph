@@ -49,9 +49,11 @@ pub const GET_LOG_CAP: u64 = 12;
 ///
 /// Sent by real-logd, one chunk per call, on the single-use SEND cap
 /// on the master log endpoint that svcmgr mints it for its first
-/// launch (bootstrap `cap[1]`); init-logd still holds the endpoint's
-/// RECV and serves every other sender between pulls. The replies
-/// carry, in order:
+/// launch, and for each restart until procmgr reports init reaped
+/// (bootstrap `cap[1]`); a restarted instance's pull continues the
+/// drain where the dead one's stopped. init-logd still holds the
+/// endpoint's RECV and serves every other sender between pulls. The
+/// replies carry, in order:
 ///
 /// * A header — the total history-entry count and the active slot
 ///   count.
@@ -113,26 +115,30 @@ pub const LOG_QUERY_AUTHORITY: Rights = Rights::bit::<0>();
 /// resync, or of the previous boot), its display name, its slot serial and
 /// its name generation. A resume at a previous slot names it by its slot
 /// serial in place of the badge (`crate::log_query::SlotEntry::cursor`).
-/// Served only on a badge carrying [`LOG_QUERY_AUTHORITY`] or
-/// [`LOG_FOLLOW_AUTHORITY`]. Wire format: [`crate::log_query`]; specified
-/// in `services/logd/docs/ipc-interface.md` § Queries.
+/// Served on the master log endpoint only on a badge carrying
+/// [`LOG_QUERY_AUTHORITY`] or [`LOG_FOLLOW_AUTHORITY`], and on a session's
+/// log endpoint only on [`READER_BADGE`], through the session's read scope
+/// ([`Scope`]). Wire format: [`crate::log_query`]; specified in
+/// `services/logd/docs/ipc-interface.md` § Queries and § Session readers.
 pub const QUERY_SLOTS: u64 = 16;
 
 /// Read logd's history, newest first or oldest first from a `seq`: every
 /// slot's entries or one badge's, at every level or at a level and the more
 /// severe, as many whole entries per call as one reply holds, each its
 /// sequence, stamp, slot serial, level, kind, origin, name generation,
-/// and bytes. Served only on a badge carrying [`LOG_QUERY_AUTHORITY`] or
-/// [`LOG_FOLLOW_AUTHORITY`]. Wire format: [`crate::log_query`]; specified in
-/// `services/logd/docs/ipc-interface.md` § Queries.
+/// and bytes. Served on the badges [`QUERY_SLOTS`] is, a session reader's
+/// answer holding only the entries its session's read scope shows. Wire
+/// format: [`crate::log_query`]; specified in
+/// `services/logd/docs/ipc-interface.md` § Queries and § Session readers.
 pub const QUERY_HISTORY: u64 = 17;
 
 /// Read a session origin logd keeps, named by the session reference a
 /// [`QUERY_SLOTS`] entry carries: its class, its owner's id, its profile
-/// name, logd's id of the session and whether it ended. Served only on a
-/// badge carrying [`LOG_QUERY_AUTHORITY`] or [`LOG_FOLLOW_AUTHORITY`]. Wire
-/// format: [`crate::log_query`]; specified in
-/// `services/logd/docs/ipc-interface.md` § Queries.
+/// name, logd's id of the session and whether it ended. Served on the badges
+/// [`QUERY_SLOTS`] is, a session reader refused an origin its session's read
+/// scope hides as one logd no longer keeps. Wire format: [`crate::log_query`];
+/// specified in `services/logd/docs/ipc-interface.md` § Queries and § Session
+/// readers.
 pub const QUERY_ORIGIN: u64 = 22;
 
 /// Read the app identity of a sender slot, named by the slot serial a
@@ -141,10 +147,10 @@ pub const QUERY_ORIGIN: u64 = 22;
 /// badge when the slot was made, none for a sender not created from an app,
 /// or the app's identifier and entry with its root's scope and label and the
 /// identity flags procmgr recorded. A previous boot's slot has none to read.
-/// Served only on a badge carrying [`LOG_QUERY_AUTHORITY`] or
-/// [`LOG_FOLLOW_AUTHORITY`], as [`QUERY_SLOTS`], which already shows the
-/// caller every slot it names. Wire format: [`crate::log_query`]; specified
-/// in `services/logd/docs/ipc-interface.md` § Queries.
+/// Served on the badges [`QUERY_SLOTS`] is, a session reader refused a slot
+/// its session's read scope hides as one logd does not hold. Wire format:
+/// [`crate::log_query`]; specified in `services/logd/docs/ipc-interface.md`
+/// § Queries and § Session readers.
 pub const QUERY_SLOT_IDENTITY: u64 = 23;
 
 /// Right of a client badge on the master log endpoint, right 1 of kind 0,
@@ -178,11 +184,14 @@ pub const LOG_FOLLOW_AUTHORITY: Rights = Rights::bit::<3>();
 /// Notification logd signals each time it retains an entry. The reply carries
 /// the subscription's token, a capability to an object of logd's whose
 /// deletion ends the subscription, its index, the instance epoch, and the
-/// oldest and the next `seq`. A full pool is refused. Served
-/// only on a badge carrying [`LOG_QUERY_AUTHORITY`] or
-/// [`LOG_FOLLOW_AUTHORITY`], each its own pool. Wire format:
-/// [`crate::log_query`]; specified in `services/logd/docs/ipc-interface.md`
-/// § Subscriptions.
+/// oldest and the next `seq`. A full pool is refused. Served on the master
+/// log endpoint only on a badge carrying [`LOG_QUERY_AUTHORITY`] or
+/// [`LOG_FOLLOW_AUTHORITY`], each its own pool, and on a session's log
+/// endpoint only on [`READER_BADGE`], from the session readers' pool within
+/// the session's quota, signalled only for an entry the session's read scope
+/// shows. Wire format: [`crate::log_query`]; specified in
+/// `services/logd/docs/ipc-interface.md` § Subscriptions and § Session
+/// readers.
 pub const LOG_SUBSCRIBE: u64 = 19;
 
 /// Right of a client badge on the master log endpoint, right 2 of kind 0,
@@ -236,9 +245,10 @@ pub const SESSION_SERVICE: Kind = Kind::new::<2>();
 
 /// Kind of a session's read capability on a session's log endpoint, kind 3
 /// with no rights: the SEND with GRANT sessiond mints from the endpoint's
-/// original it holds ([`READER_BADGE`]) and hands the session's view service
-/// as the named capability `logd.read` (services/sessiond/README.md
-/// § Session log endpoints). logd answers [`QUERY_SLOTS`], [`QUERY_HISTORY`],
+/// `SEND|GRANT` parent, whose revoke at the session's end ends it
+/// ([`READER_BADGE`]), and hands the session's view service as the named
+/// capability `logd.read` (services/sessiond/README.md § Session log
+/// endpoints). logd answers [`QUERY_SLOTS`], [`QUERY_HISTORY`],
 /// [`QUERY_ORIGIN`], [`QUERY_SLOT_IDENTITY`] and [`LOG_SUBSCRIBE`] on it
 /// through the read scope its session's [`OPEN_SESSION`] carried ([`Scope`]),
 /// and refuses them on a session it holds no scope for. Its labels are
@@ -302,8 +312,11 @@ pub const CRASH_ORIGIN: u64 = 27;
 pub const SESSION_MINTER_BADGE: u64 =
     Badge::with_identity_bits(SESSION_MINTER, Rights::NONE, 0).raw();
 
-/// The badge svcmgr mints svctest's session minter with in a test image:
-/// [`SESSION_MINTER`] with no rights over identity 1 ([`Minter::Test`]).
+/// The badge svcmgr mints the test session minter with on every boot:
+/// [`SESSION_MINTER`] with no rights over identity 1 ([`Minter::Test`]). It
+/// publishes the SEND seed-only as
+/// [`crate::published_names::LOGD_SESSIONS_TEST`], which only a test recipe,
+/// svctest's, seeds.
 pub const SESSION_MINTER_TEST_BADGE: u64 =
     Badge::with_identity_bits(SESSION_MINTER, Rights::NONE, 1).raw();
 
@@ -434,9 +447,10 @@ const _: () = core::assert!(LOG_SESSIONS_MAX <= syscall_abi::WAIT_SET_MAX_MEMBER
 pub const PROFILE_NAME_MAX: usize = 64;
 
 /// The badge sessiond mints on a session's log endpoint's original to send
-/// [`END_SESSION`]: [`SESSION_MINTER`] with no rights over identity 0. No
-/// other holder of the endpoint holds an un-badged SEND on it, so no other
-/// sender can end a session.
+/// [`END_SESSION`]: [`SESSION_MINTER`] with no rights over identity 0. A
+/// process of the session holds only a badged SEND, from which no badge is
+/// derived, so none can end the session; procmgr and logd, which hold an
+/// un-badged SEND on the endpoint, are trusted not to mint the badge.
 pub const END_BADGE: u64 = Badge::with_identity_bits(SESSION_MINTER, Rights::NONE, 0).raw();
 
 /// The badge sessiond mints a session's read capability with on the

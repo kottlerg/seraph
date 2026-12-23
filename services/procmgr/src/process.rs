@@ -3341,15 +3341,16 @@ unsafe fn main_thread_tls(
 /// private (services/procmgr/README.md § Image Sharing).
 ///
 /// # Errors
-/// `INVALID_ELF` when the image fails validation, its relocations do not
-/// all land, its stack note is out of range, its `PT_TLS` reaches past the
-/// image, or its TLS block is oversized, overaligned, or smaller than its
-/// template ([`alloc_main_tls_memory`], [`prepare_main_tls_from_bytes`]);
+/// `INVALID_ELF` when the image fails validation or is past a bound on what
+/// procmgr loads ([`image_segments`]), its relocations do not all land, its
+/// stack note is out of range, its `PT_TLS` reaches past the image, or its TLS
+/// block is oversized, overaligned, or smaller than its template
+/// ([`alloc_main_tls_memory`], [`prepare_main_tls_from_bytes`]);
 /// `LIMIT` when the max of the child's budget node or of an ancestor refuses
 /// a charge on the child's account (a kernel object's slab, a page, an
 /// attachment); `OUT_OF_MEMORY` when a kernel object, memory cap, badge,
 /// page, or the table entry cannot be had otherwise; a segment load's
-/// `LIMIT` or `OUT_OF_MEMORY` (its pages),
+/// `LIMIT` or `OUT_OF_MEMORY` (its pages, or the room procmgr lists them in),
 /// `MAP_FAILED` (a scratch or child mapping), or `INSUFFICIENT_RIGHTS` (a
 /// rights derivation) ([`loader::load_elf_segment_into_child`]); an attachment's
 /// `LIMIT`, `OUT_OF_MEMORY` or `MAP_FAILED` ([`image_cache::attach`]); and the main
@@ -3393,6 +3394,7 @@ pub fn create_process_from_bytes(
     // image is fully linked and any vestigial table is ignored), and every
     // segment inside the file. The plan is unbiased.
     let plan = elf::plan(module_bytes, machine).map_err(|_| procmgr_errors::INVALID_ELF)?;
+    let segments = image_segments(&plan.ehdr, module_bytes)?;
     let bias = image_bias(plan.span, plan.kind, restore)?;
     let entry = plan
         .entry
@@ -3427,10 +3429,6 @@ pub fn create_process_from_bytes(
         align: s.align,
     });
 
-    // The plan checked every segment, so the collect refuses none.
-    let segments = elf::load_segments(&plan.ehdr, module_bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| procmgr_errors::INVALID_ELF)?;
     // A restore takes the checkpoint's bootstrap layout, and only a
     // checkpoint of this body whose executable pages are all this image's
     // own (docs/checkpoint-restore.md § Restore creation); both are checked
@@ -3712,6 +3710,28 @@ pub fn create_process_from_bytes(
     // The entry holds the reference now; its teardown releases it.
     let _ = shared.map(|s| s.object.into_id());
     Ok(result)
+}
+
+/// The `PT_LOAD` segments of the image `module_bytes`, whose validated header
+/// is `ehdr`, once they are known to be within what procmgr loads: every list
+/// of them, and every count of their pages, is then bounded
+/// (`process_table::image_load`).
+///
+/// # Errors
+/// `INVALID_ELF` for an image past a bound of `process_table::image_load`,
+/// or one with a segment outside the file.
+fn image_segments(ehdr: &elf::Elf64Ehdr, module_bytes: &[u8])
+-> Result<Vec<elf::LoadSegment>, u64>
+{
+    // A segment outside the file counts as nothing here and is refused by
+    // the collect.
+    process_table::image_load::check(
+        elf::load_segments(ehdr, module_bytes)
+            .map(|segment| segment.map_or((0, 0), |s| (s.vaddr, s.memsz))),
+    )?;
+    elf::load_segments(ehdr, module_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| procmgr_errors::INVALID_ELF)
 }
 
 /// The load bias of an image of `kind` whose load span before the bias is

@@ -698,8 +698,10 @@ job, and `INSTALL_VIEW`, the caps of the view it stages for each process an app'
 they are served (`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread,
 at its reservation, after the label's own checks, so a debugger's binding on the refused thread is
 taken back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
-capability, or at most one per process or for the boot, so the slots left and the IPC receive
-reserve the next top-up's reply needs stay free.
+capability, or a fixed few per process or for the boot, so the slots left and the IPC receive
+reserve the next top-up's reply needs stay free. A segment load holds a capability of each of the
+segment's pages until the segment is mapped, up to `IMAGE_PAGES_MAX` of them, so it holds the
+headroom again before every 16 pages (`loader`).
 
 ---
 

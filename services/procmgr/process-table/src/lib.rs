@@ -65,6 +65,7 @@ pub mod ends;
 pub mod events;
 pub mod fs_reads;
 pub mod holds;
+pub mod image_load;
 pub mod image_share;
 pub mod init_reap;
 pub mod jobs;

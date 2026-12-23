@@ -653,8 +653,9 @@ static HEADROOM: std::os::seraph::CSpaceHeadroom =
     std::os::seraph::CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_TOPUP_SLOTS);
 
 /// Keep procmgr's own `CSpace` above [`CSPACE_LOW_WATER`] general slots.
-/// Each request runs it before it is served; a worker that finds another
-/// topping up goes on, since the low-water mark leaves room for every
+/// Each request runs it before it is served, and a segment load before each
+/// few pages of the segment (`loader::load_elf_segment_into_child`); a worker
+/// that finds another topping up goes on, since the low-water mark leaves room for every
 /// worker's request. A failed top-up is retried on the next request, and the
 /// log names only the first failure of a streak.
 ///

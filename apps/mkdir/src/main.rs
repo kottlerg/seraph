@@ -14,6 +14,18 @@ use cli_support::{EXIT_FAILURE, report, resolve, split_flags, usage};
 const TOOL: &str = "mkdir";
 const SYNOPSIS: &str = "[-p] dir...";
 
+/// Make the directory `path` and those above it. A directory that exists is
+/// taken as made before any is made: `/` and the entries of the view's root
+/// are directories no driver makes.
+fn make_with_parents(path: &str) -> std::io::Result<()>
+{
+    if std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(());
+    }
+    std::fs::create_dir_all(path)
+}
+
 fn main()
 {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,20 +38,18 @@ fn main()
     {
         usage(TOOL, SYNOPSIS);
     }
-    let parents = parsed.flags.contains(&'p');
+    let make = if parsed.flags.contains(&'p')
+    {
+        make_with_parents
+    }
+    else
+    {
+        |path: &str| std::fs::create_dir(path)
+    };
     let mut failed = false;
     for operand in parsed.operands
     {
-        let path = resolve(operand);
-        let made = if parents
-        {
-            std::fs::create_dir_all(&path)
-        }
-        else
-        {
-            std::fs::create_dir(&path)
-        };
-        if let Err(e) = made
+        if let Err(e) = resolve(operand).and_then(|path| make(&path))
         {
             report(TOOL, operand, &e);
             failed = true;

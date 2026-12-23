@@ -345,8 +345,9 @@ pub struct BootModule
 /// A slice of [`BootModule`] values, passed by physical address.
 ///
 /// The module set is the entries of `\EFI\seraph\bootstrap.bundle` minus
-/// the special `"init"` entry the bootloader consumes for
-/// [`BootInfo::init_image`], then the [`TRUST_STORE_MODULE`].
+/// the `"init"` entry the bootloader consumes for [`BootInfo::init_image`]
+/// and the bundle's signed index ([`bundle::INDEX_ENTRY_NAME`]), then the
+/// [`TRUST_STORE_MODULE`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ModuleSlice

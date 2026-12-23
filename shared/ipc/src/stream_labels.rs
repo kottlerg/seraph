@@ -14,8 +14,9 @@
 //! per write (chunked at `MSG_DATA_WORDS_MAX * 8` per call). The receiver
 //! reads `byte_len.div_ceil(8)` data words from its IPC buffer and unpacks
 //! `byte_len` bytes. The receiver replies with label 0 and no payload to
-//! unblock the writer, or with [`stream_labels::NAME_UNKNOWN`](crate::stream_labels::NAME_UNKNOWN) (bit 30 below)
-//! or [`stream_labels::WINDOW_FULL`](crate::stream_labels::WINDOW_FULL) to a message it did not consume.
+//! unblock the writer, or, to a message it did not consume, with
+//! [`NAME_UNKNOWN`] (bit 30 below), [`WINDOW_FULL`], or, on a crash report's
+//! badge alone, [`CRASH_REPORT_ENDED`].
 //! No multi-chunk reassembly framing on the wire — line buffering
 //! (e.g. logd's `[name]` per-newline prefix) lives in the receiver.
 //!
@@ -270,6 +271,15 @@ pub const NAME_UNKNOWN: u64 = 2;
 /// (`services/logd/docs/ipc-interface.md` § Hold window). init-logd never
 /// answers it.
 pub const WINDOW_FULL: u64 = 3;
+/// [`STREAM_BYTES`] and [`STREAM_RECORD`] reply label, on a crash report's
+/// badge alone (`log_labels::crash_report_badge`): the report's process, or
+/// its session, has ended, so logd consumed nothing of the message and
+/// takes no later one. The crash service, which outlives the process it
+/// reports, sends what it still owes on its own log cap. A message of any other
+/// ended sender is dropped and answered as consumed
+/// (`services/logd/docs/ipc-interface.md` § Crash reports). init-logd never
+/// answers it.
+pub const CRASH_REPORT_ENDED: u64 = 5;
 /// Register (or update) the display name for the sender's log stream.
 ///
 /// Payload: name bytes via `.bytes(0, name)` with byte length in the

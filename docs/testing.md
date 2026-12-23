@@ -86,7 +86,9 @@ Each harness is launched as follows:
 
 `ktest` and `svctest` are authoritative for their own surface; the harness
 itself owns its phases. `usertest` is an orchestrator that runs the per-program
-tester binaries under `/system/tests/programs/` that its recipe names.
+testers the `TESTERS` key of its plan file (`/system/tests/usertest.conf`) names, each a hidden
+entry of its app `test.seraph.usertest` whose binary the build installs at
+`/system/tests/programs/<name>`.
 
 [`ubench`](../services/ubench/README.md), the userspace benchmark suite, is launched as
 `svctest` is, from a recipe staged into `/system/config/svcmgr/services/`, and measures rather than
@@ -345,7 +347,7 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 - A tester whose entry asks for no named capability holds only the floor's `timed`, which every
   launch's install carries ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
   § Named capabilities), and the testers of the command-line tools fail when they hold one of the
-  test seeds `pwrmgr.deny`, `logd.query` or `logd.control` (`apps/cli-tester`).
+  named capabilities `pwrmgr.deny`, `logd.read` or `logd.control` (`apps/cli-tester`).
 
 ---
 
@@ -2150,8 +2152,8 @@ order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` cas
 two boots, the `rollback` case's three boots, the `enrolment` case's twenty-three boots, the
 `secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
 the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
-case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
-reboot, the power button and the seven core deaths) and eight on riscv64.
+case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, eleven on x86_64 (the
+reboot, the power button, the seven core deaths and the two memmgr wedges) and ten on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots, the `pstore` case's three and the
 `varstore` case's, five on x86_64 and one on riscv64; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
@@ -3555,9 +3557,11 @@ boot-firmware's 1380 s in four of 311 to 365 s, devmgr-firmware's 1685 s in five
 elf's 911 s in three of 281 to 325 s, fatfs-parse's 1261 s in three of 411 to 436 s, ipc's 7916 s in
 twenty of 363 to 439 s, objsig's 2279 s in six of 361 to 409 s, and sessiond-config's 4201 s in
 twelve of 307 to 418 s. Each job adds about
-1.5 minutes of setup and build. The whole set runs as 75 jobs side by side. In the matrix's measured
-run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last
-end, as runners came free beside the rest of the run, which ended a minute later.
+1.5 minutes of setup and build. The whole set is 75 jobs, at most four side by side
+(`max-parallel` in `kani.yml`), an estimated 2 hours 10 minutes at the 6.9 minutes a job took in
+run 50601983086. Before the bound, the 19 jobs of `build-test` run 45811677579 took 22.5 minutes
+from the first start to the last end, as runners came free beside the rest of the run, which ended a
+minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

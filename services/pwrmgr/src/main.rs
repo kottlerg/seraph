@@ -41,13 +41,15 @@
 //! Before every power-off and reset pwrmgr waits on logd's flush barrier
 //! (`LOG_FLUSH`, through its `logd.flush` seed; [`drain_log`]), so the lines
 //! logged before it, the test harness's pass marker and crash reports among
-//! them, reach the serial console before the machine stops. A `SHUTDOWN`, a
-//! `REBOOT` and the power button are an orderly end, and that wait, and
-//! acpid's before its writes, asks for it: logd then clears its persistent
-//! store, so the next boot shows no previous boot. When the power-off or
+//! them, reach the serial console before the machine stops. A `SHUTDOWN`
+//! without `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` and the power button are an
+//! orderly end, and that wait, and acpid's before its writes, asks for it:
+//! logd then clears its persistent store, so the next boot shows no previous
+//! boot. When the power-off or
 //! reset returns, pwrmgr asks logd to reopen the store
-//! ([`orderly_end_failed`]). The power-off of a core death is not an
-//! orderly end, and leaves the store for the next boot to show.
+//! ([`orderly_end_failed`]). A `SHUTDOWN` with that flag, svcmgr's
+//! after a critical service is permanently down, and the power-off of a core
+//! death are no orderly end, and leave the store for the next boot to show.
 //!
 //! See `services/pwrmgr/README.md` for the design and future-scope
 //! sketch.

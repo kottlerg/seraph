@@ -13,6 +13,21 @@ use cli_support::{EXIT_FAILURE, report, resolve, split_flags, usage};
 const TOOL: &str = "touch";
 const SYNOPSIS: &str = "file...";
 
+/// Create the file `path` unless a file or a directory of that name exists.
+fn create(path: &str) -> std::io::Result<()>
+{
+    if std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(());
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map(drop)
+}
+
 fn main()
 {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,16 +43,7 @@ fn main()
     let mut failed = false;
     for operand in parsed.operands
     {
-        let path = resolve(operand);
-        if std::fs::metadata(&path).is_ok_and(|m| m.is_dir())
-        {
-            continue;
-        }
-        if let Err(e) = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
+        if let Err(e) = resolve(operand).and_then(|path| create(&path))
         {
             report(TOOL, operand, &e);
             failed = true;

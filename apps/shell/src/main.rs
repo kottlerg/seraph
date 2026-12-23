@@ -35,8 +35,9 @@
 //! an absolute working directory the shell owns: absolute and cwd-relative inputs
 //! both work, including
 //! `.`/`..`, and `cd` keeps the process working directory, its capability and
-//! its recorded path, in lockstep, so each child starts in it and reads its
-//! path from `std::env::current_dir`. Limitations
+//! its recorded path, in lockstep, so each child starts in it, an entry that
+//! asks no part of the namespace aside, and reads its path from
+//! `std::env::current_dir`. Limitations
 //! (v0.0.1): no pipes/redirection, quoting/escaping, variable expansion,
 //! globbing, or job control.
 
@@ -49,18 +50,19 @@ use std::thread;
 
 use launch::Launcher;
 use shell_path::{
-    COMMANDS_DIR, app_path, command_path, display_entry, identity_line, listing_line,
-    manifest_path, resolve_path, shows_identity,
+    COMMANDS_DIR, Identity, app_path, asks_no_namespace, command_path, display_entry,
+    identity_line, listing_line, manifest_path, resolve_path, shows_identity,
 };
 
 /// The prompt. The terminal renders none, so the shell prints its own.
 const PROMPT: &[u8] = b"$ ";
 
-/// An input line (newline included), end-of-input, or an external child's
-/// exit, delivered to the main loop from the reader / per-child waiter threads.
+/// An input line's bytes (newline included), end-of-input, or an external
+/// child's exit, delivered to the main loop from the reader / per-child waiter
+/// threads.
 enum Event
 {
-    Line(String),
+    Line(Vec<u8>),
     Eof,
     ChildExited,
 }
@@ -86,7 +88,8 @@ fn main()
 }
 
 /// Own the process stdin lock and forward each line (newline included) to the
-/// main loop, then signal end-of-input. Never reads on behalf of a child
+/// main loop, then signal end-of-input. A line is bytes, so one that is not
+/// UTF-8 is no end of input. Never reads on behalf of a child
 /// directly — the main loop decides whether a line is a command or child input.
 fn stdin_reader(tx: &Sender<Event>)
 {
@@ -94,8 +97,8 @@ fn stdin_reader(tx: &Sender<Event>)
     let mut reader = stdin.lock();
     loop
     {
-        let mut line = String::new();
-        match reader.read_line(&mut line)
+        let mut line = Vec::new();
+        match reader.read_until(b'\n', &mut line)
         {
             Ok(0) | Err(_) =>
             {
@@ -114,6 +117,7 @@ fn stdin_reader(tx: &Sender<Event>)
 }
 
 /// Prompt, read a command, dispatch. Returns when stdin closes or on `exit`.
+/// A command line that is not UTF-8 names no command: it is an error line.
 fn repl(launcher: &mut Launcher, rx: &Receiver<Event>, tx: &Sender<Event>)
 {
     let mut out = std::io::stdout();
@@ -132,7 +136,13 @@ fn repl(launcher: &mut Launcher, rx: &Receiver<Event>, tx: &Sender<Event>)
             Ok(Event::Line(line)) => line,
             Ok(Event::Eof | Event::ChildExited) | Err(_) => return,
         };
-        let trimmed = raw.trim();
+        let Ok(text) = std::str::from_utf8(&raw)
+        else
+        {
+            eprint_line("shell: the command line is not UTF-8");
+            continue;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty()
         {
             continue;
@@ -305,10 +315,23 @@ fn refused(cmd: &str, path: &str) -> bool
     }
 }
 
+/// Whether the entry `identity` names starts at `/`, read from its app's
+/// manifest ([`asks_no_namespace`]). A manifest the shell cannot read leaves
+/// the working directory to the view service.
+fn starts_at_root(identity: &Identity<'_>) -> bool
+{
+    std::str::from_utf8(identity.identifier)
+        .ok()
+        .and_then(|identifier| std::fs::read(manifest_path(identifier)).ok())
+        .is_some_and(|manifest| asks_no_namespace(&manifest, identity.entry))
+}
+
 /// Start the command `cmd` names ([`command_path`]) through `launcher`, relay
 /// its stdout/stderr to the shell's, and forward subsequent input lines to its
 /// stdin until it exits. A launch of an app whose root is not of the system
-/// scope first writes its identity ([`identity_line`]). A spawn that fails
+/// scope first writes its identity ([`identity_line`]). An entry that asks no
+/// part of the namespace starts at `/` ([`asks_no_namespace`]), every other
+/// child in the shell's working directory. A spawn that fails
 /// writes the error std reports, the view service's for a launch it refuses
 /// (one whose working directory is absent from the child's view among them),
 /// and starts nothing. Returns `true` if stdin reached EOF while the child ran
@@ -327,19 +350,27 @@ fn run_external(
     {
         return false;
     }
+    let mut command = Command::new(&path);
     match launcher.identity_of(&path)
     {
-        Ok(Some(shown)) if shows_identity(shown.identity().scope) =>
+        Ok(Some(shown)) =>
         {
-            let mut out = std::io::stdout();
-            let _ = writeln!(out, "{}", identity_line(&shown.identity()));
-            let _ = out.flush();
+            let identity = shown.identity();
+            if shows_identity(identity.scope)
+            {
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "{}", identity_line(&identity));
+                let _ = out.flush();
+            }
+            if starts_at_root(&identity)
+            {
+                command.current_dir("/");
+            }
         }
-        Ok(_) =>
+        Ok(None) =>
         {}
         Err(e) => std::os::seraph::log!(warn: "{cmd}: its identity is not shown: {e}"),
     }
-    let mut command = Command::new(&path);
     command
         .args(args)
         .stdin(Stdio::piped())
@@ -383,7 +414,7 @@ fn run_external(
                 let mut broken = false;
                 if let Some(sink) = child_stdin.as_mut()
                 {
-                    broken = sink.write_all(line.as_bytes()).is_err() || sink.flush().is_err();
+                    broken = sink.write_all(&line).is_err() || sink.flush().is_err();
                 }
                 if broken
                 {

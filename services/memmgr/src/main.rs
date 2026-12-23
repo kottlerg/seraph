@@ -2861,7 +2861,9 @@ fn handle_process_died(held: &mut Held, req: &IpcMessage, answer: &mut Answer, p
 /// ([`release_turn_for`], the stripe of `key` taken again after): each is
 /// linear in the derivations the grant's lendees made under its cap, which
 /// they, not memmgr, bound (docs/limits.md § memmgr), so no other turn waits
-/// on them.
+/// on them, and the thread yields within a long one and after each, so none
+/// counts towards the run limit past one kernel call
+/// ([`RUN_LIMIT_TICKS`]).
 fn revoke_owed(held: &mut Held, answer: &mut Answer, key: u64, badge: u64)
 {
     let mut caps = [0u64; TEARDOWN_STEPS as usize];
@@ -2877,6 +2879,10 @@ fn revoke_owed(held: &mut Held, answer: &mut Answer, key: u64, badge: u64)
             // A refused revoke leaves a derivation that keeps the run off
             // the free pool, as the batch's quiescence check finds.
             let _ = syscall::cap_revoke_all(cap);
+            // Resets this thread's run count, as `cap_revoke_all` does
+            // within a revoke longer than one call: the lendees choose how
+            // long the revokes last, and must not reach the run limit.
+            let _ = syscall::thread_yield();
         }
     });
     held.revoked(badge, caps.len(), owed);
@@ -8183,8 +8189,9 @@ fn dispatch(held: &mut Held, req: &IpcMessage, answer: &mut Answer, boot: &InitB
     delete_caps(stray);
     // A node handle is served the node labels its rights name and nothing
     // else, an object handle the object label (`OBJECT_RELEASE`) and nothing
-    // else, a client badge carrying the swap authority the swap labels, and
-    // every client badge everything else
+    // else, a client badge carrying the swap authority the swap labels, one
+    // carrying the pool-status right `QUERY_POOL_STATUS`, and every client
+    // badge everything else
     // (services/memmgr/docs/ipc-interface.md § Node Handles, § Object Handles,
     // § Badge Discipline).
     if !memmgr_labels::served_on(opcode, req.badge)

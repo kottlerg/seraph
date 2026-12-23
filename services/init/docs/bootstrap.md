@@ -267,9 +267,10 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     added, gating `QUERY_SHUTDOWN_DEVICE`; pwrmgr is the only recipe
     seeding it.
   - `devmgr.bind` — the same SEND with `BIND_AUTHORITY` added, gating `BIND_DRIVERS`; seed-only,
-    and seeded as `SEND|GRANT`, as only it, `memmgr.swap`, `logd.query`, `logd.follow`,
-    `svcmgr.grant` and each `:grant` name (`sessiond.operator`, `crashd.core`) are, since
-    `BIND_DRIVERS` moves a directory cap and the kernel requires `GRANT` for a cap transfer. svctest
+    and seeded as `SEND|GRANT`, since
+    `BIND_DRIVERS` moves a directory cap and the kernel requires `GRANT` for a cap transfer
+    ([svcmgr IPC interface § Label 4](../../svcmgr/docs/ipc-interface.md#label-4-query_endpoint)
+    lists every name seeded so). svctest
     is the only recipe seeding it.
   - `devmgr.class.<stem>` — one class SEND per class file of
     `/system/config/devmgr/classes/`, minted by devmgr on `MINT_CLASS_SEND` and
@@ -331,9 +332,8 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     svcmgr's
     `QUERY_ENDPOINT` refuses them, so each badge reaches only the recipes that seed the name
     ([svcmgr IPC interface § Label 4](../../svcmgr/docs/ipc-interface.md#label-4-query_endpoint)).
-    `QUERY_ENDPOINT` never yields `GRANT` for any name; a seed is `SEND` except those of
-    `devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant` name
-    (`sessiond.operator`, `crashd.core`), which are `SEND|GRANT`.
+    `QUERY_ENDPOINT` never yields `GRANT` for any name; a seed is `SEND`, and
+    `SEND|GRANT` for the names that section lists.
 
   `pwrmgr.shutdown`, `acpid.power`, `timed`, and, only in an image that stages pwrmgr's and
   acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and `acpid.deny` are

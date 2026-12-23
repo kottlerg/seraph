@@ -107,10 +107,10 @@ jobs:
     # needs `actions: read`. At most four run side by side: a build-test run
     # takes about 15 of the account's 20 concurrent hosted jobs, so four is
     # the largest bound that never starves a gating run, and nothing waits
-    # on a full proof run. A run that proves every job, 71 of them at about
-    # 6.9 minutes each (run 50601983086), takes about 2 hours 5 minutes at
-    # this bound; a push run proves only the jobs whose keys its change
-    # moved.
+    # on a full proof run. A run that proves every job, 75 of them at about
+    # the 6.9 minutes a job took in run 50601983086, takes an estimated
+    # 2 hours 10 minutes at this bound; a push run proves only the jobs
+    # whose keys its change moved.
     needs: plan
     if: needs.plan.outputs.owed == 'true'
     name: prove (${{ matrix.package }} ${{ matrix.shard }})

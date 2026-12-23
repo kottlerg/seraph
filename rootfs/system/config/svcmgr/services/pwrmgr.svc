@@ -24,7 +24,7 @@
 #     endpoint, which svcmgr mints itself; pwrmgr waits on logd's flush
 #     barrier before every power-off and reset, so the lines logged before it
 #     reach the serial console (services/logd/docs/ipc-interface.md § Flush
-#     barrier). pwrmgr is the only service recipe seeding it.
+#     barrier). acpid's and crashd's recipes seed it too.
 #   * sessiond.shutdown — the SEND on sessiond's service endpoint carrying
 #     SHUTDOWN_AUTHORITY; before a requested power-off or reset pwrmgr calls
 #     END_SESSIONS through it, so every operator session ends, within

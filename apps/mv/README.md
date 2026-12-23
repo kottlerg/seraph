@@ -12,6 +12,10 @@ source dest | source... directory
 ```
 
 - `mv source dest` renames `source` to `dest`.
+- A target that exists and is not a directory is never replaced: the source is an error line, and
+  both files stay as they were. Within a directory the filesystem's rename refuses it; in another
+  directory the copy does, before it writes. The target can be the source itself under another
+  spelling of its directory (a filesystem may match a name in either case).
 - `mv source... directory` moves each source into `directory` under the last component of its
   name, when the last operand is an existing directory; otherwise exactly two operands are required.
 - A source that resolves to the same path as its target is refused (`is the same file as the
@@ -25,7 +29,7 @@ source dest | source... directory
   copy that fails part-way leaves a partial target beside the source. A directory whose target is in
   another directory is refused (`is a directory; a directory moves only within its directory`).
 - With the working directory's path unknown, a relative operand is refused, since it cannot be
-  compared with its target's path.
+  compared with its target's path. An empty operand is refused.
 - It reads no standard input and has none of POSIX `mv`'s options (`-f`, `-i`, `-n`).
 
 ---
@@ -40,6 +44,9 @@ directory `/scratch/mv-t`, runs `/commands/mv` in it, and checks:
 - several sources move into a directory;
 - a directory renames with its files;
 - a directory moved into another directory is refused, and stays where it was;
+- a file moved to another directory that holds its name exits `1`, and both files keep their bytes;
+- a file of `/files/mv-t` moved into `/files/MV-T` exits `1` and keeps its bytes;
+- an empty target exits `1` and leaves the source;
 - a missing source exits `1`;
 - one operand exits `2`.
 

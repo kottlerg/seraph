@@ -248,7 +248,7 @@ runs:
       # and the later steps find them by the variables below
       # (docs/build-system.md § QEMU and Firmware): `SERAPH_OVMF_CODE` and
       # `SERAPH_OVMF_VARS` for every x86_64 launch, the `SECURE` pairs for
-      # the `secureboot` case.
+      # the `secureboot` case, and the OVMF one for the `varstore` case too.
       run: |
         out="$RUNNER_TEMP/edk2"
         mkdir -p "$out"

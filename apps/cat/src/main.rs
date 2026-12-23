@@ -33,7 +33,7 @@ fn main()
     let mut failed = false;
     for operand in parsed.operands
     {
-        match std::fs::read(resolve(operand))
+        match resolve(operand).and_then(std::fs::read)
         {
             Ok(bytes) =>
             {

@@ -131,8 +131,10 @@ hidden entry `test.seraph.hidden` `secret`: the relay through which svctest make
 as a process of a session, so that the children they create start, launched by the session's view
 service (docs/testing.md § Harnesses in sessions). Source: `src/relay.rs`.
 
-It looks its view's `/runtime` up with `LOOKUP` and `MUTATE_DIR`, binds the socket `job-leader`
-there (`FS_BIND`), and serves what svctest sends through the SEND `FS_CONNECT` on
+It looks its view's `/runtime` up with `LOOKUP`, `MUTATE_DIR` and `STAT`, the last for the socket's
+cap to carry, since a bind whose cap would carry no right is refused
+([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label 27), binds the socket
+`job-leader` there (`FS_BIND`), and serves what svctest sends through the SEND `FS_CONNECT` on
 `/runtime/job-leader` gives, which svctest reaches through the session's view root (sessiond's
 `HOLD_ROOTS`). The `app` mode's `host` operation relays in the same way, from the endpoint it
 passes its creator. Each request is one of:

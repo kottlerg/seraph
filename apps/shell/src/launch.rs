@@ -16,7 +16,9 @@
 //! shell's memory node. A launch the view service refers waits for the
 //! leader's answer, which no person can give at a terminal yet: the shell's
 //! referral thread refuses each referral as it comes ([`refuse_referrals`]),
-//! so an ask the image grants do not give fails at once.
+//! so a launch fails at once on an ask the rules leave to consent and no
+//! grant gives, neither the image's nor, within the grants ceiling, the
+//! machine's.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -239,7 +241,11 @@ impl Jobs
             self.resolver,
             &viewd_labels::job_badge_message(&paths, charge),
             "JOB_BADGE",
-        )?;
+        );
+        // A call that delivered the handle took it, and its delete then fails;
+        // one that did not left it here.
+        let _ = syscall::cap_delete(charge);
+        let reply = reply?;
         match (reply.label, reply.caps())
         {
             (viewd_errors::SUCCESS, &[job]) =>
@@ -445,9 +451,10 @@ pub fn identities(resolver: u64, names: &[String]) -> io::Result<Vec<Option<Show
 /// notification's signal (`REFERRAL_WATCH`), and at each signal read every
 /// pending referral (`REFERRAL_NEXT`) and refuse it (`REFERRAL_REFUSE`),
 /// logging which app's entry was refused. A terminal shell asks no person's
-/// consent, so a launch whose asks the image grants do not give is refused
-/// at once rather than at the referral's deadline. Returns when the watch
-/// cannot be set up or the view service stops answering.
+/// consent, so a launch with an ask the rules leave to consent, which neither
+/// an image grant nor a machine grant gives, is refused at once rather than at
+/// the referral's deadline. Returns when the watch cannot be set up or the view
+/// service stops answering.
 fn refuse_referrals(resolver: u64)
 {
     let notification =
@@ -460,33 +467,43 @@ fn refuse_referrals(resolver: u64)
         std::os::seraph::log!(warn: "referrals: no notification");
         return;
     };
+    if watch_referrals(resolver, notification)
+    {
+        while refuse_pending(resolver) && syscall::notification_wait(notification).is_ok()
+        {}
+    }
+    let _ = syscall::cap_delete(notification);
+}
+
+/// Have the view service signal `notification` at each referral
+/// (`REFERRAL_WATCH`); whether it does. A failure is logged.
+fn watch_referrals(resolver: u64, notification: u64) -> bool
+{
     let Ok(signal) = syscall::cap_derive(notification, syscall::RIGHTS_NTF_NOTIFY)
     else
     {
         std::os::seraph::log!(warn: "referrals: the signal did not copy");
-        return;
+        return false;
     };
     let watch = viewd_labels::referrals_message(ReferralsRequest::Watch { signal });
-    match call(resolver, &watch, "REFERRALS")
+    let reply = call(resolver, &watch, "REFERRALS");
+    // As `Jobs::job`'s charge: gone when the call delivered it.
+    let _ = syscall::cap_delete(signal);
+    match reply
     {
-        Ok(reply) if reply.label == viewd_errors::SUCCESS => delete_caps(&reply),
         Ok(reply) =>
         {
             delete_caps(&reply);
-            std::os::seraph::log!(warn: "referrals: WATCH replied {:#x}", reply.label);
-            return;
+            if reply.label != viewd_errors::SUCCESS
+            {
+                std::os::seraph::log!(warn: "referrals: WATCH replied {:#x}", reply.label);
+            }
+            reply.label == viewd_errors::SUCCESS
         }
         Err(e) =>
         {
             std::os::seraph::log!(warn: "referrals: {e}");
-            return;
-        }
-    }
-    loop
-    {
-        if !refuse_pending(resolver) || syscall::notification_wait(notification).is_err()
-        {
-            return;
+            false
         }
     }
 }

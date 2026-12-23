@@ -67,13 +67,14 @@ crashd sends a block's lines to logd in order, one log line each, and logd keeps
 in the order it takes them, among other senders' lines ([logd IPC
 interface](../../logd/docs/ipc-interface.md#history) § History). Within a report's bound crashd
 stops at the first line logd does not take: one logd refused past crashd's window with less of the
-bound left than the wait for room, or one whose call failed. That line and the rest follow the
+bound left than the wait for room, one logd refused because the process had ended meanwhile, or one
+whose call failed. That line and the rest follow the
 decline ([operation.md](operation.md) § Bounds), and the dump's line, when a dump runs, comes before
 them. logd so takes every line of a block, in order, the end marker after every field line it
 counts, unless it does not take one of the lines after the decline within that call's bound, the
 last case below; a line whose failed call had landed arrives twice and is read once. The lines after
 the decline go on crashd's own log cap: the process has died by then, and logd retires the crash
-report's slot at the death, after which it would drop a line on the `SEND` while answering it
+report's slot at the death, after which it refuses a line on the `SEND`
 ([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash reports). A reader takes such a
 block from the flagged slot and crashd's own by its `id`.
 

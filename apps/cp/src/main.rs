@@ -4,10 +4,10 @@
 // apps/cp/src/main.rs
 
 //! `cp source dest` or `cp source... directory`: copy each source file's
-//! bytes to its target, truncating a target that exists. A source that is a
-//! directory, or that is the target itself, is an error line, and the
-//! sources after it are still copied. No standard input is read
-//! (apps/cp/README.md).
+//! bytes to its target, truncating a target that exists unless it holds those
+//! bytes already. A source that is a directory, or whose path is the target's,
+//! is an error line, and the sources after it are still copied. No standard
+//! input is read (apps/cp/README.md).
 
 use std::fs::File;
 
@@ -20,23 +20,23 @@ const SYNOPSIS: &str = "source dest | source... directory";
 /// line is written here.
 fn copy_one(source: &str, target: &str) -> bool
 {
-    let (Some(from), Some(to)) = (absolute(source), absolute(target))
-    else
+    let from = match absolute(source)
     {
-        let relative = if source.starts_with('/')
+        Ok(path) => path,
+        Err(e) =>
         {
-            target
+            report(TOOL, source, &e);
+            return false;
         }
-        else
+    };
+    let to = match absolute(target)
+    {
+        Ok(path) => path,
+        Err(e) =>
         {
-            source
-        };
-        report(
-            TOOL,
-            relative,
-            &"relative, and the working directory's path is unknown",
-        );
-        return false;
+            report(TOOL, target, &e);
+            return false;
+        }
     };
     if from == to
     {
@@ -57,6 +57,17 @@ fn copy_one(source: &str, target: &str) -> bool
             return false;
         }
     };
+    match cp::holds_already(&mut reader, &to)
+    {
+        Ok(false) =>
+        {}
+        Ok(true) => return true,
+        Err(e) =>
+        {
+            report(TOOL, target, &e);
+            return false;
+        }
+    }
     let mut writer = match File::create(&to)
     {
         Ok(file) => file,
@@ -82,8 +93,11 @@ fn main()
     {
         usage(TOOL, SYNOPSIS)
     };
-    let is_dir =
-        |operand: &str| std::fs::metadata(cli_support::resolve(operand)).is_ok_and(|m| m.is_dir());
+    let is_dir = |operand: &str| {
+        cli_support::resolve(operand)
+            .and_then(std::fs::metadata)
+            .is_ok_and(|m| m.is_dir())
+    };
     let Ok(pairs) = cp::plan(parsed.operands, is_dir)
     else
     {

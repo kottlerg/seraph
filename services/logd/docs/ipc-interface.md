@@ -155,8 +155,9 @@ Reply: `label = 0` (success), empty payload, or `NAME_UNKNOWN` (2) for a
 message carrying `SENDER_NAMED` from a sender whose name logd does not hold, of
 which nothing is consumed (§ `stream_labels::STREAM_REGISTER_NAME`), or
 `WINDOW_FULL` (3) with a retry hint in `data[0]` for a message past the
-sender's window, of which nothing is consumed either (§ Hold window). Sender
-unblocks.
+sender's window, of which nothing is consumed either (§ Hold window), or
+`CRASH_REPORT_ENDED` (5) for a crash report's message logd drops because the
+process or its session has ended (§ Crash reports). Sender unblocks.
 
 #### Levels
 
@@ -318,7 +319,9 @@ exactly. A key may repeat; a reader sees each occurrence, in order.
   (bit 30) from a sender whose name it does not hold, and neither renders nor
   retains it (§ `stream_labels::STREAM_REGISTER_NAME`), and `WINDOW_FULL` (3),
   with a retry hint in `data[0]`, to a record past the sender's window, which it
-  neither renders nor retains (§ Hold window). Otherwise the payload is empty.
+  neither renders nor retains (§ Hold window), and `CRASH_REPORT_ENDED` (5) to a
+  crash report's record it drops because the process or its session has ended
+  (§ Crash reports). Otherwise the payload is empty.
   Sender unblocks.
 
 ### `stream_labels::STREAM_REGISTER_NAME` (11)
@@ -365,7 +368,7 @@ therefore keeps its name and states that it has one, and logd asks for it again:
   recent evictions (§ Wait-set), is answered `NAME_UNKNOWN` (2), and logd consumes
   none of it: no byte joins the partial line, nothing is rendered or retained. A
   record that does not decode is answered `RECORD_REJECTED` first, and an evicted
-  sender's message is dropped and answered as consumed, as without the bit. logd
+  sender's message is dropped and answered as without the bit (§ Wait-set). logd
   never answers `NAME_UNKNOWN` to a message without the bit.
 - **Recovery.** On `NAME_UNKNOWN` the sender sends `STREAM_REGISTER_NAME` with its
   kept name, then the refused message once more with the bit clear, which logd
@@ -867,7 +870,7 @@ origin under the badge's identity, a crash report's under its whole badge, exact
 master endpoint's stream labels: the
 window, the name refusal (`NAME_REFUSED`) and the history are the same. The thread replies to the
 sender with the owner's answer. A message of a session that ended meanwhile is dropped and answered
-as an evicted sender's.
+as an evicted sender's (§ Wait-set).
 
 `END_SESSION` takes no word and no cap. The minter sends it after it revoked the parent of the
 session's SENDs and ended the session's processes, so by the endpoint's order every line queued
@@ -883,7 +886,8 @@ caller off an endpoint's send queue only when the endpoint's last receive side g
 ([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), and logd keeps the receive side
 until `END_SESSION`. So a stream message queued before the revoke keeps its place in the
 endpoint's order and is served before `END_SESSION` as any other: answered `0`, `NAME_UNKNOWN`
-or `NAME_REFUSED`, or refused `WINDOW_FULL` with nothing consumed (§ Hold window), and its sender
+or `NAME_REFUSED`, or refused `WINDOW_FULL` (§ Hold window) or, a crash report's whose process has
+ended, `CRASH_REPORT_ENDED` (§ Crash reports), with nothing consumed, and its sender
 receives the answer. A call on a revoked SEND fails at once in the kernel and never reaches logd,
 so a line refused `WINDOW_FULL` and sent again after the revoke is not delivered, as no line sent
 after the revoke is. logd so takes no line sent on a SEND after its revoke.
@@ -975,8 +979,12 @@ crash report:
   process the badge's identity names.
 - **The history.** The slot keeps a whole crash block past the per-slot bound (§ History).
 - **The eviction.** A death of the process evicts the crash report's slot with the process's, when
-  it is live (§ Death-notification cascade), and a resync evicts it with its process
-  (§ Death-queue resync). A crash report written after its process's death makes a slot that the
+  it is live (§ Death-notification cascade), and a resync evicts it with its process (§ Death-queue
+  resync). From then on logd refuses a `STREAM_BYTES` or `STREAM_RECORD` on the crash report's badge
+  `CRASH_REPORT_ENDED` (5) and consumes nothing of it, where it answers any other evicted sender's
+  as consumed (§ Wait-set): the crash report's sender outlives the process, so it logs that line and
+  the rest of its block elsewhere ([crashd operation](../../crashd/docs/operation.md#per-fault) §
+  Per Fault). A crash report whose first line comes after its process's death makes a slot that the
   next resync evicts.
 
 ### `log_labels::CRASH_ORIGIN` (27)
@@ -1324,7 +1332,9 @@ can fall in the same place. logd keeps the badges of its
 last `EVICTED_BADGES` (128) evictions, by a death or a resync, whether or not the badge had a slot
 ([`lib.rs`](../slot-table/src/lib.rs)). A `STREAM_BYTES`, `STREAM_RECORD` or
 `STREAM_REGISTER_NAME` whose badge has no live slot and is among them is the evicted sender's, and
-logd drops it and replies as for one it consumed, rather than give the badge a live slot again.
+logd drops it and replies as for one it consumed, rather than give the badge a live slot again; it
+refuses a crash report's `STREAM_BYTES` or `STREAM_RECORD` `CRASH_REPORT_ENDED` instead (§ Crash
+reports).
 procmgr draws process badges at random, so a new process takes one of those badges only by chance.
 
 ## Death-notification cascade

@@ -1170,6 +1170,25 @@ pub fn unwindowed(badge: u64) -> bool
     badge == ipc::log_badges::LOG_BADGE_KERNEL || badge == ipc::log_badges::LOG_BADGE_LOGD
 }
 
+/// The answer to a `STREAM_BYTES` or `STREAM_RECORD` of `badge` logd drops
+/// because its sender has ended ([`SlotTable::origin_slot`]), or its session
+/// has: `CRASH_REPORT_ENDED` for a crash report's, whose sender, the crash
+/// service, lives on and logs the line elsewhere, and 0, a consumed
+/// message's, for any other, whose sender is gone
+/// (`services/logd/docs/ipc-interface.md` § Crash reports).
+#[must_use]
+pub const fn dropped_answer(badge: u64) -> u64
+{
+    if ipc::log_labels::is_crash_report(badge)
+    {
+        ipc::stream_labels::CRASH_REPORT_ENDED
+    }
+    else
+    {
+        0
+    }
+}
+
 /// The entry of a record of `badge`, with its field table.
 fn record_entry(
     badge: u64,
@@ -2732,6 +2751,29 @@ mod tests
             "the report's oldest go past MAX_LINES"
         );
         assert_eq!(table.history.bytes(), recount(&table));
+    }
+
+    // Defect caught: a crash block's line dropped for the report's retired
+    // slot and answered as taken, so the crash service never logs it again
+    // and the block has no end; or a dead client's late line refused.
+    #[test]
+    fn a_line_dropped_for_a_retired_slot_is_refused_to_a_crash_report_alone()
+    {
+        use ipc::log_labels::crash_report_badge;
+        let mut table = SlotTable::default();
+        let process = ipc::log_badges::LOG_BADGE_FIRST_CHILD + 5;
+        let report = crash_report_badge(process);
+        for badge in [process, report]
+        {
+            push(&mut table, badge, INFO, b"line");
+            table.retire(badge, Eviction::Death { exit_reason: 0 });
+            assert!(table.sender_slot(badge).is_none());
+        }
+        assert_eq!(
+            dropped_answer(report),
+            ipc::stream_labels::CRASH_REPORT_ENDED
+        );
+        assert_eq!(dropped_answer(process), 0);
     }
 
     // Defect caught: a sender's burst of lines below the hold sink's level,

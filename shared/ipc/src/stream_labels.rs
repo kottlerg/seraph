@@ -270,6 +270,15 @@ pub const NAME_UNKNOWN: u64 = 2;
 /// (`services/logd/docs/ipc-interface.md` § Hold window). init-logd never
 /// answers it.
 pub const WINDOW_FULL: u64 = 3;
+/// [`STREAM_BYTES`] and [`STREAM_RECORD`] reply label, on a crash report's
+/// badge alone (`log_labels::crash_report_badge`): the report's process, or
+/// its session, has ended, so logd consumed nothing of the message and
+/// takes no later one. The crash service, which outlives the process it
+/// reports, sends what it still owes on its own log cap. A message of any other
+/// ended sender is dropped and answered as consumed
+/// (`services/logd/docs/ipc-interface.md` § Crash reports). init-logd never
+/// answers it.
+pub const CRASH_REPORT_ENDED: u64 = 5;
 /// Register (or update) the display name for the sender's log stream.
 ///
 /// Payload: name bytes via `.bytes(0, name)` with byte length in the

@@ -345,7 +345,7 @@ pub mod keysym;
 
 /// Wire-protocol version of [`stream_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const STREAM_LABELS_VERSION: u32 = 7;
+pub const STREAM_LABELS_VERSION: u32 = 8;
 pub mod stream_labels;
 
 pub mod badge;

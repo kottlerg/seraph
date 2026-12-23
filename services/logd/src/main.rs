@@ -80,7 +80,8 @@ use logd_slot_table::subscriptions::{
 };
 use logd_slot_table::{
     Admit, Bounds, Eviction, History, HistoryEntry, LINE_BUF_SIZE, MARKS, MAX_NAME_LEN, Mark,
-    Origin, SenderIdentity, Slot, SlotOrigin, SlotTable, StoredIdentity, admit, lines_completed,
+    Origin, SenderIdentity, Slot, SlotOrigin, SlotTable, StoredIdentity, admit, dropped_answer,
+    lines_completed,
 };
 
 /// `WaitSet` badge for the death-notification event queue.
@@ -1862,7 +1863,7 @@ fn serve_stream(
 /// message it lent, with the slot of the session endpoint it arrived on, as
 /// a sender of that session's origin, leaving the answer in `reply`. A
 /// message of a session that ended meanwhile is dropped, answered as an
-/// evicted sender's is.
+/// evicted sender's is ([`dropped_answer`]).
 fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
 {
     st.sessions.reap_in_call();
@@ -1876,13 +1877,13 @@ fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
     else
     {
         reply.set_status(
-            if msg.label & 0xFFFF == STREAM_RECORD
+            if msg.label & 0xFFFF == STREAM_REGISTER_NAME
             {
-                RECORD_ACCEPTED
+                0
             }
             else
             {
-                0
+                dropped_answer(msg.badge)
             },
         );
         return;
@@ -2789,8 +2790,10 @@ fn flush_answer(st: &LogdState, token: Option<u64>) -> FlushAnswer
 /// sender whose name logd does not hold ([`SlotTable::name_lost`]), so its
 /// sender registers the name and sends the message again
 /// (`services/logd/docs/ipc-interface.md` § `stream_labels::STREAM_REGISTER_NAME`);
-/// or `WINDOW_FULL` for a message past the sender's window
-/// ([`window_refusal`]). Nothing is consumed of a refused message.
+/// `WINDOW_FULL` for a message past the sender's window
+/// ([`window_refusal`]); or `CRASH_REPORT_ENDED` for one of a crash report
+/// whose process has ended ([`dropped_answer`]). Nothing is consumed of a
+/// refused message.
 fn consume_bytes(
     st: &mut LogdState,
     badge: u64,
@@ -2822,8 +2825,9 @@ fn consume_bytes(
         {
             // An evicted sender's message (`SlotTable::sender_slot`), or one
             // of another origin than its badge's live slot
-            // (`SlotTable::origin_slot`): dropped, and answered as consumed.
-            return Consumed::Status(0);
+            // (`SlotTable::origin_slot`): dropped, and answered as consumed,
+            // or refused to a crash report's sender, which outlives its slot.
+            return Consumed::Status(dropped_answer(badge));
         };
         for &b in text
         {
@@ -2856,8 +2860,8 @@ fn consume_bytes(
 /// does not touch the slot's partial text line. Answers `RECORD_ACCEPTED`;
 /// `RECORD_REJECTED` for a payload longer than a record or than the message,
 /// or one `ipc::log_record` refuses, which is not retained; or
-/// `NAME_UNKNOWN` or `WINDOW_FULL`, of a record not retained either, as
-/// [`consume_bytes`] answers.
+/// `NAME_UNKNOWN`, `WINDOW_FULL` or `CRASH_REPORT_ENDED`, of a record not
+/// retained either, as [`consume_bytes`] answers.
 fn consume_record(
     st: &mut LogdState,
     badge: u64,
@@ -2891,8 +2895,8 @@ fn consume_record(
         {
             // An evicted sender's record (`SlotTable::sender_slot`), or one of
             // another origin (`SlotTable::origin_slot`): dropped, and answered
-            // as consumed, since nothing is wrong with it.
-            return Consumed::Status(RECORD_ACCEPTED);
+            // as a text message dropped so is.
+            return Consumed::Status(dropped_answer(badge));
         };
         let _ = history.push_record(slot, badge, emitted_at(msg.label), level, &record);
     }

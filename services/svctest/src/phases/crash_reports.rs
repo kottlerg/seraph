@@ -26,7 +26,11 @@
 //!   gives one whose `CRASH_ORIGIN` reads the session's class and owner, which
 //!   `QUERY_ORIGIN` of the flagged slot's session reference reads too, with
 //!   the operator profile; once the session ends, the slot is evicted with
-//!   the leader's death. `CRASH_REPORTER` on svctest's own procmgr SEND,
+//!   the leader's death. For a child svctest kills, the reporter's line is
+//!   taken while the child lives, and once its slot is evicted by the death
+//!   the next line is refused `CRASH_REPORT_ENDED`, as
+//!   `std::os::seraph::log::emit_line_on`, crashd's call, reports, and is in
+//!   no history. `CRASH_REPORTER` on svctest's own procmgr SEND,
 //!   which carries no right, is refused by procmgr's request gate
 //!   (`MissingRight`), and for a badge no process carries `INVALID_BADGE`.
 
@@ -44,14 +48,17 @@ use ipc::log_query::{
     crash_origin_request, origin_entry, origin_request, reply_status,
 };
 use ipc::procmgr_labels::CRASH_REPORTER;
-use ipc::stream_labels::{NAME_REFUSED, STREAM_BYTES, STREAM_REGISTER_NAME};
+use ipc::stream_labels::{
+    CRASH_REPORT_ENDED, LEVEL_NOTICE, NAME_REFUSED, STREAM_BYTES, STREAM_REGISTER_NAME,
+};
 use std::os::seraph::startup_info;
+use std::process::{Command, Stdio};
 
 use super::logd_sessions::{
     Fresh, assert_served, assert_wrong_kind, badge_of, call, minter_call, open_as, slot_of, slots,
     stream,
 };
-use super::procmgr::logd_query_call;
+use super::procmgr::{logd_history_with, logd_query_call};
 use super::sessiond::{OPERATOR_PROFILE, PROMPT, Session};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -83,6 +90,12 @@ const FORGED_LINE: &[u8] = b"crash-report: crash_report_badges forged\n";
 
 /// The line procmgr's crash reporters send.
 const REPORTER_LINE: &[u8] = b"crash_report_badges reporter\n";
+
+/// The lines the crash reporter of a dead child sends.
+const LATE_LINE: &[u8] = b"crash_report_badges late\n";
+
+/// crashme, which in its `live` mode waits for a line on its stdin.
+const CRASHME: &str = "/system/tests/fixtures/programs/crashme";
 
 /// The name procmgr lists svctest under: its service's name.
 const SVCTEST_NAME: &[u8] = b"svctest";
@@ -242,6 +255,7 @@ fn crash_report_badges_phase(caps: &Caps)
     test_session_reports(minter, phase);
     system_reporter(authority, query, phase);
     session_reporter(caps, authority, query, phase);
+    ended_reporter(authority, query, phase);
     refusals(authority, phase);
     std::os::seraph::log!(
         "{phase}: crash reports landed apart, flagged, under their processes' origins"
@@ -408,6 +422,73 @@ fn session_reporter(caps: &Caps, authority: u64, query: u64, phase: &str)
     );
     let _ = syscall::cap_delete(send);
     session.close(phase);
+    await_evicted(query, &slot, "the leader's crash report", phase);
+}
+
+/// procmgr's crash reporter for a child, across the child's death: a line it
+/// sends while the child lives is taken, and one after the death evicted its
+/// slot is refused, so a sender that owes a crash block's lines keeps them.
+fn ended_reporter(authority: u64, query: u64, phase: &str)
+{
+    let before = super::swap::listed_badges(authority);
+    let mut child = Command::new(CRASHME)
+        .arg("live")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{phase}: spawn crashme live: {e}"));
+    let (process, _) = super::crash::find_listed(authority, |badge, name| {
+        name.ends_with(b"crashme") && !before.contains(&badge)
+    })
+    .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no new crashme"));
+    let send = reporter(authority, process, "a child", phase);
+    assert_served(
+        send,
+        &stream(STREAM_BYTES, REPORTER_LINE),
+        "STREAM_BYTES on a live child's crash reporter",
+        phase,
+    );
+    let badge = crash_report_badge(process);
+    let slot = slot_of(
+        &slots(query, phase),
+        badge,
+        "the child's crash report",
+        phase,
+    );
+    child
+        .kill()
+        .unwrap_or_else(|e| panic!("{phase}: kill crashme: {e}"));
+    let _ = child.wait();
+    await_evicted(query, &slot, "the child's crash report", phase);
+    let late = call(send, &stream(STREAM_BYTES, LATE_LINE), phase);
+    assert_eq!(
+        late.label, CRASH_REPORT_ENDED,
+        "{phase}: STREAM_BYTES on a dead child's crash reporter replied {:#x}",
+        late.label
+    );
+    let line = String::from_utf8_lossy(LATE_LINE);
+    assert!(
+        !std::os::seraph::log::emit_line_on(send, LEVEL_NOTICE, line.trim_end()),
+        "{phase}: a line on a dead child's crash reporter was reported taken"
+    );
+    let held = logd_history_with(query, None, |entry| {
+        entry.bytes == line.trim_end().as_bytes()
+    });
+    assert!(
+        !held.contains(&true),
+        "{phase}: the history holds a line refused on a dead child's crash reporter"
+    );
+    assert_eq!(
+        origin_of_report(send, "a dead child's crash reporter", phase),
+        CrashOrigin::System,
+        "{phase}: CRASH_ORIGIN on a dead child's crash reporter"
+    );
+    let _ = syscall::cap_delete(send);
+}
+
+/// Wait until logd lists `slot`, that of `what`, evicted by a death.
+fn await_evicted(query: u64, slot: &SlotEntry, what: &str, phase: &str)
+{
     let deadline = Instant::now()
         .checked_add(EVICT_WAIT)
         .expect("crash_report_badges: deadline overflowed");
@@ -415,7 +496,7 @@ fn session_reporter(caps: &Caps, authority: u64, query: u64, phase: &str)
     {
         let state = slots(query, phase)
             .iter()
-            .find(|e| e.badge == badge && e.serial == slot.serial)
+            .find(|e| e.badge == slot.badge && e.serial == slot.serial)
             .map(|e| e.state);
         if state == Some(SLOT_EVICTED_DEATH)
         {
@@ -423,8 +504,8 @@ fn session_reporter(caps: &Caps, authority: u64, query: u64, phase: &str)
         }
         assert!(
             Instant::now() < deadline,
-            "{phase}: the leader's crash report's slot is {state:?}, not evicted by its death, \
-             {EVICT_WAIT:?} after the session ended"
+            "{phase}: {what}'s slot is {state:?}, not evicted by its process's death, \
+             {EVICT_WAIT:?} after the process ended"
         );
         std::thread::sleep(POLL);
     }

@@ -3135,7 +3135,9 @@ pub mod log {
     /// [`emit_line`] on the log `SEND` `cap` in place of the process's own
     /// log cap (`::log::emit_line_on`), under the same bounds, the calling
     /// thread's call deadline among them, the same level filter, and the same
-    /// meaning of its result; `true`, with nothing sent, for a `cap` of 0.
+    /// meaning of its result; `true`, with nothing sent, for a `cap` of 0,
+    /// and `false` for a crash report's `SEND` once logd has retired the
+    /// report's slot at its process's end, from when it takes no line on it.
     /// crashd writes a report block on the `SEND` procmgr mints for the crash
     /// report with it.
     #[stable(feature = "seraph_ext", since = "1.0.0")]

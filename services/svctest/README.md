@@ -702,7 +702,10 @@ process that declared itself undebuggable, whose crash report's `CRASH_ORIGIN` m
 system's origin and whose slot is flagged and of no session, and for the leader of an operator
 session it opens through `caps[15]`, whose crash report's `CRASH_ORIGIN` must read the class and
 owner `QUERY_ORIGIN` reads of its slot's session, with the operator profile, and whose slot must be
-evicted by the leader's death once the session ends. `CRASH_REPORTER` on svctest's own procmgr
+evicted by the leader's death once the session ends. For a child it kills (`crashme live`), the
+crash report's line must be taken while the child lives and, once the death has evicted the slot, be
+refused `CRASH_REPORT_ENDED`, reported not taken by `std::os::seraph::log::emit_line_on`, and be in
+no history. `CRASH_REPORTER` on svctest's own procmgr
 SEND must be refused by procmgr's request gate, and for a badge no process carries
 `INVALID_BADGE`. The
 `crash_origin` phase ([`crash_origin.rs`](src/phases/crash_origin.rs)), with crashd's test recipe

@@ -73,10 +73,10 @@ use ipc::{
     log_query::SLOT_NAME_MAX,
     log_record::RecordWriter,
     stream_labels::{
-        LEVEL_ALERT, LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_EMERGENCY, LEVEL_ERROR, LEVEL_INFO,
-        LEVEL_NOTICE, LEVEL_WARN, NAME_REFUSED, NAME_UNKNOWN, SENDER_NAMED, STREAM_BYTES,
-        STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, length_bits, length_of, level_bits,
-        level_or_info, with_age, with_length,
+        CRASH_REPORT_ENDED, LEVEL_ALERT, LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_EMERGENCY, LEVEL_ERROR,
+        LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_REFUSED, NAME_UNKNOWN, SENDER_NAMED,
+        STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, length_bits, length_of,
+        level_bits, level_or_info, with_age, with_length,
     },
 };
 use syscall_abi::{MSG_DATA_WORDS_MAX, SyscallError};
@@ -314,8 +314,8 @@ enum Outcome
     /// A call failed: the receiver may or may not have received it
     /// ([`LOG_CALL_TIMEOUT_MS`]).
     Failed,
-    /// The receiver refused it [`WINDOW_FULL`] and it was not sent again:
-    /// dropped, and counted ([`DROPPED`]).
+    /// The receiver refused it, [`WINDOW_FULL`] and it was not sent again, or
+    /// [`CRASH_REPORT_ENDED`]: dropped, and counted ([`DROPPED`]).
     Dropped,
 }
 
@@ -715,6 +715,9 @@ fn attempt(m: &IpcMessage, kind: u64, emitted_us: Option<u64>, now_us: u64) -> I
 /// `hold` sink has not written enough of the sender's lines. `wait` is
 /// given the retry hint the reply carries; when it has slept it, the same
 /// message is sent again, and when it declines, the message is dropped.
+///
+/// A message answered [`CRASH_REPORT_ENDED`], on a crash report's `SEND`
+/// alone, was not consumed, and no later one is: it is dropped at once.
 fn deliver(
     msg: &IpcMessage,
     registration: impl FnOnce() -> Option<IpcMessage>,
@@ -739,6 +742,10 @@ fn deliver(
             {
                 continue;
             }
+            return Outcome::Dropped;
+        }
+        if reply == CRASH_REPORT_ENDED
+        {
             return Outcome::Dropped;
         }
         if msg.label & SENDER_NAMED == 0 || reply != NAME_UNKNOWN
@@ -2075,7 +2082,9 @@ pub unsafe fn emit_line(ipc_buf: *mut u64, level: u64, line: &str) -> bool
 /// bound or the thread's call deadline among them, after which the receiver
 /// may still hold the line ([`LOG_CALL_TIMEOUT_MS`]); when logd refused it
 /// [`WINDOW_FULL`] and the wait for room would pass the call's bound or the
-/// thread's call deadline; and on a null `ipc_buf`. A line refused so is
+/// thread's call deadline; when `cap` is a crash report's and its process or
+/// session has ended ([`CRASH_REPORT_ENDED`]), after which logd takes no line
+/// on it; and on a null `ipc_buf`. A line refused is
 /// handed back, not counted as dropped ([`DROPPED`]): the caller sends it
 /// again, and no notice reports a line that still arrives. Returns `true`
 /// when the call was answered, and when nothing is owed: `cap` is zero, or
@@ -2622,6 +2631,18 @@ mod tests
         assert_eq!(outcome, Outcome::Dropped);
         // A call that fails is not a drop: the receiver may have it.
         assert_eq!(paced(&[], &[]).2, Outcome::Failed);
+    }
+
+    // Defect caught: a crash block's line logd dropped because its process had
+    // ended taken as delivered, so crashd never logs it on its own cap and the
+    // block has no end; or sent again to a slot that is gone.
+    #[test]
+    fn a_line_refused_for_an_ended_crash_report_is_not_taken()
+    {
+        // No wait is given, so one asked for panics.
+        let (labels, _, outcome) = paced(&[(CRASH_REPORT_ENDED, 0)], &[]);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(outcome, Outcome::Dropped);
     }
 
     // Defect caught: a resend that outlasts the call's own bound or the

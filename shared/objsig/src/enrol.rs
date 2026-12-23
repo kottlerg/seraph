@@ -2121,7 +2121,7 @@ mod tests
         refuse(&|b| b[10] = 3, EnrolError::Length);
         refuse(&|b| b[8] = 3, EnrolError::Version);
         refuse(&|b| b[8] = 0, EnrolError::Version);
-        // Bit 10, which no role has.
+        // Bit 14, which no role has.
         refuse(
             &|b| b[anchor(1, usage + 1)] |= 0x40,
             EnrolError::Anchor(StoreError::AnchorUsage),

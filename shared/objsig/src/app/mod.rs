@@ -5,9 +5,10 @@
 
 //! An app's signed formats (docs/signing.md § Seals and Sets): the seal, an
 //! app's signed listing of its entries and files, and the set, a signed
-//! listing of apps by identifier; the hash tree a large data file is checked
-//! against; and the check that places a seal's identifier and groups under
-//! the prefixes of the chain that signed it.
+//! listing of apps by identifier; the hash tree a file over one block, a
+//! program or a data file alike, is checked against; and the check that places
+//! a seal's identifier and groups under the prefixes of the chain that signed
+//! it.
 //!
 //! Each format is a body of the signed object format
 //! ([docs/signing.md](../../../../docs/signing.md) § Signed Object Format),

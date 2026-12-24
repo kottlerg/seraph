@@ -9,11 +9,12 @@
 //! (docs/userspace-memory-model.md § Byte Heap).
 //!
 //! The phase first drives the labels on a region of its own
-//! ([`region_resize`]). It then runs two children of `/system/tests/svctest`: a
+//! ([`region_resize`]). It then runs children of `/system/tests/svctest`: a
 //! `heap-commit-limited` child under a max of [`LIMITED_MAX_PAGES`]
 //! ([`limited_child_main`]), whose `try_reserve` past the max returns `Err`
-//! and which keeps running, and a `heap-commit-hog` ([`hog_main`]), which
-//! commits all but [`HOG_MARGIN_PAGES`] of what the free frames can still
+//! and which keeps running, a `heap-commit-spanned` child
+//! ([`spanned_child_main`]), which commits and touches [`SPANNED_PAGES`], and
+//! a `heap-commit-hog` ([`hog_main`]), which commits all but [`HOG_MARGIN_PAGES`] of what the free frames can still
 //! back ([`uncommitted_available`]), its commitments' page-table reservations
 //! and metadata bounds counted ([`commit_to_margin`]), sees a best-effort
 //! grant of one page past what memmgr may grant a node outside the reserve
@@ -22,6 +23,13 @@
 //! svctest's budget subtree before the phase goes on, memmgr's free and
 //! promised totals, each net of eviction, then return to their levels
 //! ([`PoolLevels`]), and the all-RAM-accounted identity holds.
+//!
+//! The levels are system-wide, so another process moves them inside a window,
+//! and a window it moved runs again. The windows therefore hold only children
+//! of a fixed size, whose levels return to the page ([`windows_settle`]), and
+//! the hog, whose work is most of RAM, runs once: memmgr loses no page over it,
+//! and its levels return but for the metadata memmgr keeps and what the rest of
+//! the boot may take meanwhile ([`full_run_returns`]).
 
 use std::os::seraph::startup_info;
 use std::process::exit;
@@ -50,6 +58,10 @@ pub fn reentry_main(role: &str)
     {
         limited_child_main();
     }
+    if role == SPANNED_ROLE
+    {
+        spanned_child_main();
+    }
     if role == HOG_ROLE
     {
         hog_main();
@@ -58,6 +70,8 @@ pub fn reentry_main(role: &str)
 
 /// argv[1] of the child the phase creates with a max.
 const LIMITED_ROLE: &str = "heap-commit-limited";
+/// argv[1] of the child that commits [`SPANNED_PAGES`].
+const SPANNED_ROLE: &str = "heap-commit-spanned";
 /// argv[1] of the child that commits what memmgr can still promise.
 const HOG_ROLE: &str = "heap-commit-hog";
 
@@ -91,7 +105,7 @@ pub(crate) const HOG_MAX_ROUNDS: usize = 256;
 const HOG_REFUSAL_ATTEMPTS: usize = 8;
 /// Bytes of the hog's ballast: the size of the heap's floor, so the ballast
 /// holds at least what the floor has free.
-pub(crate) const HOG_BALLAST_BYTES: usize = 2 << 20;
+const HOG_BALLAST_BYTES: usize = 2 << 20;
 /// Exit code: a `QUERY_POOL_STATUS` call to memmgr failed or was refused.
 pub(crate) const HOG_STATUS_FAILED: i32 = 2;
 /// Exit code: the hog did not commit down to [`HOG_MARGIN_PAGES`] in
@@ -126,19 +140,34 @@ pub(crate) const CHUNK_PAGES: u64 = memmgr_labels::DEMAND_CHUNK_BYTES / PAGE_SIZ
 /// Pages the phase's own committed region is registered with: two chunks.
 const REGION_PAGES: u64 = 2 * CHUNK_PAGES;
 
+/// Pages of a committed region over twice the span memmgr takes in one
+/// `DISCARD_RANGE`, `SHRINK_REGION` or `UNREGISTER_REGION` call: 132 chunks.
+pub(crate) const SPANNED_PAGES: u64 = 132 * CHUNK_PAGES;
+
 /// Sample windows the phase retries: memmgr's totals are system-wide, and
 /// other processes can move them inside one.
 pub(crate) const POOL_WINDOWS: u32 = 8;
+/// Windows of [`windows_settle`], each of children of a fixed size, about a
+/// second, so many are cheap: enough to outlast another process's burst, such
+/// as svcmgr's restarts of a crashing service early in a boot.
+const SETTLE_WINDOWS: u32 = 32;
 /// Status queries per window after the children's destroy. A test wait bound.
 pub(crate) const POOL_POLLS: u32 = 256;
+/// Pages by which memmgr's free total, its metadata counted with it, may stand
+/// below that before a run of a child that takes most of RAM, and its promised
+/// total above it ([`full_run_returns`]): what the other processes of the boot
+/// take meanwhile. A page memmgr lost is judged apart, with no tolerance. A
+/// test tolerance.
+const FULL_RUN_SLACK_PAGES: u64 = 8192;
 /// How long the phase waits for memmgr to reclaim a child that has exited. A
 /// test wait bound: procmgr's teardown of the hog and memmgr's reclaim of
 /// what it committed, most of RAM.
 const RECLAIM_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The phase: the labels on a region of svctest's own, then the two children
-/// in windows until memmgr's levels return around them ([`windows_settle`]), then
-/// the identity. Each child's exit is followed by memmgr's reclaim of it
+/// The phase: the labels on a region of svctest's own, then the limited and
+/// the spanned child in windows until memmgr's levels return around them
+/// ([`windows_settle`]), the hog once ([`full_run_returns`]), then the
+/// identity. Each child's exit is followed by memmgr's reclaim of it
 /// ([`children_reclaimed`]), so no window starts, and no child is created,
 /// while an earlier child's charge and commitment are still held.
 fn heap_commit_phase(caps: &Caps)
@@ -147,9 +176,10 @@ fn heap_commit_phase(caps: &Caps)
     windows_settle("the heap-commit children", |children| {
         run_limited_child();
         children_reclaimed(children, "the heap-commit limited child");
-        run_hog();
-        children_reclaimed(children, "the heap-commit hog");
+        run_hog(SPANNED_ROLE);
+        children_reclaimed(children, "the heap-commit spanned child");
     });
+    full_run_returns("the heap-commit hog", || run_hog(HOG_ROLE));
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
 }
 
@@ -182,7 +212,12 @@ pub(crate) fn pool_totals() -> Option<(u64, u64, u64)>
 /// totals (`data[9]` and `data[10]`) that net eviction out of the free total
 /// ([`Self::net_free`]), and the part of `promised` evicted committed chunks
 /// hold (`data[18]`), which nets it out of the promised total
-/// ([`Self::net_promised`]).
+/// ([`Self::net_promised`]). A run of most of RAM compares two more
+/// ([`full_run_returns`]): memmgr's metadata (`data[20]`), and the pages in no
+/// account, the pool's (`data[2]`) less the free, deferred, store, metadata and
+/// held ones (`data[3]`, `data[4]`, `data[9]`, `data[20]` and `data[21]`), which
+/// rise only when memmgr loses a page (services/memmgr/docs/ipc-interface.md
+/// § Label 6).
 #[derive(Clone, Copy)]
 struct PoolLevels
 {
@@ -191,6 +226,8 @@ struct PoolLevels
     store: u64,
     swapped: u64,
     committed_swapped: u64,
+    metadata: u64,
+    unaccounted: i128,
 }
 
 impl PoolLevels
@@ -214,12 +251,21 @@ impl PoolLevels
             memmgr_errors::SUCCESS,
             "QUERY_POOL_STATUS refused"
         );
+        let pages = |word: usize| reply.word(word) / PAGE_SIZE;
+        // The pool's pages less those of each account memmgr keeps.
+        let unaccounted = [3, 4, 9, 20, 21]
+            .into_iter()
+            .fold(i128::from(pages(2)), |left, account| {
+                left.wrapping_sub(i128::from(pages(account)))
+            });
         Self {
-            free: reply.word(3) / PAGE_SIZE,
-            promised: reply.word(8) / PAGE_SIZE,
-            store: reply.word(9) / PAGE_SIZE,
-            swapped: reply.word(10) / PAGE_SIZE,
-            committed_swapped: reply.word(18) / PAGE_SIZE,
+            free: pages(3),
+            promised: pages(8),
+            store: pages(9),
+            swapped: pages(10),
+            committed_swapped: pages(18),
+            metadata: pages(20),
+            unaccounted,
         }
     }
 
@@ -256,6 +302,17 @@ impl PoolLevels
     fn net_promised(&self) -> i128
     {
         i128::from(self.promised).wrapping_sub(i128::from(self.committed_swapped))
+    }
+
+    /// The free total net of eviction with memmgr's metadata counted in it.
+    /// memmgr's arena grows to the most nodes it ever held at once and keeps
+    /// those pages (services/memmgr/docs/memory-pool.md § Metadata Arena), so
+    /// the first child to take most of RAM leaves the free total lower by the
+    /// nodes of its chunks, a count that grows with RAM; this sum such a
+    /// growth does not move.
+    fn net_free_and_metadata(&self) -> i128
+    {
+        self.net_free().wrapping_add(i128::from(self.metadata))
     }
 
     /// What a window compares: the free and promised totals net of
@@ -312,7 +369,7 @@ fn levels_settle_to(before: PoolLevels) -> Result<(), PoolLevels>
     Err(last)
 }
 
-/// Run `window` in up to [`POOL_WINDOWS`] windows, until memmgr's free and
+/// Run `window` in up to [`SETTLE_WINDOWS`] windows, until memmgr's free and
 /// promised totals net of eviction return after one to the levels they read
 /// before it ([`PoolLevels`], [`settled_levels`],
 /// [`levels_settle_to`]). `window` takes what memmgr charged svctest's
@@ -322,7 +379,7 @@ fn levels_settle_to(before: PoolLevels) -> Result<(), PoolLevels>
 pub(crate) fn windows_settle(what: &str, mut window: impl FnMut(u64))
 {
     let mut missed = None;
-    for _ in 0..POOL_WINDOWS
+    for _ in 0..SETTLE_WINDOWS
     {
         let children = children_charge();
         let before = settled_levels();
@@ -336,13 +393,60 @@ pub(crate) fn windows_settle(what: &str, mut window: impl FnMut(u64))
     if let Some((before, last)) = missed
     {
         panic!(
-            "memmgr's levels did not return after {what} in any of {POOL_WINDOWS} windows: \
+            "memmgr's levels did not return after {what} in any of {SETTLE_WINDOWS} windows: \
              the last window's levels were {before}, and it read last {last}, {:+} free net of \
              eviction and {:+} promised net of eviction",
             last.net_free().wrapping_sub(before.net_free()),
             last.net_promised().wrapping_sub(before.net_promised())
         );
     }
+}
+
+/// Run `child`, a child of svctest whose work is most of RAM, once, wait until
+/// memmgr has reclaimed it ([`children_reclaimed`]), and check within
+/// [`POOL_POLLS`] polls that memmgr lost no page over it, the pages in no
+/// account not above those before it ([`PoolLevels`]), and that its free total
+/// net of eviction, its metadata counted in it
+/// ([`PoolLevels::net_free_and_metadata`]), and its promised total net of
+/// eviction return to within [`FULL_RUN_SLACK_PAGES`] of the levels they read
+/// before it. No other process's allocations move the pages in no account, so
+/// that check has no tolerance. Another process that frees pages meanwhile
+/// raises the free total or lowers the promised one, which passes: a page
+/// memmgr still holds for the child, or still promises, does neither. Panics,
+/// naming `what`, when they do not return.
+pub(crate) fn full_run_returns(what: &str, child: impl FnOnce())
+{
+    let children = children_charge();
+    let before = settled_levels();
+    child();
+    children_reclaimed(children, what);
+    let slack = i128::from(FULL_RUN_SLACK_PAGES);
+    let mut moved = String::new();
+    for _ in 0..POOL_POLLS
+    {
+        crate::phases::memmgr::recheck_deferred();
+        let after = PoolLevels::read();
+        let lost = after.unaccounted.wrapping_sub(before.unaccounted);
+        let free = after
+            .net_free_and_metadata()
+            .wrapping_sub(before.net_free_and_metadata());
+        let promised = after.net_promised().wrapping_sub(before.net_promised());
+        moved = format!(
+            "{lost:+} pages in no account, {free:+} free with the metadata and {promised:+} \
+             promised, net of eviction, the metadata {:+}",
+            i128::from(after.metadata).wrapping_sub(i128::from(before.metadata))
+        );
+        if lost <= 0 && free >= slack.wrapping_neg() && promised <= slack
+        {
+            std::os::seraph::log!("{what}: memmgr's levels moved {moved}");
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!(
+        "memmgr's levels did not return after {what}: from {before}, they moved {moved}, where no \
+         page may be lost and the rest of the boot may take {FULL_RUN_SLACK_PAGES} pages"
+    );
 }
 
 /// What memmgr charges svctest's descendants, in pages: the subtree count of
@@ -686,16 +790,17 @@ fn run_limited_child()
     );
 }
 
-/// Run the hog to its exit and check its exit code.
-fn run_hog()
+/// Run the hog, or the spanned child, whose exit codes are the hog's, as
+/// `role` to its exit and check its exit code.
+fn run_hog(role: &str)
 {
     let status = std::process::Command::new("/system/tests/svctest")
-        .arg(HOG_ROLE)
+        .arg(role)
         .status()
-        .expect("spawning the heap-commit hog failed");
+        .unwrap_or_else(|e| panic!("spawning the {role} child failed: {e}"));
     assert!(
         status.success(),
-        "the heap-commit hog exited {status:?}: {HOG_STATUS_FAILED}=QUERY_POOL_STATUS failed, \
+        "the {role} child exited {status:?}: {HOG_STATUS_FAILED}=QUERY_POOL_STATUS failed, \
          {HOG_NOT_COMMITTED}=it did not commit down to its margin, {HOG_GRANT_NOT_REFUSED}=a grant \
          past what is left was admitted in every attempt, {HOG_NO_FREE_PAGES}=the refusal showed no free \
          pages, {HOG_BALLAST_FAILED}=its ballast's allocation failed, \
@@ -779,12 +884,7 @@ pub(crate) fn uncommitted_available() -> u64
 fn hog_main() -> !
 {
     let mut held: Vec<Vec<u8>> = Vec::with_capacity(HOG_MAX_ROUNDS);
-    let mut ballast: Vec<u8> = Vec::new();
-    if ballast.try_reserve_exact(HOG_BALLAST_BYTES).is_err()
-    {
-        exit(HOG_BALLAST_FAILED);
-    }
-    ballast.resize(HOG_BALLAST_BYTES, 1);
+    let _ballast = ballast();
     let mut rounds = HOG_MAX_ROUNDS;
     for _ in 0..HOG_REFUSAL_ATTEMPTS
     {
@@ -796,6 +896,46 @@ fn hog_main() -> !
         }
     }
     exit(HOG_GRANT_NOT_REFUSED);
+}
+
+/// Child role: past a [`ballast`], commit [`SPANNED_PAGES`] through
+/// `try_reserve` on the heap ([`commit_spanned`]), write every page, and exit
+/// 0: the hog's commitment, faults and teardown at a fixed size.
+fn spanned_child_main() -> !
+{
+    let _ballast = ballast();
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    commit_spanned(&mut held);
+    touch_committed(&mut held);
+    exit(0);
+}
+
+/// Commit a block of [`SPANNED_PAGES`] into `held`; exit with
+/// [`HOG_NOT_COMMITTED`] when memmgr refuses it.
+pub(crate) fn commit_spanned(held: &mut Vec<Vec<u8>>)
+{
+    let mut block: Vec<u8> = Vec::new();
+    if block.try_reserve_exact(page_bytes(SPANNED_PAGES)).is_err()
+    {
+        exit(HOG_NOT_COMMITTED);
+    }
+    held.push(block);
+}
+
+/// Fill what the heap's floor has free with a ballast written whole, so the
+/// blocks allocated after it lie in the committed growth; exits with
+/// [`HOG_BALLAST_FAILED`] when its allocation fails. The floor is an
+/// uncommitted region whose untouched pages memmgr backs only while it has
+/// pages to spare (docs/userspace-memory-model.md § Byte Heap).
+pub(crate) fn ballast() -> Vec<u8>
+{
+    let mut ballast: Vec<u8> = Vec::new();
+    if ballast.try_reserve_exact(HOG_BALLAST_BYTES).is_err()
+    {
+        exit(HOG_BALLAST_FAILED);
+    }
+    ballast.resize(HOG_BALLAST_BYTES, 1);
+    ballast
 }
 
 /// memmgr's free pages outside `promised` less its growth floor

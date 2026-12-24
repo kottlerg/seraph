@@ -506,6 +506,10 @@ struct Sweep<'a, H, P, T>
     found: usize,
     /// The victims recorded that `finds.takes` names.
     taken: usize,
+    /// The place and key of the victim a higher-ranked one would replace, kept
+    /// from one victim to the next so that a full list is not weighed again
+    /// for each ([`Ledger::lowest`]); `None` once the list changes.
+    low: Option<(usize, (bool, u8))>,
     /// The chunk the slice stopped at, with no room for it
     /// ([`Finds::room`]).
     stop: Option<u64>,
@@ -8084,6 +8088,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             victims,
             found: 0,
             taken: 0,
+            low: None,
             stop: None,
             swept_to: hand.swept_to,
             left: budget,
@@ -8285,8 +8290,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
             else
             {
-                self.lowest(s)
+                self.lowest(s).map(|(at, _)| at)
             };
+            s.low = None;
             if let Some(to) = to
             {
                 s.victims.swap(s.taken, to);
@@ -8307,29 +8313,38 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             *v = victim;
             s.found = s.found.saturating_add(1);
         }
-        else if let Some(at) = self.lowest(s)
-            && let Some(low) = s.victims.get(at)
-            && (takes, (s.finds.rank)(self, &victim)) > self.victim_key(s, low)
+        else if let Some((at, low)) = self.lowest(s)
+            && (takes, (s.finds.rank)(self, &victim)) > low
             && let Some(v) = s.victims.get_mut(at)
         {
             *v = victim;
+            s.low = None;
         }
     }
 
     /// The place, past the victims kept for the job slots, of the first of
     /// the lowest rank in `s`'s full victim list ([`Self::record_victim`]);
-    /// `None` when the list holds only those.
+    /// `None` when the list holds only those. With it its key
+    /// ([`Self::victim_key`]), which nothing in a slice changes: the slice
+    /// has aged the victim already and evicts none. The answer is kept in
+    /// `s.low` until the list changes, so a slice in which every chunk is a
+    /// victim weighs each once and not the whole list for each.
     fn lowest<H, P: Fn(&Self, &Victim) -> u8, T: Fn(&Self, &Victim) -> bool>(
         &self,
-        s: &Sweep<'_, H, P, T>,
-    ) -> Option<usize>
+        s: &mut Sweep<'_, H, P, T>,
+    ) -> Option<(usize, (bool, u8))>
     {
-        s.victims
-            .iter()
-            .enumerate()
-            .skip(s.taken)
-            .min_by_key(|&(_, v)| self.victim_key(s, v))
-            .map(|(at, _)| at)
+        if s.low.is_none()
+        {
+            s.low = s
+                .victims
+                .iter()
+                .enumerate()
+                .skip(s.taken)
+                .map(|(at, v)| (at, self.victim_key(s, v)))
+                .min_by_key(|&(_, key)| key);
+        }
+        s.low
     }
 
     /// The rank of the victim `v` in `s`'s list: whether background eviction
@@ -16869,6 +16884,47 @@ mod tests
         assert_eq!(at, [2, 3]);
         assert_eq!(hand_chunk(&hand), 3);
         assert!(victims.iter().all(|v| v.reg == reg));
+    }
+
+    #[test]
+    fn a_slice_of_victims_weighs_each_once_and_not_the_full_list_for_each()
+    {
+        const CHUNKS: u64 = 64;
+        const LIST: usize = 4;
+        let slice = |rank: fn(u64) -> u8| -> (Vec<u64>, u64) {
+            let mut l = roomy_ledger(10_000);
+            charged_under(&mut l, NODE_NULL, 1, CHUNKS);
+            let weighed = core::cell::Cell::new(0u64);
+            let mut victims = [Victim::default(); LIST];
+            let finds = Finds {
+                idle_sweeps: 0,
+                rank: |_: &Ledger<VecStore, VecWords>, v: &Victim| {
+                    rank((v.page_base - BASE) / CHUNK)
+                },
+                takes: |_: &Ledger<VecStore, VecWords>, _: &Victim| {
+                    weighed.set(weighed.get() + 1);
+                    false
+                },
+                room: usize::MAX,
+            };
+            let mut hand = ClockHand::default();
+            let found = l.sweep_finding(&mut hand, 10_000, |_, _, _, _| true, &mut victims, finds);
+            let mut at: Vec<u64> = victims[..found]
+                .iter()
+                .map(|v| (v.page_base - BASE) / CHUNK)
+                .collect();
+            at.sort_unstable();
+            (at, weighed.get())
+        };
+        // Every chunk a victim no better than the list's: the first four stay,
+        // and the list is weighed once beside each chunk.
+        let (at, weighed) = slice(|_| 0);
+        assert_eq!(at, [0, 1, 2, 3]);
+        assert_eq!(weighed, CHUNKS + LIST as u64);
+        // Each better than those before it: every one takes the lowest's
+        // place, so the lowest is found anew each time.
+        let (at, _) = slice(|c| u8::try_from(c).unwrap());
+        assert_eq!(at, [60, 61, 62, 63]);
     }
 
     #[test]

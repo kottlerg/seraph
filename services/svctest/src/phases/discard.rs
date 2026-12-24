@@ -21,14 +21,16 @@
 //! unregistration has begun to take refuses a resize and a discard
 //! ([`spanned_regions`]).
 //!
-//! It then runs two children of `/system/tests/svctest`: a `discard-hog`
+//! It then runs children of `/system/tests/svctest`: a `heap-release` child
+//! ([`heap_release_main`]), whose heap discards a large freed block and trims
+//! its top, a `discard-spanned` child, and a `discard-hog`
 //! ([`discard_hog_main`]), which shows that a later touch of a discarded
-//! committed page cannot fail with all that memmgr can promise taken, and a
-//! `heap-release` child ([`heap_release_main`]), whose heap discards a large
-//! freed block and trims its top. Each child's charge leaves svctest's budget
+//! committed page cannot fail with all that memmgr can promise taken; the
+//! spanned child does the same at a fixed size. Each child's charge leaves svctest's budget
 //! subtree before the phase goes on, memmgr's free and promised totals, each
-//! net of eviction, then return to their levels ([`windows_settle`]), and the
-//! all-RAM-accounted identity holds.
+//! net of eviction, then return to their levels, and the all-RAM-accounted
+//! identity holds. The hog, whose work is most of RAM, runs once
+//! ([`full_run_returns`]), the others in windows ([`windows_settle`]).
 
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::process::exit;
@@ -38,10 +40,11 @@ use syscall_abi::PAGE_SIZE;
 
 use crate::bootstrap::Caps;
 use crate::phases::heap_commit::{
-    CHUNK_PAGES, HOG_BALLAST_BYTES, HOG_BALLAST_FAILED, HOG_MARGIN_PAGES, HOG_MAX_ROUNDS,
-    HOG_NOT_COMMITTED, HOG_PAST_FRAMES, HOG_STATUS_FAILED, POOL_POLLS, POOL_WINDOWS,
-    children_reclaimed, commit_to_margin, expect_region_reply, memmgr_label, memmgr_reply,
-    own_usage, pool_totals, region_call, touch_committed, windows_settle,
+    CHUNK_PAGES, HOG_BALLAST_FAILED, HOG_MARGIN_PAGES, HOG_MAX_ROUNDS, HOG_NOT_COMMITTED,
+    HOG_PAST_FRAMES, HOG_STATUS_FAILED, POOL_POLLS, POOL_WINDOWS, SPANNED_PAGES, ballast,
+    children_reclaimed, commit_spanned, commit_to_margin, expect_region_reply, full_run_returns,
+    memmgr_label, memmgr_reply, own_usage, pool_totals, region_call, touch_committed,
+    windows_settle,
 };
 use crate::runner::Phase;
 
@@ -59,7 +62,11 @@ pub fn reentry_main(role: &str)
 {
     if role == DISCARD_HOG_ROLE
     {
-        discard_hog_main();
+        discard_hog_main(Fill::Margin);
+    }
+    if role == DISCARD_SPANNED_ROLE
+    {
+        discard_hog_main(Fill::Spanned);
     }
     if role == HEAP_RELEASE_ROLE
     {
@@ -70,6 +77,9 @@ pub fn reentry_main(role: &str)
 /// argv[1] of the child that refaults a discarded committed region with all
 /// that memmgr can promise taken.
 const DISCARD_HOG_ROLE: &str = "discard-hog";
+/// argv[1] of the child that does the same with commitments of
+/// [`SPANNED_PAGES`].
+const DISCARD_SPANNED_ROLE: &str = "discard-spanned";
 /// argv[1] of the child whose heap gives its committed growth back.
 const HEAP_RELEASE_ROLE: &str = "heap-release";
 
@@ -110,9 +120,10 @@ const RELEASE_NOT_TRIMMED: i32 = 12;
 /// return [`RELEASE_DISCARD_PAGES`] in any of [`POOL_WINDOWS`] windows.
 const RELEASE_NOT_DISCARDED: i32 = 13;
 
-/// The phase: the labels on regions of svctest's own, then the two children
-/// in windows until memmgr's levels return around them ([`windows_settle`]),
-/// then the identity.
+/// The phase: the labels on regions of svctest's own, then the spanned and
+/// the heap-release child in windows until memmgr's levels return around them
+/// ([`windows_settle`]), the hog once ([`full_run_returns`]), then the
+/// identity.
 fn discard_range_phase(caps: &Caps)
 {
     discard_refusals();
@@ -125,19 +136,8 @@ fn discard_range_phase(caps: &Caps)
     uncommitted_region();
     spanned_regions();
     windows_settle("the discard children", |children| {
-        run_child(
-            DISCARD_HOG_ROLE,
-            "the discard hog",
-            &format!(
-                "{HOG_STATUS_FAILED}=QUERY_POOL_STATUS failed, {HOG_NOT_COMMITTED}=it did not \
-                 commit down to its margin, {HOG_PAST_FRAMES}=its commitment ran past the free \
-                 frames, {HOG_BALLAST_FAILED}=its ballast's allocation failed, \
-                 {HOG_REGION_FAILED}=its region's registration failed, {HOG_DISCARD_FAILED}=its \
-                 discard was refused, {HOG_NOT_ZERO}=a refaulted page read other than zero, a \
-                 fault=the refault of a discarded committed page was declined"
-            ),
-        );
-        children_reclaimed(children, "the discard hog");
+        run_discard_hog(DISCARD_SPANNED_ROLE, "the discard-spanned child");
+        children_reclaimed(children, "the discard-spanned child");
         run_child(
             HEAP_RELEASE_ROLE,
             "the heap-release child",
@@ -151,7 +151,28 @@ fn discard_range_phase(caps: &Caps)
         );
         children_reclaimed(children, "the heap-release child");
     });
+    full_run_returns("the discard hog", || {
+        run_discard_hog(DISCARD_HOG_ROLE, "the discard hog");
+    });
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
+}
+
+/// Run the discard hog or the spanned child, `role` (`what`, for the
+/// messages), to its exit and check it exited 0.
+fn run_discard_hog(role: &str, what: &str)
+{
+    run_child(
+        role,
+        what,
+        &format!(
+            "{HOG_STATUS_FAILED}=QUERY_POOL_STATUS failed, {HOG_NOT_COMMITTED}=it did not commit \
+             what it set out to, {HOG_PAST_FRAMES}=its commitment ran past the free frames, \
+             {HOG_BALLAST_FAILED}=its ballast's allocation failed, {HOG_REGION_FAILED}=its \
+             region's registration failed, {HOG_DISCARD_FAILED}=its discard was refused, \
+             {HOG_NOT_ZERO}=a refaulted page read other than zero, a fault=the refault of a \
+             discarded committed page was declined"
+        ),
+    );
 }
 
 /// Reserve `pages` pages and register them as a committed region; panics
@@ -392,11 +413,6 @@ fn uncommitted_region()
         .expect("unregistering the uncommitted region failed");
 }
 
-/// Pages of each region [`spanned_regions`] registers: 132 chunks, over twice
-/// the span memmgr takes in one `DISCARD_RANGE`, `SHRINK_REGION` or
-/// `UNREGISTER_REGION` call.
-const SPANNED_PAGES: u64 = 132 * CHUNK_PAGES;
-
 /// One call of `label` with `[va, len]`: assert that memmgr replies success
 /// with part left, `data[0]` strictly between `low` and `high`, and return
 /// that word.
@@ -543,20 +559,15 @@ fn run_child(role: &str, what: &str, codes: &str)
 
 // ── The children ─────────────────────────────────────────────────────────────
 
-/// Fill what the heap's floor has free with a ballast written whole, so the
-/// blocks allocated after it lie in the committed growth; exits with
-/// [`HOG_BALLAST_FAILED`] when its allocation fails. The floor is an
-/// uncommitted region whose untouched pages memmgr backs only while it has
-/// pages to spare (docs/userspace-memory-model.md § Byte Heap).
-fn ballast() -> Vec<u8>
+/// What the discard hog commits beside its region.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fill
 {
-    let mut ballast: Vec<u8> = Vec::new();
-    if ballast.try_reserve_exact(HOG_BALLAST_BYTES).is_err()
-    {
-        exit(HOG_BALLAST_FAILED);
-    }
-    ballast.resize(HOG_BALLAST_BYTES, 1);
-    ballast
+    /// All but the margin of what memmgr can still promise
+    /// ([`commit_to_margin`]).
+    Margin,
+    /// [`SPANNED_PAGES`] ([`commit_spanned`]).
+    Spanned,
 }
 
 /// Child role: register and touch a committed region of more pages than
@@ -567,8 +578,9 @@ fn ballast() -> Vec<u8>
 /// discard that let its pages' promise go would leave the second commitment
 /// room to take them, and memmgr would decline the refault, killing the
 /// child; a refaulted page that read other than zero exits
-/// [`HOG_NOT_ZERO`].
-fn discard_hog_main() -> !
+/// [`HOG_NOT_ZERO`]. With [`Fill::Spanned`] the region and each commitment
+/// are [`SPANNED_PAGES`], so the child takes a fixed part of the pool.
+fn discard_hog_main(fill: Fill) -> !
 {
     let _ballast = ballast();
     let mut held: Vec<Vec<u8>> = Vec::with_capacity(HOG_MAX_ROUNDS);
@@ -577,10 +589,14 @@ fn discard_hog_main() -> !
     {
         exit(HOG_STATUS_FAILED)
     };
-    let pages = HOG_MARGIN_PAGES
-        .saturating_add(floor)
-        .saturating_mul(2)
-        .next_multiple_of(CHUNK_PAGES);
+    let pages = match fill
+    {
+        Fill::Margin => HOG_MARGIN_PAGES
+            .saturating_add(floor)
+            .saturating_mul(2)
+            .next_multiple_of(CHUNK_PAGES),
+        Fill::Spanned => SPANNED_PAGES,
+    };
     let Ok(range) = reserve_pages(pages)
     else
     {
@@ -599,7 +615,15 @@ fn discard_hog_main() -> !
     }
     write_markers(base, pages);
     let mut rounds = HOG_MAX_ROUNDS;
-    let _ = commit_to_margin(&mut held, &mut rounds);
+    let mut commit = |held: &mut Vec<Vec<u8>>| match fill
+    {
+        Fill::Margin =>
+        {
+            let _ = commit_to_margin(held, &mut rounds);
+        }
+        Fill::Spanned => commit_spanned(held),
+    };
+    commit(&mut held);
     touch_committed(&mut held);
     if region_call(
         memmgr_labels::DISCARD_RANGE,
@@ -611,7 +635,7 @@ fn discard_hog_main() -> !
         exit(HOG_DISCARD_FAILED);
     }
     let first = held.len();
-    let _ = commit_to_margin(&mut held, &mut rounds);
+    commit(&mut held);
     touch_committed(held.get_mut(first..).unwrap_or_default());
     for i in 0..pages
     {

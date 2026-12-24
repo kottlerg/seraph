@@ -3139,16 +3139,16 @@ size, and only a boot above that size finds the defect; the memory variation's 1
 below that size. No changed line identifies a sizing of that kind, so no surface could owe the cell
 to a pull request without a judgement call; the release host runs boot it whatever the release's
 pull requests touched, as they boot the boundary set. At 8192 MiB every byte count sized by RAM is
-past 2^32 as well, and real hardware has that much RAM. Its budget, 11340 s, is the larger of three
-times its riscv64 boot on the reference host (3777 s) and that boot plus 100 s, rounded up to a
+past 2^32 as well, and real hardware has that much RAM. Its budget, 1980 s, is the larger of three
+times its riscv64 boot on the reference host (654 s) and that boot plus 100 s, rounded up to a
 minute, the rule the disk variations' budget follows; a change to that boot's time re-derives it.
-The x86_64 boot, under KVM, takes 690 s on the reference host.
+The x86_64 boot, under KVM, takes 223 s on the reference host.
 
 ```sh
 # Large-memory cell, per architecture (clean between architectures):
 cargo xtask build --arch <arch>
 cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
-cargo xtask run --arch <arch> --cpus 4 --mem 8192 --runs 1 --timeout 11340 \
+cargo xtask run --arch <arch> --cpus 4 --mem 8192 --runs 1 --timeout 1980 \
     --test-devices
 ```
 

@@ -1486,9 +1486,9 @@ receive: a receive that does not wait would find a call only when every other th
 would bind it to this thread for as long as the step's work lasts, when the next free thread would
 have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: a dropped handle
 state with a holder left to tell, or an object queued for retirement; a job slot marked done, or a
-clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last); a change of the
-level or an opening of the draw room, or a pressure pass still running; a cache below its refill
-mark at `NORMAL` (§ Per-CPU caches, Refill); a slot cache below its refill mark at `NORMAL`
+clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last ended); a change
+of the level or an opening of the draw room, or a pressure pass still running; a cache below its
+refill mark at `NORMAL` (§ Per-CPU caches, Refill); a slot cache below its refill mark at `NORMAL`
 (§ Metadata Arena: `SLOT_CACHE_MARK` after a fault, a grant or no request, `SLOT_CACHE_SLOTS` after
 any other request) with too few free arena slots to fill it, or, after any other request, too few
 free beside the slot cache for a grant's slots (`CacheFill::arena_headroom`), whose work is the
@@ -2548,8 +2548,8 @@ draining the pool makes before any victim faults. Eviction makes room for the pr
 while memory is low; at `CRITICAL` only a restore or a committed draw evicts, for itself (Direct
 reclaim, below), and the pool is otherwise left to the out-of-memory path (crashd's hold of a
 declined fault, oomd's stop of a job). While the level reads `LOW` or `CRITICAL`, the main receive
-thread waits for a message a bounded time and a receive thread, at most once per sweep interval,
-runs a slice of the clock:
+thread waits for a message a bounded time and a receive thread runs a slice of the clock once the
+sweep interval has passed since the last slice ended, however long that one took:
 a hand walks the eligible regions of each process in turn, a bounded number of steps a slice
 ([docs/limits.md](../../../docs/limits.md) § memmgr gives the interval and the bounds). It takes
 the processes in the order of their badges, through the record tree ([Per-Process

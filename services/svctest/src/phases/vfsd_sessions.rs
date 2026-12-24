@@ -46,12 +46,14 @@
 //!   phase logs the pages the sessions' records and runs charge to their
 //!   nodes and how long the opens and reaches took.
 //! - `vfsd_session_driver_restart`: svctest kills the `/data/owners`
-//!   driver under a live session; vfsd restarts it, the directory walked to
-//!   from the session's owner root on the dead driver stays dead, and the
-//!   session's next walk from that root and its next `OWNER_ROOT` succeed on
-//!   a fresh endpoint to the new driver. Until then vfsd refuses a request on
-//!   that root `IoError`, at least once, and never `NotFound`, which would
-//!   say the directory is gone. svctest's cwd is set to `/data/owners` again.
+//!   driver under a live session, with vfsd's threads that create a driver
+//!   stopped ([`HeldStarts`]), so the restart begins and cannot end. vfsd then
+//!   refuses every request on the session's owner root `IoError`, never
+//!   `NotFound`, which would say the directory is gone. Once the threads run
+//!   again vfsd ends the restart: the directory walked to from that root on
+//!   the dead driver stays dead, and the session's next walk from the root and
+//!   its next `OWNER_ROOT` succeed on a fresh endpoint to the new driver.
+//!   svctest's cwd is set to `/data/owners` again.
 //! - `vfsd_session_roots`: `PATH_ROOT` of a synthetic directory is served
 //!   by vfsd, `/data/owners` within it an empty directory; a root inside a
 //!   filesystem is an anchor whose requests vfsd relays to the driver, and
@@ -87,12 +89,12 @@ use std::time::{Duration, Instant};
 
 use ipc::IpcMessage;
 use ipc::gate::{REQUEST_REFUSED, Refusal, refusal_of};
-use ipc::memmgr_labels;
 use ipc::vfsd_errors;
 use ipc::vfsd_labels::{
     MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId, OwnersState, RootPath, SessionId,
     minter_message,
 };
+use ipc::{memmgr_labels, procmgr_errors, procmgr_labels};
 use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
 
 use super::fs_sessions::{charge_handle, sub_node};
@@ -197,6 +199,23 @@ const SET_AND_ONE: usize = 65;
 /// How long [`driver_restart_phase`] waits, at most, for vfsd's restart of
 /// the `/data/owners` driver. A test wait bound, long against a restart.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
+
+/// The name vfsd is listed under (`LIST_PROCESSES`).
+const VFSD_NAME: &[u8] = b"vfsd";
+
+/// The threads of vfsd that create a filesystem driver, each taking one
+/// queued create at a time: `ACTIVE_WORKER_COUNT` of
+/// `services/vfsd/src/worker_pool.rs`.
+const DRIVER_STARTERS: usize = 2;
+
+/// The index in vfsd's thread list (`ATTACH_PROCESS`) past its main thread
+/// and its log sender, which registers before vfsd spawns another thread
+/// (runtime/ruststd/README.md § Runtime threads).
+const VFSD_WORKERS_FROM: usize = 2;
+
+/// How many times [`driver_restart_phase`] sends each request on the owner
+/// root while the restart is held.
+const HELD_ROUNDS: u32 = 8;
 
 /// Call `cap` with `msg`, bounded by [`CALL_BOUND_MS`].
 fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
@@ -799,6 +818,154 @@ fn driver_sets_phase(caps: &Caps)
     );
 }
 
+/// vfsd's threads that create a filesystem driver, stopped: vfsd begins the
+/// restart of a driver that dies, tears the dead one down, and then waits for
+/// one of them to create the new one, with no bound, so the restart stays
+/// under way until [`HeldStarts::release`]. No other request of vfsd's uses
+/// them but a `MOUNT` (`services/vfsd/src/worker_pool.rs`).
+struct HeldStarts
+{
+    /// The threads' caps.
+    threads: Vec<u64>,
+}
+
+impl HeldStarts
+{
+    /// Find the threads and stop them. Idle, they are the threads of vfsd past
+    /// [`VFSD_WORKERS_FROM`] that wait on a condition variable, each parked in
+    /// `SYS_NOTIFICATION_WAIT`; its other threads wait in a receive or on the
+    /// watch set. A thread that waits for a lock parks there too, for as long
+    /// as the lock is held, so the look is made again until it finds
+    /// [`DRIVER_STARTERS`] threads, within [`SETTLE_WAIT`].
+    fn hold(authority: u64, phase: &str) -> Self
+    {
+        let vfsd = super::crash::badge_named(authority, VFSD_NAME)
+            .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no vfsd"));
+        let listed = threads_of(authority, vfsd, phase);
+        let start = Instant::now();
+        let threads = loop
+        {
+            let parked: Vec<u64> = listed
+                .iter()
+                .copied()
+                .skip(VFSD_WORKERS_FROM)
+                .filter(|&thread| {
+                    crate::thread_util::parked_syscall(thread)
+                        .is_some_and(|(nr, _)| nr == syscall_abi::SYS_NOTIFICATION_WAIT)
+                })
+                .collect();
+            if parked.len() == DRIVER_STARTERS
+            {
+                break parked;
+            }
+            assert!(
+                start.elapsed() < SETTLE_WAIT,
+                "{phase}: {} of vfsd's {} threads wait on a condition variable, not \
+                 {DRIVER_STARTERS}",
+                parked.len(),
+                listed.len()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for cap in listed
+        {
+            if !threads.contains(&cap)
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+        }
+        for &thread in &threads
+        {
+            syscall::thread_stop(thread)
+                .unwrap_or_else(|e| panic!("{phase}: stopping a thread of vfsd ({e})"));
+        }
+        Self { threads }
+    }
+
+    /// Start the threads again.
+    fn release(self, phase: &str)
+    {
+        for thread in self.threads
+        {
+            syscall::thread_start(thread)
+                .unwrap_or_else(|e| panic!("{phase}: starting a thread of vfsd ({e})"));
+            let _ = syscall::cap_delete(thread);
+        }
+    }
+}
+
+/// The caps of every thread `ATTACH_PROCESS` lists for `process`, in its
+/// order: the main thread, then the others as they registered.
+fn threads_of(authority: u64, process: u64, phase: &str) -> Vec<u64>
+{
+    let mut threads = Vec::new();
+    loop
+    {
+        let request = IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
+            .word(0, process)
+            .word(1, threads.len() as u64)
+            .build();
+        let page = call(authority, &request, "ATTACH_PROCESS");
+        assert_eq!(
+            page.label,
+            procmgr_errors::SUCCESS,
+            "{phase}: ATTACH_PROCESS replied {:#x}",
+            page.label
+        );
+        if page.caps().is_empty()
+        {
+            return threads;
+        }
+        threads.extend_from_slice(page.caps());
+    }
+}
+
+/// Send requests on `root`, an owner root whose driver was killed under
+/// [`HeldStarts`], and require vfsd to refuse them `IoError`: `NS_STAT` until
+/// the first refusal, within [`RESTART_WAIT`], since the driver can answer one
+/// before it dies, and from then on every `NS_STAT` and every walk. Returns
+/// how many it refused.
+fn refused_while_held(root: u64, phase: &str) -> u32
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let io_error = NsError::IoError.as_label();
+    let begun = Instant::now();
+    let first = loop
+    {
+        if let Err(e) = ns_stat(root, ipc_buf)
+        {
+            break e;
+        }
+        assert!(
+            begun.elapsed() < RESTART_WAIT,
+            "{phase}: the owner root is still served {RESTART_WAIT:?} after its driver was killed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(
+        first, io_error,
+        "{phase}: the first refusal on the owner root after its driver was killed"
+    );
+    let mut refused = 1u32;
+    for _ in 0..HELD_ROUNDS
+    {
+        let stat = ns_stat(root, ipc_buf).map(|_| ());
+        let walk = ns_lookup(root, b"files", u64::from(ALL), ipc_buf).map(|(cap, _, _)| {
+            let _ = syscall::cap_delete(cap);
+        });
+        for (answer, shown) in [(stat, "an NS_STAT"), (walk, "an NS_LOOKUP")]
+        {
+            assert_eq!(
+                answer,
+                Err(io_error),
+                "{phase}: {shown} on the owner root while its driver restarts"
+            );
+            refused = refused.saturating_add(1);
+        }
+    }
+    refused
+}
+
 /// See the module documentation.
 fn driver_restart_phase(caps: &Caps)
 {
@@ -827,17 +994,19 @@ fn driver_restart_phase(caps: &Caps)
             seen.len()
         );
     };
+    let held = HeldStarts::hold(authority, phase);
     super::logd_restart::kill(
         authority,
         driver,
         "vfsd_session_driver_restart: the /data/owners fatfs",
     );
-    let (after, refused) =
-        owner_root_after_restart(minter, &session, root, authority, &seen, phase);
-    assert_ne!(
-        refused, 0,
-        "{phase}: no request on the owner root met the restart"
+    let refused = refused_while_held(root, phase);
+    assert!(
+        new_data_driver(authority, &seen).is_none(),
+        "{phase}: vfsd created a driver with the threads that create one stopped"
     );
+    held.release(phase);
+    let after = owner_root_after_restart(minter, &session, root, authority, &seen, phase);
     assert!(
         !answered(before, UNSERVED_BOUND_MS),
         "{phase}: the files directory from the dead driver is still served"
@@ -855,15 +1024,15 @@ fn driver_restart_phase(caps: &Caps)
     end(minter, &session, phase);
     set_cwd_to_owners();
     std::os::seraph::log!(
-        "{phase}: the session's next walk reached the restarted driver, {refused} requests \
-         refused IoError before it"
+        "{phase}: {refused} requests refused IoError during the restart, and the session's next \
+         walk reached the restarted driver"
     );
 }
 
 /// `OWNER_ROOT` on `session` once a driver of [`OWNERS`] other than the
-/// `seen` ones is listed and the call succeeds, within [`RESTART_WAIT`], and
-/// how many `NS_STAT` of `root`, an owner root of the session, vfsd refused
-/// until then, each of which must be `IoError`.
+/// `seen` ones is listed and the call succeeds, within [`RESTART_WAIT`]. An
+/// `NS_STAT` of `root`, an owner root of the session, that vfsd refuses until
+/// then must be refused `IoError`.
 fn owner_root_after_restart(
     minter: u64,
     session: &Session,
@@ -871,11 +1040,10 @@ fn owner_root_after_restart(
     authority: u64,
     seen: &[u64],
     phase: &str,
-) -> (u64, u32)
+) -> u64
 {
     let begun = Instant::now();
     let mut last = None;
-    let mut refused = 0u32;
     loop
     {
         if let Err(e) = ns_stat(root, std::os::seraph::current_ipc_buf())
@@ -885,7 +1053,6 @@ fn owner_root_after_restart(
                 NsError::IoError.as_label(),
                 "{phase}: an NS_STAT of the owner root while its driver restarts"
             );
-            refused = refused.saturating_add(1);
         }
         if new_data_driver(authority, seen).is_some()
         {
@@ -897,7 +1064,7 @@ fn owner_root_after_restart(
             let reply = call(minter, &minter_message(&request), "OWNER_ROOT");
             if reply.label == vfsd_errors::SUCCESS
             {
-                return (root_of(&reply, "OWNER_ROOT after the restart"), refused);
+                return root_of(&reply, "OWNER_ROOT after the restart");
             }
             for &cap in reply.caps()
             {

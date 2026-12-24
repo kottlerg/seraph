@@ -1104,8 +1104,9 @@ fn profile_key(key: &str) -> Option<usize>
 
 /// What the profile line `entry` does to `fields` by the formats document's § Image
 /// profiles, the profile being `name`: the refusal of `owner`, of a key
-/// the format lacks, of a key `fields` holds a line for, and of a value its
-/// key does not take, in that order, at the line; or the field the value
+/// the format lacks, of a key `fields` holds a line for, of a value that is
+/// not one line of text (each byte a tab or printable ASCII), and of a value
+/// its key does not take, in that order, at the line; or the field the value
 /// sets.
 pub(crate) fn profile_step_reading<'a>(
     fields: &mut Fields<'a>,
@@ -1131,6 +1132,16 @@ pub(crate) fn profile_step_reading<'a>(
     if fields.lines.get(index).is_none_or(|&line| line != 0)
     {
         return fail(ErrorKind::Repeated);
+    }
+    let one_line = entry
+        .value
+        .bytes()
+        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b));
+    if !one_line
+    {
+        return fail(ErrorKind::Value(
+            profile::KEYS.get(index).copied().unwrap_or_default(),
+        ));
     }
     profile_value_reading(fields, name, entry.key, entry.value).map_err(|kind| Error {
         line: entry.line,

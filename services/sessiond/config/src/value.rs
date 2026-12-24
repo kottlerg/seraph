@@ -30,6 +30,16 @@ pub fn is_text_byte(byte: u8) -> bool
     matches!(byte, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
 }
 
+/// Whether `bytes` are one line of text, what a key's value is in a file's
+/// line and in a record: printable ASCII, a tab or a space, no CR or LF.
+#[must_use]
+pub fn is_line(bytes: &[u8]) -> bool
+{
+    bytes
+        .iter()
+        .all(|&byte| is_text_byte(byte) && !matches!(byte, b'\n' | b'\r'))
+}
+
 /// Whether `name` is of the name form, a profile's name and an interface's
 /// id: an app's entry name (`objsig::app::ident::is_entry_name`), 1 to
 /// `objsig::app::ident::ENTRY_NAME_MAX` bytes of `a` to `z`, `0` to `9`,

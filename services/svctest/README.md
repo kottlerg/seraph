@@ -1208,8 +1208,10 @@ unmatched token falls through to the normal run.
 | `node-reclaim-child`        | `node_reclaim` | `memmgr_node_reclaim` (fills a region, parks) |
 | `numa-fixture`              | `numa_refill`  | `memmgr_numa_refill` (touches a region pinned to each node's CPU, and one moving between them) |
 | `heap-commit-limited`       | `heap_commit`  | `memmgr_heap_commit` (4096-page max)        |
+| `heap-commit-spanned`       | `heap_commit`  | `memmgr_heap_commit` (commits 132 chunks)   |
 | `heap-commit-hog`           | `heap_commit`  | `memmgr_heap_commit` (commits to the bound) |
 | `discard-hog`               | `discard`      | `memmgr_discard_range` (refault at the bound) |
+| `discard-spanned`           | `discard`      | `memmgr_discard_range` (refault, 132 chunks) |
 | `heap-release`              | `discard`      | `memmgr_discard_range` (heap discard, trim) |
 | `memory-object-child`       | `memory_objects` | `memmgr_memory_objects` (attaches, writes) |
 | `memory-object-limited`     | `memory_objects` | `memmgr_memory_objects` (4096-page max)   |

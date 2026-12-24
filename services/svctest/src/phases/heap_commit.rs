@@ -27,8 +27,9 @@
 //! The levels are system-wide, so another process moves them inside a window,
 //! and a window it moved runs again. The windows therefore hold only children
 //! of a fixed size, whose levels return to the page ([`windows_settle`]), and
-//! the hog, whose work is most of RAM, runs once, its levels returning but for
-//! what the rest of the boot may take meanwhile ([`full_run_returns`]).
+//! the hog, whose work is most of RAM, runs once: memmgr loses no page over it,
+//! and its levels return but for the metadata memmgr keeps and what the rest of
+//! the boot may take meanwhile ([`full_run_returns`]).
 
 use std::os::seraph::startup_info;
 use std::process::exit;
@@ -152,9 +153,11 @@ pub(crate) const POOL_WINDOWS: u32 = 8;
 const SETTLE_WINDOWS: u32 = 32;
 /// Status queries per window after the children's destroy. A test wait bound.
 pub(crate) const POOL_POLLS: u32 = 256;
-/// Pages by which memmgr's levels may stand below those before a run of a
-/// child that takes most of RAM ([`full_run_returns`]): what the other
-/// processes of the boot take meanwhile. A test tolerance.
+/// Pages by which memmgr's free total, its metadata counted with it, may stand
+/// below that before a run of a child that takes most of RAM, and its promised
+/// total above it ([`full_run_returns`]): what the other processes of the boot
+/// take meanwhile. A page memmgr lost is judged apart, with no tolerance. A
+/// test tolerance.
 const FULL_RUN_SLACK_PAGES: u64 = 8192;
 /// How long the phase waits for memmgr to reclaim a child that has exited. A
 /// test wait bound: procmgr's teardown of the hog and memmgr's reclaim of
@@ -209,7 +212,12 @@ pub(crate) fn pool_totals() -> Option<(u64, u64, u64)>
 /// totals (`data[9]` and `data[10]`) that net eviction out of the free total
 /// ([`Self::net_free`]), and the part of `promised` evicted committed chunks
 /// hold (`data[18]`), which nets it out of the promised total
-/// ([`Self::net_promised`]).
+/// ([`Self::net_promised`]). A run of most of RAM compares two more
+/// ([`full_run_returns`]): memmgr's metadata (`data[20]`), and the pages in no
+/// account, the pool's (`data[2]`) less the free, deferred, store, metadata and
+/// held ones (`data[3]`, `data[4]`, `data[9]`, `data[20]` and `data[21]`), which
+/// rise only when memmgr loses a page (services/memmgr/docs/ipc-interface.md
+/// § Label 6).
 #[derive(Clone, Copy)]
 struct PoolLevels
 {
@@ -218,6 +226,8 @@ struct PoolLevels
     store: u64,
     swapped: u64,
     committed_swapped: u64,
+    metadata: u64,
+    unaccounted: i128,
 }
 
 impl PoolLevels
@@ -241,12 +251,21 @@ impl PoolLevels
             memmgr_errors::SUCCESS,
             "QUERY_POOL_STATUS refused"
         );
+        let pages = |word: usize| reply.word(word) / PAGE_SIZE;
+        // The pool's pages less those of each account memmgr keeps.
+        let unaccounted = [3, 4, 9, 20, 21]
+            .into_iter()
+            .fold(i128::from(pages(2)), |left, account| {
+                left.wrapping_sub(i128::from(pages(account)))
+            });
         Self {
-            free: reply.word(3) / PAGE_SIZE,
-            promised: reply.word(8) / PAGE_SIZE,
-            store: reply.word(9) / PAGE_SIZE,
-            swapped: reply.word(10) / PAGE_SIZE,
-            committed_swapped: reply.word(18) / PAGE_SIZE,
+            free: pages(3),
+            promised: pages(8),
+            store: pages(9),
+            swapped: pages(10),
+            committed_swapped: pages(18),
+            metadata: pages(20),
+            unaccounted,
         }
     }
 
@@ -283,6 +302,17 @@ impl PoolLevels
     fn net_promised(&self) -> i128
     {
         i128::from(self.promised).wrapping_sub(i128::from(self.committed_swapped))
+    }
+
+    /// The free total net of eviction with memmgr's metadata counted in it.
+    /// memmgr's arena grows to the most nodes it ever held at once and keeps
+    /// those pages (services/memmgr/docs/memory-pool.md § Metadata Arena), so
+    /// the first child to take most of RAM leaves the free total lower by the
+    /// nodes of its chunks, a count that grows with RAM; this sum such a
+    /// growth does not move.
+    fn net_free_and_metadata(&self) -> i128
+    {
+        self.net_free().wrapping_add(i128::from(self.metadata))
     }
 
     /// What a window compares: the free and promised totals net of
@@ -373,13 +403,17 @@ pub(crate) fn windows_settle(what: &str, mut window: impl FnMut(u64))
 }
 
 /// Run `child`, a child of svctest whose work is most of RAM, once, wait until
-/// memmgr has reclaimed it ([`children_reclaimed`]), and check that memmgr's
-/// free and promised totals net of eviction return to within
-/// [`FULL_RUN_SLACK_PAGES`] of the levels they read before it, within
-/// [`POOL_POLLS`] polls. Another process that frees pages meanwhile raises the
-/// free total or lowers the promised one, which passes: a page memmgr failed
-/// to take back, or to stop promising, does neither. Panics, naming `what`,
-/// when they do not return.
+/// memmgr has reclaimed it ([`children_reclaimed`]), and check within
+/// [`POOL_POLLS`] polls that memmgr lost no page over it, the pages in no
+/// account not above those before it ([`PoolLevels`]), and that its free total
+/// net of eviction, its metadata counted in it
+/// ([`PoolLevels::net_free_and_metadata`]), and its promised total net of
+/// eviction return to within [`FULL_RUN_SLACK_PAGES`] of the levels they read
+/// before it. No other process's allocations move the pages in no account, so
+/// that check has no tolerance. Another process that frees pages meanwhile
+/// raises the free total or lowers the promised one, which passes: a page
+/// memmgr still holds for the child, or still promises, does neither. Panics,
+/// naming `what`, when they do not return.
 pub(crate) fn full_run_returns(what: &str, child: impl FnOnce())
 {
     let children = children_charge();
@@ -387,31 +421,31 @@ pub(crate) fn full_run_returns(what: &str, child: impl FnOnce())
     child();
     children_reclaimed(children, what);
     let slack = i128::from(FULL_RUN_SLACK_PAGES);
-    let mut moved = (0, 0);
+    let mut moved = String::new();
     for _ in 0..POOL_POLLS
     {
         crate::phases::memmgr::recheck_deferred();
-        let last = PoolLevels::read();
-        moved = (
-            last.net_free().wrapping_sub(before.net_free()),
-            last.net_promised().wrapping_sub(before.net_promised()),
+        let after = PoolLevels::read();
+        let lost = after.unaccounted.wrapping_sub(before.unaccounted);
+        let free = after
+            .net_free_and_metadata()
+            .wrapping_sub(before.net_free_and_metadata());
+        let promised = after.net_promised().wrapping_sub(before.net_promised());
+        moved = format!(
+            "{lost:+} pages in no account, {free:+} free with the metadata and {promised:+} \
+             promised, net of eviction, the metadata {:+}",
+            i128::from(after.metadata).wrapping_sub(i128::from(before.metadata))
         );
-        if moved.0 >= slack.wrapping_neg() && moved.1 <= slack
+        if lost <= 0 && free >= slack.wrapping_neg() && promised <= slack
         {
-            std::os::seraph::log!(
-                "{what}: memmgr's levels moved {:+} free and {:+} promised, net of eviction",
-                moved.0,
-                moved.1
-            );
+            std::os::seraph::log!("{what}: memmgr's levels moved {moved}");
             return;
         }
         std::thread::yield_now();
     }
     panic!(
-        "memmgr's levels did not return after {what}: from {before}, they moved {:+} free net of \
-         eviction and {:+} promised net of eviction, past the {FULL_RUN_SLACK_PAGES} pages the \
-         rest of the boot may take",
-        moved.0, moved.1
+        "memmgr's levels did not return after {what}: from {before}, they moved {moved}, where no \
+         page may be lost and the rest of the boot may take {FULL_RUN_SLACK_PAGES} pages"
     );
 }
 

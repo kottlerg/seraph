@@ -89,9 +89,10 @@ const OUT_BYTES: usize = (CHUNK_RUNS - 1) * PAGE_BYTES;
 /// work and no capacity: successive slices visit every eligible chunk.
 const SWEEP_SLICE_STEPS: u64 = 512;
 
-/// Microseconds from one slice of the clock to the next while memmgr
-/// reclaims, so a level eviction cannot bring back to `NORMAL` costs the loop
-/// a bounded share of its CPU. A tuning value that bounds no capacity.
+/// Microseconds from the end of one slice of the clock to the start of the
+/// next while memmgr reclaims, whatever a slice takes, so a level eviction
+/// cannot bring back to `NORMAL` costs the loop a bounded share of its CPU. A
+/// tuning value that bounds no capacity.
 const SWEEP_INTERVAL_US: u64 = 10_000;
 
 /// Microseconds with no slice of the clock, the level at `NORMAL` throughout,
@@ -457,7 +458,7 @@ fn done_jobs() -> [bool; JOB_SLOTS]
 
 /// The time, in microseconds since boot, when a slice of the clock is due
 /// this turn: the clock runs and [`SWEEP_INTERVAL_US`] has passed since the
-/// last slice. `None` otherwise.
+/// last slice ended. `None` otherwise.
 fn slice_due() -> Option<u64>
 {
     if !clocking()
@@ -532,22 +533,25 @@ fn repromote(held: &mut Held, answer: &mut Answer)
     }
 }
 
-/// Note a slice of the clock starting at `now`: its harvests split the large
-/// leaves they find accessed, so the re-promotion pass starts again
-/// ([`repromote`]).
-fn start_slice(now: u64)
+/// Note the end of a slice of the clock that started at `now`, from which
+/// [`slice_due`] counts the interval: counted from its start, a slice that
+/// takes the interval or longer would leave the next one due at once, and
+/// every turn would run one. The slice's harvests split the large leaves they
+/// found accessed, so the re-promotion pass starts again ([`repromote`]).
+fn end_slice(now: u64)
 {
+    let end = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(now);
     let mut e = evictor();
-    e.last_slice_us = now;
+    e.last_slice_us = end.max(now);
     e.repromote = true;
     e.promote_hand = ClockHand::START;
 }
 
 /// One turn's eviction work, after the turn's message, if any: drain the done
-/// jobs, then, while the clock runs and the interval since the last slice has
-/// passed, run a slice of it. A turn with either sends its reply alone first
-/// ([`Answer::flush`]), so no caller waits for this work, and looks again
-/// once G is taken back: another receive thread can drain a job or run a
+/// jobs, then, while the clock runs and the interval since the last slice
+/// ended has passed, run a slice of it. A turn with either sends its reply
+/// alone first ([`Answer::flush`]), so no caller waits for this work, and
+/// looks again once G is taken back: another receive thread can drain a job or run a
 /// slice while G is released for the send, and a slot it drained may hold a
 /// new job by then. It drains only the jobs done when it looked last, and
 /// leaves one done since to the next turn of this thread or another, which
@@ -583,7 +587,6 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
         repromote(held, answer);
         return;
     };
-    start_slice(now);
     let background = reclaiming(l);
     let frames = background && frames_short(l);
     // While a committed draw is short, the slice finds the chunks idle for a
@@ -678,6 +681,7 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     };
     let need = if short { Need::Draw } else { Need::Frames };
     post_found(l, found, idle, warm, weigh, need);
+    end_slice(now);
 }
 
 /// Post a job for each victim of `found`, in its order ([`Selection::order`]), that background

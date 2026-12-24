@@ -31,7 +31,7 @@ use crate::profile::{
     self, Administration, EndpointRestart, Fields, KEYS, Leader, OnExit, Persist, Preset, Start,
     Trust,
 };
-use crate::value::tokens;
+use crate::value::{is_line, tokens};
 
 /// The bytes of the buffer's header and of each record: one page each.
 pub const RECORD_SIZE: usize = 4096;
@@ -437,7 +437,7 @@ pub(crate) fn decode_space_head(head: &[u8]) -> Result<usize, Fault>
 pub(crate) fn space_line(text: &[u8]) -> Result<crate::spaces::Space<'_>, Fault>
 {
     let refusal = Fault::Field(crate::spaces::SPACE_KEY);
-    if !one_line(text)
+    if !is_line(text)
     {
         return Err(refusal);
     }
@@ -1008,7 +1008,7 @@ pub(crate) fn list_text(
     }
     let text = field
         .get(..len)
-        .filter(|text| one_line(text))
+        .filter(|text| is_line(text))
         .ok_or(refusal)?;
     let joined = text.iter().try_fold(b' ', |previous, &byte| {
         joined_step(previous, byte).then_some(byte)
@@ -1078,20 +1078,11 @@ pub(crate) fn joined_step(previous: u8, byte: u8) -> bool
 fn text_of(record: &[u8], range: Range<usize>) -> Option<&str>
 {
     let bytes = record.get(range)?;
-    if !one_line(bytes)
+    if !is_line(bytes)
     {
         return None;
     }
     core::str::from_utf8(bytes).ok()
-}
-
-/// Whether `bytes` are one line of text: printable ASCII, a tab or a space,
-/// no line break.
-fn one_line(bytes: &[u8]) -> bool
-{
-    bytes
-        .iter()
-        .all(|&b| b != b'\n' && b != b'\r' && crate::value::is_text_byte(b))
 }
 
 /// The first `len` bytes of `range`, clamped to it.
@@ -1854,6 +1845,102 @@ mod tests
             encode_file(b"srv", seeded.as_bytes(), &mut out),
             Err(Refusal::Unfit(Unfit::Seeds))
         );
+    }
+
+    // Defect caught: a byte one decoder takes inside a value and the other
+    // refuses, as a carriage return in `sets`, so the reader writes a record
+    // sessiond refuses and the profile is lost.
+    #[test]
+    fn a_byte_within_a_value_is_judged_alike_in_a_file_and_in_its_record()
+    {
+        // Each value's middle byte lies within a word.
+        let server = SERVER
+            .replace("restart_limit = 3", "restart_limit = 30")
+            .replace("   /system/sets/b.set", "");
+        for (index, line) in server.lines().enumerate()
+        {
+            let (key, value) = line.split_once(" = ").expect("a line of key = value");
+            for byte in 0..=u8::MAX
+            {
+                let at = value.len() / 2;
+                let mut text = Vec::new();
+                for (other, line) in server.lines().enumerate()
+                {
+                    if other == index
+                    {
+                        text.extend_from_slice(format!("{key} = {}", &value[..at]).as_bytes());
+                        text.push(byte);
+                        text.extend_from_slice(&value.as_bytes()[at..]);
+                    }
+                    else
+                    {
+                        text.extend_from_slice(line.as_bytes());
+                    }
+                    text.push(b'\n');
+                }
+                let mut out = [0u8; RECORD_SIZE];
+                let written = encode_file(b"srv", &text, &mut out);
+                if written.is_ok()
+                {
+                    decode(&out).unwrap_or_else(|fault| {
+                        panic!("{key} with {byte:#04x}: written, then refused: {fault:?}")
+                    });
+                }
+                if byte == b'\r'
+                {
+                    assert_eq!(
+                        written,
+                        Err(Refusal::Profile(crate::Error {
+                            line: index + 1,
+                            kind: ErrorKind::Value(
+                                KEYS.iter().find(|&&known| known == key).unwrap()
+                            ),
+                        })),
+                        "{key}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Defect caught: a record's list held to another alphabet than its line,
+    // so sessiond takes a value from a record that no file gives it.
+    #[test]
+    fn a_byte_within_a_records_list_is_judged_as_in_its_line()
+    {
+        let base = "leader = app test.seraph.a main\npreset = server\nstart = boot\n";
+        for (slot, (&key, value)) in LIST_KEYS
+            .iter()
+            .zip(["abc", "/abc.set", "abc", "abc:d", "abc", "sessions abc"])
+            .enumerate()
+        {
+            let endpoints = if KEYS[key] == "clients"
+            {
+                "endpoints = e\n"
+            }
+            else
+            {
+                ""
+            };
+            let line = format!("{base}{endpoints}{} = ", KEYS[key]);
+            let at = value.find('b').expect("the value's middle byte");
+            let clean = record("srv", &format!("{line}{value}\n"));
+            // A tab separates words in a line and a line feed ends it, and no
+            // record holds either.
+            for byte in (0..=u8::MAX).filter(|byte| !b"\t\n".contains(byte))
+            {
+                let mut text = format!("{line}{value}\n").into_bytes();
+                text[line.len() + at] = byte;
+                let mut held = clean;
+                held[at::LISTS[slot].start + at] = byte;
+                assert_eq!(
+                    decode(&held).is_ok(),
+                    profile::decode(b"srv", &text).is_ok(),
+                    "{} with {byte:#04x}",
+                    KEYS[key]
+                );
+            }
+        }
     }
 
     #[test]

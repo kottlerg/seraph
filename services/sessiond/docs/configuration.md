@@ -83,6 +83,8 @@ A profile restarts when it states both `restart_limit` and `restart_backoff`, an
 states neither. Beside the refusals of the format, a profile is refused:
 
 - when its name is not a name, at line 0;
+- when a value holds a carriage return once trimmed, at that line (`ErrorKind::Value`): a value is
+  one line of text, in the file and in a machine profile's record alike;
 - when its `trust` does not name `system`, at that line (`ErrorKind::Value`), and when it names a
   scope out of order or twice, at that line (`ErrorKind::Order`);
 - when it sets `owner`, at that line: an image profile's owner is derived from the profile, never

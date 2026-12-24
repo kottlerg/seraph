@@ -640,7 +640,6 @@ pub fn step<'a>(fields: &mut Fields<'a>, name: &str, entry: Entry<'a>) -> Result
     take(fields, index, name, entry.value).map_err(refuse)
 }
 
-/// Read `value` as the key at `index` of [`KEYS`] into `fields`.
 /// The refusal of a list value: `bad` for a malformed list, `ErrorKind::Order`
 /// for one out of order or repeated.
 fn list_refusal(bad: ErrorKind) -> impl FnOnce(ListFault) -> ErrorKind
@@ -689,6 +688,14 @@ fn choice<T: Copy>(value: &str, options: &[(&str, T)], bad: ErrorKind) -> Result
         .ok_or(bad)
 }
 
+/// Read `value` as the key at `index` of [`KEYS`] into `fields`: the one
+/// reader of a key's value, for a file's line ([`step`]) and for a record's
+/// list (`crate::record`).
+///
+/// # Errors
+/// [`ErrorKind::Value`] for a value that is not one line of text
+/// ([`value::is_line`]), which a CR inside it makes it, or is outside its
+/// key's form; the others as [`step`]'s.
 pub(crate) fn take<'a>(
     fields: &mut Fields<'a>,
     index: usize,
@@ -699,6 +706,10 @@ pub(crate) fn take<'a>(
     let key = KEYS.get(index).copied().unwrap_or_default();
     let bad = ErrorKind::Value(key);
     let bytes = value.as_bytes();
+    if !value::is_line(bytes)
+    {
+        return Err(bad);
+    }
     match index
     {
         key::LEADER => fields.leader = Some(leader(value).ok_or(bad)?),

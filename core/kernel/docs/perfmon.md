@@ -112,7 +112,7 @@ it programs the user counters, then claims it for `Cycles` again and restarts it
 claim refused there disarms the detector on that hart: the event is unregistered, which gives the
 interrupt's delegation back to S-mode, and the boot log reads
 `hardlockup: cpuN disarmed reason=counter-claim`. The release is for QEMU, which counts each event
-on one counter alone, the first claimed for it (`target/riscv/pmu.c`,
+on one counter alone, the first claimed for it (`target/riscv/tcg/pmu.c`,
 `riscv_pmu_update_event_map`): a kernel counter holding `Cycles` would leave a user `Cycles`
 counter reading zero. On hardware every counter counts the event it is claimed for and the order
 changes nothing. Under QEMU the kernel counter therefore counts nothing while a configuration on

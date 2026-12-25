@@ -33,10 +33,10 @@ const PFLASH_SIZE: u64 = 32 * 1024 * 1024;
 
 /// The oldest QEMU a launch accepts, as (major, minor)
 /// (docs/build-system.md § QEMU and Firmware, "Minimum QEMU version").
-const MIN_QEMU: (u32, u32) = (10, 2);
+pub(crate) const MIN_QEMU: (u32, u32) = (11, 1);
 
 /// The (major, minor) version `qemu-system-<arch> --version` prints first:
-/// `QEMU emulator version 10.2.1 (Debian ...)`.
+/// `QEMU emulator version 11.1.4 (Debian ...)`.
 fn parse_qemu_version(output: &str) -> Option<(u32, u32)>
 {
     let (_, version) = output.lines().next()?.split_once("version ")?;
@@ -271,10 +271,7 @@ crate::argparse::value_enum! {
     /// Pins the guest CPU's `cet-ss` property on every accelerator, so whether
     /// the kernel runs on shadow stacks is the run's choice and never the host's:
     /// `-cpu host` would otherwise pass `CET_SS` through wherever the host's KVM
-    /// offers it. A QEMU without the property (the 10.2 of the CI image among
-    /// them) cannot offer the feature at all, so the default gets no pin there
-    /// and a request for the feature is refused ([`qemu_knows_cet_ss`]). The
-    /// default leaves them off; the cet cell boots them on
+    /// offers it. The default leaves them off; the cet cell boots them on
     /// (`cargo xtask test cet`, docs/testing.md "Coverage tiers").
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum X86ShadowStack
@@ -290,51 +287,15 @@ crate::argparse::value_enum! {
 
 impl X86ShadowStack
 {
-    /// `-cpu` property suffix that pins the guest's `CET_SS` bit, given
-    /// whether the QEMU launched knows the `cet-ss` property
-    /// ([`X86Host::qemu_has_cet_ss`]): none for `Off` on a QEMU that does
-    /// not, which cannot offer the feature.
-    ///
-    /// # Errors
-    /// `On` on a QEMU without the property, which would refuse the launch.
-    fn cpu_cet_ss_prop(self, host: X86Host) -> Result<&'static str>
+    /// `-cpu` property suffix that pins the guest's `CET_SS` bit.
+    fn cpu_cet_ss_prop(self) -> &'static str
     {
-        match (self, host.qemu_has_cet_ss)
+        match self
         {
-            (Self::Off, true) => Ok(",cet-ss=off"),
-            (Self::Off, false) => Ok(""),
-            (Self::On, true) => Ok(",cet-ss=on,enforce"),
-            (Self::On, false) => bail!(
-                "--x86-shadow-stack on needs a QEMU whose x86-64 CPU has the cet-ss property, \
-                 which {} does not list in `-cpu help`",
-                Arch::X86_64.qemu_binary()
-            ),
+            Self::Off => ",cet-ss=off",
+            Self::On => ",cet-ss=on,enforce",
         }
     }
-}
-
-/// Whether the `x86_64` QEMU knows the `cet-ss` CPU property, read once per
-/// process from `-cpu help`. A QEMU that cannot be run reads as not knowing
-/// it; its launch then fails on its own.
-fn qemu_knows_cet_ss() -> bool
-{
-    static KNOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KNOWS.get_or_init(|| {
-        Command::new(Arch::X86_64.qemu_binary())
-            .args(["-cpu", "help"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|out| lists_cpu_flag(&String::from_utf8_lossy(&out.stdout), "cet-ss"))
-    })
-}
-
-/// Whether `flag` is among the CPUID flags of a QEMU's `-cpu help` output,
-/// which lists them after its `Recognized CPUID flags:` heading.
-fn lists_cpu_flag(help: &str, flag: &str) -> bool
-{
-    help.split_once("Recognized CPUID flags:")
-        .is_some_and(|(_, flags)| flags.split_whitespace().any(|f| f == flag))
 }
 
 /// The host facts an `x86_64` launch's CPU model depends on.
@@ -343,9 +304,6 @@ struct X86Host
 {
     /// Whether the host CPU reports LA57 ([`host_cpu_has_la57`]).
     cpu_has_la57: bool,
-    /// Whether the QEMU launched knows the `cet-ss` CPU property
-    /// ([`qemu_knows_cet_ss`]).
-    qemu_has_cet_ss: bool,
     /// Whether the host CPU reports `MONITOR`/`MWAIT`
     /// ([`host_cpu_has_monitor`]).
     cpu_has_monitor: bool,
@@ -353,12 +311,11 @@ struct X86Host
 
 impl X86Host
 {
-    /// The facts of this host and its `x86_64` QEMU.
+    /// The facts of this host.
     fn probe() -> Self
     {
         Self {
             cpu_has_la57: host_cpu_has_la57(),
-            qemu_has_cet_ss: qemu_knows_cet_ss(),
             cpu_has_monitor: host_cpu_has_monitor(),
         }
     }
@@ -1721,7 +1678,7 @@ fn extend_x86(
     let props = format!(
         "{idle_wait_prop}{}{}",
         spec.x86_paging.cpu_la57_prop(),
-        spec.x86_shadow_stack.cpu_cet_ss_prop(host)?
+        spec.x86_shadow_stack.cpu_cet_ss_prop()
     );
     args.extend(idle_wait_args.iter().map(|&a| a.into()));
     let irqchip = X86Irqchip::of(spec.iommu, spec.interrupt_remapping, accel);
@@ -2438,20 +2395,21 @@ mod tests
     {
         let check = |output: &str| check_qemu_version(Path::new("qemu"), output);
         for accepted in [
-            "QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.3)\nCopyright",
-            "QEMU emulator version 10.2.0",
-            "QEMU emulator version 11.0.50 (v11.0.0-12-gabcdef)",
+            "QEMU emulator version 11.1.4 (Debian 1:11.1.4+ds-1~bpo13+2)\nCopyright",
+            "QEMU emulator version 11.1.0",
+            "QEMU emulator version 11.1.50 (v11.1.0-12-gabcdef)",
+            "QEMU emulator version 12.0.0",
         ]
         {
             check(accepted).unwrap();
         }
         for refused in [
-            "QEMU emulator version 10.1.5",
-            "QEMU emulator version 9.2.0",
+            "QEMU emulator version 11.0.2",
+            "QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.3)",
         ]
         {
             let message = check(refused).unwrap_err().to_string();
-            assert!(message.contains("QEMU 10.2 or newer"), "{message}");
+            assert!(message.contains("QEMU 11.1 or newer"), "{message}");
         }
         for unread in ["", "QEMU emulator version", "QEMU emulator version ten"]
         {
@@ -2565,7 +2523,6 @@ mod tests
     /// A host with every `x86_64` fact a launch can use.
     const HOST: X86Host = X86Host {
         cpu_has_la57: true,
-        qemu_has_cet_ss: true,
         cpu_has_monitor: false,
     };
 
@@ -2948,63 +2905,6 @@ mod tests
                 );
             }
         }
-    }
-
-    // The defect caught: a default launch that names `cet-ss` to a QEMU
-    // without the property, which refuses to start (the CI image's 10.2), or
-    // a request for shadow stacks passed to such a QEMU instead of refused
-    // with the reason.
-    #[test]
-    fn a_qemu_without_cet_ss_gets_no_pin_and_refuses_a_request()
-    {
-        let host = X86Host {
-            qemu_has_cet_ss: false,
-            ..HOST
-        };
-        for accel in [Accel::Kvm, Accel::Hvf, Accel::Whpx, Accel::Nvmm, Accel::Tcg]
-        {
-            let mut argv = Vec::new();
-            extend_x86(
-                &mut argv,
-                &x86_spec(X86Paging::Four),
-                accel,
-                Execution::Standard,
-                host,
-            )
-            .unwrap();
-            assert!(
-                cpu_arg(&argv).ends_with(",la57=off"),
-                "{accel:?}: {}",
-                cpu_arg(&argv)
-            );
-            assert!(!cpu_arg(&argv).contains("cet-ss"), "{accel:?}");
-
-            let mut spec = x86_spec(X86Paging::Four);
-            spec.x86_shadow_stack = X86ShadowStack::On;
-            let err =
-                extend_x86(&mut Vec::new(), &spec, accel, Execution::Standard, host).unwrap_err();
-            assert!(err.to_string().contains("cet-ss"), "{accel:?}: {err}");
-        }
-    }
-
-    #[test]
-    fn the_cpu_help_flag_list_is_what_names_cet_ss()
-    {
-        // Abridged from QEMU 11.1's output: a model line names the flag
-        // before the list does, so only the list counts.
-        let knows = "Available CPUs:\n  SapphireRapids-v5     Intel Xeon Processor \
-                     (SapphireRapids) [with cet-ss and cet-ibt]\n\nRecognized CPUID flags:\n  \
-                     3dnow abm\n  cet-ss cid cldemote\n";
-        assert!(lists_cpu_flag(knows, "cet-ss"));
-        // QEMU 10.2's list, which has no CET flag.
-        let lacks = "Available CPUs:\n  max\n\nRecognized CPUID flags:\n  3dnow abm\n  \
-                     cid cldemote\n";
-        assert!(!lists_cpu_flag(lacks, "cet-ss"));
-        assert!(!lists_cpu_flag(
-            "  SapphireRapids-v5 [with cet-ss]\n",
-            "cet-ss"
-        ));
-        assert!(!lists_cpu_flag(knows, "cet"));
     }
 
     #[test]

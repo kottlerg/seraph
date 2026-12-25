@@ -127,8 +127,10 @@ Downsides of the direction:
   (`experimental-zicfiss`). The image check fails the build when any of them stops protecting a
   function.
 - Each unit of the riscv64 kernel build is compiled twice, and the debug kernel as one codegen unit.
-- On riscv64 the destruction of a thread sends one TLB shootdown more than on x86-64
-  ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
+- On riscv64 another hart that had the page cached can write a new thread's shadow stack until that
+  hart's next timer tick, and longer while it runs with interrupts masked, where x86-64 sends a TLB
+  shootdown at each thread's creation. A riscv64 hart that is behind the guard epoch flushes its
+  whole TLB at the tick ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
 
 ---
 

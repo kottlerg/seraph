@@ -563,8 +563,10 @@ direct-map walks of the paging depth's levels (a guard, with shadow stacks on th
 shadow-stack page, and the guard's undo when that second edit fails) plus, at a chunk's first
 edit, the 512 entries of the leaf table that splits it, a bounded walk the no-page-table-walk
 rule above excepts for this lock alone. Neither a hole nor a fill sends a TLB shootdown; a fill's
-local flushes run after its release. The only shootdowns are a Thread shadow-stack page's, which
-thread creation, and on riscv64 the slab's reclaim, send after the release
+local flushes run after its release. The only shootdown is the one x86-64 thread creation sends for
+the Thread's shadow-stack page, after the release. riscv64 sends none: thread creation and the
+slab's reclaim each advance the guard epoch after the release, and other harts can keep a stale
+translation until they compare their record with it
 ([memory-internals.md](memory-internals.md) § Kernel Stack Guards, § Shadow-Stack Pages).
 
 **Bare spin locks (MUST).** The derivation tree lock

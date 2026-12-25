@@ -347,7 +347,8 @@ pub unsafe fn keep_own_turn(server: *mut ThreadControlBlock)
 }
 
 /// The fair `server` takes the turn of the fair `caller` whose call it binds,
-/// before the binding publishes, so a claimant that wins the binding later
+/// before any claimant can win the binding: before it publishes, or, in a
+/// rebind, under the lock that keeps them out ([`rebind_reply`]). So a claimant
 /// finds the turn under the caller's tag. The caller keeps its own word's tag,
 /// so a turn it serves on that is given back to it goes on to its own caller.
 /// Returns the server's word before the take, for [`untake_turn`] and
@@ -480,28 +481,52 @@ pub unsafe fn untake_turn(
 }
 
 /// Rebind the running `server`'s reply slot to `caller`, whose call its
-/// receive takes: the server takes the caller's turn ([`take_turn`]), the swap
-/// of `reply_tcb` publishes the binding (Release: the caller's wake-in-flight
-/// pin, set before, is visible to a claimant that Acquires it) and claims the
-/// binding it displaces, and that caller gets back what is left of its turn
-/// ([`give_displaced_turn`]). Returns the displaced caller, null for none.
+/// receive takes: the swap of `reply_tcb` publishes the binding (Release: the
+/// caller's wake-in-flight pin, set before, is visible to a claimant that
+/// Acquires it) and claims the binding it displaces, the server takes the
+/// caller's turn ([`take_turn`]), and the displaced caller gets back what is
+/// left of its own ([`give_displaced_turn`]). Returns the displaced caller, null
+/// for none.
 ///
 /// A receive calls it once the rebind can no longer be refused, so it is never
-/// undone: until the swap the server keeps the turn of the caller it is bound
-/// to, which a claimant on that caller's side takes back before its claim.
+/// undone. The swap comes first, so that a claimant on the displaced caller's
+/// side that still wins the binding found that caller's turn in the server's
+/// word, and moved it back before its claim; one that comes after the swap wins
+/// nothing, and the turn moves back once, by its hand-back or by the rebind's.
 ///
 /// # Safety
-/// As for [`take_turn`], with `server` the running thread; the caller of this
-/// function releases the displaced caller, which the swap pins.
+/// As for [`take_turn`], with `server` the running thread and `caller`'s
+/// `sched_lock` held, which keeps the claimants of the new binding out until
+/// the turn has moved: one on the caller's side holds that lock
+/// ([`claim_as_caller`]), and the server's dealloc claims only once the server
+/// runs nowhere. The caller of this function releases the displaced caller,
+/// which the swap pins.
 pub unsafe fn rebind_reply(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
 ) -> *mut ThreadControlBlock
 {
-    // SAFETY: the contract, which is take_turn's.
-    let prior = unsafe { take_turn(server, caller) };
+    // SAFETY: the contract, which is rebind_reply_with's.
+    unsafe { rebind_reply_with(server, caller, || ()) }
+}
+
+/// [`rebind_reply`], with `amid` run between the swap and the turn's move, for
+/// a host test that runs another CPU's step there.
+///
+/// # Safety
+/// As for [`rebind_reply`].
+#[inline]
+unsafe fn rebind_reply_with(
+    server: *mut ThreadControlBlock,
+    caller: *mut ThreadControlBlock,
+    amid: impl FnOnce(),
+) -> *mut ThreadControlBlock
+{
     // SAFETY: server valid (contract); reply_tcb is atomic.
     let displaced = unsafe { (*server).reply_tcb.swap(caller, Ordering::AcqRel) };
+    amid();
+    // SAFETY: the contract, which is take_turn's.
+    let prior = unsafe { take_turn(server, caller) };
     // SAFETY: server is the running thread (contract); displaced is null or
     // pinned by the swap; prior is this rebind's take.
     unsafe { give_displaced_turn(server, displaced, prior) };
@@ -1317,6 +1342,32 @@ mod tests
             (late, lender_tag(CALLER + 1) | 3)
         );
         assert_eq!((word(early), word(late)), (5, 0));
+    }
+
+    // Defect caught (PR #2623's review): a rebind that takes the new caller's
+    // turn before it claims the binding it displaces, so that a claimant on the
+    // displaced caller's side wins that binding with the turn already swapped out
+    // of the server's word, and nobody gives it back.
+    #[test]
+    fn a_claim_beside_a_rebind_gives_the_displaced_callers_turn_back_once()
+    {
+        let early = tcb(CALLER, LEVEL, 5);
+        let late = tcb(CALLER + 1, LEVEL, 3);
+        let server = tcb(SERVER, LEVEL, 4);
+        lend(early);
+        lend(late);
+        // SAFETY: live TCBs of the test.
+        assert!(unsafe { rebind_reply(server, early) }.is_null());
+        let mut won = false;
+        // A claimant that re-read the binding before the rebind.
+        // SAFETY: as above.
+        let claim = || won = unsafe { claim_as_caller(server, early) };
+        // SAFETY: as above.
+        let displaced = unsafe { rebind_reply_with(server, late, claim) };
+        assert!(!won, "the rebind claimed the binding first");
+        assert_eq!(displaced, early);
+        assert_eq!((word(early), word(late)), (5, 0));
+        assert_eq!(word(server), lender_tag(CALLER + 1) | 3);
     }
 
     // Defect caught: a bind that moves no turn, over a call still unanswered,

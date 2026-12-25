@@ -370,8 +370,9 @@ thread's own to that level's quantum, and every turn to no tick at a level outsi
 so a level change bounds a turn as it bounds a slice; a call cuts its caller's own turn the same
 way before it lends it. Every reply
 moves what is left back to the caller, as does every path that ends a call unanswered (the next
-receive, a cancel, a timed call's expiry, a dealloc, a fault redelivery), each a compare-and-swap
-on the tag, so only the holder of the caller's tag moves its turn. A path on the caller's side
+receive, a cancel, a timed call's expiry, a dealloc, a fault redelivery), each by a compare-and-swap
+on the tag or, where a receive that never parks binds a call over one still unanswered, by the swap
+that takes the word whole, so a turn is moved back once. A path on the caller's side
 moves it before it claims the reply binding, since after that claim nothing keeps the server live
 ([scheduling-internals.md](scheduling-internals.md#cross-cpu-tcb-ownership) § Cross-CPU TCB
 Ownership), and leaves a turn that ran out marked spent under the caller's tag, which a reply that

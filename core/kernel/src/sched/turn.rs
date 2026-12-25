@@ -19,10 +19,12 @@
 //! of its slice, the bind moves it to the server, the reply or a claimant that
 //! ends the call unanswered moves what is left back ([`return_turn`],
 //! [`reclaim_turn`]), and the tick charges it ([`charge_tick`]). Each move
-//! of ticks out of a server's word is a compare-and-swap that holds only while
-//! the word carries the caller's tag, so a claimant on another CPU that wins
-//! the binding and a late one that lost it to a later bind never move a turn
-//! twice. A turn begins at a wake that links the thread at the tail of its
+//! of ticks out of a server's word is one atomic step on a word that carries
+//! the caller's tag: a compare-and-swap that holds only while it does, or the
+//! swap of a bind that replaces a call still unanswered, whose caller gets the
+//! ticks the swap found under its tag ([`give_displaced_turn`]). So a claimant
+//! on another CPU that wins the binding and a late one that lost it to a later
+//! bind never move a turn twice. A turn begins at a wake that links the thread at the tail of its
 //! queue ([`start_turn`]), as one does at a slice expiry: a call or a pass
 //! never makes one.
 //!
@@ -239,8 +241,9 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
 /// # Safety
 /// `caller` is the thread running on this CPU, with interrupts masked, so no
 /// tick of this CPU, the slice's only other writer, runs meanwhile. Its call has
-/// not published it yet, on a send queue or in a reply binding, so no other CPU
-/// writes a word of its that holds no caller's turn.
+/// not published it yet, on a send queue or in a reply binding, or has taken it
+/// back off the send queue under the `ep.lock` hold that queued it, so no other
+/// CPU writes a word of its that holds no caller's turn.
 pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 {
     // The level is read as a hint through the pointer, without the sched_lock

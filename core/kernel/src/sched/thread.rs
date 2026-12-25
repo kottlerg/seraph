@@ -918,9 +918,10 @@ pub struct ThreadControlBlock
     /// the thread. The thread's own call and receive read the word and then
     /// store it, with interrupts masked, only when it holds no caller's turn,
     /// and before they publish the thread on a wait queue, in a
-    /// parked-receiver slot or in a reply binding. Until that publish no other
-    /// CPU writes such a word; from it on a bind may, though the thread has not
-    /// blocked yet.
+    /// parked-receiver slot or in a reply binding, or once the call has taken it
+    /// back off the send queue under the lock hold that queued it. While the
+    /// thread is unpublished no other CPU writes such a word; from the publish
+    /// on a bind may, though the thread has not blocked yet.
     pub lent_turn: core::sync::atomic::AtomicU64,
 
     /// Hard CPU affinity (`AFFINITY_ANY` = `0xFFFF_FFFF` means no hard affinity).

@@ -187,6 +187,7 @@ pub mod namespace;
 pub mod no_receiver;
 pub mod node_handle;
 pub mod node_reclaim;
+pub mod ns_replies;
 pub mod numa_refill;
 pub mod object_io;
 pub mod oom;
@@ -226,6 +227,7 @@ pub mod swap_client;
 pub mod swap_commit;
 pub mod swap_raw;
 pub mod swapd;
+pub mod thread_bound;
 pub mod thread_exits;
 pub mod threadchurn;
 pub mod threading;
@@ -301,6 +303,7 @@ fn ipc_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(recv_pool::phases());
     out.extend_from_slice(no_receiver::phases());
     out.extend_from_slice(bootstrap_rounds::phases());
+    out.extend_from_slice(ns_replies::phases());
 }
 
 /// The phases of a child's pipes and of std's use of them, in order.
@@ -352,6 +355,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(snapshot::phases());
     out.extend_from_slice(checkpoint::phases());
     out.extend_from_slice(capture_bound::phases());
+    out.extend_from_slice(thread_bound::phases());
     out.extend_from_slice(job_control::phases());
     out.extend_from_slice(restore::phases());
     out.extend_from_slice(shmem::phases());

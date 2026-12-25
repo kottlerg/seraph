@@ -2062,12 +2062,52 @@ fn serve_read_session(endpoint: u64, session: u64, liveness: u64, open: u64, ipc
         .expect("read-stall file server: FS_OPEN reply failed");
 }
 
+/// Serve procmgr's first read of a read-stall create on `endpoint`, and the
+/// release that follows it: spawn-target's first page, `page` with
+/// `first_page` valid bytes, lent from a page of svctest's own as an fs
+/// driver lends a cache page, the request's release cookie echoed.
+fn serve_first_page(endpoint: u64, page: u64, first_page: usize, ipc_buf: *mut u64)
+{
+    use ipc::IpcMessage;
+
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    let req = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
+        .expect("read-stall file server: FS_READ_MEMORY receive failed");
+    assert_eq!(
+        (req.label, req.word(0)),
+        (ipc::fs_labels::FS_READ_MEMORY, 0),
+        "read-stall file server: procmgr's first read is not FS_READ_MEMORY at 0"
+    );
+    let lent = syscall::cap_derive(page, syscall::RIGHTS_MEM_MAP)
+        .expect("read-stall file server: lending the page failed");
+    let reply = IpcMessage::builder(0)
+        .word(0, first_page as u64)
+        .word(1, req.word(1))
+        .word(2, 0)
+        .cap(lent)
+        .build();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_reply(&reply, ipc_buf) }
+        .expect("read-stall file server: FS_READ_MEMORY reply failed");
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    let req = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
+        .expect("read-stall file server: FS_RELEASE_MEMORY receive failed");
+    assert_eq!(
+        req.label,
+        ipc::fs_labels::FS_RELEASE_MEMORY,
+        "read-stall file server: procmgr did not release the page it read"
+    );
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) }
+        .expect("read-stall file server: FS_RELEASE_MEMORY reply failed");
+}
+
 impl ReadStall
 {
     /// Start the file server and the create against it.
     fn start() -> Self
     {
-        use ipc::{IpcMessage, procmgr_labels};
+        use ipc::procmgr_labels;
         use std::sync::mpsc;
 
         let data = std::fs::read("/system/tests/fixtures/programs/spawn-target").expect(
@@ -2097,37 +2137,7 @@ impl ReadStall
                 let ipc_buf = std::os::seraph::current_ipc_buf();
                 serve_read_session(endpoint, session, liveness, open, ipc_buf);
 
-                // procmgr's first read: spawn-target's first page, lent from a page
-                // of svctest's own as an fs driver lends a cache page.
-                // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-                let req = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
-                    .expect("read-stall file server: FS_READ_MEMORY receive failed");
-                assert_eq!(
-                    (req.label, req.word(0)),
-                    (ipc::fs_labels::FS_READ_MEMORY, 0),
-                    "read-stall file server: procmgr's first read is not FS_READ_MEMORY at 0"
-                );
-                let lent = syscall::cap_derive(page, syscall::RIGHTS_MEM_MAP)
-                    .expect("read-stall file server: lending the page failed");
-                let reply = IpcMessage::builder(0)
-                    .word(0, first_page as u64)
-                    .word(2, 0)
-                    .cap(lent)
-                    .build();
-                // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-                unsafe { ipc::ipc_reply(&reply, ipc_buf) }
-                    .expect("read-stall file server: FS_READ_MEMORY reply failed");
-                // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-                let req = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
-                    .expect("read-stall file server: FS_RELEASE_MEMORY receive failed");
-                assert_eq!(
-                    req.label,
-                    ipc::fs_labels::FS_RELEASE_MEMORY,
-                    "read-stall file server: procmgr did not release the page it read"
-                );
-                // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-                unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) }
-                    .expect("read-stall file server: FS_RELEASE_MEMORY reply failed");
+                serve_first_page(endpoint, page, first_page, ipc_buf);
 
                 // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
                 let req = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }

@@ -112,6 +112,22 @@
 //! a read of the bootstrap bundle's header from the root filesystem succeeds.
 //! Without an IOMMU confining the device the phase is skipped.
 //!
+//! The IOMMU no-answer phase stops every thread of the IOMMU driver through
+//! the debug authority, so it holds devmgr's next request and never answers.
+//! devmgr must destroy that instance once its answer bound
+//! (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`) has passed and start another, and
+//! the fixture's DMA probe and interrupt probe, asked while no instance
+//! answers, must pass against the new one. Without an IOMMU confining the
+//! device the phase is skipped.
+//!
+//! The DMA mapping bound phase maps one page for the fixture's device through
+//! a copy of its SEND, again and again, until devmgr refuses with
+//! `TOO_MANY_MAPPINGS`, no later than at `MAX_MAPPINGS_PER_DEVICE` of
+//! `services/devmgr/firmware/src/dma.rs`; one unmap makes room for one
+//! mapping. An unconfined device's mappings lie at the frames' physical
+//! addresses, where one page maps once, so without an IOMMU the phase is
+//! skipped.
+//!
 //! The MSI churn phase asks the fixture to delete, while the device raises
 //! its MSI in a loop, the `Interrupt` cap bound to it, and then the bound
 //! notification's last cap and the binding's cap, and asserts that after each
@@ -196,8 +212,16 @@ pub fn phases() -> &'static [Phase]
             run: msi_churn_phase,
         },
         Phase {
+            name: "devmgr_dma_mapping_bound",
+            run: dma_mapping_bound_phase,
+        },
+        Phase {
             name: "devmgr_iommu_restart",
             run: iommu_restart_phase,
+        },
+        Phase {
+            name: "devmgr_iommu_no_answer",
+            run: iommu_no_answer_phase,
         },
         Phase {
             name: "devmgr_msi_release",
@@ -1080,6 +1104,21 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
     found
 }
 
+/// A copy of the `test-dma` fixture's SEND on devmgr's DMA endpoint, for
+/// `phase` to delete.
+fn dma_send(caps: &Caps, phase: &str) -> u64
+{
+    let reply = call_test_dma(caps, ipc::test_dma_labels::DMA_SEND_COPY, phase);
+    assert_eq!(
+        reply.label,
+        ipc::devmgr_errors::SUCCESS,
+        "{phase}: DMA_SEND_COPY status"
+    );
+    let send = reply.caps().first().copied().unwrap_or(0);
+    assert_ne!(send, 0, "{phase}: DMA_SEND_COPY carried no cap");
+    send
+}
+
 /// The `test-dma` fixture refuses each request on its service endpoint its table
 /// does not admit, and devmgr each request on its DMA endpoint its table does
 /// not, sent through a copy of the fixture's own SEND.
@@ -1097,14 +1136,7 @@ fn dma_gate_phase(caps: &Caps)
         PHASE,
     );
     let _ = syscall::cap_delete(fixture);
-    let reply = call_test_dma(caps, ipc::test_dma_labels::DMA_SEND_COPY, PHASE);
-    assert_eq!(
-        reply.label,
-        ipc::devmgr_errors::SUCCESS,
-        "{PHASE}: DMA_SEND_COPY status"
-    );
-    let send = reply.caps().first().copied().unwrap_or(0);
-    assert_ne!(send, 0, "{PHASE}: DMA_SEND_COPY carried no cap");
+    let send = dma_send(caps, PHASE);
     let check = GateCheck {
         table: &TABLE,
         send,
@@ -1121,6 +1153,76 @@ fn dma_gate_phase(caps: &Caps)
     check.refuses_too_few_words(DMA_UNMAP);
     check.refuses_too_few_caps(DMA_MAP);
     let _ = syscall::cap_delete(send);
+}
+
+/// The most mappings devmgr holds for one device
+/// (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`).
+const DEVICE_MAPPINGS_MAX: usize = 1088;
+
+/// See the module documentation.
+fn dma_mapping_bound_phase(caps: &Caps)
+{
+    use ipc::devmgr_dma_errors::TOO_MANY_MAPPINGS;
+    use ipc::devmgr_dma_labels::ACCESS_DEVICE_READ;
+    const PHASE: &str = "devmgr_dma_mapping_bound";
+
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let send = dma_send(caps, PHASE);
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    let state = unsafe { ipc::dma_faults(send, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{PHASE}: DMA_FAULTS failed ({e:?})"));
+    if !state.confined
+    {
+        let _ = syscall::cap_delete(send);
+        std::os::seraph::log!("phase={PHASE} skipped: no IOMMU confines the edu device");
+        return;
+    }
+    let (page, region) = super::memmgr::try_request_contiguous(1)
+        .unwrap_or_else(|label| panic!("{PHASE}: REQUEST_MEMORY_CAPS status {label:#x}"));
+    let map = || {
+        let lent = syscall::cap_derive(page, syscall::RIGHTS_MEM_MAP)
+            .unwrap_or_else(|e| panic!("{PHASE}: deriving the page to map failed ({e})"));
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        unsafe { ipc::dma_map(send, lent, ACCESS_DEVICE_READ, ipc_buf) }
+    };
+    let unmap = |iova: u64| {
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        unsafe { ipc::dma_unmap(send, iova, ipc_buf) }
+            .unwrap_or_else(|e| panic!("{PHASE}: DMA_UNMAP of {iova:#x} failed ({e:?})"));
+    };
+    let mut mapped = Vec::new();
+    let refusal = loop
+    {
+        match map()
+        {
+            Ok(iova) => mapped.push(iova),
+            Err(e) => break e,
+        }
+        assert!(
+            mapped.len() <= DEVICE_MAPPINGS_MAX,
+            "{PHASE}: devmgr took {} mappings of one device, past its bound of \
+             {DEVICE_MAPPINGS_MAX}",
+            mapped.len()
+        );
+    };
+    assert!(
+        matches!(refusal, ipc::DmaError::Refused(TOO_MANY_MAPPINGS)),
+        "{PHASE}: DMA_MAP beside {} mappings failed {refusal:?}, not TOO_MANY_MAPPINGS",
+        mapped.len()
+    );
+    let held = mapped.len();
+    let last = mapped
+        .pop()
+        .unwrap_or_else(|| panic!("{PHASE}: devmgr refused the first mapping"));
+    unmap(last);
+    mapped.push(map().unwrap_or_else(|e| panic!("{PHASE}: DMA_MAP after an unmap failed ({e:?})")));
+    for iova in mapped
+    {
+        unmap(iova);
+    }
+    super::memmgr::release_grant(page, region);
+    let _ = syscall::cap_delete(send);
+    std::os::seraph::log!("{PHASE}: refused beside {held} mappings of svctest's");
 }
 
 /// The `edu` device's MSI vector, which devmgr gave its driver, delivers: the
@@ -1447,6 +1549,57 @@ fn iommu_restart_phase(caps: &Caps)
     std::os::seraph::log!(
         "{PHASE}: stream across the IOMMU restart, rounds={arrived} domains={domains} \
          mappings={mappings} holds={holds}"
+    );
+}
+
+/// See the module documentation.
+fn iommu_no_answer_phase(caps: &Caps)
+{
+    // A test wait bound: how long devmgr may take to start another instance
+    // once its answer bound has passed.
+    const RESTART_BOUND: Duration = Duration::from_secs(30);
+    const PHASE: &str = "devmgr_iommu_no_answer";
+    let answer_bound = Duration::from_millis(ipc::iommu_labels::IOMMU_ANSWER_TIMEOUT_MS);
+
+    let authority = caps.debug_authority;
+    assert_ne!(authority, 0, "{PHASE}: no debug authority");
+    if !assert_dma_probe(caps, PHASE).confined
+    {
+        std::os::seraph::log!("phase={PHASE} skipped: no IOMMU confines the edu device");
+        return;
+    }
+    let name = super::process_kill::IOMMU_NAME.as_bytes();
+    let stopped = super::crash::badge_named(authority, name)
+        .unwrap_or_else(|| panic!("{PHASE}: LIST_PROCESSES lists no IOMMU driver"));
+    let threads = super::vfsd_sessions::threads_of(authority, stopped, PHASE);
+    assert!(
+        !threads.is_empty(),
+        "{PHASE}: ATTACH_PROCESS lists no thread of the IOMMU driver"
+    );
+    let begun = Instant::now();
+    for thread in threads
+    {
+        syscall::thread_stop(thread)
+            .unwrap_or_else(|e| panic!("{PHASE}: stopping a thread of the IOMMU driver ({e})"));
+        let _ = syscall::cap_delete(thread);
+    }
+
+    // The fixture's map waits in devmgr for the instance that answers it.
+    assert_dma_probe(caps, PHASE);
+    let took = begun.elapsed();
+    let now = super::crash::badges_named(authority, name);
+    assert!(
+        !now.is_empty() && !now.contains(&stopped),
+        "{PHASE}: after the probe the IOMMU drivers listed are {now:?}, the stopped one {stopped}"
+    );
+    assert!(
+        took < answer_bound.saturating_add(RESTART_BOUND),
+        "{PHASE}: the probe passed only after {took:?}, devmgr's bound being {answer_bound:?}"
+    );
+    assert_msi_delivered(caps, PHASE);
+    std::os::seraph::log!(
+        "{PHASE}: devmgr replaced an IOMMU driver that did not answer, probe answered after \
+         {took:?}"
     );
 }
 

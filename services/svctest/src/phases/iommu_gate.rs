@@ -140,6 +140,11 @@ impl CapOps for KeepNone
     {
         let _ = syscall::cap_delete(cap);
     }
+
+    fn room(&self) -> bool
+    {
+        true
+    }
 }
 
 /// The service, as the serving thread locks it.

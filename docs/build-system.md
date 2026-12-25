@@ -797,17 +797,18 @@ shadow stacks, so the default appends nothing there and `on` is refused before l
 
 `rva23s64` is QEMU's model of the RVA23S64 profile, whose mandatory set is the riscv64 floor
 ([platform-requirements.md](platform-requirements.md)). The guest has each extension the profile
-mandates but Zawrs (below), and beyond them only what xtask names, Sdtrig, and the M-mode Smstateen
-and Smnpm, so a dependence on another extension outside the floor fails in a boot; QEMU's generic
-`rv64` model leaves out mandatory extensions (Zicond, Zimop, Zcmop, Zfhmin, Zvbb and Supm among
-them) and adds others (Zbc, Svvptc, Svadu). The kernel requires part of the set and refuses to boot
-without it: the supervisor paging extensions (Svpbmt, Svinval, Svnapot), Sstc, and Ssstateen, whose
-`sstateen0` it writes on every hart. The model implements Ssstateen with Smstateen, so the hart has
-the M-mode state-enable CSRs too, and the bundled OpenSBI grants S-mode `sstateen0` and `senvcfg`
-(`mstateen0.SE0` and `mstateen0.ENVCFG`) on a hart that has them, and the AIA CSRs
-(`mstateen0.CSRIND` and `mstateen0.IMSIC`) on a hart with Smaia. AIA is outside the profile:
-`ssaia=on`, with the machine's APLIC and IMSIC, is what the kernel's interrupt initialisation
-requires, and `smaia=on` what the firmware's machine-level IMSIC use needs.
+mandates but Zawrs (below), and beyond them what xtask names, Sdtrig, Ssstrict, and the M-mode
+Smstateen and Smnpm. A boot does not catch a dependence on one of those; a dependence on any other
+extension outside the floor fails in it. QEMU's generic `rv64` model leaves out mandatory
+extensions (Zicond, Zimop, Zcmop, Zfhmin, Zvbb and Supm among them) and adds others (Zbc, Svvptc,
+Svadu). The kernel requires part of the set and refuses to boot without it: the supervisor paging
+extensions (Svpbmt, Svinval, Svnapot), Sstc, and Ssstateen, whose `sstateen0` it writes on every
+hart. The model implements Ssstateen with Smstateen, so the hart has the M-mode state-enable CSRs
+too, and the bundled OpenSBI grants S-mode `sstateen0` and `senvcfg` (`mstateen0.SE0` and
+`mstateen0.ENVCFG`) on a hart that has them, and the AIA CSRs (`mstateen0.CSRIND` and
+`mstateen0.IMSIC`) on a hart with Smaia. AIA is outside the profile: `ssaia=on`, with the machine's
+APLIC and IMSIC, is what the kernel's interrupt initialisation requires, and `smaia=on` what the
+firmware's machine-level IMSIC use needs.
 `aclint=on` gives the machine the ACLINT in place of the SiFive CLINT, and under AIA QEMU builds
 only the ACLINT's MTIMER, so the machine has no MSWI and the IMSIC is the bundled OpenSBI's only
 IPI device, as on an AIA platform. With both an MSWI and an IMSIC, OpenSBI (from its commit
@@ -816,9 +817,9 @@ each device, and the hart clears both only once, in its warm init: an MSWI write
 that clear stays pending, the IMSIC device cannot clear it, and the hart spins in OpenSBI's M-mode
 trap loop, which the kernel reports as an AP that did not come online. The property is TCG-only,
 and every riscv64 launch runs under TCG.
-The profile has Svade and not Svadu, so an access that finds A clear faults and the kernel's
-fault path sets the bit ([platform-requirements.md](platform-requirements.md)); with Svadu the
-bundled OpenSBI would turn on hardware A/D updating (`menvcfg.ADUE`) and that path would not run.
+The profile has Svade and not Svadu, so an access that finds A clear faults and the kernel's fault
+path sets the bit ([platform-requirements.md](platform-requirements.md)). The bundled OpenSBI turns
+on hardware A/D updating (`menvcfg.ADUE`) only on a hart with Svadu and without Svade.
 With the profile's Sscofpmf, QEMU describes the events of its programmable counters to the bundled
 OpenSBI, so the SBI PMU extension configures them and the kernel offers user performance counters
 ([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md)); without it no programmable counter

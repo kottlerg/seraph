@@ -1845,8 +1845,9 @@ fn extend_riscv(args: &mut Vec<String>, spec: &QemuLaunchSpec, execution: Execut
     args.extend(["-machine".into(), "virt,aia=aplic-imsic,aclint=on".into()]);
     // The CPU is the RVA23S64 profile, the platform floor
     // (docs/platform-requirements.md), and the properties below are where the
-    // guest differs from it, so the kernel cannot come to depend unseen on an
-    // extension the platform does not promise. What the kernel's boot gate requires is in it: V and
+    // guest differs from it, so a boot shows a dependence on an extension the
+    // platform does not promise, but for the few docs/build-system.md § QEMU
+    // and Firmware lists. What the kernel's boot gate requires is in it: V and
     // Zba/Zbb/Zbs for userspace, Svpbmt/Svinval/Svnapot, Sstc, and Ssstateen,
     // whose `sstateen0` the kernel writes on every hart. So are the Svade A/D
     // scheme, without Svadu, so the kernel's software A/D update

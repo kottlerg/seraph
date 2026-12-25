@@ -11,12 +11,12 @@
 //! [`fs_labels::END_OF_DIR`](crate::fs_labels::END_OF_DIR) is reused unchanged as the readdir
 //! terminator.
 //!
-//! Protocol semantics, including caller-rights checks, name validation,
+//! Protocol semantics, including name validation,
 //! per-entry visibility (at `NS_LOOKUP` and `NS_READDIR`), and child-cap
 //! minting, are owned by the `namespace-protocol` crate's
 //! `dispatch_request` function; backends implement the
-//! `NamespaceBackend` trait, run their own receive loop, and route each
-//! `NS_*` message through `dispatch_request` for reply.
+//! `NamespaceBackend` trait, run their own receive loop, and pass each
+//! `NS_*` request their request gate admitted to `dispatch_request` for reply.
 
 /// Walk a relative path of one or more components from a directory cap,
 /// as far as the answering server owns the entries.

@@ -3,31 +3,35 @@
 
 // services/svctest/src/phases/vfsd.rs
 
-//! vfsd service surface: the `MOUNT` label's authority gate and its
-//! rejection paths (services/vfsd/docs/vfs-ipc-interface.md § Label 10),
-//! and the swap-partition refusals (§ Label 14); the hand-out itself is
-//! swapd's, so svctest never makes one.
+//! vfsd service surface: the refusals of the request gate of vfsd's service
+//! endpoint (services/vfsd/docs/vfs-ipc-interface.md § Request table) and the
+//! rejection paths of `MOUNT` (§ Label 10). No phase makes an admitted
+//! `GET_SWAP_PARTITION`: the partition is swapd's, and a hand-out would revoke
+//! its cap. The hand-out's reach is exercised by swapd itself, and the revoke of
+//! an earlier holder by vfsd-swap's host tests.
 //!
 //! svctest holds four SENDs on vfsd's service endpoint, all seed-only:
 //! `vfsd.mount`, a client badge carrying `MOUNT_AUTHORITY`, `vfsd.deny`, a
 //! client badge with no right, `vfsd.swap`, a client badge carrying
 //! `SWAP_AUTHORITY`, and `vfsd.sessions.test`, a session-minter badge, which
-//! the `vfsd_sessions` and session-minter phases use. Every `MOUNT` case
-//! leaves the mount table as it found it: the deny case and the rejection
-//! cases (a mounted path, a mounted partition at a fresh path, a short path)
-//! install nothing and spawn no driver, which each checks through the replies
-//! and the mounted filesystems afterwards.
+//! the `vfsd_sessions` and session-minter phases use too. Every `MOUNT` case
+//! leaves the mount table as it found it: a mounted path, a mounted partition
+//! at a fresh path and a short path install nothing and spawn no driver, which
+//! each checks through the replies and the mounted filesystems afterwards.
+
+use ipc::vfsd_labels;
 
 use super::unmount::data_named_for_data_path;
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
 {
     &[
         Phase {
-            name: "vfsd_mount_deny",
-            run: mount_deny_phase,
+            name: "vfsd_gate",
+            run: gate_phase,
         },
         Phase {
             name: "vfsd_mount_rejects_mounted_paths",
@@ -40,10 +44,6 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "vfsd_mount_short_path",
             run: mount_short_path_phase,
-        },
-        Phase {
-            name: "vfsd_swap_partition",
-            run: swap_partition_phase,
         },
     ]
 }
@@ -102,25 +102,46 @@ fn assert_mounts_answer(what: &str)
     );
 }
 
-/// `MOUNT` on `vfsd.deny`, whose badge lacks `MOUNT_AUTHORITY`, replies
-/// `UNAUTHORIZED` without mounting: the request names an unmounted path
-/// for the data partition, which a granted `MOUNT` would install.
-fn mount_deny_phase(caps: &Caps)
+/// The request gate of vfsd's service endpoint refuses a label it does not
+/// serve; a `MOUNT` of too few data words; a version word on
+/// `GET_SWAP_PARTITION`; each client label through a badge without its right,
+/// `vfsd.deny` and `vfsd.mount`; a session-minter label through a client badge;
+/// and, through `vfsd.sessions.test`, whose cap carries `GRANT`, a capability
+/// too many, which it deletes. The client labels through a session minter are
+/// the `vfsd_session_minter` phase's.
+fn gate_phase(caps: &Caps)
 {
-    const FRESH: &str = "/svctest-mount-deny";
-    assert_ne!(caps.vfsd_deny, 0, "vfsd_mount_deny: no vfsd.deny seed");
-    let msg = mount_request(ROLE_DATA, FRESH.as_bytes(), FRESH.len() as u64);
-    let label = mount_reply(caps.vfsd_deny, &msg, "vfsd_mount_deny");
-    assert_eq!(
-        label,
-        ipc::vfsd_errors::UNAUTHORIZED,
-        "MOUNT without MOUNT_AUTHORITY must reply UNAUTHORIZED (got {label:#x})"
-    );
-    assert!(
-        std::fs::metadata(FRESH).is_err(),
-        "vfsd_mount_deny: {FRESH} exists after a refused MOUNT"
-    );
-    assert_mounts_answer("vfsd_mount_deny");
+    let phase = "vfsd_gate";
+    let gate = |send, seed| {
+        assert_ne!(send, 0, "{phase}: no {seed} seed");
+        GateCheck {
+            table: &vfsd_labels::TABLE,
+            send,
+            server: "vfsd",
+            phase,
+        }
+    };
+    let mount = gate(caps.vfsd_mount, "vfsd.mount");
+    mount.refuses_unknown_label();
+    mount.refuses_too_few_words(vfsd_labels::MOUNT);
+    mount.refuses_wrong_kind(vfsd_labels::OPEN_SESSION);
+    mount.refuses_missing_right(vfsd_labels::GET_SYSTEM_ROOT_CAP);
+    mount.refuses_missing_right(vfsd_labels::GET_SWAP_PARTITION);
+    let deny = gate(caps.vfsd_deny, "vfsd.deny");
+    for label in [
+        vfsd_labels::MOUNT,
+        vfsd_labels::UNMOUNT,
+        vfsd_labels::GET_SYSTEM_ROOT_CAP,
+        vfsd_labels::GET_SWAP_PARTITION,
+    ]
+    {
+        deny.refuses_missing_right(label);
+    }
+    gate(caps.vfsd_swap, "vfsd.swap").refuses_extra_words(vfsd_labels::GET_SWAP_PARTITION);
+    let minter = gate(caps.vfsd_sessions_test, "vfsd.sessions.test");
+    minter.refuses_unknown_label();
+    minter.refuses_extra_caps(vfsd_labels::END_SESSION);
+    std::os::seraph::log!("{phase}: vfsd's gate refused each request and deleted its caps");
 }
 
 /// `MOUNT` of the root role at `/` and of the data role at `/esp`, both
@@ -216,55 +237,4 @@ fn mount_short_path_phase(caps: &Caps)
         "MOUNT with path_len past its data must reply NOT_FOUND (got {label:#x})"
     );
     assert_mounts_answer("vfsd_mount_short_path");
-}
-
-/// Send `GET_SWAP_PARTITION` with `version` on `cap`: the reply label and
-/// the caps it carries.
-fn get_swap_partition(cap: u64, version: u64, what: &str) -> (u64, Vec<u64>)
-{
-    let msg = ipc::IpcMessage::builder(ipc::vfsd_labels::GET_SWAP_PARTITION)
-        .word(0, version)
-        .build();
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
-        .unwrap_or_else(|_| panic!("{what}: GET_SWAP_PARTITION ipc_call failed"));
-    (reply.label, reply.caps().to_vec())
-}
-
-/// `GET_SWAP_PARTITION`: refused on `vfsd.deny` and on `vfsd.mount`, whose
-/// badges lack `SWAP_AUTHORITY`, and for a stale version word on
-/// `vfsd.swap`. No call with the current version is made: the partition is
-/// swapd's, and a hand-out would revoke its cap. The hand-out's reach is
-/// exercised by swapd itself, and the revoke of an earlier holder by
-/// vfsd-swap's host tests.
-fn swap_partition_phase(caps: &Caps)
-{
-    const WHAT: &str = "vfsd_swap_partition";
-    let version = u64::from(ipc::VFSD_LABELS_VERSION);
-    assert_ne!(caps.vfsd_swap, 0, "{WHAT}: no vfsd.swap seed");
-    for (cap, shown) in [
-        (caps.vfsd_deny, "vfsd.deny"),
-        (caps.vfsd_mount, "vfsd.mount"),
-    ]
-    {
-        assert_ne!(cap, 0, "{WHAT}: no {shown} seed");
-        let (label, got) = get_swap_partition(cap, version, WHAT);
-        assert_eq!(
-            label,
-            ipc::vfsd_errors::UNAUTHORIZED,
-            "{WHAT}: GET_SWAP_PARTITION on {shown} must reply UNAUTHORIZED (got {label:#x})"
-        );
-        assert!(
-            got.is_empty(),
-            "{WHAT}: the refusal on {shown} carried a cap"
-        );
-    }
-    let (label, got) = get_swap_partition(caps.vfsd_swap, version + 1, WHAT);
-    assert_eq!(
-        label,
-        ipc::vfsd_errors::LABEL_VERSION_MISMATCH,
-        "{WHAT}: a stale version must reply LABEL_VERSION_MISMATCH (got {label:#x})"
-    );
-    assert!(got.is_empty(), "{WHAT}: the version refusal carried a cap");
 }

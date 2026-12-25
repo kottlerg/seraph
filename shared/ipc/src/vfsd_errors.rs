@@ -22,20 +22,14 @@ pub const IO_ERROR: u64 = 5;
 /// `MAX_OWNER_WATCHES`, or the filesystem drivers or driver endpoints a
 /// session reaches (`services/vfsd/docs/vfs-ipc-interface.md` § Bounds).
 pub const TABLE_FULL: u64 = 6;
-/// Caller's badge is not served the label (`vfsd_labels::served_on`): it is
-/// not a client badge carrying the label's right (e.g. `SEED_AUTHORITY` for
-/// `GET_SYSTEM_ROOT_CAP`). A session-minter badge whose identity names no
-/// minter, and a `PATH_ROOT` at or below `/data/owners`, are refused it too.
+/// Refused whatever the badge carries: an `UNMOUNT` of `/`, a session-minter
+/// badge whose identity names no minter, and a `PATH_ROOT` at or below
+/// `/data/owners`. A badge the label is not served on is the request gate's
+/// refusal (`crate::gate`), not this one.
 pub const UNAUTHORIZED: u64 = 9;
-/// Caller's compiled `VFSD_LABELS_VERSION` does not match the receiver's.
-/// The handshake-checked entry point (`GET_SYSTEM_ROOT_CAP`),
-/// `GET_SWAP_PARTITION` and `UNMOUNT` carry the caller's version as `data[0]`;
-/// mismatch here means the caller was built against a different revision of
-/// `shared/ipc`.
-pub const LABEL_VERSION_MISMATCH: u64 = 10;
 /// `UNMOUNT` without `UNMOUNT_FORCE` found files open on the mount,
 /// which stays mounted; `data[0]` carries the driver's count of live
-/// opens. Codes 7 and 8 are retired and not reused.
+/// opens. Codes 7, 8, 10 and 255 are retired and not reused.
 pub const BUSY: u64 = 11;
 /// A session-minter request's session id, or an `UNWATCH_OWNERS` watch id,
 /// names no open session or watch of the calling minter
@@ -47,5 +41,3 @@ pub const INVALID_ARGUMENT: u64 = 13;
 /// A session's record page could not be charged to its node or mapped, or
 /// vfsd's heap or `CSpace` could not hold what the request needs.
 pub const OUT_OF_MEMORY: u64 = 14;
-/// Unknown opcode on vfsd endpoint.
-pub const UNKNOWN_OPCODE: u64 = 0xFF;

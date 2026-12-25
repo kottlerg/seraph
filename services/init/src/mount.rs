@@ -33,9 +33,7 @@ use ipc::vfsd_labels;
 /// sandboxed views).
 pub fn request_system_root(vfsd_ep: u64, ipc_buf: *mut u64) -> u64
 {
-    let msg = ipc::IpcMessage::builder(vfsd_labels::GET_SYSTEM_ROOT_CAP)
-        .word(0, u64::from(ipc::VFSD_LABELS_VERSION))
-        .build();
+    let msg = ipc::IpcMessage::new(vfsd_labels::GET_SYSTEM_ROOT_CAP);
     // SAFETY: ipc_buf is the caller's registered IPC buffer page.
     let Ok(reply) = (unsafe { ipc::ipc_call(vfsd_ep, &msg, ipc_buf) })
     else

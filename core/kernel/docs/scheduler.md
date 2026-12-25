@@ -385,11 +385,12 @@ is kept. A call, a reply and
 a pass start no turn, so between two tail links a fair thread runs one turn of its own, plus the
 marker tick, however calls and passes carry it, and a thread that blocks outside IPC, as one that
 sleeps or waits for a notification does, makes its next calls on a whole turn. A call between
-threads that are not both fair moves no turn. What a reply gave back to a server for a call it
-made on its own turn is dropped when the server next binds a call, whose caller's turn replaces
-it; a claimant that ends a call whose turn its server has lent on to a call of its own leaves the
-server's word spent, so the nested reply's rest of that turn is dropped rather than credited
-to the server: a thread never gains a turn by lending.
+threads that are not both fair moves no turn. A receive moves what is left of the thread's own turn,
+a fresh one or one a reply gave back, from its word back into its slice (`turn::keep_own_turn`), so
+the turn a call brings never stands beside a whole slice: once it is out, the server runs on what
+its own turn had left. A claimant that ends a call whose turn its server has lent on to a call of
+its own leaves the server's word spent, so the nested reply's rest of that turn is dropped rather
+than credited to the server: a thread never gains a turn by lending.
 
 Slice expiry never hands the CPU to a lower RT level, nor from an RT thread to a fair one: the
 expiring thread is requeued at its run queue's tail and the highest non-empty queue runs next.
@@ -1815,15 +1816,16 @@ the rule of § Thread Assignment and the turn of § Time Slice Policy:
   (§ Load Balancing), so it waits behind no fair slice there either, only behind the RT work on the
   CPU it runs on.
 - **How often D meets a call.** Between two due turns of one thread on a CPU, that CPU's fair clock
-  advances past the turn of the queue the thread was given at its link between them. With n threads
-  at the tail of S's CPU, each given a turn of at least F ticks, they take at most
-  n x (1 + L / (F + 1)) due turns while the clock advances L ticks. A due turn falls in at most one
-  outstanding call of T, so at most that many of the calls T makes in those L ticks have a D other
-  than zero, and the others wait only (Q + E) x w + RT. More than half of T's calls meet no due
-  turn when T makes more than twice that many, that is, when the clock advances fewer than
-  (F + 1) / 2n ticks a call over a long run. A run-on that lasts until a thread falls due meets it
-  by its definition: a caller on S's CPU whose every call finds a backlog that does not end has a D
-  in each.
+  advances past the least turn of the queue given to any thread linked at that CPU's tail between
+  them, since a thread linked with a smaller turn pulls forward the due points ahead of it. With n
+  threads at the tail of S's CPU, and F the least turn given to a thread linked there meanwhile,
+  they take at most n x (1 + L / (F + 1)) due turns while the clock advances L ticks. A due turn
+  falls in at most one outstanding call of T, so at most that many of the calls T makes in those L
+  ticks have a D other than zero, and the others wait only (Q + E) x w + RT. More than half of T's
+  calls meet no due turn when T makes more than twice that many, that is, when the clock advances
+  fewer than (F + 1) / 2n ticks a call over a long run. A run-on that lasts until a thread falls due
+  meets it by its definition: a caller on S's CPU whose every call finds a backlog that does not end
+  has a D in each.
 - **The precondition.** The bound holds for a service whose request path blocks only in IPC. A
   server thread that waits mid-request on a lock or a condition variable of its own process is
   woken by a notification wake, which links at the tail of its CPU's queue behind the fair threads
@@ -1926,7 +1928,7 @@ model only as what runs ahead of the class. The kernel holds this state in `PerC
 |---|---|---|
 | A wake with no hint, a yield, a slice expiry | Links the thread at the tail, due one turn of the queue on; a wake and an expiry start a fresh turn | § Run Queue Structure, § Time Slice Policy |
 | A call | Moves the caller's turn to the server, or into the caller's own word while it queues; passes a parked server | § Time Slice Policy, § Thread Assignment |
-| A receive | Drops what is left of a turn the server still holds, and binds the first queued caller, whose turn moves to the server | § Time Slice Policy |
+| A receive | Ends a call still unanswered, handing its turn back and waking its caller; moves the rest of the thread's own turn back into its slice; binds the first queued caller, whose turn moves to the server | § Time Slice Policy |
 | A reply | Moves the turn back and passes the caller, home when its hard affinity names another CPU; a caller whose turn ran out goes to the tail | § Time Slice Policy, § Thread Assignment |
 | A call ended from the caller's side | Hands the turn back, then claims the reply binding | § Time Slice Policy |
 | A tick | Charges the running thread's turn, else its slice; advances the clock; requests a displacement when the tail is due | § Timer-Driven Preemption |
@@ -1948,8 +1950,8 @@ model only as what runs ahead of the class. The kernel holds this state in `PerC
    A passed thread waits for the threads that section names, each for at most a turn of its own,
    ticks on callers' turns aside.
 4. *Due turns are spaced.* Between two due turns of a thread on one CPU the clock advances past the
-   least turn of the queue it was given there between them (§ Service Call Latency, "How often D
-   meets a call").
+   least turn of the queue given to any thread linked at that CPU's tail between them (§ Service
+   Call Latency, "How often D meets a call").
 5. *A server outlives its hand-back.* A path on the caller's side touches the server only before
    it claims the reply binding.
 

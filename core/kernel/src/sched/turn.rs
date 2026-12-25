@@ -12,7 +12,8 @@
 //! [`TURN_TICKS`] bits count the ticks, and the rest is the tag of whose turn
 //! it is. A zero tag is the thread's own turn, moved out of its slice by its
 //! call, as the call queues for a receive or binds a fair server
-//! ([`lend_turn_out`], [`lend_and_take_turn`]); a caller's tag ([`lender_tag`]) marks a turn
+//! ([`lend_turn_out`], [`lend_and_take_turn`]), and back into it as it
+//! receives ([`keep_own_turn`]); a caller's tag ([`lender_tag`]) marks a turn
 //! the thread took from that caller with the call it serves ([`take_turn`]).
 //! A turn is moved, never copied: the call moves the caller's remainder out
 //! of its slice, the bind moves it to the server, the reply or a claimant that
@@ -277,14 +278,40 @@ pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
     }
 }
 
+/// Move what is left of the running `server`'s own turn from its word back into
+/// its slice as it receives, the reverse of [`lend_turn_out`]: a caller's turn
+/// that a bind puts in the word then replaces no tick of the server's, and once
+/// that turn is out the server runs on what its own had left, not on a slice
+/// beside it. A caller's turn the word holds is left there.
+///
+/// # Safety
+/// `server` is the thread running on this CPU, with interrupts masked, so no
+/// tick of this CPU, the slice's only other writer, runs meanwhile.
+pub unsafe fn keep_own_turn(server: *mut ThreadControlBlock)
+{
+    // SAFETY: server valid (contract); lent_turn is atomic.
+    let word = unsafe { &(*server).lent_turn };
+    let own = word.load(Ordering::Relaxed);
+    if own == 0 || tag(own) != 0
+    {
+        return;
+    }
+    // No claimant writes the word meanwhile: each moves a turn under a tag, or
+    // gives one back to a caller whose call it ends, and server runs.
+    word.store(0, Ordering::Relaxed);
+    // SAFETY: server is the running thread (contract): its slice's only other
+    // writer is this CPU's tick, which cannot run while interrupts are masked.
+    unsafe { (*server).slice_remaining = u32::try_from(own).unwrap_or(u32::MAX) };
+}
+
 /// The fair `server` takes the turn of the fair `caller` whose call it binds,
 /// before the binding publishes, so a claimant that wins the binding later
 /// finds the turn under the caller's tag. The caller keeps its own word's tag,
 /// so a turn it serves on that is given back to it goes on to its own caller.
 /// Returns the server's word before the take, for [`untake_turn`] and
 /// [`give_displaced_turn`], or `None` when the pair is not both fair and
-/// no turn moved. A turn of the server's own that the word held is dropped:
-/// a turn is never gained. A pair that is not both fair drops a [spent](SPENT)
+/// no turn moved. The word holds no turn of the server's own, which its
+/// receive moved back into its slice ([`keep_own_turn`]). A pair that is not both fair drops a [spent](SPENT)
 /// mark from the server's word ([`drop_spent`]).
 ///
 /// # Safety

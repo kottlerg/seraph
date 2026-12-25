@@ -652,7 +652,12 @@ impl Model
     {
         if self.fair(server) && self.fair(caller)
         {
-            self.keeps_slice(server);
+            // A turn it takes while it runs is one the tail behind it did not
+            // count.
+            if let Some(cpu) = self.threads[server].place.runs_on()
+            {
+                self.outrun(cpu);
+            }
             let ticks = std::mem::take(&mut self.threads[caller].turn.ticks);
             self.threads[server].turn = Turn {
                 owner: Some(caller),
@@ -666,24 +671,14 @@ impl Model
         }
     }
 
-    /// `server` takes a caller's turn in place of what it ran on, which leaves
-    /// it its slice: where it runs, the threads behind it wait for that too.
-    fn keeps_slice(&mut self, server: Tid)
+    /// What is left of a receiving `server`'s own turn is its slice again.
+    fn keep_own_turn(&mut self, server: Tid)
     {
-        let Some(cpu) = self.threads[server].place.runs_on()
-        else
+        let server = &mut self.threads[server];
+        if server.turn.owner.is_none() && server.turn.ticks > 0
         {
-            return;
-        };
-        self.outrun(cpu);
-        let level = self.threads[server].level;
-        let slice = u64::from(self.threads[server].slice.min(quantum_ticks(level)));
-        for pass in self.promised_on(cpu)
-        {
-            if let Some((_, left)) = pass.before.iter_mut().find(|(q, _)| *q == server)
-            {
-                *left = slice;
-            }
+            let own = std::mem::take(&mut server.turn.ticks);
+            server.slice = u32::try_from(own).expect("a turn is a quantum at most");
         }
     }
 
@@ -1086,6 +1081,7 @@ impl Model
     /// The running `server` binds the next caller, or parks.
     fn receive(&mut self, server: Tid) -> After
     {
+        self.keep_own_turn(server);
         let Some(caller) = self.threads[server].senders.pop_front()
         else
         {

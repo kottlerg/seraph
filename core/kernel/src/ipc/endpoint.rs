@@ -1037,6 +1037,9 @@ pub unsafe fn endpoint_recv(
 {
     // SAFETY: server is the running thread; no lock held (contract).
     unsafe { release_unreplied_caller(server) };
+    // SAFETY: server is the running thread, in a syscall, whose interrupts are
+    // masked.
+    unsafe { crate::sched::turn::keep_own_turn(server) };
 
     // The raw pointer, whose provenance covers the slot hints after the state.
     let ep_slot = ep;
@@ -1522,6 +1525,9 @@ pub unsafe fn endpoint_try_recv(
     server: *mut ThreadControlBlock,
 ) -> Result<BoundSender, RecvMiss>
 {
+    // SAFETY: server is the running thread, in a syscall, whose interrupts are
+    // masked.
+    unsafe { crate::sched::turn::keep_own_turn(server) };
     // SAFETY: ep validated by caller.
     let ep = unsafe { &mut *ep };
     // SAFETY: paired with unlock_raw below.

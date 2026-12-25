@@ -691,6 +691,8 @@ impl Kernel
     /// The running `server` binds the next caller, or parks.
     fn receive(&mut self, server: Tid) -> After
     {
+        // SAFETY: the running thread, a live test TCB.
+        unsafe { turn::keep_own_turn(self.tcbs[server]) };
         let Some(caller) = self.senders[server].pop_front()
         else
         {

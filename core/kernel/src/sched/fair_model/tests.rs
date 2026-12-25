@@ -80,7 +80,8 @@ impl Pair
 }
 
 /// Every event of a machine of `cpus` CPUs and `threads` threads that is
-/// enabled now, the levels a change names being `levels`.
+/// enabled now, the levels a change names being `levels`. A CPU that owes its
+/// return to user mode takes no further tick before it.
 fn events(m: &Model, levels: &[u8]) -> Vec<Event>
 {
     let (cpus, threads) = (m.cpus.len(), m.threads.len());
@@ -111,7 +112,13 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
         all.extend(levels.iter().map(|&l| Event::Level(t, l)));
         all.push(Event::Exit(t));
     }
-    all.retain(|&e| m.enabled(e));
+    all.retain(|&e| {
+        let owes = ticks(m, e).is_some_and(|cpu| {
+            let c = &m.cpus[cpu];
+            c.displaced || c.owes || c.stale
+        });
+        m.enabled(e) && !owes
+    });
     all
 }
 
@@ -164,8 +171,7 @@ fn ticks(m: &Model, e: Event) -> Option<usize>
 }
 
 /// An event drawn by the weight of its kind, then evenly among its kind's.
-/// The CPU that owes its return to user mode takes no further tick before it,
-/// no thread exits once 4 are left, and only the first `services` threads
+/// No thread exits once 4 are left, and only the first `services` threads
 /// receive, are called, and call none.
 fn draw(m: &Model, draws: &mut Draws, services: usize) -> Option<Event>
 {
@@ -173,11 +179,6 @@ fn draw(m: &Model, draws: &mut Draws, services: usize) -> Option<Event>
     let serves = |cpu: usize| m.cpus[cpu].runs.is_some_and(|t| t < services);
     let mut all = events(m, &[1, 4, RT]);
     all.retain(|e| {
-        if let Some(cpu) = ticks(m, *e)
-        {
-            let c = &m.cpus[cpu];
-            return !(c.displaced || c.owes || c.stale);
-        }
         if let Event::Call(cpu, server) = *e
         {
             return server < services && (services == m.threads.len() || !serves(cpu));
@@ -387,6 +388,54 @@ fn a_due_tail_displaces_a_server_whose_callers_turns_last_one_tick()
     let mut run = Pair::new(2, threads);
     busy_service(&mut run, 40);
     assert!(run.model.due_turns[0] > 0, "due turns taken");
+}
+
+// Defect caught: a server that takes a call in the middle of its own turn and
+// then runs a whole slice beside it, when the call brings no tick, so that it
+// holds the tail behind it for almost two turns.
+#[test]
+fn a_call_taken_amid_a_servers_own_turn_leaves_it_the_rest_of_that_turn()
+{
+    let threads = &[
+        (1, Some(0)),
+        (4, Some(0)),
+        (2, Some(0)),
+        (8, Some(0)),
+        (4, Some(1)),
+        (4, Some(1)),
+        (2, Some(1)),
+        (1, Some(1)),
+    ];
+    let mut run = Pair::new(2, threads);
+    // Thread 6 runs out the turn thread 7 lent it, and calls 1 with no tick.
+    run.apply_all(&[Event::Wake(6, 1), Event::Dispatch(1), Event::Receive(1)]);
+    run.apply_all(&[Event::Wake(7, 1), Event::Dispatch(1), Event::Call(1, 6)]);
+    run.apply_all(&[Event::Tick(1), Event::Call(1, 1)]);
+    // Threads 4 and 5 call 0, which runs on their turns until the tail behind
+    // it, 1 and then 2, is due.
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+    run.apply_all(&[Event::Wake(3, 0), Event::Dispatch(0)]);
+    for caller in [4, 5]
+    {
+        run.apply_all(&[
+            Event::Wake(caller, 1),
+            Event::Dispatch(1),
+            Event::Call(1, 0),
+        ]);
+    }
+    run.apply_all(&[Event::Wake(1, 0), Event::Block(0), Event::Wake(2, 0)]);
+    run.apply_all(&[Event::Tick(0); 3]);
+    run.apply(Event::ReplyReceive(0));
+    run.apply_all(&[Event::Tick(0); 3]);
+    // Thread 1 takes the call after three of its four ticks.
+    run.apply_all(&[Event::Tick(0); 3]);
+    run.apply(Event::Receive(0));
+    while run.model.cpus[0].runs == Some(1)
+    {
+        run.apply(Event::Tick(0));
+    }
+    assert_eq!(run.model.cpus[0].clock, 10);
+    assert_eq!(run.model.cpus[0].runs, Some(2));
 }
 
 /// A server, two threads that call it in a loop and two that compute, on the

@@ -14,7 +14,7 @@ virtio/rng/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # READ_AUTHORITY right gate, read length arithmetic (host-tested)
+    ├── lib.rs                 # Read length arithmetic (host-tested)
     └── main.rs                # Driver entry, PCI bring-up, requestq, IPC service loop
 ```
 
@@ -42,16 +42,16 @@ Responsibilities](../../../devmgr/docs/responsibilities.md#responsibilities)).
 
 ## Messages
 
-Synchronous call/reply (`SYS_IPC_CALL`). The label, its reply codec, the right and the error
-codes live in [`shared/hwrng-protocol`](../../../../shared/hwrng-protocol/README.md), which
-specifies the wire shape. No label takes a cap: the driver deletes every cap a request carries
-before it replies.
+Synchronous call/reply (`SYS_IPC_CALL`). The label, its reply codec, the right, the gate table
+and the error codes live in
+[`shared/hwrng-protocol`](../../../../shared/hwrng-protocol/README.md), which specifies the wire
+shape. The driver's request gate checks every request against `hwrng_protocol::TABLE` and answers
+any other request than the one below `ipc::gate::REQUEST_REFUSED` at once, its caps deleted.
 
 ### Label 1: `READ`
 
-**Request:** `data[0]` is `n`, the most bytes the caller takes (no data word asks for 0). Gated
-by `READ_AUTHORITY`: a caller whose badge lacks it gets `UNAUTHORIZED` (`2`) at once, and
-nothing is posted to the device.
+**Request:** `data[0]` is `n`, the most bytes the caller takes; no cap. The caller's badge must
+carry `READ_AUTHORITY`.
 
 **Reply (`SUCCESS`):** `data[0]` is the byte count `k`, at most `min(n, MAX_READ_BYTES)` (504),
 and the bytes follow from `data[1]`, packed little-endian. `READ(0)` answers `k` = 0 without

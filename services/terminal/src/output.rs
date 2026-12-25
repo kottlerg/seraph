@@ -126,7 +126,7 @@ impl Sink
 fn fb_set_attrs(cap: u64, fg: [u8; 3], bg: [u8; 3], ipc_buf: *mut u64) -> bool
 {
     let payload = [fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]];
-    let msg = IpcMessage::builder(fb_labels::FB_SET_ATTRS | (6u64 << 16))
+    let msg = IpcMessage::builder(fb_labels::FB_SET_ATTRS)
         .bytes(0, &payload)
         .build();
     // SAFETY: ipc_buf is this thread's kernel-registered IPC buffer.

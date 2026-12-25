@@ -18,6 +18,7 @@
 //! authority. A consumer of the class decides what the bytes are for.
 
 use hwrng_protocol::{MAX_READ_BYTES, errors as hwrng_errors};
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, devmgr_labels, memmgr_errors, memmgr_labels};
 use std::os::seraph::{StartupInfo, reserve_pages, startup_info};
@@ -701,23 +702,16 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut RngRuntime) -> !
         };
         guard.on_success();
 
-        // No label takes a cap: delete every cap the request carries, which
-        // would otherwise take a slot of this driver's `CSpace` for good.
-        for &cap in msg.caps()
+        match gate(&hwrng_protocol::TABLE, &msg)
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        if !virtio_rng::authorized(msg.label, msg.badge)
-        {
-            reply_status(hwrng_errors::UNAUTHORIZED, &mut reply);
-        }
-        else if msg.label == hwrng_protocol::READ
-        {
-            handle_read(rt, hwrng_protocol::requested_len(msg.words()), &mut reply);
-        }
-        else
-        {
-            reply_status(hwrng_errors::UNKNOWN_OPCODE, &mut reply);
+            Ok(admitted) => match admitted.op()
+            {
+                hwrng_protocol::Op::Read =>
+                {
+                    handle_read(rt, hwrng_protocol::requested_len(&admitted), &mut reply);
+                }
+            },
+            Err(refused) => reply.set(refused.reply()),
         }
     }
 }

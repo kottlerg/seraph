@@ -25,7 +25,9 @@
 use core::fmt;
 use core::time::Duration;
 
-use ipc::blk_errors;
+use ipc::badge::{Badge, IDENTITY_MASK, Rights};
+use ipc::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+use ipc::{blk_errors, blk_labels};
 
 /// Bytes per `VirtIO` block sector: the unit of a request header's `sector`
 /// field and of the `capacity` config field, whatever the device's logical
@@ -224,28 +226,43 @@ impl PartitionTable
 /// `blk_labels::MOUNT_AUTHORITY` holder registers, and this bound.
 pub const MAX_REGIONS_PER_PARTITION: usize = 4;
 
-/// The region identifier of [`SWEEPER_BADGE`]: the largest the identity
-/// field holds, above every identifier a registration takes.
-const SWEEPER_ID: u64 = ipc::badge::IDENTITY_MASK;
-
 /// Badge of the SEND on its own service endpoint through which the driver's
 /// sweeper thread hands the service loop each sole-reference post, so every
-/// change to the region table is made on the service loop's thread: a
-/// region badge (`blk_labels::REGION`) of the reserved identifier
-/// [`SWEEPER_ID`].
-pub const SWEEPER_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
-    ipc::blk_labels::REGION,
-    ipc::badge::Rights::NONE,
-    SWEEPER_ID,
-)
-.raw();
+/// change to the region table is made on the service loop's thread: the one
+/// badge the driver mints of its own kind (`blk_labels::DRIVER`).
+pub const SWEEPER_BADGE: u64 = Badge::with_identity_bits(blk_labels::DRIVER, Rights::NONE, 1).raw();
 
 /// Label of the sweeper thread's request to the service loop: `data[0]` the
 /// correlator of a sole-reference post a sweep queue received, `data[1]` the
-/// key of that queue ([`SweepQueues`]). Honoured only from
-/// [`SWEEPER_BADGE`]: any other sender is answered
-/// `blk_errors::UNKNOWN_OPCODE`. Above every `blk_labels` label.
+/// key of that queue ([`SweepQueues`]). Served on the driver's own kind
+/// alone ([`SWEEP_TABLE`]). Above every `blk_labels` label.
 pub const SWEEP: u64 = 0x100;
+
+/// The operations of the driver's own threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnOp
+{
+    /// [`SWEEP`].
+    Sweep,
+}
+
+/// The table the service loop checks a request from the driver's own threads
+/// against, one whose badge is of the `blk_labels::DRIVER` kind; every other
+/// request is `blk_labels::TABLE`'s.
+pub const SWEEP_TABLE: Table<OwnOp, BadgeLayout> = Table::new(&[Row {
+    op: OwnOp::Sweep,
+    opcode: SWEEP,
+    mask: WHOLE_LABEL,
+    kind: blk_labels::DRIVER,
+    rights: Need::Nothing,
+    words: Count::exactly(2),
+    caps: Count::exactly(0),
+}]);
+
+const _: () = assert!(
+    SWEEP_TABLE.serves_labels(&[SWEEP]),
+    "the sweep label has no row"
+);
 
 /// One registration: an identifier no earlier registration had, from
 /// [`RegionTable`]'s counter. Identifiers are never reused, so an
@@ -258,16 +275,11 @@ impl RegionId
 {
     /// The badge of the region cap: a region badge
     /// (`blk_labels::region_badge`) over the identifier, which a registration
-    /// takes below [`SWEEPER_ID`], within the identity field.
+    /// takes within the identity field.
     #[must_use]
     pub fn badge(self) -> u64
     {
-        ipc::badge::Badge::with_identity_bits(
-            ipc::blk_labels::REGION,
-            ipc::badge::Rights::NONE,
-            self.0,
-        )
-        .raw()
+        Badge::with_identity_bits(blk_labels::REGION, Rights::NONE, self.0).raw()
     }
 
     /// The correlator the region's sole-reference binding posts: the
@@ -279,66 +291,12 @@ impl RegionId
     }
 
     /// The registration a correlator (or a region badge's identity) names, or
-    /// `None` for a value no registration takes: 0, or the sweeper's
-    /// identifier or one above it.
+    /// `None` for a value no registration takes: 0, or one past the
+    /// identity field.
     #[must_use]
     pub fn from_correlator(correlator: u64) -> Option<Self>
     {
-        (correlator != 0 && correlator < SWEEPER_ID).then_some(Self(correlator))
-    }
-}
-
-/// Who sent a request, as its badge says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Caller
-{
-    /// No badge; the driver serves no such caller.
-    Unbadged,
-    /// A whole-disk cap: a client badge carrying
-    /// `blk_labels::MOUNT_AUTHORITY`. The badge is the partition key its
-    /// regions count against.
-    WholeDisk(u64),
-    /// A partition badge the driver minted at `REGISTER_PARTITION`.
-    Partition(u64),
-    /// A region cap's badge.
-    Region(RegionId),
-    /// The driver's own sweeper thread ([`SWEEPER_BADGE`]).
-    Sweeper,
-    /// A badge of no other variant: a region badge that names no
-    /// registration the driver can make, a client badge with rights but not
-    /// `blk_labels::MOUNT_AUTHORITY` or with no right over an identity no
-    /// partition takes, or a badge of a kind the endpoint does not define.
-    Unknown,
-}
-
-impl Caller
-{
-    /// Classify `badge`.
-    #[must_use]
-    pub fn of(badge: u64) -> Self
-    {
-        if badge == 0
-        {
-            Caller::Unbadged
-        }
-        else if ipc::blk_labels::is_whole_disk(badge)
-        {
-            Caller::WholeDisk(badge)
-        }
-        else if ipc::blk_labels::is_partition(badge)
-        {
-            Caller::Partition(badge)
-        }
-        else if badge == SWEEPER_BADGE
-        {
-            Caller::Sweeper
-        }
-        else
-        {
-            ipc::blk_labels::region_identity(badge)
-                .and_then(RegionId::from_correlator)
-                .map_or(Caller::Unknown, Caller::Region)
-        }
+        (correlator != 0 && correlator <= IDENTITY_MASK).then_some(Self(correlator))
     }
 }
 
@@ -458,8 +416,8 @@ pub enum Post<K>
 pub struct RegionTable<K>
 {
     entries: Vec<Entry<K>>,
-    /// Next fresh identifier. It only grows, and stays below
-    /// [`SWEEPER_ID`]: reaching it takes 2^48 registrations.
+    /// Next fresh identifier. It only grows, to one past the identity
+    /// field at most: reaching that takes 2^48 registrations.
     next_id: u64,
 }
 
@@ -492,13 +450,13 @@ impl<K> RegionTable<K>
     /// again: a binding made for it may still post.
     pub fn admit(&mut self, partition: u64) -> Option<RegionId>
     {
-        if self.live_of(partition) >= MAX_REGIONS_PER_PARTITION || self.next_id >= SWEEPER_ID
+        if self.live_of(partition) >= MAX_REGIONS_PER_PARTITION || self.next_id > IDENTITY_MASK
         {
             return None;
         }
         self.entries.try_reserve(1).ok()?;
         let id = RegionId(self.next_id);
-        // Below SWEEPER_ID, checked above: no saturation.
+        // Within the identity field, checked above: no saturation.
         self.next_id = self.next_id.saturating_add(1);
         Some(id)
     }
@@ -792,8 +750,8 @@ pub enum Scope
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionRefusal
 {
-    /// The badge reaches nothing: unbadged, a region's or the sweeper's, or
-    /// a partition badge never minted or retired (`blk_errors::OUT_OF_BOUNDS`).
+    /// The badge reaches nothing: no whole-disk badge, and no partition
+    /// badge that stands (`blk_errors::OUT_OF_BOUNDS`).
     NoScope,
     /// The badge's regions are at their bound, or the driver cannot pay for
     /// the region's entry (`blk_errors::REGION_LIMIT`).
@@ -913,12 +871,11 @@ impl<K> Grants<K>
     #[must_use]
     pub fn scope(&self, badge: u64) -> Option<Scope>
     {
-        match Caller::of(badge)
+        if blk_labels::is_whole_disk(badge)
         {
-            Caller::WholeDisk(_) => Some(Scope::WholeDisk),
-            Caller::Partition(badge) => self.partitions.lookup(badge).map(Scope::Partition),
-            Caller::Unbadged | Caller::Region(_) | Caller::Sweeper | Caller::Unknown => None,
+            return Some(Scope::WholeDisk);
         }
+        self.partitions.lookup(badge).map(Scope::Partition)
     }
 
     /// Retire the partition grant `badge` names: remove the badge, so no
@@ -928,7 +885,7 @@ impl<K> Grants<K>
     /// is no live partition badge (a whole-disk badge, a retired one).
     pub fn retire(&mut self, badge: u64, mut release: impl FnMut(Region, K)) -> bool
     {
-        if !matches!(Caller::of(badge), Caller::Partition(_)) || !self.partitions.remove(badge)
+        if !self.partitions.remove(badge)
         {
             return false;
         }
@@ -1692,8 +1649,7 @@ mod tests
     }
 
     // Defect caught: a partition badge minted past the identity field (into
-    // the rights or kind), over devmgr's reserved identity, or that reads as
-    // another caller.
+    // the rights or kind), or over devmgr's reserved identity.
     #[test]
     fn partition_badges_stop_at_the_identity_field()
     {
@@ -1706,7 +1662,6 @@ mod tests
         t.next_identity = ipc::badge::IDENTITY_MASK;
         let last = t.register(0, 1).expect("last fresh badge");
         assert_eq!(last, ipc::badge::IDENTITY_MASK);
-        assert_eq!(Caller::of(last), Caller::Partition(last));
         assert_eq!(t.register(1, 1), None);
         assert_eq!(t.register(0, 1), None);
         assert!(t.lookup(last).is_some());
@@ -1730,8 +1685,8 @@ mod tests
     #[test]
     fn reply_label_is_device_fault_for_every_other_outcome()
     {
-        // 0xFF is the driver's not-completed sentinel: forwarded raw it read
-        // as UNKNOWN_OPCODE.
+        // 0xFF is the driver's not-completed sentinel, which is no
+        // `blk_errors` code.
         for outcome in [
             IoOutcome::Completed { status: 0xFF },
             IoOutcome::Completed { status: 3 },
@@ -1753,63 +1708,112 @@ mod tests
         }
     }
 
-    #[test]
-    fn a_region_badge_and_its_correlator_round_trip_and_name_one_registration()
+    /// The registration the service loop reads from a badge its gate admits
+    /// for a region label.
+    fn region_of(badge: u64) -> Option<RegionId>
     {
-        let id = RegionId(7);
-        assert_eq!(
-            ipc::blk_labels::region_identity(id.badge()),
-            Some(id.correlator())
-        );
-        assert_eq!(Caller::of(id.badge()), Caller::Region(id));
-        assert_eq!(RegionId::from_correlator(id.correlator()), Some(id));
-        assert_ne!(id.badge(), RegionId(8).badge());
-        // The largest identifier a registration takes still decodes.
-        let last = RegionId(SWEEPER_ID - 1);
-        assert_eq!(Caller::of(last.badge()), Caller::Region(last));
+        let admitted = blk_labels::TABLE
+            .admit(blk_labels::BLK_READ_REGION, badge, 3, 0)
+            .ok()?;
+        RegionId::from_correlator(admitted.badge.identity)
+    }
+
+    // Defect caught: a region cap whose requests reach another registration,
+    // the largest identifier included, or a badge of another minter's that
+    // reaches one.
+    #[test]
+    fn a_region_badge_names_its_registration_alone()
+    {
+        for id in [RegionId(7), RegionId(IDENTITY_MASK)]
+        {
+            assert_eq!(region_of(id.badge()), Some(id));
+            assert_eq!(RegionId::from_correlator(id.correlator()), Some(id));
+        }
+        assert_ne!(RegionId(7).badge(), RegionId(8).badge());
+        for badge in [
+            0,
+            blk_labels::region_badge(0).unwrap(),
+            blk_labels::partition_badge(7).unwrap(),
+            ipc::devmgr_labels::driver_badge(blk_labels::MOUNT_AUTHORITY),
+            SWEEPER_BADGE,
+        ]
+        {
+            assert_eq!(region_of(badge), None, "badge {badge:#x}");
+        }
     }
 
     #[test]
     fn a_correlator_no_registration_takes_names_no_region()
     {
-        for c in [0, SWEEPER_ID, SWEEPER_ID + 1, u64::MAX]
+        for c in [0, IDENTITY_MASK + 1, u64::MAX]
         {
             assert_eq!(RegionId::from_correlator(c), None, "{c:#x}");
         }
-        assert_eq!(
-            Caller::of(ipc::blk_labels::region_badge(0).unwrap()),
-            Caller::Unknown
-        );
     }
 
-    // Defect caught: a badge read as the wrong caller by its kind and
-    // rights, devmgr's badge of a class granting no right read as a
-    // partition, or a badge of a kind the endpoint does not define served.
+    // Defect caught: a grant's range, or the whole disk, reached on a badge
+    // that carries neither: a wider client badge without the mount right, or
+    // one of another kind over a live grant's identity.
     #[test]
-    fn a_badge_classifies_by_its_kind_and_rights()
+    fn a_badge_scopes_by_the_mount_right_or_its_grant()
     {
-        use ipc::badge::{Badge, Kind, Rights};
-        let whole = ipc::devmgr_labels::driver_badge(ipc::blk_labels::MOUNT_AUTHORITY);
-        let partition = ipc::blk_labels::partition_badge(2).unwrap();
-        assert_eq!(Caller::of(0), Caller::Unbadged);
-        assert_eq!(Caller::of(whole), Caller::WholeDisk(whole));
-        assert_eq!(Caller::of(partition), Caller::Partition(partition));
-        assert_eq!(Caller::of(SWEEPER_BADGE), Caller::Sweeper);
+        use ipc::badge::Kind;
+        let mut g: Grants<()> = Grants::new();
+        let grant = g.register_partition(8, 4).expect("grant");
+        let whole = ipc::devmgr_labels::driver_badge(blk_labels::MOUNT_AUTHORITY);
+        assert_eq!(g.scope(whole), Some(Scope::WholeDisk));
+        assert!(matches!(g.scope(grant), Some(Scope::Partition(_))));
+        let identity = Badge::from_raw(grant).identity();
+        for badge in [
+            0,
+            SWEEPER_BADGE,
+            ipc::devmgr_labels::driver_badge(Rights::NONE),
+            blk_labels::region_badge(identity).unwrap(),
+            Badge::new(Kind::CLIENT, Rights::bit::<1>(), identity)
+                .unwrap()
+                .raw(),
+            Badge::new(blk_labels::REGION, blk_labels::MOUNT_AUTHORITY, identity)
+                .unwrap()
+                .raw(),
+        ]
+        {
+            assert_eq!(g.scope(badge), None, "badge {badge:#x}");
+        }
+    }
+
+    // Defect caught: a client's request served as the sweeper's, which would
+    // end another client's region, or the sweeper's refused.
+    #[test]
+    fn the_sweep_label_is_served_on_the_drivers_own_badge_alone()
+    {
+        use ipc::gate::Refusal;
+        let decide =
+            |badge, words, caps| SWEEP_TABLE.admit(SWEEP, badge, words, caps).map(|a| a.op);
+        assert_eq!(decide(SWEEPER_BADGE, 2, 0), Ok(OwnOp::Sweep));
+        for badge in [
+            0,
+            ipc::devmgr_labels::driver_badge(blk_labels::MOUNT_AUTHORITY),
+            blk_labels::partition_badge(2).unwrap(),
+            RegionId(1).badge(),
+        ]
+        {
+            assert_eq!(decide(badge, 2, 0), Err(Refusal::WrongKind));
+        }
+        assert_eq!(decide(SWEEPER_BADGE, 1, 0), Err(Refusal::WordCount));
+        assert_eq!(decide(SWEEPER_BADGE, 2, 1), Err(Refusal::CapCount));
         assert_eq!(
-            Caller::of(ipc::devmgr_labels::driver_badge(Rights::NONE)),
-            Caller::Unknown
+            blk_labels::TABLE.admit(SWEEP, SWEEPER_BADGE, 2, 0),
+            Err(Refusal::UnknownLabel)
         );
-        let other_right = Badge::new(Kind::CLIENT, Rights::bit::<1>(), 2)
-            .unwrap()
-            .raw();
-        assert_eq!(Caller::of(other_right), Caller::Unknown);
-        let other_kind = Badge::new(Kind::new::<2>(), Rights::NONE, 2).unwrap().raw();
-        assert_eq!(Caller::of(other_kind), Caller::Unknown);
-        // The mount right decides on a client badge, whatever else it carries.
-        let wider = Badge::new(Kind::CLIENT, Rights::first::<12>(), 9)
-            .unwrap()
-            .raw();
-        assert_eq!(Caller::of(wider), Caller::WholeDisk(wider));
+        for label in blk_labels::LABELS
+        {
+            assert_eq!(
+                blk_labels::TABLE
+                    .admit(label, SWEEPER_BADGE, 2, 0)
+                    .map(|a| a.op),
+                Err(Refusal::WrongKind)
+            );
+        }
     }
 
     #[test]
@@ -1955,7 +1959,7 @@ mod tests
         // Admitted but not yet inserted: no region of it is live.
         assert_eq!(t.post(id.correlator()), Post::Stale);
         t.insert(id, region(1), 0).unwrap();
-        for c in [0, id.correlator() + 1, SWEEPER_ID, u64::MAX]
+        for c in [0, id.correlator() + 1, IDENTITY_MASK + 1, u64::MAX]
         {
             assert_eq!(t.post(c), Post::Stale);
         }
@@ -1975,16 +1979,16 @@ mod tests
     }
 
     #[test]
-    fn identifiers_stop_short_of_the_sweepers()
+    fn identifiers_stop_at_the_identity_field()
     {
         let mut t: RegionTable<()> = RegionTable::new();
-        t.next_id = SWEEPER_ID - 1;
+        t.next_id = IDENTITY_MASK;
         let last = t.admit(1).expect("the last identifier");
-        assert_eq!(last, RegionId(SWEEPER_ID - 1));
+        assert_eq!(last, RegionId(IDENTITY_MASK));
         assert_eq!(t.admit(1), None);
         assert_eq!(t.admit(2), None);
         t.insert(last, region(1), ()).unwrap();
-        assert_ne!(last.badge(), SWEEPER_BADGE);
+        assert!(t.get(last).is_some());
     }
 
     #[test]

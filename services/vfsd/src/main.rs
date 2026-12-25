@@ -2471,9 +2471,7 @@ impl grant::GrantOps for PartitionIo
     /// Anything but its success is logged.
     fn retire(&mut self, cap: u64) -> grant::Step
     {
-        let msg = IpcMessage::builder(blk_labels::BLK_RETIRE_PARTITION)
-            .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-            .build();
+        let msg = IpcMessage::new(blk_labels::BLK_RETIRE_PARTITION);
         // SAFETY: self.0 is the registered IPC buffer page.
         let reply = unsafe { ipc::ipc_call(cap, &msg, self.0) };
         match &reply
@@ -2663,9 +2661,8 @@ pub(crate) fn derive_and_register_partition(
 ) -> Option<u64>
 {
     let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .word(1, base_lba)
-        .word(2, length_lba)
+        .word(0, base_lba)
+        .word(1, length_lba)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let Ok(reply) = (unsafe { ipc::ipc_call(blk_ep, &msg, ipc_buf) })

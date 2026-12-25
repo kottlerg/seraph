@@ -133,11 +133,11 @@ it has sent, which stay in its own address space until they are overwritten.
 ## Service
 
 The driver serves `hwrng_protocol::READ` on its service endpoint as
-[shared/hwrng-protocol/README.md](../../../shared/hwrng-protocol/README.md) specifies: gated by
-`READ_AUTHORITY`, at most `min(n, MAX_READ_BYTES)` bytes per reply, `UNKNOWN_OPCODE` for
-any other label, and every capability a request carries deleted before the reply. Its log names
-the interface it found and the first `READ` answered with bytes, and, at debug, the probe's
-success.
+[shared/hwrng-protocol/README.md](../../../shared/hwrng-protocol/README.md) specifies: at most
+`min(n, MAX_READ_BYTES)` bytes per reply. Its request gate checks every request against
+`hwrng_protocol::TABLE` and refuses any that is not a `READ` of one data word and no capability
+on a badge with `READ_AUTHORITY`, deleting its capabilities. Its log names the interface it found
+and the first `READ` answered with bytes, and, at debug, the probe's success.
 
 ---
 
@@ -146,9 +146,8 @@ success.
 The library (`src/lib.rs` and its modules) holds everything the driver does with the window, and
 its host tests run it against a simulated TPM 2.0 behind a FIFO window and a CRB window
 (`src/sim.rs`): the interface id, both interfaces' transactions, the start-up on
-`TPM_RC_INITIALIZE`, the retried codes, the per-call limit, the bounds, malformed responses, CRB
-buffers outside the window, and the right gate. The bootloader's host tests cover the `TPM2`
-table's seed.
+`TPM_RC_INITIALIZE`, the retried codes, the per-call limit, the bounds, malformed responses, and
+CRB buffers outside the window. The bootloader's host tests cover the `TPM2` table's seed.
 
 `cargo xtask test tpm` (x86-64) boots the default boot set once with QEMU's `tpm-tis` device
 and once with `tpm-crb`, each backed by `swtpm` on a fresh state, and passes when the driver

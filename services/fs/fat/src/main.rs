@@ -487,9 +487,7 @@ fn validate_bpb(caps: &FatCaps, state: &mut FatState, cache: &PageCache, ipc_buf
 /// ([`fat_parse::is_sector_size`]).
 fn query_geometry(block_dev: u64, ipc_buf: *mut u64) -> Option<(u32, u64)>
 {
-    let msg = IpcMessage::builder(ipc::blk_labels::BLK_GET_GEOMETRY)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .build();
+    let msg = IpcMessage::new(ipc::blk_labels::BLK_GET_GEOMETRY);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { cache::block_call(block_dev, &msg, ipc_buf) }?;
     drop_caps(reply.caps());

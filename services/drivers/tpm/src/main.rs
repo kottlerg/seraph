@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use driver_binding::resources::{self, PlatformDelivery, Resource};
 use hwrng_protocol::{MAX_READ_BYTES, errors as hwrng_errors};
 use ipc::IpcMessage;
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use std::os::seraph::{reserve_pages, startup_info};
 use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
@@ -399,23 +400,16 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, reader: &mut Reader) -> !
         };
         guard.on_success();
 
-        // No label takes a cap: delete every cap the request carries, which
-        // would otherwise take a slot of this driver's `CSpace` for good.
-        for &cap in msg.caps()
+        match gate(&hwrng_protocol::TABLE, &msg)
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        if !tpm::authorized(msg.label, msg.badge)
-        {
-            reply_status(hwrng_errors::UNAUTHORIZED, &mut reply);
-        }
-        else if msg.label == hwrng_protocol::READ
-        {
-            reader.read(hwrng_protocol::requested_len(msg.words()), &mut reply);
-        }
-        else
-        {
-            reply_status(hwrng_errors::UNKNOWN_OPCODE, &mut reply);
+            Ok(admitted) => match admitted.op()
+            {
+                hwrng_protocol::Op::Read =>
+                {
+                    reader.read(hwrng_protocol::requested_len(&admitted), &mut reply);
+                }
+            },
+            Err(refused) => reply.set(refused.reply()),
         }
     }
 }

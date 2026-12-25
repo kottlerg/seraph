@@ -9,8 +9,6 @@
 //! framebuffer and validates the framebuffer geometry its pointer
 //! arithmetic relies on. It touches only the memory it is handed, so a
 //! host test can drive it over a heap buffer; the driver binary
-//! (`main.rs`) supplies the real MMIO mapping. [`authority::authorized`]
-//! is the service endpoint's gate on the client kind and its rights.
+//! (`main.rs`) supplies the real MMIO mapping.
 
-pub mod authority;
 pub mod render;

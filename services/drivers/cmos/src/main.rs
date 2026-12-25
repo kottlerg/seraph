@@ -20,6 +20,7 @@
 
 use cmos_rtc::{Calendar, CmosRegs, epoch_us};
 use driver_binding::resources::{self, PlatformDelivery, Resource};
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, devmgr_labels, rtc_errors, rtc_labels};
 use std::os::seraph::startup_info;
@@ -168,22 +169,14 @@ fn snapshot_cmos(century_reg: Option<u8>) -> Option<Calendar>
 
 // ── Service loop ───────────────────────────────────────────────────────────
 
-fn handle_request(msg: &IpcMessage, century_reg: Option<u8>, out: &mut Reply)
+/// The reply to an admitted read of the clock: the chip's time, read now.
+fn epoch_reply(century_reg: Option<u8>) -> IpcMessage
 {
-    let reply = match msg.label
+    match snapshot_cmos(century_reg).and_then(epoch_us)
     {
-        rtc_labels::RTC_GET_EPOCH_TIME if !rtc_labels::served_on(msg.label, msg.badge) =>
-        {
-            IpcMessage::new(rtc_errors::UNAUTHORIZED)
-        }
-        rtc_labels::RTC_GET_EPOCH_TIME => match snapshot_cmos(century_reg).and_then(epoch_us)
-        {
-            Some(us) => IpcMessage::builder(rtc_errors::SUCCESS).word(0, us).build(),
-            None => IpcMessage::new(rtc_errors::READ_FAILED),
-        },
-        _ => IpcMessage::new(rtc_errors::UNKNOWN_OPCODE),
-    };
-    out.set(reply);
+        Some(us) => IpcMessage::builder(rtc_errors::SUCCESS).word(0, us).build(),
+        None => IpcMessage::new(rtc_errors::READ_FAILED),
+    }
 }
 
 fn service_loop(service_ep: u64, century_reg: Option<u8>, ipc_buf: *mut u64) -> !
@@ -204,14 +197,14 @@ fn service_loop(service_ep: u64, century_reg: Option<u8>, ipc_buf: *mut u64) -> 
             }
         };
         guard.on_success();
-        // No label takes a cap: delete every cap the request carries before
-        // it is served, a refused badge's and an unknown label's included. A
-        // cap left here would take a slot of this driver's `CSpace` for good.
-        for &cap in msg.caps()
+        reply.set(match gate(&rtc_labels::TABLE, &msg)
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        handle_request(&msg, century_reg, &mut reply);
+            Ok(admitted) => match admitted.op()
+            {
+                rtc_labels::Op::GetEpochTime => epoch_reply(century_reg),
+            },
+            Err(refused) => refused.reply(),
+        });
     }
 }
 

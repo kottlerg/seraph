@@ -524,12 +524,13 @@ service executes as built, since procmgr verified it.
 **Fuzz targets and proof harnesses.**
 
 - `hwrng-protocol` (`xtask/fuzz/targets/src/bin/hwrng-protocol.rs`) drives
-  `hwrng_protocol::property::hwrng_protocol_holds` over a request and a reply, from the seeds in
+  `hwrng_protocol::property::hwrng_protocol_holds` over a request, its gate
+  (`hwrng_protocol::TABLE`) included, and a reply, from the seeds in
   `shared/hwrng-protocol/fuzz/hwrng-protocol/seeds/`; a pull request whose change can affect it runs
   it locally (`cargo xtask fuzz hwrng-protocol`, [testing.md](testing.md) § Fuzzing),
   `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`, and the campaign for 30 minutes.
-- The `proofs` module of `shared/hwrng-protocol/src/lib.rs` proves `requested_len` on every request
-  and, by induction over a reply's words, `decode_reply` and `encode_reply`
+- The `proofs` module of `shared/hwrng-protocol/src/lib.rs` proves the gate and `requested_len` on
+  every request and, by induction over a reply's words, `decode_reply` and `encode_reply`
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
   `namespace_protocol::property::namespace_protocol_holds` over the request gate on the fs-driver
@@ -578,16 +579,20 @@ service executes as built, since procmgr verified it.
   memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and session-endpoint tables
   (`log_labels::TABLE`, `SESSION_TABLE`), init-logd's (`init_log::TABLE`), std's release handler's
   (`fs_release::TABLE`) and logd's read of each minter request, devmgr's, acpid's and the IOMMU
-  drivers' tables, procmgr's tables of its service and crash endpoints (`procmgr_labels::TABLE`,
-  `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`) and its read of each request
-  (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's (`swapd_labels::TABLE`) and the view
-  service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its
-  `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and
-  sessiond's, a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's
-  decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`)
-  and vfsd's of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall
-  wrappers: a creator's bootstrap round, its positional slots, its named entries and a child's
-  request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
+  drivers' tables, the serial, framebuffer, input, RTC and block drivers' (`serial_labels::TABLE`,
+  `fb_labels::TABLE`, `input_labels::TABLE`, `rtc_labels::TABLE`, `blk_labels::TABLE`) with their
+  read of a byte write (`serial_labels::decode_write`, `fb_labels::decode_write`), the `test-fault`
+  and `test-dma` fixtures' (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`), procmgr's tables
+  of its service and crash endpoints (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service
+  endpoint (`vfsd_labels::TABLE`) and its read of each request (`decode_mount`, `decode_unmount`,
+  `decode_minter`), swapd's (`swapd_labels::TABLE`) and the view service's `viewd_labels::TABLE`
+  (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`, `RESOLVE_COMMAND`,
+  `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and sessiond's, a resolver's and
+  the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
+  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
+  of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
+  creator's bootstrap round, its positional slots, its named entries and a child's request
+  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
   request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
@@ -625,17 +630,9 @@ service executes as built, since procmgr verified it.
 
 **Gaps.**
 
-- Each server's dispatcher checks its own labels, word counts, versions and badges, but the requests
-  [shared/ipc/README.md](../shared/ipc/README.md) § Serving lists, which the request gate checks; no
-  shared layer checks the rest until the request gate's conversions
-  ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-  [#1918](https://github.com/kottlerg/seraph/issues/1918)), and no review has yet covered every
-  label of every service against this attacker. The audit of this section
-  ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
-- The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
-  dispatcher, under no shared property, until the request gate's conversions
-  ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-  [#1915](https://github.com/kottlerg/seraph/issues/1915)). Every call of a fatal service to a
+- No review has yet covered every label of every service against this attacker. The audit of this
+  section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
+- The fatal services do not yet meet the four rules everywhere. Every call of a fatal service to a
   less-trusted server, and every per-client resource, that the Mitigations above do not name is a
   gap until the inventory of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with
   its bound; no reply from a less-trusted server is yet decoded whole under rule 1. The calls known

@@ -51,6 +51,8 @@ use std::time::{Duration, Instant};
 
 use driver_binding::decl::{Declaration, Interrupt, InterruptNeed, Match, Reset, Tier};
 use driver_binding::resources::{Endpoints, InterruptKind, Resource};
+use ipc::gate::gate;
+use ipc::test_dma_labels::Op;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, test_dma_labels};
 use std::os::seraph::{reserve_pages, startup_info};
 use syscall_abi::PAGE_SIZE;
@@ -555,18 +557,19 @@ impl Driver
         self.stream.borrow().is_some()
     }
 
-    /// Whether the driver refuses `label` because a stream runs: the probes
+    /// Whether the driver refuses `op` because a stream runs: the probes
     /// that drive the device's DMA engine.
-    fn refuses(&self, label: u64) -> bool
+    fn refuses(&self, op: Op) -> bool
     {
         self.streaming()
-            && matches!(
-                label,
-                test_dma_labels::DMA_PROBE
-                    | test_dma_labels::INTERRUPT_PROBE
-                    | test_dma_labels::INTERRUPT_CHURN
-                    | test_dma_labels::MSI_FORGE
-            )
+            && match op
+            {
+                Op::Probe | Op::InterruptProbe | Op::InterruptChurn | Op::MsiForge => true,
+                Op::Exit | Op::StreamStart | Op::StreamCount | Op::StreamStop | Op::SendCopy =>
+                {
+                    false
+                }
+            }
     }
 
     /// Start the DMA stream (`test_dma_labels::DMA_STREAM_START`): the
@@ -672,23 +675,6 @@ impl Driver
             stream.iova,
             faults.count,
         ])
-    }
-}
-
-/// The reply to a `DMA_STREAM_*` `label`.
-fn stream_reply(driver: &Driver, label: u64, ipc_buf: *mut u64) -> IpcMessage
-{
-    match label
-    {
-        test_dma_labels::DMA_STREAM_START =>
-        {
-            words_reply(driver.stream_start(ipc_buf).as_ref().map(|w| &w[..]))
-        }
-        test_dma_labels::DMA_STREAM_COUNT =>
-        {
-            words_reply(driver.stream_count().as_ref().map(|w| &w[..]))
-        }
-        _ => words_reply(driver.stream_stop(ipc_buf).as_ref().map(|w| &w[..])),
     }
 }
 
@@ -1072,14 +1058,91 @@ fn forge_reply(forge: Option<Forge>) -> IpcMessage
         .build()
 }
 
-/// Answer `INTERRUPT_PROBE`, `INTERRUPT_CHURN`, `DMA_PROBE`, `MSI_FORGE` and the
-/// `DMA_STREAM_*` labels until a `FIXTURE_EXIT`, then exit. While a stream runs the
-/// four probes are refused.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the received `msg` and the `reply` `IpcMessage`s (568 B each) and the builder copies \
-              of the arms; on the 32 KiB main-thread stack of test-dma"
-)]
+/// The reply to `DMA_PROBE` from the probe's findings, logged;
+/// `INVALID_REQUEST` when the probe's setup failed.
+fn probe_reply(driver: &Driver, ipc_buf: *mut u64) -> IpcMessage
+{
+    match driver.probe(ipc_buf).and_then(|(o, l, iova)| {
+        faults_after(driver.dma_ep, iova, ipc_buf).map(|f| (o, l, iova, f))
+    })
+    {
+        Some((outcome, landed, iova, faults)) =>
+        {
+            std::os::seraph::log!(
+                "DMA probe: outcome={} iova={:#x} landed={} confined={} faults={}",
+                outcome,
+                iova,
+                landed,
+                faults.confined,
+                faults.count
+            );
+            let confined = if faults.confined
+            {
+                ipc::devmgr_dma_labels::DMA_CONFINED
+            }
+            else
+            {
+                0
+            };
+            IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
+                .word(0, outcome)
+                .word(1, landed)
+                .word(2, iova)
+                .word(3, confined)
+                .word(4, faults.count)
+                .word(5, faults.last_iova)
+                .build()
+        }
+        None => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
+    }
+}
+
+/// The reply to an admitted `op`. While a stream runs the four probes are
+/// refused.
+fn op_reply(driver: &Driver, op: Op, ipc_buf: *mut u64) -> IpcMessage
+{
+    if driver.refuses(op)
+    {
+        return IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST);
+    }
+    match op
+    {
+        Op::StreamStart => words_reply(driver.stream_start(ipc_buf).as_ref().map(|w| &w[..])),
+        Op::StreamCount => words_reply(driver.stream_count().as_ref().map(|w| &w[..])),
+        Op::StreamStop => words_reply(driver.stream_stop(ipc_buf).as_ref().map(|w| &w[..])),
+        Op::InterruptProbe =>
+        {
+            let (delivered, kind) = driver.interrupt_probe();
+            std::os::seraph::log!("interrupt probe: kind={:?} delivered={}", kind, delivered);
+            IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
+                .word(0, u64::from(delivered))
+                .word(1, kind.map_or(0, |k| k as u64))
+                .build()
+        }
+        Op::InterruptChurn =>
+        {
+            let (passed, kind, raises) = driver.interrupt_churn();
+            std::os::seraph::log!(
+                "interrupt churn: kind={:?} passed={:#x} raises={}",
+                kind,
+                passed,
+                raises
+            );
+            IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
+                .word(0, passed)
+                .word(1, kind.map_or(0, |k| k as u64))
+                .word(2, raises)
+                .build()
+        }
+        Op::Exit => IpcMessage::new(ipc::devmgr_errors::SUCCESS),
+        Op::MsiForge => forge_reply(driver.msi_forge(ipc_buf)),
+        Op::SendCopy => dma_send_copy_reply(driver.dma_ep),
+        Op::Probe => probe_reply(driver, ipc_buf),
+    }
+}
+
+/// Answer every request the gate admits (`test_dma_labels::TABLE`) until a
+/// `FIXTURE_EXIT`, then exit.
 fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
 {
     let mut guard = ipc::recv_guard::RecvGuard::new(|_, _| {});
@@ -1096,81 +1159,15 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
             }
         };
         guard.on_success();
-        for &c in msg.caps()
+        let admitted = gate(&test_dma_labels::TABLE, &msg).map(|request| request.op());
+        let reply = match &admitted
         {
-            let _ = syscall::cap_delete(c);
-        }
-        let reply = match msg.label
-        {
-            label if driver.refuses(label) => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
-            test_dma_labels::DMA_STREAM_START
-            | test_dma_labels::DMA_STREAM_COUNT
-            | test_dma_labels::DMA_STREAM_STOP => stream_reply(driver, msg.label, ipc_buf),
-            test_dma_labels::INTERRUPT_PROBE =>
-            {
-                let (delivered, kind) = driver.interrupt_probe();
-                std::os::seraph::log!("interrupt probe: kind={:?} delivered={}", kind, delivered);
-                IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
-                    .word(0, u64::from(delivered))
-                    .word(1, kind.map_or(0, |k| k as u64))
-                    .build()
-            }
-            test_dma_labels::INTERRUPT_CHURN =>
-            {
-                let (passed, kind, raises) = driver.interrupt_churn();
-                std::os::seraph::log!(
-                    "interrupt churn: kind={:?} passed={:#x} raises={}",
-                    kind,
-                    passed,
-                    raises
-                );
-                IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
-                    .word(0, passed)
-                    .word(1, kind.map_or(0, |k| k as u64))
-                    .word(2, raises)
-                    .build()
-            }
-            test_dma_labels::FIXTURE_EXIT => IpcMessage::new(ipc::devmgr_errors::SUCCESS),
-            test_dma_labels::MSI_FORGE => forge_reply(driver.msi_forge(ipc_buf)),
-            test_dma_labels::DMA_SEND_COPY => dma_send_copy_reply(driver.dma_ep),
-            test_dma_labels::DMA_PROBE => match driver.probe(ipc_buf).and_then(|(o, l, iova)| {
-                faults_after(driver.dma_ep, iova, ipc_buf).map(|f| (o, l, iova, f))
-            })
-            {
-                Some((outcome, landed, iova, faults)) =>
-                {
-                    std::os::seraph::log!(
-                        "DMA probe: outcome={} iova={:#x} landed={} confined={} faults={}",
-                        outcome,
-                        iova,
-                        landed,
-                        faults.confined,
-                        faults.count
-                    );
-                    let confined = if faults.confined
-                    {
-                        ipc::devmgr_dma_labels::DMA_CONFINED
-                    }
-                    else
-                    {
-                        0
-                    };
-                    IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
-                        .word(0, outcome)
-                        .word(1, landed)
-                        .word(2, iova)
-                        .word(3, confined)
-                        .word(4, faults.count)
-                        .word(5, faults.last_iova)
-                        .build()
-                }
-                None => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
-            },
-            _ => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
+            Ok(op) => op_reply(driver, *op, ipc_buf),
+            Err(refused) => refused.reply(),
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-        if msg.label == test_dma_labels::FIXTURE_EXIT
+        if matches!(admitted, Ok(Op::Exit))
         {
             // Left raised: devmgr releases the device, and frees its
             // message-signaled target, with its interrupt asserted.

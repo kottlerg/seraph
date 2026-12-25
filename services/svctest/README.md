@@ -140,9 +140,9 @@ services/svctest/
         ├── acpi.rs            # acpid's results read from devmgr (`acpi_host_bridges`); the
         │                      #   `ACPI_AUTHORITY` gate (`acpi_authority_deny`); acpid's
         │                      #   request gate (`acpid_gate`)
-        ├── drivers.rs         # Serial, input, framebuffer, and hwrng right deny; serial,
-        │                      #   input, hwrng, RTC, and framebuffer stray caps; hwrng read;
-        │                      #   hwrng killed and restarted
+        ├── drivers.rs         # Serial, input, framebuffer, and hwrng right deny; the gates of
+        │                      #   those drivers and the RTC's; serial registrations; hwrng
+        │                      #   read; hwrng killed and restarted
         ├── pager.rs           # Demand paging: backed, declined, pinned; forged-badge bind;
         │                      #   refused access; page-table drain; teardown;
         │                      #   faults and a CSpace top-up on a fragmented pool; the
@@ -437,8 +437,9 @@ the acpid gate phase (`caps[28]`), the pwrmgr gate phase (the queried `pwrmgr.de
 phase (`caps[20]` and `caps[34]`), the stopsrc gate phase (`caps[32]`, with `stopsrc` staged), the
 input-ordinal phase (`caps[8]`), the device-location phase (`caps[7]` and `caps[8]`), the
 on-demand-bind phase (`caps[3]`, `caps[8]`, and `caps[10]`), the DMA confinement and the DMA
-endpoint's gate, MSI delivery, forge, churn, and release phases (`caps[9]`), the drivers stray-cap
-phases (`caps[7]`, `caps[8]`, `caps[13]`, `caps[16]`, and `caps[19]`), the drivers hwrng read phase
+endpoint's gate, MSI delivery, forge, churn, and release phases (`caps[9]`), the drivers
+request-gate phase (`caps[7]`, `caps[8]`, `caps[13]`, `caps[16]`, and `caps[19]`), the drivers
+rx-notify flood phase (`caps[7]`), the drivers hwrng read phase
 (`caps[16]`), the drivers hwrng restart phase (`caps[16]` and `caps[33]`), the drivers deny phase
 (`caps[11]` to `caps[13]` and `caps[17]`), the `logd_sinks` phase's framebuffer-killed and
 framebuffer-restarted cases (`caps[13]`), the svcmgr seed-only phase (every seed-only seed, plus the
@@ -497,19 +498,19 @@ zero.
 | `caps[4]` | `vfsd.mount`      | `vfsd_gate` phase: the request gate's refusals on a mount-authority badge; vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
 | `caps[5]` | `vfsd.deny`       | `vfsd_gate` phase: each client label refused for its right; `UNMOUNT` deny case |
 | `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_gate` phase: logd's request gate must refuse each request on it the gate's table does not admit; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: the lines logged while a sink is off, and the slots of a previous boot; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter; `crash_origin` phase: the crash-report and job slots of an operator session's jobs, their origin, and their history |
-| `caps[7]` | `devmgr.class.serial` | device-location and drivers stray-cap phases, and the `serial_transmit` phase: the `serial` class SEND |
-| `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers stray-cap phases: the `input` class SEND |
-| `caps[9]` | `devmgr.class.test-dma` | DMA confinement and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
+| `caps[7]` | `devmgr.class.serial` | device-location, drivers request-gate and rx-notify flood phases, and the `serial_transmit` phase: the `serial` class SEND |
+| `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers request-gate phases: the `input` class SEND |
+| `caps[9]` | `devmgr.class.test-dma` | DMA confinement, DMA gate, and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
 | `caps[10]` | `devmgr.class.test-fault` | on-demand-bind phase: the `test-fault` class SEND |
 | `caps[11]` | `devmgr.class.serial-deny` | drivers deny phase: a `serial` class SEND without the driver's rights |
 | `caps[12]` | `devmgr.class.input-deny` | drivers deny phase: an `input` class SEND without the driver's rights |
-| `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers stray-cap phase: the SEND its framebuffer case floods |
+| `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers request-gate phase: its framebuffer case |
 | `caps[14]` | `vfsd.swap`      | `vfsd_gate` phase: `GET_SWAP_PARTITION` refused for a data word it does not take, swapd holding the partition; `vfsd_session_minter` phase: every other client label refused for its right |
 | `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `oom_policy` phase: opens the operator session whose leader runs the large job; `logd_restart` phase: opens the operator session whose leader logs a line to each logd instance; `crash_report_badges` phase: opens the operator session whose leader's crash report it checks; `crash_origin` phase: opens the operator session whose jobs fault, and the job-leader session whose app it interrupts |
-| `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and stray-cap phases: the `hwrng` class SEND |
+| `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and request-gate phases: the `hwrng` class SEND |
 | `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's rights |
 | `caps[18]` | `memmgr.swap` (`SEND\|GRANT`) | `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases: memmgr's swap labels, as a second swap client beside swapd, registering nothing, over a RAM slot store |
-| `caps[19]` | `devmgr.class.rtc` | `rtc_create_retry` phase: the `rtc` class SEND, on which it waits for devmgr to serve the RTC driver its create retry started; drivers stray-cap phase: the SEND its RTC cases flood |
+| `caps[19]` | `devmgr.class.rtc` | `rtc_create_retry` phase: the `rtc` class SEND, on which it waits for devmgr to serve the RTC driver its create retry started; drivers request-gate phase: its RTC case |
 | `caps[20]` | `svcmgr.grant` | `svcmgr_gate` phase: svcmgr's gate refuses `QUERY_ENDPOINT` of a wrong shape through it; svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps |
 | `caps[21]` | `crashd.core` (`SEND\|GRANT`) | `crashd_gate` phase: crashd's gate refuses `LIVE_CORE` of a wrong shape through it, caps deleted; `crashd_live_core` phase: `LIVE_CORE` of `crashme live`, `crashme live-no-core` and `crashme live-declare`; zero in a boot that stages no crashd |
 | `caps[22]` | `logd.flush`      | `logd_flush` phase: checks logd's flush barrier; `logd_gate` phase: the refusals of logd's request gate on it; `logd_sinks` phase: waits on it before its framebuffer cases, before its serial case and after it; `logd_flood` phase: its probe waits on it for room in its hold window, beside `SINK_LIST` on `caps[24]`; svcmgr seed-only check |
@@ -545,34 +546,32 @@ an input driver, then requires a cap from `QUERY_DEVICE` on `caps[8]` at instanc
 same way, until devmgr serves an input and a serial driver, then requires `QUERY_DEVICE_LOCATION` on
 `caps[8]` to locate instance ordinal 0, a PCI function, and to answer `NO_DEVICE` at ordinal 1, and
 on `caps[7]` to answer `NO_LOCATION` at ordinal 0, the serial driver's UART being a platform device.
-The drivers stray-cap phase takes granted SENDs on the serial and input drivers' endpoints through
-`caps[7]` and `caps[8]` (`QUERY_DEVICE`) and floods each driver with calls carrying
-`MSG_CAP_SLOTS_MAX` caps: an unknown label, a zero-byte `SERIAL_WRITE_BYTES`, `SERIAL_READ_BYTES`, a
-`SERIAL_REGISTER_RX_NOTIFY` whose stray SEND the driver refuses as not a notification it may signal,
-deleting it and keeping the one registered before, and one whose fresh notification each call stores
-in place of the one kept before, which it deletes; the UART line stays bound to the driver's
-transmitter. It requires each call's normal reply and each cap to leave svctest's `CSpace`. A driver
-that keeps a cap it should delete exhausts its `CSpace` within one case and exits on its failing
-receive. For the input driver, devmgr's withdrawal then fails the call in flight, and the phase
-fails. For the serial driver, logd's writes stall on it, and the boot ends as a `HANG`. The svctest
-staging drops the terminal's recipe, so no terminal reads the UART or the input driver beside these
-cases. The same phase floods the virtio-rng driver, through a granted SEND from `caps[16]`, with two
-cases: an unknown label (`UNKNOWN_OPCODE`) and `READ` with no data word (`SUCCESS`, zero bytes). It
-floods the RTC driver, through a granted SEND from `caps[19]`, with an unknown label
-(`UNKNOWN_OPCODE`) and `RTC_GET_EPOCH_TIME` (`SUCCESS`), and the framebuffer driver, through a SEND
-from `caps[13]`, with an `FB_WRITE_BYTES` the driver refuses for its badge (`UNAUTHORIZED`), which
-stands for every label, since the driver checks the badge before the label; on a headless boot, with
-no framebuffer driver, that case logs `framebuffer case skipped`, and the phase goes on to the
-serial and input cases. `caps[11]` to `caps[13]` are the `serial-deny`, `input-deny`, and
-`framebuffer-deny` class SENDs, and `caps[17]` the `hwrng-deny` class SEND, each published from a
-class file of `/system/config/devmgr/tests/` that names its class with `class =` and carries
+The drivers request-gate phase takes granted SENDs on the serial, input, virtio-rng and RTC drivers'
+endpoints through `caps[7]`, `caps[8]`, `caps[16]` and `caps[19]` (`QUERY_DEVICE`), and requires
+each driver's gate to refuse, as `GateCheck` (`ipc_util/gate.rs`) checks it, a label the driver does
+not serve, a forged fault message, and a word or a cap more or fewer than each of its labels admits,
+the caps deleted. A `SERIAL_WRITE_BYTES` admits every word a message carries, so for it the phase
+checks that the driver answers `BAD_LENGTH` to one whose words do not carry its length. The
+framebuffer driver is reached through a SEND from `caps[13]`, which has no right, so its gate shows
+the phase its unknown-label and fault refusals alone; on a headless boot, with no framebuffer
+driver, that case logs `framebuffer case skipped`. The drivers rx-notify flood phase sends the
+serial driver 512 `SERIAL_REGISTER_RX_NOTIFY` calls in each of two cases: a stray SEND, which the
+driver refuses as not a notification it may signal, deleting it and keeping the one registered
+before, and a fresh notification, which each call stores in place of the one kept before, which it
+deletes; the UART line stays bound to the driver's transmitter. It requires each call's reply and
+each cap to leave svctest's `CSpace`. A driver that keeps a cap it should delete exhausts its
+`CSpace` within one case and exits on its failing receive; logd's writes stall on it, and the boot
+ends as a `HANG`. The svctest staging drops the terminal's recipe, so no terminal reads the UART or
+the input driver beside these phases. `caps[11]` to `caps[13]` are the `serial-deny`, `input-deny`,
+and `framebuffer-deny` class SENDs, and `caps[17]` the `hwrng-deny` class SEND, each published from
+a class file of `/system/config/devmgr/tests/` that names its class with `class =` and carries
 `grants = client`, the client kind with no right; a `QUERY_DEVICE` on one hands the drivers deny
 phase a SEND on the serial, input, framebuffer, or hwrng driver's endpoint badged with none of the
-driver's rights. That phase requires an `UNAUTHORIZED` reply to `SERIAL_WRITE_BYTES`,
-`SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY`, and `INPUT_READ_EVENTS` (at once, without blocking
-for a key), and `READ` on the `hwrng-deny` SEND, and to `FB_WRITE_BYTES` and `FB_SET_ATTRS` when a
-framebuffer driver runs; on a headless boot (CI's debug svctest cells) devmgr runs none and the
-framebuffer case logs a skip, which fails CI's release svctest cells and the framebuffer device cell
+driver's rights. That phase requires the driver's gate to refuse, for its missing right, each of the
+serial driver's labels, `INPUT_READ_EVENTS` (at once, without blocking for a key), `READ` on the
+`hwrng-deny` SEND, and `FB_WRITE_BYTES` and `FB_SET_ATTRS` when a framebuffer driver runs; on a
+headless boot (CI's debug svctest cells) devmgr runs none and the framebuffer case logs a skip,
+which fails CI's release svctest cells and the framebuffer device cell
 ([docs/testing.md](../../docs/testing.md#coverage-tiers) § Coverage tiers), both of which boot a
 framebuffer. The `logd_sinks` phase's framebuffer cases log the same skip on such a boot
 ([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases). The drivers hwrng read phase waits
@@ -1320,60 +1319,63 @@ The devmgr on-demand-bind phase registers a `WATCH_CLASS` watch on `caps[10]`, t
 reads, so devmgr binds the [`test-fault`](../drivers/test-fault/README.md) driver to the QEMU
 `pci-testdev` functions that `--test-devices` attaches, one instance each. The phase asks `caps[10]`
 for the fixtures: the two serving instances hold instance ordinals 0 and 1, and ordinal 2 answers
-`NO_DEVICE`; `QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the `pci-testdev` functions
-`0000:00:15.0` and `0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and logd's history
-(`caps[6]`) holds devmgr's line for the death of the instance devmgr binds between them, which exits
-before its next bootstrap request, so devmgr abandoned that bind and went on binding; `FAULT_EXIT`
-on ordinal 0 makes the next `QUERY_DEVICE` and the next `QUERY_DEVICE_LOCATION` on it answer
-`WITHDRAWN`; `FAULT_WORKER` on ordinal 1, whose worker thread then faults, returns a call queued on
-it and makes the next query on it answer `WITHDRAWN`; the free pool then returns to its size before
-the bind, so the instance that never reports ready and the instance that fails its bootstrap's
-terminal round were destroyed; and a second `BIND_DRIVERS` over the directory binds nothing. The
-watch, registered at ordinal count 0, is signalled when the bind serves the fixtures and again at
-each withdrawal. With that watch held, the phase fills the class to `MAX_CLASS_WATCHERS` (8): the
-next registration is refused `WATCHERS_FULL`, and once it deletes one watch a new registration is
-admitted. The DMA confinement phase waits on a `WATCH_CLASS` watch on `caps[9]` (bounded by
-`DEVICE_WAIT_MS`) until devmgr serves the [`test-dma`](../drivers/test-dma/README.md) fixture, which
-devmgr binds to QEMU's `edu` device (attached by `--test-devices` on both architectures) by its
-declaration at `SET_DRIVERS_DIR`, and asserts it is served; it then asks the driver to probe: a copy
-through a mapped page must arrive, and where an IOMMU confines the device a copy to the page's
-device address after its unmap must not reach the page, and devmgr must have taken an IOMMU fault
-for the device at that address. The probe's reply carries, from devmgr's `DMA_FAULTS`, the
-confinement flag, the count of faults devmgr took for the device, and the latest faulting address,
-which must be the page of the unmapped address. Without an IOMMU it checks the mapped copies only
-and requires no fault. The DMA gate phase (`devmgr_dma_gate`) asks the fixture for a copy of its
-SEND on devmgr's DMA endpoint (`DMA_SEND_COPY`), and requires devmgr to refuse through it an unknown
-label and requests with a word or a cap too few or too many, their caps deleted. The registry gate
-phase (`devmgr_registry_gate`) requires the same of devmgr's registry endpoint, through `caps[3]`
-and through the `serial` class SEND `caps[7]`, and the IOMMU gate phase (`iommu_gate`) of the
-receive loop both IOMMU drivers run (`iommu_core::service::serve`), on an endpoint of svctest's own,
-since devmgr alone holds a SEND on a driver's. The MSI delivery phase queries the same fixture the
-same way and asks it to have the `edu` device raise its interrupt (`INTERRUPT_PROBE`): the fixture
-must hold the device's MSI vector, which devmgr gives a declaration that asks for MSI and DMA, not
-its wired line, and the message must reach the fixture's notification within `INTERRUPT_WAIT_MS`,
-with or without an IOMMU. The MSI forge phase (`devmgr_msi_forge`) asks the fixture for `MSI_FORGE`:
-where an IOMMU confines the device and the fixture holds an MSI vector, the device's DMA engine
-writes the fixture's own message (read with `SYS_CAP_INFO`) to its own address, which must reach the
-fixture's notification, then to a forged address, which must not. On riscv64 the forged address is
-the interrupt file page beside the target's, which the device's domain does not map, and devmgr must
-count an IOMMU fault for the device at that page. On x86_64 the own message is remappable and the
-forged address is a remappable message naming handle `0xFFFF`, which no remapping table entry holds;
-QEMU records no requester id for a fault the DMA engine's write raises, so devmgr cannot attribute
-it and the check is non-delivery, not an attributed fault. An unconfined device makes no forged
-write. The MSI churn phase asks the fixture for `INTERRUPT_CHURN`: while a thread of the fixture has
-the device raise its MSI in a loop, the fixture deletes the `Interrupt` cap bound to it, and then
-the bound notification's last cap and the binding's cap; after each case a spare copy it binds to a
-new notification must receive the device's interrupt, the fixture must hold MSI, and the loop must
-have raised. The IOMMU driver restart phase (`devmgr_iommu_restart`) has the fixture start a DMA
-stream (`DMA_STREAM_START`): a page of its memory stays mapped for the device while a thread of the
-fixture copies through it in a loop. Where an IOMMU confines the device, the phase waits for at
-least eight rounds, kills the IOMMU driver through the debug authority, and waits for a new instance
-of it and for the line devmgr logs when it restarted the driver, read from logd's history, which
-must report at least one mapping installed again and one hold released. The stream must then make
-further rounds with none failed, at the same device address, and with the device's fault count
-unchanged; the fixture's DMA probe and interrupt probe must pass as in the phases above, and a read
-of the bootstrap bundle's header from the root filesystem must succeed. Without an IOMMU confining
-the device the phase is skipped. The MSI release phase sends `FIXTURE_EXIT`, after which the fixture
+`NO_DEVICE`; the request gate of the fixture at ordinal 1 refuses an unknown label, a fault message,
+and a word or a cap its labels do not take; `QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the
+`pci-testdev` functions `0000:00:15.0` and `0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and
+logd's history (`caps[6]`) holds devmgr's line for the death of the instance devmgr binds between
+them, which exits before its next bootstrap request, so devmgr abandoned that bind and went on
+binding; `FAULT_EXIT` on ordinal 0 makes the next `QUERY_DEVICE` and the next
+`QUERY_DEVICE_LOCATION` on it answer `WITHDRAWN`; `FAULT_WORKER` on ordinal 1, whose worker thread
+then faults, returns a call queued on it and makes the next query on it answer `WITHDRAWN`; the free
+pool then returns to its size before the bind, so the instance that never reports ready and the
+instance that fails its bootstrap's terminal round were destroyed; and a second `BIND_DRIVERS` over
+the directory binds nothing. The watch, registered at ordinal count 0, is signalled when the bind
+serves the fixtures and again at each withdrawal. With that watch held, the phase fills the class to
+`MAX_CLASS_WATCHERS` (8): the next registration is refused `WATCHERS_FULL`, and once it deletes one
+watch a new registration is admitted. The DMA confinement phase waits on a `WATCH_CLASS` watch on
+`caps[9]` (bounded by `DEVICE_WAIT_MS`) until devmgr serves the
+[`test-dma`](../drivers/test-dma/README.md) fixture, which devmgr binds to QEMU's `edu` device
+(attached by `--test-devices` on both architectures) by its declaration at `SET_DRIVERS_DIR`, and
+asserts it is served; it then asks the driver to probe: a copy through a mapped page must arrive,
+and where an IOMMU confines the device a copy to the page's device address after its unmap must not
+reach the page, and devmgr must have taken an IOMMU fault for the device at that address. The
+probe's reply carries, from devmgr's `DMA_FAULTS`, the confinement flag, the count of faults devmgr
+took for the device, and the latest faulting address, which must be the page of the unmapped
+address. Without an IOMMU it checks the mapped copies only and requires no fault. The DMA gate phase
+(`devmgr_dma_gate`) asks the fixture for a copy of its SEND on devmgr's DMA endpoint
+(`DMA_SEND_COPY`), and requires devmgr to refuse through it an unknown label and requests with a
+word or a cap too few or too many, their caps deleted; it requires the same of the fixture's own
+gate, through its SEND. The registry gate phase (`devmgr_registry_gate`) requires the same of
+devmgr's registry endpoint, through `caps[3]` and through the `serial` class SEND `caps[7]`, and the
+IOMMU gate phase (`iommu_gate`) of the receive loop both IOMMU drivers run
+(`iommu_core::service::serve`), on an endpoint of svctest's own, since devmgr alone holds a SEND on
+a driver's. The MSI delivery phase queries the same fixture the same way and asks it to have the
+`edu` device raise its interrupt (`INTERRUPT_PROBE`): the fixture must hold the device's MSI vector,
+which devmgr gives a declaration that asks for MSI and DMA, not its wired line, and the message must
+reach the fixture's notification within `INTERRUPT_WAIT_MS`, with or without an IOMMU. The MSI forge
+phase (`devmgr_msi_forge`) asks the fixture for `MSI_FORGE`: where an IOMMU confines the device and
+the fixture holds an MSI vector, the device's DMA engine writes the fixture's own message (read with
+`SYS_CAP_INFO`) to its own address, which must reach the fixture's notification, then to a forged
+address, which must not. On riscv64 the forged address is the interrupt file page beside the
+target's, which the device's domain does not map, and devmgr must count an IOMMU fault for the
+device at that page. On x86_64 the own message is remappable and the forged address is a remappable
+message naming handle `0xFFFF`, which no remapping table entry holds; QEMU records no requester id
+for a fault the DMA engine's write raises, so devmgr cannot attribute it and the check is
+non-delivery, not an attributed fault. An unconfined device makes no forged write. The MSI churn
+phase asks the fixture for `INTERRUPT_CHURN`: while a thread of the fixture has the device raise its
+MSI in a loop, the fixture deletes the `Interrupt` cap bound to it, and then the bound
+notification's last cap and the binding's cap; after each case a spare copy it binds to a new
+notification must receive the device's interrupt, the fixture must hold MSI, and the loop must have
+raised. The IOMMU driver restart phase (`devmgr_iommu_restart`) has the fixture start a DMA stream
+(`DMA_STREAM_START`): a page of its memory stays mapped for the device while a thread of the fixture
+copies through it in a loop. Where an IOMMU confines the device, the phase waits for at least eight
+rounds, kills the IOMMU driver through the debug authority, and waits for a new instance of it and
+for the line devmgr logs when it restarted the driver, read from logd's history, which must report
+at least one mapping installed again and one hold released. The stream must then make further rounds
+with none failed, at the same device address, and with the device's fault count unchanged; the
+fixture's DMA probe and interrupt probe must pass as in the phases above, and a read of the
+bootstrap bundle's header from the root filesystem must succeed. Without an IOMMU confining the
+device the phase is skipped. The MSI release phase sends `FIXTURE_EXIT`, after which the fixture
 leaves its interrupt raised and exits; the phase polls `caps[9]` until devmgr answers `WITHDRAWN`
 and asserts `system_ram == kernel_reserved + pool_total`. devmgr releases the device, which frees
 the message-signaled target it minted for it, on its control thread right after the class answers

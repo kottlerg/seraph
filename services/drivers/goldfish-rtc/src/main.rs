@@ -16,6 +16,7 @@
 //! ([`rtc_labels::RTC_GET_EPOCH_TIME`]).
 
 use driver_binding::resources::{self, PlatformDelivery, Resource};
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, rtc_errors, rtc_labels};
 use std::os::seraph::{reserve_pages, startup_info};
@@ -91,24 +92,13 @@ fn read_epoch_ns(base_va: u64) -> u64
 
 // ── Service loop ───────────────────────────────────────────────────────────
 
-fn handle_request(msg: &IpcMessage, base_va: u64, out: &mut Reply)
+/// The reply to an admitted read of the clock: the device's time, read now.
+fn epoch_reply(base_va: u64) -> IpcMessage
 {
-    let reply = match msg.label
-    {
-        rtc_labels::RTC_GET_EPOCH_TIME if !rtc_labels::served_on(msg.label, msg.badge) =>
-        {
-            IpcMessage::new(rtc_errors::UNAUTHORIZED)
-        }
-        rtc_labels::RTC_GET_EPOCH_TIME =>
-        {
-            let ns = read_epoch_ns(base_va);
-            IpcMessage::builder(rtc_errors::SUCCESS)
-                .word(0, ns / 1000)
-                .build()
-        }
-        _ => IpcMessage::new(rtc_errors::UNKNOWN_OPCODE),
-    };
-    out.set(reply);
+    let ns = read_epoch_ns(base_va);
+    IpcMessage::builder(rtc_errors::SUCCESS)
+        .word(0, ns / 1000)
+        .build()
 }
 
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, base_va: u64) -> !
@@ -129,14 +119,14 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, base_va: u64) -> !
             }
         };
         guard.on_success();
-        // No label takes a cap: delete every cap the request carries before
-        // it is served, a refused badge's and an unknown label's included. A
-        // cap left here would take a slot of this driver's `CSpace` for good.
-        for &cap in msg.caps()
+        reply.set(match gate(&rtc_labels::TABLE, &msg)
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        handle_request(&msg, base_va, &mut reply);
+            Ok(admitted) => match admitted.op()
+            {
+                rtc_labels::Op::GetEpochTime => epoch_reply(base_va),
+            },
+            Err(refused) => refused.reply(),
+        });
     }
 }
 

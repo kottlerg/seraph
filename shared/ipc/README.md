@@ -175,10 +175,19 @@ from `stop_labels::rows`. The requests served this way are:
 - devmgr's on its registry, its drivers' query endpoints and its DMA endpoint
   (`devmgr_labels::REGISTRY_TABLE`, `DRIVER_TABLE`, `devmgr_dma_labels::TABLE`);
 - acpid's on its service endpoint (`acpid_labels::TABLE`);
-- an IOMMU driver's on its service endpoint (`iommu_labels::TABLE`).
+- an IOMMU driver's on its service endpoint (`iommu_labels::TABLE`);
+- the other device drivers', each on its service endpoint: the serial and virtio-console drivers'
+  (`serial_labels::TABLE`), the framebuffer driver's (`fb_labels::TABLE`), the virtio-input driver's
+  (`input_labels::TABLE`), the RTC drivers' (`rtc_labels::TABLE`), the virtio-rng and TPM drivers'
+  (`hwrng_protocol::TABLE`), virtio-blk's (`blk_labels::TABLE`, and `virtio_blk::SWEEP_TABLE` for
+  the call its own sweep thread makes), and the `test-fault` and `test-dma` fixtures'
+  (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`).
 
-Every other request moves to the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
-[#1918](https://github.com/kottlerg/seraph/issues/1918).
+A receive that serves no protocol has no table. devmgr answers every call queued on a dead IOMMU
+driver's endpoint with one status, and reads none of them (`drain` in
+`services/devmgr/src/iommu.rs`). The other receives with no table are in test programs, which stand
+in for a server, a creator or a fault handler of a test, or, in `ubench`, answer a benchmark's
+calls.
 
 ---
 
@@ -192,19 +201,9 @@ peer: a released label keeps its request shape, reply shape and meaning, no requ
 version word, and procmgr checks the release each binary declares when it creates the process
 (`RELEASE_NOT_SERVED`).
 
-Until its server serves its requests through the request gate
-([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), each module keeps a
-`*_LABELS_VERSION` constant, bumped on any breaking change: a label added, removed, or repurposed,
-or a payload shape changed. The change that moves a server to the gate removes the constant's checks
-and the version words its clients send. The constant of a protocol served through the gate names
-nothing and is checked nowhere: no code reads it, and it is no longer bumped. The constants fall
-into two categories, which describe a protocol until its server's move. Handshake-checked
-namespaces carry the version in their first-contact handshake, and the receiver rejects a mismatch.
-The remaining constants are markers that exist for the bump discipline. `STREAM_LABELS_VERSION` is
-in practice marker-only: every process that holds a stream cap has it pre-installed, in
-`ProcessInfo.log_send_cap` or, for init, derived by init itself, and no caller issues the
-`log_labels::GET_LOG_CAP` handshake. The block comment above the label modules in `src/lib.rs` lists
-which namespace falls in which category.
+No label module has a version constant. The gate checks a request's label, badge and counts against
+the table of the running image, so a request of another shape is refused (`gate::REQUEST_REFUSED`),
+and nothing compares a version.
 
 ---
 

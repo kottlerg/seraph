@@ -300,18 +300,11 @@ services it with the ordinary receive/reply cycle. See [Fault Handling](fault-ha
 
 ## Request Contract
 
-Implementation status: the gate, its table type, the refusal reply and the capability-deletion
-rule below are implemented in `shared/ipc` (`ipc::gate`), and the servers and requests
-[shared/ipc/README.md](../shared/ipc/README.md) § Serving lists are served through them. Every other
-request moving to them is design intent; not yet implemented
-([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-[#1918](https://github.com/kottlerg/seraph/issues/1918)). Until its labels move, a protocol's
-dispatcher checks its own labels, word counts and badges
-([threat-model.md](threat-model.md) § IPC Handlers).
-
 Every server checks each request it receives against one constant table before any handler runs,
-through one generic gate in `shared/ipc`. A request the table does not admit is refused by the gate
-with one reply, and no handler sees it.
+through one generic gate in `shared/ipc` (`ipc::gate`). A request the table does not admit is
+refused by the gate with one reply, and no handler sees it.
+[shared/ipc/README.md](../shared/ipc/README.md) § Serving lists each server's table, and the
+receives that serve no protocol and so have none.
 
 ### Gate table
 

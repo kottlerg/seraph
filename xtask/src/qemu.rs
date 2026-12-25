@@ -33,7 +33,7 @@ const PFLASH_SIZE: u64 = 32 * 1024 * 1024;
 
 /// The oldest QEMU a launch accepts, as (major, minor)
 /// (docs/build-system.md § QEMU and Firmware, "Minimum QEMU version").
-const MIN_QEMU: (u32, u32) = (11, 1);
+pub(crate) const MIN_QEMU: (u32, u32) = (11, 1);
 
 /// The (major, minor) version `qemu-system-<arch> --version` prints first:
 /// `QEMU emulator version 11.1.4 (Debian ...)`.

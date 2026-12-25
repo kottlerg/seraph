@@ -966,7 +966,8 @@ pub struct ChildTlsTemplate
 }
 
 /// Result of `prepare_main_tls`: the memory cap procmgr retains for teardown
-/// plus the `tls_base` VA `SYS_THREAD_START` is given.
+/// plus the `tls_base` VA of the main thread's first register file
+/// (`SYS_THREAD_WRITE_REGS`).
 ///
 /// Both fields are zero when the child has no `PT_TLS` segment.
 #[derive(Clone, Copy, Default)]

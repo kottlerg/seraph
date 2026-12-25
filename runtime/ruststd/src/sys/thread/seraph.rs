@@ -615,9 +615,10 @@ impl Thread {
 
         // Bind a kernel death observer so a detached (un-joined) handle's
         // resources can be reclaimed by `reaper::sweep` once this thread leaves
-        // user-mode. MUST be done before `thread_start` (binding a running
-        // thread races the kernel's lock-free death-post reader). Best-effort:
-        // if the reaper is unavailable, fall back to leak-on-detach (`None`).
+        // user-mode. Bound before `thread_start`, so that a failed start undoes
+        // it with the rest; a bind on a running thread, or on an ended one, is
+        // also posted once (`SYS_CAP_BIND_DEATH`). Best-effort: if the reaper
+        // is unavailable, fall back to leak-on-detach (`None`).
         let reaper = reaper::register(thread_cap).ok();
 
         if syscall::thread_start(thread_cap).is_err() {

@@ -41,8 +41,8 @@ static mut HANDLER_STACK: ChildStack = ChildStack::ZERO;
 static DELIVERED: AtomicU64 = AtomicU64::new(0);
 
 /// A handler thread and the endpoint it serves; dropping it ends both. A cell
-/// keeps it until the threads it serves are deleted: a delivery to a handler
-/// that is gone kills the thread.
+/// that needs its threads suspended keeps it until they are deleted: an upcall
+/// whose handler is gone is dropped, and the thread runs on.
 pub struct UpcallHandler
 {
     ep: u64,

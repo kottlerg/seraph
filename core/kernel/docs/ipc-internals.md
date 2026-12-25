@@ -389,7 +389,8 @@ no syscall on either side. Nothing is allocated on the path.
    d. commit_reply_rebind_under_local_lock(sender_tcb, BlockedOnReply or
       BlockedOnFault, current_tcb): under sender_tcb's sched_lock, publish
       the caller binding (the server's reply capability) by
-      current_tcb.reply_tcb.swap(sender_tcb) and commit the transition; a
+      current_tcb.reply_tcb.swap(sender_tcb), the server taking the
+      sender's turn with it (turn::rebind_reply), and commit the transition; a
       timed call keeps its sleep-list entry, which bounds the reply park
       too. If the sender died or was stopped meanwhile, nothing is
       published: the commit removes a timed call's entry, and the receive,

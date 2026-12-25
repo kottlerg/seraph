@@ -6644,9 +6644,10 @@ pub unsafe fn commit_blocked_under_local_lock(
 /// The rebind also publishes the reply binding, inside the same `sched_lock`
 /// hold: it swaps `tcb` into the server's `reply_tcb` and returns the binding it
 /// displaced (null when the slot was empty), whose episode the swap claimed and
-/// whose release the caller owes (`endpoint::release_displaced_caller`). So a
-/// receive releases an unreplied caller only once it has bound the next one,
-/// and a refused rebind leaves the server's binding untouched.
+/// whose release the caller owes (`endpoint::release_displaced_caller`). The
+/// server takes `tcb`'s turn with it, and the displaced caller gets its own back
+/// ([`turn::rebind_reply`]). So a receive releases an unreplied caller only once it has bound the next one,
+/// and a refused rebind leaves the server's binding and turn untouched.
 ///
 /// Returns `Some(displaced)` if the rebind committed (caller still `Blocked`);
 /// `None` if a concurrent stop/exit already won, in which case nothing was
@@ -6695,17 +6696,12 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
                 unsafe { (*tcb).park_seq.load(core::sync::atomic::Ordering::Relaxed) } & 1 == 0,
                 "reply rebind of a park that was already rebound"
             );
-            // The swap publishes the binding (Release: the caller's
-            // wake_in_flight pin, set before this call, is visible to any
-            // claimant that Acquires reply_tcb) and claims the binding it
-            // displaces.
-            // SAFETY: server is the running thread's valid TCB (caller
-            // contract); reply_tcb is atomic.
-            let displaced = unsafe {
-                (*server)
-                    .reply_tcb
-                    .swap(tcb, core::sync::atomic::Ordering::AcqRel)
-            };
+            // The binding is published, and the server takes the caller's
+            // turn, only here, where nothing refuses the rebind any more.
+            // SAFETY: server is the running thread, and tcb pinned by the
+            // wake_in_flight set before this call (caller contract); the held
+            // sched_lock masks interrupts.
+            let displaced = unsafe { turn::rebind_reply(server, tcb) };
             // A timed call stays listed across the rebind, and the timer
             // pop reads this pair under the list's lock alone, so a listed
             // caller's pair is written under it too (a leaf under

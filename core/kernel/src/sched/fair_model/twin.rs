@@ -581,16 +581,11 @@ impl Kernel
                 if let Some(caller) = self.senders[server].pop_front()
                 {
                     // SAFETY: both are live test TCBs.
-                    let prior = unsafe { turn::take_turn(self.tcbs[server], self.tcbs[caller]) };
-                    let displaced = self.binding(server);
-                    self.bind(server, Some(caller));
+                    let displaced =
+                        unsafe { turn::rebind_reply(self.tcbs[server], self.tcbs[caller]) };
                     self.places[caller] = Place::Called(server);
-                    if let Some(old) = displaced
+                    if let Some(old) = self.id(displaced)
                     {
-                        // SAFETY: both are live test TCBs.
-                        unsafe {
-                            turn::give_displaced_turn(self.tcbs[server], self.tcbs[old], prior);
-                        }
                         self.wake(old);
                     }
                 }
@@ -722,8 +717,8 @@ impl Kernel
             return After::Parks;
         };
         // SAFETY: both are live test TCBs.
-        let _ = unsafe { turn::take_turn(self.tcbs[server], self.tcbs[caller]) };
-        self.bind(server, Some(caller));
+        let displaced = unsafe { turn::rebind_reply(self.tcbs[server], self.tcbs[caller]) };
+        assert!(displaced.is_null(), "a receive released the last caller");
         self.places[caller] = Place::Called(server);
         After::RunsOn
     }

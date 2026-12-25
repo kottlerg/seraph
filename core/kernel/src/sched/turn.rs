@@ -413,12 +413,13 @@ unsafe fn drop_spent(server: *mut ThreadControlBlock)
     }
 }
 
-/// Undo [`take_turn`] for a bind that did not commit: `server` gets back the
+/// Undo [`lend_and_take_turn`] for a call whose park did not commit: the
+/// parked `server`, whose receive left it bound to no caller, gets back the
 /// word `prior` and `caller` what is left of its turn, unless a claimant
 /// already took the turn back.
 ///
 /// # Safety
-/// As for [`take_turn`]; `prior` is what it returned for this pair.
+/// As for [`lend_and_take_turn`]; `prior` is what it returned for this pair.
 pub unsafe fn untake_turn(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
@@ -447,6 +448,35 @@ pub unsafe fn untake_turn(
     }
 }
 
+/// Rebind the running `server`'s reply slot to `caller`, whose call its
+/// receive takes: the server takes the caller's turn ([`take_turn`]), the swap
+/// of `reply_tcb` publishes the binding (Release: the caller's wake-in-flight
+/// pin, set before, is visible to a claimant that Acquires it) and claims the
+/// binding it displaces, and that caller gets back what is left of its turn
+/// ([`give_displaced_turn`]). Returns the displaced caller, null for none.
+///
+/// A receive calls it once the rebind can no longer be refused, so it is never
+/// undone: until the swap the server keeps the turn of the caller it is bound
+/// to, which a claimant on that caller's side takes back before its claim.
+///
+/// # Safety
+/// As for [`take_turn`], with `server` the running thread; the caller of this
+/// function releases the displaced caller, which the swap pins.
+pub unsafe fn rebind_reply(
+    server: *mut ThreadControlBlock,
+    caller: *mut ThreadControlBlock,
+) -> *mut ThreadControlBlock
+{
+    // SAFETY: the contract, which is take_turn's.
+    let prior = unsafe { take_turn(server, caller) };
+    // SAFETY: server valid (contract); reply_tcb is atomic.
+    let displaced = unsafe { (*server).reply_tcb.swap(caller, Ordering::AcqRel) };
+    // SAFETY: server is the running thread (contract); displaced is null or
+    // pinned by the swap; prior is this rebind's take.
+    unsafe { give_displaced_turn(server, displaced, prior) };
+    displaced
+}
+
 /// A rebind of the running `server` displaced `displaced`, whose call it
 /// had not answered: give that caller back what is left of its turn. A
 /// [`take_turn`] that moved the next caller's turn in replaced it, so it is
@@ -459,7 +489,7 @@ pub unsafe fn untake_turn(
 /// `server` is the running thread's valid TCB. `displaced` is null or a valid
 /// TCB, pinned by the rebind's swap of `server`'s binding; `prior` is what
 /// `take_turn` returned for the rebind.
-pub unsafe fn give_displaced_turn(
+unsafe fn give_displaced_turn(
     server: *mut ThreadControlBlock,
     displaced: *mut ThreadControlBlock,
     prior: Option<u64>,
@@ -1227,6 +1257,35 @@ mod tests
         assert_eq!((word(rt), slice(rt)), (0, 10));
         assert_eq!(take(server, rt), None);
         assert_eq!(back(server, rt), Returned::NotHeld);
+    }
+
+    // Defect caught (#2612): a rebind whose turn moves and binding part, so that
+    // the server is left with the turn of a caller it is not bound to.
+    #[test]
+    fn a_rebind_moves_the_binding_and_both_callers_turns()
+    {
+        let bound = |server: *mut ThreadControlBlock| {
+            // SAFETY: a live TCB of the test.
+            unsafe { (*server).reply_tcb.load(Ordering::Relaxed) }
+        };
+        let early = tcb(CALLER, LEVEL, 5);
+        let late = tcb(CALLER + 1, LEVEL, 3);
+        let server = tcb(SERVER, LEVEL, 4);
+        lend(early);
+        lend(late);
+        // SAFETY: live TCBs of the test.
+        assert!(unsafe { rebind_reply(server, early) }.is_null());
+        assert_eq!(
+            (bound(server), word(server)),
+            (early, lender_tag(CALLER) | 5)
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { rebind_reply(server, late) }, early);
+        assert_eq!(
+            (bound(server), word(server)),
+            (late, lender_tag(CALLER + 1) | 3)
+        );
+        assert_eq!((word(early), word(late)), (5, 0));
     }
 
     // Defect caught: a bind that moves no turn, over a call still unanswered,

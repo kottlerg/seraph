@@ -887,13 +887,16 @@ fn try_forward_lookup_fallthrough(
 {
     // The table admitted the request with the right its label asks, so a
     // relay launders no authority across the mount. A request that is no
-    // walk, and a path the dispatcher refuses, go to normal dispatch.
+    // walk, and a path of a length the dispatcher refuses, go to normal
+    // dispatch.
     let Some(path) = request.walk()
     else
     {
         return false;
     };
-    // `split` yields at least one item.
+    // `split` yields at least one item. A name `validate_name` refuses
+    // matches no local child, and the driver answers the relayed walk
+    // `InvalidName` as normal dispatch would.
     let first = path.split(|&b| b == b'/').next().unwrap_or(path);
 
     let backend = rt.root_backend.lock();

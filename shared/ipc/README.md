@@ -191,6 +191,7 @@ discipline. `STREAM_LABELS_VERSION` is in practice marker-only: every process th
 cap has it pre-installed, in `ProcessInfo.log_send_cap` or, for init, derived by init itself, and no
 caller issues the `log_labels::GET_LOG_CAP` handshake. The block comment above the label modules in
 `src/lib.rs` lists which namespace falls in which category.
+
 ---
 
 ## Relevant Design Documents

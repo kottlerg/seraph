@@ -545,9 +545,9 @@ bits 16-31, and in bit 32 whether more entries follow this page, but on a reques
 
 `logd.query` and `logd.follow` carry `GRANT`, so any holder can move logd any
 capability with any label. The request gate deletes every capability of a request
-it refuses, and the owner the signal of a `LOG_SUBSCRIBE` it refuses, so logd keeps
-none but an accepted subscription's signal and no sender can fill its capability
-space.
+it refuses, and the owner those of a request it serves but refuses, so logd keeps none but an
+accepted subscription's signal and an opened session's receive side, and no sender
+can fill its capability space.
 
 A refused query's reply carries no entries. A page is a snapshot of the moment
 logd answers it; a caller walks the pages by resuming after the last entry it

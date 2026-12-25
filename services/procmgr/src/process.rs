@@ -997,11 +997,11 @@ pub struct ArgvEnvRequest
 }
 
 /// Check the argv and env of a create request that sets `CREATE_ARGV_ENV`:
-/// decode the header at data word `first_word` and bound the blobs by
-/// `argv_env_cap`'s size and by `process_abi::ARGV_ENV_MAX_BYTES`. Maps and
-/// acquires nothing, so the handler calls it before any resource and replies
-/// `INVALID_ARGUMENT` on `Err`; the strings are checked on the child's copy
-/// ([`copy_argv_env`]).
+/// decode the header at data word `first_word`, bound the blobs by
+/// `argv_env_cap`'s size and by `process_abi::ARGV_ENV_MAX_BYTES`, and check
+/// each blob's string count against its length. Maps and acquires nothing, so
+/// the handler calls it before any resource and replies `INVALID_ARGUMENT` on
+/// `Err`; the strings are checked on the child's copy ([`copy_argv_env`]).
 ///
 /// # Errors
 /// The [`ArgvEnvRefusal`] the header earns, and [`ArgvEnvRefusal::NotMemory`]
@@ -1323,6 +1323,7 @@ pub fn copy_argv_env(
 {
     use ArgvEnvCopyError::Reply;
 
+    // Empty blobs, whose header counts no string (`checked_total`).
     if request.total == 0
     {
         return Ok(ChildArgvEnv::empty());

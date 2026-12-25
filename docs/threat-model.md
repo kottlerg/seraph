@@ -390,11 +390,14 @@ service executes as built, since procmgr verified it.
 - A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
   Services, against this attacker as client and as server. (1) Each decoder of less-trusted input
   carries a property, a fuzz target and proofs: the request decoders of `shared/ipc` and
-  `shared/namespace-protocol` listed below, vfsd's partition-table decoder (`services/vfsd/gpt`,
-  § Disk Images), devmgr's decoder of acpid's requests
-  (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices).
-  (2) Each wait on a less-trusted server is bounded: vfsd's mount probe
-  (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and its `FS_UNMOUNT`
+  `shared/namespace-protocol` listed below, procmgr's decoders of a create request's argv, env and
+  memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
+  `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
+  `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder
+  (`services/vfsd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
+  (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
+  a less-trusted server is bounded: vfsd's mount probe (`PROBE_TIMEOUT_MS` in
+  `services/vfsd/src/driver.rs`), its fall-through calls and its `FS_UNMOUNT`
   (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), and its
   `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
   `services/vfsd/src/sessions/drivers.rs`); procmgr's calls on a caller-supplied file capability
@@ -504,6 +507,20 @@ service executes as built, since procmgr verified it.
   snapshot part at every offset of a buffer past its size, each syscall wrapper's decoder on
   every message up to its bounds, and the request gate on every label, badge and request up to its
   bounds ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+- `procmgr-create` (`xtask/fuzz/targets/src/bin/procmgr-create.rs`) drives
+  `procmgr_process_table::property::create_request_holds`
+  (`services/procmgr/process-table/src/property.rs`) over a create request's label and words, the
+  sizes of its argv/env cap and region, and the blobs the cap carries, from the seeds in
+  `services/procmgr/process-table/fuzz/procmgr-create/seeds/`: the argv/env header, the bound on its
+  lengths, the memory max, and the tally of the blobs' strings with the process name it reads, fed
+  in chunks of any length; a pull request whose change can affect it runs it locally (`cargo xtask
+  fuzz procmgr-create`), as it runs `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on
+  each push to `master`.
+- The `proofs` modules of `services/procmgr/process-table` (`src/create_blobs.rs`, `src/names.rs`,
+  `src/lib.rs`) prove the header and the memory max on every message, the lengths' sum and its
+  refusals on every header, cap and region, and the tally and the name by their steps (a chunk from
+  any state) and whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's
+  `kani` jobs run them.
 - `devmgr-acpid` (`xtask/fuzz/targets/src/bin/devmgr-acpid.rs`) drives
   `devmgr_firmware::property::acpid_holds` over a label and the data words of a message, from the
   seeds in `services/devmgr/firmware/fuzz/devmgr-acpid/seeds/`, one or more of each request acpid
@@ -531,14 +548,11 @@ service executes as built, since procmgr verified it.
 - The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
   dispatcher, under no shared property, until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-  [#1915](https://github.com/kottlerg/seraph/issues/1915)); procmgr's create-blob and memory-max
-  decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921)) carry no property, fuzz target
-  or proof. Every call of a fatal service to a less-trusted server,
-  and every per-client resource, that the Mitigations above do not name is a gap until the inventory
-  of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; no reply from
-  a less-trusted server is
-  yet decoded whole under rule 1. The calls known to wait unbounded and to decode their replies in
-  place are vfsd's to the block driver
+  [#1915](https://github.com/kottlerg/seraph/issues/1915)). Every call of a fatal service to a
+  less-trusted server, and every per-client resource, that the Mitigations above do not name is a
+  gap until the inventory of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with
+  its bound; no reply from a less-trusted server is yet decoded whole under rule 1. The calls known
+  to wait unbounded and to decode their replies in place are vfsd's to the block driver
   (`services/vfsd/src/partition.rs`, and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in
   `services/vfsd/src/main.rs`), devmgr's to the IOMMU driver (`call_on` in
   `services/devmgr/src/iommu.rs`) and its listing of the drivers directory (`list_dir` in

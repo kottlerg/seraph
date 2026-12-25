@@ -85,65 +85,59 @@ fn exactly_named(words: &[u64], len: usize) -> bool
         })
 }
 
-/// [`unpack_exact_name`] reads a `len`-byte name as [`unpack_name`] does, which
-/// [`name_holds`] holds to its contract, from words that are exactly the
-/// name's ([`exactly_named`]), and refuses any other.
-pub(crate) fn exact_name_holds(words: &[u64], len: usize)
+/// Whether `got`, a name decoder's answer, is the `len`-byte name `words` are
+/// exactly ([`exactly_named`]), with its length, each eight bytes of it one
+/// word and zero past the last; or a refusal when they are no such name.
+fn reads_exact_name(got: Option<([u8; NAME_MAX], usize)>, words: &[u64], len: usize) -> bool
 {
-    let got = unpack_exact_name(words, len);
-    assert!(
-        got.is_some() == exactly_named(words, len),
-        "a name's words were misjudged"
-    );
-    let (Some(got), Some(want)) = (got, unpack_name(words, len))
+    let Some((name, got_len)) = got
     else
     {
-        return;
+        return !exactly_named(words, len);
     };
-    assert!(same_bytes(&got, &want), "a name's bytes were misread");
+    exactly_named(words, len)
+        && got_len == len
+        && name
+            .chunks(WORD)
+            .enumerate()
+            .all(|(w, chunk)| same_bytes(chunk, &words.get(w).copied().unwrap_or(0).to_le_bytes()))
 }
 
-/// [`unpack_named_request`] reads the name of a request of label `label` as
-/// [`unpack_exact_name`] does at the length in the label's bits 16 to 31.
+/// [`unpack_exact_name`] reads a `len`-byte name from words that are exactly
+/// the name's, and refuses any other ([`reads_exact_name`]).
+pub(crate) fn exact_name_holds(words: &[u64], len: usize)
+{
+    let got = unpack_exact_name(words, len).map(|name| (name, len));
+    assert!(reads_exact_name(got, words, len), "a name was misread");
+}
+
+/// [`unpack_named_request`] reads the name of a request of label `label` from
+/// words that are exactly the name's at the length in the label's bits 16 to
+/// 31, and refuses any other ([`reads_exact_name`]).
 pub(crate) fn named_request_holds(label: u64, words: &[u64])
 {
     let len = usize::from(u16::from_le_bytes([byte(label, 2), byte(label, 3)]));
     assert!(
-        same_name(
-            unpack_named_request(label, words),
-            unpack_exact_name(words, len).map(|name| (name, len))
-        ),
+        reads_exact_name(unpack_named_request(label, words), words, len),
         "a request's name was misread"
     );
 }
 
-/// [`unpack_name_block`] reads a name block's words as [`unpack_exact_name`]
-/// reads the words after the first at the length it holds, and refuses a block
-/// with no length word.
+/// [`unpack_name_block`] reads a name block's name from the words after its
+/// first, which are exactly the name's at the length the first holds, and
+/// refuses any other block ([`reads_exact_name`]) and one with no length word.
 pub(crate) fn name_block_words_hold(words: &[u64])
 {
-    let want = words.split_first().and_then(|(&len, name)| {
-        let len = usize::try_from(len).ok()?;
-        Some((unpack_exact_name(name, len)?, len))
-    });
-    assert!(
-        same_name(unpack_name_block(words), want),
-        "a name block was misread"
-    );
-}
-
-/// Whether two read names are the same, compared a word at a time.
-fn same_name(a: Option<([u8; NAME_MAX], usize)>, b: Option<([u8; NAME_MAX], usize)>) -> bool
-{
-    match (a, b)
+    let got = unpack_name_block(words);
+    let holds = match words.split_first()
     {
-        (None, None) => true,
-        (Some((name_a, len_a)), Some((name_b, len_b))) =>
+        None => got.is_none(),
+        Some((&len, name)) =>
         {
-            len_a == len_b && same_bytes(&name_a, &name_b)
+            usize::try_from(len).map_or(got.is_none(), |len| reads_exact_name(got, name, len))
         }
-        _ => false,
-    }
+    };
+    assert!(holds, "a name block was misread");
 }
 
 /// A name [`unpack_name`] reads, which [`name_holds`] holds to its

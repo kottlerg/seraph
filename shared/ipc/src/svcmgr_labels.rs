@@ -755,8 +755,8 @@ mod proofs
     }
 
     /// Every name request's label gives its bits 16 to 31 as the length of the
-    /// name the words hold, and every name block its first word. Unwind bound
-    /// as for the read.
+    /// name the words hold, which are read exactly. Unwind bound as for the
+    /// read.
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_named_request_is_read_at_its_length()
@@ -765,6 +765,17 @@ mod proofs
         let count: usize = kani::any();
         kani::assume(count <= words.len());
         property::svcmgr::named_request_holds(kani::any(), &words[..count]);
+    }
+
+    /// Every name block's first word is the length of the name the words after
+    /// it hold, which are read exactly. Unwind bound as for the read.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_name_block_is_read_at_its_length()
+    {
+        let words: [u64; NAME_WORDS + 1] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
         property::svcmgr::name_block_words_hold(&words[..count]);
     }
 

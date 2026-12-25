@@ -119,7 +119,9 @@ const SHARDS: &[(&str, usize)] = &[
 /// version 1, whose times are those of `build-test` run 50425469333, and
 /// that of ipc's proof of procmgr's request table is its time on a
 /// development host, scaled by the ratio of the proof of the view service's
-/// request table there to its weight here.
+/// request table there to its weight here, and those of its three proofs of
+/// svcmgr's exact names likewise, by the ratio of the proof of sessiond's
+/// open.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -462,10 +464,25 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "ipc",
+        "svcmgr_labels::proofs::every_exact_name_is_read_exactly",
+        133,
+    ),
+    (
+        "ipc",
+        "svcmgr_labels::proofs::every_name_block_is_read_at_its_length",
+        112,
+    ),
+    (
+        "ipc",
         "svcmgr_labels::proofs::every_name_is_read_exactly",
         89,
     ),
     ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 156),
+    (
+        "ipc",
+        "svcmgr_labels::proofs::every_named_request_is_read_at_its_length",
+        103,
+    ),
     (
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_is_read_exactly",

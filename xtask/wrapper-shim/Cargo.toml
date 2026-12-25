@@ -6,8 +6,8 @@ publish.workspace = true
 
 # Host-target binary. Built once per toolchain mirror by xtask, then
 # installed into target/seraph-toolchain/bin/ as both `rustc` and
-# `ws-clippy`, and into target/xtask/fuzz-shim/ as `sancov-rustc`;
-# dispatches on argv[0] basename.
+# `ws-clippy`, into target/xtask/fuzz-shim/ as `sancov-rustc`, and into
+# target/xtask/kernel-shim/ as `shadow-stack-rustc`; dispatches on argv[0] basename.
 [[bin]]
 name = "seraph-wrapper-shim"
 path = "src/main.rs"

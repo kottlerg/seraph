@@ -16,6 +16,7 @@ use crate::cli::{BuildArgs, BuildComponent};
 use crate::context::{Context as BuildContext, Profile};
 use crate::layers::{self, Layer};
 use crate::rust_src;
+use crate::shadow_stack_check;
 use crate::stack_sizes;
 use crate::symbolize::store::{self, Store};
 use crate::sysroot;
@@ -1230,6 +1231,10 @@ fn build_group(
     }
     cmd.args(opt_level_config_flags(args));
     cmd.envs(env.iter().copied());
+    if let Some(wrapper) = shadow_stack_wrapper(ctx, args.arch, profile)?
+    {
+        cmd.env("RUSTC_WRAPPER", wrapper);
+    }
     if let Some(s) = seraph.as_ref()
     {
         s.apply_env(&mut cmd);
@@ -1248,7 +1253,7 @@ fn build_group(
                 cargo_out.display()
             );
         }
-        check_frame_bound(args.arch, profile, &cargo_out)?;
+        check_kernel_image(args.arch, profile, &cargo_out)?;
         install_spec(ctx, args, spec, &cargo_out)?;
     }
 
@@ -1477,6 +1482,10 @@ fn build_spec(ctx: &BuildContext, args: &BuildArgs, spec: &Spec) -> Result<()>
     cmd.args(debug_config_flags(args, spec.name));
     cmd.args(opt_level_config_flags(args));
     cmd.envs(env.iter().copied());
+    if let Some(wrapper) = shadow_stack_wrapper(ctx, args.arch, spec.profile)?
+    {
+        cmd.env("RUSTC_WRAPPER", wrapper);
+    }
     if let Some(s) = seraph.as_ref()
     {
         // Routes RUSTC + RUSTC_WORKSPACE_WRAPPER through the shim,
@@ -1501,7 +1510,7 @@ fn build_spec(ctx: &BuildContext, args: &BuildArgs, spec: &Spec) -> Result<()>
             cargo_out.display()
         );
     }
-    check_frame_bound(args.arch, spec.profile, &cargo_out)?;
+    check_kernel_image(args.arch, spec.profile, &cargo_out)?;
     install_spec(ctx, args, spec, &cargo_out)
 }
 
@@ -1607,11 +1616,17 @@ fn strip(src: &Path, dst: &Path) -> Result<()>
 
 /// `RUSTFLAGS` for the riscv64 kernel build and its lint pass: the
 /// workspace's `-Zunstable-options`, since `RUSTFLAGS` replaces the config
-/// file's `rustflags`, and `-Zemit-stack-sizes`, which writes the
-/// `.stack_sizes` section [`check_frame_bound`] reads. Through `RUSTFLAGS` the
-/// flag reaches the `-Z build-std` crates as well, whose functions the kernel
-/// image also holds.
-const RISCV64_KERNEL_RUSTFLAGS: &str = "-Zunstable-options -Zemit-stack-sizes";
+/// file's `rustflags`; `-Zemit-stack-sizes`, which writes the
+/// `.stack_sizes` section [`check_kernel_image`] reads; the placeholder that
+/// `xtask/wrapper-shim`'s `shadow-stack-rustc` replaces for each unit
+/// ([`shadow_stack_wrapper`]), which stops a unit that bypasses it; and
+/// LLVM's machine outliner off, since a function it makes is called through
+/// `t0`, where [`shadow_stack_check`] follows no path. Through `RUSTFLAGS`
+/// the flags reach the `-Z build-std` crates as well, whose functions the
+/// kernel image also holds.
+const RISCV64_KERNEL_RUSTFLAGS: &str = "-Zunstable-options -Zemit-stack-sizes \
+     -Cllvm-args=-forceattrs-csv-path=set-by-shadow-stack-rustc \
+     -Cllvm-args=-enable-machine-outliner=never";
 
 /// `RUSTFLAGS` for the x86-64 kernel build and its lint pass: the
 /// workspace's `-Zunstable-options`, since `RUSTFLAGS` replaces the config
@@ -1624,7 +1639,11 @@ const RISCV64_KERNEL_RUSTFLAGS: &str = "-Zunstable-options -Zemit-stack-sizes";
 const X86_64_KERNEL_RUSTFLAGS: &str = "-Zunstable-options -Zretpoline-external-thunk";
 
 /// The environment a build of `profile` for `arch`, and its lint pass, run
-/// with: for the kernel, `RUSTFLAGS` with the kernel's linker script.
+/// with: for the kernel, `RUSTFLAGS` with the kernel's linker script, and on
+/// riscv64 one codegen unit for the dev profile too. The unit's list of
+/// functions ([`shadow_stack_wrapper`]) covers the whole crate, and LLVM
+/// complains of each name a codegen unit lacks, so with one unit any such
+/// complaint is an error.
 fn profile_env(arch: Arch, profile: BuildProfile) -> Vec<(&'static str, String)>
 {
     let base = match (arch, profile)
@@ -1634,7 +1653,33 @@ fn profile_env(arch: Arch, profile: BuildProfile) -> Vec<(&'static str, String)>
         _ => return Vec::new(),
     };
     let rustflags = with_linker_script(base, Some(arch.kernel_linker_script()));
-    vec![("RUSTFLAGS", rustflags)]
+    let mut env = vec![("RUSTFLAGS", rustflags)];
+    if arch == Arch::Riscv64
+    {
+        env.push(("CARGO_PROFILE_DEV_CODEGEN_UNITS", "1".to_owned()));
+    }
+    env
+}
+
+/// The `RUSTC_WRAPPER` of a build of `profile` for `arch`, installed: for the
+/// riscv64 kernel, the shim that has LLVM protect every function of each unit
+/// with the shadow stack, which the pinned rustc has no option for
+/// (rust-lang/rust#165215); for any other build none.
+///
+/// # Errors
+///
+/// The shim cannot be built or installed.
+fn shadow_stack_wrapper(
+    ctx: &BuildContext,
+    arch: Arch,
+    profile: BuildProfile,
+) -> Result<Option<PathBuf>>
+{
+    if arch != Arch::Riscv64 || profile != BuildProfile::Kernel
+    {
+        return Ok(None);
+    }
+    rust_src::install_rustc_wrapper(ctx, "kernel-shim", rust_src::SHADOW_STACK_WRAPPER).map(Some)
 }
 
 /// `rustflags` with the `-T` link argument that passes `script`, a linker
@@ -1658,10 +1703,12 @@ fn with_linker_script(rustflags: &str, script: Option<&str>) -> String
 }
 
 /// Fail a riscv64 kernel build whose `image` has a frame above
-/// [`stack_sizes::RISCV64_KERNEL_FRAME_MAX`], before the image is installed.
-/// Other builds have no frame bound: on x86-64 the call's return-address push
-/// and the stack probes touch every page a frame spans.
-fn check_frame_bound(arch: Arch, profile: BuildProfile, image: &Path) -> Result<()>
+/// [`stack_sizes::RISCV64_KERNEL_FRAME_MAX`], or a function that returns
+/// through an address the shadow stack has not verified, before the image is
+/// installed. Other builds have neither check: on x86-64 the call's
+/// return-address push and the stack probes touch every page a frame spans,
+/// and the CPU's own `CALL` and `RET` keep the shadow stack.
+fn check_kernel_image(arch: Arch, profile: BuildProfile, image: &Path) -> Result<()>
 {
     if arch == Arch::Riscv64 && profile == BuildProfile::Kernel
     {
@@ -1670,6 +1717,11 @@ fn check_frame_bound(arch: Arch, profile: BuildProfile, image: &Path) -> Result<
             "Frame bound: every frame of {} is at most {} B",
             image.display(),
             stack_sizes::RISCV64_KERNEL_FRAME_MAX
+        ));
+        shadow_stack_check::check_riscv64_kernel(image)?;
+        step(&format!(
+            "Shadow stacks: every function of {} that returns does so through a verified address",
+            image.display()
         ));
     }
     Ok(())
@@ -2769,10 +2821,15 @@ mod tests
         let kernel = profile_env(Arch::Riscv64, BuildProfile::Kernel);
         assert_eq!(
             kernel,
-            vec![(
-                "RUSTFLAGS",
-                format!("{RISCV64_KERNEL_RUSTFLAGS} -Clink-arg=-Tcore/kernel/linker/riscv64.ld")
-            )]
+            vec![
+                (
+                    "RUSTFLAGS",
+                    format!(
+                        "{RISCV64_KERNEL_RUSTFLAGS} -Clink-arg=-Tcore/kernel/linker/riscv64.ld"
+                    )
+                ),
+                ("CARGO_PROFILE_DEV_CODEGEN_UNITS", "1".to_owned()),
+            ]
         );
         assert_eq!(
             profile_env(Arch::X86_64, BuildProfile::StdUser),

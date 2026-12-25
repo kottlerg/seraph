@@ -220,8 +220,9 @@ pub enum Event
     /// An idle CPU takes a thread from its queue.
     Dispatch(usize),
     /// An idle CPU takes a thread whose registers another CPU still saves, and
-    /// hands it back.
-    Deferred(usize),
+    /// hands it back. The thread running on the second CPU, when one is named,
+    /// replies in between.
+    Deferred(usize, Option<usize>),
     /// The running thread blocks outside IPC.
     Block(usize),
     /// The running thread yields.
@@ -942,7 +943,14 @@ impl Model
             | Event::Yield(cpu)
             | Event::Receive(cpu)
             | Event::TryReceive(cpu) => runner(cpu).is_some(),
-            Event::Dispatch(cpu) | Event::Deferred(cpu) => runner(cpu).is_none() && queued(cpu),
+            Event::Dispatch(cpu) | Event::Deferred(cpu, None) =>
+            {
+                runner(cpu).is_none() && queued(cpu)
+            }
+            Event::Deferred(cpu, Some(amid)) =>
+            {
+                self.enabled(Event::Deferred(cpu, None)) && self.enabled(Event::Reply(amid))
+            }
             Event::Wake(t, _) => self.threads[t].place == Place::Waits,
             Event::Call(cpu, server) =>
             {
@@ -998,7 +1006,7 @@ impl Model
             Event::KernelTick(cpu) => self.tick(cpu, Mode::Kernel),
             Event::Return(cpu) => self.returns(cpu),
             Event::Dispatch(cpu) => self.select(cpu, None),
-            Event::Deferred(cpu) => self.deferred(cpu),
+            Event::Deferred(cpu, amid) => self.deferred(cpu, amid, place),
             Event::Block(cpu) =>
             {
                 let t = self.runner(cpu);
@@ -1052,11 +1060,7 @@ impl Model
                     }
                 }
             }
-            Event::Reply(cpu) =>
-            {
-                let (caller, found) = self.reply(self.runner(cpu));
-                self.wake_replied(cpu, caller, found, After::RunsOn, place);
-            }
+            Event::Reply(cpu) => self.reply_and_run(cpu, place),
             Event::ReplyReceive(cpu) =>
             {
                 let server = self.runner(cpu);
@@ -1176,30 +1180,54 @@ impl Model
         }
     }
 
-    /// An idle CPU's selection, undone: the thread returns to where it stood. One
-    /// from the segment counts as a pass there, whatever it was.
-    fn deferred(&mut self, cpu: usize)
+    /// The running thread replies, the caller woken, and runs on.
+    fn reply_and_run(&mut self, cpu: usize, place: PlaceTail<'_>)
     {
+        let (caller, found) = self.reply(self.runner(cpu));
+        self.wake_replied(cpu, caller, found, After::RunsOn, place);
+    }
+
+    /// An idle CPU's selection, undone: the thread returns to where it stood,
+    /// with its promise and its due point, whatever the reply on `amid` linked
+    /// meanwhile. One that gave way counts as a pass once a pass finds it due.
+    fn deferred(&mut self, cpu: usize, amid: Option<usize>, place: PlaceTail<'_>)
+    {
+        let c = &self.cpus[cpu];
+        let stood = (c.gave_way.front().copied(), c.tail.front().copied());
         let promises = self.promises.clone();
-        let before = self.cpus[cpu].clone();
         let due_turns = (self.due_turns[cpu], self.due_turn.clone());
         self.select(cpu, None);
-        let t = self.runner(cpu);
-        let from_tail = self.cpus[cpu].from_tail;
-        self.cpus[cpu] = before;
-        self.threads[t].place = Place::Queued(cpu);
         self.promises = promises;
         (self.due_turns[cpu], self.due_turn) = due_turns;
-        // A thread that led the tail with no segment before it leads the tail
-        // again; one that led the segment, the segment.
-        if !from_tail && self.fair(t)
+        let t = self.runner(cpu);
+        let segment = self.cpus[cpu].segment().count();
+        if let Some(amid) = amid
         {
-            let c = &mut self.cpus[cpu];
-            if c.passes.is_empty()
+            self.reply_and_run(amid, place);
+        }
+        let passed = self.cpus[cpu].segment().count() > segment;
+        let promise = self.promises[t];
+        self.run(cpu, None);
+        self.threads[t].place = Place::Queued(cpu);
+        if !self.fair(t)
+        {
+            self.link_rt(t, cpu, End::First);
+            return;
+        }
+        let c = &mut self.cpus[cpu];
+        match stood
+        {
+            (_, Some((q, due))) if q == t => c.tail.push_front((t, due)),
+            (Some((q, due)), _) if q == t && (c.passes.is_empty() || c.clock <= due) =>
             {
-                c.passes.extend(c.gave_way.pop_front().map(|(q, _)| q));
+                c.gave_way.push_front((t, due));
             }
-            assert_eq!(c.passes.front(), Some(&t));
+            _ => c.passes.push_front(t),
+        }
+        self.promises[t] = promise;
+        if passed
+        {
+            self.outrun(cpu);
         }
     }
 

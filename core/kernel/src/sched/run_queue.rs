@@ -330,6 +330,11 @@ enum QueueEnd
     /// point the TCB had there: a TCB taken from the fair queue's tail and
     /// handed back undispatched.
     TailHead,
+    /// Right behind the passes, first of the TCBs that gave way, keeping the due
+    /// point the TCB had there; ahead of the passes when it is due, as it was
+    /// before they linked: a TCB that gave way, taken from the front segment and
+    /// handed back undispatched.
+    GaveWayHead,
     /// In the front segment, last of its passes.
     Pass,
     /// Last in the front segment: a TCB displaced on its own turn, ahead of
@@ -362,7 +367,7 @@ pub struct FairLink
     pub ran: u8,
     /// The fair-clock tick after which the TCB is due, written by a link at the
     /// tail or of a TCB that gives way in the front segment, and kept once the
-    /// TCB is taken from the tail, for a hand-back that returns it to its place.
+    /// TCB is taken from there, for a hand-back that returns it to its place.
     pub due: u64,
     /// The chain member ahead of it, when it is a member other than the first.
     pub prev: ChainLink,
@@ -680,11 +685,12 @@ impl DueChain
 }
 
 /// Intrusive FIFO queue of the ready TCBs of one run queue (a single RT level,
-/// or every fair level together), except that a TCB preempted, or dequeued
-/// and handed back undispatched, returns to the head
-/// ([`enqueue_head`](Self::enqueue_head)), keeping its turn, a fair TCB taken
-/// from the tail and handed back returning instead to the first place at the
-/// tail with the due point it kept (`QueueEnd::TailHead`).
+/// or every fair level together), except that a TCB preempted returns to the
+/// head ([`enqueue_head`](Self::enqueue_head)), keeping its turn, and one
+/// dequeued and handed back undispatched to where it stood: the head, or, for a
+/// fair TCB taken from the tail or from those that gave way, the first place
+/// there with the due point it kept (`QueueEnd::TailHead`,
+/// `QueueEnd::GaveWayHead`).
 ///
 /// The fair queue has three parts, each a FIFO: the passes, the TCBs that gave
 /// way on their own turn, and the tail. The first two are the front segment. A
@@ -1430,10 +1436,10 @@ pub struct PerCpuScheduler
     /// ([`fair_tick`](Self::fair_tick)). Written under `lock` by that link, on any
     /// CPU, and by the tick ([`request_displacement`](Self::request_displacement)),
     /// and cleared under `lock` by this CPU's `schedule()` where it selects another
-    /// thread ([`clear_displacement`](Self::clear_displacement)), so a request
-    /// names the running thread or none (a deferred dispatch's hand-back takes it,
-    /// [`take_displacement_of`](Self::take_displacement_of)); taken by this CPU,
-    /// without `lock`, at a return to user mode
+    /// thread, or the idle thread for one it hands back undispatched
+    /// ([`clear_displacement`](Self::clear_displacement)), so a request names the
+    /// running thread or none; taken by this CPU, without `lock`, at a return to
+    /// user mode
     /// ([`takes_displacement`](Self::takes_displacement)), after the Acquire take
     /// of its return-work word, which the `percpu::return_work::PREEMPT` post after
     /// the write publishes it with. Never dereferenced: it is compared with
@@ -1478,6 +1484,15 @@ pub struct PerCpuScheduler
     /// with interrupts masked, so the clear outside `lock` meets no other
     /// access. Never dereferenced: it is compared with a thread.
     tail_pick: AtomicPtr<ThreadControlBlock>,
+
+    /// The thread the last dispatch on this CPU took from those of the fair
+    /// queue that gave way, or null: written with `tail_pick` by every
+    /// [`dequeue_highest`](Self::dequeue_highest) and
+    /// [`record_direct_pass`](Self::record_direct_pass), for a hand-back that
+    /// returns the thread to its place
+    /// ([`enqueue_handed_back`](Self::enqueue_handed_back)). Never dereferenced:
+    /// it is compared with a thread.
+    gave_way_pick: AtomicPtr<ThreadControlBlock>,
 }
 
 #[expect(
@@ -1528,6 +1543,7 @@ impl PerCpuScheduler
             slice_owed: AtomicPtr::new(core::ptr::null_mut()),
             fair_clock: AtomicU64::new(0),
             tail_pick: AtomicPtr::new(core::ptr::null_mut()),
+            gave_way_pick: AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 
@@ -1619,6 +1635,28 @@ impl PerCpuScheduler
                     queue.count(tcb, priority);
                     queue.at_tail.push_first(tcb, due);
                 }
+                QueueEnd::GaveWayHead =>
+                {
+                    let clock = self.fair_clock.load(Ordering::Relaxed);
+                    // SAFETY: as above.
+                    let due = unsafe { fair_link(tcb) }.due;
+                    let passes = queue.passes_end;
+                    if passes.is_some() && clock > due
+                    {
+                        queue.enqueue_head(tcb);
+                        queue.count(tcb, priority);
+                    }
+                    else
+                    {
+                        queue.link_behind(passes, tcb);
+                        if queue.front == passes
+                        {
+                            queue.front = Some(tcb);
+                        }
+                        queue.count(tcb, priority);
+                        queue.gave_way.push_first(tcb, due);
+                    }
+                }
                 QueueEnd::Pass =>
                 {
                     let clock = self.fair_clock.load(Ordering::Relaxed);
@@ -1651,6 +1689,7 @@ impl PerCpuScheduler
         {
             QueueEnd::Tail => queue.enqueue(tcb),
             QueueEnd::TailHead
+            | QueueEnd::GaveWayHead
             | QueueEnd::Pass
             | QueueEnd::Last
             | QueueEnd::Head
@@ -1681,8 +1720,8 @@ impl PerCpuScheduler
 
     /// Record the dispatch where this CPU's `schedule()` switches to `tcb`, a
     /// passed thread, without a dequeue (the direct switch): start its count of
-    /// ticks run, as the link of a pass does, clear the tail pick
-    /// (`tail_pick`), so that the pick of an earlier dispatch is not read as
+    /// ticks run, as the link of a pass does, clear the picks (`tail_pick`,
+    /// `gave_way_pick`), so that the pick of an earlier dispatch is not read as
     /// this one's, and record `level`, the passed thread's level as its
     /// reservation read it, as the running level (`current_level`), as a
     /// dequeue records a dequeued thread's.
@@ -1694,9 +1733,18 @@ impl PerCpuScheduler
     {
         // SAFETY: tcb is valid and about to run here, under `lock` (contract).
         unsafe { set_ran(tcb, 0) };
-        self.tail_pick
-            .store(core::ptr::null_mut(), Ordering::Relaxed);
+        self.pick(core::ptr::null_mut(), core::ptr::null_mut());
         self.current_level.store(level, Ordering::Relaxed);
+    }
+
+    /// Record the thread a dispatch takes from the fair queue's tail and the one
+    /// it takes from the threads that gave way (`tail_pick`, `gave_way_pick`):
+    /// one of them, or neither, null.
+    #[inline]
+    fn pick(&self, tail: *mut ThreadControlBlock, gave_way: *mut ThreadControlBlock)
+    {
+        self.tail_pick.store(tail, Ordering::Relaxed);
+        self.gave_way_pick.store(gave_way, Ordering::Relaxed);
     }
 
     /// The fair clock's part of a timer tick on this CPU, under `lock`: advance
@@ -1894,25 +1942,34 @@ impl PerCpuScheduler
     }
 
     /// [`enqueue`](Self::enqueue) for `tcb`, a thread this CPU's `schedule()`
-    /// claimed as current and hands back undispatched: right behind the front
-    /// segment of the fair queue, first of the tail, with the due point it had
-    /// there, when it was taken from the tail, so a later-linked tail thread
-    /// due earlier does not run ahead of it; at the head of the level's run
-    /// queue otherwise, first of the passes in the fair queue, keeping its turn.
+    /// claimed as current and hands back undispatched (a deferred dispatch, whose
+    /// registers are not yet saved): the claim is undone, so `tcb` returns to
+    /// where it stood, keeping its turn. One taken from the fair queue's tail, or
+    /// from the threads that gave way, links first there with the due point it
+    /// had, behind the passes made since the claim, but ahead of them when it
+    /// gave way and is due. Any other links at the head of the level's run queue,
+    /// first of the passes in the fair queue, ahead of a pass made since. A
+    /// displacement request that named `tcb` meanwhile dies with the claim: the
+    /// caller names the idle thread under the same hold (`sched::set_running`).
     ///
     /// # Safety
-    /// As for [`enqueue`](Self::enqueue); `tcb` is this CPU's current thread
-    /// when it was taken from the tail.
+    /// As for [`enqueue`](Self::enqueue); `tcb` is this CPU's current thread.
     #[must_use]
     #[track_caller]
     pub unsafe fn enqueue_handed_back(&self, tcb: *mut ThreadControlBlock, priority: u8) -> bool
     {
-        let from_tail = super::is_fair_level(priority)
-            && core::ptr::eq(self.current(), tcb)
-            && core::ptr::eq(self.tail_pick.load(Ordering::Relaxed), tcb);
-        let end = if from_tail
+        let picked = |pick: &AtomicPtr<ThreadControlBlock>| {
+            super::is_fair_level(priority)
+                && core::ptr::eq(self.current(), tcb)
+                && core::ptr::eq(pick.load(Ordering::Relaxed), tcb)
+        };
+        let end = if picked(&self.tail_pick)
         {
             QueueEnd::TailHead
+        }
+        else if picked(&self.gave_way_pick)
+        {
+            QueueEnd::GaveWayHead
         }
         else
         {
@@ -2300,9 +2357,9 @@ impl PerCpuScheduler
             // SAFETY: the caller's contract is dequeue_fair_due's.
             return unsafe { self.dequeue_fair_due() };
         }
-        // No thread this dispatch takes is from the fair queue's tail.
-        self.tail_pick
-            .store(core::ptr::null_mut(), Ordering::Relaxed);
+        // This dispatch takes no thread from the fair queue's tail, nor one that
+        // gave way.
+        self.pick(core::ptr::null_mut(), core::ptr::null_mut());
         let Some(tcb) = queue.dequeue()
         else
         {
@@ -2417,21 +2474,20 @@ impl PerCpuScheduler
         };
         let level = queue.uncount(tcb);
         self.current_level.store(level, Ordering::Relaxed);
-        let pick = match part
+        match part
         {
             Part::Tail =>
             {
                 queue.at_tail.leave_first(tcb);
-                tcb
+                self.pick(tcb, core::ptr::null_mut());
             }
             Part::GaveWay =>
             {
                 queue.gave_way.leave_first(tcb);
-                core::ptr::null_mut()
+                self.pick(core::ptr::null_mut(), tcb);
             }
-            Part::Passes => core::ptr::null_mut(),
-        };
-        self.tail_pick.store(pick, Ordering::Relaxed);
+            Part::Passes => self.pick(core::ptr::null_mut(), core::ptr::null_mut()),
+        }
         // SAFETY: the caller's contract is finish_dequeue's.
         unsafe { self.finish_dequeue(queue, FAIR_QUEUE, tcb) }
     }
@@ -2564,16 +2620,6 @@ impl PerCpuScheduler
         }
         self.displace.store(current, Ordering::Relaxed);
         self.post_preempt();
-    }
-
-    /// Take the displacement request and report whether it named `tcb`: for a
-    /// thread this CPU's `schedule()` claimed as current and hands back
-    /// undispatched (a deferred dispatch), which a home pass that linked here
-    /// since the claim named. Called under `lock`.
-    pub fn take_displacement_of(&self, tcb: *mut ThreadControlBlock) -> bool
-    {
-        let named = self.displace.swap(core::ptr::null_mut(), Ordering::Relaxed);
-        core::ptr::eq(named, tcb)
     }
 
     /// Clear the displacement request: `current` changes, under `lock`, and a
@@ -4971,7 +5017,7 @@ mod tests
         assert_eq!(deq(&sched), pass);
         assert!(deq(&sched).is_null());
 
-        // A thread not taken from the tail goes back to the head.
+        // A passed thread goes back to the head.
         assert!(front(&sched, a));
         assert!(tail(&sched, x));
         assert_eq!(deq(&sched), a);
@@ -4981,6 +5027,56 @@ mod tests
         assert!(unsafe { sched.enqueue_handed_back(a, level(a)) });
         assert_eq!(deq(&sched), a);
         assert_eq!(deq(&sched), x);
+    }
+
+    // Defect caught (PR #2623's review): a thread claimed and handed back
+    // undispatched linked as one that gave way, or behind the passes made since
+    // the claim, so a passed thread waits for passes made after it, up to another
+    // turn of the queue; and one that gave way relinked with a new due point, or
+    // ahead of those passes before it is due.
+    #[test]
+    fn a_thread_of_the_segment_handed_back_returns_to_where_it_stood()
+    {
+        let sched = PerCpuScheduler::new();
+        let (first, second, third) = (fair_tcb(10), fair_tcb(10), fair_tcb(10));
+        // The claim of the head, a pass made since, and the hand-back.
+        let deferred = |passed| {
+            let claimed = deq(&sched);
+            sched.set_current(claimed);
+            assert!(front(&sched, passed));
+            // SAFETY: single-threaded test; claimed is the current thread,
+            // unlinked.
+            assert!(unsafe { sched.enqueue_handed_back(claimed, level(claimed)) });
+            sched.set_current(core::ptr::null_mut());
+            claimed
+        };
+        assert!(front(&sched, first));
+        assert_eq!(deferred(second), first);
+        assert!(front(&sched, third));
+        for passed in [first, second, third]
+        {
+            assert_eq!(deq(&sched), passed);
+        }
+
+        // One that gave way, due 10 behind the queue it left.
+        for (at, order) in [(10, [second, third, first]), (11, [first, second, third])]
+        {
+            let sched = &sched;
+            clock(sched, 0);
+            assert!(tail(sched, second));
+            // SAFETY: single-threaded test; first is a live, unlinked box.
+            assert!(unsafe { sched.enqueue_displaced(first, level(first), RunsOn::Own) });
+            // SAFETY: as above; second is linked here at its level.
+            assert!(unsafe { sched.remove_from_queue(second, level(second)) });
+            clock(sched, at);
+            assert_eq!(deferred(second), first);
+            assert!(front(sched, third));
+            for next in order
+            {
+                assert_eq!(deq(sched), next, "clock {at}");
+            }
+            assert!(deq(sched).is_null());
+        }
     }
 
     // Defects caught (PR #2044's review at 77b46d07c): a dispatch from an RT

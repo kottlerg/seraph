@@ -338,14 +338,15 @@ thread's `FairLink`): the threads of the part that no thread behind them there i
 in their order, so that their due points rise from the first to the last, and the first holds the
 least. A link last in the part drops from the end of the chain every thread due no earlier than the
 one it links, which leaves the queue before it, and appends that one. A dispatch from the part takes
-its thread out of the chain when it leads it. A thread taken from the tail that a deferred dispatch
-hands back before it runs (§ Wake Preemption) returns to where it stood, first at the tail, with its
+its thread out of the chain when it leads it. A thread taken from the part that a deferred dispatch
+hands back before it runs (§ Wake Preemption) returns to where it stood, first of the part, with its
 due point (`PerCpuScheduler::enqueue_handed_back`): first in the chain when it is due before the
-chain's first, and outside it otherwise, the first then holding it due as early. A removal out of
-order (a pull, a stop, a change of level or of affinity) of a chain thread passes its due point and
-its place in the chain to the thread of its part right ahead of it when that thread is outside the
-chain, a thread the removed one had dropped: the threads it held due stay due as early, and the
-chain's first stays the least due point of the part.
+chain's first, and outside it otherwise, the first then holding it due as early. One that gave way
+and is due returns ahead of the passes instead, when any linked since, and counts as one: it was due
+when they linked. A removal out of order (a pull, a stop, a change of level or of affinity) of a
+chain thread passes its due point and its place in the chain to the thread of its part right ahead
+of it when that thread is outside the chain, a thread the removed one had dropped: the threads it
+held due stay due as early, and the chain's first stays the least due point of the part.
 
 **The bound.** Three waits are bounded, each in fair ticks of the CPU, to which the RT work there
 adds its own time. The bounds are reasoned from the rules above, and the model of § The Fair Class
@@ -1762,29 +1763,29 @@ Assignment) that links a fair caller into the front segment of a CPU running a f
 than its idle thread; a pull that keeps a passed thread's pass (§ Load Balancing), which links it
 into the puller's front segment the same way; a tick that finds a thread at the tail of the fair
 queue due; and a tick that finds a passed thread waiting for a running one that has run its quantum
-(§ Timer-Driven Preemption, § Run Queue Structure). Each names the thread the CPU
-runs, under the CPU's run-queue lock, in the CPU's displacement request
-(`PerCpuScheduler::request_displacement`) and posts `PREEMPT`. When the decision at the CPU's next
-return to user mode finds no queued thread outranking the running one, it takes the request
-(`sched::requeue_if_requested`) and, when the request names the running thread and that thread's
-recorded level is fair and not stale, calls `schedule(Requeue::Displaced)`, which links the thread
-in the front segment behind the passes there (§ Run Queue Structure), keeping its turn and the rest
-of its slice.
-When a queued thread outranks the running one and the request names it, the preemption requeues it
-the same way, so the caller does not wait behind it once the RT work is done. In both branches a
-slice the running thread owes comes first: the decision takes the debt with the request and calls
-`schedule(Requeue::Always)`, which links the thread at its queue's tail, as the expiry the tick
-deferred would have (§ Kernel-Mode Preemption Points). The request is never
-applied to an RT thread, to a thread whose level a priority change left stale, or to a thread other
-than the one it names: `schedule()` clears it under the same lock where it makes another thread
-current, so a request names the running thread or none. A thread that `schedule()` made current and
-hands back before it runs (a deferred dispatch, whose registers another CPU has not yet saved) takes
-a request that names it and is linked behind the passes as a displaced thread is, so
-the caller passed home meanwhile runs first; with no request naming it, it returns to the head,
-keeping its turn, or, taken from the tail of the fair queue, to the tail's first place with its due
-point (§ Run Queue Structure). A home pass that finds the caller still the thread its CPU runs, the
-reply having come inside the caller's block window, links it at the head and makes no request: the
-CPU's `schedule()` re-selects it, as it would have run on had it not blocked, and the thread a
+(§ Timer-Driven Preemption, § Run Queue Structure). Each names the thread the CPU runs, under the
+CPU's run-queue lock, in the CPU's displacement request (`PerCpuScheduler::request_displacement`)
+and posts `PREEMPT`. When the decision at the CPU's next return to user mode finds no queued thread
+outranking the running one, it takes the request (`sched::requeue_if_requested`) and, when the
+request names the running thread and that thread's recorded level is fair and not stale, calls
+`schedule(Requeue::Displaced)`, which links the thread in the front segment behind the passes there
+(§ Run Queue Structure), keeping its turn and the rest of its slice. When a queued thread outranks
+the running one and the request names it, the preemption requeues it the same way, so the caller
+does not wait behind it once the RT work is done. In both branches a slice the running thread owes
+comes first: the decision takes the debt with the request and calls `schedule(Requeue::Always)`,
+which links the thread at its queue's tail, as the expiry the tick deferred would have
+(§ Kernel-Mode Preemption Points). The request is never applied to an RT thread, to a thread whose
+level a priority change left stale, or to a thread other than the one it names: `schedule()` clears
+it under the same lock where it makes another thread current, so a request names the running thread
+or none. A thread that `schedule()` made current and hands back before it runs (a deferred dispatch,
+whose registers another CPU has not yet saved) returns to where it stood, keeping its turn: to the
+head, or, taken from the tail of the fair queue or from the threads that gave way, to the first
+place there with its due point (§ Run Queue Structure). The claim is undone, and a request made
+since that names the thread is dropped with it: the thread has run nothing, so a caller passed home
+meanwhile waits behind it when it was itself passed or is due, and goes ahead of it otherwise, as if
+no claim had been made. A home pass that finds the caller still the thread its CPU runs, the reply
+having come inside the caller's block window, links it at the head and makes no request: the CPU's
+`schedule()` re-selects it, as it would have run on had it not blocked, and the thread a
 displacement would name is the caller itself. A decision that the boot transient or a
 preemption-disabled window declines keeps the request and posts `PREEMPT` again. A caller-sized
 syscall ends its call between batches for a request as it does for an outranking thread

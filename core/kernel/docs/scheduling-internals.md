@@ -1040,17 +1040,14 @@ consistency window as for any other `enqueue_and_wake` racing
 
 **Enqueue-chokepoint enforcement (issues #244, #289).** Every run-queue
 insertion — `enqueue_and_wake`, `enqueue_ready_thread` (`sys_thread_start` and the address-space
-release),
-`schedule()`'s outgoing requeue, `schedule()`'s deferred-dispatch re-link (`sched::hand_back`, under
-`next.sched_lock`, at the head of its run queue, or behind the front segment's passes for a thread a
-displacement request named), and `relocate_ready_thread`'s destination link
-(`migrate_ready_thread` and the load balancer's `pull_unpinned_ready`) — funnels through
-`PerCpuScheduler::enqueue` (the deferred re-link through its head-of-queue form,
-`enqueue_at_head`, or `enqueue_displaced`; a wake and the destination link through
-`enqueue_woken`, which links a pass, or a pulled thread that keeps its pass, into the front
-segment, a wake through its two forms: `enqueue_at_fair_tail` for a fair thread at the tail,
-`enqueue_woken_off_fair_tail` for every other link). That chokepoint refuses a
-double-link via the per-TCB `queued_on` tag: the priority level the TCB is
+release), `schedule()`'s outgoing requeue, `schedule()`'s deferred-dispatch re-link
+(`PerCpuScheduler::enqueue_handed_back`, under `next.sched_lock`, where the thread stood), and
+`relocate_ready_thread`'s destination link (`migrate_ready_thread` and the load balancer's
+`pull_unpinned_ready`) — funnels through `PerCpuScheduler::enqueue` (the deferred re-link through
+`enqueue_handed_back`; a wake and the destination link through `enqueue_woken`, which links a pass,
+or a pulled thread that keeps its pass, into the front segment, a wake through its two
+forms: `enqueue_at_fair_tail` for a fair thread at the tail, `enqueue_woken_off_fair_tail` for
+every other link). That chokepoint refuses a double-link via the per-TCB `queued_on` tag: the priority level the TCB is
 currently linked at (the level its linker passed, which names its run queue), or
 `-1` when unlinked, written only under the owning
 `scheduler.lock` (set on link, cleared in `dequeue_highest` /
@@ -1184,9 +1181,8 @@ Outgoing CPU (in schedule()):
   3.5. if out is idle or null:
          while next.context_saved.load(Acquire) == 0 { spin_loop() }  // LOCKLESS
        else if next.context_saved.load(Acquire) == 0:                 // under next.sched_lock
-         hand_back(next): re-link it Ready at the head of its queue,   // no wait
-           first at the tail with its due point if taken from there,
-           or behind the segment's passes if a displacement named it; next = idle
+         enqueue_handed_back(next): re-link it Ready where it stood;   // no wait
+           next = idle
   4. arch::current::context::switch(&out.saved_state, &in.saved_state)
   5. context_saved.store(1, Release)               // after switch completes
 
@@ -1629,18 +1625,18 @@ paths, the link with `schedule()` and the direct switch, run the CPU's threads i
   releases its locks and before the selected thread's flip; on the `next == current` path, before
   the caller's interrupt state is restored. A link made after the dequeue rather than before it
   gives the same order, the head link of a deferred dispatch included (host-tested).
-- **The flip.** The dispatch flip of a reserved thread takes its `sched_lock` and dispatches it
-  when it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle
-  outgoing thread may not wait for is handed back with `sched::hand_back` (to the head of k's
-  fair queue, or behind the front segment's passes when a displacement request names it), as the
-  deferred dispatch hands back a dequeued thread. A thread that a priority or affinity write, a
-  stop, a hold or an exit has reached since the reservation is linked as a wake made then links it
-  (`link_passed_held`: the front segment on k, the tail of its level's queue on the CPU its
-  affinity names, or nowhere for a `Stopped` or `Exited` thread), and k then claims its idle
-  thread before that `sched_lock` is released, as the flip claims it for a dequeued thread it
-  refuses. The thread is never `Ready` on no queue once its `sched_lock` is released, and idle's
-  own `schedule()` finds what is queued at once. A re-selection is not made in idle's place: it
-  could select the outgoing thread, whose `next == current` path this `schedule()` has left.
+- **The flip.** The dispatch flip of a reserved thread takes its `sched_lock` and dispatches it when
+  it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle outgoing
+  thread may not wait for is handed back to the head of k's fair queue
+  (`PerCpuScheduler::enqueue_handed_back`), as the deferred dispatch hands back a dequeued thread. A
+  thread that a priority or affinity write, a stop, a hold or an exit has reached since the
+  reservation is linked as a wake made then links it (`link_passed_held`: the front segment on k,
+  the tail of its level's queue on the CPU its affinity names, or nowhere for a `Stopped` or
+  `Exited` thread), and k then claims its idle thread before that `sched_lock` is released, as the
+  flip claims it for a dequeued thread it refuses. The thread is never `Ready` on no queue once its
+  `sched_lock` is released, and idle's own `schedule()` finds what is queued at once. A re-selection
+  is not made in idle's place: it could select the outgoing thread, whose `next == current` path
+  this `schedule()` has left.
 - **The window.** Between the reservation and the flip the thread is `Ready` and on no queue.
   `sys_thread_set_priority` and `sys_thread_set_affinity` write their fields under its `sched_lock`,
   and their relink (`relocate_ready_priority`, `migrate_ready_thread`) finds it on no queue and
@@ -1668,29 +1664,28 @@ included). `enqueue_and_wake_at` links it through `wake_linking`'s home copy, wh
 steps 1 to 5 as a tail wake does: `link_woken` links it last of the passes in b's front segment
 (`WakeTarget::link_on` keeps the home link only on b, so a hard affinity read under `sched_lock`
 that names a third CPU links it at the tail there, through `link_woken_fair_tail`, and
-`enqueue_woken_off_fair_tail` links a level read as RT at the tail), starts no turn, and, under
-b's run-queue lock and only when the link was made at a fair level, records b's displacement
-request (`PerCpuScheduler::request_displacement`): the thread b's `current` names, unless that is
-b's idle thread, with `PREEMPT` posted Release after it. A caller that is itself b's `current`, the
-reply having come inside its block window, is linked at the head of b's fair queue instead
-(`enqueue_woken_off_fair_tail`), where b's `schedule()` re-selects it, and no request is made,
-since the thread it would name is the caller. The wake
-IPI follows as for any remote link. `set_running` clears the request under b's lock, before it names
-a new `current`, so a request names b's running thread or none. A deferred dispatch (step 3.5 of
-§ Cross-CPU TCB Ownership) hands back a thread b's `schedule()` made current with
-`sched::hand_back`, under b's lock: it takes the request, and a thread the request names, at a fair
-level, goes behind the front segment's passes (`PerCpuScheduler::enqueue_displaced`) instead of to
-the head, or to the first place at the tail for a thread taken from there, so a caller passed home
-in the window between the claim and the flip runs first (host-tested). b's return to user mode takes
-the request (`displace` swapped to null, after the Acquire take of the return-work word) when no
-queued thread outranks the running one, and displaces that thread with
-`schedule(Requeue::Displaced)` only when the request names it and its recorded level is fair and not
-stale ([scheduler.md](scheduler.md) § Wake Preemption). A stop, a hold, an exit or an affinity
-change of the displaced thread is handled by `schedule()`'s outgoing requeue as for any requeue:
-`Requeue::Displaced` links only a thread that requeue would link, on this CPU in the front segment
-behind the passes there (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at the
-tail of the CPU it names. A request the caller's link found b idle for is not made: the idle loop
-dispatches the caller.
+`enqueue_woken_off_fair_tail` links a level read as RT at the tail), starts no turn, and, under b's
+run-queue lock and only when the link was made at a fair level, records b's displacement request
+(`PerCpuScheduler::request_displacement`): the thread b's `current` names, unless that is b's idle
+thread, with `PREEMPT` posted Release after it. A caller that is itself b's `current`, the reply
+having come inside its block window, is linked at the head of b's fair queue instead
+(`enqueue_woken_off_fair_tail`), where b's `schedule()` re-selects it, and no request is made, since
+the thread it would name is the caller. The wake IPI follows as for any remote link. `set_running`
+clears the request under b's lock, before it names a new `current`, so a request names b's running
+thread or none. A deferred dispatch (step 3.5 of § Cross-CPU TCB Ownership) hands back a thread b's
+`schedule()` made current (`PerCpuScheduler::enqueue_handed_back`), and names idle in its place,
+under one hold of b's lock: the thread returns to where it stood, and a request made in the window
+between the claim and the hand-back, which named that thread, is cleared with the claim. The caller
+passed home in the window so waits behind the thread only when that was itself passed or is due
+(host-tested). b's return to user mode takes the request (`displace` swapped to null, after the
+Acquire take of the return-work word) when no queued thread outranks the running one, and displaces
+that thread with `schedule(Requeue::Displaced)` only when the request names it and its recorded
+level is fair and not stale ([scheduler.md](scheduler.md) § Wake Preemption). A stop, a hold, an
+exit or an affinity change of the displaced thread is handled by `schedule()`'s outgoing requeue as
+for any requeue: `Requeue::Displaced` links only a thread that requeue would link, on this CPU in
+the front segment behind the passes there (`PerCpuScheduler::enqueue_displaced`), and a move its
+affinity makes at the tail of the CPU it names. A request the caller's link found b idle for is not
+made: the idle loop dispatches the caller.
 
 ### Target CPU selection (`select_target_cpu`)
 

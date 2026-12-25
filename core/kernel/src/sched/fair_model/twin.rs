@@ -19,7 +19,7 @@ use super::super::thread::{TCB_MAGIC, ThreadControlBlock, ThreadState};
 use super::super::turn::{self, ClaimPoint, Returned};
 use super::super::{
     AFFINITY_ANY, IDLE_PRIORITY, Outgoing, Requeue, SyncDecision, WakeHint, WakeLink, WakeTarget,
-    WakeView, fair, hand_back, is_fair_level, place_reply_wake, place_wake, quantum_ticks,
+    WakeView, fair, is_fair_level, place_reply_wake, place_wake, quantum_ticks,
     reply_wake_exclusion, requeue_local,
 };
 use super::{After, Amid, Event, Mode, Model, Place, Tid, Turn};
@@ -540,7 +540,7 @@ impl Kernel
             {
                 self.schedule(cpu, Requeue::Always, None);
             }
-            Event::Deferred(cpu) => self.deferred(cpu),
+            Event::Deferred(cpu, amid) => self.deferred(cpu, amid),
             Event::Block(cpu) =>
             {
                 let t = self.running(cpu);
@@ -596,11 +596,7 @@ impl Kernel
                     }
                 }
             }
-            Event::Reply(cpu) =>
-            {
-                let (caller, returned) = self.reply(self.running(cpu));
-                self.wake_replied(cpu, caller, returned, After::RunsOn);
-            }
+            Event::Reply(cpu) => self.reply_and_run(cpu),
             Event::ReplyReceive(cpu) =>
             {
                 let server = self.running(cpu);
@@ -652,19 +648,32 @@ impl Kernel
         }
     }
 
+    /// `endpoint_reply`.
+    fn reply_and_run(&mut self, cpu: usize)
+    {
+        let (caller, returned) = self.reply(self.running(cpu));
+        self.wake_replied(cpu, caller, returned, After::RunsOn);
+    }
+
     /// The deferred arm of `schedule()`: the selected thread's registers are
-    /// not saved, so the CPU hands it back and idles.
-    fn deferred(&mut self, cpu: usize)
+    /// not saved, so the CPU hands it back and idles. The CPU's lock is free
+    /// between the claim and the hand-back, where a reply on `amid` links.
+    fn deferred(&mut self, cpu: usize, amid: Option<usize>)
     {
         let sched = &self.scheds[cpu];
         // SAFETY: the test's queues link live TCBs.
         let next =
             unsafe { fair::select_next::<false>(sched, core::ptr::null_mut(), IDLE_PRIORITY) };
         fair::name_running(sched, next);
+        if let Some(amid) = amid
+        {
+            self.reply_and_run(amid);
+        }
+        let sched = &self.scheds[cpu];
         // SAFETY: a live test TCB.
         let level = unsafe { (*next).priority };
         // SAFETY: next is the CPU's claimed current thread, linked nowhere.
-        assert!(unsafe { hand_back(sched, next, level) });
+        assert!(unsafe { sched.enqueue_handed_back(next, level) });
         fair::name_running(sched, sched.idle());
         sched.set_current_level(IDLE_PRIORITY);
     }
@@ -718,7 +727,7 @@ impl Kernel
         assert!(core::ptr::eq(next, passed), "the direct switch takes it");
         fair::name_running(sched, passed);
         // SAFETY: passed is the CPU's claimed current thread, linked nowhere.
-        assert!(unsafe { hand_back(sched, passed, self.level(server)) });
+        assert!(unsafe { sched.enqueue_handed_back(passed, self.level(server)) });
         self.linked(server, cpu);
         let sched = &self.scheds[cpu];
         fair::name_running(sched, sched.idle());

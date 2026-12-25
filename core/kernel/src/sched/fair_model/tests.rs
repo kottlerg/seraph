@@ -93,7 +93,7 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
             Event::KernelTick(cpu),
             Event::Return(cpu),
             Event::Dispatch(cpu),
-            Event::Deferred(cpu),
+            Event::Deferred(cpu, None),
             Event::Block(cpu),
             Event::Yield(cpu),
             Event::Receive(cpu),
@@ -103,6 +103,7 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
         ]);
         all.extend((0..threads).flat_map(|t| [Event::Call(cpu, t), Event::CallUnsaved(cpu, t)]));
         all.extend((0..cpus).map(|to| Event::Pull(cpu, to)));
+        all.extend((0..cpus).map(|amid| Event::Deferred(cpu, Some(amid))));
     }
     for t in 0..threads
     {
@@ -158,7 +159,7 @@ fn weight(e: Event) -> usize
         Event::Cancel(..)
         | Event::Yield(_)
         | Event::Block(_)
-        | Event::Deferred(_)
+        | Event::Deferred(..)
         | Event::CallUnsaved(..) => 3,
         Event::Level(..) | Event::Exit(_) => 1,
     }

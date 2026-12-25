@@ -10428,13 +10428,12 @@ fn outgoing_may_wait(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) 
 /// it. Under `passed`'s `sched_lock` it runs `passed` while it is still
 /// `Ready` and a pass made now would still link it in this CPU's front segment
 /// ([`links_front_here`]), as the link path's flip runs the thread it
-/// dequeued; it hands `passed` back with [`hand_back`] (to the head of the
-/// fair queue, or behind the passes there when a displacement request names
-/// it) when its registers are not yet published to an outgoing thread
-/// that may not wait for them, as that flip's deferred dispatch does; and it links `passed` as a
-/// wake made now would ([`link_passed_held`]) when a priority or affinity
-/// write since the reservation leaves it no pass here, or a stop, a hold or an
-/// exit has taken it. Returns whether `passed` runs; when it does not, this
+/// dequeued; it hands `passed` back, to the head of the fair queue
+/// (`PerCpuScheduler::enqueue_handed_back`), when its registers are not yet
+/// published to an outgoing thread that may not wait for them, as that flip's
+/// deferred dispatch does; and it links `passed` as a wake made now would
+/// ([`link_passed_held`]) when a priority or affinity write since the
+/// reservation leaves it no pass here, or a stop, a hold or an exit has taken it. Returns whether `passed` runs; when it does not, this
 /// CPU's idle thread is claimed in its place, after the link and before the
 /// thread's `sched_lock` is released. Every path
 /// releases the reservation's pin, once `passed` is current here or linked.
@@ -10495,18 +10494,16 @@ unsafe fn flip_passed(
         && unsafe { (*passed).context_saved.load(core::sync::atomic::Ordering::Acquire) } == 0;
     if deferred
     {
-        // The hand-back link (`hand_back`: at the head, or behind the passes of
-        // the front segment for a thread a displacement named) and the idle claim
-        // under one hold of this CPU's lock, as the link path's deferred dispatch
-        // makes them. Lock order: `passed.sched_lock` (held) → this CPU's
-        // run-queue lock.
+        // The hand-back link and the idle claim under one hold of this CPU's
+        // lock, as the link path's deferred dispatch makes them. Lock order:
+        // `passed.sched_lock` (held) → this CPU's run-queue lock.
         // SAFETY: paired with the unlock_raw below, which restores the
         // disabled state this lock_raw finds.
         let relock = unsafe { sched.lock.lock_raw() };
-        // SAFETY: this CPU's run-queue lock is held; passed is valid and
-        // unlinked, and its held sched_lock keeps every other path from
-        // linking it.
-        let linked = unsafe { hand_back(sched, passed, priority) };
+        // SAFETY: this CPU's run-queue lock is held; passed, its claimed current
+        // thread, is valid and unlinked, and its held sched_lock keeps every
+        // other path from linking it.
+        let linked = unsafe { sched.enqueue_handed_back(passed, priority) };
         debug_assert!(
             linked,
             "schedule deferred pass: enqueue skipped for an unlinked thread under its held \
@@ -10790,37 +10787,6 @@ unsafe fn requeue_local(
             // SAFETY: the caller's contract is requeue_at_tail's.
             unsafe { sched.requeue_at_tail(current, priority) }
         }
-    }
-}
-
-/// Link `tcb`, a thread this CPU's [`schedule`] claimed as current and hands
-/// back undispatched (a deferred dispatch, whose registers are not yet saved),
-/// on this CPU's run queue for `priority`: as [`Requeue::Displaced`] links when a
-/// displacement request made here since the claim names it and `priority` is
-/// fair, so the passed thread or the due one runs first; otherwise first of the
-/// fair queue's tail with its due point when it was taken from the tail, else
-/// at the head, keeping its turn (`PerCpuScheduler::enqueue_handed_back`).
-/// Takes the request either way. Returns whether the link was created, as
-/// `PerCpuScheduler::enqueue` does.
-///
-/// # Safety
-/// As for `PerCpuScheduler::enqueue`: this CPU's run-queue lock is held and
-/// `tcb` is a valid, unlinked TCB.
-#[must_use]
-unsafe fn hand_back(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock, priority: u8) -> bool
-{
-    if sched.take_displacement_of(tcb) && is_fair_level(priority)
-    {
-        // SAFETY: tcb is a valid TCB this CPU holds (contract).
-        let turn = unsafe { turn::runs_on(tcb) };
-        // SAFETY: the caller's contract is enqueue_displaced's.
-        unsafe { sched.enqueue_displaced(tcb, priority, turn) }
-    }
-    else
-    {
-        // SAFETY: the caller's contract is enqueue_handed_back's: tcb is this
-        // CPU's claimed current thread.
-        unsafe { sched.enqueue_handed_back(tcb, priority) }
     }
 }
 
@@ -11590,21 +11556,20 @@ unsafe fn schedule_dispatch<const PASS: bool>(
         let dispatchable = ready && !deferred;
         if deferred
         {
-            // Re-link `next` here, still `Ready`, with `hand_back` (at the head
-            // of its run queue, so it keeps its turn, first at the fair queue's
-            // tail with its due point when it was taken from there, or behind
-            // the front segment's passes when a displacement named it), and
-            // claim idle. Lock order: `next.sched_lock` (held) → this CPU's
-            // run-queue lock. IRQs stay disabled across the relock/release.
+            // Re-link `next` here, still `Ready`, where it stood, and claim
+            // idle, which clears a displacement request that named `next`.
+            // Lock order: `next.sched_lock` (held) → this CPU's run-queue
+            // lock. IRQs stay disabled across the relock/release.
             // SAFETY: interrupts are already disabled; paired with the
             // release_lock_only below, which leaves them disabled.
             let relock = unsafe { sched.lock.lock_raw() };
             // SAFETY: next valid; its sched_lock is held, so its priority is
             // stable.
             let next_priority = unsafe { (*next).priority };
-            // SAFETY: this CPU's run-queue lock is held; next is a valid TCB, and
-            // its held sched_lock keeps every other path from linking it.
-            let linked = unsafe { hand_back(sched, next, next_priority) };
+            // SAFETY: this CPU's run-queue lock is held; next, its claimed
+            // current thread, is a valid TCB, and its held sched_lock keeps every
+            // other path from linking it.
+            let linked = unsafe { sched.enqueue_handed_back(next, next_priority) };
             debug_assert!(
                 linked,
                 "schedule deferred dispatch: enqueue skipped for a dequeued \
@@ -16062,7 +16027,7 @@ mod outgoing_requeue_tests
     use super::thread::{TCB_MAGIC, ThreadControlBlock, ThreadState};
     use super::{
         IDLE_PRIORITY, Outgoing, PerCpuScheduler, Preemption, RT_PRIORITY_MIN, Requeue, WakeLink,
-        hand_back, least_loaded_cpu, requeue_local, tick_switches,
+        least_loaded_cpu, requeue_local, tick_switches,
     };
 
     const CPU: usize = 1;
@@ -16238,49 +16203,6 @@ mod outgoing_requeue_tests
         // SAFETY: caller is a live box.
         unsafe { (*caller).state = ThreadState::Blocked };
         assert_eq!(schedule_for(&sched, caller, Requeue::IfRunnable), running);
-    }
-
-    // The defect caught (#1866): a thread this CPU claimed as current and
-    // hands back undispatched (a deferred dispatch) relinked at the head after
-    // a home pass made in the window named it, ahead of the caller passed home,
-    // with the request left standing, so the caller waits out its slice; or a
-    // thread no request names relinked anywhere but the head, losing its turn.
-    #[test]
-    fn a_deferred_hand_back_runs_the_thread_passed_home_first()
-    {
-        let sched = PerCpuScheduler::new();
-        let (_next_box, next) = ready_at(10);
-        let (_peer_box, peer) = ready_at(10);
-        let (_caller_box, caller) = ready_at(16);
-        // SAFETY: single-threaded test; peer is a live box.
-        assert!(unsafe { sched.enqueue(peer, 10) });
-        // The claim: next is current, dequeued, its registers not yet saved.
-        sched.set_current(next);
-        sched.set_current_level(10);
-        // The home pass made before the flip names it.
-        // SAFETY: single-threaded test; caller is a live, unlinked box.
-        assert!(unsafe { sched.enqueue_woken(caller, 16, WakeLink::Home) });
-        // SAFETY: single-threaded test, which stands in for the lock.
-        unsafe { sched.request_displacement() };
-        // SAFETY: as above; next is a live, unlinked box.
-        assert!(unsafe { hand_back(&sched, next, 10) });
-        assert!(!sched.displacement_requested());
-        // SAFETY: single-threaded test.
-        assert_eq!(unsafe { sched.dequeue_highest() }, caller);
-        // SAFETY: as above.
-        assert_eq!(unsafe { sched.dequeue_highest() }, next);
-        // SAFETY: as above.
-        assert_eq!(unsafe { sched.dequeue_highest() }, peer);
-
-        // Named by no request, it keeps its turn at the head.
-        // SAFETY: single-threaded test; peer is a live, unlinked box.
-        assert!(unsafe { sched.enqueue(peer, 10) });
-        // SAFETY: as above; next is a live, unlinked box.
-        assert!(unsafe { hand_back(&sched, next, 10) });
-        // SAFETY: single-threaded test.
-        assert_eq!(unsafe { sched.dequeue_highest() }, next);
-        // SAFETY: as above.
-        assert_eq!(unsafe { sched.dequeue_highest() }, peer);
     }
 
     // The defect caught: this CPU's idle thread, which its own dispatch leaves

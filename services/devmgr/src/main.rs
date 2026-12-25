@@ -519,8 +519,9 @@ fn run_jobs(
 
 /// Run the IOMMU driver's restart when its serving instance's death has
 /// posted it ([`Jobs::iommu`]) since the pass began: a settle takes the deaths
-/// outside its batch, the IOMMU driver's among them, so a death can post the
-/// restart mid-pass. Called before each step that binds or withdraws, each
+/// outside its batch, the IOMMU driver's among them, and devmgr can destroy
+/// the instance itself, whose end is taken here
+/// ([`Registry::take_stopped_iommu`]), so either can post the restart mid-pass. Called before each step that binds or withdraws, each
 /// hotplug job among them ([`hotplug::Hotplug::run`]), each of which calls
 /// the driver, so none runs while the driver restarts.
 fn restart_iommu_if_due(
@@ -530,6 +531,7 @@ fn restart_iommu_if_due(
     ipc_buf: *mut u64,
 )
 {
+    registry.take_stopped_iommu(&mut tables.caps.slot_bars, ipc_buf);
     let due = core::mem::take(&mut registry.lock().jobs.iommu);
     if due
     {
@@ -1244,8 +1246,26 @@ impl Registry
         ipc_buf: *mut u64,
     )
     {
+        self.take_stopped_iommu(held, ipc_buf);
         while let Some(post) = watch.take_death()
         {
+            self.withdraw_dead(post, held, ipc_buf);
+        }
+    }
+
+    /// Handle the end of an IOMMU driver instance devmgr destroyed itself for
+    /// want of a valid answer ([`iommu::IommuClient::take_stopped`]) as a
+    /// death's: no observer posts a destroy. A death the instance posted
+    /// before the destroy, already taken, leaves nothing to do.
+    fn take_stopped_iommu(&self, held: &mut SpanTable<u64>, ipc_buf: *mut u64)
+    {
+        let client = self.lock().served.iommu_client.clone();
+        if let Some(badge) = client.and_then(|c| c.take_stopped())
+        {
+            let post = DeathPost {
+                badge,
+                reason: syscall_abi::EXIT_KILLED,
+            };
             self.withdraw_dead(post, held, ipc_buf);
         }
     }

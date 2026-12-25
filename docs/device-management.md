@@ -550,7 +550,9 @@ again on the restarted instance. An instance that does not answer a call within 
 (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s, above every command wait of a request, so a driver
 whose unit stalls answers `HARDWARE_TIMEOUT` first) is destroyed by the thread that made the call,
 as is one whose reply is none the protocol allows: what the call did to the tables is not known, and
-the kill's death starts the restart, which rebuilds them from devmgr's records. No device but one
+a restart rebuilds them from devmgr's records. A destroy posts no death, so that thread marks the
+client restarting, posts the end to the instance's death watch, and hands it to the control thread,
+which restarts the driver as after a kill. No device but one
 whose replay is refused loses a mapping by it, since the units go on translating through the
 destroyed instance's tables until the commit. An instance that dies after its commit but before
 devmgr serves it is marked so by its watch, and devmgr then marks the client restarting rather than

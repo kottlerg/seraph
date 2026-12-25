@@ -19,6 +19,8 @@
 pub mod deadline_heap;
 pub mod expiry_carry;
 pub mod fair;
+#[cfg(test)]
+mod fair_model;
 pub mod fpu_switch;
 pub(crate) mod hardlockup;
 pub mod hold;

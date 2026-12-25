@@ -32,11 +32,13 @@
 //!
 //! ## Pass criterion
 //!
-//! The caller makes [`CALLS`] calls and times each; nine in ten return
-//! within [`RT_WORK_US`] and [`EXCESS_BOUND_US`], a quarter of a spinner's slice. A
-//! kernel that links a pulled server behind the puller's running spinner makes
-//! the calls it pulls wait the rest of that slice. The server's pulls are
-//! logged, not judged.
+//! The caller makes [`CALLS`] calls; nine in ten return within [`LATE_BOUND_US`],
+//! a quarter of a spinner's slice, of the end of the worker's spin, which the
+//! worker records. A kernel that links a pulled server behind the puller's running
+//! spinner makes the calls it pulls wait the rest of that slice, past the end of
+//! the spin. The end is recorded and not taken as [`RT_WORK_US`] after the call:
+//! a host that takes home's CPU away while the worker spins there lengthens the
+//! spin and the call alike. The server's pulls are logged, not judged.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -63,9 +65,9 @@ const RT_LEVEL: u8 = 21;
 /// tick balances while the server waits behind it.
 const RT_WORK_US: u64 = 4_000;
 
-/// The time past [`RT_WORK_US`] nine in ten calls stay within (us): a quarter
-/// of a spinner's 20-tick slice at the 1 ms tick.
-const EXCESS_BOUND_US: u64 = 5_000;
+/// The time after the end of the worker's spin nine in ten calls return within
+/// (us): a quarter of a spinner's 20-tick slice at the 1 ms tick.
+const LATE_BOUND_US: u64 = 5_000;
 
 /// The calls the caller makes.
 const CALLS: u64 = 40;
@@ -96,9 +98,12 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicU32 = AtomicU32::new(0);
 static STOPPED: AtomicU32 = AtomicU32::new(0);
 
-/// The caller's calls: those within the bound, and the slowest excess (us).
+/// When the worker's last spin ended, on the clock of `ElapsedUs`.
+static SPIN_END_US: AtomicU64 = AtomicU64::new(0);
+
+/// The caller's calls: those within the bound, and the latest return (us).
 static WITHIN: AtomicU64 = AtomicU64::new(0);
-static SLOWEST_EXCESS_US: AtomicU64 = AtomicU64::new(0);
+static LATEST_US: AtomicU64 = AtomicU64::new(0);
 static CALLS_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// Syscall failures in the children.
@@ -155,7 +160,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     {
         counter.store(0, Ordering::Release);
     }
-    for counter in [&WITHIN, &SLOWEST_EXCESS_US, &CALLS_MADE]
+    for counter in [&SPIN_END_US, &WITHIN, &LATEST_US, &CALLS_MADE]
     {
         counter.store(0, Ordering::Release);
     }
@@ -214,9 +219,9 @@ fn judge(pulls: u64) -> TestResult
     let calls = CALLS_MADE.load(Ordering::Acquire);
     let within = WITHIN.load(Ordering::Acquire);
     crate::log_args(format_args!(
-        "pulled_server_keeps_pass calls={calls} within={within} slowest_excess_us={} \
+        "pulled_server_keeps_pass calls={calls} within={within} latest_us={} \
          server_pulls={pulls}",
-        SLOWEST_EXCESS_US.load(Ordering::Acquire)
+        LATEST_US.load(Ordering::Acquire)
     ));
     if calls < CALLS
     {
@@ -415,8 +420,8 @@ extern "C" fn server_entry(arg: u64) -> !
     }
 }
 
-/// The RT worker: for each signal, spin for [`RT_WORK_US`]. The test deletes it,
-/// waiting.
+/// The RT worker: for each signal, spin for [`RT_WORK_US`] and record the end in
+/// [`SPIN_END_US`]. The test deletes it, waiting.
 extern "C" fn worker_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start_child` published for the worker.
@@ -425,10 +430,13 @@ extern "C" fn worker_entry(arg: u64) -> !
     while notification_wait(ntf).is_ok()
     {
         let started_at = elapsed();
-        while elapsed().wrapping_sub(started_at) < RT_WORK_US
+        let mut now = started_at;
+        while now.wrapping_sub(started_at) < RT_WORK_US
         {
             core::hint::spin_loop();
+            now = elapsed();
         }
+        SPIN_END_US.store(now, Ordering::Release);
     }
     fail();
     thread_exit()
@@ -450,8 +458,8 @@ extern "C" fn spinner_entry(_arg: u64) -> !
     thread_exit()
 }
 
-/// The caller: make [`CALLS`] calls, timing each against [`RT_WORK_US`] and
-/// [`EXCESS_BOUND_US`], then post [`CALLER_BIT`].
+/// The caller: make [`CALLS`] calls, timing each return from the end of the
+/// worker's spin against [`LATE_BOUND_US`], then post [`CALLER_BIT`].
 extern "C" fn caller_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start_child` published for the caller.
@@ -465,13 +473,17 @@ extern "C" fn caller_entry(arg: u64) -> !
             let before = elapsed()?;
             // SAFETY: buf is this thread's registered IPC buffer.
             unsafe { ipc::ipc_call(ep, &request, buf) }.ok()?;
-            let excess = elapsed()?.wrapping_sub(before).saturating_sub(RT_WORK_US);
+            let after = elapsed()?;
+            // A spin that ended before the call is an earlier call's: this
+            // call's has not run, and the whole call counts.
+            let due = SPIN_END_US.load(Ordering::Acquire).max(before);
+            let late = after.saturating_sub(due);
             CALLS_MADE.fetch_add(1, Ordering::AcqRel);
-            if excess <= EXCESS_BOUND_US
+            if late <= LATE_BOUND_US
             {
                 WITHIN.fetch_add(1, Ordering::AcqRel);
             }
-            SLOWEST_EXCESS_US.fetch_max(excess, Ordering::AcqRel);
+            LATEST_US.fetch_max(late, Ordering::AcqRel);
         }
         Some(())
     })();

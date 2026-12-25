@@ -371,12 +371,12 @@ so a level change bounds a turn as it bounds a slice; a call cuts its caller's o
 way before it lends it. Every reply
 moves what is left back to the caller, as does every path that ends a call unanswered (the next
 receive, a cancel, a timed call's expiry, a dealloc, a fault redelivery), each by a compare-and-swap
-on the tag or, where a receive that never parks binds a call over one still unanswered, by the swap
-that takes the word whole, so a turn is moved back once. A path on the caller's side
-moves it before it claims the reply binding, since after that claim nothing keeps the server live
-([scheduling-internals.md](scheduling-internals.md#cross-cpu-tcb-ownership) § Cross-CPU TCB
-Ownership), and leaves a turn that ran out marked spent under the caller's tag, which a reply that
-still wins the binding reads as run out. The mark stays until the server next binds a call: a call
+on the tag or, where a receive that never parks binds a call that lends its turn over one still
+unanswered, by the swap that takes the word whole, so a turn is moved back once. A path on the
+caller's side moves it before it claims the reply binding, since after that claim nothing keeps the
+server live ([scheduling-internals.md](scheduling-internals.md#cross-cpu-tcb-ownership) § Cross-CPU
+TCB Ownership), and leaves a turn that ran out marked spent under the caller's tag, which a reply
+that still wins the binding reads as run out. The mark stays until the server next binds a call: a call
 the server makes and a tail wake keep it, as they keep a caller's turn that ran out. A turn that
 runs out while the server works on the request leaves the server on its own slice, and the reply
 then sends the caller to the tail of its queue. A wake that links a fair thread at the tail of its
@@ -1929,7 +1929,7 @@ model only as what runs ahead of the class. The kernel holds this state in `PerC
 |---|---|---|
 | A wake with no hint, a yield, a slice expiry | Links the thread at the tail, due one turn of the queue on; a wake and an expiry start a fresh turn | § Run Queue Structure, § Time Slice Policy |
 | A call | Moves the caller's turn to the server, or into the caller's own word while it queues; passes a parked server | § Time Slice Policy, § Thread Assignment |
-| A receive | Ends a call still unanswered, handing its turn back and waking its caller; moves the rest of the thread's own turn back into its slice; binds the first queued caller, whose turn moves to the server | § Time Slice Policy |
+| A receive | Ends a call still unanswered, a try-once receive only as it binds another, handing its turn back and waking its caller; moves the rest of the thread's own turn back into its slice; binds the first queued caller, whose turn moves to the server | § Time Slice Policy |
 | A reply | Moves the turn back and passes the caller, home when its hard affinity names another CPU; a caller whose turn ran out goes to the tail | § Time Slice Policy, § Thread Assignment |
 | A call ended from the caller's side | Hands the turn back, then claims the reply binding | § Time Slice Policy |
 | A tick | Charges the running thread's turn, else its slice; advances the clock; requests a displacement when the tail is due | § Timer-Driven Preemption |

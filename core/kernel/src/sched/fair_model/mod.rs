@@ -185,6 +185,9 @@ pub enum Event
     Call(usize, Tid),
     /// The running thread receives on its endpoint.
     Receive(usize),
+    /// The running thread receives without parking: with a caller queued it
+    /// binds that one, over a caller still unanswered, whose call ends.
+    TryReceive(usize),
     /// The running thread replies and runs on.
     Reply(usize),
     /// The running thread replies and receives.
@@ -816,7 +819,8 @@ impl Model
             | Event::Return(cpu)
             | Event::Block(cpu)
             | Event::Yield(cpu)
-            | Event::Receive(cpu) => runner(cpu).is_some(),
+            | Event::Receive(cpu)
+            | Event::TryReceive(cpu) => runner(cpu).is_some(),
             Event::Dispatch(cpu) | Event::Deferred(cpu) => runner(cpu).is_none() && queued(cpu),
             Event::Wake(t, _) => self.threads[t].place == Place::Waits,
             Event::Call(cpu, server) =>
@@ -890,6 +894,27 @@ impl Model
                 if self.receive(server) == After::Parks
                 {
                     self.switch(cpu, Leaves::Blocked, None);
+                }
+            }
+            Event::TryReceive(cpu) =>
+            {
+                let server = self.runner(cpu);
+                if self.threads[server].senders.is_empty()
+                {
+                    self.keep_own_turn(server);
+                }
+                else
+                {
+                    let displaced = self.threads[server].binding.take();
+                    if let Some(caller) = displaced
+                    {
+                        let _ = self.give_back(server, caller, By::Claimant);
+                    }
+                    let _ = self.receive(server);
+                    if let Some(caller) = displaced
+                    {
+                        self.wake(caller, place);
+                    }
                 }
             }
             Event::Reply(cpu) =>

@@ -936,8 +936,9 @@ unsafe fn bind_next_sender(
         if let Some(displaced) = committed
         {
             // A displaced binding's caller gets back what is left of its turn.
-            // SAFETY: displaced is null or pinned by the rebind's swap.
-            unsafe { crate::sched::turn::give_displaced_turn(displaced, prior_turn) };
+            // SAFETY: server is the running thread; displaced is null or
+            // pinned by the rebind's swap; prior_turn is the rebind's take.
+            unsafe { crate::sched::turn::give_displaced_turn(server, displaced, prior_turn) };
             return Some((BoundSender { cspace }, displaced));
         }
         // SAFETY: as for take_turn above.

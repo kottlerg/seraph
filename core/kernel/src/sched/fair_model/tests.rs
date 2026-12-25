@@ -97,6 +97,7 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
             Event::Block(cpu),
             Event::Yield(cpu),
             Event::Receive(cpu),
+            Event::TryReceive(cpu),
             Event::Reply(cpu),
             Event::ReplyReceive(cpu),
         ]);
@@ -149,7 +150,11 @@ fn weight(e: Event) -> usize
         Event::Tick(_) | Event::Call(..) => 24,
         Event::ReplyReceive(_) | Event::Receive(_) => 16,
         Event::Wake(..) => 12,
-        Event::Reply(_) | Event::KernelTick(_) | Event::Return(_) | Event::Pull(..) => 6,
+        Event::Reply(_)
+        | Event::TryReceive(_)
+        | Event::KernelTick(_)
+        | Event::Return(_)
+        | Event::Pull(..) => 6,
         Event::Cancel(..) | Event::Yield(_) | Event::Block(_) | Event::Deferred(_) => 3,
         Event::Level(..) | Event::Exit(_) => 1,
     }
@@ -183,7 +188,7 @@ fn draw(m: &Model, draws: &mut Draws, services: usize) -> Option<Event>
         {
             return server < services && (services == m.threads.len() || !serves(cpu));
         }
-        if let Event::Receive(cpu) = *e
+        if let Event::Receive(cpu) | Event::TryReceive(cpu) = *e
         {
             return serves(cpu);
         }
@@ -241,7 +246,7 @@ fn random_runs(cpus: usize, threads: Threads, services: usize, runs: u64) -> u64
     // Every kind of event is drawn, a pull only where a second CPU is.
     assert_eq!(
         seen.len(),
-        if cpus > 1 { 16 } else { 15 },
+        if cpus > 1 { 17 } else { 16 },
         "event kinds drawn"
     );
     due_turns

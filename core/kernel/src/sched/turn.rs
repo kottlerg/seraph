@@ -19,14 +19,16 @@
 //! of its slice, the bind moves it to the server, the reply or a claimant that
 //! ends the call unanswered moves what is left back ([`return_turn`],
 //! [`reclaim_turn`]), and the tick charges it ([`charge_tick`]). Each move
-//! of ticks out of a server's word is one atomic step on a word that carries
-//! the caller's tag: a compare-and-swap that holds only while it does, or the
-//! swap of a bind that replaces a call still unanswered, whose caller gets the
-//! ticks the swap found under its tag ([`give_displaced_turn`]). So a claimant
-//! on another CPU that wins the binding and a late one that lost it to a later
-//! bind never move a turn twice. A turn begins at a wake that links the thread at the tail of its
-//! queue ([`start_turn`]), as one does at a slice expiry: a call or a pass
-//! never makes one.
+//! of ticks out of a server's word is one atomic step. A hand-back is a
+//! compare-and-swap that holds only while the word carries the caller's tag.
+//! The bind of a call the server makes in turn takes the ticks and leaves the
+//! tag. A bind that replaces a call still unanswered swaps the word whole, and
+//! the replaced caller gets the ticks the swap found under its tag, or, when
+//! the bind moves no turn, a hand-back as any other ([`give_displaced_turn`]).
+//! So a claimant on another CPU that wins the binding and a late one that lost
+//! it to a later bind never move a turn twice. A turn begins at a wake that
+//! links the thread at the tail of its queue ([`start_turn`]), as one does at a
+//! slice expiry: a call or a pass never makes one.
 //!
 //! The turn's own compare-and-swap, not the claim of the reply binding,
 //! decides who moves it, so a claimant on the caller's side hands the turn
@@ -445,27 +447,44 @@ pub unsafe fn untake_turn(
     }
 }
 
-/// A rebind displaced `displaced`, the caller the server's word `prior`
-/// held a turn of before [`take_turn`] replaced it: give it back what is
-/// left.
+/// A rebind of the running `server` displaced `displaced`, whose call it
+/// had not answered: give that caller back what is left of its turn. A
+/// [`take_turn`] that moved the next caller's turn in replaced it, so it is
+/// in `prior`, the server's word before. One that moved none left it in the
+/// server's word, from which it is taken as by any claimant that ends the call
+/// ([`reclaim_turn`]); a turn that ran out leaves no [spent](SPENT) mark there,
+/// since the rebind ended the binding a reply would read it for.
 ///
 /// # Safety
-/// `displaced` is null or a valid TCB, pinned by the rebind's swap; `prior`
-/// is what `take_turn` returned for the rebind.
-pub unsafe fn give_displaced_turn(displaced: *mut ThreadControlBlock, prior: Option<u64>)
+/// `server` is the running thread's valid TCB. `displaced` is null or a valid
+/// TCB, pinned by the rebind's swap of `server`'s binding; `prior` is what
+/// `take_turn` returned for the rebind.
+pub unsafe fn give_displaced_turn(
+    server: *mut ThreadControlBlock,
+    displaced: *mut ThreadControlBlock,
+    prior: Option<u64>,
+)
 {
-    let Some(prior) = prior
-    else
-    {
-        return;
-    };
-    // SAFETY: displaced is valid when non-null (contract).
-    if displaced.is_null() || tag(prior) != unsafe { caller_tag(displaced) }
+    if displaced.is_null()
     {
         return;
     }
-    // SAFETY: displaced valid and pinned (contract).
-    unsafe { give_ticks(displaced, ticks(prior)) };
+    let Some(prior) = prior
+    else
+    {
+        // SAFETY: both valid, and the rebind's swap won server's binding of
+        // displaced (contract).
+        unsafe { reclaim_turn(server, displaced) };
+        // SAFETY: server is the running thread, whose rebind has committed.
+        unsafe { drop_spent(server) };
+        return;
+    };
+    // SAFETY: displaced valid (contract).
+    if tag(prior) == unsafe { caller_tag(displaced) }
+    {
+        // SAFETY: displaced valid and pinned (contract).
+        unsafe { give_ticks(displaced, ticks(prior)) };
+    }
 }
 
 /// Who moves a caller's turn back out of its server's word ([`take_back`]).
@@ -831,10 +850,10 @@ mod tests
         unsafe { untake_turn(s, c, prior) }
     }
 
-    fn displaced(d: *mut ThreadControlBlock, prior: Option<u64>)
+    fn displaced(s: *mut ThreadControlBlock, d: *mut ThreadControlBlock, prior: Option<u64>)
     {
         // SAFETY: as above.
-        unsafe { give_displaced_turn(d, prior) }
+        unsafe { give_displaced_turn(s, d, prior) }
     }
 
     fn back(s: *mut ThreadControlBlock, c: *mut ThreadControlBlock) -> Returned
@@ -1197,7 +1216,7 @@ mod tests
         let rebind = take(server, late);
         reclaim(server, early);
         assert_eq!(word(server), lender_tag(CALLER + 1) | 3);
-        displaced(early, rebind);
+        displaced(server, early, rebind);
         assert_eq!(word(early), 5);
         untake(server, late, rebind);
         assert_eq!(word(late), 3);
@@ -1208,5 +1227,29 @@ mod tests
         assert_eq!((word(rt), slice(rt)), (0, 10));
         assert_eq!(take(server, rt), None);
         assert_eq!(back(server, rt), Returned::NotHeld);
+    }
+
+    // Defect caught: a bind that moves no turn, over a call still unanswered,
+    // leaving that call's turn with the server, which runs on it beside the
+    // fresh turn its caller wakes on; or leaving a mark on one that ran out.
+    #[test]
+    fn a_bind_that_moves_no_turn_gives_a_displaced_callers_turn_back()
+    {
+        for spent in 0..=2
+        {
+            let early = tcb(CALLER, LEVEL, 2);
+            let rt = tcb(CALLER + 1, super::super::RT_PRIORITY_MIN, 10);
+            let server = tcb(SERVER, LEVEL, 4);
+            lend(early);
+            let _ = take(server, early);
+            for _ in 0..spent
+            {
+                assert_eq!(tick(server), TickCharge::Callers);
+            }
+            let rebind = take(server, rt);
+            assert_eq!(rebind, None);
+            displaced(server, early, rebind);
+            assert_eq!((word(early), word(server)), (2 - spent, 0));
+        }
     }
 }

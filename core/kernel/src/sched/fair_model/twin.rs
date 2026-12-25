@@ -573,6 +573,28 @@ impl Kernel
                     self.schedule(cpu, Requeue::IfRunnable, None);
                 }
             }
+            Event::TryReceive(cpu) =>
+            {
+                let server = self.running(cpu);
+                // SAFETY: the running thread, a live test TCB.
+                unsafe { turn::keep_own_turn(self.tcbs[server]) };
+                if let Some(caller) = self.senders[server].pop_front()
+                {
+                    // SAFETY: both are live test TCBs.
+                    let prior = unsafe { turn::take_turn(self.tcbs[server], self.tcbs[caller]) };
+                    let displaced = self.binding(server);
+                    self.bind(server, Some(caller));
+                    self.places[caller] = Place::Called(server);
+                    if let Some(old) = displaced
+                    {
+                        // SAFETY: both are live test TCBs.
+                        unsafe {
+                            turn::give_displaced_turn(self.tcbs[server], self.tcbs[old], prior);
+                        }
+                        self.wake(old);
+                    }
+                }
+            }
             Event::Reply(cpu) =>
             {
                 let (caller, returned) = self.reply(self.running(cpu));

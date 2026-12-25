@@ -289,7 +289,7 @@ fn max_refusals_answer_limit()
         let reply = expect(
             startup_info().memmgr_endpoint,
             memmgr_labels::CREATE_SUB_NODE,
-            &[max],
+            &[max, 0],
             memmgr_errors::SUCCESS,
             what,
         );

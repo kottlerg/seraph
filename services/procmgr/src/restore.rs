@@ -354,28 +354,23 @@ impl Regions
 /// Make one region again on `child_memmgr` ([`Regions::remake`]).
 fn make_region(remake: Remake, child_memmgr: u64, ipc_buf: *mut u64) -> Result<(), u64>
 {
-    let (label, words) = match remake
+    let msg = match remake
     {
         Remake::Register {
             va,
             len,
             prot,
             flags,
-        } => (memmgr_labels::REGISTER_REGION, [va, len, prot, flags, 0]),
+        } => IpcMessage::builder(memmgr_labels::REGISTER_REGION).words(0, &[va, len, prot, flags]),
         // No handle: the zero object.
         Remake::AttachZero {
             va,
             len,
             prot,
             flags,
-        } => (memmgr_labels::ATTACH_OBJECT, [va, len, prot, 0, flags]),
-    };
-    let mut b = IpcMessage::builder(label);
-    for (i, word) in words.into_iter().enumerate()
-    {
-        b = b.word(i, word);
+        } => IpcMessage::builder(memmgr_labels::ATTACH_OBJECT).words(0, &[va, len, prot, 0, flags]),
     }
-    let msg = b.build();
+    .build();
     // SAFETY: `ipc_buf` is the calling worker's registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(child_memmgr, &msg, ipc_buf) }
         .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;

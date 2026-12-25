@@ -37,6 +37,9 @@ use free_pool::lock::{
 };
 use free_pool::window::{WINDOW_CHUNKS, WindowRuns};
 use ipc::badge::{Badge, Kind, Rights};
+use ipc::gate::{Admitted, gate};
+use ipc::memmgr_labels::MemmgrOp;
+use ipc::memmgr_requests::region_ids;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use process_abi::{PROCESS_ABI_VERSION, ProcessInfo, StartupInfo, process_info_ref};
 use syscall_abi::{
@@ -2005,12 +2008,16 @@ fn bootstrap_from_init(
     let _ = unsafe { syscall::mem_unmap(self_aspace_cap, phys_table_va, 1) };
     let _ = syscall::cap_delete(phys_table_cap);
 
-    // procmgr's badge is a process badge, a client badge with no rights: the
+    // procmgr's badge is a client badge with one right, the process
+    // authority, which the gate requires of the procmgr-only labels: the
     // phys-class right would keep `RIGHTS_MEM_PHYS` on procmgr's own grants
-    // (`grant_rights`), and another kind would make it a handle the
-    // procmgr-only labels are refused on, so init mints it of kind 0 with no
-    // rights and memmgr refuses the bootstrap otherwise.
-    let procmgr_badge = Badge::new(Kind::CLIENT, Rights::NONE, round.data[2])?.raw();
+    // (`grant_rights`), and another kind would be refused those labels. memmgr
+    // refuses the bootstrap otherwise.
+    let badge = Badge::from_raw(round.data[2]);
+    let procmgr_badge = (badge.kind() == Kind::CLIENT
+        && badge.rights() == memmgr_labels::PROCESS_AUTHORITY
+        && badge.identity() != 0)
+        .then(|| badge.raw())?;
 
     Some(InitBootstrap {
         service_ep: round.caps[0],
@@ -2274,8 +2281,7 @@ fn request_target(
 /// [`GRANT_REPLY_PAGES`].
 fn handle_request_memory_caps(
     held: &mut Held,
-    req: &IpcMessage,
-    caps: &[u64],
+    req: &Request<'_>,
     answer: &mut Answer,
     service_ep: u64,
 )
@@ -2288,7 +2294,10 @@ fn handle_request_memory_caps(
     let flags = (arg >> 32) as u32;
     let l: &mut MemLedger = held;
     // The charge node's handle is read and deleted first, so no path keeps it.
-    let charge_badge = caps.first().and_then(|&cap| cap_badge(service_ep, cap));
+    let charge_badge = req
+        .caps()
+        .first()
+        .and_then(|&cap| cap_badge(service_ep, cap));
 
     let known = memmgr_labels::REQUIRE_CONTIGUOUS | memmgr_labels::REQUEST_CHARGE_NODE;
     if want_pages == 0 || flags & !known != 0
@@ -2306,7 +2315,7 @@ fn handle_request_memory_caps(
     }
     let want_pages = want_pages.min(GRANT_REPLY_PAGES);
 
-    let Some((rec, charge)) = request_target(l, req.badge, flags, charge_badge)
+    let Some((rec, charge)) = request_target(l, badge_of(req), flags, charge_badge)
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -2361,7 +2370,7 @@ fn handle_request_memory_caps(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    if !zero_grant(held, answer, req.badge, rec, node, &grant)
+    if !zero_grant(held, answer, badge_of(req), rec, node, &grant)
     {
         // A run that cannot be cleared stays with memmgr: the grant goes back
         // to the pool whole, and every hand-out zeroes what it takes.
@@ -2374,7 +2383,7 @@ fn handle_request_memory_caps(
     // ran, and other requests may have taken the slots ensured above: the runs
     // then go back to the pool, zero.
     let Some((rec, _)) =
-        request_target(l, req.badge, flags, charge_badge).filter(|&(_, c)| c == charge)
+        request_target(l, badge_of(req), flags, charge_badge).filter(|&(_, c)| c == charge)
     else
     {
         rollback_grant(l, &grant, &[]);
@@ -2422,7 +2431,7 @@ fn grant_charge(charge: NodeIdx, charge_badge: Option<u64>) -> free_pool::GrantC
 /// goes back to the pool.
 fn record_grant(
     l: &mut MemLedger,
-    req: &IpcMessage,
+    req: &Request<'_>,
     rec: NodeIdx,
     charge: free_pool::GrantCharge,
     grant: Grant,
@@ -2452,7 +2461,7 @@ fn record_grant(
         {
             *slot = region_id;
         }
-        let Some(d) = derive_for_caller(outer, req.badge)
+        let Some(d) = derive_for_caller(outer, badge_of(req))
         else
         {
             pop_frames(l, rec, i.saturating_add(1));
@@ -2494,29 +2503,28 @@ fn record_grant(
     answer.set_undoable(builder.build(), Undo::Grant { rec, grant, inner });
 }
 
-fn handle_release_memory_caps(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_release_memory_caps(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    // Any inner caps the caller handed back were deleted by `dispatch`: a
-    // release names regions by the region id of their grant, never by cap.
-    let Some(rec) = l.find(req.badge)
+    // A release names regions by the region id of their grant, never by cap,
+    // so its row admits none.
+    let (Some(rec), Some(ids)) = (l.find(badge_of(req)), region_ids(req.words()))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
 
-    // Each word names a previously-granted region by the region id memmgr
+    // Each id names a previously-granted region by the region id memmgr
     // reported in the grant reply. Take every match back, into the pool or
     // onto the deferred list as `quiescent` decides; unmatched ids are
     // ignored, so release is idempotent and a racing double-release (a
     // joined thread plus the detached-thread reaper) is harmless, and a
     // record never reissues an id, so a late duplicate cannot take a later
-    // grant. Clamp to the words actually present to stay in bounds.
-    let count = (req.word(0) as usize).min(req.word_count().saturating_sub(1));
+    // grant.
     recheck_deferred(l);
-    for i in 0..count
+    for &id in ids
     {
-        let _ = l.release_frame_by_region(rec, req.word(i.saturating_add(1)), quiescent);
+        let _ = l.release_frame_by_region(rec, id, quiescent);
     }
     answer.set_status(memmgr_errors::SUCCESS);
 }
@@ -2543,28 +2551,18 @@ fn budget_parent(l: &MemLedger, badge: u64) -> Option<NodeIdx>
 
 fn handle_register_process(
     l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
+    req: &Request<'_>,
     answer: &mut Answer,
     service_ep: u64,
-    procmgr_badge: u64,
 )
 {
     // The charge node's handle, read and deleted before any refusal, so no
     // path leaves it in memmgr's CSpace.
-    let charge_key = caps.first().and_then(|&cap| cap_badge(service_ep, cap));
-    if req.badge != procmgr_badge
-    {
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
-
-    if req.word(0) != u64::from(ipc::MEMMGR_LABELS_VERSION)
-    {
-        answer.set_status(memmgr_errors::LABEL_VERSION_MISMATCH);
-        return;
-    }
-    let flags = req.word(1);
+    let charge_key = req
+        .caps()
+        .first()
+        .and_then(|&cap| cap_badge(service_ep, cap));
+    let flags = req.word(0);
     // The badge's rights, PHYS_CLASS and POOL_STATUS by their flags; a flag
     // memmgr does not know is refused.
     let Some(rights) = memmgr_labels::register_rights(flags)
@@ -2575,14 +2573,14 @@ fn handle_register_process(
     };
 
     // The new process's budget node: under the node of the process whose
-    // memmgr badge `data[2]` names, or top-level for 0, or with
+    // memmgr badge `data[1]` names, or top-level for 0, or with
     // `REGISTER_CHARGE_NODE` under the node the handle in `caps[0]` names,
-    // with the max in `data[3]` when `REGISTER_MAX` is set
+    // with the max in `data[2]` when `REGISTER_MAX` is set
     // (services/memmgr/docs/ipc-interface.md § Label 3). The reserved boot
     // records are no parent.
     let parent = if flags & memmgr_labels::REGISTER_CHARGE_NODE == 0
     {
-        budget_parent(l, req.word(2))
+        budget_parent(l, req.word(1))
     }
     else
     {
@@ -2607,7 +2605,7 @@ fn handle_register_process(
         }
         else
         {
-            req.word(3)
+            req.word(2)
         },
         reserve: flags & memmgr_labels::REGISTER_RESERVE != 0,
     };
@@ -2754,16 +2752,11 @@ fn record_handle(l: &mut MemLedger, rec: NodeIdx, service_ep: u64) -> Option<u64
     syscall::cap_derive_badge(service_ep, syscall::RIGHTS_EP_SEND_GRANT, key).ok()
 }
 
-fn handle_process_died(held: &mut Held, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
+fn handle_process_died(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
 {
-    if req.badge != procmgr_badge
-    {
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
     // The dead process is named by its memmgr badge in `data[0]`, which
     // procmgr recorded from the `REGISTER_PROCESS` reply, not by a
-    // transferred cap. Any cap the caller attached was deleted by `dispatch`.
+    // transferred cap.
     let dead_badge = req.word(0);
 
     // By the time PROCESS_DIED reaches memmgr, procmgr has revoked and
@@ -2827,7 +2820,7 @@ fn handle_process_died(held: &mut Held, req: &IpcMessage, answer: &mut Answer, p
             let _ = syscall::cap_delete(pressure);
         }
     }
-    revoke_owed(held, answer, stripe_key(req, procmgr_badge), dead_badge);
+    revoke_owed(held, answer, stripe_key(req), dead_badge);
     let l: &mut MemLedger = held;
     recheck_deferred(l);
     // Idempotent: a badge that names no record, live or dying, is done.
@@ -2888,15 +2881,9 @@ fn revoke_owed(held: &mut Held, answer: &mut Answer, key: u64, badge: u64)
     held.revoked(badge, caps.len(), owed);
 }
 
-/// Procmgr-only: take permanent ownership of the Memory caps in `caps` (every
-/// cap the message carried) and add them to the free pool.
-fn handle_donate_memory_caps(
-    l: &mut MemLedger,
-    badge: u64,
-    caps: &[u64],
-    answer: &mut Answer,
-    procmgr_badge: u64,
-)
+/// Procmgr-only: take permanent ownership of the Memory caps the request
+/// carries and add them to the free pool.
+fn handle_donate_memory_caps(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     // Caller (procmgr's init reap) is permanently transferring init's
     // reclaimed Memory caps into memmgr's pool (the donated set is specified
@@ -2913,15 +2900,9 @@ fn handle_donate_memory_caps(
     // into the free pool a second time. memmgr validates only the cap shape
     // via `cap_info` — a malformed or under-rights cap from a buggy loader
     // rejects rather than poisoning the pool.
-    if badge != procmgr_badge
-    {
-        delete_caps(caps);
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let mut accepted_caps: u32 = 0;
     let mut accepted_pages: u64 = 0;
-    for &slot in caps
+    for &slot in req.caps()
     {
         let Some(run) = pool_run_of(slot)
         else
@@ -3148,11 +3129,11 @@ fn shared_holds(kind: usize) -> (u64, u64)
 /// a process's record and its budget node are one to one, so the record's
 /// swapped pages are the node's own
 /// (services/memmgr/docs/ipc-interface.md § Label 10). Attributed by
-/// `req.badge`; an unknown badge is `INVALID_ARGUMENT`. Read-only.
-fn handle_query_memory_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+/// the request's badge; an unknown badge is `INVALID_ARGUMENT`. Read-only.
+fn handle_query_memory_usage(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let Some((rec, node)) = l
-        .find(req.badge)
+        .find(badge_of(req))
         .and_then(|rec| l.budget(rec).map(|node| (rec, node)))
     else
     {
@@ -3175,7 +3156,7 @@ fn handle_query_memory_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut A
 
 /// Register a demand-paged anonymous region for the calling process.
 ///
-/// Attributed by `req.badge` (the caller's per-process badge). The region is
+/// Attributed by the request's badge (the caller's per-process badge). The region is
 /// validated (page alignment, nonzero length, W^X, known prot and flag bits)
 /// and stored against the caller's record; no mapping is installed here —
 /// backing happens lazily in [`handle_fault`]. Its slots are charged to the
@@ -3185,7 +3166,7 @@ fn handle_query_memory_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut A
 /// policy, § Commit), and a reply that does not
 /// reach the caller unregisters it again, as a grant whose reply fails is
 /// rolled back, so a caller whose call was interrupted repeats it.
-fn handle_register_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_register_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let va_base = req.word(0);
     let len = req.word(1);
@@ -3214,7 +3195,7 @@ fn handle_register_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
         Commit::Committed
     };
 
-    let Some(rec) = l.find(req.badge)
+    let Some(rec) = l.find(badge_of(req))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -3329,12 +3310,12 @@ fn committed_region(l: &MemLedger, rec: NodeIdx, va_base: u64) -> Option<(NodeId
 /// ([`regrow_need`]), and the region's chunk table gains the levels the new
 /// length needs. A reply that does not reach the caller undoes the growth, so a
 /// caller whose call was interrupted repeats it.
-fn handle_extend_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_extend_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let va_base = req.word(0);
     let new_len = req.word(1);
     let Some((rec, (reg, len, high))) = l
-        .find(req.badge)
+        .find(badge_of(req))
         .and_then(|rec| committed_region(l, rec, va_base).map(|r| (rec, r)))
     else
     {
@@ -3415,12 +3396,12 @@ fn handle_extend_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
 /// the caller sends the same call again until it is `new_len`. A repeat finds
 /// the region at the new length and succeeds, so an interrupted call is safe
 /// to repeat.
-fn handle_shrink_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_shrink_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let va_base = req.word(0);
     let new_len = req.word(1);
     let Some((rec, (reg, len, _))) = l
-        .find(req.badge)
+        .find(badge_of(req))
         .and_then(|rec| committed_region(l, rec, va_base).map(|r| (rec, r)))
     else
     {
@@ -3474,13 +3455,13 @@ fn handle_shrink_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
 /// in `data[0]`; the caller sends the rest of the range from there until it
 /// is `va + len`. A repeat finds nothing to take and succeeds, so an
 /// interrupted call is safe to repeat.
-fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_discard_range(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let va = req.word(0);
     let len = req.word(1);
     // Check the range before the unmap, so a refused call unmaps nothing.
     let Some(rec) = l
-        .find(req.badge)
+        .find(badge_of(req))
         .filter(|&rec| l.discard_region(rec, va, len).is_ok())
     else
     {
@@ -3570,13 +3551,8 @@ fn make_resident_for_read(
 /// swap service has had time to restore it. Word 2 is where the walk stopped,
 /// past every chunk it posted, from which a sender that will wait no longer
 /// asks again, leaving the posted chunks not present.
-fn handle_make_resident(held: &mut Held, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
+fn handle_make_resident(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
 {
-    if req.badge != procmgr_badge
-    {
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let (va, len) = (req.word(1), req.word(2));
     let (Some(rec), Some(end)) = (held.find(req.word(0)), va.checked_add(len))
     else
@@ -3709,21 +3685,6 @@ const MAKE_PRIVATE_PAGES: u32 = 16;
 /// pages that need nothing.
 const MAKE_PRIVATE_VISITS: u32 = 1024;
 
-/// Give each page of a range of a process's attachments that maps its
-/// object's frame, or its zero frame, a copy of its own, for a debugger about
-/// to patch it (services/memmgr/docs/ipc-interface.md § Label 30): the copy a
-/// write fault in a private attachment makes ([`make_page_private`]), mapped
-/// with the region's protection. A text write of `SYS_THREAD_WRITE_MEM` to an
-/// object page is refused while the page maps the object's frame, which an
-/// executable attachment maps with the kernel's shared-text mark
-/// ([`map_origin`]; services/memmgr/docs/memory-pool.md § Memory objects,
-/// Make private); the copy is the process's alone, so the write then patches
-/// it alone. procmgr alone sends it, for a holder of its debug
-/// authority. Words are `[badge, va, len]`, the process named by its memmgr
-/// badge. Regions that are no attachment, and pages with a copy already, are
-/// passed over. The walk stops after [`MAKE_PRIVATE_PAGES`] copies or
-/// [`MAKE_PRIVATE_VISITS`] visits; the reply's word 0 is where it stopped, the
-/// range's end when it is all done, and the sender asks again from there.
 /// `MARK_NO_LEND`, procmgr only: mark the process named by its memmgr badge
 /// in `data[0]` no-lend, and unlend the chunks of it lent already from the
 /// address in `data[1]` on ([`free_pool::Ledger::mark_no_lend`]), visiting
@@ -3733,13 +3694,8 @@ const MAKE_PRIVATE_VISITS: u32 = 1024;
 /// itself undebuggable, before it removes the crash binding, and when it
 /// restores one whose checkpoint declared it
 /// (`services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`).
-fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
+fn handle_mark_no_lend(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    if req.badge != procmgr_badge
-    {
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let step = l
         .find(req.word(0))
         .and_then(|rec| l.mark_no_lend(rec, req.word(1)));
@@ -3766,8 +3722,8 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
 /// changes state, no age is touched and no charge moves. procmgr alone sends
 /// it, for a holder of its debug authority. Words are `[badge, va, len]`, the
 /// process named by its memmgr badge, `va` and `len` page-aligned and `len`
-/// nonzero, and an optional fourth word naming a NUMA node `n` as `n + 1`, or
-/// none as 0. The walk visits at most [`free_pool::RESIDENCY_VISITS`] regions
+/// nonzero, and a fourth word naming a NUMA node `n` as `n + 1`, or none as
+/// 0. The walk visits at most [`free_pool::RESIDENCY_VISITS`] regions
 /// and chunks with an entry, and for a node reads the node of at most
 /// [`free_pool::RESIDENCY_NODE_READS`] resident frames from the kernel, on a
 /// machine of one node too, where a frame outside every range the firmware
@@ -3776,13 +3732,8 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
 /// later words the pages from `va` to there in each state and, for a node,
 /// the resident ones on it (`services/memmgr/docs/ipc-interface.md` § Label
 /// 39: `QUERY_RESIDENCY`).
-fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
+fn handle_query_residency(l: &MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    if req.badge != procmgr_badge
-    {
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let (va, len, node) = (req.word(1), req.word(2), req.word(3));
     let nodes = NODES.load(Ordering::Relaxed);
     let aligned = va.is_multiple_of(PAGE_SIZE) && len.is_multiple_of(PAGE_SIZE) && len != 0;
@@ -3822,13 +3773,23 @@ fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, 
     answer.set(reply);
 }
 
-fn handle_make_private(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
+/// Give each page of a range of a process's attachments that maps its
+/// object's frame, or its zero frame, a copy of its own, for a debugger about
+/// to patch it (services/memmgr/docs/ipc-interface.md § Label 30): the copy a
+/// write fault in a private attachment makes ([`make_page_private`]), mapped
+/// with the region's protection. A text write of `SYS_THREAD_WRITE_MEM` to an
+/// object page is refused while the page maps the object's frame, which an
+/// executable attachment maps with the kernel's shared-text mark
+/// ([`map_origin`]; services/memmgr/docs/memory-pool.md § Memory objects,
+/// Make private); the copy is the process's alone, so the write then patches
+/// it alone. procmgr alone sends it, for a holder of its debug
+/// authority. Words are `[badge, va, len]`, the process named by its memmgr
+/// badge. Regions that are no attachment, and pages with a copy already, are
+/// passed over. The walk stops after [`MAKE_PRIVATE_PAGES`] copies or
+/// [`MAKE_PRIVATE_VISITS`] visits; the reply's word 0 is where it stopped, the
+/// range's end when it is all done, and the sender asks again from there.
+fn handle_make_private(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    if req.badge != procmgr_badge
-    {
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let (va, len) = (req.word(1), req.word(2));
     let (Some(rec), Some(end)) = (l.find(req.word(0)), va.checked_add(len))
     else
@@ -3971,7 +3932,7 @@ fn make_page_private(
 /// frame memmgr mapped inside it, at most `free_pool::REGION_SPAN_BYTES` of it
 /// from its top a call (services/memmgr/docs/ipc-interface.md § Label 9).
 ///
-/// Attributed by `req.badge`; words are `[va_base, len_bytes]`. The range must
+/// Attributed by the request's badge; words are `[va_base, len_bytes]`. The range must
 /// match a previously [`handle_register_region`]'d region exactly, or be the
 /// range an earlier call of the same unregistration named, which marked the
 /// region and cut its top (`free_pool::Ledger::region_to_unregister`). memmgr
@@ -3984,13 +3945,13 @@ fn make_page_private(
 /// region's length left in `data[0]`, 0 once it is freed, the caller sending
 /// the same call again until then; or `INVALID_ARGUMENT` (unknown badge or no
 /// region the range names).
-fn handle_unregister_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_unregister_region(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let va_base = req.word(0);
     let len = req.word(1);
 
     let Some((rec, (reg, have))) = l
-        .find(req.badge)
+        .find(badge_of(req))
         .and_then(|rec| l.region_to_unregister(rec, va_base, len).map(|r| (rec, r)))
     else
     {
@@ -4033,29 +3994,11 @@ fn handle_unregister_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut An
 
 /// Procmgr-only: store a demand-paged child's delegated `AddressSpace` cap so
 /// [`handle_fault`] can map backing frames into it. Keyed by the child's
-/// memmgr badge in `data[0]`; the cap arrives in `caps[0]`, which [`dispatch`]
-/// passes as `caps` (it has already deleted any cap after it).
-fn handle_delegate_aspace(
-    l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
-    answer: &mut Answer,
-    procmgr_badge: u64,
-)
+/// memmgr badge in `data[0]`; the cap arrives in `caps[0]`.
+fn handle_delegate_aspace(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    if req.badge != procmgr_badge
-    {
-        delete_caps(caps);
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let child_badge = req.word(0);
-    let Some(&as_cap) = caps.first()
-    else
-    {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
+    let as_cap = cap_of(req, 0);
     let Some(rec) = l.find(child_badge)
     else
     {
@@ -4418,7 +4361,7 @@ fn window_class(l: &MemLedger, home: Option<u16>) -> u8
 
 /// Service a kernel-synthesized page fault for a demand-paged process.
 ///
-/// `req.badge` is the derivation badge of the Endpoint cap bound by
+/// The request's badge is the derivation badge of the Endpoint cap bound by
 /// `SYS_THREAD_SET_FAULT_HANDLER` (procmgr binds the process's own badged
 /// memmgr cap on its main thread, and the runtime copies that binding onto each
 /// thread it spawns with `SYS_THREAD_INHERIT_FAULT_HANDLER`), so attribution
@@ -4470,7 +4413,7 @@ fn window_class(l: &MemLedger, home: Option<u16>) -> u8
 /// its zero frame, read-only, and a write to a private one gives the page a
 /// copy of its own, or for the zero object backs the span as in any committed
 /// region ([`attachment_fault`]).
-fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
+fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
 {
     held.set_kind(HoldKind::FaultTake);
     let l: &mut MemLedger = held;
@@ -4482,7 +4425,7 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
     let va = req.word(1);
     let page_base = va & !(PAGE_SIZE - 1);
 
-    let Some((rec, reg, region)) = fault_region(l, req.badge, va, answer)
+    let Some((rec, reg, region)) = fault_region(l, badge_of(req), va, answer)
     else
     {
         return;
@@ -4681,13 +4624,10 @@ struct SharedRun
 /// slot of memmgr's `CSpace`: its run's cap was made by the refill that
 /// filled the cache, under an exclusive hold, and its zero and map derive
 /// none, so the headroom read skips its turn ([`Answer::next_request`]).
-fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFault
+fn shared_fault(req: &Request<'_>, answer: &mut Answer, slot: usize) -> SharedFault
 {
-    // A forged fault message's caps are deleted under the exclusive hold
-    // (`dispatch`).
-    if req.label != syscall_abi::FAULT_LABEL
+    if req.op() != MemmgrOp::Fault
         || req.word(0) != syscall_abi::FAULT_KIND_VM
-        || !req.caps().is_empty()
         || answer.cache == NODE_NULL
         || current_pressure() != PressureLevel::Normal
     {
@@ -4740,10 +4680,10 @@ fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFau
 /// of each node of the process's chain at its max, as a section's end does
 /// ([`signal_limits`]). `None` when the fault is not one a shared hold
 /// serves, or the admission refused it; nothing changed then.
-fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option<SharedRun>
+fn record_shared(l: &MemLedger, req: &Request<'_>, answer: &mut Answer) -> Option<SharedRun>
 {
     let va = req.word(1);
-    let rec = l.find(req.badge)?;
+    let rec = l.find(badge_of(req))?;
     let (reg, region) = l.region_for(rec, va)?;
     // From here every decline sends the fault to an exclusive hold, which
     // takes the record and region found here ([`fault_region`]).
@@ -4822,9 +4762,9 @@ fn tail_due(l: &MemLedger, answer: &Answer) -> bool
         || answer.slots.len() < SLOT_CACHE_MARK
 }
 
-/// End, under an exclusive hold of G, the fault `req` whose window's runs
-/// The window of the fault `run`, its runs in [`Answer::runs`], which
-/// [`shared_fault`] recorded but did not place, for `failure`. A map
+/// End, under an exclusive hold of G, the fault `req`, the runs of whose
+/// window (`run`, its runs in [`Answer::runs`]) [`shared_fault`] recorded but
+/// did not place, for `failure`. A map
 /// that failed is funded and made again as [`back_fault_span`]'s is
 /// ([`fund_and_place`]). The runs mapped whole, the faulting chunk's first,
 /// are kept and the rest taken back ([`settle_window`]). When not even the
@@ -4833,7 +4773,7 @@ fn tail_due(l: &MemLedger, answer: &Answer) -> bool
 /// ([`handle_fault`]), which declines it or backs it with a smaller run.
 fn place_unplaced(
     held: &mut Held,
-    req: &IpcMessage,
+    req: &Request<'_>,
     answer: &mut Answer,
     run: SharedRun,
     failure: Placing<i64>,
@@ -6634,20 +6574,15 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
 /// to send on a change of level, `data[1]` those to send on an opening of the
 /// draw room, `0` for none, each within the low 32 bits
 /// ([`PressureBits::from_words`]), `caps[0]` a Notification cap with Notify,
-/// which [`dispatch`] passes as `caps` (services/memmgr/docs/ipc-interface.md § Label 11). A
+/// (services/memmgr/docs/ipc-interface.md § Label 11). A
 /// registration replaces the caller's earlier one, whose cap is deleted, so
 /// a client holds one slot of memmgr's `CSpace` however often it registers.
 /// A refused cap is deleted.
-fn handle_register_pressure(l: &mut MemLedger, req: &IpcMessage, caps: &[u64], answer: &mut Answer)
+fn handle_register_pressure(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let Some(&cap) = caps.first()
-    else
-    {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
+    let cap = cap_of(req, 0);
     let bits = PressureBits::from_words(req.word(0), req.word(1));
-    let rec = l.find(req.badge);
+    let rec = l.find(badge_of(req));
     let Some(prior) = rec
         .zip(bits)
         .filter(|_| is_notify_cap(cap))
@@ -6697,9 +6632,9 @@ fn charge_handle_of(l: &MemLedger, badge: u64) -> Option<(NodeIdx, NodeHandle)>
 /// sub-node first to its current max, which keeps its bound on the reserve.
 /// Lowering it reclaims and kills nothing; a max at or below the usage
 /// signals the node's limit event ([`signal_limits`]).
-fn handle_node_set_max(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_node_set_max(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let Some((_, s)) = handle_of(l, req.badge)
+    let Some((_, s)) = handle_of(l, badge_of(req))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -6732,13 +6667,13 @@ const _: () = assert!(
 /// `NODE_WEIGHT_MIN..=NODE_WEIGHT_MAX` is refused. The floor reserves no free
 /// page: it keeps eviction off the subtree's pages, and admission is
 /// unchanged.
-fn handle_node_set_reclaim(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_node_set_reclaim(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let weight = u32::try_from(req.word(1))
         .ok()
         .filter(|w| (memmgr_labels::NODE_WEIGHT_MIN..=memmgr_labels::NODE_WEIGHT_MAX).contains(w));
     let set = weight
-        .zip(handle_of(l, req.badge))
+        .zip(handle_of(l, badge_of(req)))
         .and_then(|(weight, (_, s))| l.set_node_reclaim(s.node, req.word(0), weight));
     let Some(weight) = set
     else
@@ -6763,11 +6698,16 @@ fn handle_node_set_reclaim(l: &mut MemLedger, req: &IpcMessage, answer: &mut Ans
 /// § Label 19). The sub-node's handle state is owned by the owner of the
 /// handle's state, or by the caller, and goes when that process does or on
 /// `NODE_RELEASE`. A reply that does not reach the caller releases it.
-fn handle_create_sub_node(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, service_ep: u64)
+fn handle_create_sub_node(
+    l: &mut MemLedger,
+    req: &Request<'_>,
+    answer: &mut Answer,
+    service_ep: u64,
+)
 {
-    let (owner, parent) = if req.label & 0xFFFF == memmgr_labels::NODE_CREATE
+    let (owner, parent) = if req.op() == MemmgrOp::NodeCreate
     {
-        match handle_of(l, req.badge)
+        match handle_of(l, badge_of(req))
         {
             Some((_, s)) => (l.find(s.owner), s.node),
             None => (None, NODE_NULL),
@@ -6775,7 +6715,7 @@ fn handle_create_sub_node(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
     }
     else
     {
-        let rec = l.find(req.badge);
+        let rec = l.find(badge_of(req));
         (
             rec,
             rec.and_then(|r| l.record(r))
@@ -6872,9 +6812,9 @@ fn handle_create_sub_node(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
 /// `NODE_QUERY_USAGE`: reply the own pages, max and subtree pages of the
 /// handle's node, its floor and weight, its subtree's evictable resident
 /// pages, and the pages of its own charged for metadata (services/memmgr/docs/ipc-interface.md § Label 16).
-fn handle_node_query_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_node_query_usage(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let found = charge_handle_of(l, req.badge).and_then(|(_, s)| {
+    let found = charge_handle_of(l, badge_of(req)).and_then(|(_, s)| {
         Some((
             free_pool::budget::node(&l.arena, s.node)?,
             l.node_reclaim(s.node)?,
@@ -6907,24 +6847,17 @@ fn handle_node_query_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut Ans
 /// is deleted.
 fn handle_node_register_limit(
     l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
+    req: &Request<'_>,
     answer: &mut Answer,
     service_ep: u64,
 )
 {
-    let &[cap, by_cap] = caps
-    else
-    {
-        delete_caps(caps);
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
+    let (cap, by_cap) = (cap_of(req, 0), cap_of(req, 1));
     let by_badge =
         cap_badge(service_ep, by_cap).filter(|&b| Badge::from_raw(b).kind() == Kind::CLIENT);
     let bits = req.word(0);
     let by = by_badge.and_then(|b| l.find(b));
-    let target = handle_of(l, req.badge).map(|(h, _)| h);
+    let target = handle_of(l, badge_of(req)).map(|(h, _)| h);
     let (Some(h), Some(by)) = (target, by)
     else
     {
@@ -6982,9 +6915,9 @@ fn cap_badge(service_ep: u64, cap: u64) -> Option<u64>
 /// is refused from then on, and delete its limit cap
 /// (services/memmgr/docs/ipc-interface.md § Label 18). Refused for a
 /// process's own node, whose state goes with the process.
-fn handle_node_release(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_node_release(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let Some((h, s)) = handle_of(l, req.badge)
+    let Some((h, s)) = handle_of(l, badge_of(req))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -7017,12 +6950,12 @@ fn handle_node_release(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 /// not reach the caller deletes the cap.
 fn handle_node_charge_handle(
     l: &mut MemLedger,
-    req: &IpcMessage,
+    req: &Request<'_>,
     answer: &mut Answer,
     service_ep: u64,
 )
 {
-    let Some((_, s)) = charge_handle_of(l, req.badge)
+    let Some((_, s)) = charge_handle_of(l, badge_of(req))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -7048,21 +6981,11 @@ fn handle_node_charge_handle(
 /// holds grants charged to ends, in place of its earlier registration, whose
 /// cap is deleted (services/memmgr/docs/ipc-interface.md § Label 34). A
 /// refused cap is deleted.
-fn handle_register_donation_end(
-    l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
-    answer: &mut Answer,
-)
+fn handle_register_donation_end(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let Some(&cap) = caps.first()
-    else
-    {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
+    let cap = cap_of(req, 0);
     let bits = req.word(0);
-    let rec = l.find(req.badge);
+    let rec = l.find(badge_of(req));
     let Some(rec) = rec.filter(|_| bits != 0 && is_notify_cap(cap))
     else
     {
@@ -7145,8 +7068,8 @@ fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
 
 /// `SEAL_OBJECT`: seal grants of the caller into a memory object and reply
 /// its pages and an object handle to it (services/memmgr/docs/ipc-interface.md
-/// § Label 27). The grants' caps the caller handed back were deleted by
-/// [`dispatch`], so each grant passes [`quiescent`] unless the caller kept a
+/// § Label 27). The grants' caps the caller handed back are deleted first,
+/// so each grant passes [`quiescent`] unless the caller kept a
 /// cap to it, a mapping or a retype; one that does not refuses the seal whole,
 /// since a process that can still write a frame could change an object others
 /// map. A phys-class caller is refused: a device it programmed may write the
@@ -7155,30 +7078,21 @@ fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
 /// Copies). A reply that does not reach the caller undoes the seal
 /// (`free_pool::Ledger::unseal_object`), so a caller whose call was
 /// interrupted repeats it.
-fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, service_ep: u64)
+fn handle_seal_object(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer, service_ep: u64)
 {
-    if is_phys_class(req.badge)
+    delete_caps(req.caps());
+    if is_phys_class(badge_of(req))
     {
         answer.set_status(memmgr_errors::UNAUTHORIZED);
         return;
     }
-    let count = req.word(0) as usize;
-    let Some(rec) = l.find(req.badge).filter(|_| {
-        count != 0
-            && count as u64 <= memmgr_labels::SEAL_OBJECT_MAX_GRANTS
-            && count < req.word_count()
-    })
+    let ids = region_ids(req.words()).filter(|ids| !ids.is_empty());
+    let (Some(rec), Some(ids)) = (l.find(badge_of(req)), ids)
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let mut words = [0u64; memmgr_labels::SEAL_OBJECT_MAX_GRANTS as usize];
-    for (i, id) in words.iter_mut().take(count).enumerate()
-    {
-        *id = req.word(i.saturating_add(1));
-    }
-    let ids = words.get(..count).unwrap_or_default();
     let all_quiescent = ids.iter().all(|&id| {
         l.granted_frame(rec, id).is_some_and(|(_, f)| {
             quiescent(&FreeRun {
@@ -7291,16 +7205,10 @@ fn retire_step(held: &mut Held, answer: &mut Answer)
 /// which refuses that write ([`map_origin`]). A reply that does not reach the caller
 /// detaches the region again, so a caller whose call was interrupted repeats
 /// it.
-fn handle_attach_object(
-    l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
-    answer: &mut Answer,
-    service_ep: u64,
-)
+fn handle_attach_object(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer, service_ep: u64)
 {
     // The handle's badge, read first, which deletes the cap.
-    let handle = caps.first().map(|&cap| cap_badge(service_ep, cap));
+    let handle = req.caps().first().map(|&cap| cap_badge(service_ep, cap));
     let va_base = req.word(0);
     let len = req.word(1);
     let prot = req.word(2);
@@ -7327,7 +7235,7 @@ fn handle_attach_object(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     }
-    let Some(rec) = l.find(req.badge)
+    let Some(rec) = l.find(badge_of(req))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -7482,34 +7390,13 @@ fn drop_zero_frame(l: &mut MemLedger, zero: NodeIdx)
     }
 }
 
-/// Hand a memory-object label (`SEAL_OBJECT` to `OBJECT_RELEASE`,
-/// `OBJECT_READ`, `FILL_REGION`) to its handler, as [`route`] does.
-fn route_object(
-    l: &mut MemLedger,
-    opcode: u64,
-    req: &IpcMessage,
-    kept: &[u64],
-    answer: &mut Answer,
-    service_ep: u64,
-)
-{
-    match opcode
-    {
-        memmgr_labels::SEAL_OBJECT => handle_seal_object(l, req, answer, service_ep),
-        memmgr_labels::ATTACH_OBJECT => handle_attach_object(l, req, kept, answer, service_ep),
-        memmgr_labels::OBJECT_READ => object::handle_object_read(l, req, kept, answer, service_ep),
-        memmgr_labels::FILL_REGION => object::handle_fill_region(l, req, kept, answer, service_ep),
-        _ => handle_object_release(l, req, answer),
-    }
-}
-
 /// `OBJECT_RELEASE`: drop the handle state of the object the handle names,
 /// so every handle to it is refused from then on; its frames are freed, pooled
 /// or deferred, once no region attaches it
 /// (services/memmgr/docs/ipc-interface.md § Label 29).
-fn handle_object_release(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_object_release(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let Some(obj) = l.find_object(req.badge)
+    let Some(obj) = l.find_object(badge_of(req))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -8132,265 +8019,76 @@ fn delete_caps(caps: &[u64])
     }
 }
 
-/// Number of attached caps, counted from `caps[0]`, that the contract of the
-/// label `opcode` hands to its handler (`services/memmgr/docs/ipc-interface.md`
-/// § Capability Transfer): every cap for `DONATE_MEMORY_CAPS`,
-/// `CAPTURE_CHUNKS` and `OBJECT_READ`, the first two for
-/// `NODE_REGISTER_LIMIT`, `SWAP_REGISTER` and `MARK_CHECKPOINT`, the first
-/// for `REQUEST_MEMORY_CAPS`, `DELEGATE_ASPACE`, `REGISTER_PRESSURE`,
-/// `REGISTER_PROCESS`, `SWAP_TAKE`, `SWAP_RESTORE`, `ATTACH_OBJECT`,
-/// `REGISTER_DONATION_END` and `FILL_REGION`, none for any other label.
-/// [`dispatch`] deletes the rest.
-fn contract_cap_count(opcode: u64, attached: usize) -> usize
+/// A request the gate admitted on memmgr's table
+/// (`services/memmgr/docs/ipc-interface.md` § Badge Discipline): its badge's
+/// kind and rights, its word count and its capability count are its
+/// operation's row's. A handler deletes each capability of the request it does
+/// not keep.
+type Request<'m> = Admitted<'m, MemmgrOp>;
+
+/// The badge `req` arrived on: the key of its caller's process record, of the
+/// node handle's state or of the object, by its kind.
+fn badge_of(req: &Request<'_>) -> u64
 {
-    match opcode
-    {
-        memmgr_labels::DONATE_MEMORY_CAPS
-        | memmgr_labels::CAPTURE_CHUNKS
-        | memmgr_labels::OBJECT_READ => attached,
-        memmgr_labels::REQUEST_MEMORY_CAPS
-        | memmgr_labels::DELEGATE_ASPACE
-        | memmgr_labels::REGISTER_PRESSURE
-        | memmgr_labels::REGISTER_PROCESS
-        | memmgr_labels::SWAP_TAKE
-        | memmgr_labels::SWAP_RESTORE
-        | memmgr_labels::ATTACH_OBJECT
-        | memmgr_labels::REGISTER_DONATION_END
-        | memmgr_labels::FILL_REGION => attached.min(1),
-        memmgr_labels::NODE_REGISTER_LIMIT
-        | memmgr_labels::SWAP_REGISTER
-        | memmgr_labels::MARK_CHECKPOINT => attached.min(2),
-        _ => 0,
-    }
+    Badge::with_identity_bits(req.kind(), req.rights(), req.identity()).raw()
 }
 
-fn dispatch(held: &mut Held, req: &IpcMessage, answer: &mut Answer, boot: &InitBootstrap)
+/// Capability `i` of `req`, which its operation's row requires; 0, no
+/// capability's slot, for one the row leaves out and the request does too.
+fn cap_of(req: &Request<'_>, i: usize) -> u64
 {
-    // Every cap a message carries has landed in memmgr's CSpace. Delete each
-    // one the label's contract does not hand to its handler before the
-    // handler runs, so no client can grow memmgr's CSpace by attaching caps
-    // until its receive threads wedge, and so no handler can delete a slot that
-    // was freed here and reused since. Handlers see only the caps their
-    // contract keeps.
-    let attached = req.caps();
-
-    // The kernel-synthesized fault IPC carries the full `FAULT_LABEL` sentinel
-    // (`u64::MAX - 1`), which would alias other opcodes under the `& 0xFFFF`
-    // mask below; match it on the full label first. A kernel delivery carries
-    // no caps; a client's forged one may.
-    if req.label == syscall_abi::FAULT_LABEL
-    {
-        delete_caps(attached);
-        handle_fault(held, req, answer);
-        return;
-    }
-    let opcode = req.label & 0xFFFF;
-    let (kept, stray) = attached.split_at(contract_cap_count(opcode, attached.len()));
-    delete_caps(stray);
-    // A node handle is served the node labels its rights name and nothing
-    // else, an object handle the object label (`OBJECT_RELEASE`) and nothing
-    // else, a client badge carrying the swap authority the swap labels, one
-    // carrying the pool-status right `QUERY_POOL_STATUS`, and every client
-    // badge everything else
-    // (services/memmgr/docs/ipc-interface.md § Node Handles, § Object Handles,
-    // § Badge Discipline).
-    if !memmgr_labels::served_on(opcode, req.badge)
-    {
-        delete_caps(kept);
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
-    route(held, opcode, req, kept, answer, boot);
+    req.caps().get(i).copied().unwrap_or(0)
 }
 
-/// Hand a budget-node request to its label's handler, with the caps its
-/// contract keeps ([`route`]).
-fn route_node(
-    l: &mut MemLedger,
-    opcode: u64,
-    req: &IpcMessage,
-    kept: &[u64],
-    answer: &mut Answer,
-    service_ep: u64,
-)
+/// Hand the admitted `req` to its operation's handler.
+fn dispatch(held: &mut Held, req: &Request<'_>, answer: &mut Answer, boot: &InitBootstrap)
 {
-    match opcode
+    let ep = boot.service_ep;
+    match req.op()
     {
-        memmgr_labels::NODE_SET_MAX =>
+        MemmgrOp::Fault => handle_fault(held, req, answer),
+        MemmgrOp::Request => handle_request_memory_caps(held, req, answer, ep),
+        MemmgrOp::Release => handle_release_memory_caps(held, req, answer),
+        MemmgrOp::RegisterRegion => handle_register_region(held, req, answer),
+        MemmgrOp::ExtendRegion => handle_extend_region(held, req, answer),
+        MemmgrOp::ShrinkRegion => handle_shrink_region(held, req, answer),
+        MemmgrOp::UnregisterRegion => handle_unregister_region(held, req, answer),
+        MemmgrOp::DiscardRange => handle_discard_range(held, req, answer),
+        MemmgrOp::AttachObject => handle_attach_object(held, req, answer, ep),
+        MemmgrOp::FillRegion => object::handle_fill_region(held, req, answer, ep),
+        MemmgrOp::ObjectRead => object::handle_object_read(held, req, answer, ep),
+        MemmgrOp::SealObject => handle_seal_object(held, req, answer, ep),
+        MemmgrOp::QueryPressure => handle_query_pressure(held, answer),
+        MemmgrOp::QueryUsage => handle_query_memory_usage(held, req, answer),
+        MemmgrOp::RegisterPressure => handle_register_pressure(held, req, answer),
+        MemmgrOp::CreateSubNode | MemmgrOp::NodeCreate =>
         {
-            handle_node_set_max(l, req, answer);
+            handle_create_sub_node(held, req, answer, ep);
         }
-        memmgr_labels::NODE_CREATE | memmgr_labels::CREATE_SUB_NODE =>
-        {
-            handle_create_sub_node(l, req, answer, service_ep);
-        }
-        memmgr_labels::NODE_QUERY_USAGE =>
-        {
-            handle_node_query_usage(l, req, answer);
-        }
-        memmgr_labels::NODE_REGISTER_LIMIT =>
-        {
-            handle_node_register_limit(l, req, kept, answer, service_ep);
-        }
-        memmgr_labels::NODE_RELEASE =>
-        {
-            handle_node_release(l, req, answer);
-        }
-        memmgr_labels::NODE_SET_RECLAIM =>
-        {
-            handle_node_set_reclaim(l, req, answer);
-        }
-        memmgr_labels::NODE_CHARGE_HANDLE =>
-        {
-            handle_node_charge_handle(l, req, answer, service_ep);
-        }
-        _ =>
-        {
-            answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        }
-    }
-}
-
-/// Hand a request a client sent to its label's handler, with the caps its
-/// contract keeps ([`dispatch`]).
-fn route(
-    held: &mut Held,
-    opcode: u64,
-    req: &IpcMessage,
-    kept: &[u64],
-    answer: &mut Answer,
-    boot: &InitBootstrap,
-)
-{
-    match opcode
-    {
-        memmgr_labels::REQUEST_MEMORY_CAPS =>
-        {
-            handle_request_memory_caps(held, req, kept, answer, boot.service_ep);
-        }
-        memmgr_labels::RELEASE_MEMORY_CAPS =>
-        {
-            handle_release_memory_caps(held, req, answer);
-        }
-        memmgr_labels::REGISTER_PROCESS =>
-        {
-            handle_register_process(held, req, kept, answer, boot.service_ep, boot.procmgr_badge);
-        }
-        memmgr_labels::PROCESS_DIED =>
-        {
-            handle_process_died(held, req, answer, boot.procmgr_badge);
-        }
-        memmgr_labels::DONATE_MEMORY_CAPS =>
-        {
-            handle_donate_memory_caps(held, req.badge, kept, answer, boot.procmgr_badge);
-        }
-        memmgr_labels::QUERY_POOL_STATUS =>
-        {
-            handle_query_pool_status(held, answer, boot);
-        }
-        memmgr_labels::QUERY_PRESSURE =>
-        {
-            handle_query_pressure(held, answer);
-        }
-        memmgr_labels::REGISTER_REGION =>
-        {
-            handle_register_region(held, req, answer);
-        }
-        memmgr_labels::UNREGISTER_REGION =>
-        {
-            handle_unregister_region(held, req, answer);
-        }
-        memmgr_labels::DELEGATE_ASPACE =>
-        {
-            handle_delegate_aspace(held, req, kept, answer, boot.procmgr_badge);
-        }
-        memmgr_labels::QUERY_MEMORY_USAGE =>
-        {
-            handle_query_memory_usage(held, req, answer);
-        }
-        memmgr_labels::REGISTER_PRESSURE =>
-        {
-            handle_register_pressure(held, req, kept, answer);
-        }
-        memmgr_labels::EXTEND_REGION =>
-        {
-            handle_extend_region(held, req, answer);
-        }
-        memmgr_labels::SHRINK_REGION =>
-        {
-            handle_shrink_region(held, req, answer);
-        }
-        memmgr_labels::DISCARD_RANGE =>
-        {
-            handle_discard_range(held, req, answer);
-        }
-        memmgr_labels::MAKE_RESIDENT
-        | memmgr_labels::MAKE_PRIVATE
-        | memmgr_labels::CAPTURE_CHUNKS
-        | memmgr_labels::MARK_CHECKPOINT
-        | memmgr_labels::MARK_NO_LEND
-        | memmgr_labels::QUERY_RESIDENCY =>
-        {
-            route_procmgr(held, opcode, req, kept, answer, boot);
-        }
-        memmgr_labels::NODE_SET_MAX..=memmgr_labels::NODE_RELEASE
-        | memmgr_labels::CREATE_SUB_NODE
-        | memmgr_labels::NODE_SET_RECLAIM
-        | memmgr_labels::NODE_CHARGE_HANDLE =>
-        {
-            route_node(held, opcode, req, kept, answer, boot.service_ep);
-        }
-        memmgr_labels::REGISTER_DONATION_END =>
-        {
-            handle_register_donation_end(held, req, kept, answer);
-        }
-        memmgr_labels::SWAP_REGISTER..=memmgr_labels::SWAP_WANTED =>
-        {
-            disk::route(held, opcode, req, kept, answer, boot.service_ep);
-        }
-        memmgr_labels::SEAL_OBJECT..=memmgr_labels::OBJECT_RELEASE
-        | memmgr_labels::OBJECT_READ
-        | memmgr_labels::FILL_REGION =>
-        {
-            route_object(held, opcode, req, kept, answer, boot.service_ep);
-        }
-        _ =>
-        {
-            answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        }
-    }
-}
-
-/// Hand a request of a label only procmgr's badge may send (`MAKE_RESIDENT`,
-/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`,
-/// `QUERY_RESIDENCY`) to its handler, which checks the badge.
-fn route_procmgr(
-    held: &mut Held,
-    opcode: u64,
-    req: &IpcMessage,
-    kept: &[u64],
-    answer: &mut Answer,
-    boot: &InitBootstrap,
-)
-{
-    let procmgr_badge = boot.procmgr_badge;
-    match opcode
-    {
-        memmgr_labels::MAKE_RESIDENT => handle_make_resident(held, req, answer, procmgr_badge),
-        memmgr_labels::MAKE_PRIVATE => handle_make_private(held, req, answer, procmgr_badge),
-        memmgr_labels::MARK_NO_LEND => handle_mark_no_lend(held, req, answer, procmgr_badge),
-        memmgr_labels::QUERY_RESIDENCY =>
-        {
-            handle_query_residency(held, req, answer, procmgr_badge);
-        }
-        memmgr_labels::MARK_CHECKPOINT =>
-        {
-            object::handle_mark_checkpoint(held, req, kept, answer, procmgr_badge, boot.service_ep);
-        }
-        _ =>
-        {
-            capture::handle_capture_chunks(held, req, kept, answer, procmgr_badge, boot.service_ep);
-        }
+        MemmgrOp::RegisterDonationEnd => handle_register_donation_end(held, req, answer),
+        MemmgrOp::QueryPoolStatus => handle_query_pool_status(held, answer, boot),
+        MemmgrOp::RegisterProcess => handle_register_process(held, req, answer, ep),
+        MemmgrOp::ProcessDied => handle_process_died(held, req, answer),
+        MemmgrOp::DonateMemory => handle_donate_memory_caps(held, req, answer),
+        MemmgrOp::DelegateAspace => handle_delegate_aspace(held, req, answer),
+        MemmgrOp::MakeResident => handle_make_resident(held, req, answer),
+        MemmgrOp::MakePrivate => handle_make_private(held, req, answer),
+        MemmgrOp::CaptureChunks => capture::handle_capture_chunks(held, req, answer, ep),
+        MemmgrOp::MarkCheckpoint => object::handle_mark_checkpoint(held, req, answer, ep),
+        MemmgrOp::MarkNoLend => handle_mark_no_lend(held, req, answer),
+        MemmgrOp::QueryResidency => handle_query_residency(held, req, answer),
+        MemmgrOp::SwapRegister => disk::handle_register(held, req, answer, ep),
+        MemmgrOp::SwapTake => disk::handle_take(held, req, answer),
+        MemmgrOp::SwapDone => disk::handle_done(held, req, answer),
+        MemmgrOp::SwapRestore => disk::handle_restore(held, req, answer),
+        MemmgrOp::SwapWanted => disk::handle_wanted(answer),
+        MemmgrOp::NodeSetMax => handle_node_set_max(held, req, answer),
+        MemmgrOp::NodeQueryUsage => handle_node_query_usage(held, req, answer),
+        MemmgrOp::NodeRegisterLimit => handle_node_register_limit(held, req, answer, ep),
+        MemmgrOp::NodeRelease => handle_node_release(held, req, answer),
+        MemmgrOp::NodeSetReclaim => handle_node_set_reclaim(held, req, answer),
+        MemmgrOp::NodeChargeHandle => handle_node_charge_handle(held, req, answer, ep),
+        MemmgrOp::ObjectRelease => handle_object_release(held, req, answer),
     }
 }
 
@@ -8450,10 +8148,6 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     let l: &mut MemLedger = &mut held;
     ingest_pool(l, &boot);
 
-    // The procmgr_badge cap doubles as the auth gate for the procmgr-only
-    // labels (`REGISTER_PROCESS`, `PROCESS_DIED`, `DONATE_MEMORY_CAPS`,
-    // `DELEGATE_ASPACE`); each code path still checks the message badge
-    // against `boot.procmgr_badge` independently of the record.
     if !insert_boot_records(l, boot.procmgr_badge)
     {
         // No RAM for the boot records — fatal; refuse to enter dispatch.
@@ -8869,17 +8563,25 @@ fn serve(
     let mut received = false;
     loop
     {
-        // The stripe of the process the request acts for, before G.
-        answer.stripe = has_req.then(|| STRIPES.lock(stripe_key(&req, boot.procmgr_badge)));
-        answer.found = None;
-        let shared = if has_req
+        // A request the gate refuses takes no stripe: its caps are deleted,
+        // its reply is the refusal, and its turn runs the tail alone.
+        let admitted = has_req.then(|| gate(&memmgr_labels::TABLE, &req));
+        let request = match &admitted
         {
-            shared_fault(&req, &mut answer, slot)
-        }
-        else
-        {
-            SharedFault::Escalate
+            Some(Ok(request)) => Some(request),
+            Some(Err(refused)) =>
+            {
+                answer.set(refused.reply());
+                None
+            }
+            None => None,
         };
+        // The stripe of the process the request acts for, before G.
+        answer.stripe = request.map(|request| STRIPES.lock(stripe_key(request)));
+        answer.found = None;
+        let shared = request.map_or(SharedFault::Escalate, |request| {
+            shared_fault(request, &mut answer, slot)
+        });
         let held = match shared
         {
             SharedFault::Served { tail: false } => None,
@@ -8887,11 +8589,11 @@ fn serve(
             | SharedFault::Served { tail: true }
             | SharedFault::Unplaced(..)) =>
             {
-                let turn = match (has_req, received)
+                let turn = match request
                 {
-                    (true, _) => Turn::Request(&req),
-                    (false, true) => Turn::Empty,
-                    (false, false) => Turn::Unreceived,
+                    Some(request) => Turn::Request(request),
+                    None if received => Turn::Empty,
+                    None => Turn::Unreceived,
                 };
                 Some(exclusive_turn(shared, turn, &mut answer, boot))
             }
@@ -8941,9 +8643,10 @@ fn serve(
 #[derive(Clone, Copy)]
 enum Turn<'a>
 {
-    /// A request received.
-    Request(&'a IpcMessage),
-    /// A bounded receive ended with no message.
+    /// A request received, which the gate admitted.
+    Request(&'a Request<'a>),
+    /// A receive that brought none: a bounded one that ended with no message,
+    /// or a request the gate refused.
     Empty,
     /// No receive returned: the first turn, or one after a failed receive.
     Unreceived,
@@ -9010,30 +8713,23 @@ fn exclusive_turn(
 /// Whether `req` is a demand fault or a grant (`REQUEST_MEMORY_CAPS`): the
 /// requests whose turns draw from the receiving thread's caches, and so
 /// refill them only below their marks ([`exclusive_turn`]).
-fn draws_from_caches(req: &IpcMessage) -> bool
+fn draws_from_caches(req: &Request<'_>) -> bool
 {
-    req.label == syscall_abi::FAULT_LABEL
-        || req.label & 0xFFFF == memmgr_labels::REQUEST_MEMORY_CAPS
+    matches!(req.op(), MemmgrOp::Fault | MemmgrOp::Request)
 }
 
 /// The key of the stripe a request takes ([`STRIPES`]): the process it acts
 /// for. That is the child a procmgr label names by its memmgr badge in
-/// `data[0]` (`PROCESS_DIED`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
-/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_NO_LEND`, `QUERY_RESIDENCY`), and the
-/// caller's badge otherwise, a fault delivery's, which names the faulting
-/// process, included.
-fn stripe_key(req: &IpcMessage, procmgr_badge: u64) -> u64
+/// `data[0]` ([`MemmgrOp::names_child`]), and the caller's badge otherwise, a
+/// fault delivery's, which names the faulting process, included.
+fn stripe_key(req: &Request<'_>) -> u64
 {
-    let names_child = req.label != syscall_abi::FAULT_LABEL
-        && matches!(
-            req.label & 0xFFFF,
-            memmgr_labels::PROCESS_DIED
-                | memmgr_labels::DELEGATE_ASPACE
-                | memmgr_labels::MAKE_RESIDENT
-                | memmgr_labels::MAKE_PRIVATE
-                | memmgr_labels::CAPTURE_CHUNKS
-                | memmgr_labels::MARK_NO_LEND
-                | memmgr_labels::QUERY_RESIDENCY
-        );
-    free_pool::lock::acted_for(req.badge, procmgr_badge, names_child.then(|| req.word(0)))
+    if req.op().names_child()
+    {
+        req.word(0)
+    }
+    else
+    {
+        badge_of(req)
+    }
 }

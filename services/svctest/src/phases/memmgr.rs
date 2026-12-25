@@ -8,9 +8,13 @@
 use std::collections::BTreeMap;
 use std::os::seraph::{current_ipc_buf, startup_info};
 
-use syscall_abi::MSG_CAP_SLOTS_MAX;
+use ipc::badge::{Kind, Rights};
+use ipc::gate::{BadgeLayout, Refusal, refusal_of};
+use ipc::memmgr_labels::MemmgrOp;
+use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -27,6 +31,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "alloc_grow",
             run: alloc_grow_phase,
+        },
+        Phase {
+            name: "memmgr_request_gate",
+            run: request_gate_phase,
         },
         Phase {
             name: "memmgr_donate_unauthorized",
@@ -425,8 +433,73 @@ pub fn memory_usage_phase(_: &Caps)
     std::os::seraph::log!("memmgr_memory_usage: usage {own} -> {granted} -> {released} pages");
 }
 
-/// A `DONATE_MEMORY_CAPS` from a client other than procmgr is refused with
-/// `UNAUTHORIZED`. The donated cap is a derivation of a one-page grant svctest
+/// memmgr's gate, as the badge of `send` meets it: every check of
+/// [`GateCheck`] that memmgr's table has a refusal for, on a badge of the kind
+/// `kind` with the rights `rights`. An unknown label is refused; so is every
+/// label served on another kind, every label whose right the badge lacks, and
+/// every other label with a data word or a capability fewer or more than its
+/// row admits.
+pub(crate) fn refuses_by_table(send: u64, kind: Kind, rights: Rights, phase: &str)
+{
+    let gate: GateCheck<'_, MemmgrOp, BadgeLayout> = GateCheck {
+        table: &ipc::memmgr_labels::TABLE,
+        send,
+        server: "memmgr",
+        phase,
+    };
+    gate.refuses_unknown_label();
+    for label in ipc::memmgr_labels::LABELS
+    {
+        let row = gate
+            .table
+            .rows()
+            .iter()
+            .find(|row| row.matches(label))
+            .unwrap_or_else(|| panic!("{phase}: memmgr's label {label:#x} has no row"));
+        if row.kind != kind
+        {
+            gate.refuses_wrong_kind(label);
+            continue;
+        }
+        if !row.rights.met_by(rights)
+        {
+            gate.refuses_missing_right(label);
+            continue;
+        }
+        if row.words.least() > 0
+        {
+            gate.refuses_too_few_words(label);
+        }
+        if usize::from(row.words.most()) < MSG_DATA_WORDS_MAX
+        {
+            gate.refuses_extra_words(label);
+        }
+        if row.caps.least() > 0
+        {
+            gate.refuses_too_few_caps(label);
+        }
+        if usize::from(row.caps.most()) < MSG_CAP_SLOTS_MAX
+        {
+            gate.refuses_extra_caps(label);
+        }
+    }
+}
+
+/// memmgr's gate on svctest's own badge, a process's outside a session's tree
+/// ([`refuses_by_table`]). The phases that hold a node handle, a charge-only
+/// one, an object handle and the swap authority check those.
+pub fn request_gate_phase(_: &Caps)
+{
+    refuses_by_table(
+        startup_info().memmgr_endpoint,
+        Kind::CLIENT,
+        ipc::memmgr_labels::POOL_STATUS,
+        "memmgr_request_gate",
+    );
+}
+
+/// A `DONATE_MEMORY_CAPS` from a client other than procmgr is refused by
+/// memmgr's gate for the right it lacks. The donated cap is a derivation of a one-page grant svctest
 /// still holds, the aliasing donation the gate exists to stop: memmgr would
 /// otherwise put a frame it lent to svctest back into its free pool.
 pub fn donate_unauthorized_phase(_: &Caps)
@@ -439,8 +512,8 @@ pub fn donate_unauthorized_phase(_: &Caps)
         .build();
     let reply = memmgr_call(&donate, "DONATE_MEMORY_CAPS");
     assert_eq!(
-        reply.label,
-        ipc::memmgr_errors::UNAUTHORIZED,
+        refusal_of(&reply),
+        Some(Refusal::MissingRight),
         "DONATE_MEMORY_CAPS from a non-procmgr client was not refused \
          (accepted_caps={}, accepted_pages={})",
         reply.word(0),
@@ -818,115 +891,104 @@ fn wedge_and_fund(
     Ok(headroom)
 }
 
-/// One stray-cap flood case: a message memmgr refuses or answers with no
-/// lasting effect, sent with `MSG_CAP_SLOTS_MAX` caps attached.
+/// One stray-cap flood case: a request memmgr refuses, sent with caps it
+/// deletes.
 struct StrayCapCase
 {
     label: u64,
-    words: [u64; 3],
-    /// Attached caps memmgr's `dispatch` hands to the handler (the label's
-    /// contract caps); `dispatch` deletes the others itself.
-    kept: usize,
-    expected: u64,
+    words: &'static [u64],
+    /// Caps attached.
+    caps: usize,
+    /// The fewest of them that one of memmgr's deletions covers: all of
+    /// them, unless the handler deletes them in parts.
+    together: usize,
+    /// The reply's label and its data word 0.
+    expected: (u64, u64),
 }
 
-/// Every label whose contract carries no caps, `REQUEST_MEMORY_CAPS` and
-/// `REGISTER_DONATION_END`, whose handlers delete a refused `cap[0]`, the
-/// three procmgr-only cap-carrying labels (`REGISTER_PROCESS`,
-/// `DONATE_MEMORY_CAPS` and `DELEGATE_ASPACE`) from a caller that is not
-/// procmgr, a forged `FAULT_LABEL`, and an unknown label. Each request is refused or has no
+impl StrayCapCase
+{
+    /// A request memmgr's gate admits and its handler refuses with
+    /// `INVALID_ARGUMENT`, deleting its caps.
+    const fn handled(label: u64, words: &'static [u64], caps: usize, together: usize) -> Self
+    {
+        Self {
+            label,
+            words,
+            caps,
+            together,
+            expected: (ipc::memmgr_errors::INVALID_ARGUMENT, 0),
+        }
+    }
+
+    /// A request with every cap a message carries, which memmgr's gate
+    /// refuses for `reason` and deletes the caps of.
+    const fn gated(label: u64, words: &'static [u64], reason: Refusal) -> Self
+    {
+        Self {
+            label,
+            words,
+            caps: MSG_CAP_SLOTS_MAX,
+            together: MSG_CAP_SLOTS_MAX,
+            expected: (ipc::gate::REQUEST_REFUSED, reason.code()),
+        }
+    }
+}
+
+/// Every label a process's badge may send with caps, each refused by its
+/// handler, which deletes them, and a request refused by memmgr's gate for
+/// each of its reasons, a forged fault with caps among them. No request has a
 /// lasting effect, so the flood changes no memmgr state but its `CSpace`.
 const STRAY_CAP_CASES: [StrayCapCase; 13] = [
-    // want_pages == 0: `cap[0]` reaches the handler, which reads its badge
-    // and deletes it before it refuses.
-    StrayCapCase {
-        label: ipc::memmgr_labels::REQUEST_MEMORY_CAPS,
-        words: [0, 0, 0],
-        kept: 1,
-        expected: ipc::memmgr_errors::INVALID_ARGUMENT,
-    },
-    // Zero bits: `cap[0]` reaches the handler, which refuses and deletes it.
-    StrayCapCase {
-        label: ipc::memmgr_labels::REGISTER_DONATION_END,
-        words: [0, 0, 0],
-        kept: 1,
-        expected: ipc::memmgr_errors::INVALID_ARGUMENT,
-    },
-    // count == 0: nothing to release.
-    StrayCapCase {
-        label: ipc::memmgr_labels::RELEASE_MEMORY_CAPS,
-        words: [0, 0, 0],
-        kept: 0,
-        expected: ipc::memmgr_errors::SUCCESS,
-    },
-    // `cap[0]` reaches the handler, which reads its badge and deletes it
-    // before it refuses.
-    StrayCapCase {
-        label: ipc::memmgr_labels::REGISTER_PROCESS,
-        words: [0, 0, 0],
-        kept: 1,
-        expected: ipc::memmgr_errors::UNAUTHORIZED,
-    },
-    StrayCapCase {
-        label: ipc::memmgr_labels::PROCESS_DIED,
-        words: [0, 0, 0],
-        kept: 0,
-        expected: ipc::memmgr_errors::UNAUTHORIZED,
-    },
-    // Every attached cap reaches the handler, which refuses and deletes them.
-    StrayCapCase {
-        label: ipc::memmgr_labels::DONATE_MEMORY_CAPS,
-        words: [0, 0, 0],
-        kept: MSG_CAP_SLOTS_MAX,
-        expected: ipc::memmgr_errors::UNAUTHORIZED,
-    },
-    StrayCapCase {
-        label: ipc::memmgr_labels::QUERY_POOL_STATUS,
-        words: [0, 0, 0],
-        kept: 0,
-        expected: ipc::memmgr_errors::SUCCESS,
-    },
-    StrayCapCase {
-        label: ipc::memmgr_labels::QUERY_MEMORY_USAGE,
-        words: [0, 0, 0],
-        kept: 0,
-        expected: ipc::memmgr_errors::SUCCESS,
-    },
-    // len == 0.
-    StrayCapCase {
-        label: ipc::memmgr_labels::REGISTER_REGION,
-        words: [0, 0, 0],
-        kept: 0,
-        expected: ipc::memmgr_errors::INVALID_ARGUMENT,
-    },
-    // `cap[0]` reaches the handler, which refuses and deletes it.
-    StrayCapCase {
-        label: ipc::memmgr_labels::DELEGATE_ASPACE,
-        words: [0, 0, 0],
-        kept: 1,
-        expected: ipc::memmgr_errors::UNAUTHORIZED,
-    },
-    // No region is registered at [0, 0).
-    StrayCapCase {
-        label: ipc::memmgr_labels::UNREGISTER_REGION,
-        words: [0, 0, 0],
-        kept: 0,
-        expected: ipc::memmgr_errors::INVALID_ARGUMENT,
-    },
-    // A non-VM kind: memmgr answers KILL, which an ordinary caller receives
-    // as a plain reply label.
+    // No page asked for: `cap[0]` is read as a node handle and deleted.
+    StrayCapCase::handled(ipc::memmgr_labels::REQUEST_MEMORY_CAPS, &[0], 1, 1),
+    // Zero bits.
+    StrayCapCase::handled(ipc::memmgr_labels::REGISTER_DONATION_END, &[0], 1, 1),
+    StrayCapCase::handled(ipc::memmgr_labels::REGISTER_PRESSURE, &[0; 2], 1, 1),
+    // An empty range: `cap[0]` is read as an object handle and deleted.
+    StrayCapCase::handled(ipc::memmgr_labels::ATTACH_OBJECT, &[0; 5], 1, 1),
+    // `cap[0]` is no object handle.
+    StrayCapCase::handled(ipc::memmgr_labels::FILL_REGION, &[0; 4], 1, 1),
+    // No grant named.
+    StrayCapCase::handled(
+        ipc::memmgr_labels::SEAL_OBJECT,
+        &[0; 2],
+        MSG_CAP_SLOTS_MAX,
+        MSG_CAP_SLOTS_MAX,
+    ),
+    // `cap[0]` is no object handle; the handler deletes it by itself, and the
+    // destination caps after it.
+    StrayCapCase::handled(
+        ipc::memmgr_labels::OBJECT_READ,
+        &[0; 2],
+        MSG_CAP_SLOTS_MAX,
+        1,
+    ),
+    StrayCapCase::gated(0x7FFF, &[], Refusal::UnknownLabel),
+    StrayCapCase::gated(ipc::memmgr_labels::NODE_SET_MAX, &[0], Refusal::WrongKind),
+    StrayCapCase::gated(
+        ipc::memmgr_labels::DONATE_MEMORY_CAPS,
+        &[],
+        Refusal::MissingRight,
+    ),
+    StrayCapCase::gated(
+        ipc::memmgr_labels::RELEASE_MEMORY_CAPS,
+        &[],
+        Refusal::WordCount,
+    ),
+    StrayCapCase::gated(
+        ipc::memmgr_labels::RELEASE_MEMORY_CAPS,
+        &[0],
+        Refusal::CapCount,
+    ),
+    // The gate answers a fault it refuses with a kill, which an ordinary
+    // caller receives as a plain reply label.
     StrayCapCase {
         label: syscall_abi::FAULT_LABEL,
-        words: [syscall_abi::FAULT_KIND_EXCEPTION, 0, 0],
-        kept: 0,
-        expected: syscall_abi::FAULT_REPLY_KILL,
-    },
-    // No memmgr label: the default arm.
-    StrayCapCase {
-        label: 0x7FFF,
-        words: [0, 0, 0],
-        kept: 0,
-        expected: ipc::memmgr_errors::INVALID_ARGUMENT,
+        words: &[syscall_abi::FAULT_KIND_EXCEPTION, 0, 0, 0],
+        caps: MSG_CAP_SLOTS_MAX,
+        together: MSG_CAP_SLOTS_MAX,
+        expected: (syscall_abi::FAULT_REPLY_KILL, 0),
     },
 ];
 
@@ -934,8 +996,8 @@ const STRAY_CAP_CASES: [StrayCapCase; 13] = [
 /// (services/memmgr/docs/ipc-interface.md § Kernel-origin fault message).
 const DECLINE_NOT_VM: u64 = 1;
 
-/// Stray caps a case leaves in memmgr's `CSpace` when memmgr keeps those of
-/// either deletion path: far more than the slots memmgr's other work takes
+/// Stray caps a case leaves in memmgr's `CSpace` when memmgr keeps those one
+/// of its deletions covers: far more than the slots memmgr's other work takes
 /// and gives back during a case, whose largest rise across a case the phase
 /// logs. memmgr funds its `CSpace` from its own pool after every turn that
 /// can take a slot, so such a leak does not wedge it; the phase reads it in
@@ -944,90 +1006,69 @@ const DECLINE_NOT_VM: u64 = 1;
 const STRAY_CAP_LEAK_BUDGET: usize = 1024;
 
 /// Used slots of memmgr's `CSpace` a case may leave above where it started:
-/// half of [`STRAY_CAP_LEAK_BUDGET`], so a leak on either path exceeds it and
+/// half of [`STRAY_CAP_LEAK_BUDGET`], so a leak in any deletion exceeds it and
 /// the runs memmgr's other work splits and joins meanwhile do not.
 const STRAY_CAP_SLACK: u64 = (STRAY_CAP_LEAK_BUDGET / 2) as u64;
 
-/// Calls a case makes so that a leak on either of its two deletion paths alone
-/// reaches [`STRAY_CAP_LEAK_BUDGET`]: `dispatch` deletes the
-/// `MSG_CAP_SLOTS_MAX - kept` caps past the contract, and the handler deletes
-/// the `kept` contract caps it refuses. The smaller nonzero per-call leak of
-/// the two sets the count, so a memmgr that kept either path's caps would
-/// leave at least [`STRAY_CAP_LEAK_BUDGET`] more slots of its `CSpace` used
-/// after that case.
-const fn stray_cap_calls(kept: usize) -> usize
+/// Send `case` once and check its reply; `what` names it.
+fn send_stray_caps(case: &StrayCapCase, what: &str)
 {
-    let dispatch_leak = MSG_CAP_SLOTS_MAX
-        .checked_sub(kept)
-        .expect("kept contract caps exceed MSG_CAP_SLOTS_MAX");
-    let smallest_leak = if kept == 0 || (dispatch_leak != 0 && dispatch_leak < kept)
+    let mut builder = ipc::IpcMessage::builder(case.label).words(0, case.words);
+    for _ in 0..case.caps
     {
-        dispatch_leak
+        let stray = syscall::cap_derive(startup_info().memmgr_endpoint, syscall::RIGHTS_EP_SEND)
+            .expect("cap_derive of a stray cap");
+        builder = builder.cap(stray);
     }
-    else
-    {
-        kept
-    };
-    STRAY_CAP_LEAK_BUDGET.div_ceil(smallest_leak)
+    let reply = memmgr_call(&builder.build(), what);
+    assert_eq!(
+        (reply.label, reply.word(0)),
+        case.expected,
+        "memmgr reply to {what}"
+    );
 }
 
-/// Flood memmgr, case by case, with caps attached to messages whose contract
-/// does not keep them, and check that each case leaves memmgr's used `CSpace`
-/// slots (`QUERY_POOL_STATUS` `data[19]`) within [`STRAY_CAP_SLACK`] of
-/// where it started, so memmgr deleted the strays, and that it still answers.
-/// Every call must also get its case's normal reply, so deleting the strays
-/// changes no label's behaviour.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the `builder`, its built copy and the `reply` `IpcMessage`s (568 B each) of each \
-              case, and the `QUERY_POOL_STATUS` request; on the 32 KiB main-thread stack of \
-              svctest"
-)]
+/// Flood memmgr, case by case, with caps on requests it refuses, and check
+/// that each case leaves memmgr's used `CSpace` slots (`QUERY_POOL_STATUS`
+/// `data[19]`) within [`STRAY_CAP_SLACK`] of where it started, so memmgr
+/// deleted the caps, and that it still answers. Every call must also get its
+/// case's reply. Each case is sent as often as a leak of the caps one deletion
+/// covers takes to reach [`STRAY_CAP_LEAK_BUDGET`]. Then a forged fault of the
+/// shape the kernel sends, whose kind is not a VM fault's, is declined with
+/// memmgr's not-VM code.
 pub fn stray_cap_flood_phase(_: &Caps)
 {
-    let info = startup_info();
-    let mut total_calls = 0usize;
+    let mut calls = 0usize;
+    let mut caps = 0usize;
     let mut largest_rise = 0u64;
-    for case in &STRAY_CAP_CASES
+    for (index, case) in STRAY_CAP_CASES.iter().enumerate()
     {
-        let label = case.label;
+        let what = format!("stray-cap case {index}, label {:#x}", case.label);
         let used_before = memmgr_cspace_used();
-        for call in 0..stray_cap_calls(case.kept)
+        let repeats = STRAY_CAP_LEAK_BUDGET.div_ceil(case.together);
+        for _ in 0..repeats
         {
-            let mut builder = ipc::IpcMessage::builder(label)
-                .word(0, case.words[0])
-                .word(1, case.words[1])
-                .word(2, case.words[2]);
-            for _ in 0..MSG_CAP_SLOTS_MAX
-            {
-                let stray = syscall::cap_derive(info.memmgr_endpoint, syscall::RIGHTS_EP_SEND)
-                    .expect("cap_derive of a stray cap");
-                builder = builder.cap(stray);
-            }
-            let what = format!("stray-cap call {call} with label {label:#x}");
-            let reply = memmgr_call(&builder.build(), &what);
-            assert_eq!(reply.label, case.expected, "memmgr reply to {what}");
-            // The forged non-VM fault's decline carries memmgr's not-VM code
-            // in the low half of data word 0.
-            if label == syscall_abi::FAULT_LABEL
-            {
-                assert_eq!(
-                    reply.word(0) & 0xFFFF_FFFF,
-                    DECLINE_NOT_VM,
-                    "decline code in memmgr reply to {what}"
-                );
-            }
-            total_calls = total_calls
-                .checked_add(1)
-                .expect("stray-cap call count overflowed");
+            send_stray_caps(case, &what);
         }
+        calls = calls.saturating_add(repeats);
+        caps = caps.saturating_add(repeats.saturating_mul(case.caps));
         let kept = memmgr_cspace_used().saturating_sub(used_before);
         assert!(
             kept < STRAY_CAP_SLACK,
-            "memmgr kept {kept} more CSpace slots across the stray-cap calls with label {label:#x}"
+            "memmgr kept {kept} more CSpace slots across the calls of {what}"
         );
         largest_rise = largest_rise.max(kept);
     }
+
+    let forged = ipc::IpcMessage::builder(syscall_abi::FAULT_LABEL)
+        .words(0, &[syscall_abi::FAULT_KIND_EXCEPTION, 0, 0, 0])
+        .build();
+    let reply = memmgr_call(&forged, "forged fault");
+    assert_eq!(
+        (reply.label, reply.word(0) & 0xFFFF_FFFF),
+        (syscall_abi::FAULT_REPLY_KILL, DECLINE_NOT_VM),
+        "memmgr reply to a forged fault that is no VM fault"
+    );
 
     let req = ipc::IpcMessage::builder(ipc::memmgr_labels::QUERY_POOL_STATUS).build();
     let reply = memmgr_call(&req, "QUERY_POOL_STATUS after the flood");
@@ -1037,11 +1078,8 @@ pub fn stray_cap_flood_phase(_: &Caps)
         "QUERY_POOL_STATUS status after the flood"
     );
     std::os::seraph::log!(
-        "memmgr_stray_cap_flood: used CSpace slots within the slack, calls={total_calls} \
-         stray_caps={} largest_rise={largest_rise} slack={STRAY_CAP_SLACK}",
-        total_calls
-            .checked_mul(MSG_CAP_SLOTS_MAX)
-            .expect("stray cap total overflowed")
+        "memmgr_stray_cap_flood: used CSpace slots within the slack, calls={calls} \
+         stray_caps={caps} largest_rise={largest_rise} slack={STRAY_CAP_SLACK}"
     );
 }
 
@@ -1977,17 +2015,15 @@ pub(crate) fn pool_pressure_status() -> (u64, u64, u64)
 }
 
 /// memmgr's reply label to a `REGISTER_PRESSURE` of the level bits `bits` and
-/// the draw-room bits `draw_room` carrying `cap`, or no cap for `0`.
+/// the draw-room bits `draw_room` carrying `cap`.
 fn register_pressure(cap: u64, bits: u64, draw_room: u64) -> u64
 {
-    let mut req = ipc::IpcMessage::builder(ipc::memmgr_labels::REGISTER_PRESSURE)
+    let req = ipc::IpcMessage::builder(ipc::memmgr_labels::REGISTER_PRESSURE)
         .word(0, bits)
-        .word(1, draw_room);
-    if cap != 0
-    {
-        req = req.cap(cap);
-    }
-    memmgr_call(&req.build(), "REGISTER_PRESSURE").label
+        .word(1, draw_room)
+        .cap(cap)
+        .build();
+    memmgr_call(&req, "REGISTER_PRESSURE").label
 }
 
 /// A Notify-only derivation of the Notification `sig`.
@@ -2113,17 +2149,12 @@ fn stop_parked_waiter(
 }
 
 /// Step 1 of [`pressure_phase`]: memmgr refuses, with `INVALID_ARGUMENT`, a
-/// `REGISTER_PRESSURE` with no cap, with a Memory cap, with a derivation of
+/// `REGISTER_PRESSURE` with a Memory cap, with a derivation of
 /// the Notification `own_sig` without Notify, with zero level bits, and with
 /// a level or draw-room bit above the low 32.
 fn registration_refusals(own_sig: u64)
 {
     let invalid = ipc::memmgr_errors::INVALID_ARGUMENT;
-    assert_eq!(
-        register_pressure(0, 1, 0),
-        invalid,
-        "REGISTER_PRESSURE with no cap"
-    );
     let (grant, region_id) = request_one_page();
     let alias = syscall::cap_derive(grant, syscall::RIGHTS_ALL).expect("cap_derive of grant");
     assert_eq!(

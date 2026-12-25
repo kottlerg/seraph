@@ -289,7 +289,7 @@ fn open_with(minter: u64, rights: u64, want: u64, what: &str) -> Option<Session>
     let reply = expect(
         std::os::seraph::startup_info().memmgr_endpoint,
         memmgr_labels::CREATE_SUB_NODE,
-        &[node_max(what)],
+        &[node_max(what), 0],
         ipc::memmgr_errors::SUCCESS,
         what,
     );

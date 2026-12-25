@@ -1133,10 +1133,10 @@ pub fn stay_source_funds_its_largest_pool(ctx: &TestContext) -> TestResult
         }
         for pages in [source.pages.div_ceil(2), source.pages]
         {
-            let pool = cap_create_cspace(ctx.memory_base, 0, 1)
+            let pool = cap_create_cspace(ctx.memory_base, 1)
                 .map_err(|_| "stay_source: cap_create_cspace failed")?;
-            let donated = cap_create_cspace(source.memory, pool, pages);
-            let beside = cap_create_cspace(ctx.memory_base, 0, 1);
+            let donated = pool_donate(source.memory, pool, pages);
+            let beside = cap_create_cspace(ctx.memory_base, 1);
             let deleted = cap_delete(pool);
             let beside = beside.and_then(cap_delete);
             donated.map_err(|_| "stay_source: the source did not fund a pool")?;

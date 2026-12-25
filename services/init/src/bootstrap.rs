@@ -115,12 +115,13 @@ fn retype_reserve_pages() -> u64
 /// Bodies init's own `CSpace` arena backs after [`fund_own_cspace`] besides
 /// one per MMIO aperture: the split tails of the four `MemoryAlloc` carves
 /// that follow init's own arena's (memmgr's and procmgr's arenas, the
-/// spawned services' argv/env page, and the phys-table page), the two children of the `SchedControl` split,
-/// and the derivations of the root `Interrupt` cap and, on x86-64, of the
-/// root `IoPort` cap that init serves devmgr. Fixed by init's own code; the
+/// spawned services' argv/env page, and the phys-table page), the baseline
+/// band derived from the root `SchedControl` cap, and the derivations of the
+/// root `Interrupt` cap and, on x86-64, of the root `IoPort` cap that init
+/// serves devmgr. Fixed by init's own code; the
 /// aperture derivations scale with the hardware and are counted from
 /// `InitInfo` ([`init_cspace_fund_pages`]).
-const INIT_FIXED_BODIES: u64 = 4 + 2 + 2;
+const INIT_FIXED_BODIES: u64 = 4 + 1 + 2;
 
 /// Pool pages init donates to its own `CSpace` before it makes any body or
 /// binds any port (core/kernel/docs/capability-internals.md § Body Arena):
@@ -161,7 +162,7 @@ pub(crate) fn init_cspace_fund_pages(info: &InitInfo) -> u64
 }
 
 /// Donate [`init_cspace_fund_pages`] pages of `arena_cap`'s front to init's
-/// own `CSpace` (augment-mode `cap_create_cspace`). The pages come out of the
+/// own `CSpace` (`pool_donate`). The pages come out of the
 /// arena's front reserve ([`init_retype_reserve_pages`]), so they are
 /// accounted with the arena that `finalize_memmgr` forwards to memmgr as an
 /// in-use run and stay parked there after init's reap returns them, as no
@@ -170,12 +171,12 @@ pub(crate) fn init_cspace_fund_pages(info: &InitInfo) -> u64
 /// into this `CSpace`.
 ///
 /// # Errors
-/// The kernel's refusal of the augment, as `cap_create_cspace` returns it:
+/// The kernel's refusal of the donation, as `pool_donate` returns it:
 /// `OutOfMemory` when the arena's front cannot back the pages (a reserve too
 /// small for them), or the error of a bad cap or `CSpace` handle.
 pub(crate) fn fund_own_cspace(info: &InitInfo, arena_cap: u64) -> Result<(), i64>
 {
-    syscall::cap_create_cspace(arena_cap, info.cspace_cap, init_cspace_fund_pages(info)).map(|_| ())
+    syscall::pool_donate(arena_cap, info.cspace_cap, init_cspace_fund_pages(info))
 }
 
 /// Endpoints init retypes from its arena before the log thread's retype:
@@ -861,7 +862,8 @@ unsafe fn populate_memmgr_info(
         syscall::cap_copy(caps.aspace, caps.cspace, syscall::RIGHTS_AS_DELEGATE).ok()?;
     let mm_cspace_in_mm =
         syscall::cap_copy(caps.cspace, caps.cspace, syscall::RIGHTS_CS_ALL).ok()?;
-    // Baseline SchedControl so memmgr can set its own threads' priorities.
+    // Baseline SchedControl so memmgr can create its own threads at their
+    // priorities.
     let mm_sched_in_mm =
         syscall::cap_copy(caps.sched_baseline, caps.cspace, syscall::RIGHTS_ALL).ok()?;
 
@@ -1037,8 +1039,8 @@ pub fn bootstrap_memmgr(
         .checked_add(1)?;
     let mut arena = BootArena::carve(alloc, init_aspace, backing_pages)?;
 
-    let mm_aspace = syscall::cap_create_aspace(arena.cap, 0, crate::ASPACE_RETYPE_PAGES).ok()?;
-    let mm_cspace = syscall::cap_create_cspace(arena.cap, 0, crate::CSPACE_RETYPE_PAGES).ok()?;
+    let mm_aspace = syscall::cap_create_aspace(arena.cap, crate::ASPACE_RETYPE_PAGES).ok()?;
+    let mm_cspace = syscall::cap_create_cspace(arena.cap, crate::CSPACE_RETYPE_PAGES).ok()?;
     // memmgr is the system pager: create its thread at the top of the
     // baseline band so nothing it serves can preempt it.
     let mm_thread = syscall::cap_create_thread(
@@ -1047,6 +1049,7 @@ pub fn bootstrap_memmgr(
         mm_cspace,
         baseline_sched,
         ipc::sched_policy::MEMMGR_PRIORITY,
+        layout.ipc_buffer_va,
     )
     .ok()?;
 
@@ -1167,7 +1170,7 @@ fn forward_arena(arena_cap: u64, mm_cspace: u64, kind: u64) -> Option<InUseArena
 /// buddy, tripping the kernel's post-seal `debug_assert` in a debug build.
 fn push_free_run(src_cap: u64, mm_cspace: u64, base: &mut u64, count: &mut u64)
 {
-    if let Ok(dst_slot) = syscall::cap_move(src_cap, mm_cspace, 0)
+    if let Ok(dst_slot) = syscall::cap_move(src_cap, mm_cspace)
     {
         if *count == 0
         {
@@ -1318,7 +1321,7 @@ pub fn finalize_memmgr(
             log(LEVEL_ERROR, "RAM Memory cap lacks RIGHTS_MEM_RETYPE");
             return None;
         }
-        let Ok(dst_slot) = syscall::cap_move(src_slot, mm.mm_cspace, 0)
+        let Ok(dst_slot) = syscall::cap_move(src_slot, mm.mm_cspace)
         else
         {
             break;
@@ -1548,17 +1551,9 @@ unsafe fn populate_procmgr_info(
 {
     let pm_thread_in_pm =
         syscall::cap_copy(caps.thread, caps.cspace, syscall::RIGHTS_THREAD).ok()?;
-    // procmgr's own address space without `RIGHTS_AS_READ`: init retyped it
-    // from a `PHYS` arena, so it was minted with READ, which would let procmgr
-    // translate every page it maps (its children's frames included) with
-    // `SYS_ASPACE_QUERY`. procmgr never queries a mapping. The handout mask
-    // withholds `RIGHTS_AS_HOLD`, which init, the space's creator, keeps.
-    let pm_aspace_in_pm = syscall::cap_copy(
-        caps.aspace,
-        caps.cspace,
-        syscall::RIGHTS_AS_DELEGATE & !syscall::RIGHTS_AS_READ,
-    )
-    .ok()?;
+    // Without `RIGHTS_AS_HOLD`, which init, procmgr's space's creator, keeps.
+    let pm_aspace_in_pm =
+        syscall::cap_copy(caps.aspace, caps.cspace, syscall::RIGHTS_AS_DELEGATE).ok()?;
     let pm_cspace_in_pm =
         syscall::cap_copy(caps.cspace, caps.cspace, syscall::RIGHTS_CS_ALL).ok()?;
     // Baseline SchedControl: procmgr's own scheduling authority and the
@@ -1908,8 +1903,8 @@ pub fn bootstrap_procmgr(
         .checked_add(1)?;
     let mut arena = BootArena::carve(alloc, init_aspace, backing_pages)?;
 
-    let pm_aspace = syscall::cap_create_aspace(arena.cap, 0, crate::ASPACE_RETYPE_PAGES).ok()?;
-    let pm_cspace = syscall::cap_create_cspace(arena.cap, 0, crate::CSPACE_RETYPE_PAGES).ok()?;
+    let pm_aspace = syscall::cap_create_aspace(arena.cap, crate::ASPACE_RETYPE_PAGES).ok()?;
+    let pm_cspace = syscall::cap_create_cspace(arena.cap, crate::CSPACE_RETYPE_PAGES).ok()?;
     // procmgr sits directly below memmgr: above every process it manages,
     // preemptible only by its own pager.
     let pm_thread = syscall::cap_create_thread(
@@ -1918,6 +1913,7 @@ pub fn bootstrap_procmgr(
         pm_cspace,
         baseline_sched,
         ipc::sched_policy::PROCMGR_PRIORITY,
+        layout.ipc_buffer_va,
     )
     .ok()?;
 

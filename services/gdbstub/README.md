@@ -88,7 +88,8 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    of the stub's table the thread is stored at plus one, by which procmgr tells a debugger's binding
    ([procmgr IPC Interface](../procmgr/docs/ipc-interface.md) § Label 20: `ATTACH_PROCESS`). A
    thread whose bind fails keeps its place in the table, so the indices after it stay those of
-   procmgr's list, and is not shown to GDB. A refused or failed page deletes the caps already
+   procmgr's list, and is not shown to GDB. A refused or failed page, that of a process held for
+   its core dump included, deletes the caps already
    taken and has procmgr drop the watch again (`DETACH_PROCESS`). A list whose walk a thread's
    exit can have torn ([Stop Model](#stop-model), Crediting a stop) is taken again,
    `REFRESH_TRIES` walks in all; the attach keeps a list still torn then and refreshes its table

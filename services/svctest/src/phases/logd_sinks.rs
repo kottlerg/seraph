@@ -128,9 +128,9 @@ use logd_codec::sink::SINK_STALL_MS;
 use logd_slot_table::{HISTORY_BYTES_MAX, HISTORY_BYTES_MIN, HOLD_WINDOW, PER_SLOT_HISTORY_MIN};
 use syscall_abi::FAULT_CLASS_EXCEPTION;
 
-use crate::arch::current::{IP_OFFSET, REGS_SIZE};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
+use crate::suspend::{Suspended, Suspender};
 
 /// The logd sink checks; see [`super::all`] for their place.
 pub fn phases() -> &'static [Phase]
@@ -188,10 +188,6 @@ const STALL_BOUND: Duration = Duration::from_millis(SINK_STALL_MS as u64);
 /// stopped sink driver would wait for the stall bound.
 const ANSWERED: Duration = Duration::from_millis(SINK_STALL_MS as u64 / 2);
 
-/// An address no process maps (the first page), which the killed thread's
-/// instruction pointer is set to.
-const UNMAPPED_IP: u64 = 0;
-
 /// How long the phase waits, at most, for the killed driver to be gone, for
 /// its restart, and for a notice of logd's.
 const DEATH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -224,9 +220,9 @@ pub fn logd_sinks_phase(caps: &Caps)
     let serial = super::crash::badge_named(authority, SERIAL_NAME)
         .expect("logd_sinks: LIST_PROCESSES lists no serial driver");
     let threads = attach(authority, serial, "serial");
-    stop(&threads, "serial");
+    let suspended = stop(&threads, "serial");
     let stopped = serial_stopped(Instant::now());
-    start(&threads, "serial");
+    drop(suspended);
     detach(authority, serial, threads, "serial");
     // The case's last line is looked up before the restore, whose bursts can
     // evict it from svctest's share of the history once the sink has written
@@ -262,9 +258,9 @@ fn framebuffer_cases(caps: &Caps)
     };
     let threads = attach(authority, fb, "framebuffer");
     let notices = fb_notices(caps.logd_query);
-    stop(&threads, "framebuffer");
+    let suspended = stop(&threads, "framebuffer");
     let sent = send_lines("framebuffer stopped", FLOOD_LINES, LEVEL_CRITICAL);
-    start(&threads, "framebuffer");
+    drop(suspended);
     detach(authority, fb, threads, "framebuffer");
     let lines = sent.unwrap_or_else(|e| panic!("{e}"));
     retained_seq(caps.logd_query, &lines, "framebuffer stopped");
@@ -293,9 +289,9 @@ fn framebuffer_cases(caps: &Caps)
         .unwrap_or_else(|| panic!("logd_sinks: procmgr lists no restarted framebuffer driver"));
     let threads = attach(authority, restarted, "restarted framebuffer");
     let notices = fb_notices(caps.logd_query);
-    stop(&threads, "restarted framebuffer");
+    let suspended = stop(&threads, "restarted framebuffer");
     let sent = send_lines("restarted framebuffer stopped", FLOOD_LINES, LEVEL_CRITICAL);
-    start(&threads, "restarted framebuffer");
+    drop(suspended);
     detach(authority, restarted, threads, "restarted framebuffer");
     let lines = sent.unwrap_or_else(|e| panic!("{e}"));
     retained_seq(caps.logd_query, &lines, "restarted framebuffer stopped");
@@ -579,13 +575,13 @@ pub fn logd_flush_phase(caps: &Caps)
     let serial = super::crash::badge_named(authority, SERIAL_NAME)
         .expect("logd_flush: LIST_PROCESSES lists no serial driver");
     let threads = attach(authority, serial, "serial");
-    stop(&threads, "serial");
+    let suspended = stop(&threads, "serial");
     // The line is retained at once and its write waits on the stopped driver.
     // No assertion panics until the driver runs again, since its message
     // would wait behind the line.
     std::os::seraph::log!("logd_flush: a line while the serial driver is stopped");
     let answered = flush_while_stopped(flush);
-    start(&threads, "serial");
+    drop(suspended);
     detach(authority, serial, threads, "serial");
     // As after the serial case of `logd_sinks`: the next phase's failure
     // marker reaches serial only once the sink holds senders again.
@@ -781,28 +777,11 @@ pub(super) fn attach(authority: u64, process: u64, what: &str) -> Vec<u64>
     threads
 }
 
-/// Stop every thread in `threads`; on a failure, start again those already
-/// stopped, so the driver is not left stopped when the phase fails.
-pub(super) fn stop(threads: &[u64], what: &str)
+/// Stop every thread in `threads`, of the driver `what` names, until the value
+/// is dropped.
+pub(super) fn stop(threads: &[u64], what: &str) -> Suspended
 {
-    for (i, &thread) in threads.iter().enumerate()
-    {
-        if let Err(e) = syscall::thread_stop(thread)
-        {
-            start(threads.get(..i).unwrap_or_default(), what);
-            panic!("logd_sinks: stopping a {what} thread ({e})");
-        }
-    }
-}
-
-/// Start every thread in `threads` again.
-pub(super) fn start(threads: &[u64], what: &str)
-{
-    for &thread in threads
-    {
-        syscall::thread_start(thread)
-            .unwrap_or_else(|e| panic!("logd_sinks: starting a {what} thread ({e})"));
-    }
+    Suspended::new(threads, &format!("logd_sinks: the {what} driver"))
 }
 
 /// Let go of `process` (`DETACH_PROCESS`) and delete its thread caps.
@@ -827,32 +806,17 @@ pub(super) fn detach(authority: u64, process: u64, threads: Vec<u64>, what: &str
     }
 }
 
-/// Kill the driver `process`, named `what`: stop its main thread, set its
-/// instruction pointer to [`UNMAPPED_IP`], and start it, so it takes a fault
-/// no handler resolves, as the `logd_restart` phase kills logd. The attach
-/// checks as [`attach`] does.
+/// Kill the driver `process`, named `what`: its main thread takes a fault no
+/// handler resolves ([`Suspender::fault`]), as the `logd_restart` phase kills
+/// logd. The attach checks as [`attach`] does.
 pub(super) fn kill(authority: u64, process: u64, what: &str)
 {
     let threads = attach(authority, process, what);
     let main = *threads
         .first()
         .unwrap_or_else(|| panic!("logd_sinks: the {what} attach returned no thread"));
-    syscall::thread_stop(main)
-        .unwrap_or_else(|e| panic!("logd_sinks: stopping the {what} main thread ({e})"));
-    let mut regs = [0u8; REGS_SIZE];
-    syscall::thread_read_regs(main, &mut regs)
-        .unwrap_or_else(|e| panic!("logd_sinks: reading the {what} main thread's registers ({e})"));
-    regs.get_mut(IP_OFFSET..IP_OFFSET + 8)
-        .expect("logd_sinks: the instruction pointer within the register file")
-        .copy_from_slice(&UNMAPPED_IP.to_ne_bytes());
-    // SAFETY: the thread is the driver's, bound to its address space, so the
-    // frame it resumes on touches none of svctest's memory; the write only
-    // makes it fault.
-    unsafe { syscall::thread_write_regs(main, &regs) }.unwrap_or_else(|e| {
-        panic!("logd_sinks: writing the {what} main thread's instruction pointer ({e})")
-    });
-    syscall::thread_start(main)
-        .unwrap_or_else(|e| panic!("logd_sinks: starting the {what} main thread ({e})"));
+    let what = format!("logd_sinks: the {what} driver");
+    Suspender::new(&what).fault(main, &what);
     for cap in threads
     {
         let _ = syscall::cap_delete(cap);

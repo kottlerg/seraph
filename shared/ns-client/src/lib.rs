@@ -59,7 +59,7 @@ pub struct WalkedFile
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page
-/// as registered via `syscall::ipc_buffer_set` (the contract of
+/// as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`, which each request is issued through).
 pub unsafe fn walk_to_file(
     root_cap: u64,
@@ -101,7 +101,7 @@ pub unsafe fn walk_to_file(
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page
-/// as registered via `syscall::ipc_buffer_set` (the contract of
+/// as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`, which each request is issued through).
 pub unsafe fn walk_to_dir(
     root_cap: u64,

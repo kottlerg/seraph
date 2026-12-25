@@ -63,6 +63,7 @@ use crate::arch::current::RTC_DRIVER_NAME;
 use crate::bootstrap::Caps;
 use crate::ipc_util::time::epoch_to_ymdhms;
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 // 2024-01-01 00:00:00 UTC = 1 704 067 200 s.
 const SYSTEM_TIME_AFTER_2024_SECS: u64 = 1_704_067_200;
@@ -233,23 +234,17 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     let control = *threads
         .first()
         .unwrap_or_else(|| panic!("{phase}: the devmgr attach returned no main thread"));
-    syscall::thread_stop(control)
-        .unwrap_or_else(|e| panic!("{phase}: stopping devmgr's main thread ({e})"));
+    let mut suspended = Some(Suspended::new(&[control], phase));
     let killed_us = super::oom::elapsed_us();
     super::logd_sinks::kill(authority, rtc, "RTC");
     super::logd_sinks::await_gone(authority, rtc, RTC_DRIVER_NAME, "RTC");
-    let mut resumed = Ok(());
     let mut settled = (Settle::TimedOut, 0);
     super::oom::critical_window(caps, phase, || {
         // The driver's death post waits on devmgr's queue: the restart it
         // admits makes its create now, with the pool at the growth floor.
-        resumed = syscall::thread_start(control);
-        if resumed.is_ok()
-        {
-            settled = await_settle(caps.rtc_class, ordinal);
-        }
+        drop(suspended.take());
+        settled = await_settle(caps.rtc_class, ordinal);
     });
-    resumed.unwrap_or_else(|e| panic!("{phase}: starting devmgr's main thread ({e})"));
     detach(authority, devmgr, threads, phase);
     let next = ordinal.saturating_add(1);
     let (settled, live) = settled;

@@ -1551,7 +1551,7 @@ fn spawn_fatfs(creator: u64, deaths: u64) -> (u64, u64)
             other.len()
         ),
     };
-    syscall::thread_bind_notification(thread, deaths, 0)
+    syscall::cap_bind_death(thread, deaths, 0)
         .expect("fs_block_faults: binding the driver's death failed");
     let _ = syscall::cap_delete(thread);
     // SAFETY: as above.

@@ -9,8 +9,10 @@
 //! logd by name (`LIST_PROCESSES`), attaches to it (`ATTACH_PROCESS`), checks
 //! that the attach reports logd on the core path (`ATTACH_FLAG_NO_CORE`), so
 //! the crash service writes no core of it
-//! (`services/crashd/docs/operation.md` § Core Dump), stops its main thread, points the thread's instruction pointer at an unmapped
-//! address, and starts it. The thread faults there, and the fault takes the
+//! (`services/crashd/docs/operation.md` § Core Dump), and sends its main
+//! thread to an unmapped address
+//! ([`Suspender::fault`](crate::suspend::Suspender::fault)). The thread
+//! faults there, and the fault takes the
 //! path any fault of logd takes: memmgr forwards it to the exception class,
 //! which procmgr bound to its crash endpoint, where crashd, when the boot
 //! stages it, reports it and declines it, and procmgr's own receiver declines
@@ -151,9 +153,9 @@ use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use svcmgr_defs::memory_wait::CreateFailure;
 
-use crate::arch::current::{IP_OFFSET, REGS_SIZE};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
+use crate::suspend::Suspender;
 
 /// The logd restart checks, in memory critical and not; see [`super::all`]
 /// for their place.
@@ -177,10 +179,6 @@ pub fn phases() -> &'static [Phase]
 
 /// logd's process name: the first word of its recipe's `argv`.
 const LOGD_NAME: &[u8] = b"logd";
-
-/// An address no process maps (the first page), which the killed thread's
-/// instruction pointer is set to.
-const UNMAPPED_IP: u64 = 0;
 
 /// How long the phase waits, at most, for svcmgr to restart logd and write
 /// its lines about it.
@@ -283,13 +281,14 @@ pub fn logd_reserve_phase(caps: &Caps)
     let (threads, flags) = attach(authority, killed, phase);
     require_reserve(flags, phase, "the running");
     let mut creates = super::critical_creates::Checks::prepare(phase, authority);
+    let suspender = Suspender::new(phase);
     let mut killed_us = 0;
     let mut served = false;
     super::oom::critical_window(caps, phase, || {
         creates.cold_walks();
         creates.creates();
         killed_us = super::oom::elapsed_us();
-        fault_main(&threads, phase);
+        fault_main(&suspender, &threads, phase);
         creates.fault_worker(ms_left(killed_us));
         served = serves_within(caps.logd_query, killed_us);
     });
@@ -829,14 +828,13 @@ pub fn reentry_main(role: &str)
 }
 
 /// Kill the process `process` through an attach, which must report it on the
-/// core path: stop its main thread, set its instruction pointer to
-/// [`UNMAPPED_IP`], and start it, so it takes a fault no handler resolves
-/// (see the module documentation). `what` names the phase and the process in
+/// core path: its main thread takes a fault no handler resolves (see the
+/// module documentation). `what` names the phase and the process in
 /// a failure.
 pub(crate) fn kill(authority: u64, process: u64, what: &str)
 {
     let (threads, _) = attach(authority, process, what);
-    fault_main(&threads, what);
+    fault_main(&Suspender::new(what), &threads, what);
     for cap in threads
     {
         let _ = syscall::cap_delete(cap);
@@ -888,30 +886,16 @@ fn require_reserve(flags: u64, phase: &str, which: &str)
     );
 }
 
-/// Stop the main thread of an attached process, the first of `threads`, set
-/// its instruction pointer to [`UNMAPPED_IP`], and start it. Allocates
-/// nothing until it fails.
-fn fault_main(threads: &[u64], what: &str)
+/// Send the main thread of an attached process, the first of `threads`, to its
+/// fault ([`Suspender::fault`]). Allocates nothing until it fails.
+fn fault_main(suspender: &Suspender, threads: &[u64], what: &str)
 {
     let Some(&main) = threads.first()
     else
     {
         panic!("{what}: the attach returned no main thread");
     };
-    syscall::thread_stop(main).unwrap_or_else(|e| panic!("{what}: stopping the main thread ({e})"));
-    let mut regs = [0u8; REGS_SIZE];
-    syscall::thread_read_regs(main, &mut regs)
-        .unwrap_or_else(|e| panic!("{what}: reading its registers ({e})"));
-    regs.get_mut(IP_OFFSET..IP_OFFSET + 8)
-        .unwrap_or_else(|| panic!("{what}: the instruction pointer within the register file"))
-        .copy_from_slice(&UNMAPPED_IP.to_ne_bytes());
-    // SAFETY: the thread is the attached process's, bound to its address
-    // space, so the frame it resumes on touches none of svctest's memory; the
-    // write only makes it fault.
-    unsafe { syscall::thread_write_regs(main, &regs) }
-        .unwrap_or_else(|e| panic!("{what}: writing its instruction pointer ({e})"));
-    syscall::thread_start(main)
-        .unwrap_or_else(|e| panic!("{what}: starting the main thread ({e})"));
+    suspender.fault(main, what);
 }
 
 /// The uptime, in microseconds, at which the `logd_reserve` phase's window

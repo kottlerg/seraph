@@ -43,6 +43,7 @@ services/svctest/
     ├── put_back.rs            # Files a phase changes on the disk, put back when it ends or fails
     ├── reentry.rs             # argv-role dispatch into each phase module's child mode
     ├── thread_util.rs         # Thread-control helpers shared across phase modules
+    ├── suspend.rs             # Threads suspended, redirected and killed through an upcall
     ├── arch/
     │   ├── mod.rs             # Arch dispatch: the one file with `cfg(target_arch)`
     │   ├── x86_64/mod.rs      # Register-file size and instruction-pointer offset
@@ -692,36 +693,34 @@ then ends a session in sessiond's order while a thread sends lines on the SEND o
 session's processes: once logd has answered seventeen lines, one past its hold window, or refused
 one `WINDOW_FULL`, which the thread sends again after its retry hint, it revokes every SEND derived
 from the session's parent SEND, then sends `END_SESSION`; past 24 answered lines, fewer than logd
-keeps of one sender, the thread waits for the revoke before its next line. The sending thread's
-last call must fail within the unserved bound, every line logd answered must be in the history of
-the process's badge, and a SEND derived from the session's endpoint after the end must go
-unanswered: the endpoint is drained and dead. The
-`logd_readers` phase ([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose
-read scopes are their own owner's, their own and the system's, and another session's owner's, and
-requires each session's reader to list only the slots and lines its scope shows, `QUERY_ORIGIN`
-and `QUERY_SLOT_IDENTITY` of what it hides to answer `QUERY_STALE`, a reader's subscriber to be
-signalled for a line its scope shows and not for one it hides, a session's third subscription to
-be refused `QUERY_FULL`, and its reader to die with the session's parent SEND. The
-`crash_report_badges` phase ([`crash_reports.rs`](src/phases/crash_reports.rs)) opens two sessions
-of different owners through `logd.sessions.test` and, on the first one's endpoint, derives a
-process's SEND and its crash report's (`ipc::log_labels::crash_report_badge`). It requires the
-crash report's name registration refused `NAME_REFUSED`, its `CRASH_ORIGIN` to read the session's
-class and owner and the process's to be refused by the endpoint's table, and the first session's
-reader to list the two slots apart, the crash report's flagged and named `crash-report` and the
-process's, whose line is shaped as a crash report's, not flagged; the second session's reader lists
-neither. Through `caps[29]` it then asks procmgr's `CRASH_REPORTER` for svctest itself, a system
-process that declared itself undebuggable, whose crash report's `CRASH_ORIGIN` must read the
-system's origin and whose slot is flagged and of no session, and for the leader of an operator
-session it opens through `caps[15]`, whose crash report's `CRASH_ORIGIN` must read the class and
-owner `QUERY_ORIGIN` reads of its slot's session, with the operator profile, and whose slot must be
-evicted by the leader's death once the session ends. For a child it kills (`crashme live`), the
-crash report's line must be taken while the child lives and, once the death has evicted the slot, be
-refused `CRASH_REPORT_ENDED`, reported not taken by `std::os::seraph::log::emit_line_on`, and be in
-no history. `CRASH_REPORTER` on svctest's own procmgr
-SEND must be refused by procmgr's request gate, and for a badge no process carries
-`INVALID_BADGE`. The
-`crash_origin` phase ([`crash_origin.rs`](src/phases/crash_origin.rs)), with crashd's test recipe
-staged, requires a line it sends on its log `SEND` past a call deadline
+keeps of one sender, the thread waits for the revoke before its next line. The sending thread's last
+call must fail within the unserved bound, every line logd answered must be in the history of the
+process's badge, and a SEND derived from the session's endpoint after the end must go unanswered:
+the endpoint is drained and dead. The `logd_readers` phase
+([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose read scopes are their
+own owner's, their own and the system's, and another session's owner's, and requires each session's
+reader to list only the slots and lines its scope shows, `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of
+what it hides to answer `QUERY_STALE`, a reader's subscriber to be signalled for a line its scope
+shows and not for one it hides, a session's third subscription to be refused `QUERY_FULL`, and its
+reader to die with the session's parent SEND. The `crash_report_badges` phase
+([`crash_reports.rs`](src/phases/crash_reports.rs)) opens two sessions of different owners through
+`logd.sessions.test` and, on the first one's endpoint, derives a process's SEND and its crash
+report's (`ipc::log_labels::crash_report_badge`). It requires the crash report's name registration
+refused `NAME_REFUSED`, its `CRASH_ORIGIN` to read the session's class and owner and the process's
+to be refused by the endpoint's table, and the first session's reader to list the two slots apart,
+the crash report's flagged and named `crash-report` and the process's, whose line is shaped as a
+crash report's, not flagged; the second session's reader lists neither. Through `caps[29]` it then
+asks procmgr's `CRASH_REPORTER` for svctest itself, a system process that declared itself
+undebuggable, whose crash report's `CRASH_ORIGIN` must read the system's origin and whose slot is
+flagged and of no session, and for the leader of an operator session it opens through `caps[15]`,
+whose crash report's `CRASH_ORIGIN` must read the class and owner `QUERY_ORIGIN` reads of its slot's
+session, with the operator profile, and whose slot must be evicted by the leader's death once the
+session ends. For a child it kills (`crashme live`), the crash report's line must be taken while the
+child lives and, once the death has evicted the slot, be refused `CRASH_REPORT_ENDED`, reported not
+taken by `std::os::seraph::log::emit_line_on`, and be in no history. `CRASH_REPORTER` on svctest's
+own procmgr SEND must be refused by procmgr's request gate, and for a badge no process carries
+`INVALID_BADGE`. The `crash_origin` phase ([`crash_origin.rs`](src/phases/crash_origin.rs)), with
+crashd's test recipe staged, requires a line it sends on its log `SEND` past a call deadline
 (`std::os::seraph::log::emit_line_on`, crashd's call) to be reported not taken and absent from the
 history, then opens an operator session through `caps[15]` and requires: a fault of its job
 (`crashme vm`) to leave one new slot flagged and named `crash-report`, keyed by the crash-report
@@ -730,13 +729,12 @@ whose history read through `caps[6]` holds the block from `CRASH-BEGIN` to `CRAS
 core whose name carries the session's owner; a complete block its job writes on its own log cap
 (`crashme forge`) to sit only in unflagged slots; faults of svctest's own `crashme vm` children,
 processes of the system, until a system core is evicted, then faults of its jobs, under the recipe's
-`CORE_DIR_BYTES`, to leave after each dump the listing before it less what
-`core_file::store::evict` chooses, until a system core and then a core of the session's owner have
-been evicted, the system keeping a core throughout; and crashme in its `oom-hold` mode, created by
-a job-leader session's host and ended by `INTERRUPT` with the destroy default, to leave no new core
-and no new flagged slot. The
-svcmgr stray-cap phase floods svcmgr, through `caps[20]`, with 512 calls of each of seven cases,
-every call carrying `MSG_CAP_SLOTS_MAX` caps: an unknown label (`UNKNOWN_OPCODE`),
+`CORE_DIR_BYTES`, to leave after each dump the listing before it less what `core_file::store::evict`
+chooses, until a system core and then a core of the session's owner have been evicted, the system
+keeping a core throughout; and crashme in its `oom-hold` mode, created by a job-leader session's
+host and ended by `INTERRUPT` with the destroy default, to leave no new core and no new flagged
+slot. The svcmgr stray-cap phase floods svcmgr, through `caps[20]`, with 512 calls of each of seven
+cases, every call carrying `MSG_CAP_SLOTS_MAX` caps: an unknown label (`UNKNOWN_OPCODE`),
 `HANDOVER_COMPLETE`, `PUBLISH_ENDPOINT`, `STOP_CANDIDATE`, `LIST_CANDIDATES`, and
 `LIST_STOP_SOURCES` (`UNAUTHORIZED`, since the badge is a client badge, not a stop one), and
 `QUERY_ENDPOINT` of an unpublished name (`UNKNOWN_NAME`). It requires each call's reply, with no
@@ -748,15 +746,15 @@ without the pass marker. `caps[6]` is a `SEND|GRANT` on the master log endpoint 
 register one name, through it, requires their instance numbers to be 1 and 2, and requires
 `QUERY_DENIED` for a query on svctest's own log cap. The `logd_restart` phase kills logd through
 `caps[29]`: it finds logd by name (`LIST_PROCESSES`), attaches to it, requires the attach to report
-logd on the core path (`ATTACH_FLAG_NO_CORE`), stops its main thread, sets the thread's instruction
-pointer to 0, and starts it, so the thread faults and the fault takes the path any fault of logd
-takes, to crashd when the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It
-writes no log line until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service
-restarted: logd` lines in the new instance's history, which holds only lines written after the
-respawn, and fails when they do not arrive within 30 s. It then requires svcmgr's open line of the
-new instance, `log sink open: logd`, stamped after its `service restarted: logd` line: svcmgr logs
-it once it reads the instance's gate bit, so the bit reached svcmgr and ended its watch of the
-instance's gate (Restart Protocol, [§ Log sink start and emergency
+logd on the core path (`ATTACH_FLAG_NO_CORE`), suspends its main thread by an upcall, sets the
+thread's instruction pointer to 0, and resumes it, so the thread faults and the fault takes the path
+any fault of logd takes, to crashd when the boot stages it, else to procmgr's decliner, and svcmgr
+restarts logd. It writes no log line until it finds, through `caps[6]`, svcmgr's `service died:
+logd` and `service restarted: logd` lines in the new instance's history, which holds only lines
+written after the respawn, and fails when they do not arrive within 30 s. It then requires svcmgr's
+open line of the new instance, `log sink open: logd`, stamped after its `service restarted: logd`
+line: svcmgr logs it once it reads the instance's gate bit, so the bit reached svcmgr and ended its
+watch of the instance's gate (Restart Protocol, [§ Log sink start and emergency
 print](../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)); the `logd_reserve`
 phase requires it too. It logs how long the restart took, as svctest's first line to the new
 instance, whose table holds no name for svctest, and requires that line retained once, in a live
@@ -1268,9 +1266,11 @@ exits 0 only when refused `PermissionDenied`), `pipefault` (pipes), `stackoverfl
 destroyed; `declare`, run so by the `sessiond_operator` phase: it sends `DECLARE_NO_DEBUG` and
 `DECLARE_NO_CORE` and prints procmgr's two answers; and the crash endpoint: svctest, its recipe
 granting `debug_authority`, registers as the crash service and takes a `crashme` child's forwarded
-page fault, and the faults of two `registry-*` children, whose attach lists their live registered
+page fault, declining it with the child held for a dump (`HOLD_FAULTED`), and the faults of two
+`registry-*` children, whose attach lists their live registered
 threads and none that exited or was joined, and whose spawned thread's crash badge names it; on the
-first of those it acts as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
+first of those it acts as a dumper, whose hold refuses a second dump and a debugger until its thread
+is gone, and as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
 restore a registered thread it rebound, by `DETACH_PROCESS` and then by an attach's watch thread
 exiting; acts as the debugger of a `debugger-tag` child, whose thread registering with a gone
 debugger's binding is bound back to the crash endpoint and whose declaration, with svctest attached

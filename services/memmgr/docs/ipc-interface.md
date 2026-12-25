@@ -100,22 +100,21 @@ that holds memmgr's procmgr-only cap. See
 The fault-message badge carries the same guarantee, as below.
 
 A third, kernel-origin class is the **fault message**: when a demand-paged
-process's thread takes a page fault, the kernel synthesises an IPC to
-memmgr's endpoint with label `FAULT_LABEL` (`u64::MAX - 1`) and `badge`
-set to the derivation badge of the Endpoint cap bound by
-`SYS_THREAD_SET_FAULT_HANDLER`. The binding is installed by procmgr for a
-process's main thread, binding the process's own badged memmgr cap
-(`ProcessInfo.pager_endpoint_cap`), and copied by the runtime onto each thread
-it spawns (`SYS_THREAD_INHERIT_FAULT_HANDLER`), so the badge is the process's memmgr
-badge. The fault endpoint is memmgr's client endpoint, so any holder of a
-badged SEND cap can also send a message labelled `FAULT_LABEL`; memmgr
-does not distinguish it from a kernel delivery, and either way the message
-carries the badge of a cap the sender holds, so it is attributed to the
-sender. A client may bind its own threads to this endpoint, but the binder
-cannot choose the badge (see
-[docs/fault-handling.md](../../../docs/fault-handling.md) §"Security"), so
-a client holding only its own memmgr cap cannot make memmgr back a fault
-in another process's regions: memmgr's attribution of a fault rests on the
+process's thread takes a page fault, the kernel synthesises an IPC to memmgr's
+endpoint with label `FAULT_LABEL` (`u64::MAX - 1`) and `badge` set to the
+derivation badge of the Endpoint cap bound by `SYS_THREAD_SET_FAULT_HANDLER`.
+The binding is installed by procmgr for a process's main thread, binding the
+process's own badged memmgr cap (`ProcessInfo.pager_endpoint_cap`), and every
+thread the process creates in its own address space starts with its creator's
+bindings (`SYS_CAP_CREATE_THREAD`), so the badge is the process's memmgr badge.
+The fault endpoint is memmgr's client endpoint, so any holder of a badged SEND
+cap can also send a message labelled `FAULT_LABEL`; memmgr does not distinguish
+it from a kernel delivery, and either way the message carries the badge of a cap
+the sender holds, so it is attributed to the sender. A client may bind its own
+threads to this endpoint, but the binder cannot choose the badge (see
+[docs/fault-handling.md](../../../docs/fault-handling.md) §"Security"), so a
+client holding only its own memmgr cap cannot make memmgr back a fault in
+another process's regions: memmgr's attribution of a fault rests on the
 derivation-locked badge, not on badge secrecy.
 
 ---
@@ -279,17 +278,17 @@ before the reply ([`memory-pool.md`](memory-pool.md#concurrency)
 § Concurrency, A grant's zero; [docs/limits.md](../../../docs/limits.md#memmgr)
 § memmgr).
 
-The `region_id_for_cap_i` field is the name `RELEASE_MEMORY_CAPS` takes
-for the i-th returned cap's run. It is a per-process sequence number from 1:
-memmgr gives each grant to a process the next id of that process's record and
-never reissues one while the record lives, so an id names one grant of its
-caller and carries no address, no count of other processes' grants, and
-nothing about memmgr's layout. The reply carries no physical address, and
-the returned caps lack `RIGHTS_MEM_PHYS`, so `CAP_INFO_MEMORY_PHYS_BASE`
-refuses them, except to a phys-class caller (devmgr and the IOMMU drivers,
-[Label 3](#label-3-register_process)), whose caps keep the right. A
-DMA-issuing driver programs the device addresses devmgr returns when it maps
-a cap for the driver's device (see
+The `region_id_for_cap_i` field is the name `RELEASE_MEMORY_CAPS` takes for the
+i-th returned cap's run. It is a per-process sequence number from 1: memmgr
+gives each grant to a process the next id of that process's record and never
+reissues one while the record lives, so an id names one grant of its caller and
+carries no address, no count of other processes' grants, and nothing about
+memmgr's layout. The reply carries no physical address, and the returned caps
+lack `RIGHTS_MEM_PHYS`, so `CAP_INFO_MEMORY_PHYS_BASE` refuses them, except to a
+phys-class caller (devmgr and the IOMMU drivers, [Label
+3](#label-3-register_process)), whose caps keep the right. A DMA-issuing driver
+programs the device addresses devmgr returns when it maps a cap for the driver's
+device (see
 [docs/device-management.md](../../../docs/device-management.md#dma-authorisation)
 § DMA Authorisation); the surfaces that still carry physical addresses are
 classified in
@@ -2192,8 +2191,8 @@ woken by a bit reads here the level or the opening the bit announced, or a later
 Not a callable label. When a demand-paged process's thread takes a page fault the kernel cannot
 resolve, it synthesises an IPC to memmgr's endpoint with label `FAULT_LABEL` (`u64::MAX - 1`),
 `badge` = the derivation badge of the Endpoint cap bound by `SYS_THREAD_SET_FAULT_HANDLER` (procmgr
-binds the process's own badged memmgr cap on its main thread, and the runtime copies that binding
-onto each thread it spawns with `SYS_THREAD_INHERIT_FAULT_HANDLER`, so this is the process's memmgr
+binds the process's own badged memmgr cap on its main thread, and every thread the process
+creates in its own address space starts with its creator's bindings, so this is the process's memmgr
 badge), and data words `[kind, faulting_va, access, ip]` (see
 [docs/fault-handling.md](../../../docs/fault-handling.md)). For a `FAULT_KIND_VM` fault whose
 `faulting_va` lies in a registered region of a process with a delegated address space, and whose
@@ -2441,17 +2440,16 @@ grants being zeroed holds P's teardown until it has (§ Label 4), so the
 
 ## Summarized By
 
-[Kernel Cross-Boundary Disclosure Inventory](../../../core/kernel/docs/cross-boundary-disclosure.md),
-[Capability Model](../../../docs/capability-model.md),
-[Device Management](../../../docs/device-management.md),
-[Fault Handling](../../../docs/fault-handling.md),
-[Process Lifecycle](../../../docs/process-lifecycle.md),
-[Session Supervision](../../../docs/session-supervision.md),
-[Userspace Memory Model](../../../docs/userspace-memory-model.md),
+[Kernel Cross-Boundary Disclosure
+Inventory](../../../core/kernel/docs/cross-boundary-disclosure.md), [Capability
+Model](../../../docs/capability-model.md), [Device Management](../../../docs/device-management.md),
+[Fault Handling](../../../docs/fault-handling.md), [Process
+Lifecycle](../../../docs/process-lifecycle.md), [Session
+Supervision](../../../docs/session-supervision.md), [Userspace Memory
+Model](../../../docs/userspace-memory-model.md),
 [runtime/ruststd/README.md](../../../runtime/ruststd/README.md),
 [services/fixtures/program-modes/README.md](../../fixtures/program-modes/README.md),
-[services/memmgr/README.md](../README.md),
-[procmgr IPC Interface](../../procmgr/docs/ipc-interface.md),
-[swapd Operation](../../swapd/docs/operation.md)
+[services/memmgr/README.md](../README.md), [procmgr IPC
+Interface](../../procmgr/docs/ipc-interface.md), [swapd Operation](../../swapd/docs/operation.md)
 
 

@@ -25,7 +25,7 @@ use crate::pci::{
     STATUS, find_capability,
 };
 use crate::pci_records::{AppendError, PciRecords, RecordState};
-use crate::resource::{CarveError, Span, SpanTable, SplitError};
+use crate::resource::{CarveError, Span, SpanTable};
 use crate::scan::{ConfigSpace, MAX_BARS, PCI_REVISION_CLASS, PCI_SUBSYSTEM, PciDevice};
 
 /// Offset of the PCI Express Capabilities register in the capability: bits
@@ -567,7 +567,7 @@ pub fn assign(
 }
 
 /// The page devmgr carves a BAR's `Mmio` cap at: a carve covers whole pages
-/// (`SYS_MMIO_SPLIT` splits at a page-aligned offset), so no two BARs it
+/// (`SYS_CAP_DERIVE` takes a page-aligned range of an `Mmio` cap), so no two BARs it
 /// places share a page.
 const PAGE: u64 = 0x1000;
 
@@ -621,9 +621,9 @@ fn lowest_free(
 
 /// The ranges of `slot`'s windows that devmgr still holds: the part of each
 /// span of `spans` (its aperture table's caps) inside each open window, its
-/// ends rounded inward to pages. Each range lies inside one cap, so a BAR
-/// placed in it ([`assign`]) is carved from that cap; two neighbours the
-/// kernel did not merge are two ranges. Appended to `out`.
+/// ends rounded inward to pages. Each range lies inside one aperture, so a
+/// BAR placed in it ([`assign`]) is carved from that aperture's cap; two
+/// neighbours of different apertures are two ranges. Appended to `out`.
 ///
 /// # Errors
 /// The allocation error when `out` cannot grow.
@@ -671,8 +671,8 @@ pub fn bar_spans(device: &PciDevice) -> impl Iterator<Item = (u64, u64)> + '_
 }
 
 /// The whole pages `(base, end)` a BAR at `phys` of `size` bytes lies in:
-/// the range devmgr carves and holds its caps in, and within which a BAR cap
-/// given back to the held BAR pages is merged with its neighbours.
+/// the range devmgr carves and holds its caps in, and within which a BAR cap's
+/// range given back to the held BAR pages is joined with its neighbours.
 #[must_use]
 pub const fn bar_page_span(phys: u64, size: u64) -> (u64, u64)
 {
@@ -1212,22 +1212,20 @@ const fn indicator(control: u16, capabilities: u32, value: u16) -> u16
     }
 }
 
-/// Return held BAR pages: move each span of `held` (the held BAR pages)
-/// that `inside` holds for, given its `(base, end)`, to `free` (the
-/// apertures), whole, one at a time, and merge it there with each adjacent
-/// span through `merge` ([`SpanTable::move_merged`]). A span is moved as the
-/// cap it is, so nothing is split, and only from `held`, so a page is
-/// returned once: a span returned already, or carved by a bind and not given
-/// back, is not there. Returns the number of spans moved.
+/// Return held BAR pages: move each span of `held` (the held BAR pages) that
+/// `inside` holds for, given its `(base, end)`, to `free` (the apertures),
+/// whole, one at a time, and join it there with the spans of the same aperture
+/// beside it ([`SpanTable::move_back`]). A span is moved only from `held`, so a
+/// page is returned once: a span returned already, or carved by a bind and not
+/// given back, is not there. Returns the number of spans moved.
 ///
 /// # Errors
 /// [`CarveError::NoMemory`], with the spans moved before, when `free`
 /// cannot grow; the spans not moved stay in `held`.
-pub fn return_bars<S: Copy>(
+pub fn return_bars<S: Copy + PartialEq>(
     held: &mut SpanTable<S>,
     free: &mut SpanTable<S>,
     inside: impl Fn(u64, u64) -> bool,
-    mut merge: impl FnMut(&Span<S>, &Span<S>) -> Option<S>,
 ) -> Result<usize, (usize, CarveError)>
 {
     let mut moved = 0usize;
@@ -1237,16 +1235,8 @@ pub fn return_bars<S: Copy>(
         .map(|s| (s.base, s.end))
         .find(|&(base, end)| inside(base, end))
     {
-        // Moved whole, the span splits nothing.
-        held.move_merged(
-            free,
-            base,
-            end.saturating_sub(base),
-            1,
-            |_, _| Err(SplitError::Failed),
-            &mut merge,
-        )
-        .map_err(|e| (moved, e))?;
+        held.move_back(free, base, end.saturating_sub(base), 1)
+            .map_err(|e| (moved, e))?;
         moved = moved.saturating_add(1);
     }
     Ok(moved)
@@ -1287,22 +1277,21 @@ pub struct Removal
 
 /// The removal job of `slot`, in its order: withdraw the driver of each
 /// live record behind the slot (`withdraw`, given the function's address and
-/// the held BAR pages, into which the withdrawal returns the BAR caps of its
-/// driver's device); then turn off each one's memory decode (`quiesce`), so
+/// the held BAR pages, into which the withdrawal returns the pages of the BAR
+/// caps of its driver's device); then turn off each one's memory decode (`quiesce`), so
 /// it no longer answers at its BARs; then move every span of the held BAR
 /// pages inside a BAR span of one of them ([`bar_spans`]) to the apertures
-/// `free`, merged there with each adjacent span through `merge`
+/// `free`, joined there with the spans of its aperture beside it
 /// ([`return_bars`]); then mark each record removed. The slot's port is on
 /// the bus above it and is not one of them. The caller powers the slot off
 /// once this returns.
-pub fn remove<S: Copy>(
+pub fn remove<S: Copy + PartialEq>(
     slot: &Slot,
     records: &mut PciRecords,
     held: &mut SpanTable<S>,
     free: &mut SpanTable<S>,
     mut withdraw: impl FnMut(Address, &mut SpanTable<S>),
     mut quiesce: impl FnMut(Address),
-    merge: impl FnMut(&Span<S>, &Span<S>) -> Option<S>,
 ) -> Removal
 {
     let behind = |records: &PciRecords, index: usize| {
@@ -1329,18 +1318,13 @@ pub fn remove<S: Copy>(
             quiesce(address(&device));
         }
     }
-    let returned = return_bars(
-        held,
-        free,
-        |base, end| {
-            (0..count).any(|index| {
-                behind(records, index).is_some_and(|d| {
-                    bar_spans(&d).any(|(b, len)| b <= base && end <= b.saturating_add(len))
-                })
+    let returned = return_bars(held, free, |base, end| {
+        (0..count).any(|index| {
+            behind(records, index).is_some_and(|d| {
+                bar_spans(&d).any(|(b, len)| b <= base && end <= b.saturating_add(len))
             })
-        },
-        merge,
-    );
+        })
+    });
     let mut functions = 0usize;
     for index in 0..count
     {
@@ -1360,7 +1344,7 @@ mod tests
 {
     use super::*;
     use crate::acpid::Bridges;
-    use crate::resource::{CarveError, SpanTable, SplitError};
+    use crate::resource::{CarveError, DeriveError, Span, SpanTable};
     use crate::scan::scan;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -2130,25 +2114,15 @@ mod tests
         );
     }
 
-    /// The two halves `(base, at)` and `(at, end)` of a split range.
-    type SplitHalves = ((u64, u64), (u64, u64));
-
-    /// A model of `SYS_MMIO_SPLIT`: a cap is its `(base, end)`.
-    fn split_model(span: &Span<(u64, u64)>, at: u64) -> Result<SplitHalves, SplitError>
+    /// A model of a ranged `SYS_CAP_DERIVE`: a cap is its `(base, end)`.
+    fn derive_model(span: &Span<(u64, u64)>) -> Result<(u64, u64), DeriveError>
     {
-        let (b, e) = span.slot;
-        if at <= b || at >= e
-        {
-            return Err(SplitError::OutOfRange);
-        }
-        Ok(((b, at), (at, e)))
-    }
-
-    /// A model of `SYS_MMIO_MERGE` over [`split_model`]'s caps: two
-    /// adjacent caps join into one.
-    fn merge_model(lower: &Span<(u64, u64)>, upper: &Span<(u64, u64)>) -> Option<(u64, u64)>
-    {
-        (lower.slot.1 == upper.slot.0).then_some((lower.slot.0, upper.slot.1))
+        assert_eq!(span.origin, span.source.0);
+        let from = span.source.0 + span.offset();
+        let cap = (from, from + span.size());
+        (cap.1 <= span.source.1)
+            .then_some(cap)
+            .ok_or(DeriveError::OutOfRange)
     }
 
     fn covered(table: &SpanTable<(u64, u64)>) -> Vec<(u64, u64)>
@@ -2245,9 +2219,9 @@ mod tests
         // acpid was granted the window's first page, carved out of the
         // apertures: the BAR is placed past it.
         let granted = apertures
-            .carve(window.base, PAGE, PAGE, split_model)
+            .carve(window.base, PAGE, PAGE, derive_model)
             .unwrap();
-        assert_eq!(granted, (window.base, window.base + PAGE));
+        assert_eq!(granted.cap, (window.base, window.base + PAGE));
         let mut free = Vec::new();
         free_ranges(apertures.spans(), &slot, &mut free).unwrap();
         let Found::Ready(device) = place(&space, &slot, (1, 0, 0), &free)
@@ -2259,14 +2233,12 @@ mod tests
         assert_eq!(bar, window.base + 0x10_0000);
         // Held at placement: the BAR's pages move out of the apertures.
         let spans: Vec<(u64, u64)> = bar_spans(&device).collect();
-        apertures
-            .move_all(&mut held, &spans, PAGE, split_model, merge_model)
-            .unwrap();
+        apertures.move_all(&mut held, &spans, PAGE).unwrap();
         assert_eq!(covered(&held), [(bar, bar + 0x10_0000)]);
         // The mirror: a region grant of a page under the BAR finds no
         // aperture to carve it from.
         assert_eq!(
-            apertures.carve(bar + 0x1000, PAGE, PAGE, split_model),
+            apertures.carve(bar + 0x1000, PAGE, PAGE, derive_model),
             Err(CarveError::NotCovered)
         );
         // A second function finds no room: the window's other free ranges are
@@ -3043,8 +3015,7 @@ mod tests
         space.write16(1, 0, 0, COMMAND, COMMAND_MEMORY | COMMAND_BUS_MASTER);
         let mut held = SpanTable::new();
         let spans: Vec<(u64, u64)> = bar_spans(&edu).collect();
-        free.move_all(&mut held, &spans, PAGE, split_model, merge_model)
-            .unwrap();
+        free.move_all(&mut held, &spans, PAGE).unwrap();
         let mut functions = Vec::new();
         scan(&space, 0, 0, 3, &mut functions).unwrap();
         let mut records = PciRecords::new(functions).unwrap();
@@ -3079,7 +3050,11 @@ mod tests
         {
             for s in table.spans()
             {
-                assert_eq!(s.slot, (s.base, s.end), "a span is the cap it records");
+                assert_eq!(s.origin, s.source.0);
+                assert!(
+                    s.origin <= s.base && s.end <= s.source.1,
+                    "a span lies in its source"
+                );
                 add(s.base, s.end);
                 covered += s.end - s.base;
             }
@@ -3105,8 +3080,8 @@ mod tests
         let bar = (window.base, window.base + 0x10_0000);
         // The bind carved the driver's cap on the BAR's first half; the rest
         // stays held.
-        let cap = held.carve_span(bar.0, 0x8_0000, PAGE, split_model).unwrap();
-        each_page_once(window, &[&held, &free], &[(cap.base, cap.end)]);
+        let carved = held.carve(bar.0, 0x8_0000, PAGE, derive_model).unwrap();
+        each_page_once(window, &[&held, &free], &[carved.cap]);
         let events = RefCell::new(Vec::new());
         let removal = remove(
             &slot,
@@ -3115,14 +3090,13 @@ mod tests
             &mut free,
             |at, held| {
                 events.borrow_mut().push(("withdraw", at));
-                // The withdrawal gives the driver's cap back to the held pages.
-                held.insert(cap.slot, cap.base, cap.end - cap.base).unwrap();
+                // The withdrawal gives the driver's pages back to the held ones.
+                held.give_back(carved.span, bar).unwrap();
             },
             |at| {
                 events.borrow_mut().push(("quiesce", at));
                 assert!(quiesce(&space, (at.1, at.2, at.3)));
             },
-            merge_model,
         );
         // The port is not behind its own slot; the edu is, withdrawn before it
         // is quiesced.
@@ -3134,7 +3108,7 @@ mod tests
             removal,
             Removal {
                 functions: 1,
-                returned: Ok(2),
+                returned: Ok(1),
             }
         );
         assert_eq!(covered(&held), []);
@@ -3156,7 +3130,6 @@ mod tests
             &mut free,
             |_, _| panic!("a removed function is withdrawn again"),
             |_| panic!("a removed function is quiesced again"),
-            |_, _| panic!("nothing returned, nothing merged"),
         );
         assert_eq!(
             again,
@@ -3169,22 +3142,19 @@ mod tests
     }
 
     /// The removal fixture's `edu` bound and removed: its bind carved the
-    /// driver's cap on the BAR's first half and its MSI-X table's page from
-    /// the second, leaving the BAR's held pages in two pieces; the withdrawal
-    /// gives both caps back to the held BAR pages, merged inside the BAR's
-    /// page span through `merge`, and the removal returns what is held to the
-    /// apertures through `merge`. Returns the configuration space, the slot,
-    /// and the apertures after the removal.
-    fn removed_after_a_bind(
-        merge: impl Fn(&Span<(u64, u64)>, &Span<(u64, u64)>) -> Option<(u64, u64)> + Copy,
-    ) -> (Space, Slot, SpanTable<(u64, u64)>)
+    /// driver's cap on the BAR's first half and its MSI-X table's page from the
+    /// second, leaving the BAR's held pages in two pieces; the withdrawal gives
+    /// both ranges back to the held BAR pages, inside the BAR's page span, and
+    /// the removal returns what is held to the apertures. Returns the
+    /// configuration space, the slot, and the apertures after the removal.
+    fn removed_after_a_bind() -> (Space, Slot, SpanTable<(u64, u64)>)
     {
         let (space, slot, mut records, mut held, mut free) = removal_fixture();
         let window = slot.memory.unwrap();
         let bar = bar_page_span(window.base, 0x10_0000);
-        let cap = held.carve_span(bar.0, 0x8_0000, PAGE, split_model).unwrap();
+        let cap = held.carve(bar.0, 0x8_0000, PAGE, derive_model).unwrap();
         let table = held
-            .carve_span(bar.0 + 0xC_0000, PAGE, PAGE, split_model)
+            .carve(bar.0 + 0xC_0000, PAGE, PAGE, derive_model)
             .unwrap();
         assert_eq!(
             covered(&held),
@@ -3199,18 +3169,14 @@ mod tests
             &mut held,
             &mut free,
             |_, held| {
-                for c in [cap, table]
+                for carved in [cap, table]
                 {
-                    assert!(
-                        held.insert_merged(c.slot, c.base, c.end - c.base, bar, merge)
-                            .unwrap()
-                    );
+                    held.give_back(carved.span, bar).unwrap();
                 }
             },
             |at| {
                 quiesce(&space, (at.1, at.2, at.3));
             },
-            merge,
         );
         assert_eq!(removal.functions, 1);
         removal.returned.unwrap();
@@ -3230,10 +3196,10 @@ mod tests
     #[test]
     fn a_card_added_after_a_removal_spans_the_pieces_the_removal_returned()
     {
-        let (space, slot, mut free) = removed_after_a_bind(merge_model);
+        let (space, slot, mut free) = removed_after_a_bind();
         let window = slot.memory.unwrap();
-        // The BAR's pieces merged back into one held span, returned whole, and
-        // merged with the window's rest: the window is one span again.
+        // The BAR's pieces joined into one held span, returned whole, and joined
+        // with the window's rest: the window is one span again.
         assert_eq!(covered(&free), [(window.base, window.end)]);
         // A card whose 2 MiB BAR takes the whole window, across the BAR the
         // removal returned and the rest, is placed and held.
@@ -3249,41 +3215,47 @@ mod tests
         let spans: Vec<(u64, u64)> = bar_spans(&card).collect();
         assert_eq!(spans, [(window.base, window.end - window.base)]);
         let mut held = SpanTable::new();
-        free.move_all(&mut held, &spans, PAGE, split_model, merge_model)
-            .unwrap();
+        free.move_all(&mut held, &spans, PAGE).unwrap();
         assert_eq!(covered(&held), [(window.base, window.end)]);
         assert_eq!(covered(&free), []);
     }
 
     #[test]
-    fn pieces_the_kernel_does_not_merge_place_no_bar_across_them()
+    fn a_window_two_apertures_meet_in_places_no_bar_across_them()
     {
-        // Every merge refused, as for caps that are not derivation siblings:
-        // the window comes back in the pieces it was carved into, and a BAR
-        // larger than each does not fit, although the window is free.
-        let (space, slot, free) = removed_after_a_bind(|_, _| None);
-        let window = slot.memory.unwrap();
-        assert_eq!(covered(&free).len(), 5);
+        // No one capability covers a range across the two, so a BAR larger than
+        // each part does not fit, although the window is free.
+        let space = Space::default();
+        space.add((0, 3, 0), Q35_ROOT_PORT);
         add_card(&space, (1, 0, 0), 0xFFE0_0000);
+        let slot = found(&space)[0];
+        let window = slot.memory.unwrap();
+        let mut free = SpanTable::new();
+        for (base, end) in [
+            (window.base, window.base + 0x10_0000),
+            (window.base + 0x10_0000, window.end),
+        ]
+        {
+            assert!(free.insert((base, end), base, end - base).unwrap());
+        }
         let mut ranges = Vec::new();
         free_ranges(free.spans(), &slot, &mut ranges).unwrap();
         assert!(matches!(
             place(&space, &slot, (1, 0, 0), &ranges),
             Found::Unplaced(_, Unplaced::NoRoom(0))
         ));
-        each_page_once(window, &[&free], &[]);
     }
 
     #[test]
     fn a_driver_cap_not_given_back_is_lost_and_never_returned()
     {
-        // The withdrawal could not revoke the driver's copies: the cap is
-        // deleted, not given back, and the removal neither waits for it nor
+        // The withdrawal could not revoke the driver's copies: the cap's pages
+        // are not given back, and the removal neither waits for it nor
         // returns its pages.
         let (space, slot, mut records, mut held, mut free) = removal_fixture();
         let window = slot.memory.unwrap();
         let cap = held
-            .carve_span(window.base, 0x8_0000, PAGE, split_model)
+            .carve(window.base, 0x8_0000, PAGE, derive_model)
             .unwrap();
         let mut asked = 0;
         let removal = remove(
@@ -3295,12 +3267,11 @@ mod tests
             |at| {
                 quiesce(&space, (at.1, at.2, at.3));
             },
-            merge_model,
         );
         assert_eq!(asked, 1);
         assert_eq!(removal.functions, 1);
         assert_eq!(removal.returned, Ok(1));
-        each_page_once(window, &[&held, &free], &[(cap.base, cap.end)]);
+        each_page_once(window, &[&held, &free], &[cap.cap]);
         assert_eq!(covered(&held), []);
     }
 
@@ -3343,7 +3314,6 @@ mod tests
             |at| {
                 quiesce(&space, (at.1, at.2, at.3));
             },
-            merge_model,
         );
         assert_eq!(removal.functions, 1);
         // The mapping's commit is refused, and the device, gone, has none.

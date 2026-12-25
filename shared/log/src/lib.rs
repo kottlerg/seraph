@@ -1344,7 +1344,7 @@ fn drain_within(ran_out: &AtomicBool, left: Option<Duration>, drain: impl FnOnce
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn release_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
 {
@@ -1398,7 +1398,7 @@ unsafe fn send_held<const BYTES: usize>(
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn send_next(ipc_buf: *mut u64) -> bool
 {
@@ -1841,7 +1841,7 @@ fn labelled(id: u64, len: usize, level: u64) -> u64
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn write_bytes(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 {
@@ -1910,7 +1910,7 @@ pub unsafe fn write_bytes_once(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn write_record(cap: u64, ipc_buf: *mut u64, level: u64, record: &[u8])
 {
@@ -1962,7 +1962,7 @@ pub fn build_record(
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn register_name(cap: u64, ipc_buf: *mut u64, name: &[u8])
 {
@@ -1999,7 +1999,7 @@ fn keeps_name(reply: Option<(u64, u64)>) -> bool
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn write_args(cap: u64, ipc_buf: *mut u64, level: u64, args: core::fmt::Arguments<'_>)
 {
@@ -2079,7 +2079,7 @@ fn format_line(args: core::fmt::Arguments<'_>, send: impl FnMut(&[u8]) -> bool)
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn emit(ipc_buf: *mut u64, level: u64, args: core::fmt::Arguments<'_>)
 {
@@ -2125,7 +2125,7 @@ fn line_message(line: &str, level: u64, named: u64) -> IpcMessage
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn emit_line(ipc_buf: *mut u64, level: u64, line: &str) -> bool
 {
@@ -2159,7 +2159,7 @@ pub unsafe fn emit_line(ipc_buf: *mut u64, level: u64, line: &str) -> bool
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn emit_line_on(cap: u64, ipc_buf: *mut u64, level: u64, line: &str) -> bool
 {
@@ -2187,7 +2187,7 @@ pub unsafe fn emit_line_on(cap: u64, ipc_buf: *mut u64, level: u64, line: &str) 
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
-/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// buffer page as given to `syscall::cap_create_thread` (the contract of
 /// `ipc::ipc_call`).
 pub unsafe fn emit_record(
     ipc_buf: *mut u64,

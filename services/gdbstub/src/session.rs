@@ -80,8 +80,8 @@ pub const START_POLL: u64 = 10;
 /// The error number a register write of a thread held in a call answers
 /// ([`Session::register_refusal`]) until the call returns and its upcall is
 /// held ([`Session::await_call`]): the kernel reads the registers of a thread
-/// blocked in a syscall, but writes only those of a stopped or fault-blocked
-/// one, since the syscall's return still writes them.
+/// blocked in a syscall, but writes only those of one held in the delivery of
+/// an upcall or a fault, since the syscall's return still writes them.
 pub const IN_CALL_CODE: u8 = 6;
 
 /// How many times a register request reads its thread
@@ -161,10 +161,10 @@ pub trait Kernel
     fn receivers(&mut self, count: usize);
     /// Answer the stop `receiver` holds with `label`.
     fn reply(&mut self, receiver: usize, label: u64);
-    /// The pointer of a thread that is stopped or fault-blocked; `None` for
+    /// The pointer of a thread held in an upcall or a fault; `None` for
     /// one that runs, is blocked in a syscall, or has exited.
     fn pc(&mut self, cap: u64) -> Option<u64>;
-    /// Set the pointer of a stopped or fault-blocked thread; `false` when
+    /// Set the pointer of a thread held in an upcall or a fault; `false` when
     /// the kernel refuses (the thread runs, is blocked in a syscall, or has
     /// exited).
     fn set_pc(&mut self, cap: u64, pc: u64) -> bool;
@@ -1642,14 +1642,13 @@ impl Session
 
 /// Whether the `CAP_INFO_THREAD_UPCALL` word `flags` holds its thread in a
 /// call: blocked in `SYS_IPC_CALL`, queued or awaiting the reply, with an
-/// upcall pending and not masked. The kernel delivers that upcall at the
-/// call's return, so the thread runs no instruction before it stops; a
-/// masked one runs on after the call until it unmasks.
+/// upcall pending. The kernel delivers that upcall at the call's return, so
+/// the thread runs no instruction before it stops.
 #[must_use]
 pub fn held_in_call(flags: u64) -> bool
 {
     let held = syscall_abi::THREAD_UPCALL_IN_CALL | syscall_abi::THREAD_UPCALL_PENDING;
-    flags & (held | syscall_abi::THREAD_UPCALL_MASKED) == held
+    flags & held == held
 }
 
 /// Whether a walk of procmgr's list that took `caps` from index `first`
@@ -3429,17 +3428,15 @@ mod tests
     // Defect caught: a read of the upcall word that took a masked upcall,
     // or one with no call, for a thread held in a call.
     #[test]
-    fn held_in_call_needs_the_call_and_an_unmasked_upcall_pending()
+    fn held_in_call_needs_the_call_and_an_upcall_pending()
     {
         let pending = syscall_abi::THREAD_UPCALL_PENDING;
-        let masked = syscall_abi::THREAD_UPCALL_MASKED;
         let call = syscall_abi::THREAD_UPCALL_IN_CALL;
         assert!(held_in_call(call | pending));
-        for flags in [0, pending, masked, call, pending | masked, call | masked]
+        for flags in [0, pending, call]
         {
             assert!(!held_in_call(flags), "{flags:#x}");
         }
-        assert!(!held_in_call(call | pending | masked));
     }
 
     // Defect caught: an all-stop waited `STOP_WAIT` for a thread blocked in

@@ -113,7 +113,7 @@ pub mod observer_kind
     /// No observer cap: the round carries the thread cap alone.
     pub const NONE: u64 = 0;
     /// A `Control`-only cap on the service's address space, which svcmgr
-    /// binds with `SYS_ASPACE_BIND_NOTIFICATION` (a service init created by
+    /// binds with `SYS_CAP_BIND_DEATH` (a service init created by
     /// raw syscalls: memmgr, procmgr).
     pub const ADDRESS_SPACE: u64 = 1;
     /// The service's procmgr process handle, on which svcmgr sends

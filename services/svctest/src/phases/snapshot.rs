@@ -205,7 +205,8 @@ extern "C" fn writer_entry(arg: u64) -> !
 
 /// Start the writer on the [`PAGES`] pages at `base`: a thread created
 /// from a grant of its own, outside the runtime, so procmgr's registry never
-/// learns of it, with the main thread's fault handlers.
+/// learns of it. It has the main thread's fault handlers, those of the
+/// thread that creates it.
 fn start_writer(base: u64)
 {
     let fail = |what: &str| -> ! {
@@ -228,7 +229,7 @@ fn start_writer(base: u64)
     let pages = u32::try_from(bytes.div_ceil(PAGE_SIZE)).unwrap_or_else(|_| fail("thread size"));
     let (memory, _) =
         try_request_contiguous(pages).unwrap_or_else(|_| fail("the thread's grant failed"));
-    let thread = syscall::cap_create_thread(memory, info.self_aspace, info.self_cspace, 0, 0)
+    let thread = syscall::cap_create_thread(memory, info.self_aspace, info.self_cspace, 0, 0, 0)
         .unwrap_or_else(|_| fail("cap_create_thread failed"));
     let entry = writer_entry as *const () as u64;
     // SAFETY: the thread runs in this process's space; `writer_entry` takes
@@ -236,12 +237,6 @@ fn start_writer(base: u64)
     // `top` is the 16-byte-aligned top of a leaked stack no other code uses.
     unsafe { syscall::thread_configure(thread, entry, top, arg) }
         .unwrap_or_else(|_| fail("thread_configure failed"));
-    syscall::thread_inherit_fault_handler(
-        thread,
-        std::os::seraph::thread::current_thread_cap(),
-        syscall_abi::FAULT_CLASS_ALL,
-    )
-    .unwrap_or_else(|_| fail("thread_inherit_fault_handler failed"));
     loop
     {
         match syscall::thread_start(thread)

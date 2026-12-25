@@ -679,8 +679,8 @@ it crosses a 2 MiB boundary:
 2. It records the run on the process's entry like a grant it did not map: no mapped VA and no
    region id, charged to the budget node. No `RELEASE_MEMORY_CAPS` or `UNREGISTER_REGION` can take
    it back.
-3. It donates the run to the pool with augment-mode `cap_create_aspace` on the delegated
-   `AddressSpace` cap, and keeps its own cap to the run as the reclaim anchor. When the kernel
+3. It donates the run to the pool with `SYS_POOL_DONATE` on the delegated `AddressSpace`
+   cap, and keeps its own cap to the run as the reclaim anchor. When the kernel
    refuses the donation, memmgr takes the record back and returns the run to the free pool.
 
 The donated pages stay in the address space until it is destroyed, and `PROCESS_DIED` reclaims
@@ -775,8 +775,8 @@ Each page memmgr maps in its own `AddressSpace` (an arena or index page, a page 
 clears or copies through) can need new page-table pages there,
 taken from the page-table pool init seeds at creation. When the kernel reports that pool
 exhausted, memmgr funds it from its own free pool: it donates a contiguous run of
-`ASPACE_TOPUP_PAGES` (4) frames, or two when no such run is free, with augment-mode
-`cap_create_aspace` against its own `AddressSpace`, deletes the frame's cap (the donation holds
+`ASPACE_TOPUP_PAGES` (4) frames, or two when no such run is free, to its own
+`AddressSpace` with `SYS_POOL_DONATE`, deletes the frame's cap (the donation holds
 its own reference), and retries the map. memmgr makes each map one leaf-table window at a time,
 the 512 pages (2 MiB) one leaf page table maps under every paging mode, and funds each window at
 most `PT_FUND_ROUNDS` (4) times. A window needs at most one new page table for each level below
@@ -1378,7 +1378,7 @@ has:
 - a thread retyped from a pool run at `MEMMGR_PRIORITY` under memmgr's `SchedControl` cap, and
   hard-affine to its CPU;
 - a 48 KiB stack and an IPC buffer page, mapped from one pool run, between unmapped guard pages,
-  the page registered with `SYS_IPC_BUFFER_SET` by the thread itself;
+  the page given to the thread at its creation;
 - a 64 KiB chunk buffer, mapped from one pool run after a guard page, where the thread puts a
   chunk's pages together before the kernel writes them out (a restore's, a capture's; [Frame
   contents](#frame-contents)), and where a `SWAP_RESTORE` opens a slot's bytes first
@@ -1567,7 +1567,7 @@ budgets). memmgr cannot request memory from anyone else, so it funds its own slo
 - When the headroom falls below the mark plus a page, or the budget below a
   page, so a split could not carve an arena page (`syscall_abi::cspace_topup_pages`), it pulls a
   contiguous run of `CSPACE_TOPUP_PAGES` (16) frames from the pool, or a single frame when no such
-  run is free, and donates it with augment-mode `cap_create_cspace` against its own `CSpace` cap. It
+  run is free, and donates it to its own `CSpace` with `SYS_POOL_DONATE`. It
   then deletes the frame's cap: the donation holds its own reference on the frame.
 - A refused donation returns the frame to the pool, and the check runs again after the next turn
   that holds G exclusively, which every turn that takes a slot does.
@@ -1952,7 +1952,7 @@ parent outside the reserve; procmgr relays the max the node took to the creator 
 usage with `QUERY_MEMORY_USAGE`.
 
 **Server-side charges.** Memory a server spends on a client's behalf is charged to the server's
-node, not to the client's. procmgr keeps, for each live process, its process-table entry (776
+node, not to the client's. procmgr keeps, for each live process, its process-table entry (800
 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two death-observer nodes
 (40 bytes each), up to 8 observers bound by procmgr's `OBSERVE` (a capability slot and 24 bytes
 each), for a process created from an app, its identity record (at most 894 bytes) and, for the

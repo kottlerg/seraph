@@ -3,69 +3,100 @@
 
 // services/devmgr/firmware/src/resource.rs
 
-//! Growable table of range capabilities that devmgr carves per-device caps from.
+//! Growable table of the ranges devmgr has not handed out, from which it
+//! carves per-device capabilities.
 //!
 //! devmgr holds its MMIO apertures and its Interrupt range as capabilities over
-//! contiguous ranges, and narrows them with a split syscall (`SYS_MMIO_SPLIT`,
-//! `SYS_IRQ_SPLIT`) that consumes a cap and returns its lower and upper
-//! children. [`SpanTable`] records which cap covers which range and carves a
-//! sub-range out of the covering cap, keeping both remainders in the table, so
-//! no carve gives up authority over the rest of the range. A range given back
-//! to a table can be merged with the spans beside it (`SYS_MMIO_MERGE`, which
-//! consumes two adjacent caps and returns one over their joined range), so
-//! what a carve split comes back as one span. The split and the merge
-//! themselves are passed in by the caller, which keeps this module free of
-//! syscalls and host-testable.
+//! contiguous ranges, and narrows them by deriving a child over part of the
+//! range (`SYS_CAP_DERIVE` with a range). The kernel lets two children of one
+//! capability overlap, so the account of what is handed out is this table's: a
+//! [`SpanTable`] records, as [`Span`]s, the parts of each source capability
+//! that are not, and a carve takes its range out of the table as it derives the
+//! child, so no page or line is given out twice. A range given back is joined
+//! with the spans of the same source beside it. Moving and joining ranges touch
+//! no capability. The derivation is passed in by the caller, which keeps this
+//! module free of syscalls and host-testable.
 
 extern crate alloc;
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
-/// One range capability: `slot` covers `[base, end)`.
+/// A range `[base, end)` of the capability `source`, which starts at
+/// `origin`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span<S>
 {
-    /// The capability over the range.
-    pub slot: S,
+    /// The capability the range is part of.
+    pub source: S,
+    /// First address (or line) of `source`.
+    pub origin: u64,
     /// First address (or line) of the range.
     pub base: u64,
-    /// One past the last address (or line) of the range. For a cap whose
-    /// exact end is unknown it is an upper bound; see [`SplitError::OutOfRange`].
+    /// One past the last address (or line) of the range. For a source whose
+    /// exact end is unknown it is an upper bound; see
+    /// [`DeriveError::OutOfRange`].
     pub end: u64,
 }
 
-/// Why the caller's split operation failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SplitError
+impl<S> Span<S>
 {
-    /// The split point lies outside the cap's range. When it is the upper
-    /// cut of a carve, the cap ends at or below that point (its recorded end
-    /// was only an upper bound), so the whole cap is the carved range.
+    /// Where the range starts in `source`, as `SYS_CAP_DERIVE` counts it.
+    #[must_use]
+    pub const fn offset(&self) -> u64
+    {
+        self.base.saturating_sub(self.origin)
+    }
+
+    /// Addresses (or lines) in the range.
+    #[must_use]
+    pub const fn size(&self) -> u64
+    {
+        self.end.saturating_sub(self.base)
+    }
+}
+
+/// A capability a carve derived, and the range it covers, under which the range
+/// is given back ([`SpanTable::give_back`]) once the capability is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Carved<S>
+{
+    /// The derived capability.
+    pub cap: S,
+    /// The range it covers.
+    pub span: Span<S>,
+}
+
+/// Why the caller's derivation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeriveError
+{
+    /// The range does not lie in the source, whose recorded end was only an
+    /// upper bound.
     OutOfRange,
-    /// Any other failure; the cap is unchanged.
+    /// Any other failure.
     Failed,
 }
 
-/// Why [`SpanTable::carve`] carved nothing.
+/// Why [`SpanTable::carve`] carved nothing. The table is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CarveError
 {
     /// The range is empty, overflows, or no single span covers it.
     NotCovered,
-    /// The table could not grow to hold a remainder; nothing was split.
+    /// The table could not grow to hold a remainder.
     NoMemory,
-    /// A split failed; the table still describes every cap that remains.
-    Split,
+    /// The derivation failed.
+    Derive,
 }
 
-/// Growable table of range capabilities, sorted by `base`, non-overlapping.
+/// Growable table of ranges not handed out, sorted by `base`, non-overlapping.
 pub struct SpanTable<S>
 {
     spans: Vec<Span<S>>,
 }
 
-impl<S: Copy> Default for SpanTable<S>
+impl<S: Copy + PartialEq> Default for SpanTable<S>
 {
     fn default() -> Self
     {
@@ -73,7 +104,7 @@ impl<S: Copy> Default for SpanTable<S>
     }
 }
 
-impl<S: Copy> SpanTable<S>
+impl<S: Copy + PartialEq> SpanTable<S>
 {
     /// An empty table.
     #[must_use]
@@ -89,13 +120,13 @@ impl<S: Copy> SpanTable<S>
         &self.spans
     }
 
-    /// Record `slot` as covering `[base, base + size)`. An empty or
-    /// overflowing range is not recorded and returns `Ok(false)`; the caller
-    /// keeps the cap.
+    /// Record the whole range `[base, base + size)` of the capability `source`.
+    /// An empty or overflowing range is not recorded and returns `Ok(false)`;
+    /// the caller keeps the cap.
     ///
     /// # Errors
     /// Returns the allocation error when the table cannot grow.
-    pub fn insert(&mut self, slot: S, base: u64, size: u64) -> Result<bool, TryReserveError>
+    pub fn insert(&mut self, source: S, base: u64, size: u64) -> Result<bool, TryReserveError>
     {
         let Some(end) = base.checked_add(size)
         else
@@ -107,80 +138,107 @@ impl<S: Copy> SpanTable<S>
             return Ok(false);
         }
         self.spans.try_reserve(1)?;
-        let at = self.spans.partition_point(|s| s.base < base);
-        self.spans.insert(at, Span { slot, base, end });
+        self.place(Span {
+            source,
+            origin: base,
+            base,
+            end,
+        });
         Ok(true)
     }
 
     /// Carve `[base, base + size)`, with its end rounded up to a multiple of
     /// `granule` (clamped to the covering span's end), out of the span that
-    /// covers it, and return the carved cap. The lower remainder
-    /// `[span.base, base)` and the upper remainder stay in the table as caps
-    /// of their own.
-    ///
-    /// `split(span, at)` splits `span.slot` at the absolute point `at`,
-    /// returning its lower and upper children; the caller converts `at` to
-    /// whatever its syscall takes.
+    /// covers it: `derive` returns the capability over the range it is given,
+    /// and the range leaves the table. What the span held below and above it
+    /// stays.
     ///
     /// # Errors
-    /// [`CarveError::NotCovered`] when the range is empty, overflows, or no
-    /// span covers it; [`CarveError::NoMemory`] when the table cannot grow (no
-    /// split was made); [`CarveError::Split`] when a split fails, the table
-    /// then still describing every remaining cap.
+    /// [`CarveError::NotCovered`] when the range is empty, overflows, no span
+    /// covers it, or `derive` finds it outside the source;
+    /// [`CarveError::NoMemory`] when the table cannot grow (nothing was
+    /// derived); [`CarveError::Derive`] when the derivation fails.
     pub fn carve(
         &mut self,
         base: u64,
         size: u64,
         granule: u64,
-        split: impl FnMut(&Span<S>, u64) -> Result<(S, S), SplitError>,
-    ) -> Result<S, CarveError>
+        derive: impl FnOnce(&Span<S>) -> Result<S, DeriveError>,
+    ) -> Result<Carved<S>, CarveError>
     {
-        self.carve_span(base, size, granule, split)
-            .map(|span| span.slot)
+        let (at, span) = self.locate(base, size, granule)?;
+        // Reserved before the derivation, so the cut after it cannot fail.
+        self.spans
+            .try_reserve(1)
+            .map_err(|_| CarveError::NoMemory)?;
+        let cap = derive(&span).map_err(|e| match e
+        {
+            DeriveError::OutOfRange => CarveError::NotCovered,
+            DeriveError::Failed => CarveError::Derive,
+        })?;
+        self.cut(at, &span);
+        Ok(Carved { cap, span })
     }
 
     /// Move `[base, base + size)`, its end rounded up to `granule` as
-    /// [`Self::carve`] rounds it, out of this table into `to`: the carved
-    /// cap is recorded in `to` over the range it covers. Returns that range,
-    /// `(base, end)`.
+    /// [`Self::carve`] rounds it, out of this table into `to`, as a span of its
+    /// own there. Returns that range, `(base, end)`.
     ///
     /// # Errors
-    /// [`Self::carve`]'s, and [`CarveError::NoMemory`] when `to` cannot
-    /// grow; nothing is carved then.
+    /// [`CarveError::NotCovered`] as [`Self::carve`], and
+    /// [`CarveError::NoMemory`] when either table cannot grow; nothing is moved
+    /// then.
     pub fn move_to(
         &mut self,
         to: &mut Self,
         base: u64,
         size: u64,
         granule: u64,
-        split: impl FnMut(&Span<S>, u64) -> Result<(S, S), SplitError>,
     ) -> Result<(u64, u64), CarveError>
     {
-        // Reserved first, so the insert after the carve cannot fail.
+        let (at, span) = self.locate(base, size, granule)?;
+        self.spans
+            .try_reserve(1)
+            .map_err(|_| CarveError::NoMemory)?;
         to.spans.try_reserve(1).map_err(|_| CarveError::NoMemory)?;
-        let span = self.carve_span(base, size, granule, split)?;
-        let at = to.spans.partition_point(|s| s.base < span.base);
-        to.spans.insert(at, span);
+        self.cut(at, &span);
+        to.place(span);
         Ok((span.base, span.end))
+    }
+
+    /// [`Self::move_to`], the moved span then joined in `to` with the spans of
+    /// the same source it touches there: how a range goes back to a table of
+    /// free ranges. Returns the moved range, `(base, end)`, which the span that
+    /// covers it in `to` may reach past.
+    ///
+    /// # Errors
+    /// [`Self::move_to`]'s; nothing is moved or joined then.
+    pub fn move_back(
+        &mut self,
+        to: &mut Self,
+        base: u64,
+        size: u64,
+        granule: u64,
+    ) -> Result<(u64, u64), CarveError>
+    {
+        let (moved, end) = self.move_to(to, base, size, granule)?;
+        to.join_around(moved, (0, u64::MAX));
+        Ok((moved, end))
     }
 
     /// Move each range `(base, size)` of `ranges` out of this table into
     /// `to`, as [`Self::move_to`] moves one.
     ///
     /// # Errors
-    /// The first failed range's [`CarveError`] ([`CarveError::NoMemory`]
-    /// when the tables cannot grow by what the moves need, none made). Each
-    /// range moved before it is moved back first, so both tables cover what
-    /// they covered before: a range moved back is merged with the spans
-    /// beside it here through `merge` ([`Self::move_merged`]), and one whose
-    /// merge is refused is recorded as a cap of its own.
+    /// The first failed range's [`CarveError`] ([`CarveError::NoMemory`] when
+    /// the tables cannot grow by what the moves need, none made). Each range
+    /// moved before it is moved back first ([`Self::move_back`]), so both
+    /// tables cover what they covered before.
     pub fn move_all(
         &mut self,
         to: &mut Self,
         ranges: &[(u64, u64)],
         granule: u64,
-        mut split: impl FnMut(&Span<S>, u64) -> Result<(S, S), SplitError>,
-        mut merge: impl FnMut(&Span<S>, &Span<S>) -> Option<S>,
     ) -> Result<(), CarveError>
     {
         // Each move adds at most one span here (a lower remainder) and one to
@@ -191,30 +249,23 @@ impl<S: Copy> SpanTable<S>
             .try_reserve(moves.saturating_mul(2))
             .map_err(|_| CarveError::NoMemory)?;
         to.spans
-            .try_reserve(moves)
+            .try_reserve(moves.saturating_add(1))
             .map_err(|_| CarveError::NoMemory)?;
         for (done, &(base, size)) in ranges.iter().enumerate()
         {
-            if let Err(e) = self.move_to(to, base, size, granule, &mut split)
+            if let Err(e) = self.move_to(to, base, size, granule)
             {
                 for &(base, _) in ranges.get(..done).unwrap_or(&[])
                 {
                     // A move records its range in `to` as one span from
-                    // `base`; moved back whole it splits nothing and, with the
-                    // room reserved above, cannot fail.
-                    let Some(end) = to.spans.iter().find(|s| s.base == base).map(|s| s.end)
+                    // `base`; moved back whole, with the room reserved above,
+                    // it cannot fail.
+                    let Some(size) = to.spans.iter().find(|s| s.base == base).map(Span::size)
                     else
                     {
                         continue;
                     };
-                    let _ = to.move_merged(
-                        self,
-                        base,
-                        end.saturating_sub(base),
-                        1,
-                        |_, _| Err(SplitError::Failed),
-                        &mut merge,
-                    );
+                    let _ = to.move_back(self, base, size, 1);
                 }
                 return Err(e);
             }
@@ -222,188 +273,121 @@ impl<S: Copy> SpanTable<S>
         Ok(())
     }
 
-    /// [`Self::insert`], then merge the recorded span with each adjacent
-    /// span, the one above it and the one below, whose joined range lies
-    /// inside `within` (`(base, end)`), through `merge`
-    /// ([`Self::merge_pair`]). Returns whether the span was recorded.
+    /// Record `span`, a range [`Self::carve`] took whose capability is gone,
+    /// and join it with the spans of the same source it touches, as far as the
+    /// joined range lies inside `within` (`(base, end)`).
     ///
     /// # Errors
-    /// [`Self::insert`]'s; nothing is recorded or merged then.
-    pub fn insert_merged(
-        &mut self,
-        slot: S,
-        base: u64,
-        size: u64,
-        within: (u64, u64),
-        mut merge: impl FnMut(&Span<S>, &Span<S>) -> Option<S>,
-    ) -> Result<bool, TryReserveError>
+    /// Returns the allocation error when the table cannot grow; nothing is
+    /// recorded then.
+    pub fn give_back(&mut self, span: Span<S>, within: (u64, u64)) -> Result<(), TryReserveError>
     {
-        if !self.insert(slot, base, size)?
-        {
-            return Ok(false);
-        }
-        let at = self.spans.partition_point(|s| s.base < base);
-        self.merge_around(at, within, &mut merge);
-        Ok(true)
+        self.spans.try_reserve(1)?;
+        self.place(span);
+        self.join_around(span.base, within);
+        Ok(())
     }
 
-    /// [`Self::move_to`], the moved span then merged in `to` with each
-    /// adjacent span there through `merge`, with no bound on the joined range
-    /// ([`Self::merge_pair`]): how a range goes back to a table of free
-    /// ranges. Returns the moved range, `(base, end)`, which the span that
-    /// covers it in `to` may reach past.
-    ///
-    /// # Errors
-    /// [`Self::move_to`]'s; nothing is moved or merged then.
-    pub fn move_merged(
-        &mut self,
-        to: &mut Self,
-        base: u64,
-        size: u64,
-        granule: u64,
-        split: impl FnMut(&Span<S>, u64) -> Result<(S, S), SplitError>,
-        mut merge: impl FnMut(&Span<S>, &Span<S>) -> Option<S>,
-    ) -> Result<(u64, u64), CarveError>
-    {
-        let (moved, end) = self.move_to(to, base, size, granule, split)?;
-        let at = to.spans.partition_point(|s| s.base < moved);
-        to.merge_around(at, (0, u64::MAX), &mut merge);
-        Ok((moved, end))
-    }
-
-    /// Merge the span at `at` with the span above it, then with the span
-    /// below it ([`Self::merge_pair`]).
-    fn merge_around(
-        &mut self,
-        at: usize,
-        within: (u64, u64),
-        merge: &mut impl FnMut(&Span<S>, &Span<S>) -> Option<S>,
-    )
-    {
-        self.merge_pair(at, within, merge);
-        if let Some(below) = at.checked_sub(1)
-        {
-            self.merge_pair(below, within, merge);
-        }
-    }
-
-    /// Merge the spans at `lower` and `lower + 1` into one span over their
-    /// joined range, when the first ends where the second starts, the joined
-    /// range lies inside `within` (`(base, end)`), and `merge(lower, upper)`
-    /// returns one cap over it, both caps then consumed. `merge` returns
-    /// `None` when it does not join them (the kernel refuses two caps that
-    /// are not derivation siblings, for one), both caps then unchanged, and
-    /// the two spans stay apart. Returns whether they were merged.
-    fn merge_pair(
-        &mut self,
-        lower: usize,
-        within: (u64, u64),
-        merge: &mut impl FnMut(&Span<S>, &Span<S>) -> Option<S>,
-    ) -> bool
-    {
-        let upper = lower.saturating_add(1);
-        let (Some(&low), Some(&high)) = (self.spans.get(lower), self.spans.get(upper))
-        else
-        {
-            return false;
-        };
-        if low.end != high.base || low.base < within.0 || high.end > within.1
-        {
-            return false;
-        }
-        let Some(slot) = merge(&low, &high)
-        else
-        {
-            return false;
-        };
-        if let Some(joined) = self.spans.get_mut(lower)
-        {
-            *joined = Span {
-                slot,
-                base: low.base,
-                end: high.end,
-            };
-        }
-        self.spans.remove(upper);
-        true
-    }
-
-    /// [`Self::carve`], returning the carved cap with the range it covers,
-    /// which a caller that gives the cap back later records it under.
-    ///
-    /// # Errors
-    /// [`Self::carve`]'s.
-    pub fn carve_span(
-        &mut self,
-        base: u64,
-        size: u64,
-        granule: u64,
-        mut split: impl FnMut(&Span<S>, u64) -> Result<(S, S), SplitError>,
-    ) -> Result<Span<S>, CarveError>
+    /// The span that covers `[base, base + size)`, by its index, and the part of
+    /// it a carve of that range takes.
+    fn locate(&self, base: u64, size: u64, granule: u64) -> Result<(usize, Span<S>), CarveError>
     {
         let end = base.checked_add(size).ok_or(CarveError::NotCovered)?;
         if size == 0
         {
             return Err(CarveError::NotCovered);
         }
-        let mut i = self
+        let (at, whole) = self
             .spans
             .iter()
-            .position(|s| s.base <= base && end <= s.end)
+            .enumerate()
+            .find(|(_, s)| s.base <= base && end <= s.end)
             .ok_or(CarveError::NotCovered)?;
-        // A carve below the span's base keeps its lower remainder as one more
-        // entry; reserving first means the insert after the split cannot fail.
-        self.spans
-            .try_reserve(1)
-            .map_err(|_| CarveError::NoMemory)?;
+        let end = round_up(end, granule).map_or(whole.end, |cut| cut.min(whole.end));
+        Ok((
+            at,
+            Span {
+                base,
+                end,
+                ..*whole
+            },
+        ))
+    }
 
-        let span = *self.spans.get(i).ok_or(CarveError::NotCovered)?;
-        if base > span.base
+    /// Take `part`, which [`Self::locate`] returned with `at`, out of the span
+    /// at `at`. The caller has reserved room for one more span.
+    fn cut(&mut self, at: usize, part: &Span<S>)
+    {
+        let Some(whole) = self.spans.get_mut(at)
+        else
         {
-            let (lower, upper) = split(&span, base).map_err(|_| CarveError::Split)?;
-            *self.spans.get_mut(i).ok_or(CarveError::NotCovered)? = Span {
-                slot: lower,
-                base: span.base,
-                end: base,
-            };
-            // `i` indexes an existing span, so `i + 1` is at most the length.
-            i = i.saturating_add(1);
-            self.spans.insert(
-                i,
-                Span {
-                    slot: upper,
-                    base,
-                    end: span.end,
-                },
-            );
-        }
-
-        let span = *self.spans.get(i).ok_or(CarveError::NotCovered)?;
-        let cut = round_up(end, granule).map_or(span.end, |c| c.min(span.end));
-        if cut < span.end
+            return;
+        };
+        let upper = Span {
+            base: part.end,
+            ..*whole
+        };
+        whole.end = part.base;
+        let (below, above) = (whole.size() > 0, upper.size() > 0);
+        match (below, above)
         {
-            match split(&span, cut)
+            // `at` indexes a span, so `at + 1` is at most the length.
+            (true, true) => self.spans.insert(at.saturating_add(1), upper),
+            (true, false) =>
+            {}
+            (false, true) => *whole = upper,
+            (false, false) =>
             {
-                Ok((carved, rest)) =>
-                {
-                    *self.spans.get_mut(i).ok_or(CarveError::NotCovered)? = Span {
-                        slot: rest,
-                        base: cut,
-                        end: span.end,
-                    };
-                    return Ok(Span {
-                        slot: carved,
-                        base: span.base,
-                        end: cut,
-                    });
-                }
-                Err(SplitError::OutOfRange) =>
-                {}
-                Err(SplitError::Failed) => return Err(CarveError::Split),
+                self.spans.remove(at);
             }
         }
-        self.spans.remove(i);
-        Ok(span)
+    }
+
+    /// Insert `span` in order. The caller has reserved its room.
+    fn place(&mut self, span: Span<S>)
+    {
+        let at = self.spans.partition_point(|s| s.base < span.base);
+        self.spans.insert(at, span);
+    }
+
+    /// Join the span that starts at `base` with the span above it, then with the
+    /// span below it, each when both are of one source, they touch, and the
+    /// joined range lies inside `within`.
+    fn join_around(&mut self, base: u64, within: (u64, u64))
+    {
+        let at = self.spans.partition_point(|s| s.base < base);
+        self.join_pair(at, within);
+        if let Some(below) = at.checked_sub(1)
+        {
+            self.join_pair(below, within);
+        }
+    }
+
+    /// Join the spans at `lower` and `lower + 1`, as [`Self::join_around`]
+    /// says.
+    fn join_pair(&mut self, lower: usize, within: (u64, u64))
+    {
+        let upper = lower.saturating_add(1);
+        let Some(&high) = self.spans.get(upper)
+        else
+        {
+            return;
+        };
+        let Some(low) = self.spans.get_mut(lower)
+        else
+        {
+            return;
+        };
+        if low.source != high.source
+            || low.origin != high.origin
+            || low.end != high.base
+            || low.base < within.0
+            || high.end > within.1
+        {
+            return;
+        }
+        low.end = high.end;
+        self.spans.remove(upper);
     }
 }
 
@@ -423,110 +407,84 @@ mod tests
 {
     use super::*;
 
-    /// The two halves `(base, at)` and `(at, end)` of a split range.
-    type SplitHalves = ((u64, u64), (u64, u64));
+    /// A capability of the model: its range `(base, end)`.
+    type Cap = (u64, u64);
 
-    /// A model of the kernel's range split: a cap is `(base, end)` and a
-    /// split at `at` must satisfy `base < at < end`.
-    fn split_model(span: &Span<(u64, u64)>, at: u64) -> Result<SplitHalves, SplitError>
+    /// A model of the kernel's ranged derivation: a child over `span.size()`
+    /// units from `span.offset()` of the source, refused past its end.
+    fn derive_model(span: &Span<Cap>) -> Result<Cap, DeriveError>
     {
-        let (b, e) = span.slot;
-        if at <= b || at >= e
+        let (base, end) = span.source;
+        let from = base + span.offset();
+        let to = from + span.size();
+        if to > end
         {
-            return Err(SplitError::OutOfRange);
+            return Err(DeriveError::OutOfRange);
         }
-        Ok(((b, at), (at, e)))
+        Ok((from, to))
     }
 
-    /// A model of the kernel's range merge over [`split_model`]'s caps: two
-    /// adjacent caps join; a pair that is not adjacent is refused.
-    fn merge_model(lower: &Span<(u64, u64)>, upper: &Span<(u64, u64)>) -> Option<(u64, u64)>
+    fn unasked(_: &Span<Cap>) -> Result<Cap, DeriveError>
     {
-        (lower.slot.1 == upper.slot.0).then_some((lower.slot.0, upper.slot.1))
+        panic!("nothing is derived when the table refuses the carve")
     }
 
-    /// A cap of the lineage model: its range and its derivation parent.
-    type Cap = (u64, u64, u8);
-
-    /// A model of `SYS_MMIO_SPLIT` over [`Cap`]: both children keep the
-    /// split cap's derivation parent.
-    fn split_cap(span: &Span<Cap>, at: u64) -> Result<(Cap, Cap), SplitError>
-    {
-        let (b, e, parent) = span.slot;
-        if at <= b || at >= e
-        {
-            return Err(SplitError::OutOfRange);
-        }
-        Ok(((b, at, parent), (at, e, parent)))
-    }
-
-    /// A model of `SYS_MMIO_MERGE` over [`Cap`]: two derivation siblings
-    /// over adjacent ranges, in argument order, join under their parent; any
-    /// other pair is refused, both caps unchanged.
-    fn merge_cap(lower: &Span<Cap>, upper: &Span<Cap>) -> Option<Cap>
-    {
-        let ((lb, le, lp), (ub, ue, up)) = (lower.slot, upper.slot);
-        (le == ub && lp == up).then_some((lb, ue, lp))
-    }
-
-    /// The spans of a lineage-model table as `(base, end, parent)`, each
-    /// checked to be the cap it records.
-    fn caps(t: &SpanTable<Cap>) -> Vec<Cap>
-    {
-        t.spans()
-            .iter()
-            .map(|s| {
-                assert_eq!((s.slot.0, s.slot.1), (s.base, s.end));
-                s.slot
-            })
-            .collect()
-    }
-
-    /// A lineage-model table of the caps `(base, end, parent)`.
-    fn cap_table(caps: &[Cap]) -> SpanTable<Cap>
+    /// A table of whole sources.
+    fn table(sources: &[Cap]) -> SpanTable<Cap>
     {
         let mut t = SpanTable::new();
-        for &(b, e, p) in caps
-        {
-            assert!(t.insert((b, e, p), b, e - b).unwrap());
-        }
-        t
-    }
-
-    fn table(ranges: &[(u64, u64)]) -> SpanTable<(u64, u64)>
-    {
-        let mut t = SpanTable::new();
-        for &(b, e) in ranges
+        for &(b, e) in sources
         {
             assert!(t.insert((b, e), b, e - b).unwrap());
         }
         t
     }
 
-    /// Every span's recorded range matches the cap it holds, so no carve
-    /// left the table describing a cap it no longer has.
-    fn assert_consistent(t: &SpanTable<(u64, u64)>)
+    /// The ranges of the spans, each checked to lie in its source.
+    fn ranges(t: &SpanTable<Cap>) -> Vec<(u64, u64)>
     {
-        for s in t.spans()
-        {
-            assert_eq!(s.slot, (s.base, s.end));
-        }
+        t.spans()
+            .iter()
+            .map(|s| {
+                assert_eq!(s.origin, s.source.0);
+                assert!(s.origin <= s.base && s.base < s.end);
+                (s.base, s.end)
+            })
+            .collect()
     }
 
     #[test]
     fn carve_keeps_both_remainders_past_any_fixed_table_size()
     {
-        let mut t = table(&[(0, 0x100_0000)]);
+        let mut t = table(&[(0x1_0000, 0x101_0000)]);
         for k in 0..40u64
         {
-            let base = 0x2000 + k * 0x4000;
-            let carved = t.carve(base, 0x1000, 0x1000, split_model).unwrap();
-            assert_eq!(carved, (base, base + 0x1000));
+            let base = 0x1_2000 + k * 0x4000;
+            let carved = t.carve(base, 0x1000, 0x1000, derive_model).unwrap();
+            assert_eq!(carved.cap, (base, base + 0x1000));
+            assert_eq!((carved.span.base, carved.span.end), carved.cap);
         }
         // 40 carves from one aperture leave 41 remainders, every one held.
-        assert_eq!(t.spans().len(), 41);
-        assert_eq!(t.spans()[0].slot, (0, 0x2000));
-        assert_consistent(&t);
+        let left = ranges(&t);
+        assert_eq!(left.len(), 41);
+        assert_eq!(left[0], (0x1_0000, 0x1_2000));
+    }
+
+    #[test]
+    fn a_range_carved_once_is_not_carved_again()
+    {
+        // The kernel derives a second child over the same range, so the table
+        // alone keeps a page from being given out twice.
+        let mut t = table(&[(0, 0x4000)]);
+        t.carve(0x1000, 0x1000, 0x1000, derive_model).unwrap();
+        for (base, size) in [(0x1000, 0x1000), (0, 0x2000), (0x1800, 0x1000), (0, 0x4000)]
+        {
+            assert_eq!(
+                t.carve(base, size, 0x1000, unasked),
+                Err(CarveError::NotCovered)
+            );
+        }
+        assert_eq!(ranges(&t), [(0, 0x1000), (0x2000, 0x4000)]);
     }
 
     #[test]
@@ -534,30 +492,17 @@ mod tests
     {
         let mut t = table(&[(0x1000, 0x5000)]);
         assert_eq!(
-            t.carve(0x1000, 0x10, 0x1000, split_model),
-            Ok((0x1000, 0x2000))
+            t.carve(0x1000, 0x10, 0x1000, derive_model).unwrap().cap,
+            (0x1000, 0x2000)
         );
+        assert_eq!(ranges(&t), [(0x2000, 0x5000)]);
         // The rounded end would pass the span: the carve takes the rest.
-        let mut t2 = table(&[(0x1000, 0x1800)]);
+        let mut t = table(&[(0x1000, 0x1800)]);
         assert_eq!(
-            t2.carve(0x1000, 0x10, 0x1000, split_model),
-            Ok((0x1000, 0x1800))
+            t.carve(0x1000, 0x10, 0x1000, derive_model).unwrap().cap,
+            (0x1000, 0x1800)
         );
-        assert_eq!(t2.spans(), []);
-        assert_consistent(&t);
-    }
-
-    #[test]
-    fn carve_of_a_whole_span_removes_it_without_splitting()
-    {
-        let mut t = table(&[(0, 0x1000), (0x4000, 0x8000)]);
-        let carved = t
-            .carve(0x4000, 0x4000, 0x1000, |_, _| -> Result<_, SplitError> {
-                panic!("a whole-span carve must not split")
-            })
-            .unwrap();
-        assert_eq!(carved, (0x4000, 0x8000));
-        assert_eq!(t.spans().len(), 1);
+        assert_eq!(ranges(&t), []);
     }
 
     #[test]
@@ -565,87 +510,45 @@ mod tests
     {
         let mut t = table(&[(0, 0x1000), (0x1000, 0x2000)]);
         // Straddles two spans, lies past every span, is empty, overflows.
-        assert_eq!(
-            t.carve(0x800, 0x1000, 1, split_model),
-            Err(CarveError::NotCovered)
-        );
-        assert_eq!(
-            t.carve(0x3000, 1, 1, split_model),
-            Err(CarveError::NotCovered)
-        );
-        assert_eq!(
-            t.carve(0x10, 0, 1, split_model),
-            Err(CarveError::NotCovered)
-        );
-        assert_eq!(
-            t.carve(u64::MAX, 2, 1, split_model),
-            Err(CarveError::NotCovered)
-        );
+        for (base, size) in [(0x800, 0x1000), (0x3000, 1), (0x10, 0), (u64::MAX, 2)]
+        {
+            assert_eq!(t.carve(base, size, 1, unasked), Err(CarveError::NotCovered));
+        }
         assert_eq!(t.spans().len(), 2);
     }
 
     #[test]
-    fn failed_upper_split_keeps_the_part_from_the_carve_onward()
+    fn a_failed_derivation_leaves_the_table_unchanged()
     {
         let mut t = table(&[(0, 0x4000)]);
-        let mut calls = 0;
-        let r = t.carve(0x1000, 0x1000, 0x1000, |s, at| {
-            calls += 1;
-            if calls == 2
-            {
-                Err(SplitError::Failed)
-            }
-            else
-            {
-                split_model(s, at)
-            }
-        });
-        assert_eq!(r, Err(CarveError::Split));
-        assert_eq!(t.spans().len(), 2);
-        assert_consistent(&t);
-    }
-
-    #[test]
-    fn failed_lower_split_leaves_the_table_unchanged()
-    {
-        let mut t = table(&[(0, 0x4000)]);
-        let r = t.carve(0x1000, 0x1000, 1, |_, _| Err(SplitError::Failed));
-        assert_eq!(r, Err(CarveError::Split));
         assert_eq!(
-            t.spans(),
-            &[Span {
-                slot: (0, 0x4000),
-                base: 0,
-                end: 0x4000
-            }]
+            t.carve(0x1000, 0x1000, 1, |_| Err(DeriveError::Failed)),
+            Err(CarveError::Derive)
         );
+        assert_eq!(ranges(&t), [(0, 0x4000)]);
     }
 
     #[test]
-    fn lower_line_isolated_after_a_higher_one_still_succeeds()
+    fn lines_are_carved_in_any_order_from_a_range_of_unknown_end()
     {
         // An interrupt range whose end is unknown is recorded with an upper
-        // bound; isolating line 40 first must keep lines 0..40.
+        // bound; it really ends at line 64.
         let mut t = SpanTable::new();
         assert!(t.insert((0, 64), 0, 1 << 32).unwrap());
-        let model = |s: &Span<(u64, u64)>, at| split_model(s, at);
-        assert_eq!(t.carve(40, 1, 1, model), Ok((40, 41)));
-        assert_eq!(t.carve(33, 1, 1, model), Ok((33, 34)));
-        assert_eq!(t.carve(39, 1, 1, model), Ok((39, 40)));
-        assert_eq!(t.carve(0, 1, 1, model), Ok((0, 1)));
-        let held: Vec<_> = t.spans().iter().map(|s| s.slot).collect();
-        assert_eq!(held, [(1, 33), (34, 39), (41, 64)]);
-    }
-
-    #[test]
-    fn out_of_range_upper_cut_takes_the_whole_cap_as_the_carve()
-    {
-        // The cap really ends at line 41; the table only knows an upper bound.
-        let mut t = SpanTable::new();
-        assert!(t.insert((0, 41), 0, 1 << 32).unwrap());
-        assert_eq!(t.carve(40, 1, 1, split_model), Ok((40, 41)));
-        assert_eq!(t.spans().len(), 1);
-        assert_eq!(t.spans()[0].slot, (0, 40));
+        for line in [40, 33, 39, 0]
+        {
+            assert_eq!(
+                t.carve(line, 1, 1, derive_model).unwrap().cap,
+                (line, line + 1)
+            );
+        }
+        // A line past the real end is as one the table does not cover, and
+        // costs the range nothing.
+        let before = ranges(&t);
+        assert_eq!(t.carve(64, 1, 1, derive_model), Err(CarveError::NotCovered));
+        assert_eq!(ranges(&t), before);
+        assert_eq!(before, [(1, 33), (34, 39), (41, 1 << 32)]);
+        assert_eq!(t.carve(63, 1, 1, derive_model).unwrap().cap, (63, 64));
     }
 
     #[test]
@@ -656,54 +559,46 @@ mod tests
         assert!(t.insert((0x1000, 0x2000), 0x1000, 0x1000).unwrap());
         assert!(!t.insert((0x9000, 0x9000), 0x9000, 0).unwrap());
         assert!(!t.insert((0, 0), u64::MAX, 2).unwrap());
-        let bases: Vec<_> = t.spans().iter().map(|s| s.base).collect();
-        assert_eq!(bases, [0x1000, 0x5000]);
+        assert_eq!(ranges(&t), [(0x1000, 0x2000), (0x5000, 0x6000)]);
     }
 
     #[test]
-    fn move_to_records_the_carved_range_in_the_other_table()
+    fn move_to_records_the_range_in_the_other_table()
     {
-        let mut apertures = table(&[(0x8000_0000, 0x8020_0000)]);
+        let source = (0x8000_0000, 0x8020_0000);
+        let mut apertures = table(&[source]);
         let mut held = SpanTable::new();
         // A sub-page range takes its whole page, as a carve rounds it.
         assert_eq!(
-            apertures.move_to(&mut held, 0x8000_1000, 0x100, 0x1000, split_model),
+            apertures.move_to(&mut held, 0x8000_1000, 0x100, 0x1000),
             Ok((0x8000_1000, 0x8000_2000))
         );
-        assert_eq!(held.spans().len(), 1);
-        assert_eq!(held.spans()[0].slot, (0x8000_1000, 0x8000_2000));
-        assert_consistent(&held);
-        assert_consistent(&apertures);
-        // The moved page is no longer the apertures' to carve.
+        assert_eq!(ranges(&held), [(0x8000_1000, 0x8000_2000)]);
+        // The moved page is no longer the apertures' to carve; a carve from the
+        // other table derives it from the aperture.
         assert_eq!(
-            apertures.carve(0x8000_1000, 0x1000, 0x1000, split_model),
+            apertures.carve(0x8000_1000, 0x1000, 0x1000, unasked),
             Err(CarveError::NotCovered)
         );
-        // Moved back whole, it is one more span of the apertures, with no
-        // split: the table covers what it covered before.
+        let carved = held
+            .carve(0x8000_1000, 0x1000, 0x1000, derive_model)
+            .unwrap();
+        assert_eq!(carved.cap, (0x8000_1000, 0x8000_2000));
+        assert_eq!(carved.span.source, source);
+        held.give_back(carved.span, (0, u64::MAX)).unwrap();
+        // Moved back, the table covers what it covered before.
         assert_eq!(
-            held.move_to(&mut apertures, 0x8000_1000, 0x1000, 0x1000, |_, _| {
-                Err(SplitError::Failed)
-            }),
+            held.move_back(&mut apertures, 0x8000_1000, 0x1000, 0x1000),
             Ok((0x8000_1000, 0x8000_2000))
         );
-        assert_eq!(held.spans(), []);
-        let covered: Vec<(u64, u64)> = apertures.spans().iter().map(|s| (s.base, s.end)).collect();
-        assert_eq!(
-            covered,
-            [
-                (0x8000_0000, 0x8000_1000),
-                (0x8000_1000, 0x8000_2000),
-                (0x8000_2000, 0x8020_0000)
-            ]
-        );
-        assert_consistent(&apertures);
+        assert_eq!(ranges(&held), []);
+        assert_eq!(ranges(&apertures), [source]);
         // A range no span covers moves nothing.
         assert_eq!(
-            apertures.move_to(&mut held, 0x9000_0000, 0x1000, 0x1000, split_model),
+            apertures.move_to(&mut held, 0x9000_0000, 0x1000, 0x1000),
             Err(CarveError::NotCovered)
         );
-        assert_eq!(held.spans(), []);
+        assert_eq!(ranges(&held), []);
     }
 
     #[test]
@@ -716,25 +611,15 @@ mod tests
                 &mut held,
                 &[(0x8010_0000, 0x10_0000), (0x8000_0000, 0x100)],
                 0x1000,
-                split_model,
-                |_, _| panic!("a move that succeeds merges nothing")
             ),
             Ok(())
         );
-        let held_ranges: Vec<(u64, u64)> = held.spans().iter().map(|s| (s.base, s.end)).collect();
-        assert_eq!(
-            held_ranges,
-            [(0x8000_0000, 0x8000_1000), (0x8010_0000, 0x8020_0000)]
-        );
-        assert_consistent(&held);
-        assert_consistent(&apertures);
-        let left: Vec<(u64, u64)> = apertures.spans().iter().map(|s| (s.base, s.end)).collect();
-        assert_eq!(left, [(0x8000_1000, 0x8010_0000)]);
+        let moved = [(0x8000_0000, 0x8000_1000), (0x8010_0000, 0x8020_0000)];
+        assert_eq!(ranges(&held), moved);
+        assert_eq!(ranges(&apertures), [(0x8000_1000, 0x8010_0000)]);
 
-        // A range no span covers fails the whole move: the ranges moved
-        // before it are moved back and merged with the spans beside them, so
-        // both tables hold what they held.
-        let before_held = held.spans().to_vec();
+        // A range no span covers fails the whole move: the ranges moved before
+        // it are moved back, so both tables hold what they held.
         assert_eq!(
             apertures.move_all(
                 &mut held,
@@ -744,130 +629,45 @@ mod tests
                     (0x9000_0000, 0x1000)
                 ],
                 0x1000,
-                split_model,
-                merge_model
             ),
             Err(CarveError::NotCovered)
         );
-        assert_eq!(held.spans(), before_held);
-        assert_consistent(&apertures);
-        let covered: Vec<(u64, u64)> = apertures.spans().iter().map(|s| (s.base, s.end)).collect();
-        assert_eq!(covered, [(0x8000_1000, 0x8010_0000)]);
-
-        // With every merge refused, the ranges moved back are caps of their
-        // own, and the apertures still cover what they covered.
-        assert_eq!(
-            apertures.move_all(
-                &mut held,
-                &[(0x8000_4000, 0x1000), (0x9000_0000, 0x1000)],
-                0x1000,
-                split_model,
-                |_, _| None
-            ),
-            Err(CarveError::NotCovered)
-        );
-        assert_consistent(&apertures);
-        let covered: Vec<(u64, u64)> = apertures.spans().iter().map(|s| (s.base, s.end)).collect();
-        assert_eq!(
-            covered,
-            [
-                (0x8000_1000, 0x8000_4000),
-                (0x8000_4000, 0x8000_5000),
-                (0x8000_5000, 0x8010_0000)
-            ]
-        );
+        assert_eq!(ranges(&held), moved);
+        assert_eq!(ranges(&apertures), [(0x8000_1000, 0x8010_0000)]);
     }
 
     #[test]
-    fn a_span_given_back_merges_with_both_neighbours_back_into_one_cap()
+    fn a_range_given_back_joins_both_neighbours()
     {
-        let mut t = cap_table(&[(0, 0x1_0000, 1)]);
-        let carved = t.carve_span(0x4000, 0x4000, 0x1000, split_cap).unwrap();
-        assert_eq!(caps(&t), [(0, 0x4000, 1), (0x8000, 0x1_0000, 1)]);
-        assert_eq!(
-            t.insert_merged(carved.slot, carved.base, 0x4000, (0, u64::MAX), merge_cap),
-            Ok(true)
-        );
-        assert_eq!(caps(&t), [(0, 0x1_0000, 1)]);
+        let mut t = table(&[(0, 0x1_0000)]);
+        let carved = t.carve(0x4000, 0x4000, 0x1000, derive_model).unwrap();
+        assert_eq!(ranges(&t), [(0, 0x4000), (0x8000, 0x1_0000)]);
+        t.give_back(carved.span, (0, u64::MAX)).unwrap();
+        assert_eq!(ranges(&t), [(0, 0x1_0000)]);
     }
 
     #[test]
-    fn a_merge_stays_inside_its_bound()
+    fn a_range_given_back_joins_inside_its_bound()
     {
         // A BAR's page span [0x4000, 0x1_0000), its MSI-X table's page carved
         // apart from the rest; the page below the BAR is another function's.
-        let mut t = cap_table(&[(0, 0x1_0000, 1)]);
-        let table = t.carve_span(0x8000, 0x1000, 0x1000, split_cap).unwrap();
-        let bar = t.carve_span(0x4000, 0x4000, 0x1000, split_cap).unwrap();
+        let mut t = table(&[(0, 0x1_0000)]);
+        let msix = t.carve(0x8000, 0x1000, 0x1000, derive_model).unwrap();
+        let bar = t.carve(0x4000, 0x4000, 0x1000, derive_model).unwrap();
         let bound = (0x4000, 0x1_0000);
-        t.insert_merged(table.slot, table.base, 0x1000, bound, merge_cap)
-            .unwrap();
-        t.insert_merged(bar.slot, bar.base, 0x4000, bound, merge_cap)
-            .unwrap();
-        assert_eq!(caps(&t), [(0, 0x4000, 1), (0x4000, 0x1_0000, 1)]);
+        t.give_back(msix.span, bound).unwrap();
+        t.give_back(bar.span, bound).unwrap();
+        assert_eq!(ranges(&t), [(0, 0x4000), (0x4000, 0x1_0000)]);
     }
 
     #[test]
-    fn a_refused_merge_keeps_both_caps_and_a_gap_asks_for_none()
+    fn ranges_of_two_sources_stay_apart()
     {
-        // Two apertures from different parents meet at 0x4000: the merge
-        // across them is refused, the one inside the first is made.
-        let mut t = cap_table(&[(0, 0x4000, 1), (0x4000, 0x8000, 2)]);
-        let carved = t.carve_span(0x2000, 0x2000, 0x1000, split_cap).unwrap();
-        t.insert_merged(carved.slot, carved.base, 0x2000, (0, u64::MAX), merge_cap)
-            .unwrap();
-        assert_eq!(caps(&t), [(0, 0x4000, 1), (0x4000, 0x8000, 2)]);
-
-        // A span with no neighbour touching it asks for no merge.
-        let mut t = cap_table(&[(0, 0x1000, 1), (0x3000, 0x4000, 1)]);
-        t.insert_merged(
-            (0x1800, 0x2000, 1),
-            0x1800,
-            0x800,
-            (0, u64::MAX),
-            |_, _| -> Option<Cap> { panic!("spans that do not touch are not merged") },
-        )
-        .unwrap();
-        assert_eq!(
-            caps(&t),
-            [(0, 0x1000, 1), (0x1800, 0x2000, 1), (0x3000, 0x4000, 1)]
-        );
-        // An empty range is not recorded, and nothing is merged.
-        assert_eq!(
-            t.insert_merged((0x1000, 0x1000, 1), 0x1000, 0, (0, u64::MAX), |_, _| {
-                panic!("an empty range is not merged")
-            }),
-            Ok(false)
-        );
-    }
-
-    #[test]
-    fn a_span_moved_back_merges_with_the_free_spans_beside_it()
-    {
-        let mut free = cap_table(&[(0, 0x10_0000, 1)]);
-        let mut held = SpanTable::new();
-        free.move_all(
-            &mut held,
-            &[(0x4_0000, 0x4_0000)],
-            0x1000,
-            split_cap,
-            |_, _| -> Option<Cap> { panic!("a move that succeeds merges nothing") },
-        )
-        .unwrap();
-        assert_eq!(caps(&free), [(0, 0x4_0000, 1), (0x8_0000, 0x10_0000, 1)]);
-        // Moved back whole, it splits nothing and joins both free neighbours.
-        assert_eq!(
-            held.move_merged(
-                &mut free,
-                0x4_0000,
-                0x4_0000,
-                1,
-                |_, _| Err(SplitError::Failed),
-                merge_cap
-            ),
-            Ok((0x4_0000, 0x8_0000))
-        );
-        assert_eq!(caps(&held), []);
-        assert_eq!(caps(&free), [(0, 0x10_0000, 1)]);
+        // Two apertures meet at 0x4000: one derivation cannot cover both.
+        let sources = [(0, 0x4000), (0x4000, 0x8000)];
+        let mut t = table(&sources);
+        let carved = t.carve(0x2000, 0x2000, 0x1000, derive_model).unwrap();
+        t.give_back(carved.span, (0, u64::MAX)).unwrap();
+        assert_eq!(ranges(&t), sources);
     }
 }

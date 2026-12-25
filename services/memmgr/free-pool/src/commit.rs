@@ -72,7 +72,7 @@ pub fn allowance(free_slots: u64, swapped: u64, disk: u64, store: u64, committed
 /// The address space's page-table pool is shared: any mapping of the process
 /// can take the pages a committed fault's donation left in it. Between two
 /// maps the bound holds whatever they take. The kernel keeps at most one page
-/// of a donation for its own bookkeeping (`SYS_CAP_CREATE_ASPACE`), so each
+/// of a donation for its own bookkeeping (`SYS_POOL_DONATE`), so each
 /// two-page donation gives the pool at least one page, and a map that still
 /// runs out after a donation needs more pages than the pool held: the
 /// donations one map makes number at most the page tables it creates, and take

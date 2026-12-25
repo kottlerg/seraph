@@ -180,7 +180,7 @@ The fixture runs these steps in order:
 1. **Endpoint.** It creates a private endpoint from its object slab. If that fails, it logs
    `cap_create_endpoint failed` and exits with code 1.
 2. **Exhaustion.** It derives `RIGHTS_EP_SEND` caps from the endpoint until `cap_derive`
-   fails, and panics unless that failure is `OutOfMemory`. The fixture never augments its
+   fails, and panics unless that failure is `OutOfMemory`. The fixture donates nothing to its
    `CSpace`'s slot-page pool, so the loop ends at pool exhaustion with only the IPC receive
    reserve (`CSPACE_IPC_RECV_RESERVE` slots) still free (see
    [docs/capability-model.md](../../../docs/capability-model.md#address-space-and-cspace-growth-budgets)).
@@ -937,7 +937,7 @@ code 4, and any other refused spawn panics, which aborts the process before it p
 | Mode | Behavior | Stdout and exit |
 |---|---|---|
 | `grow` | A worker recurses `GROW_DEPTH` (200) levels, inside the default 2 MiB usable stack, and is joined | `grow checksum <n>`, then `PASS`; exits `ExitCode::SUCCESS`. A panicked worker prints `grow worker panicked` and exits with code 3 |
-| `nested-grow` | A worker spawns a second worker, which recurses `GROW_DEPTH` (200) levels and is joined by the first, which is joined in turn. The second worker's spawn copies the first worker's bindings ([Fault Handling § Inheritance is userspace policy](../../../docs/fault-handling.md#inheritance-is-userspace-policy)), so the mode runs the copy from a spawned thread; both workers and the main thread carry the same pager binding, so a pass shows the second worker's demand stack is served, not which thread's binding was copied | `nested-grow checksum <n>`, then `PASS`; exits `ExitCode::SUCCESS`. A panicked worker prints `nested-grow worker panicked` and exits with code 3 |
+| `nested-grow` | A worker spawns a second worker, which recurses `GROW_DEPTH` (200) levels and is joined by the first, which is joined in turn. The second worker's creation gives it the first worker's bindings ([Fault Handling § Inheritance at thread creation](../../../docs/fault-handling.md#inheritance-at-thread-creation)), so the mode runs the inheritance from a spawned thread; both workers and the main thread carry the same pager binding, so a pass shows the second worker's demand stack is served, not which thread's binding it inherited | `nested-grow checksum <n>`, then `PASS`; exits `ExitCode::SUCCESS`. A panicked worker prints `nested-grow worker panicked` and exits with code 3 |
 | `guard` | The main thread prints and flushes `about to overflow`, then a worker recurses without bound into the guard | No clean exit: the guard fault is terminal and procmgr tears down the whole process. If `join` returns, prints `SURVIVED (BUG)` and exits `ExitCode::SUCCESS` so the phase fails |
 | `main-grow` | The main thread recurses `GROW_DEPTH` (200) levels, 25 times its 8 committed pages and inside its 512-page stack | `main-grow checksum <n>`, then `PASS`; exits `ExitCode::SUCCESS` |
 | `main-guard` | The main thread prints and flushes `about to overflow`, then recurses without bound through its demand-growth range into the guard below it | No clean exit: the guard fault is terminal and procmgr tears down the whole process. If the recursion returns, prints `SURVIVED (BUG)` and exits `ExitCode::SUCCESS` so the phase fails |

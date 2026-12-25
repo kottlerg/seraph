@@ -12,7 +12,7 @@ on its death EventQueues and both with the instance's `DeathTag` as the
 correlator, `(instance << 32) | slot` ([`svc-defs`](../svc-defs/src/death_tag.rs)):
 the slot is the service's table index, and the instance is `0` for the first
 and one more for each restart. One observer is on the main thread
-(`SYS_THREAD_BIND_NOTIFICATION`): when that thread exits, cleanly via
+(`SYS_CAP_BIND_DEATH`): when that thread exits, cleanly via
 `SYS_THREAD_EXIT` or on an unhandled fault, the kernel posts the death entry
 `(exit_reason, correlator)` to its queue (per
 [syscalls.md](../../../core/kernel/docs/syscalls.md)). The other is on the
@@ -27,7 +27,7 @@ as follows:
   copy of a svcmgr death queue. Both binds happen before `START_PROCESS`.
 - For memmgr and procmgr, which init creates by raw syscalls, svcmgr binds
   neither observer on its death queues. At its start it binds both, with
-  `SYS_THREAD_BIND_NOTIFICATION` and `SYS_ASPACE_BIND_NOTIFICATION`, on the
+  `SYS_CAP_BIND_DEATH`, on the
   core-death queue the shutdown actuator receives on ([Supervision § Observing
   the Core Set](../../../docs/supervision.md#observing-the-core-set)), through
   the thread cap and the Control-only address-space cap the handover endowment

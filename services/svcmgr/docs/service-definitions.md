@@ -183,20 +183,19 @@ namespace = subtree:/data:LOOKUP+READDIR+STAT+READ+WRITE
 
 ## `cwd`
 
-When set, svcmgr walks `<cwd>` from its own root with
-`LOOKUP+READDIR+STAT+READ` rights and passes the resulting directory
-cap as the child's `ProcessInfo.current_dir_cap`; under
-`namespace = subtree:<path>:<rights>` it requests only those of the four
-rights that `<rights>` grants, so the cwd cap never exceeds the namespace
-cap. The path must resolve inside the namespace. With a subtree
-namespace, a `cwd` that is neither `<path>` nor a path below it
-(compared by whole components, so `/data2` is outside `/data`) is a
-parser error, as is a `cwd` whose `<rights>` lack `LOOKUP`; namespace
-servers reject `.` and `..` components, so an accepted path cannot walk
-back out. Under `namespace = universal`, a `cwd` of `/` is a parser
-error: it names svcmgr's root itself, and rights narrow only at an
-`NS_LOOKUP` hop, as
-[Namespace Model § Per-Entry Rights and Visibility](../../../docs/namespace-model.md#per-entry-rights-and-visibility)
+When set, svcmgr walks `<cwd>` from its own root with `LOOKUP+READDIR+STAT+READ`
+rights and passes the resulting directory cap as the child's
+`ProcessInfo.current_dir_cap`; under `namespace = subtree:<path>:<rights>` it
+requests only those of the four rights that `<rights>` grants, so the cwd cap
+never exceeds the namespace cap. The path must resolve inside the namespace.
+With a subtree namespace, a `cwd` that is neither `<path>` nor a path below it
+(compared by whole components, so `/data2` is outside `/data`) is a parser
+error, as is a `cwd` whose `<rights>` lack `LOOKUP`; namespace servers reject
+`.` and `..` components, so an accepted path cannot walk back out. Under
+`namespace = universal`, a `cwd` of `/` is a parser error: it names svcmgr's
+root itself, and rights narrow only at an `NS_LOOKUP` hop, as [Namespace Model §
+Per-Entry Rights and
+Visibility](../../../docs/namespace-model.md#per-entry-rights-and-visibility)
 defines, so the walk cannot hand over the root with those rights. With
 `namespace = none`, `cwd` is a parser error.
 
@@ -486,11 +485,11 @@ procmgr source init endows it, and delivers it in the bootstrap slot after the `
 `provides` service's own RECV and its seeds; `cap[0]` for a service with neither). A derive that
 fails leaves the slot absent. The authority serves procmgr's `REGISTER_CRASH_SERVICE`,
 `ATTACH_PROCESS`, `LIST_PROCESSES`, `DETACH_PROCESS`, `MAKE_RESIDENT`, `MAKE_PRIVATE`, `SNAPSHOT`,
-`QUERY_RESIDENCY` and `CRASH_REPORTER` ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md)
-§ Crash Endpoint and Debug Authority, § Label 63: `CRASH_REPORTER`); this key is the only path that
-mints it, so an image whose recipes set it nowhere has no attach path. A holder declares itself
-undebuggable to procmgr itself (`DECLARE_NO_DEBUG`), so no holder attaches to another or to
-itself. The crash service's recipe, `crashd.svc`, sets it
+`QUERY_RESIDENCY`, `CRASH_REPORTER` and `HOLD_FAULTED` ([procmgr IPC
+Interface](../../procmgr/docs/ipc-interface.md) § Crash Endpoint and Debug Authority, § Label 63:
+`CRASH_REPORTER`); this key is the only path that mints it, so an image whose recipes set it nowhere
+has no attach path. A holder declares itself undebuggable to procmgr itself (`DECLARE_NO_DEBUG`), so
+no holder attaches to another or to itself. The crash service's recipe, `crashd.svc`, sets it
 ([services/crashd/README.md](../../crashd/README.md)), as does the GDB stub's template,
 `system/config/svcmgr/debug/gdbstub.svc` ([services/gdbstub/README.md](../../gdbstub/README.md)).
 
@@ -554,16 +553,16 @@ entropy_authority = yes
 
 ## `pmu_authority`
 
-`yes` endows the service with the kernel's performance-counter authority: on its first launch and
-on every restart, svcmgr derives a copy of the `PmuControl` source init endows it
-([ipc-interface.md § Handover endowment](ipc-interface.md#handover-endowment-bootstrap-rounds)),
-carrying `Configure`, the type's one right, and delivers it in the bootstrap slot after the `seed`
-caps and, for a service that sets them, after the debug-, stop- and entropy-authority slots. A
-source init could not endow, a source svcmgr has deleted, or a derive that fails, leaves the slot
-absent. The capability serves `SYS_PMU_INFO`, `SYS_PMU_CONFIGURE` and `SYS_PMU_BIND`, through
-which the holder programs a CPU's counters and grants its own threads their reads
-([docs/capability-model.md § `PmuControl`](../../../docs/capability-model.md#pmucontrol)); this key
-is the only path that delivers it, and svcmgr never publishes the source.
+`yes` endows the service with the kernel's performance-counter authority: on its first launch and on
+every restart, svcmgr derives a copy of the `PmuControl` source init endows it ([ipc-interface.md §
+Handover endowment](ipc-interface.md#handover-endowment-bootstrap-rounds)), carrying `Configure`,
+the type's one right, and delivers it in the bootstrap slot after the `seed` caps and, for a service
+that sets them, after the debug-, stop- and entropy-authority slots. A source init could not endow,
+a source svcmgr has deleted, or a derive that fails, leaves the slot absent. The capability serves
+`SYS_CAP_INFO`'s counter description, `SYS_PMU_CONFIGURE` and `SYS_PMU_BIND`, through which the
+holder programs a CPU's counters and grants its own threads their reads ([docs/capability-model.md §
+`PmuControl`](../../../docs/capability-model.md#pmucontrol)); this key is the only path that
+delivers it, and svcmgr never publishes the source.
 
 One service holds the authority. svcmgr keeps the key on the first recipe that sets it in launch
 order (`svcmgr_defs::keep_one_pmu_holder`) and clears it on every later one, which it launches
@@ -991,15 +990,16 @@ boot, and the serial clients, launched at once, can write inside its lines. svcm
 
 ## Summarized By
 
-[Fault Handling](../../../docs/fault-handling.md),
-[Process Lifecycle](../../../docs/process-lifecycle.md),
-[Session Supervision](../../../docs/session-supervision.md),
-[services/crashd/README.md](../../crashd/README.md),
-[crashd Operation](../../crashd/docs/operation.md),
-[init Bootstrap Stages](../../init/docs/bootstrap.md),
-[services/logd/README.md](../../logd/README.md),
-[logd handover protocol](../../logd/docs/handover-protocol.md),
-[logd IPC interface](../../logd/docs/ipc-interface.md),
-[services/pwrmgr/README.md](../../pwrmgr/README.md), [services/svcmgr/README.md](../README.md),
-[svcmgr IPC Interface](ipc-interface.md), [Restart Protocol](restart-protocol.md),
+[Fault Handling](../../../docs/fault-handling.md), [Process
+Lifecycle](../../../docs/process-lifecycle.md), [Session
+Supervision](../../../docs/session-supervision.md),
+[services/crashd/README.md](../../crashd/README.md), [crashd
+Operation](../../crashd/docs/operation.md), [init Bootstrap
+Stages](../../init/docs/bootstrap.md),
+[services/logd/README.md](../../logd/README.md), [logd handover
+protocol](../../logd/docs/handover-protocol.md), [logd IPC
+interface](../../logd/docs/ipc-interface.md),
+[services/pwrmgr/README.md](../../pwrmgr/README.md),
+[services/svcmgr/README.md](../README.md), [svcmgr IPC
+Interface](ipc-interface.md), [Restart Protocol](restart-protocol.md),
 [services/svctest/README.md](../../svctest/README.md)

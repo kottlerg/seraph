@@ -680,7 +680,7 @@ fn bind(thread: u64, cap: u64) -> Result<(), i64>
 }
 
 /// Donate one port-binding table's pages, and one more, to acpid's own
-/// `CSpace` (augment-mode `cap_create_cspace`), from memmgr through the
+/// `CSpace` (`pool_donate`), from memmgr through the
 /// object slab. The page beyond the table covers the bookkeeping a
 /// donation keeps in its own pages, as docs/capability-model.md describes
 /// for growth budgets. Whether the donation was made.
@@ -689,7 +689,7 @@ fn fund_binding_table() -> bool
     let cspace = std::os::seraph::startup_info().self_cspace;
     let pages = syscall_abi::IOPORT_BINDING_TABLE_PAGES + 1;
     std::os::seraph::object_slab_retype(pages * syscall_abi::PAGE_SIZE, |frame| {
-        syscall::cap_create_cspace(frame, cspace, pages).ok()
+        syscall::pool_donate(frame, cspace, pages).ok()
     })
     .is_some()
 }

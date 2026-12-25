@@ -29,12 +29,12 @@ process creation to procmgr IPC.
   retypes, and whose backing is offset-mapped as init's IPC buffer, the
   init-logd stack, and the init-logd IPC buffer. `finalize_memmgr`
   forwards it to memmgr as an in-use run.
-- Fund init's own `CSpace` from the arena's front in one augment-mode
-  `cap_create_cspace` (`bootstrap::fund_own_cspace`, `../src/bootstrap.rs`).
+- Fund init's own `CSpace` from the arena's front in one
+  `SYS_POOL_DONATE` (`bootstrap::fund_own_cspace`, `../src/bootstrap.rs`).
   The donation, `bootstrap::init_cspace_fund_pages`, is sized from this
   boot's `InitInfo`: an arena page per `syscall_abi::CSPACE_BODIES_PER_PAGE`
   of the bodies init's `CSpace` backs from here on (the split tails of its
-  later `MemoryAlloc` carves, the `SchedControl` split's children, and the
+  later `MemoryAlloc` carves, the baseline `SchedControl` band, and the
   `Interrupt`, `IoPort`, and per-aperture `Mmio` derivations it serves
   devmgr), the port-binding tables of init's two threads where an `IoPort`
   cap exists (`syscall_abi::IOPORT_BINDING_TABLE_PAGES` each), and a page
@@ -48,8 +48,8 @@ process creation to procmgr IPC.
   the fund, is reported FATAL once it is up. Serial writes before it, and
   on x86-64 every write once init-logd could not bind COM1's ports, are
   dropped, as a port access without the thread's binding faults.
-- Register the arena-backed IPC buffer page at `INIT_IPC_BUF_VA` with
-  the kernel (`syscall::ipc_buffer_set`, `../src/main.rs`).
+- Map the arena-backed IPC buffer page at `init_protocol::INIT_IPC_BUFFER_VA`,
+  the address the kernel created init's thread with (`../src/main.rs`).
 - Mint endpoint objects: init's bootstrap endpoint, procmgr's
   service endpoint, memmgr's service endpoint, svcmgr's service
   endpoint (`syscall::cap_create_endpoint`, `../src/main.rs`; minted here so procmgr can receive
@@ -503,7 +503,7 @@ The kernel populates init's CSpace before transferring control (see
 | Self-objects | `Thread`, `AddressSpace`, `CSpace` caps for init itself |
 | Memory | `Memory` caps covering every usable physical memory page |
 | MMIO | One `Mmio` cap per coarse MMIO aperture |
-| Interrupts | One root `Interrupt` range cap (narrowed per-device in userspace via `sys_irq_split`) |
+| Interrupts | One root `Interrupt` range cap (devmgr derives each line's cap from it) |
 | I/O ports (x86-64) | `IoPort` cap covering the full 64 KiB port space |
 | SBI (RISC-V) | `SbiControl` cap |
 | Firmware tables | Read-only `Memory` caps covering the ACPI RSDP page, each `AcpiReclaimable` region, and the DTB blob |

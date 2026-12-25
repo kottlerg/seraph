@@ -11,28 +11,25 @@
 //! reason).
 //!
 //! svctest attaches to the process (`ATTACH_PROCESS`), which gives it each
-//! listed thread's cap with `CONTROL`, `OBSERVE` and `UPCALL`, binds the
-//! main thread's and another thread's upcall class to an endpoint of its own
-//! under a debugger's binding, and posts each an upcall
-//! (`docs/fault-handling.md` § Asynchronous Upcalls). A thread blocked in a
-//! syscall returns from it, `Interrupted`, and is delivered the upcall there,
-//! fault-blocked with the syscall's result already in its registers. svctest
-//! stops it, which cancels the delivery, points it at a syscall instruction
-//! with the syscall number and first argument of its end, `SYS_ASPACE_EXIT`
-//! with its code, and clears its upcall binding: the start, which would
-//! deliver the upcall again, finds no handler bound and drops it, leaving the
-//! thread to resume at its registers. A thread stopped while
-//! blocked, without the upcall, would have its syscall's `Interrupted` written
-//! over those registers when started. The instruction is a `syscall` or
-//! `ecall` in an executable page of the process, other than the one the
-//! thread was blocked at: the riscv64 kernel steps past the `ecall` a
+//! listed thread's cap with `CONTROL`, `OBSERVE` and `UPCALL`, and suspends
+//! the main thread, and then another thread, by an upcall
+//! ([`crate::suspend`]). A thread blocked in a syscall returns from it,
+//! `Interrupted`, and is delivered the upcall there, with the syscall's
+//! result already in its registers. svctest receives the delivery and points
+//! the thread at a syscall instruction with the syscall number and first
+//! argument of its end, `SYS_ASPACE_EXIT` with its code. The instruction is a
+//! `syscall` or `ecall` in an executable page of the process, other than the
+//! one the thread was blocked at: the riscv64 kernel steps past the `ecall` a
 //! syscall-point delivery names unless the handler wrote another `pc`.
 //! svctest looks first in the page the thread was blocked in, and then in the
 //! process's other executable pages (`SYS_THREAD_LIST_PAGES`), since where a
 //! build places its syscall instructions decides whether that page holds
 //! another.
-//! svctest then starts the other thread, and the main thread once the other
-//! reads `Exited`.
+//! A thread receives one delivery at a time, so svctest binds the main
+//! thread's upcall class to a second endpoint once its registers are written:
+//! the delivery is made again there and waits, unreceived. svctest then
+//! resumes the other thread, and the main thread, by deleting that endpoint,
+//! once the other reads `Exited`.
 //!
 //! The other thread's end is the address space's first terminal end, which
 //! the kernel retains before the main thread starts, so every reader of the
@@ -46,28 +43,18 @@ use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use syscall_abi::{
-    CAP_INFO_THREAD_STATE, FAULT_CLASS_UPCALL, FAULT_KIND_UPCALL, FAULT_LABEL, MAX_PAGE_RUNS,
-    MAX_THREAD_MEM_COPY, PAGE_RUN_EXECUTE, PAGE_RUN_NO_COPY, PAGE_SIZE, PageRun,
-    RIGHTS_THREAD_OBSERVE, SYS_ASPACE_EXIT, THREAD_STATE_EXITED, UPCALL_ANY_INSTRUCTION,
+    CAP_INFO_THREAD_STATE, MAX_PAGE_RUNS, MAX_THREAD_MEM_COPY, PAGE_RUN_EXECUTE, PAGE_RUN_NO_COPY,
+    PAGE_SIZE, PageRun, RIGHTS_THREAD_OBSERVE, SYS_ASPACE_EXIT, THREAD_STATE_EXITED,
 };
 
 use crate::arch::current::{
-    IP_OFFSET, REGS_SIZE, SYSCALL_ARG0_OFFSET, SYSCALL_INSN, SYSCALL_INSN_ALIGN,
-    SYSCALL_INSN_BEFORE_IP, SYSCALL_NR_OFFSET,
+    IP_OFFSET, SYSCALL_ARG0_OFFSET, SYSCALL_INSN, SYSCALL_INSN_ALIGN, SYSCALL_INSN_BEFORE_IP,
+    SYSCALL_NR_OFFSET,
 };
+use crate::suspend::{Regs, Suspender, set_word};
 
-/// How long the phase waits, at most, for an upcall's delivery, and for the
-/// first thread to read `Exited`.
+/// How long the phase waits, at most, for the first thread to read `Exited`.
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The badge svctest's upcall bindings carry: procmgr's debugger binding
-/// kind over identity 2, as procmgr requires of a debugger's binding.
-const DEBUGGER_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
-    procmgr_labels::DEBUGGER_BINDING,
-    ipc::badge::Rights::NONE,
-    2,
-)
-.raw();
 
 /// End `process` from the first thread other than its main thread it lists,
 /// with `SYS_ASPACE_EXIT` of `other_code`, and then end its main thread with
@@ -83,28 +70,30 @@ pub(crate) fn end_two(authority: u64, process: u64, main_code: u32, other_code: 
             threads.len()
         )
     });
-    let endpoint =
-        std::os::seraph::create_endpoint().unwrap_or_else(|| panic!("{what}: an upcall endpoint"));
-    let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, DEBUGGER_BADGE)
-        .unwrap_or_else(|e| panic!("{what}: an upcall SEND ({e})"));
-    hold(main_cap, endpoint, send, main_code, what);
-    hold(other_cap, endpoint, send, other_code, what);
-    let (one, two) = (other_cap, main_cap);
-    syscall::thread_start(one).unwrap_or_else(|e| panic!("{what}: starting the first ({e})"));
+    let received = Suspender::new(what);
+    let waiting = Suspender::new(what);
+    received.redirect(main_cap, what, |regs| {
+        exits(main_cap, regs, main_code, what);
+    });
+    waiting.bind(main_cap, what);
+    received.redirect(other_cap, what, |regs| {
+        exits(other_cap, regs, other_code, what);
+    });
+    received.resume(other_cap, what);
     let start = Instant::now();
-    while syscall::cap_info(one, CAP_INFO_THREAD_STATE)
+    while syscall::cap_info(other_cap, CAP_INFO_THREAD_STATE)
         .is_ok_and(|packed| (packed >> 32) as u32 != THREAD_STATE_EXITED)
     {
         assert!(
             start.elapsed() < TIMEOUT,
-            "{what}: the first thread did not exit within {TIMEOUT:?}"
+            "{what}: the other thread did not exit within {TIMEOUT:?}"
         );
         let _ = syscall::thread_yield();
     }
-    // The teardown of a process procmgr reaped already refuses the start,
-    // which leaves the second thread stopped, with no end of its own.
-    let _ = syscall::thread_start(two);
-    for cap in threads.into_iter().chain([send, endpoint])
+    // The main thread runs on to its end, unless the teardown of a process
+    // procmgr reaped already ended it.
+    drop(waiting);
+    for cap in threads
     {
         let _ = syscall::cap_delete(cap);
     }
@@ -139,57 +128,17 @@ fn attach(authority: u64, process: u64, what: &str) -> Vec<u64>
     reply.caps().to_vec()
 }
 
-/// Take `thread` out of the syscall it is blocked in through an upcall to
-/// `endpoint`, bound through `send`, stop it there, and point it at a
-/// syscall instruction with the syscall number of `SYS_ASPACE_EXIT` and
-/// `code` as its argument.
-fn hold(thread: u64, endpoint: u64, send: u64, code: u32, what: &str)
+/// Point `regs`, those of the suspended `thread`, at a syscall instruction with
+/// the syscall number of `SYS_ASPACE_EXIT` and `code` as its argument.
+fn exits(thread: u64, regs: &mut Regs, code: u32, what: &str)
 {
-    syscall::thread_set_fault_handler(thread, send, FAULT_CLASS_UPCALL)
-        .unwrap_or_else(|e| panic!("{what}: binding a thread's upcall class ({e})"));
-    syscall::thread_post_upcall(thread, 0, UPCALL_ANY_INSTRUCTION)
-        .unwrap_or_else(|e| panic!("{what}: posting a thread an upcall ({e})"));
-    let timeout = u64::try_from(TIMEOUT.as_millis()).unwrap_or(u64::MAX);
-    // SAFETY: the IPC buffer is this thread's registered IPC buffer page.
-    let msg =
-        unsafe { ipc::ipc_recv_timeout(endpoint, std::os::seraph::current_ipc_buf(), timeout) }
-            .unwrap_or_else(|e| panic!("{what}: no upcall delivered within {TIMEOUT:?} ({e})"));
-    assert!(
-        msg.label == FAULT_LABEL && msg.word(0) == FAULT_KIND_UPCALL,
-        "{what}: a message other than the upcall ({:#x}, kind {})",
-        msg.label,
-        msg.word(0)
-    );
-    // The stop cancels the delivery, which the start would make again; the
-    // binding cleared below makes the start drop the upcall instead, so the
-    // thread resumes at the registers written below.
-    syscall::thread_stop(thread).unwrap_or_else(|e| panic!("{what}: stopping a thread ({e})"));
-    let mut regs = [0u8; REGS_SIZE];
-    syscall::thread_read_regs(thread, &mut regs)
-        .unwrap_or_else(|e| panic!("{what}: reading a stopped thread's registers ({e})"));
-    let own = word(&regs, IP_OFFSET).wrapping_sub(SYSCALL_INSN_BEFORE_IP);
+    let own = word(regs, IP_OFFSET).wrapping_sub(SYSCALL_INSN_BEFORE_IP);
     let site = syscall_site(thread, own).unwrap_or_else(|| {
         panic!("{what}: no executable page holds a syscall instruction but {own:#x}")
     });
-    let (nr, arg0) = (SYS_ASPACE_EXIT, u64::from(code));
-    for (offset, value) in [
-        (IP_OFFSET, site),
-        (SYSCALL_NR_OFFSET, nr),
-        (SYSCALL_ARG0_OFFSET, arg0),
-    ]
-    {
-        regs.get_mut(offset..offset.saturating_add(8))
-            .unwrap_or_else(|| panic!("{what}: offset {offset} within the register file"))
-            .copy_from_slice(&value.to_ne_bytes());
-    }
-    // SAFETY: the thread is the attached process's, bound to its address
-    // space, so the frame it resumes on touches none of svctest's memory; it
-    // resumes at a syscall instruction of its own executable pages and ends
-    // there.
-    unsafe { syscall::thread_write_regs(thread, &regs) }
-        .unwrap_or_else(|e| panic!("{what}: writing a stopped thread's registers ({e})"));
-    syscall::thread_set_fault_handler(thread, 0, FAULT_CLASS_UPCALL)
-        .unwrap_or_else(|e| panic!("{what}: clearing a thread's upcall class ({e})"));
+    set_word(regs, IP_OFFSET, site, what);
+    set_word(regs, SYSCALL_NR_OFFSET, SYS_ASPACE_EXIT, what);
+    set_word(regs, SYSCALL_ARG0_OFFSET, u64::from(code), what);
 }
 
 /// The address of a syscall instruction in an executable page of `thread`'s
@@ -260,8 +209,8 @@ fn site_in_page(thread: u64, page: u64, own: u64) -> Option<u64>
         .find(|&site| site != own)
 }
 
-/// The register-file word at `offset`.
-fn word(regs: &[u8; REGS_SIZE], offset: usize) -> u64
+/// The word of `regs` at `offset`.
+fn word(regs: &Regs, offset: usize) -> u64
 {
     regs.get(offset..offset.saturating_add(8))
         .and_then(|b| b.try_into().ok())

@@ -107,6 +107,7 @@ use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_create, fs_open_in, fs_session};
 use crate::ipc_util::ns::{ns_forward, ns_lookup, ns_stat};
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -818,7 +819,7 @@ fn driver_sets_phase(caps: &Caps)
     );
 }
 
-/// vfsd's threads that create a filesystem driver, stopped: vfsd begins the
+/// vfsd's threads that create a filesystem driver, suspended: vfsd begins the
 /// restart of a driver that dies, tears the dead one down, and then waits for
 /// one of them to create the new one, with no bound, so the restart stays
 /// under way until [`HeldStarts::release`]. No other request of vfsd's uses
@@ -827,11 +828,13 @@ struct HeldStarts
 {
     /// The threads' caps.
     threads: Vec<u64>,
+    /// What keeps them from running.
+    suspended: Suspended,
 }
 
 impl HeldStarts
 {
-    /// Find the threads and stop them. Idle, they are the threads of vfsd past
+    /// Find the threads and suspend them. Idle, they are the threads of vfsd past
     /// [`VFSD_WORKERS_FROM`] that wait on a condition variable, each parked in
     /// `SYS_NOTIFICATION_WAIT`; its other threads wait in a receive or on the
     /// watch set. A thread that waits for a lock parks there too, for as long
@@ -874,21 +877,16 @@ impl HeldStarts
                 let _ = syscall::cap_delete(cap);
             }
         }
-        for &thread in &threads
-        {
-            syscall::thread_stop(thread)
-                .unwrap_or_else(|e| panic!("{phase}: stopping a thread of vfsd ({e})"));
-        }
-        Self { threads }
+        let suspended = Suspended::new(&threads, phase);
+        Self { threads, suspended }
     }
 
-    /// Start the threads again.
-    fn release(self, phase: &str)
+    /// Let the threads run on.
+    fn release(self)
     {
+        drop(self.suspended);
         for thread in self.threads
         {
-            syscall::thread_start(thread)
-                .unwrap_or_else(|e| panic!("{phase}: starting a thread of vfsd ({e})"));
             let _ = syscall::cap_delete(thread);
         }
     }
@@ -1005,7 +1003,7 @@ fn driver_restart_phase(caps: &Caps)
         new_data_driver(authority, &seen).is_none(),
         "{phase}: vfsd created a driver with the threads that create one stopped"
     );
-    held.release(phase);
+    held.release();
     let after = owner_root_after_restart(minter, &session, root, authority, &seen, phase);
     assert!(
         !answered(before, UNSERVED_BOUND_MS),

@@ -35,6 +35,7 @@ mod job_control;
 mod job_tree;
 mod loader;
 mod process;
+mod request;
 mod restore;
 mod retained;
 mod snapshot;
@@ -43,7 +44,7 @@ mod trust_store;
 mod unsealed;
 mod view_install;
 
-use ipc::badge::Badge;
+use ipc::procmgr_labels::ProcmgrOp;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 // Brings `configure_pipe` / `configure_namespace` into method-call scope; their
@@ -54,6 +55,7 @@ use process_table::app_read::{Deadline, SealCache};
 use process_table::client_waits::ClientWaits;
 use process_table::holds::{HoldEvent, StopCause};
 use process_table::jobs::JobVerbKind;
+use request::Request;
 use std::os::seraph::startup_info;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -683,92 +685,44 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
     }
 }
 
-/// Whether procmgr's request gate refuses `req`, of label `label`, set
-/// in `reply` when it does.
-///
-/// A label is served only on a badge of a kind procmgr serves it on
-/// (`sender_refusal`): a process handle, a badge of kind `PROCESS_HANDLE`
-/// over its child's badge, is refused the labels that name their sender,
-/// so its holder can neither declare the child nor register a thread into
-/// the child's registry; the labels of a handle alone, such as
-/// `BIND_DEATH_OBSERVER`, are refused on any other badge, so only the
-/// creator chooses who observes the child; and a release token is served
-/// `RELEASE_HOLD` alone.
-///
-/// procmgr's app labels, every label of `procmgr_labels::HANDLE_GATED_LABELS`
-/// and every request on a handle of a kind `procmgr_labels::HANDLE_TABLE` names
-/// other than a process handle (a launcher handle, a job-control handle, a view
-/// installer, a session creator, a job root, a verified-index handle, a tree
-/// creator) are checked against their request-gate rows
-/// (`process_table::request_gate`) before anything reads them: their badge
-/// kind, rights, word count and cap count. So such a handle is served only the
-/// labels of those rows, each with its right: a session creator the creates
-/// and, each with its right, `MINT_VIEW_INSTALLER`, `CONFIGURE_TREE` and
-/// `TRUST_EXTEND`. A refused request's caps are deleted.
-fn gate_refused(label: u64, req: &IpcMessage, reply: &mut Reply) -> bool
-{
-    let refused = match process_table::request_gate(label, req.badge)
-    {
-        process_table::RequestGate::App => ipc::gate::gate(&procmgr_labels::APP_TABLE, req)
-            .err()
-            .map(|r| r.reply()),
-        process_table::RequestGate::Handle => ipc::gate::gate(&procmgr_labels::HANDLE_TABLE, req)
-            .err()
-            .map(|r| r.reply()),
-        process_table::RequestGate::Sender =>
-        {
-            process_table::sender_refusal(label & 0xFFFF, req.badge).map(|code| {
-                release_caps(req.caps());
-                IpcMessage::builder(code).build()
-            })
-        }
-    };
-    refused.map(|refusal| reply.set(refusal)).is_some()
-}
-
 /// Serve one request a worker received on the service endpoint, on that
-/// worker's IPC buffer `ipc_buf`. Each arm takes the table lock only for its
-/// own reads and writes of the table, and makes its IPC calls with no lock
-/// held (services/procmgr/README.md § Concurrency).
+/// worker's IPC buffer `ipc_buf`. The request gate
+/// (`procmgr_labels::TABLE`) admits it first ([`Request::admit`]), so an arm
+/// runs only for a label its table serves on the request's badge, with the
+/// rights and the word and cap counts of its row. Each arm takes the table
+/// lock only for its own reads and writes of the table, and makes its IPC
+/// calls with no lock held (services/procmgr/README.md § Concurrency).
 #[expect(
     clippy::too_many_lines,
     reason = "one match arm per procmgr label, each a few lines that hand the request to its \
               handler; splitting the match would scatter the dispatch table"
 )]
-fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn dispatch_ipc(msg: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let headroom = hold_cspace_headroom(ctx.self_cspace);
     // A crash service or a debugger watch that is a thread other than its
     // process's main thread posts no death when it exits, so every request
     // makes the checks before it is served, as the reaper does on a death.
     reap_checks(ctx);
-    let mut req = *req;
-    let label = req.label;
-    if gate_refused(label, &req, reply)
+    let req = match Request::admit(msg)
     {
-        return;
-    }
-    // The handle a `NARROW` is sent on, as received: its rights bound the
-    // narrower handle's; the badge a create is sent on, whose kind and
-    // rights may admit a hidden entry and make the child a session root; and
-    // the kind that says whether a handle names a job.
-    let mut sender = req.badge;
+        Ok(req) => req,
+        Err(refused) =>
+        {
+            reply.set(refused.reply());
+            return;
+        }
+    };
     if headroom == process_table::Headroom::Short
-        && let Some(code) = process_table::headroom_refusal(label & 0xFFFF)
+        && let Some(code) = process_table::headroom_refusal(req.op())
     {
         release_caps(req.caps());
         reply.set_status(code);
         return;
     }
-    let (badge, _) = process_table::request_badge(req.badge);
-    req.badge = badge;
-    // A create on a tree creator is served as one on the session creator it
-    // was minted on, by that creator's holder, its child recorded with the
-    // tree creator's set (`trust::tree_create`); the gate served a tree
-    // creator its creates and `RELEASE_TREE_CREATOR` alone.
-    let given = match trust::serve_tree_creator(label & 0xFFFF, &mut sender, &mut req, ctx)
+    let req = match trust::serve_tree_creator(req, ctx)
     {
-        Ok(given) => given,
+        Ok(req) => req,
         Err(code) =>
         {
             release_caps(req.caps());
@@ -776,43 +730,32 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             return;
         }
     };
-    let badge = req.badge;
+    let req = &req;
 
     // Every cap a request transfers has already moved into procmgr's
-    // CSpace. Each arm releases the caps its wire layout does not name, and
-    // every cap on a reject arm, so a padded or refused request cannot grow
-    // procmgr's CSpace (`services/procmgr/docs/ipc-interface.md`
-    // § Capability Transfer).
-    match label & 0xFFFF
+    // CSpace. Each arm keeps or releases every one of them, on a reject arm
+    // too, so no request grows procmgr's CSpace
+    // (`services/procmgr/docs/ipc-interface.md` § Capability Transfer).
+    match req.op()
     {
-        procmgr_labels::CREATE_PROCESS =>
-        {
-            handle_create(
-                &req,
-                sender,
-                given,
-                ipc_buf,
-                ctx,
-                ObjectSource::Module,
-                reply,
-            );
-        }
+        ProcmgrOp::CreateProcess => handle_create(req, ipc_buf, ctx, ObjectSource::Module, reply),
+        ProcmgrOp::CreateFromFile => handle_create(req, ipc_buf, ctx, ObjectSource::File, reply),
+        ProcmgrOp::CreateFromApp => app_create::handle_create_from_app(req, ipc_buf, ctx, reply),
+        ProcmgrOp::CreateUnsealed => unsealed::handle_create_unsealed(req, ipc_buf, ctx, reply),
 
-        procmgr_labels::START_PROCESS =>
+        ProcmgrOp::StartProcess =>
         {
-            release_caps(req.caps());
             let status = match procmgr_labels::start_numbers(req.words())
             {
-                Ok(numbers) => start_in_job(badge, numbers, ctx),
+                Ok(numbers) => start_in_job(req.badge(), numbers, ctx),
                 Err(code) => code,
             };
             reply.set_status(status);
         }
 
-        procmgr_labels::DESTROY_PROCESS =>
+        ProcmgrOp::DestroyProcess =>
         {
-            release_caps(req.caps());
-            // Badge from ipc_recv identifies which process to destroy, with
+            // The badge identifies which process to destroy, with
             // every process below it. Each exit is recorded like a reaped
             // death's, so a `QUERY_PROCESS` racing a death drain the destroy
             // overtook still answers `EXITED`. The destroy returns once
@@ -821,102 +764,95 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // reply follows memmgr's reclaim whatever the destroy found.
             // On a handle naming a job, every process of the job is
             // destroyed so (`process::destroy_job`).
-            destroy_named(sender, badge, ipc_buf, ctx);
+            destroy_named(req, ipc_buf, ctx);
             reply_status_now(reply, procmgr_errors::SUCCESS, ctx.self_endpoint, ipc_buf);
             // A destroyed process may have been the crash service or an
             // attached debugger.
             reap_checks(ctx);
         }
 
-        procmgr_labels::DESTROY_CHILD =>
+        ProcmgrOp::DestroyChild =>
         {
-            release_caps(req.caps());
-            // Served on a process or launcher handle alone (`sender_refusal`,
-            // `procmgr_labels::HANDLE_TABLE`): the badge names the parent,
-            // `data[0]` the child.
-            let code =
-                if process::destroy_child(badge, req.word(0), ctx.memmgr_ep, ipc_buf, &ctx.tables)
+            // The badge names the parent, `data[0]` the child.
+            let code = if process::destroy_child(
+                req.badge(),
+                req.word(0),
+                ctx.memmgr_ep,
+                ipc_buf,
+                &ctx.tables,
+            )
+            {
+                procmgr_errors::SUCCESS
+            }
+            else
+            {
+                procmgr_errors::INVALID_BADGE
+            };
+            reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
+            reap_checks(ctx);
+        }
+
+        ProcmgrOp::Narrow => handle_narrow(req, ctx, reply),
+
+        // The kernel call of these three waits on no lock
+        // (`job_control::transition`); a `STOP_SELF`'s reply reaches its
+        // sender after a `CONTINUE`.
+        ProcmgrOp::Stop =>
+        {
+            let event = HoldEvent::Stop(StopCause::Requested);
+            reply.set_status(stop_or_continue(req, event, JobVerbKind::Stop, ctx));
+        }
+        ProcmgrOp::Continue =>
+        {
+            let verb = JobVerbKind::Continue;
+            reply.set_status(stop_or_continue(req, HoldEvent::Continue, verb, ctx));
+        }
+        ProcmgrOp::StopSelf =>
+        {
+            let event = HoldEvent::Stop(StopCause::OwnRequest);
+            let code = job_control::handle_stop_or_continue(&ctx.tables, req.badge(), event);
+            reply.set_status(code);
+        }
+
+        ProcmgrOp::Observe =>
+        {
+            let job = named_job(req, ctx);
+            reply.set_status(job_control::handle_observe(req, job, &ctx.tables));
+        }
+        ProcmgrOp::Interrupt => serve_interrupt(req, ipc_buf, ctx, reply),
+        ProcmgrOp::TakeEvents => serve_take_events(req, ctx, reply),
+        ProcmgrOp::ExitAs => serve_exit_as(req, ipc_buf, ctx, reply),
+        ProcmgrOp::ListChildren => handle_list_children(req, ipc_buf, ctx, reply),
+
+        // A registration makes no syscall; it runs under the table lock.
+        ProcmgrOp::RegisterEndQueue =>
+        {
+            handle_register_end_queue(req, &mut ctx.tables.lock().table, reply);
+        }
+
+        ProcmgrOp::ReleaseHold =>
+        {
+            // The badge is the torn-down child's, which the release token it
+            // came on names.
+            let released = process::release_hold(req.badge(), ctx.memmgr_ep, ipc_buf, &ctx.tables);
+            reply.set_status(
+                if released
                 {
                     procmgr_errors::SUCCESS
                 }
                 else
                 {
                     procmgr_errors::INVALID_BADGE
-                };
-            reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
-            reap_checks(ctx);
+                },
+            );
         }
 
-        procmgr_labels::NARROW =>
+        ProcmgrOp::QueryProcess =>
         {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: no cap, two words,
-            // a launcher handle carrying `LAUNCHER_RIGHT_NARROW`.
-            handle_narrow(&req, sender, ctx, reply);
-        }
-
-        procmgr_labels::STOP | procmgr_labels::CONTINUE | procmgr_labels::STOP_SELF =>
-        {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: no word, no cap; a
-            // handle carrying the right of the label's name, a process handle,
-            // or, for `STOP_SELF`, the sender's own cap. The kernel call
-            // waits on no lock (`job_control::transition`); a `STOP_SELF`'s
-            // reply reaches its sender after a `CONTINUE`. A `STOP` or a
-            // `CONTINUE` on a handle naming a job acts on each of its members
-            // (`job_control::job_stop_or_continue`).
-            reply.set_status(serve_stop_or_continue(label & 0xFFFF, sender, badge, ctx));
-        }
-
-        procmgr_labels::OBSERVE =>
-        {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: one or two words,
-            // one cap.
-            let job = named_job(sender, badge, ctx);
-            reply.set_status(job_control::handle_observe(&req, job, &ctx.tables));
-        }
-
-        procmgr_labels::INTERRUPT =>
-        {
-            let job = named_job(sender, badge, ctx);
-            serve_interrupt(&req, job, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::TAKE_EVENTS => serve_take_events(&req, ctx, reply),
-
-        procmgr_labels::EXIT_AS => serve_exit_as(&req, ipc_buf, ctx, reply),
-
-        procmgr_labels::LIST_CHILDREN =>
-        {
-            release_caps(req.caps());
-            handle_list_children(&req, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::REGISTER_END_QUEUE =>
-        {
-            // A registration makes no syscall; it runs under the table lock.
-            handle_register_end_queue(&req, &mut ctx.tables.lock().table, reply);
-        }
-
-        procmgr_labels::RELEASE_HOLD =>
-        {
-            release_caps(req.caps());
-            // Badge from ipc_recv: the release token of the torn-down child
-            // whose held reclaim the creator releases.
-            let code = match process::release_hold(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables)
-            {
-                Ok(()) => procmgr_errors::SUCCESS,
-                Err(process_table::ReleaseRefusal::Unauthorized) => procmgr_errors::UNAUTHORIZED,
-                Err(process_table::ReleaseRefusal::NotHeld) => procmgr_errors::INVALID_BADGE,
-            };
-            reply.set_status(code);
-        }
-
-        procmgr_labels::QUERY_PROCESS =>
-        {
-            release_caps(req.caps());
-            // Badge identifies which process to query. Reply data:
+            // Reply data:
             //   word 0 = state code (see `procmgr_process_state`)
             //   word 1 = exit_reason (only meaningful for `EXITED`)
-            let (state, exit_reason) = resolve_query_state(badge, &mut ctx.tables.lock());
+            let (state, exit_reason) = resolve_query_state(req.badge(), &mut ctx.tables.lock());
             let msg = IpcMessage::builder(procmgr_errors::SUCCESS)
                 .word(0, state)
                 .word(1, exit_reason)
@@ -924,180 +860,142 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             reply.set(msg);
         }
 
-        procmgr_labels::BIND_DEATH_OBSERVER =>
+        // A bind makes syscalls only, under the table lock.
+        ProcmgrOp::BindDeathObserver =>
         {
-            // A bind makes syscalls only, under the table lock.
-            handle_bind_death_observer(&req, &ctx.tables.lock().table, reply);
+            handle_bind_death_observer(req, &ctx.tables.lock().table, reply);
         }
 
-        procmgr_labels::CREATE_FROM_FILE =>
+        ProcmgrOp::ReadVerified => handle_read_verified(req, ipc_buf, ctx, reply),
+        ProcmgrOp::ReadAppFile => app_read::handle_read_app_file(req, ipc_buf, ctx, reply),
+
+        ProcmgrOp::OpenIndex => trust::handle_open_index(req, ipc_buf, ctx, reply),
+        ProcmgrOp::ReadMember => trust::handle_read_member(req, ipc_buf, ctx, reply),
+        ProcmgrOp::ReadIndex => trust::handle_read_index(req, ipc_buf, ctx, reply),
+        ProcmgrOp::TrustExtend => trust::handle_trust_extend(req, ipc_buf, ctx, reply),
+        // The badge names the record of the index or of the tree creator.
+        ProcmgrOp::CloseIndex => trust::handle_close_index(req.badge(), ipc_buf, ctx, reply),
+        ProcmgrOp::ReleaseTreeCreator =>
         {
-            handle_create(&req, sender, given, ipc_buf, ctx, ObjectSource::File, reply);
+            trust::handle_release_tree_creator(req.badge(), ipc_buf, ctx, reply);
         }
 
-        procmgr_labels::READ_VERIFIED =>
+        ProcmgrOp::MintViewInstaller => view_install::handle_mint_view_installer(req, ctx, reply),
+        ProcmgrOp::InstallView => view_install::handle_install_view(req, ctx, reply),
+
+        ProcmgrOp::ConfigureTree => job_tree::handle_configure_tree(req, ctx, reply),
+        ProcmgrOp::ListJobs => job_tree::handle_list_jobs(req, ipc_buf, ctx, reply),
+        ProcmgrOp::DestroyJob => job_tree::handle_destroy_job(req, ipc_buf, ctx, reply),
+
+        ProcmgrOp::QueryIdentity => app_create::handle_query_identity(req, ipc_buf, ctx, reply),
+        ProcmgrOp::QueryRoot => app_create::handle_query_root(req, ipc_buf, ctx, reply),
+        ProcmgrOp::QuerySenderIdentity =>
         {
-            handle_read_verified(&req, ipc_buf, ctx, reply);
+            app_create::handle_query_sender_identity(req, ctx, reply);
         }
 
-        procmgr_labels::READ_APP_FILE =>
+        ProcmgrOp::Snapshot => handle_snapshot(req, ipc_buf, ctx, reply),
+        ProcmgrOp::Quiesce => handle_quiesce(req, ipc_buf, ctx, reply),
+        ProcmgrOp::Checkpoint => handle_checkpoint(req, ipc_buf, ctx, reply),
+
+        // Each maps the child's ProcessInfo page and copies caps into its
+        // CSpace: syscalls, and a failed copy's log line, under the table
+        // lock (services/procmgr/README.md § Concurrency).
+        ProcmgrOp::ConfigurePipe =>
         {
-            app_read::handle_read_app_file(&req, ipc_buf, ctx, reply);
+            handle_configure_pipe(req, ctx.self_aspace, &mut ctx.tables.lock().table, reply);
+        }
+        ProcmgrOp::ConfigureCreator =>
+        {
+            handle_configure_creator(req, ctx.self_aspace, &mut ctx.tables.lock().table, reply);
+        }
+        ProcmgrOp::ConfigureNamespace =>
+        {
+            handle_configure_namespace(req, &mut ctx.tables.lock().table, reply);
         }
 
-        procmgr_labels::CREATE_FROM_APP =>
+        ProcmgrOp::RegisterDeathEq => handle_register_death_eq(req, reply),
+        ProcmgrOp::QueryLiveProcesses =>
         {
-            app_create::handle_create_from_app(&req, sender, given, ipc_buf, ctx, reply);
+            handle_query_live_processes(req, &ctx.tables.lock().table, reply);
         }
 
-        procmgr_labels::CREATE_UNSEALED =>
+        ProcmgrOp::RegisterInitTeardown =>
         {
-            // Admitted by `procmgr_labels::APP_TABLE` on a client badge alone.
-            unsealed::handle_create_unsealed(&req, sender, ipc_buf, ctx, reply);
+            init_reap::handle_register(req, ipc_buf, ctx.self_endpoint, &ctx.deaths, reply);
+        }
+        ProcmgrOp::InitTeardownDone => init_reap::handle_done(req, reply),
+        ProcmgrOp::QueryInitReap => init_reap::handle_query(reply),
+
+        // It reads no table and calls the crash decliner.
+        ProcmgrOp::RegisterCrashService =>
+        {
+            handle_register_crash_service(req, ipc_buf, ctx.self_endpoint, reply);
+        }
+        ProcmgrOp::CrashReporter => handle_crash_reporter(req, ctx, reply),
+
+        // These call memmgr outside the table lock.
+        ProcmgrOp::MakeResident =>
+        {
+            handle_make_resident(req, ipc_buf, &ctx.tables, ctx.memmgr_ep, reply);
+        }
+        ProcmgrOp::MakePrivate =>
+        {
+            handle_make_private(req, ipc_buf, &ctx.tables, ctx.memmgr_ep, reply);
+        }
+        ProcmgrOp::QueryResidency =>
+        {
+            handle_query_residency(req, ipc_buf, &ctx.tables, ctx.memmgr_ep, reply);
+        }
+        ProcmgrOp::DeclareNoDebug =>
+        {
+            // A process of a tree marked no-opt-out declares nothing; the
+            // mark never changes once the process starts, so the check holds
+            // after the lock.
+            let allowed = ctx.tables.lock().table.opt_out(req.badge());
+            match allowed
+            {
+                Ok(()) =>
+                {
+                    handle_declare_no_debug(
+                        req.badge(),
+                        ipc_buf,
+                        &ctx.tables,
+                        ctx.memmgr_ep,
+                        reply,
+                    );
+                }
+                Err(code) => reply.set_status(code),
+            }
         }
 
-        procmgr_labels::OPEN_INDEX
-        | procmgr_labels::READ_MEMBER
-        | procmgr_labels::READ_INDEX
-        | procmgr_labels::CLOSE_INDEX
-        | procmgr_labels::TRUST_EXTEND
-        | procmgr_labels::RELEASE_TREE_CREATOR =>
+        // These are served under the table lock: each makes syscalls
+        // (`ATTACH_PROCESS`'s reply among them), and a failed rebind's log
+        // line (services/procmgr/README.md § Concurrency).
+        ProcmgrOp::AttachProcess =>
         {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`, each on its badge
-            // kind and right, with its word and cap counts.
-            trust::dispatch(label & 0xFFFF, &req, sender, ipc_buf, ctx, reply);
+            let table = &mut ctx.tables.lock().table;
+            handle_attach_process(req, ipc_buf, table, ctx.self_endpoint, reply);
         }
-
-        procmgr_labels::MINT_VIEW_INSTALLER =>
+        ProcmgrOp::ListProcesses => handle_list_processes(req, &ctx.tables.lock().table, reply),
+        ProcmgrOp::DetachProcess => handle_detach_process(req, &mut ctx.tables.lock().table, reply),
+        ProcmgrOp::RegisterThread =>
         {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: a session creator
-            // with the view-installer right, one cap, no word.
-            view_install::handle_mint_view_installer(&req, ctx, reply);
+            handle_register_thread(req, &mut ctx.tables.lock().table, headroom, reply);
         }
-
-        procmgr_labels::INSTALL_VIEW =>
+        ProcmgrOp::DeclareNoCore =>
         {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: a view installer,
-            // whose root the request's badge now names.
-            view_install::handle_install_view(&req, ctx, reply);
+            // The mark is read by `ATTACH_PROCESS` alone
+            // (`services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_CORE`).
+            let table = &mut ctx.tables.lock().table;
+            let code = match table.opt_out(req.badge())
+            {
+                Err(code) => code,
+                Ok(()) if table.declare_no_core(req.badge()) => procmgr_errors::SUCCESS,
+                Ok(()) => procmgr_errors::INVALID_BADGE,
+            };
+            reply.set_status(code);
         }
-
-        procmgr_labels::CONFIGURE_TREE =>
-        {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: a session creator
-            // with the configure-tree right, one word or two, one cap or two.
-            job_tree::handle_configure_tree(&req, ctx, reply);
-        }
-
-        procmgr_labels::LIST_JOBS =>
-        {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: a job root with the
-            // list right, no cap.
-            job_tree::handle_list_jobs(&req, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::DESTROY_JOB =>
-        {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: a job root with the
-            // destroy right, no cap.
-            job_tree::handle_destroy_job(&req, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::QUERY_IDENTITY =>
-        {
-            app_create::handle_query_identity(&req, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::QUERY_ROOT =>
-        {
-            app_create::handle_query_root(&req, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::QUERY_SENDER_IDENTITY =>
-        {
-            // Admitted by `procmgr_labels::APP_TABLE`: a client badge
-            // carrying `DEATH_EQ_AUTHORITY`, two words, no cap.
-            app_create::handle_query_sender_identity(&req, ctx, reply);
-        }
-
-        procmgr_labels::CRASH_REPORTER =>
-        {
-            // Admitted by `procmgr_labels::APP_TABLE`: a client badge
-            // carrying `DEBUG_AUTHORITY`, one word, no cap.
-            handle_crash_reporter(&req, ctx, reply);
-        }
-
-        procmgr_labels::SNAPSHOT =>
-        {
-            handle_snapshot(&req, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::QUIESCE =>
-        {
-            handle_quiesce(&req, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::CHECKPOINT =>
-        {
-            handle_checkpoint(&req, ipc_buf, ctx, reply);
-        }
-
-        procmgr_labels::CONFIGURE_PIPE =>
-        {
-            // Maps the child's ProcessInfo page and copies caps into its
-            // CSpace: syscalls, and a failed copy's log line, under the
-            // table lock (services/procmgr/README.md § Concurrency).
-            handle_configure_pipe(&req, ctx.self_aspace, &mut ctx.tables.lock().table, reply);
-        }
-
-        procmgr_labels::CONFIGURE_NAMESPACE =>
-        {
-            handle_configure_namespace(&req, &mut ctx.tables.lock().table, reply);
-        }
-
-        procmgr_labels::CONFIGURE_CREATOR =>
-        {
-            // Maps the child's ProcessInfo page and copies the cap into its
-            // CSpace under the table lock, as CONFIGURE_PIPE does.
-            handle_configure_creator(&req, ctx.self_aspace, &mut ctx.tables.lock().table, reply);
-        }
-
-        procmgr_labels::REGISTER_DEATH_EQ =>
-        {
-            handle_register_death_eq(&req, reply);
-        }
-
-        procmgr_labels::QUERY_LIVE_PROCESSES =>
-        {
-            release_caps(req.caps());
-            handle_query_live_processes(&req, &ctx.tables.lock().table, reply);
-        }
-
-        procmgr_labels::REGISTER_INIT_TEARDOWN =>
-        {
-            init_reap::handle_register(&req, ipc_buf, ctx.self_endpoint, &ctx.deaths, reply);
-        }
-
-        procmgr_labels::INIT_TEARDOWN_DONE =>
-        {
-            init_reap::handle_done(&req, reply);
-        }
-
-        procmgr_labels::QUERY_INIT_REAP =>
-        {
-            init_reap::handle_query(&req, reply);
-        }
-
-        // The debug-authority and thread-registry labels, and unknown opcodes.
-        _ => dispatch_debug(
-            &req,
-            ipc_buf,
-            &ctx.tables,
-            ctx.memmgr_ep,
-            headroom,
-            ctx.self_endpoint,
-            reply,
-        ),
     }
 }
 
@@ -1120,37 +1018,21 @@ pub(crate) fn release_caps(caps: &[u64])
 /// process's death entry (`process::forward_death_to_logd`).
 ///
 /// Wire format:
-/// * `caller badge` MUST be a client badge carrying
-///   `procmgr_labels::DEATH_EQ_AUTHORITY`
+/// * a client badge carrying `procmgr_labels::DEATH_EQ_AUTHORITY`
 ///   (who holds it is in `services/procmgr/docs/ipc-interface.md`
 ///   § `REGISTER_DEATH_EQ`).
 /// * `caps[0]` = `EventQueue` cap with POST right.
 ///
 /// Reply: `procmgr_errors::SUCCESS` once stored, in place of the queue a
 /// previous registration stored, whose cap is deleted
-/// (`process::install_logd_death_eq`); `UNAUTHORIZED` if the caller lacks
-/// the authority badge; `INVALID_ARGUMENT` if no cap (or a zero cap)
-/// arrives. Every refused request has its transferred caps deleted, and so do
-/// caps past `caps[0]`.
+/// (`process::install_logd_death_eq`); `INVALID_ARGUMENT` for a null
+/// `caps[0]`.
 ///
 /// It writes no log line: the registering logd waits on this reply before its
 /// owner thread takes the log endpoint.
-fn handle_register_death_eq(req: &IpcMessage, reply: &mut Reply)
+fn handle_register_death_eq(req: &Request<'_>, reply: &mut Reply)
 {
-    let caps = req.caps();
-    if !process_table::death_eq_authorized(req.badge)
-    {
-        release_caps(caps);
-        reply.set_status(procmgr_errors::UNAUTHORIZED);
-        return;
-    }
-    let Some((&logd_eq, extra)) = caps.split_first()
-    else
-    {
-        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
-    release_caps(extra);
+    let logd_eq = req.cap(0);
     if logd_eq == 0
     {
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
@@ -1166,132 +1048,21 @@ fn handle_register_death_eq(req: &IpcMessage, reply: &mut Reply)
     reply.set_status(procmgr_errors::SUCCESS);
 }
 
-/// Dispatch the debug-authority labels, `REGISTER_CRASH_SERVICE`,
-/// `ATTACH_PROCESS`, `LIST_PROCESSES`, `DETACH_PROCESS`, `MAKE_RESIDENT`,
-/// `MAKE_PRIVATE`, `QUERY_RESIDENCY`, `DECLARE_NO_DEBUG`,
-/// `DECLARE_NO_CORE`, and `REGISTER_THREAD`, and answer any other opcode
-/// `UNKNOWN_OPCODE`, deleting the caps it carried. Every label but
-/// `REGISTER_CRASH_SERVICE`, which reads no table and calls the crash
-/// decliner, and `MAKE_RESIDENT`, `MAKE_PRIVATE`, `QUERY_RESIDENCY` and
-/// `DECLARE_NO_DEBUG`, which call memmgr at `memmgr_ep` outside the lock, is
-/// served under the table lock: each makes syscalls (`ATTACH_PROCESS`'s reply
-/// among them), and a failed rebind's log line
-/// (services/procmgr/README.md § Concurrency). `headroom` is the request's
-/// hold of procmgr's `CSpace`, which `REGISTER_THREAD` reads; `service_ep`
-/// is the endpoint the worker serves, which a reply sent before work names.
-fn dispatch_debug(
-    req: &IpcMessage,
-    ipc_buf: *mut u64,
-    tables: &process::Tables,
-    memmgr_ep: u64,
-    headroom: process_table::Headroom,
-    service_ep: u64,
-    reply: &mut Reply,
-)
-{
-    let label = req.label & 0xFFFF;
-    if label == procmgr_labels::REGISTER_CRASH_SERVICE
-    {
-        handle_register_crash_service(req, ipc_buf, service_ep, reply);
-        return;
-    }
-    if label == procmgr_labels::MAKE_RESIDENT
-    {
-        release_caps(req.caps());
-        handle_make_resident(req, ipc_buf, tables, memmgr_ep, reply);
-        return;
-    }
-    if label == procmgr_labels::MAKE_PRIVATE
-    {
-        release_caps(req.caps());
-        handle_make_private(req, ipc_buf, tables, memmgr_ep, reply);
-        return;
-    }
-    if label == procmgr_labels::QUERY_RESIDENCY
-    {
-        release_caps(req.caps());
-        handle_query_residency(req, ipc_buf, tables, memmgr_ep, reply);
-        return;
-    }
-    if label == procmgr_labels::DECLARE_NO_DEBUG
-    {
-        release_caps(req.caps());
-        // A process of a tree marked no-opt-out declares nothing; the mark
-        // never changes once the process starts, so the check holds after
-        // the lock.
-        let allowed = tables.lock().table.opt_out(req.badge);
-        if let Err(code) = allowed
-        {
-            reply.set_status(code);
-            return;
-        }
-        handle_declare_no_debug(req.badge, ipc_buf, tables, memmgr_ep, reply);
-        return;
-    }
-    let table = &mut tables.lock().table;
-    match label
-    {
-        procmgr_labels::ATTACH_PROCESS =>
-        {
-            let (watch, extra) = req
-                .caps()
-                .split_first()
-                .map_or((0, &[][..]), |(&c, rest)| (c, rest));
-            release_caps(extra);
-            handle_attach_process(req, ipc_buf, table, watch, service_ep, reply);
-        }
-        procmgr_labels::LIST_PROCESSES =>
-        {
-            release_caps(req.caps());
-            handle_list_processes(req, table, reply);
-        }
-        procmgr_labels::DETACH_PROCESS =>
-        {
-            release_caps(req.caps());
-            handle_detach_process(req, table, reply);
-        }
-        procmgr_labels::REGISTER_THREAD => handle_register_thread(req, table, headroom, reply),
-        procmgr_labels::DECLARE_NO_CORE =>
-        {
-            release_caps(req.caps());
-            // The mark is read by `ATTACH_PROCESS` alone
-            // (`services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_CORE`).
-            let code = match table.opt_out(req.badge)
-            {
-                Err(code) => code,
-                Ok(()) if table.declare_no_core(req.badge) => procmgr_errors::SUCCESS,
-                Ok(()) => procmgr_errors::INVALID_BADGE,
-            };
-            reply.set_status(code);
-        }
-        // `REGISTER_CRASH_SERVICE` is served above.
-        _ =>
-        {
-            release_caps(req.caps());
-            reply.set_status(procmgr_errors::UNKNOWN_OPCODE);
-        }
-    }
-}
-
 /// Handle `REGISTER_THREAD` — keep the sending thread's cap in its process's
 /// registry (`process::register_thread`;
-/// `services/procmgr/docs/ipc-interface.md` § `REGISTER_THREAD`). Caps past
-/// `caps[0]`, and the cap of a refused request, are deleted. Under
+/// `services/procmgr/docs/ipc-interface.md` § `REGISTER_THREAD`). The cap of
+/// a refused request is deleted. Under
 /// [`process_table::Headroom::Short`] the registration is refused
 /// `OUT_OF_MEMORY` at its reservation.
 fn handle_register_thread(
-    req: &IpcMessage,
+    req: &Request<'_>,
     table: &mut process::ProcessTable,
     headroom: process_table::Headroom,
     reply: &mut Reply,
 )
 {
-    let (thread, extra) = req
-        .caps()
-        .split_first()
-        .map_or((0, &[][..]), |(&t, rest)| (t, rest));
-    release_caps(extra);
-    let code = match process::register_thread(req.badge, thread, table, headroom)
+    let thread = req.cap(0);
+    let code = match process::register_thread(req.badge(), thread, table, headroom)
     {
         Ok(()) => procmgr_errors::SUCCESS,
         Err(code) =>
@@ -1309,33 +1080,20 @@ fn handle_register_thread(
 ///
 /// Wire format: the caller's badge carries `procmgr_labels::DEBUG_AUTHORITY`;
 /// `caps[0]` is a Thread cap of the service's main thread. Reply: `SUCCESS`
-/// with a `RECV` cap on the crash endpoint; `UNAUTHORIZED` without the
-/// authority; `INVALID_ARGUMENT` without the thread cap or with no crash
-/// endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
+/// with a `RECV` cap on the crash endpoint; `INVALID_ARGUMENT` for a null
+/// thread cap or with no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
 /// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived or the decliner
-/// cannot be parked. Caps past `caps[0]`, and every cap of a refused
-/// request, are deleted. The reply is sent before the registration's log
+/// cannot be parked. The cap of a refused request is deleted. The reply is sent before the registration's log
 /// line, alone from the worker's slot ([`reply_now`]), and one that does not
 /// reach the caller undoes the registration.
 fn handle_register_crash_service(
-    req: &IpcMessage,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     service_ep: u64,
     reply: &mut Reply,
 )
 {
-    let caps = req.caps();
-    if !process_table::debug_authorized(req.badge)
-    {
-        release_caps(caps);
-        reply.set_status(procmgr_errors::UNAUTHORIZED);
-        return;
-    }
-    let (thread, extra) = caps
-        .split_first()
-        .map_or((0, &[][..]), |(&t, rest)| (t, rest));
-    release_caps(extra);
-    match crash::register(thread, ipc_buf)
+    match crash::register(req.cap(0), ipc_buf)
     {
         Ok(registered) =>
         {
@@ -1374,33 +1132,26 @@ fn handle_register_crash_service(
 /// registration order, those that are gone swept out first, so no exited
 /// thread is listed. The request's badge may be a thread crash badge, which
 /// names its process and, in the reply's named-thread word, that thread.
-/// `watch` is the debugger watch `caps[0]` carried (`0`: none), which this
-/// takes: an attach that succeeds keeps it as the target's, from before its
+/// `caps[0]`, when the request carries one, is the debugger watch: an attach that succeeds keeps it as the target's, from before its
 /// reply is sent (`process::watch_debugger`), and every other deletes it.
 /// The reply goes under the table lock, alone from the worker's slot
 /// ([`reply_now`]), since what follows it reads whether it was delivered.
 fn handle_attach_process(
-    req: &IpcMessage,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     table: &mut process::ProcessTable,
-    watch: u64,
     service_ep: u64,
     reply: &mut Reply,
 )
 {
-    let (entry, named) = match process_table::attach_target(table, req.badge, req.word(0))
+    let watch = req.cap(0);
+    let (entry, named) = match process_table::attach_target(table, req.word(0))
     {
         Ok(found) => found,
         Err(refusal) =>
         {
-            let code = match refusal
-            {
-                process_table::AttachRefusal::Unauthorized => procmgr_errors::UNAUTHORIZED,
-                process_table::AttachRefusal::Unknown => procmgr_errors::INVALID_BADGE,
-                process_table::AttachRefusal::NotAttachable => procmgr_errors::NOT_ATTACHABLE,
-            };
             release_caps(&[watch]);
-            reply.set_status(code);
+            reply.set_status(refusal.code());
             return;
         }
     };
@@ -1465,15 +1216,9 @@ fn attach_reply(entry: &process::ProcessEntry, named: u64, caps: &[u64]) -> IpcM
 /// Handle `LIST_PROCESSES` — reply with one page of live processes, in
 /// ascending badge order after the cursor the request names, each with its
 /// name (`services/procmgr/docs/ipc-interface.md` § `LIST_PROCESSES`).
-/// Refused `UNAUTHORIZED` without `DEBUG_AUTHORITY`; `INVALID_ARGUMENT` for a
-/// `data[0]` other than 0 or 1.
-fn handle_list_processes(req: &IpcMessage, table: &process::ProcessTable, reply: &mut Reply)
+/// `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1.
+fn handle_list_processes(req: &Request<'_>, table: &process::ProcessTable, reply: &mut Reply)
 {
-    if !process_table::debug_authorized(req.badge)
-    {
-        reply.set_status(procmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let after = match req.word(0)
     {
         0 => None,
@@ -1512,9 +1257,9 @@ fn handle_list_processes(req: &IpcMessage, table: &process::ProcessTable, reply:
 /// Handle `DETACH_PROCESS` — bind the process `data[0]` names back to the
 /// crash endpoint (`process::restore_crash_bindings`;
 /// `services/procmgr/docs/ipc-interface.md` § `DETACH_PROCESS`).
-fn handle_detach_process(req: &IpcMessage, table: &mut process::ProcessTable, reply: &mut Reply)
+fn handle_detach_process(req: &Request<'_>, table: &mut process::ProcessTable, reply: &mut Reply)
 {
-    let code = match process_table::detach_target(table, req.badge, req.word(0))
+    let code = match process_table::detach_target(table, req.word(0))
     {
         Ok(entry) =>
         {
@@ -1522,9 +1267,7 @@ fn handle_detach_process(req: &IpcMessage, table: &mut process::ProcessTable, re
             process::restore_crash_bindings(table, badge);
             procmgr_errors::SUCCESS
         }
-        Err(process_table::AttachRefusal::Unauthorized) => procmgr_errors::UNAUTHORIZED,
-        Err(process_table::AttachRefusal::Unknown) => procmgr_errors::INVALID_BADGE,
-        Err(process_table::AttachRefusal::NotAttachable) => procmgr_errors::NOT_ATTACHABLE,
+        Err(refusal) => refusal.code(),
     };
     reply.set_status(code);
 }
@@ -1537,7 +1280,7 @@ fn handle_detach_process(req: &IpcMessage, table: &mut process::ProcessTable, re
 /// requires. The SEND is derived under the table lock, while the entry holds
 /// its source, as a child's copy of it is (`child_log_source`), so a
 /// teardown never deletes the source under the derivation.
-fn handle_crash_reporter(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn handle_crash_reporter(req: &Request<'_>, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let tables = ctx.tables.lock();
     let derived = process_table::crash_reporter_target(&tables.table, req.word(0))
@@ -1575,18 +1318,13 @@ fn handle_crash_reporter(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
 /// asks again from until it is the range's end, whether it stopped at a chunk
 /// on disk the swap service was asked to restore, and where its walk stopped.
 fn handle_make_resident(
-    req: &IpcMessage,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     tables: &process::Tables,
     memmgr_ep: u64,
     reply: &mut Reply,
 )
 {
-    if !process_table::debug_authorized(req.badge)
-    {
-        reply.set_status(procmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let target = tables
         .lock()
         .table
@@ -1621,18 +1359,13 @@ fn handle_make_resident(
 /// `MAKE_RESIDENT`. A success carries memmgr's word 0, where it stopped,
 /// which the sender asks again from until it is the range's end.
 fn handle_make_private(
-    req: &IpcMessage,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     tables: &process::Tables,
     memmgr_ep: u64,
     reply: &mut Reply,
 )
 {
-    if !process_table::debug_authorized(req.badge)
-    {
-        reply.set_status(procmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let target = tables
         .lock()
         .table
@@ -1668,18 +1401,13 @@ fn handle_make_private(
 /// where it stopped, which the sender asks again from until it is the range's
 /// end, and the pages counted in each state.
 fn handle_query_residency(
-    req: &IpcMessage,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     tables: &process::Tables,
     memmgr_ep: u64,
     reply: &mut Reply,
 )
 {
-    if !process_table::debug_authorized(req.badge)
-    {
-        reply.set_status(procmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let target = tables
         .lock()
         .table
@@ -1848,23 +1576,20 @@ fn handle_declare_no_debug(
 /// terminal-end death observer, correlator `data[0]`, on the address
 /// space of the child the process handle names
 /// (`services/procmgr/docs/ipc-interface.md` § Label 25:
-/// `BIND_DEATH_OBSERVER`). `dispatch_ipc` has refused it on any cap but a
-/// process handle (`process_table::sender_refusal`); procmgr's own copy of
-/// the child's address space keeps its `Control` right. The queue cap is
+/// `BIND_DEATH_OBSERVER`). The request gate serves it on a process handle
+/// alone; procmgr's own copy of the child's address space keeps its `Control` right. The queue cap is
 /// deleted on every path: the kernel binding holds its own reference to the
 /// queue.
-fn handle_bind_death_observer(req: &IpcMessage, table: &process::ProcessTable, reply: &mut Reply)
+fn handle_bind_death_observer(req: &Request<'_>, table: &process::ProcessTable, reply: &mut Reply)
 {
-    let caps = req.caps();
-    let queue = caps.first().copied().unwrap_or(0);
-    release_caps(caps.get(1..).unwrap_or(&[]));
+    let queue = req.cap(0);
     let code = if queue == 0
     {
         procmgr_errors::INVALID_ARGUMENT
     }
     else
     {
-        match table.find_by_badge(req.badge)
+        match table.find_by_badge(req.badge())
         {
             None => procmgr_errors::INVALID_BADGE,
             Some(entry) =>
@@ -1888,19 +1613,14 @@ fn handle_bind_death_observer(req: &IpcMessage, table: &process::ProcessTable, r
     reply.set_status(code);
 }
 
-/// Serve `INTERRUPT`, admitted by `procmgr_labels::HANDLE_TABLE` with two
+/// Serve `INTERRUPT`, admitted by `procmgr_labels::TABLE` with two
 /// words and no cap on a handle carrying the right of the label's name, or a
 /// process handle. A default that destroyed a process is answered as a
 /// `DESTROY_PROCESS` is, after the teardowns it waited for, whatever the
 /// answer.
-fn serve_interrupt(
-    req: &IpcMessage,
-    job: Option<u64>,
-    ipc_buf: *mut u64,
-    ctx: &ProcmgrCtx,
-    reply: &mut Reply,
-)
+fn serve_interrupt(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
+    let job = named_job(req, ctx);
     let served = job_control::handle_interrupt(req, job, &ctx.tables, ctx.memmgr_ep, ipc_buf);
     let msg = match served.answer
     {
@@ -1920,11 +1640,11 @@ fn serve_interrupt(
     }
 }
 
-/// Serve `TAKE_EVENTS`, admitted by `procmgr_labels::HANDLE_TABLE` with no
+/// Serve `TAKE_EVENTS`, admitted by `procmgr_labels::TABLE` with no
 /// word and no cap on the sender's own cap.
-fn serve_take_events(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn serve_take_events(req: &Request<'_>, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    match job_control::handle_take_events(req.badge, &ctx.tables)
+    match job_control::handle_take_events(req.badge(), &ctx.tables)
     {
         Ok(taken) =>
         {
@@ -1939,66 +1659,56 @@ fn serve_take_events(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
     }
 }
 
-/// Serve `EXIT_AS`, admitted by `procmgr_labels::HANDLE_TABLE` with two
+/// Serve `EXIT_AS`, admitted by `procmgr_labels::TABLE` with two
 /// words and no cap on the sender's own cap. The sender has ended by the
 /// reply, which then reaches no caller; it may have been the crash service or
 /// an attached debugger.
-fn serve_exit_as(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn serve_exit_as(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let code = job_control::handle_exit_as(req, &ctx.tables, ctx.memmgr_ep, ipc_buf);
     let _ = reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
     reap_checks(ctx);
 }
 
-/// The id of the job a request on the handle `sender` (as received) names,
-/// `badge` being its identity: `Some` when the handle is of a kind that names
-/// a job (`process_table::jobs::names_job`) and `badge` is a live job's first
-/// process's badge (docs/process-lifecycle.md § Jobs and Job Control).
+/// The id of the job `req` names: `Some` when the handle it came on is of a
+/// kind that names a job (`process_table::jobs::names_job`) and its identity
+/// is a live job's first process's badge (docs/process-lifecycle.md § Jobs and Job Control).
 #[inline(never)]
-fn named_job(sender: u64, badge: u64, ctx: &ProcmgrCtx) -> Option<u64>
+fn named_job(req: &Request<'_>, ctx: &ProcmgrCtx) -> Option<u64>
 {
-    if !process_table::jobs::names_job(Badge::from_raw(sender).kind())
+    if !process_table::jobs::names_job(req.sender().kind())
     {
         return None;
     }
-    ctx.tables.lock().table.job_named(badge).map(|job| job.id)
+    let tables = ctx.tables.lock();
+    tables.table.job_named(req.badge()).map(|job| job.id)
 }
 
-/// Serve `STOP`, `CONTINUE` or `STOP_SELF` (`label`) on the handle
-/// `sender` (as received) of identity `badge`: on a handle naming a job,
-/// a `STOP` or a `CONTINUE` acts on each of its members
-/// (`job_control::job_stop_or_continue`), else on the process `badge`
+/// Serve `STOP` or `CONTINUE` on the handle `req` came on: on one naming a
+/// job, `verb` acts on each of its members
+/// (`job_control::job_stop_or_continue`), else `event` on the process it
 /// names (`job_control::handle_stop_or_continue`). Returns the reply code.
 #[inline(never)]
-fn serve_stop_or_continue(label: u64, sender: u64, badge: u64, ctx: &ProcmgrCtx) -> u64
+fn stop_or_continue(req: &Request<'_>, event: HoldEvent, verb: JobVerbKind, ctx: &ProcmgrCtx)
+-> u64
 {
-    let event = match label
+    if named_job(req, ctx).is_some()
     {
-        procmgr_labels::STOP => HoldEvent::Stop(StopCause::Requested),
-        procmgr_labels::STOP_SELF => HoldEvent::Stop(StopCause::OwnRequest),
-        _ => HoldEvent::Continue,
-    };
-    let verb = match label
+        job_control::job_stop_or_continue(&ctx.tables, req.badge(), verb)
+    }
+    else
     {
-        procmgr_labels::STOP => Some(JobVerbKind::Stop),
-        procmgr_labels::CONTINUE => Some(JobVerbKind::Continue),
-        _ => None,
-    };
-    match verb.filter(|_| named_job(sender, badge, ctx).is_some())
-    {
-        Some(verb) => job_control::job_stop_or_continue(&ctx.tables, badge, verb),
-        None => job_control::handle_stop_or_continue(&ctx.tables, badge, event),
+        job_control::handle_stop_or_continue(&ctx.tables, req.badge(), event)
     }
 }
 
-/// Destroy what `DESTROY_PROCESS` on the handle `sender` (as received) of
-/// identity `badge` names: every process of the job a handle naming a job
-/// names (`process::destroy_job`), else the process `badge` names with
-/// every process below it (`process::destroy_process`).
+/// Destroy what the handle `req`, a `DESTROY_PROCESS`, came on names: every
+/// process of the job a handle naming a job names (`process::destroy_job`),
+/// else the process it names with every process below it (`process::destroy_process`).
 #[inline(never)]
-fn destroy_named(sender: u64, badge: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
+fn destroy_named(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
 {
-    match named_job(sender, badge, ctx)
+    match named_job(req, ctx)
     {
         Some(job) =>
         {
@@ -2006,7 +1716,7 @@ fn destroy_named(sender: u64, badge: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
         }
         None =>
         {
-            let _ = process::destroy_process(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+            let _ = process::destroy_process(req.badge(), ctx.memmgr_ep, ipc_buf, &ctx.tables);
         }
     }
 }
@@ -2026,8 +1736,8 @@ fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u6
 /// Handle `LIST_CHILDREN` — reply with one page of the children of the
 /// process the handle names, each with its name and its subtree's pages
 /// (`services/procmgr/docs/ipc-interface.md` § Label 27: `LIST_CHILDREN`).
-/// `dispatch_ipc` has refused it on any cap but a process handle and a
-/// launcher handle carrying `procmgr_labels::LAUNCHER_RIGHT_LIST_CHILDREN`.
+/// The request gate serves it on a process handle and a launcher handle
+/// carrying `procmgr_labels::LAUNCHER_RIGHT_LIST_CHILDREN`.
 ///
 /// The page is read under the table lock: each child's badge, its name, and a
 /// copy of procmgr's memmgr SEND for it, badged with the child's memmgr
@@ -2037,7 +1747,7 @@ fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u6
 /// leaves its copy valid, which memmgr then answers for an unknown badge,
 /// listed as `0`. `INVALID_BADGE` when the handle names no live process;
 /// `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1.
-fn handle_list_children(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn handle_list_children(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let after = match req.word(0)
     {
@@ -2054,7 +1764,7 @@ fn handle_list_children(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
     let mut count = 0usize;
     {
         let state = ctx.tables.lock();
-        if state.table.find_by_badge(req.badge).is_none()
+        if state.table.find_by_badge(req.badge()).is_none()
         {
             drop(state);
             reply.set_status(procmgr_errors::INVALID_BADGE);
@@ -2062,7 +1772,7 @@ fn handle_list_children(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
         }
         for (slot, child) in page
             .iter_mut()
-            .zip(state.table.children_after(req.badge, after))
+            .zip(state.table.children_after(req.badge(), after))
         {
             let usage = if child.memmgr_send_cap == 0
             {
@@ -2122,24 +1832,26 @@ fn subtree_pages(usage: u64, ipc_buf: *mut u64) -> u64
 /// Handle `REGISTER_END_QUEUE` — record `caps[0]` as the sender's end
 /// queue, posted `data[0]` as the correlator with its end
 /// (`services/procmgr/docs/ipc-interface.md` § Label 29:
-/// `REGISTER_END_QUEUE`). `dispatch_ipc` has refused it on a process
-/// handle, so the badge is the sender's own. Replies `SUCCESS`;
-/// `INVALID_ARGUMENT` without a queue cap; `INVALID_BADGE` when the badge
+/// `REGISTER_END_QUEUE`). The request gate serves it on a client badge
+/// alone, so the badge is the sender's own. Replies `SUCCESS`;
+/// `INVALID_ARGUMENT` for a null queue cap; `INVALID_BADGE` when the badge
 /// names no live process (the un-badged creator's); `END_QUEUE_PRESENT` when
-/// the sender registered one before. Caps past `caps[0]`, and the queue of a
-/// refused request, are deleted.
-fn handle_register_end_queue(req: &IpcMessage, table: &mut process::ProcessTable, reply: &mut Reply)
+/// the sender registered one before. The queue of a refused request is
+/// deleted.
+fn handle_register_end_queue(
+    req: &Request<'_>,
+    table: &mut process::ProcessTable,
+    reply: &mut Reply,
+)
 {
-    let caps = req.caps();
-    let queue = caps.first().copied().unwrap_or(0);
-    release_caps(caps.get(1..).unwrap_or(&[]));
+    let queue = req.cap(0);
     let code = if queue == 0
     {
         procmgr_errors::INVALID_ARGUMENT
     }
     else
     {
-        match table.register_end_queue(req.badge, queue, req.word(0))
+        match table.register_end_queue(req.badge(), queue, req.word(0))
         {
             Ok(()) => procmgr_errors::SUCCESS,
             Err(process_table::EndQueueRefusal::NotFound) => procmgr_errors::INVALID_BADGE,
@@ -2156,16 +1868,11 @@ fn handle_register_end_queue(req: &IpcMessage, table: &mut process::ProcessTable
 /// Handle `QUERY_LIVE_PROCESSES` — reply with one page of live process
 /// badges, in ascending order, after the cursor the request names
 /// (`services/procmgr/docs/ipc-interface.md` § `QUERY_LIVE_PROCESSES`).
-/// Refused `UNAUTHORIZED` unless the caller holds `DEATH_EQ_AUTHORITY`, since
-/// a badge names a process handle; `INVALID_ARGUMENT` for a `data[0]` other
-/// than 0 or 1.
-fn handle_query_live_processes(req: &IpcMessage, table: &process::ProcessTable, reply: &mut Reply)
+/// The request gate serves it with `DEATH_EQ_AUTHORITY` alone, since a badge
+/// names a process handle. `INVALID_ARGUMENT` for a `data[0]` other than 0
+/// or 1.
+fn handle_query_live_processes(req: &Request<'_>, table: &process::ProcessTable, reply: &mut Reply)
 {
-    if !process_table::death_eq_authorized(req.badge)
-    {
-        reply.set_status(procmgr_errors::UNAUTHORIZED);
-        return;
-    }
     let after = match req.word(0)
     {
         0 => None,
@@ -2365,29 +2072,15 @@ fn reply_status_now(reply: &mut Reply, code: u64, service_ep: u64, ipc_buf: *mut
 /// * `caps[1]` = data-available notification cap
 /// * `caps[2]` = space-available notification cap
 fn handle_configure_pipe(
-    req: &IpcMessage,
+    req: &Request<'_>,
     self_aspace: u64,
     table: &mut process::ProcessTable,
     reply: &mut Reply,
 )
 {
-    let badge = req.badge;
+    let badge = req.badge();
     let direction = req.word(0);
-    let caps = req.caps();
-    let &[
-        memory_cap,
-        data_notification,
-        space_notification,
-        ref extra @ ..,
-    ] = caps
-    else
-    {
-        release_caps(caps);
-        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
-    release_caps(extra);
-
+    let (memory_cap, data_notification, space_notification) = (req.cap(0), req.cap(1), req.cap(2));
     let code = match table.configure_pipe(
         badge,
         self_aspace,
@@ -2409,8 +2102,7 @@ fn handle_configure_pipe(
     reply.set_status(code);
 }
 
-/// Handle `NARROW`: answer a request sent on the handle badged `sender`
-/// (as received) with a SEND on procmgr's endpoint badged with the kind and
+/// Handle `NARROW`: answer a request sent on a launcher handle with a SEND on procmgr's endpoint badged with the kind and
 /// rights it asks for over the same process
 /// (`process_table::narrowed_badge`), or refuse it with that decision's
 /// code. The check reads the table under its lock; the derivation, a
@@ -2418,9 +2110,10 @@ fn handle_configure_pipe(
 /// destroy has since marked names no live process, and every request on it
 /// is refused as on the handle it came from. Wire layout:
 /// [`procmgr_labels::NARROW`].
-fn handle_narrow(req: &IpcMessage, sender: u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn handle_narrow(req: &Request<'_>, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let narrowed = process_table::narrowed_badge(&ctx.tables.lock().table, sender, req);
+    let sender = req.sender().raw();
+    let narrowed = process_table::narrowed_badge(&ctx.tables.lock().table, sender, req.message());
     let derived = narrowed.and_then(|badge| {
         syscall::cap_derive_badge(
             ctx.self_endpoint,
@@ -2449,25 +2142,13 @@ fn handle_narrow(req: &IpcMessage, sender: u64, ctx: &ProcmgrCtx, reply: &mut Re
 /// * `caps[0]` — root cap to deliver to the child at start (mandatory).
 /// * `caps[1]` — cwd cap to deliver to the child at start (optional;
 ///   absent leaves `current_dir_cap` zero in the child).
-///
-/// Caps past `caps[1]` are deleted.
 fn handle_configure_namespace(
-    req: &IpcMessage,
+    req: &Request<'_>,
     table: &mut process::ProcessTable,
     reply: &mut Reply,
 )
 {
-    let badge = req.badge;
-    let caps = req.caps();
-    let Some(&root_cap) = caps.first()
-    else
-    {
-        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
-    let cwd_cap = caps.get(1).copied().unwrap_or(0);
-    release_caps(caps.get(2..).unwrap_or(&[]));
-    let code = match table.configure_namespace(badge, root_cap, cwd_cap)
+    let code = match table.configure_namespace(req.badge(), req.cap(0), req.cap(1))
     {
         Ok(()) => procmgr_errors::SUCCESS,
         Err(code) => code,
@@ -2477,17 +2158,16 @@ fn handle_configure_namespace(
 
 /// Handle `CONFIGURE_CREATOR`: install the creator endpoint in `caps[0]` on a
 /// suspended child, serving the rounds protocol in `data[0]`
-/// (`process_table::creator`). Every cap the request carried is deleted,
-/// on success and on every failure.
+/// (`process_table::creator`). `caps[0]` is deleted, on success and on
+/// every failure.
 fn handle_configure_creator(
-    req: &IpcMessage,
+    req: &Request<'_>,
     self_aspace: u64,
     table: &mut process::ProcessTable,
     reply: &mut Reply,
 )
 {
-    let caps = req.caps();
-    let endpoint = caps.first().copied().unwrap_or(0);
+    let endpoint = req.cap(0);
     let send = endpoint != 0
         && syscall::cap_info(endpoint, syscall::CAP_INFO_TAG_RIGHTS).is_ok_and(|packed| {
             packed >> 32 == u64::from(syscall_abi::CAP_TAG_ENDPOINT)
@@ -2499,12 +2179,12 @@ fn handle_configure_creator(
         protocol: req.word(0),
     });
     let code = match checked
-        .and_then(|rounds| table.configure_creator(req.badge, self_aspace, endpoint, rounds))
+        .and_then(|rounds| table.configure_creator(req.badge(), self_aspace, endpoint, rounds))
     {
         Ok(()) => procmgr_errors::SUCCESS,
         Err(code) => code,
     };
-    release_caps(caps);
+    release_caps(&[endpoint]);
     reply.set_status(code);
 }
 
@@ -2531,7 +2211,7 @@ struct CheckedCreate<'a>
 /// `CREATE_DMA_HOLD`. `None` means the request
 /// must be rejected with `INVALID_ARGUMENT`.
 fn check_create_request<'a>(
-    req: &'a IpcMessage,
+    req: &Request<'a>,
     argv_env_cap: u64,
     table: &process::ProcessTable,
 ) -> Option<CheckedCreate<'a>>
@@ -2542,7 +2222,7 @@ fn check_create_request<'a>(
         procmgr_labels::CREATE_RESERVED_MASK,
         procmgr_labels::CREATE_FIRST_WORD,
     )?;
-    let Some(name) = process_table::sign_policy::requested_name(req)
+    let Some(name) = process_table::sign_policy::requested_name(req.message())
     else
     {
         std::os::seraph::log!(warn: "create without a name in the canonical form refused");
@@ -2559,18 +2239,22 @@ fn check_create_request<'a>(
     let unrestorable = procmgr_labels::CREATE_PINNED
         | procmgr_labels::CREATE_PHYS_ACCESS
         | procmgr_labels::CREATE_DMA_HOLD;
-    if req.label & procmgr_labels::CREATE_RESTORE != 0 && req.label & unrestorable != 0
+    if req.label() & procmgr_labels::CREATE_RESTORE != 0 && req.label() & unrestorable != 0
     {
         std::os::seraph::log!(warn: "restore with a pinned, physical or DMA-hold flag refused");
         return None;
     }
-    let argv_env = if req.label & procmgr_labels::CREATE_ARGV_ENV == 0
+    let argv_env = if req.label() & procmgr_labels::CREATE_ARGV_ENV == 0
     {
         None
     }
     else
     {
-        match process::check_argv_env(req, procmgr_labels::CREATE_FIRST_WORD, argv_env_cap)
+        match process::check_argv_env(
+            req.message(),
+            procmgr_labels::CREATE_FIRST_WORD,
+            argv_env_cap,
+        )
         {
             Ok(request) => Some(request),
             Err(refusal) =>
@@ -2619,18 +2303,18 @@ fn check_create_request<'a>(
 /// argv/env header from `first_word`, the first word of the label's optional
 /// fields (`process_table::decode_memory_max`).
 fn resolve_create_sched(
-    req: &IpcMessage,
+    req: &Request<'_>,
     table: &process::ProcessTable,
     refused: u64,
     first_word: usize,
 ) -> Option<process::ChildSched>
 {
-    let label = req.label;
+    let label = req.label();
     if label & refused != 0
     {
         return None;
     }
-    let Some(creator) = table.creator_of(req.badge)
+    let Some(creator) = table.creator_of(req.badge())
     else
     {
         std::os::seraph::log!(warn: "create from a badge that names no live process refused");
@@ -2646,7 +2330,7 @@ fn resolve_create_sched(
         creator.band_max,
         ipc::sched_policy::DEFAULT_SPAWN_PRIORITY,
     )?;
-    let budget = process_table::decode_memory_max(req, first_word)
+    let budget = process_table::decode_memory_max(req.message(), first_word)
         .and_then(|max| process_table::child_budget(label, max, &creator));
     let budget = budget.and_then(|budget| {
         let fatal = process_table::child_fatal(label, &creator)?;
@@ -2667,21 +2351,20 @@ fn resolve_create_sched(
         band_max,
         budget,
         sign_roles: creator.sign_roles,
-        creator: req.badge,
+        creator: req.badge(),
         contained: label & procmgr_labels::CREATE_CONTAIN != 0,
         fatal,
-        on: process_table::CreateOn::Other,
+        on: create_on(req),
         private_image: label & procmgr_labels::CREATE_PRIVATE_IMAGE != 0,
-        trust_set: None,
+        trust_set: req.tree_set(),
         log_source: 0,
     })
 }
 
-/// The kind of badge a create sent on `sender` (as received) came on
-/// (`process::ChildSched::on`).
-pub(crate) fn create_on(sender: u64) -> process_table::CreateOn
+/// The kind of badge the create `req` came on (`process::ChildSched::on`).
+fn create_on(req: &Request<'_>) -> process_table::CreateOn
 {
-    if Badge::from_raw(sender).kind() == procmgr_labels::SESSION_CREATOR
+    if req.sender().kind() == procmgr_labels::SESSION_CREATOR
     {
         process_table::CreateOn::SessionCreator
     }
@@ -2968,16 +2651,14 @@ enum ObjectSource
 /// wiring is installed by separate `CONFIGURE_PIPE` IPCs on the returned
 /// `process_handle` between create and `START_PROCESS`.
 fn handle_create(
-    req: &IpcMessage,
-    sender: u64,
-    given: Option<u64>,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     source: ObjectSource,
     reply: &mut Reply,
 )
 {
-    let label = req.label;
+    let label = req.label();
     let all_caps = req.caps();
 
     // A request that flags a tail cap its caps cannot supply apart from the
@@ -3018,10 +2699,8 @@ fn handle_create(
     };
     release_caps(caps.extra);
     checked.sched.budget.charge = caps.charge;
-    checked.sched.on = create_on(sender);
     checked.sched.sign_roles =
         process_table::sign_policy::create_roles(checked.sched.sign_roles, checked.sched.on);
-    checked.sched.trust_set = given;
 
     let request = CreateRequest {
         label,
@@ -3095,15 +2774,14 @@ fn answer_create(
 /// that names the same account, or one memmgr refuses, never another cap
 /// that took the slot. The read and the verification hold no lock. The file
 /// cap is deleted on every path (opened, read and closed first once the
-/// request is admitted), and every cap past it once the request is admitted
-/// or refused otherwise than `BUSY`, a refusal that carries every cap back
+/// request is admitted) but a `BUSY` refusal, which carries it back
 /// ([`client_wait::ClientWait::admit`]). A run the reply
 /// cannot deliver is released to the sender's account here.
-fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn handle_read_verified(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
-    let file_cap = caps.first().copied().unwrap_or(0);
-    let read = process_table::sign_policy::verified_read(req).filter(|_| file_cap != 0);
+    let file_cap = req.cap(0);
+    let read = process_table::sign_policy::verified_read(req.message()).filter(|_| file_cap != 0);
     let Some(read) = read
     else
     {
@@ -3114,7 +2792,7 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
     // The sender's account, and whether its node is a reserve node, which
     // the read session's node then is too (image::read_file), once its
     // signature policy admits the read's role.
-    let (memmgr, reserve) = match sender_account(req.badge, ctx, |roles| read.admitted_by(roles))
+    let (memmgr, reserve) = match sender_account(req.badge(), ctx, |roles| read.admitted_by(roles))
     {
         Ok(account) => account,
         Err(code) =>
@@ -3132,7 +2810,6 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
     {
         return;
     };
-    release_caps(caps.get(1..).unwrap_or(&[]));
     let result = image::read_file(
         ctx.self_aspace,
         file_cap,
@@ -3270,16 +2947,14 @@ fn reply_verified_run(
 /// ([`client_wait::ClientWait::admit`]), and stays counted until its reply
 /// and the release of an object the reply did not deliver are done. The
 /// capture holds no lock, and takes this worker for its length. The account
-/// cap of a request not refused `BUSY` is deleted on every path, and every
-/// cap past it once the request is checked or admitted.
-fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+/// cap of a request not refused `BUSY` is deleted on every path.
+fn handle_snapshot(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let caps = req.caps();
-    let account = caps.first().copied().unwrap_or(0);
+    let account = req.cap(0);
     let mut image_ref = 0;
     let target = {
         let table = &mut ctx.tables.lock().table;
-        process_table::snapshot_target(table, req.badge, req.word(0), account)
+        process_table::snapshot_target(table, req.word(0), account)
             .map_err(|refusal| {
                 snapshot::Failure::code(process_table::SnapshotRefusal::code(refusal), "target")
             })
@@ -3302,7 +2977,6 @@ fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply:
         Err(_) => None,
     };
     let account = process::CapGuard::new(account);
-    release_caps(caps.get(1..).unwrap_or(&[]));
     let captured = target.and_then(|target| {
         let target = with_image(target, image_ref);
         snapshot::capture(&capture_context(ctx, ipc_buf), &target, account.cap(), None)
@@ -3315,24 +2989,22 @@ fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply:
 
 /// Handle `QUIESCE`: record or end the sender's quiesce point
 /// (`services/procmgr/docs/ipc-interface.md` § Label 34: `QUIESCE`;
-/// docs/checkpoint-restore.md § Quiesce point). `dispatch_ipc` has refused
-/// it on a process handle, so the badge is the sender's own. Wire layout:
-/// [`procmgr_labels::QUIESCE`]. Caps past `caps[0]`, and the Notification
-/// of a refused request, are deleted; an ended point's Notification is
+/// docs/checkpoint-restore.md § Quiesce point). The request gate serves it on
+/// a client badge alone, so the badge is the sender's own. Wire layout:
+/// [`procmgr_labels::QUIESCE`]. The Notification of a refused request is
+/// deleted; an ended point's Notification is
 /// deleted after the table lock. A point whose entry reply cannot be
 /// delivered is ended again: its sender is no longer waiting at it.
-fn handle_quiesce(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn handle_quiesce(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let caps = req.caps();
-    let notify = process::CapGuard::new(caps.first().copied().unwrap_or(0));
-    release_caps(caps.get(1..).unwrap_or(&[]));
+    let notify = process::CapGuard::new(req.cap(0));
     let restore_sp = req.word(0);
     let mut recorded = None;
     let code = match (restore_sp, notify.cap())
     {
         (0, 0) =>
         {
-            let ended = ctx.tables.lock().table.quiesce_end(req.badge);
+            let ended = ctx.tables.lock().table.quiesce_end(req.badge());
             ended.map_or_else(
                 |code| code,
                 |freed| {
@@ -3349,7 +3021,7 @@ fn handle_quiesce(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: 
                 .tables
                 .lock()
                 .table
-                .quiesce_enter(req.badge, restore_sp, cap);
+                .quiesce_enter(req.badge(), restore_sp, cap);
             match entered
             {
                 Ok(generation) =>
@@ -3370,7 +3042,7 @@ fn handle_quiesce(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: 
             .tables
             .lock()
             .table
-            .quiesce_end_at(req.badge, generation);
+            .quiesce_end_at(req.badge(), generation);
         drop(process::CapGuard::new(freed));
     }
 }
@@ -3389,8 +3061,8 @@ fn is_notify_cap(cap: u64) -> bool
 /// point into a memory object sealed on the account `caps[0]`, as
 /// [`handle_snapshot`] captures, with a checkpoint section
 /// (`services/procmgr/docs/ipc-interface.md` § Label 35: `CHECKPOINT`;
-/// docs/checkpoint-restore.md § Checkpoint). `dispatch_ipc` has refused it on
-/// any cap but a process handle. Wire layout: [`procmgr_labels::CHECKPOINT`].
+/// docs/checkpoint-restore.md § Checkpoint). The request gate serves it on a
+/// process handle alone. Wire layout: [`procmgr_labels::CHECKPOINT`].
 ///
 /// The point is found, and the target's caps derived, under the table lock.
 /// A checked request is admitted under the bound on the requests waiting on
@@ -3402,17 +3074,16 @@ fn is_notify_cap(cap: u64) -> bool
 /// copy, so the process learns a checkpoint of its point reached its
 /// controller; any other outcome signals nothing. The copy is deleted on
 /// every path.
-fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn handle_checkpoint(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     use ipc::procmgr_snapshot::{
         CHECKPOINT_NO_CORE, CHECKPOINT_NO_DEBUG, CHECKPOINT_PRIVATE_IMAGE, Checkpoint, Image,
     };
-    let caps = req.caps();
-    let account = caps.first().copied().unwrap_or(0);
+    let account = req.cap(0);
     let mut image_ref = 0;
     let found = {
         let table = &mut ctx.tables.lock().table;
-        process_table::quiesce::checkpoint_target(table, req.badge, account)
+        process_table::quiesce::checkpoint_target(table, req.badge(), account)
             .map_err(|refusal| {
                 snapshot::Failure::code(
                     process_table::quiesce::CheckpointRefusal::code(refusal),
@@ -3469,16 +3140,17 @@ fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
         Err(_) => None,
     };
     let account = process::CapGuard::new(account);
-    release_caps(caps.get(1..).unwrap_or(&[]));
     let captured = found.and_then(|(target, section, generation)| {
         let target = with_image(target, image_ref);
         let mut check = || {
             let table = &ctx.tables.lock().table;
-            table.quiesce_notify(req.badge, generation).and_then(|cap| {
-                syscall::cap_derive(cap, syscall_abi::RIGHTS_NTF_NOTIFY)
-                    .map(process::CapGuard::new)
-                    .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
-            })
+            table
+                .quiesce_notify(req.badge(), generation)
+                .and_then(|cap| {
+                    syscall::cap_derive(cap, syscall_abi::RIGHTS_NTF_NOTIFY)
+                        .map(process::CapGuard::new)
+                        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
+                })
         };
         let mut consent = snapshot::Consent {
             check: &mut check,

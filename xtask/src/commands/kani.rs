@@ -116,7 +116,10 @@ const SHARDS: &[(&str, usize)] = &[
 /// fatfs-parse, ipc and sessiond-config are those of `kani-fuzz.yml` run
 /// 50935159438; those of boot-firmware, elf and objsig are those of
 /// `build-test` run 49823436782, but for objsig's two layout proofs of
-/// version 1, whose times are those of `build-test` run 50425469333.
+/// version 1, whose times are those of `build-test` run 50425469333, and
+/// that of ipc's proof of procmgr's request table is its time on a
+/// development host, scaled by the ratio of the proof of the view service's
+/// request table there to its weight here.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -411,6 +414,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "ipc",
         "procmgr_labels::proofs::every_read_verified_reply_is_decoded_exactly",
         89,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_request_is_decided_by_the_first_failing_check",
+        100,
     ),
     (
         "ipc",

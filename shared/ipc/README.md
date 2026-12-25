@@ -150,8 +150,8 @@ from `stop_labels::rows`. The requests served this way are:
   `STOP_TABLE`, `RESOLVE_TABLE` and `BOOTSTRAP_TABLE`, the last on its round endpoints);
 - the view service's on its request, jobs and namespace endpoints (`viewd_labels::TABLE`), and on
   its tmpfs and apps endpoints (`namespace_protocol::driver::TABLE`);
-- procmgr's of an app's creation and on a process handle (`procmgr_labels::APP_TABLE`,
-  `HANDLE_TABLE`);
+- procmgr's (`procmgr_labels::TABLE`), and the faults of its crash endpoint while no crash service
+  is registered (`CRASH_TABLE`);
 - logd's on its session minter and its sessions' endpoints (`log_labels::MINTER_TABLE`,
   `SESSION_TABLE`);
 - vfsd's on its session minter (`vfsd_labels::MINTER_TABLE`);

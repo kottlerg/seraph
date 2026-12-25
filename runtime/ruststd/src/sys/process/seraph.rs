@@ -2195,7 +2195,9 @@ fn map_procmgr_error(code: u64) -> io::Error {
         procmgr_errors::INTERPRETER_REFUSED => {
             io::Error::new(io::ErrorKind::InvalidData, "INTERPRETER_REFUSED")
         }
-        procmgr_errors::UNKNOWN_OPCODE => io::Error::other("UNKNOWN_OPCODE"),
+        ipc::gate::REQUEST_REFUSED => {
+            io::Error::new(io::ErrorKind::PermissionDenied, "REQUEST_REFUSED")
+        }
         other => io::Error::other(format!("procmgr error {other}")),
     }
 }

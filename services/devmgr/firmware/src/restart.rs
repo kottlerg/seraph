@@ -776,7 +776,7 @@ mod tests
             e::THREAD_LIMIT,
             e::SIGNATURE_REFUSED,
             e::END_QUEUE_PRESENT,
-            e::UNKNOWN_OPCODE,
+            ipc::gate::REQUEST_REFUSED,
         ]
         {
             assert!(!create_retryable(label), "label {label:#x} is final");

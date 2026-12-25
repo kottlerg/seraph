@@ -304,8 +304,7 @@ fn relay(msg: &IpcMessage, badge: &mut Badge) -> IpcMessage
             return IpcMessage::new(RELAY_FAILED);
         }
     };
-    let create =
-        msg.label & procmgr_labels::CREATE_APP_OPCODE_MASK == procmgr_labels::CREATE_FROM_APP;
+    let create = msg.label & procmgr_labels::CREATE_OPCODE_MASK == procmgr_labels::CREATE_FROM_APP;
     if let (true, procmgr_errors::SUCCESS, &[handle]) = (create, reply.label, reply.caps())
     {
         let code = match syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT)

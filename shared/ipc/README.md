@@ -152,7 +152,7 @@ from `stop_labels::rows`. The requests served this way are:
   its tmpfs and apps endpoints (`namespace_protocol::driver::TABLE`);
 - procmgr's (`procmgr_labels::TABLE`), and the faults of its crash endpoint while no crash service
   is registered (`CRASH_TABLE`);
-- logd's on its session minter and its sessions' endpoints (`log_labels::MINTER_TABLE`,
+- logd's on the master log endpoint and its sessions' endpoints (`log_labels::TABLE`,
   `SESSION_TABLE`);
 - vfsd's on its session minter (`vfsd_labels::MINTER_TABLE`);
 - a filesystem driver's on its per-session endpoints (`fs_labels::ENDPOINT_TABLE`);
@@ -184,18 +184,13 @@ and the version words its clients send. The constant of a protocol served throug
 nothing and is checked nowhere: no code reads it, and it is no longer bumped. The constants fall
 into four categories, which describe a protocol until its server's move.
 Handshake-checked namespaces carry the version in their first-contact handshake, and the receiver
-rejects a mismatch; `log_labels` instead carries it in `data[0]` of each request of its labels
-`QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`,
-`QUERY_SLOT_IDENTITY`, `LOG_FLUSH`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` and
-`CRASH_ORIGIN`, checked by logd.
-Only `ns_labels` is implicitly covered: its caps descend from the `vfsd_labels::GET_SYSTEM_ROOT_CAP`
-and `fs_labels::FS_MOUNT` handshakes, so
-the parent channel stands in for the version check. The remaining constants are markers that exist
-for the bump discipline. `STREAM_LABELS_VERSION` is in practice marker-only: every process that
-holds a stream cap has it pre-installed, in `ProcessInfo.log_send_cap` or, for init, derived by init
-itself, and no caller issues the `log_labels::GET_LOG_CAP` handshake. The block comment above the
-label modules in `src/lib.rs` lists which namespace falls in which category.
-
+rejects a mismatch. Only `ns_labels` is implicitly covered: its caps descend from the
+`vfsd_labels::GET_SYSTEM_ROOT_CAP` and `fs_labels::FS_MOUNT` handshakes, so the parent channel
+stands in for the version check. The remaining constants are markers that exist for the bump
+discipline. `STREAM_LABELS_VERSION` is in practice marker-only: every process that holds a stream
+cap has it pre-installed, in `ProcessInfo.log_send_cap` or, for init, derived by init itself, and no
+caller issues the `log_labels::GET_LOG_CAP` handshake. The block comment above the label modules in
+`src/lib.rs` lists which namespace falls in which category.
 ---
 
 ## Relevant Design Documents

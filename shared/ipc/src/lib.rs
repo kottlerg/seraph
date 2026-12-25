@@ -88,16 +88,6 @@ use syscall_abi::{
 //     DEVMGR_LABELS_VERSION     — every devmgr_labels request
 //     DEVMGR_DMA_LABELS_VERSION — every devmgr_dma_labels request
 //     IOMMU_LABELS_VERSION      — every iommu_labels request (devmgr ↔ IOMMU driver)
-//     LOG_LABELS_VERSION        — every log_labels::QUERY_SLOTS, QUERY_HISTORY,
-//                                 QUERY_ORIGIN, QUERY_SLOT_IDENTITY,
-//                                 LOG_SUBSCRIBE, SINK_LIST, SINK_SET,
-//                                 LOG_FLUSH and CRASH_ORIGIN request
-//                                 (client ↔ logd), on a session's log
-//                                 endpoint too; its session-minter labels,
-//                                 and a session endpoint's stream labels
-//                                 and END_SESSION, are gated
-//                                 (log_labels::MINTER_TABLE, SESSION_TABLE)
-//                                 and carry none
 //     ACPID_LABELS_VERSION      — every acpid_labels request (pwrmgr ↔ acpid)
 //
 //   Implicitly covered by a parent-channel handshake:

@@ -23,7 +23,7 @@ use ipc::log_control::{
 };
 use ipc::log_query::{
     ENTRY_RECORD, HistoryEntries, HistoryEntryView, HistoryRequest, QUERY_DENIED, QUERY_FULL,
-    QUERY_INVALID, QUERY_NO_SINK, QUERY_STALE, QUERY_VERSION_MISMATCH, SLOT_LIVE, SLOT_PREVIOUS,
+    QUERY_INVALID, QUERY_NO_SINK, QUERY_NOT_ADMITTED, QUERY_STALE, SLOT_LIVE, SLOT_PREVIOUS,
     SlotIdentity, Walk, reply_more, slot_identity_request,
 };
 use ipc::log_record::Record;
@@ -326,8 +326,8 @@ impl fmt::Display for Error
         match *self
         {
             Self::Call(code) => write!(f, "call to logd failed ({code})"),
-            Self::Refused(QUERY_DENIED) => f.write_str("logd refused the authority"),
-            Self::Refused(QUERY_VERSION_MISMATCH) => f.write_str("logd speaks another version"),
+            Self::Refused(QUERY_NOT_ADMITTED) => f.write_str("logd refused the authority"),
+            Self::Refused(QUERY_DENIED) => f.write_str("logd no longer serves the session"),
             Self::Refused(QUERY_INVALID) => f.write_str("logd refused the request as invalid"),
             Self::Refused(QUERY_STALE) => f.write_str("logd restarted"),
             Self::Refused(QUERY_FULL) => f.write_str("logd has no free subscription"),
@@ -1076,7 +1076,7 @@ mod tests
         logd.deny = true;
         assert_eq!(
             list_sinks(&mut |m: &IpcMessage| Ok(logd.reply(m))),
-            Err(Error::Refused(QUERY_DENIED))
+            Err(Error::Refused(QUERY_NOT_ADMITTED))
         );
     }
 
@@ -1171,7 +1171,7 @@ mod tests
         logd.deny = true;
         assert_eq!(
             list_senders(&mut |m: &IpcMessage| Ok(logd.reply(m)), &mut || false),
-            Err(Error::Refused(QUERY_DENIED))
+            Err(Error::Refused(QUERY_NOT_ADMITTED))
         );
     }
 

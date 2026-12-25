@@ -13,9 +13,10 @@
 //! (`services/logd/docs/ipc-interface.md` § Queries, § Subscriptions,
 //! § `CRASH_ORIGIN`).
 //!
-//! A request carries [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION) in
-//! `data[0]` and a resume point after it. A reply's label carries its status,
-//! its entry count, and whether more entries follow ([`reply_label`]); its data
+//! The count of a request's words is held by its row of the request gate
+//! (`crate::log_labels::TABLE`). A reply's label carries its status,
+//! its entry count, and whether more entries follow ([`reply_label`]), or is
+//! the gate's one refusal ([`QUERY_NOT_ADMITTED`]); its data
 //! words carry the entries: fixed [`SLOT_ENTRY_WORDS`]-word slot entries
 //! ([`SlotPage`], [`slot_entry`]), or word-aligned history entries of a
 //! [`HISTORY_HEADER_WORDS`]-word header and their bytes ([`HistoryPage`],
@@ -29,6 +30,8 @@ use core::prelude::rust_2024::*;
 
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
+use crate::IpcMessage;
+use crate::gate::REQUEST_REFUSED;
 use crate::log_labels::{
     CRASH_ORIGIN, Class, LOG_SUBSCRIBE, OwnerId, PROFILE_NAME_MAX, ProfileName, QUERY_HISTORY,
     QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS, SessionId,
@@ -38,20 +41,16 @@ use crate::procmgr_labels::{
     CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX, IDENTITY_FLAGS, IDENTITY_RECORDED,
     ROOT_SCOPE_WORDS, RootScope,
 };
-use crate::{IpcMessage, LOG_LABELS_VERSION};
 
 /// Reply status: the page follows.
 pub const QUERY_OK: u64 = 0;
-/// Reply status: the kind and rights of the request's badge do not authorise
-/// its label on the master log endpoint (`crate::log_labels::served_on`), or
-/// the request arrived on the endpoint of a session logd no longer serves or,
-/// for a read, holds no read scope for.
+/// Reply status: the request arrived on the endpoint of a session logd no
+/// longer serves or, for a read, holds no read scope for. A request whose
+/// badge does not authorise its label is refused by the request gate instead
+/// ([`QUERY_NOT_ADMITTED`]).
 pub const QUERY_DENIED: u64 = 1;
-/// Reply status: `data[0]` is not the receiver's
-/// [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION).
-pub const QUERY_VERSION_MISMATCH: u64 = 2;
-/// Reply status: a request word holds a value the label does not define, or
-/// the request carries other capabilities than the label takes.
+/// Reply status: a request word holds a value the label does not define, or a
+/// [`LOG_SUBSCRIBE`] arrived without its signal.
 pub const QUERY_INVALID: u64 = 3;
 /// Reply status, whose meaning its request decides. An ascending
 /// [`QUERY_HISTORY`] walk names an instance epoch that is not the answering
@@ -70,6 +69,11 @@ pub const QUERY_FULL: u64 = 5;
 /// Reply status: a [`SINK_SET`](crate::log_labels::SINK_SET) names no device
 /// sink of logd's.
 pub const QUERY_NO_SINK: u64 = 6;
+/// The status [`reply_status`] reads from a refusal of the request gate,
+/// whose label, one for every protocol, is
+/// [`REQUEST_REFUSED`]: the request's label, badge or counts are none its
+/// table admits, and `data[0]` says which (`crate::gate::refusal_of`).
+pub const QUERY_NOT_ADMITTED: u64 = reply_status(REQUEST_REFUSED);
 
 /// Slot state: the slot is in logd's badge table.
 pub const SLOT_LIVE: u8 = 0;
@@ -122,14 +126,14 @@ const _: () = assert!(HISTORY_BYTES_MAX >= RECORD_MAX_BYTES);
 // The name length fits its byte of the state word.
 const _: () = assert!(SLOT_NAME_MAX <= 0xFF && SLOT_NAME_MAX % 8 == 0);
 
-/// Bit 0 of a [`QUERY_HISTORY`] request's `data[1]`: one badge's entries only.
+/// Bit 0 of a [`QUERY_HISTORY`] request's `data[0]`: one badge's entries only.
 const HISTORY_ONE_BADGE: u64 = 1;
-/// Bit 1 of a [`QUERY_HISTORY`] request's `data[1]`: resume before a `seq`.
+/// Bit 1 of a [`QUERY_HISTORY`] request's `data[0]`: resume before a `seq`.
 const HISTORY_RESUME: u64 = 2;
-/// Bit 2 of a [`QUERY_HISTORY`] request's `data[1]`: walk ascending from a
+/// Bit 2 of a [`QUERY_HISTORY`] request's `data[0]`: walk ascending from a
 /// `seq`, that entry included.
 const HISTORY_ASCENDING: u64 = 4;
-/// Bit 3 of a [`QUERY_HISTORY`] request's `data[1]`: only entries at or more
+/// Bit 3 of a [`QUERY_HISTORY`] request's `data[0]`: only entries at or more
 /// severe than a level.
 const HISTORY_LEAST: u64 = 8;
 /// The most verbose level a filter names, `ipc::stream_labels::LEVEL_DEBUG`.
@@ -199,31 +203,24 @@ pub fn slots_request(after: Option<SlotCursor>) -> IpcMessage
         None => (0, 0, 0),
     };
     IpcMessage::builder(QUERY_SLOTS)
-        .word(0, u64::from(LOG_LABELS_VERSION))
-        .word(1, resume)
-        .word(2, badge)
-        .word(3, state)
+        .words(0, &[resume, badge, state])
         .build()
 }
 
 /// Read a [`QUERY_SLOTS`] request: its resume point, or the refusal status.
 ///
 /// # Errors
-/// [`QUERY_VERSION_MISMATCH`] for another version, [`QUERY_INVALID`] for a
-/// `data[1]` other than 0 or 1 or a resume state no slot has.
+/// [`QUERY_INVALID`] for a `data[0]` other than 0 or 1 or a resume state no
+/// slot has.
 pub fn decode_slots_request(msg: &IpcMessage) -> Result<Option<SlotCursor>, u64>
 {
-    if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-    {
-        return Err(QUERY_VERSION_MISMATCH);
-    }
-    match msg.word(1)
+    match msg.word(0)
     {
         0 => Ok(None),
-        1 => match u8::try_from(msg.word(3))
+        1 => match u8::try_from(msg.word(2))
         {
             Ok(state @ SLOT_LIVE..=SLOT_PREVIOUS) => Ok(Some(SlotCursor {
-                badge: msg.word(2),
+                badge: msg.word(1),
                 state,
             })),
             _ => Err(QUERY_INVALID),
@@ -311,7 +308,6 @@ impl HistoryRequest
             .words(
                 0,
                 &[
-                    u64::from(LOG_LABELS_VERSION),
                     flags,
                     self.badge.unwrap_or(0),
                     seq,
@@ -325,16 +321,11 @@ impl HistoryRequest
     /// Read a request message.
     ///
     /// # Errors
-    /// [`QUERY_VERSION_MISMATCH`] for another version, [`QUERY_INVALID`] for a
-    /// `data[1]` with a bit the label does not define or with both the resume
-    /// and the ascending bit, or a level past 7.
+    /// [`QUERY_INVALID`] for a `data[0]` with a bit the label does not define
+    /// or with both the resume and the ascending bit, or a level past 7.
     pub fn decode(msg: &IpcMessage) -> Result<Self, u64>
     {
-        if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-        {
-            return Err(QUERY_VERSION_MISMATCH);
-        }
-        let flags = msg.word(1);
+        let flags = msg.word(0);
         if flags & !(HISTORY_ONE_BADGE | HISTORY_RESUME | HISTORY_ASCENDING | HISTORY_LEAST) != 0
             || flags & (HISTORY_RESUME | HISTORY_ASCENDING) == HISTORY_RESUME | HISTORY_ASCENDING
         {
@@ -346,7 +337,7 @@ impl HistoryRequest
         }
         else
         {
-            match u8::try_from(msg.word(4))
+            match u8::try_from(msg.word(3))
             {
                 Ok(level) if level <= LEVEL_MAX => Some(level),
                 _ => return Err(QUERY_INVALID),
@@ -355,18 +346,18 @@ impl HistoryRequest
         let walk = if flags & HISTORY_ASCENDING == 0
         {
             Walk::Down {
-                before: (flags & HISTORY_RESUME != 0).then(|| msg.word(3)),
+                before: (flags & HISTORY_RESUME != 0).then(|| msg.word(2)),
             }
         }
         else
         {
             Walk::Up {
-                from: msg.word(3),
-                epoch: msg.word(5),
+                from: msg.word(2),
+                epoch: msg.word(4),
             }
         };
         Ok(Self {
-            badge: (flags & HISTORY_ONE_BADGE != 0).then(|| msg.word(2)),
+            badge: (flags & HISTORY_ONE_BADGE != 0).then(|| msg.word(1)),
             walk,
             least,
         })
@@ -616,23 +607,18 @@ const _: () = assert!(ORIGIN_WORDS <= MSG_DATA_WORDS_MAX && PROFILE_NAME_MAX % 8
 pub fn origin_request(session: u32) -> IpcMessage
 {
     IpcMessage::builder(QUERY_ORIGIN)
-        .word(0, u64::from(LOG_LABELS_VERSION))
-        .word(1, u64::from(session))
+        .word(0, u64::from(session))
         .build()
 }
 
 /// Read a [`QUERY_ORIGIN`] request: the session reference it names.
 ///
 /// # Errors
-/// [`QUERY_VERSION_MISMATCH`] for another version, [`QUERY_INVALID`] for a
-/// reference of 0, the system's origin, or one past `u32::MAX`.
+/// [`QUERY_INVALID`] for a reference of 0, the system's origin, or one past
+/// `u32::MAX`.
 pub fn decode_origin_request(msg: &IpcMessage) -> Result<u32, u64>
 {
-    if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-    {
-        return Err(QUERY_VERSION_MISMATCH);
-    }
-    u32::try_from(msg.word(1))
+    u32::try_from(msg.word(0))
         .ok()
         .filter(|&session| session != 0)
         .ok_or(QUERY_INVALID)
@@ -773,29 +759,11 @@ pub enum CrashOrigin
     },
 }
 
-/// A [`CRASH_ORIGIN`] request: `data[0]` the version.
+/// A [`CRASH_ORIGIN`] request: the label alone.
 #[must_use]
-pub fn crash_origin_request() -> IpcMessage
+pub const fn crash_origin_request() -> IpcMessage
 {
-    IpcMessage::builder(CRASH_ORIGIN)
-        .word(0, u64::from(LOG_LABELS_VERSION))
-        .build()
-}
-
-/// Read a [`CRASH_ORIGIN`] request.
-///
-/// # Errors
-/// [`QUERY_VERSION_MISMATCH`] for another version.
-pub fn decode_crash_origin_request(msg: &IpcMessage) -> Result<(), u64>
-{
-    if msg.word(0) == u64::from(LOG_LABELS_VERSION)
-    {
-        Ok(())
-    }
-    else
-    {
-        Err(QUERY_VERSION_MISMATCH)
-    }
+    IpcMessage::new(CRASH_ORIGIN)
 }
 
 /// The [`CRASH_ORIGIN`] reply of `origin`: [`QUERY_OK`] with one entry,
@@ -872,23 +840,17 @@ const _: () = assert!(SLOT_IDENTITY_MAX_WORDS <= MSG_DATA_WORDS_MAX);
 pub fn slot_identity_request(serial: u64) -> IpcMessage
 {
     IpcMessage::builder(QUERY_SLOT_IDENTITY)
-        .word(0, u64::from(LOG_LABELS_VERSION))
-        .word(1, serial)
+        .word(0, serial)
         .build()
 }
 
 /// Read a [`QUERY_SLOT_IDENTITY`] request: the slot serial it names.
 ///
 /// # Errors
-/// [`QUERY_VERSION_MISMATCH`] for another version, [`QUERY_INVALID`] for a
-/// serial of 0, which no slot has.
+/// [`QUERY_INVALID`] for a serial of 0, which no slot has.
 pub fn decode_slot_identity_request(msg: &IpcMessage) -> Result<u64, u64>
 {
-    if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-    {
-        return Err(QUERY_VERSION_MISMATCH);
-    }
-    Some(msg.word(1))
+    Some(msg.word(0))
         .filter(|&serial| serial != 0)
         .ok_or(QUERY_INVALID)
 }
@@ -1040,24 +1002,16 @@ impl<'a> SlotIdentity<'a>
 #[must_use]
 pub fn subscribe_request(signal: u64) -> IpcMessage
 {
-    IpcMessage::builder(LOG_SUBSCRIBE)
-        .word(0, u64::from(LOG_LABELS_VERSION))
-        .cap(signal)
-        .build()
+    IpcMessage::builder(LOG_SUBSCRIBE).cap(signal).build()
 }
 
 /// Read a [`LOG_SUBSCRIBE`] request: its signal capability, in the receiver's
 /// capability space.
 ///
 /// # Errors
-/// [`QUERY_VERSION_MISMATCH`] for another version, [`QUERY_INVALID`] for a
-/// request with other than one capability.
+/// [`QUERY_INVALID`] for a request with other than one capability.
 pub fn decode_subscribe_request(msg: &IpcMessage) -> Result<u64, u64>
 {
-    if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-    {
-        return Err(QUERY_VERSION_MISMATCH);
-    }
     match *msg.caps()
     {
         [signal] => Ok(signal),
@@ -1353,6 +1307,32 @@ mod tests
         assert!(!reply_more(label));
     }
 
+    // Defect caught: a refusal of the request gate read as a page, or as
+    // another status, by the decoders of logd's replies.
+    #[test]
+    fn a_gate_refusal_reads_as_not_admitted()
+    {
+        let msg = IpcMessage::new(LOG_SUBSCRIBE);
+        let reply = crate::gate::gate_with(&crate::log_labels::TABLE, &msg, |_| {})
+            .map(|admitted| admitted.op())
+            .unwrap_err()
+            .reply();
+        assert_eq!(reply_status(reply.label), QUERY_NOT_ADMITTED);
+        assert_eq!(Subscribed::decode(&reply), Err(QUERY_NOT_ADMITTED));
+        assert_eq!(crash_origin(&reply), None);
+        assert!(
+            ![
+                QUERY_OK,
+                QUERY_DENIED,
+                QUERY_INVALID,
+                QUERY_STALE,
+                QUERY_FULL,
+                QUERY_NO_SINK
+            ]
+            .contains(&QUERY_NOT_ADMITTED)
+        );
+    }
+
     #[test]
     fn slots_request_round_trips()
     {
@@ -1380,26 +1360,12 @@ mod tests
     #[test]
     fn slots_request_refuses_bad_words()
     {
-        let msg = IpcMessage::builder(QUERY_SLOTS)
-            .word(0, u64::from(LOG_LABELS_VERSION) + 1)
-            .build();
-        assert_eq!(decode_slots_request(&msg), Err(QUERY_VERSION_MISMATCH));
-        let msg = IpcMessage::builder(QUERY_SLOTS)
-            .word(0, u64::from(LOG_LABELS_VERSION))
-            .word(1, 2)
-            .build();
+        let msg = IpcMessage::builder(QUERY_SLOTS).word(0, 2).build();
         assert_eq!(decode_slots_request(&msg), Err(QUERY_INVALID));
         let msg = IpcMessage::builder(QUERY_SLOTS)
-            .word(0, u64::from(LOG_LABELS_VERSION))
-            .word(1, 1)
-            .word(3, u64::from(SLOT_PREVIOUS) + 1)
+            .words(0, &[1, 0, u64::from(SLOT_PREVIOUS) + 1])
             .build();
         assert_eq!(decode_slots_request(&msg), Err(QUERY_INVALID));
-        // An empty message, no version word, is refused too.
-        assert_eq!(
-            decode_slots_request(&IpcMessage::new(QUERY_SLOTS)),
-            Err(QUERY_VERSION_MISMATCH)
-        );
     }
 
     #[test]
@@ -1447,7 +1413,6 @@ mod tests
     #[test]
     fn history_request_refuses_bad_words()
     {
-        let version = u64::from(LOG_LABELS_VERSION);
         // A flag the label does not define; resume and ascending together; a
         // level past 7.
         for (flags, level) in [
@@ -1457,20 +1422,14 @@ mod tests
         ]
         {
             let msg = IpcMessage::builder(QUERY_HISTORY)
-                .word(0, version)
-                .word(1, flags)
-                .word(4, level)
+                .word(0, flags)
+                .word(3, level)
                 .build();
             assert_eq!(HistoryRequest::decode(&msg), Err(QUERY_INVALID));
         }
         // A level word is read only under its flag.
-        let msg = IpcMessage::builder(QUERY_HISTORY)
-            .word(0, version)
-            .word(4, 99)
-            .build();
+        let msg = IpcMessage::builder(QUERY_HISTORY).word(3, 99).build();
         assert_eq!(HistoryRequest::decode(&msg), Ok(HistoryRequest::default()));
-        let msg = IpcMessage::builder(QUERY_HISTORY).word(0, 4).build();
-        assert_eq!(HistoryRequest::decode(&msg), Err(QUERY_VERSION_MISMATCH));
     }
 
     #[test]
@@ -1578,8 +1537,8 @@ mod tests
         assert!(!reply_more(empty.label));
     }
 
-    // Defect caught: a QUERY_SLOT_IDENTITY request read on another version or
-    // for serial 0, which no slot has.
+    // Defect caught: a QUERY_SLOT_IDENTITY request read for serial 0, which no
+    // slot has.
     #[test]
     fn a_slot_identity_request_names_a_slot_serial()
     {
@@ -1590,14 +1549,6 @@ mod tests
         assert_eq!(
             decode_slot_identity_request(&slot_identity_request(0)),
             Err(QUERY_INVALID)
-        );
-        let other = IpcMessage::builder(QUERY_SLOT_IDENTITY)
-            .word(0, u64::from(LOG_LABELS_VERSION) + 1)
-            .word(1, 7)
-            .build();
-        assert_eq!(
-            decode_slot_identity_request(&other),
-            Err(QUERY_VERSION_MISMATCH)
         );
     }
 
@@ -1663,14 +1614,8 @@ mod tests
             decode_origin_request(&origin_request(0)),
             Err(QUERY_INVALID)
         );
-        let other = IpcMessage::builder(QUERY_ORIGIN)
-            .word(0, u64::from(LOG_LABELS_VERSION) + 1)
-            .word(1, 9)
-            .build();
-        assert_eq!(decode_origin_request(&other), Err(QUERY_VERSION_MISMATCH));
         let past = IpcMessage::builder(QUERY_ORIGIN)
-            .word(0, u64::from(LOG_LABELS_VERSION))
-            .word(1, u64::from(u32::MAX) + 1)
+            .word(0, u64::from(u32::MAX) + 1)
             .build();
         assert_eq!(decode_origin_request(&past), Err(QUERY_INVALID));
         let longest = [b'z'; PROFILE_NAME_MAX];
@@ -1825,18 +1770,12 @@ mod tests
         assert_eq!(msg.label, LOG_SUBSCRIBE);
         assert_eq!(decode_subscribe_request(&msg), Ok(41));
         // A request with a capability more, or none, is refused.
-        let two = IpcMessage::builder(LOG_SUBSCRIBE)
-            .word(0, u64::from(LOG_LABELS_VERSION))
-            .cap(41)
-            .cap(42)
-            .build();
+        let two = IpcMessage::builder(LOG_SUBSCRIBE).cap(41).cap(42).build();
         assert_eq!(decode_subscribe_request(&two), Err(QUERY_INVALID));
-        let none = IpcMessage::builder(LOG_SUBSCRIBE)
-            .word(0, u64::from(LOG_LABELS_VERSION))
-            .build();
-        assert_eq!(decode_subscribe_request(&none), Err(QUERY_INVALID));
-        let old = IpcMessage::builder(LOG_SUBSCRIBE).cap(1).build();
-        assert_eq!(decode_subscribe_request(&old), Err(QUERY_VERSION_MISMATCH));
+        assert_eq!(
+            decode_subscribe_request(&IpcMessage::new(LOG_SUBSCRIBE)),
+            Err(QUERY_INVALID)
+        );
     }
 
     #[test]
@@ -1888,8 +1827,7 @@ mod tests
     }
 
     // Defect caught: a crash origin read as another (a session's class off by
-    // one, the system's taken with an owner, an unknown class taken), or a
-    // request of another version taken.
+    // one, the system's taken with an owner, an unknown class taken).
     #[test]
     fn a_crash_origin_reads_back_as_built()
     {
@@ -1932,14 +1870,6 @@ mod tests
             ),
             None
         );
-        assert_eq!(decode_crash_origin_request(&crash_origin_request()), Ok(()));
-        let old = IpcMessage::builder(CRASH_ORIGIN)
-            .word(0, u64::from(LOG_LABELS_VERSION) - 1)
-            .build();
-        assert_eq!(
-            decode_crash_origin_request(&old),
-            Err(QUERY_VERSION_MISMATCH)
-        );
     }
 }
 
@@ -1967,7 +1897,8 @@ mod proofs
     use crate::IpcMessage;
     use crate::property;
 
-    /// The data words a request decoder reads: `QUERY_HISTORY`'s six.
+    /// The data words a request decoder reads, `QUERY_HISTORY`'s five, and one
+    /// past them.
     const REQUEST_WORDS: usize = 6;
 
     /// The longest reply the whole-walk harness reads: one entry's header
@@ -2036,9 +1967,9 @@ mod proofs
         property::log::subscribe_request_holds(&any_message::<REQUEST_WORDS>());
     }
 
-    /// Every `CRASH_ORIGIN` request is read by its version alone, and every
-    /// reply, of which the decoder reads the first three data words, is read
-    /// exactly and round-trips. Unwind bound as for the slots request.
+    /// Every `CRASH_ORIGIN` reply, of which the decoder reads the first three
+    /// data words, is read exactly and round-trips. Unwind bound as for the
+    /// slots request.
     #[kani::proof]
     #[kani::unwind(6)]
     fn every_crash_origin_is_read_exactly()

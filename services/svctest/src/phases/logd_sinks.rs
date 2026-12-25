@@ -90,9 +90,6 @@
 //! (`services/logd/docs/ipc-interface.md` § Flush barrier), through the
 //! `logd.flush` seed:
 //!
-//! - **Authority.** `LOG_FLUSH` on `logd.query` is refused `FLUSH_DENIED`,
-//!   `QUERY_SLOTS` on `logd.flush` is refused `QUERY_DENIED`, and a request
-//!   of another version `FLUSH_VERSION_MISMATCH`.
 //! - **Serial running.** After a burst of svctest's lines, a flush is
 //!   answered `FLUSH_PENDING`, then `FLUSHED` within the log client's
 //!   bound, asked again with its token. A serial sink that a stop of its
@@ -119,7 +116,7 @@
 use std::time::{Duration, Instant};
 
 use ipc::log_badges::LOG_BADGE_LOGD;
-use ipc::log_flush::{FLUSH_DENIED, FLUSH_VERSION_MISMATCH, FlushAnswer};
+use ipc::log_flush::FlushAnswer;
 use ipc::stream_labels::{
     LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, length_bits, level_bits,
 };
@@ -542,32 +539,7 @@ pub fn logd_flush_phase(caps: &Caps)
     let flush = caps.logd_flush;
     assert_ne!(authority, 0, "logd_flush: no debug authority");
     assert_ne!(flush, 0, "logd_flush: no logd.flush seed");
-    assert_ne!(caps.logd_query, 0, "logd_flush: no logd.query seed");
     assert_ne!(caps.logd_control, 0, "logd_flush: no logd.control seed");
-
-    let call = |cap: u64, msg: &IpcMessage| flush_call(cap, msg).unwrap_or_else(|e| panic!("{e}"));
-    let denied = call(
-        caps.logd_query,
-        &ipc::log_flush::request(None, ipc::log_flush::Flush::Barrier),
-    );
-    assert_eq!(
-        denied.label, FLUSH_DENIED,
-        "logd_flush: LOG_FLUSH on logd.query not refused"
-    );
-    let denied = call(flush, &ipc::log_query::slots_request(None));
-    assert_eq!(
-        ipc::log_query::reply_status(denied.label),
-        ipc::log_query::QUERY_DENIED,
-        "logd_flush: QUERY_SLOTS on logd.flush not refused"
-    );
-    let stale = IpcMessage::builder(ipc::log_labels::LOG_FLUSH)
-        .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
-        .build();
-    assert_eq!(
-        call(flush, &stale).label,
-        FLUSH_VERSION_MISMATCH,
-        "logd_flush: a stale version not refused"
-    );
 
     let took =
         flush_while_running(caps, "logd_flush", LOG_CALL_BOUND).unwrap_or_else(|e| panic!("{e}"));

@@ -9,18 +9,17 @@
 //! is refused `QUERY_INVALID`.
 
 use ipc::IpcMessage;
-use ipc::log_control::{
-    SINK_SERVED, SINK_UNSERVED, SetRequest, SinkView, decode_list_request, list_end,
-};
+use ipc::gate::{REQUEST_REFUSED, Refusal};
+use ipc::log_control::{SINK_SERVED, SINK_UNSERVED, SetRequest, SinkView, list_end, list_index};
 use ipc::log_labels::{
     Class, OwnerId, ProfileName, QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS,
     SINK_LIST, SINK_SET, SessionId,
 };
 use ipc::log_query::{
     ENTRY_TEXT, HistoryEntryView, HistoryRequest, ORIGIN_LIVE, OriginEntry, OriginSession,
-    QUERY_DENIED, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE, SLOT_EVICTED_DEATH,
-    SLOT_LIVE, SlotFields, SlotIdentity, Walk, decode_origin_request, decode_slot_identity_request,
-    decode_slots_request, origin_reply, refusal, reply_label,
+    QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE, SLOT_EVICTED_DEATH, SLOT_LIVE, SlotFields,
+    SlotIdentity, Walk, decode_origin_request, decode_slot_identity_request, decode_slots_request,
+    origin_reply, refusal, reply_label,
 };
 use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
 use logd_codec::origin::OwnerKey;
@@ -44,7 +43,8 @@ pub struct Logd
     pub sinks: Vec<(&'static str, String)>,
     /// Reads of the whole slot table: requests from the first page.
     pub slot_reads: usize,
-    /// Refuse every request `QUERY_DENIED`.
+    /// Refuse every request as logd's request gate refuses one on a badge
+    /// without the right it needs.
     pub deny: bool,
     /// The session reference of each slot serial listed; 0, the system's
     /// origin, for any other.
@@ -95,7 +95,9 @@ impl Logd
     {
         if self.deny
         {
-            return refusal(QUERY_DENIED);
+            return IpcMessage::builder(REQUEST_REFUSED)
+                .word(0, Refusal::MissingRight.code())
+                .build();
         }
         match msg.label
         {
@@ -263,9 +265,7 @@ impl Logd
 
     fn list(&self, msg: &IpcMessage) -> IpcMessage
     {
-        let Some(index) = decode_list_request(msg)
-            .ok()
-            .and_then(|i| usize::try_from(i).ok())
+        let Ok(index) = usize::try_from(list_index(msg))
         else
         {
             return refusal(QUERY_INVALID);

@@ -154,13 +154,13 @@ host-tested):
 
 | Label | init-logd's answer |
 |---|---|
-| `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE` | `QUERY_DENIED` on a badge without `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
-| `SINK_LIST`, `SINK_SET` | `QUERY_DENIED` on a badge without `LOG_CONTROL_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
-| `LOG_FLUSH` | `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`, `FLUSH_VERSION_MISMATCH` or `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` before real-logd's first `HANDOVER_PULL` or `HANDOVER_RELEASE`, and `FLUSH_PENDING` (token 0, which asks the client for a new flush, and a 10 ms retry hint) from then on |
 | `HANDOVER_PULL`, `HANDOVER_RELEASE` on a log sender's SEND | `HANDOVER_REFUSED` |
-| `CRASH_ORIGIN` | `QUERY_DENIED` on a badge that is no crash report's, `QUERY_VERSION_MISMATCH` for another version, otherwise the system's origin (`CrashOrigin::System`): every sender init-logd receives from is on the master log endpoint |
+| `GET_LOG_CAP` | the empty reply, which carries no capability |
+| a request logd's request gate refuses (`log_labels::TABLE`), a label no protocol defines among them | the gate's refusal, `REQUEST_REFUSED` with the reason in `data[0]` ([ipc-interface.md](ipc-interface.md) § Request gate) |
+| `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` | `QUERY_STALE` |
+| `LOG_FLUSH` | `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` before real-logd's first `HANDOVER_PULL` or `HANDOVER_RELEASE`, and `FLUSH_PENDING` (token 0, which asks the client for a new flush, and a 10 ms retry hint) from then on |
+| `CRASH_ORIGIN` | the system's origin (`CrashOrigin::System`): every sender init-logd receives from is on the master log endpoint |
 | `OPEN_SESSION`, `RESET_SESSIONS` | `SESSION_NOT_SERVED`, on which the session minter asks again |
-| `GET_LOG_CAP`, and a label no protocol defines | the empty reply, which carries no capability |
 
 `QUERY_STALE` is the answer a follower already reads as the end of the logd instance it reached
 ([ipc-interface.md](ipc-interface.md) § Subscriptions): it subscribes again, and reaches logd once

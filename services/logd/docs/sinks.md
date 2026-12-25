@@ -987,8 +987,8 @@ capability space.
 - `SINK_SET` carries a sink's name and a settings string in the recipe's syntax (§ Settings), parsed
   by the same type; a string that does not parse is refused and changes nothing.
 - Both are served only on a client badge carrying the control right, `LOG_CONTROL_AUTHORITY`, which
-  svcmgr mints and publishes seed-only as `logd.control`; any other badge is refused with
-  `QUERY_DENIED`.
+  svcmgr mints and publishes seed-only as `logd.control`; the request gate refuses them on any
+  other badge.
 
 ---
 

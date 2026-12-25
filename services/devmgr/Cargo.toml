@@ -37,6 +37,8 @@ recv-pool = { path = "../../shared/recv-pool" }
 ns-client = { path = "../../shared/ns-client" }
 # The windowed budget of a device record's driver restarts.
 restart-budget = { path = "../../shared/restart-budget" }
+# The reads of the firmware tables and the boot modules.
+shmem = { path = "../../shared/shmem" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 virtio-core = { path = "../drivers/virtio/core" }

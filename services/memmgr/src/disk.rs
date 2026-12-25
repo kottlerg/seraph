@@ -33,6 +33,7 @@ use free_pool::lock::{Claim, Claimed};
 use free_pool::{CHUNK_BYTES, ClockHand, FaultPath, Fit, NodeIdx, SwapError};
 use free_pool::{WANT_WORDS, WantList};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
+use shmem::PeerMemory;
 use syscall_abi::PAGE_SIZE;
 
 use crate::chunk_space::{ChunkSpace, Window};
@@ -811,18 +812,21 @@ fn open_slot(
         .map(cap, 0, 0, pages)
         .map_err(|_| OpenFailed::Unmapped)?;
     let buf = &mut buf.0;
-    if let Some(dst) = buf.get_mut(..total)
-    {
-        // SAFETY: `pages` pages of the swap service's buffer are mapped
-        // read-only at the thread's chunk window, which nothing else in memmgr
-        // refers to, and `dst` fits them. Through memmgr's own mapping the
-        // loads neither fault nor block; what the swap service writes
-        // meanwhile changes only what the tag check below refuses.
-        unsafe {
-            core::ptr::copy_nonoverlapping(window.va() as *const u8, dst.as_mut_ptr(), total);
-        }
-    }
+    let copied = buf.get_mut(..total).is_some_and(|dst| {
+        // SAFETY: `pages` pages of the swap service's buffer, which hold
+        // `total` bytes, are mapped read-only at the thread's chunk window
+        // until the unmap below, and nothing else in memmgr refers to them.
+        // Through memmgr's own mapping the loads neither fault nor block; what
+        // the swap service writes meanwhile changes only what the tag check
+        // below refuses, since the check and the open read the copy.
+        let slot = unsafe { PeerMemory::new(window.va() as *const u8, total) };
+        slot.read(0, dst).is_ok()
+    });
     window.unmap(pages);
+    if !copied
+    {
+        return Err(OpenFailed::Tampered);
+    }
     let opened = match tag
     {
         Some(tag) => disk::open_detached(key, nonce, buf, total, &tag).map(|()| total),

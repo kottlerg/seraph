@@ -509,12 +509,19 @@ impl Console
             let base = self.rx_buffers.va.saturating_add(rx_buffer_offset(slot));
             // The length is device-written: clamp it to the buffer.
             let len = usize::try_from(len).map_or(RX_BUFFER_BYTES, |l| l.min(RX_BUFFER_BYTES));
+            let mut copy = [0u8; RX_BUFFER_BYTES];
             // SAFETY: the buffer lies inside the mapped receive page
-            // (slot < RX_BUFFERS, and the page holds RX_BUFFERS buffers); the
-            // device has returned it, and poll_used's acquire fence ordered
-            // its writes before this read.
-            let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, len) };
-            self.received.push(bytes);
+            // (slot < RX_BUFFERS, and the page holds RX_BUFFERS buffers), which
+            // stays mapped. The device has returned it, and poll_used's
+            // acquire fence ordered its writes before this read; a device that
+            // writes it again changes at most the copy, and the driver never
+            // stores to it.
+            let buffer = unsafe { shmem::PeerMemory::new(base as *const u8, RX_BUFFER_BYTES) };
+            if let Some(bytes) = copy.get_mut(..len)
+                && buffer.read(0, bytes).is_ok()
+            {
+                self.received.push(bytes);
+            }
             self.post_rx(slot);
             reposted = true;
         }

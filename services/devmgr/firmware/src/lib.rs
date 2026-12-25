@@ -37,14 +37,16 @@
 //! device number its interrupt reaches the root bus with (`pci_records`), and
 //! holds devmgr's side of acpid: the operation-region policy, the
 //! configuration-access rules and the per-bridge results it keeps (`acpid`),
+//! and the decode of the requests acpid sends (`acpid_request`),
 //! and finds the PCI Express hotplug slots, decides their native-control
 //! grant and their poller's actions, and places, programs and admits a
 //! hot-added function's BARs and record (`hotplug`), and names the requests
 //! refused while devmgr's `CSpace` is short of its headroom (`headroom`). The
 //! contract of the interpretations, the FADT and the MADT, the DMAR's device
 //! scopes, the AML walk with its resource templates and the device tree's
-//! ECAM windows, is one property (`property`, built for host tests, proofs
-//! and fuzzing only). The
+//! ECAM windows, is one property, that of the configuration-space walk
+//! another and that of the acpid requests a third (`property`, built for host
+//! tests, proofs and fuzzing only). The
 //! functions read caller-mapped byte slices or values, or reach the platform
 //! only through a caller-supplied accessor or split operation, and touch no
 //! syscall, IPC, or `std::os::seraph` surface, so the crate is host-reachable
@@ -55,6 +57,7 @@
 
 pub mod acpi;
 pub mod acpid;
+pub mod acpid_request;
 pub mod aml;
 pub mod binding;
 pub mod classes;
@@ -92,11 +95,13 @@ mod tests
     use crate::dtb::PciEcams;
     use crate::{acpi, acpid, aml, dmar, property, rimt};
 
-    /// The checked-in fuzz inputs of the kinds given (`seeds`,
-    /// `regressions`).
-    fn fuzz_inputs(kinds: &[&str]) -> Vec<Vec<u8>>
+    /// The checked-in inputs of the fuzz target `target` of the kinds given
+    /// (`seeds`, `regressions`).
+    pub(crate) fn fuzz_inputs(target: &str, kinds: &[&str]) -> Vec<Vec<u8>>
     {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/devmgr-firmware");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fuzz")
+            .join(target);
         let mut inputs = Vec::new();
         for kind in kinds
         {
@@ -116,7 +121,7 @@ mod tests
     #[test]
     fn every_checked_in_fuzz_input_holds_the_decoders_contract()
     {
-        let inputs = fuzz_inputs(&["seeds", "regressions"]);
+        let inputs = fuzz_inputs("devmgr-firmware", &["seeds", "regressions"]);
         assert!(!inputs.is_empty(), "no checked-in fuzz input found");
         for input in &inputs
         {
@@ -129,7 +134,7 @@ mod tests
     #[test]
     fn the_seeds_reach_the_acceptance_of_every_decoder()
     {
-        let seeds = fuzz_inputs(&["seeds"]);
+        let seeds = fuzz_inputs("devmgr-firmware", &["seeds"]);
         let any = |accepts: &dyn Fn(&[u8]) -> bool| seeds.iter().any(|s| accepts(s));
         assert!(any(&|s| acpi::fadt_century_index(s).is_some()), "CENTURY");
         assert!(any(&|s| acpi::fadt_dsdt_phys(s).is_some()), "the DSDT");
@@ -194,7 +199,7 @@ mod tests
     {
         /// A check of one reported resource.
         type Kind = fn(&aml::CrsResource) -> bool;
-        let seeds = fuzz_inputs(&["seeds"]);
+        let seeds = fuzz_inputs("devmgr-firmware", &["seeds"]);
         let any = |accepts: &dyn Fn(&[u8]) -> bool| seeds.iter().any(|s| accepts(s));
         let devices = |s: &[u8], want: &dyn Fn(&aml::AmlDevice<'_>) -> bool| {
             let mut hit = false;

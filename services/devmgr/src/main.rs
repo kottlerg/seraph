@@ -1435,7 +1435,7 @@ impl Registry
         {
             return;
         }
-        match acpi::decode(msg)
+        match firmware::acpid_request::decode(msg.label, msg.words())
         {
             Ok(request) =>
             {

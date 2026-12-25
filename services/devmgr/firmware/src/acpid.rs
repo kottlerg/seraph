@@ -96,33 +96,6 @@ impl Range
     }
 }
 
-/// The `data` words an acpid request of `label` carries, the version word
-/// included, `count` being its word 3 (a `BRIDGE_WINDOWS` window count,
-/// taken at most [`ipc::devmgr_labels::MAX_BRIDGE_WINDOWS`]). A request
-/// shorter than this is malformed: a word it does not carry would read as 0.
-/// `None` for a label without a fixed layout here.
-#[must_use]
-pub fn request_words(label: u64, count: u64) -> Option<usize>
-{
-    use ipc::devmgr_labels as labels;
-    match label
-    {
-        labels::ACPI_REGION_GRANT => Some(4),
-        labels::ACPI_PCI_CONFIG => Some(6),
-        labels::OSC_RESULT => Some(7),
-        labels::BRIDGE_WINDOWS =>
-        {
-            let windows = usize::try_from(count)
-                .unwrap_or(usize::MAX)
-                .min(labels::MAX_BRIDGE_WINDOWS);
-            windows.checked_mul(3)?.checked_add(4)
-        }
-        labels::PRT_TABLE => Some(labels::PRT_TABLE_WORDS),
-        labels::ACPI_HOTPLUG => Some(3),
-        _ => None,
-    }
-}
-
 /// The range a grant of `len` bytes or ports at `base` of `space` covers:
 /// memory widened to whole pages, ports exactly. `None` for an empty or
 /// overflowing range and for ports past 0xFFFF.
@@ -429,9 +402,25 @@ pub struct Window
     pub end: u64,
 }
 
+/// One window of a `BRIDGE_WINDOWS` push from its kind, base and length
+/// words. `None` for an unknown kind or a length that overflows.
+#[must_use]
+pub fn window_from_words([kind, base, len]: [u64; 3]) -> Option<Window>
+{
+    let kind = match kind
+    {
+        WINDOW_MEMORY => WindowKind::Memory,
+        WINDOW_IO => WindowKind::Io,
+        WINDOW_BUS => WindowKind::Bus,
+        _ => return None,
+    };
+    let end = base.checked_add(len)?;
+    Some(Window { kind, base, end })
+}
+
 /// The windows of a `BRIDGE_WINDOWS` push: `words` holds one
-/// `(kind, base, length)` triple per window. `None` for an unknown kind, a
-/// length that overflows, or a word count not a multiple of three; an empty
+/// `(kind, base, length)` triple per window ([`window_from_words`]). `None`
+/// for a malformed window or a word count not a multiple of three; an empty
 /// window is dropped.
 #[must_use]
 pub fn windows_from_words(words: &[u64]) -> Option<Vec<Window>>
@@ -442,20 +431,13 @@ pub fn windows_from_words(words: &[u64]) -> Option<Vec<Window>>
         return None;
     }
     let mut windows = Vec::new();
-    for &[kind, base, len] in triples
+    for &triple in triples
     {
-        let kind = match kind
-        {
-            WINDOW_MEMORY => WindowKind::Memory,
-            WINDOW_IO => WindowKind::Io,
-            WINDOW_BUS => WindowKind::Bus,
-            _ => return None,
-        };
-        let end = base.checked_add(len)?;
-        if len != 0
+        let window = window_from_words(triple)?;
+        if window.base != window.end
         {
             windows.try_reserve(1).ok()?;
-            windows.push(Window { kind, base, end });
+            windows.push(window);
         }
     }
     Some(windows)
@@ -465,26 +447,27 @@ pub fn windows_from_words(words: &[u64]) -> Option<Vec<Window>>
 /// device, [`PRT_NO_ROUTE`] where the table routes none.
 pub type PrtTable = [[u16; 4]; PRT_DEVICES];
 
-/// The table of a `PRT_TABLE` push's 32 device words, each holding pin
-/// `INTA` to `INTD` in its 16-bit lanes 0 to 3. `None` unless `words` holds
-/// exactly 32.
+/// The lines of one device's pins `INTA` to `INTD`, in the 16-bit lanes 0 to
+/// 3 of its word of a `PRT_TABLE` push.
+#[must_use]
+pub const fn pins_from_word(word: u64) -> [u16; 4]
+{
+    let [a0, a1, b0, b1, c0, c1, d0, d1] = word.to_le_bytes();
+    [
+        u16::from_le_bytes([a0, a1]),
+        u16::from_le_bytes([b0, b1]),
+        u16::from_le_bytes([c0, c1]),
+        u16::from_le_bytes([d0, d1]),
+    ]
+}
+
+/// The table of a `PRT_TABLE` push's 32 device words
+/// ([`pins_from_word`]). `None` unless `words` holds exactly 32.
 #[must_use]
 pub fn prt_from_words(words: &[u64]) -> Option<PrtTable>
 {
-    if words.len() != PRT_DEVICES
-    {
-        return None;
-    }
-    let mut table = [[0u16; 4]; PRT_DEVICES];
-    for (pins, &word) in table.iter_mut().zip(words)
-    {
-        for (lane, line) in pins.iter_mut().enumerate()
-        {
-            let shift = 16u32.saturating_mul(u32::try_from(lane).ok()?);
-            *line = u16::try_from(word.checked_shr(shift).unwrap_or(0) & 0xFFFF).ok()?;
-        }
-    }
-    Some(table)
+    let words: &[u64; PRT_DEVICES] = words.try_into().ok()?;
+    Some(words.map(pins_from_word))
 }
 
 /// A `PRT_TABLE` push's interrupt model.
@@ -1376,24 +1359,6 @@ mod tests
     }
 
     #[test]
-    fn each_request_carries_every_word_of_its_layout()
-    {
-        use ipc::devmgr_labels as labels;
-        assert_eq!(request_words(labels::ACPI_REGION_GRANT, 0), Some(4));
-        assert_eq!(request_words(labels::ACPI_PCI_CONFIG, 0), Some(6));
-        assert_eq!(request_words(labels::OSC_RESULT, 1), Some(7));
-        assert_eq!(request_words(labels::BRIDGE_WINDOWS, 0), Some(4));
-        assert_eq!(request_words(labels::BRIDGE_WINDOWS, 3), Some(13));
-        assert_eq!(
-            request_words(labels::BRIDGE_WINDOWS, u64::MAX),
-            Some(4 + 3 * labels::MAX_BRIDGE_WINDOWS)
-        );
-        assert_eq!(request_words(labels::PRT_TABLE, 0), Some(37));
-        assert_eq!(request_words(labels::ACPI_HOTPLUG, 0), Some(3));
-        assert_eq!(request_words(labels::QUERY_HOST_BRIDGE, 0), None);
-    }
-
-    #[test]
     fn pushes_decode_from_their_words()
     {
         let words = [
@@ -1993,5 +1958,27 @@ mod tests
                 .get(1)
                 .is_some_and(|b| b.windows.is_none() && b.buses().is_none())
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property::acpid as property;
+
+    /// Any three words hold a pushed window's contract. No loop.
+    #[kani::proof]
+    fn every_window_reads_as_its_words()
+    {
+        let _ = property::window_holds(kani::any());
+    }
+
+    /// Any word holds the contract of a device's pins. The loop is the
+    /// property's over the 4 pins.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_device_word_reads_as_its_pins()
+    {
+        property::pins_hold(kani::any());
     }
 }

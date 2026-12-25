@@ -390,8 +390,10 @@ service executes as built, since procmgr verified it.
 - A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
   Services, against this attacker as client and as server. (1) Each decoder of less-trusted input
   carries a property, a fuzz target and proofs: the request decoders of `shared/ipc` and
-  `shared/namespace-protocol` listed below, and vfsd's partition-table decoder (`services/vfsd/gpt`,
-  § Disk Images). (2) Each wait on a less-trusted server is bounded: vfsd's mount probe
+  `shared/namespace-protocol` listed below, vfsd's partition-table decoder (`services/vfsd/gpt`,
+  § Disk Images), devmgr's decoder of acpid's requests
+  (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices).
+  (2) Each wait on a less-trusted server is bounded: vfsd's mount probe
   (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and its `FS_UNMOUNT`
   (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), and its
   `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
@@ -502,6 +504,14 @@ service executes as built, since procmgr verified it.
   snapshot part at every offset of a buffer past its size, each syscall wrapper's decoder on
   every message up to its bounds, and the request gate on every label, badge and request up to its
   bounds ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+- `devmgr-acpid` (`xtask/fuzz/targets/src/bin/devmgr-acpid.rs`) drives
+  `devmgr_firmware::property::acpid_holds` over a label and the data words of a message, from the
+  seeds in `services/devmgr/firmware/fuzz/devmgr-acpid/seeds/`, one or more of each request acpid
+  sends devmgr's control thread; a pull request whose change can affect it runs it locally
+  (`cargo xtask fuzz devmgr-acpid`), and `kani-fuzz.yml`'s `fuzz` job runs it on each push to
+  `master`. The `proofs` modules of `services/devmgr/firmware/src/acpid_request.rs` and
+  `services/devmgr/firmware/src/acpid.rs` prove the same decoder ([testing.md](testing.md) §
+  Bounded verification); CI's `kani` jobs run them.
 
 **Gaps.**
 
@@ -521,10 +531,9 @@ service executes as built, since procmgr verified it.
 - The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
   dispatcher, under no shared property, until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-  [#1915](https://github.com/kottlerg/seraph/issues/1915)); devmgr's PCI scan, message-capability
-  and acpid request decoders ([#1920](https://github.com/kottlerg/seraph/issues/1920)) and procmgr's
-  create-blob and memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921))
-  carry no property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
+  [#1915](https://github.com/kottlerg/seraph/issues/1915)); procmgr's create-blob and memory-max
+  decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921)) carry no property, fuzz target
+  or proof. Every call of a fatal service to a less-trusted server,
   and every per-client resource, that the Mitigations above do not name is a gap until the inventory
   of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; no reply from
   a less-trusted server is
@@ -890,6 +899,12 @@ describes the remapping units truly.
   Discovery and Programming, § Interrupt Delivery; `carve_pci_device` and `give_msix` in
   `services/devmgr/src/bind.rs`, `services/devmgr/src/intremap.rs`, `reach_interrupt_file` in
   `services/devmgr/src/dma.rs`).
+- devmgr's scan of PCI configuration space ends whatever a device answers, and records only values
+  in range: each loop has a fixed bound, a capability list ends at a pointer into the standard
+  header or after as many entries as it has slots, and an MSI-X table, its Pending Bit Array and a
+  `VirtIO` structure are recorded only inside an MMIO BAR the scan sized (`scan` in
+  `services/devmgr/firmware/src/scan.rs`; `CapabilityWalk`, `Msi::decode` and `Msix::decode` in
+  `services/devmgr/firmware/src/pci.rs`).
 - A driver takes a used-ring element only for a chain it has outstanding, with its length clamped
   to the chain's device-writable buffers, and refuses a used index past its outstanding chains,
   freeing nothing on a refusal; it reads each device-written field once and never reads back the
@@ -915,6 +930,19 @@ describes the remapping units truly.
   chain submitted and every used element taken keeps the queue's bookkeeping consistent and frees
   only an outstanding chain, and the placement of a configuration word and the settling of a 64-bit
   read ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+- `devmgr-pci` (`xtask/fuzz/targets/src/bin/devmgr-pci.rs`) drives
+  `devmgr_firmware::property::pci_holds` over the scan of a configuration space of up to 8 functions
+  of any header, BARs and capability list, each record judged against a second reading of the
+  header, and over the scan of a device that answers each read with any bytes, from the seeds in
+  `services/devmgr/firmware/fuzz/devmgr-pci/seeds/`; a pull request whose change can affect it runs
+  it locally (`cargo xtask fuzz devmgr-pci`), and `kani-fuzz.yml`'s `fuzz` job runs it on each push
+  to `master`.
+- The `proofs` modules of `services/devmgr/firmware/src/pci.rs` and
+  `services/devmgr/firmware/src/scan.rs` prove the start and each step of the capability-list walk
+  by induction, the decode of an MSI and of an MSI-X capability of any registers, and the scan's
+  steps over a function of any image: the functions probed, a function's identity, its BARs, and the
+  message capability or `VirtIO` structure at any slot ([testing.md](testing.md) § Bounded
+  verification); CI's `kani` jobs run them.
 - The booted `dma-confinement` and `hotplug` cases test the confinement policy and hot-add
   ([testing.md](testing.md) § Gating).
 - svctest's `blk_regions` phase tests the hold: a registered region's frames whose lender revoked

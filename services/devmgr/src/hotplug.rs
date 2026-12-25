@@ -15,6 +15,7 @@
 use std::sync::mpsc;
 
 use firmware::acpid::{Address, Bridges, Osc, address};
+use firmware::acpid_request::HotplugEvent;
 use firmware::hotplug::{
     self as hp, Action, Admission, LINK_ACTIVE, LINK_STATUS, SLOT_CONTROL, SLOT_STATUS,
     SLOTCTL_EVENT_ENABLES, SLOTSTA_COMMAND_COMPLETED, SLOTSTA_LATCHES, Slot, SlotState,
@@ -79,17 +80,6 @@ enum Job
     /// The card in slot `.0` is leaving: withdraw and remove the functions
     /// behind it ([`remove`]), then complete the job as its owner says.
     Removed(usize, Owner),
-}
-
-/// A hotplug event acpid posts for a slot the firmware drives.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Event
-{
-    /// The firmware reports a card in the slot (a device check).
-    Added,
-    /// The firmware asks for the slot's card to be ejected (an eject
-    /// request).
-    Removed,
 }
 
 /// Who posted a job, which is who drives the slot, and so how the job
@@ -368,7 +358,7 @@ impl Hotplug
     /// Post acpid's job of `event` at the slot of the port `port`, whose
     /// reply goes on `reply` when it ends ([`Hotplug::run`]). A port that is
     /// no slot of the boot scan is answered `NO_DEVICE` here, logged.
-    pub fn post_acpi(&self, event: Event, port: Address, reply: mpsc::SyncSender<Reply>)
+    pub fn post_acpi(&self, event: HotplugEvent, port: Address, reply: mpsc::SyncSender<Reply>)
     {
         let Some(index) = self.candidates.iter().position(|c| c.slot.port == port)
         else
@@ -387,8 +377,8 @@ impl Hotplug
         let owner = Owner::Acpi(reply);
         let job = match event
         {
-            Event::Added => Job::Added(index, owner),
-            Event::Removed => Job::Removed(index, owner),
+            HotplugEvent::Added => Job::Added(index, owner),
+            HotplugEvent::Removed => Job::Removed(index, owner),
         };
         // The control thread runs the jobs next, after this; a send that
         // fails drops the job's reply, which the worker answers.

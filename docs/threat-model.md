@@ -198,7 +198,9 @@ service executes as built, since procmgr verified it.
   the message holds exactly the words the name needs and zero past it, under the parser rule. crashd
   takes a fault, on procmgr's forwards and on the endpoint of a hold, only as
   `crashd_labels::FAULT_TABLE` admits it, and gdbstub a stop only as
-  `procmgr_labels::DEBUGGER_TABLE` does; a fault neither admits is answered `FAULT_REPLY_KILL`.
+  `procmgr_labels::DEBUGGER_TABLE` does; a fault neither admits is answered `FAULT_REPLY_KILL`. The
+  `stopsrc` test fixture, which svctest's images alone stage, checks its requests against
+  `stopsrc_labels::TABLE` the same way.
 - memmgr checks every message on its one endpoint, the kernel's fault messages included, against
   `memmgr_labels::TABLE` through the same gate, before it takes a lock: the rows name each label's
   badge kind (a client, a node handle, an object handle), its rights, and its word and capability

@@ -282,7 +282,7 @@ Options:
 
           Possible values:
           - sv39: Cap the guest at Sv39 (`sv57=off,sv48=off`)
-          - sv48: Cap the guest at Sv48 (`sv57=off`) — the default
+          - sv48: Cap the guest at Sv48 (`sv48=on,sv57=off`) — the default
           - sv57: Enable Sv57 (`sv57=on`, explicit against QEMU default drift)
           
           [default: sv48]
@@ -581,7 +581,7 @@ Options:
 
           Possible values:
           - sv39: Cap the guest at Sv39 (`sv57=off,sv48=off`)
-          - sv48: Cap the guest at Sv48 (`sv57=off`) — the default
+          - sv48: Cap the guest at Sv48 (`sv48=on,sv57=off`) — the default
           - sv57: Enable Sv57 (`sv57=on`, explicit against QEMU default drift)
 
       --x86-paging <X86_PAGING>

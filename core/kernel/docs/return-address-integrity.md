@@ -187,8 +187,8 @@ extension, as § Verification Record cites them.
   page raises a store/AMO access fault. Both are kernel faults and halt.
 - **Emulation.** The xtask riscv64 `-cpu` string
   ([docs/build-system.md](../../../docs/build-system.md) § QEMU and Firmware) gains
-  `zimop=on,zcmop=on,zicfiss=on`. QEMU names `zimop` and `zcmop` from 9.1 and `zicfiss` from
-  9.2, so the QEMU minimum rises from 9.0 to 9.2.
+  `zicfiss=on`, which every supported QEMU names; its `rva23s64` model already has Zimop and
+  Zcmop.
 - **Test.** A ktest cell corrupts a saved return address between `sspush` and `sspopchk` and
   expects the software-check exception. TCG does not fault a shadow-stack access outside an SS
   page (check 3), so CI cannot catch an `ssp` that points at ordinary memory, which halts the

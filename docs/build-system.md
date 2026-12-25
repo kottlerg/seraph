@@ -1024,10 +1024,10 @@ To move the pin, take the new version's packages from Debian's archive (`pool/ma
    and add a line for each further library Ubuntu does not ship.
 
 The pull request that moves it needs every cell of `build-test.yml` green: the change to the action
-gives the `.deb` set a new key, so its run downloads and installs the new set. A move to a release
-whose counts differ under icount also rewrites the benchmark baselines
-([testing.md](testing.md#benchmarks-bench-cell) § Benchmarks). The minimum (`MIN_QEMU`) rises only
-by a decision of its own.
+gives the `.deb` set a new key, so its run downloads and installs the new set. A move that puts a
+gated count past its band also rewrites that benchmark's baseline
+([testing.md](testing.md#benchmarks-bench-cell) § Benchmarks); the report-only counts can move with
+QEMU and fail nothing. The minimum (`MIN_QEMU`) rises only by a decision of its own.
 
 The `host-tests` job installs its own packages, the riscv64 user-mode emulator, cross compiler
 and C library and dosfstools, through the same action with its `set` input `host-tests`: a

@@ -20,20 +20,47 @@ use firmware_tables::EcamLocation;
 use std::os::seraph::reserve_pages;
 use syscall_abi::PAGE_SIZE;
 
+/// A private copy of the `len` bytes at `va`, each read once: another holder
+/// of the memory may write it while devmgr reads it
+/// (docs/coding-standards.md § Peer-Writable Memory). `None` when there is no
+/// memory for the copy.
+///
+/// # Safety
+/// The `len` bytes at `va` must be mapped readable in devmgr's address space
+/// for the call, and nothing in devmgr may write them or hold a reference over
+/// them meanwhile.
+pub(crate) unsafe fn copy_mapped(va: u64, len: usize) -> Option<Vec<u8>>
+{
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(len).ok()?;
+    copy.resize(len, 0);
+    // SAFETY: the caller's contract; the value does not outlive the call.
+    let mapped = unsafe { shmem::PeerMemory::new(va as *const u8, len) };
+    mapped.read(0, &mut copy).ok()?;
+    Some(copy)
+}
+
 /// Map `page_count` pages of the read-only Memory cap `cap`, from its page
-/// `first_page`, run `read` on the mapped bytes, and unmap them. Returns
-/// `None`, logging why, when the VA reservation or the mapping, page-table
-/// funding included (`mem_map_funded`), fails, and otherwise what `read`
-/// returns.
+/// `first_page`, copy the bytes `bytes` of the mapping out ([`copy_mapped`]),
+/// unmap it, and run `read` on the copy. Returns `None`, logging why, when
+/// the VA reservation, the mapping, page-table funding included
+/// (`mem_map_funded`), or the copy's allocation fails, `None` too when
+/// `bytes` reaches past the mapping, and otherwise what `read` returns.
 fn with_mapped<R>(
     firmware: &Firmware,
     cap: u64,
     first_page: u64,
     page_count: u64,
+    bytes: core::ops::Range<usize>,
     read: impl FnOnce(&[u8]) -> Option<R>,
 ) -> Option<R>
 {
     let span = usize::try_from(page_count.checked_mul(PAGE_SIZE)?).ok()?;
+    let len = bytes.end.checked_sub(bytes.start)?;
+    if bytes.end > span
+    {
+        return None;
+    }
     let Ok(range) = reserve_pages(page_count)
     else
     {
@@ -65,13 +92,19 @@ fn with_mapped<R>(
         unsafe { crate::unmap_window(firmware.self_aspace, range) };
         return None;
     }
-    // SAFETY: `span` bytes are mapped read-only from `va` above.
-    let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, span) };
-    let out = read(bytes);
-    // SAFETY: the span is this call's own reservation, and `bytes`, the only
-    // reference into it, is not used past the line above.
+    // SAFETY: `span` bytes are mapped read-only from `va` above, and `bytes`
+    // lies within them; devmgr reaches them only here.
+    let copy = unsafe { copy_mapped(va.saturating_add(bytes.start as u64), len) };
+    // SAFETY: the span is this call's own reservation, and no reference into
+    // it is live.
     unsafe { crate::unmap_window(firmware.self_aspace, range) };
-    out
+    let Some(copy) = copy
+    else
+    {
+        std::os::seraph::log!(warn: "firmware table not read: no memory for {} bytes", len);
+        return None;
+    };
+    read(&copy)
 }
 
 /// Find which ACPI region's Memory cap covers `phys`.
@@ -96,9 +129,15 @@ fn with_acpi_bytes<R>(
 {
     let region = find_region_for(firmware, phys)?;
     let w = firmware::acpi::table_window(region.base, region.size, phys, len, PAGE_SIZE)?;
-    with_mapped(firmware, region.slot, w.first_page, w.page_count, |bytes| {
-        read(bytes.get(w.offset..w.offset.checked_add(w.len)?)?)
-    })
+    let bytes = w.offset..w.offset.checked_add(w.len)?;
+    with_mapped(
+        firmware,
+        region.slot,
+        w.first_page,
+        w.page_count,
+        bytes,
+        read,
+    )
 }
 
 /// Map the ACPI table at physical address `tbl_phys`, its whole reported
@@ -179,18 +218,17 @@ fn read_rsdp(firmware: &Firmware) -> RsdpXsdt
     {
         return RsdpXsdt::Unreadable;
     };
-    if rsdp_page_offset
+    let Some(rsdp_end) = rsdp_page_offset
         .checked_add(firmware_tables::acpi::RSDP_LEN)
-        .is_none_or(|end| end > page_bytes)
+        .filter(|end| *end <= page_bytes)
+    else
     {
         std::os::seraph::log!(warn: "ACPI unavailable: RSDP straddles its page");
         return RsdpXsdt::Unreadable;
-    }
-    let xsdt = with_mapped(firmware, firmware.rsdp_memory_cap, 0, 1, |page| {
-        Some(
-            page.get(rsdp_page_offset..)
-                .and_then(firmware_tables::acpi::rsdp_xsdt_phys),
-        )
+    };
+    let rsdp = rsdp_page_offset..rsdp_end;
+    let xsdt = with_mapped(firmware, firmware.rsdp_memory_cap, 0, 1, rsdp, |rsdp| {
+        Some(firmware_tables::acpi::rsdp_xsdt_phys(rsdp))
     });
     match xsdt
     {
@@ -488,8 +526,10 @@ pub fn with_dtb<R>(
     }
     let pages = firmware.dtb_size.div_ceil(PAGE_SIZE).max(1);
     let in_page_off = usize::try_from(firmware.dtb_page_base & (PAGE_SIZE - 1)).ok()?;
-    with_mapped(firmware, firmware.dtb_memory_cap, 0, pages, |blob| {
-        read(&firmware_tables::fdt::Fdt::new(blob.get(in_page_off..)?)?)
+    let end = usize::try_from(pages.checked_mul(PAGE_SIZE)?).ok()?;
+    let blob = in_page_off..end;
+    with_mapped(firmware, firmware.dtb_memory_cap, 0, pages, blob, |blob| {
+        read(&firmware_tables::fdt::Fdt::new(blob)?)
     })
 }
 

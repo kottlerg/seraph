@@ -22,6 +22,8 @@ process-abi = { path = "../../abi/process-abi" }
 # Zone-map constants memmgr's private VA windows are asserted against.
 process-layout = { workspace = true }
 ipc = { path = "../../shared/ipc" }
+# The read of a swap slot out of the swap service's buffer.
+shmem = { path = "../../shared/shmem" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 

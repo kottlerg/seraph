@@ -52,7 +52,7 @@ const FADT_PWR_BUTTON: u32 = 1 << 4;
 const FADT_OFF_FLAGS: usize = 112;
 
 /// Bytes of an ACPI table header, which holds its length at offset 4.
-const SDT_HDR_LEN: usize = 36;
+pub(crate) const SDT_HDR_LEN: usize = 36;
 
 /// Port access to the event blocks.
 pub trait Registers

@@ -1063,7 +1063,7 @@ creation advances it after the edit and stamps the new value in the TCB (`guard_
 and each CPU records the epoch of its last guard flush (`PerCpuData::guard_epoch_flushed`).
 At every switch-in `schedule()` compares the incoming thread's stamp with that record and,
 when the stamp is newer, reads the current epoch, flushes the CPU's whole TLB in every
-address space (`flush_all_contexts`), and records the epoch it read
+address space (`flush_all_contexts`), and records the epoch it read, never a later one
 (`stack_guard::flush_before_run`), as `sched::enter` does before init's first run, which no
 switch-in starts. A stale translation of a thread's guard page lets an overflow through only
 while that thread runs on that CPU, and every run starts with a switch-in there or with
@@ -1093,13 +1093,14 @@ the guard cannot push its frame on the overflowed stack and escalates to a doubl
 which runs on IST1. On riscv64 an S-mode trap pushes its frame on the stack it interrupts,
 so the trap entry compares the frame's base with the hart's stack floor
 (`PerCpuData::kernel_stack_floor`, the base of the stack it runs on) and, below it,
-switches to a static overflow stack and halts (`interrupts::kernel_stack_overflow`)
-instead of nesting faults until the frames pass the guard. `context::switch` writes the
-incoming thread's floor (`SavedState::stack_floor`) at its stack-pointer swap, so no trap
-sees one stack with another's floor; the boot sets the handoff stack's and each AP's idle
-stack's before their first switch ([arch-interface.md](arch-interface.md) § `context`). The
-SSE entry, which runs on a stack of its own, sets the floor to that stack's base for the
-handler's run and restores the interrupted context's floor before it completes the event.
+switches to a static overflow stack (with shadow stacks on, and to that stack's own
+shadow stack) and halts (`interrupts::kernel_stack_overflow`) instead of nesting faults
+until the frames pass the guard. `context::switch` writes the incoming thread's floor
+(`SavedState::stack_floor`) at its stack-pointer swap, so no trap sees one stack with
+another's floor; the boot sets the handoff stack's and each AP's idle stack's before their
+first switch ([arch-interface.md](arch-interface.md) § `context`). The SSE entry, which
+runs on a stack of its own, sets the floor to that stack's base for the handler's run and
+restores the interrupted context's floor before it completes the event.
 
 A frame larger than a page could step over a single guard page. Each architecture keeps
 every overflow on the guard by its own means:
@@ -1129,34 +1130,59 @@ stack's guard and every riscv64 SSE stack's guard are unmapped.
 
 ### Shadow-Stack Pages
 
-When the kernel runs on x86-64 CET supervisor shadow stacks
-([return-address-integrity.md](return-address-integrity.md) § x86-64 Mechanism), every
-shadow stack is one 4 KiB page whose direct-map leaf has the shadow-stack encoding
-(present, R/W clear, Dirty set; `paging::shadow_direct_map_page`), so no ordinary store
-reaches it. `mm/stack_guard.rs` makes and ends these leaves under the same leaf lock and
-guard-table reserve as the holes:
+When the kernel runs on supervisor shadow stacks (CET on x86-64, Zicfiss on riscv64;
+[return-address-integrity.md](return-address-integrity.md)), every shadow stack is one
+4 KiB page whose direct-map leaf has the shadow-stack encoding (on x86-64 present, R/W
+clear, Dirty set; on riscv64 W set, R and X clear; `paging::shadow_direct_map_page`), so
+no ordinary store reaches it. `mm/stack_guard.rs` makes and ends these leaves under the
+same leaf lock and guard-table reserve as the holes:
 
-- Each CPU keeps `shadow_stack::CPU_PAGES` pages (its idle thread's shadow stack and the
-  two IST stacks') from the top of its idle block's spare, directly below the idle
+- Each CPU keeps `shadow_stack::CPU_PAGES` pages (its idle thread's shadow stack and, on
+  x86-64, the two IST stacks') from the top of its idle block's spare, directly below the idle
   stack's guard; Phase 4 writes them and gives them the encoding while only the boot CPU
   runs (`stack_guard::shadow_on_boot_cpu`), and the rest of the spare goes back to the
   buddy. The handoff stack's shadow stack is one buddy page converted the same way in
-  Phase 5. All of these are permanent.
+  Phase 5, and so is the shadow stack of riscv64's overflow stack (§ Kernel Stack
+  Guards). All of these are permanent.
 - A Thread slab's last page is its shadow stack. Thread creation writes the page's first
-  words, then converts it together with the guard hole (`stack_guard::hole`). Before
-  creation returns, the page is flushed on every online CPU by a kernel-page shootdown,
-  since a stale writable translation on any CPU, not only the one that runs the thread,
-  would let an ordinary store reach the shadow stack. Freeing the slab maps the page
-  read-write again with the guard (`stack_guard::close`) and flushes this CPU's entry.
-  Another CPU that kept the read-only entry faults on its first ordinary store to the
-  page. The x86-64 ring-0 page-fault path finds the live 4 KiB leaf writable, flushes the
-  entry and retries the store (`paging::kernel_write_fault_is_spurious`). A CPU that runs
-  the page as a new kernel stack flushes first by the guard epoch, as above.
+  words, then converts it together with the guard hole (`stack_guard::hole`). Freeing the
+  slab maps the page read-write again with the guard (`stack_guard::close`) and flushes this
+  CPU's entry. A CPU that runs the page as a new kernel stack flushes first by the guard
+  epoch, as above. How the other CPUs' stale translations end differs by architecture
+  (`paging::SHADOW_STACKS_BY_EPOCH`):
+  - A stale writable translation of a new shadow stack, on any CPU and not only the one that
+    runs the thread, lets an ordinary store reach it.
+    - x86-64 flushes the page on every online CPU, by a kernel-page shootdown, before creation
+      returns.
+    - riscv64 sends no shootdown, whose cost grows with the hart count. The creating hart
+      flushes its own entry. Every hart compares the guard epoch with its record at each timer
+      tick and flushes its whole TLB when the epoch is newer
+      (`stack_guard::flush_if_behind`). Another hart can therefore keep a writable
+      translation of a live shadow stack until its next tick, and longer while it runs with
+      interrupts masked. No correct store uses it: only a store through a corrupted pointer,
+      on a hart that had the page cached before the conversion, reaches the shadow stack in
+      that window. The hart that runs the thread flushes before it does.
+  - A stale shadow-stack translation, kept after the slab was freed, faults the CPU's first
+    ordinary store to the reused page.
+    - x86-64 raises a page fault. The ring-0 page-fault path finds the live 4 KiB leaf
+      writable, flushes the entry and retries the store
+      (`paging::kernel_write_fault_is_spurious`).
+    - riscv64 raises a store/AMO access fault, for a store, an AMO and a store-conditional
+      alike. Physical memory protection and memory attributes raise it too, so the S-mode trap
+      path retries one only when the live 4 KiB leaf permits the store and the hart is behind
+      the guard epoch, which `stack_guard::close` advances after its fill. The retry flushes
+      the whole TLB and brings the record up to date, so a refusal by the physical memory
+      system faults again and halts the hart. The check takes no lock, and up to the
+      retry the trap path stores only to per-CPU data and to the stacks the hart runs on, which
+      are the boot's or a thread's that the hart flushed for before it ran it, so a stale entry
+      cannot fault the path that resolves it.
 
 A shadow stack that outgrows its page runs onto the page below it. Below a Thread's
 shadow stack lies its save area's last page, and below the idle shadow stack lies a buddy
-page, both ordinary memory, so the shadow-stack push faults there. The IST shadow stacks
-lie above the idle one and hold one event each.
+page, both ordinary memory, so the shadow-stack push faults there. x86-64's IST shadow
+stacks lie above the idle one and hold one event each. QEMU's TCG raises no such fault on
+riscv64 ([return-address-integrity.md](return-address-integrity.md) § Verification Record,
+check 3).
 
 ### Kernel Stack Depth
 

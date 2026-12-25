@@ -258,8 +258,17 @@ mod entry
             "sd   t0, 264(sp)",
             "csrr t0, sstatus",
             "sd   t0, 272(sp)",
+            "andi t1, t0, {spp}",
             "csrr t0, scause",
             "sd   t0, 256(sp)",
+            // A trap from S-mode copies the addresses its return resumes by, the
+            // interrupted pc and ra, to the interrupted thread's shadow stack.
+            "beqz t1, 10f",
+            "csrr t0, sepc",
+            super::super::shadow_stack::sspush_t0_asm!(),
+            super::super::shadow_stack::sspush_ra_asm!(),
+            "ld   t0, 256(sp)",
+            "10:",
 
             // ── Dispatch ────────────────────────────────────────────────────────────
             // tp (x4) = &PER_CPU throughout dispatch (compiler treats tp as reserved).
@@ -299,8 +308,9 @@ mod entry
             "bnez t0, 3f",
 
             // U-mode return: set sscratch = &PER_CPU for the next U-mode trap,
-            // then restore x4 from the TrapFrame (user TLS pointer).
+            // then restore x1 and x4 (user TLS pointer) from the TrapFrame.
             "csrw sscratch, x4",
+            "ld x1,   0(sp)",
             "ld x4,  24(sp)",
             "j 4f",
 
@@ -308,13 +318,29 @@ mod entry
             // already holds &PER_CPU[current_cpu]. The TrapFrame's x4 is stale
             // if schedule() migrated this thread to a different CPU during the
             // trap (e.g. timer preemption during a shootdown spin loop).
+            // The frame's ra and sepc are checked against the copies the entry
+            // made. a0 is trap_dispatch's return: a landing pad to resume at in
+            // place of sepc, whose copy is then dropped, or 0.
             "3:",
+            "ld x1,   0(sp)",
+            super::super::shadow_stack::sspopchk_ra_asm!(),
+            "bnez a0, 11f",
+            "ld t0, 248(sp)",
+            super::super::shadow_stack::sspopchk_t0_asm!(),
+            "csrw sepc, t0",
+            "j 4f",
+            "11:",
+            super::super::shadow_stack::ssrdp_asm!("t0"),
+            "beqz t0, 12f",
+            "ld t0, 0(t0)",
+            super::super::shadow_stack::sspopchk_t0_asm!(),
+            "12:",
+            "csrw sepc, a0",
 
             // ── Restore remaining registers ──────────────────────────────────────────
-            // x4 (tp): handled above — restored for U-mode, preserved for S-mode.
+            // x1 (ra) and x4 (tp): handled above.
             // x2 (sp): restored last since it changes the addressing base.
             "4:",
-            "ld x1,   0(sp)",
             // x2 restored last
             "ld x3,  16(sp)",
             // x4 already handled above
@@ -379,6 +405,13 @@ mod entry
             "la sp, {overflow_stack}",
             "li t1, {overflow_bytes}",
             "add sp, sp, t1",
+            // With shadow stacks on, the overflow stack's own: the interrupted
+            // one can be what faulted.
+            "la t0, {overflow_ssp}",
+            "ld t0, 0(t0)",
+            "beqz t0, 13f",
+            "csrw {csr_ssp}, t0",
+            "13:",
             "csrw sscratch, zero",
             "csrr a0, sepc",
             "csrr a1, stval",
@@ -395,6 +428,9 @@ mod entry
             overflow_stack = sym OVERFLOW_STACK,
             overflow_bytes = const OVERFLOW_STACK_BYTES,
             overflow = sym kernel_stack_overflow,
+            overflow_ssp = sym super::super::shadow_stack::OVERFLOW_SSP,
+            csr_ssp = const super::super::shadow_stack::CSR_SSP,
+            spp = const 1 << 8,
             resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
         );
     }
@@ -569,15 +605,20 @@ fn end_halt_from_s_mode(sstatus_at_entry: u64)
 /// wake-preemption decision (`sched::interrupt_return_work`), for an exception
 /// the decision alone (`sched::exception_return_work`), each behind one test
 /// of this hart's return-work word.
+///
+/// Returns the landing pad a trap from S-mode resumes at in place of the
+/// interrupted pc ([`kernel_exception`]), or 0. It is returned rather than
+/// stored in the frame, since `trap_entry` checks the frame's `sepc` against
+/// the copy it keeps on the shadow stack.
 #[cfg(not(test))]
-extern "C" fn trap_dispatch(frame: *mut TrapFrame)
+extern "C" fn trap_dispatch(frame: *mut TrapFrame) -> u64
 {
     // SAFETY: trap_entry passes this hart's live, valid frame; a single read,
     // before handle_trap can block.
     let scause = unsafe { (*frame).scause };
     // SAFETY: as for the read above.
     let sstatus_at_entry = unsafe { (*frame).sstatus };
-    handle_trap(frame);
+    let landing_pad = handle_trap(frame);
     // SPP (bit 8) clear: the trap came from U-mode.
     if sstatus_at_entry & (1 << 8) == 0
     {
@@ -607,9 +648,11 @@ extern "C" fn trap_dispatch(frame: *mut TrapFrame)
             unsafe { crate::sched::exception_return_work(deliver) };
         }
     }
+    landing_pad
 }
 
-/// [`trap_dispatch`]'s body: the scause dispatch.
+/// [`trap_dispatch`]'s body: the scause dispatch. Returns the landing pad
+/// `trap_dispatch` returns.
 ///
 /// `frame` is the live frame `trap_entry` built on this hart's kernel stack.
 /// It is held as a raw pointer, and each access derives a reference for that
@@ -628,7 +671,7 @@ extern "C" fn trap_dispatch(frame: *mut TrapFrame)
               callee-saved spills of this body"
 )]
 #[inline(always)]
-fn handle_trap(frame: *mut TrapFrame)
+fn handle_trap(frame: *mut TrapFrame) -> u64
 {
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
@@ -735,7 +778,7 @@ fn handle_trap(frame: *mut TrapFrame)
                 unsafe {
                     super::paging::flush_page(stval);
                 }
-                return;
+                return 0;
             }
         }
 
@@ -744,12 +787,13 @@ fn handle_trap(frame: *mut TrapFrame)
             // SAFETY: U-mode origin: frame is the faulting thread's live frame on
             // its kernel stack, SIE is clear, and no lock is held.
             unsafe { user_exception(frame, cause_code, scause) };
-            return;
+            return 0;
         }
         // SAFETY: S-mode origin: frame is the live frame of the kernel thread
         // that trapped, which no other path reaches.
-        unsafe { kernel_exception(frame, cause_code, scause, sstatus_val, satp_val) };
+        return unsafe { kernel_exception(frame, cause_code, scause, sstatus_val, satp_val) };
     }
+    0
 }
 
 /// A U-mode exception the kernel cannot resolve: redirect it to the thread's
@@ -907,10 +951,12 @@ unsafe fn terminate_faulted_thread(
     }
 }
 
-/// An S-mode exception: retry a stale TLB entry, redirect a faulting user
+/// An S-mode exception: retry a stale TLB entry (a page fault's, or a store
+/// access fault's on a former shadow-stack page), redirect a faulting user
 /// copy, a trapped `seed` CSR read or a trapped firmware-granted CSR access
 /// (`sstateen0`, `senvcfg`, the AIA CSRs) to its fixup, and otherwise report
-/// the exception and halt the hart.
+/// the exception and halt the hart. Returns the fixup to resume at, or 0 for
+/// the trapped instruction.
 /// `sstatus_val` and `satp_val` are the CSRs read at the trap.
 ///
 /// # Safety
@@ -923,15 +969,17 @@ unsafe fn kernel_exception(
     scause: u64,
     sstatus_val: u64,
     satp_val: u64,
-)
+) -> u64
 {
+    use super::paging::KernelAccess;
+
     let cpu = super::cpu::current_cpu();
     // An S-mode trap is taken by the kernel thread itself, so no other
     // path reaches this frame; the reference lives for the trap's
     // remaining, non-blocking work.
     // SAFETY: frame is the live frame (contract); nothing below blocks
     // before `fatal` or the return.
-    let live = unsafe { &mut *frame };
+    let live = unsafe { &*frame };
     // Spurious stale-TLB retry for the kernel: a load or store fault
     // the kernel's tables already satisfy is an invalid entry this hart
     // cached before a closed direct-map hole (`mm::stack_guard`).
@@ -940,8 +988,8 @@ unsafe fn kernel_exception(
     // too; a user-half `stval` is never a kernel spurious fault.
     let access = match cause_code
     {
-        13 => Some(super::paging::KernelAccess::Load),
-        15 => Some(super::paging::KernelAccess::Store),
+        13 => Some(KernelAccess::Load),
+        15 => Some(KernelAccess::Store),
         _ => None,
     };
     if let Some(access) = access
@@ -951,7 +999,31 @@ unsafe fn kernel_exception(
         {
             // SAFETY: S-mode; drops the stale entry for the retry.
             unsafe { super::paging::flush_page(live.stval) };
-            return;
+            return 0;
+        }
+    }
+
+    // Stale shadow-stack entry: an ordinary store, AMO or store-conditional to
+    // a page that was a thread's shadow stack until `stack_guard::close` raises
+    // a store/AMO access fault (cause 7) on a hart that still caches it as one.
+    // A physical memory refusal raises the same cause, so the access is retried
+    // only when the live tables permit it and this hart is behind the guard
+    // epoch; a hart that is up to date holds no such entry, and halts below.
+    // The store can be any the kernel makes, with a lock held or interrupts
+    // masked: this takes no lock, and up to the retry the trap path stores only
+    // to this hart's per-CPU data and to the stacks it runs on, which are the
+    // boot's or a thread's that this hart flushed for before it ran it
+    // (`stack_guard::flush_before_run`).
+    if cause_code == 7 && super::shadow_stack::enabled()
+    {
+        // SAFETY: S-mode.
+        let permitted =
+            unsafe { super::paging::kernel_fault_is_spurious(live.stval, KernelAccess::Store) };
+        // SAFETY: S-mode with SIE clear; this hart's per-CPU pointer is
+        // installed (`current_cpu` read through it above).
+        if permitted && unsafe { crate::mm::stack_guard::flush_if_behind() }
+        {
+            return 0;
         }
     }
 
@@ -976,10 +1048,9 @@ unsafe fn kernel_exception(
         {
             // SAFETY: S-mode; drops the stale entry for the retry.
             unsafe { super::paging::flush_page(live.stval) };
-            return;
+            return 0;
         }
-        live.sepc = fixup;
-        return;
+        return fixup;
     }
 
     // Zkr entropy-source probe: an illegal-instruction trap (cause 2) at the
@@ -989,8 +1060,7 @@ unsafe fn kernel_exception(
     if cause_code == 2
         && let Some(fixup) = super::entropy::seed_fault_fixup(live.sepc)
     {
-        live.sepc = fixup;
-        return;
+        return fixup;
     }
 
     // Firmware-granted CSR accesses: an illegal-instruction trap at a first
@@ -1002,8 +1072,7 @@ unsafe fn kernel_exception(
     if cause_code == 2
         && let Some(fixup) = super::cpu::csr_grant_fault_fixup(live.sepc)
     {
-        live.sepc = fixup;
-        return;
+        return fixup;
     }
 
     crate::kprintln_direct!(
@@ -1019,6 +1088,7 @@ unsafe fn kernel_exception(
     crate::kprintln_serial!(emergency: "  sepc={:#x}  stval={:#x}", live.sepc, live.stval);
     crate::kprintln_direct!(emergency: "  sstatus={:#x}", sstatus_val);
     crate::kprintln_serial!(emergency: "  satp={:#x}", satp_val);
+    super::shadow_stack::report_registers();
     dump_riscv_regs(live, Level::Emergency, crate::console::print_serial);
     crate::fatal("unhandled kernel exception");
 }
@@ -1897,6 +1967,7 @@ fn riscv_exception_name(cause: u64) -> &'static str
         12 => "instruction page fault",
         13 => "load page fault",
         15 => "store/AMO page fault",
+        18 => "software check",
         _ => "unknown",
     }
 }

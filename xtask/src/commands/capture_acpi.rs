@@ -30,8 +30,8 @@ use crate::cli::{AcpiConfig, CaptureAcpiArgs};
 use crate::context::Context;
 use crate::guest::Guest;
 use crate::qemu::{
-    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu, RiscvZkr,
-    X86Paging, X86ShadowStack, build_qemu_argv,
+    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu,
+    RiscvZicfiss, RiscvZkr, X86Paging, X86ShadowStack, build_qemu_argv,
 };
 use crate::qmp;
 use crate::socket_dir::SocketDir;
@@ -198,6 +198,7 @@ pub fn run(ctx: &Context, args: &CaptureAcpiArgs) -> Result<()>
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,
         riscv_zkr: RiscvZkr::On,
+        riscv_zicfiss: RiscvZicfiss::On,
         idle_wait: crate::qemu::IdleWait::Off,
         x86_paging: X86Paging::Four,
         x86_shadow_stack: X86ShadowStack::Off,

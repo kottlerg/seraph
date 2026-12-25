@@ -209,7 +209,10 @@ pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_ad
 ///     only the anchors whose keys the bootloader holds this boot: the
 ///     built-in anchors and the enrolled roots whose key files matched their
 ///     pins. No `BootInfo` layout change.
-pub const BOOT_PROTOCOL_VERSION: u32 = 30;
+/// v31: `hart_caps` gained bit 6 ([`HART_CAP_ZICFISS`]). No layout change. The
+///     kernel runs on supervisor shadow stacks when it is confirmed and the
+///     firmware lets it, and without them otherwise.
+pub const BOOT_PROTOCOL_VERSION: u32 = 31;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 
@@ -702,7 +705,8 @@ pub struct KernelMmio
     /// ISA-capability bits the bootloader positively confirmed on every
     /// enabled hart (bit 0 = [`HART_CAP_SSTC`], bit 1 = [`HART_CAP_SVPBMT`],
     /// bit 2 = [`HART_CAP_SVINVAL`], bit 3 = [`HART_CAP_SVNAPOT`], bit 4 =
-    /// [`HART_CAP_SSAIA`], bit 5 = [`HART_CAP_ZAWRS`]). Each firmware source
+    /// [`HART_CAP_SSAIA`], bit 5 = [`HART_CAP_ZAWRS`], bit 6 =
+    /// [`HART_CAP_ZICFISS`]). Each firmware source
     /// ORs in the bits it can confirm; zero means undiscovered or absent.
     pub hart_caps: u64,
     /// The supervisor-level APLIC domains: each ACPI MADT APLIC structure, or
@@ -750,6 +754,10 @@ pub const HART_CAP_SSAIA: u64 = 1 << 4;
 /// riscv64 `hart_caps` bit 5: every enabled hart implements Zawrs (the
 /// wait-on-reservation-set instructions `WRS.NTO` and `WRS.STO`).
 pub const HART_CAP_ZAWRS: u64 = 1 << 5;
+
+/// riscv64 `hart_caps` bit 6: every enabled hart implements Zicfiss (shadow
+/// stacks: `sspush`, `sspopchk` and the `ssp` CSR).
+pub const HART_CAP_ZICFISS: u64 = 1 << 6;
 
 // `AplicDomain` and `ImsicLayout` are not gated on `target_arch = "riscv64"`
 // for the reason the `HART_CAP_*` constants are not: the arch-neutral firmware

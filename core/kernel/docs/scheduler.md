@@ -610,6 +610,8 @@ Caller-saved registers (`rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`–`r11`) are not
 - `sp` (stack pointer)
 - `a0` (argument delivered on a new kernel thread's first entry; meaningful only at
   thread creation)
+- With shadow stacks on, `ssp` (the thread's shadow-stack pointer, whose top word is the
+  copy of `ra` the switch checks)
 
 `tp` is not in `SavedState`: it is a per-hart kernel register that is never
 thread-switched, and the user-mode TLS pointer lives in the trap frame's `tp`.
@@ -1489,6 +1491,8 @@ the configured periodic interval on each CPU. The tick handler, `timer_tick`, ru
 
 ```
 timer_tick():
+    if SHADOW_STACKS_BY_EPOCH && shadow_stack::enabled():   // riscv64
+        stack_guard::flush_if_behind()        // memory-internals.md § Shadow-Stack Pages
     if sole_reference::work_pending():        // the table has work, left on any CPU
         post_return_work(SOLE_REF)            // this CPU's next return makes a pass
     sleep_check_wakeups(cpu)                  // this CPU's own sleep list

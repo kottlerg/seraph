@@ -2399,6 +2399,13 @@ fn kernel_leaf_permits_write(pte: u64) -> bool
 /// x86-64.
 pub const CACHES_NOT_PRESENT_ENTRIES: bool = false;
 
+/// Whether the guard epoch, not a shootdown, ends the other CPUs' stale
+/// translations of a thread's shadow page (`mm::stack_guard`): false on x86-64,
+/// where thread creation shoots the page down, and a store through a stale
+/// shadow-stack entry after the thread's end faults as a store to a read-only
+/// page does, which the kernel's spurious-write retry resolves.
+pub const SHADOW_STACKS_BY_EPOCH: bool = false;
+
 /// Invalidate every translation this CPU caches, in every address space:
 /// INVPCID's all-context form with tagged TLBs; without them every entry
 /// sits under PCID 0 and is not global, so a CR3 reload drops it.

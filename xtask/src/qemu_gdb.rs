@@ -6,8 +6,8 @@
 //! A client of QEMU's own gdbstub (`-gdb unix:...`), which the host-driven
 //! tests use to act on a running guest at the hardware boundary, so the
 //! kernel carries no test code: the `wedge` case moves a CPU's program counter,
-//! the `cet` case corrupts a kernel return address, and the `shutdown` case moves
-//! a core service's thread. It also holds the helpers those tests share:
+//! the `cet` and `zicfiss` cases change a kernel return address, and the
+//! `shutdown` case moves a core service's thread. It also holds the helpers those tests share:
 //! kernel symbol spans and the serial lines' hex fields.
 //!
 //! The same client speaks to the GDB stub service (`services/gdbstub`), which

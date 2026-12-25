@@ -281,6 +281,10 @@ Each feature is classified per architecture as one of:
   ([memory-internals.md](../core/kernel/docs/memory-internals.md#accessed-bits) § Accessed Bits).
   Under emulation the CPU model has Svade and not Svadu
   ([build-system.md](build-system.md) § QEMU and Firmware), so CI runs that fault path.
+- **Zimop and Zcmop** — the may-be-operations whose encodings the kernel's shadow-stack
+  instructions use: every riscv64 kernel image holds them, and a hart without the two extensions
+  takes an illegal-instruction exception at the first one, whether or not the kernel runs on shadow
+  stacks (Zicfiss, below). The RVA23 floor mandates both.
 - **Ssstateen — `sstateen0`, granted to S-mode** — the state-enable CSR through which the kernel
   keeps U-mode from every state it does not save and restore on a context switch: state a process
   could reach and the kernel does not switch would persist into the next process on the hart, a
@@ -361,11 +365,12 @@ Each feature is classified per architecture as one of:
   distribution's RISC-V firmware is ([build-system.md](build-system.md) § QEMU and Firmware).
 - **Zicfiss** — supervisor shadow stacks, return-address integrity for the kernel, enabled
   through the SBI Firmware Features extension; an RVA23 option, not mandatory. Used only when
-  the firmware tables advertise it for every hart, so a machine on which only some harts have it
-  runs unprotected; a secondary hart whose firmware then refuses the enable, after the boot
-  hart's succeeded, halts the boot, since its description is wrong (design intent;
-  not yet enabled, and not buildable until the toolchain emits the shadow-stack instructions;
-  [core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)).
+  the firmware tables advertise it for every hart (`HART_CAP_ZICFISS`), so a machine on which only
+  some harts have it runs unprotected, and when the firmware grants it to the boot hart. A
+  secondary hart whose firmware then refuses the enable halts the boot, since its description is
+  wrong. Without it the kernel runs unprotected and otherwise unchanged
+  ([core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)
+  § riscv64 Mechanism).
 - **RAM kept across a warm reset, and a non-volatile UEFI variable** — the persistent-store
   region ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Persistent store): the
   bootloader records the region's base in a non-volatile variable and asks for the same pages on

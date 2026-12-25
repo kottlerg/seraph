@@ -81,6 +81,7 @@ rather than proceed with a mismatched structure (see
 | `a0` | Physical address of `BootInfo` structure |
 | `a1` | Hart ID of the booting hart (obtained via `EFI_RISCV_BOOT_PROTOCOL`; 0 when the protocol is absent or its call fails) |
 | Floating point | Not initialised |
+| Shadow stacks | Off: the SBI firmware feature `SHADOW_STACK` holds its reset value, 0, on every hart, so the shadow-stack instructions of the kernel's entry are no-ops until the kernel turns it on ([return-address-integrity.md](../../kernel/docs/return-address-integrity.md) § riscv64 Mechanism) |
 
 Secondary harts remain stopped under the SBI firmware's Hart State Management (HSM)
 extension until the kernel starts them with SBI HSM `hart_start` during SMP bringup

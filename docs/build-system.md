@@ -132,7 +132,9 @@ Key properties shared by the kernel-triple JSONs
 (`x86_64-seraph-none.json`, `riscv64imac-seraph-none.json`):
 
 - x86-64: red zone off, SSE/AVX/MMX off, soft-float, small code model.
-- RISC-V: RV64IMAC plus Svinval/Svpbmt/Svnapot, soft-float, medium code model, lp64 ABI.
+- RISC-V: RV64IMAC plus Svinval/Svpbmt/Svnapot, soft-float, medium code model, lp64 ABI, and
+  Zimop, Zcmop and LLVM's `experimental-zicfiss` for the kernel's shadow-stack instructions
+  (§ riscv64 Kernel Shadow Stacks).
 - Both: `panic-strategy: abort`, `relocation-model: pic`, `-pie
   --no-dynamic-linker -Bsymbolic -z max-page-size=4096` link args, link
   with `rust-lld`. Inline stack probes (`"stack-probes": {"kind": "inline"}`):
@@ -232,22 +234,20 @@ Cargo splits `RUSTFLAGS` at whitespace, so neither path holds any, as a host
 test checks.
 
 The riscv64 kernel build, and its Clippy pass, run with `RUSTFLAGS` set,
-besides the link argument, to `-Zunstable-options -Zemit-stack-sizes` (`RISCV64_KERNEL_RUSTFLAGS` in
-`xtask/src/commands/build.rs`), so that `-Z emit-stack-sizes` reaches the
-`-Z build-std` crates as well. The x86-64 kernel build and its Clippy pass run
-with `RUSTFLAGS` set to `-Zunstable-options -Zretpoline-external-thunk`
-(`X86_64_KERNEL_RUSTFLAGS`), so that every indirect call and jump of the kernel
-and of its `-Z build-std` crates goes through the kernel's retpoline thunk
-([transient-execution.md](../core/kernel/docs/transient-execution.md)
-§ Controls). `RUSTFLAGS` replaces the `[build] rustflags` of
-`.cargo/config.toml` there too: a flag added to that array reaches a kernel
-only when it is added to `RISCV64_KERNEL_RUSTFLAGS` and
-`X86_64_KERNEL_RUSTFLAGS` as well, and a `RUSTFLAGS` set in the calling
-environment does not reach the bootloader or either kernel. A
-`SERAPH_FORCE_RETURN_MITIGATION` set there does reach the x86-64 kernel's
-compile, which reads it to force the inputs of its return mitigations
-([transient-execution.md](../core/kernel/docs/transient-execution.md)
-§ Forced return mitigations); the riscv64 kernel does not read it.
+besides the link argument, to `-Zunstable-options -Zemit-stack-sizes` and two LLVM arguments for the
+shadow stacks (`RISCV64_KERNEL_RUSTFLAGS` in `xtask/src/commands/build.rs`; § riscv64 Kernel Shadow
+Stacks), so that each reaches the `-Z build-std` crates as well. The x86-64 kernel build and its
+Clippy pass run with `RUSTFLAGS` set to `-Zunstable-options -Zretpoline-external-thunk`
+(`X86_64_KERNEL_RUSTFLAGS`), so that every indirect call and jump of the kernel and of its `-Z
+build-std` crates goes through the kernel's retpoline thunk
+([transient-execution.md](../core/kernel/docs/transient-execution.md) § Controls). `RUSTFLAGS`
+replaces the `[build] rustflags` of `.cargo/config.toml` there too: a flag added to that array
+reaches a kernel only when it is added to `RISCV64_KERNEL_RUSTFLAGS` and `X86_64_KERNEL_RUSTFLAGS`
+as well, and a `RUSTFLAGS` set in the calling environment does not reach the bootloader or either
+kernel. A `SERAPH_FORCE_RETURN_MITIGATION` set there does reach the x86-64 kernel's compile, which
+reads it to force the inputs of its return mitigations
+([transient-execution.md](../core/kernel/docs/transient-execution.md) § Forced return mitigations);
+the riscv64 kernel does not read it.
 
 Every custom triple links with `--build-id=sha1` among its `pre-link-args`, so
 every ELF image the build links carries a GNU build-id note
@@ -278,6 +278,35 @@ overlays std's `build.rs` to list `seraph` alongside the other recognised
 std targets (`hermit`, `redox`, …). `std` is therefore built as a normal
 stable crate, and std-userspace bins need no `#![feature(restricted_std)]`
 opt-in.
+
+### riscv64 Kernel Shadow Stacks
+
+The riscv64 kernel protects its return addresses with Zicfiss
+([return-address-integrity.md](../core/kernel/docs/return-address-integrity.md) § riscv64
+Mechanism). LLVM emits `sspush` and `sspopchk` for a function with its `hw-shadow-stack` attribute,
+which the pinned rustc has no option to set
+([rust-lang/rust#165215](https://github.com/rust-lang/rust/pull/165215)), so the build sets it:
+
+- The kernel build and its lint pass, which compiles `core` for both, run with `RUSTC_WRAPPER` set
+  to `xtask/wrapper-shim`, installed as `target/xtask/kernel-shim/shadow-stack-rustc`. It compiles
+  each unit twice: to LLVM IR before any LLVM pass, whose definitions are the unit's functions, and
+  then for its artifacts, with LLVM's `-forceattrs-csv-path` naming a list of those functions.
+  LLVM's clones and merges of a function inherit its attributes, so one list is complete.
+- `RUSTFLAGS` carries `-forceattrs-csv-path` with a placeholder that only the shim replaces, so a
+  unit that reaches rustc without the shim stops the build instead of being built unprotected. Cargo
+  does not track the wrapper, so `cargo xtask clean --all` follows a change to the shim.
+- LLVM reports a listed name the module does not hold, and the shim makes any such report an error.
+  The debug kernel is built as one codegen unit (`CARGO_PROFILE_DEV_CODEGEN_UNITS`), as the release
+  kernel is, so that a unit's list and its module hold the same functions.
+- LLVM's machine outliner is off (`-enable-machine-outliner=never`): it would move code into
+  functions called through `t0`, whose return address no shadow stack holds.
+- After the link the build checks the image's machine code
+  (`xtask/src/shadow_stack_check.rs`), and fails before it installs the kernel when a function can
+  return through an address the shadow stack has not checked.
+
+The x86-64 kernel needs none of this: its `CALL` and `RET` maintain the shadow stack. When the
+pinned rustc's `-Zcf-protection=return` sets the attribute on riscv64, that flag replaces the first
+three items.
 
 ---
 
@@ -786,7 +815,8 @@ so no launch runs on a QEMU older than those the project tests. Ubuntu 26.04 pac
 command that launches a guest reads the QEMU's `--version` first and refuses an older one, naming
 the minimum (`MIN_QEMU` in `xtask/src/qemu.rs`). `xtask/src/qemu.rs` passes
 `-machine virt,aia=aplic-imsic,aclint=on` and `-cpu rva23s64,ssaia=on,smaia=on` followed by the
-`--riscv-zkr` suffix (default `,zkr=on`), the `--idle-wait` suffix (default `,zawrs=off`) and the
+`--riscv-zkr` suffix (default `,zkr=on`), the `--riscv-zicfiss` suffix (default `,zicfiss=on`), the
+`--idle-wait` suffix (default `,zawrs=off`) and the
 `--riscv-mmu` satp-mode suffix (default `,sv48=on,sv57=off`) for RISC-V and
 `-cpu max,migratable=no` on x86-64 TCG, plus the `--idle-wait` `monitor` suffix (default
 `,monitor=off`, appended to every x86-64 accelerator's `-cpu` model; `on` appends `,monitor=on`
@@ -828,11 +858,14 @@ S-mode when the hart implements it, so the kernel's pool seeds from it beside th
 seed and the boot log shows
 `entropy: seeded from hardware RNG`; the source is optional, and `--riscv-zkr off` boots without
 it ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful
-degradation). `zawrs=off` and `monitor=off` leave out the monitored wait the kernel's idle loop
-takes where every CPU has it ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md)
-§ Idle Thread): under TCG, `WRS.NTO`, and `MWAIT` with more than one vCPU, return at once, so
-an idle vCPU offered them spins on its host thread, and a boot takes the wait only with
-`--idle-wait on` ([xtask/README.md](../xtask/README.md#cargo-xtask-run)).
+degradation). `zicfiss=on` gives the hart shadow stacks, an option of the profile the model
+leaves out, so the kernel runs on them; `--riscv-zicfiss off` boots without
+([core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)
+§ riscv64 Mechanism). `zawrs=off` and `monitor=off` leave out the monitored wait the kernel's idle
+loop takes where every CPU has it ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md)
+§ Idle Thread): under TCG, `WRS.NTO`, and `MWAIT` with more than one vCPU, return at once, so an
+idle vCPU offered them spins on its host thread, and a boot takes the wait only with `--idle-wait
+on` ([xtask/README.md](../xtask/README.md#cargo-xtask-run)).
 
 ---
 
@@ -1059,7 +1092,8 @@ the runner image, whose libraries the entry's host build scripts and tools link 
 16 hex digits of the SHA-256 of `rustc -Vv`, those of the `hashFiles` digest of the inputs of
 every unit that the checksums do not cover (the target specs, `.cargo/config.toml`, the action and
 `xtask/wrapper-shim/`, which adds arguments to every rustc and clippy-driver command line of a
-build through the toolchain mirror that Cargo never sees, Markdown excepted), and the commit. A
+build through the toolchain mirror, and to those of the riscv64 kernel build, that Cargo never sees,
+Markdown excepted), and the commit. A
 change to any file the key hashes owes every job that saves an entry, and the key hashes no other
 source file of the tree, as host tests check. A job restores the
 newest entry whose key starts with its own up to the commit: an entry built from another tree is

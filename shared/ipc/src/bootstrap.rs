@@ -411,10 +411,11 @@ impl<const N: usize> SlotAccumulator<N>
 /// # Errors
 /// * `Err(code)` with the low byte of any reply label other than
 ///   [`MORE`] / [`DONE`]: the creator's [`bootstrap_errors::NO_CHILD`],
-///   [`bootstrap_errors::EXHAUSTED`], or [`bootstrap_errors::INVALID`], or
-///   `0xFF` when the kernel's reply-cap transfer failed
-///   (`IPC_REPLY_TRANSFER_FAILED`). Any caps such a reply delivered are
-///   deleted.
+///   [`bootstrap_errors::EXHAUSTED`], or [`bootstrap_errors::INVALID`],
+///   `0xFD` when the creator's request gate refused the request
+///   ([`crate::gate::REQUEST_REFUSED`]), or `0xFF` when the kernel's
+///   reply-cap transfer failed (`IPC_REPLY_TRANSFER_FAILED`). Any caps such
+///   a reply delivered are deleted.
 /// * `Err(bootstrap_errors::INVALID)` if the underlying IPC fails, or if
 ///   the reply's label disagrees with its payload: the delivered cap count
 ///   differs from the count the label declares, or the label declares more

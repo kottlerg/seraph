@@ -185,8 +185,9 @@ service executes as built, since procmgr verified it.
 - A creator that serves its child's bootstrap rounds checks each request on the round endpoint
   through the same gate against `ipc::bootstrap::TABLE`, which admits the one request of the
   protocol alone, and answers one on any badge but its child's with no round
-  (init, devmgr, svcmgr, sessiond and std's `Command` through `ipc::bootstrap::serve_round_until`,
-  vfsd in its bootstrap worker).
+  (init, devmgr, svcmgr and std's `Command` through `ipc::bootstrap::serve_round_until`; vfsd and
+  sessiond in their own round code, `bootstrap_loop` in `services/vfsd/src/worker.rs` and the
+  `answer` functions of `services/sessiond/src/view.rs` and `services/sessiond/src/statement.rs`).
 - svcmgr, pwrmgr, timed and crashd check every request through the same gate before any handler
   runs: svcmgr's service endpoint against `svcmgr_labels::TABLE`, pwrmgr's against
   `pwrmgr_labels::TABLE`, timed's against `timed_labels::TABLE`, and crashd's live-core endpoint

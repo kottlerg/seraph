@@ -154,8 +154,11 @@ from `stop_labels::rows`. The requests served this way are:
   is registered (`CRASH_TABLE`);
 - logd's on its session minter and its sessions' endpoints (`log_labels::MINTER_TABLE`,
   `SESSION_TABLE`);
-- vfsd's on its session minter (`vfsd_labels::MINTER_TABLE`);
-- a filesystem driver's on its per-session endpoints (`fs_labels::ENDPOINT_TABLE`).
+- vfsd's on its service endpoint (`vfsd_labels::TABLE`), and on its namespace endpoint and its
+  sessions' endpoints (`namespace_protocol::driver::TABLE`);
+- a filesystem driver's on its service endpoint and its per-session endpoints
+  (`namespace_protocol::driver::TABLE`);
+- the faults memmgr redirects to swapd (`swapd_labels::TABLE`).
 
 Every other request moves to the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
 [#1918](https://github.com/kottlerg/seraph/issues/1918).

@@ -1,21 +1,27 @@
 # namespace-protocol
 
-Wire-format specification, name validation, rights composition, and
-per-request dispatch (`dispatch_request`) that every Seraph namespace
-server calls from its own receive loop.
+Wire-format specification, the filesystem drivers' request gate
+(`driver::TABLE`), name validation, rights composition, and the `NS_*`
+dispatch (`dispatch_request`) that every Seraph namespace server calls on a
+request its gate admitted.
 
-The request and reply decoders read hostile input, so they carry the parser rule's property and
-its three drivers ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded
-verification). The property, `property::namespace_protocol_holds`, holds each decoder to its
-documented contract on any input: a server's rights gate (`gate`, `gate_open`), its decode of an
-`NS_FORWARD` rights word (`forward_start`) and its build of a relayed one (`relay_rights_word`),
-its decode of an `NS_LOOKUP` path (`validate_name` on each component), its answer to the reply of
-a forwarded walk (`ForwardedWalk`), and a client's decode of a lookup reply
+The request and reply decoders read hostile input, so they carry the parser
+rule's property and its three drivers
+([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded
+verification). The property, `property::namespace_protocol_holds`, holds each
+decoder to its documented contract on any input: a driver's request gate
+(`driver::TABLE`) and the decoders of its variable-length requests, a server's
+decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
+relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path
+(`validate_name` on each component), its answer to the reply of a forwarded
+walk (`ForwardedWalk`), and a client's decode of a lookup reply
 (`PathWalk::advance`). Its drivers are the fuzz target `namespace-protocol`
-(`xtask/fuzz/targets`), which starts from the seeds under `fuzz/namespace-protocol/seeds/`; the
-replay of those seeds and any `fuzz/namespace-protocol/regressions/` in the crate's tests; and the
-Kani proofs in `badge.rs`, `gate.rs`, `name.rs`, `lib.rs`, `client.rs` and `forward.rs`, whose
-module comments state their bounds and how the name and path checks compose from proven steps.
+(`xtask/fuzz/targets`), which starts from the seeds under
+`fuzz/namespace-protocol/seeds/`; the replay of those seeds and any
+`fuzz/namespace-protocol/regressions/` in the crate's tests; and the Kani
+proofs in `badge.rs`, `driver.rs`, `name.rs`, `lib.rs`, `client.rs` and
+`forward.rs`, whose module comments state their bounds and how the name and
+path checks compose from proven steps.
 
 ---
 
@@ -56,13 +62,13 @@ protocol on the same endpoint.
 Error replies use the matching `NsError` discriminant value as the
 reply label; success replies use label `0`.
 
-No `NS_*` request carries a capability. A server deletes every capability
-an `NS_*` request carries, and every one a request carries that it answers
-without taking it, such as one with a label it does not serve:
-`dispatch_request` neither reads nor deletes them, and one left in place
-holds a slot of the server's `CSpace` for the server's life. A label of
-another protocol on the same endpoint keeps the capabilities its own
-protocol gives it (a filesystem driver's `FS_*` labels,
+No `NS_*` request carries a capability: the server's request gate refuses one
+that does, and deletes what it carried. `dispatch_request` neither reads nor
+deletes a capability. A server deletes every capability of an admitted request
+that it answers without taking it, such as one with a label it does not serve;
+one left in place holds a slot of the server's `CSpace` for the server's life.
+A label of another protocol on the same endpoint keeps the capabilities its
+own protocol gives it (a filesystem driver's `FS_*` labels,
 [`services/fs/docs/fs-driver-protocol.md`](../../services/fs/docs/fs-driver-protocol.md)).
 
 ---
@@ -79,38 +85,35 @@ it on every request. Layout (low-to-high):
 | 0..40 | `node_id` | Server-private inode identifier (`NodeId`) |
 | 40..64 | `rights` | 24-bit `NamespaceRights` mask |
 
-`node_id == 0` is conventionally the server's root directory. `pack` is
-the public encoder; a server decodes a badged request through `gate`
-(§ Rights gate below), which also applies the operation's rights
-requirement. Backends that need more
-than 2^40 distinct nodes per server lifetime MUST split into multiple
-servers; the protocol does not provide badge expansion.
+`node_id == 0` is conventionally the server's root directory. `pack` is the
+public encoder; a server reads a badge through its request gate (§ Request
+gate below), which also applies the operation's rights requirement. Backends
+that need more than 2^40 distinct nodes per server lifetime MUST split into
+multiple servers; the protocol does not provide badge expansion.
 
-**Open-instance caps.** Bit 48 (bit 8 of the rights field, the lowest
-reserved one) is `OPEN_INSTANCE`, a badge-kind flag and not a right. A
-badge carrying it is an open cap a filesystem driver minted at `FS_OPEN`
+**Open-instance caps.** Bit 48 (bit 8 of the rights field, the lowest reserved
+one) is `OPEN_INSTANCE`, a badge-kind flag and not a right. A badge carrying
+it is an open cap a filesystem driver minted at `FS_OPEN`
 ([services/fs/docs/fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md)
-§ Label 18): it holds a 54-bit server-private open id instead of a
-`NodeId` (Session caps, below, gives the id's bits), and bits 40..48 the
-rights as above. `pack_open` is its encoder and `gate_open` its decoder. `gate` refuses such a badge
-(`GateError::WrongKind`), and `dispatch_request` answers every `NS_*` on
-it `NotSupported`, so no backend can read an open id as a node. Open ids
-are kept out of the `NodeId` space so that opens do not share the node
-bound, and so that a backend unaware of opens never acts on whichever
-node shares an open's number.
+§ Label 18): it holds a 54-bit server-private open id instead of a `NodeId`
+(Session caps, below, gives the id's bits), and bits 40..48 the rights as
+above. `pack_open` is its encoder and `driver::holder` its decoder. No row of
+`driver::TABLE` admits an `NS_*` label on such a badge, and a `NodeRequest`
+made from one a table of another layout admits holds no right, so no backend
+can read an open id as a node. Open ids are kept out of the `NodeId` space so
+that opens do not share the node bound, and so that a backend unaware of opens
+never acts on whichever node shares an open's number.
 
-**Session caps.** Bit 49 (bit 9 of the rights field) is `SESSION`, a
-second badge-kind flag. It marks a session cap a filesystem driver minted
-at `FS_SESSION` (fs-driver-protocol.md § Label 23), which carries no
-rights. A badge carries at most one of the two flags; one with both names
-nothing, and `gate_open` and `session_id` refuse it. An open or a session
-badge holds a 54-bit server-private identifier (`KIND_ID_BITS`): its low
-40 bits in badge bits 0..40 and its high 14 bits in badge bits 50..64,
-which a node cap keeps reserved. `pack_session` is the encoder,
-`session_id` reads a session cap's badge, and `gate_open` decodes an
-open's (`OpenRef`). `gate` refuses every badge with a kind flag
-(`is_kind_flagged`), and `dispatch_request` answers every `NS_*` on one
-`NotSupported`.
+**Session caps.** Bit 49 (bit 9 of the rights field) is `SESSION`, a second
+badge-kind flag. It marks a session cap a filesystem driver minted at
+`FS_SESSION` (fs-driver-protocol.md § Label 23), which carries no rights. A
+badge carries at most one of the two flags; one with both names nothing: no
+row admits it, and `session_id` refuses it. An open or a session badge holds a
+54-bit server-private identifier (`KIND_ID_BITS`): its low 40 bits in badge
+bits 0..40 and its high 14 bits in badge bits 50..64, which a node cap keeps
+reserved. `pack_session` is the encoder and `session_id` reads a session cap's
+badge. No request is sent on a session cap, so no row of `driver::TABLE`
+admits one.
 
 ---
 
@@ -148,8 +151,9 @@ no caps.
 
 The server MUST:
 
-1. Reject with `PermissionDenied` if the caller's badge lacks the
-   `LOOKUP` rights bit.
+1. Refuse the request if the caller's badge lacks the `LOOKUP` rights bit: the
+   request gate does, with its own refusal; `dispatch_request` rejects with
+   `PermissionDenied` a request a table admitted without that check.
 2. Reject with `InvalidName` if `path_len` is zero, larger than
    `MAX_LOOKUP_PATH_LEN`, or larger than the request's data, or if a
    component (an empty one, from a leading, trailing or doubled `/`,
@@ -252,11 +256,11 @@ whatever wider rights the cap the request is sent to carries. Visibility
 and `LOOKUP` are checked against `A`, so an entry hidden from `K` stays
 hidden and the walk acts with no right the bound lacks.
 
-The rights gate requires only a non-empty badge (§ Rights gate): the walk
-checks `LOOKUP` itself, and the form with no path needs none. That form
-lets any holder of a node cap re-mint the node at fewer rights, which is
-attenuation by request: the cap carries no right its badge lacks, and an
-empty result is refused, never minted.
+The request gate asks only some right of the badge (§ Request gate): the walk
+checks `LOOKUP` itself, and the form with no path needs none. That form lets
+any holder of a node cap re-mint the node at fewer rights, which is
+attenuation by request: the cap carries no right its badge lacks, and an empty
+result is refused, never minted.
 
 ---
 
@@ -376,44 +380,40 @@ also narrow its own cap: an `NS_FORWARD` with no path re-mints the
 addressed node at the badge's rights within the request's bound and its
 requested rights, and refuses them empty (§ `NS_FORWARD`).
 
-### Rights gate
-
-Two public paths lead from a badged request to its `NodeId` and rights: `gate(label, badge)` with
-`gate_open`, and `ipc::gate::gate` on `driver::TABLE` with `driver::holder` (§ Driver request
-table). A new badged label takes a row in both tables. `gate` looks the opcode up in the crate's
-per-label table, applies the requirement in the table above (`NS_FORWARD`, `FS_RELEASE_MEMORY`,
-`FS_CLOSE`, `FS_OPEN`, and `FS_SESSION` require only a non-empty rights mask), and returns
-`GateError::UnknownLabel` for an opcode the table does not list, `GateError::WrongKind` for a badge
-with a kind flag (an open's or a session's), or `GateError::PermissionDenied` when the badge lacks
-the requirement. `gate_open(label, badge)` applies the same table to an open-instance badge and
-returns the open it names (`OpenRef`) and its rights, with `GateError::WrongKind` for a node or
-session badge, or one with both kind flags. Unbadged service-level labels (`FS_MOUNT`, `FS_UNMOUNT`)
-are dispatched outside both.
-
-### Driver request table
+### Request gate
 
 `driver::TABLE` is the fs-driver protocol's request gate (`ipc::gate`,
-[docs/ipc-design.md](../../docs/ipc-design.md)): one table for every request a filesystem driver
-answers on its namespace endpoint, the `NS_*` labels and the `FS_*` labels of
-[fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md). `driver::DriverLayout`
-reads a badge into the gate's kinds: `NODE` (no kind flag), `OPEN` (`OPEN_INSTANCE`),
-`SESSION_CAP` (`SESSION`, on which no row admits a request), `SERVICE` (badge 0, the un-badged
-SEND only vfsd holds, carrying `FS_MOUNT` and `FS_UNMOUNT`) and `NAMELESS` (both flags, admitted
-nowhere). A row names the label, the kind it is sent on, the rights the badge must hold (the
-requirement of § Rights, as `gate` asks it), and the data words and caps the request carries; a
-label sent on two kinds (`FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE` on a node cap
-and on an open cap) has a row for each. The typed decoders (`decode_read`, `decode_read_memory`,
-`decode_write`, `decode_write_memory`, `decode_named`, `decode_rename`) read the fields inside
-the words, and `driver::holder` the node or open the badge names.
+[docs/ipc-design.md](../../docs/ipc-design.md)): one table for every request a
+server of this protocol receives, the `NS_*` labels and the `FS_*` labels of
+[fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md). A
+filesystem driver checks every request on its service endpoint and its
+per-session endpoints against it, vfsd every request on its namespace endpoint
+and its session endpoints, and the view service's drivers theirs, so a request
+is judged alike wherever a node cap leads. The view service's view endpoint
+has a table of its own, whose badge layout holds no namespace right.
 
-The table holds every label a driver must answer, so a driver that does not serve one of them
-refuses it in its own handler. A driver on this table answers a request the gate refuses with the
-gate's refusal (`ipc::gate`, `REQUEST_REFUSED`) and deletes the caps it carried, in place of the
-`UNKNOWN_OPCODE`, `INVALID_BADGE` and `PERMISSION_DENIED` answers of a driver on `gate`. The
-per-session endpoint labels, un-badged on the service endpoint, have their own table
-(`ipc::fs_labels::ENDPOINT_TABLE`). The rows ask each label the rights `gate` asks of it, which
-the test `the_driver_table_asks_the_rights_this_gate_asks` compares in both directions, so a
-driver on either gate gives a label the same rights.
+`driver::DriverLayout` reads a badge into the gate's kinds: `NODE` (no kind
+flag), `OPEN` (`OPEN_INSTANCE`), `SESSION_CAP` (`SESSION`, on which no row
+admits a request), `SERVICE` (badge 0, the un-badged SEND only vfsd holds,
+carrying `FS_MOUNT`, `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and
+`FS_END_SESSION_ENDPOINT`) and `NAMELESS` (both flags, admitted nowhere). A
+row names the label, the kind it is sent on, the rights the badge must hold
+(the requirement in the table above; `NS_FORWARD`, `FS_RELEASE_MEMORY`,
+`FS_CLOSE`, `FS_OPEN` and `FS_SESSION` ask only some right), and the data
+words and caps the request carries; a label sent on two kinds (`FS_READ`,
+`FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE` on a node cap and on an open cap)
+has a row for each. The typed decoders (`decode_read`, `decode_read_memory`,
+`decode_write`, `decode_write_memory`, `decode_named`, `decode_rename`, and
+`ipc::fs_labels::decode_endpoint` for the two session endpoint labels) read
+the fields inside the words, and `driver::holder` the node or open the badge
+names.
+
+A server answers a request the gate refuses with the gate's refusal
+(`REQUEST_REFUSED`, the code in `data[0]`) and deletes the caps it carried.
+The table holds every label a driver must answer, so a server that does not
+serve one of them refuses it in its own handler, `UNKNOWN_OPCODE`. An admitted
+`NS_*` request becomes a `NodeRequest`, the only request `dispatch_request`
+takes. A new label takes a row for each kind of cap it is sent on.
 
 ---
 
@@ -424,7 +424,7 @@ driver on either gate gives a label the same rights.
 | Code | Variant | Meaning |
 |---:|---|---|
 | 1 | `NotFound` | Name absent or hidden by visibility |
-| 2 | `PermissionDenied` | Caller's badge lacks the required right, or an `NS_LOOKUP` or `NS_FORWARD` would mint a cap with no rights |
+| 2 | `PermissionDenied` | A walk's rights lack `LOOKUP` at a component, the badge lacks the operation's right on a server whose table does not ask it, or an `NS_LOOKUP` or `NS_FORWARD` would mint a cap with no rights |
 | 3 | `NotADirectory` | Operation requires a directory; node is a file |
 | 4 | `IsADirectory` | Operation requires a file; node is a directory |
 | 5 | `InvalidName` | Name failed `validate_name` |
@@ -451,14 +451,15 @@ accidental edits.
 
 ## Backend trait
 
-Filesystem drivers (`fs/fat`, future `fs/ext4`, future `tmpfs`) and
-composing servers (`vfsd`'s synthetic root) embed this crate: they implement
+Filesystem drivers (`fs/fat`, future `fs/ext4`, future `tmpfs`) and composing
+servers (`vfsd`'s synthetic root) embed this crate: they implement
 `NamespaceBackend` over their storage layer, and the crate owns every
-security-relevant code path. `dispatch_request` decodes each request and
-runs the caller-rights checks (and, for `NS_LOOKUP` and `NS_FORWARD`, the name validation)
-before it calls a trait method; it then filters what `lookup` and
-`readdir_entry` return by visibility and, for a lookup, composes the
-rights of each component it walks and of the minted cap. Backends never re-implement those checks.
+security-relevant code path. `dispatch_request` decodes each admitted request
+and runs the caller-rights checks (and, for `NS_LOOKUP` and `NS_FORWARD`, the
+name validation) before it calls a trait method; it then filters what `lookup`
+and `readdir_entry` return by visibility and, for a lookup, composes the
+rights of each component it walks and of the minted cap. Backends never
+re-implement those checks.
 
 | Method | Called from |
 |---|---|
@@ -564,7 +565,8 @@ namespace-protocol/
 │       └── seeds/     # Checked-in inputs of the `namespace-protocol` fuzz target
 └── src/
     ├── lib.rs         # NodeKind, NodeStat, EntryName, EntryTarget, EntryView, MemoryReply,
-    │                  #   NamespaceBackend, dispatch_request, dispatch_request_or_forward, the
+    │                  #   NamespaceBackend, NodeOp, NodeRequest, dispatch_request,
+    │                  #   dispatch_request_or_forward, the
     │                  #   NS_LOOKUP and NS_FORWARD walk and its path scan, MAX_LOOKUP_PATH_LEN;
     │                  #   the proofs of the path decode
     ├── badge.rs       # NodeId and badge packing (pack)
@@ -573,7 +575,6 @@ namespace-protocol/
     │                  #   the decoders of its variable-length requests; their proofs
     ├── forward.rs     # ForwardedWalk, the NS_FORWARD rights word (forward_rights_word,
     │                  #   relay_rights_word); the proofs of the word's decode and the reply
-    ├── gate.rs        # gate, GateError, the per-label table
     ├── name.rs        # validate_name and its character scan, MAX_NAME_LEN
     ├── property.rs    # The decoders' contract as one property (host tests, proofs and
     │                  #   fuzzing only)

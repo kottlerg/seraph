@@ -461,7 +461,7 @@ pub(crate) fn name_char_holds(rest: &[u8])
     assert_eq!(name_char(rest), expected, "a character was misjudged");
 }
 
-/// What README § Driver request table and the fs-driver protocol give an
+/// What README § Request gate and the fs-driver protocol give an
 /// operation: the caps it is sent on, and what a request on one carries.
 #[derive(Copy, Clone)]
 struct Served
@@ -579,7 +579,7 @@ impl BadgeFields
 
 /// The driver table's decision on a request of `label` on a cap of `badge`,
 /// carrying `words` data words and `caps` capabilities, keeps its contract
-/// (README § Driver request table): it refuses a label with no operation,
+/// (README § Request gate): it refuses a label with no operation,
 /// then a badge of a kind the operation is not sent on (README § Badge
 /// shape), then rights that lack the operation's, then a word and a capability count
 /// outside the operation's, and otherwise admits the request with the node or

@@ -1103,7 +1103,7 @@ mod proofs
     use crate::property;
 
     /// Every request, of any label, badge and counts, is decided as README
-    /// § Driver request table says. The longest loop is the search of
+    /// § Request gate says. The longest loop is the search of
     /// [`ROWS`], so an unwind bound of 31 covers it.
     #[kani::proof]
     #[kani::unwind(31)]

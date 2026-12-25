@@ -68,13 +68,12 @@ use syscall_abi::{
 //     FS_LABELS_VERSION     — fs_labels::FS_MOUNT             (vfsd ↔ fatfs),
 //                             and every fs_labels::FS_UNMOUNT and
 //                             per-session endpoint request
-//                             (fs_labels::ENDPOINT_TABLE)
 //     VFSD_LABELS_VERSION   — vfsd_labels::GET_SYSTEM_ROOT_CAP (init ↔ vfsd),
 //                             vfsd_labels::GET_SWAP_PARTITION
 //                             (swap service ↔ vfsd), and every
 //                             vfsd_labels::UNMOUNT request; its
 //                             session-minter labels are gated
-//                             (vfsd_labels::MINTER_TABLE) and carry none
+//                             (vfsd_labels::TABLE) and carry none
 //     BLK_LABELS_VERSION    — blk_labels::REGISTER_PARTITION   (vfsd ↔ virtio-blk),
 //                             blk_labels::BLK_GET_GEOMETRY
 //                             (vfsd, fatfs ↔ virtio-blk), and every

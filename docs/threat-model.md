@@ -205,6 +205,19 @@ service executes as built, since procmgr verified it.
   no row admits is answered `FAULT_REPLY_KILL`, as every fault the thread declines is
   (`services/procmgr/src/crash.rs`;
   [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Messages).
+- vfsd checks every request on its service endpoint against one constant table,
+  `vfsd_labels::TABLE`, and every request on its namespace endpoint and its sessions' endpoints
+  against the fs-driver protocol's, `namespace_protocol::driver::TABLE`, through the same gate
+  before any handler runs. A filesystem driver checks every request of the namespace (`NS_*`) and
+  filesystem (`FS_*`) labels, on its service endpoint and its per-session endpoints, against that
+  second table, so a request on a node cap is judged alike whichever server the cap leads to: a
+  label on a badge of another kind, or without the label's namespace right, is refused
+  `REQUEST_REFUSED` with its capabilities deleted, whoever sent it. swapd's endpoint serves only the
+  fault memmgr redirects, checked against `swapd_labels::TABLE`: every other fault is answered
+  `FAULT_REPLY_KILL`, and the badge svcmgr publishes on the endpoint is of a kind no row admits
+  ([services/vfsd/docs/vfs-ipc-interface.md](../services/vfsd/docs/vfs-ipc-interface.md) § Request
+  table; [fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md);
+  [services/swapd/docs/operation.md](../services/swapd/docs/operation.md) § Restore).
 - The view service checks every request on its namespace, request and jobs endpoints against one
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
   namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
@@ -465,23 +478,22 @@ service executes as built, since procmgr verified it.
   and, by induction over a reply's words, `decode_reply` and `encode_reply`
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
-  `namespace_protocol::property::namespace_protocol_holds` over a server's rights gate (`gate`,
-  `gate_open`), the request gate on the fs-driver table (`driver::TABLE`) and that table's decoders
-  (`decode_read`, `decode_read_memory`, `decode_write`, `decode_write_memory`, `decode_named`,
-  `decode_rename`), its decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
-  relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path (`validate_name` on each
-  component), its answer to the reply of a forwarded walk (`ForwardedWalk`), and a client's decode
-  of a lookup reply (`PathWalk::advance`), from the seeds in
-  `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; a pull request whose change can affect
-  it runs it locally (`cargo xtask fuzz namespace-protocol`), as it runs `hwrng-protocol`, and
-  `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
-- The `proofs` modules of `shared/namespace-protocol` prove the badge decode and the rights gate on
-  every badge and label, the fs-driver table's reading of a badge and its decoders' bounds on every
-  request up to their bounds, the `NS_FORWARD` rights word on every label, badge and word, the
-  answer to every upstream reply of a forwarded walk, the path's cut on every request, the name and
-  path checks by their steps (each character from any scan state, and every name and path to a short
-  bound), and a reply's count on every count and its kind on every kind
-  ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+  `namespace_protocol::property::namespace_protocol_holds` over the request gate on the fs-driver
+  table (`driver::TABLE`) and that table's decoders (`decode_read`, `decode_read_memory`,
+  `decode_write`, `decode_write_memory`, `decode_named`, `decode_rename`), its decode of an
+  `NS_FORWARD` rights word (`forward_start`) and its build of a relayed one (`relay_rights_word`),
+  its decode of an `NS_LOOKUP` path (`validate_name` on each component), its answer to the reply of
+  a forwarded walk (`ForwardedWalk`), and a client's decode of a lookup reply (`PathWalk::advance`),
+  from the seeds in `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; a pull request whose
+  change can affect it runs it locally (`cargo xtask fuzz namespace-protocol`), as it runs
+  `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
+- The `proofs` modules of `shared/namespace-protocol` prove the badge decode on every badge, the
+  fs-driver table's reading of a badge and its decoders' bounds on every request up to their bounds,
+  the `NS_FORWARD` rights word on every label, badge and word, the answer to every upstream reply of
+  a forwarded walk, the path's cut on every request, the name and path checks by their steps (each
+  character from any scan state, and every name and path to a short bound), and a reply's count on
+  every count and its kind on every kind ([testing.md](testing.md) § Bounded verification); CI's
+  `kani` jobs run them.
 - `ipc` (`xtask/fuzz/targets/src/bin/ipc.rs`) drives `ipc::property::ipc_holds` over a log record's
   payload and a snapshot object's bytes, and over a received message's words, from the seeds in
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
@@ -497,24 +509,25 @@ service executes as built, since procmgr verified it.
   `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT` and `EXIT_AS` requests
   (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `OBSERVE` request
   (`ObserveRequest::decode`), a `START_PROCESS` request's numbers (`start_numbers`), its
-  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round
-  (`TreeRound::decode`) and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a
-  `LIST_JOBS` reply (`unpack_job_entry`), a
-  process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its
-  events (`ObserverEvent::decode`), logd's sink control and flush requests and a client's decode of
-  their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot device record,
-  a stop source's candidates, procmgr's process and child list entries, a PCI function word, a
-  `MINT_CLASS_SEND` request's class name, an input event word, the reason a `QUERY_PROCESS` answer
-  gives, the request gate's decision on sessiond's four tables, logd's session-minter and
-  session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each
-  minter request, procmgr's tables of its service and crash endpoints (`procmgr_labels::TABLE`,
-  `CRASH_TABLE`), a filesystem driver's `ENDPOINT_TABLE` and the view service's
-  `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`,
-  `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and sessiond's,
-  a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
-  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
-  of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
-  creator's bootstrap round, its positional slots, its named entries and a child's request
+  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`)
+  and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
+  (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
+  observer's decode of its events (`ObserverEvent::decode`), logd's sink control and flush requests
+  and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
+  vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
+  PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
+  `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's four tables, logd's
+  session-minter and session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and
+  logd's read of each minter request, procmgr's tables of its service and crash endpoints
+  (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`)
+  and its read of each request (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's
+  (`swapd_labels::TABLE`) and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`),
+  the view service's decode of its `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET`
+  and `ADD_VOLUME` requests and sessiond's, a resolver's and the leader's of their answers
+  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
+  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
+  round, its positional slots, its named entries and a child's request
   (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull

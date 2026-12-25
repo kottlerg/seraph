@@ -31,8 +31,8 @@ pub const FS_READ: u64 = 2;
 /// so the open cap answers `fs_errors::INVALID_BADGE` from then on.
 /// Other opens of the file are untouched. A close that leaves its session
 /// with no open, the session's liveness cap held nowhere outside the
-/// driver, ends the session before the reply, its pages given back. A node
-/// cap is answered `fs_errors::INVALID_BADGE`. The caller still cap-deletes the open cap
+/// driver, ends the session before the reply, its pages given back. Sent on
+/// an open cap alone. The caller still cap-deletes the open cap
 /// to drop the kernel-side reference. Specified in `services/fs/docs/fs-driver-protocol.md`
 /// § Label 3: `FS_CLOSE`.
 pub const FS_CLOSE: u64 = 3;
@@ -55,12 +55,11 @@ pub const FS_WRITE: u64 = 4;
 pub const END_OF_DIR: u64 = 6;
 /// Read file content into a cached Memory cap returned in the reply.
 ///
-/// Request: badge identifies the open ([`FS_OPEN`]'s open cap; a node
-/// cap is answered `fs_errors::INVALID_BADGE`), `data[0]` = byte offset
+/// Request: badge identifies the open ([`FS_OPEN`]'s open cap, which must
+/// carry `READ`), `data[0]` = byte offset
 /// (no alignment requirement), `data[1]` = client-chosen release cookie
 /// (must be non-zero; one full data word the client picks per page, so
-/// its width bounds no count). No caps: the driver deletes any the
-/// request carries. The page is the open's until released or the open
+/// its width bounds no count). No caps. The page is the open's until released or the open
 /// is closed (services/fs/docs/fs-driver-protocol.md § Label 7).
 /// Reply: `data[0]` = bytes valid in the returned page starting at
 /// the indicated page offset, `data[1]` = the same release cookie
@@ -90,8 +89,7 @@ pub const FS_READ_MEMORY: u64 = 7;
 /// from the [`FS_READ_MEMORY`] reply. The driver revokes the page's
 /// derived caps and frees its cache slot. Reply: empty body on success
 /// (a cookie matching no page of that open is a no-op success);
-/// `fs_errors::PERMISSION_DENIED` when the badge carries no namespace
-/// rights, `fs_errors::INVALID_BADGE` on a node cap or a closed open.
+/// `fs_errors::INVALID_BADGE` on a closed open.
 ///
 /// See `services/fs/docs/fs-driver-protocol.md` "Label 8:
 /// `FS_RELEASE_MEMORY`" for the authoritative contract.
@@ -211,8 +209,7 @@ pub const FS_TRUNCATE: u64 = 17;
 /// [`FS_CLOSE`] go to the open cap; the stateless file labels accept either
 /// cap. Errors: `INVALID_ARGUMENT` (no `caps[0]`, or one on another
 /// endpoint, or memmgr refuses the session's handle), `INVALID_BADGE` (no such node, a directory, or a `caps[0]` on
-/// the driver's endpoint that names no live session), `PERMISSION_DENIED`,
-/// `LIMIT` (the session needs a page its node's max refuses),
+/// the driver's endpoint that names no live session), `LIMIT` (the session needs a page its node's max refuses),
 /// `OUT_OF_MEMORY` (the session needs a page memmgr refuses for want of
 /// memory, or the driver's own memory for the open is refused),
 /// `TOO_MANY_OPEN` (the driver's open ids are spent, its window for session
@@ -240,8 +237,8 @@ pub const FS_OPEN: u64 = 18;
 /// copy is gone the driver may end the session, with every open made in it,
 /// and give its pages back. An open handed to another process lives only
 /// while that process, or another, holds a copy of the liveness cap.
-/// Errors: `INVALID_BADGE` (an open cap or a session cap),
-/// `PERMISSION_DENIED`, `INVALID_ARGUMENT` (no handle, or memmgr refuses
+/// Errors: `INVALID_BADGE` (a node the driver no longer holds),
+/// `INVALID_ARGUMENT` (no handle, or memmgr refuses
 /// it), `LIMIT` (the node's max refuses the first page), `OUT_OF_MEMORY`
 /// (memmgr refuses it for want of memory, or the driver's own memory for the
 /// session is refused: the liveness object, its heap, the page tables of

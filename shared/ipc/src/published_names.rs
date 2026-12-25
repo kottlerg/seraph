@@ -168,7 +168,7 @@ pub const SVCMGR_GRANT: &[u8] = b"svcmgr.grant";
 /// SEND on vfsd's service endpoint badged
 /// `vfsd_labels::SWAP_AUTHORITY` alone: the `GET_SWAP_PARTITION`
 /// surface. Seed-only; swapd's recipe seeds it, and
-/// svctest's recipe seeds it too, to drive only the stale-version refusal,
+/// svctest's recipe seeds it too, to drive only the request gate's refusal,
 /// which hands nothing out.
 pub const VFSD_SWAP: &[u8] = b"vfsd.swap";
 
@@ -261,7 +261,7 @@ pub const CRASHD_CORE: &[u8] = b"crashd.core";
 /// `vfsd_labels::SESSION_MINTER_BADGE`, of vfsd's session-minter kind: the
 /// capability from which per-session namespace endpoints are to be minted
 /// (docs/capability-model.md § Kind and rights pattern). vfsd serves the
-/// session-minter labels on it (`vfsd_labels::MINTER_TABLE`). init mints it and
+/// session-minter labels on it (`vfsd_labels::TABLE`). init mints it and
 /// endows svcmgr with it. Seed-only, its seeds keeping `GRANT`, since
 /// `OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd; seeded by sessiond's
 /// recipes only (svctest seeds `VFSD_SESSIONS_TEST` in its place).

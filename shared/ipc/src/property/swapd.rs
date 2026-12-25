@@ -3,27 +3,43 @@
 
 // shared/ipc/src/property/swapd.rs
 
-//! swapd's gate of a redirected fault (`swapd_labels`).
+//! swapd's endpoint: the request gate decides each message on its table
+//! (`swapd_labels::TABLE`).
 
-use super::{Input, client_gate_holds};
+use super::Input;
 use crate::swapd_labels;
 
-/// The checks of swapd's fault endpoint on `input`.
+/// The check of swapd's endpoint on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
-    gate_holds(input.label(), input.badge(), input.more_rights(1));
+    input.gate_holds(&swapd_labels::TABLE);
 }
 
-/// swapd's gate serves a redirected fault as [`client_gate_holds`] says. It
-/// names no label: it reads the badge alone, and admits the redirect right
-/// over identity 0 alone.
-pub(crate) fn gate_holds(opcode: u64, raw: u64, more: u16)
+#[cfg(test)]
+mod tests
 {
-    client_gate_holds(
-        |_, badge| swapd_labels::redirect_admitted(badge),
-        &[(&[opcode], swapd_labels::REDIRECT_AUTHORITY)],
-        opcode,
-        raw,
-        more,
-    );
+    use super::super::seeds::{input_message, named_seeds};
+    use crate::gate::Refusal;
+    use crate::swapd_labels::{SwapdOp, TABLE};
+
+    // Defect caught: seeds that no longer reach a redirected fault past the
+    // gate and one on another kind, so the search starts from neither side of
+    // the table's one row.
+    #[test]
+    fn the_seeds_reach_the_redirected_fault_and_its_refusal()
+    {
+        let decided = |name: &str| {
+            let seeds = named_seeds();
+            let (_, bytes) = seeds.iter().find(|(seed, _)| seed == name).unwrap();
+            let msg = input_message(bytes);
+            TABLE
+                .admit(msg.label, msg.word(0), msg.word_count(), msg.caps().len())
+                .map(|admission| admission.op)
+        };
+        assert_eq!(decided("gate-swapd-restore-admitted"), Ok(SwapdOp::Restore));
+        assert_eq!(
+            decided("gate-swapd-restore-wrong-kind"),
+            Err(Refusal::WrongKind)
+        );
+    }
 }

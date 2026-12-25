@@ -307,9 +307,7 @@ request moving to them is design intent; not yet implemented
 ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
 [#1918](https://github.com/kottlerg/seraph/issues/1918)). Until its labels move, a protocol's
 dispatcher checks its own labels, word counts and badges
-([threat-model.md](threat-model.md) § IPC Handlers), and the namespace protocol checks its badged
-labels against its rights table
-([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)).
+([threat-model.md](threat-model.md) § IPC Handlers).
 
 Every server checks each request it receives against one constant table before any handler runs,
 through one generic gate in `shared/ipc`. A request the table does not admit is refused by the gate

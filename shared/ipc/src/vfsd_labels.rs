@@ -7,10 +7,11 @@
 //!
 //! The service endpoint's badges are in the kind and rights layout
 //! (`crate::badge`): the mount, seed and swap authorities are rights of a
-//! client badge ([`CLIENT_RIGHTS`]), gated by [`served_on`], and the session
-//! minter is a kind of its own ([`SESSION_MINTER`]), whose labels are rows of
-//! the request gate's [`MINTER_TABLE`] (`crate::gate`) and whose requests are
-//! read by [`decode_minter`] before any handler sees them.
+//! client badge ([`CLIENT_RIGHTS`]), and the session minter is a kind of its
+//! own ([`SESSION_MINTER`]). Every label is a row of the request gate's
+//! [`TABLE`] (`crate::gate`), and the requests of a variable length are read
+//! by [`decode_mount`], [`decode_unmount`] and [`decode_minter`] before any
+//! handler sees them.
 //!
 //! A session minter makes a session's endpoint, keeps its original and hands
 //! vfsd the receive side ([`OPEN_SESSION`]); vfsd mints the session's roots on
@@ -25,32 +26,32 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use syscall_abi::MSG_DATA_WORDS_MAX;
+
 use crate::IpcMessage;
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 pub use crate::session_minter::{Minter, OwnerId, SessionId};
 
-/// Mount a filesystem at a path. The request body carries a
-/// `MountRole` byte (see `services/vfsd/docs/vfs-ipc-interface.md`)
-/// selecting which GPT type-GUID role to mount; vfsd looks the
-/// partition up itself. The caller's badge MUST carry
-/// [`MOUNT_AUTHORITY`] ([`served_on`]); vfsd replies `UNAUTHORIZED` otherwise, before it
-/// reads the request.
+/// Mount a filesystem at a path, on a badge carrying [`MOUNT_AUTHORITY`].
+///
+/// Request: the low byte of `data[0]` = the [`MountRole`], which selects the
+/// GPT type-GUID role to mount (vfsd looks the partition up itself),
+/// `data[1]` = path length, `data[2..]` = path bytes ([`decode_mount`]).
+/// The replies are in `services/vfsd/docs/vfs-ipc-interface.md` § Label 10.
 pub const MOUNT: u64 = 10;
 /// Unmount the filesystem mounted at a path, which then falls through
 /// to the root filesystem's directory of the same name
 /// (`services/vfsd/docs/vfs-ipc-interface.md` § Label 11).
 ///
-/// Request: `data[0]` = caller's compiled [`super::VFSD_LABELS_VERSION`],
-/// `data[1]` = path length, `data[2..]` = path bytes; [`UNMOUNT_FORCE`]
-/// in the label. The caller's badge MUST carry [`MOUNT_AUTHORITY`].
-/// Reply: `SUCCESS` once the driver is gone; `BUSY` with the driver's
-/// count of live opens in `data[0]`, the mount kept, when the request
-/// lacks [`UNMOUNT_FORCE`] and a file is open; `UNAUTHORIZED` without
-/// [`MOUNT_AUTHORITY`] and for `/`, which is never unmounted;
-/// `LABEL_VERSION_MISMATCH` when `data[0]` differs; `NOT_FOUND` for a
-/// path length the data words do not carry; `NO_MOUNT` when no mount
-/// is at the path or its unmount is already under way.
+/// Request, on a badge carrying [`MOUNT_AUTHORITY`]: `data[0]` = path
+/// length, `data[1..]` = path bytes ([`decode_unmount`]);
+/// [`UNMOUNT_FORCE`] in the label. Reply: `SUCCESS` once the driver is
+/// gone; `BUSY` with the driver's count of live opens in `data[0]`, the
+/// mount kept, when the request lacks [`UNMOUNT_FORCE`] and a file is
+/// open; `UNAUTHORIZED` for `/`, which is never unmounted; `NOT_FOUND`
+/// for a path length the data words do not carry; `NO_MOUNT` when no
+/// mount is at the path or its unmount is already under way.
 pub const UNMOUNT: u64 = 11;
 /// [`UNMOUNT`] flag (label bit 16): unmount even while files are open.
 /// The driver ends every session, with every open made in it, which
@@ -62,10 +63,8 @@ pub const UNMOUNT_FORCE: u64 = 1 << 16;
 /// the synthetic system root at full namespace rights and return it
 /// to the caller.
 ///
-/// Request: `data[0]` = caller's compiled [`super::VFSD_LABELS_VERSION`].
-/// Reply: `SUCCESS` with `caps[0]` = the system-root cap;
-/// `UNAUTHORIZED` when the caller's badge lacks [`SEED_AUTHORITY`];
-/// `LABEL_VERSION_MISMATCH` when `data[0]` differs; `NO_MOUNT` before
+/// Request, on a badge carrying [`SEED_AUTHORITY`]: no data word. Reply:
+/// `SUCCESS` with `caps[0]` = the system-root cap; `NO_MOUNT` before
 /// vfsd's own root mount completes; `IO_ERROR` when the derivation
 /// fails. Init calls this once during bootstrap to obtain the seed cap
 /// from which all later namespace-cap distribution flows.
@@ -77,17 +76,14 @@ pub const GET_SYSTEM_ROOT_CAP: u64 = 13;
 /// partition's range. At most one cap vfsd handed out reaches the
 /// partition: each hand-out revokes the one before it.
 ///
-/// Request: `data[0]` = caller's compiled [`super::VFSD_LABELS_VERSION`].
-/// Reply: `SUCCESS` with `caps[0]` = the partition cap; `UNAUTHORIZED`
-/// when the caller's badge lacks [`SWAP_AUTHORITY`];
-/// `LABEL_VERSION_MISMATCH` when `data[0]` differs; `NO_MOUNT` when no
-/// held disk carries a swap partition or two tie at the highest priority;
+/// Request, on a badge carrying [`SWAP_AUTHORITY`]: no data word. Reply:
+/// `SUCCESS` with `caps[0]` = the partition cap; `NO_MOUNT` when no held
+/// disk carries a swap partition or two tie at the highest priority;
 /// `IO_ERROR` when the registration, the revoke, or the derivation fails.
 pub const GET_SWAP_PARTITION: u64 = 14;
 
 /// Right of a client badge on vfsd's service endpoint, right 1 of kind 0,
-/// authorising [`GET_SYSTEM_ROOT_CAP`]. Without it the handler replies
-/// `UNAUTHORIZED`. Holding this cap is equivalent to holding the
+/// authorising [`GET_SYSTEM_ROOT_CAP`]. Holding this cap is equivalent to holding the
 /// system-root cap (the handler is a seed source), so it is only
 /// distributed to init. Distributing it to svcmgr's restart path is
 /// design intent; not yet implemented.
@@ -105,7 +101,7 @@ pub const MOUNT_AUTHORITY: Rights = Rights::bit::<0>();
 /// gating [`GET_SWAP_PARTITION`]. init mints it, alone, onto a SEND it endows
 /// svcmgr with; svcmgr publishes that SEND seed-only as
 /// [`crate::published_names::VFSD_SWAP`], which swapd's recipe seeds
-/// (svctest's recipe seeds it too, to drive only the stale-version refusal,
+/// (svctest's recipe seeds it too, to drive only a refusal of the gate,
 /// which hands nothing out). The cap is badged, so its holder cannot add
 /// another right.
 pub const SWAP_AUTHORITY: Rights = Rights::bit::<2>();
@@ -124,8 +120,8 @@ pub const CLIENT_RIGHTS: Rights = MOUNT_AUTHORITY.union(SEED_AUTHORITY).union(SW
 /// ([`crate::published_names::VFSD_SESSIONS_TEST`]) over identity 1
 /// ([`SESSION_MINTER_TEST_BADGE`]), which svctest's recipe seeds. The badge's
 /// identity names the [`Minter`], to which each session and watch belongs.
-/// [`served_on`] serves it no client label; its own labels are
-/// [`MINTER_TABLE`]'s.
+/// The labels served on it are [`MinterOp`]'s, and no other kind is served
+/// them.
 pub const SESSION_MINTER: Kind = Kind::new::<1>();
 
 /// The badge init mints sessiond's session minter with: [`SESSION_MINTER`]
@@ -146,38 +142,12 @@ pub const fn authority_badge(rights: Rights) -> u64
     Badge::with_identity_bits(Kind::CLIENT, rights, 0).raw()
 }
 
-/// Whether vfsd serves label `opcode` (the label's low 16 bits) on its
-/// service endpoint for a request badged `badge`, by the badge's kind and
-/// rights: [`MOUNT`] and [`UNMOUNT`] on a client badge carrying
-/// [`MOUNT_AUTHORITY`], [`GET_SYSTEM_ROOT_CAP`] on one carrying
-/// [`SEED_AUTHORITY`], and [`GET_SWAP_PARTITION`] on one carrying
-/// [`SWAP_AUTHORITY`]. None of them is served on a badge of another kind,
-/// [`SESSION_MINTER`] among them; vfsd refuses a known label it does not
-/// serve with `vfsd_errors::UNAUTHORIZED` and an unknown one with
-/// `vfsd_errors::UNKNOWN_OPCODE`. The session-minter labels are not decided
-/// here: [`MINTER_TABLE`] serves them on a [`SESSION_MINTER`] badge alone. Specified in
-/// `services/vfsd/docs/vfs-ipc-interface.md` § Service endpoint badges.
-#[must_use]
-pub const fn served_on(opcode: u64, badge: u64) -> bool
-{
-    let badge = Badge::from_raw(badge);
-    match opcode
-    {
-        MOUNT | UNMOUNT => badge.grants(Kind::CLIENT, MOUNT_AUTHORITY),
-        GET_SYSTEM_ROOT_CAP => badge.grants(Kind::CLIENT, SEED_AUTHORITY),
-        GET_SWAP_PARTITION => badge.grants(Kind::CLIENT, SWAP_AUTHORITY),
-        _ => false,
-    }
-}
-
 /// The badge init stamps on the no-authority SEND on vfsd's service
 /// endpoint that svcmgr publishes seed-only as
 /// [`crate::published_names::VFSD_DENY`]: a client badge with no rights over
-/// the reserved identity 1, so [`MOUNT`], [`UNMOUNT`] and
-/// [`GET_SYSTEM_ROOT_CAP`] refuse it, and non-zero, since a holder may badge
+/// the reserved identity 1, so the gate refuses it every label, and non-zero, since a holder may badge
 /// an un-badged SEND itself (docs/capability-model.md § Kind and rights
-/// pattern). svctest
-/// asserts the `MOUNT` and `UNMOUNT` refusals through it.
+/// pattern). svctest asserts the refusals of a missing right through it.
 pub const DENY_BADGE: u64 = 1;
 const _: () =
     core::assert!(DENY_BADGE == Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, 1).raw());
@@ -313,11 +283,42 @@ pub enum MinterOp
     OwnersState,
 }
 
-/// The row of a session-minter label.
-const fn minter(op: MinterOp, opcode: u64, words: Count, caps: Count) -> Row<MinterOp>
+/// The operations of vfsd's service endpoint, one per label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfsdOp
+{
+    /// [`MOUNT`].
+    Mount,
+    /// [`UNMOUNT`].
+    Unmount,
+    /// [`GET_SYSTEM_ROOT_CAP`].
+    GetSystemRootCap,
+    /// [`GET_SWAP_PARTITION`].
+    GetSwapPartition,
+    /// A session-minter label.
+    Minter(MinterOp),
+}
+
+/// The row of a label served on a client badge carrying `right`, which
+/// takes no capability.
+const fn client(op: VfsdOp, opcode: u64, mask: u64, right: Rights, words: Count) -> Row<VfsdOp>
 {
     Row {
         op,
+        opcode,
+        mask,
+        kind: Kind::CLIENT,
+        rights: Need::Every(right),
+        words,
+        caps: Count::exactly(0),
+    }
+}
+
+/// The row of a session-minter label.
+const fn minter(op: MinterOp, opcode: u64, words: Count, caps: Count) -> Row<VfsdOp>
+{
+    Row {
+        op: VfsdOp::Minter(op),
         opcode,
         mask: WHOLE_LABEL,
         kind: SESSION_MINTER,
@@ -327,16 +328,57 @@ const fn minter(op: MinterOp, opcode: u64, words: Count, caps: Count) -> Row<Min
     }
 }
 
+/// The longest mount path a [`MOUNT`] or an [`UNMOUNT`] names, in bytes: what
+/// a [`MOUNT`]'s data words carry after its first two. Set by the message
+/// size, not a table.
+pub const MAX_MOUNT_PATH: usize = (MSG_DATA_WORDS_MAX - 2) * 8;
+
+/// The data words of the longest [`MOUNT`]: two, then the path's.
+const MOUNT_MAX_WORDS: u8 = 64;
+/// The data words of the longest [`UNMOUNT`]: one, then the path's.
+const UNMOUNT_MAX_WORDS: u8 = 63;
 /// The data words of the longest [`PATH_ROOT`]: three, then the path's.
 const PATH_ROOT_MAX_WORDS: u8 = 33;
-const _: () = core::assert!(3 + MAX_ROOT_PATH.div_ceil(8) == PATH_ROOT_MAX_WORDS as usize);
+const _: () = core::assert!(
+    2 + MAX_MOUNT_PATH.div_ceil(8) == MOUNT_MAX_WORDS as usize
+        && 1 + MAX_MOUNT_PATH.div_ceil(8) == UNMOUNT_MAX_WORDS as usize
+        && 3 + MAX_ROOT_PATH.div_ceil(8) == PATH_ROOT_MAX_WORDS as usize
+);
 
-/// The session-minter rows. [`OPEN_SESSION`] and [`WATCH_OWNERS`] admit
-/// fewer caps than they take, since the kernel delivers a request whose
-/// transfer failed after the sender was committed with none
-/// (docs/ipc-design.md § Receive-Failure Policy): [`decode_minter`] then
-/// refuses it `INVALID_ARGUMENT`.
-const MINTER_ROWS: [Row<MinterOp>; 8] = [
+/// The rows of vfsd's service endpoint. [`OPEN_SESSION`] and
+/// [`WATCH_OWNERS`] admit fewer caps than they take, since the kernel
+/// delivers a request whose transfer failed after the sender was committed
+/// with none (docs/ipc-design.md § Receive-Failure Policy):
+/// [`decode_minter`] then refuses it `INVALID_ARGUMENT`.
+const ROWS: [Row<VfsdOp>; 12] = [
+    client(
+        VfsdOp::Mount,
+        MOUNT,
+        WHOLE_LABEL,
+        MOUNT_AUTHORITY,
+        Count::between(3, MOUNT_MAX_WORDS),
+    ),
+    client(
+        VfsdOp::Unmount,
+        UNMOUNT,
+        !UNMOUNT_FORCE,
+        MOUNT_AUTHORITY,
+        Count::between(2, UNMOUNT_MAX_WORDS),
+    ),
+    client(
+        VfsdOp::GetSystemRootCap,
+        GET_SYSTEM_ROOT_CAP,
+        WHOLE_LABEL,
+        SEED_AUTHORITY,
+        Count::exactly(0),
+    ),
+    client(
+        VfsdOp::GetSwapPartition,
+        GET_SWAP_PARTITION,
+        WHOLE_LABEL,
+        SWAP_AUTHORITY,
+        Count::exactly(0),
+    ),
     minter(
         MinterOp::Open,
         OPEN_SESSION,
@@ -387,13 +429,17 @@ const MINTER_ROWS: [Row<MinterOp>; 8] = [
     ),
 ];
 
-/// The table vfsd checks every session-minter label against, on its service
-/// endpoint: a minter label on a badge of any other kind is refused
-/// `crate::gate::Refusal::WrongKind`.
-pub const MINTER_TABLE: Table<MinterOp, BadgeLayout> = Table::new(&MINTER_ROWS);
+/// The table vfsd checks every request on its service endpoint against. A
+/// session-minter label on a badge of any other kind, and a client label on a
+/// session minter's, is refused `crate::gate::Refusal::WrongKind`.
+pub const TABLE: Table<VfsdOp, BadgeLayout> = Table::new(&ROWS);
 
-/// Every session-minter label.
-pub const MINTER_LABELS: [u64; 8] = [
+/// Every label of vfsd's service endpoint.
+pub const LABELS: [u64; 12] = [
+    MOUNT,
+    UNMOUNT,
+    GET_SYSTEM_ROOT_CAP,
+    GET_SWAP_PARTITION,
     OPEN_SESSION,
     END_SESSION,
     PATH_ROOT,
@@ -405,35 +451,93 @@ pub const MINTER_LABELS: [u64; 8] = [
 ];
 
 const _: () = core::assert!(
-    MINTER_TABLE.serves_labels(&MINTER_LABELS),
-    "a session-minter label has no row, or a row no label"
+    TABLE.serves_labels(&LABELS),
+    "a label of vfsd's service endpoint has no row, or a row no label"
 );
 
-/// Whether the label `opcode` is a session-minter label, which vfsd checks
-/// against [`MINTER_TABLE`] rather than [`served_on`].
-#[must_use]
-pub const fn is_minter_label(opcode: u64) -> bool
+/// The partition role a [`MOUNT`] asks for, as the low byte of its
+/// `data[0]` carries it (docs/storage.md § GPT Role-GUID Discovery).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MountRole
 {
-    let mut rest: &[u64] = &MINTER_LABELS;
-    while let Some((&label, tail)) = rest.split_first()
-    {
-        if label == opcode
-        {
-            return true;
-        }
-        rest = tail;
-    }
-    false
+    /// The Seraph root partition (`role_guids::SERAPH_ROOT`), on the boot
+    /// disk.
+    Root = 0,
+    /// A Seraph data partition (`role_guids::SERAPH_DATA`) at the request's
+    /// path: the one the storage statement names for that path, else the
+    /// boot disk's by type and priority.
+    Data = 1,
 }
 
-const _: () = core::assert!(
-    !is_minter_label(MOUNT)
-        && !is_minter_label(UNMOUNT)
-        && !is_minter_label(12)
-        && !is_minter_label(GET_SYSTEM_ROOT_CAP)
-        && !is_minter_label(GET_SWAP_PARTITION),
-    "a session-minter label is a client label"
-);
+impl MountRole
+{
+    /// The role the byte `byte` names, or `None` for any other value.
+    #[must_use]
+    pub const fn from_wire(byte: u8) -> Option<Self>
+    {
+        match byte
+        {
+            0 => Some(Self::Root),
+            1 => Some(Self::Data),
+            _ => None,
+        }
+    }
+}
+
+/// A [`MOUNT`] request, as [`decode_mount`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountRequest<'a>
+{
+    /// The partition role to mount.
+    pub role: MountRole,
+    /// The mount path, 1 to [`MAX_MOUNT_PATH`] bytes.
+    pub path: &'a [u8],
+}
+
+/// Read a [`MOUNT`] request [`TABLE`] admitted.
+///
+/// # Errors
+///
+/// The `vfsd_errors` code to reply: `NOT_FOUND` for a role byte that names
+/// no [`MountRole`], and for a path length of zero, above
+/// [`MAX_MOUNT_PATH`] or longer than the data words carry, since acting on
+/// the bytes that are there would name a different path.
+pub fn decode_mount<'a>(admitted: &Admitted<'a, VfsdOp>) -> Result<MountRequest<'a>, u64>
+{
+    use crate::vfsd_errors::NOT_FOUND;
+    let [byte, ..] = admitted.word(0).to_le_bytes();
+    let role = MountRole::from_wire(byte).ok_or(NOT_FOUND)?;
+    let path = admitted.name_block(1, MAX_MOUNT_PATH).ok_or(NOT_FOUND)?;
+    Ok(MountRequest { role, path })
+}
+
+/// An [`UNMOUNT`] request, as [`decode_unmount`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnmountRequest<'a>
+{
+    /// Whether the request carries [`UNMOUNT_FORCE`].
+    pub force: bool,
+    /// The mount path, 1 to [`MAX_MOUNT_PATH`] bytes.
+    pub path: &'a [u8],
+}
+
+/// Read an [`UNMOUNT`] request [`TABLE`] admitted.
+///
+/// # Errors
+///
+/// The `vfsd_errors` code to reply: `NOT_FOUND` for a path length
+/// [`decode_mount`] refuses.
+pub fn decode_unmount<'a>(admitted: &Admitted<'a, VfsdOp>) -> Result<UnmountRequest<'a>, u64>
+{
+    let path = admitted
+        .name_block(0, MAX_MOUNT_PATH)
+        .ok_or(crate::vfsd_errors::NOT_FOUND)?;
+    Ok(UnmountRequest {
+        force: admitted.label() & UNMOUNT_FORCE != 0,
+        path,
+    })
+}
 
 /// A root path, as [`PATH_ROOT`] carries it: at most [`MAX_ROOT_PATH`]
 /// bytes.
@@ -545,8 +649,8 @@ pub enum MinterRequest
     OwnersState,
 }
 
-/// Read a request [`MINTER_TABLE`] admitted: its minter, from the badge's
-/// identity, and its fields.
+/// Read a session-minter request of the operation `op` that [`TABLE`]
+/// admitted: its minter, from the badge's identity, and its fields.
 ///
 /// # Errors
 ///
@@ -557,13 +661,16 @@ pub enum MinterRequest
 /// [`MAX_ROOT_PATH`] or longer than its data words; `NO_SESSION` for a
 /// session id [`SessionId::from_word`] refuses. The caller deletes the
 /// request's caps on a refusal.
-pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, MinterRequest), u64>
+pub fn decode_minter(
+    op: MinterOp,
+    admitted: &Admitted<'_, VfsdOp>,
+) -> Result<(Minter, MinterRequest), u64>
 {
     use crate::vfsd_errors::{INVALID_ARGUMENT, NO_SESSION, UNAUTHORIZED};
     let minter = Minter::from_identity(admitted.identity()).ok_or(UNAUTHORIZED)?;
     let session = || SessionId::from_word(admitted.word(0)).ok_or(NO_SESSION);
     let rights = || u32::try_from(admitted.word(1)).map_err(|_| INVALID_ARGUMENT);
-    let request = match admitted.op()
+    let request = match op
     {
         MinterOp::Open => match admitted.caps()
         {
@@ -785,46 +892,50 @@ impl OwnersState
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of vfsd's service-endpoint gate (`crate::property`) on
-    //! every label, badge and added rights.
+    //! The contract of vfsd's service-endpoint table and decoders
+    //! (`crate::property`) on every request up to the stated bounds.
 
     use crate::property;
 
-    /// The gate serves each label on a client badge with its right alone, and
-    /// adding a right to a badge never refuses a label. No loop.
-    #[kani::proof]
-    fn the_gate_serves_by_kind_and_additive_rights()
-    {
-        property::vfsd::vfsd_gate_holds(kani::any(), kani::any(), kani::any());
-    }
-
     /// Every label, badge, capability set and request of up to 6 data words is
-    /// decided by the first check of vfsd's session-minter table that fails
+    /// decided by the first check of vfsd's table that fails
     /// (`property::request_gate_holds`). The longest loop is the byte compare
     /// of the admitted request's 6 data words with the message's, 48 bytes, so
     /// an unwind bound of 50 covers it, the search of the table's rows and the
     /// walks of the 4 capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
-    fn every_minter_request_is_decided_by_the_first_failing_check()
+    fn every_request_is_decided_by_the_first_failing_check()
     {
         property::request_gate_holds(
-            &super::MINTER_TABLE,
+            &super::TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),
         );
     }
 
+    /// Every `MOUNT` and `UNMOUNT` of up to 4 data words that the table
+    /// admits is read as its role, its force flag and exactly its path's
+    /// bytes, or refused (`property::vfsd::mount_request_decodes`). The
+    /// longest loop is the search of the 12 rows, so an unwind bound of 14
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn every_mount_and_unmount_is_read_as_sent()
+    {
+        property::vfsd::mount_request_decodes(&property::any_message::<4>(), kani::any());
+    }
+
     /// Every session-minter request of up to 4 data words, on any badge, that
-    /// the minter table admits is read by `vfsd_labels::decode_minter` as
+    /// the table admits is read by `vfsd_labels::decode_minter` as
     /// its badge's minter, or refused with one of the decoder's codes
     /// (`property::vfsd::minter_request_decodes`). 4 words hold every request but
     /// a `PATH_ROOT` path past its first word, whose longer paths, and the
     /// read-back of each request as it was built, the fuzz target and the
     /// host tests reach. The longest loop is the byte compare of the 4 data
     /// words, 32 bytes, so an unwind bound of 40 covers it and the search of
-    /// the 8 rows.
+    /// the 12 rows.
     #[kani::proof]
     #[kani::unwind(40)]
     fn every_minter_request_is_read_as_its_minters()
@@ -851,12 +962,28 @@ mod proofs
 mod tests
 {
     use super::*;
+    use crate::gate::Refusal;
 
-    // Defect caught: a gate that serves a label on the session minter, on the
-    // deny badge or on a badge without the label's right, or refuses one its
-    // right admits.
+    /// The refusal of a request of `label` on `badge` with the least counts
+    /// its row takes, or `None` when it is admitted.
+    fn refusal(label: u64, badge: u64) -> Option<Refusal>
+    {
+        let row = TABLE.rows().iter().find(|row| row.matches(label)).unwrap();
+        TABLE
+            .admit(
+                label,
+                badge,
+                usize::from(row.words.least()),
+                usize::from(row.caps.least()),
+            )
+            .err()
+    }
+
+    // Defect caught: a table that serves a client label on the session minter,
+    // on the deny badge or on a badge without the label's right, or refuses
+    // one its right admits.
     #[test]
-    fn the_gate_serves_each_label_on_its_kind_and_right()
+    fn the_table_serves_each_client_label_on_its_right_alone()
     {
         let mount = authority_badge(MOUNT_AUTHORITY);
         let seed = authority_badge(SEED_AUTHORITY);
@@ -864,28 +991,111 @@ mod tests
         let full = Badge::new(SESSION_MINTER, Rights::first::<12>(), 3)
             .unwrap()
             .raw();
-        for op in 0..=0x40
+        for (label, own) in [
+            (MOUNT, mount),
+            (UNMOUNT, mount),
+            (UNMOUNT | UNMOUNT_FORCE, mount),
+            (GET_SYSTEM_ROOT_CAP, seed),
+            (GET_SWAP_PARTITION, swap),
+        ]
+        {
+            for badge in [mount, seed, swap, DENY_BADGE, 0]
+            {
+                assert_eq!(
+                    refusal(label, badge),
+                    (badge != own).then_some(Refusal::MissingRight),
+                    "label {label:#x} on badge {badge:#x}"
+                );
+            }
+            for badge in [SESSION_MINTER_BADGE, full]
+            {
+                assert_eq!(
+                    refusal(label, badge),
+                    Some(Refusal::WrongKind),
+                    "label {label:#x} on badge {badge:#x}"
+                );
+            }
+        }
+    }
+
+    // Defect caught: a retired label, or a flag a label does not take,
+    // admitted as a request.
+    #[test]
+    fn a_label_outside_the_table_is_refused_as_unknown()
+    {
+        let full = authority_badge(CLIENT_RIGHTS);
+        for label in [
+            12,
+            MOUNT | UNMOUNT_FORCE,
+            UNMOUNT | (UNMOUNT_FORCE << 1),
+            GET_SYSTEM_ROOT_CAP | UNMOUNT_FORCE,
+        ]
         {
             assert_eq!(
-                served_on(op, mount),
-                op == MOUNT || op == UNMOUNT,
-                "label {op}"
+                TABLE.admit(label, full, 3, 0),
+                Err(Refusal::UnknownLabel),
+                "label {label:#x}"
             );
-            assert_eq!(served_on(op, seed), op == GET_SYSTEM_ROOT_CAP, "label {op}");
-            assert_eq!(served_on(op, swap), op == GET_SWAP_PARTITION, "label {op}");
-            assert!(!served_on(op, DENY_BADGE), "label {op}");
-            assert!(!served_on(op, 0), "label {op}");
-            assert!(!served_on(op, SESSION_MINTER_BADGE), "label {op}");
-            assert!(!served_on(op, full), "label {op}");
         }
+    }
+
+    // Defect caught: a mount or an unmount read at another word than the one
+    // that carries the field, a path shorter than its stated length taken as
+    // it stands, or an unknown role mounted as a known one.
+    #[test]
+    fn mounts_and_unmounts_read_their_role_flag_and_path()
+    {
+        use crate::vfsd_errors::NOT_FOUND;
+        let badge = authority_badge(MOUNT_AUTHORITY);
+        let mount = |role: u64, len: u64, path: &[u8]| {
+            let msg = IpcMessage::builder(MOUNT)
+                .word(0, role)
+                .word(1, len)
+                .bytes(2, path)
+                .build();
+            let msg = IpcMessage { badge, ..msg };
+            let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+            decode_mount(&admitted).map(|request| (request.role, request.path.to_vec()))
+        };
+        assert_eq!(mount(0, 1, b"/"), Ok((MountRole::Root, b"/".to_vec())));
+        assert_eq!(
+            mount(1, 12, b"/data/owners"),
+            Ok((MountRole::Data, b"/data/owners".to_vec()))
+        );
+        assert_eq!(mount(2, 1, b"/"), Err(NOT_FOUND));
+        assert_eq!(mount(1, 0, b"/short"), Err(NOT_FOUND));
+        assert_eq!(mount(1, 9, b"/short"), Err(NOT_FOUND));
+        assert_eq!(mount(1, u64::MAX, b"/short"), Err(NOT_FOUND));
+
+        let unmount = |flags: u64, len: u64, path: &[u8]| {
+            let msg = IpcMessage::builder(UNMOUNT | flags)
+                .word(0, len)
+                .bytes(1, path)
+                .build();
+            let msg = IpcMessage { badge, ..msg };
+            let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+            decode_unmount(&admitted).map(|request| (request.force, request.path.to_vec()))
+        };
+        assert_eq!(unmount(0, 4, b"/esp"), Ok((false, b"/esp".to_vec())));
+        let longest = [b'a'; MAX_MOUNT_PATH];
+        assert_eq!(
+            unmount(UNMOUNT_FORCE, MAX_MOUNT_PATH as u64, &longest),
+            Ok((true, longest.to_vec()))
+        );
+        assert_eq!(unmount(0, 9, b"/esp"), Err(NOT_FOUND));
     }
 
     fn admit(msg: &IpcMessage, badge: u64) -> Result<(Minter, MinterRequest), u64>
     {
         let msg = IpcMessage { badge, ..*msg };
-        let admitted = crate::gate::gate_with(&MINTER_TABLE, &msg, |_| {})
+        let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {})
             .map_err(|refused| refused.refusal().code())?;
-        decode_minter(&admitted)
+        let VfsdOp::Minter(op) = admitted.op()
+        else
+        {
+            panic!("a client label reached the minter's decoder");
+        };
+        decode_minter(op, &admitted)
     }
 
     fn session(slot: u16, generation: u32) -> SessionId
@@ -893,27 +1103,27 @@ mod tests
         SessionId { slot, generation }
     }
 
-    // Defect caught: a minter label served on a client badge, or a client
-    // label taken for a minter label.
+    // Defect caught: a minter label served on a client badge, whatever rights
+    // it carries.
     #[test]
     fn minter_labels_are_served_on_the_minter_kind_alone()
     {
-        let mount = authority_badge(MOUNT_AUTHORITY);
-        for label in MINTER_LABELS
+        for row in TABLE.rows()
         {
-            assert!(is_minter_label(label));
-            assert!(!served_on(label, mount));
-            assert!(!served_on(label, SESSION_MINTER_BADGE));
-            let refused = admit(&IpcMessage::new(label), mount);
-            assert_eq!(
-                refused,
-                Err(crate::gate::Refusal::WrongKind.code()),
-                "label {label}"
-            );
-        }
-        for op in 0..20
-        {
-            assert!(!is_minter_label(op), "label {op}");
+            if !matches!(row.op, VfsdOp::Minter(_))
+            {
+                continue;
+            }
+            for badge in [authority_badge(CLIENT_RIGHTS), DENY_BADGE, 0]
+            {
+                assert_eq!(
+                    refusal(row.opcode, badge),
+                    Some(Refusal::WrongKind),
+                    "label {}",
+                    row.opcode
+                );
+            }
+            assert_eq!(refusal(row.opcode, SESSION_MINTER_BADGE), None);
         }
     }
 

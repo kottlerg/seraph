@@ -554,7 +554,7 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         },
     ],
     // The single-right endpoints: pwrmgr, acpid, crashd, the framebuffer,
-    // input, rtc and swapd, a row each; the hardware RNG's row is asserted in
+    // input and rtc, a row each; the hardware RNG's row is asserted in
     // `shared/hwrng-protocol`, which this crate cannot depend on.
     &[KindRights {
         kind: Kind::CLIENT,
@@ -580,14 +580,26 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         kind: Kind::CLIENT,
         rights: rtc_labels::CLIENT_RIGHTS,
     }],
-    &[KindRights {
-        kind: Kind::CLIENT,
-        rights: swapd_labels::CLIENT_RIGHTS,
-    }],
+    // swapd's endpoint: the client and the redirect kind.
+    &[
+        KindRights {
+            kind: Kind::CLIENT,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: swapd_labels::REDIRECT,
+            rights: Rights::NONE,
+        },
+    ],
     // serial.
     &[KindRights {
         kind: Kind::CLIENT,
         rights: serial_labels::CLIENT_RIGHTS,
+    }],
+    // timed.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: Rights::NONE,
     }],
 ];
 

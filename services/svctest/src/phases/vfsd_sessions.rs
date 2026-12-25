@@ -618,7 +618,7 @@ fn assert_anchor_refusals(anchor: u64)
         Err(NsError::InvalidName.as_label()),
         "an NS_LOOKUP of no name on an anchor"
     );
-    let fewer = NamespaceRights::from_raw(rights::LOOKUP | rights::STAT);
+    let fewer = NamespaceRights::from_raw(rights::LOOKUP | rights::STAT | rights::MUTATE_DIR);
     let (narrow, _, _) = ns_forward(anchor, b"", forward_rights_word(fewer, fewer), ipc_buf)
         .unwrap_or_else(|(e, _)| panic!("an NS_FORWARD of no path on an anchor replied {e:#x}"));
     assert_live_dir(narrow, "the anchor at fewer rights");

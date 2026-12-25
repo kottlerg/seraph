@@ -7,13 +7,12 @@
 //! any input, [`namespace_protocol_holds`], which the fuzz target
 //! `namespace-protocol` (`xtask/fuzz/targets`) drives, the replay test of the
 //! checked-in inputs under `fuzz/namespace-protocol/` runs on every
-//! `cargo xtask test`, and the proofs of `badge.rs`, `gate.rs`, `name.rs`,
+//! `cargo xtask test`, and the proofs of `badge.rs`, `name.rs`,
 //! `lib.rs`, `client.rs`, `forward.rs` and `driver.rs` check on every input up to their bounds
 //! (docs/testing.md § Fuzzing, § Bounded verification).
 //!
 //! A server decodes a client's request: the label and the kernel-delivered
-//! badge through [`gate`] and [`gate_open`], or through the driver table
-//! (`driver::TABLE`) and its decoders, an `NS_FORWARD`'s rights word
+//! badge through the driver table (`driver::TABLE`) and its decoders, an `NS_FORWARD`'s rights word
 //! through [`forward_start`], the rights word of a request it relays through
 //! [`relay_rights_word`], and its path through `lookup_path`, which checks
 //! each component with [`validate_name`]. A client decodes a server's
@@ -30,12 +29,13 @@ use ipc::IpcMessage;
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 use crate::badge::{
-    NodeId, OpenRef, is_kind_flagged, is_open_instance, open_ref, pack, pack_open, pack_session,
-    session_id, unpack,
+    NodeId, OpenRef, is_kind_flagged, pack, pack_open, pack_session, session_id, unpack,
 };
 use crate::client::{PathWalk, StepError, consumed_in_range};
+use crate::driver::{
+    self, DriverLayout, Holder, NAMELESS, NODE, OPEN, SERVICE, SESSION_CAP, holder,
+};
 use crate::forward::{ForwardStart, ForwardedWalk, forward_start, relay_rights_word};
-use crate::gate::{GateError, gate, gate_open};
 use crate::name::{NameError, NameScan, name_char, validate_name};
 use crate::rights::{self, NamespaceRights};
 use crate::{
@@ -85,7 +85,14 @@ pub fn namespace_protocol_holds(input: &[u8])
         reason = "a rights mask is any u32: the label's low 32 bits"
     )]
     let rights = label as u32;
-    gate_holds(label, badge);
+    // The gate reads counts alone: the whole words after the badge, and the
+    // bytes after the last whole word as the capabilities.
+    gate_holds(
+        label,
+        badge,
+        (input.len() / 8).saturating_sub(2),
+        input.len() % 8,
+    );
     forward_rights_holds(label, badge, first);
     forward_reply_holds_on(first, badge, label, data.get(1..).unwrap_or_default());
     badge_holds(first, label, rights);
@@ -113,10 +120,9 @@ pub fn namespace_protocol_holds(input: &[u8])
 }
 
 /// The fs-driver request gate (`driver.rs`) on a request of `label`,
-/// `badge` and the data words `data`: the layout reads the kind README
-/// § Badge shape gives the badge, an admitted request's operation is its
-/// label's, and each decoder's answer is the one its label's section of the
-/// fs-driver protocol gives the words.
+/// `badge` and the data words `data`: an admitted request's operation is its
+/// label's and its holder the badge's, and each decoder's answer is the one
+/// its label's section of the fs-driver protocol gives the words.
 #[expect(
     clippy::large_stack_frames,
     reason = "the request under test and its builder, a whole message each, on the stack of a \
@@ -127,20 +133,9 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
     use ipc::fs_labels as fs;
 
     use crate::driver::{
-        DriverLayout, DriverOp, NAMELESS, NODE, OPEN, SERVICE, SESSION_CAP, TABLE, decode_read,
-        decode_read_memory, decode_rename, decode_write, decode_write_memory,
+        DriverOp, TABLE, decode_read, decode_read_memory, decode_write, decode_write_memory,
     };
-    use ipc::gate::Layout;
-
-    let kind = match (badge, (badge >> 48) & 0b11)
-    {
-        (0, _) => SERVICE,
-        (_, 0) => NODE,
-        (_, 0b01) => OPEN,
-        (_, 0b10) => SESSION_CAP,
-        _ => NAMELESS,
-    };
-    assert_eq!(DriverLayout::decode(badge).kind, kind, "badge {badge:#x}");
+    use ipc::fs_labels::EndpointOp;
 
     let mut msg = IpcMessage::builder(label).words(0, data).build();
     msg.badge = badge;
@@ -150,6 +145,7 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
     {
         return;
     };
+    holder_holds(&admitted, badge);
     let opcode = label & 0xFFFF;
     let length = usize::from(u16::try_from((label >> 16) & 0xFFFF).unwrap_or(u16::MAX));
     let bytes = msg.data_bytes();
@@ -196,22 +192,11 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
         {
             named_holds(op, label, length, bytes, &admitted);
         }
-        DriverOp::Rename =>
-        {
-            assert_eq!(opcode, fs::FS_RENAME);
-            if let Ok((from, to)) = decode_rename(&admitted)
-            {
-                assert!(from.len() as u64 == word(0) && to.len() as u64 == word(1));
-                assert!(from.len().saturating_add(to.len()) <= 496);
-                assert_eq!(Some(from), bytes.get(16..from.len().saturating_add(16)));
-                assert!(validate_name(from).is_ok() && validate_name(to).is_ok());
-            }
-        }
-        DriverOp::Lookup
-        | DriverOp::Stat
-        | DriverOp::Readdir
-        | DriverOp::Forward
-        | DriverOp::Mount
+        DriverOp::Rename => rename_holds(opcode, data, bytes, &admitted),
+        DriverOp::Node(op) => assert_eq!(opcode, node_label(op)),
+        DriverOp::Endpoint(EndpointOp::Add) => assert_eq!(opcode, fs::FS_ADD_SESSION_ENDPOINT),
+        DriverOp::Endpoint(EndpointOp::End) => assert_eq!(opcode, fs::FS_END_SESSION_ENDPOINT),
+        DriverOp::Mount
         | DriverOp::Unmount
         | DriverOp::Session
         | DriverOp::Open
@@ -223,6 +208,64 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
         | DriverOp::OpenFifoWrite =>
         {}
     }
+}
+
+/// The label of the namespace operation `op`.
+const fn node_label(op: crate::NodeOp) -> u64
+{
+    use crate::NodeOp;
+    use ipc::ns_labels as ns;
+    match op
+    {
+        NodeOp::Lookup => ns::NS_LOOKUP,
+        NodeOp::Forward => ns::NS_FORWARD,
+        NodeOp::Stat => ns::NS_STAT,
+        NodeOp::Readdir => ns::NS_READDIR,
+    }
+}
+
+/// The two names `driver::decode_rename` reads of an admitted `FS_RENAME`
+/// of label opcode `opcode`, data words `data` and data bytes `bytes`: as
+/// long as the first two words say, within the bound, the bytes after those
+/// words, and each a name the protocol admits.
+fn rename_holds(
+    opcode: u64,
+    data: &[u64],
+    bytes: &[u8],
+    admitted: &ipc::gate::Admitted<'_, driver::DriverOp>,
+)
+{
+    assert_eq!(opcode, ipc::fs_labels::FS_RENAME);
+    let word = |at: usize| data.get(at).copied().unwrap_or(0);
+    if let Ok((from, to)) = driver::decode_rename(admitted)
+    {
+        assert!(from.len() as u64 == word(0) && to.len() as u64 == word(1));
+        assert!(from.len().saturating_add(to.len()) <= 496);
+        assert_eq!(Some(from), bytes.get(16..from.len().saturating_add(16)));
+        assert!(validate_name(from).is_ok() && validate_name(to).is_ok());
+    }
+}
+
+/// What an admitted request's badge names (README § Badge shape): the
+/// un-badged SEND's nothing, a node cap's its node and rights, an open cap's its
+/// open and rights.
+fn holder_holds(admitted: &ipc::gate::Admitted<'_, driver::DriverOp>, badge: u64)
+{
+    let fields = BadgeFields::of(badge);
+    let rights = NamespaceRights::from_raw(fields.rights);
+    let expected = if badge == 0
+    {
+        Holder::Service
+    }
+    else if fields.open
+    {
+        Holder::Open(OpenRef(fields.id), rights)
+    }
+    else
+    {
+        Holder::Node(NodeId::from_raw_truncated(fields.node), rights)
+    };
+    assert_eq!(holder(admitted), expected, "a badge named another holder");
 }
 
 /// [`driver_holds`] on an admitted `FS_CREATE`, `FS_REMOVE`, `FS_MKDIR`,
@@ -418,34 +461,88 @@ pub(crate) fn name_char_holds(rest: &[u8])
     assert_eq!(name_char(rest), expected, "a character was misjudged");
 }
 
-/// The rights requirement README § Rights and § Rights gate give `opcode`:
-/// the bits a badge must hold, `Some(0)` for a non-empty mask alone, and
-/// `None` for an opcode no badged label has.
-fn requirement(opcode: u64) -> Option<u32>
+/// What README § Request gate and the fs-driver protocol give an
+/// operation: the caps it is sent on, and what a request on one carries.
+#[derive(Copy, Clone)]
+struct Served
 {
-    use ipc::fs_labels::{
-        FS_BIND, FS_CLOSE, FS_CONNECT, FS_CREATE, FS_MKDIR, FS_MKFIFO, FS_OPEN, FS_OPEN_FIFO_READ,
-        FS_OPEN_FIFO_WRITE, FS_READ, FS_READ_MEMORY, FS_RELEASE_MEMORY, FS_REMOVE, FS_RENAME,
-        FS_SESSION, FS_TRUNCATE, FS_WRITE, FS_WRITE_MEMORY,
+    /// Whether a node cap carries the operation.
+    node: bool,
+    /// Whether an open cap carries it.
+    open: bool,
+    /// The right the badge must hold, 0 for some right, whichever it is. The
+    /// un-badged SEND, which carries an operation neither cap does, holds
+    /// none and is asked for none.
+    right: u32,
+    /// The label bits outside the opcode that carry fields.
+    fields: u64,
+    /// The least and the most data words.
+    words: (usize, usize),
+    /// The most capabilities.
+    caps: usize,
+}
+
+/// The [`Served`] of `opcode`, the label's bits 0..16; `None` for an opcode
+/// the protocol does not define.
+fn served(opcode: u64) -> Option<Served>
+{
+    use ipc::fs_labels as fs;
+    use ipc::ns_labels as ns;
+
+    /// A name's or a path's length, label bits 16..32.
+    const LENGTH: u64 = 0xFFFF_0000;
+    /// `FS_CREATE`'s two flags, which `FS_MKDIR`'s decoder refuses.
+    const FLAGS: u64 = 0b11 << 32;
+    /// `FS_UNMOUNT`'s force flag.
+    const FORCE: u64 = 1 << 16;
+
+    let on = |node, open, right| Served {
+        node,
+        open,
+        right,
+        fields: 0,
+        words: (0, 0),
+        caps: 0,
     };
-    use ipc::ns_labels::{NS_FORWARD, NS_LOOKUP, NS_READDIR, NS_STAT};
-    match opcode
+    let node = |right| on(true, false, right);
+    let either = |right| on(true, true, right);
+    let opened = |right| on(false, true, right);
+    let service = on(false, false, 0);
+    let words = |least, most, held: Served| Served {
+        words: (least, most),
+        ..held
+    };
+    let caps = |caps, held: Served| Served { caps, ..held };
+    let fields = |fields, held: Served| Served { fields, ..held };
+    // A name of up to 255 bytes; any more words are not a name's.
+    let named = |bits, held| fields(bits, words(0, 32, held));
+    Some(match opcode
     {
-        NS_LOOKUP => Some(rights::LOOKUP),
-        NS_READDIR => Some(rights::READDIR),
-        NS_STAT => Some(rights::STAT),
-        FS_READ | FS_READ_MEMORY | FS_OPEN_FIFO_READ => Some(rights::READ),
-        FS_WRITE | FS_WRITE_MEMORY | FS_TRUNCATE | FS_CONNECT | FS_OPEN_FIFO_WRITE =>
-        {
-            Some(rights::WRITE)
-        }
-        FS_CREATE | FS_REMOVE | FS_MKDIR | FS_RENAME | FS_BIND | FS_MKFIFO =>
-        {
-            Some(rights::MUTATE_DIR)
-        }
-        NS_FORWARD | FS_RELEASE_MEMORY | FS_CLOSE | FS_OPEN | FS_SESSION => Some(0),
-        _ => None,
-    }
+        ns::NS_LOOKUP => fields(LENGTH, words(1, 64, node(rights::LOOKUP))),
+        ns::NS_FORWARD => fields(LENGTH, words(1, 64, node(0))),
+        ns::NS_STAT => node(rights::STAT),
+        ns::NS_READDIR => words(1, 1, node(rights::READDIR)),
+        fs::FS_MOUNT => service,
+        fs::FS_UNMOUNT => fields(FORCE, service),
+        fs::FS_ADD_SESSION_ENDPOINT => caps(2, words(1, 1, service)),
+        fs::FS_END_SESSION_ENDPOINT => words(1, 1, service),
+        fs::FS_SESSION => caps(1, node(0)),
+        fs::FS_OPEN => caps(2, node(0)),
+        fs::FS_CLOSE => opened(0),
+        fs::FS_READ => words(2, 2, either(rights::READ)),
+        fs::FS_READ_MEMORY => words(2, 2, opened(rights::READ)),
+        fs::FS_RELEASE_MEMORY => words(1, 1, opened(0)),
+        fs::FS_WRITE => fields(LENGTH, words(1, 64, either(rights::WRITE))),
+        fs::FS_WRITE_MEMORY => caps(1, words(3, 3, either(rights::WRITE))),
+        fs::FS_TRUNCATE => words(1, 1, either(rights::WRITE)),
+        fs::FS_CREATE => caps(2, named(LENGTH | FLAGS, node(rights::MUTATE_DIR))),
+        fs::FS_MKDIR => named(LENGTH | FLAGS, node(rights::MUTATE_DIR)),
+        fs::FS_REMOVE | fs::FS_BIND | fs::FS_MKFIFO => named(LENGTH, node(rights::MUTATE_DIR)),
+        fs::FS_RENAME => words(2, 64, node(rights::MUTATE_DIR)),
+        fs::FS_CONNECT | fs::FS_OPEN_FIFO_WRITE => node(rights::WRITE),
+        fs::FS_OPEN_FIFO_READ => node(rights::READ),
+        _ => return None,
+    })
 }
 
 /// A badge's fields as README § Badge shape lays them out.
@@ -480,50 +577,91 @@ impl BadgeFields
     }
 }
 
-/// [`gate`] and [`gate_open`] of `label` and `badge` keep their contract
-/// (their docs, README § Rights gate): each refuses a badge of another kind
-/// first, then an opcode (the label's bits 0..16) no badged label has, then
-/// rights that lack the opcode's requirement, and otherwise answers what the
-/// badge names and its rights. The badge's kind tests agree with its flags.
-pub(crate) fn gate_holds(label: u64, badge: u64)
+/// The driver table's decision on a request of `label` on a cap of `badge`,
+/// carrying `words` data words and `caps` capabilities, keeps its contract
+/// (README § Request gate): it refuses a label with no operation,
+/// then a badge of a kind the operation is not sent on (README § Badge
+/// shape), then rights that lack the operation's, then a word and a capability count
+/// outside the operation's, and otherwise admits the request with the node or
+/// the open the badge names and its rights. The badge's kind tests agree with
+/// its flags.
+pub(crate) fn gate_holds(label: u64, badge: u64, words: usize, caps: usize)
 {
+    use ipc::gate::{Layout, Refusal};
+
     let fields = BadgeFields::of(badge);
-    let granted = requirement(label & 0xFFFF).map(|need| {
-        if need == 0
-        {
-            fields.rights != 0
-        }
-        else
-        {
-            fields.rights & need == need
-        }
-    });
-    let checked = |kind_ok: bool| match granted
+    let (kind, identity) = match (badge, fields.open, fields.session)
     {
-        _ if !kind_ok => Err(GateError::WrongKind),
-        None => Err(GateError::UnknownLabel),
-        Some(false) => Err(GateError::PermissionDenied),
-        Some(true) => Ok(()),
+        (0, ..) => (SERVICE, 0),
+        (_, false, false) => (NODE, fields.node),
+        (_, true, false) => (OPEN, fields.id),
+        (_, false, true) => (SESSION_CAP, fields.id),
+        _ => (NAMELESS, 0),
     };
-    let node_kind = !fields.open && !fields.session;
-    let open_kind = fields.open && !fields.session;
+    let read = DriverLayout::decode(badge);
     assert_eq!(
-        gate(label, badge).map(|(node, rights)| (node.raw(), rights.raw())),
-        checked(node_kind).map(|()| (fields.node, fields.rights)),
-        "a node badge's request was gated against its label and rights"
+        (read.kind, read.identity),
+        (kind, identity),
+        "a badge was read against its flags"
     );
+    let expected = match served(label & 0xFFFF)
+    {
+        None => Err(Refusal::UnknownLabel),
+        Some(row) if (label & !0xFFFF) & !row.fields != 0 => Err(Refusal::UnknownLabel),
+        Some(row) =>
+        {
+            let service = !row.node && !row.open;
+            let sent_on = (kind == NODE && row.node)
+                || (kind == OPEN && row.open)
+                || (kind == SERVICE && service);
+            let held = if row.right == 0
+            {
+                service || fields.rights != 0
+            }
+            else
+            {
+                fields.rights & row.right != 0
+            };
+            if !sent_on
+            {
+                Err(Refusal::WrongKind)
+            }
+            else if !held
+            {
+                Err(Refusal::MissingRight)
+            }
+            else if words < row.words.0 || words > row.words.1
+            {
+                Err(Refusal::WordCount)
+            }
+            else if caps > row.caps
+            {
+                Err(Refusal::CapCount)
+            }
+            else
+            {
+                Ok((identity, fields.rights))
+            }
+        }
+    };
     assert_eq!(
-        gate_open(label, badge).map(|(open, rights)| (open, rights.raw())),
-        checked(open_kind).map(|()| (OpenRef(fields.id), fields.rights)),
-        "an open badge's request was gated against its label and rights"
+        driver::TABLE
+            .admit(label, badge, words, caps)
+            .map(|admitted| {
+                (
+                    admitted.badge.identity,
+                    u32::from(admitted.badge.rights.raw()),
+                )
+            }),
+        expected,
+        "a request was gated against its label, badge and counts"
     );
     assert_eq!(
         session_id(badge),
         (fields.session && !fields.open).then_some(fields.id),
         "a session badge was read against its flags"
     );
-    assert_eq!(is_kind_flagged(badge), !node_kind);
-    assert_eq!(is_open_instance(badge), fields.open);
+    assert_eq!(is_kind_flagged(badge), fields.open || fields.session);
 }
 
 /// The `NS_FORWARD` rights word keeps its contract (README § `NS_FORWARD`)
@@ -564,15 +702,16 @@ pub(crate) fn forward_rights_holds(label: u64, badge: u64, word: u64)
         NS_FORWARD if !reserved => Ok(requested | ((held & bound) << 32)),
         _ => Err(NsError::NotSupported),
     };
+    let rights = NamespaceRights::from_raw(BadgeFields::of(badge).rights);
     assert_eq!(
-        relay_rights_word(label, badge, word),
+        relay_rights_word(label, rights, word),
         relayed,
         "a relay asked for, or acted with, other rights than the caller's"
     );
     let acting = held & bound;
     let path_len = (label >> 16) & 0xFFFF;
     let to_raw = |r: NamespaceRights| u64::from(r.raw());
-    let started = forward_start(label, badge, word).map(|start| match start
+    let started = forward_start(label, rights, word).map(|start| match start
     {
         ForwardStart::Node(minted) => (true, to_raw(minted), 0),
         ForwardStart::Walk { acting, requested } => (false, to_raw(acting), to_raw(requested)),
@@ -727,6 +866,8 @@ fn upstream_of(label: u64, data: &[u64], cap: u64, caps: u64) -> IpcMessage
 /// rights, with their own kind flag alone.
 pub(crate) fn badge_holds(node: u64, id: u64, rights_raw: u32)
 {
+    use ipc::gate::Layout;
+
     let rights = NamespaceRights::from_raw(rights_raw);
     let defined = rights_raw & 0xFF;
     assert_eq!(
@@ -754,9 +895,10 @@ pub(crate) fn badge_holds(node: u64, id: u64, rights_raw: u32)
     );
     if let Some(open) = open
     {
+        let read = DriverLayout::decode(open);
         assert_eq!(
-            open_ref(open),
-            Some(OpenRef(id)),
+            (read.kind, read.identity),
+            (OPEN, id),
             "an open badge lost its id"
         );
         assert_eq!(
@@ -775,7 +917,11 @@ pub(crate) fn badge_holds(node: u64, id: u64, rights_raw: u32)
     if let Some(session) = session
     {
         assert_eq!(session_id(session), Some(id), "a session badge lost its id");
-        assert_eq!(open_ref(session), None, "a session badge read as an open");
+        assert_eq!(
+            DriverLayout::decode(session).kind,
+            SESSION_CAP,
+            "a session badge read as an open"
+        );
         assert!(
             unpack(session).1.is_empty(),
             "a session badge carries rights"
@@ -830,7 +976,7 @@ pub(crate) fn lookup_path_holds(label: u64, data: &[u64])
             path_components(path).map(|()| path)
         },
     );
-    let decoded = lookup_path(&message);
+    let decoded = lookup_path(label, bytes);
     assert_eq!(
         decoded.map(<[u8]>::as_ptr),
         expected.map(<[u8]>::as_ptr),

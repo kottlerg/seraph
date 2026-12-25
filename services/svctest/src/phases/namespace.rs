@@ -10,6 +10,8 @@
 //! `ns_fixtures_subtree_phase` respectively.
 
 use crate::bootstrap::Caps;
+use crate::ipc_util::fs::tests_data_cap;
+use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::{ns_forward, ns_lookup, ns_lookup_path, ns_readdir, ns_stat};
 use crate::runner::Phase;
 
@@ -28,6 +30,10 @@ pub fn early() -> &'static [Phase]
         Phase {
             name: "ns_mount_boundary",
             run: ns_mount_boundary_phase,
+        },
+        Phase {
+            name: "ns_gate",
+            run: ns_gate_phase,
         },
     ]
 }
@@ -281,15 +287,79 @@ pub fn ns_phase(caps: &Caps)
         {
             assert_eq!(
                 code,
-                namespace_protocol::NsError::PermissionDenied.as_label(),
-                "expected PERMISSION_DENIED for STAT-only cap lookup, got {code}"
+                ipc::gate::REQUEST_REFUSED,
+                "expected the gate's refusal of a STAT-only cap's lookup, got {code}"
             );
         }
     }
     let _ = syscall::cap_delete(limited_cap);
-    std::os::seraph::log!("ns: NS_LOOKUP without LOOKUP right → PERMISSION_DENIED");
+    std::os::seraph::log!("ns: NS_LOOKUP without LOOKUP right refused");
 
     let _ = syscall::cap_delete(programs_cap);
+}
+
+/// The request gate of the fs-driver protocol's table, on both servers that
+/// decide by it: vfsd, through the system root, and fatfs, through
+/// `/system/tests/data`. Each refuses, of the `NS_*` labels and of the `FS_*`
+/// ones, a label no driver serves, a data word too few and one too many, a
+/// label of an open cap and one of the un-badged service cap on a node cap, and
+/// each label a `STAT`-only cap lacks the right for. The fatfs cap carries
+/// `GRANT`, so there every request carries capabilities, the ones past the
+/// count included, and fatfs deletes them; vfsd's half of that is the
+/// `vfsd_namespace_stray_caps` phase's.
+fn ns_gate_phase(_: &Caps)
+{
+    use ipc::{fs_labels, ns_labels};
+    use namespace_protocol::{NamespaceRights, forward_rights_word, rights};
+
+    let phase = "ns_gate";
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let system_root = std::os::seraph::root_dir_cap();
+    assert_ne!(system_root, 0, "{phase}: root_dir_cap() returned 0");
+    let data = tests_data_cap(ipc_buf);
+    let stat = NamespaceRights::from_raw(rights::STAT);
+    for (node, server) in [(system_root, "vfsd"), (data, "fatfs")]
+    {
+        let gate = driver_gate(node, server, phase);
+        gate.refuses_unknown_label();
+        gate.refuses_too_few_words(ns_labels::NS_LOOKUP);
+        gate.refuses_too_few_words(fs_labels::FS_READ);
+        gate.refuses_extra_words(ns_labels::NS_STAT);
+        gate.refuses_extra_words(fs_labels::FS_READ);
+        gate.refuses_wrong_kind(fs_labels::FS_CLOSE);
+        gate.refuses_wrong_kind(fs_labels::FS_MOUNT);
+        let (stat_only, _, _) = ns_forward(node, b"", forward_rights_word(stat, stat), ipc_buf)
+            .unwrap_or_else(|(code, _)| {
+                panic!("{phase}: a re-mint of {server}'s node at STAT replied {code:#x}")
+            });
+        let gate = driver_gate(stat_only, server, phase);
+        for label in [
+            ns_labels::NS_LOOKUP,
+            ns_labels::NS_READDIR,
+            fs_labels::FS_READ,
+            fs_labels::FS_WRITE,
+            fs_labels::FS_CREATE,
+        ]
+        {
+            gate.refuses_missing_right(label);
+        }
+        let _ = syscall::cap_delete(stat_only);
+    }
+    let gate = driver_gate(data, "fatfs", phase);
+    for label in [
+        ns_labels::NS_LOOKUP,
+        ns_labels::NS_FORWARD,
+        ns_labels::NS_STAT,
+        ns_labels::NS_READDIR,
+        fs_labels::FS_READ,
+        fs_labels::FS_SESSION,
+        fs_labels::FS_CREATE,
+    ]
+    {
+        gate.refuses_extra_caps(label);
+    }
+    let _ = syscall::cap_delete(data);
+    std::os::seraph::log!("{phase}: vfsd and fatfs refused each request and deleted its caps");
 }
 
 pub fn ns_system_root_phase(_: &Caps)
@@ -598,11 +668,7 @@ pub fn ns_forward_phase(_: &Caps)
         .expect("ns_forward: NS_FORWARD(/, no path, STAT) failed");
     assert_eq!(consumed, 0, "ns_forward: a re-mint consumes no component");
     ns_stat(stat_root, ipc_buf).expect("ns_forward: NS_STAT on the re-minted root failed");
-    assert_eq!(
-        ns_lookup_path(stat_root, b"system", 0xFFFF, ipc_buf).err(),
-        Some((denied, 0)),
-        "ns_forward: a STAT-only root must not walk"
-    );
+    driver_gate(stat_root, "vfsd", "ns_forward").refuses_missing_right(ipc::ns_labels::NS_LOOKUP);
     // Nothing in common with the badge: no cap.
     assert_eq!(
         ns_forward(stat_root, b"", word(READ, all), ipc_buf).err(),

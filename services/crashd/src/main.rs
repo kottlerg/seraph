@@ -37,12 +37,13 @@ use core_file::notes::Cause;
 use core_file::policy::Policy;
 use core_file::store::{self, Owner};
 use crash_report::{Access, BlockLines, Fault, Image, Report, Status, Thread};
+use ipc::gate::gate;
 use ipc::log_query::{crash_origin, crash_origin_request};
 use ipc::serve::{Reply, next_request};
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels, stream_labels};
+use ipc::{IpcMessage, crashd_labels, procmgr_errors, procmgr_labels, stream_labels};
 use syscall_abi::{
-    FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, MAX_THREAD_MEM_COPY,
-    PAGE_SIZE, SyscallError,
+    FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_REPLY_KILL, MAX_THREAD_MEM_COPY, PAGE_SIZE,
+    SyscallError,
 };
 
 /// How long the reading and logging of one fault may take: the call
@@ -349,7 +350,8 @@ fn guarded<'a>(
 }
 
 /// Answer `msg`, received on the crash endpoint, with no hold: report and
-/// decline a fault.
+/// decline a fault the request gate admits (`crashd_labels::FAULT_TABLE`), and
+/// answer any other message its refusal.
 fn serve_fault(
     msg: &IpcMessage,
     policy: &Policy,
@@ -358,15 +360,11 @@ fn serve_fault(
     slot: &mut Slot,
 )
 {
-    if msg.label != FAULT_LABEL
+    match gate(&crashd_labels::FAULT_TABLE, msg)
     {
-        // Only procmgr holds a SEND on the endpoint, and it sends crashd
-        // none; answer anything else without acting on it, the turn's last
-        // act.
-        slot.set(&IpcMessage::new(FAULT_REPLY_KILL));
-        return;
+        Ok(_) => handle_fault(msg, policy, authority, ipc_buf, Dump::Allowed, slot),
+        Err(refused) => slot.set(&refused.reply()),
     }
-    handle_fault(msg, policy, authority, ipc_buf, Dump::Allowed, slot);
 }
 
 /// Register as the crash service: returns the `RECV` cap on procmgr's crash

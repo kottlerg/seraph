@@ -3,12 +3,12 @@
 
 // shared/ipc/src/property/vfsd.rs
 
-//! vfsd's protocols: its gate over its labels ([`vfsd_labels::served_on`]), its
-//! session minters' requests, an owners notice and state, and its boot device
-//! record ([`BootDevice::from_words`]).
+//! vfsd's protocols: the request gate decides each request on vfsd's table
+//! ([`vfsd_labels::TABLE`]), its mount and unmount requests, its session
+//! minters' requests, an owners notice and state, and its boot device record
+//! ([`BootDevice::from_words`]).
 
-use super::{BADGE_IDENTITY, Input, same_bytes, wider_still_served};
-use crate::badge::{Badge, Kind};
+use super::{BADGE_IDENTITY, Input, block_at, same, same_bytes, word_of};
 use crate::gate;
 use crate::vfsd_bootstrap::{BOOT_DEVICE_WORDS, BootDevice};
 use crate::{IpcMessage, vfsd_labels};
@@ -16,8 +16,18 @@ use crate::{IpcMessage, vfsd_labels};
 /// The checks of vfsd's protocols on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
-    vfsd_gate_holds(input.label(), input.badge(), input.more_rights(7));
-    input.gate_holds(&vfsd_labels::MINTER_TABLE);
+    input.gate_holds(&vfsd_labels::TABLE);
+    // A mount's first word is its role and an unmount's its path length, so
+    // no input whose `data[0]` is a client's badge reaches their decode past
+    // its first field: each request is also checked on the mount authority's
+    // badge.
+    for badge in [
+        input.badge(),
+        vfsd_labels::authority_badge(vfsd_labels::MOUNT_AUTHORITY),
+    ]
+    {
+        mount_request_decodes(input.message(), badge);
+    }
     // Four session-minter requests carry no data word, so no input whose
     // `data[0]` is a minter's badge reaches their decode: each request is
     // also checked on both minters' badges.
@@ -32,46 +42,68 @@ pub(super) fn holds(input: &Input<'_>)
     boot_device_holds(input.data());
 }
 
-/// [`vfsd_labels::served_on`] serves each service label on a client badge
-/// carrying the label's right (mount for `MOUNT` and `UNMOUNT`, seed for
-/// `GET_SYSTEM_ROOT_CAP`, swap for `GET_SWAP_PARTITION`); no label on another
-/// kind, the session minter among them; and a badge carrying more rights of
-/// its kind is served every label the badge is
-/// (`services/vfsd/docs/vfs-ipc-interface.md` § Service endpoint badges).
-pub(crate) fn vfsd_gate_holds(opcode: u64, raw: u64, more: u16)
+/// A `MOUNT` or an `UNMOUNT` on `msg` badged `badge` that
+/// [`vfsd_labels::TABLE`] admits is read by [`vfsd_labels::decode_mount`] or
+/// [`vfsd_labels::decode_unmount`] as it was sent, or refused `NOT_FOUND`:
+/// a mount's role is the low byte of its first word, 0 the root's and 1 the
+/// data partition's, and its path the block at its second word; an unmount's
+/// force flag is bit 16 of its label, and its path the block at its first
+/// word; a path is 1 to 496 bytes, all of them carried
+/// (`services/vfsd/docs/vfs-ipc-interface.md` § Label 10, § Label 11).
+pub(crate) fn mount_request_decodes(msg: &IpcMessage, badge: u64)
 {
-    let badge = Badge::from_raw(raw);
-    if !vfsd_labels::served_on(opcode, raw)
-    {
-        return;
-    }
-    let defined = match opcode
-    {
-        vfsd_labels::MOUNT | vfsd_labels::UNMOUNT => Some(vfsd_labels::MOUNT_AUTHORITY),
-        vfsd_labels::GET_SYSTEM_ROOT_CAP => Some(vfsd_labels::SEED_AUTHORITY),
-        vfsd_labels::GET_SWAP_PARTITION => Some(vfsd_labels::SWAP_AUTHORITY),
-        _ => None,
-    };
-    assert!(defined.is_some(), "vfsd served a label it does not define");
-    let Some(right) = defined
+    use vfsd_labels::{MountRole, TABLE, VfsdOp, decode_mount, decode_unmount};
+    let msg = IpcMessage { badge, ..*msg };
+    let Ok(admitted) = gate::gate_with(&TABLE, &msg, |_| {})
     else
     {
         return;
     };
-    assert!(
-        badge.kind() == Kind::CLIENT,
-        "a label was served on another kind"
-    );
-    assert!(
-        badge.rights().contains(right),
-        "a label was served without its right"
-    );
-    wider_still_served(vfsd_labels::served_on, opcode, badge, more);
+    let not_found = crate::vfsd_errors::NOT_FOUND;
+    match admitted.op()
+    {
+        VfsdOp::Mount =>
+        {
+            let role = word_of(&msg, 0) & 0xFF;
+            let path = block_at(&msg, 1, 496);
+            match decode_mount(&admitted)
+            {
+                Ok(request) => assert!(
+                    (request.role == MountRole::Root) == (role == 0)
+                        && role <= 1
+                        && path.is_some_and(|path| same(path, request.path)),
+                    "a mount was misread"
+                ),
+                Err(code) => assert!(
+                    code == not_found && (role > 1 || path.is_none()),
+                    "a mount was misjudged"
+                ),
+            }
+        }
+        VfsdOp::Unmount =>
+        {
+            let path = block_at(&msg, 0, 496);
+            match decode_unmount(&admitted)
+            {
+                Ok(request) => assert!(
+                    request.force == (msg.label & 0x1_0000 != 0)
+                        && path.is_some_and(|path| same(path, request.path)),
+                    "an unmount was misread"
+                ),
+                Err(code) => assert!(
+                    code == not_found && path.is_none(),
+                    "an unmount was misjudged"
+                ),
+            }
+        }
+        VfsdOp::GetSystemRootCap | VfsdOp::GetSwapPartition | VfsdOp::Minter(_) =>
+        {}
+    }
 }
 
 /// vfsd's session-minter requests and replies
 /// (`services/vfsd/docs/vfs-ipc-interface.md` § Session minter), on `msg`
-/// badged `badge`: a request [`vfsd_labels::MINTER_TABLE`] admits is read by
+/// badged `badge`: a request [`vfsd_labels::TABLE`] admits is read by
 /// [`vfsd_labels::decode_minter`] as the badge's minter, or refused with one
 /// of its three codes; what it reads, sent again as
 /// [`vfsd_labels::minter_message`] builds it, is read back the same; an
@@ -86,12 +118,12 @@ pub(crate) fn minter_requests_hold(msg: &IpcMessage, badge: u64)
     owners_wire_reads_what_it_carries(msg);
 }
 
-/// [`minter_requests_hold`]'s first part: a request the minter table admits
+/// [`minter_requests_hold`]'s first part: a request vfsd's table admits
 /// is read as its badge's minter and back as it was built, or refused with
 /// one of the decoder's codes.
 pub(crate) fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
 {
-    use vfsd_labels::{MINTER_TABLE, decode_minter, minter_message};
+    use vfsd_labels::minter_message;
     let Some((minter, request)) = minter_request_decodes(msg, badge)
     else
     {
@@ -105,27 +137,30 @@ pub(crate) fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
         sent.label == msg.label && sent.caps() == msg.caps(),
         "a session-minter request was built with another label or other caps"
     );
-    let again = gate::gate_with(&MINTER_TABLE, &sent, |_| {})
-        .ok()
-        .and_then(|admitted| decode_minter(&admitted).ok());
+    let again = minter_request_decodes(&sent, badge);
     assert!(
         again == Some((minter, request)),
         "a session-minter request was not read back as it was built"
     );
 }
 
-/// A request on `msg` badged `badge` that the minter table admits is read
-/// as its badge's minter, or refused with one of the decoder's codes: the
+/// A session-minter request on `msg` badged `badge` that vfsd's table
+/// admits is read as its badge's minter, or refused with one of the decoder's codes: the
 /// read, when there is one.
 pub(crate) fn minter_request_decodes(
     msg: &IpcMessage,
     badge: u64,
 ) -> Option<(vfsd_labels::Minter, vfsd_labels::MinterRequest)>
 {
-    use vfsd_labels::{MINTER_TABLE, Minter, decode_minter};
+    use vfsd_labels::{Minter, TABLE, VfsdOp, decode_minter};
     let msg = IpcMessage { badge, ..*msg };
-    let admitted = gate::gate_with(&MINTER_TABLE, &msg, |_| {}).ok()?;
-    match decode_minter(&admitted)
+    let admitted = gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
+    let VfsdOp::Minter(op) = admitted.op()
+    else
+    {
+        return None;
+    };
+    match decode_minter(op, &admitted)
     {
         Ok((minter, request)) =>
         {
@@ -307,10 +342,17 @@ pub(crate) fn boot_device_holds(words: &[u64])
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::super::seeds::seed_messages;
     use crate::IpcMessage;
     use crate::vfsd_bootstrap::BootDevice;
-    use crate::vfsd_labels::{MINTER_TABLE, MinterRequest, decode_minter};
+    use crate::vfsd_labels::{
+        MOUNT_AUTHORITY, MinterRequest, MountRole, SESSION_MINTER_BADGE, TABLE, authority_badge,
+        decode_mount, decode_unmount,
+    };
 
     // Defect caught: seeds that no longer reach a whole boot device record or
     // a session minter's OPEN_SESSION (a changed format leaves each refused at
@@ -325,15 +367,53 @@ mod tests
             .is_some_and(|b| b.esp.is_some() && b.location.is_some())));
         // A session-minter request on the minter's badge, as
         // `ipc_holds` checks it.
-        assert!(reaches(&|m, _| {
-            let badged = IpcMessage {
-                badge: crate::vfsd_labels::SESSION_MINTER_BADGE,
-                ..*m
+        assert!(reaches(&|m, _| super::minter_request_decodes(
+            m,
+            SESSION_MINTER_BADGE
+        )
+        .is_some_and(|(_, request)| matches!(
+            request,
+            MinterRequest::Open { .. }
+        ))));
+    }
+
+    // Defect caught: seeds that no longer reach a whole mount of each role or
+    // an unmount with and without its flag, on the badge `ipc_holds` checks
+    // them on, so the search starts from no request past the decoders' first
+    // refusal.
+    #[test]
+    fn the_seeds_reach_both_mount_decoders()
+    {
+        let mut roles = Vec::new();
+        let mut forced = Vec::new();
+        for (m, _) in seed_messages()
+        {
+            let msg = IpcMessage {
+                badge: authority_badge(MOUNT_AUTHORITY),
+                ..m
             };
-            crate::gate::gate_with(&MINTER_TABLE, &badged, |_| {})
-                .ok()
-                .and_then(|admitted| decode_minter(&admitted).ok())
-                .is_some_and(|(_, request)| matches!(request, MinterRequest::Open { .. }))
-        }));
+            let Ok(admitted) = crate::gate::gate_with(&TABLE, &msg, |_| {})
+            else
+            {
+                continue;
+            };
+            match admitted.op()
+            {
+                crate::vfsd_labels::VfsdOp::Mount =>
+                {
+                    roles.extend(decode_mount(&admitted).ok().map(|request| request.role));
+                }
+                crate::vfsd_labels::VfsdOp::Unmount =>
+                {
+                    forced.extend(decode_unmount(&admitted).ok().map(|request| request.force));
+                }
+                crate::vfsd_labels::VfsdOp::GetSystemRootCap
+                | crate::vfsd_labels::VfsdOp::GetSwapPartition
+                | crate::vfsd_labels::VfsdOp::Minter(_) =>
+                {}
+            }
+        }
+        assert!(roles.contains(&MountRole::Root) && roles.contains(&MountRole::Data));
+        assert!(forced.contains(&true) && forced.contains(&false));
     }
 }

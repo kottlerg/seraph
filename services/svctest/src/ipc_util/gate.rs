@@ -18,10 +18,17 @@
 //! `GRANT`, whose calls the kernel lets carry no capability, a request carries
 //! none; the gate checks the capability count last, so only the refusal of too
 //! many capabilities needs `GRANT`.
+//!
+//! A refused fault message is answered with the kernel's kill reply, which
+//! carries no reason, since the kernel reads any other reply to a fault as an
+//! answer to it.
 
 use ipc::IpcMessage;
-use ipc::gate::{Layout, REQUEST_REFUSED, Refusal, Row, Table, refusal_of};
-use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SyscallError};
+use ipc::gate::{FAULT_WORDS, Layout, REQUEST_REFUSED, Refusal, Row, Table, refusal_of};
+use namespace_protocol::driver::{self, DriverLayout, DriverOp};
+use syscall_abi::{
+    FAULT_LABEL, FAULT_REPLY_KILL, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SyscallError,
+};
 
 /// Bound on the call that checks an endpoint has no Receive right left: a
 /// bound for a hang, not a timing. The call fails at once with `NoReceiver`,
@@ -40,6 +47,22 @@ pub struct GateCheck<'a, Op: 'static, L>
     pub server: &'a str,
     /// The phase that checks it, as a failure names it.
     pub phase: &'a str,
+}
+
+/// The gate of `server`, which serves namespace caps by the fs-driver
+/// protocol's table, seen through `send` by `phase`.
+pub const fn driver_gate<'a>(
+    send: u64,
+    server: &'a str,
+    phase: &'a str,
+) -> GateCheck<'a, DriverOp, DriverLayout>
+{
+    GateCheck {
+        table: &driver::TABLE,
+        send,
+        server,
+        phase,
+    }
 }
 
 impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
@@ -150,11 +173,20 @@ impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
         self.refuses_probed(label, words, caps, Refusal::MissingRight);
     }
 
+    /// A forged fault message, on a badge the table serves no fault on, is
+    /// refused.
+    pub fn refuses_fault(&self)
+    {
+        let words = usize::from(FAULT_WORDS.most());
+        self.refused_probed(FAULT_LABEL, words, MSG_CAP_SLOTS_MAX, None);
+    }
+
     /// The request of `label` with the data words `words` and the
-    /// capabilities `caps` is refused for `reason`, by a reply that carries no
-    /// cap. The gate deletes `caps`. Its own frame holds the message.
+    /// capabilities `caps` is refused for `reason`, `None` for the refusal of a
+    /// fault message, by a reply that carries no cap. The gate deletes `caps`.
+    /// Its own frame holds the message.
     #[inline(never)]
-    fn refuses(&self, label: u64, words: &[u64], caps: &[u64], reason: Refusal)
+    fn refuses(&self, label: u64, words: &[u64], caps: &[u64], reason: Option<Refusal>)
     {
         let mut builder = IpcMessage::builder(label).words(0, words);
         for &held in caps
@@ -168,7 +200,7 @@ impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
             .unwrap_or_else(|e| panic!("{phase}: call of {server}'s label {label:#x} failed: {e}"));
         assert_eq!(
             (reply.label, refusal_of(&reply)),
-            (REQUEST_REFUSED, Some(reason)),
+            (reason.map_or(FAULT_REPLY_KILL, |_| REQUEST_REFUSED), reason),
             "{phase}: {server}'s label {label:#x} with {} data words and {} caps replied {:#x} \
              with data[0] {}",
             words.len(),
@@ -228,6 +260,13 @@ impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
     /// of `caps` fresh endpoints, none on a cap without `GRANT`, is refused for
     /// `reason`, and each Receive right is gone once it is.
     fn refuses_probed(&self, label: u64, words: usize, caps: usize, reason: Refusal)
+    {
+        self.refused_probed(label, words, caps, Some(reason));
+    }
+
+    /// [`Self::refuses_probed`], `reason` `None` for the refusal of a fault
+    /// message.
+    fn refused_probed(&self, label: u64, words: usize, caps: usize, reason: Option<Refusal>)
     {
         let (phase, server) = (self.phase, self.server);
         let caps = if self.grants() { caps } else { 0 };

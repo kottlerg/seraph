@@ -121,8 +121,9 @@ fs-driver protocol's
   `WRITE` and `EXEC`, a socket's `STAT` and `WRITE`, and a FIFO's `STAT`, `READ` and `WRITE`.
 - **Open caps.** `FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE`, `FS_READ_MEMORY`,
   `FS_RELEASE_MEMORY` and `FS_CLOSE`.
-- **The un-badged kind.** `FS_MOUNT` and `FS_UNMOUNT` answer `UNKNOWN_OPCODE`: the tmpfs
-  endpoint is no vfsd mount, and no copy of it is un-badged.
+- **The un-badged kind.** `FS_MOUNT`, `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT` answer `UNKNOWN_OPCODE`: the tmpfs endpoint is no vfsd mount, and no
+  copy of it is un-badged.
 
 A removal closes every open of the removed file, and the pages handed over on them go back; a
 removed socket or FIFO takes its kernel objects with it (§ Sockets and FIFOs).

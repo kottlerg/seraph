@@ -559,7 +559,7 @@ impl<Op: core::fmt::Debug> core::fmt::Debug for Admitted<'_, Op>
     }
 }
 
-impl<Op: Copy> Admitted<'_, Op>
+impl<'m, Op: Copy> Admitted<'m, Op>
 {
     /// The operation of the row that admitted the request.
     #[must_use]
@@ -596,6 +596,14 @@ impl<Op: Copy> Admitted<'_, Op>
         self.admission.badge.identity
     }
 
+    /// The whole badge, for an endpoint whose servers read it in another
+    /// layout than the table's.
+    #[must_use]
+    pub const fn badge(&self) -> u64
+    {
+        self.msg.badge
+    }
+
     /// Data word `idx`, as [`IpcMessage::word`] reads it: zero past the words
     /// the request carries, whose count is at least the row's least.
     ///
@@ -610,7 +618,7 @@ impl<Op: Copy> Admitted<'_, Op>
 
     /// The data words the request carries.
     #[must_use]
-    pub fn words(&self) -> &[u64]
+    pub fn words(&self) -> &'m [u64]
     {
         self.msg.words()
     }
@@ -619,14 +627,22 @@ impl<Op: Copy> Admitted<'_, Op>
     /// [`IpcMessage::data_bytes`] views them, for a decoder that reads a
     /// name in place.
     #[must_use]
-    pub fn data_bytes(&self) -> &[u8]
+    pub fn data_bytes(&self) -> &'m [u8]
     {
         self.msg.data_bytes()
     }
 
+    /// The name in the name block at word `at`, of at most `max` bytes, as
+    /// [`crate::name_block`] reads it.
+    #[must_use]
+    pub fn name_block(&self, at: usize, max: usize) -> Option<&'m [u8]>
+    {
+        crate::name_block(self.msg, at, max)
+    }
+
     /// The capabilities the request delivered.
     #[must_use]
-    pub fn caps(&self) -> &[u64]
+    pub fn caps(&self) -> &'m [u64]
     {
         self.msg.caps()
     }

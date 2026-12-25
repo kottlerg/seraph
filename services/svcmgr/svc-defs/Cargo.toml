@@ -9,8 +9,7 @@ publish.workspace = true
 
 [dependencies]
 # `ipc::MAX_PATH_LEN` bounds the `subtree:<path>` value, and
-# `ipc::svcmgr_labels::NAME_MAX` the service and `provides` names;
-# `ipc::svcmgr_labels::HANDOVER_AUTHORITY` is the bit `handover_permitted` tests.
+# `ipc::svcmgr_labels::NAME_MAX` the service and `provides` names.
 ipc = { path = "../../../shared/ipc" }
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
 # `objsig::name_is_canonical` and `ipc::procmgr_labels::CREATE_NAME_MAX` bound

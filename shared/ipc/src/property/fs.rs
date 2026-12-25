@@ -3,25 +3,24 @@
 
 // shared/ipc/src/property/fs.rs
 
-//! An fs driver's per-session endpoint: its request table, and its requests
-//! and replies as they are read (`fs_labels`).
+//! An fs driver's per-session endpoint requests and replies as they are read
+//! (`fs_labels`). The table that admits the requests is
+//! `namespace_protocol::driver::TABLE`, which that crate's property checks.
 
 use super::Input;
-use crate::gate;
 use crate::{IpcMessage, fs_labels};
 
 /// The checks of an fs driver's per-session endpoint on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
-    input.gate_holds(&fs_labels::ENDPOINT_TABLE);
     fs_endpoint_requests_hold(input.message());
 }
 
 /// An fs driver's per-session endpoint requests and replies
 /// (`services/fs/docs/fs-driver-protocol.md` § Per-session endpoints), on
-/// `msg`: an un-badged request [`fs_labels::ENDPOINT_TABLE`] admits is read
-/// by [`fs_labels::decode_endpoint`] with a nonzero key, or refused with one
-/// of its two codes; what it reads, sent again as
+/// `msg`: a request is read by [`fs_labels::decode_endpoint`] with its
+/// nonzero first word as the key and, for an add, its two caps, or refused
+/// `INVALID_ARGUMENT`; what it reads, sent again as
 /// [`fs_labels::endpoint_message`] builds it, is read back the same; and
 /// [`fs_labels::endpoint_reply`] reads a reply as done exactly when it is
 /// `SUCCESS` with no data word and no cap, and as refused exactly when its
@@ -32,64 +31,46 @@ pub(crate) fn fs_endpoint_requests_hold(msg: &IpcMessage)
     fs_endpoint_reply_reads_what_it_carries(msg);
 }
 
-/// [`fs_endpoint_requests_hold`]'s first part: a request the table admits
-/// is read back as it was built, or refused with one of the decoder's codes.
+/// [`fs_endpoint_requests_hold`]'s first part: a request is read as it was
+/// sent, or refused, and is read back as it was built.
 pub(crate) fn fs_endpoint_request_reads_back(msg: &IpcMessage)
 {
-    use fs_labels::{ENDPOINT_TABLE, decode_endpoint, endpoint_message};
-    let Some(request) = fs_endpoint_request_decodes(msg)
-    else
+    use fs_labels::{EndpointOp, EndpointRequest, decode_endpoint, endpoint_message};
+    for op in [EndpointOp::Add, EndpointOp::End]
     {
-        return;
-    };
-    let sent = endpoint_message(&request);
-    assert!(
-        sent.label == msg.label && sent.caps() == msg.caps(),
-        "a per-session endpoint request was built with another label or other caps"
-    );
-    let again = gate::gate_with(&ENDPOINT_TABLE, &sent, |_| {})
-        .ok()
-        .and_then(|admitted| decode_endpoint(&admitted).ok());
-    assert!(
-        again == Some(request),
-        "a per-session endpoint request was not read back as it was built"
-    );
-}
-
-/// An un-badged request on `msg` that the per-session endpoint table admits
-/// is read with a nonzero key, or refused with one of the decoder's codes:
-/// the read, when there is one.
-pub(crate) fn fs_endpoint_request_decodes(msg: &IpcMessage) -> Option<fs_labels::EndpointRequest>
-{
-    use fs_labels::{ENDPOINT_TABLE, EndpointRequest, decode_endpoint};
-    let msg = IpcMessage { badge: 0, ..*msg };
-    let admitted = gate::gate_with(&ENDPOINT_TABLE, &msg, |_| {}).ok()?;
-    match decode_endpoint(&admitted)
-    {
-        Ok(request) =>
+        let key = super::word_of(msg, 0);
+        let expected = match (op, msg.caps())
         {
-            let (EndpointRequest::Add { key, .. } | EndpointRequest::End { key }) = request;
-            assert!(
-                key != 0 && key == msg.word(1),
-                "a per-session endpoint request was read with another key"
-            );
-            assert!(
-                msg.word(0) == u64::from(crate::FS_LABELS_VERSION),
-                "a per-session endpoint request of another version was read"
-            );
-            Some(request)
-        }
-        Err(code) =>
+            _ if key == 0 => None,
+            (EndpointOp::Add, &[receive, send]) =>
+            {
+                Some(EndpointRequest::Add { key, receive, send })
+            }
+            (EndpointOp::Add, _) => None,
+            (EndpointOp::End, _) => Some(EndpointRequest::End { key }),
+        };
+        let got = decode_endpoint(op, msg.words(), msg.caps());
+        assert!(
+            got == expected.ok_or(crate::fs_errors::INVALID_ARGUMENT),
+            "a per-session endpoint request was misread"
+        );
+        let Ok(request) = got
+        else
         {
-            assert!(
-                matches!(
-                    code,
-                    crate::fs_errors::LABEL_VERSION_MISMATCH | crate::fs_errors::INVALID_ARGUMENT
-                ),
-                "a per-session endpoint request was refused with another code"
-            );
-            None
-        }
+            continue;
+        };
+        let sent = endpoint_message(&request);
+        let label = match op
+        {
+            EndpointOp::Add => fs_labels::FS_ADD_SESSION_ENDPOINT,
+            EndpointOp::End => fs_labels::FS_END_SESSION_ENDPOINT,
+        };
+        assert!(
+            sent.label == label
+                && sent.word_count() == 1
+                && decode_endpoint(op, sent.words(), sent.caps()) == Ok(request),
+            "a per-session endpoint request was not read back as it was built"
+        );
     }
 }
 
@@ -120,4 +101,32 @@ pub(crate) fn fs_endpoint_reply_reads_what_it_carries(msg: &IpcMessage)
         endpoint_reply(msg) == expected,
         "a driver's per-session endpoint reply was read as other than it carries"
     );
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::super::seeds::seed_messages;
+    use crate::fs_labels::{
+        EndpointOp, FS_ADD_SESSION_ENDPOINT, FS_END_SESSION_ENDPOINT, decode_endpoint,
+    };
+
+    // Defect caught: seeds that no longer reach a whole add and a whole end,
+    // so the search starts from neither request past the decoder's refusal.
+    #[test]
+    fn the_seeds_reach_an_add_and_an_end()
+    {
+        for (op, label) in [
+            (EndpointOp::Add, FS_ADD_SESSION_ENDPOINT),
+            (EndpointOp::End, FS_END_SESSION_ENDPOINT),
+        ]
+        {
+            assert!(
+                seed_messages().iter().any(|(msg, _)| msg.label == label
+                    && msg.word_count() == 1
+                    && decode_endpoint(op, msg.words(), msg.caps()).is_ok()),
+                "no seed is a whole {op:?}"
+            );
+        }
+    }
 }

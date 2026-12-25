@@ -9,8 +9,9 @@
 //! name validation, rights composition, per-entry visibility filtering at `NS_LOOKUP` and
 //! `NS_READDIR`, and node-cap minting via `cap_derive_badge`. Storage backends — fatfs, future
 //! ext4, tmpfs, vfsd's synthetic root — implement [`NamespaceBackend`], run an `ipc::serve` receive
-//! loop on their namespace endpoint, and route each `NS_*` request through [`dispatch_request`],
-//! which leaves the reply for that loop's next receive to send. They do not re-implement namespace
+//! loop on their namespace endpoint, gate each request on their table, and pass each admitted
+//! `NS_*` request through [`dispatch_request`] as a [`NodeRequest`], which leaves the reply for
+//! that loop's next receive to send. They do not re-implement namespace
 //! semantics or access checks. The model is documented in `docs/namespace-model.md`.
 
 #![cfg_attr(feature = "rustc-dep-of-std", feature(no_core))]
@@ -40,7 +41,6 @@ pub mod badge;
 pub mod client;
 pub mod driver;
 pub mod forward;
-pub mod gate;
 pub mod name;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
@@ -49,10 +49,9 @@ pub mod wire;
 
 pub use badge::{
     KIND_ID_BITS, KIND_ID_MASK, NODE_ID_BITS, NODE_ID_MASK, NodeId, OPEN_INSTANCE, OpenRef,
-    SESSION, is_kind_flagged, is_open_instance, pack, pack_open, pack_session, session_id,
+    SESSION, is_kind_flagged, pack, pack_open, pack_session, session_id,
 };
-pub use forward::{ForwardedWalk, forward_rights_word, relay_rights_word};
-pub use gate::{GateError, gate, gate_open};
+pub use forward::{ForwardedWalk, forward_rights_word};
 pub use name::{MAX_NAME_LEN, MIN_NAME_LEN, NameError, validate_name};
 pub use rights::{NamespaceRights, RIGHTS_BITS, RIGHTS_MASK};
 pub use wire::NsError;
@@ -378,7 +377,134 @@ pub trait NamespaceBackend
     fn close(&mut self, node: NodeId);
 }
 
-/// Dispatch a single received namespace request and reply on its behalf.
+/// The namespace operations, the `NS_*` labels, which [`dispatch_request`]
+/// serves for every namespace server.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum NodeOp
+{
+    /// `ns_labels::NS_LOOKUP`.
+    Lookup,
+    /// `ns_labels::NS_FORWARD`.
+    Forward,
+    /// `ns_labels::NS_STAT`.
+    Stat,
+    /// `ns_labels::NS_READDIR`.
+    Readdir,
+}
+
+/// An `NS_*` request the server's request gate admitted, as the dispatcher
+/// reads it: the operation, the node and the rights the badge names, the
+/// label's packed length, and the data words.
+///
+/// The gate (`ipc::gate`) is the only source of one, so no request reaches
+/// the dispatcher that a table's row did not admit.
+#[derive(Copy, Clone, Debug)]
+pub struct NodeRequest<'m>
+{
+    op: NodeOp,
+    node: NodeId,
+    rights: NamespaceRights,
+    label: u64,
+    words: &'m [u64],
+    data: &'m [u8],
+}
+
+impl<'m> NodeRequest<'m>
+{
+    /// The request `admitted` as the namespace operation `op`, the one its
+    /// row names.
+    ///
+    /// A badge with a kind flag (`README.md` § Badge shape), which no row of
+    /// [`driver::TABLE`] admits for an `NS_*` label but a table of another
+    /// badge layout does not tell from a node's, names no node: its low bits
+    /// are an open or session id. It is read as holding no right, so the
+    /// request is refused whatever it asks.
+    #[must_use]
+    pub fn new<Op: Copy>(op: NodeOp, admitted: &ipc::gate::Admitted<'m, Op>) -> Self
+    {
+        let (node, held) = badge::unpack(admitted.badge());
+        let rights = if is_kind_flagged(admitted.badge())
+        {
+            NamespaceRights::NONE
+        }
+        else
+        {
+            held
+        };
+        Self {
+            op,
+            node,
+            rights,
+            label: admitted.label(),
+            words: admitted.words(),
+            data: admitted.data_bytes(),
+        }
+    }
+
+    /// The operation the request's row names.
+    #[must_use]
+    pub const fn op(&self) -> NodeOp
+    {
+        self.op
+    }
+
+    /// The node the request's badge names.
+    #[must_use]
+    pub const fn node(&self) -> NodeId
+    {
+        self.node
+    }
+
+    /// The first data word: zero when the request carries none.
+    #[must_use]
+    pub fn first_word(&self) -> u64
+    {
+        self.words.first().copied().unwrap_or(0)
+    }
+
+    /// The path an `NS_LOOKUP`, or an `NS_FORWARD` that carries one, walks.
+    /// `None` for a request of another operation, and for one without a path
+    /// the dispatcher would walk: an `NS_FORWARD` of the node itself, or a
+    /// path it refuses.
+    #[must_use]
+    pub fn walk(&self) -> Option<&'m [u8]>
+    {
+        matches!(self.op, NodeOp::Lookup | NodeOp::Forward)
+            .then(|| self.path().ok())
+            .flatten()
+    }
+
+    /// The `NS_FORWARD` with which a server relays the walk to another
+    /// server's cap, however wide that cap: the same path, walked with the
+    /// caller's rights ([`forward::relay_rights_word`]). `None` where
+    /// [`Self::walk`] is, and for an `NS_FORWARD` whose rights word sets a
+    /// reserved bit; the dispatcher answers either.
+    #[must_use]
+    pub fn relay(&self) -> Option<ipc::IpcMessage>
+    {
+        let path = self.walk()?;
+        let word = forward::relay_rights_word(self.label, self.rights, self.first_word()).ok()?;
+        Some(
+            ipc::IpcMessage::builder(ipc::ns_labels::NS_FORWARD | ((path.len() as u64) << 16))
+                .word(0, word)
+                .bytes(1, path)
+                .build(),
+        )
+    }
+
+    /// The path of a request that walks one: the `/`-separated components,
+    /// each of which passes [`validate_name`].
+    ///
+    /// # Errors
+    ///
+    /// As [`lookup_path`].
+    fn path(&self) -> Result<&'m [u8], WalkError>
+    {
+        lookup_path(self.label, self.data)
+    }
+}
+
+/// Serve a single admitted namespace request and reply on its behalf.
 ///
 /// Decodes the request's wire shape per `ns_labels::*`, applies the
 /// caller-rights / visibility / name-validation checks documented in
@@ -392,22 +518,17 @@ pub trait NamespaceBackend
 /// multiplexes other protocol layers on the same endpoint (filesystems
 /// receive their service-level and file-IO opcodes alongside `NS_*`;
 /// composers like vfsd interpose synthetic-tree fast-paths before
-/// dispatch). Backends select messages whose label is in
-/// `ns_labels::*` and pass them here; everything else is theirs to
-/// handle.
-///
-/// `received.badge` MUST be the badge the kernel delivered with the
-/// request. A `pack(node_id, rights)` badge is dispatched; a badge with a
-/// kind flag ([`badge::OPEN_INSTANCE`] or [`badge::SESSION`]) is answered
-/// [`NsError::NotSupported`]. Backends do not see the wire
+/// dispatch). A server gates each message on its table, passes an admitted
+/// `NS_*` request here ([`NodeRequest::new`]) and handles every other
+/// operation itself. Backends do not see the wire
 /// layer — they only see decoded `NodeId` / `&[u8]` / `u64`
 /// arguments.
 ///
-/// No `NS_*` request carries a cap, and this function neither reads nor
-/// deletes the caps `received` carries: the server deletes every cap an
-/// `NS_*` request carries, and every cap of a request it answers without
-/// taking it, such as one with a label it does not serve (README § Wire
-/// labels).
+/// The rights each operation asks are checked here as well as by a table
+/// that asks them of the badge ([`driver::TABLE`]), since a server whose own
+/// table decides more than one protocol's badges asks no namespace right in
+/// its row. No `NS_*` row admits a capability, so the gate deletes every
+/// one such a request carries.
 ///
 /// A walk that reaches a forwarded entry ([`EntryTarget::Forwarded`]) is
 /// answered [`NsError::NotSupported`] at the entry's component: a backend
@@ -415,14 +536,14 @@ pub trait NamespaceBackend
 /// [`dispatch_request_or_forward`].
 pub fn dispatch_request<B: NamespaceBackend>(
     backend: &mut B,
-    received: &ipc::IpcMessage,
+    request: &NodeRequest<'_>,
     namespace_endpoint: u64,
     reply: &mut ipc::serve::Reply,
 )
 {
     // An `NS_LOOKUP` reply's cap is minted for the caller and kept by no
     // one, so a reply that is not delivered deletes it.
-    reply.set_or_delete_caps(request_reply(backend, received, namespace_endpoint));
+    reply.set_or_delete_caps(request_reply(backend, request, namespace_endpoint));
 }
 
 /// [`dispatch_request`] for a backend that holds forwarded entries
@@ -436,12 +557,12 @@ pub fn dispatch_request<B: NamespaceBackend>(
 #[must_use = "a forwarded walk is answered only by its `reply`"]
 pub fn dispatch_request_or_forward<'m, B: NamespaceBackend>(
     backend: &mut B,
-    received: &'m ipc::IpcMessage,
+    request: &NodeRequest<'m>,
     namespace_endpoint: u64,
     reply: &mut ipc::serve::Reply,
 ) -> Option<ForwardedWalk<'m>>
 {
-    match request_answer(backend, received, namespace_endpoint)
+    match request_answer(backend, request, namespace_endpoint)
     {
         Answer::Reply(msg) =>
         {
@@ -464,41 +585,33 @@ enum Answer<'m>
     Forward(ForwardedWalk<'m>),
 }
 
-/// The reply [`dispatch_request`] leaves for `received`.
+/// The reply [`dispatch_request`] leaves for `request`.
 fn request_reply<B: NamespaceBackend>(
     backend: &mut B,
-    received: &ipc::IpcMessage,
+    request: &NodeRequest<'_>,
     namespace_endpoint: u64,
 ) -> ipc::IpcMessage
 {
-    match request_answer(backend, received, namespace_endpoint)
+    match request_answer(backend, request, namespace_endpoint)
     {
         Answer::Reply(msg) => msg,
         Answer::Forward(walk) => walk.unserved(),
     }
 }
 
-/// What [`dispatch_request_or_forward`] leaves for `received`.
+/// What [`dispatch_request_or_forward`] leaves for `request`.
 fn request_answer<'m, B: NamespaceBackend>(
     backend: &mut B,
-    received: &'m ipc::IpcMessage,
+    request: &NodeRequest<'m>,
     namespace_endpoint: u64,
 ) -> Answer<'m>
 {
-    // A kind-flagged badge's low bits are an open or session id, not a
-    // NodeId (badge::is_kind_flagged): decoding one as a node would act on
-    // whichever node shares the number.
-    if badge::is_kind_flagged(received.badge)
+    match request.op
     {
-        return Answer::Reply(ipc::IpcMessage::new(NsError::NotSupported.as_label()));
-    }
-    match received.label & 0xFFFF
-    {
-        ipc::ns_labels::NS_LOOKUP => handle_lookup(backend, received, namespace_endpoint),
-        ipc::ns_labels::NS_FORWARD => forward_answer(backend, received, namespace_endpoint),
-        ipc::ns_labels::NS_STAT => Answer::Reply(handle_stat(backend, received)),
-        ipc::ns_labels::NS_READDIR => Answer::Reply(handle_readdir(backend, received)),
-        _ => Answer::Reply(ipc::IpcMessage::new(NsError::NotSupported.as_label())),
+        NodeOp::Lookup => handle_lookup(backend, request, namespace_endpoint),
+        NodeOp::Forward => forward_answer(backend, request, namespace_endpoint),
+        NodeOp::Stat => Answer::Reply(handle_stat(backend, request)),
+        NodeOp::Readdir => Answer::Reply(handle_readdir(backend, request)),
     }
 }
 
@@ -562,21 +675,19 @@ impl WalkError
 
 fn handle_lookup<'m, B: NamespaceBackend>(
     backend: &mut B,
-    msg: &'m ipc::IpcMessage,
+    request: &NodeRequest<'m>,
     namespace_endpoint: u64,
 ) -> Answer<'m>
 {
-    let (parent, parent_rights) = badge::unpack(msg.badge);
-    if !parent_rights.contains(rights::LOOKUP)
+    if !request.rights.contains(rights::LOOKUP)
     {
         return Answer::Reply(ipc::IpcMessage::new(NsError::PermissionDenied.as_label()));
     }
-    let caller_requested = decode_caller_requested(msg.word(0));
+    let caller_requested = decode_caller_requested(request.first_word());
     walk_answer(
         backend,
-        msg,
-        parent,
-        parent_rights,
+        request,
+        request.rights,
         caller_requested,
         namespace_endpoint,
     )
@@ -588,21 +699,20 @@ fn handle_lookup<'m, B: NamespaceBackend>(
 /// the addressed node itself at those rights (`README.md` § `NS_FORWARD`).
 fn forward_answer<'m, B: NamespaceBackend>(
     backend: &mut B,
-    msg: &'m ipc::IpcMessage,
+    request: &NodeRequest<'m>,
     namespace_endpoint: u64,
 ) -> Answer<'m>
 {
-    let (node, _) = badge::unpack(msg.badge);
-    match forward::forward_start(msg.label, msg.badge, msg.word(0))
+    match forward::forward_start(request.label, request.rights, request.first_word())
     {
         Err(error) => Answer::Reply(ipc::IpcMessage::new(error.as_label())),
         Ok(forward::ForwardStart::Node(rights)) =>
         {
-            Answer::Reply(node_reply(namespace_endpoint, node, rights))
+            Answer::Reply(node_reply(namespace_endpoint, request.node, rights))
         }
         Ok(forward::ForwardStart::Walk { acting, requested }) =>
         {
-            walk_answer(backend, msg, node, acting, requested, namespace_endpoint)
+            walk_answer(backend, request, acting, requested, namespace_endpoint)
         }
     }
 }
@@ -624,20 +734,19 @@ fn node_reply(namespace_endpoint: u64, node: NodeId, rights: NamespaceRights) ->
     }
 }
 
-/// The answer to a walk of `msg`'s path from `dir`, held with `dir_rights`,
-/// requesting `requested`: the cap of the entry the walk ends at, minted
+/// The answer to a walk of `request`'s path from the node it addresses, held
+/// with `dir_rights`, requesting `requested`: the cap of the entry the walk ends at, minted
 /// here, or the walk to forward when that entry is a forwarded one.
 fn walk_answer<'m, B: NamespaceBackend>(
     backend: &mut B,
-    msg: &'m ipc::IpcMessage,
-    dir: NodeId,
+    request: &NodeRequest<'m>,
     dir_rights: NamespaceRights,
     requested: NamespaceRights,
     namespace_endpoint: u64,
 ) -> Answer<'m>
 {
-    let walked = lookup_path(msg).and_then(|path| {
-        walk_path(backend, dir, dir_rights, path, requested).map(|end| (path, end))
+    let walked = request.path().and_then(|path| {
+        walk_path(backend, request.node, dir_rights, path, requested).map(|end| (path, end))
     });
     let (path, end) = match walked
     {
@@ -682,7 +791,8 @@ fn entry_reply(endpoint: u64, node: NodeId, end: &WalkEnd) -> ipc::IpcMessage
     }
 }
 
-/// The path of an `NS_LOOKUP` request: its `/`-separated components, each
+/// The path of an `NS_LOOKUP` request with `label` and the data bytes
+/// `data`: its `/`-separated components, each
 /// of which passes [`validate_name`].
 ///
 /// # Errors
@@ -691,9 +801,9 @@ fn entry_reply(endpoint: u64, node: NodeId, end: &WalkEnd) -> ipc::IpcMessage
 /// longer than [`MAX_LOOKUP_PATH_LEN`], or longer than the request's data;
 /// at the first component that fails [`validate_name`] (an empty one, from a
 /// leading, trailing or doubled `/`, included) otherwise.
-fn lookup_path(msg: &ipc::IpcMessage) -> Result<&[u8], WalkError>
+fn lookup_path(label: u64, data: &[u8]) -> Result<&[u8], WalkError>
 {
-    let path = request_path(msg.label, msg.data_bytes()).ok_or(WalkError {
+    let path = request_path(label, data).ok_or(WalkError {
         error: NsError::InvalidName,
         component: 0,
     })?;
@@ -938,14 +1048,13 @@ fn compose_lookup_rights(
     Ok(returned)
 }
 
-fn handle_stat<B: NamespaceBackend>(backend: &mut B, msg: &ipc::IpcMessage) -> ipc::IpcMessage
+fn handle_stat<B: NamespaceBackend>(backend: &mut B, request: &NodeRequest<'_>) -> ipc::IpcMessage
 {
-    let (node, node_rights) = badge::unpack(msg.badge);
-    if !node_rights.contains(rights::STAT)
+    if !request.rights.contains(rights::STAT)
     {
         return ipc::IpcMessage::new(NsError::PermissionDenied.as_label());
     }
-    match backend.stat(node)
+    match backend.stat(request.node)
     {
         Ok(stat) => ipc::IpcMessage::builder(0)
             .word(0, stat.size)
@@ -956,21 +1065,23 @@ fn handle_stat<B: NamespaceBackend>(backend: &mut B, msg: &ipc::IpcMessage) -> i
     }
 }
 
-fn handle_readdir<B: NamespaceBackend>(backend: &mut B, msg: &ipc::IpcMessage) -> ipc::IpcMessage
+fn handle_readdir<B: NamespaceBackend>(
+    backend: &mut B,
+    request: &NodeRequest<'_>,
+) -> ipc::IpcMessage
 {
-    let (dir, dir_rights) = badge::unpack(msg.badge);
-    if !dir_rights.contains(rights::READDIR)
+    if !request.rights.contains(rights::READDIR)
     {
         return ipc::IpcMessage::new(NsError::PermissionDenied.as_label());
     }
     // An index beyond u32 cannot name an entry: no backend directory
     // holds 2^32 entries, so it is past the end.
-    let Ok(idx) = u32::try_from(msg.word(0))
+    let Ok(idx) = u32::try_from(request.first_word())
     else
     {
         return ipc::IpcMessage::new(ipc::fs_labels::END_OF_DIR);
     };
-    match nth_visible_entry(backend, dir, dir_rights, idx)
+    match nth_visible_entry(backend, request.node, request.rights, idx)
     {
         Ok(Some(entry)) =>
         {
@@ -1058,6 +1169,40 @@ mod tests
     extern crate std;
 
     use super::*;
+
+    /// The rows of a server whose table asks no namespace right and reads the
+    /// badge in the gate's own layout, so that the dispatcher's own checks
+    /// decide.
+    const ROWS: [ipc::gate::Row<NodeOp>; 4] = [
+        unchecked(NodeOp::Lookup, ipc::ns_labels::NS_LOOKUP),
+        unchecked(NodeOp::Forward, ipc::ns_labels::NS_FORWARD),
+        unchecked(NodeOp::Stat, ipc::ns_labels::NS_STAT),
+        unchecked(NodeOp::Readdir, ipc::ns_labels::NS_READDIR),
+    ];
+
+    /// A row of `op` that admits any node cap and any count of words.
+    const fn unchecked(op: NodeOp, opcode: u64) -> ipc::gate::Row<NodeOp>
+    {
+        ipc::gate::Row {
+            op,
+            opcode,
+            mask: !(0xFFFF << 16),
+            kind: ipc::badge::Kind::CLIENT,
+            rights: ipc::gate::Need::Nothing,
+            words: ipc::gate::Count::between(0, 64),
+            caps: ipc::gate::Count::exactly(0),
+        }
+    }
+
+    /// `msg` as an admitted request, the way a server passes it to the
+    /// dispatcher.
+    fn admitted(msg: &ipc::IpcMessage) -> NodeRequest<'_>
+    {
+        const TABLE: ipc::gate::Table<NodeOp, ipc::gate::BadgeLayout> =
+            ipc::gate::Table::new(&ROWS);
+        let request = ipc::gate::gate(&TABLE, msg).unwrap();
+        NodeRequest::new(request.op(), &request)
+    }
 
     #[test]
     fn entry_name_round_trips_through_as_bytes()
@@ -1240,26 +1385,41 @@ mod tests
         assert_listing(rights::READDIR | rights::ADMIN, &[b"a", b"secret", b"b"]);
     }
 
+    // Defect caught: an open's or a session's id read as the node that shares
+    // its number.
     #[test]
-    fn an_open_instance_badge_is_refused_before_it_is_read_as_a_node()
+    fn a_kind_flagged_badge_is_served_no_request()
     {
         let mut dir = ListDir {
             entries: MIXED_DIR,
             fail_at: None,
             hides: false,
         };
-        let r = NamespaceRights::from_raw(rights::READDIR | rights::ADMIN);
+        let r = NamespaceRights::ALL;
+        let node = pack(NodeId::new(5).unwrap(), r);
+        for (label, words) in [
+            (ipc::ns_labels::NS_LOOKUP | (1 << 16), &[0xFFFF, 0x61][..]),
+            (ipc::ns_labels::NS_FORWARD, &[0xFF_0000_00FF][..]),
+            (ipc::ns_labels::NS_READDIR, &[0][..]),
+            (ipc::ns_labels::NS_STAT, &[][..]),
+        ]
+        {
+            let mut msg = ipc::IpcMessage::builder(label).words(0, words).build();
+            for flag in [OPEN_INSTANCE, SESSION, OPEN_INSTANCE | SESSION]
+            {
+                msg.badge = node | flag;
+                assert_eq!(
+                    request_reply(&mut dir, &admitted(&msg), 0).label,
+                    NsError::PermissionDenied.as_label(),
+                    "label {label:#x}, flag {flag:#x}"
+                );
+            }
+        }
         let mut msg = ipc::IpcMessage::builder(ipc::ns_labels::NS_READDIR)
             .word(0, 0)
             .build();
-        msg.badge = pack(NodeId::new(5).expect("fits"), r);
-        assert_eq!(request_reply(&mut dir, &msg, 0).label, 0);
-        // The same number as an open id names no node: refused, not listed.
-        msg.badge = badge::pack_open(5, r).expect("fits");
-        assert_eq!(
-            request_reply(&mut dir, &msg, 0).label,
-            NsError::NotSupported.as_label()
-        );
+        msg.badge = node;
+        assert_eq!(request_reply(&mut dir, &admitted(&msg), 0).label, 0);
     }
 
     #[test]
@@ -1327,7 +1487,7 @@ mod tests
             .build();
         msg.badge = badge;
         assert_eq!(
-            handle_readdir(&mut dir, &msg).label,
+            handle_readdir(&mut dir, &admitted(&msg)).label,
             ipc::fs_labels::END_OF_DIR
         );
 
@@ -1338,7 +1498,7 @@ mod tests
             .word(0, 0)
             .build();
         first.badge = badge;
-        assert_eq!(handle_readdir(&mut dir, &first).label, 0);
+        assert_eq!(handle_readdir(&mut dir, &admitted(&first)).label, 0);
     }
 
     #[test]
@@ -1765,7 +1925,7 @@ mod tests
     #[test]
     fn an_ns_lookup_error_reply_names_the_failing_component()
     {
-        let reply = request_reply(&mut Tree, &lookup_request(b"a/b/zz", 6, ALL), 0);
+        let reply = request_reply(&mut Tree, &admitted(&lookup_request(b"a/b/zz", 6, ALL)), 0);
         assert_eq!(reply.label, NsError::NotFound.as_label());
         assert_eq!(reply.word(0), 2);
         assert_eq!(reply.caps(), &[] as &[u64]);
@@ -1776,7 +1936,11 @@ mod tests
     {
         for (path, index) in [(&b"a//b"[..], 1), (b"/a", 0), (b"a/", 1), (b"a/../b", 1)]
         {
-            let reply = request_reply(&mut Tree, &lookup_request(path, path.len() as u64, ALL), 0);
+            let reply = request_reply(
+                &mut Tree,
+                &admitted(&lookup_request(path, path.len() as u64, ALL)),
+                0,
+            );
             assert_eq!(reply.label, NsError::InvalidName.as_label(), "{path:?}");
             assert_eq!(reply.word(0), index, "{path:?}");
         }
@@ -1788,7 +1952,7 @@ mod tests
         let too_long = (MAX_LOOKUP_PATH_LEN + 1) as u64;
         for len in [0, 7, too_long]
         {
-            let reply = request_reply(&mut Tree, &lookup_request(b"a/b/f", len, ALL), 0);
+            let reply = request_reply(&mut Tree, &admitted(&lookup_request(b"a/b/f", len, ALL)), 0);
             assert_eq!(reply.label, NsError::InvalidName.as_label(), "len {len}");
         }
     }
@@ -1798,7 +1962,7 @@ mod tests
     {
         let reply = request_reply(
             &mut Tree,
-            &lookup_request(b"a//b", 4, ALL & !rights::LOOKUP),
+            &admitted(&lookup_request(b"a//b", 4, ALL & !rights::LOOKUP)),
             0,
         );
         assert_eq!(reply.label, NsError::PermissionDenied.as_label());
@@ -1874,7 +2038,7 @@ mod tests
             let msg = ipc::IpcMessage::builder(words[0])
                 .words(0, &words[2..])
                 .build();
-            lookup_path(&msg).is_ok_and(|path| path.contains(&b'/'))
+            lookup_path(msg.label, msg.data_bytes()).is_ok_and(|path| path.contains(&b'/'))
         });
         assert!(walked, "no seed is a lookup of more than one component");
     }
@@ -1891,7 +2055,7 @@ mod tests
     fn upstream_answer(request: &ipc::IpcMessage, held: u32) -> (ipc::IpcMessage, u32)
     {
         const MINTED: u64 = 0xC0DE;
-        let badge = pack(NodeId::ROOT, NamespaceRights::from_raw(held));
+        let held = NamespaceRights::from_raw(held);
         let error = |e: NsError, at: u64| {
             (
                 WalkError {
@@ -1902,7 +2066,7 @@ mod tests
                 0,
             )
         };
-        match forward::forward_start(request.label, badge, request.word(0))
+        match forward::forward_start(request.label, held, request.word(0))
         {
             Err(e) => error(e, 0),
             Ok(forward::ForwardStart::Node(minted)) =>
@@ -1917,7 +2081,7 @@ mod tests
             }
             Ok(forward::ForwardStart::Walk { acting, requested }) =>
             {
-                let end = lookup_path(request)
+                let end = lookup_path(request.label, request.data_bytes())
                     .and_then(|path| walk_path(&mut Tree, NodeId::ROOT, acting, path, requested));
                 match end
                 {
@@ -1949,7 +2113,7 @@ mod tests
                 .bytes(1, path)
                 .build();
         msg.badge = pack(NodeId::ROOT, NamespaceRights::from_raw(dir_rights));
-        match request_answer(&mut Tree, &msg, 0)
+        match request_answer(&mut Tree, &admitted(&msg), 0)
         {
             Answer::Reply(reply) =>
             {
@@ -2109,7 +2273,7 @@ mod tests
             .bytes(1, b"fwd")
             .build();
         msg.badge = pack(NodeId::ROOT, NamespaceRights::from_raw(ALL));
-        let Answer::Forward(walk) = request_answer(&mut Tree, &msg, 0)
+        let Answer::Forward(walk) = request_answer(&mut Tree, &admitted(&msg), 0)
         else
         {
             panic!("the walk was not forwarded");
@@ -2136,7 +2300,7 @@ mod tests
             .bytes(1, b"fwd/x/yz")
             .build();
         msg.badge = pack(NodeId::ROOT, NamespaceRights::from_raw(ALL));
-        let Answer::Forward(walk) = request_answer(&mut Tree, &msg, 0)
+        let Answer::Forward(walk) = request_answer(&mut Tree, &admitted(&msg), 0)
         else
         {
             panic!("the walk was not forwarded");
@@ -2151,9 +2315,9 @@ mod tests
     #[test]
     fn a_server_that_does_not_forward_answers_a_forwarded_entry_not_supported_at_it()
     {
-        let reply = request_reply(&mut Tree, &lookup_request(b"a/b/f", 5, ALL), 0);
+        let reply = request_reply(&mut Tree, &admitted(&lookup_request(b"a/b/f", 5, ALL)), 0);
         assert_ne!(reply.label, NsError::NotSupported.as_label());
-        let reply = request_reply(&mut Tree, &lookup_request(b"fwd/a", 5, ALL), 0);
+        let reply = request_reply(&mut Tree, &admitted(&lookup_request(b"fwd/a", 5, ALL)), 0);
         assert_eq!(
             (reply.label, reply.word(0), reply.caps().len()),
             (NsError::NotSupported.as_label(), 0, 0)
@@ -2212,16 +2376,13 @@ mod tests
     #[test]
     fn an_ns_forward_with_no_path_mints_the_node_at_the_rights_in_common()
     {
-        let badge = pack(
-            NodeId::ROOT,
-            NamespaceRights::from_raw(rights::READ | rights::STAT),
-        );
+        let held = NamespaceRights::from_raw(rights::READ | rights::STAT);
         let word = forward_rights_word(
             NamespaceRights::from_raw(rights::READ | rights::WRITE),
             NamespaceRights::ALL,
         );
         assert_eq!(
-            forward::forward_start(ipc::ns_labels::NS_FORWARD, badge, word),
+            forward::forward_start(ipc::ns_labels::NS_FORWARD, held, word),
             Ok(forward::ForwardStart::Node(NamespaceRights::from_raw(
                 rights::READ
             )))
@@ -2232,12 +2393,12 @@ mod tests
             NamespaceRights::ALL,
         );
         assert_eq!(
-            forward::forward_start(ipc::ns_labels::NS_FORWARD, badge, word),
+            forward::forward_start(ipc::ns_labels::NS_FORWARD, held, word),
             Err(NsError::PermissionDenied)
         );
         // A reserved bit is refused.
         assert_eq!(
-            forward::forward_start(ipc::ns_labels::NS_FORWARD, badge, 1 << 30),
+            forward::forward_start(ipc::ns_labels::NS_FORWARD, held, 1 << 30),
             Err(NsError::NotSupported)
         );
     }
@@ -2247,25 +2408,50 @@ mod tests
     {
         let caller = NamespaceRights::from_raw(rights::LOOKUP | rights::STAT);
         let badge = pack(NodeId::ROOT, caller);
-        let lookup = relay_rights_word(ipc::ns_labels::NS_LOOKUP, badge, 0xFFFF);
+        // The rights word and the path of the relay of an admitted request
+        // for the path `a`.
+        let relay = |label: u64, word: u64| {
+            let mut msg = ipc::IpcMessage::builder(label)
+                .word(0, word)
+                .bytes(1, b"a")
+                .build();
+            msg.badge = badge;
+            let admitted = ipc::gate::gate(&driver::TABLE, &msg).unwrap();
+            let driver::DriverOp::Node(op) = admitted.op()
+            else
+            {
+                panic!("a namespace label is another operation");
+            };
+            let relayed = NodeRequest::new(op, &admitted).relay()?;
+            assert_eq!(relayed.label, ipc::ns_labels::NS_FORWARD | (1 << 16));
+            assert_eq!(relayed.data_bytes().get(8), Some(&b'a'));
+            Some(relayed.word(0))
+        };
+        let lookup = relay(ipc::ns_labels::NS_LOOKUP | (1 << 16), 0xFFFF);
         assert_eq!(
             lookup,
-            Ok(forward_rights_word(NamespaceRights::ALL, caller))
+            Some(forward_rights_word(NamespaceRights::ALL, caller))
         );
         let narrow = forward_rights_word(
             NamespaceRights::from_raw(rights::READ),
             NamespaceRights::from_raw(rights::LOOKUP | rights::READ),
         );
         assert_eq!(
-            relay_rights_word(ipc::ns_labels::NS_FORWARD, badge, narrow),
-            Ok(forward_rights_word(
+            relay(ipc::ns_labels::NS_FORWARD | (1 << 16), narrow),
+            Some(forward_rights_word(
                 NamespaceRights::from_raw(rights::READ),
                 NamespaceRights::from_raw(rights::LOOKUP)
             ))
         );
         assert_eq!(
-            relay_rights_word(ipc::ns_labels::NS_STAT, badge, 0),
-            Err(NsError::NotSupported)
+            relay(ipc::ns_labels::NS_FORWARD | (1 << 16), 1 << 30),
+            None,
+            "a reserved bit was relayed"
+        );
+        assert_eq!(
+            relay(ipc::ns_labels::NS_FORWARD, narrow),
+            None,
+            "a forward of the node itself was relayed as a walk"
         );
     }
 }

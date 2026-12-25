@@ -8,9 +8,8 @@
 
 /// Request handled.
 pub const SUCCESS: u64 = 0;
-/// The badge does not carry [`crate::crashd_labels::LIVE_CORE_AUTHORITY`].
-pub const UNAUTHORIZED: u64 = 1;
-/// The name block is missing, empty or too long, or `caps[0]` is not an
+/// The data words are not exactly a name block of 1 to
+/// [`crate::svcmgr_labels::NAME_MAX`] bytes, or `caps[0]` is not an
 /// endpoint capability holding `SEND`.
 pub const INVALID_ARGUMENT: u64 = 2;
 /// No live process carries the name, or it ended before its snapshot or
@@ -33,8 +32,6 @@ pub const NOT_WRITTEN: u64 = 6;
 /// The request passed its bound (services/crashd/docs/operation.md § Bounds)
 /// before the core was written.
 pub const TIMED_OUT: u64 = 7;
-/// Unknown label on crashd's live-core endpoint.
-pub const UNKNOWN_OPCODE: u64 = 8;
 /// The process declared that no core of it is written (procmgr's
 /// `DECLARE_NO_CORE`): before the request, and crashd asked for no snapshot,
 /// or during it, and crashd released its snapshot before the reply.

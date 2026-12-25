@@ -42,7 +42,7 @@ pub mod kind
 
 /// Positions in the `CAPS` slot list. Round `k` of the `CAPS` rounds
 /// carries slots `k * MSG_CAP_SLOTS_MAX` onwards, and its presence word
-/// (`data[2]`) is relative to that window.
+/// (`data[1]`) is relative to that window.
 pub mod caps_slot
 {
     /// svcmgr's service endpoint (RECV). Required.
@@ -127,7 +127,7 @@ pub mod observer_kind
 const SUBSTRATE_HEADER_WORDS: usize = 3;
 
 /// Data words an encoded round carries at most: a `SUBSTRATE` round's
-/// header and the longest name (`CAPS` rounds carry four).
+/// header and the longest name (`CAPS` rounds carry three).
 const ROUND_DATA_WORDS: usize = SUBSTRATE_HEADER_WORDS + ipc::svcmgr_labels::NAME_WORDS;
 
 /// The caps of the `CAPS` rounds, by role. `0` marks an absent source cap.
@@ -346,9 +346,6 @@ impl Substrate
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DecodeError
 {
-    /// A `CAPS` round's handshake word is missing or is not this build's
-    /// `SVCMGR_LABELS_VERSION`.
-    VersionMismatch,
     /// The round's kind, data words, or caps disagree with its encoding:
     /// a required cap, the presence word, or the rounds-left word is
     /// missing, the bitmap sets a bit with no slot, the bitmap names a
@@ -362,7 +359,7 @@ pub enum DecodeError
 /// `service_ep` and `bootstrap_ep` MUST be non-zero (init derives both
 /// before it starts svcmgr); an optional source of `0` is left off its
 /// round's cap list and its presence bit clear. Round `k` carries
-/// `data = [CAPS, SVCMGR_LABELS_VERSION, presence, rounds_left]`, where
+/// `data = [CAPS, presence, rounds_left]`, where
 /// `rounds_left` counts the `CAPS` rounds after it.
 #[must_use]
 pub fn encode_caps(caps: &CapsRound) -> [Round; CAPS_ROUNDS]
@@ -376,7 +373,6 @@ pub fn encode_caps(caps: &CapsRound) -> [Round; CAPS_ROUNDS]
         Round::with_caps(
             &[
                 kind::CAPS,
-                u64::from(ipc::SVCMGR_LABELS_VERSION),
                 packed.presence(),
                 // `k` is below `CAPS_ROUNDS`, so neither step saturates.
                 CAPS_ROUNDS.saturating_sub(1).saturating_sub(k) as u64,
@@ -580,9 +576,7 @@ impl CapsDecoder
     /// rounds-left word is `0` arrives, and `None` while more are owed.
     ///
     /// # Errors
-    /// [`DecodeError::VersionMismatch`] when `data[1]` is missing or differs
-    /// from this build's `SVCMGR_LABELS_VERSION`; [`DecodeError::Malformed`]
-    /// when the kind is not `CAPS`, the presence or rounds-left word is
+    /// [`DecodeError::Malformed`] when the kind is not `CAPS`, the presence or rounds-left word is
     /// missing, the presence bitmap disagrees with the delivered caps, the
     /// round is past the [`CAPS_ROUNDS`] the list takes or its rounds-left
     /// word disagrees with the rounds still owed, or the last round leaves a
@@ -594,11 +588,7 @@ impl CapsDecoder
         {
             return Err(DecodeError::Malformed);
         }
-        if data.get(1) != Some(&u64::from(ipc::SVCMGR_LABELS_VERSION))
-        {
-            return Err(DecodeError::VersionMismatch);
-        }
-        let (Some(&presence), Some(&rounds_left)) = (data.get(2), data.get(3))
+        let (Some(&presence), Some(&rounds_left)) = (data.get(1), data.get(2))
         else
         {
             return Err(DecodeError::Malformed);
@@ -655,7 +645,6 @@ mod tests
 
     const SERVICE: u64 = 0x11;
     const BOOTSTRAP: u64 = 0x12;
-    const VERSION: u64 = ipc::SVCMGR_LABELS_VERSION as u64;
 
     fn caps_round(rootfs_root: u64, devmgr_registry: u64) -> CapsRound
     {
@@ -739,7 +728,7 @@ mod tests
     {
         let caps = encode_caps(&caps_round(0, 0x22));
         assert_eq!(caps[0].caps(), &[SERVICE, BOOTSTRAP, 0x22]);
-        assert_eq!(caps[0].data()[2], 0b1011);
+        assert_eq!(caps[0].data()[1], 0b1011);
 
         let logd = encode_logd_sources(&LogdSources {
             master_log_source: 0x31,
@@ -780,7 +769,7 @@ mod tests
             decoder.push(round.caps(), round.data()).unwrap();
         }
         assert_eq!(
-            decoder.push(&[], &[kind::CAPS, VERSION, 0, 0]),
+            decoder.push(&[], &[kind::CAPS, 0, 0]),
             Err(DecodeError::Malformed)
         );
     }
@@ -795,27 +784,10 @@ mod tests
     }
 
     #[test]
-    fn caps_round_with_a_wrong_or_missing_version_is_refused()
-    {
-        let rounds = encode_caps(&caps_round(0x21, 0x22));
-        let mut data = [0u64; 4];
-        data.copy_from_slice(rounds[0].data());
-        data[1] = VERSION + 1;
-        assert_eq!(
-            CapsDecoder::new().push(rounds[0].caps(), &data),
-            Err(DecodeError::VersionMismatch)
-        );
-        assert_eq!(
-            CapsDecoder::new().push(rounds[0].caps(), &data[..1]),
-            Err(DecodeError::VersionMismatch)
-        );
-    }
-
-    #[test]
     fn caps_round_missing_a_word_or_an_endpoint_is_malformed()
     {
         let rounds = encode_caps(&caps_round(0, 0));
-        for words in [2, 3]
+        for words in [1, 2]
         {
             assert_eq!(
                 CapsDecoder::new().push(rounds[0].caps(), &rounds[0].data()[..words]),
@@ -826,15 +798,15 @@ mod tests
         let mut decoder = CapsDecoder::new();
         let last = CAPS_ROUNDS as u64 - 1;
         assert_eq!(
-            decoder.push(&[BOOTSTRAP], &[kind::CAPS, VERSION, 0b0010, last]),
+            decoder.push(&[BOOTSTRAP], &[kind::CAPS, 0b0010, last]),
             Ok(None)
         );
         for left in (1..last).rev()
         {
-            assert_eq!(decoder.push(&[], &[kind::CAPS, VERSION, 0, left]), Ok(None));
+            assert_eq!(decoder.push(&[], &[kind::CAPS, 0, left]), Ok(None));
         }
         assert_eq!(
-            decoder.push(&[], &[kind::CAPS, VERSION, 0, 0]),
+            decoder.push(&[], &[kind::CAPS, 0, 0]),
             Err(DecodeError::Malformed)
         );
     }
@@ -999,23 +971,5 @@ mod tests
         }
         assert_eq!(round.push_optional(6, 1), 0);
         assert_eq!(round.caps().len(), MSG_CAP_SLOTS_MAX);
-    }
-
-    // Defect caught: the `LOGD_SOURCES` round gained a slot (`PSTORE_MEMORY`)
-    // with `SVCMGR_LABELS_VERSION` unchanged, so an init and an svcmgr that
-    // read the round differently passed the `CAPS` handshake. The rounds'
-    // layouts are pinned here with the version that names them: a change to
-    // either fails this test until both are changed together.
-    #[test]
-    fn the_round_layouts_are_pinned_to_their_version()
-    {
-        let logd_sources = logd_present::MASTER_LOG
-            | logd_present::PROCMGR_DEATH_AUTH
-            | logd_present::KERNEL_LOG
-            | logd_present::PSTORE_MEMORY;
-        assert_eq!(
-            (ipc::SVCMGR_LABELS_VERSION, CAPS_SLOTS, logd_sources),
-            (21, 12, 0b1111)
-        );
     }
 }

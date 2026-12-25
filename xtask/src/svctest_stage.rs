@@ -29,8 +29,9 @@
 //! is shorter than the default's, over the default one; logdisk's svctest
 //! recipe, which rotates at a smaller size, over the default one; pwrmgr's
 //! and acpid's test recipes, which publish the no-authority `pwrmgr.deny` and
-//! `acpid.deny` the refusal phases resolve and the `acpid.power.test` svctest
-//! seeds, over the default ones; the test
+//! `acpid.deny` the refusal phases resolve and the `pwrmgr.shutdown.test` and
+//! `acpid.power.test` svctest seeds, and timed's, which publishes the
+//! `timed.test` it seeds, over the default ones; the test
 //! class files of `system/config/devmgr/tests/` copied into
 //! `system/config/devmgr/classes/`; and the
 //! set's record, and its phase selection when it makes one, written into the
@@ -46,8 +47,8 @@
 //! stages no services layer: usertest is the leader of a sessiond session of
 //! the test profile, not a service. It copies sessiond's usertest recipe, which
 //! seeds sessiond the test seeds, over the default one; pwrmgr's and acpid's
-//! test recipes, which publish `pwrmgr.deny`, `acpid.deny` and
-//! `acpid.power.test`, over the
+//! test recipes, which publish `pwrmgr.deny`, `pwrmgr.shutdown.test`,
+//! `acpid.deny` and `acpid.power.test`, over the
 //! default ones; removes the terminal's recipe; and copies the test profile
 //! from `system/config/sessiond/usertest/` into `system/config/profiles/`,
 //! which sessiond starts at boot, and its image grants from there into
@@ -152,11 +153,14 @@ const OOMD_RECIPE: &str = "oomd.svc";
 /// logdisk's recipe's file name, the default's and the svctest one's.
 const LOGDISK_RECIPE: &str = "logdisk.svc";
 /// pwrmgr's recipe's file name, the default's and the test one's, which alone
-/// publishes `pwrmgr.deny`.
+/// publishes `pwrmgr.deny` and `pwrmgr.shutdown.test`.
 const PWRMGR_RECIPE: &str = "pwrmgr.svc";
 /// acpid's recipe's file name, the default's and the test one's, which alone
 /// publishes `acpid.deny` and `acpid.power.test`.
 const ACPID_RECIPE: &str = "acpid.svc";
+/// timed's recipe's file name, the default's and the svctest one's, which
+/// alone publishes `timed.test`.
+const TIMED_RECIPE: &str = "timed.svc";
 /// The terminal's recipe, which the services-layer staging removes by name:
 /// the terminal is exercised in its own boot (the `terminal` case), and in a
 /// harness's boot it would open operator sessions beside the phases and write
@@ -833,6 +837,7 @@ pub fn stage(sysroot: &Path, set: Set) -> Result<()>
     copy_recipe(sysroot, LOGDISK_RECIPE)?;
     copy_recipe(sysroot, PWRMGR_RECIPE)?;
     copy_recipe(sysroot, ACPID_RECIPE)?;
+    copy_recipe(sysroot, TIMED_RECIPE)?;
 
     let source = tests.join(SVCTEST_RECIPE);
     let object = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
@@ -1005,6 +1010,7 @@ mod tests
         fs::write(tests.join(LOGDISK_RECIPE), "test logdisk").unwrap();
         fs::write(tests.join(PWRMGR_RECIPE), "test pwrmgr").unwrap();
         fs::write(tests.join(ACPID_RECIPE), "test acpid").unwrap();
+        fs::write(tests.join(TIMED_RECIPE), "test timed").unwrap();
         let services = root.join(SERVICES_DIR);
         fs::create_dir_all(&services).unwrap();
         fs::write(
@@ -1033,7 +1039,7 @@ mod tests
         )
         .unwrap();
         fs::write(
-            services.join("timed.svc"),
+            services.join(TIMED_RECIPE),
             "binary = /system/services/timed\n",
         )
         .unwrap();
@@ -1155,6 +1161,11 @@ mod tests
                 "{set:?}"
             );
             assert_eq!(
+                staged(&root, TIMED_RECIPE).as_deref(),
+                Some("test timed"),
+                "{set:?}"
+            );
+            assert_eq!(
                 fs::read_to_string(root.join(CLASSES_DIR).join("test-dma.class")).unwrap(),
                 "dma"
             );
@@ -1252,7 +1263,7 @@ mod tests
                 fs::read_to_string(root.join(POLICY)).unwrap(),
                 "test policy"
             );
-            assert!(staged(&root, "timed.svc").is_some());
+            assert!(staged(&root, TIMED_RECIPE).is_some());
             assert_eq!(staged(&root, SVCTEST_RECIPE).is_some(), !ubench);
             assert_eq!(staged(&root, UBENCH_RECIPE).is_some(), ubench);
             assert_eq!(
@@ -1392,7 +1403,7 @@ mod tests
         assert_eq!(staged(&root, PWRMGR_RECIPE).as_deref(), Some("test pwrmgr"));
         assert_eq!(staged(&root, ACPID_RECIPE).as_deref(), Some("test acpid"));
         assert_eq!(staged(&root, TERMINAL_RECIPE), None);
-        assert!(staged(&root, "timed.svc").is_some());
+        assert!(staged(&root, TIMED_RECIPE).is_some());
         assert_eq!(
             fs::read_to_string(root.join(ImageHarness::Usertest.staged().unwrap())).unwrap(),
             "leader = app test.seraph.usertest usertest\nsets = /system/tests/apps/programs/usertest.set\n"
@@ -1715,9 +1726,7 @@ mod tests
 
     // Defect caught: a set naming a fixture whose recipe the repository does
     // not ship, or svctest's repository recipe carrying a record of its own,
-    // which every staging would refuse; or a svctest recipe of crashd, oomd,
-    // sessiond or logdisk drifted from the default it stands in for, so the
-    // services layer tests another service than the image ships.
+    // which every staging would refuse.
     #[test]
     fn the_repository_ships_each_sets_recipes()
     {
@@ -1744,20 +1753,32 @@ mod tests
         )
         .unwrap();
         assert!(tests.join(UBENCH_RECIPE).is_file());
+    }
 
-        // Each differs from its default in the lines that make it the
-        // services layer's: crashd's names crashme for core dumps, keeps a
-        // smaller core directory and holds a fault for a shorter stall, oomd's acts after a shorter cooldown,
-        // sessiond's holds the registrations svctest names, logdisk's keeps
-        // smaller files, sessiond's, pwrmgr's and acpid's publish their
-        // no-right twins.
+    // Defect caught: a test recipe drifted from the default it stands in for,
+    // so the services layer tests another service than the image ships. Each
+    // differs in the lines that make it the test's: crashd's names crashme for
+    // core dumps, keeps a smaller core directory and holds a fault for a
+    // shorter stall, oomd's acts after a shorter cooldown, sessiond's holds the
+    // registrations svctest names, logdisk's keeps smaller files, crashd's,
+    // sessiond's, pwrmgr's and acpid's publish their no-right twins, and
+    // pwrmgr's, acpid's and timed's the `GRANT` ones.
+    #[test]
+    fn each_test_recipe_is_its_default_but_for_its_own_lines()
+    {
         for (name, swaps) in [
             (
                 CRASHD_RECIPE,
-                &[(
-                    "env = CORE_DUMP=no CRASHD_OOM_STALL_MS=10000",
-                    "env = CORE_DUMP=crashme CORE_DIR_BYTES=4194304 CRASHD_OOM_STALL_MS=5000",
-                )][..],
+                &[
+                    (
+                        "env = CORE_DUMP=no CRASHD_OOM_STALL_MS=10000",
+                        "env = CORE_DUMP=crashme CORE_DIR_BYTES=4194304 CRASHD_OOM_STALL_MS=5000",
+                    ),
+                    (
+                        "provides = crashd.core:client+live-core:grant",
+                        "provides = crashd.core:client+live-core:grant crashd.deny:client",
+                    ),
+                ][..],
             ),
             (
                 OOMD_RECIPE,
@@ -1791,7 +1812,8 @@ mod tests
                 PWRMGR_RECIPE,
                 &[(
                     "provides = pwrmgr.shutdown:client+shutdown",
-                    "provides = pwrmgr.shutdown:client+shutdown pwrmgr.deny:client",
+                    "provides = pwrmgr.shutdown:client+shutdown pwrmgr.deny:client \
+                     pwrmgr.shutdown.test:client+shutdown:grant",
                 )],
             ),
             (
@@ -1800,6 +1822,13 @@ mod tests
                     "provides = acpid.power:client+power",
                     "provides = acpid.power:client+power acpid.deny:client \
                      acpid.power.test:client+power:grant",
+                )],
+            ),
+            (
+                TIMED_RECIPE,
+                &[(
+                    "provides = timed",
+                    "provides = timed timed.test:client:grant",
                 )],
             ),
         ]

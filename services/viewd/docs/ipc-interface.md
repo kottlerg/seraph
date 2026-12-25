@@ -78,11 +78,12 @@ unbadged original, is refused `WrongKind` the same way.
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
-([shared/namespace-protocol/README.md](../../../shared/namespace-protocol/README.md) § Driver
-request table). It serves the `NS_*` and `FS_*` labels of
+([shared/namespace-protocol/README.md](../../../shared/namespace-protocol/README.md) § Request
+gate). It serves the `NS_*` and `FS_*` labels of
 [services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) on node and open
-caps, apart from `FS_MOUNT` and `FS_UNMOUNT`: no copy of the endpoint is unbadged, so a request
-the table admits on the un-badged kind is refused `UNKNOWN_OPCODE`.
+caps, apart from the labels of a filesystem driver's service cap (`FS_MOUNT`, `FS_UNMOUNT`,
+`FS_ADD_SESSION_ENDPOINT`, `FS_END_SESSION_ENDPOINT`): no copy of the endpoint is unbadged, so a
+request the table admits on the un-badged kind is refused `UNKNOWN_OPCODE`.
 
 The apps endpoint checks each request against the same table, `namespace_protocol::driver::TABLE`,
 and answers a refusal `REQUEST_REFUSED` the same way; its requests are in [apps.md](apps.md).

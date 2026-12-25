@@ -557,7 +557,7 @@ impl Apps
                 return None;
             }
         };
-        let (session, release_send) = match request_session(request.msg, self.endpoint)
+        let (session, release_send) = match request_session(request.admitted.caps(), self.endpoint)
         {
             Ok(session) => session,
             Err(code) =>

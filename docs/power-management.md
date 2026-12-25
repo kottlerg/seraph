@@ -20,8 +20,8 @@ kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 ([#1935](https://github.com/kottlerg/seraph/issues/1935) to
 [#1939](https://github.com/kottlerg/seraph/issues/1939)), the disk tier
 ([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
-([#1941](https://github.com/kottlerg/seraph/issues/1941), whose scope names the Issue of the wake
-events of hardware-reduced ACPI), the test cases
+([#1941](https://github.com/kottlerg/seraph/issues/1941) and
+[#2605](https://github.com/kottlerg/seraph/issues/2605)), the test cases
 ([#1942](https://github.com/kottlerg/seraph/issues/1942)) and the wall clock
 ([#72](https://github.com/kottlerg/seraph/issues/72)).
 
@@ -237,11 +237,15 @@ The order is fixed, and the later steps depend on the earlier ones:
    interrupt remapping on. Every other function's bus mastering is off throughout, which is what
    makes that safe. After the commit devmgr turns the bridges' bus mastering back on as it was
    saved, which a driver's bind never does, and the old instance is destroyed and its hold
-   released. Without an IOMMU, only the bridges are left to do.
+   released. Without an IOMMU, only the bridges are left to do. When devmgr has to fail closed
+   instead (§ DMA until the IOMMU is back), it restores the bridges once it has withdrawn every
+   confined device, since no commit will come and a function that ran unconfined needs them.
 3. **The kept drivers.** For each `block` driver, then `tpm` and `rtc`, devmgr turns on the
    function's bus mastering and sends `RESUME`.
-4. **The rest.** devmgr starts the withdrawn drivers again, from their files, which the disks now
-   serve. Each start turns bus mastering on at the point a bind does.
+4. **The rest.** devmgr answers pwrmgr that the devices are back, and then starts the withdrawn
+   drivers again as it starts drivers at boot, from their files, which the disks now serve. pwrmgr
+   waits for none of them, since reading a file takes as long as the disk needs, and their clients
+   wait for them as after a crash. Each start turns bus mastering on at the point a bind does.
 
 pwrmgr tells acpid once devmgr has answered, and acpid acknowledges its event line only then; until
 then the line is masked, and an event waits at its source (§ Wake Sources says what becomes of a
@@ -250,12 +254,12 @@ press).
 ### DMA until the IOMMU is back
 
 After a wake no unit translates, so a function that masters the bus reaches all of memory. No
-function does so before step 2 has committed, because bus mastering is off on every function from
+function does so before step 2 has ended, because bus mastering is off on every function from
 before the sleep, and on every bridge: the reset clears it, step 1 clears it again, the bridges get
-it back only after the commit, and a function only in steps 3 and 4. The RISC-V IOMMU's own
-function, and the bridges above it, have it from the start of step 2, since the unit needs it to
-translate; what else sits below those bridges is held by its own bit. This order holds under both
-values of `dma-confinement`:
+it back only at the end of step 2, after the commit or once devmgr has failed closed, and a
+function only in steps 3 and 4. The RISC-V IOMMU's own function, and the bridges above it, have it
+from the start of step 2, since the unit needs it to translate; what else sits below those bridges
+is held by its own bit. This order holds under both values of `dma-confinement`:
 
 - A function that was confined before the sleep is confined again before its bus mastering is on,
   or it is refused. It is never given unconfined DMA because its unit failed to come back, under
@@ -290,12 +294,13 @@ time.
 The shutdown must not depend on the disk that failed. The processes on this path (procmgr, memmgr,
 svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, pwrmgr) hold no page that can be swapped out,
 and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last resort. It asks
-devmgr for the device phase one step at a time, a step being one driver withdrawn, suspended,
-resumed or started, the configuration, or the IOMMU, and devmgr answers each with whether another
-follows. pwrmgr waits at most 180 s for one step, three times the longest bound of a step (the 60 s
-of a `RESUME`), so the number of drivers does not enter it and a phase that advances is never cut
-short. When a step is not answered, pwrmgr aborts before the sleep, and after the wake it powers
-the machine off itself, with an abrupt end.
+devmgr for the device phase one step at a time, a step being one driver withdrawn, suspended or
+resumed, the configuration, or one attempt to start the IOMMU driver, and devmgr answers each with
+whether another follows. The start of a withdrawn driver is no step. A step waits for one driver at
+most, for no longer than the 60 s of a `RESUME`, and reads no file, so the number of drivers does
+not enter pwrmgr's bound: it waits at most 180 s for one step, three times that, and takes devmgr
+for hung past it. Then pwrmgr aborts before the sleep, and after the wake it powers the machine off
+itself, with an abrupt end.
 
 ### Abort
 
@@ -372,16 +377,22 @@ parts:
 
 1. **Before acpid prepares.** A button press that acpid takes before it is asked to prepare is
    pending in its event queue. acpid refuses to prepare while an event is pending there, or when it
-   finds one latched in the hardware and not yet taken: it disables the events, reads and clears
-   their status as it does before S5, and refuses if an enabled event had fired. pwrmgr treats a
-   press it receives during the device phase as an abort.
-2. **From the arming on.** After that one clear acpid enables the wake events, acknowledges its
-   line (the SCI, or the Generic Event Device's), and from then on neither clears a status nor
-   acknowledges the line until pwrmgr tells it that the call has returned. The RTC's driver does
-   the same with the RTC's line from its `SUSPEND` to its `RESUME`. An event from then on raises
-   the line, and the delivery leaves it owing an acknowledgement. An alarm that passes before the
-   entry is covered so too: it raises the RTC's own line, although it leaves no trace in the PM1
-   status (§ Evidence).
+   finds one it had not yet taken. On fixed hardware it disables the events, reads and clears their
+   status as it does before S5, and refuses if an enabled event had fired. On both kinds of
+   hardware it then takes the notification of its line (the SCI, or the Generic Event Device's)
+   once more, and if there was one it handles it as at any other time, by `_EVT` on
+   hardware-reduced ACPI, and refuses. pwrmgr treats a press it receives during the device phase as
+   an abort.
+2. **From the arming on.** acpid enables the wake events before it takes that last notification.
+   When there was none, it has nothing to acknowledge, and from then on acpid neither clears a
+   status nor acknowledges the line until pwrmgr tells it that the call has returned. In particular
+   it does not acknowledge the line to arm it: an acknowledgement clears the debt of a delivery
+   whether or not its receiver has seen it, which would erase an event that came a moment before.
+   The RTC's driver follows the same rule from its `SUSPEND` to its `RESUME`: it takes and
+   acknowledges what its line had before it sets the alarm, and acknowledges nothing after. An
+   event from then on raises the line, and the delivery leaves it owing an acknowledgement. An
+   alarm that passes before the entry is covered so too: it raises the RTC's own line, although it
+   leaves no trace in the PM1 status (§ Evidence).
 3. **The kernel checks last.** It stops the other CPUs, saves its state, takes what is pending on
    the boot CPU, turns interrupts off, and refuses the entry, with `Interrupted`, while a binding
    of any line owes an acknowledgement. It is the state the kernel already keeps for each line, so

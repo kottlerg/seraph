@@ -81,15 +81,20 @@ controls below as specified.
   `nospec::index_mask` in `core/kernel/src/cap/cspace.rs`, `pin_checked` in
   `core/kernel/src/syscall/mod.rs`, `core/kernel/src/arch/nospec.rs`).
 - User memory is reached only through the fault-recovering copies of `core/kernel/src/uaccess.rs`,
-  which open the SMAP window on x86-64 and `sstatus.SUM` on riscv64 for the copy alone; outside them
-  the kernel can neither execute nor access user pages ([memory-model.md](memory-model.md) § Kernel
-  Isolation — SMEP and SMAP; `core/kernel/src/arch/x86_64/cpu.rs`,
-  `core/kernel/src/arch/riscv64/cpu.rs`). Each handler checks, in its own code, that the user span
-  it copies lies in the user half: against `mm::user_va_top()` before the copy (for example the
-  bitmap of `sys_aspace_harvest` in `core/kernel/src/syscall/mem.rs`), or, for the IPC buffer, when
-  `SYS_IPC_BUFFER_SET` registers it (`core/kernel/src/syscall/mod.rs`). `mm::user_page_range`
-  (`core/kernel/src/mm/mod.rs`) is the matching check of the page range a memory syscall maps,
-  unmaps, protects or harvests.
+  which open the SMAP window on x86-64 and `sstatus.SUM` on riscv64 for the copy alone, and through
+  the direct map, at pages found in the address space's own tables (`copy_caller_memory`,
+  `copy_user_bytes` and `pin_source_frames` in `core/kernel/src/mm/address_space.rs`); outside the
+  copies' window the kernel can neither execute nor access user pages
+  ([memory-model.md](memory-model.md) § Kernel Isolation — SMEP and SMAP;
+  `core/kernel/src/arch/x86_64/cpu.rs`, `core/kernel/src/arch/riscv64/cpu.rs`). SMAP and `SUM` do
+  not stop a kernel-half address, so every one of these copies takes its user side as a `UserSpan`
+  (`core/kernel/src/mm/user_span.rs`), whose one checking constructor admits only a span that lies
+  in the user range `[USER_VA_FLOOR, user_va_top())` and does not wrap, and clamps it as data
+  against a mispredicted check. The type names the address space the span lies in, the caller's or a
+  target's. The IPC buffer is checked once, as a page of that range, when `SYS_IPC_BUFFER_SET`
+  registers it (`core/kernel/src/syscall/mod.rs`). `mm::user_page_range`
+  (`core/kernel/src/mm/mod.rs`) checks the page range a memory syscall maps, unmaps, protects,
+  harvests or reads through the same constructor.
 - No page is writable and executable at once, kernel image included, apart from the AP trampoline
   page during bring-up ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
   `core/kernel/src/syscall/mem.rs`, `map_kernel_image` and `map_ap_trampoline` in
@@ -116,14 +121,15 @@ controls below as specified.
   the kernel's small draws for identifiers come from a per-CPU buffered block, whose undrawn bytes,
   at most 136 per CPU, a compromise of the generator's state exposes, and nothing drawn before it.
 
-**Fuzz targets and proof harnesses.** None covers this boundary: no fuzz target drives a syscall,
-and no proof harness covers a syscall's argument checks or a capability lookup.
+**Fuzz targets and proof harnesses.** The `proofs` module of `core/kernel/src/mm/user_span.rs`
+proves, for every address, length and user-half top, that the constructor admits exactly the spans
+in the user range, unchanged, that its clamp passes no span above the top, and that every part taken
+of a span or of the IPC buffer page lies in it ([testing.md](testing.md) § Bounded verification);
+CI's `kani` jobs run them. No fuzz target drives a syscall, and no proof harness covers a syscall's
+other argument checks or a capability lookup.
 
 **Gaps.**
 
-- The user-half check of a copied span is made in each handler's own code; no type carries a checked
-  span, and the copies themselves do not check it (`core/kernel/src/uaccess.rs`). SMAP and `SUM` do
-  not stop a kernel-half address, so a handler that omits the check copies kernel memory.
 - On riscv64 the data bounds of the capability lookup are the only transient-execution defence: the
   RVA23 floor defines no speculation control
   ([core/kernel/docs/transient-execution.md](../core/kernel/docs/transient-execution.md) § Scope).

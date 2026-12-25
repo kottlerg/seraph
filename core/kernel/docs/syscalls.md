@@ -168,23 +168,23 @@ On `ECALL` from U-mode:
 
 `SYS_GETRANDOM`, `SYS_ENTROPY_CONTRIBUTE`, `SYS_THREAD_READ_REGS`, `SYS_THREAD_WRITE_REGS`,
 `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_ASPACE_HARVEST`, `SYS_THREAD_LIST_PAGES`,
-`SYS_THREAD_READ_EXT_REGS`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE` (on the first page of
-each entry, § `SYS_MEMORY_WRITE`) are restartable: a fault
-of the kernel's copy to or from the caller's buffer is handled as
-[docs/fault-handling.md § Kernel Copies](../../../docs/fault-handling.md#kernel-copies)
-specifies. With a fault handler bound to the caller, the fault is delivered as `FAULT_KIND_VM`
-from the syscall instruction, and on `FAULT_REPLY_RESUME` the syscall re-executes from its start:
-`dispatch` writes no return value, and the frame's instruction pointer names the syscall
-instruction (x86-64 rewinds `rip` by the two bytes of `SYSCALL`; RISC-V leaves `sepc` at the
-`ecall`). An unhandled fault, and every fault with no handler bound, fails the syscall with
-`InvalidAddress`. A restartable syscall changes nothing visible outside the call before its copy
-and writes no register of the caller's frame, so the re-execution sees its argument registers as
-the first call did (on x86-64, the `rcx` and `r11` that `SYSCALL` overwrites carry no argument);
-a syscall made restartable MUST meet the same rule. A copy fault the live tables already satisfy
-(a stale TLB entry, or on riscv64 a leaf that lacks the A or D bit the access needs, which the
-kernel sets) is retried in the kernel and reaches neither the handler nor the caller. The
-IPC buffer copies are not restartable: their faults fail or lose the transfer as
-§ `SYS_IPC_BUFFER_SET` states.
+`SYS_THREAD_READ_EXT_REGS`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE` (on the first page of each
+entry, § `SYS_MEMORY_WRITE`) are restartable: a fault of the kernel's copy to or from the caller's
+buffer is handled as [docs/fault-handling.md § Kernel
+Copies](../../../docs/fault-handling.md#kernel-copies) specifies. With a fault handler bound to the
+caller, the fault is delivered as `FAULT_KIND_VM` from the syscall instruction, and on
+`FAULT_REPLY_RESUME` the syscall re-executes from its start: `dispatch` writes no return value, and
+the frame's instruction pointer names the syscall instruction (x86-64 rewinds `rip` by the two bytes
+of `SYSCALL`; RISC-V leaves `sepc` at the `ecall`). An unhandled fault, and every fault with no
+handler bound, fails the syscall with `InvalidAddress`, as does, before any copy and with no fault
+delivered, a buffer not wholly in the user range (§ Memory Syscalls). A restartable syscall changes
+nothing visible outside the call before its copy and writes no register of the caller's frame, so
+the re-execution sees its argument registers as the first call did (on x86-64, the `rcx` and `r11`
+that `SYSCALL` overwrites carry no argument); a syscall made restartable MUST meet the same rule. A
+copy fault the live tables already satisfy (a stale TLB entry, or on riscv64 a leaf that lacks the A
+or D bit the access needs, which the kernel sets) is retried in the kernel and reaches neither the
+handler nor the caller. The IPC buffer copies are not restartable: their faults fail or lose the
+transfer as § `SYS_IPC_BUFFER_SET` states.
 
 ### Continued Syscalls
 
@@ -1618,8 +1618,9 @@ RISC-V).
 
 ## Memory Syscalls
 
-The user range a mapping syscall accepts is `[USER_VA_FLOOR, user_va_top)`: `USER_VA_FLOOR`
-(64 KiB, `abi/syscall`) keeps the lowest pages of every address space unmapped (see
+The user range a mapping syscall accepts, and in which every user buffer a syscall copies must lie,
+is `[USER_VA_FLOOR, user_va_top)`: `USER_VA_FLOOR` (64 KiB, `abi/syscall`) keeps the lowest pages
+of every address space unmapped (see
 [docs/memory-model.md § Userspace Layout](../../../docs/memory-model.md#userspace-layout)), and
 `user_va_top` is the top of the user half (`SystemInfoType::UserVaTop`).
 
@@ -2745,7 +2746,7 @@ to finish.
 
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Observe), `InvalidState`
 (thread neither stopped and descheduled nor blocked), `InvalidArgument` (buffer too small,
-null pointer, or no register frame), `InvalidAddress` (buffer outside the user half, or a fault on
+null pointer, or no register frame), `InvalidAddress` (buffer outside the user range, or a fault on
 it that is unhandled; restartable, § Restartable Syscalls).
 
 ---
@@ -2800,7 +2801,7 @@ that switch to finish.
 (thread neither stopped and descheduled nor fault-blocked, a thread blocked in a syscall
 included, or stopped by an address-space hold), `InvalidArgument` (buffer too small, null
 pointer, no register frame, or illegal register values), `InvalidAddress` (buffer outside
-the user half, or a fault on it that is unhandled; restartable, § Restartable Syscalls).
+the user range, or a fault on it that is unhandled; restartable, § Restartable Syscalls).
 
 ---
 
@@ -2841,7 +2842,7 @@ not ([docs/capability-model.md § Thread](../../../docs/capability-model.md#thre
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidState` (the
 thread has exited, has no address space, or its address space's teardown has begun),
 `InvalidArgument` (`len` 0 or above `MAX_THREAD_MEM_COPY`), `InvalidAddress` (`[va, va + len)` or
-the buffer not wholly in the user half, a null buffer, a page of the range not present, mapped by
+the buffer not wholly in the user range, a page of the range not present, mapped by
 no 4 KiB leaf, device memory, or above the top of RAM, the buffer on a page of device memory or
 above the top of RAM, which the kernel copies only through its map of RAM, or a fault on the buffer
 that is unhandled; restartable, § Restartable Syscalls).
@@ -2960,8 +2961,8 @@ the layout belongs to the space, not to the thread.
 
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidState` (as for
 `SYS_THREAD_READ_MEM`), `InvalidArgument` (`max_runs` 0 or above `MAX_PAGE_RUNS`),
-`InvalidAddress` (`start` not page-aligned or above the top of the user half, a null array, the
-array not wholly in the user half or on a page of device memory or above the top of RAM, or a fault
+`InvalidAddress` (`start` not page-aligned or above the top of the user half, the array
+not wholly in the user range or on a page of device memory or above the top of RAM, or a fault
 on it that is unhandled; restartable, § Restartable Syscalls).
 
 ---
@@ -3012,8 +3013,8 @@ the state is register state.
 
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Observe), `InvalidState` (thread
 neither stopped and descheduled nor blocked), `InvalidArgument` (`len` 0 or above
-`MAX_THREAD_MEM_COPY`, or the thread has no save area), `InvalidAddress` (a null buffer, the buffer
-not wholly in the user half or on a page of device memory or above the top of RAM, or a fault on it
+`MAX_THREAD_MEM_COPY`, or the thread has no save area), `InvalidAddress` (the buffer not
+wholly in the user range or on a page of device memory or above the top of RAM, or a fault on it
 that is unhandled; restartable, § Restartable Syscalls).
 
 ---
@@ -4025,7 +4026,7 @@ accessed bits. A pager calls it to find cold pages.
 | # | Name | Description |
 |---|---|---|
 | 0 | `aspace_cap` | AddressSpace capability (Map rights) |
-| 1 | `va` | Page-aligned first page of the range (user half, at or above `USER_VA_FLOOR`) |
+| 1 | `va` | Page-aligned first page of the range (user range) |
 | 2 | `pages` | Page count, `1..=MAX_HARVEST_PAGES` (4096) |
 | 3 | `bitmap_ptr` | Destination of the `pages.div_ceil(8)`-byte bitmap in the caller's address space |
 | 4 | `flags` | `HARVEST_SPLIT` (bit 0), or 0; any other bit is refused |
@@ -4068,10 +4069,9 @@ the right does not.
 
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Map), `InvalidArgument` (`flags`
 sets a bit other than `HARVEST_SPLIT`, `pages` 0 or above `MAX_HARVEST_PAGES`, or the range's end
-overflows), `InvalidAddress` (`va` not
-page-aligned, the range not wholly in the user half at or above `USER_VA_FLOOR`, a null bitmap,
-the bitmap not wholly in the user half, or a fault on the bitmap that is unhandled; restartable,
-§ Restartable Syscalls). A failed call clears no accessed bit.
+overflows), `InvalidAddress` (`va` not page-aligned, the range or the bitmap not wholly in the user
+range, or a fault on the bitmap that is unhandled; restartable, § Restartable Syscalls). A failed
+call clears no accessed bit.
 
 ---
 
@@ -4228,7 +4228,7 @@ data words, or caps, then fails with `InvalidArgument`).
 **Capability requirement:** None — acts on the calling thread implicitly.
 
 **Errors:** `InvalidAddress` (non-zero `virt` not page-aligned, or outside the user
-half), `InvalidCapability` (no current thread).
+range), `InvalidCapability` (no current thread).
 
 ---
 
@@ -4534,7 +4534,7 @@ kernel's per-CPU forward-secure generator; userspace holds no generator state.
 
 | # | Name | Description |
 |---|---|---|
-| 0 | `buf` | Destination buffer VA (must lie wholly in the user half) |
+| 0 | `buf` | Destination buffer VA (must lie wholly in the user range) |
 | 1 | `len` | Bytes to write (`1..=MAX_GETRANDOM_LEN`; `0` is a no-op) |
 
 **Return:** `rax`/`a0`: the number of bytes written (always `len` on success —
@@ -4547,9 +4547,8 @@ name no object and confer no authority; the call is draw-only and injects no
 entropy.
 
 **Errors:** `InvalidArgument` (`len > MAX_GETRANDOM_LEN`); `InvalidAddress`
-(null buffer, a span not wholly within the user half, or a fault on the span that is
-unhandled; restartable, § Restartable Syscalls); `WouldBlock` (pool not yet seeded —
-unreachable in practice).
+(a span not wholly within the user range, or a fault on the span that is unhandled; restartable,
+§ Restartable Syscalls); `WouldBlock` (pool not yet seeded — unreachable in practice).
 
 Callers fill larger buffers by looping in `MAX_GETRANDOM_LEN`-byte chunks; the per-call
 cap bounds the per-call interrupt-off window of the kernel draw (see
@@ -4569,7 +4568,7 @@ marks the pool seeded on their account.
 | # | Name | Description |
 |---|---|---|
 | 0 | `entropy_cap` | `EntropyControl` capability carrying `Contribute` |
-| 1 | `buf` | Source buffer VA (must lie wholly in the user half) |
+| 1 | `buf` | Source buffer VA (must lie wholly in the user range) |
 | 2 | `len` | Bytes to contribute (`1..=MAX_ENTROPY_CONTRIBUTE_LEN`, 256; `0` is a no-op) |
 
 **Return:** `rax`/`a0`: 0 on success; negative `SyscallError` on failure. A call absorbs all
@@ -4581,8 +4580,8 @@ changes the pool, a kernel-managed resource, so unlike `SYS_GETRANDOM` the call 
 
 **Errors**, checked in this order: `InvalidCapability` (the handle names no `EntropyControl`
 cap); `InsufficientRights` (the cap lacks `Contribute`); `InvalidArgument`
-(`len > MAX_ENTROPY_CONTRIBUTE_LEN`); `InvalidAddress` (null buffer, or a span not wholly within
-the user half); `WouldBlock` (pool not yet seeded; unreachable from userspace, since the pool is
+(`len > MAX_ENTROPY_CONTRIBUTE_LEN`); `InvalidAddress` (a span not wholly within the user
+range); `WouldBlock` (pool not yet seeded; unreachable from userspace, since the pool is
 seeded in Phase 5, before any process runs); `InvalidAddress` (a fault on the span that is
 unhandled; restartable, § Restartable Syscalls).
 
@@ -4608,7 +4607,7 @@ caller as the log's reader ([kernel-log.md](kernel-log.md) § Readers).
 | 0 | `klog_cap` | `KernelLog` capability carrying `Read` |
 | 1 | `from_seq` | Sequence number of the first record wanted; `0` for the one after the committed mark |
 | 2 | `ack_seq` | The last record the reader has written or given up |
-| 3 | `buf` | Destination buffer VA (must lie wholly in the user half) |
+| 3 | `buf` | Destination buffer VA (must lie wholly in the user range) |
 | 4 | `len` | Buffer length: `0`, or `KLOG_RECORD_MAX..=KLOG_READ_MAX` |
 
 The call first raises the committed mark to `ack_seq`, never past the newest record and never
@@ -4631,8 +4630,8 @@ text, UTF-8 with no line end, padded with zero bytes to a whole word.
 
 **Errors**, checked in this order: `InvalidCapability` (the handle names no `KernelLog` cap);
 `InsufficientRights` (the cap lacks `Read`); `InvalidArgument` (`len` past `KLOG_READ_MAX`, or
-non-zero and below `KLOG_RECORD_MAX`); `InvalidAddress` (`len > 0` and a null buffer, or a span
-not wholly within the user half, or on a page of device memory or above the top of RAM);
+non-zero and below `KLOG_RECORD_MAX`); `InvalidAddress` (`len > 0` and a span
+not wholly within the user range, or on a page of device memory or above the top of RAM);
 `InvalidAddress` (a fault on the span that is unhandled; restartable, § Restartable Syscalls). The
 acknowledgement only raises the mark, and the attach follows every copy, so a faulted call that
 re-executes changes nothing twice.

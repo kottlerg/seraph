@@ -16,7 +16,7 @@
 //! - `reply_tcb`: pointer to the thread to wake on IPC reply.
 //! - `trap_frame`: pointer to the user register snapshot on the kernel stack.
 //! - `is_user`: true for user-mode threads.
-//! - `ipc_buffer`: virtual address of the per-thread IPC buffer page (0 = none).
+//! - `ipc_buffer`: the per-thread IPC buffer page, checked when registered.
 //! - `wakeup_value`: value deposited by the waker that claims this thread's IPC
 //!   wait (notification bits, event payload, wait-set badge, or 0 for a timeout
 //!   or drain); `wakeup_tag` carries an event entry's second word beside it.
@@ -1414,12 +1414,12 @@ pub struct ThreadControlBlock
     pub cspace_epoch: u32,
 
     // === IPC buffer ===
-    /// Virtual address of the per-thread IPC buffer page (0 = not registered).
+    /// The per-thread IPC buffer page, `None` when not registered.
     ///
     /// Registered by `SYS_IPC_BUFFER_SET`. IPC data words are read from / written
     /// to this page when `data_count > 0`. Owned by the thread itself: only its
     /// own syscalls read or write it (the IPC buffer row).
-    pub ipc_buffer: u64,
+    pub ipc_buffer: Option<crate::mm::user_span::UserPage>,
 
     /// Wakeup value delivered to this thread when its IPC wait is claimed.
     ///

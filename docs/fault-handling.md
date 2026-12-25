@@ -506,7 +506,10 @@ more never reads or writes device memory: a page no leaf maps with the access ta
 above, and a page whose leaf maps device memory or a frame above the top of RAM fails the syscall
 with `InvalidAddress` at once, which no handler's reply changes.
 
-The kernel cannot tell an address the pager registered from one it did not; the handler's reply
+A buffer that does not lie wholly in the user range `[USER_VA_FLOOR, user_va_top())`
+([memory-model.md](memory-model.md) § Userspace Layout) fails the syscall with `InvalidAddress`
+before any copy, and no fault reaches the handler: no page outside that range can be mapped. Within
+it, the kernel cannot tell an address the pager registered from one it did not; the handler's reply
 decides, as for a user-mode access. The registered IPC buffer page
 ([syscalls.md § `SYS_IPC_BUFFER_SET`](../core/kernel/docs/syscalls.md#sys_ipc_buffer_set-42)) is
 not a caller-supplied buffer here: the kernel reads and writes it during IPC, around effects the

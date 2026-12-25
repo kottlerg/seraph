@@ -25,6 +25,10 @@
 #[cfg(not(test))]
 use super::UserFrame;
 #[cfg(not(test))]
+use crate::mm::UserSpan;
+#[cfg(not(test))]
+use crate::mm::user_span::{Caller, Target};
+#[cfg(not(test))]
 use crate::uaccess::RestartableError;
 // The host-test stubs keep the arch frame type in their signatures.
 #[cfg(test)]
@@ -2909,17 +2913,6 @@ unsafe fn set_affinity_locked(
     }
 }
 
-/// Whether `[base, base + len)` lies wholly in the user half: it neither wraps
-/// nor reaches `user_va_top`. A kernel-half address must never reach a copy:
-/// the direct-map copy of `AddressSpace::copy_user_bytes` walks only user
-/// tables, and SMAP and SUM gate only user pages for the caller's buffer.
-#[cfg(not(test))]
-fn user_range(base: u64, len: usize) -> bool
-{
-    base.checked_add(len as u64)
-        .is_some_and(|end| end <= crate::mm::user_va_top())
-}
-
 /// A reference on the `AddressSpace` object a thread executes in
 /// (`sched::pin_thread_aspace`), released on drop. Dropped in syscall context
 /// with no lock held, before any park, as a `PinnedCap` is.
@@ -2995,17 +2988,16 @@ impl Drop for AspacePin
     }
 }
 
-/// The validated `(target VA, caller buffer, length)` of a thread-memory call.
+/// The target span and the caller's buffer of a thread-memory call, both of its
+/// length.
 ///
 /// # Errors
-/// - `InvalidArgument`: `len` is 0 or above `MAX_THREAD_MEM_COPY`.
-/// - `InvalidAddress`: either range is not wholly in the user half, or the
-///   buffer is null.
+/// - `InvalidArgument`: the length is 0 or above `MAX_THREAD_MEM_COPY`.
+/// - `InvalidAddress`: either range is not wholly in the user range
+///   ([`UserSpan::new`]).
 #[cfg(not(test))]
-fn thread_mem_args(tf: UserFrame) -> Result<(u64, u64, usize), SyscallError>
+fn thread_mem_args(tf: UserFrame) -> Result<(UserSpan<Target>, UserSpan<Caller>), SyscallError>
 {
-    let va = tf.arg(1);
-    let buf = tf.arg(2);
     let Ok(len) = usize::try_from(tf.arg(3))
     else
     {
@@ -3015,19 +3007,10 @@ fn thread_mem_args(tf: UserFrame) -> Result<(u64, u64, usize), SyscallError>
     {
         return Err(SyscallError::InvalidArgument);
     }
-    if buf == 0 || !user_range(va, len) || !user_range(buf, len)
-    {
-        return Err(SyscallError::InvalidAddress);
-    }
-    // The target span is clamped to the user half as data: `copy_user_bytes`
-    // walks the target's page tables at `va` in software, so on a path past a
-    // mispredicted refusal it walks the empty span at 0, never the kernel half
-    // of the root (core/kernel/docs/capability-internals.md
-    // § Speculative-Execution Hardening). Architecturally the span is
-    // unchanged.
-    let (va, span) = crate::arch::nospec::mask_span_u64(va, len as u64, crate::mm::user_va_top());
-    let len = usize::try_from(span).unwrap_or(0);
-    Ok((va, buf, len))
+    Ok((
+        UserSpan::new(tf.arg(1), len)?,
+        UserSpan::new(tf.arg(2), len)?,
+    ))
 }
 
 /// `SYS_THREAD_READ_MEM` (60): copy bytes from a thread's address space into
@@ -3051,28 +3034,28 @@ pub fn sys_thread_read_mem(tf: UserFrame) -> Result<u64, RestartableError>
 {
     use crate::mm::address_space::UserCopy;
 
-    let (va, buf, len) = thread_mem_args(tf)?;
+    let (target, buf) = thread_mem_args(tf)?;
     // SAFETY: a syscall handler, which holds `staged` only until it returns
     // and neither parks nor yields meanwhile (a faulted user copy returns,
     // and the call is re-executed from its start).
     let stage = unsafe { super::scratch::thread_mem() };
-    // `thread_mem_args` bounds `len` by the buffer's size.
-    let staged = stage.get_mut(..len).ok_or(SyscallError::InvalidArgument)?;
+    // `thread_mem_args` bounds the length by the buffer's size.
+    let staged = stage
+        .get_mut(..buf.size())
+        .ok_or(SyscallError::InvalidArgument)?;
     {
         let pin = AspacePin::of_thread(tf.arg(0))?;
-        // SAFETY: pin keeps the space allocated; [va, va + len) is in the
-        // user half (thread_mem_args); no lock is held.
+        // SAFETY: pin keeps the space allocated; no lock is held.
         unsafe {
             pin.aspace()
-                .copy_user_bytes(va, UserCopy::Read(&mut *staged))
+                .copy_user_bytes(target, UserCopy::Read(&mut *staged))
         }?;
     }
     // Nothing before this copy changed anything visible outside the call,
     // so a fault re-executes it from the start.
-    // SAFETY: syscall context; buf is the validated user destination span, of
-    // staged's len bytes; no lock is held.
+    // SAFETY: syscall context; no lock is held.
     unsafe { crate::uaccess::copy_to_caller(buf, staged)? };
-    Ok(len as u64)
+    Ok(buf.size() as u64)
 }
 
 /// `SYS_THREAD_WRITE_MEM` (61): copy bytes from the caller's buffer into a
@@ -3102,7 +3085,7 @@ pub fn sys_thread_write_mem(tf: UserFrame) -> Result<u64, RestartableError>
 {
     use crate::mm::address_space::{TextWrite, UserCopy};
 
-    let (va, buf, len) = thread_mem_args(tf)?;
+    let (target, buf) = thread_mem_args(tf)?;
     let flags = tf.arg(4);
     if flags & !syscall::THREAD_MEM_TEXT != 0
     {
@@ -3120,20 +3103,20 @@ pub fn sys_thread_write_mem(tf: UserFrame) -> Result<u64, RestartableError>
     // and neither parks nor yields meanwhile (a faulted user copy returns,
     // and the call is re-executed from its start).
     let stage = unsafe { super::scratch::thread_mem() };
-    // `thread_mem_args` bounds `len` by the buffer's size.
-    let staged = stage.get_mut(..len).ok_or(SyscallError::InvalidArgument)?;
+    // `thread_mem_args` bounds the length by the buffer's size.
+    let staged = stage
+        .get_mut(..buf.size())
+        .ok_or(SyscallError::InvalidArgument)?;
     // Copy in before the target is touched, so a fault re-executes a call
     // that has changed nothing.
-    // SAFETY: syscall context; buf is the validated user source span, of
-    // staged's len bytes; no lock is held.
+    // SAFETY: syscall context; no lock is held.
     unsafe { crate::uaccess::copy_from_caller(&mut *staged, buf)? };
     {
         let pin = AspacePin::of_thread(tf.arg(0))?;
-        // SAFETY: pin keeps the space allocated; [va, va + len) is in the
-        // user half (thread_mem_args); no lock is held.
+        // SAFETY: pin keeps the space allocated; no lock is held.
         unsafe {
             pin.aspace().copy_user_bytes(
-                va,
+                target,
                 UserCopy::Write {
                     src: &*staged,
                     text,
@@ -3187,13 +3170,13 @@ pub fn sys_thread_list_pages(tf: UserFrame) -> Result<u64, RestartableError>
         .and_then(|max| max.checked_mul(core::mem::size_of::<PageRun>()))
         .ok_or(SyscallError::InvalidArgument)?;
     let top = crate::mm::user_va_top();
-    if !start.is_multiple_of(crate::mm::PAGE_SIZE as u64)
-        || start > top
-        || buf == 0
-        || !user_range(buf, bytes)
+    // The start names where a walk begins, not a buffer: any address up to the
+    // top, with no floor, so no UserSpan.
+    if !start.is_multiple_of(crate::mm::PAGE_SIZE as u64) || start > top
     {
         return Err(SyscallError::InvalidAddress.into());
     }
+    let buf = UserSpan::new(buf, bytes)?;
     // The span is clamped to the user half as data: the walk reads the
     // target's page tables in software, so on a path past a mispredicted
     // refusal it walks the empty span at 0, never the kernel half of the root
@@ -3224,9 +3207,9 @@ pub fn sys_thread_list_pages(tf: UserFrame) -> Result<u64, RestartableError>
     // so a fault re-executes it from the start; the secondary return
     // register, an argument register, is written only after it.
     let runs = staged.get(..written).ok_or(SyscallError::InvalidArgument)?;
-    // SAFETY: syscall context; buf is the validated user destination span, of
-    // at least `written` bytes; no lock is held.
-    unsafe { crate::uaccess::copy_to_caller(buf, runs)? };
+    let dst = buf.part(0, written).ok_or(SyscallError::InvalidAddress)?;
+    // SAFETY: syscall context; no lock is held.
+    unsafe { crate::uaccess::copy_to_caller(dst, runs)? };
     tf.set_ipc_return(count as u64, resume);
     Ok(count as u64)
 }
@@ -3270,10 +3253,7 @@ pub fn sys_thread_read_ext_regs(tf: UserFrame) -> Result<u64, RestartableError>
     {
         return Err(SyscallError::InvalidArgument.into());
     }
-    if buf == 0 || !user_range(buf, len)
-    {
-        return Err(SyscallError::InvalidAddress.into());
-    }
+    let buf = UserSpan::new(buf, len)?;
     // The length is clamped as data, so on a path past a mispredicted refusal
     // the copy stays within the scratch buffer (core/kernel/docs/
     // capability-internals.md § Speculative-Execution Hardening).
@@ -3335,9 +3315,9 @@ pub fn sys_thread_read_ext_regs(tf: UserFrame) -> Result<u64, RestartableError>
     // Nothing before this copy changed anything visible outside the call, so
     // a fault re-executes it from the start; the secondary return register,
     // an argument register, is written only after it.
-    // SAFETY: syscall context; buf is the validated user destination span, of
-    // at least staged's n bytes; no lock is held.
-    unsafe { crate::uaccess::copy_to_caller(buf, staged)? };
+    let dst = buf.part(0, n).ok_or(SyscallError::InvalidAddress)?;
+    // SAFETY: syscall context; no lock is held.
+    unsafe { crate::uaccess::copy_to_caller(dst, staged)? };
     tf.set_ipc_return(n as u64, size);
     Ok(n as u64)
 }
@@ -3367,7 +3347,7 @@ pub fn sys_thread_read_ext_regs(tf: UserFrame) -> Result<u64, RestartableError>
 ///   `Blocked`.
 /// - `InvalidArgument`: the buffer is too small or null, or the thread has no
 ///   register frame.
-/// - `InvalidAddress`: the buffer lies outside the user half or is not
+/// - `InvalidAddress`: the buffer lies outside the user range or is not
 ///   writable.
 /// - A [`RestartableError::Faulted`] copy, which the dispatcher delivers to the
 ///   caller's fault handler (re-executing the call on resume) or fails with
@@ -3464,14 +3444,7 @@ pub fn sys_thread_read_regs(tf: UserFrame) -> Result<u64, RestartableError>
     {
         return Err(SyscallError::InvalidArgument.into());
     }
-    // The destination must lie wholly in the user half: SMAP/SUM gate only
-    // accesses to user pages, so without this a kernel-half buf_ptr would let the
-    // copy write the target's register frame into kernel memory at an
-    // attacker-chosen VA.
-    if !user_range(buf_ptr, copy_size)
-    {
-        return Err(SyscallError::InvalidAddress.into());
-    }
+    let buf = UserSpan::new(buf_ptr, copy_size)?;
 
     // Copy the snapshot to the user buffer with fault recovery: an unbacked or
     // read-only buffer reaches the dispatcher as a restartable fault instead of
@@ -3479,11 +3452,10 @@ pub fn sys_thread_read_regs(tf: UserFrame) -> Result<u64, RestartableError>
     // outside the call, so a re-execution reads the target afresh; the
     // secondary return register, an argument register, is written only after
     // it.
-    // SAFETY: frame holds copy_size initialised bytes; buf_ptr is the
-    //         validated user destination span.
-    unsafe {
-        crate::uaccess::copy_to_user_restartable(buf_ptr, frame.as_ptr().cast::<u8>(), copy_size)?;
-    }
+    // SAFETY: frame was zeroed and then written whole, so its copy_size bytes
+    // are initialised; it outlives the slice.
+    let image = unsafe { core::slice::from_raw_parts(frame.as_ptr().cast::<u8>(), copy_size) };
+    crate::uaccess::copy_to_user_restartable(buf, image)?;
 
     let state_code = match hold
     {
@@ -3517,7 +3489,7 @@ pub fn sys_thread_read_regs(tf: UserFrame) -> Result<u64, RestartableError>
 ///   fault-blocked.
 /// - `InvalidArgument`: the buffer is too small or null, the thread has no
 ///   register frame, or the frame carries illegal register values.
-/// - `InvalidAddress`: the buffer lies outside the user half or is not
+/// - `InvalidAddress`: the buffer lies outside the user range or is not
 ///   readable.
 /// - A [`RestartableError::Faulted`] copy, handled as for
 ///   [`sys_thread_read_regs`].
@@ -3573,28 +3545,18 @@ pub fn sys_thread_write_regs(tf: UserFrame) -> Result<u64, RestartableError>
     {
         return Err(SyscallError::InvalidArgument.into());
     }
-    // The source must lie wholly in the user half: SMAP/SUM gate only accesses to
-    // user pages, so without this a kernel-half buf_ptr would let the copy read
-    // kernel memory at an attacker-chosen VA into the register frame.
-    if !user_range(buf_ptr, copy_size)
-    {
-        return Err(SyscallError::InvalidAddress.into());
-    }
+    let buf = UserSpan::new(buf_ptr, copy_size)?;
 
     // Copy from user into a stack-local TrapFrame, then validate. Never write
     // directly to the target's trap_frame before validation. The copy is
     // fault-recovered: an unbacked source reaches the dispatcher as a
     // restartable fault, and the target is untouched until after the copy.
     let mut tmp: MaybeUninit<ArchTF> = MaybeUninit::zeroed();
-    // SAFETY: tmp is valid for copy_size writes; buf_ptr is the validated user
-    //         source span.
-    unsafe {
-        crate::uaccess::copy_from_user_restartable(
-            tmp.as_mut_ptr().cast::<u8>(),
-            buf_ptr,
-            copy_size,
-        )?;
-    }
+    // SAFETY: tmp's copy_size bytes are zeroed, and the slice, which ends with
+    // the copy, is the only reference to them.
+    let image =
+        unsafe { core::slice::from_raw_parts_mut(tmp.as_mut_ptr().cast::<u8>(), copy_size) };
+    crate::uaccess::copy_from_user_restartable(image, buf)?;
 
     // SAFETY: tmp was zero-initialized, so every byte is a valid bit pattern for
     // ArchTF regardless of how much copy_from_user wrote before any fault.

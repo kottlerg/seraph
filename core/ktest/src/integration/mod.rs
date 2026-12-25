@@ -103,6 +103,7 @@ pub mod thread_upcall;
 pub mod tlb_coherency;
 pub mod tlb_widen_retry;
 pub mod user_mode_controls;
+pub mod user_span;
 pub mod varstore_isolation;
 pub mod wait_concurrency;
 pub mod write_regs_blocked_syscall;
@@ -391,6 +392,7 @@ pub fn run_all(ctx: &TestContext)
         "integration::fault_syscall_buffer",
         fault_syscall_buffer::run(ctx)
     );
+    run_integration_test!("integration::user_span", user_span::run(ctx));
     run_integration_test!(
         "integration::aspace_harvest_no_fault",
         aspace_harvest_no_fault::run(ctx)

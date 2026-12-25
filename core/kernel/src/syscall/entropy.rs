@@ -18,6 +18,8 @@
 
 #[cfg(not(test))]
 use super::UserFrame;
+use crate::mm::UserSpan;
+use crate::mm::user_span::Caller;
 #[cfg(not(test))]
 use crate::uaccess::RestartableError;
 #[cfg(not(test))]
@@ -26,7 +28,7 @@ use syscall::{MAX_ENTROPY_CONTRIBUTE_LEN, SyscallError};
 
 /// `SYS_GETRANDOM` (55): fill `[buf, buf+len)` with CSPRNG bytes.
 ///
-/// arg0 = destination buffer VA (user half), arg1 = length in bytes.
+/// arg0 = destination buffer VA (user range), arg1 = length in bytes.
 ///
 /// Returns the number of bytes written (always `len` on success — the kernel
 /// never blocks for entropy once the pool is seeded). `len == 0` is a no-op.
@@ -37,7 +39,7 @@ use syscall::{MAX_ENTROPY_CONTRIBUTE_LEN, SyscallError};
 ///
 /// # Errors
 /// - `InvalidArgument` — `len > MAX_GETRANDOM_LEN`.
-/// - `InvalidAddress` — null buffer, or the span is not wholly in the user half.
+/// - `InvalidAddress` — the span is not wholly in the user range (`UserSpan::new`).
 /// - `WouldBlock` — the entropy pool is not yet seeded (unreachable in practice:
 ///   the pool is seeded in Phase 5, before any userspace process runs).
 /// - A [`RestartableError::Faulted`] copy, which the dispatcher delivers or
@@ -68,17 +70,7 @@ pub fn sys_getrandom(tf: UserFrame) -> Result<u64, RestartableError>
     {
         return Err(SyscallError::InvalidArgument.into());
     };
-    // The whole span must be non-null and lie within the user half (no wrap
-    // into kernel/non-canonical territory).
-    let user_va_top = crate::mm::user_va_top();
-    if buf_ptr == 0
-        || buf_ptr >= user_va_top
-        || buf_ptr
-            .checked_add(len as u64)
-            .is_none_or(|end| end > user_va_top)
-    {
-        return Err(SyscallError::InvalidAddress.into());
-    }
+    let buf = UserSpan::new(buf_ptr, len)?;
     // Defensive: turn the kernel-internal "draw before seeded" invariant into an
     // enforced error on this userspace entry point rather than relying on a
     // debug-only assert inside `fill_bytes`.
@@ -92,29 +84,24 @@ pub fn sys_getrandom(tf: UserFrame) -> Result<u64, RestartableError>
     // access window that `copy_to_user_restartable` opens.
     crate::entropy::fill_bytes(dst);
 
-    // The span was range-validated above; the copy is additionally fault-recovered,
-    // so an in-range-but-unbacked or read-only buffer reaches the dispatcher as a
-    // restartable fault rather than faulting the kernel.
-    // SAFETY: dst is valid for `len` reads; buf_ptr is the validated user span.
-    unsafe {
-        crate::uaccess::copy_to_user_restartable(buf_ptr, dst.as_ptr(), len)?;
-    }
+    // An unbacked or read-only buffer reaches the dispatcher as a restartable
+    // fault rather than faulting the kernel.
+    crate::uaccess::copy_to_user_restartable(buf, dst)?;
 
     Ok(len as u64)
 }
 
 /// The span `SYS_ENTROPY_CONTRIBUTE` copies, from its buffer VA `buf` and
-/// length `len`, checked after its capability: the number of bytes to copy,
-/// at most [`MAX_ENTROPY_CONTRIBUTE_LEN`], or `0` for the no-op `len == 0`.
+/// length `len`, checked after its capability: at most
+/// [`MAX_ENTROPY_CONTRIBUTE_LEN`] bytes, or `None` for the no-op `len == 0`.
 ///
-/// `user_va_top` is the first address above the user half, and `seeded`
-/// whether the pool holds its initial seed. The checks run in the order the
-/// errors list.
+/// `seeded` is whether the pool holds its initial seed. The checks run in the
+/// order the errors list.
 ///
 /// # Errors
 /// - `InvalidArgument`: `len > MAX_ENTROPY_CONTRIBUTE_LEN`.
-/// - `InvalidAddress`: `len > 0` and a null `buf`, or a span not wholly in
-///   the user half.
+/// - `InvalidAddress`: `len > 0` and a span not wholly in the user range
+///   ([`UserSpan::new`]).
 /// - `WouldBlock`: `len > 0` and the pool not yet seeded.
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -124,9 +111,8 @@ pub fn sys_getrandom(tf: UserFrame) -> Result<u64, RestartableError>
 pub fn contribute_span(
     buf: u64,
     len: u64,
-    user_va_top: u64,
     seeded: bool,
-) -> Result<usize, SyscallError>
+) -> Result<Option<UserSpan<Caller>>, SyscallError>
 {
     let len = usize::try_from(len)
         .ok()
@@ -134,21 +120,19 @@ pub fn contribute_span(
         .ok_or(SyscallError::InvalidArgument)?;
     if len == 0
     {
-        return Ok(0);
+        return Ok(None);
     }
-    if buf == 0
-        || buf >= user_va_top
-        || buf
-            .checked_add(len as u64)
-            .is_none_or(|end| end > user_va_top)
-    {
-        return Err(SyscallError::InvalidAddress);
-    }
+    // The length bound above is a branch. Bound it again as data, so a copy
+    // that a mispredicted check lets run writes no user-chosen byte past the
+    // stage (core/kernel/docs/capability-internals.md § Speculative-Execution
+    // Hardening).
+    let len = crate::arch::nospec::mask_index(len, MAX_ENTROPY_CONTRIBUTE_LEN + 1);
+    let span = UserSpan::new(buf, len)?;
     if !seeded
     {
         return Err(SyscallError::WouldBlock);
     }
-    Ok(len)
+    Ok(Some(span))
 }
 
 /// The kernel stack copy of a contribution, wiped when it goes out of scope:
@@ -168,7 +152,7 @@ impl Drop for ContributeStage
 /// `SYS_ENTROPY_CONTRIBUTE` (65): mix `[buf, buf+len)` into the entropy pool.
 ///
 /// arg0 = `EntropyControl` capability handle (requires `Contribute`),
-/// arg1 = source buffer VA (user half), arg2 = length in bytes.
+/// arg1 = source buffer VA (user range), arg2 = length in bytes.
 ///
 /// Returns 0. The bytes are copied to the kernel stack, absorbed into the
 /// central pool, and the copy is wiped. The call gives the bytes no entropy
@@ -187,7 +171,6 @@ impl Drop for ContributeStage
 #[cfg(not(test))]
 pub fn sys_entropy_contribute(tf: UserFrame) -> Result<u64, RestartableError>
 {
-    use crate::arch::nospec;
     use crate::cap::slot::EntropyRights;
 
     let handle = tf.arg(0);
@@ -208,33 +191,20 @@ pub fn sys_entropy_contribute(tf: UserFrame) -> Result<u64, RestartableError>
     // with interrupts disabled and no lock held.
     let _cap = unsafe { super::lookup_cap(cspace, handle, EntropyRights::CONTRIBUTE) }?;
 
-    let len = contribute_span(
-        buf_ptr,
-        len,
-        crate::mm::user_va_top(),
-        crate::entropy::is_seeded(),
-    )?;
-    if len == 0
+    let Some(buf) = contribute_span(buf_ptr, len, crate::entropy::is_seeded())?
+    else
     {
         return Ok(0);
-    }
-    // The length bound above is a branch. Bound it again as data, so a copy
-    // that a mispredicted check lets run writes no user-chosen byte past the
-    // stage (core/kernel/docs/capability-internals.md § Speculative-Execution
-    // Hardening).
-    let len = nospec::mask_index(len, MAX_ENTROPY_CONTRIBUTE_LEN + 1);
+    };
     let mut stage = ContributeStage([0u8; MAX_ENTROPY_CONTRIBUTE_LEN]);
-    // The span was range-validated above; the copy is additionally
-    // fault-recovered, so an in-range but unbacked buffer reaches the
-    // dispatcher as a restartable fault rather than faulting the kernel.
-    // SAFETY: the stage is valid for `len` bytes of writes (`len` is at most
-    // its size); buf_ptr is the validated user span.
-    unsafe {
-        crate::uaccess::copy_from_user_restartable(stage.0.as_mut_ptr(), buf_ptr, len)?;
-    }
+    // The span is at most the stage's size.
+    let staged = stage.0.get_mut(..buf.size()).unwrap_or_default();
+    // An unbacked buffer reaches the dispatcher as a restartable fault rather
+    // than faulting the kernel.
+    crate::uaccess::copy_from_user_restartable(staged, buf)?;
     // The absorb takes the pool lock, so it runs after the user copy, outside
     // the SMAP/SUM access window the copy opens.
-    crate::entropy::pool::absorb(stage.0.get(..len).unwrap_or_default());
+    crate::entropy::pool::absorb(staged);
     Ok(0)
 }
 
@@ -247,6 +217,14 @@ mod tests
     const TOP: u64 = 0x0000_8000_0000_0000;
     const MAX: u64 = MAX_ENTROPY_CONTRIBUTE_LEN as u64;
 
+    /// The size of the span `checked` holds.
+    fn size(
+        checked: Result<Option<UserSpan<Caller>>, SyscallError>,
+    ) -> Result<Option<usize>, SyscallError>
+    {
+        checked.map(|span| span.map(UserSpan::size))
+    }
+
     // Defect guarded: a length past the cap copied into the fixed-size kernel
     // stage, or refused with another error than `InvalidArgument`, which is
     // checked ahead of the address and the seeding state.
@@ -254,16 +232,16 @@ mod tests
     fn a_length_past_the_cap_is_invalid_argument_first()
     {
         assert_eq!(
-            contribute_span(0, MAX + 1, TOP, false),
+            contribute_span(0, MAX + 1, false),
             Err(SyscallError::InvalidArgument)
         );
         assert_eq!(
-            contribute_span(0x1000, u64::MAX, TOP, true),
+            contribute_span(0x1_0000, u64::MAX, true),
             Err(SyscallError::InvalidArgument)
         );
         assert_eq!(
-            contribute_span(0x1000, MAX, TOP, true),
-            Ok(MAX_ENTROPY_CONTRIBUTE_LEN)
+            size(contribute_span(0x1_0000, MAX, true)),
+            Ok(Some(MAX_ENTROPY_CONTRIBUTE_LEN))
         );
     }
 
@@ -272,8 +250,8 @@ mod tests
     #[test]
     fn a_zero_length_is_a_no_op_whatever_the_buffer()
     {
-        assert_eq!(contribute_span(0, 0, TOP, false), Ok(0));
-        assert_eq!(contribute_span(u64::MAX, 0, TOP, true), Ok(0));
+        assert_eq!(contribute_span(0, 0, false), Ok(None));
+        assert_eq!(contribute_span(u64::MAX, 0, true), Ok(None));
     }
 
     // Defect guarded: a null buffer, one in the kernel half, or one whose
@@ -284,12 +262,12 @@ mod tests
         for (buf, len) in [(0, 1), (TOP, 1), (TOP - 8, 16), (u64::MAX - 4, 16)]
         {
             assert_eq!(
-                contribute_span(buf, len, TOP, true),
+                contribute_span(buf, len, true),
                 Err(SyscallError::InvalidAddress),
                 "buf {buf:#x} len {len}"
             );
         }
-        assert_eq!(contribute_span(TOP - 16, 16, TOP, true), Ok(16));
+        assert_eq!(size(contribute_span(TOP - 16, 16, true)), Ok(Some(16)));
     }
 
     // Defect guarded: a contribution accepted before the pool is seeded,
@@ -300,11 +278,11 @@ mod tests
     fn an_unseeded_pool_is_would_block_after_the_argument_checks()
     {
         assert_eq!(
-            contribute_span(0x1000, 32, TOP, false),
+            contribute_span(0x1_0000, 32, false),
             Err(SyscallError::WouldBlock)
         );
         assert_eq!(
-            contribute_span(0, 32, TOP, false),
+            contribute_span(0, 32, false),
             Err(SyscallError::InvalidAddress)
         );
     }

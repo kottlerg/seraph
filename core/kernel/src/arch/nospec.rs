@@ -58,9 +58,23 @@ pub fn mask_index_u64(index: u64, bound: u64) -> u64
 /// object of `size` bytes, else `(0, 0)`, computed without a branch. A span
 /// whose end overflows lies outside.
 ///
+/// `size` MUST be below `u64::MAX`, as every object's size and every user
+/// half's top is: an end that overflows is taken as `u64::MAX`, which must lie
+/// past the object.
+///
 /// For a span a caller checks against an object and then walks frame by
 /// frame: the walk of a mispredicted check covers nothing, never a frame past
 /// the object.
+#[inline]
+#[must_use]
+pub fn mask_span_u64(offset: u64, len: u64, size: u64) -> (u64, u64)
+{
+    mask_span_with(offset, len, size, speculation::index_mask)
+}
+
+/// [`mask_span_u64`], with [`index_mask`]'s contract given by `index_mask`, for
+/// a check whose bounded proofs cannot reach the inline assembly
+/// (`mm::user_span`). Kernel code passes [`index_mask`].
 #[inline]
 #[must_use]
 #[expect(
@@ -68,11 +82,16 @@ pub fn mask_index_u64(index: u64, bound: u64) -> u64
     reason = "`usize` is 64 bits wide on every kernel target (asserted above), so `u64 as usize` \
               and back are exact"
 )]
-pub fn mask_span_u64(offset: u64, len: u64, size: u64) -> (u64, u64)
+pub fn mask_span_with(
+    offset: u64,
+    len: u64,
+    size: u64,
+    index_mask: impl FnOnce(usize, usize) -> usize,
+) -> (u64, u64)
 {
     let end = offset.saturating_add(len);
     // All-ones when `size < end`, the span the caller refuses.
-    let outside = speculation::index_mask(size as usize, end as usize) as u64;
+    let outside = index_mask(size as usize, end as usize) as u64;
     (offset & !outside, len & !outside)
 }
 

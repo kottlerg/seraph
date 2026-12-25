@@ -63,7 +63,11 @@ use boot_protocol::{InitSegment, SegmentFlags};
 
 use crate::cpu_mask::{AtomicCpuMask, MaskSource};
 use crate::mm::PAGE_SIZE;
+#[cfg(not(test))]
+use crate::mm::UserSpan;
 use crate::mm::paging::phys_to_virt;
+#[cfg(not(test))]
+use crate::mm::user_span::{Caller, Target};
 use syscall::SyscallError;
 
 // Init stack page count is part of the init protocol ABI; the init VA layout
@@ -2300,13 +2304,12 @@ impl AddressSpace
         unsafe { translate_user_page(self.root_virt, virt) }
     }
 
-    /// Copy between the user range `[va, va + len)` of this address space and
-    /// a kernel buffer through the kernel's direct map, for
-    /// `SYS_THREAD_READ_MEM` and `SYS_THREAD_WRITE_MEM`; `len` is the
-    /// buffer's. All or nothing: under `pt_lock` every page of the range is
-    /// checked first, then copied, so an unmap or remap, which takes the same
-    /// lock, cannot run between the check and the copy, and the frames stay
-    /// mapped (and so unfreed) until the copy ends.
+    /// Copy between `span` of this address space and a kernel buffer of its
+    /// size through the kernel's direct map, for `SYS_THREAD_READ_MEM` and
+    /// `SYS_THREAD_WRITE_MEM`. All or nothing: under `pt_lock` every page of
+    /// the span is checked first, then copied, so an unmap or remap, which
+    /// takes the same lock, cannot run between the check and the copy, and the
+    /// frames stay mapped (and so unfreed) until the copy ends.
     ///
     /// Each page must be mapped by a 4 KiB user leaf of normal memory below
     /// the top of RAM ([`thread_mem_page_check`]); a
@@ -2326,23 +2329,23 @@ impl AddressSpace
     ///
     /// # Safety
     /// The address space must stay allocated for the call (the caller holds
-    /// a reference on its object), and `[va, va + len)` must lie in the user
-    /// half. The caller holds no `pt_lock` and no lock a shootdown IPI's
-    /// handler takes.
+    /// a reference on its object). The caller holds no `pt_lock` and no lock a
+    /// shootdown IPI's handler takes.
     #[cfg(not(test))]
     pub unsafe fn copy_user_bytes(
         &self,
-        va: u64,
+        span: UserSpan<Target>,
         mut copy: UserCopy<'_>,
     ) -> Result<(), SyscallError>
     {
         use crate::arch::current::paging::{translate_user_page, user_leaf_flags, user_leaf_grant};
 
-        let (len, write) = match &copy
+        let (buffer, write) = match &copy
         {
             UserCopy::Read(dst) => (dst.len(), None),
             UserCopy::Write { src, text } => (src.len(), Some(*text)),
         };
+        let (va, len) = (span.base(), span.copy_size(buffer));
         let ram_top = crate::mm::init::ram_top();
         crate::percpu::preempt_disable();
         self.pt_lock();
@@ -2425,13 +2428,13 @@ impl AddressSpace
         checked
     }
 
-    /// Copy between a kernel buffer and `[va, va + len)` of this address space,
-    /// the calling thread's own memory, `len` being the kernel buffer's
-    /// length, through the direct map. Every page is checked under `pt_lock`
+    /// Copy between a kernel buffer and `span` of this address space, the
+    /// calling thread's own memory, of the buffer's size, through the direct
+    /// map. Every page is checked under `pt_lock`
     /// ([`caller_page_check`]) and the bytes move under the same hold, so no
     /// unmap or remap of the span falls between the check and the copy. The
     /// kernel thus touches no device memory for the copy, whatever the caller
-    /// maps at `va`, and takes no fault. The copy sets no accessed or dirty
+    /// maps there, and takes no fault. The copy sets no accessed or dirty
     /// bit in the span's leaves.
     ///
     /// Nothing is copied when a page fails the check.
@@ -2447,24 +2450,24 @@ impl AddressSpace
     ///
     /// # Safety
     /// The address space must be the calling thread's, which keeps it
-    /// allocated for the call, and `[va, va + len)` must lie in the user half.
-    /// The caller holds no `pt_lock` and no lock a shootdown IPI's handler
-    /// takes.
+    /// allocated for the call. The caller holds no `pt_lock` and no lock a
+    /// shootdown IPI's handler takes.
     #[cfg(not(test))]
     pub unsafe fn copy_caller_memory(
         &self,
-        va: u64,
+        span: UserSpan<Caller>,
         mut copy: CallerCopy<'_>,
     ) -> Result<(), crate::uaccess::RestartableError>
     {
         use crate::arch::current::paging::{translate_user_page, user_leaf_flags};
         use crate::uaccess::{RestartableError, UserCopyFault};
 
-        let (len, access) = match &copy
+        let (buffer, access) = match &copy
         {
             CallerCopy::From(dst) => (dst.len(), CallerAccess::Read),
             CallerCopy::To(src) => (src.len(), CallerAccess::Write),
         };
+        let (va, len) = (span.base(), span.copy_size(buffer));
         let ram_top = crate::mm::init::ram_top();
         crate::percpu::preempt_disable();
         self.pt_lock();
@@ -2480,7 +2483,7 @@ impl AddressSpace
             caller_page_check(flags, phys, ram_top, access).map_err(|stop| match stop
             {
                 SourceStop::Fault => RestartableError::Faulted(UserCopyFault {
-                    // offset < len, inside the caller's span in the user half.
+                    // offset < len, inside the caller's span.
                     va: va.wrapping_add(span.offset as u64),
                     write: access == CallerAccess::Write,
                 }),
@@ -2545,8 +2548,8 @@ impl AddressSpace
         checked
     }
 
-    /// Translate the `pages` pages of this address space from `src`,
-    /// page-aligned, in ascending order, for one batch of `SYS_MEMORY_WRITE`,
+    /// Translate the pages of `src`, page-aligned and whole pages of this
+    /// address space, in ascending order, for one batch of `SYS_MEMORY_WRITE`,
     /// and hand each page's frame to `pin` under `pt_lock`, which raises its
     /// frame-map count. Each page must pass [`memory_write_source_check`].
     /// Stops at the first page that fails it or whose frame `pin` refuses.
@@ -2567,15 +2570,13 @@ impl AddressSpace
     /// frame.
     ///
     /// # Safety
-    /// The address space must stay allocated for the call, and
-    /// `[src, src + pages * PAGE_SIZE)` must lie in the user half. The caller
-    /// holds no `pt_lock` and no lock a shootdown IPI's handler takes. `pin`
-    /// must not block or take a lock.
+    /// The address space must be the calling thread's and stay allocated for the
+    /// call. The caller holds no `pt_lock` and no lock a shootdown IPI's handler
+    /// takes. `pin` must not block or take a lock.
     #[cfg(not(test))]
     pub unsafe fn pin_source_frames(
         &self,
-        src: u64,
-        pages: usize,
+        src: UserSpan<Caller>,
         mut pin: impl FnMut(u64) -> Result<(), ()>,
     ) -> Result<(), (usize, SourceStop)>
     {
@@ -2585,14 +2586,11 @@ impl AddressSpace
         crate::percpu::preempt_disable();
         self.pt_lock();
         let mut walk = || {
-            for index in 0..pages
+            for (index, page) in page_spans(src.base(), src.size()).enumerate()
             {
-                // Inside the caller's span, so neither the product nor the sum
-                // wraps.
-                let va = src.wrapping_add((index as u64).wrapping_mul(PAGE_SIZE as u64));
                 // SAFETY: root_virt is the valid root; pt_lock is held, so no
                 // concurrent walk edits the tables.
-                let leaf = unsafe { translate_user_page(self.root_virt, va) };
+                let leaf = unsafe { translate_user_page(self.root_virt, page.page) };
                 let (phys, flags) = match leaf
                 {
                     Some((phys, pte)) => (phys, user_leaf_flags(pte)),

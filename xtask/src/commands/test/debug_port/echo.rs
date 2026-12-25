@@ -40,8 +40,9 @@ use crate::context::Context;
 use crate::disk::DiskLayout;
 use crate::guest::Guest;
 use crate::qemu::{
-    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu, RiscvZkr,
-    SecondDisk, X86Paging, X86ShadowStack, build_qemu_argv, validate_sysroot_for_launch,
+    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu,
+    RiscvZicfiss, RiscvZkr, SecondDisk, X86Paging, X86ShadowStack, build_qemu_argv,
+    validate_sysroot_for_launch,
 };
 use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
@@ -145,6 +146,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,
         riscv_zkr: RiscvZkr::On,
+        riscv_zicfiss: RiscvZicfiss::On,
         idle_wait: crate::qemu::IdleWait::Off,
         x86_paging: X86Paging::Four,
         x86_shadow_stack: X86ShadowStack::Off,

@@ -109,11 +109,13 @@ controls below as specified.
   selection leaves open is logged as vulnerable
   ([core/kernel/docs/transient-execution.md](../core/kernel/docs/transient-execution.md);
   `core/kernel/src/arch/x86_64/vulnerability.rs`, `core/kernel/src/arch/x86_64/mitigation.rs`).
-- Kernel stacks have guard pages, and on x86-64 a CET supervisor shadow stack checks every kernel
-  return where the CPU reports `CET_SS` and no transient-execution control the kernel selected
-  rewrites a return
+- Kernel stacks have guard pages, and a supervisor shadow stack checks every kernel return whose
+  address was in memory: on x86-64 a CET one, where the CPU reports `CET_SS` and no
+  transient-execution control the kernel selected rewrites a return, and on riscv64 a Zicfiss one,
+  where every hart has the extension and the firmware grants it
   ([core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md);
-  `core/kernel/src/mm/stack_guard.rs`, `core/kernel/src/arch/x86_64/shadow_stack.rs`).
+  `core/kernel/src/mm/stack_guard.rs`, `core/kernel/src/arch/x86_64/shadow_stack.rs`,
+  `core/kernel/src/arch/riscv64/shadow_stack.rs`).
 - `SYS_GETRANDOM` is draw-only and forward secret across the boundary, and the one path that adds to
   the entropy pool needs an `EntropyControl` capability carrying `Contribute`
   ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Scope and threat model;
@@ -136,8 +138,8 @@ other argument checks or a capability lookup.
 - The x86-64 transient-execution controls are not yet validated on affected hardware
   ([#1123](https://github.com/kottlerg/seraph/issues/1123)), and the CET shadow stack not on AMD
   parts or bare metal ([#1124](https://github.com/kottlerg/seraph/issues/1124),
-  [#1160](https://github.com/kottlerg/seraph/issues/1160)). riscv64 kernel shadow stacks are design
-  intent, not yet implemented ([#1154](https://github.com/kottlerg/seraph/issues/1154)).
+  [#1160](https://github.com/kottlerg/seraph/issues/1160)). The riscv64 shadow stack has run only
+  under QEMU's TCG, which does not enforce that a shadow-stack access stays in a shadow-stack page.
 - Cache-based side channels outside the transient-execution classes, frequency-scaling channels and
   Rowhammer are accepted and unmitigated ([capability-model.md](capability-model.md)
   § Microarchitectural Isolation).
@@ -188,6 +190,22 @@ service executes as built, since procmgr verified it.
   (init, devmgr, svcmgr and std's `Command` through `ipc::bootstrap::serve_round_until`; vfsd and
   sessiond in their own round code, `bootstrap_loop` in `services/vfsd/src/worker.rs` and the
   `answer` functions of `services/sessiond/src/view.rs` and `services/sessiond/src/statement.rs`).
+- init-logd, which serves the master log endpoint until real-logd takes it over, checks each request
+  through the same gate against `ipc::init_log::TABLE`: real-logd's rows, so a badge real-logd makes
+  no sender slot for gets none that the handover would pass on, and the handover labels on an
+  un-badged SEND alone. A process that logs holds a badged SEND, on which it can neither drain
+  init-logd nor end it; real-logd is given an un-badged one for the handover, and procmgr and
+  svcmgr, which hold one to mint the others from, are trusted not to send the two labels
+  (`services/init/src/logging.rs`;
+  [handover-protocol.md](../services/logd/docs/handover-protocol.md) § Answers before the release).
+- std's release handler, a thread in each process that has opened a file, checks each request on the
+  process's release endpoint through the same gate against `ipc::fs_release::TABLE`, which admits a
+  driver's `FS_RELEASE_MEMORY` with its cookie alone; the handler then takes the cookie only for the
+  `File` whose badge the request came on, so a driver releases no page of another driver's file
+  (`runtime/ruststd/src/sys/fs/release_handler.rs`).
+- A service that serves one endpoint from a pool of threads, as procmgr and devmgr do, gives the
+  pool its table, and the pool's worker hands its handler an admitted request alone
+  (`shared/recv-pool`).
 - svcmgr, pwrmgr, timed and crashd check every request through the same gate before any handler
   runs: svcmgr's service endpoint against `svcmgr_labels::TABLE`, pwrmgr's against
   `pwrmgr_labels::TABLE`, timed's against `timed_labels::TABLE`, and crashd's live-core endpoint
@@ -560,10 +578,11 @@ service executes as built, since procmgr verified it.
   a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's block, an input event word, the
   reason a `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, a
   bootstrap round's (`ipc::bootstrap::TABLE`), svcmgr's, pwrmgr's, timed's, crashd's two, the
-  `stopsrc` fixture's and a debugger's (`procmgr_labels::DEBUGGER_TABLE`), memmgr's
-  `memmgr_labels::TABLE`, logd's master-endpoint and session-endpoint tables (`log_labels::TABLE`,
-  `SESSION_TABLE`) and logd's read of each minter request, devmgr's, acpid's and the IOMMU drivers'
-  tables, procmgr's tables of its service and crash endpoints (`procmgr_labels::TABLE`,
+  `stopsrc`, `memhog` and `crasher` fixtures' and a debugger's (`procmgr_labels::DEBUGGER_TABLE`),
+  memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and session-endpoint tables
+  (`log_labels::TABLE`, `SESSION_TABLE`), init-logd's (`init_log::TABLE`), std's release handler's
+  (`fs_release::TABLE`) and logd's read of each minter request, devmgr's, acpid's and the IOMMU
+  drivers' tables, procmgr's tables of its service and crash endpoints (`procmgr_labels::TABLE`,
   `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`) and its read of each request
   (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's (`swapd_labels::TABLE`) and the view
   service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its

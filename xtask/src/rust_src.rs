@@ -722,17 +722,21 @@ fn install_wrappers(ctx: &BuildContext, mirror: &Path) -> Result<()>
 }
 
 /// The shim's install name for the fuzz build's `RUSTC_WORKSPACE_WRAPPER`.
-const SANCOV_WRAPPER: &str = "sancov-rustc";
+pub const SANCOV_WRAPPER: &str = "sancov-rustc";
+
+/// The shim's install name for the riscv64 kernel build's `RUSTC_WRAPPER`.
+pub const SHADOW_STACK_WRAPPER: &str = "shadow-stack-rustc";
 
 /// Build the `seraph-wrapper-shim` crate (a no-op when nothing changed) and
-/// install it as `sancov-rustc` in `dir`, for `cargo xtask fuzz`; return the
-/// installed path. The mode needs no toolchain mirror: cargo passes the
-/// wrapper the rustc it runs.
-pub fn install_sancov_wrapper(ctx: &BuildContext, dir: &Path) -> Result<PathBuf>
+/// install it as `name`, [`SANCOV_WRAPPER`] or [`SHADOW_STACK_WRAPPER`], in
+/// `target/xtask/<dir>/`; return the installed path. Neither mode needs a
+/// toolchain mirror: cargo passes the wrapper the rustc it runs.
+pub fn install_rustc_wrapper(ctx: &BuildContext, dir: &str, name: &str) -> Result<PathBuf>
 {
+    let dir = ctx.target_dir.join("xtask").join(dir);
     let shim_binary = build_shim_binary(ctx)?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let dst = dir.join(install_name_for(SANCOV_WRAPPER));
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let dst = dir.join(install_name_for(name));
     if dst.symlink_metadata().is_ok()
     {
         fs::remove_file(&dst).with_context(|| format!("removing {}", dst.display()))?;

@@ -801,6 +801,11 @@ for the receive-side state machine.
 | `label` | `8` |
 | `data[0]` | Release cookie identifying the Memory cap |
 
+The release endpoint serves this request alone. The client checks it through the request gate
+against `ipc::fs_release::TABLE` ([IPC Design](../../../docs/ipc-design.md) § Request Contract): any
+other label, another word count or a capability is refused `REQUEST_REFUSED`, which the driver takes
+as any reply.
+
 The client unmaps the matching Memory cap and replies with
 [`FS_RELEASE_ACK`](#label-9-fs_release_ack). The release arrives on the
 SEND of the open that read the page, whose badge the client chose, so the

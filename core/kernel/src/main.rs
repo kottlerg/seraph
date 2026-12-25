@@ -577,7 +577,8 @@ unsafe fn kernel_entry_post_rebase(
 
     // Decide whether the kernel runs on shadow stacks (x86-64: when the BSP
     // reports CET shadow stacks and the Phase-1 transient-execution selection
-    // rewrites no return; riscv64: never), before the per-CPU storage
+    // rewrites no return; riscv64: when every hart advertises Zicfiss and the
+    // firmware lets the boot hart turn its shadow stacks on), before the per-CPU storage
     // below keeps each CPU's shadow-stack pages and before any Thread slot is
     // sized (core/kernel/docs/return-address-integrity.md).
     #[cfg(not(test))]
@@ -796,10 +797,10 @@ unsafe fn kernel_entry_post_rebase(
         let cpu_pages = unsafe { sched::cpu_shadow_pages(0) };
         // SAFETY: Phase 5 on the BSP alone, interrupts disabled, shadow
         // stacks decided on; Phase 4 laid out and converted the BSP's pages.
-        unsafe { arch::current::shadow_stack::prepare_boot_cpu(allocator, cpu_pages) };
-        // SAFETY: after `prepare_boot_cpu`, interrupts disabled, from this
-        // function, which never returns.
-        unsafe { arch::current::shadow_stack::enable() };
+        let top = unsafe { arch::current::shadow_stack::prepare_boot_cpu(allocator, cpu_pages) };
+        // SAFETY: after `prepare_boot_cpu`, which returned `top`, interrupts
+        // disabled, from this function, which never returns.
+        unsafe { arch::current::shadow_stack::enable(top) };
         kprintln!("shadow stacks: on");
     }
     // SAFETY: IDT installed and interrupts initialized above; syscall entry
@@ -2155,10 +2156,10 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
         let cpu_pages = unsafe { sched::cpu_shadow_pages(cpu_id as usize) };
         // SAFETY: on this AP, at ring 0 / S-mode with interrupts disabled, on
         // its idle stack; the BSP laid out and converted its pages in Phase 4.
-        unsafe { arch::current::shadow_stack::prepare_ap(cpu_pages) };
-        // SAFETY: after `prepare_ap`, interrupts disabled, from this function,
-        // which never returns.
-        unsafe { arch::current::shadow_stack::enable() };
+        let top = unsafe { arch::current::shadow_stack::prepare_ap(cpu_pages) };
+        // SAFETY: after `prepare_ap`, which returned `top`, interrupts
+        // disabled, from this function, which never returns.
+        unsafe { arch::current::shadow_stack::enable(top) };
     }
     ap_step::record(ap_step::Step::ShadowStack);
 

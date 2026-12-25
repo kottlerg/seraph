@@ -604,6 +604,14 @@ impl<'m, Op: Copy> Admitted<'m, Op>
         self.msg.badge
     }
 
+    /// The whole request, for a decoder that reads a message, and for a server
+    /// that reads the request beside facts of its own.
+    #[must_use]
+    pub const fn message(&self) -> &'m IpcMessage
+    {
+        self.msg
+    }
+
     /// Data word `idx`, as [`IpcMessage::word`] reads it: zero past the words
     /// the request carries, whose count is at least the row's least.
     ///

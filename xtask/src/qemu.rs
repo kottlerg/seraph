@@ -204,6 +204,37 @@ impl IdleWait
 }
 
 crate::argparse::value_enum! {
+    /// Whether the guest RISC-V CPU implements `Zicfiss` shadow stacks.
+    ///
+    /// With it, and with firmware that grants S-mode its use, the kernel runs on
+    /// shadow stacks; without it, the kernel's shadow-stack instructions do
+    /// nothing and it boots as it would without them
+    /// (core/kernel/docs/return-address-integrity.md). Explicit both ways,
+    /// against QEMU default drift.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RiscvZicfiss
+    {
+        /// Implement `Zicfiss` (`zicfiss=on`) — the default.
+        On,
+        /// Leave `Zicfiss` out (`zicfiss=off`).
+        Off,
+    }
+}
+
+impl RiscvZicfiss
+{
+    /// `-cpu` property suffix that pins the guest's `Zicfiss`.
+    fn cpu_zicfiss_prop(self) -> &'static str
+    {
+        match self
+        {
+            Self::On => ",zicfiss=on",
+            Self::Off => ",zicfiss=off",
+        }
+    }
+}
+
+crate::argparse::value_enum! {
     /// Whether the guest RISC-V CPU implements the `Zkr` entropy source.
     ///
     /// With it, the firmware grants S-mode the `seed` CSR and the kernel's
@@ -1067,6 +1098,9 @@ pub struct QemuLaunchSpec<'a>
     /// Whether the guest CPU implements `Zkr`; riscv64 only, ignored on
     /// `x86_64`.
     pub riscv_zkr: RiscvZkr,
+    /// Whether the guest CPU implements `Zicfiss` shadow stacks; riscv64 only,
+    /// ignored on `x86_64`.
+    pub riscv_zicfiss: RiscvZicfiss,
     /// Whether the guest CPU offers the idle loop's monitored wait.
     pub idle_wait: IdleWait,
     /// Guest paging depth; `x86_64` only, ignored on riscv64.
@@ -1822,6 +1856,12 @@ fn extend_riscv(args: &mut Vec<String>, spec: &QemuLaunchSpec, execution: Execut
     // grants S-mode when the hart has it, so the kernel's hardware RNG draws
     // from it; the source is optional, and `--riscv-zkr off` boots without it.
     //
+    // The `zicfiss` property (`RiscvZicfiss::cpu_zicfiss_prop`, on by default;
+    // the profile makes Zicfiss optional and the model leaves it out) gives the
+    // hart the shadow stacks the kernel runs on when the firmware (OpenSBI)
+    // grants them, so a wrong return address faults;
+    // `--riscv-zicfiss off` boots without them.
+    //
     // The `zawrs` property (`IdleWait::riscv_cpu_prop`, off by default, the
     // one mandate of the profile the guest leaves out) gives the hart Zawrs,
     // whose `WRS.NTO` the kernel's idle loop waits in.
@@ -1831,8 +1871,9 @@ fn extend_riscv(args: &mut Vec<String>, spec: &QemuLaunchSpec, execution: Execut
     args.extend([
         "-cpu".into(),
         format!(
-            "rva23s64,ssaia=on,smaia=on{}{}{}",
+            "rva23s64,ssaia=on,smaia=on{}{}{}{}",
             spec.riscv_zkr.cpu_zkr_prop(),
+            spec.riscv_zicfiss.cpu_zicfiss_prop(),
             spec.idle_wait.riscv_cpu_prop(),
             spec.riscv_mmu.cpu_satp_props()
         ),
@@ -2251,6 +2292,7 @@ mod tests
             incoming: None,
             riscv_mmu: RiscvMmu::Sv48,
             riscv_zkr: RiscvZkr::On,
+            riscv_zicfiss: RiscvZicfiss::On,
             idle_wait: IdleWait::Off,
             x86_paging: X86Paging::Four,
             x86_shadow_stack: X86ShadowStack::Off,
@@ -2307,6 +2349,20 @@ mod tests
         let cpu = cpu_arg(&argv);
         assert!(cpu.contains(",zkr=off"));
         assert!(!cpu.contains(",zkr=on"));
+    }
+
+    #[test]
+    fn argv_reflects_riscv_zicfiss()
+    {
+        let argv = build_qemu_argv(&riscv_spec(1, 512)).unwrap();
+        assert!(cpu_arg(&argv).contains(",zicfiss=on"));
+
+        let mut spec = riscv_spec(1, 512);
+        spec.riscv_zicfiss = RiscvZicfiss::Off;
+        let argv = build_qemu_argv(&spec).unwrap();
+        let cpu = cpu_arg(&argv);
+        assert!(cpu.contains(",zicfiss=off"));
+        assert!(!cpu.contains(",zicfiss=on"));
     }
 
     #[test]
@@ -2505,6 +2561,7 @@ mod tests
             incoming: Some("exec:cat state.bin"),
             riscv_mmu: RiscvMmu::Sv48,
             riscv_zkr: RiscvZkr::On,
+            riscv_zicfiss: RiscvZicfiss::On,
             idle_wait: IdleWait::Off,
             x86_paging: X86Paging::Four,
             x86_shadow_stack: X86ShadowStack::Off,
@@ -2548,6 +2605,7 @@ mod tests
             incoming: None,
             riscv_mmu: RiscvMmu::Sv48,
             riscv_zkr: RiscvZkr::On,
+            riscv_zicfiss: RiscvZicfiss::On,
             idle_wait: IdleWait::Off,
             x86_paging,
             x86_shadow_stack: X86ShadowStack::Off,

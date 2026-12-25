@@ -4,15 +4,19 @@
 // shared/ipc/src/property/fs.rs
 
 //! An fs driver's per-session endpoint requests and replies as they are read
-//! (`fs_labels`). The table that admits the requests is
-//! `namespace_protocol::driver::TABLE`, which that crate's property checks.
+//! (`fs_labels`), and the gate of the release endpoint a process serves a
+//! driver on (`fs_release::TABLE`). The table that admits the requests a driver
+//! serves is `namespace_protocol::driver::TABLE`, which that crate's property
+//! checks.
 
 use super::Input;
-use crate::{IpcMessage, fs_labels};
+use crate::{IpcMessage, fs_labels, fs_release};
 
-/// The checks of an fs driver's per-session endpoint on `input`.
+/// The checks of an fs driver's per-session endpoint and of a process's
+/// release endpoint on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
+    input.gate_holds(&fs_release::TABLE);
     fs_endpoint_requests_hold(input.message());
 }
 
@@ -106,10 +110,18 @@ pub(crate) fn fs_endpoint_reply_reads_what_it_carries(msg: &IpcMessage)
 #[cfg(test)]
 mod tests
 {
-    use super::super::seeds::seed_messages;
+    use super::super::seeds::{reach, seed_messages};
     use crate::fs_labels::{
         EndpointOp, FS_ADD_SESSION_ENDPOINT, FS_END_SESSION_ENDPOINT, decode_endpoint,
     };
+
+    // Defect caught: no seed that reaches the release endpoint's row, so the
+    // search starts from no input its gate admits.
+    #[test]
+    fn a_seed_reaches_the_release_row()
+    {
+        assert!(reach(&crate::fs_release::TABLE));
+    }
 
     // Defect caught: seeds that no longer reach a whole add and a whole end,
     // so the search starts from neither request past the decoder's refusal.

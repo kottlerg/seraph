@@ -83,7 +83,7 @@ core/kernel/
 │   │       ├── pmu.rs          # SBI PMU counters: describe, configure, grant
 │   │       ├── console.rs      # Early serial (ns16550 MMIO UART) output
 │   │       ├── entropy.rs      # Zkr seed CSR hardware RNG; cycle counter for jitter
-│   │       ├── shadow_stack.rs # Kernel shadow stacks: off (Zicfiss not yet built)
+│   │       ├── shadow_stack.rs # Zicfiss supervisor shadow stacks: decision, pages, enable
 │   │       └── speculation.rs  # Bound mask (sltu/neg), opaque identity, no-op enumeration
 │   ├── mm/                     # Memory management subsystem
 │   │   ├── mod.rs
@@ -196,8 +196,8 @@ class and logs it, and `arch/x86_64/mitigation.rs` selects and applies the entry
 controls it calls for; see [`docs/transient-execution.md`](docs/transient-execution.md).
 Hardware shadow stacks protect the kernel's return addresses where the hardware has them and,
 on x86-64, no selected transient-execution control rewrites a return:
-CET SHSTK on x86-64 (`arch/x86_64/shadow_stack.rs`), implemented; Zicfiss on riscv64, design
-intent, not yet implemented; see
+CET SHSTK on x86-64 (`arch/x86_64/shadow_stack.rs`) and Zicfiss on riscv64
+(`arch/riscv64/shadow_stack.rs`); see
 [`docs/return-address-integrity.md`](docs/return-address-integrity.md).
 
 ### `mm/`

@@ -618,8 +618,7 @@ fn build(ctx: &BuildContext) -> Result<PathBuf>
     {
         Asan::Off
     };
-    let wrapper =
-        rust_src::install_sancov_wrapper(ctx, &ctx.target_dir.join("xtask").join("fuzz-shim"))?;
+    let wrapper = rust_src::install_rustc_wrapper(ctx, "fuzz-shim", rust_src::SANCOV_WRAPPER)?;
     step(&format!(
         "Building the fuzz targets for {host} (AddressSanitizer {})",
         if asan == Asan::On

@@ -12238,8 +12238,9 @@ unsafe fn current_marked_to_leave(
 /// uncharged does not hold it there. A thread queued
 /// here that outranks the running one is not the tick's to decide: the
 /// interrupt's return to user mode does ([`preempt_if_outranked`]).
-/// Also expires this CPU's sleep list, runs the BSP's watchdog checks and the
-/// per-CPU load balancer, and posts this CPU's `SOLE_REF` return-work bit while the
+/// Also flushes the TLB of a CPU behind the guard epoch (riscv64 with shadow
+/// stacks on; `mm::stack_guard::flush_if_behind`), expires this CPU's sleep
+/// list, runs the BSP's watchdog checks and the per-CPU load balancer, and posts this CPU's `SOLE_REF` return-work bit while the
 /// sole-reference table has work, whichever CPU left it, so the next return to
 /// user mode of any CPU a tick reaches makes a pass
 /// (core/kernel/docs/capability-internals.md § Sole-Reference Observers). This
@@ -12256,6 +12257,16 @@ pub unsafe fn timer_tick()
     if BOOT_TRANSIENT_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
     {
         return;
+    }
+
+    // Bounds how long this CPU can keep a writable translation of a page that
+    // became another thread's shadow stack (`mm::stack_guard::hole`).
+    if crate::arch::current::paging::SHADOW_STACKS_BY_EPOCH
+        && crate::arch::current::shadow_stack::enabled()
+    {
+        // SAFETY: an interrupt handler, so interrupts are disabled, on a CPU
+        // whose per-CPU pointer is installed.
+        unsafe { crate::mm::stack_guard::flush_if_behind() };
     }
 
     // A mark, or fired nodes a pass left, on any CPU: this CPU's next return
@@ -13001,9 +13012,11 @@ pub unsafe fn enter() -> !
     unsafe {
         crate::arch::current::cpu::set_kernel_trap_stack(kernel_stack_top);
     }
-    // Point the shadow-stack token register at init's shadow stack for the
-    // same reason, with shadow stacks on (x86-64 `IA32_PL0_SSP`; a no-op
-    // otherwise): `switch` loads it at every later switch-in.
+    // Give the CPU init's shadow stack, with shadow stacks on; `switch` does so
+    // at every later switch-in. x86-64 points `IA32_PL0_SSP` at its token, for
+    // the first entry from user mode. riscv64 moves `ssp` to it here, so no
+    // frame live before this call may return after it, but this one, which
+    // never does.
     // SAFETY: ring 0 / S-mode with interrupts disabled above, on the BSP,
     // which runs init next.
     unsafe {

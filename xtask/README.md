@@ -65,6 +65,7 @@ xtask/
 │   ├── rust_src.rs             # In-project toolchain sysroot with the ruststd overlay
 │   ├── signing/                # Signing of packed images, the signing identity, the trust
 │   │                           #   store (§ Signing); trust requests (request.rs)
+│   ├── shadow_stack_check.rs   # The riscv64 kernel return-address check over the machine code
 │   ├── socket_dir.rs           # Private short directory for the unix sockets QEMU and swtpm serve
 │   ├── stack_sizes.rs          # The riscv64 kernel frame check over `.stack_sizes`
 │   ├── stall_record.rs         # The stall record of a virtio-blk request in flight (run --runs,
@@ -92,7 +93,7 @@ xtask/
 │   │       ├── host.rs         # The unit tests (TEST_RELAXED_LINTS)
 │   │       ├── terminal.rs     # One module per case: terminal, wedge, cet, vmgenid, tpm,
 │   │       │                   #   kaslr, signing, dma_confinement, rollback, enrolment,
-│   │       │                   #   secureboot, hotplug
+│   │       │                   #   secureboot, hotplug, zicfiss
 │   │       ├── debug_port/     # The debug-port case: mod.rs; echo.rs (the transport boot),
 │   │       │                   #   gdb.rs (the GDB stub boot)
 │   │       └── shutdown/       # The shutdown case: mod.rs; reboot.rs, power_button.rs,
@@ -200,12 +201,16 @@ build of a commit orders its binaries' statics as CI's does (see
 [Build Profiles](../docs/build-system.md#build-profiles)); its addresses can still be offset from
 CI's ([docs/testing.md](../docs/testing.md#troubleshooting) § Troubleshooting).
 
-A riscv64 kernel build runs with `RUSTFLAGS="-Zunstable-options -Zemit-stack-sizes"`, which
-reaches the `-Z build-std` crates as well, and its Clippy pass with the same flags. An x86-64
+A riscv64 kernel build runs with `-Zunstable-options -Zemit-stack-sizes` and the LLVM arguments of
+its shadow stacks in `RUSTFLAGS`, which reach the `-Z build-std` crates as well, and its Clippy pass
+with the same flags, both under the wrapper shim's `shadow-stack-rustc` mode
+([docs/build-system.md](../docs/build-system.md) § riscv64 Kernel Shadow Stacks). An x86-64
 kernel build and its Clippy pass run with
 `RUSTFLAGS="-Zunstable-options -Zretpoline-external-thunk"`, which sends every indirect branch of
 the kernel and its `-Z build-std` crates through the kernel's retpoline thunk. After the link,
-and before the image is installed, the build reads the image's `.stack_sizes` section and fails,
+and before the image is installed, the riscv64 build checks that no function of the image returns
+through an address its shadow stack has not checked (`src/shadow_stack_check.rs`), naming each that
+does. It also reads the image's `.stack_sizes` section and fails,
 naming each function and its frame, when a frame passes `RISCV64_KERNEL_FRAME_MAX` (2032 bytes,
 `src/stack_sizes.rs`), the kernel frame bound of
 [docs/coding-standards.md](../docs/coding-standards.md) § Kernel Stack Frames. It fails as well
@@ -436,8 +441,8 @@ CI's cells, burn-in and the local and release host runs boot, and how timing-dep
 ```
 cargo xtask run [--arch x86_64|riscv64] \
     [--cpus N] [--threads-per-core N] [--numa-nodes N] [--mem MIB] [--riscv-mmu sv39|sv48|sv57] \
-    [--riscv-zkr on|off] [--x86-paging 4|5] [--x86-shadow-stack off|on] \
-    [--idle-wait off|on] [--iommu attached|absent] \
+    [--riscv-zkr on|off] [--riscv-zicfiss on|off] [--x86-paging 4|5] \
+    [--x86-shadow-stack off|on] [--idle-wait off|on] [--iommu attached|absent] \
     [--second-disk PATH [--second-disk-block-size BYTES] [--second-disk-shared-line]] \
     [--debug-port PORT [--debug-target NAME]] [--test-devices] [--icount] \
     [--display window|framebuffer|headless] [--debug-listen] [--gdb] [--verbose]
@@ -459,6 +464,7 @@ The launch options, the same in both modes:
 | `--mem` | Guest memory size in MiB (default: `512`) |
 | `--riscv-mmu` | Guest RISC-V paging-mode ceiling (default: `sv48`; riscv64 only, ignored on x86_64). Sets the QEMU `svNN` CPU properties, which cap the `satp` modes the CPU implements (and the DTB `mmu-type` QEMU authors); the bootloader takes the DTB `mmu-type` as the candidate (Sv57 when the firmware publishes no DTB, as under EDK2) and confirms it with a `satp` write-probe that falls back to the next-narrower mode ([core/boot/docs/page-tables.md](../core/boot/docs/page-tables.md) § Mode negotiation), and the kernel recovers the active mode from `satp`, per [docs/memory-model.md](../docs/memory-model.md) § RISC-V (Sv39 / Sv48 / Sv57). The default sets `sv48` because QEMU's `rva23s64` CPU otherwise offers `sv39` alone |
 | `--riscv-zkr` | Whether the guest RISC-V CPU implements the Zkr entropy source (default: `on`; riscv64 only, ignored on x86_64). Appends `zkr=on` or `zkr=off` to the QEMU `-cpu` model. With it, OpenSBI grants S-mode the `seed` CSR and the kernel's pool seeds from it beside the firmware boot seed (`entropy: seeded from hardware RNG`); `off` boots the path without the source, where the kernel's probe of the CSR traps and the pool seeds from the boot seed and jitter ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful degradation). Runs with `off` are manual ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers) |
+| `--riscv-zicfiss` | Whether the guest RISC-V CPU implements Zicfiss, the shadow stacks the kernel runs on (default: `on`; riscv64 only, ignored on x86_64). Appends `zicfiss=on` or `zicfiss=off` to the QEMU `-cpu` model. With it the kernel logs `shadow stacks: on`; `off` boots the same kernel without them ([core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md) § riscv64 Mechanism), which the `zicfiss` case also does |
 | `--x86-paging` | Guest x86-64 paging depth (default: `4`; x86_64 only, ignored on riscv64). Appends `la57=off` (`4`) or `la57=on` (`5`) to the QEMU `-cpu` model on every accelerator, which sets the CPUID LA57 bit the bootloader negotiates the depth from ([core/boot/docs/page-tables.md](../core/boot/docs/page-tables.md) § x86-64: Negotiated Paging Depth); the kernel recovers the depth from `CR4.LA57`, per [docs/memory-model.md](../docs/memory-model.md) § x86-64. The default pins `4` because TCG's `-cpu max` otherwise advertises LA57. `5` on a native accelerator (KVM, HVF, WHPX, NVMM) whose host CPU lacks LA57 fails before launch, naming the TCG route (`SERAPH_ACCEL=tcg`), since QEMU would drop the property with a warning and boot 4-level |
 | `--x86-shadow-stack` | Whether the guest x86-64 CPU offers CET supervisor shadow stacks (default: `off`; x86_64 only, ignored on riscv64). Appends `cet-ss=off` (`off`) or `cet-ss=on,enforce` (`on`) to the QEMU `-cpu` model on every accelerator, so whether the kernel runs on shadow stacks ([core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)) is the run's choice and never the host's: `-cpu host` would otherwise pass `CET_SS` through wherever the host's KVM offers it. `on` refuses to start where the accelerator cannot offer the feature, TCG among them, rather than boot without it. The `cet` case, `cargo xtask test cet`, is where shadow stacks are booted ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers) |
 | `--idle-wait` | Whether the guest CPU offers the monitored wait the kernel's idle loop takes where every CPU has it, so that waking an idle CPU sends no IPI ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § Idle Thread) (default: `off`). `off` appends `monitor=off` (x86-64, every accelerator) or `zawrs=off` (riscv64) to the QEMU `-cpu` model, and the kernel idles in `HLT` or `WFI`. `on` appends `zawrs=on` on riscv64 and `monitor=on` under x86-64 TCG, where an idle vCPU then spins on its host thread, since TCG returns from `WRS.NTO`, and from `MWAIT` with more than one vCPU, at once. Under x86-64 KVM, `on` passes `-overcommit cpu-pm=on`, under which KVM runs the guest's `MWAIT` without an exit and QEMU reports `MONITOR` to the guest only where the host's KVM can disable `MWAIT` exits; it is refused when the host CPU reports no `MONITOR`, and this path is untested on the project's hosts. `on` is refused under HVF, WHPX and NVMM. The kernel's boot log names the wait it took (`idle: wait mwait`, `hlt`, `wrs.nto` or `wfi`) |
@@ -1134,6 +1140,7 @@ options it takes:
 | `terminal` | x86_64 (1), riscv64 (1) | init | usertest | none |
 | `wedge` | x86_64 (2), riscv64 (4) | init | usertest | none |
 | `cet` | x86_64 (2) | ktest | host run | none |
+| `zicfiss` | riscv64 (2) | ktest | ktest | none |
 | `vmgenid` | x86_64 (2) | init | usertest | none |
 | `tpm` | x86_64 (2) | init | host run | none |
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
@@ -1154,7 +1161,7 @@ options it takes:
 
 Before a case runs, `test` checks that the case runs on the architecture, that the sysroot was built
 for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore`,
-`varstore` and `cet`, `init` for every other), and when it is not, names the
+`varstore`, `cet` and `zicfiss`, `init` for every other), and when it is not, names the
 `cargo xtask mkdisk --arch A --harness X` that records it. A case is a pure runner: it builds
 nothing but the `signing` case's revoking, role-scoped and chain bootloaders, the `rollback`
 case's raising one and the `secureboot` case's one whose lock requires Secure Boot, boots the
@@ -1351,6 +1358,35 @@ QEMU, on any of those bounds, on a gdbstub it cannot reach, and on a missing or 
 fails before the boots without KVM, and QEMU refuses to start, which fails it naming the refused
 feature, when the host's CPU or KVM cannot give the guest CET shadow stacks: it never passes
 without running them.
+
+#### The `zicfiss` case
+
+Check the kernel's Zicfiss supervisor shadow stacks, riscv64 only
+([docs/testing.md](../docs/testing.md#zicfiss-shadow-stacks-zicfiss-case) § Zicfiss shadow stacks).
+Boots the current sysroot headless twice under TCG:
+
+- The first, with `zicfiss=on` and QEMU's gdbstub on a unix socket ([§ Cases](#cases)), requires the
+  kernel's `shadow stacks: on` line. Once ktest has started, the case sets a hardware breakpoint at
+  each instruction of `syscall::dispatch` that reloads its return address, overwrites the saved
+  address in memory at the first hit, resumes, and requires the kernel's report of the
+  software-check exception (`scause` 0x12, `stval` 3) at an address inside `dispatch`. It then
+  walks the page tables of the reported `satp` in physical memory and requires a 4 KiB
+  shadow-stack leaf over the reported `ssp`.
+- The second, with `zicfiss=off`, requires the bootloader's report of a CPU without Zicfiss, no
+  `shadow stacks: on` line, and ktest's pass marker.
+
+The sysroot must hold the composed ktest bundle, and the case reads the kernel's symbols
+from the sysroot's kernel image:
+
+```sh
+cargo xtask build --arch riscv64
+cargo xtask mkdisk --harness ktest
+cargo xtask test zicfiss --arch riscv64 [--cpus N] [--mem MIB]
+```
+
+Each boot is bounded by ten minutes to ktest's start or its pass marker, the fault's report by 30 s
+and each gdbstub reply by one minute. The case fails, killing QEMU, on any of those bounds, on a
+gdbstub it cannot reach, and on a missing or wrong line.
 
 #### The `vmgenid` case
 
@@ -3797,7 +3833,7 @@ command line, for the review to read.
 | `fuzz/engine/` (`fuzz-engine`) | The coverage-guided fuzzing engine: the SanitizerCoverage callbacks, the queue, the mutator, the minimizer, the supervisor and the reports. A host library the fuzz targets link; built without coverage instrumentation. Its unit tests run under `cargo xtask test`. See § `cargo xtask fuzz`. |
 | `fuzz/targets/` (`fuzz-targets`) | One binary per fuzz target, each handing a parser crate's property function to the engine, and the self-test's planted targets. Built only by `cargo xtask fuzz`. |
 | [path-account-plugin/](path-account-plugin/README.md) (`seraph-path-account-plugin`) | The QEMU TCG plugin `cargo xtask path-account trace` loads into the guest's QEMU, which records every instruction between user-mode counter reads, and the record's format, which xtask links. A host artifact, built by `trace` when it boots and never part of an image. Its unit tests run under `cargo xtask test`. See § `cargo xtask path-account`. |
-| [wrapper-shim/](wrapper-shim/README.md) | Tiny native binary installed into the seraph toolchain mirror as both `rustc` and `ws-clippy`, and for `cargo xtask fuzz` as `sancov-rustc`. Dispatches by argv[0] basename to exec the real rustc / clippy-driver with overlay-aware `--sysroot` flags, or the real rustc without the coverage flags for the fuzzing engine's units. Built by `cargo xtask build` as part of StdUser builds, and by `cargo xtask fuzz`; never invoked directly. |
+| [wrapper-shim/](wrapper-shim/README.md) | Tiny native binary installed into the seraph toolchain mirror as both `rustc` and `ws-clippy`, for `cargo xtask fuzz` as `sancov-rustc`, and for the riscv64 kernel build as `shadow-stack-rustc`. Dispatches by argv[0] basename to exec the real rustc / clippy-driver with overlay-aware `--sysroot` flags, or the real rustc without the coverage flags for the fuzzing engine's units, or to compile a kernel unit with every function's return address protected. Built by `cargo xtask build` as part of StdUser builds and of the riscv64 kernel build, and by `cargo xtask fuzz`; never invoked directly. |
 
 ---
 

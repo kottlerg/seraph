@@ -234,6 +234,17 @@ impl PageTableEntry
         Self(bits)
     }
 
+    /// Construct a 4 KiB supervisor shadow-stack leaf for `phys`: writable and
+    /// not readable nor executable, the shadow-stack encoding while
+    /// `menvcfg.SSE` is set (reserved while it is clear), accessed and dirty as
+    /// every writable leaf the kernel builds. Ordinary stores fault on it; the
+    /// shadow-stack instructions write it, and ordinary loads read it.
+    pub fn new_shadow_stack_page(phys: u64) -> Self
+    {
+        debug_assert!(phys & 0xFFF == 0, "page PA not 4 KiB-aligned");
+        Self(VALID | WRITE | ACCESSED | DIRTY | ((phys >> 2) & PPN_MASK))
+    }
+
     /// Construct a 2 MiB megapage entry (leaf at VPN\[1\] level) with `flags`.
     ///
     /// `phys` must be 2 MiB-aligned.
@@ -2501,6 +2512,55 @@ pub unsafe fn hole_direct_map_page(
     take_table: &mut dyn FnMut() -> Option<u64>,
 ) -> Result<(), PagingError>
 {
+    // SAFETY: caller contract.
+    unsafe { set_direct_map_leaf(virt, PageTableEntry(0), take_table) }
+}
+
+/// Give the direct-map page at `virt`, the RAM page `phys`, the supervisor
+/// shadow-stack encoding ([`PageTableEntry::new_shadow_stack_page`]), splitting
+/// a 2 MiB megapage as [`hole_direct_map_page`] does. From then on only
+/// shadow-stack instructions write it; ordinary loads still read it.
+///
+/// # Errors
+/// As [`hole_direct_map_page`].
+///
+/// # Safety
+/// As [`hole_direct_map_page`], with "nothing reaches it" read as "nothing
+/// writes it but its shadow stack" until [`fill_direct_map_page`] restores it.
+/// A hart holding a stale writable translation of the page must flush it
+/// before it runs on the page as a shadow stack.
+#[cfg(not(test))]
+pub unsafe fn shadow_direct_map_page(
+    virt: u64,
+    phys: u64,
+    take_table: &mut dyn FnMut() -> Option<u64>,
+) -> Result<(), PagingError>
+{
+    // SAFETY: caller contract.
+    unsafe {
+        set_direct_map_leaf(
+            virt,
+            PageTableEntry::new_shadow_stack_page(phys),
+            take_table,
+        )
+    }
+}
+
+/// Write `leaf` as the 4 KiB direct-map entry of `virt`, splitting the 2 MiB
+/// megapage that maps it first.
+///
+/// # Errors
+/// As [`hole_direct_map_page`].
+///
+/// # Safety
+/// As [`hole_direct_map_page`].
+#[cfg(not(test))]
+unsafe fn set_direct_map_leaf(
+    virt: u64,
+    leaf: PageTableEntry,
+    take_table: &mut dyn FnMut() -> Option<u64>,
+) -> Result<(), PagingError>
+{
     use crate::mm::paging::{LARGE_PAGE_SIZE, kernel_root_table_pa, phys_to_virt};
 
     let root_va = phys_to_virt(kernel_root_table_pa());
@@ -2531,31 +2591,10 @@ pub unsafe fn hole_direct_map_page(
         *slot = PageTableEntry::new_table(table_pa);
     }
     // SAFETY: the level-1 entry names a live leaf table (split above, or by
-    // an earlier hole).
+    // an earlier edit).
     let l0 = unsafe { table_at(phys_to_virt(slot.phys_addr())) };
-    *entry_mut(l0, 0, virt).ok_or(PagingError::NotMapped)? = PageTableEntry(0);
+    *entry_mut(l0, 0, virt).ok_or(PagingError::NotMapped)? = leaf;
     Ok(())
-}
-
-/// Give the direct-map page at `virt` the shadow-stack encoding: refused with
-/// [`PagingError::NotMapped`]. The kernel runs on no shadow stack on riscv64
-/// (`shadow_stack::enabled` is false), so `mm::stack_guard` never asks; the
-/// Zicfiss encoding and the fault paths that recognise it come with the
-/// riscv64 shadow-stack support (core/kernel/docs/return-address-integrity.md).
-///
-/// # Errors
-/// Always [`PagingError::NotMapped`].
-///
-/// # Safety
-/// None needed; the signature matches the x86-64 function's.
-#[cfg(not(test))]
-pub unsafe fn shadow_direct_map_page(
-    _virt: u64,
-    _phys: u64,
-    _take_table: &mut dyn FnMut() -> Option<u64>,
-) -> Result<(), PagingError>
-{
-    Err(PagingError::NotMapped)
 }
 
 /// Map the direct-map page at `virt` to `phys` again, closing a hole
@@ -2612,11 +2651,13 @@ pub unsafe fn direct_map_page_present(virt: u64) -> bool
 
 pub use super::encoding::KernelAccess;
 
-/// Whether an S-mode load or store page fault at the kernel address `va` is
+/// Whether an S-mode load or store fault at the kernel address `va` can be
 /// stale: the kernel's tables map `va` with a 4 KiB leaf that permits the
-/// access, so the hart cached the invalid entry a closed direct-map hole
-/// ([`fill_direct_map_page`]) left, and resolves it on retry after a local
-/// `sfence.vma`.
+/// access. A page fault then met the invalid entry a closed direct-map hole
+/// ([`fill_direct_map_page`]) left in this hart's TLB, and resolves on retry
+/// after a local `sfence.vma`. A store/AMO access fault may have met a stale
+/// shadow-stack entry, which only a hart behind the guard epoch can hold
+/// (`stack_guard::flush_if_behind`).
 ///
 /// A megapage leaf is never stale this way (no megapage of the direct map is
 /// ever invalid), so only a leaf table is consulted.
@@ -2662,6 +2703,14 @@ pub unsafe fn flush_all_contexts()
 /// can fault on a hart that kept it until that hart flushes: true on RISC-V
 /// without Svvptc, which the kernel does not require.
 pub const CACHES_NOT_PRESENT_ENTRIES: bool = true;
+
+/// Whether the guard epoch, not a shootdown, ends the other CPUs' stale
+/// translations of a thread's shadow page (`mm::stack_guard`): true on RISC-V.
+/// A hart compares its record with the epoch at every timer tick. A store
+/// through a stale shadow-stack entry raises a store/AMO access fault, which a
+/// physical memory attribute's refusal raises too, so the trap handler retries
+/// one only on a hart that is behind the epoch.
+pub const SHADOW_STACKS_BY_EPOCH: bool = true;
 
 /// Invalidate this hart's cached translations of the kernel address `virt`
 /// in every address space: `sfence.vma virt, zero` covers every ASID.
@@ -3118,6 +3167,18 @@ mod tests
         assert!(pte.0 & READ != 0);
         assert!(pte.0 & WRITE != 0);
         assert_eq!(pte.0 & EXECUTE, 0);
+    }
+
+    // Defect caught: a leaf with R or X set, which is an ordinary page or a
+    // reserved encoding, or without A or D, which an Svade hart faults on.
+    #[test]
+    fn a_shadow_stack_page_is_writable_alone()
+    {
+        let pte = PageTableEntry::new_shadow_stack_page(0x5000);
+        assert!(pte.is_present());
+        assert_eq!(pte.0 & (LEAF_BITS | USER | PBMT_MASK), WRITE);
+        assert_eq!(pte.0 & (ACCESSED | DIRTY), ACCESSED | DIRTY);
+        assert_eq!(pte.phys_addr(), 0x5000);
     }
 
     #[test]

@@ -15,7 +15,9 @@
 //! policy service stops: svctest's `oom` phase has it hog, and reads that it
 //! was stopped and restarted idle.
 
-use ipc::{IpcMessage, memhog_labels as hog};
+use ipc::IpcMessage;
+use ipc::gate::gate;
+use ipc::memhog_labels::{self as hog, Op};
 use mem_fill::Fill;
 use syscall_abi::SyscallError;
 
@@ -68,7 +70,8 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     }
 }
 
-/// Serve [`hog`]'s labels on `service`, and once hogging, take back what
+/// Serve the requests on `service` that the request gate admits
+/// ([`hog::TABLE`]), and once hogging, take back what
 /// other processes free every `mem_fill::TICK_MS` between requests.
 fn serve(service: u64, nonce: u64, fill: &mut Fill, ipc_buf: *mut u64) -> !
 {
@@ -99,17 +102,13 @@ fn serve(service: u64, nonce: u64, fill: &mut Fill, ipc_buf: *mut u64) -> !
                 continue;
             }
         };
-        for &cap in msg.caps()
+        let reply = match gate(&hog::TABLE, &msg).map(|request| request.op())
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        let reply = match msg.label
-        {
-            hog::PROBE => IpcMessage::builder(hog::SUCCESS)
+            Ok(Op::Probe) => IpcMessage::builder(hog::SUCCESS)
                 .word(0, nonce)
                 .word(1, fill.pages())
                 .build(),
-            hog::HOG =>
+            Ok(Op::Hog) =>
             {
                 hogging = true;
                 match fill.to_critical()
@@ -131,7 +130,7 @@ fn serve(service: u64, nonce: u64, fill: &mut Fill, ipc_buf: *mut u64) -> !
                     }
                 }
             }
-            _ => IpcMessage::new(hog::UNKNOWN_OPCODE),
+            Err(refused) => refused.reply(),
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };

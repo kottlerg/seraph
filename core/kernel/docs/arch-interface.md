@@ -469,13 +469,11 @@ pub unsafe fn hole_direct_map_page(
 ) -> Result<(), PagingError>;
 
 /// Give the direct-map page at `virt`, the RAM page `phys`, the supervisor
-/// shadow-stack encoding (x86-64: present, R/W clear, Dirty set), splitting a
-/// 2 MiB leaf as `hole_direct_map_page` does; from then on only shadow-stack
-/// accesses write it. The caller flushes every CPU that may hold a writable
-/// translation of the page before a CPU runs on it as a shadow stack
-/// (memory-internals.md § Shadow-Stack Pages). RISC-V refuses with
-/// `NotMapped`; the kernel runs on no shadow stack there and never asks
-/// (return-address-integrity.md).
+/// shadow-stack encoding (x86-64: present, R/W clear, Dirty set; RISC-V: W
+/// set, R and X clear), splitting a 2 MiB leaf as `hole_direct_map_page` does; from
+/// then on only shadow-stack accesses write it. A CPU that may hold a writable
+/// translation of the page flushes it before it runs on the page as a shadow
+/// stack (memory-internals.md § Shadow-Stack Pages).
 pub unsafe fn shadow_direct_map_page(
     virt: u64,
     phys: u64,
@@ -488,8 +486,15 @@ pub unsafe fn shadow_direct_map_page(
 /// flushes before it runs a thread whose stack the page becomes, or takes the
 /// riscv64 S-mode spurious-fault retry on any other use. An x86-64 CPU that
 /// kept a shadow stack's read-only translation takes the kernel spurious-write
-/// retry on its first store (memory-internals.md § Shadow-Stack Pages).
+/// retry on its first store; a riscv64 hart's store raises an access fault,
+/// which is retried only on a hart behind the guard epoch, so the caller
+/// advances the epoch there (`SHADOW_STACKS_BY_EPOCH`; memory-internals.md
+/// § Shadow-Stack Pages).
 pub unsafe fn fill_direct_map_page(virt: u64, phys: u64);
+
+/// Whether the guard epoch, not a shootdown, ends the other CPUs' stale
+/// translations of a thread's shadow page: `false` on x86-64, `true` on RISC-V.
+pub const SHADOW_STACKS_BY_EPOCH: bool;
 
 /// Whether a CPU may cache a not-present entry, so that a page made present
 /// again can fault on a CPU that kept it until that CPU flushes: `false` on
@@ -607,12 +612,14 @@ pub fn set_stack_floor(saved: &mut SavedState, floor: u64);
 /// `shadow_stack::idle_stack` for an idle thread) in a `SavedState` before
 /// first run, when shadow stacks are on: x86-64 keeps the restore-token
 /// address `switch` restores from (`ssp`) and the supervisor token it loads
-/// into `IA32_PL0_SSP` (`ssp_token`); a no-op on RISC-V.
+/// into `IA32_PL0_SSP` (`ssp_token`), RISC-V the shadow-stack pointer it loads
+/// (`ssp`).
 pub fn set_shadow_stack(saved: &mut SavedState, stack: shadow_stack::ShadowStack);
 
-/// The thread's supervisor shadow-stack token, for a first run that is not a
-/// switch-in (`sched::enter`, through `shadow_stack::load_thread_token`); 0
-/// with shadow stacks off and on RISC-V.
+/// What a first run that is not a switch-in (`sched::enter`, through
+/// `shadow_stack::load_thread_token`) loads: the thread's supervisor
+/// shadow-stack token on x86-64, its shadow-stack pointer on RISC-V; 0 with
+/// shadow stacks off.
 pub fn shadow_stack_token(saved: &SavedState) -> u64;
 
 /// Round a user-supplied stack pointer to the entry point's `extern "C"` ABI
@@ -625,11 +632,12 @@ pub fn align_initial_stack(sp: u64) -> u64;
 /// state is fully saved, so another CPU may observe the thread as switched-out.
 /// On RISC-V the stack-pointer swap is followed at once by the store of
 /// `next`'s stack floor to `PerCpuData::kernel_stack_floor` (one load and one
-/// store), so no trap sees one stack with another's floor. On x86-64 with
-/// shadow stacks on, it also moves the shadow-stack pointer to `next`'s shadow
-/// stack and resumes `next` by `ret`, so the shadow stack checks the resume
-/// address; a switch from a thread to itself leaves the shadow stack as it is
-/// (core/kernel/docs/return-address-integrity.md § x86-64 Mechanism).
+/// store), so no trap sees one stack with another's floor. With shadow stacks
+/// on, it also moves the shadow-stack pointer to `next`'s shadow stack, which
+/// checks the resume address: by `ret` on x86-64, by `sspopchk` on RISC-V. On
+/// x86-64 a switch from a thread to itself leaves the shadow stack as it is
+/// (core/kernel/docs/return-address-integrity.md § x86-64 Mechanism, § riscv64
+/// Mechanism).
 ///
 /// # Safety
 /// `current` and `next` must point to valid `SavedState` for the duration of the
@@ -1250,13 +1258,13 @@ impl ArchPmu
 Supervisor shadow stacks, the hardware return-address integrity of
 [return-address-integrity.md](return-address-integrity.md). x86-64 runs the kernel on CET
 supervisor shadow stacks when the CPU reports them and the transient-execution selection uses no
-control that rewrites a return; RISC-V runs on none, and every function
-below is a stub there (`enabled` is `false`, `CPU_PAGES` is 0).
+control that rewrites a return, and RISC-V on Zicfiss ones when every hart has the extension and the
+firmware grants them.
 
 ```rust
 /// Pages of shadow-stack memory each CPU's idle block holds: the idle thread's
 /// shadow stack and the two IST stacks' (with the interrupt SSP table) on
-/// x86-64; 0 on RISC-V.
+/// x86-64; the idle thread's alone on RISC-V.
 pub const CPU_PAGES: usize;
 
 /// A fresh shadow stack, as `context::set_shadow_stack` records it.
@@ -1269,12 +1277,15 @@ pub fn enabled() -> bool;
 /// Decide, on the BSP in Phase 4, whether the kernel runs on shadow stacks:
 /// when the BSP reports CET shadow stacks (CPUID.(EAX=7,ECX=0):ECX[7]) and
 /// the Phase-1 transient-execution selection uses no control that rewrites a
-/// return (`select_mitigations`). RISC-V: never.
+/// return (`select_mitigations`). RISC-V: when the bootloader confirmed Zicfiss
+/// on every enabled hart and the boot hart's firmware turns `SHADOW_STACK` on
+/// when asked, or reports it on.
 pub unsafe fn decide();
 
 /// Write a CPU's `CPU_PAGES` pages at direct-map `base` while they are still
 /// ordinary memory: the idle thread's fresh shadow stack (first run at
-/// `idle_entry`), the interrupt SSP table and the IST stacks' tokens.
+/// `idle_entry`), and on x86-64 the interrupt SSP table and the IST stacks'
+/// tokens.
 pub unsafe fn init_cpu_pages(base: u64, idle_entry: u64);
 
 /// The idle thread's shadow stack in the CPU pages at `base`.
@@ -1284,20 +1295,28 @@ pub const fn idle_stack(base: u64) -> ShadowStack;
 /// while it is still ordinary memory, for a first run at `entry`.
 pub unsafe fn init_stack(page: u64, entry: u64) -> ShadowStack;
 
-/// Point the CPU's ring-0 shadow-stack pointer register at a thread's
-/// supervisor token (`context::shadow_stack_token`), for a first run that is
-/// not a switch-in; `context::switch` sets it on a switch.
+/// Point the CPU at a thread's shadow stack for a first run that is not a
+/// switch-in, given `context::shadow_stack_token`'s value: x86-64 loads the
+/// ring-0 shadow-stack pointer register with the supervisor token, RISC-V loads
+/// `ssp`. `context::switch` does it on a switch.
 pub unsafe fn load_thread_token(token: u64);
 
-/// Give the BSP's handoff stack a shadow stack of its own and arm the BSP's
-/// registers (Phase 5); `prepare_ap` arms an AP on its idle shadow stack,
-/// halting when the AP lacks the feature the BSP enabled.
-pub unsafe fn prepare_boot_cpu(allocator: &mut BuddyAllocator, cpu_pages: u64);
-pub unsafe fn prepare_ap(cpu_pages: u64);
+/// Give the BSP's handoff stack a shadow stack of its own (Phase 5), on RISC-V
+/// the overflow stack too, and on x86-64 arm the BSP's registers; `prepare_ap`
+/// readies an AP to run on its idle shadow stack, on x86-64 halting when the AP
+/// lacks the feature the BSP enabled. Each returns what `enable` takes: the
+/// supervisor token's address on x86-64, the shadow stack's top on RISC-V.
+pub unsafe fn prepare_boot_cpu(allocator: &mut BuddyAllocator, cpu_pages: u64) -> u64;
+pub unsafe fn prepare_ap(cpu_pages: u64) -> u64;
 
 /// Turn shadow stacks on for this CPU. Called from a function that never
-/// returns, since no frame live before the call has a shadow copy.
-pub unsafe extern "C" fn enable();
+/// returns, since no frame live before the call has a shadow copy. On RISC-V it
+/// halts when the firmware refuses, or when `senvcfg` does not read back 0.
+pub unsafe extern "C" fn enable(start: u64);
+
+/// Print the shadow-stack registers for the kernel exception report, serial
+/// only.
+pub fn report_registers();
 ```
 
 ---

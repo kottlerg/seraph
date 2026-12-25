@@ -5,7 +5,12 @@
 
 //! The worker-pool receive helper of multi-threaded std services: several
 //! threads receive on one endpoint, each on its own IPC buffer page, and run
-//! one handler per request.
+//! one handler per request the endpoint's gate table admits.
+//!
+//! Each worker passes every message it receives through the request gate
+//! ([`ipc::gate`]) on the table the pool was built with, and answers a refused
+//! one itself, so a handler receives an [`Admitted`] request and no message
+//! the table does not admit.
 //!
 //! The rules a server's threads follow (each thread on its own page, a
 //! nested call on that page after the request is copied out, a reply before
@@ -35,7 +40,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ipc::IpcMessage;
+use ipc::gate::{self, Admitted, Layout, Table};
 use ipc::recv_guard::{EXIT_RECV_WEDGE, RecvFailureStage, RecvGuard};
 use ipc::serve::{Reply, next_request};
 
@@ -113,10 +118,12 @@ impl IpcBuf
 }
 
 /// What every worker of a pool shares.
-struct Shared<H>
+struct Shared<Op: 'static, L, H>
 {
     /// RECV on the endpoint the workers receive on.
     endpoint: u64,
+    /// The gate table every request on the endpoint is checked against.
+    table: Table<Op, L>,
     /// The `RecvGuard` diagnostic hook.
     diag: fn(RecvFailureStage, i64),
     handler: H,
@@ -130,10 +137,13 @@ struct Shared<H>
 
 /// A pool of threads receiving on one endpoint.
 ///
-/// Each worker receives a request and calls the handler with it, the
-/// worker's own [`IpcBuf`] and the worker's [`Reply`], a pool thread's slot
-/// ([`Reply::pooled`]). The request is already copied out of the page
-/// (`IpcMessage`), so the handler may make nested calls on that page. The
+/// Each worker receives a request, checks it against the endpoint's gate
+/// table, and calls the handler with the [`Admitted`] request, the worker's
+/// own [`IpcBuf`] and the worker's [`Reply`], a pool thread's slot
+/// ([`Reply::pooled`]). A request the table does not admit reaches no
+/// handler: the gate deletes its capabilities, and the worker answers it with
+/// the refusal. The request is already copied out of the page
+/// (`ipc::IpcMessage`), so the handler may make nested calls on that page. The
 /// handler ends its turn with its reply left in the [`Reply`]
 /// ([`Reply::set`]), which the worker sends with its next receive in one
 /// `SYS_IPC_REPLY_RECV`; or, when it has work after the reply, it sets the
@@ -154,9 +164,9 @@ struct Shared<H>
 ///
 /// The worker count is a concurrency setting of the service. It bounds no
 /// capacity: callers beyond it queue on the endpoint.
-pub struct RecvPool<H>
+pub struct RecvPool<Op: 'static, L, H>
 {
-    shared: Arc<Shared<H>>,
+    shared: Arc<Shared<Op, L, H>>,
 }
 
 /// A failed [`RecvPool::spawn`]: the workers that started serving keep
@@ -181,18 +191,27 @@ struct Started
     pageless: AtomicUsize,
 }
 
-impl<H> RecvPool<H>
+impl<Op, L, H> RecvPool<Op, L, H>
 where
-    H: Fn(&IpcMessage, IpcBuf, &mut Reply) + Send + Sync + 'static,
+    Op: Copy + Send + Sync + 'static,
+    L: Layout + Send + Sync + 'static,
+    H: Fn(&Admitted<'_, Op>, IpcBuf, &mut Reply) + Send + Sync + 'static,
 {
-    /// A pool with no workers and a closed gate, serving `endpoint` (a RECV
-    /// capability) with `handler`. `diag` is each worker's `RecvGuard` hook.
+    /// A pool with no workers and a closed start gate, serving the requests on
+    /// `endpoint` (a RECV capability) that `table` admits with `handler`.
+    /// `diag` is each worker's `RecvGuard` hook.
     #[must_use]
-    pub fn new(endpoint: u64, diag: fn(RecvFailureStage, i64), handler: H) -> Self
+    pub fn new(
+        endpoint: u64,
+        table: Table<Op, L>,
+        diag: fn(RecvFailureStage, i64),
+        handler: H,
+    ) -> Self
     {
         Self {
             shared: Arc::new(Shared {
                 endpoint,
+                table,
                 diag,
                 handler,
                 open: Mutex::new(false),
@@ -293,9 +312,11 @@ where
 /// for the gate, then receive and handle requests for the life of the process.
 /// The calling thread of `serve_on_current` with no page exits unreported:
 /// nothing waits on it to report to.
-fn serve<H>(shared: &Shared<H>, started: Option<&Started>) -> !
+fn serve<Op, L, H>(shared: &Shared<Op, L, H>, started: Option<&Started>) -> !
 where
-    H: Fn(&IpcMessage, IpcBuf, &mut Reply),
+    Op: Copy,
+    L: Layout,
+    H: Fn(&Admitted<'_, Op>, IpcBuf, &mut Reply),
 {
     let page = IpcBuf::current();
     let mut gate = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
@@ -338,6 +359,10 @@ where
             }
         };
         guard.on_success();
-        (shared.handler)(&msg, buf, &mut reply);
+        match gate::gate(&shared.table, &msg)
+        {
+            Ok(req) => (shared.handler)(&req, buf, &mut reply),
+            Err(refused) => reply.set(refused.reply()),
+        }
     }
 }

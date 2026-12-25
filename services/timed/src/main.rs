@@ -135,7 +135,7 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, offset: Option<u64>) -> !
 /// ordinal devmgr answers `WITHDRAWN`. devmgr serves a restarted driver at
 /// the class's next ordinal, so a timed started after an RTC driver restart
 /// finds the new instance there. Returns `0` when devmgr replies anything
-/// other than success (label-version mismatch, no RTC driver served).
+/// other than success (no RTC driver served, a refused request).
 fn resolve_rtc_cap(rtc_class: u64, ipc_buf: *mut u64) -> u64
 {
     if rtc_class == 0

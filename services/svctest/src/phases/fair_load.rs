@@ -31,11 +31,11 @@
 //! [`LOGD_CALL_BOUND`], taken over at least [`MIN_JUDGED_CALLS`] calls: the
 //! bound the same section gives a call to a service with a backlog, derived
 //! from this layout's threads and levels. Seven callers in a loop give logd a
-//! backlog, and the bound allows for it: logd runs on for at most a turn of
-//! each other caller and a slice of its own, and the passes on logd's CPU and
-//! the probe's give way to the turns of the threads at those CPUs' tails that
-//! fall due meanwhile (the bound's D term), the spinners pinned beside the
-//! probe among them, at most one turn of each. The section does not say how
+//! backlog, and the bound allows for it: logd leaves its CPU once it has run its
+//! quantum, for the callers it answered and the threads due at that CPU's tail,
+//! and is back within one turn of the queue there, and the probe, once
+//! answered, runs within one turn of the queue it is passed into, the spinners
+//! pinned beside the probe counted once in each. The section does not say how
 //! often D meets a call, so it bounds each call and not their median: the
 //! median and p90 of logd's calls under the mixed load are logged, not
 //! judged. Both request paths block only in IPC, the precondition of the
@@ -277,38 +277,31 @@ const FAIR_SLICE_MS: u64 = 10;
 /// milliseconds.
 const LOGD_SLICE_MS: u64 = 18;
 
-/// logd's run-on past the probe's request (core/kernel/docs/scheduler.md
-/// § Service Call Latency): each tick of it is charged to the turn of a
-/// caller logd serves or to logd's own slice, so it is at most a turn of each
-/// of the [`LOAD_THREADS`] callers and a slice of logd.
-const RUN_ON_MS: u64 = LOAD_THREADS * FAIR_SLICE_MS + LOGD_SLICE_MS;
+/// One turn of the fair queue of any CPU, at most: a slice of every load
+/// thread, the [`LOAD_THREADS`] spinners and the [`LOAD_THREADS`] callers, and
+/// one of logd, so it holds wherever the kernel places them.
+const QUEUE_TURN_MS: u64 = 2 * LOAD_THREADS * FAIR_SLICE_MS + LOGD_SLICE_MS;
 
-/// The bound's D term: the turns of the threads at the tail of logd's CPU,
-/// and of the probe's when logd runs elsewhere, that fall due while the call
-/// waits, at most one turn of each thread queued there. Every load thread is
-/// counted, the [`LOAD_THREADS`] spinners and the [`LOAD_THREADS`] callers,
-/// so the term holds wherever the kernel places them.
-const DUE_TURNS_MS: u64 = 2 * LOAD_THREADS * FAIR_SLICE_MS;
+/// The time logd is off its CPU while the probe's request waits for it
+/// (core/kernel/docs/scheduler.md § Service Call Latency): the requests queued
+/// ahead are under a millisecond of work, so logd leaves once at most, and is
+/// back within one turn of its CPU's queue.
+const LOGD_AWAY_MS: u64 = QUEUE_TURN_MS;
 
-/// The front segment of the probe's CPU ahead of the reply when logd runs
-/// on another CPU (§ Service Call Latency, "A caller pinned off the server's
-/// CPU"): the threads passed there before the probe, each for at most the
-/// rest of its turn, at most the callers and logd.
-const FRONT_MS: u64 = RUN_ON_MS;
+/// The probe's wait for the CPU once logd has answered it, on logd's CPU or
+/// passed home (the same section): one turn of the queue there.
+const REPLY_WAIT_MS: u64 = QUEUE_TURN_MS;
 
 /// The bound on every logd call under the mixed load that the host holds do
-/// not excuse: the run-on, the due turns and the front segment
-/// ([`RUN_ON_MS`], [`DUE_TURNS_MS`], [`FRONT_MS`], 316 ms), and a quarter
-/// more for the terms the bound adds that this layout does not count in
-/// turns: the work of the queued requests, under a millisecond, the switches,
-/// the RT work on the two CPUs (the record readers' wakes), and the host
-/// time the late-tick record does not show, a period at most of each hold. A
-/// hold that ends while its CPU runs in the kernel is counted in no term: a
-/// call it delays past the bound fails the phase as a timing failure (the
-/// module documentation).
-const LOGD_CALL_BOUND: Duration = Duration::from_millis(
-    (RUN_ON_MS + DUE_TURNS_MS + FRONT_MS) + (RUN_ON_MS + DUE_TURNS_MS + FRONT_MS) / 4,
-);
+/// not excuse: the two waits ([`LOGD_AWAY_MS`], [`REPLY_WAIT_MS`], 316 ms),
+/// and a quarter more for the terms the bound adds that this layout does not
+/// count in turns: the work of the queued requests, the switches, the RT work
+/// on the two CPUs (the record readers' wakes), and the host time the late-tick
+/// record does not show, a period at most of each hold. A hold that ends while
+/// its CPU runs in the kernel is counted in no term: a call it delays past the
+/// bound fails the phase as a timing failure (the module documentation).
+const LOGD_CALL_BOUND: Duration =
+    Duration::from_millis((LOGD_AWAY_MS + REPLY_WAIT_MS) + (LOGD_AWAY_MS + REPLY_WAIT_MS) / 4);
 
 /// The record readers' level: the lowest strict-priority level, above every
 /// fair thread, and the top of svctest's band (svctest.svc's `sched_max`), so

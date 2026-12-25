@@ -3,33 +3,38 @@
 
 // shared/ipc/src/property/acpid.rs
 
-//! acpid's gate over its labels (`acpid_labels`).
+//! acpid's request gate (`acpid_labels::TABLE`).
 
-use super::{Input, client_gate_holds};
+use super::Input;
 use crate::acpid_labels;
 
 /// The checks of acpid's protocol on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
-    gate_holds(input.label(), input.badge(), input.more_rights(1));
+    input.gate_holds(&acpid_labels::TABLE);
 }
 
-/// [`acpid_labels::served_on`] serves its labels as [`client_gate_holds`] says.
-pub(crate) fn gate_holds(opcode: u64, raw: u64, more: u16)
+#[cfg(test)]
+mod tests
 {
-    client_gate_holds(
-        acpid_labels::served_on,
-        &[(
-            &[
-                acpid_labels::SLEEP,
-                acpid_labels::RESET,
-                acpid_labels::WAIT_EVENT,
-                acpid_labels::QUERY_SLEEP,
-            ],
-            acpid_labels::POWER_AUTHORITY,
-        )],
-        opcode,
-        raw,
-        more,
-    );
+    use super::super::seeds::{input_message, named_seeds};
+    use super::super::word_of;
+    use crate::IpcMessage;
+    use crate::gate::gate_with;
+
+    // Defect caught: no seed that reaches a row of the endpoint's table, so
+    // the search starts from no input its gate admits.
+    #[test]
+    fn a_seed_reaches_a_row_of_the_table()
+    {
+        assert!(named_seeds().iter().any(|(_, bytes)| {
+            let msg = input_message(bytes);
+            // `ipc_holds` reads an absent `data[0]` as badge 0.
+            let msg = IpcMessage {
+                badge: word_of(&msg, 0),
+                ..msg
+            };
+            gate_with(&crate::acpid_labels::TABLE, &msg, |_| {}).is_ok()
+        }));
+    }
 }

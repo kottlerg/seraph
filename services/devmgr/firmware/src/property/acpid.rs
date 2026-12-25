@@ -13,7 +13,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use ipc::{devmgr_errors as errors, devmgr_labels as labels};
+use ipc::devmgr_errors as errors;
+use ipc::devmgr_labels::{self as labels, RegistryOp};
 
 use crate::acpi::SleepRegister;
 use crate::acpid::{
@@ -21,29 +22,35 @@ use crate::acpid::{
 };
 use crate::acpid_request::{HotplugEvent, Request, decode};
 
-/// The labels a fuzz input's first byte names by its value.
-const LABELS: [u64; 8] = [
-    labels::ACPI_REGION_GRANT,
-    labels::ACPI_PCI_CONFIG,
-    labels::OSC_RESULT,
-    labels::BRIDGE_WINDOWS,
-    labels::PRT_TABLE,
-    labels::QUERY_HOST_BRIDGE,
-    labels::QUERY_ACPI_RESOURCES,
-    labels::ACPI_HOTPLUG,
+/// The operations a fuzz input's first byte names by its value: every one of
+/// the registry's, the 8 whose requests [`decode`] reads first.
+pub(crate) const OPS: [RegistryOp; 17] = [
+    RegistryOp::RegionGrant,
+    RegistryOp::PciConfig,
+    RegistryOp::OscResult,
+    RegistryOp::BridgeWindows,
+    RegistryOp::PrtTable,
+    RegistryOp::HostBridge,
+    RegistryOp::AcpiResources,
+    RegistryOp::Hotplug,
+    RegistryOp::AcpiTable,
+    RegistryOp::SetDriversDir,
+    RegistryOp::ShutdownDevice,
+    RegistryOp::BindDrivers,
+    RegistryOp::MintClassSend,
+    RegistryOp::Device,
+    RegistryOp::WatchClass,
+    RegistryOp::DeclineRestart,
+    RegistryOp::DeviceLocation,
 ];
 
-/// The message `input` states: its label, the entry of [`LABELS`] the first
-/// byte names or that byte itself past them, and its data words, the
-/// little-endian `u64`s that follow, at most a message's. `None` for an
-/// empty input.
-pub(crate) fn message(input: &[u8]) -> Option<(u64, Vec<u64>)>
+/// The request `input` states: its operation, the entry of [`OPS`] the first
+/// byte names, modulo their count, and its data words, the little-endian
+/// `u64`s that follow, at most a message's. `None` for an empty input.
+pub(crate) fn message(input: &[u8]) -> Option<(RegistryOp, Vec<u64>)>
 {
     let (&first, rest) = input.split_first()?;
-    let label = LABELS
-        .get(usize::from(first))
-        .copied()
-        .unwrap_or(u64::from(first));
+    let op = *OPS.get(usize::from(first).checked_rem(OPS.len())?)?;
     let words = rest
         .as_chunks()
         .0
@@ -51,20 +58,20 @@ pub(crate) fn message(input: &[u8]) -> Option<(u64, Vec<u64>)>
         .take(syscall_abi::MSG_DATA_WORDS_MAX)
         .map(|&word| u64::from_le_bytes(word))
         .collect();
-    Some((label, words))
+    Some((op, words))
 }
 
 /// Check the contract of devmgr's decoder of acpid's requests on the message
-/// `input` states: a label byte, then data words.
+/// `input` states: an operation byte, then data words.
 ///
 /// # Panics
 ///
 /// When the decoder breaks its contract on `input`: a defect of the decoder.
 pub fn acpid_holds(input: &[u8])
 {
-    if let Some((label, words)) = message(input)
+    if let Some((op, words)) = message(input)
     {
-        request_holds(label, &words);
+        request_holds(op, &words);
         for (triple, _) in words
             .as_chunks::<3>()
             .0
@@ -80,90 +87,97 @@ pub fn acpid_holds(input: &[u8])
     }
 }
 
-/// [`decode`] accepts a request exactly when each word of its layout is
-/// carried and in its range, and reads each word as itself.
-pub(crate) fn request_holds(label: u64, words: &[u64])
+/// [`decode`] accepts a request exactly when it carries the words of its
+/// layout alone, each in its range, and reads each word as itself.
+pub(crate) fn request_holds(op: RegistryOp, words: &[u64])
 {
-    let decoded = decode(label, words);
-    if !LABELS.contains(&label)
-    {
-        assert_eq!(
-            decoded,
-            Err(errors::UNKNOWN_OPCODE),
-            "a label that is no acpid request"
-        );
-        return;
-    }
-    let Some(request) = decoded.as_ref().ok().filter(|_| acceptable(label, words))
+    let decoded = decode(op, words);
+    let Some(request) = decoded.as_ref().ok().filter(|_| acceptable(op, words))
     else
     {
         assert!(
-            !acceptable(label, words) && decoded == Err(errors::INVALID_REQUEST),
+            !acceptable(op, words) && decoded == Err(errors::INVALID_REQUEST),
             "a request judged against its layout"
         );
         return;
     };
     assert!(
-        reads_as(request, label, words),
+        reads_as(request, op, words),
         "a request read as other words than it carries"
     );
 }
 
-/// Whether `words` hold a request of `label` by its layout.
-fn acceptable(label: u64, words: &[u64]) -> bool
+/// Whether `words` hold a request for `op` by its layout.
+fn acceptable(op: RegistryOp, words: &[u64]) -> bool
 {
     let word = |i: usize| words.get(i).copied();
     let under = |i: usize, bound: u64| word(i).is_some_and(|w| w < bound);
-    let bridge = under(1, 1 << 16) && under(2, 1 << 8);
-    match label
+    let bridge = under(0, 1 << 16) && under(1, 1 << 8);
+    let carried = words.len();
+    match op
     {
-        labels::ACPI_REGION_GRANT => under(1, 2) && words.len() >= 4,
-        labels::ACPI_PCI_CONFIG => under(1, 2) && under(2, 1 << 32) && words.len() >= 6,
-        labels::OSC_RESULT =>
+        RegistryOp::RegionGrant => under(0, 2) && carried == 3,
+        RegistryOp::PciConfig => under(0, 2) && under(1, 1 << 32) && carried == 5,
+        RegistryOp::OscResult =>
         {
-            bridge && under(3, 2) && (4..7).all(|i| under(i, 1 << 32)) && words.len() >= 7
+            bridge && under(2, 2) && (3..6).all(|i| under(i, 1 << 32)) && carried == 6
         }
-        labels::BRIDGE_WINDOWS =>
+        RegistryOp::BridgeWindows =>
         {
             let bound = labels::MAX_BRIDGE_WINDOWS as u64;
             bridge
-                && word(3).is_some_and(|n| {
+                && word(2).is_some_and(|n| {
                     n <= bound
                         && (0..n).all(|i| {
                             pushed(words, i).is_some_and(|[kind, base, len]| {
                                 kind < 3 && base.checked_add(len).is_some()
                             })
                         })
+                        && pushed_words(n) == Some(carried)
                 })
         }
-        labels::PRT_TABLE =>
+        RegistryOp::PrtTable =>
         {
             bridge
-                && under(3, 2)
-                && (under(4, 1 << 32) || word(4) == Some(u64::MAX))
-                && words.len() >= labels::PRT_TABLE_WORDS
+                && under(2, 2)
+                && (under(3, 1 << 32) || word(3) == Some(u64::MAX))
+                && carried == labels::PRT_TABLE_WORDS
         }
-        labels::QUERY_HOST_BRIDGE => words.len() >= 2,
-        labels::QUERY_ACPI_RESOURCES => under(1, 9) && word(1).is_some_and(|w| w > 4),
-        labels::ACPI_HOTPLUG => under(1, 2) && under(2, 1 << 32),
-        _ => false,
+        RegistryOp::HostBridge => carried == 1,
+        RegistryOp::AcpiResources => under(0, 9) && word(0).is_some_and(|w| w > 4) && carried == 1,
+        RegistryOp::Hotplug => under(0, 2) && under(1, 1 << 32) && carried == 2,
+        RegistryOp::AcpiTable
+        | RegistryOp::SetDriversDir
+        | RegistryOp::ShutdownDevice
+        | RegistryOp::BindDrivers
+        | RegistryOp::MintClassSend
+        | RegistryOp::Device
+        | RegistryOp::WatchClass
+        | RegistryOp::DeclineRestart
+        | RegistryOp::DeviceLocation => false,
     }
 }
 
-/// The words of window `i` of a `BRIDGE_WINDOWS` push, after its 4 header
+/// The words of a `BRIDGE_WINDOWS` push of `n` windows.
+fn pushed_words(n: u64) -> Option<usize>
+{
+    usize::try_from(n).ok()?.checked_mul(3)?.checked_add(3)
+}
+
+/// The words of window `i` of a `BRIDGE_WINDOWS` push, after its 3 header
 /// words.
 fn pushed(words: &[u64], i: u64) -> Option<[u64; 3]>
 {
-    let at = usize::try_from(i).ok()?.checked_mul(3)?.checked_add(4)?;
+    let at = usize::try_from(i).ok()?.checked_mul(3)?.checked_add(3)?;
     words.get(at..)?.first_chunk().copied()
 }
 
 /// Whether `request` writes back to the words of the acceptable request
-/// `label`, `words`.
-fn reads_as(request: &Request, label: u64, words: &[u64]) -> bool
+/// `op`, `words`.
+fn reads_as(request: &Request, op: RegistryOp, words: &[u64]) -> bool
 {
     let holds = |i: usize, value: u64| words.get(i) == Some(&value);
-    let bridge = |segment: u16, bus: u8| holds(1, u64::from(segment)) && holds(2, u64::from(bus));
+    let bridge = |segment: u16, bus: u8| holds(0, u64::from(segment)) && holds(1, u64::from(bus));
     match request
     {
         Request::Region { space, base, len } =>
@@ -173,30 +187,27 @@ fn reads_as(request: &Request, label: u64, words: &[u64]) -> bool
                 Space::Memory => labels::ACPI_SPACE_MEMORY,
                 Space::Io => labels::ACPI_SPACE_IO,
             };
-            label == labels::ACPI_REGION_GRANT
-                && holds(1, space)
-                && holds(2, *base)
-                && holds(3, *len)
+            op == RegistryOp::RegionGrant && holds(0, space) && holds(1, *base) && holds(2, *len)
         }
         Request::Config {
-            op,
+            op: access,
             function,
             offset,
             width,
             value,
         } =>
         {
-            let op = match op
+            let access = match access
             {
                 ConfigOp::Read => labels::ACPI_CONFIG_READ,
                 ConfigOp::Write => labels::ACPI_CONFIG_WRITE,
             };
-            label == labels::ACPI_PCI_CONFIG
-                && holds(1, op)
-                && holds(2, address(*function))
-                && holds(3, *offset)
-                && holds(4, *width)
-                && holds(5, *value)
+            op == RegistryOp::PciConfig
+                && holds(0, access)
+                && holds(1, address(*function))
+                && holds(2, *offset)
+                && holds(3, *width)
+                && holds(4, *value)
         }
         Request::Osc {
             segment,
@@ -205,12 +216,12 @@ fn reads_as(request: &Request, label: u64, words: &[u64]) -> bool
             asked,
         } =>
         {
-            label == labels::OSC_RESULT
+            op == RegistryOp::OscResult
                 && bridge(*segment, *bus)
-                && holds(3, u64::from(osc.evaluated))
-                && holds(4, u64::from(osc.status))
-                && holds(5, u64::from(osc.control))
-                && holds(6, u64::from(*asked))
+                && holds(2, u64::from(osc.evaluated))
+                && holds(3, u64::from(osc.status))
+                && holds(4, u64::from(osc.control))
+                && holds(5, u64::from(*asked))
         }
         Request::Windows {
             segment,
@@ -218,7 +229,7 @@ fn reads_as(request: &Request, label: u64, words: &[u64]) -> bool
             windows,
         } =>
         {
-            label == labels::BRIDGE_WINDOWS
+            op == RegistryOp::BridgeWindows
                 && bridge(*segment, *bus)
                 && windows_read_as(windows, words)
         }
@@ -235,20 +246,20 @@ fn reads_as(request: &Request, label: u64, words: &[u64]) -> bool
                 PrtMode::Routes => labels::PRT_ROUTES,
                 PrtMode::PicMode => labels::PRT_PIC_MODE,
             };
-            label == labels::PRT_TABLE
+            op == RegistryOp::PrtTable
                 && bridge(*segment, *bus)
-                && holds(3, mode)
-                && holds(4, behind.map_or(labels::PRT_ROOT_BUS, address))
+                && holds(2, mode)
+                && holds(3, behind.map_or(labels::PRT_ROOT_BUS, address))
                 && table
                     .iter()
-                    .zip(words.iter().skip(5))
+                    .zip(words.iter().skip(4))
                     .all(|(&pins, &word)| lanes(pins) == word)
         }
-        Request::HostBridge { ordinal } => label == labels::QUERY_HOST_BRIDGE && holds(1, *ordinal),
+        Request::HostBridge { ordinal } => op == RegistryOp::HostBridge && holds(0, *ordinal),
         Request::Sci | Request::Reset | Request::Sleep(_) =>
         {
-            label == labels::QUERY_ACPI_RESOURCES
-                && words.get(1).and_then(|&w| claim(w)).as_ref() == Some(request)
+            op == RegistryOp::AcpiResources
+                && words.first().and_then(|&w| claim(w)).as_ref() == Some(request)
         }
         Request::Hotplug { event, port } =>
         {
@@ -257,7 +268,7 @@ fn reads_as(request: &Request, label: u64, words: &[u64]) -> bool
                 HotplugEvent::Added => labels::HOTPLUG_ADDED,
                 HotplugEvent::Removed => labels::HOTPLUG_REMOVED,
             };
-            label == labels::ACPI_HOTPLUG && holds(1, event) && holds(2, address(*port))
+            op == RegistryOp::Hotplug && holds(0, event) && holds(1, address(*port))
         }
     }
 }
@@ -279,7 +290,7 @@ fn claim(word: u64) -> Option<Request>
 /// in order.
 fn windows_read_as(windows: &[Window], words: &[u64]) -> bool
 {
-    let count = words.get(3).copied().unwrap_or(0);
+    let count = words.get(2).copied().unwrap_or(0);
     let mut read = windows.iter();
     let each = (0..count)
         .filter_map(|i| pushed(words, i))

@@ -202,11 +202,12 @@ const LOGD_RECLAIM_CHILDREN: u32 = 2;
 /// with its `code` field, and nothing older, so logd retained neither the
 /// malformed record nor a part of the split line. Last, a query on svctest's
 /// own log cap, whose process badge carries no `LOG_QUERY_AUTHORITY`, must
-/// be refused `QUERY_DENIED`; it runs after the eviction is seen, when logd,
-/// not init-logd, holds the endpoint.
+/// be refused by logd's request gate for the missing right; it runs after the
+/// eviction is seen, when logd, not init-logd, holds the endpoint.
 pub fn logd_death_forward_phase(caps: &Caps)
 {
-    use ipc::log_query::{QUERY_DENIED, reply_status, slots_request};
+    use ipc::gate::{Refusal, refusal_of};
+    use ipc::log_query::slots_request;
 
     assert_ne!(caps.logd_query, 0, "logd_death_forward: no logd.query seed");
     let mut status = None;
@@ -247,8 +248,8 @@ pub fn logd_death_forward_phase(caps: &Caps)
     let own = std::os::seraph::log::acquire();
     let denied = logd_query_call(own, &slots_request(None));
     assert_eq!(
-        reply_status(denied.label),
-        QUERY_DENIED,
+        refusal_of(&denied),
+        Some(Refusal::MissingRight),
         "logd_death_forward: a query without LOG_QUERY_AUTHORITY was not refused ({:#x})",
         denied.label
     );

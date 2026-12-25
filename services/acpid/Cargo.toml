@@ -23,6 +23,8 @@ test = false
 aml = { path = "../../shared/aml" }
 # devmgr's labels and the window and route encodings the pushes carry.
 ipc = { path = "../../shared/ipc" }
+# The read of a served table out of its region's mapping.
+shmem = { path = "../../shared/shmem" }
 
 # The binary alone uses these, and it builds for the Seraph targets only, so the
 # host-tested library does not pull them into a host build.

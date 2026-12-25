@@ -411,10 +411,9 @@ pub fn register_with_memmgr(
         return process::MemmgrRegistration::NONE;
     }
     let mut msg = IpcMessage::builder(memmgr_labels::REGISTER_PROCESS)
-        .word(0, u64::from(ipc::MEMMGR_LABELS_VERSION))
-        .word(1, budget.register_flags())
-        .word(2, budget.parent)
-        .word(3, budget.max.unwrap_or(0));
+        .word(0, budget.register_flags())
+        .word(1, budget.parent)
+        .word(2, budget.max.unwrap_or(0));
     if budget.charge != 0
     {
         msg = msg.cap(budget.charge);

@@ -300,6 +300,7 @@ fn start(node_cap: u64, ipc_buf: *mut u64) -> io::Result<Entry>
     }
     let msg = IpcMessage::builder(memmgr_labels::CREATE_SUB_NODE)
         .word(0, u64::MAX)
+        .word(1, 0)
         .build();
     // SAFETY: the caller passes the registered IPC buffer page.
     let reply = unsafe { memmgr_call(memmgr, &msg, ipc_buf) }

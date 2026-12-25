@@ -3,11 +3,12 @@
 
 // shared/ipc/src/property/memmgr.rs
 
-//! memmgr's protocol: memmgr reads a request's destination ([`dest_spans`]),
-//! classes its labels ([`is_node_label`], [`node_label_right`],
-//! [`is_object_label`]) and gates them on a badge's kind and rights
-//! ([`served_on`]); its client reads its grant reply ([`memmgr_grant_layout`]),
-//! and procmgr its capture descriptors ([`Descriptor::decode`]).
+//! memmgr's protocol: the request gate decides each request on memmgr's table
+//! ([`memmgr_labels::TABLE`]), and memmgr reads the requests of a variable
+//! length ([`region_ids`], [`decode_capture`], [`decode_object_read`],
+//! [`decode_fill`]) and a request's destination ([`dest_spans`]); its client
+//! reads its grant reply ([`memmgr_grant_layout`]), and procmgr its capture
+//! descriptors ([`Descriptor::decode`]).
 
 use syscall_abi::PAGE_SIZE;
 
@@ -15,11 +16,13 @@ use super::Input;
 use crate::badge::{Badge, Kind, Rights};
 use crate::memmgr_capture::{Chunk, DESCRIPTOR_WORDS, Descriptor, Region, RegionClass, dest_spans};
 use crate::memmgr_labels::{
-    NODE_CHARGE_HANDLE, NODE_CHARGE_ONLY, NODE_HANDLE_RIGHTS, NODE_QUERY_USAGE, NODE_REGISTER,
-    NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM, OBJECT_RELEASE, PHYS_CLASS, POOL_STATUS,
-    PRESSURE_CRITICAL, PRESSURE_WORDS, Pressure, QUERY_POOL_STATUS, QUERY_PRESSURE, REGISTER_FLAGS,
-    REGISTER_PHYS_CLASS, REGISTER_POOL_STATUS, decode_pressure, is_node_label, is_object_label,
-    node_label_right, pressure_reply, register_rights, served_on,
+    CAPTURE_COUNT, CAPTURE_IMAGE, FILL_CHUNKS, PHYS_CLASS, POOL_STATUS, PRESSURE_CRITICAL,
+    PRESSURE_WORDS, Pressure, QUERY_POOL_STATUS, QUERY_PRESSURE, REGISTER_FLAGS,
+    REGISTER_PHYS_CLASS, REGISTER_POOL_STATUS, decode_pressure, pressure_reply, register_rights,
+};
+use crate::memmgr_requests::{
+    CaptureRequest, FillChunk, ObjectRead, decode_capture, decode_fill, decode_object_read,
+    region_ids,
 };
 use crate::{IpcMessage, memmgr_errors, memmgr_grant_layout, memmgr_labels};
 
@@ -41,10 +44,14 @@ pub(super) fn holds(input: &Input<'_>)
         input.datum(2),
     );
     grant_layout_holds(input.message());
-    memmgr_label_holds(input.label());
     memmgr_register_holds(input.datum(0));
     memmgr_pressure_holds(input.data());
-    memmgr_gate_holds(input.label(), input.badge(), input.more_rights(4));
+    region_ids_hold(input.data());
+    capture_request_holds(input.data(), input.cap_count());
+    object_read_holds(input.data(), input.cap_count());
+    fill_request_holds(input.data());
+    fill_runs_hold(input.shape_pair(2), input.datum(0));
+    input.gate_holds(&memmgr_labels::TABLE);
 }
 
 /// The class a region's code names.
@@ -204,81 +211,168 @@ pub(crate) fn grant_layout_holds(reply: &IpcMessage)
     }
 }
 
-/// [`is_node_label`] takes exactly [`NODE_SET_MAX`] to [`NODE_RELEASE`],
-/// [`NODE_SET_RECLAIM`] and [`NODE_CHARGE_HANDLE`], each needing one right of
-/// a full handle's ([`node_label_right`]) other than [`NODE_REGISTER`]; a
-/// charge-only handle ([`NODE_CHARGE_ONLY`]) carries the rights of exactly
-/// [`NODE_QUERY_USAGE`] and [`NODE_CHARGE_HANDLE`]; [`is_object_label`]
-/// takes exactly [`OBJECT_RELEASE`], no node label
-/// (`services/memmgr/docs/ipc-interface.md` § Badge Discipline).
-pub(crate) fn memmgr_label_holds(opcode: u64)
+/// [`region_ids`] reads the words after the first exactly when the first is
+/// their count (`services/memmgr/docs/ipc-interface.md` § Label 2, § Label
+/// 27).
+pub(crate) fn region_ids_hold(words: &[u64])
 {
-    let node = (NODE_SET_MAX..=NODE_RELEASE).contains(&opcode)
-        || opcode == NODE_SET_RECLAIM
-        || opcode == NODE_CHARGE_HANDLE;
-    let charge_only = opcode == NODE_QUERY_USAGE || opcode == NODE_CHARGE_HANDLE;
-    let object = opcode == OBJECT_RELEASE;
-    assert_eq!(is_node_label(opcode), node, "a node label was misjudged");
-    let right = node_label_right(opcode);
-    assert!(
-        right.is_none_or(|r| r.raw().is_power_of_two()
-            && NODE_HANDLE_RIGHTS.contains(r)
-            && r != NODE_REGISTER),
-        "a node label's right is not one right of a full handle"
-    );
-    assert_eq!(
-        right.is_some_and(|r| NODE_CHARGE_ONLY.contains(r)),
-        charge_only,
-        "a charge-only label was misjudged"
-    );
-    assert_eq!(
-        is_object_label(opcode),
-        object,
-        "an object label was misjudged"
-    );
-    assert!(!(object && node), "an object label is a node label");
+    let expected = match words.first()
+    {
+        Some(&count) if count.checked_add(1) == Some(words.len() as u64) => words.get(1..),
+        _ => None,
+    };
+    assert!(region_ids(words) == expected, "an id list was misread");
 }
 
-/// [`served_on`] serves a label only on a badge of the label's own kind:
-/// a node handle for a node label, a client badge for every label but the
-/// node and object labels, an object handle for the object label; and a badge
-/// carrying more rights of its kind is served every label the badge is
-/// (docs/ipc-design.md § Request Contract;
-/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline).
-pub(crate) fn memmgr_gate_holds(opcode: u64, raw: u64, more: u16)
+/// [`decode_capture`] takes the process, the cursor, the end and the flags of
+/// words 0 to 3, the flags within [`CAPTURE_COUNT`] and [`CAPTURE_IMAGE`],
+/// the cursor and the end page-aligned and the cursor below the end, with, by
+/// the flags: for a count, no other word, and no capability but the image's
+/// handle; for a copy, the offset in word 4 and from word 5 a page count for
+/// each capability but the image's handle, and no other word
+/// (`services/memmgr/docs/ipc-interface.md` § Label 31).
+pub(crate) fn capture_request_holds(words: &[u64], caps: usize)
 {
-    let badge = Badge::from_raw(raw);
-    if served_on(opcode, raw)
+    let word = |i: usize| words.get(i).copied().unwrap_or(0);
+    let (cursor, end, flags) = (word(1), word(2), word(3));
+    let (count, image) = (flags & CAPTURE_COUNT != 0, flags & CAPTURE_IMAGE != 0);
+    let handles = usize::from(image);
+    let shape = if count
     {
-        let kind = if is_node_label(opcode)
-        {
-            memmgr_labels::NODE_HANDLE
-        }
-        else if is_object_label(opcode)
-        {
-            memmgr_labels::OBJECT_HANDLE
-        }
-        else
-        {
-            Kind::CLIENT
-        };
-        assert!(badge.kind() == kind, "a label was served on another kind");
-        assert!(
-            opcode != QUERY_POOL_STATUS || badge.rights().contains(POOL_STATUS),
-            "the full pool status was served without its right"
-        );
-        let Some(more) = Rights::from_raw(more)
-        else
-        {
-            return;
-        };
-        let wider =
-            Badge::with_identity_bits(badge.kind(), badge.rights().union(more), badge.identity());
-        assert!(
-            served_on(opcode, wider.raw()),
-            "a badge with more rights was refused a label"
-        );
+        words.len() == 4 && caps == handles
     }
+    else
+    {
+        words.len() >= 5 && words.len().checked_add(handles) == caps.checked_add(5)
+    };
+    let taken = shape
+        && flags & !(CAPTURE_COUNT | CAPTURE_IMAGE) == 0
+        && cursor % PAGE_SIZE == 0
+        && end % PAGE_SIZE == 0
+        && cursor < end;
+    let expected = taken.then(|| CaptureRequest {
+        process: word(0),
+        cursor,
+        end,
+        count,
+        image,
+        offset: word(4),
+        pages: words.get(5..).unwrap_or_default(),
+    });
+    assert!(
+        decode_capture(words, caps) == expected,
+        "a capture request was misread"
+    );
+}
+
+/// [`decode_object_read`] takes the first page and the offset of words 0 and
+/// 1 and from word 2 a page count for each capability after the object handle,
+/// and no other word (`services/memmgr/docs/ipc-interface.md` § Label 35).
+pub(crate) fn object_read_holds(words: &[u64], caps: usize)
+{
+    let expected = match *words
+    {
+        [first, offset, ref pages @ ..] if pages.len().checked_add(1) == Some(caps) =>
+        {
+            Some(ObjectRead {
+                first,
+                offset,
+                pages,
+            })
+        }
+        _ => None,
+    };
+    assert!(
+        decode_object_read(words, caps) == expected,
+        "an object read was misread"
+    );
+}
+
+/// [`decode_fill`] takes 1 to [`FILL_CHUNKS`] chunks, their count in word 1
+/// and two words each from word 2 with none after them, whose bases are
+/// page-aligned and rise and whose masks have no bit past 16, when the object
+/// pages from word 0 that the masks' bits take do not pass `u64::MAX`; and
+/// gives each chunk the object page after those the chunks before it take
+/// (`services/memmgr/docs/ipc-interface.md` § Label 36).
+pub(crate) fn fill_request_holds(words: &[u64])
+{
+    let word = |i: usize| words.get(i).copied().unwrap_or(0);
+    // Word 2 on in pairs, a lone last word a pair with no mask.
+    let pair = |i: usize| match words.get(2..).unwrap_or_default().chunks(2).nth(i)
+    {
+        Some(&[va, mask]) => Some((va, mask)),
+        _ => None,
+    };
+    let n = word(1);
+    let mut taken = (1..=FILL_CHUNKS).contains(&n)
+        && words.len() as u64 == n.saturating_mul(2).saturating_add(2);
+    let mut end = u128::from(word(0));
+    let mut below = None;
+    for i in 0..FILL_CHUNKS.min(n) as usize
+    {
+        let (va, mask) = pair(i).unwrap_or((1, 0));
+        taken &= va % PAGE_SIZE == 0 && mask >> 16 == 0 && below.is_none_or(|b| b < va);
+        below = Some(va);
+        end = end.saturating_add(u128::from(mask.count_ones()));
+    }
+    taken &= end <= u128::from(u64::MAX);
+    let got = decode_fill(words);
+    assert!(got.is_some() == taken, "a fill request was misjudged");
+    let Some(got) = got
+    else
+    {
+        return;
+    };
+    assert!(
+        got.chunks().len() as u64 == n && u128::from(got.object_end()) == end,
+        "a fill request's chunks or pages were miscounted"
+    );
+    let mut first = word(0);
+    for (i, &chunk) in got.chunks().iter().enumerate()
+    {
+        let expected = pair(i).map(|(va, mask)| FillChunk {
+            va,
+            mask: mask as u16,
+            first,
+        });
+        assert!(expected == Some(chunk), "a fill chunk was misread");
+        first = first.saturating_add(u64::from(chunk.mask.count_ones()));
+    }
+}
+
+/// [`FillChunk::runs`] names each page of `mask` once, in order, a run ending
+/// before a page the mask does not name, and gives the pages the object pages
+/// from `first` on, saturating at `u64::MAX`.
+pub(crate) fn fill_runs_hold(mask: u16, first: u64)
+{
+    let chunk = FillChunk { va: 0, mask, first };
+    let mut runs = chunk.runs();
+    let mut taken = 0u64;
+    let mut run: Option<(u32, u32, u64)> = None;
+    for page in 0..=u16::BITS
+    {
+        if u32::from(mask) & (1 << page) != 0
+        {
+            let end = page.saturating_add(1);
+            run = Some(match run
+            {
+                Some((start, _, object)) => (start, end, object),
+                None => (page, end, first.saturating_add(taken)),
+            });
+            taken = taken.saturating_add(1);
+        }
+        else if let Some(ended) = run.take()
+        {
+            assert!(
+                runs.next() == Some(ended),
+                "a run of a fill mask was misplaced"
+            );
+        }
+    }
+    assert!(
+        runs.next().is_none(),
+        "a fill mask gave a run past its pages"
+    );
 }
 
 /// [`register_rights`] mints [`PHYS_CLASS`] for [`REGISTER_PHYS_CLASS`] and
@@ -315,11 +409,15 @@ pub(crate) fn memmgr_register_holds(flags: u64)
     );
     let badge = Badge::with_identity_bits(Kind::CLIENT, rights, 0x40).raw();
     assert!(
-        served_on(QUERY_PRESSURE, badge),
+        memmgr_labels::TABLE
+            .admit(QUERY_PRESSURE, badge, 0, 0)
+            .is_ok(),
         "a registered process was refused the coarse status"
     );
     assert_eq!(
-        served_on(QUERY_POOL_STATUS, badge),
+        memmgr_labels::TABLE
+            .admit(QUERY_POOL_STATUS, badge, 0, 0)
+            .is_ok(),
         flags & REGISTER_POOL_STATUS != 0,
         "the full pool status was served against its flag"
     );
@@ -405,5 +503,70 @@ mod tests
                 register_rights(word_of(m, 0)).is_some_and(|r| r.contains(POOL_STATUS))
             })
         );
+    }
+
+    // Defect caught: seeds that no longer reach past the checks of the gate or
+    // of a decoder of memmgr's variable-length requests, so the search starts
+    // from no request memmgr serves.
+    #[test]
+    fn the_seeds_reach_each_request_decoder_past_the_gate()
+    {
+        use crate::gate::{Refusal, gate_with};
+        use crate::memmgr_labels::{MemmgrOp, TABLE};
+        use crate::memmgr_requests::{decode_capture, decode_fill, decode_object_read, region_ids};
+        let mut ops: Vec<MemmgrOp> = Vec::new();
+        let mut refusals: Vec<Refusal> = Vec::new();
+        for (_, bytes) in named_seeds()
+            .iter()
+            .filter(|(name, _)| name.starts_with("gate-memmgr-"))
+        {
+            let mut msg = input_message(bytes);
+            msg.badge = word_of(&msg, 0);
+            let admitted = match gate_with(&TABLE, &msg, |_| {})
+            {
+                Ok(admitted) => admitted,
+                Err(refused) =>
+                {
+                    refusals.push(refused.refusal());
+                    continue;
+                }
+            };
+            let (words, caps) = (admitted.words(), admitted.caps().len());
+            let op = admitted.op();
+            let ids = matches!(op, MemmgrOp::Release | MemmgrOp::SealObject);
+            assert!(
+                (!ids || region_ids(words).is_some())
+                    && (op != MemmgrOp::CaptureChunks || decode_capture(words, caps).is_some())
+                    && (op != MemmgrOp::ObjectRead || decode_object_read(words, caps).is_some())
+                    && (op != MemmgrOp::FillRegion || decode_fill(words).is_some()),
+                "a seed's {op:?} is refused by its decoder"
+            );
+            ops.push(op);
+        }
+        for op in [
+            MemmgrOp::Request,
+            MemmgrOp::Release,
+            MemmgrOp::SealObject,
+            MemmgrOp::CaptureChunks,
+            MemmgrOp::ObjectRead,
+            MemmgrOp::FillRegion,
+            MemmgrOp::NodeCreate,
+            MemmgrOp::Fault,
+        ]
+        {
+            assert!(ops.contains(&op), "no seed reaches {op:?}");
+        }
+        for refusal in [
+            Refusal::WrongKind,
+            Refusal::MissingRight,
+            Refusal::WordCount,
+            Refusal::CapCount,
+        ]
+        {
+            assert!(
+                refusals.contains(&refusal),
+                "no seed is refused {refusal:?}"
+            );
+        }
     }
 }

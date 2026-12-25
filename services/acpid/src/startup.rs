@@ -282,19 +282,19 @@ fn load_one(ns: &mut Namespace, aspace: u64, view: &TableView, what: &str) -> bo
         }
         None =>
         {
-            std::os::seraph::log!(warn: "{what} at {:#x} could not be mapped", view.table_phys);
+            std::os::seraph::log!(warn: "{what} at {:#x} could not be read", view.table_phys);
             false
         }
     }
 }
 
-/// Map the region behind `view` read-only, hand `f` the bytes from the
-/// table's first byte to the mapping's end, then unmap it and delete the
-/// capability. `None` when the table is not inside the region or the
-/// mapping fails.
+/// Map the region behind `view` read-only, copy the table out of it
+/// ([`acpid::table::copy`]), unmap it, delete the capability, and hand `f`
+/// the copy. `None` when the table is not inside the region, the mapping
+/// fails, or there is no memory for the copy.
 fn with_table<R>(aspace: u64, view: &TableView, f: impl FnOnce(&[u8]) -> R) -> Option<R>
 {
-    let out = acpid::table::window(view.region_base, view.region_size, view.table_phys).and_then(
+    let table = acpid::table::window(view.region_base, view.region_size, view.table_phys).and_then(
         |window| {
             let range = reserve_pages(window.pages).ok()?;
             let va = range.va_start();
@@ -310,20 +310,19 @@ fn with_table<R>(aspace: u64, view: &TableView, f: impl FnOnce(&[u8]) -> R) -> O
                     syscall_abi::MAP_READ,
                 )
             };
-            let out = match (mapped, usize::try_from(window.len))
+            let copy = match (mapped, usize::try_from(window.len))
             {
                 (Ok(()), Ok(len)) =>
                 {
                     // SAFETY: `[va + offset, + len)` lies inside the
                     // read-only mapping just made, which stays until the
-                    // unmap below; `f` cannot keep the slice past its call.
-                    let bytes = unsafe {
-                        core::slice::from_raw_parts(
-                            va.saturating_add(window.offset) as *const u8,
-                            len,
-                        )
+                    // unmap below, past which the value does not live. Another
+                    // holder of the region may write it meanwhile; acpid
+                    // reaches it through this value alone.
+                    let mapped = unsafe {
+                        shmem::PeerMemory::new(va.saturating_add(window.offset) as *const u8, len)
                     };
-                    Some(f(bytes))
+                    acpid::table::copy(&mapped)
                 }
                 _ => None,
             };
@@ -335,11 +334,11 @@ fn with_table<R>(aspace: u64, view: &TableView, f: impl FnOnce(&[u8]) -> R) -> O
             {
                 unreserve_pages(range);
             }
-            out
+            copy
         },
     );
     let _ = syscall::cap_delete(view.memory_cap);
-    out
+    table.map(|table| f(&table))
 }
 
 /// Select the interrupt model `model` with `\_PIC`, when the tables

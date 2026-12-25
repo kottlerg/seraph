@@ -181,7 +181,7 @@ pub(super) fn sub_node(target: u64, max: u64, what: &str) -> u64
     {
         memmgr_labels::NODE_CREATE
     };
-    let reply = expect(target, label, &[max], memmgr_errors::SUCCESS, what);
+    let reply = expect(target, label, &[max, 0], memmgr_errors::SUCCESS, what);
     handle_of(&reply, what)
 }
 
@@ -650,7 +650,7 @@ fn session_client_main() -> !
     let Some(own) = created(
         startup_info().memmgr_endpoint,
         memmgr_labels::CREATE_SUB_NODE,
-        &[NO_MAX],
+        &[NO_MAX, 0],
     )
     else
     {

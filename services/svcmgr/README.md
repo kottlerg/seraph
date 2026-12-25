@@ -289,6 +289,7 @@ column). The handover endowment and
 | `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` [provider](docs/service-definitions.md)) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
 | `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
 | `acpid.power` | svcmgr (`acpid.svc` [provider](docs/service-definitions.md)) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
+| `acpid.power.test` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), svctest images and test images only) | `POWER_AUTHORITY`-badged `SEND\|GRANT` on acpid's service endpoint (seeded by svctest only) | no |
 | `acpid.deny` | svcmgr (the test `acpid.svc` [provider](docs/service-definitions.md), svctest images and test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
 | `swapd.restore` | svcmgr (`swapd.svc` [provider](docs/service-definitions.md)) | no-authority `SEND\|GRANT` on swapd's endpoint, whose request gate admits nothing on it (seeded by svctest only) | no |
 | `timed` | svcmgr (`timed.svc` [provider](docs/service-definitions.md)) | SEND on timed's service endpoint | yes |

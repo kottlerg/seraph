@@ -27,6 +27,8 @@ ipc = { path = "../../shared/ipc" }
 # and the verification of every image it creates (docs/signing.md).
 objsig = { path = "../../shared/objsig" }
 namespace-protocol = { path = "../../shared/namespace-protocol" }
+# The reads of memory a caller, a filesystem driver or init can write.
+shmem = { path = "../../shared/shmem" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 

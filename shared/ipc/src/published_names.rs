@@ -33,7 +33,7 @@
 //! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST), and
 //! each provider name whose badge has a bit from 48 to 63 set (a kind or a
 //! right) or whose entry carries `:grant` (today the entries carrying a right,
-//! `pwrmgr.shutdown`, `acpid.power`, `sessiond.operator`,
+//! `pwrmgr.shutdown`, `acpid.power`, `acpid.power.test`, `sessiond.operator`,
 //! `sessiond.console`, `sessiond.shutdown` and `crashd.core`, and
 //! [`published_names::SWAPD_RESTORE`](crate::published_names::SWAPD_RESTORE),
 //! which carries `:grant` alone) resolve only
@@ -58,9 +58,10 @@
 //! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW),
 //! whose seeds move a subscription's signal to logd, and `sessiond.operator`,
 //! `sessiond.console` and `crashd.core` (entries with `:grant`), whose seeds
-//! move caps to sessiond and crashd, and
+//! move caps to sessiond and crashd, and `acpid.power.test` and
 //! [`published_names::SWAPD_RESTORE`](crate::published_names::SWAPD_RESTORE),
-//! whose test seed sends caps swapd deletes; `QUERY_ENDPOINT` never yields `GRANT`.
+//! whose test seeds send caps the provider's gate deletes; `QUERY_ENDPOINT`
+//! never yields `GRANT`.
 //! [`published_names::VFSD_DENY`](crate::published_names::VFSD_DENY) carries
 //! no authority but is seed-only too, as svctest's test twin, and so is
 //! [`published_names::SVCMGR_GRANT`](crate::published_names::SVCMGR_GRANT),
@@ -144,6 +145,13 @@ pub const ACPID_POWER: &[u8] = b"acpid.power";
 /// right, so acpid's gate refuses it: the public negative-test twin
 /// of [`ACPID_POWER`], which svctest resolves through `QUERY_ENDPOINT`.
 pub const ACPID_DENY: &[u8] = b"acpid.deny";
+
+/// `SEND|GRANT` on acpid's service endpoint with the badge of
+/// [`ACPID_POWER`]: the test twin through which svctest sends requests that
+/// acpid's gate refuses for their words or capabilities, checks it makes only
+/// of a badge carrying the right. Published only by acpid's test recipe, in an
+/// svctest or test image; seed-only, and seeded only by svctest.
+pub const ACPID_POWER_TEST: &[u8] = b"acpid.power.test";
 
 /// SEND on vfsd's service endpoint badged
 /// `vfsd_labels::MOUNT_AUTHORITY` alone: the `MOUNT` surface, without
@@ -280,7 +288,7 @@ pub const VFSD_SESSIONS_TEST: &[u8] = b"vfsd.sessions.test";
 /// `log_labels::SESSION_MINTER_BADGE`, of logd's session-minter kind: the
 /// capability through which per-session log endpoints are opened
 /// (docs/capability-model.md § Kind and rights pattern). logd serves the
-/// session-minter labels on it (`log_labels::MINTER_TABLE`). svcmgr mints it
+/// session-minter labels on it (`log_labels::TABLE`). svcmgr mints it
 /// from its master-log source. Seed-only, its seeds keeping `GRANT`, since
 /// `OPEN_SESSION` moves a cap to logd; seeded by sessiond's recipes only
 /// (svctest seeds `LOGD_SESSIONS_TEST` in its place).

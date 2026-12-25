@@ -802,17 +802,13 @@ fn session_undeliverable_child_main() -> !
     let Some(own) = one_cap(small_call(
         info.memmgr_endpoint,
         ipc::memmgr_labels::CREATE_SUB_NODE,
-        Some(u64::MAX),
+        &[u64::MAX, 0],
     ))
     else
     {
         std::process::exit(3)
     };
-    let Some(charge) = one_cap(small_call(
-        own,
-        ipc::memmgr_labels::NODE_CHARGE_HANDLE,
-        None,
-    ))
+    let Some(charge) = one_cap(small_call(own, ipc::memmgr_labels::NODE_CHARGE_HANDLE, &[]))
     else
     {
         std::process::exit(3)
@@ -828,7 +824,7 @@ fn session_undeliverable_child_main() -> !
         match small_call(
             info.memmgr_endpoint,
             ipc::memmgr_labels::REQUEST_MEMORY_CAPS,
-            Some(1),
+            &[1],
         )
         {
             Some(reply) if reply.label == syscall::IPC_REPLY_TRANSFER_FAILED => break,
@@ -856,9 +852,9 @@ fn session_undeliverable_child_main() -> !
         let _ = small_call(
             info.memmgr_endpoint,
             ipc::memmgr_labels::RELEASE_MEMORY_CAPS,
-            Some(0),
+            &[0],
         );
-        if small_call(own, ipc::memmgr_labels::NODE_QUERY_USAGE, None)
+        if small_call(own, ipc::memmgr_labels::NODE_QUERY_USAGE, &[])
             .is_some_and(|r| r.label == ipc::memmgr_errors::SUCCESS && r.word2 == 0)
         {
             std::process::exit(0);
@@ -916,7 +912,7 @@ fn read_undeliverable_child_main() -> !
         match small_call(
             info.memmgr_endpoint,
             ipc::memmgr_labels::REQUEST_MEMORY_CAPS,
-            Some(1),
+            &[1],
         )
         {
             Some(reply) if reply.label == syscall::IPC_REPLY_TRANSFER_FAILED => break,
@@ -954,17 +950,15 @@ struct SmallReply
     word2: u64,
 }
 
-/// Call `target` with `label` and, when given, `data[0]` = `word`, on this
+/// Call `target` with `label` and the data words `words`, on this
 /// thread's IPC buffer; the reply as [`SmallReply`] keeps it, `None` when
 /// the call fails. Keeps the message off the caller's frame.
-fn small_call(target: u64, label: u64, word: Option<u64>) -> Option<SmallReply>
+fn small_call(target: u64, label: u64, words: &[u64]) -> Option<SmallReply>
 {
-    let mut msg = ipc::IpcMessage::builder(label);
-    if let Some(word) = word
-    {
-        msg = msg.word(0, word);
-    }
-    small_reply(target, &msg.build())
+    small_reply(
+        target,
+        &ipc::IpcMessage::builder(label).words(0, words).build(),
+    )
 }
 
 /// [`small_call`] of the bare `label` carrying `cap`.

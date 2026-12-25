@@ -7,8 +7,9 @@
 //! per-domain record that bounds and checks each request before its
 //! [`Backend`] runs.
 //!
-//! [`Service::handle`] answers one request: it checks the label version,
-//! that the unit or domain exists, that the requester ID belongs to the unit,
+//! [`serve`] checks each request against [`iommu_labels::TABLE`] and passes
+//! an admitted one to [`Service::handle`], which checks that the unit or
+//! domain exists, that the requester ID belongs to the unit,
 //! that a mapped cap is a Memory cap with the rights the access needs, and
 //! that a range is page-aligned, inside the unit's width, and clear of the
 //! domain's other ranges, and only then calls the backend. It keeps each
@@ -44,6 +45,8 @@
 use alloc::vec::Vec;
 
 use ipc::devmgr_dma_labels::{ACCESS_DEVICE_WRITE, ACCESS_MASK};
+use ipc::gate::{Admitted, gate};
+use ipc::iommu_labels::Op;
 use ipc::recv_guard::{RecvFailureStage, RecvGuard};
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, iommu_errors, iommu_labels};
@@ -351,110 +354,70 @@ impl<B: Backend, C: CapOps> Service<B, C>
         self.backend.poll_faults(&mut |f| faults.push(f));
     }
 
-    /// Answer one request, taking ownership of the caps it carries: a
-    /// mapped cap is kept while its range stands, a remapping table's for
-    /// the driver's life, and every other cap is deleted. Returns the reply.
-    pub fn handle(&mut self, msg: &IpcMessage) -> IpcMessage
+    /// Answer one request the gate admitted, taking ownership of the cap it
+    /// carries: a mapped cap is kept while its range stands, a remapping
+    /// table's for the driver's life, and either is deleted when the request
+    /// is refused. Returns the reply.
+    pub fn handle(&mut self, req: &Admitted<'_, Op>) -> IpcMessage
     {
-        let caps = msg.caps();
-        let kept = if msg.label == iommu_labels::MAP
-            || msg.label == iommu_labels::REMAP_SETUP && msg.word(1) != 0
+        let w = |i| req.word(i);
+        let cap = req.caps().first().copied();
+        let done = match req.op()
         {
-            caps.first().copied()
-        }
-        else
-        {
-            None
-        };
-        for &c in caps.iter().skip(usize::from(kept.is_some()))
-        {
-            self.caps.delete(c);
-        }
-        if msg.word(0) != u64::from(ipc::IOMMU_LABELS_VERSION)
-        {
-            if let Some(c) = kept
+            Op::Attach =>
             {
-                self.caps.delete(c);
-            }
-            return IpcMessage::new(iommu_errors::LABEL_VERSION_MISMATCH);
-        }
-        let code = match msg.label
-        {
-            iommu_labels::ATTACH =>
-            {
-                let named = (msg.word(3), msg.word(4));
-                match self.attach(msg.word(1), msg.word(2), named)
+                return match self.attach(w(0), w(1), (w(2), w(3)))
                 {
-                    Ok((handle, did)) =>
-                    {
-                        return IpcMessage::builder(iommu_errors::SUCCESS)
-                            .word(0, handle)
-                            .word(1, u64::from(did))
-                            .build();
-                    }
-                    Err(code) => code,
-                }
-            }
-            iommu_labels::MAP =>
-            {
-                let Some(cap) = kept
-                else
-                {
-                    return IpcMessage::new(iommu_errors::INVALID_REQUEST);
+                    Ok((handle, did)) => IpcMessage::builder(iommu_errors::SUCCESS)
+                        .word(0, handle)
+                        .word(1, u64::from(did))
+                        .build(),
+                    Err(code) => IpcMessage::new(code),
                 };
-                let result = self.map(msg.word(1), msg.word(2), msg.word(3), cap);
-                if result.is_err()
-                {
-                    self.caps.delete(cap);
-                }
-                result.err().unwrap_or(iommu_errors::SUCCESS)
             }
-            iommu_labels::MAP_RESERVED => self
-                .map_reserved(msg.word(1), msg.word(2), msg.word(3))
-                .err()
-                .unwrap_or(iommu_errors::SUCCESS),
-            iommu_labels::MAP_MSI => self
-                .map_msi(msg.word(1), msg.word(2))
-                .err()
-                .unwrap_or(iommu_errors::SUCCESS),
-            iommu_labels::UNMAP => self.unmap(msg.word(1), msg.word(2)),
-            iommu_labels::BLOCK => self.block(msg.word(1)),
-            iommu_labels::QUERY_UNIT => match self.query(msg.word(1))
+            Op::Map => match cap
             {
-                Some(width) =>
+                Some(cap) =>
                 {
-                    return IpcMessage::builder(iommu_errors::SUCCESS)
+                    let result = self.map(w(0), w(1), w(2), cap);
+                    if result.is_err()
+                    {
+                        self.caps.delete(cap);
+                    }
+                    result
+                }
+                None => Err(iommu_errors::INVALID_REQUEST),
+            },
+            Op::MapReserved => self.map_reserved(w(0), w(1), w(2)),
+            Op::MapMsi => self.map_msi(w(0), w(1)),
+            Op::Unmap => self.unmap(w(0), w(1)),
+            Op::Block => self.block(w(0)),
+            Op::QueryUnit =>
+            {
+                return match self.query(w(0))
+                {
+                    Some(width) => IpcMessage::builder(iommu_errors::SUCCESS)
                         .word(0, u64::from(width))
-                        .build();
-                }
-                None => iommu_errors::INVALID_REQUEST,
-            },
-            iommu_labels::TAKE_FAULTS => return self.take_faults(),
-            iommu_labels::REMAP_SETUP => match self.remap_setup(msg.word(1), msg.word(2), kept)
-            {
-                Ok(extended) =>
-                {
-                    return IpcMessage::builder(iommu_errors::SUCCESS)
-                        .word(0, u64::from(extended))
-                        .build();
-                }
-                Err(code) => code,
-            },
-            iommu_labels::REMAP_SET =>
-            {
-                let w = |i| msg.word(i);
-                self.remap_set(w(1), [w(2), w(3), w(4), w(5)])
-                    .err()
-                    .unwrap_or(iommu_errors::SUCCESS)
+                        .build(),
+                    None => IpcMessage::new(iommu_errors::INVALID_REQUEST),
+                };
             }
-            iommu_labels::REMAP_CLEAR => self
-                .remap_clear(msg.word(1))
-                .err()
-                .unwrap_or(iommu_errors::SUCCESS),
-            iommu_labels::COMMIT => self.commit().err().unwrap_or(iommu_errors::SUCCESS),
-            _ => iommu_errors::UNKNOWN_OPCODE,
+            Op::TakeFaults => return self.take_faults(),
+            Op::RemapSetup =>
+            {
+                return match self.remap_setup(w(0), w(1), cap)
+                {
+                    Ok(extended) => IpcMessage::builder(iommu_errors::SUCCESS)
+                        .word(0, u64::from(extended))
+                        .build(),
+                    Err(code) => IpcMessage::new(code),
+                };
+            }
+            Op::RemapSet => self.remap_set(w(0), [w(1), w(2), w(3), w(4)]),
+            Op::RemapClear => self.remap_clear(w(0)),
+            Op::Commit => self.commit(),
         };
-        IpcMessage::new(code)
+        IpcMessage::new(done.err().unwrap_or(iommu_errors::SUCCESS))
     }
 
     /// The `iommu_errors` code for a backend failure on `unit`, marking the
@@ -709,86 +672,48 @@ impl<B: Backend, C: CapOps> Service<B, C>
         Ok(())
     }
 
-    fn unmap(&mut self, handle: u64, iova: u64) -> u64
+    fn unmap(&mut self, handle: u64, iova: u64) -> Result<(), u64>
     {
         let invalid = iommu_errors::INVALID_REQUEST;
-        let index = match self.domain_index(handle)
-        {
-            Ok(i) => i,
-            Err(code) => return code,
-        };
-        let Some(record) = self.domains.get(index)
-        else
-        {
-            return invalid;
-        };
+        let index = self.domain_index(handle)?;
+        let record = self.domains.get(index).ok_or(invalid)?;
         let unit = record.unit;
-        let Some((at, range)) = record
+        let (at, range) = record
             .ranges
             .iter()
             .enumerate()
             .find(|(_, r)| r.iova == iova)
-        else
-        {
-            return iommu_errors::NO_MAPPING;
-        };
-        if range.cap().is_none()
-        {
-            return invalid;
-        }
+            .ok_or(iommu_errors::NO_MAPPING)?;
         let len = range.len;
-        if let Err(code) = self.unit_ok(unit)
-        {
-            return code;
-        }
-        let Some(record) = self.domains.get_mut(index)
-        else
-        {
-            return invalid;
-        };
+        let cap = range.cap().ok_or(invalid)?;
+        self.unit_ok(unit)?;
+        let record = self.domains.get_mut(index).ok_or(invalid)?;
         if let Err(e) = self.backend.unmap(&mut record.domain, iova, len)
         {
-            return self.backend_failure(unit, e);
+            return Err(self.backend_failure(unit, e));
         }
-        let range = record.ranges.swap_remove(at);
-        if let Some(cap) = range.cap()
-        {
-            self.caps.delete(cap);
-        }
-        iommu_errors::SUCCESS
+        record.ranges.swap_remove(at);
+        self.caps.delete(cap);
+        Ok(())
     }
 
-    fn block(&mut self, handle: u64) -> u64
+    fn block(&mut self, handle: u64) -> Result<(), u64>
     {
-        let index = match self.domain_index(handle)
-        {
-            Ok(i) => i,
-            Err(code) => return code,
-        };
-        let Some(unit) = self.domains.get(index).map(|d| d.unit)
-        else
-        {
-            return iommu_errors::INVALID_REQUEST;
-        };
-        if let Err(code) = self.unit_ok(unit)
-        {
-            return code;
-        }
-        let Some(record) = self.domains.get_mut(index)
-        else
-        {
-            return iommu_errors::INVALID_REQUEST;
-        };
+        let invalid = iommu_errors::INVALID_REQUEST;
+        let index = self.domain_index(handle)?;
+        let unit = self.domains.get(index).map(|d| d.unit).ok_or(invalid)?;
+        self.unit_ok(unit)?;
+        let record = self.domains.get_mut(index).ok_or(invalid)?;
         if let Err(e) = self.backend.block(&mut record.domain)
         {
-            return self.backend_failure(unit, e);
+            return Err(self.backend_failure(unit, e));
         }
         let record = self.domains.swap_remove(index);
         for cap in record.ranges.iter().filter_map(Range::cap)
         {
             self.caps.delete(cap);
         }
-        iommu_errors::SUCCESS
+        Ok(())
     }
 
     fn query(&self, unit_word: u64) -> Option<u8>
@@ -862,7 +787,14 @@ impl<B: Backend, C: CapOps> Service<B, C>
         }
         if entries == 0
         {
-            return Ok(None);
+            return if table.is_none()
+            {
+                Ok(None)
+            }
+            else
+            {
+                Err(invalid)
+            };
         }
         let entries = u32::try_from(entries).map_err(|_| invalid)?;
         let segments_differ = self
@@ -993,8 +925,9 @@ impl<B: Backend, C: CapOps> Service<B, C>
     }
 }
 
-/// Receive on `service_ep` for the rest of the driver's life and answer each
-/// request through `service` ([`Service::handle`]).
+/// Receive on `service_ep` for the rest of the driver's life: refuse each
+/// request [`iommu_labels::TABLE`] does not admit, and answer each other
+/// through `service` ([`Service::handle`]).
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
@@ -1024,7 +957,11 @@ where
             }
         };
         guard.on_success();
-        reply.set(service.with(|s| s.handle(&msg)));
+        reply.set(match gate(&iommu_labels::TABLE, &msg)
+        {
+            Ok(req) => service.with(|s| s.handle(&req)),
+            Err(refused) => refused.reply(),
+        });
     }
 }
 
@@ -1315,9 +1252,7 @@ mod tests
 
     fn req(label: u64, words: &[u64], caps: &[u64]) -> IpcMessage
     {
-        let mut b = IpcMessage::builder(label)
-            .word(0, u64::from(ipc::IOMMU_LABELS_VERSION))
-            .words(1, words);
+        let mut b = IpcMessage::builder(label).words(0, words);
         for &c in caps
         {
             b = b.cap(c);
@@ -1325,9 +1260,15 @@ mod tests
         b.build()
     }
 
+    /// `s`'s answer to `msg`, which the gate admits.
+    fn ask(s: &mut Service<Fake, FakeCaps>, msg: &IpcMessage) -> IpcMessage
+    {
+        s.handle(&gate(&iommu_labels::TABLE, msg).unwrap())
+    }
+
     fn attach(s: &mut Service<Fake, FakeCaps>, unit: u64, bdf: u64) -> IpcMessage
     {
-        s.handle(&req(iommu_labels::ATTACH, &[unit, bdf], &[]))
+        ask(s, &req(iommu_labels::ATTACH, &[unit, bdf, 0, 0], &[]))
     }
 
     /// Attach `bdf` of unit `unit` under the handle and domain ID `named`.
@@ -1338,11 +1279,10 @@ mod tests
         named: (u64, u64),
     ) -> IpcMessage
     {
-        s.handle(&req(
-            iommu_labels::ATTACH,
-            &[unit, bdf, named.0, named.1],
-            &[],
-        ))
+        ask(
+            s,
+            &req(iommu_labels::ATTACH, &[unit, bdf, named.0, named.1], &[]),
+        )
     }
 
     fn domain(s: &mut Service<Fake, FakeCaps>) -> u64
@@ -1354,8 +1294,7 @@ mod tests
 
     fn map(s: &mut Service<Fake, FakeCaps>, d: u64, iova: u64, access: u64, cap: u64) -> u64
     {
-        s.handle(&req(iommu_labels::MAP, &[d, iova, access], &[cap]))
-            .label
+        ask(s, &req(iommu_labels::MAP, &[d, iova, access], &[cap])).label
     }
 
     fn deleted(s: &Service<Fake, FakeCaps>) -> Vec<u64>
@@ -1373,18 +1312,6 @@ mod tests
         s.backend.fail_unit = None;
         assert_eq!(s.init(), Ok(()));
         assert_eq!(s.backend.enabled, [0, 1]);
-    }
-
-    #[test]
-    fn a_request_of_another_label_version_is_refused_and_its_caps_deleted()
-    {
-        let mut s = service();
-        let stale = IpcMessage::builder(iommu_labels::MAP)
-            .word(0, 0)
-            .cap(5)
-            .build();
-        assert_eq!(s.handle(&stale).label, iommu_errors::LABEL_VERSION_MISMATCH);
-        assert_eq!(deleted(&s), [5]);
     }
 
     #[test]
@@ -1456,7 +1383,7 @@ mod tests
     {
         let mut s = service();
         let commit = req(iommu_labels::COMMIT, &[], &[]);
-        assert_eq!(s.handle(&commit).label, iommu_errors::INVALID_REQUEST);
+        assert_eq!(ask(&mut s, &commit).label, iommu_errors::INVALID_REQUEST);
         assert_eq!(s.backend.commits, 0);
     }
 
@@ -1466,9 +1393,9 @@ mod tests
         let mut s = service_starting(Start::Adopt);
         let commit = req(iommu_labels::COMMIT, &[], &[]);
         s.backend.fail_next = Some(BackendError::Timeout);
-        assert_eq!(s.handle(&commit).label, iommu_errors::HARDWARE_TIMEOUT);
-        assert_eq!(s.handle(&commit).label, iommu_errors::SUCCESS);
-        assert_eq!(s.handle(&commit).label, iommu_errors::INVALID_REQUEST);
+        assert_eq!(ask(&mut s, &commit).label, iommu_errors::HARDWARE_TIMEOUT);
+        assert_eq!(ask(&mut s, &commit).label, iommu_errors::SUCCESS);
+        assert_eq!(ask(&mut s, &commit).label, iommu_errors::INVALID_REQUEST);
         assert_eq!(s.backend.commits, 1);
     }
 
@@ -1531,13 +1458,13 @@ mod tests
         );
         assert_eq!(deleted(&s), [] as [u64; 0]);
         let unmap = req(iommu_labels::UNMAP, &[d, 0x10_0000], &[]);
-        assert_eq!(s.handle(&unmap).label, iommu_errors::SUCCESS);
+        assert_eq!(ask(&mut s, &unmap).label, iommu_errors::SUCCESS);
         assert_eq!(
             s.domains[0].domain.ranges,
             [] as [(u64, u64, u64, Access); 0]
         );
         assert_eq!(deleted(&s), [3]);
-        assert_eq!(s.handle(&unmap).label, iommu_errors::NO_MAPPING);
+        assert_eq!(ask(&mut s, &unmap).label, iommu_errors::NO_MAPPING);
     }
 
     #[test]
@@ -1599,18 +1526,6 @@ mod tests
     }
 
     #[test]
-    fn a_map_without_a_cap_is_refused()
-    {
-        let mut s = service();
-        let d = domain(&mut s);
-        assert_eq!(
-            s.handle(&req(iommu_labels::MAP, &[d, 0x10_0000, RW], &[]))
-                .label,
-            iommu_errors::INVALID_REQUEST
-        );
-    }
-
-    #[test]
     fn blocking_a_domain_withdraws_every_range_and_the_domain()
     {
         let mut s = service();
@@ -1618,14 +1533,14 @@ mod tests
         map(&mut s, d, 0x10_0000, RW, 3);
         map(&mut s, d, 0x20_0000, RW, 4);
         let block = req(iommu_labels::BLOCK, &[d], &[]);
-        assert_eq!(s.handle(&block).label, iommu_errors::SUCCESS);
+        assert_eq!(ask(&mut s, &block).label, iommu_errors::SUCCESS);
         assert_eq!(s.backend.blocked, [1]);
         assert_eq!(deleted(&s), [3, 4]);
         assert_eq!(
             map(&mut s, d, 0x10_0000, RW, 5),
             iommu_errors::INVALID_REQUEST
         );
-        assert_eq!(s.handle(&block).label, iommu_errors::INVALID_REQUEST);
+        assert_eq!(ask(&mut s, &block).label, iommu_errors::INVALID_REQUEST);
     }
 
     #[test]
@@ -1643,7 +1558,7 @@ mod tests
             iommu_errors::HARDWARE_TIMEOUT
         );
         assert_eq!(
-            s.handle(&req(iommu_labels::BLOCK, &[d], &[])).label,
+            ask(&mut s, &req(iommu_labels::BLOCK, &[d], &[])).label,
             iommu_errors::HARDWARE_TIMEOUT
         );
         assert_eq!(
@@ -1689,10 +1604,10 @@ mod tests
         assert_eq!(map(&mut s, d, 0x10_0000, RW, 3), iommu_errors::SUCCESS);
         s.backend.fail_next = Some(BackendError::OutOfMemory);
         let unmap = req(iommu_labels::UNMAP, &[d, 0x10_0000], &[]);
-        assert_eq!(s.handle(&unmap).label, iommu_errors::OUT_OF_RESOURCES);
+        assert_eq!(ask(&mut s, &unmap).label, iommu_errors::OUT_OF_RESOURCES);
         assert_eq!(s.domains[0].ranges.len(), 1);
         assert_eq!(deleted(&s), [] as [u64; 0]);
-        assert_eq!(s.handle(&unmap).label, iommu_errors::SUCCESS);
+        assert_eq!(ask(&mut s, &unmap).label, iommu_errors::SUCCESS);
         assert_eq!(deleted(&s), [3]);
     }
 
@@ -1700,9 +1615,9 @@ mod tests
     fn query_unit_reports_the_width_of_a_delivered_unit_only()
     {
         let mut s = service();
-        let r = s.handle(&req(iommu_labels::QUERY_UNIT, &[1], &[]));
+        let r = ask(&mut s, &req(iommu_labels::QUERY_UNIT, &[1], &[]));
         assert_eq!((r.label, r.word(0)), (iommu_errors::SUCCESS, 39));
-        let r = s.handle(&req(iommu_labels::QUERY_UNIT, &[2], &[]));
+        let r = ask(&mut s, &req(iommu_labels::QUERY_UNIT, &[2], &[]));
         assert_eq!(r.label, iommu_errors::INVALID_REQUEST);
     }
 
@@ -1718,10 +1633,10 @@ mod tests
             iova: 0x10_0000,
         });
         let take = req(iommu_labels::TAKE_FAULTS, &[], &[]);
-        let r = s.handle(&take);
+        let r = ask(&mut s, &take);
         assert_eq!(r.label, iommu_errors::SUCCESS);
         assert_eq!(r.words(), [1, 0x0018 | (259 << 32), 0x10_0000]);
-        assert_eq!(s.handle(&take).words(), [0]);
+        assert_eq!(ask(&mut s, &take).words(), [0]);
     }
 
     #[test]
@@ -1738,9 +1653,9 @@ mod tests
             });
         }
         let take = req(iommu_labels::TAKE_FAULTS, &[], &[]);
-        let first = s.handle(&take);
+        let first = ask(&mut s, &take);
         assert_eq!(first.word(0), iommu_labels::MAX_FAULTS_PER_REPLY as u64);
-        assert_eq!(s.handle(&take).words()[..1], [1]);
+        assert_eq!(ask(&mut s, &take).words()[..1], [1]);
     }
 
     #[test]
@@ -1762,7 +1677,7 @@ mod tests
         s.backend.pending.push(fault(u64::MAX >> 12));
         let take = req(iommu_labels::TAKE_FAULTS, &[], &[]);
         assert_eq!(
-            s.handle(&take).word(0),
+            ask(&mut s, &take).word(0),
             iommu_labels::MAX_FAULTS_PER_REPLY as u64
         );
         assert_eq!(s.poll(), 1);
@@ -1771,8 +1686,7 @@ mod tests
 
     fn map_reserved(s: &mut Service<Fake, FakeCaps>, d: u64, base: u64, len: u64) -> u64
     {
-        s.handle(&req(iommu_labels::MAP_RESERVED, &[d, base, len], &[]))
-            .label
+        ask(s, &req(iommu_labels::MAP_RESERVED, &[d, base, len], &[])).label
     }
 
     #[test]
@@ -1788,14 +1702,6 @@ mod tests
             s.domains[0].domain.ranges,
             [(0x7c00_0000, 0x7c00_0000, 3 * PAGE_SIZE, Access::ReadWrite)]
         );
-        // A cap sent with it is not kept.
-        let with_cap = req(
-            iommu_labels::MAP_RESERVED,
-            &[d, 0x7d00_0000, PAGE_SIZE],
-            &[6],
-        );
-        assert_eq!(s.handle(&with_cap).label, iommu_errors::SUCCESS);
-        assert_eq!(deleted(&s), [6]);
     }
 
     #[test]
@@ -1853,17 +1759,17 @@ mod tests
         assert_eq!(map_reserved(&mut s, d, 0x7c00_0000, PAGE_SIZE), 0);
         assert_eq!(map(&mut s, d, 0x10_0000, RW, 3), iommu_errors::SUCCESS);
         let unmap = req(iommu_labels::UNMAP, &[d, 0x7c00_0000], &[]);
-        assert_eq!(s.handle(&unmap).label, iommu_errors::INVALID_REQUEST);
+        assert_eq!(ask(&mut s, &unmap).label, iommu_errors::INVALID_REQUEST);
         assert_eq!(s.domains[0].domain.ranges.len(), 2);
         let block = req(iommu_labels::BLOCK, &[d], &[]);
-        assert_eq!(s.handle(&block).label, iommu_errors::SUCCESS);
+        assert_eq!(ask(&mut s, &block).label, iommu_errors::SUCCESS);
         // Only the mapped cap is deleted: the reserved range carried none.
         assert_eq!(deleted(&s), [3]);
     }
 
     fn map_msi(s: &mut Service<Fake, FakeCaps>, d: u64, file: u64) -> u64
     {
-        s.handle(&req(iommu_labels::MAP_MSI, &[d, file], &[])).label
+        ask(s, &req(iommu_labels::MAP_MSI, &[d, file], &[])).label
     }
 
     /// The supervisor-level IMSIC file of hart 3 on QEMU `virt`.
@@ -1882,10 +1788,6 @@ mod tests
         );
         let r = &s.domains[0].ranges[0];
         assert_eq!((r.iova, r.len, r.kind), (FILE, PAGE_SIZE, Kind::MsiFile));
-        // A cap sent with it is not kept.
-        let with_cap = req(iommu_labels::MAP_MSI, &[d, FILE + PAGE_SIZE], &[6]);
-        assert_eq!(s.handle(&with_cap).label, iommu_errors::SUCCESS);
-        assert_eq!(deleted(&s), [6]);
     }
 
     #[test]
@@ -1937,10 +1839,10 @@ mod tests
         assert_eq!(map_msi(&mut s, d, FILE), iommu_errors::SUCCESS);
         assert_eq!(map(&mut s, d, 0x10_0000, RW, 3), iommu_errors::SUCCESS);
         let unmap = req(iommu_labels::UNMAP, &[d, FILE], &[]);
-        assert_eq!(s.handle(&unmap).label, iommu_errors::INVALID_REQUEST);
+        assert_eq!(ask(&mut s, &unmap).label, iommu_errors::INVALID_REQUEST);
         assert_eq!(s.domains[0].domain.files, [FILE]);
         let block = req(iommu_labels::BLOCK, &[d], &[]);
-        assert_eq!(s.handle(&block).label, iommu_errors::SUCCESS);
+        assert_eq!(ask(&mut s, &block).label, iommu_errors::SUCCESS);
         assert_eq!(s.backend.blocked, [1]);
         // Only the mapped cap is deleted: the file carried none.
         assert_eq!(deleted(&s), [3]);
@@ -1995,12 +1897,15 @@ mod tests
     fn remap_setup(s: &mut Service<Fake, FakeCaps>, entries: u64, extended: u64) -> IpcMessage
     {
         let table: &[u64] = if entries == 0 { &[] } else { &[TABLE] };
-        s.handle(&req(iommu_labels::REMAP_SETUP, &[entries, extended], table))
+        ask(
+            s,
+            &req(iommu_labels::REMAP_SETUP, &[entries, extended], table),
+        )
     }
 
     fn remap_set(s: &mut Service<Fake, FakeCaps>, fields: [u64; 5]) -> u64
     {
-        s.handle(&req(iommu_labels::REMAP_SET, &fields, &[])).label
+        ask(s, &req(iommu_labels::REMAP_SET, &fields, &[])).label
     }
 
     /// Entry 7 delivering vector 0x41 to CPU 3, edge-triggered, from the
@@ -2021,6 +1926,14 @@ mod tests
             iommu_errors::INVALID_REQUEST
         );
         assert_eq!(deleted(&s), [TABLE]);
+        // Turning it off takes no table.
+        let with_table = req(iommu_labels::REMAP_SETUP, &[0, 0], &[3]);
+        assert_eq!(
+            ask(&mut s, &with_table).label,
+            iommu_errors::INVALID_REQUEST
+        );
+        assert_eq!(deleted(&s), [TABLE, 3]);
+        assert_eq!(s.backend.remapping, Some(1024));
         // Turned off, it may be set up again.
         assert_eq!(remap_setup(&mut s, 0, 0).label, iommu_errors::SUCCESS);
         assert_eq!(s.backend.remapping, None);
@@ -2059,12 +1972,15 @@ mod tests
         // No cap; 2 pages for 1024 entries' 16 KiB; read-only; not Memory.
         for caps in [&[][..], &[3], &[9], &[13]]
         {
-            assert_eq!(s.handle(&setup(caps)).label, iommu_errors::INVALID_REQUEST);
+            assert_eq!(
+                ask(&mut s, &setup(caps)).label,
+                iommu_errors::INVALID_REQUEST
+            );
         }
         assert_eq!(deleted(&s), [3, 9, 13]);
         assert_eq!(s.backend.remapping, None);
         // 2 pages hold 512 entries.
-        let r = s.handle(&req(iommu_labels::REMAP_SETUP, &[512, 0], &[3]));
+        let r = ask(&mut s, &req(iommu_labels::REMAP_SETUP, &[512, 0], &[3]));
         assert_eq!(r.label, iommu_errors::SUCCESS);
         assert_eq!(s.backend.table, Some(3));
     }
@@ -2129,9 +2045,9 @@ mod tests
             ]
         );
         let clear = req(iommu_labels::REMAP_CLEAR, &[7], &[]);
-        assert_eq!(s.handle(&clear).label, iommu_errors::SUCCESS);
+        assert_eq!(ask(&mut s, &clear).label, iommu_errors::SUCCESS);
         let past = req(iommu_labels::REMAP_CLEAR, &[1024], &[]);
-        assert_eq!(s.handle(&past).label, iommu_errors::INVALID_REQUEST);
+        assert_eq!(ask(&mut s, &past).label, iommu_errors::INVALID_REQUEST);
         assert_eq!(s.backend.cleared, [7]);
     }
 
@@ -2179,19 +2095,8 @@ mod tests
         assert_eq!(remap_set(&mut s, SET), iommu_errors::HARDWARE_TIMEOUT);
         assert_eq!(remap_set(&mut s, SET), iommu_errors::HARDWARE_TIMEOUT);
         let clear = req(iommu_labels::REMAP_CLEAR, &[7], &[]);
-        assert_eq!(s.handle(&clear).label, iommu_errors::HARDWARE_TIMEOUT);
+        assert_eq!(ask(&mut s, &clear).label, iommu_errors::HARDWARE_TIMEOUT);
         // Translation requests are unaffected.
         assert_eq!(attach(&mut s, 0, 0x0018).label, iommu_errors::SUCCESS);
-    }
-
-    #[test]
-    fn an_unknown_label_is_refused_and_its_caps_deleted()
-    {
-        let mut s = service();
-        assert_eq!(
-            s.handle(&req(99, &[], &[7, 8])).label,
-            iommu_errors::UNKNOWN_OPCODE
-        );
-        assert_eq!(deleted(&s), [7, 8]);
     }
 }

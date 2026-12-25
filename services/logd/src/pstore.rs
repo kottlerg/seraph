@@ -27,6 +27,7 @@ use logd_codec::pstore::{
     follow_text, found, unreadable_text,
 };
 use logd_slot_table::{EntryKind, HistoryEntry, PreviousSender, SlotTable};
+use shmem::{Load, PeerMemory};
 
 use crate::{LogdState, SerialFmt, push_own, retain_own};
 
@@ -81,14 +82,15 @@ fn map(cap: u64) -> Result<(Region, u64), MapFault>
     // returned, refused map or not, so nothing else is placed there.
     unsafe { std::os::seraph::mem_map_funded(cap, aspace, va, 0, pages, syscall::MAP_WRITABLE) }
         .map_err(MapFault::Refused)?;
-    let header = |index: usize| {
-        // SAFETY: the mapping covers `[va, va + bytes)`, `bytes` past the
-        // kernel's page, and `va` is page-aligned, so each of the header's
-        // first three words is mapped and aligned. Volatile: the kernel
-        // wrote the page, outside the compiler's knowledge.
-        unsafe { core::ptr::read_volatile((va as *const u64).wrapping_add(index)) }
+    // SAFETY: the mapping covers `[va, va + bytes)`, `bytes` past the kernel's
+    // page, for logd's life, and logd stores nothing below `RING_OFFSET`.
+    let page = unsafe { PeerMemory::new(va as *const u8, RING_OFFSET) };
+    // The header's first three words, each loaded once.
+    let word = |index: usize| {
+        page.load_u64(index.saturating_mul(8), Load::Relaxed)
+            .map_err(|_| MapFault::Header)
     };
-    let (magic, version, boot_count) = (header(0), header(1), header(2));
+    let (magic, version, boot_count) = (word(0)?, word(1)?, word(2)?);
     if magic != syscall_abi::PSTORE_MAGIC
         || version != u64::from(syscall_abi::PSTORE_HEADER_VERSION)
     {
@@ -103,23 +105,26 @@ fn map(cap: u64) -> Result<(Region, u64), MapFault>
 
 impl Region
 {
-    /// Word `index` of the ring, which the caller has checked is below
-    /// [`Self::words`].
-    fn word(&self, index: usize) -> *mut u64
+    /// The ring to read. Another holder of the region (svcmgr keeps a
+    /// writable capability to it) may write it meanwhile.
+    fn memory(&self) -> PeerMemory<'_>
     {
-        (self.ring as *mut u64).wrapping_add(index)
+        // SAFETY: the mapping `map` made covers the ring's `words` words and
+        // is logd's for its life. logd stores to it only in `store`, which
+        // borrows the region exclusively, so not while the value lives, and
+        // forms no reference over it.
+        unsafe { PeerMemory::new(self.ring as *const u8, self.words.saturating_mul(8)) }
     }
 
-    /// A copy of the ring's bytes, to read once; `None` when logd has no
+    /// A copy of the ring's bytes, each read once; `None` when logd has no
     /// memory for it.
     fn copy(&self) -> Option<Vec<u8>>
     {
+        let memory = self.memory();
         let mut out = Vec::new();
-        out.try_reserve_exact(self.words.saturating_mul(8)).ok()?;
-        for index in 0..self.words
-        {
-            out.extend_from_slice(&self.load(index).to_le_bytes());
-        }
+        out.try_reserve_exact(memory.len()).ok()?;
+        out.resize(memory.len(), 0);
+        memory.read(0, &mut out).ok()?;
         Some(out)
     }
 }
@@ -133,15 +138,11 @@ impl Words for Region
 
     fn load(&self, index: usize) -> u64
     {
-        if index >= self.words
-        {
-            return 0;
-        }
-        // SAFETY: `index` is below the ring's words, all of which the
-        // mapping `map` made covers, 8-aligned from a page-aligned base; the
-        // mapping is logd's for its life and holds no Rust object. Volatile:
-        // the memory outlives the process, and another boot wrote it.
-        unsafe { core::ptr::read_volatile(self.word(index)) }
+        // One atomic load; the ring is 8-aligned from a page-aligned base, so
+        // only an index past it is refused.
+        self.memory()
+            .load_u64(index.saturating_mul(8), Load::Relaxed)
+            .unwrap_or(0)
     }
 
     fn store(&mut self, index: usize, word: u64)
@@ -150,11 +151,14 @@ impl Words for Region
         {
             return;
         }
-        // SAFETY: as for `load`; the thread that owns logd's state is the
-        // only one that holds the region, so no store races this one.
-        // Volatile: the store must reach the memory the next boot reads, and
-        // in the order `Writer` makes it.
-        unsafe { core::ptr::write_volatile(self.word(index), word) };
+        let at = (self.ring as *mut u64).wrapping_add(index);
+        // SAFETY: `index` is below the ring's words, all of which the mapping
+        // `map` made covers, 8-aligned from a page-aligned base; the mapping
+        // is logd's for its life and holds no Rust object, and the thread that
+        // owns logd's state is the only one that holds the region, so no
+        // access of logd races this one. Volatile: the store must reach the
+        // memory the next boot reads, and in the order `Writer` makes it.
+        unsafe { core::ptr::write_volatile(at, word) };
     }
 
     fn fence(&mut self)

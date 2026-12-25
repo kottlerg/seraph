@@ -30,6 +30,10 @@ pub type Tid = usize;
 
 /// The mechanisms of the class, each of which one of its guarantees rests on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each turns off one mechanism, and the tests name them one by one"
+)]
 pub struct Rule
 {
     /// A pull keeps a passed thread's pass.
@@ -37,6 +41,12 @@ pub struct Rule
     /// A tail thread that has waited one turn of the queue runs before the
     /// passes.
     pub due_point: bool,
+    /// A thread that has run its quantum leaves for a passed one.
+    pub run_ends: bool,
+    /// A preempted thread runs on with what it has run counted.
+    pub count_kept: bool,
+    /// A pass goes ahead of the threads that gave way on their own turn.
+    pub passes_first: bool,
     /// A claimant on the caller's side hands the turn back before its claim.
     pub hand_back_first: bool,
 }
@@ -45,6 +55,9 @@ pub struct Rule
 pub const PRESENT: Rule = Rule {
     pull_keeps_pass: true,
     due_point: true,
+    run_ends: true,
+    count_kept: true,
+    passes_first: true,
     hand_back_first: true,
 };
 
@@ -123,6 +136,9 @@ pub struct Thread
     pub pin: Option<usize>,
     pub slice: u32,
     pub turn: Turn,
+    /// The fair ticks it has run, on whatever turns, since the threads queued
+    /// on its CPU last went ahead of it.
+    pub ran: u64,
     pub place: Place,
     /// The caller it owes a reply.
     pub binding: Option<Tid>,
@@ -140,8 +156,13 @@ pub struct Cpu
 {
     /// The fair clock: ticks of fair work here.
     pub clock: u64,
-    /// The front segment, the passes among it, first to run first.
-    pub front: VecDeque<Tid>,
+    /// The first part of the front segment, first to run first: the passed
+    /// threads, and those that count as passed.
+    pub passes: VecDeque<Tid>,
+    /// The rest of the segment, first to run first: the threads that gave way on
+    /// their own turn, each with the clock past which it is due. Passes go ahead
+    /// of one until then.
+    pub gave_way: VecDeque<(Tid, u64)>,
     /// The tail, first to run first, each with the clock past which it is due.
     pub tail: VecDeque<(Tid, u64)>,
     /// The queued RT threads, first to run first.
@@ -159,6 +180,33 @@ pub struct Cpu
     pub owes: bool,
 }
 
+impl Cpu
+{
+    /// The threads of the front segment, first to run first.
+    fn segment(&self) -> impl Iterator<Item = Tid>
+    {
+        let gave_way = self.gave_way.iter().map(|&(t, _)| t);
+        self.passes.iter().copied().chain(gave_way)
+    }
+
+    /// The queued fair threads, the segment before the tail.
+    fn queued(&self) -> impl Iterator<Item = Tid>
+    {
+        self.segment().chain(self.tail.iter().map(|&(t, _)| t))
+    }
+}
+
+/// Link `t` last among `threads`, due past `due`, and so is every thread ahead of
+/// it that was due later.
+fn link_due(threads: &mut VecDeque<(Tid, u64)>, t: Tid, due: u64)
+{
+    for ahead in threads.iter_mut()
+    {
+        ahead.1 = ahead.1.min(due);
+    }
+    threads.push_back((t, due));
+}
+
 /// An event of the class, on a machine of a few CPUs and threads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event
@@ -172,8 +220,9 @@ pub enum Event
     /// An idle CPU takes a thread from its queue.
     Dispatch(usize),
     /// An idle CPU takes a thread whose registers another CPU still saves, and
-    /// hands it back.
-    Deferred(usize),
+    /// hands it back. The thread running on the second CPU, when one is named,
+    /// replies in between.
+    Deferred(usize, Option<usize>),
     /// The running thread blocks outside IPC.
     Block(usize),
     /// The running thread yields.
@@ -183,6 +232,10 @@ pub enum Event
     Wake(Tid, usize),
     /// The running thread calls a server.
     Call(usize, Tid),
+    /// The running thread calls a parked server whose registers another CPU
+    /// still saves: its CPU takes the server without a link, hands it back,
+    /// and idles.
+    CallUnsaved(usize, Tid),
     /// The running thread receives on its endpoint.
     Receive(usize),
     /// The running thread receives without parking: with a caller queued it
@@ -250,7 +303,7 @@ enum Waker
     Server,
 }
 
-/// An end of a queue.
+/// An end of an RT queue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum End
 {
@@ -264,44 +317,45 @@ enum Leaves
 {
     /// To the tail.
     Tail,
-    /// To the end of the front segment.
+    /// To the front segment, displaced.
     Segment,
-    /// To the head.
+    /// To the head, preempted.
     Head,
     /// Off the queue.
     Blocked,
 }
 
-/// What a tail thread was promised at its link.
+/// How a queued thread was linked, which decides how long it may wait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Linked
+{
+    /// At the tail.
+    Tail,
+    /// By a pass, or on a caller's turn, or pulled from where either left it.
+    Passed,
+    /// In the segment, having given way on its own turn, with passes going
+    /// ahead of it until it is due.
+    GaveWay,
+}
+
+/// What a queued fair thread was promised at its link.
 #[derive(Clone, Copy, Debug)]
 struct Promise
 {
+    linked: Linked,
     /// The fair clock at the link.
     since: u64,
-    /// The threads lowered into the class as they ran since, each of which a
-    /// due tail displaces only at its first tick there.
-    lowered: u64,
     /// The turn of the queue it was linked behind.
     turn: u64,
+    /// What threads whose level changed as they ran may have added to it.
+    relevelled: u64,
     /// Whether a thread ran, or was linked to run, ahead of it for longer than
     /// the quantum that turn counts it at: a passed one, one on a caller's
     /// turn, or one whose level was raised, or lowered into the class, as it
     /// ran.
     outrun: bool,
-}
-
-/// What a passed thread was promised at its link, or where a pull took it.
-#[derive(Clone, Debug)]
-struct Pass
-{
-    /// The threads that may run before it (the one running, those ahead of it
-    /// in the segment, and those at the tail, which may fall due), each with the
-    /// ticks it may still take on its own slice or turn.
-    before: Vec<(Tid, u64)>,
-    /// Whether one of them ran a tick on a caller's turn since. No thread
-    /// queued counted that tick, so one linked at the tail behind the passed
-    /// thread can then fall due before it runs.
-    run_on: bool,
+    /// The fair clock when it was found due, and the turn of the queue then.
+    due: Option<(u64, u64)>,
 }
 
 /// A due turn of a tail thread: one a dispatch gave it before the front
@@ -325,7 +379,6 @@ pub struct Model
     pub cpus: Vec<Cpu>,
     pub threads: Vec<Thread>,
     promises: Vec<Option<Promise>>,
-    passes: Vec<Option<Pass>>,
     /// The first guarantee an event broke.
     pub broken: Option<String>,
     /// How often a dispatch took a due tail thread before the segment, by CPU.
@@ -353,13 +406,13 @@ impl Model
                     pin,
                     slice: quantum_ticks(level),
                     turn: Turn::default(),
+                    ran: 0,
                     place: Place::Waits,
                     binding: None,
                     senders: VecDeque::new(),
                 })
                 .collect(),
             promises: vec![None; threads.len()],
-            passes: vec![None; threads.len()],
             broken: None,
             due_turns: vec![0; cpus],
             due_turn: vec![None; threads.len()],
@@ -394,12 +447,7 @@ impl Model
     fn queue_turn(&self, cpu: usize, t: Tid) -> u64
     {
         let c = &self.cpus[cpu];
-        let queued: u64 = c
-            .front
-            .iter()
-            .chain(c.tail.iter().map(|(t, _)| t))
-            .map(|&q| u64::from(self.threads[q].level))
-            .sum();
+        let queued: u64 = c.queued().map(|q| u64::from(self.threads[q].level)).sum();
         let running = c.runs.is_some_and(|r| r != t) && is_fair_level(c.level);
         queued + if running { u64::from(c.level) } else { 0 }
     }
@@ -410,29 +458,32 @@ impl Model
     fn link_tail(&mut self, t: Tid, cpu: usize)
     {
         self.threads[t].place = Place::Queued(cpu);
-        self.passes[t] = None;
         if !self.fair(t)
         {
             self.link_rt(t, cpu, End::Last);
             return;
         }
+        self.threads[t].ran = 0;
         let turn = self.queue_turn(cpu, t);
         let c = &mut self.cpus[cpu];
-        let due = c.clock + turn;
-        for ahead in &mut c.tail
-        {
-            ahead.1 = ahead.1.min(due);
-        }
-        c.tail.push_back((t, due));
+        link_due(&mut c.tail, t, c.clock + turn);
         for last in self.due_turn.iter_mut().flatten().filter(|d| d.cpu == cpu)
         {
             last.least = last.least.min(turn);
         }
+        self.promised(t, cpu, turn, Linked::Tail);
+    }
+
+    /// Note what `t`, linked on `cpu` behind `turn`, was promised.
+    fn promised(&mut self, t: Tid, cpu: usize, turn: u64, linked: Linked)
+    {
         self.promises[t] = Some(Promise {
-            since: c.clock,
-            lowered: 0,
+            linked,
+            since: self.cpus[cpu].clock,
             turn,
+            relevelled: 0,
             outrun: false,
+            due: None,
         });
     }
 
@@ -449,56 +500,104 @@ impl Model
             .unwrap_or(self.cpus[cpu].rt.len());
         self.cpus[cpu].rt.insert(at, t);
         self.promises[t] = None;
-        self.passes[t] = None;
     }
 
-    /// Link `t` in `cpu`'s front segment, at its head or its end.
-    fn link_segment(&mut self, t: Tid, cpu: usize, end: End)
+    /// Whether the running `t` gives way on its own turn, so that passes go
+    /// ahead of it until it is due. One on a caller's turn serves a call, and
+    /// waits as the passes do.
+    fn gives_way(&self, t: Tid) -> bool
+    {
+        !self.threads[t].turn.callers()
+    }
+
+    /// Link the displaced `t`, which gives way on its own turn, last in
+    /// `cpu`'s segment. It is due one turn of the queue from now, and so is
+    /// every thread that gave way before it and was due later.
+    fn link_last(&mut self, t: Tid, cpu: usize)
     {
         self.threads[t].place = Place::Queued(cpu);
-        self.promises[t] = None;
-        self.passes[t] = None;
+        self.threads[t].ran = 0;
+        let turn = self.queue_turn(cpu, t);
         let c = &mut self.cpus[cpu];
-        match end
-        {
-            End::First => c.front.push_front(t),
-            End::Last => c.front.push_back(t),
-        }
+        link_due(&mut c.gave_way, t, c.clock + turn);
+        self.promised(t, cpu, turn, Linked::GaveWay);
     }
 
-    /// What may run before a thread passed on `cpu` now.
-    fn promise(&self, cpu: usize) -> Pass
+    /// Link the preempted `t` first in `cpu`'s segment, where it runs on with
+    /// what it has run counted. It counts as passed on a caller's turn, or with
+    /// a passed thread behind it. Otherwise it gives way, due one turn of the
+    /// queue from now, and no later than the thread behind it.
+    fn link_first(&mut self, t: Tid, cpu: usize)
+    {
+        self.threads[t].place = Place::Queued(cpu);
+        if !self.rule.count_kept
+        {
+            self.threads[t].ran = 0;
+        }
+        let turn = self.queue_turn(cpu, t);
+        let yields = self.gives_way(t);
+        let c = &mut self.cpus[cpu];
+        let linked = if yields && c.passes.is_empty()
+        {
+            let behind = c.gave_way.front().map_or(u64::MAX, |&(_, due)| due);
+            c.gave_way.push_front((t, (c.clock + turn).min(behind)));
+            Linked::GaveWay
+        }
+        else
+        {
+            c.passes.push_front(t);
+            Linked::Passed
+        };
+        self.promised(t, cpu, turn, linked);
+    }
+
+    /// Whether the first of the threads that gave way on `cpu` has waited out
+    /// its turn of the queue. None behind it there is due earlier.
+    fn gave_way_due(&self, cpu: usize) -> bool
     {
         let c = &self.cpus[cpu];
-        let queued = c.front.iter().chain(c.tail.iter().map(|(t, _)| t));
-        Pass {
-            before: c
-                .runs
-                .iter()
-                .chain(queued)
-                .map(|&t| (t, u64::from(quantum_ticks(self.threads[t].level))))
-                .collect(),
-            run_on: false,
-        }
+        c.gave_way.front().is_some_and(|&(_, due)| c.clock > due)
     }
 
-    /// The promises of the passed threads queued on `cpu`.
-    fn promised_on(&mut self, cpu: usize) -> impl Iterator<Item = &mut Pass>
+    /// Whether a pass on `cpu` now links behind a thread of the segment.
+    fn passes_wait(&self, cpu: usize) -> bool
     {
-        self.passes
-            .iter_mut()
-            .zip(&self.threads)
-            .filter(move |(_, thread)| thread.place == Place::Queued(cpu))
-            .filter_map(|(pass, _)| pass.as_mut())
+        let c = &self.cpus[cpu];
+        !c.passes.is_empty()
+            || self.gave_way_due(cpu)
+            || (!self.rule.passes_first && !c.gave_way.is_empty())
     }
 
-    /// Link the passed `t` at the end of `cpu`'s front segment.
+    /// Whether a pass on `cpu` now would be the thread it runs next.
+    fn pass_runs_next(&self, cpu: usize) -> bool
+    {
+        self.cpus[cpu].rt.is_empty() && !self.tail_due(cpu) && !self.passes_wait(cpu)
+    }
+
+    /// Link the passed `t`, or the displaced `t` on a caller's turn, in
+    /// `cpu`'s segment, behind the passes there and behind the threads after
+    /// them that are due, which count as passed from then on.
     fn pass(&mut self, t: Tid, cpu: usize)
     {
-        let promised = self.promise(cpu);
         self.outrun(cpu);
-        self.link_segment(t, cpu, End::Last);
-        self.passes[t] = Some(promised);
+        self.threads[t].place = Place::Queued(cpu);
+        self.threads[t].ran = 0;
+        let turn = self.queue_turn(cpu, t);
+        while self.rule.passes_first && self.gave_way_due(cpu)
+        {
+            let c = &mut self.cpus[cpu];
+            c.passes.extend(c.gave_way.pop_front().map(|(q, _)| q));
+        }
+        let c = &mut self.cpus[cpu];
+        if self.rule.passes_first || c.gave_way.is_empty()
+        {
+            c.passes.push_back(t);
+        }
+        else
+        {
+            c.gave_way.push_back((t, c.clock));
+        }
+        self.promised(t, cpu, turn, Linked::Passed);
     }
 
     /// The threads at `cpu`'s tail wait for more than the turn of the queue
@@ -519,10 +618,10 @@ impl Model
     {
         let c = &mut self.cpus[cpu];
         c.rt.retain(|&q| q != t);
-        c.front.retain(|&q| q != t);
+        c.passes.retain(|&q| q != t);
+        c.gave_way.retain(|&(q, _)| q != t);
         c.tail.retain(|&(q, _)| q != t);
         self.promises[t] = None;
-        self.passes[t] = None;
     }
 
     /// Whether a thread at `cpu`'s tail has waited out its turn of the queue.
@@ -533,51 +632,65 @@ impl Model
     }
 
     /// The thread `cpu` runs next: an RT thread, else a due tail, else the
-    /// front segment, else the tail. Records its level.
-    fn select(&mut self, cpu: usize)
+    /// front segment, else the tail. Records its level. `passed` waits there,
+    /// linked once the next thread is taken.
+    fn select(&mut self, cpu: usize, passed: Option<Tid>)
     {
-        let due = self.tail_due(cpu);
+        let tail_due = self.tail_due(cpu);
         let c = &mut self.cpus[cpu];
-        let segment = !c.front.is_empty();
-        let tail = c.rt.is_empty() && (due || !segment);
-        let taken = if !c.rt.is_empty()
+        let clock = c.clock;
+        if !c.rt.is_empty()
         {
-            Some(c.rt.remove(0))
+            let taken = c.rt.remove(0);
+            self.run(cpu, Some(taken));
+            return;
         }
-        else if tail
+        let segment = !(c.passes.is_empty() && c.gave_way.is_empty());
+        let tail = tail_due || !segment;
+        if !tail && let Some(taken) = c.passes.pop_front()
         {
-            c.tail.pop_front().map(|(t, _)| t)
+            self.run(cpu, Some(taken));
+            return;
         }
+        let from = if tail { &mut c.tail } else { &mut c.gave_way };
+        let Some((t, due)) = from.pop_front()
         else
         {
-            c.front.pop_front()
-        };
-        c.runs = taken;
-        c.level = taken.map_or(0, |t| self.threads[t].level);
-        c.from_tail = tail && taken.is_some();
-        c.stale = false;
-        c.displaced = false;
-        c.owes = false;
-        let Some(t) = taken
-        else
-        {
+            self.run(cpu, None);
             return;
         };
-        self.threads[t].place = Place::Runs(cpu);
-        self.promises[t] = None;
-        self.passes[t] = None;
-        if tail && due && segment
+        self.run(cpu, Some(t));
+        self.cpus[cpu].from_tail = tail;
+        if clock <= due
+        {
+            self.passes_none(t, cpu, passed);
+        }
+        else if tail && segment
         {
             self.takes_due_turn(t, cpu);
         }
-        else if tail && !due
+    }
+
+    /// `cpu` runs `t`, taken from no tail, at its level.
+    fn run(&mut self, cpu: usize, t: Option<Tid>)
+    {
+        let c = &mut self.cpus[cpu];
+        c.runs = t;
+        c.level = t.map_or(0, |t| self.threads[t].level);
+        c.from_tail = false;
+        c.stale = false;
+        c.displaced = false;
+        c.owes = false;
+        if let Some(t) = t
         {
-            self.passes_none(t, cpu);
+            self.threads[t].place = Place::Runs(cpu);
+            self.promises[t] = None;
         }
     }
 
-    /// `cpu` leaves the thread it runs, links a thread that one passed to, and
-    /// selects.
+    /// `cpu` leaves the thread it runs and selects, or takes the thread that
+    /// one passed to without a link when a link would make it the next. It
+    /// links that thread otherwise, once the next one is taken.
     fn switch(&mut self, cpu: usize, leaves: Leaves, passed: Option<Tid>)
     {
         if let Some(t) = self.cpus[cpu].runs
@@ -590,16 +703,25 @@ impl Model
                     self.threads[t].place = Place::Queued(cpu);
                     self.link_rt(t, cpu, End::First);
                 }
-                Leaves::Head => self.link_segment(t, cpu, End::First),
-                Leaves::Segment => self.link_segment(t, cpu, End::Last),
+                Leaves::Head => self.link_first(t, cpu),
+                Leaves::Segment if self.gives_way(t) => self.link_last(t, cpu),
+                Leaves::Segment => self.pass(t, cpu),
                 Leaves::Blocked => (),
             }
         }
         if let Some(t) = passed
+            && self.pass_runs_next(cpu)
+        {
+            self.outrun(cpu);
+            self.run(cpu, passed);
+            self.threads[t].ran = 0;
+            return;
+        }
+        self.select(cpu, passed);
+        if let Some(t) = passed
         {
             self.pass(t, cpu);
         }
-        self.select(cpu);
     }
 
     // ── The turn ──────────────────────────────────────────────────────────
@@ -810,7 +932,7 @@ impl Model
         let runner = |cpu: usize| self.cpus[cpu].runs;
         let queued = |cpu: usize| {
             let c = &self.cpus[cpu];
-            !(c.rt.is_empty() && c.front.is_empty() && c.tail.is_empty())
+            !c.rt.is_empty() || c.queued().next().is_some()
         };
         match e
         {
@@ -821,12 +943,35 @@ impl Model
             | Event::Yield(cpu)
             | Event::Receive(cpu)
             | Event::TryReceive(cpu) => runner(cpu).is_some(),
-            Event::Dispatch(cpu) | Event::Deferred(cpu) => runner(cpu).is_none() && queued(cpu),
+            Event::Dispatch(cpu) => runner(cpu).is_none() && queued(cpu),
+            // A thread that gave way is never deferred: this CPU linked it as
+            // its outgoing thread, whose registers the switch saves before the
+            // next dispatch.
+            Event::Deferred(cpu, None) =>
+            {
+                let c = &self.cpus[cpu];
+                runner(cpu).is_none()
+                    && (!c.rt.is_empty()
+                        || !c.passes.is_empty()
+                        || self.tail_due(cpu)
+                        || (c.gave_way.is_empty() && !c.tail.is_empty()))
+            }
+            Event::Deferred(cpu, Some(amid)) =>
+            {
+                self.enabled(Event::Deferred(cpu, None)) && self.enabled(Event::Reply(amid))
+            }
             Event::Wake(t, _) => self.threads[t].place == Place::Waits,
             Event::Call(cpu, server) =>
             {
                 runner(cpu).is_some_and(|t| t != server)
                     && self.threads[server].place != Place::Gone
+            }
+            Event::CallUnsaved(cpu, server) =>
+            {
+                runner(cpu).is_some()
+                    && self.threads[server].place == Place::Receives
+                    && self.wake_link(server, cpu, WakeHint::Sync, Waker::Caller) == WakeLink::Front
+                    && self.pass_runs_next(cpu)
             }
             Event::Reply(cpu) | Event::ReplyReceive(cpu) =>
             {
@@ -869,8 +1014,8 @@ impl Model
             Event::Tick(cpu) => self.tick(cpu, Mode::User),
             Event::KernelTick(cpu) => self.tick(cpu, Mode::Kernel),
             Event::Return(cpu) => self.returns(cpu),
-            Event::Dispatch(cpu) => self.select(cpu),
-            Event::Deferred(cpu) => self.deferred(cpu),
+            Event::Dispatch(cpu) => self.select(cpu, None),
+            Event::Deferred(cpu, amid) => self.deferred(cpu, amid, place),
             Event::Block(cpu) =>
             {
                 let t = self.runner(cpu);
@@ -883,6 +1028,13 @@ impl Model
                 self.wake(t, &mut |_| cpu);
             }
             Event::Call(cpu, server) => self.call(cpu, server, place),
+            Event::CallUnsaved(cpu, server) =>
+            {
+                let caller = self.runner(cpu);
+                self.bind_parked(caller, server);
+                self.run(cpu, None);
+                self.pass(server, cpu);
+            }
             Event::Receive(cpu) =>
             {
                 let server = self.runner(cpu);
@@ -917,11 +1069,7 @@ impl Model
                     }
                 }
             }
-            Event::Reply(cpu) =>
-            {
-                let (caller, found) = self.reply(self.runner(cpu));
-                self.wake_replied(cpu, caller, found, After::RunsOn, place);
-            }
+            Event::Reply(cpu) => self.reply_and_run(cpu, place),
             Event::ReplyReceive(cpu) =>
             {
                 let server = self.runner(cpu);
@@ -955,7 +1103,7 @@ impl Model
             let c = &self.cpus[cpu];
             let behind = if is_fair_level(c.level)
             {
-                !(c.rt.is_empty() && c.front.is_empty() && c.tail.is_empty())
+                !c.rt.is_empty() || c.queued().next().is_some()
             }
             else
             {
@@ -966,8 +1114,9 @@ impl Model
     }
 
     /// Charge a tick to the running thread, its turn before its slice, and ask
-    /// it to leave when it holds a due tail thread up. Returns whether its slice
-    /// expired.
+    /// it to leave when it holds a due tail thread up by ticks that thread did not
+    /// count, or when it has run its quantum and a pass would have to wait in the
+    /// segment. Returns whether its slice expired.
     fn charge(&mut self, cpu: usize) -> bool
     {
         let t = self.runner(cpu);
@@ -998,12 +1147,12 @@ impl Model
         if is_fair_level(level)
         {
             self.cpus[cpu].clock += 1;
+            self.threads[t].ran += 1;
             self.waited(cpu);
-            self.passes_waited(cpu, t, lent);
-            if !expired && self.tail_due(cpu) && (!self.cpus[cpu].from_tail || lent)
-            {
-                self.cpus[cpu].displaced = true;
-            }
+            let uncounted = lent || !self.cpus[cpu].from_tail;
+            let ran_out = self.rule.run_ends && self.threads[t].ran >= u64::from(quantum);
+            let holds_up = (self.tail_due(cpu) && uncounted) || (ran_out && self.passes_wait(cpu));
+            self.cpus[cpu].displaced |= holds_up && !expired;
         }
         expired
     }
@@ -1040,24 +1189,55 @@ impl Model
         }
     }
 
-    /// An idle CPU's selection, undone: the thread returns to where it stood.
-    fn deferred(&mut self, cpu: usize)
+    /// The running thread replies, the caller woken, and runs on.
+    fn reply_and_run(&mut self, cpu: usize, place: PlaceTail<'_>)
     {
+        let (caller, found) = self.reply(self.runner(cpu));
+        self.wake_replied(cpu, caller, found, After::RunsOn, place);
+    }
+
+    /// An idle CPU's selection, undone: the thread returns to where it stood,
+    /// with its promise and its due point, whatever the reply on `amid` linked
+    /// meanwhile. One taken from the tail is due no later than the thread
+    /// behind it, as [`link_due`] keeps the tail.
+    fn deferred(&mut self, cpu: usize, amid: Option<usize>, place: PlaceTail<'_>)
+    {
+        let tail = self.cpus[cpu].tail.front().copied();
         let promises = self.promises.clone();
-        let passes = self.passes.clone();
-        let before = self.cpus[cpu].clone();
         let due_turns = (self.due_turns[cpu], self.due_turn.clone());
-        self.select(cpu);
-        let t = self.runner(cpu);
-        let from_tail = self.cpus[cpu].from_tail;
-        self.cpus[cpu] = before;
-        self.threads[t].place = Place::Queued(cpu);
+        self.select(cpu, None);
         self.promises = promises;
-        self.passes = passes;
         (self.due_turns[cpu], self.due_turn) = due_turns;
-        // A thread that led the tail with no segment before it leads the tail
-        // again; one that led the segment, the segment.
-        debug_assert!(from_tail || !self.fair(t) || self.cpus[cpu].front.front() == Some(&t));
+        let t = self.runner(cpu);
+        let segment = self.cpus[cpu].segment().count();
+        if let Some(amid) = amid
+        {
+            self.reply_and_run(amid, place);
+        }
+        let passed = self.cpus[cpu].segment().count() > segment;
+        let promise = self.promises[t];
+        self.run(cpu, None);
+        self.threads[t].place = Place::Queued(cpu);
+        if !self.fair(t)
+        {
+            self.link_rt(t, cpu, End::First);
+            return;
+        }
+        let c = &mut self.cpus[cpu];
+        match tail
+        {
+            Some((q, due)) if q == t =>
+            {
+                let behind = c.tail.front().map_or(u64::MAX, |&(_, due)| due);
+                c.tail.push_front((t, due.min(behind)));
+            }
+            _ => c.passes.push_front(t),
+        }
+        self.promises[t] = promise;
+        if passed
+        {
+            self.outrun(cpu);
+        }
     }
 
     /// The running thread's call to `server`: a parked one is passed, on the
@@ -1073,13 +1253,7 @@ impl Model
             self.switch(cpu, Leaves::Blocked, None);
             return;
         }
-        if self.fair(server) && self.fair(caller)
-        {
-            self.lend(caller);
-        }
-        self.take(server, caller);
-        self.threads[server].binding = Some(caller);
-        self.threads[caller].place = Place::Called(server);
+        self.bind_parked(caller, server);
         let passed = if self.wake_link(server, cpu, WakeHint::Sync, Waker::Caller)
             == WakeLink::Front
         {
@@ -1091,6 +1265,18 @@ impl Model
             None
         };
         self.switch(cpu, Leaves::Blocked, passed);
+    }
+
+    /// The running `caller` binds the parked `server`, on its turn.
+    fn bind_parked(&mut self, caller: Tid, server: Tid)
+    {
+        if self.fair(server) && self.fair(caller)
+        {
+            self.lend(caller);
+        }
+        self.take(server, caller);
+        self.threads[server].binding = Some(caller);
+        self.threads[caller].place = Place::Called(server);
     }
 
     /// The first half of a reply: the claim and the turn's move back.
@@ -1180,7 +1366,7 @@ impl Model
         {
             return Some((t, false));
         }
-        let front = c.front.iter().copied().find(free).map(|t| (t, true));
+        let front = c.segment().find(free).map(|t| (t, true));
         let tail = c
             .tail
             .iter()
@@ -1209,7 +1395,6 @@ impl Model
         let passed = segment || self.threads[t].turn.callers();
         if passed && self.fair(t)
         {
-            let promised = self.promise(dst);
             if self.rule.pull_keeps_pass
             {
                 self.pass_home(t, dst);
@@ -1218,7 +1403,10 @@ impl Model
             {
                 self.link_tail(t, dst);
             }
-            self.passes[t] = Some(promised);
+            if let Some(promise) = &mut self.promises[t]
+            {
+                promise.linked = Linked::Passed;
+            }
         }
         else
         {
@@ -1281,59 +1469,52 @@ impl Model
             .sum()
     }
 
-    /// A tick of fair work on `cpu`: every thread at its tail waited one more.
+    /// A tick of fair work on `cpu`: every thread queued there waited one more.
+    /// A passed thread runs within the turn of the queue at its link, and a tail
+    /// thread too, or within twice that and a tick when one outran it. One that
+    /// gave way falls due first, and runs within a turn of the queue as it is
+    /// then: a pass goes ahead of it until it is due.
     fn waited(&mut self, cpu: usize)
     {
         let clock = self.cpus[cpu].clock;
-        let mut late = None;
-        for &(t, _) in &self.cpus[cpu].tail
+        let c = &self.cpus[cpu];
+        let due: Vec<Tid> = c
+            .gave_way
+            .iter()
+            .filter(|&&(_, due)| clock > due)
+            .map(|&(t, _)| t)
+            .collect();
+        for t in c.queued().collect::<Vec<_>>()
         {
-            let p = self.promises[t].expect("a tail thread was promised");
-            let bound = p.lowered + if p.outrun { 2 * p.turn + 1 } else { p.turn };
-            if clock - p.since > bound
+            let turn_now = self.queue_turn(cpu, t) - u64::from(self.threads[t].level);
+            let p = self.promises[t]
+                .as_mut()
+                .expect("a queued fair thread was promised");
+            if due.contains(&t)
             {
-                late = Some(format!(
-                    "thread {t} waits at the tail {} ticks, past {bound} (turn {}, outrun {})",
-                    clock - p.since,
-                    p.turn,
-                    p.outrun
+                p.due.get_or_insert((clock, turn_now));
+            }
+            let (from, bound) = match (p.linked, p.due)
+            {
+                (Linked::Tail, _) if p.outrun => (p.since, 2 * p.turn + 1),
+                (Linked::Tail | Linked::Passed, _) => (p.since, p.turn),
+                (Linked::GaveWay, Some((at, turn))) => (at, turn),
+                (Linked::GaveWay, None) => continue,
+            };
+            let (p, waited) = (*p, clock - from);
+            if waited > bound + p.relevelled
+            {
+                self.breaks(format!(
+                    "thread {t} waits {waited} ticks, past {bound}: {p:?}"
                 ));
             }
-        }
-        if let Some(what) = late
-        {
-            self.breaks(what);
-        }
-    }
-
-    /// `runner` ran a tick on `cpu` while passed threads wait there: on a
-    /// caller's turn, when `lent`.
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "whose ticks the runner ran on is one question"
-    )]
-    fn passes_waited(&mut self, cpu: usize, runner: Tid, lent: bool)
-    {
-        let mut late = false;
-        for pass in self.promised_on(cpu)
-        {
-            let counted = pass.before.iter_mut().find(|(q, _)| *q == runner);
-            match counted
-            {
-                _ if lent => pass.run_on = true,
-                Some((_, ticks)) if *ticks > 0 => *ticks -= 1,
-                _ => late |= !pass.run_on,
-            }
-        }
-        if late
-        {
-            self.breaks(format!("{runner} ran past its turn before a passed thread"));
         }
     }
 
     /// The CPU `cpu` finds the level of `t`, which it runs, changed: one raised,
     /// or lowered into the class, runs a turn at its level from here on, which
-    /// is longer than those that wait behind it counted, or one none counted.
+    /// is longer than those that wait behind it counted, or one none counted. A
+    /// due tail displaces it at its first tick there.
     fn relevelled(&mut self, t: Tid, cpu: usize)
     {
         let (from, level) = (self.cpus[cpu].level, self.threads[t].level);
@@ -1343,18 +1524,17 @@ impl Model
             return;
         }
         self.outrun(cpu);
-        for (q, _) in &self.cpus[cpu].tail
+        let waiting = self.promises.iter_mut().zip(&self.threads);
+        for (promise, thread) in waiting.filter(|(_, q)| q.place == Place::Queued(cpu))
         {
-            if let Some(promise) = &mut self.promises[*q]
+            if let Some(promise) = promise
             {
-                promise.lowered += u64::from(lowered);
+                promise.relevelled += match promise.linked
+                {
+                    Linked::Tail => u64::from(lowered),
+                    Linked::Passed | Linked::GaveWay => u64::from(level),
+                };
             }
-        }
-        let turn = u64::from(level);
-        for pass in self.promised_on(cpu)
-        {
-            pass.before.retain(|(q, _)| *q != t);
-            pass.before.push((t, turn));
         }
     }
 
@@ -1380,15 +1560,16 @@ impl Model
         });
     }
 
-    /// `t`, a tail thread not due, runs next on `cpu`: no passed thread waits
-    /// there.
-    fn passes_none(&mut self, t: Tid, cpu: usize)
+    /// `t`, which counts as no pass and is not due, runs next on `cpu`. It holds
+    /// no passed thread up, neither one queued there nor `passed`.
+    fn passes_none(&mut self, t: Tid, cpu: usize, passed: Option<Tid>)
     {
-        let waits = self.cpus[cpu]
-            .tail
-            .iter()
-            .find(|&&(q, _)| self.passes[q].is_some());
-        if let Some(&(q, _)) = waits
+        let waits = passed.or_else(|| {
+            self.cpus[cpu]
+                .queued()
+                .find(|&q| self.promises[q].is_some_and(|promise| promise.linked == Linked::Passed))
+        });
+        if let Some(q) = waits
         {
             self.breaks(format!("{t}, not due, runs before the passed {q}"));
         }

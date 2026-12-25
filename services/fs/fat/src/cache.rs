@@ -143,6 +143,7 @@ use fat_parse::page_index::PageIndex;
 use fat_parse::{FatError, RELEASE_KEEP, RUN_PAGES, VictimView};
 pub use fat_parse::{QUARANTINE_MAX, SLOT_COUNT, slot_ceiling};
 use fs_session::charged::{RELEASE_BATCH, release_regions};
+use shmem::PeerMemory;
 
 /// Process-static scratch page, a registered region (module docs, Fill path):
 /// the device side of writeback in [`PageCache::write_run`], a run of at most
@@ -1011,11 +1012,19 @@ impl PageCache
         {
             return false;
         }
-        // SAFETY: the scratch VA is process-static and mapped for one page;
-        // the read filled its first sector, `len` bytes, and `buf` holds at
-        // least that many.
-        unsafe {
-            core::ptr::copy_nonoverlapping(scratch.va as *const u8, buf.as_mut_ptr(), len);
+        let Some(sector) = buf.get_mut(..len)
+        else
+        {
+            return false;
+        };
+        // SAFETY: the scratch VA is process-static and mapped for one page,
+        // which holds a sector; the device and its driver may write it
+        // meanwhile, and fatfs stores to it only in `write_run`, on this
+        // thread.
+        let transfer = unsafe { PeerMemory::new(scratch.va as *const u8, len) };
+        if transfer.read(0, sector).is_err()
+        {
+            return false;
         }
         let (page_base, sector_offset) = self.page_of(lba);
         if let Some(idx) = self.lookup_cached(page_base)
@@ -1321,20 +1330,24 @@ impl PageCache
         };
         // At most a page, so the conversion holds.
         let copied = usize::try_from(filled.saturating_sub(offset).min(PAGE_SIZE)).unwrap_or(0);
-        let zeroed = PAGE_BYTES.saturating_sub(copied);
         // SAFETY: `page` is below the pages the buffer maps (a run is at most
         // its length), so `src` is one mapped page of a process-static device
-        // buffer, which the device may write but no Rust reference points into; slot.va maps the slot's page writable for this process, and a
-        // reference holds the slot, so no other user is inside it. The two are
-        // distinct pages.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src as *const u8, slot.va as *mut u8, copied);
-        }
-        // SAFETY: as above, for the slot's page: `copied` and `zeroed` add up
-        // to one page, so the zeroed bytes lie inside it.
-        unsafe {
-            core::ptr::write_bytes((slot.va as *mut u8).wrapping_add(copied), 0, zeroed);
-        }
+        // buffer, which the device and its driver may write meanwhile and
+        // fatfs stores to only in `write_run`, on this thread.
+        let filled = unsafe { PeerMemory::new(src as *const u8, copied) };
+        // SAFETY: slot.va maps the slot's page, a page other than the buffer's,
+        // writable for this process; the caller's reference holds the slot,
+        // whose page base is empty, so no other user is inside it while the
+        // slice lives.
+        let slot_page = unsafe { core::slice::from_raw_parts_mut(slot.va as *mut u8, PAGE_BYTES) };
+        let Some((bytes, rest)) = slot_page.split_at_mut_checked(copied)
+        else
+        {
+            return;
+        };
+        // `bytes` is as long as the span, so the read is never refused.
+        let _ = filled.read(0, bytes);
+        rest.fill(0);
     }
 
     /// A slot with a page that holds no sector run and is unreferenced, else

@@ -183,6 +183,23 @@ service executes as built, since procmgr verified it.
   request whose label, badge kind, rights, word count or capability count no row admits is refused
   with one reply, and its capabilities deleted, so a label of one endpoint sent on the other is
   refused as one it does not serve ([ipc-design.md](ipc-design.md) § Request Contract).
+- memmgr checks every message on its one endpoint, the kernel's fault messages included, against
+  `memmgr_labels::TABLE` through the same gate, before it takes a lock: the rows name each label's
+  badge kind (a client, a node handle, an object handle), its rights, and its word and capability
+  counts. The labels that name another process carry the right `memmgr_labels::PROCESS_AUTHORITY`,
+  which init mints into procmgr's badge and memmgr mints into none
+  ([services/memmgr/docs/ipc-interface.md](../services/memmgr/docs/ipc-interface.md) § Badge
+  Discipline).
+- devmgr, acpid and the IOMMU drivers check every request through the same gate before any handler
+  runs: devmgr's registry endpoint against `devmgr_labels::REGISTRY_TABLE`, the endpoint its
+  drivers query it on against `DRIVER_TABLE`, and its DMA endpoint against
+  `devmgr_dma_labels::TABLE` (`services/devmgr/src/main.rs`, `settle.rs`, `dma.rs`); acpid's
+  service endpoint against `acpid_labels::TABLE` (`services/acpid/src/server.rs`); an IOMMU driver's
+  endpoint against `iommu_labels::TABLE` (`services/drivers/iommu/core`). Each table states the
+  badge kind and right of each label, so a class SEND reaches no registry label, a registry SEND no
+  driver, and a driver no label of another's. The variable-length registry requests are decoded by
+  `devmgr_labels::decode_dir_path` and `decode_mint` and by `devmgr-firmware`'s `acpid_request`,
+  each held to its layout under the parser rule.
 - `READ_STATEMENT`, which has sessiond make one read of the provisioning statement, is a test hook:
   sessiond serves it only under the services-layer hold and refuses it `INVALID_ARGUMENT` in any
   other image, so no session of a default image can ask for a read (`services/sessiond`;
@@ -412,8 +429,13 @@ service executes as built, since procmgr verified it.
 - The variable-length wire formats are decoded by code the sender and the receiver share, in
   `shared/ipc` (`shared/ipc/src/log_record.rs`, `shared/ipc/src/log_query.rs`,
   `shared/ipc/src/log_control.rs`, `shared/ipc/src/procmgr_snapshot.rs`,
-  `shared/ipc/src/memmgr_capture.rs` and the label modules), `shared/namespace-protocol` and
-  `shared/hwrng-protocol`.
+  `shared/ipc/src/memmgr_capture.rs`, `shared/ipc/src/memmgr_requests.rs` and the
+  label modules), `shared/namespace-protocol` and `shared/hwrng-protocol`.
+- A server reads memory a client lent it, and can still write, once: each byte is loaded once into
+  the server's own memory, and every check and use reads that copy
+  ([coding-standards.md](coding-standards.md) § Peer-Writable Memory; `shmem::PeerMemory` in
+  `shared/shmem/src/peer.rs`). [peer-writable-memory.md](peer-writable-memory.md) lists every site
+  that reads such memory.
 - A log sender chooses the stamp of its lines only within a bound: logd and init-logd stamp a line
   with its receipt less the age the sender's label carries, which saturates at `AGE_MAX_US` (about
   134 s), so a line is backdated by at most that and is never stamped after its receipt; logd's
@@ -499,7 +521,9 @@ service executes as built, since procmgr verified it.
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
   records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
-  and destination, a request's name block (`name_block`), procmgr's create name, its `READ_VERIFIED`
+  and destination and its requests of a variable length (`shared/ipc/src/memmgr_requests.rs`: the
+  region ids of `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT`, `CAPTURE_CHUNKS`, `OBJECT_READ` and
+  `FILL_REGION`), a request's name block (`name_block`), procmgr's create name, its `READ_VERIFIED`
   request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
   block (`AppTarget::decode`), its `CREATE_UNSEALED` request's path (`unsealed_path`), a creator's
@@ -513,12 +537,13 @@ service executes as built, since procmgr verified it.
   and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
   (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
   observer's decode of its events (`ObserverEvent::decode`), logd's sink control and flush requests
-  and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
-  vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
-  PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
-  `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's four tables, logd's
-  session-minter and session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and
-  logd's read of each minter request, procmgr's tables of its service and crash endpoints
+  and a client's decode of their replies, memmgr's grant reply, a stream label, vfsd's boot device
+  record, a stop source's candidates, procmgr's process and child list entries, a PCI function word,
+  a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's block, an input event word, the
+  reason a `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's four tables,
+  memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and session-endpoint tables
+  (`log_labels::TABLE`, `SESSION_TABLE`) and logd's read of each minter request, devmgr's, acpid's
+  and the IOMMU drivers' tables, procmgr's tables of its service and crash endpoints
   (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`)
   and its read of each request (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's
   (`swapd_labels::TABLE`) and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`),
@@ -573,12 +598,6 @@ service executes as built, since procmgr verified it.
   [#1918](https://github.com/kottlerg/seraph/issues/1918)), and no review has yet covered every
   label of every service against this attacker. The audit of this section
   ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
-- [coding-standards.md](coding-standards.md) § Peer-Writable Memory governs how a server reads
-  memory a client lent it and can still write: each value is read once, and every check and use
-  reads that copy. The sites [peer-writable-memory.md](peer-writable-memory.md) marks as not
-  following it still read such memory through a slice or a plain copy, where a check and a later
-  read of the same bytes can see different values, until
-  [#1919](https://github.com/kottlerg/seraph/issues/1919) converts them.
 - The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
   dispatcher, under no shared property, until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to

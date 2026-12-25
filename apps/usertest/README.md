@@ -127,9 +127,9 @@ command-line testers make their fixture directories in their job's `/scratch`.
 ## Session floor
 
 Beside the session view, usertest checks the memory floor it holds as a session's leader
-([abi/process-abi/README.md](../../abi/process-abi/README.md)): memmgr refuses it the full pool
-status, `QUERY_POOL_STATUS`, with `UNAUTHORIZED`, and answers the coarse one, `QUERY_PRESSURE`,
-with a level and two flags
+([abi/process-abi/README.md](../../abi/process-abi/README.md)): memmgr's request gate
+refuses it the full pool status, `QUERY_POOL_STATUS`, for the right its badge lacks, and memmgr
+answers the coarse one, `QUERY_PRESSURE`, with a level and two flags
 ([services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) § Label 40).
 The verdict is logged as `floor memmgr: PASS` or `floor memmgr: FAIL, <reason>`. It checks too that
 it holds `timed`'s endpoint by name (`process_abi::TIMED_NAME`), as a session's leader does,

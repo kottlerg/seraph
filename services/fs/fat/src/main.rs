@@ -2575,21 +2575,24 @@ fn handle_write_memory(
     }
 
     // SAFETY: va was just mapped read-only for one page (MAP_FROM_CAP on the
-    // Map-only cap); bounds checked above.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            va.saturating_add(memory_data_offset as u64) as *const u8,
-            buf.as_mut_ptr(),
-            byte_count,
-        );
-    }
-    // SAFETY: the same reserved page, read above only through a raw copy; no
-    // Rust reference into it is live.
+    // Map-only cap), until the unmap below, past which the value does not
+    // live. The client may write the page meanwhile; fatfs reaches it through
+    // this value alone.
+    let lent = unsafe { shmem::PeerMemory::new(va as *const u8, PAGE_BYTES) };
+    // The range was checked against the page above, so the read is whole.
+    let copied = lent.read(memory_data_offset, &mut buf);
+    // SAFETY: the same reserved page, read above only through `lent`; no Rust
+    // reference into it is live.
     let _ = unsafe { syscall::mem_unmap(self_aspace, va, 1) };
     // Drop the rights-restricted sub-cap we derived to satisfy W^X
     // at mem_map. The original src_cap is unaffected and returns to
     // the caller in the reply.
     let _ = syscall::cap_delete(restricted_cap);
+    if copied.is_err()
+    {
+        reply_with(ipc::fs_errors::BAD_MEMORY_OFFSET, reply);
+        return;
+    }
 
     let (new_cluster, new_size) =
         match write_file_bytes(node.cluster, node.size, offset, &buf, state, cache, ipc_buf)

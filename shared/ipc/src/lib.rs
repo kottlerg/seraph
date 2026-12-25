@@ -70,7 +70,6 @@ use syscall_abi::{
 //                             (vfsd, fatfs ↔ virtio-blk), and every
 //                             blk_labels region request (block client ↔
 //                             virtio-blk)
-//     MEMMGR_LABELS_VERSION — memmgr_labels::REGISTER_PROCESS   (procmgr ↔ memmgr)
 //     SVCMGR_LABELS_VERSION — every svcmgr handover endowment `CAPS` round,
 //                             in `data[1]` after the round kind (init ↔ svcmgr)
 //
@@ -78,16 +77,6 @@ use syscall_abi::{
 //     DEVMGR_LABELS_VERSION     — every devmgr_labels request
 //     DEVMGR_DMA_LABELS_VERSION — every devmgr_dma_labels request
 //     IOMMU_LABELS_VERSION      — every iommu_labels request (devmgr ↔ IOMMU driver)
-//     LOG_LABELS_VERSION        — every log_labels::QUERY_SLOTS, QUERY_HISTORY,
-//                                 QUERY_ORIGIN, QUERY_SLOT_IDENTITY,
-//                                 LOG_SUBSCRIBE, SINK_LIST, SINK_SET,
-//                                 LOG_FLUSH and CRASH_ORIGIN request
-//                                 (client ↔ logd), on a session's log
-//                                 endpoint too; its session-minter labels,
-//                                 and a session endpoint's stream labels
-//                                 and END_SESSION, are gated
-//                                 (log_labels::MINTER_TABLE, SESSION_TABLE)
-//                                 and carry none
 //     ACPID_LABELS_VERSION      — every acpid_labels request (pwrmgr ↔ acpid)
 //
 //   Marker-only (no clean parent-channel handshake exists, and per-message
@@ -176,6 +165,8 @@ pub const MEMMGR_LABELS_VERSION: u32 = 31;
 pub mod memmgr_labels;
 
 pub mod memmgr_capture;
+
+pub mod memmgr_requests;
 
 mod memmgr_grant;
 
@@ -277,10 +268,10 @@ pub mod test_dma_labels;
 mod devmgr_client;
 
 pub use devmgr_client::{
-    ClassCallError, ClassWatch, ReadyError, Refresh, await_device, class_name_of, decline_restart,
-    first_device, first_device_from, first_device_from_within, first_device_timeout,
-    mint_class_send, query_device, query_device_location, query_device_timeout, refresh_device,
-    report_driver_ready, watch_class, watch_class_timeout,
+    ClassCallError, ClassWatch, ReadyError, Refresh, await_device, decline_restart, first_device,
+    first_device_from, first_device_from_within, first_device_timeout, mint_class_send,
+    query_device, query_device_location, query_device_timeout, refresh_device, report_driver_ready,
+    watch_class, watch_class_timeout,
 };
 
 pub mod device_info_kind;

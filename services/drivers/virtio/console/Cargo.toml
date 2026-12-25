@@ -26,6 +26,8 @@ syscall-abi = { path = "../../../../abi/syscall" }
 [target.'cfg(target_os = "seraph")'.dependencies]
 # The binary's declaration note (`driver_declaration!`).
 driver-binding = { path = "../../../../shared/driver-binding" }
+# The read of a receive buffer the device fills.
+shmem = { path = "../../../../shared/shmem" }
 virtio-core = { path = "../core" }
 
 [lints]

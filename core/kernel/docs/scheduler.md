@@ -578,6 +578,8 @@ Caller-saved registers (`rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`–`r11`) are not
 - `sp` (stack pointer)
 - `a0` (argument delivered on a new kernel thread's first entry; meaningful only at
   thread creation)
+- With shadow stacks on, `ssp` (the thread's shadow-stack pointer, whose top word is the
+  copy of `ra` the switch checks)
 
 `tp` is not in `SavedState`: it is a per-hart kernel register that is never
 thread-switched, and the user-mode TLS pointer lives in the trap frame's `tp`.

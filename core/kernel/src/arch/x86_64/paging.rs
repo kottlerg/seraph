@@ -2399,6 +2399,12 @@ fn kernel_leaf_permits_write(pte: u64) -> bool
 /// x86-64.
 pub const CACHES_NOT_PRESENT_ENTRIES: bool = false;
 
+/// Whether an ordinary store through a stale translation of a page that is no
+/// longer a shadow stack raises the page fault the kernel's spurious-fault
+/// retry resolves: true on x86-64, where it faults as a store to a read-only
+/// page does.
+pub const STALE_SHADOW_STACK_RETRIES: bool = true;
+
 /// Invalidate every translation this CPU caches, in every address space:
 /// INVPCID's all-context form with tagged TLBs; without them every entry
 /// sits under PCID 0 and is not global, so a CR3 reload drops it.

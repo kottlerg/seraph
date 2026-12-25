@@ -320,13 +320,14 @@ pub enum KernelAccess
 /// Whether the kernel leaf PTE `pte` is valid and grants `access`, so that a
 /// fault of that access on its page is a stale TLB entry the hart resolves on
 /// retry: the decision of `paging::kernel_fault_is_spurious` once its walk
-/// found the leaf.
+/// found the leaf. A shadow-stack page, writable and not readable, grants a
+/// store no more than a read-only one: only shadow-stack instructions write it.
 pub(super) fn kernel_leaf_permits(pte: u64, access: KernelAccess) -> bool
 {
     let permits = match access
     {
         KernelAccess::Load => pte & PTE_READ != 0,
-        KernelAccess::Store => pte & PTE_WRITE != 0,
+        KernelAccess::Store => pte & (PTE_READ | PTE_WRITE) == PTE_READ | PTE_WRITE,
     };
     pte & PTE_VALID != 0 && permits
 }
@@ -636,6 +637,15 @@ mod tests
         assert!(!kernel_leaf_permits(ro, KernelAccess::Store));
         assert!(kernel_leaf_permits(rw, KernelAccess::Store));
         assert!(!kernel_leaf_permits(x_only, KernelAccess::Load));
+    }
+
+    // Defect caught: an ordinary store to a shadow-stack page, writable and not
+    // readable, taken for a stale entry and retried forever.
+    #[test]
+    fn a_shadow_stack_leaf_permits_no_ordinary_store()
+    {
+        let shadow = PTE_VALID | PTE_WRITE;
+        assert!(!kernel_leaf_permits(shadow, KernelAccess::Store));
     }
 
     // Defect caught: a retry of a fault on an invalid leaf loops forever.

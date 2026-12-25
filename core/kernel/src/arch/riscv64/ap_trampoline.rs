@@ -126,6 +126,7 @@ core::arch::global_asm!(
     ".section .text.rv_ap_trampoline, \"ax\"",
     ".global _rv_ap_trampoline",
     ".global _rv_ap_trampoline_end",
+    ".type _rv_ap_trampoline, @function",
     "_rv_ap_trampoline:",
     "    ld   t0,  0(a1)",   // satp value
     "    ld   t1,  8(a1)",   // kernel_entry_ap VA
@@ -136,6 +137,7 @@ core::arch::global_asm!(
     "    mv   sp, t2",       // switch to kernel stack
     "    jr   t1",           // jump to kernel_entry_ap
     "_rv_ap_trampoline_end:",
+    ".size _rv_ap_trampoline, . - _rv_ap_trampoline",
 );
 
 unsafe extern "C" {

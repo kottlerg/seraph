@@ -563,9 +563,9 @@ direct-map walks of the paging depth's levels (a guard, with shadow stacks on th
 shadow-stack page, and the guard's undo when that second edit fails) plus, at a chunk's first
 edit, the 512 entries of the leaf table that splits it, a bounded walk the no-page-table-walk
 rule above excepts for this lock alone. Neither a hole nor a fill sends a TLB shootdown; a fill's
-local flushes run after its release. The only shootdown is a Thread shadow-stack page's, which
-thread creation sends after the release ([memory-internals.md](memory-internals.md) § Kernel
-Stack Guards, § Shadow-Stack Pages).
+local flushes run after its release. The only shootdowns are a Thread shadow-stack page's, which
+thread creation, and on riscv64 the slab's reclaim, send after the release
+([memory-internals.md](memory-internals.md) § Kernel Stack Guards, § Shadow-Stack Pages).
 
 **Bare spin locks (MUST).** The derivation tree lock
 (`cap::derivation::DERIVATION_LOCK`), the per-`MemoryObject` reader-writer
@@ -1344,6 +1344,14 @@ restore token in place. `switch()` then resumes next by `ret` instead of `jmp`, 
 stack checks the resume address. A switch from a thread to itself (the idle-to-idle
 fallback of step 3.5) leaves the shadow stack as it is, since no restore token lies below its
 shadow-stack pointer.
+
+**RISC-V shadow stack at the switch.** With shadow stacks on
+([return-address-integrity.md](return-address-integrity.md) § riscv64 Mechanism), `switch()` pushes
+its return address to the outgoing thread's shadow stack, records `ssp` in
+`current.saved_state.ssp`, loads `next.saved_state.ssp`, and checks `next.saved_state.ra` against
+the word there before it returns to it. Nothing pushes to the outgoing shadow stack after the
+`context_saved = 1` publication, which follows both moves: a peer hart may run the thread, and push
+to that stack, from then on, and an SSE event taken there would otherwise write it too.
 
 Per-arch step ordering: both arches follow the textbook sequence above literally —
 `sched.lock.release_lock_only()` (step 3) runs in Rust before the lockless `next.context_saved`

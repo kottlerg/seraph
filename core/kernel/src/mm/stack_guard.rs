@@ -413,8 +413,11 @@ mod live
     /// can hold anything once more, and drop this CPU's cached entries for
     /// them: a guard's not-present entry where the architecture caches one
     /// (`CACHES_NOT_PRESENT_ENTRIES`: riscv64; x86-64 caches none), and a
-    /// shadow stack's read-only entry. No other CPU is flushed: one that kept
-    /// either entry flushes before it runs a thread whose kernel stack the
+    /// shadow stack's read-only entry. No other CPU is flushed, but for a
+    /// shadow stack's entry where the retry below does not resolve it
+    /// (`STALE_SHADOW_STACK_RETRIES`: false on riscv64), which every CPU drops
+    /// before this returns (a kernel-page shootdown): one that kept either
+    /// entry flushes before it runs a thread whose kernel stack the
     /// page becomes (that thread's creation advances the guard epoch after
     /// this fill; [`flush_before_run`]), and any other use of the page faults
     /// on a different stack, where the kernel's spurious-fault retry flushes
@@ -422,13 +425,14 @@ mod live
     /// § Kernel Stack Guards).
     ///
     /// # Safety
-    /// With no lock held. `guard` and `shadow` were holed and made a shadow
-    /// stack by one [`hole`], whose thread no longer runs, and are not passed
-    /// to it again until this returns.
+    /// After SMP bringup, with no lock held. `guard` and `shadow` were holed
+    /// and made a shadow stack by one [`hole`], whose thread no longer runs,
+    /// and are not passed to it again until this returns.
     pub unsafe fn close(guard: u64, shadow: Option<u64>)
     {
         use crate::arch::current::paging::{
-            CACHES_NOT_PRESENT_ENTRIES, fill_direct_map_page, flush_kernel_page,
+            CACHES_NOT_PRESENT_ENTRIES, STALE_SHADOW_STACK_RETRIES, fill_direct_map_page,
+            flush_kernel_page,
         };
 
         RESERVE.with(|_| {
@@ -451,8 +455,17 @@ mod live
         }
         if let Some(shadow) = shadow
         {
-            // SAFETY: as above.
-            unsafe { flush_kernel_page(phys_to_virt(shadow)) };
+            if STALE_SHADOW_STACK_RETRIES
+            {
+                // SAFETY: as above.
+                unsafe { flush_kernel_page(phys_to_virt(shadow)) };
+            }
+            else
+            {
+                // SAFETY: after SMP bringup with no lock held (caller
+                // contract).
+                unsafe { flush_everywhere(phys_to_virt(shadow)) };
+            }
         }
     }
 

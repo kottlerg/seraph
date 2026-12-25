@@ -567,7 +567,9 @@ stated explicitly.
     wait for; another hart that kept the entry is covered as
     memory-internals.md § Kernel Stack Guards states. x86-64 caches no
     not-present entry and flushes only the shadow-stack page's read-only
-    entry, on this CPU alone (memory-internals.md § Shadow-Stack Pages).
+    entry, on this CPU alone. riscv64 flushes a shadow-stack page on every
+    CPU, by a shootdown the close waits for (memory-internals.md
+    § Shadow-Stack Pages).
 20. retype_free + ancestor dec_ref + cascade (the dealloc cascade stack,
     `CascadeStack`, that dealloc_object drains; step 13's orphaned endpoint
     and event queues, if any, are torn down from it after this arm returns).

@@ -21,9 +21,8 @@ Out of scope:
 - The feature classification itself, which
   [docs/platform-requirements.md](../../../docs/platform-requirements.md) owns.
 
-Implementation status: the x86-64 mechanism is implemented as § x86-64 Mechanism describes. The
-riscv64 mechanism is not: every statement of riscv64 kernel behaviour in § Direction and § riscv64
-Mechanism is design intent.
+Implementation status: both mechanisms are implemented, as § riscv64 Mechanism and § x86-64
+Mechanism describe.
 
 ---
 
@@ -63,7 +62,7 @@ QEMU versions named there.
 | rustc ShadowCallStack (`-Zsanitizer=shadow-call-stack`) | Return addresses, in a second stack addressed by `gp` | Supported by the built-in riscv64 targets; not by `x86_64-unknown-none` (which supports only `kcfi` and `kernel-address`) | Any riscv64 hart | Testable |
 | x86-64 CET shadow stack (SHSTK) | Return addresses, in shadow-stack pages written only by `CALL` and the shadow-stack instructions | Needs no instrumentation: `CALL` pushes the return address to both stacks and `RET` compares the copies and raises a control-protection fault on a mismatch ([Linux x86 shadow stack documentation](https://docs.kernel.org/arch/x86/shstk.html)) | Present on the development host, a 12th-generation Intel Core (`user_shstk` in `/proc/cpuinfo`); its spread across the x86-64 platform floor was not verified | Not testable: TCG refuses `cet-ss` |
 | x86-64 CET IBT | Indirect-branch targets (forward edge) | `-Zcf-protection=branch` | Not verified | Not testable: TCG refuses `cet-ibt` |
-| RISC-V Zicfiss | Return addresses, in shadow-stack (SS) pages that only shadow-stack instructions can write | The compiler must emit `sspush` and `sspopchk`; no rustc flag of the pinned toolchain does (§ Verification Record, check 1) | An RVA23 expansion option, not mandatory (check 4); the instructions are Zimop and Zcmop encodings, mandatory in RVA23, and run as no-ops where Zicfiss is absent or not enabled | Testable: TCG enforces the return-address check and the SS-page protection (check 3) |
+| RISC-V Zicfiss | Return addresses, in shadow-stack (SS) pages that only shadow-stack instructions can write | The compiler must emit `sspush` and `sspopchk`; the pinned rustc has no option for it, and LLVM emits them for a function whose `hw-shadow-stack` attribute the build sets (§ Verification Record, check 1) | An RVA23 expansion option, not mandatory (check 4); the instructions are Zimop and Zcmop encodings, mandatory in RVA23, and run as no-ops where Zicfiss is absent or not enabled | Testable: TCG enforces the return-address check and the SS-page protection (check 3) |
 | RISC-V Zicfilp | Indirect-branch targets (forward edge) | Not evaluated; [rust-lang/rust#165215](https://github.com/rust-lang/rust/pull/165215) reports that `-Zcf-protection=branch` crashes rustc on RISC-V | An RVA23 expansion option | Not evaluated |
 
 The software ShadowCallStack keeps its shadow stack in ordinary writable memory, at an address
@@ -98,12 +97,14 @@ feature (§ x86-64 Mechanism, Decision):
 
 Forward-edge CFI (IBT, Zicfilp) is not pursued.
 
-The riscv64 mechanism cannot be built yet: no rustc flag of the pinned toolchain emits the
-Zicfiss instructions (check 1). The riscv64 implementation waits until the pinned toolchain's
-`-Zcf-protection=return` marks each function with LLVM's `hw-shadow-stack` attribute on riscv64,
-the change [rust-lang/rust#165215](https://github.com/rust-lang/rust/pull/165215) proposes (open
-when this was verified). The x86-64 implementation does not depend on it, since CET SHSTK needs
-no compiler instrumentation.
+No option of the pinned rustc emits the Zicfiss instructions (check 1), so the build has LLVM mark
+each function itself (§ riscv64 Mechanism, Code generation), and the linked image is checked rather
+than the compiler trusted (Image check, there). When the pinned toolchain's `-Zcf-protection=return`
+marks the functions on riscv64, the change
+[rust-lang/rust#165215](https://github.com/rust-lang/rust/pull/165215) proposes (open when this was
+verified), that flag replaces the build's own marking, and the image check, the kernel code and the
+tests stay. The x86-64 mechanism does not depend on it, since CET SHSTK needs no compiler
+instrumentation.
 
 Downsides of the direction:
 
@@ -121,80 +122,113 @@ Downsides of the direction:
   enhanced IBRS, and the IBPB on entry, which an AMD part takes for branch type confusion and
   speculative return stack overflow, rewrite no return and keep them.
 - The x86-64 enabled path lies outside the CI gate.
-- The riscv64 path depends on an unstable rustc flag and on target features LLVM still names
-  experimental (`experimental-zicfiss`).
+- The riscv64 path depends on an LLVM option meant for debugging (`-forceattrs-csv-path`), on the
+  names the compiler gives its functions, and on a target feature LLVM still names experimental
+  (`experimental-zicfiss`). The image check fails the build when any of them stops protecting a
+  function.
+- Each unit of the riscv64 kernel build is compiled twice, and the debug kernel as one codegen unit.
+- On riscv64 the destruction of a thread sends one TLB shootdown more than on x86-64
+  ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
 
 ---
 
 ## riscv64 Mechanism
 
-Design intent; not yet implemented. The architectural facts are from the RISC-V privileged and
-unprivileged specifications' CFI chapters and the SBI specification's Firmware Features (FWFT)
-extension, as § Verification Record cites them.
+Implemented in `arch/riscv64/shadow_stack.rs`, with the context switch, the trap and SSE entries,
+the return to user mode, and the direct-map edits it relies on. The architectural facts are from the
+RISC-V privileged and unprivileged specifications' CFI chapters and the SBI specification's Firmware
+Features (FWFT) extension, as § Verification Record cites them.
 
-- **Code generation.** The kernel target (`xtask/targets/riscv64imac-seraph-none.json`) gains
-  `+zimop`, `+zcmop`, and `+experimental-zicfiss`, and every crate of the kernel image builds
-  with `-Zcf-protection=return`. LLVM then emits `sspush ra` (compressed to `c.sspush ra` with
-  Zcmop) in the prologue of each function that saves `ra`, and `sspopchk ra` before its return.
-  The target's `features` change makes Zimop and Zcmop required on riscv64: a hart without them
-  takes an illegal-instruction exception at the first such encoding. RVA23 mandates both, so the
-  requirement excludes no hardware inside the floor.
-- **Enable.** The kernel asks M-mode for supervisor shadow stacks with SBI FWFT `SET` of
-  `SHADOW_STACK` (feature 2) to 1, with the `LOCK` flag so nothing can clear it before the hart
-  resets; firmware sets `menvcfg.SSE`. `ssp` cannot be written before the enable (with
-  `menvcfg.SSE` clear an access to it is an illegal instruction), and every `sspush` after it
-  stores at `ssp`, so the `SET` and the write of `ssp` are one assembly sequence with no call
-  between them, made with interrupts disabled, after the hart's first shadow stack has its SS
-  leaf (below):
-  - The boot hart enables after Phase 3 and the boot-stack rebase, inline in
-    `kernel_entry_post_rebase` once Phase 4 has captured `KernelMmio`, not in a function it
-    calls. Before Phase 3 no direct map, and so no SS leaf, exists. A function entered before the
-    enable would check its return against a shadow stack it never pushed to;
-    `kernel_entry_post_rebase` never returns, so no frame that began before the enable runs its
-    `sspopchk`.
-  - A secondary hart enables in its startup assembly, before its first call, on the shadow
-    stack the boot hart prepared for its idle stack.
-  - Shadow stacks are on for every hart or for none, since a thread migrates between harts with
-    a live call chain, so the kernel decides before any hart enables. The bootloader gains a
-    `HART_CAP_ZICFISS` bit in `KernelMmio::hart_caps`, which it sets only when every enabled
-    hart's DTB node or ACPI RHCT ISA string advertises Zicfiss, as for the other `HART_CAP_*`
-    bits. Without that bit no hart asks, and the kernel runs with the instructions as no-ops: a
-    machine on which only some harts have Zicfiss boots unprotected. With it, the boot hart's
-    reply decides: after an error reply (`SBI_ERR_NOT_SUPPORTED`, or the reply of a firmware
-    without FWFT) no hart asks either. A secondary hart whose `SET` fails after the boot hart's
-    succeeded contradicts its own hardware description, and halts the boot, as a secondary hart
-    with a different vector length does
+- **Code generation.** The kernel target (`xtask/targets/riscv64imac-seraph-none.json`) has
+  `+zimop`, `+zcmop` and `+experimental-zicfiss`, and the build gives every function of the kernel
+  image, `core`, `alloc` and `compiler_builtins` included, LLVM's `hw-shadow-stack` attribute
+  ([docs/build-system.md](../../../docs/build-system.md) § riscv64 Kernel Shadow Stacks). LLVM then
+  emits `sspush ra` in the prologue of each function that saves `ra`, and `sspopchk ra` after it
+  reloads it. A function that never writes `ra` to memory gets neither, since its return address
+  never leaves the register. The target features make Zimop and Zcmop required on riscv64: a hart
+  without them takes an illegal-instruction exception at the first such encoding. RVA23 mandates
+  both, so the requirement excludes no hardware inside the floor. The kernel's own assembly writes
+  the instructions as their encodings.
+- **Image check.** `cargo xtask build` decodes each function of the linked kernel and follows every
+  path through it (`xtask/src/shadow_stack_check.rs`). It fails the build unless each path that
+  leaves a function by a return or a tail call has the caller's return address in `ra`, never
+  overwritten or checked by `sspopchk` since, with nothing of the function's own left on the
+  shadow stack, and unless every executable byte lies in a function. It names no exception. It does
+  not judge a function no path of which returns: a push missing there changes nothing, and the trap
+  and SSE entries, which leave by `sret` and by an SBI call, are held by review.
+- **Decision.** Shadow stacks are on for every hart or for none, since a thread migrates between
+  harts with a live call chain. The boot hart decides once, in Phase 4 (`shadow_stack::decide`),
+  before any shadow-stack page is laid out. They are on when the bootloader confirmed Zicfiss on
+  every enabled hart (`HART_CAP_ZICFISS` in `KernelMmio::hart_caps`, from the DTB nodes or the
+  ACPI RHCT ISA strings) and the firmware grants them. To learn that, the boot hart asks M-mode to
+  turn the FWFT feature `SHADOW_STACK` (2) on, without the `LOCK` flag, and off again, in one
+  assembly sequence that pushes nothing. A refusal means off, whatever its error, except when the
+  firmware reports the feature on already: firmware that locked it on refuses the request too, and
+  the instructions push whatever the kernel decides. The kernel logs a refusal on harts that have
+  Zicfiss. Firmware that turns the feature on and refuses to turn it off leaves no state the kernel
+  can run in, and the hart stops there.
+- **Enable.** `shadow_stack::enable` asks M-mode for `SHADOW_STACK` with the `LOCK` flag, so nothing
+  can clear `menvcfg.SSE` before the hart resets, and writes `ssp`. `ssp` cannot be written before
+  (with `menvcfg.SSE` clear an access to it is an illegal instruction), and every push after the
+  request stores at `ssp`, so both are in one assembly sequence with no call between them, made with
+  interrupts disabled. A frame that began before the enable has no copy of its return address, so
+  the callers are functions that never return:
+  - The boot hart enables in Phase 5, in `kernel_entry_post_rebase`, on the handoff stack's shadow
+    stack (`shadow_stack::prepare_boot_cpu`), and logs `shadow stacks: on`.
+  - A secondary hart enables in `kernel_entry_ap`, on its idle shadow stack. A refusal there, after
+    the boot hart's request succeeded, contradicts the hardware description, and halts the boot, as
+    a secondary hart with a different vector length does
     ([docs/platform-requirements.md](../../../docs/platform-requirements.md) § riscv64
-    Classification states both conditions).
+    Classification).
 
-  The kernel writes `senvcfg` whole with 0 on every hart
-  (`cpu::disable_unswitched_user_state`), so `senvcfg.SSE` is clear: U-mode cannot access
-  `ssp` and runs Zicfiss instructions as no-ops. `SYS_SBI_CALL` keeps refusing the FWFT
-  extension (`syscall/sbi.rs`), since a forwarded FWFT call would reach this setting.
-- **Shadow-stack memory.** Each kernel stack gets a shadow stack: one 4 KiB page per Thread,
-  carved from the Thread retype slot (`sched/thread_slot.rs`), and one per idle stack and for the
-  handoff stack. Its direct-map leaf becomes an SS page (`R=0`, `W=1`, `X=0`), so no ordinary
-  writable alias of it exists; the split of the 2 MiB direct-map leaf reuses the guard-page
-  reserve of `mm/stack_guard.rs`. With `menvcfg.SSE` clear that encoding is reserved, and any
-  access to the page faults. The boot hart installs the handoff shadow stack's leaf just before
-  its enable, when nothing accesses the page; on an error reply it restores the leaf as ordinary
-  memory. Every other SS leaf is installed only once shadow stacks are on. Ordinary loads may
-  read an SS page; ordinary stores, fetches, and cache-block operations fault.
-- **`ssp`.** The trap entry (`arch/riscv64/interrupts.rs`) runs on the interrupted thread's
-  shadow stack, as it runs on its kernel stack; the context switch (`arch/riscv64/context.rs`)
-  saves the outgoing thread's `ssp` and loads the incoming one's.
-- **Faults.** A mismatch at `sspopchk` raises the software-check exception (cause 18) with
-  `stval` 3 (shadow-stack fault); a shadow-stack instruction whose `ssp` points outside an SS
-  page raises a store/AMO access fault. Both are kernel faults and halt.
-- **Emulation.** The xtask riscv64 `-cpu` string
-  ([docs/build-system.md](../../../docs/build-system.md) § QEMU and Firmware) gains
-  `zicfiss=on`, which every supported QEMU names; its `rva23s64` model already has Zimop and
-  Zcmop.
-- **Test.** A ktest cell corrupts a saved return address between `sspush` and `sspopchk` and
-  expects the software-check exception. TCG does not fault a shadow-stack access outside an SS
-  page (check 3), so CI cannot catch an `ssp` that points at ordinary memory, which halts the
-  kernel on hardware: a ktest cell checks instead that the running thread's `ssp` lies within an
-  SS leaf of its own shadow stack.
+  The kernel relies on the reset value of the feature, which the SBI specification gives as 0: its
+  entry runs with the instructions as no-ops until the enable.
+- **User mode.** U-mode runs without shadow stacks: `senvcfg.SSE` is 0 on every hart, so U-mode
+  cannot access `ssp` and runs the Zicfiss instructions as no-ops. The kernel writes `senvcfg` whole
+  with 0 on each hart before the enable (`cpu::disable_unswitched_user_state`), and `enable` writes
+  it again, reads it back, and halts when a bit stayed set, since the `SSE` field takes effect only
+  once `menvcfg.SSE` is set. ktest's `integration::user_mode_controls` reads `ssp` from user mode on
+  the harts it visits and requires the illegal-instruction exception. `SYS_SBI_CALL` refuses the
+  FWFT extension (`syscall/sbi.rs`), since a forwarded FWFT call would reach these settings.
+- **Shadow-stack memory.** Every shadow stack is one 4 KiB page, which holds 512 return addresses:
+  one per Thread, the last page of its retype slot (`sched/thread_slot.rs`); one per idle thread,
+  from the spare of its idle-stack block; one for the handoff stack; and one for the overflow stack
+  the trap entry switches to. While shadow stacks are on, the page's direct-map leaf is a
+  shadow-stack (SS) leaf (`W=1`, `R=0`, `X=0`; `PageTableEntry::new_shadow_stack_page`), and no
+  other mapping of the page exists. Only shadow-stack instructions write it. An ordinary load may
+  read it, and an ordinary store raises a store/AMO access fault. A chain deeper than the page runs
+  into the page below, an ordinary page, where the push raises the same fault
+  ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
+- **`ssp`.** The top word of a thread that is switched out is the address it resumes at.
+  - `context::switch` pushes its return address, saves `ssp` in `SavedState::ssp`, loads the
+    incoming thread's, and checks the address it is about to return to against the word there. Both
+    moves of `ssp` precede the publication that lets another hart run the outgoing thread. A new
+    thread's page is laid out with its entry address on top, so its first run is checked too.
+  - The trap entry runs on the interrupted thread's shadow stack, as it runs on its kernel stack.
+    For a trap from S-mode it pushes the interrupted `sepc` and `ra` and checks both before `sret`.
+    A handler that resumes at a landing pad instead (a faulting user copy, a probe of the `seed` CSR
+    or of a CSR the firmware grants) returns its address in a register, and the entry drops the copy
+    of `sepc`. The SSE entry pushes and checks the interrupted `sepc` and `ra` the same way.
+  - The return to user mode empties the running shadow stack: the frames live there never return,
+    and the next trap from U-mode starts at its top.
+- **Faults.** A mismatch at `sspopchk` raises the software-check exception (cause 18) with `stval` 3
+  (shadow-stack fault). A shadow-stack instruction whose `ssp` points outside an SS page raises a
+  store/AMO access fault. Both are kernel faults and halt with the kernel exception report, which
+  ends with `ssp` when shadow stacks are on, serial-only. Where `ssp` itself is what faults, each
+  handler faults again at its first push until the kernel stack overflows, and the overflow path
+  halts the hart on the overflow stack's own shadow stack.
+- **Without Zicfiss.** The instructions are no-ops, `ssrdp` reads 0, and the assembly that writes
+  `ssp` is skipped by a branch on that value. No page is kept or converted, and the Thread slot
+  keeps its size.
+- **Test.** Every riscv64 launch gives the hart Zicfiss unless the run asks otherwise
+  (`--riscv-zicfiss`), so every riscv64 CI cell runs the kernel on shadow stacks. `cargo xtask test
+  zicfiss` ([docs/testing.md](../../../docs/testing.md) § Zicfiss shadow stacks (`zicfiss` case))
+  boots ktest twice. In the first boot the host overwrites the saved return address of
+  `syscall::dispatch` through QEMU's gdbstub, and the kernel must report the software-check
+  exception, with `ssp` in a 4 KiB SS leaf of the page tables it ran on: TCG does not fault a
+  shadow-stack access outside an SS page (check 3), so no boot under it shows an `ssp` that points
+  at ordinary memory. In the second the hart has no Zicfiss, and ktest must pass. The host tests of
+  `shadow_stack.rs` cover the decision for each answer of the firmware.
 
 ---
 
@@ -328,8 +362,8 @@ shadow stacks on or off.
 
 ## Verification Record
 
-The four facts the riscv64 implementation depends on (checks 1 to 4), and the x86-64
-mechanism on hardware (check 5), each verified as stated. Probes were
+The four facts the riscv64 implementation depends on (checks 1 to 4), the x86-64 mechanism on
+hardware (checks 5 to 7), and the riscv64 mechanism under TCG (check 8), each verified as stated. Probes were
 throwaway and are not in the tree.
 
 1. **The pinned toolchain does not emit Zicfiss instructions.** A two-function `no_core` crate
@@ -343,6 +377,11 @@ throwaway and are not in the tree.
      `hw-shadow-stack` attribute: the toolchain's own `llc` emits them once that attribute is
      added to rustc's IR, and clang 23 adds it under `-fcf-protection=return`. The string
      `hw-shadow-stack` occurs in the toolchain's `libLLVM` and not in `librustc_driver`.
+   - LLVM's `-forceattrs-csv-path` option (its ForceFunctionAttrs pass), given through
+     `-Cllvm-args`, sets an attribute on each function a file names. With every function of each
+     crate of the kernel named for `hw-shadow-stack=true`, LLVM emits the pair in each function that
+     saves `ra`, clones and merged functions included, and the image check (§ riscv64 Mechanism)
+     finds no other return.
    - Upstream, [rust-lang/rust#165215](https://github.com/rust-lang/rust/pull/165215) makes
      `-Zcf-protection=return` add `hw-shadow-stack` on RISC-V (requiring the `zimop` target
      feature); it was open, so no nightly carries it.
@@ -410,6 +449,14 @@ throwaway and are not in the tree.
    shadow stacks on two 9V45 runners and one 7763: `cargo xtask test cet` passed on each, and of 21
    ktest boots none lost the CET state as check 6 describes and one failed, in a test case's Memory
    donation. On the AMD runners the missing IBRS, not CET, keeps the enabled path out of CI.
+8. **The kernel runs on Zicfiss shadow stacks under TCG.** In the debug and the release profile,
+   under QEMU 11.1.3 and its OpenSBI v1.8.1 with `zicfiss=on` at 4 harts, the kernel printed
+   `shadow stacks: on`, and ktest, svctest with the test devices, and usertest each passed. In both
+   profiles `cargo xtask test zicfiss` passed: the changed return address raised the software-check
+   exception with `stval` 3, on a shadow stack mapped by an SS leaf, and ktest passed on harts
+   without Zicfiss. No hart in silicon with Zicfiss has run the kernel, and TCG does not fault a
+   shadow-stack access outside an SS page (check 3), so that the page below a shadow stack stops an
+   overflow of it rests on the specification alone.
 
 Sources read: the CFI chapters of the RISC-V ISA manual (`src/unpriv/cfi.adoc` and
 `src/priv/cfi.adoc` of `riscv/riscv-isa-manual`), the Firmware Features extension of the SBI

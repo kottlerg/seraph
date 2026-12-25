@@ -117,9 +117,9 @@ const SHARDS: &[(&str, usize)] = &[
 /// 50935159438; those of boot-firmware, elf and objsig are those of
 /// `build-test` run 49823436782, but for objsig's two layout proofs of
 /// version 1, whose times are those of `build-test` run 50425469333, and
-/// that of ipc's proof of procmgr's request table is its time on a
-/// development host, scaled by the ratio of the proof of the view service's
-/// request table there to its weight here.
+/// those of ipc's proofs of procmgr's request table and of vfsd's minter
+/// requests are their times on a development host, scaled by the ratio of the
+/// proof of the view service's request table there to its weight here.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -475,6 +475,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_round_trips",
         373,
+    ),
+    (
+        "ipc",
+        "vfsd_labels::proofs::every_minter_request_is_read_as_its_minters",
+        73,
     ),
     (
         "ipc",

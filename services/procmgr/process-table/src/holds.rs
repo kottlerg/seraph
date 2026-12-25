@@ -3,12 +3,15 @@
 
 // services/procmgr/process-table/src/holds.rs
 
-//! The holds of a process's address space: how a stop and a capture share
-//! the kernel's one hold of the space (docs/process-lifecycle.md § Stop and
-//! Capture Holds). [`SpaceHolds`] is the state procmgr keeps in each process's
-//! entry, read and changed under the table lock; procmgr's transition
-//! (`holds::transition` in procmgr) plans an event from it, makes the kernel
-//! call the plan names with no lock held, and commits the kernel's answer.
+//! The holds of a process's address space: how a stop, a capture and a dump
+//! share the kernel's one hold of the space (docs/process-lifecycle.md § Stop,
+//! Capture and Dump Holds). [`SpaceHolds`] is the state procmgr keeps in each
+//! process's entry, read and changed under the table lock; procmgr's
+//! transition (`job_control::transition` in procmgr) plans an event from it,
+//! makes the kernel call the plan names with no lock held, and commits the
+//! kernel's answer.
+
+use crate::NamedThread;
 
 /// What a stop that stands was caused by, which its observers are told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +53,18 @@ impl StopCause
     }
 }
 
+/// The dump that holds a process's space (`procmgr_labels::HOLD_FAULTED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Dump
+{
+    /// The dumper's thread, a cap in procmgr's `CSpace` the request carried:
+    /// the dump ends once that thread is destroyed and `faulted`'s fault
+    /// stands.
+    pub watch: u64,
+    /// The process's thread whose fault the dump is of.
+    pub faulted: NamedThread,
+}
+
 /// An event of a process's holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoldEvent
@@ -58,6 +73,10 @@ pub enum HoldEvent
     CaptureBegins,
     /// The capture that began ends.
     CaptureEnds,
+    /// A dump (`HOLD_FAULTED`) begins.
+    DumpBegins(Dump),
+    /// The dump named ends with its process still living.
+    DumpEnds(Dump),
     /// A stop, with its cause.
     Stop(StopCause),
     /// A `CONTINUE`.
@@ -107,8 +126,8 @@ pub enum Outcome
     /// It took effect, posting the event, if any, to the observers that asked
     /// for stops and continues.
     Made(Option<Posted>),
-    /// A capture against a capture, or a hold procmgr did not take, holds the
-    /// space (`SPACE_HELD`); nothing changed.
+    /// A capture against a capture, a dump against a dump, or a hold procmgr
+    /// did not take, holds the space (`SPACE_HELD`); nothing changed.
     SpaceHeld,
     /// The process ended (`INVALID_BADGE`); nothing changed.
     Ended,
@@ -147,16 +166,17 @@ pub enum Plan
     Call(KernelCall),
 }
 
-/// The holds of one process's space (docs/process-lifecycle.md § Stop and
-/// Capture Holds): the stop that stands, whether a capture stands, whether
-/// procmgr's kernel hold stands, and whether an event is in flight. While
-/// none is in flight, `held` is true exactly when a stop or a capture
-/// stands.
+/// The holds of one process's space (docs/process-lifecycle.md § Stop, Capture
+/// and Dump Holds): the stop that stands, whether a capture stands, the dump
+/// that stands, whether procmgr's kernel hold stands, and whether an event is
+/// in flight. While none is in flight, `held` is true exactly when a stop, a
+/// capture or a dump stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpaceHolds
 {
     stop: Option<StopCause>,
     capture: bool,
+    dump: Option<Dump>,
     held: bool,
     in_flight: bool,
 }
@@ -176,6 +196,15 @@ impl SpaceHolds
     pub const fn capturing(&self) -> bool
     {
         self.capture
+    }
+
+    /// The dump that stands, or that one in flight begins: no debugger is
+    /// attached from the plan of a dump on
+    /// (`crate::ProcessEntry::takes_debugger`).
+    #[must_use]
+    pub const fn dump(&self) -> Option<Dump>
+    {
+        self.dump
     }
 
     /// Whether procmgr's kernel hold of the space stands.
@@ -211,26 +240,54 @@ impl SpaceHolds
                 return Plan::Done(Outcome::Made(None));
             }
             HoldEvent::CaptureEnds if !self.capture => return Plan::Done(Outcome::Made(None)),
-            HoldEvent::CaptureEnds if self.stop.is_some() =>
+            HoldEvent::CaptureEnds if self.stop.is_some() || self.dump.is_some() =>
             {
                 self.capture = false;
                 return Plan::Done(Outcome::Made(None));
             }
+            HoldEvent::DumpBegins(_) if self.dump.is_some() =>
+            {
+                return Plan::Done(Outcome::SpaceHeld);
+            }
+            HoldEvent::DumpBegins(dump) if self.held =>
+            {
+                self.dump = Some(dump);
+                return Plan::Done(Outcome::Made(None));
+            }
+            HoldEvent::DumpEnds(dump) if self.dump != Some(dump) =>
+            {
+                return Plan::Done(Outcome::Made(None));
+            }
+            HoldEvent::DumpEnds(_) if self.stop.is_some() || self.capture =>
+            {
+                self.dump = None;
+                return Plan::Done(Outcome::Made(None));
+            }
             HoldEvent::Stop(_) if self.stop.is_some() => return Plan::Done(Outcome::Made(None)),
-            HoldEvent::Stop(cause) if self.capture =>
+            HoldEvent::Stop(cause) if self.held =>
             {
                 self.stop = Some(cause);
                 return Plan::Done(Outcome::Made(Some(Posted::Stopped(cause))));
             }
             HoldEvent::Continue if self.stop.is_none() => return Plan::Done(Outcome::Made(None)),
-            HoldEvent::Continue if self.capture =>
+            HoldEvent::Continue if self.capture || self.dump.is_some() =>
             {
                 self.stop = None;
                 return Plan::Done(Outcome::Made(Some(Posted::Continued)));
             }
-            HoldEvent::CaptureBegins | HoldEvent::Stop(_) => KernelCall::Hold,
-            HoldEvent::CaptureEnds | HoldEvent::Continue => KernelCall::Release,
+            HoldEvent::CaptureBegins | HoldEvent::DumpBegins(_) | HoldEvent::Stop(_) =>
+            {
+                KernelCall::Hold
+            }
+            HoldEvent::CaptureEnds | HoldEvent::DumpEnds(_) | HoldEvent::Continue =>
+            {
+                KernelCall::Release
+            }
         };
+        if let HoldEvent::DumpBegins(dump) = event
+        {
+            self.dump = Some(dump);
+        }
         self.in_flight = true;
         Plan::Call(call)
     }
@@ -243,6 +300,11 @@ impl SpaceHolds
     pub fn commit(&mut self, event: HoldEvent, call: KernelCall, answer: KernelAnswer) -> Outcome
     {
         self.in_flight = false;
+        if let HoldEvent::DumpBegins(_) = event
+        {
+            // Planned ahead of the call; a call that made no hold makes none.
+            self.dump = None;
+        }
         match (call, answer)
         {
             (KernelCall::Hold, KernelAnswer::Refused) => return Outcome::SpaceHeld,
@@ -263,6 +325,16 @@ impl SpaceHolds
                 self.capture = false;
                 Outcome::Made(None)
             }
+            HoldEvent::DumpBegins(dump) =>
+            {
+                self.dump = Some(dump);
+                Outcome::Made(None)
+            }
+            HoldEvent::DumpEnds(_) =>
+            {
+                self.dump = None;
+                Outcome::Made(None)
+            }
             HoldEvent::Stop(cause) =>
             {
                 self.stop = Some(cause);
@@ -281,8 +353,9 @@ impl SpaceHolds
 mod tests
 {
     use super::{
-        HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, SpaceHolds, StopCause,
+        Dump, HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, SpaceHolds, StopCause,
     };
+    use crate::NamedThread;
     use std::collections::{BTreeSet, VecDeque};
 
     /// The kernel's hold of one space, as `SYS_ASPACE_HOLD` and
@@ -341,9 +414,25 @@ mod tests
         End,
     }
 
-    const EVENTS: [HoldEvent; 6] = [
+    /// Two dumps of one process, by two dumpers.
+    const DUMPS: [Dump; 2] = [
+        Dump {
+            watch: 11,
+            faulted: NamedThread::Main,
+        },
+        Dump {
+            watch: 12,
+            faulted: NamedThread::Main,
+        },
+    ];
+
+    const EVENTS: [HoldEvent; 10] = [
         HoldEvent::CaptureBegins,
         HoldEvent::CaptureEnds,
+        HoldEvent::DumpBegins(DUMPS[0]),
+        HoldEvent::DumpBegins(DUMPS[1]),
+        HoldEvent::DumpEnds(DUMPS[0]),
+        HoldEvent::DumpEnds(DUMPS[1]),
         HoldEvent::Stop(StopCause::Requested),
         HoldEvent::Stop(StopCause::OwnRequest),
         HoldEvent::Stop(StopCause::Interrupted(7)),
@@ -356,23 +445,28 @@ mod tests
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct State
     {
-        holds: (Option<StopCause>, bool, bool),
+        holds: Key,
         kernel: Kernel,
         capturing: bool,
         foreign: bool,
     }
 
-    fn key(h: SpaceHolds) -> (Option<StopCause>, bool, bool)
+    /// procmgr's state with no event in flight: the stop, the capture, the
+    /// dump, and the kernel's hold.
+    type Key = (Option<StopCause>, bool, Option<Dump>, bool);
+
+    fn key(h: SpaceHolds) -> Key
     {
-        (h.stopped(), h.capturing(), h.held())
+        (h.stopped(), h.capturing(), h.dump(), h.held())
     }
 
-    fn holds_of(key: (Option<StopCause>, bool, bool)) -> SpaceHolds
+    fn holds_of(key: Key) -> SpaceHolds
     {
         SpaceHolds {
             stop: key.0,
             capture: key.1,
-            held: key.2,
+            dump: key.2,
+            held: key.3,
             in_flight: false,
         }
     }
@@ -416,16 +510,29 @@ mod tests
         }
     }
 
-    /// Check the invariants of docs/process-lifecycle.md § Stop and Capture
-    /// Holds on one served event.
+    /// Check that `s`, the end of one of the space's holders, made no kernel
+    /// call and left the space held when one of the `others` holds it, and
+    /// released it when none does.
+    fn others_keep_the_hold(s: &Served, others: [bool; 2])
+    {
+        let others = others.contains(&true);
+        if others
+        {
+            assert_eq!(s.call, None);
+        }
+        assert_eq!(s.holds.held(), others);
+    }
+
+    /// Check the invariants of docs/process-lifecycle.md § Stop, Capture and
+    /// Dump Holds on one served event.
     fn check(s: &Served, event: HoldEvent)
     {
         let (before, step, was, holds) = (s.before, s.step, s.was, s.holds);
         assert!(!holds.in_flight());
-        // I1: `held` is true exactly when a stop or a capture stands.
+        // I1: `held` is true exactly when a stop, a capture or a dump stands.
         assert_eq!(
             holds.held(),
-            holds.stopped().is_some() || holds.capturing(),
+            holds.stopped().is_some() || holds.capturing() || holds.dump().is_some(),
             "{before:?} {step:?}"
         );
         // I2: procmgr's own calls are refused only after a foreign holder
@@ -450,25 +557,49 @@ mod tests
                 {
                     assert!(was.capturing() || before.foreign, "{before:?} {step:?}");
                 }
-                if was.stopped().is_some()
+                if was.held()
                 {
                     assert_eq!(s.call, None);
                 }
             }
-            // I4: neither a capture's end nor a continue ends the other's hold.
-            HoldEvent::CaptureEnds if was.stopped().is_some() =>
+            // A dump is refused SPACE_HELD only by a dump, or a hold procmgr did
+            // not take, and the dump that stands stays.
+            HoldEvent::DumpBegins(dump) =>
             {
-                assert_eq!(s.call, None);
-                assert!(holds.held());
-            }
-            HoldEvent::CaptureEnds =>
-            {}
-            HoldEvent::Continue =>
-            {
-                if was.capturing()
+                match s.outcome
+                {
+                    Outcome::SpaceHeld => assert!(was.dump().is_some() || before.foreign),
+                    Outcome::Made(_) => assert_eq!(holds.dump(), Some(dump)),
+                    Outcome::Ended | Outcome::NotMade =>
+                    {}
+                }
+                if was.held()
                 {
                     assert_eq!(s.call, None);
-                    assert!(holds.held());
+                }
+            }
+            // The end of a dump that no longer stands ends none that does.
+            HoldEvent::DumpEnds(dump) if was.dump() != Some(dump) =>
+            {
+                assert_eq!(s.call, None);
+                assert_eq!(holds, was);
+            }
+            // I4: none of a capture's end, a dump's end and a continue ends
+            // another's hold.
+            HoldEvent::DumpEnds(_) =>
+            {
+                assert_eq!(holds.dump(), None);
+                others_keep_the_hold(s, [was.stopped().is_some(), was.capturing()]);
+            }
+            HoldEvent::CaptureEnds =>
+            {
+                others_keep_the_hold(s, [was.stopped().is_some(), was.dump().is_some()]);
+            }
+            HoldEvent::Continue =>
+            {
+                if was.stopped().is_some()
+                {
+                    others_keep_the_hold(s, [was.capturing(), was.dump().is_some()]);
                 }
                 let posted = was.stopped().is_some() && matches!(s.outcome, Outcome::Made(_));
                 assert_eq!(
@@ -477,12 +608,12 @@ mod tests
                     "{before:?} {step:?}"
                 );
             }
-            // I5: a stop during a capture takes no hold of its own and is
-            // posted at once; a stop of a stopped process changes nothing,
-            // posts nothing, and the first cause stays.
+            // I5: a stop during a capture or a dump takes no hold of its own
+            // and is posted at once; a stop of a stopped process changes
+            // nothing, posts nothing, and the first cause stays.
             HoldEvent::Stop(cause) =>
             {
-                if was.capturing()
+                if was.held()
                 {
                     assert_eq!(s.call, None);
                 }
@@ -557,7 +688,10 @@ mod tests
         {
             HoldEvent::CaptureBegins => before.capturing || matches!(outcome, Outcome::Made(_)),
             HoldEvent::CaptureEnds => false,
-            HoldEvent::Stop(_) | HoldEvent::Continue => before.capturing,
+            HoldEvent::DumpBegins(_)
+            | HoldEvent::DumpEnds(_)
+            | HoldEvent::Stop(_)
+            | HoldEvent::Continue => before.capturing,
         };
         Some(State {
             holds: key(holds),
@@ -567,9 +701,10 @@ mod tests
         })
     }
 
-    // Defect caught: a stop's hold and a capture's hold disagreeing on who
+    // Defect caught: a stop's hold, a capture's and a dump's disagreeing on who
     // holds the space, so a CONTINUE releases a capture's hold, a capture's
-    // end releases a stop's, procmgr asks the kernel for a hold it holds or a
+    // end releases a stop's or a dump's, the end of a dead dumper's hold
+    // releases the next one's, procmgr asks the kernel for a hold it holds or a
     // release of none, a capture of a stopped process is refused, a stop is
     // posted twice or a continue of a running process posted, or a refused
     // event changes the state. Every state the model reaches, from every
@@ -606,16 +741,17 @@ mod tests
                 }
             }
         }
-        // Every combination of a stop and a capture is reached with no
-        // foreign holder, and an ended space is reached.
-        for stopped in [false, true]
+        // Every combination of a stop, a capture and a dump is reached with
+        // no foreign holder, and an ended space is reached.
+        for bits in 0..8u8
         {
-            for capture in [false, true]
-            {
-                assert!(seen.iter().any(|s| {
-                    s.holds.0.is_some() == stopped && s.holds.1 == capture && !s.foreign
-                }));
-            }
+            let (stopped, capture, dump) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert!(seen.iter().any(|s| {
+                s.holds.0.is_some() == stopped
+                    && s.holds.1 == capture
+                    && s.holds.2.is_some() == dump
+                    && !s.foreign
+            }));
         }
         assert!(seen.iter().any(|s| s.kernel.ended));
     }

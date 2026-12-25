@@ -288,7 +288,7 @@ impl Reply
     ///
     /// # Safety
     /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer
-    /// page as registered via `syscall::ipc_buffer_set`.
+    /// page as given to `syscall::cap_create_thread`.
     pub unsafe fn flush(&mut self, ep: u64, ipc_buf: *mut u64)
     {
         self.flush_with(
@@ -321,7 +321,7 @@ impl Reply
     ///
     /// # Safety
     /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer
-    /// page as registered via `syscall::ipc_buffer_set`.
+    /// page as given to `syscall::cap_create_thread`.
     pub unsafe fn send_last(&mut self, refusal: impl FnOnce(&IpcMessage) -> u64, ipc_buf: *mut u64)
     {
         self.send_last_with(
@@ -475,7 +475,7 @@ pub unsafe fn next_request(ep: u64, reply: &mut Reply, ipc_buf: *mut u64)
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer
-/// page as registered via `syscall::ipc_buffer_set`.
+/// page as given to `syscall::cap_create_thread`.
 ///
 /// # Errors
 /// [`crate::ipc_recv_timeout`]'s: those of the receive's capability check and

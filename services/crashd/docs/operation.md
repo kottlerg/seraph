@@ -55,13 +55,13 @@ Authority). crashd:
    load bias and text bounds; the process badge; and the index of the thread the badge names;
 2. takes the named thread's cap, from that reply, or from a second attach whose page starts at the
    index when the index lies past the first page, and reads its registers. The read succeeds for a
-   thread that is not running, and crashd takes the thread as the faulting one when it reads as
-   stopped or fault-blocked, not as blocked in a syscall, and the register file's instruction
-   pointer is the message's; the check catches a thread that never registered, whose spawner's
-   badge named another thread. The block's `thread` is then `main` or `spawned`, and the block
-   carries the registers and the stack walk; otherwise it is `unidentified`. Another thread of the
-   process blocked on a fault at the same instruction, whose fault some other handler holds, is not
-   taken for the faulting one: its badge is not the message's;
+   thread that is not running, and crashd takes the thread as the faulting one when it reads as held
+   at a fault (`THREAD_REGS_FAULT`) and its instruction pointer is the message's; the check catches
+   a thread that never registered, whose spawner's badge named another thread. The block's `thread`
+   is then `main` or `spawned`, and the block carries the registers and the stack walk; otherwise it
+   is `unidentified`. Another thread of the process blocked on a fault at the same instruction,
+   whose fault some other handler holds, is not taken for the faulting one: its badge is not the
+   message's;
 3. reads the bytes at the instruction pointer through the same cap, since every thread of the
    process shares its address space, and asks procmgr, through its debug authority, for the crash
    report's `SEND` on the process's log source
@@ -214,11 +214,11 @@ page: a re-asked fault memmgr backed sends no repeat, and crashd cannot tell it 
 When a hold's deadline passes first, crashd receives that fault, logs `fault hold timed out` as a
 warning, and reports and declines it as [Per Fault](#per-fault) does, from the message it kept. A
 receive that finds nothing after the fault arrived frees the slot with no answer, logged
-`fault withdrawn`: the fault left the endpoint while held, when a debugger's attach stopped the
-thread, which cancels its fault, the process was destroyed, or the thread's exception class was
-rebound, which delivers the fault again under the new binding
+`fault withdrawn`: the fault left the endpoint while held, when the process was destroyed, or the
+thread's exception class was rebound, as a debugger's attach does, which delivers the fault again
+under the new binding
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume, and Kill). A fault
-that has not arrived when its deadline passes (its thread was stopped or destroyed before it ran) is
+that has not arrived when its deadline passes (its thread was destroyed before it ran) is
 logged `fault not delivered to its hold` as a warning, and crashd replaces the slot's endpoint with
 a new one, so a slot's endpoint only ever queues the fault crashd holds there. Should that fault
 reach the old endpoint later, its delivery holds the endpoint's last reference, and the fault is
@@ -286,14 +286,16 @@ A dump follows the lines of the block logd took within the report's bound (step 
 3. It writes no core of a process that declared itself on the core path (`DECLARE_NO_CORE`, which
    the attach reply's flags word reports): vfsd, the FAT driver, the block driver, devmgr and the
    IOMMU driver, through which the core would be written, and logd, which the outcome line below
-   and every process's log output wait on while step 4 holds its threads, so the dump never waits
+   and every process's log output wait on while step 4 holds the process, so the dump never waits
    on the process that died
    ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 26: `DECLARE_NO_CORE`).
-4. It attaches the process again, page by page, and stops each listed thread but the faulting one
-   (`SYS_THREAD_STOP`): the fault holds that one already, and a stop would cancel its fault. It
-   reads the registers and extended state of each, the faulting thread first, at most 256 threads
-   (`CORE_THREADS_MAX`); a thread past them is stopped and not recorded. When the faulting thread
-   is not listed (one that never registered), it writes no core.
+4. It has procmgr hold the process's address space (`HOLD_FAULTED`,
+   [procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 64: `HOLD_FAULTED`), so none
+   of its threads executes a user instruction, one that never registered included, then attaches
+   the process again, page by page, and reads the registers and extended state of each listed thread
+   (`SYS_THREAD_READ_REGS`), the faulting thread first, at most 256 threads (`CORE_THREADS_MAX`); a
+   thread past them is held and not recorded. When the faulting thread is not listed (one that never
+   registered), it writes no core, nor when procmgr refuses the hold.
 5. It asks procmgr to make resident (`MAKE_RESIDENT`) the range from the page of the fault's
    instruction and of each thread's stack pointer up, an equal share of the per-core budget each, so
    memmgr restores each chunk it evicted there, the ones the layout keeps first (a chunk on disk the
@@ -310,8 +312,9 @@ A dump follows the lines of the block logd took within the report's bound (step 
    against the same `ipc::PENDING_TRIES`, and once the dump's deadline has passed no page is asked
    for (`ipc::read_mem_resident_bounded`).
 
-The threads it stopped stay stopped: the decline that follows ends the process, whose teardown ends
-every thread. The core's names, budgets and contents are in [core-format.md](core-format.md).
+The hold stays: the decline that follows ends the process, whose faulting thread alone leaves the
+hold, to its end ([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop, Capture
+and Dump Holds). The core's names, budgets and contents are in [core-format.md](core-format.md).
 
 After the lines of the block logd took within the report's bound, and before the decline and the
 block's lines that follow it (step 9 of [Per Fault](#per-fault)), crashd logs one line of the
@@ -457,20 +460,20 @@ it, and so does a live core ([Live Core](#live-core)), which delays the faults t
 by at most that bound. Its calls, the attach, the process list, the resident requests, and the
 runtime's file-system calls, each carry the time left, and the one it waits in ends at the deadline:
 crashd's own end `WouldBlock`, and the runtime's file calls fail `TimedOut`. crashd then starts no
-further request, writes no core, logs `not written: timed out`, and declines. What
-the dump leaves: a request the driver had received before the deadline may still be carried out (a
-write lands, a file is created); the core file's close, as it is dropped, is not sent past the
-deadline: the runtime keeps the open and sends its close at crashd's next file open or at its exit
+further request, writes no core, logs `not written: timed out`, and declines. What the dump leaves:
+a request the driver had received before the deadline may still be carried out (a write lands, a
+file is created); the core file's close, as it is dropped, is not sent past the deadline: the
+runtime keeps the open and sends its close at crashd's next file open or at its exit
 ([runtime/ruststd](../../../runtime/ruststd/README.md) § Call deadline), and until then that open
-stays in crashd's session with the driver, its records charged to crashd's own node
-([fs driver protocol](../../fs/docs/fs-driver-protocol.md) § Label 23: `FS_SESSION`); the
-`.part` file stays, and the next dump deletes it (step 6 of [Core Dump](#core-dump)); and the
-threads it stopped stay stopped until the decline ends the process. The faulting thread is held
-while the dump runs, so the bound is the most a dump delays the process's teardown and crashd's next
-fault, which crashd then handles with no deadline left set. It covers a core of the per-core budget,
-2 MiB (`CORE_BYTES_MAX`), at half the slowest rate measured writing through the FAT driver, about 75
-KB/s on a riscv64 debug build under QEMU, where each 4 KiB write allocates a cluster: the 0.9 MiB
-core of crashme's `worker` mode took 8 s to 12 s on debug builds of both architectures.
+stays in crashd's session with the driver, its records charged to crashd's own node ([fs driver
+protocol](../../fs/docs/fs-driver-protocol.md) § Label 23: `FS_SESSION`); the `.part` file stays,
+and the next dump deletes it (step 6 of [Core Dump](#core-dump)); and the process stays held until
+the decline ends it. The dump holds it for no longer than its bound, so the bound is the most a dump
+delays the process's teardown and crashd's next fault, which crashd then handles with no deadline
+left set. It covers a core of the per-core budget, 2 MiB (`CORE_BYTES_MAX`), at half the slowest
+rate measured writing through the FAT driver, about 75 KB/s on a riscv64 debug build under QEMU,
+where each 4 KiB write allocates a cluster: the 0.9 MiB core of crashme's `worker` mode took 8 s to
+12 s on debug builds of both architectures.
 
 ---
 

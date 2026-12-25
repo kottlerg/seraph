@@ -543,9 +543,10 @@ pub const QUERY_MEMORY_USAGE: u64 = 10;
 /// registers every process at start.
 ///
 /// Reply: `memmgr_errors::SUCCESS`; or `INVALID_ARGUMENT` (unknown badge,
-/// zero level bits, a bit of either mask above the low 32, or `caps[0]` missing or not a Notification with Notify; the
-/// cap is deleted). Specified in `services/memmgr/docs/ipc-interface.md`
-/// § Label 11: `REGISTER_PRESSURE`.
+/// zero level bits, a bit of either mask above the low 32, or `caps[0]`
+/// missing or not a Notification with Notify; the cap is deleted). Specified
+/// in `services/memmgr/docs/ipc-interface.md` § Label 11:
+/// `REGISTER_PRESSURE`.
 pub const REGISTER_PRESSURE: u64 = 11;
 
 /// Grow a committed region ([`REGION_COMMIT`]) of the caller in place, its

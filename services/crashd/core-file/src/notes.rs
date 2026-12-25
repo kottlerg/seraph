@@ -158,14 +158,14 @@ pub struct Process<'a>
     pub auxv: Option<Auxv>,
 }
 
-/// One thread's state, as `SYS_THREAD_READ_REGS` and
-/// `SYS_THREAD_READ_EXT_REGS` return it.
+/// One thread's register image (`SYS_THREAD_READ_REGS`), its general
+/// registers and its extended state apart.
 #[derive(Clone, Copy, Debug)]
 pub struct Thread<'a>
 {
     /// The thread's id in the notes, unique within the core and nonzero.
     pub tid: u32,
-    /// The register file.
+    /// The general registers.
     pub regs: &'a [u8],
     /// The extended-state image; empty when it could not be read.
     pub ext: &'a [u8],

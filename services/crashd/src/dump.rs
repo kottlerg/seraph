@@ -9,8 +9,9 @@
 //! itself on the core path (services/crashd/docs/operation.md § Core Dump;
 //! the file is specified in services/crashd/docs/core-format.md).
 //!
-//! The capture stops every listed thread but the faulting one, reads each
-//! held thread's registers and extended state, lists the space's pages,
+//! The capture has procmgr hold the process's address space
+//! (`HOLD_FAULTED`), reads each listed thread's registers and extended state,
+//! lists the space's pages,
 //! lays the core out within its byte budget, makes room in the directory by
 //! deleting cores by owner, the oldest of the owner holding the most bytes
 //! first, and writes the file under a `.part` name,
@@ -33,7 +34,7 @@ use core_file::store::{self, Kind, Owner, StoreError};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, svcmgr_labels};
 use syscall_abi::{MAX_PAGE_RUNS, MAX_THREAD_MEM_COPY, PAGE_SIZE, PageRun, SyscallError};
 
-use crate::{AttachFailed, arch, attach, deadline_in, expired, word_at};
+use crate::{AttachFailed, arch, attach, deadline_in, expired, held_at_fault, word_at};
 
 /// How long one dump may take: the call deadline it runs under, which ends
 /// the request it waits in. The faulting thread stays held for its length, so the bound
@@ -57,7 +58,7 @@ pub const CORE_DIR_BYTES_MAX: u64 = 64 << 20;
 pub static CORE_DIR_BYTES: AtomicU64 = AtomicU64::new(CORE_DIR_BYTES_MAX);
 
 /// Most threads a core records: the faulting thread, then the others in
-/// list order. Each listed thread is stopped whether or not it is recorded.
+/// list order. The hold stops every thread, recorded or not.
 pub const CORE_THREADS_MAX: usize = 256;
 
 /// The core directory, the root of crashd's namespace (its recipe's
@@ -170,10 +171,14 @@ fn capture(
     {
         return Outcome::Failed("memory is short");
     }
-    match hold_threads(target, authority, ipc_buf, held)
+    if let Err(outcome) = hold_process(target.fault_badge, authority, ipc_buf)
+    {
+        return outcome;
+    }
+    match read_threads(target, authority, ipc_buf, held)
     {
         Ok(true) => (),
-        Ok(false) => return Outcome::Failed("the faulting thread is not listed"),
+        Ok(false) => return NOT_LISTED,
         Err(outcome) => return outcome,
     }
     let Some(reader) = held.first().map(|t| t.cap)
@@ -350,14 +355,55 @@ pub fn process_name(badge: u64, authority: u64, ipc_buf: *mut u64) -> Result<Vec
     }
 }
 
-/// Stop every thread the attach lists but the faulting one, and read the
-/// registers and extended state of each, at most [`CORE_THREADS_MAX`], the
-/// faulting thread first; whether the faulting thread was among them. The
-/// faulting thread is the one the fault's badge names when it is held at the
-/// fault's instruction; a stop of it would
-/// cancel its fault. A thread that never registered faults under its
-/// spawner's badge and is not listed, so it is neither stopped nor recorded.
-fn hold_threads(
+/// Have procmgr hold the address space of the process whose thread
+/// `fault_badge` names, this thread its watch, for the dump of that thread's
+/// fault (`HOLD_FAULTED`), under the dump's deadline. The hold stands until
+/// the process's teardown: the decline that follows the dump ends the process,
+/// and no thread of it runs before that.
+fn hold_process(fault_badge: u64, authority: u64, ipc_buf: *mut u64) -> Result<(), Outcome>
+{
+    const NOT_HELD: Outcome = Outcome::Failed("the process was not held");
+    let mut resent = false;
+    loop
+    {
+        let watch = syscall::cap_derive(
+            std::os::seraph::thread::current_thread_cap(),
+            syscall_abi::RIGHTS_THREAD_OBSERVE,
+        )
+        .map_err(|_| NOT_HELD)?;
+        let request = IpcMessage::builder(procmgr_labels::HOLD_FAULTED)
+            .word(0, fault_badge)
+            .cap(watch)
+            .build();
+        let left = std::os::seraph::call_time_left();
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call_within(authority, &request, ipc_buf, left) };
+        // The copy is gone whatever the outcome, as in `crate::register`.
+        let _ = syscall::cap_delete(watch);
+        match reply.map(|r| r.label)
+        {
+            Ok(procmgr_errors::SUCCESS) => return Ok(()),
+            // crashd dumps one process at a time and is the one dumper, so
+            // the hold that stands is the one its interrupted call made.
+            Ok(procmgr_errors::SPACE_HELD) if resent => return Ok(()),
+            // The badge is the spawner's of a thread that never registered.
+            Ok(procmgr_errors::INVALID_ARGUMENT) => return Err(NOT_LISTED),
+            Err(e) if e == SyscallError::Interrupted as i64 => resent = true,
+            Err(e) if e == SyscallError::WouldBlock as i64 => return Err(Outcome::Cancelled),
+            _ => return Err(NOT_HELD),
+        }
+    }
+}
+
+/// The outcome of a dump whose faulting thread the attach does not list: a
+/// thread that never registered faults under its spawner's badge.
+const NOT_LISTED: Outcome = Outcome::Failed("the faulting thread is not listed");
+
+/// Read the registers and extended state of every thread the attach lists,
+/// at most [`CORE_THREADS_MAX`], the faulting thread first; whether the
+/// faulting thread was among them. The faulting thread is the one the fault's
+/// badge names when it is held at the fault's instruction.
+fn read_threads(
     target: &Target,
     authority: u64,
     ipc_buf: *mut u64,
@@ -380,12 +426,6 @@ fn hold_threads(
         for (&cap, index) in caps.iter().zip(first..)
         {
             let faulting = index == named && held_at(cap, target.ip);
-            if !faulting
-            {
-                // A thread already stopped, or exiting, is refused and read
-                // as it is.
-                let _ = syscall::thread_stop(cap);
-            }
             if (faulting || held.len() < CORE_THREADS_MAX)
                 && let Some(thread) = read_thread(cap)
             {
@@ -415,51 +455,43 @@ fn hold_threads(
     }
 }
 
-/// Whether the thread `cap` names is held at `ip`: its registers read as a
-/// stopped or fault-blocked thread's, with its instruction pointer at `ip`. A
-/// running thread's registers do not read, and a thread blocked in a syscall
-/// reads as such, its frame naming that syscall, not a fault.
+/// Whether the thread `cap` names is held at a fault of the instruction at
+/// `ip`.
 fn held_at(cap: u64, ip: u64) -> bool
 {
     let mut file = [0u8; arch::current::REGS_SIZE];
-    syscall::thread_read_regs(cap, &mut file)
-        .is_ok_and(|(_, held)| held != syscall_abi::THREAD_REGS_SYSCALL)
-        && word_at(&file, arch::current::IP_OFFSET) == ip
+    held_at_fault(cap, &mut file) && word_at(&file, arch::current::IP_OFFSET) == ip
 }
 
-/// The registers and extended state of the held thread `cap`; `None` when
-/// its registers cannot be read. Extended state that cannot be read is left
-/// empty, and the core then carries the general registers alone.
+/// The registers and extended state of the held thread `cap`, its register
+/// image (`SYS_THREAD_READ_REGS`) split where the general registers end;
+/// `None` when it does not read. Extended state that cannot be read whole is
+/// left empty, and the core then carries the general registers alone.
 fn read_thread(cap: u64) -> Option<Held>
 {
-    let mut regs = vec![0u8; arch::current::REGS_SIZE];
-    syscall::thread_read_regs(cap, &mut regs).ok()?;
-    let mut ext = Vec::new();
+    let mut image = Vec::new();
     let mut chunk = [0u8; MAX_THREAD_MEM_COPY];
-    loop
+    let whole = loop
     {
-        let offset = ext.len() as u64;
-        match syscall::thread_read_ext_regs(cap, offset, &mut chunk)
+        let Ok(read) = syscall::thread_read_regs(cap, image.len() as u64, &mut chunk)
+        else
         {
-            Ok((copied, size)) if copied > 0 =>
-            {
-                // `copied` is at most the chunk's length.
-                let copied = usize::try_from(copied).unwrap_or(0);
-                ext.extend_from_slice(chunk.get(..copied).unwrap_or_default());
-                if ext.len() as u64 >= size
-                {
-                    break;
-                }
-            }
-            Ok(_) => break,
-            Err(_) =>
-            {
-                ext.clear();
-                break;
-            }
+            break false;
+        };
+        // `copied` is at most the chunk's length.
+        let copied = usize::try_from(read.copied).unwrap_or(0);
+        image.extend_from_slice(chunk.get(..copied).unwrap_or_default());
+        if copied == 0 || image.len() as u64 >= read.size
+        {
+            break true;
         }
-    }
-    Some(Held { cap, regs, ext })
+    };
+    let (regs, ext) = image.split_at_checked(arch::current::REGS_SIZE)?;
+    Some(Held {
+        cap,
+        regs: regs.to_vec(),
+        ext: if whole { ext.to_vec() } else { Vec::new() },
+    })
 }
 
 /// The mapped pages of the space `reader` executes in, as runs in address

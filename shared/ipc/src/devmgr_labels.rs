@@ -5,9 +5,11 @@
 
 //! IPC labels for the device manager (`devmgr`).
 //!
-//! Every request carries the caller's compiled [`DEVMGR_LABELS_VERSION`](crate::DEVMGR_LABELS_VERSION) in
-//! `data[0]`; after any badge check the label makes, devmgr replies
-//! [`devmgr_errors::LABEL_VERSION_MISMATCH`](crate::devmgr_errors::LABEL_VERSION_MISMATCH) when it differs.
+//! devmgr serves them on two endpoints, each with its table: the registry
+//! endpoint ([`REGISTRY_TABLE`]) and the private endpoint of a settle batch's
+//! drivers ([`DRIVER_TABLE`]). It checks every request against the endpoint's
+//! table first, and then what the request's words name. The labels of its
+//! DMA endpoint are [`crate::devmgr_dma_labels`].
 
 // Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
 // its own prelude import (see `recv_guard.rs`).
@@ -15,19 +17,20 @@
 use core::prelude::rust_2024::*;
 
 use crate::badge::{Badge, Kind, Rights};
-use crate::{blk_labels, fb_labels, input_labels, rtc_labels, serial_labels};
+use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+use crate::{
+    IpcMessage, blk_labels, devmgr_errors, fb_labels, input_labels, rtc_labels, serial_labels,
+};
 
 /// Query the served driver of a device class: the one class SEND
 /// ([`MINT_CLASS_SEND`]) reaches.
 ///
 /// The class and the rights of the reply come from the caller's badge
-/// ([`class_badge`]), not from the message: a SEND badged otherwise (a
-/// registry SEND of the client kind included) gets
-/// [`super::devmgr_errors::UNAUTHORIZED`]. Request: `data[0]` = caller's
-/// compiled [`super::DEVMGR_LABELS_VERSION`]; `data[1]`, when sent, the
-/// instance ordinal, an absent one being 0, the first. Reply
-/// ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = a `SEND_GRANT` cap on
-/// the driver's service endpoint badged [`driver_badge`] of the class SEND's
+/// ([`class_badge`]), not from the message; a badge of the class kind that
+/// names no class devmgr interned gets [`super::devmgr_errors::UNAUTHORIZED`].
+/// Request: `data[0]` = the instance ordinal, 0 the first. Reply
+/// ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = a `SEND_GRANT` cap on the
+/// driver's service endpoint badged [`driver_badge`] of the class SEND's
 /// rights.
 ///
 /// An ordinal counts the class's served drivers in the order devmgr
@@ -61,19 +64,15 @@ pub const QUERY_DEVICE: u64 = 20;
 /// without blocking, each time the class gains a served driver (a new
 /// ordinal) and each time one of its drivers is withdrawn.
 ///
-/// Served on a class SEND ([`MINT_CLASS_SEND`]) alone, which carries no
-/// grant right: devmgr creates the Notification and keeps it, so a
-/// caller moves no cap. A SEND badged otherwise gets
-/// [`super::devmgr_errors::UNAUTHORIZED`]. Request: `data[0]` = caller's
-/// compiled [`super::DEVMGR_LABELS_VERSION`]. Reply
-/// ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = the Notification,
-/// with the wait right only; `data[0]` = the ordinals the class has
-/// served when the watch is registered, withdrawn ones included, which
-/// is the ordinal the class's next driver takes. A change after the
-/// registration signals [`WATCH_CLASS_CHANGED`], so a caller that
-/// registers and then probes [`QUERY_DEVICE`] misses none; the bits
-/// accumulate until the caller waits, so several changes can wake it
-/// once.
+/// Served on a class SEND ([`MINT_CLASS_SEND`]) alone, which carries no grant
+/// right: devmgr creates the Notification and keeps it, so a caller moves no
+/// cap. Request: no data. Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]`
+/// = the Notification, with the wait right only; `data[0]` = the ordinals the
+/// class has served when the watch is registered, withdrawn ones included,
+/// which is the ordinal the class's next driver takes. A change after the
+/// registration signals [`WATCH_CLASS_CHANGED`], so a caller that registers and
+/// then probes [`QUERY_DEVICE`] misses none; the bits accumulate until the
+/// caller waits, so several changes can wake it once.
 ///
 /// A class holds at most [`MAX_CLASS_WATCHERS`] watches; a registration
 /// past it gets [`super::devmgr_errors::WATCHERS_FULL`]. A watch lasts
@@ -93,8 +92,7 @@ pub const MAX_CLASS_WATCHERS: usize = 8;
 ///
 /// Served only while a driver's spawn batch settles, on that batch's
 /// private driver endpoint, which every devmgr-spawned driver's query
-/// cap names (see [`DRIVER_READY`]); the registry endpoint replies
-/// `UNKNOWN_OPCODE` to it.
+/// cap names (see [`DRIVER_READY`]); the registry endpoint's gate refuses it.
 ///
 /// The caller's badge identifies the device: a badge of the [`DEVICE`] kind
 /// whose identity indexes devmgr's `DeviceCatalog` ([`device_badge`]); a
@@ -123,27 +121,22 @@ pub const QUERY_DEVICE_INFO: u64 = 2;
 /// cap from which devmgr lists, reads the declarations of, and walks to
 /// its on-disk driver binaries.
 ///
-/// Request: `data[0]` = caller's compiled
-/// [`super::DEVMGR_LABELS_VERSION`]; `caps[0]` = badged SEND on the
-/// `/system/services/drivers/` directory node, which svcmgr walks from its
-/// system root via `namespace_lookup_dir(root_dir_cap, …, LOOKUP |
-/// READ | READDIR)` (so the node is served by the root filesystem, and
-/// devmgr can list it with `NS_READDIR`); from word
-/// [`DRIVERS_DIR_PATH_WORD`], the directory's absolute path
-/// (`/system/services/drivers`) as a name block (`crate::with_name_block`, at
-/// most [`DRIVERS_DIR_PATH_MAX`] bytes), under which devmgr names each
-/// entry it starts, `<path>/<entry>`, the name procmgr verifies the entry
-/// was signed under (docs/signing.md § Signed Attributes); optionally
-/// `caps[1]` = the `LOOKUP | READ | READDIR` directory cap of
-/// [`PLATFORM_TABLES_PATH`], walked the same way, which svcmgr sends when
-/// the walk succeeds (an architecture that installs no platform
-/// description table has no such directory).
-/// Caller's badge MUST carry [`DRIVERS_DIR_AUTHORITY`]; the handler
-/// replies [`super::devmgr_errors::UNAUTHORIZED`] otherwise and
-/// [`super::devmgr_errors::INVALID_REQUEST`] when `caps[0]` or the
-/// path is absent, releasing every cap the request carried. A repeated
-/// request keeps the first caps and path, releases its own, and replies
-/// `SUCCESS`.
+/// Request: `caps[0]` = badged SEND on the `/system/services/drivers/`
+/// directory node, which svcmgr walks from its system root via
+/// `namespace_lookup_dir(root_dir_cap, …, LOOKUP | READ | READDIR)` (so the
+/// node is served by the root filesystem, and devmgr can list it with
+/// `NS_READDIR`); from word [`DRIVERS_DIR_PATH_WORD`], the directory's absolute
+/// path (`/system/services/drivers`) as a name block (`crate::with_name_block`,
+/// at most [`DRIVERS_DIR_PATH_MAX`] bytes), under which devmgr names each entry
+/// it starts, `<path>/<entry>`, the name procmgr verifies the entry was signed
+/// under (docs/signing.md § Signed Attributes); optionally `caps[1]` = the
+/// `LOOKUP | READ | READDIR` directory cap of [`PLATFORM_TABLES_PATH`], walked
+/// the same way, which svcmgr sends when the walk succeeds (an architecture
+/// that installs no platform description table has no such directory). The
+/// badge must carry [`DRIVERS_DIR_AUTHORITY`]. Replies
+/// [`super::devmgr_errors::INVALID_REQUEST`], deleting the caps, when the path
+/// is not a name block that ends the words. A repeated request keeps the first
+/// caps and path, releases its own, and replies `SUCCESS`.
 ///
 /// Devmgr stashes the caps and replies
 /// [`super::devmgr_errors::SUCCESS`] **before** doing any spawn
@@ -190,7 +183,7 @@ pub const SET_DRIVERS_DIR: u64 = 6;
 /// The data word of [`SET_DRIVERS_DIR`] and [`BIND_DRIVERS`] that holds
 /// the length of the directory's path, whose bytes follow
 /// (`crate::with_name_block`).
-pub const DRIVERS_DIR_PATH_WORD: usize = 1;
+pub const DRIVERS_DIR_PATH_WORD: usize = 0;
 
 /// The absolute path of the directory of platform description tables
 /// whose cap [`SET_DRIVERS_DIR`] carries as `caps[1]`; devmgr names each
@@ -211,33 +204,27 @@ pub const DRIVERS_DIR_PATH_MAX: usize = super::procmgr_labels::CREATE_NAME_MAX;
 /// (acpid, for the DSDT and every SSDT it loads) requests it here rather
 /// than holding ACPI Memory caps of its own.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = 4-byte table signature packed little-endian (e.g.
-/// `FACP`), or `0` to look up by physical address; `data[2]` =
-/// table physical address (used when `data[1] == 0`, e.g. the DSDT,
-/// whose address the caller reads from the FADT); `data[3]`, when sent,
-/// the index of the table among those the XSDT lists with the signature,
-/// an absent one being 0, the first (`SSDT` has one table per index). The
-/// signature `DSDT`, which the XSDT does not list, names the DSDT the
-/// FADT points to, at index 0 alone. Caller's badge MUST carry
-/// [`REGISTRY_QUERY_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = 4-byte table signature packed little-endian (e.g.
+/// `FACP`), or `0` to look up by physical address; `data[1]` = table physical
+/// address (used when `data[0] == 0`, e.g. the DSDT, whose address the caller
+/// reads from the FADT); `data[2]` = the index of the table among those the
+/// XSDT lists with the signature, 0 the first (`SSDT` has one table per index).
+/// The signature `DSDT`, which the XSDT does not list, names the DSDT the FADT
+/// points to, at index 0 alone. The badge must carry
+/// [`REGISTRY_QUERY_AUTHORITY`].
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = a derived
-/// **read-only-intended** Memory cap on the ACPI region containing the
-/// table (the caller maps it read-only); `data[0]` = region
-/// physical base, `data[1]` = region size in bytes, `data[2]` = the
-/// table's physical address. The caller maps the region and reads the
-/// table at `table_phys - region_base`. devmgr reads only the
-/// directory (RSDP/XSDT) and table headers (signatures) to locate the
-/// table — never a table body. Replies
-/// [`super::devmgr_errors::NO_DEVICE`] when the table is not found
-/// (an index past the last table of the signature included), both
-/// `data[1]` and `data[2]` are zero, or `data[1]` has bits above its
-/// low 32, [`super::devmgr_errors::INVALID_REQUEST`] when deriving
-/// the reply's Memory cap from the region fails, and
-/// [`super::devmgr_errors::LABEL_VERSION_MISMATCH`] when `data[0]` is
-/// not `DEVMGR_LABELS_VERSION`.
+/// **read-only-intended** Memory cap on the ACPI region containing the table
+/// (the caller maps it read-only); `data[0]` = region physical base, `data[1]`
+/// = region size in bytes, `data[2]` = the table's physical address. The caller
+/// maps the region and reads the table at `table_phys - region_base`. devmgr
+/// reads only the directory (RSDP/XSDT) and table headers (signatures) to
+/// locate the table — never a table body. Replies
+/// [`super::devmgr_errors::NO_DEVICE`] when the table is not found (an index
+/// past the last table of the signature included), the signature and the
+/// address are both zero, or the signature has bits above its low 32, and
+/// [`super::devmgr_errors::INVALID_REQUEST`] when deriving the reply's Memory
+/// cap from the region fails.
 pub const QUERY_ACPI_TABLE: u64 = 7;
 
 /// Serve the platform's firmware shutdown authority (RISC-V).
@@ -248,30 +235,24 @@ pub const QUERY_ACPI_TABLE: u64 = 7;
 /// through acpid ([`super::acpid_labels`]), and devmgr serves nothing
 /// here.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`].
-/// Caller's badge MUST carry [`SHUTDOWN_DEVICE_AUTHORITY`]; the handler
-/// replies [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: no data. The badge must carry [`SHUTDOWN_DEVICE_AUTHORITY`].
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`], RISC-V): `caps[0]` = a
 /// Reset-only derivation of devmgr's `SbiControl` cap (SBI SRST
 /// authority), derived on every call, so a pwrmgr restart re-acquires it.
 ///
 /// Replies [`super::devmgr_errors::NO_DEVICE`] on x86-64 and when the
-/// `SbiControl` cap is absent,
-/// [`super::devmgr_errors::INVALID_REQUEST`] when the Reset-only
-/// derivation fails, and [`super::devmgr_errors::LABEL_VERSION_MISMATCH`]
-/// when `data[0]` is not `DEVMGR_LABELS_VERSION`.
+/// `SbiControl` cap is absent, and [`super::devmgr_errors::INVALID_REQUEST`]
+/// when the Reset-only derivation fails.
 pub const QUERY_SHUTDOWN_DEVICE: u64 = 8;
 
 /// Serve acpid the capability over one fixed ACPI register block the FADT
 /// declares, or the SCI's `Interrupt` (x86-64).
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = the block ([`ACPI_PM1A_EVT`], [`ACPI_PM1A_CNT`],
-/// [`ACPI_GPE0`], [`ACPI_SMI_CMD`], [`ACPI_RESET`],
-/// [`ACPI_SLEEP_CONTROL`], [`ACPI_SLEEP_STATUS`], or [`ACPI_SCI`]).
-/// Caller's badge MUST carry [`ACPI_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = the block ([`ACPI_PM1A_EVT`], [`ACPI_PM1A_CNT`],
+/// [`ACPI_GPE0`], [`ACPI_SMI_CMD`], [`ACPI_RESET`], [`ACPI_SLEEP_CONTROL`],
+/// [`ACPI_SLEEP_STATUS`], or [`ACPI_SCI`]). The badge must carry
+/// [`ACPI_AUTHORITY`].
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]) for a register block:
 /// `caps[0]` = a narrow `IoPort` over the block, derived from devmgr's
@@ -329,12 +310,9 @@ pub const ACPI_SLEEP_STATUS: u64 = 8;
 /// range, or the `SystemMemory` page an access reaches, that no device
 /// record, driver or the kernel holds.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = the space, [`ACPI_SPACE_MEMORY`] or [`ACPI_SPACE_IO`];
-/// `data[2]` = the base; `data[3]` = the length. A memory request lies
-/// within one page, and is granted that page. Caller's badge MUST carry
-/// [`ACPI_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = the space, [`ACPI_SPACE_MEMORY`] or [`ACPI_SPACE_IO`];
+/// `data[1]` = the base; `data[2]` = the length. A memory request lies within
+/// one page, and is granted that page. The badge must carry [`ACPI_AUTHORITY`].
 ///
 /// devmgr refuses, logged, a range that overlaps a resource of any device
 /// record (a PCI BAR, a platform record's `Mmio` or `IoPort`), an
@@ -346,14 +324,13 @@ pub const ACPI_SLEEP_STATUS: u64 = 8;
 /// again to a restarted acpid. The policy is services/acpid/README.md
 /// § Region grants.
 ///
-/// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = an `IoPort`
-/// over exactly the range, or an `Mmio` over the page; `data[0]` = the
-/// grant's base (the page's address for memory); `data[1]` = its length.
-/// Replies [`super::devmgr_errors::REFUSED`] for a refused range, and
-/// [`super::devmgr_errors::INVALID_REQUEST`] for a short request, an
-/// unknown space, an empty or overflowing range, memory that crosses a
-/// page boundary, a port range past 0xFFFF, or a failed carve or
-/// derivation.
+/// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = an `IoPort` over
+/// exactly the range, or an `Mmio` over the page; `data[0]` = the grant's base
+/// (the page's address for memory); `data[1]` = its length. Replies
+/// [`super::devmgr_errors::REFUSED`] for a refused range, and
+/// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown space, an empty or
+/// overflowing range, memory that crosses a page boundary, a port range past
+/// 0xFFFF, or a failed carve or derivation.
 pub const ACPI_REGION_GRANT: u64 = 25;
 /// [`ACPI_REGION_GRANT`] space: `SystemMemory` (ACPI address space 0).
 pub const ACPI_SPACE_MEMORY: u64 = 0;
@@ -363,12 +340,10 @@ pub const ACPI_SPACE_IO: u64 = 1;
 /// Read or write one register of a PCI function's configuration space
 /// for acpid, one access per call.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = [`ACPI_CONFIG_READ`] or [`ACPI_CONFIG_WRITE`]; `data[2]` =
-/// the function, [`pci_function`]'s packing; `data[3]` = the offset;
-/// `data[4]` = the width in bytes, 1, 2 or 4; `data[5]` = the value
-/// written. Caller's badge MUST carry [`ACPI_AUTHORITY`]; the handler
-/// replies [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = [`ACPI_CONFIG_READ`] or [`ACPI_CONFIG_WRITE`];
+/// `data[1]` = the function, [`pci_function`]'s packing; `data[2]` = the
+/// offset; `data[3]` = the width in bytes, 1, 2 or 4; `data[4]` = the value
+/// written. The badge must carry [`ACPI_AUTHORITY`].
 ///
 /// A read of any function is allowed; one of a function no device record
 /// holds reads all-ones, as an absent function does, without an access. A
@@ -379,12 +354,11 @@ pub const ACPI_SPACE_IO: u64 = 1;
 /// logged. The access runs on devmgr's control thread, so no bind of the
 /// function interleaves with it.
 ///
-/// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the value read
-/// (0 for a write). Replies [`super::devmgr_errors::REFUSED`] for a
-/// refused write, and [`super::devmgr_errors::INVALID_REQUEST`] for a
-/// short request, an unknown operation, a width other than 1, 2 or 4, an
-/// offset not aligned to the width or past the 4096-byte configuration
-/// space, or a configuration page devmgr cannot map.
+/// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the value read (0 for
+/// a write). Replies [`super::devmgr_errors::REFUSED`] for a refused write, and
+/// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown operation, a width
+/// other than 1, 2 or 4, an offset not aligned to the width or past the
+/// 4096-byte configuration space, or a configuration page devmgr cannot map.
 pub const ACPI_PCI_CONFIG: u64 = 26;
 /// [`ACPI_PCI_CONFIG`] operation: read.
 pub const ACPI_CONFIG_READ: u64 = 0;
@@ -451,46 +425,40 @@ impl PciLocation
 
 /// Push the `_OSC` result of one PCI host bridge from acpid.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = the bridge's segment (`_SEG`); `data[2]` = its bus
-/// (`_BBN`); `data[3]` = 1 when `_OSC` was evaluated, 0 when the bridge
-/// has none or its evaluation failed; `data[4]` = the status dword
-/// `_OSC` returned; `data[5]` = the control dword it returned, the
-/// features whose native control the firmware grants; `data[6]` = the
-/// control dword acpid asked for. Caller's badge MUST carry
-/// [`ACPI_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = the bridge's segment (`_SEG`); `data[1]` = its bus
+/// (`_BBN`); `data[2]` = 1 when `_OSC` was evaluated, 0 when the bridge has
+/// none or its evaluation failed; `data[3]` = the status dword `_OSC` returned;
+/// `data[4]` = the control dword it returned, the features whose native control
+/// the firmware grants; `data[5]` = the control dword acpid asked for. The
+/// badge must carry [`ACPI_AUTHORITY`].
 ///
-/// devmgr keeps the first result of each bridge for the boot and logs a
-/// later one that differs from it, so an acpid restart cannot change a
-/// grant devmgr acts on. Reply: [`super::devmgr_errors::SUCCESS`];
-/// [`super::devmgr_errors::INVALID_REQUEST`] for a short push or a
-/// bridge devmgr cannot record.
+/// devmgr keeps the first result of each bridge for the boot and logs a later
+/// one that differs from it, so an acpid restart cannot change a grant devmgr
+/// acts on. Reply: [`super::devmgr_errors::SUCCESS`];
+/// [`super::devmgr_errors::INVALID_REQUEST`] for a dword wider than 32 bits or
+/// a bridge devmgr cannot record.
 pub const OSC_RESULT: u64 = 27;
 
 /// Push the `_CRS` windows of one PCI host bridge from acpid: the buses,
 /// I/O ports, and memory it decodes.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = the bridge's segment; `data[2]` = its bus; `data[3]` = the
-/// window count, at most [`MAX_BRIDGE_WINDOWS`]; `data[4..]` = one
-/// `(kind, base, length)` triple per window, `kind` being
-/// [`WINDOW_MEMORY`], [`WINDOW_IO`], or [`WINDOW_BUS`], the base and
-/// length on the bus side of the bridge. Caller's badge MUST carry
-/// [`ACPI_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = the bridge's segment; `data[1]` = its bus; `data[2]` =
+/// the window count, at most [`MAX_BRIDGE_WINDOWS`]; `data[3..]` = one `(kind,
+/// base, length)` triple per window, `kind` being [`WINDOW_MEMORY`],
+/// [`WINDOW_IO`], or [`WINDOW_BUS`], the base and length on the bus side of the
+/// bridge. The badge must carry [`ACPI_AUTHORITY`].
 ///
-/// devmgr checks the windows against its boot records: every boot
-/// function on a bus of the bus window, each memory BAR inside a memory
-/// window and inside an aperture devmgr was given at boot, each I/O BAR
-/// inside an I/O window. It keeps the first windows of each bridge that
-/// pass, for the boot, and logs a later push that differs. Reply:
-/// [`super::devmgr_errors::SUCCESS`] when devmgr holds the bridge's
-/// windows; [`super::devmgr_errors::REFUSED`], logged, for windows that
-/// fail the check, which is fail-closed: the bridge has no windows from
-/// acpid until a push passes; [`super::devmgr_errors::INVALID_REQUEST`]
-/// for a count past [`MAX_BRIDGE_WINDOWS`], a push shorter than its count,
-/// an unknown kind, or a bridge devmgr cannot record.
+/// devmgr checks the windows against its boot records: every boot function on a
+/// bus of the bus window, each memory BAR inside a memory window and inside an
+/// aperture devmgr was given at boot, each I/O BAR inside an I/O window. It
+/// keeps the first windows of each bridge that pass, for the boot, and logs a
+/// later push that differs. Reply: [`super::devmgr_errors::SUCCESS`] when
+/// devmgr holds the bridge's windows; [`super::devmgr_errors::REFUSED`],
+/// logged, for windows that fail the check, which is fail-closed: the bridge
+/// has no windows from acpid until a push passes;
+/// [`super::devmgr_errors::INVALID_REQUEST`] for a count past
+/// [`MAX_BRIDGE_WINDOWS`] or other than the triples sent, an unknown kind, or a
+/// bridge devmgr cannot record.
 pub const BRIDGE_WINDOWS: u64 = 28;
 /// The most windows one [`BRIDGE_WINDOWS`] push carries.
 pub const MAX_BRIDGE_WINDOWS: usize = 16;
@@ -506,46 +474,43 @@ pub const WINDOW_BUS: u64 = 2;
 /// PCI host bridge's root bus, or the secondary bus of a PCI-to-PCI bridge
 /// below it that the namespace gives a `_PRT` of its own (ACPI 6.5 § 6.2.13).
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = the host bridge's segment; `data[2]` = its bus; `data[3]` =
-/// [`PRT_ROUTES`] or [`PRT_PIC_MODE`]; `data[4]` = [`PRT_ROOT_BUS`] for
-/// the host bridge's own `_PRT`, else the PCI-to-PCI bridge's address,
-/// packed as [`pci_function`] packs it; `data[5..37]` = one word per
-/// device 0 to 31, holding the line of pin `INTA` to `INTD` in its 16-bit
-/// lanes 0 to 3 (bits `16 * pin` up), [`PRT_NO_ROUTE`] for a pin the table
-/// does not route. Caller's badge MUST carry [`ACPI_AUTHORITY`]; the
-/// handler replies [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = the host bridge's segment; `data[1]` = its bus;
+/// `data[2]` = [`PRT_ROUTES`] or [`PRT_PIC_MODE`]; `data[3]` = [`PRT_ROOT_BUS`]
+/// for the host bridge's own `_PRT`, else the PCI-to-PCI bridge's address,
+/// packed as [`pci_function`] packs it; `data[4..36]` = one word per device 0
+/// to 31, holding the line of pin `INTA` to `INTD` in its 16-bit lanes 0 to 3
+/// (bits `16 * pin` up), [`PRT_NO_ROUTE`] for a pin the table does not route.
+/// The badge must carry [`ACPI_AUTHORITY`].
 ///
 /// A function's interrupt is routed by the table of the nearest PCI-to-PCI
 /// bridge above it that acpid pushed one for, at the device and pin its
-/// interrupt reaches that bridge's secondary bus with (swizzled at each
-/// bridge between), or, with none, by its host bridge's table at the device
-/// and pin its interrupt reaches the root bus with. devmgr checks one mode's
-/// table against the boot functions with an interrupt pin that it routes:
-/// for a host bridge, those on the buses of its windows ([`BRIDGE_WINDOWS`])
-/// that no PCI-to-PCI bridge's table routes, so acpid pushes the tables of
-/// the PCI-to-PCI bridges, the deepest first, before the host bridge's. It
-/// checks, on x86-64, the [`PRT_PIC_MODE`] table against each function's
-/// Interrupt Line register, which the firmware programmed in that model; on
-/// RISC-V the [`PRT_ROUTES`] table against the line devmgr gives each
-/// function. It keeps the first table of each bridge and mode that passes,
-/// for the boot, and logs a later push that differs; on x86-64 it keeps a
-/// [`PRT_ROUTES`] table only once it holds the bridge's [`PRT_PIC_MODE`]
-/// table, the same `_PRT` read in the other model, whose routes it checks
-/// only for being routed and reads for nothing else. On x86-64 it also
-/// routes a function whose Interrupt Line is unset (one hot-added) by the
-/// [`PRT_PIC_MODE`] table that routes it. A refusal is fail-closed: the
-/// bridge has no table of the mode from acpid until a push passes, and a
-/// PCI-to-PCI bridge, which devmgr records at its first push, routes the
-/// functions below it by its own tables alone, so by none until one passes.
-/// Reply: [`super::devmgr_errors::SUCCESS`] when devmgr holds the
-/// bridge's table of the mode; [`super::devmgr_errors::REFUSED`], logged,
+/// interrupt reaches that bridge's secondary bus with (swizzled at each bridge
+/// between), or, with none, by its host bridge's table at the device and pin
+/// its interrupt reaches the root bus with. devmgr checks one mode's table
+/// against the boot functions with an interrupt pin that it routes: for a host
+/// bridge, those on the buses of its windows ([`BRIDGE_WINDOWS`]) that no
+/// PCI-to-PCI bridge's table routes, so acpid pushes the tables of the
+/// PCI-to-PCI bridges, the deepest first, before the host bridge's. It checks,
+/// on x86-64, the [`PRT_PIC_MODE`] table against each function's Interrupt Line
+/// register, which the firmware programmed in that model; on RISC-V the
+/// [`PRT_ROUTES`] table against the line devmgr gives each function. It keeps
+/// the first table of each bridge and mode that passes, for the boot, and logs
+/// a later push that differs; on x86-64 it keeps a [`PRT_ROUTES`] table only
+/// once it holds the bridge's [`PRT_PIC_MODE`] table, the same `_PRT` read in
+/// the other model, whose routes it checks only for being routed and reads for
+/// nothing else. On x86-64 it also routes a function whose Interrupt Line is
+/// unset (one hot-added) by the [`PRT_PIC_MODE`] table that routes it. A
+/// refusal is fail-closed: the bridge has no table of the mode from acpid until
+/// a push passes, and a PCI-to-PCI bridge, which devmgr records at its first
+/// push, routes the functions below it by its own tables alone, so by none
+/// until one passes. Reply: [`super::devmgr_errors::SUCCESS`] when devmgr holds
+/// the bridge's table of the mode; [`super::devmgr_errors::REFUSED`], logged,
 /// for a table that fails the check, a host bridge's that comes before its
 /// windows, one that comes before the table it waits for, or one of a
-/// PCI-to-PCI bridge in another segment or where devmgr records no
-/// configured bridge; [`super::devmgr_errors::INVALID_REQUEST`] for an
-/// unknown mode, a mode the architecture does not serve, a `data[4]` with a
-/// bit above the segment set, a short push, or a bridge devmgr cannot record.
+/// PCI-to-PCI bridge in another segment or where devmgr records no configured
+/// bridge; [`super::devmgr_errors::INVALID_REQUEST`] for an unknown mode, a
+/// mode the architecture does not serve, a `data[3]` with a bit above the
+/// segment set, or a bridge devmgr cannot record.
 pub const PRT_TABLE: u64 = 29;
 /// [`PRT_TABLE`] mode: the routes of the interrupt model acpid selected
 /// (`_PIC(1)`, the APIC model, on x86-64; the only model on RISC-V),
@@ -558,11 +523,11 @@ pub const PRT_ROUTES: u64 = 0;
 pub const PRT_PIC_MODE: u64 = 1;
 /// [`PRT_TABLE`] lane value: no route.
 pub const PRT_NO_ROUTE: u64 = 0xFFFF;
-/// [`PRT_TABLE`] `data[4]`: the table is the host bridge's, of its root bus.
+/// [`PRT_TABLE`] `data[3]`: the table is the host bridge's, of its root bus.
 pub const PRT_ROOT_BUS: u64 = u64::MAX;
 /// The `data` words of a [`PRT_TABLE`] push: the header and one word per
 /// device.
-pub const PRT_TABLE_WORDS: usize = 5 + 32;
+pub const PRT_TABLE_WORDS: usize = 4 + 32;
 
 /// Read what devmgr holds for one PCI host bridge from acpid's pushes:
 /// whether the firmware granted the OS native control of each PCI Express
@@ -573,11 +538,9 @@ pub const PRT_TABLE_WORDS: usize = 5 + 32;
 /// AER, PME) reads here whether the OS owns that feature on its bridge;
 /// svctest reads it to check acpid's evaluation on every boot.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = the bridge's ordinal among the bridges devmgr holds a push
-/// for, in segment, then bus order. Caller's badge MUST carry
-/// [`REGISTRY_QUERY_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = the bridge's ordinal among the bridges devmgr holds a
+/// push for, in segment, then bus order. The badge must carry
+/// [`REGISTRY_QUERY_AUTHORITY`].
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the segment;
 /// `data[1]` = the bus; `data[2]` = 1 when devmgr holds the bridge's
@@ -597,22 +560,20 @@ pub const QUERY_HOST_BRIDGE: u64 = 30;
 /// replies once it is done, so a removal's reply tells acpid it may run
 /// `_EJ0`.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = [`HOTPLUG_ADDED`] or [`HOTPLUG_REMOVED`]; `data[2]` = the
-/// port's address, packed as [`pci_function`] packs it. Caller's badge
-/// MUST carry [`ACPI_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` = [`HOTPLUG_ADDED`] or [`HOTPLUG_REMOVED`]; `data[1]` =
+/// the port's address, packed as [`pci_function`] packs it. The badge must
+/// carry [`ACPI_AUTHORITY`].
 ///
-/// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the functions
-/// the job recorded or removed; an add on a slot whose functions are
-/// recorded already records none. [`super::devmgr_errors::NO_DEVICE`],
-/// logged, when the port is not a hotplug slot devmgr's boot scan found;
-/// [`super::devmgr_errors::REFUSED`], logged, when the slot's hotplug is
-/// not the firmware's (devmgr manages it natively, has no grant for it
-/// yet, or could not hold it); [`super::devmgr_errors::OUT_OF_RESOURCES`],
-/// logged, for an add while devmgr's `CSpace` headroom is short, which
-/// records nothing; [`super::devmgr_errors::INVALID_REQUEST`]
-/// for an unknown event, a short request, or a malformed address.
+/// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the functions the job
+/// recorded or removed; an add on a slot whose functions are recorded already
+/// records none. [`super::devmgr_errors::NO_DEVICE`], logged, when the port is
+/// not a hotplug slot devmgr's boot scan found;
+/// [`super::devmgr_errors::REFUSED`], logged, when the slot's hotplug is not
+/// the firmware's (devmgr manages it natively, has no grant for it yet, or
+/// could not hold it); [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for
+/// an add while devmgr's `CSpace` headroom is short, which records nothing;
+/// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown event or a
+/// malformed address.
 pub const ACPI_HOTPLUG: u64 = 31;
 /// [`ACPI_HOTPLUG`] event: a card is present in the slot (a device check).
 pub const HOTPLUG_ADDED: u64 = 0;
@@ -625,16 +586,13 @@ pub const HOTPLUG_REMOVED: u64 = 1;
 /// ([`class_badge`]), and nothing else, so its holder reaches that
 /// class's drivers and no other registry label.
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]` = the rights the class grants on the driver endpoint, the raw
-/// rights field ([`Rights::raw`]), within [`CLASS_RIGHTS`] and possibly
+/// Request: `data[0]` = the rights the class grants on the driver endpoint, the
+/// raw rights field ([`Rights::raw`]), within [`CLASS_RIGHTS`] and possibly
 /// empty; the class SEND's queries return SENDs badged [`driver_badge`] of
-/// them; `data[2]` = the class name's length, 1 to
-/// [`MAX_CLASS_NAME_BYTES`]; `data[3..]` = the name's
-/// bytes, packed little-endian, lowercase ASCII letters, digits, `-`, and
-/// `_` (docs/driver-binding.md § Device Classes). Caller's badge MUST
-/// carry [`CLASS_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// them; `data[1]` = the class name's length, 1 to [`MAX_CLASS_NAME_BYTES`];
+/// `data[2..]` = the name's bytes, packed little-endian, lowercase ASCII
+/// letters, digits, `-`, and `_` (docs/driver-binding.md § Device Classes). The
+/// badge must carry [`CLASS_AUTHORITY`].
 ///
 /// devmgr interns the name in its class table, which only grows, and
 /// marks the class configured.
@@ -650,31 +608,27 @@ pub const MAX_CLASS_NAME_BYTES: usize = 32;
 /// driver is bound to: the on-demand bind, for a driver installed after
 /// the drivers-directory pass (docs/driver-binding.md § Matching).
 ///
-/// Request: `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `caps[0]` = a SEND on a directory node carrying
-/// `LOOKUP | READ | READDIR`, as [`SET_DRIVERS_DIR`]'s does; from word
-/// [`DRIVERS_DIR_PATH_WORD`], the directory's absolute path as a name
-/// block, as [`SET_DRIVERS_DIR`]'s, under which devmgr names each entry
-/// it starts. Caller's
-/// badge MUST carry [`BIND_AUTHORITY`]; the handler replies
-/// [`super::devmgr_errors::UNAUTHORIZED`] otherwise.
+/// Request: `caps[0]` = a SEND on a directory node carrying `LOOKUP | READ |
+/// READDIR`, as [`SET_DRIVERS_DIR`]'s does; from word
+/// [`DRIVERS_DIR_PATH_WORD`], the directory's absolute path as a name block, as
+/// [`SET_DRIVERS_DIR`]'s, under which devmgr names each entry it starts. The
+/// badge must carry [`BIND_AUTHORITY`].
 ///
-/// devmgr replies [`super::devmgr_errors::SUCCESS`] before any bind work,
-/// as for [`SET_DRIVERS_DIR`]; its control thread then runs a
-/// drivers-directory pass over the directory, under that pass's
-/// declaration bounds (the auxiliary tier, no physical access, no IOMMU
-/// family key), against the device records still
-/// unbound, starts each driver it binds in a settle batch of its own, and
+/// devmgr replies [`super::devmgr_errors::SUCCESS`] before any bind work, as
+/// for [`SET_DRIVERS_DIR`]; its control thread then runs a drivers-directory
+/// pass over the directory, under that pass's declaration bounds (the auxiliary
+/// tier, no physical access, no IOMMU family key), against the device records
+/// still unbound, starts each driver it binds in a settle batch of its own, and
 /// serves the batch once it settles, within [`SETTLE_TIMEOUT_MS`]. A
-/// [`QUERY_DEVICE`] whose answer would name no driver waits until that
-/// pass and its settle are done. A pass binds a record at most once a
-/// boot, and none binds it again once its driver is withdrawn, so a device
-/// whose driver was started before (served, failed, or withdrawn) is not
-/// bound again, and a second request over the same
-/// directory binds nothing. A driver this pass starts is never restarted,
-/// since it is not installed in the drivers directory. devmgr deletes the directory cap once the
-/// pass ends. Replies `INVALID_REQUEST`, deleting the cap, when `caps[0]`
-/// or the path is absent, before [`SET_DRIVERS_DIR`] (whose pass binds first), and
+/// [`QUERY_DEVICE`] whose answer would name no driver waits until that pass and
+/// its settle are done. A pass binds a record at most once a boot, and none
+/// binds it again once its driver is withdrawn, so a device whose driver was
+/// started before (served, failed, or withdrawn) is not bound again, and a
+/// second request over the same directory binds nothing. A driver this pass
+/// starts is never restarted, since it is not installed in the drivers
+/// directory. devmgr deletes the directory cap once the pass ends. Replies
+/// `INVALID_REQUEST`, deleting the cap, when the path is not a name block that
+/// ends the words, before [`SET_DRIVERS_DIR`] (whose pass binds first), and
 /// while an earlier request's pass or settle is not done.
 pub const BIND_DRIVERS: u64 = 22;
 /// Decline the restart of a served driver: the caller cannot run on without
@@ -683,19 +637,16 @@ pub const BIND_DRIVERS: u64 = 22;
 /// it for the disk its root filesystem sits on, once it has mounted the
 /// root and before it serves anything (services/vfsd/README.md).
 ///
-/// Served on a class SEND ([`MINT_CLASS_SEND`]) alone; a SEND badged
-/// otherwise gets [`super::devmgr_errors::UNAUTHORIZED`]. Request:
-/// `data[0]` = caller's compiled [`super::DEVMGR_LABELS_VERSION`];
-/// `data[1]`, when sent, the instance ordinal of the class's driver, an
-/// absent one being 0. Reply: [`super::devmgr_errors::SUCCESS`] once the
-/// driver is marked; [`super::devmgr_errors::REFUSED`] once
-/// [`SET_DRIVERS_DIR`] has arrived, from which point devmgr can restart a
-/// driver, so the marks a restart reads are sealed and a class SEND holder
-/// can decline a driver's restart only in the bootstrap window;
-/// [`super::devmgr_errors::WITHDRAWN`] at a withdrawn driver's ordinal and
-/// [`super::devmgr_errors::NO_DEVICE`] past the last served driver. A
-/// mark lasts as long as the driver it marks. The handler logs nothing, as
-/// [`QUERY_DEVICE`]'s does not.
+/// Served on a class SEND ([`MINT_CLASS_SEND`]) alone. Request: `data[0]` = the
+/// instance ordinal of the class's driver. Reply:
+/// [`super::devmgr_errors::SUCCESS`] once the driver is marked;
+/// [`super::devmgr_errors::REFUSED`] once [`SET_DRIVERS_DIR`] has arrived, from
+/// which point devmgr can restart a driver, so the marks a restart reads are
+/// sealed and a class SEND holder can decline a driver's restart only in the
+/// bootstrap window; [`super::devmgr_errors::WITHDRAWN`] at a withdrawn
+/// driver's ordinal and [`super::devmgr_errors::NO_DEVICE`] past the last
+/// served driver. A mark lasts as long as the driver it marks. The handler logs
+/// nothing, as [`QUERY_DEVICE`]'s does not.
 pub const DECLINE_RESTART: u64 = 32;
 /// Query where the device of a class's served driver sits: the
 /// [`PciLocation`] of the PCI function devmgr bound the driver to. An
@@ -703,13 +654,10 @@ pub const DECLINE_RESTART: u64 = 32;
 /// served them; the location names the device itself. vfsd asks it of each
 /// disk it holds (services/vfsd/README.md).
 ///
-/// Served on a class SEND ([`MINT_CLASS_SEND`]) alone, as [`QUERY_DEVICE`]
-/// is; a SEND badged otherwise gets
-/// [`super::devmgr_errors::UNAUTHORIZED`]. Request: `data[0]` = caller's
-/// compiled [`super::DEVMGR_LABELS_VERSION`]; `data[1]`, when sent, the
-/// instance ordinal, an absent one being 0. Reply
-/// ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the location, packed
-/// as [`pci_function`] packs it ([`PciLocation::from_word`]); no cap.
+/// Served on a class SEND ([`MINT_CLASS_SEND`]) alone, as [`QUERY_DEVICE`] is.
+/// Request: `data[0]` = the instance ordinal. Reply
+/// ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the location, packed as
+/// [`pci_function`] packs it ([`PciLocation::from_word`]); no cap.
 /// [`super::devmgr_errors::NO_LOCATION`] for a driver devmgr bound to a
 /// platform device, which the firmware tables describe and which is no PCI
 /// function (the serial, framebuffer and RTC drivers' devices);
@@ -728,30 +676,27 @@ pub const SETTLE_TIMEOUT_MS: u64 = 10_000;
 /// Driver-only: report that the driver has set its device up and is
 /// entering its service loop, so devmgr may serve its endpoint.
 ///
-/// Sent by every driver devmgr spawns (a driver bound to a PCI device by
-/// its declaration, and the serial, framebuffer, and RTC drivers) on its
-/// devmgr query cap, a SEND badged with its device badge on the private
-/// driver endpoint of its spawn batch; the
-/// registry endpoint replies `UNKNOWN_OPCODE` to it. Request: `data[0]` =
-/// caller's compiled [`super::DEVMGR_LABELS_VERSION`]. Reply: `SUCCESS`
-/// when the badge names a driver of the batch that has not died (a
-/// repeated report included); `INVALID_REQUEST` otherwise, and the driver
-/// then exits, since devmgr will not serve it. devmgr serves the label
-/// only until the batch settles, every driver of it having reported
-/// ready or died, or until devmgr's settle bound elapses, and then
-/// revokes the private endpoint; a driver that has not reported by then
-/// is destroyed and never served. [`report_driver_ready`](super::report_driver_ready)
-/// sends it.
+/// Sent by every driver devmgr spawns (a driver bound to a PCI device by its
+/// declaration, and the serial, framebuffer, and RTC drivers) on its devmgr
+/// query cap, a SEND badged with its device badge on the private driver
+/// endpoint of its spawn batch; the registry endpoint's gate refuses it.
+/// Request: no data. Reply: `SUCCESS` when the badge names a driver of the
+/// batch that has not died (a repeated report included); `INVALID_REQUEST`
+/// otherwise, and the driver then exits, since devmgr will not serve it. devmgr
+/// serves the label only until the batch settles, every driver of it having
+/// reported ready or died, or until devmgr's settle bound elapses, and then
+/// revokes the private endpoint; a driver that has not reported by then is
+/// destroyed and never served.
+/// [`report_driver_ready`](super::report_driver_ready) sends it.
 pub const DRIVER_READY: u64 = 13;
 
-/// Right of a client badge on the registry endpoint gating
-/// [`QUERY_ACPI_TABLE`] and [`QUERY_HOST_BRIDGE`], right 0 of kind 0
-/// (docs/capability-model.md § Kind and rights pattern). svcmgr mints it on
-/// its `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, and
-/// `devmgr.acpi` publications; a class SEND ([`MINT_CLASS_SEND`]) and the
-/// device SENDs drivers hold for [`QUERY_DEVICE_INFO`] are of other kinds.
-/// Without it the handler replies `UNAUTHORIZED`. It admits no device
-/// query: a device is reached through its class SEND alone.
+/// Right of a client badge on the registry endpoint gating [`QUERY_ACPI_TABLE`]
+/// and [`QUERY_HOST_BRIDGE`], right 0 of kind 0 (docs/capability-model.md §
+/// Kind and rights pattern). svcmgr mints it on its `devmgr.registry`,
+/// `devmgr.shutdown`, `devmgr.bind`, and `devmgr.acpi` publications; a class
+/// SEND ([`MINT_CLASS_SEND`]) and the device SENDs drivers hold for
+/// [`QUERY_DEVICE_INFO`] are of other kinds. It admits no device query: a
+/// device is reached through its class SEND alone.
 pub const REGISTRY_QUERY_AUTHORITY: Rights = Rights::bit::<0>();
 /// Right gating [`SET_DRIVERS_DIR`]. svcmgr mints a SEND carrying it from
 /// the devmgr-registry source cap init endows it with at handover; the
@@ -835,35 +780,351 @@ pub const fn authority_badge(rights: Rights) -> u64
     Badge::with_identity_bits(Kind::CLIENT, rights, 0).raw()
 }
 
-/// Whether the registry endpoint serves `label` on `badge`: each client
-/// label on a client badge carrying its right, each class label
-/// ([`QUERY_DEVICE`], [`WATCH_CLASS`], [`DECLINE_RESTART`],
-/// [`QUERY_DEVICE_LOCATION`]) on a badge [`class_badge::decode`] reads;
-/// no label on the device kind, and no other label. devmgr checks too that
-/// a class badge's slot names an interned class.
-#[must_use]
-pub fn served_on(label: u64, badge: u64) -> bool
+/// The operations of the registry endpoint, one for each label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryOp
 {
-    let raw = badge;
-    let badge = Badge::from_raw(raw);
-    match label
-    {
-        QUERY_ACPI_TABLE | QUERY_HOST_BRIDGE =>
-        {
-            badge.grants(Kind::CLIENT, REGISTRY_QUERY_AUTHORITY)
-        }
-        SET_DRIVERS_DIR => badge.grants(Kind::CLIENT, DRIVERS_DIR_AUTHORITY),
-        QUERY_SHUTDOWN_DEVICE => badge.grants(Kind::CLIENT, SHUTDOWN_DEVICE_AUTHORITY),
-        BIND_DRIVERS => badge.grants(Kind::CLIENT, BIND_AUTHORITY),
-        MINT_CLASS_SEND => badge.grants(Kind::CLIENT, CLASS_AUTHORITY),
-        QUERY_ACPI_RESOURCES | ACPI_REGION_GRANT | ACPI_PCI_CONFIG | OSC_RESULT
-        | BRIDGE_WINDOWS | PRT_TABLE | ACPI_HOTPLUG => badge.grants(Kind::CLIENT, ACPI_AUTHORITY),
-        QUERY_DEVICE | WATCH_CLASS | DECLINE_RESTART | QUERY_DEVICE_LOCATION =>
-        {
-            class_badge::decode(raw).is_some()
-        }
-        _ => false,
+    /// [`QUERY_ACPI_TABLE`].
+    AcpiTable,
+    /// [`QUERY_HOST_BRIDGE`].
+    HostBridge,
+    /// [`SET_DRIVERS_DIR`].
+    SetDriversDir,
+    /// [`QUERY_SHUTDOWN_DEVICE`].
+    ShutdownDevice,
+    /// [`BIND_DRIVERS`].
+    BindDrivers,
+    /// [`MINT_CLASS_SEND`].
+    MintClassSend,
+    /// [`QUERY_ACPI_RESOURCES`].
+    AcpiResources,
+    /// [`ACPI_REGION_GRANT`].
+    RegionGrant,
+    /// [`ACPI_PCI_CONFIG`].
+    PciConfig,
+    /// [`OSC_RESULT`].
+    OscResult,
+    /// [`BRIDGE_WINDOWS`].
+    BridgeWindows,
+    /// [`PRT_TABLE`].
+    PrtTable,
+    /// [`ACPI_HOTPLUG`].
+    Hotplug,
+    /// [`QUERY_DEVICE`].
+    Device,
+    /// [`WATCH_CLASS`].
+    WatchClass,
+    /// [`DECLINE_RESTART`].
+    DeclineRestart,
+    /// [`QUERY_DEVICE_LOCATION`].
+    DeviceLocation,
+}
+
+/// The row of a client label: a client badge carrying `right`, and no cap.
+const fn client_row(op: RegistryOp, opcode: u64, right: Rights, words: Count) -> Row<RegistryOp>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Every(right),
+        words,
+        caps: Count::exactly(0),
     }
+}
+
+/// The row of a label that hands devmgr a directory: a client badge carrying
+/// `right`, the directory's path, and `caps`.
+const fn dir_row(op: RegistryOp, opcode: u64, right: Rights, caps: Count) -> Row<RegistryOp>
+{
+    Row {
+        caps,
+        ..client_row(op, opcode, right, DIR_PATH_WORDS)
+    }
+}
+
+/// The row of a class label: a badge of the [`CLASS`] kind, whose rights are
+/// the driver endpoint's and gate nothing here, and no cap.
+const fn class_row(op: RegistryOp, opcode: u64, words: u8) -> Row<RegistryOp>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: CLASS,
+        rights: Need::Nothing,
+        words: Count::exactly(words),
+        caps: Count::exactly(0),
+    }
+}
+
+/// The words of a directory's path: the length, and a path of 1 to
+/// [`DRIVERS_DIR_PATH_MAX`] bytes.
+const DIR_PATH_WORDS: Count = Count::between(2, 33);
+const _: () = core::assert!(
+    DIR_PATH_WORDS.most() as usize == DRIVERS_DIR_PATH_WORD + 1 + DRIVERS_DIR_PATH_MAX.div_ceil(8)
+);
+
+/// The words of a [`MINT_CLASS_SEND`]: the rights, the length, and a name of
+/// 1 to [`MAX_CLASS_NAME_BYTES`] bytes.
+const MINT_WORDS: Count = Count::between(3, 6);
+const _: () = core::assert!(
+    MINT_WORDS.most() as usize == CLASS_NAME_WORD + 1 + MAX_CLASS_NAME_BYTES.div_ceil(8)
+);
+
+/// The words of a [`BRIDGE_WINDOWS`]: the bridge, the count, and up to
+/// [`MAX_BRIDGE_WINDOWS`] triples.
+const WINDOWS_WORDS: Count = Count::between(3, 51);
+const _: () = core::assert!(WINDOWS_WORDS.most() as usize == 3 + 3 * MAX_BRIDGE_WINDOWS);
+
+/// The words of a [`PRT_TABLE`].
+const PRT_WORDS: Count = Count::exactly(36);
+const _: () = core::assert!(PRT_WORDS.most() as usize == PRT_TABLE_WORDS);
+
+/// The registry endpoint's gate rows.
+const REGISTRY_ROWS: [Row<RegistryOp>; 17] = [
+    client_row(
+        RegistryOp::AcpiTable,
+        QUERY_ACPI_TABLE,
+        REGISTRY_QUERY_AUTHORITY,
+        Count::exactly(3),
+    ),
+    client_row(
+        RegistryOp::HostBridge,
+        QUERY_HOST_BRIDGE,
+        REGISTRY_QUERY_AUTHORITY,
+        Count::exactly(1),
+    ),
+    dir_row(
+        RegistryOp::SetDriversDir,
+        SET_DRIVERS_DIR,
+        DRIVERS_DIR_AUTHORITY,
+        Count::between(1, 2),
+    ),
+    client_row(
+        RegistryOp::ShutdownDevice,
+        QUERY_SHUTDOWN_DEVICE,
+        SHUTDOWN_DEVICE_AUTHORITY,
+        Count::exactly(0),
+    ),
+    dir_row(
+        RegistryOp::BindDrivers,
+        BIND_DRIVERS,
+        BIND_AUTHORITY,
+        Count::exactly(1),
+    ),
+    client_row(
+        RegistryOp::MintClassSend,
+        MINT_CLASS_SEND,
+        CLASS_AUTHORITY,
+        MINT_WORDS,
+    ),
+    client_row(
+        RegistryOp::AcpiResources,
+        QUERY_ACPI_RESOURCES,
+        ACPI_AUTHORITY,
+        Count::exactly(1),
+    ),
+    client_row(
+        RegistryOp::RegionGrant,
+        ACPI_REGION_GRANT,
+        ACPI_AUTHORITY,
+        Count::exactly(3),
+    ),
+    client_row(
+        RegistryOp::PciConfig,
+        ACPI_PCI_CONFIG,
+        ACPI_AUTHORITY,
+        Count::exactly(5),
+    ),
+    client_row(
+        RegistryOp::OscResult,
+        OSC_RESULT,
+        ACPI_AUTHORITY,
+        Count::exactly(6),
+    ),
+    client_row(
+        RegistryOp::BridgeWindows,
+        BRIDGE_WINDOWS,
+        ACPI_AUTHORITY,
+        WINDOWS_WORDS,
+    ),
+    client_row(RegistryOp::PrtTable, PRT_TABLE, ACPI_AUTHORITY, PRT_WORDS),
+    client_row(
+        RegistryOp::Hotplug,
+        ACPI_HOTPLUG,
+        ACPI_AUTHORITY,
+        Count::exactly(2),
+    ),
+    class_row(RegistryOp::Device, QUERY_DEVICE, 1),
+    class_row(RegistryOp::WatchClass, WATCH_CLASS, 0),
+    class_row(RegistryOp::DeclineRestart, DECLINE_RESTART, 1),
+    class_row(RegistryOp::DeviceLocation, QUERY_DEVICE_LOCATION, 1),
+];
+
+/// The table devmgr checks every request on the registry endpoint against:
+/// each client label on a client badge carrying its right, each class label
+/// on a badge of the [`CLASS`] kind, and no label on the [`DEVICE`] kind.
+/// devmgr checks too that a class badge is one [`class_badge::decode`] reads
+/// and names an interned class.
+pub const REGISTRY_TABLE: Table<RegistryOp, BadgeLayout> = Table::new(&REGISTRY_ROWS);
+
+/// Every label the registry endpoint serves.
+pub const REGISTRY_LABELS: [u64; 17] = [
+    QUERY_ACPI_TABLE,
+    QUERY_HOST_BRIDGE,
+    SET_DRIVERS_DIR,
+    QUERY_SHUTDOWN_DEVICE,
+    BIND_DRIVERS,
+    MINT_CLASS_SEND,
+    QUERY_ACPI_RESOURCES,
+    ACPI_REGION_GRANT,
+    ACPI_PCI_CONFIG,
+    OSC_RESULT,
+    BRIDGE_WINDOWS,
+    PRT_TABLE,
+    ACPI_HOTPLUG,
+    QUERY_DEVICE,
+    WATCH_CLASS,
+    DECLINE_RESTART,
+    QUERY_DEVICE_LOCATION,
+];
+
+const _: () = core::assert!(
+    REGISTRY_TABLE.serves_labels(&REGISTRY_LABELS),
+    "a registry label has no row, or a row no label"
+);
+
+/// The operations of a settle batch's private driver endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverOp
+{
+    /// [`QUERY_DEVICE_INFO`].
+    DeviceInfo,
+    /// [`DRIVER_READY`].
+    Ready,
+}
+
+/// The row of a driver label: a badge of the [`DEVICE`] kind, no word and no
+/// cap.
+const fn driver_row(op: DriverOp, opcode: u64) -> Row<DriverOp>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: DEVICE,
+        rights: Need::Nothing,
+        words: Count::exactly(0),
+        caps: Count::exactly(0),
+    }
+}
+
+/// The private driver endpoint's gate rows.
+const DRIVER_ROWS: [Row<DriverOp>; 2] = [
+    driver_row(DriverOp::DeviceInfo, QUERY_DEVICE_INFO),
+    driver_row(DriverOp::Ready, DRIVER_READY),
+];
+
+/// The table devmgr checks every request on a settle batch's private driver
+/// endpoint against. devmgr checks too that the badge names a device of its
+/// catalog or a driver of the batch.
+pub const DRIVER_TABLE: Table<DriverOp, BadgeLayout> = Table::new(&DRIVER_ROWS);
+
+/// Every label the private driver endpoint serves.
+pub const DRIVER_LABELS: [u64; 2] = [QUERY_DEVICE_INFO, DRIVER_READY];
+
+const _: () = core::assert!(
+    DRIVER_TABLE.serves_labels(&DRIVER_LABELS),
+    "a driver label has no row, or a row no label"
+);
+
+/// The data word of a [`MINT_CLASS_SEND`] that holds the length of the
+/// class's name, whose bytes follow.
+const CLASS_NAME_WORD: usize = 1;
+
+/// The name block at word `at` of `admitted`'s words, in place, which must
+/// end them: its length word, 1 to `max`, then its bytes, packed little-endian
+/// and zero-padded to a whole word. `None` otherwise, so a block read is the
+/// one `crate::with_name_block` builds of its bytes.
+fn last_block<'a>(admitted: &'a Admitted<'_, RegistryOp>, at: usize, max: usize)
+-> Option<&'a [u8]>
+{
+    let len = usize::try_from(*admitted.words().get(at)?).ok()?;
+    if len == 0 || len > max
+    {
+        return None;
+    }
+    let held = admitted
+        .data_bytes()
+        .get(at.checked_add(1)?.checked_mul(8)?..)?;
+    if held.len() != len.checked_next_multiple_of(8)?
+    {
+        return None;
+    }
+    let (bytes, padding) = held.split_at_checked(len)?;
+    padding.iter().all(|&b| b == 0).then_some(bytes)
+}
+
+/// Read the directory's path of a [`SET_DRIVERS_DIR`] or [`BIND_DRIVERS`] the
+/// gate admitted, in place.
+///
+/// # Errors
+///
+/// [`devmgr_errors::INVALID_REQUEST`] for a path that is not a name block of 1
+/// to [`DRIVERS_DIR_PATH_MAX`] bytes that ends the words.
+pub fn decode_dir_path<'a>(admitted: &'a Admitted<'_, RegistryOp>) -> Result<&'a [u8], u64>
+{
+    last_block(admitted, DRIVERS_DIR_PATH_WORD, DRIVERS_DIR_PATH_MAX)
+        .ok_or(devmgr_errors::INVALID_REQUEST)
+}
+
+/// A [`MINT_CLASS_SEND`]'s words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MintRequest<'a>
+{
+    /// The rights the class grants on its drivers' endpoints, within
+    /// [`CLASS_RIGHTS`].
+    pub rights: Rights,
+    /// The class's name, 1 to [`MAX_CLASS_NAME_BYTES`] bytes of any value.
+    pub name: &'a [u8],
+}
+
+/// Read a [`MINT_CLASS_SEND`] the gate admitted, its name in place.
+///
+/// # Errors
+///
+/// [`devmgr_errors::INVALID_REQUEST`] for a rights word outside
+/// [`CLASS_RIGHTS`], or a name that is not a name block of 1 to
+/// [`MAX_CLASS_NAME_BYTES`] bytes that ends the words.
+pub fn decode_mint<'a>(admitted: &'a Admitted<'_, RegistryOp>) -> Result<MintRequest<'a>, u64>
+{
+    let rights = u16::try_from(admitted.word(0))
+        .ok()
+        .and_then(Rights::from_raw)
+        .filter(|&r| CLASS_RIGHTS.contains(r));
+    let name = last_block(admitted, CLASS_NAME_WORD, MAX_CLASS_NAME_BYTES);
+    match (rights, name)
+    {
+        (Some(rights), Some(name)) => Ok(MintRequest { rights, name }),
+        _ => Err(devmgr_errors::INVALID_REQUEST),
+    }
+}
+
+/// The message of a [`MINT_CLASS_SEND`] of the class `name` granting
+/// `rights`; `None` when `name` is empty or longer than
+/// [`MAX_CLASS_NAME_BYTES`].
+#[must_use]
+pub fn mint_message(name: &[u8], rights: Rights) -> Option<IpcMessage>
+{
+    crate::with_name_block(
+        IpcMessage::builder(MINT_CLASS_SEND).word(0, u64::from(rights.raw())),
+        CLASS_NAME_WORD,
+        name,
+        MAX_CLASS_NAME_BYTES,
+    )
+    .map(crate::IpcMessageBuilder::build)
 }
 
 /// The badge of a class SEND ([`MINT_CLASS_SEND`]): a badge of the
@@ -953,9 +1214,10 @@ pub mod device_badge
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of a PCI function word and of the registry's gate
-    //! (`crate::property`) on every input.
+    //! The contract of a PCI function word, of the two endpoints' gate tables
+    //! and of the registry's variable-length requests (`crate::property`).
 
+    use super::{BadgeLayout, REGISTRY_ROWS, RegistryOp, Table};
     use crate::property;
 
     /// Every PCI function word is read exactly or refused, and round-trips.
@@ -966,22 +1228,75 @@ mod proofs
         property::devmgr::pci_location_holds(kani::any());
     }
 
-    /// The registry's gate serves each client label on a client badge with
-    /// its right and each class label on a class badge within the class
-    /// rights, and adding a right never refuses a label. Loops only over the
-    /// fixed label tables.
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the first check of the registry endpoint's table that fails,
+    /// its badge decoded at its bits, its capabilities deleted when it is
+    /// refused, and its reply the refusal's. The longest loop is the byte
+    /// compare of the admitted request's 6 data words with the message's, 48
+    /// bytes, so an unwind bound of 50 covers it, the search of the table's
+    /// rows and the walks of the 4 capabilities.
     #[kani::proof]
-    fn the_registry_gate_serves_by_kind_and_additive_rights()
+    #[kani::unwind(50)]
+    fn every_registry_request_is_decided_by_the_first_failing_check()
     {
-        property::devmgr::devmgr_gate_holds(kani::any(), kani::any(), kani::any());
+        property::request_gate_holds(
+            &super::REGISTRY_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As the registry endpoint's proof, on the private driver endpoint's
+    /// table.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_driver_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::DRIVER_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// The `BIND_DRIVERS` and `MINT_CLASS_SEND` rows of
+    /// [`super::REGISTRY_TABLE`], whose requests the two block decoders read:
+    /// `SET_DRIVERS_DIR` is read as `BIND_DRIVERS` is.
+    const BLOCKS: Table<RegistryOp, BadgeLayout> =
+        Table::new(REGISTRY_ROWS.split_at(BLOCK_ROWS).1.split_at(2).0);
+
+    /// The index of [`super::REGISTRY_TABLE`]'s `BIND_DRIVERS` row; the
+    /// `MINT_CLASS_SEND` row follows it.
+    const BLOCK_ROWS: usize = 4;
+    const _: () = assert!(REGISTRY_ROWS[BLOCK_ROWS].opcode == super::BIND_DRIVERS);
+    const _: () = assert!(REGISTRY_ROWS[BLOCK_ROWS + 1].opcode == super::MINT_CLASS_SEND);
+
+    /// Every directory path and every class name with its rights is read
+    /// exactly or refused, on every request of up to 6 data words, which holds
+    /// a class name of every length and a path of up to 40 bytes. The longest
+    /// loop is the walk of a block's bytes, at most 48, so an unwind bound of
+    /// 50 covers it.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_block_request_is_read_exactly()
+    {
+        property::devmgr::registry_requests_hold_on(&BLOCKS, &property::any_message::<6>());
     }
 }
 
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
+    use std::vec;
+    use std::vec::Vec;
+
     use crate::badge::{Badge, Rights};
-    use crate::{blk_labels, devmgr_labels, serial_labels};
+    use crate::gate::{Refusal, gate_with};
+    use crate::{IpcMessage, blk_labels, devmgr_errors, devmgr_labels, serial_labels};
 
     #[test]
     fn a_pci_location_round_trips_through_its_word()
@@ -1024,10 +1339,12 @@ mod tests
                 "slot {slot}"
             );
             assert_eq!(decode(badge), Some((slot, rights)));
-            assert!(!devmgr_labels::served_on(
-                devmgr_labels::QUERY_ACPI_TABLE,
-                badge
-            ));
+            assert_eq!(
+                devmgr_labels::REGISTRY_TABLE
+                    .admit(devmgr_labels::QUERY_ACPI_TABLE, badge, 3, 0)
+                    .err(),
+                Some(Refusal::WrongKind)
+            );
         }
         assert_eq!(
             decode(encode(5, devmgr_labels::CLASS_RIGHTS).unwrap()),
@@ -1101,60 +1418,279 @@ mod tests
         assert_eq!(decode(with_right), None);
     }
 
+    /// Each registry label with the right it needs of a client badge (`None`
+    /// for a class label), and the fewest and most words and capabilities it
+    /// takes.
+    type Expected = (u64, Option<Rights>, [usize; 2], [usize; 2]);
+
+    /// What the registry endpoint serves, stated apart from its table.
+    fn registry_labels() -> [Expected; 17]
+    {
+        use devmgr_labels::*;
+        let acpi = Some(ACPI_AUTHORITY);
+        [
+            (
+                QUERY_ACPI_TABLE,
+                Some(REGISTRY_QUERY_AUTHORITY),
+                [3, 3],
+                [0, 0],
+            ),
+            (
+                QUERY_HOST_BRIDGE,
+                Some(REGISTRY_QUERY_AUTHORITY),
+                [1, 1],
+                [0, 0],
+            ),
+            (
+                SET_DRIVERS_DIR,
+                Some(DRIVERS_DIR_AUTHORITY),
+                [2, 33],
+                [1, 2],
+            ),
+            (
+                QUERY_SHUTDOWN_DEVICE,
+                Some(SHUTDOWN_DEVICE_AUTHORITY),
+                [0, 0],
+                [0, 0],
+            ),
+            (BIND_DRIVERS, Some(BIND_AUTHORITY), [2, 33], [1, 1]),
+            (MINT_CLASS_SEND, Some(CLASS_AUTHORITY), [3, 6], [0, 0]),
+            (QUERY_ACPI_RESOURCES, acpi, [1, 1], [0, 0]),
+            (ACPI_REGION_GRANT, acpi, [3, 3], [0, 0]),
+            (ACPI_PCI_CONFIG, acpi, [5, 5], [0, 0]),
+            (OSC_RESULT, acpi, [6, 6], [0, 0]),
+            (BRIDGE_WINDOWS, acpi, [3, 51], [0, 0]),
+            (PRT_TABLE, acpi, [36, 36], [0, 0]),
+            (ACPI_HOTPLUG, acpi, [2, 2], [0, 0]),
+            (QUERY_DEVICE, None, [1, 1], [0, 0]),
+            (WATCH_CLASS, None, [0, 0], [0, 0]),
+            (DECLINE_RESTART, None, [1, 1], [0, 0]),
+            (QUERY_DEVICE_LOCATION, None, [1, 1], [0, 0]),
+        ]
+    }
+
     // Defect caught: a registry label served on a badge without its right, on
     // the class or device kind, or a class label served on a client badge.
     #[test]
-    fn the_gate_serves_each_label_on_its_kind_and_right()
+    fn each_registry_label_is_admitted_on_its_kind_and_right_alone()
     {
         use devmgr_labels::*;
-        let rights = [
-            (
-                REGISTRY_QUERY_AUTHORITY,
-                &[QUERY_ACPI_TABLE, QUERY_HOST_BRIDGE][..],
-            ),
-            (DRIVERS_DIR_AUTHORITY, &[SET_DRIVERS_DIR][..]),
-            (SHUTDOWN_DEVICE_AUTHORITY, &[QUERY_SHUTDOWN_DEVICE][..]),
-            (BIND_AUTHORITY, &[BIND_DRIVERS][..]),
-            (CLASS_AUTHORITY, &[MINT_CLASS_SEND][..]),
-            (
-                ACPI_AUTHORITY,
-                &[
-                    QUERY_ACPI_RESOURCES,
-                    ACPI_REGION_GRANT,
-                    ACPI_PCI_CONFIG,
-                    OSC_RESULT,
-                    BRIDGE_WINDOWS,
-                    PRT_TABLE,
-                    ACPI_HOTPLUG,
-                ][..],
-            ),
-        ];
-        let class_labels = [
-            QUERY_DEVICE,
-            WATCH_CLASS,
-            DECLINE_RESTART,
-            QUERY_DEVICE_LOCATION,
-        ];
-        let class = class_badge::encode(1, serial_labels::CLIENT_RIGHTS).unwrap();
+        let class = class_badge::encode(1, Rights::NONE).unwrap();
         let device = device_badge::encode(1).unwrap();
-        for label in 0..=0x40
+        for (label, right, [words, _], [caps, _]) in registry_labels()
         {
-            for (right, labels) in rights
+            let decide = |badge| REGISTRY_TABLE.admit(label, badge, words, caps).err();
+            assert_eq!(decide(device), Some(Refusal::WrongKind), "label {label}");
+            let Some(right) = right
+            else
+            {
+                assert_eq!(decide(class), None, "label {label}");
+                assert_eq!(
+                    decide(authority_badge(CLIENT_RIGHTS)),
+                    Some(Refusal::WrongKind),
+                    "label {label}"
+                );
+                continue;
+            };
+            assert_eq!(decide(class), Some(Refusal::WrongKind), "label {label}");
+            assert_eq!(decide(authority_badge(right)), None, "label {label}");
+            let others = Rights::from_raw(CLIENT_RIGHTS.raw() & !right.raw()).unwrap();
+            for badge in [authority_badge(others), 0]
+            {
+                assert_eq!(decide(badge), Some(Refusal::MissingRight), "label {label}");
+            }
+        }
+        for label in [0x40, QUERY_DEVICE_INFO, DRIVER_READY]
+        {
+            assert_eq!(
+                REGISTRY_TABLE.admit(label, device, 0, 0).err(),
+                Some(Refusal::UnknownLabel),
+                "label {label}"
+            );
+        }
+    }
+
+    // Defect caught: a row that admits fewer words than its handler reads,
+    // more than its layout has, or a capability no handler takes or deletes.
+    #[test]
+    fn each_registry_label_is_admitted_with_its_words_and_caps_alone()
+    {
+        use devmgr_labels::*;
+        for (label, right, words, caps) in registry_labels()
+        {
+            let badge = right.map_or_else(
+                || class_badge::encode(1, CLASS_RIGHTS).unwrap(),
+                authority_badge,
+            );
+            for sent in 0..=64
+            {
+                let refusal = (sent < words[0] || sent > words[1]).then_some(Refusal::WordCount);
+                assert_eq!(
+                    REGISTRY_TABLE.admit(label, badge, sent, caps[0]).err(),
+                    refusal,
+                    "label {label}, {sent} words"
+                );
+            }
+            for sent in 0..=4
+            {
+                let refusal = (sent < caps[0] || sent > caps[1]).then_some(Refusal::CapCount);
+                assert_eq!(
+                    REGISTRY_TABLE.admit(label, badge, words[0], sent).err(),
+                    refusal,
+                    "label {label}, {sent} caps"
+                );
+            }
+        }
+    }
+
+    // Defect caught: a driver label served on a badge that names no device, or
+    // with a word or a capability, or a registry label served on the private
+    // endpoint.
+    #[test]
+    fn the_driver_endpoint_admits_its_two_labels_on_a_device_badge_alone()
+    {
+        use devmgr_labels::*;
+        let device = device_badge::encode(1).unwrap();
+        let class = class_badge::encode(1, Rights::NONE).unwrap();
+        for label in [QUERY_DEVICE_INFO, DRIVER_READY]
+        {
+            let decide = |badge, words, caps| DRIVER_TABLE.admit(label, badge, words, caps).err();
+            assert_eq!(decide(device, 0, 0), None, "label {label}");
+            assert_eq!(
+                decide(device, 1, 0),
+                Some(Refusal::WordCount),
+                "label {label}"
+            );
+            assert_eq!(
+                decide(device, 0, 1),
+                Some(Refusal::CapCount),
+                "label {label}"
+            );
+            for badge in [class, authority_badge(CLIENT_RIGHTS), 0]
             {
                 assert_eq!(
-                    served_on(label, authority_badge(right)),
-                    labels.contains(&label),
+                    decide(badge, 0, 0),
+                    Some(Refusal::WrongKind),
                     "label {label}"
                 );
             }
+        }
+        for (label, ..) in registry_labels()
+        {
             assert_eq!(
-                served_on(label, class),
-                class_labels.contains(&label),
+                DRIVER_TABLE.admit(label, device, 0, 0).err(),
+                Some(Refusal::UnknownLabel),
                 "label {label}"
             );
-            assert!(!served_on(label, device), "label {label}");
-            assert!(!served_on(label, 0), "label {label}");
-            assert!(!served_on(label, 1), "label {label}");
+        }
+    }
+
+    /// What devmgr decodes of `msg`, sent on a client badge with every right:
+    /// the rights word and the block of the label's request.
+    fn decoded(msg: &IpcMessage) -> Result<(u16, Vec<u8>), u64>
+    {
+        use devmgr_labels::*;
+        let msg = IpcMessage {
+            badge: authority_badge(CLIENT_RIGHTS),
+            ..*msg
+        };
+        let admitted = gate_with(&REGISTRY_TABLE, &msg, |_| {}).unwrap();
+        if admitted.op() == RegistryOp::MintClassSend
+        {
+            decode_mint(&admitted).map(|m| (m.rights.raw(), m.name.to_vec()))
+        }
+        else
+        {
+            decode_dir_path(&admitted).map(|path| (0, path.to_vec()))
+        }
+    }
+
+    // Defect caught: a class name or its rights that does not reach devmgr as
+    // the client sent it, or a name the client sends that devmgr refuses.
+    #[test]
+    fn a_mint_reads_back_as_its_client_built_it()
+    {
+        use devmgr_labels::{MAX_CLASS_NAME_BYTES, mint_message};
+        let rights = serial_labels::CLIENT_RIGHTS;
+        for len in 1..=MAX_CLASS_NAME_BYTES
+        {
+            let name = vec![b'a'; len];
+            let msg = mint_message(&name, rights).unwrap();
+            assert_eq!(decoded(&msg), Ok((rights.raw(), name)), "{len} bytes");
+        }
+        for len in [0, MAX_CLASS_NAME_BYTES + 1]
+        {
+            assert!(
+                mint_message(&vec![b'a'; len], rights).is_none(),
+                "{len} bytes"
+            );
+        }
+    }
+
+    // Defect caught: a mint whose rights no class grants, whose name is not
+    // where its length says, or that carries a word or a byte past its name.
+    #[test]
+    fn a_mint_with_other_rights_or_another_block_is_refused()
+    {
+        let mint = |words: &[u64]| {
+            let mut builder = IpcMessage::builder(devmgr_labels::MINT_CLASS_SEND);
+            for (i, &word) in words.iter().enumerate()
+            {
+                builder = builder.word(i, word);
+            }
+            decoded(&builder.build())
+        };
+        let refused = Err(devmgr_errors::INVALID_REQUEST);
+        assert_eq!(mint(&[0, 1, 0x61]), Ok((0, b"a".to_vec())));
+        // A right no driver endpoint defines, and bits above the rights field.
+        assert_eq!(mint(&[1 << 11, 1, 0x61]), refused);
+        assert_eq!(mint(&[1 << 16, 1, 0x61]), refused);
+        // No name, one past the words sent, and one past the limit.
+        assert_eq!(mint(&[0, 0, 0x61]), refused);
+        assert_eq!(mint(&[0, 9, 0x61]), refused);
+        assert_eq!(mint(&[0, 33, 1, 1, 1, 1]), refused);
+        assert_eq!(mint(&[0, u64::MAX, 0x61]), refused);
+        // A byte after the name in its last word, and a word after it.
+        assert_eq!(mint(&[0, 1, 0x6161]), refused);
+        assert_eq!(mint(&[0, 1, 0x61, 0]), refused);
+    }
+
+    // Defect caught: a directory path that does not read back, or one that
+    // does not end the words read as a shorter one.
+    #[test]
+    fn a_directory_path_reads_back_and_ends_the_words()
+    {
+        use devmgr_labels::{
+            BIND_DRIVERS, DRIVERS_DIR_PATH_MAX, DRIVERS_DIR_PATH_WORD, SET_DRIVERS_DIR,
+        };
+        for label in [SET_DRIVERS_DIR, BIND_DRIVERS]
+        {
+            for len in [1, 8, 9, DRIVERS_DIR_PATH_MAX]
+            {
+                let path = vec![b'/'; len];
+                let msg = crate::with_name_block(
+                    IpcMessage::builder(label).cap(3),
+                    DRIVERS_DIR_PATH_WORD,
+                    &path,
+                    DRIVERS_DIR_PATH_MAX,
+                )
+                .unwrap()
+                .build();
+                assert_eq!(decoded(&msg), Ok((0, path)), "label {label}, {len} bytes");
+            }
+            for words in [[0, 0], [9, 0x2F], [1, 0x2F2F]]
+            {
+                let msg = IpcMessage::builder(label)
+                    .cap(3)
+                    .word(0, words[0])
+                    .word(1, words[1])
+                    .build();
+                assert_eq!(
+                    decoded(&msg),
+                    Err(devmgr_errors::INVALID_REQUEST),
+                    "label {label}, {words:?}"
+                );
+            }
         }
     }
 }

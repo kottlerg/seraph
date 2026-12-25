@@ -697,8 +697,9 @@ The reply's caller is then woken, with what is left of its turn ([scheduler.md](
 Slice Policy): onto this thread's CPU when the receive parked, under the guard of a synchronous
 wake, and otherwise (the receive bound a queued caller, a try-once found none, or the receive
 failed) with this thread running on. A fair caller is then passed, whatever this thread's class:
-linked in the front segment of this CPU's fair queue, it runs when this thread blocks, and this
-thread does not yield; a fair caller pinned to another CPU is passed home instead, linked in the
+linked in the front segment of this CPU's fair queue, it runs when this thread blocks or, being
+fair, has run its quantum ([scheduler.md](scheduler.md) § Timer-Driven Preemption), and this thread
+does not yield; a fair caller pinned to another CPU is passed home instead, linked in the
 front segment of that CPU's fair queue, and that CPU displaces the fair thread it runs
 ([scheduler.md](scheduler.md) § Wake Preemption). Any other caller goes by the placement rules
 ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); one placed at the tail
@@ -2049,16 +2050,16 @@ records that the caller owes the CPU, which ends the entry at its next batch. Th
 a thread that outranks the caller; when the caller owes an expired slice, to the thread the CPU's
 dispatch takes with the caller at its queue's tail, so every thread of the caller's queue queued at
 the expiry runs before it; or, when a displacement names the
-caller, to the thread the CPU's dispatch takes then: for a home pass or a pull, the head of the
-CPU's front segment, whose threads, the one passed home among them, run in the order of their links
-before the caller, which joins the segment's end; for a tick that found a thread at the tail of the
-fair queue due, the first thread behind the segment ([scheduler.md](scheduler.md) § Run Queue
-Structure). A thread of the caller's own queue therefore runs within the rest of the caller's slice
-and one batch, or, linked just after an expiry, within one more slice and one batch, not when the
-call returns. A
-batch after an entry's first whose checks fail (a split shrank the region, a retype reached the
-range, the handle was revoked or deleted) also ends the entry as a continuation at that batch, and
-the next entry, whose first batch it is, returns the error.
+caller, to the thread the CPU's dispatch takes then: for a home pass, a pull, or a tick that found
+the caller past its quantum with a passed thread waiting, the head of the CPU's front segment, whose
+passes run in the order of their links before the caller, which is linked behind them; for a tick
+that found a thread at the tail of the fair queue due, the first thread behind the segment
+([scheduler.md](scheduler.md) § Run Queue Structure). A thread of the caller's own queue therefore
+runs within the rest of the caller's slice and one batch, or, linked just after an expiry, within
+one more slice and one batch, not when the call returns. A batch after an entry's first whose checks
+fail (a split shrank the region, a retype reached the range, the handle was revoked or deleted) also
+ends the entry as a continuation at that batch, and the next entry, whose first batch it is, returns
+the error.
 
 The call issues no instruction-fetch synchronisation. A page it zeroes that a mapping shows
 executable holds code written through a writable alias, which the holder synchronises with
@@ -4845,7 +4846,8 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, whose pages the caller names,
   take the interrupts pending on their CPU between their 2 MiB pieces or 16-page batches, and are
   continued there when a thread may outrank the caller, a displacement names it (a home pass, a
-  pull that keeps a pass, or a tick that finds a tail thread due), or the caller owes the CPU for a
+  pull that keeps a pass, or a tick that finds a tail thread due or a passed one waiting past the
+  caller's quantum), or the caller owes the CPU for a
   slice that expired during the call with a thread queued in its run queue or a higher one
   (§ Continued Syscalls, § `SYS_MEMORY_ZERO`; [memory-internals.md](memory-internals.md)
   § Interrupt Windows of the Mapping Syscalls).

@@ -470,9 +470,9 @@ impl IommuClient
     /// when the call fails.
     pub fn unmap_on(ep: u64, handle: u64, iova: u64) -> Result<(), u64>
     {
-        let msg = request(iommu_labels::UNMAP)
-            .word(1, handle)
-            .word(2, iova)
+        let msg = IpcMessage::builder(iommu_labels::UNMAP)
+            .word(0, handle)
+            .word(1, iova)
             .build();
         call_on(ep, &msg).map(|_| ())
     }
@@ -498,7 +498,9 @@ impl IommuClient
     pub fn block(&self, handle: u64) -> bool
     {
         self.domains().forget(handle);
-        let msg = request(iommu_labels::BLOCK).word(1, handle).build();
+        let msg = IpcMessage::builder(iommu_labels::BLOCK)
+            .word(0, handle)
+            .build();
         self.call(&msg).is_ok()
     }
 
@@ -534,7 +536,11 @@ impl IommuClient
     /// the remappable formats, so no entry is in use.
     pub fn remap_off(&self)
     {
-        let _ = self.call(&request(iommu_labels::REMAP_SETUP).build());
+        let _ = self.call(
+            &IpcMessage::builder(iommu_labels::REMAP_SETUP)
+                .words(0, &[0, 0])
+                .build(),
+        );
         let table = self.remaps().take_table();
         if let Some(cap) = table
         {
@@ -587,8 +593,8 @@ impl IommuClient
     pub fn remap_clear(&self, handle: u16) -> Result<(), u64>
     {
         self.remaps().clear(handle);
-        let msg = request(iommu_labels::REMAP_CLEAR)
-            .word(1, u64::from(handle))
+        let msg = IpcMessage::builder(iommu_labels::REMAP_CLEAR)
+            .word(0, u64::from(handle))
             .build();
         self.call(&msg).map(|_| ())
     }
@@ -610,7 +616,7 @@ impl IommuClient
     {
         loop
         {
-            let Ok(reply) = self.call(&request(iommu_labels::TAKE_FAULTS).build())
+            let Ok(reply) = self.call(&IpcMessage::builder(iommu_labels::TAKE_FAULTS).build())
             else
             {
                 return false;
@@ -758,21 +764,15 @@ fn send(ep: u64, msg: &IpcMessage) -> Result<(), u64>
     call_on(ep, msg).map(|_| ())
 }
 
-/// A request of `label`, carrying the protocol version.
-fn request(label: u64) -> ipc::IpcMessageBuilder
-{
-    IpcMessage::builder(label).word(0, u64::from(ipc::IOMMU_LABELS_VERSION))
-}
-
 /// `ATTACH` of the function `rid` of unit `unit`, taking the domain handle
 /// `handle` and domain ID `did`, each 0 for one the driver chooses.
 fn attach_msg(unit: usize, rid: u64, handle: u64, did: u64) -> IpcMessage
 {
-    request(iommu_labels::ATTACH)
-        .word(1, unit as u64)
-        .word(2, rid)
-        .word(3, handle)
-        .word(4, did)
+    IpcMessage::builder(iommu_labels::ATTACH)
+        .word(0, unit as u64)
+        .word(1, rid)
+        .word(2, handle)
+        .word(3, did)
         .build()
 }
 
@@ -782,10 +782,10 @@ fn map_msg(handle: u64, iova: u64, access: u64, source: u64) -> Option<IpcMessag
 {
     let copy = syscall::cap_derive(source, syscall::RIGHTS_ALL).ok()?;
     Some(
-        request(iommu_labels::MAP)
-            .word(1, handle)
-            .word(2, iova)
-            .word(3, access)
+        IpcMessage::builder(iommu_labels::MAP)
+            .word(0, handle)
+            .word(1, iova)
+            .word(2, access)
             .cap(copy)
             .build(),
     )
@@ -794,19 +794,19 @@ fn map_msg(handle: u64, iova: u64, access: u64, source: u64) -> Option<IpcMessag
 /// `MAP_RESERVED` of `len` bytes at `base` in the domain `handle`.
 fn map_reserved_msg(handle: u64, base: u64, len: u64) -> IpcMessage
 {
-    request(iommu_labels::MAP_RESERVED)
-        .word(1, handle)
-        .word(2, base)
-        .word(3, len)
+    IpcMessage::builder(iommu_labels::MAP_RESERVED)
+        .word(0, handle)
+        .word(1, base)
+        .word(2, len)
         .build()
 }
 
 /// `MAP_MSI` of the interrupt file at `file` in the domain `handle`.
 fn map_msi_msg(handle: u64, file: u64) -> IpcMessage
 {
-    request(iommu_labels::MAP_MSI)
-        .word(1, handle)
-        .word(2, file)
+    IpcMessage::builder(iommu_labels::MAP_MSI)
+        .word(0, handle)
+        .word(1, file)
         .build()
 }
 
@@ -820,9 +820,9 @@ fn remap_setup_msg(entries: u64, extended: bool, table: u64) -> Option<IpcMessag
 {
     let copy = syscall::cap_derive(table, syscall::RIGHTS_ALL).ok()?;
     Some(
-        request(iommu_labels::REMAP_SETUP)
-            .word(1, entries)
-            .word(2, u64::from(extended))
+        IpcMessage::builder(iommu_labels::REMAP_SETUP)
+            .word(0, entries)
+            .word(1, u64::from(extended))
             .cap(copy)
             .build(),
     )
@@ -831,12 +831,12 @@ fn remap_setup_msg(entries: u64, extended: bool, table: u64) -> Option<IpcMessag
 /// `REMAP_SET` of `entry`.
 fn remap_set_msg(entry: &RemapEntry) -> IpcMessage
 {
-    request(iommu_labels::REMAP_SET)
-        .word(1, u64::from(entry.handle))
-        .word(2, u64::from(entry.apic_id))
-        .word(3, u64::from(entry.vector))
-        .word(4, u64::from(entry.level))
-        .word(5, u64::from(entry.source))
+    IpcMessage::builder(iommu_labels::REMAP_SET)
+        .word(0, u64::from(entry.handle))
+        .word(1, u64::from(entry.apic_id))
+        .word(2, u64::from(entry.vector))
+        .word(3, u64::from(entry.level))
+        .word(4, u64::from(entry.source))
         .build()
 }
 
@@ -2321,8 +2321,8 @@ fn query_widths(ep: u64, units: usize) -> Vec<u8>
     }
     for unit in 0..units
     {
-        let msg = request(iommu_labels::QUERY_UNIT)
-            .word(1, unit as u64)
+        let msg = IpcMessage::builder(iommu_labels::QUERY_UNIT)
+            .word(0, unit as u64)
             .build();
         let width = call_on(ep, &msg).map_or(0, |r| u8::try_from(r.word(0)).unwrap_or(0));
         widths.push(width);
@@ -2727,7 +2727,7 @@ impl Iommu
     ) -> Result<Outcome, ()>
     {
         let outcome = self.replay(ep, units, dma)?;
-        call_on(ep, &request(iommu_labels::COMMIT).build()).map_err(|code| {
+        call_on(ep, &IpcMessage::builder(iommu_labels::COMMIT).build()).map_err(|code| {
             std::os::seraph::log!(warn: "IOMMU restart: COMMIT failed, err={}", code);
         })?;
         Ok(outcome)
@@ -2862,7 +2862,9 @@ impl iommu_restart::ReplayCalls for ReplayOn<'_>
 
     fn block(&mut self, handle: u64) -> bool
     {
-        let msg = request(iommu_labels::BLOCK).word(1, handle).build();
+        let msg = IpcMessage::builder(iommu_labels::BLOCK)
+            .word(0, handle)
+            .build();
         call_on(self.ep, &msg).is_ok()
     }
 }

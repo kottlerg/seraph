@@ -142,3 +142,9 @@ pub const DMA_STREAM_COUNT: u64 = 7;
 /// (`devmgr_dma_labels::DMA_FAULTS`, one request). Another label when no
 /// stream runs.
 pub const DMA_STREAM_STOP: u64 = 8;
+/// Hand out a copy of the `SEND|GRANT` the fixture holds on devmgr's DMA
+/// endpoint (`devmgr_dma_labels`), badged with the fixture's device, so the
+/// harness can send devmgr the requests its gate refuses. Request: no data.
+/// Reply: `SUCCESS` with `caps[0]` = the copy; any other reply label is a
+/// failed derivation.
+pub const DMA_SEND_COPY: u64 = 9;

@@ -1020,6 +1020,19 @@ fn receive(creator: u64, ipc_buf: *mut u64) -> Option<(u64, u64, Option<ListedIr
     (eps.dma != 0 && eps.service != 0).then_some((cap, pages, irq, eps))
 }
 
+/// The reply to `DMA_SEND_COPY`: a copy of `dma_ep`, or `INVALID_REQUEST` when
+/// the kernel derives none.
+fn dma_send_copy_reply(dma_ep: u64) -> IpcMessage
+{
+    match syscall::cap_derive(dma_ep, syscall::RIGHTS_EP_SEND_GRANT)
+    {
+        Ok(copy) => IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
+            .cap(copy)
+            .build(),
+        Err(_) => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
+    }
+}
+
 /// The reply to `MSI_FORGE` from the probe's findings, logged;
 /// `INVALID_REQUEST` when the probe's setup failed.
 fn forge_reply(forge: Option<Forge>) -> IpcMessage
@@ -1119,6 +1132,7 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
             }
             test_dma_labels::FIXTURE_EXIT => IpcMessage::new(ipc::devmgr_errors::SUCCESS),
             test_dma_labels::MSI_FORGE => forge_reply(driver.msi_forge(ipc_buf)),
+            test_dma_labels::DMA_SEND_COPY => dma_send_copy_reply(driver.dma_ep),
             test_dma_labels::DMA_PROBE => match driver.probe(ipc_buf).and_then(|(o, l, iova)| {
                 faults_after(driver.dma_ep, iova, ipc_buf).map(|f| (o, l, iova, f))
             })
@@ -1152,7 +1166,7 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
                 }
                 None => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
             },
-            _ => IpcMessage::new(ipc::devmgr_errors::UNKNOWN_OPCODE),
+            _ => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };

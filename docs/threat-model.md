@@ -185,6 +185,16 @@ service executes as built, since procmgr verified it.
   request whose label, badge kind, rights, word count or capability count no row admits is refused
   with one reply, and its capabilities deleted, so a label of one endpoint sent on the other is
   refused as one it does not serve ([ipc-design.md](ipc-design.md) § Request Contract).
+- devmgr, acpid and the IOMMU drivers check every request through the same gate before any handler
+  runs: devmgr's registry endpoint against `devmgr_labels::REGISTRY_TABLE`, the endpoint its
+  drivers query it on against `DRIVER_TABLE`, and its DMA endpoint against
+  `devmgr_dma_labels::TABLE` (`services/devmgr/src/main.rs`, `settle.rs`, `dma.rs`); acpid's
+  service endpoint against `acpid_labels::TABLE` (`services/acpid/src/server.rs`); an IOMMU driver's
+  endpoint against `iommu_labels::TABLE` (`services/drivers/iommu/core`). Each table states the
+  badge kind and right of each label, so a class SEND reaches no registry label, a registry SEND no
+  driver, and a driver no label of another's. The variable-length registry requests are decoded by
+  `devmgr_labels::decode_dir_path` and `decode_mint` and by `devmgr-firmware`'s `acpid_request`,
+  each held to its layout under the parser rule.
 - `READ_STATEMENT`, which has sessiond make one read of the provisioning statement, is a test hook:
   sessiond serves it only under the services-layer hold and refuses it `INVALID_ARGUMENT` in any
   other image, so no session of a default image can ask for a read (`services/sessiond`;
@@ -499,26 +509,26 @@ service executes as built, since procmgr verified it.
   `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT` and `EXIT_AS` requests
   (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `OBSERVE` request
   (`ObserveRequest::decode`), a `START_PROCESS` request's numbers (`start_numbers`), its
-  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round
-  (`TreeRound::decode`) and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a
-  `LIST_JOBS` reply (`unpack_job_entry`), a
-  process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its
-  events (`ObserverEvent::decode`), logd's sink control and flush requests and a client's decode of
-  their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot device record,
-  a stop source's candidates, procmgr's process and child list entries, a PCI function word, a
-  `MINT_CLASS_SEND` request's class name, an input event word, the reason a `QUERY_PROCESS` answer
-  gives, the request gate's decision on sessiond's four tables, logd's session-minter and
-  session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each
-  minter request, procmgr's tables of its service and crash endpoints (`procmgr_labels::TABLE`,
-  `CRASH_TABLE`), a filesystem driver's `ENDPOINT_TABLE` and the view service's
-  `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`,
-  `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and sessiond's,
-  a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
-  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
-  of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
-  creator's bootstrap round, its positional slots, its named entries and a child's request
-  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
-  (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
+  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`)
+  and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
+  (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
+  observer's decode of its events (`ObserverEvent::decode`), logd's sink control and flush requests
+  and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
+  vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
+  PCI function word, a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's block, an
+  input event word, the reason a `QUERY_PROCESS` answer gives, the request gate's decision on
+  sessiond's four tables, logd's session-minter and session-endpoint tables
+  (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each minter request, devmgr's,
+  acpid's and the IOMMU drivers' tables, procmgr's tables of its service and crash endpoints
+  (`procmgr_labels::TABLE`, `CRASH_TABLE`), a filesystem driver's `ENDPOINT_TABLE` and the view
+  service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its
+  `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and
+  sessiond's, a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's
+  decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`)
+  and vfsd's of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall
+  wrappers: a creator's bootstrap round, its positional slots, its named entries and a child's
+  request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA
+  calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
   request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
   `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.

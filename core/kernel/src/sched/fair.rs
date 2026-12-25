@@ -163,7 +163,7 @@ pub unsafe fn pull_link(
 
 /// Link `tcb`, a thread moved from another CPU's queue, on `dst` at `link`:
 /// at the tail for [`WakeLink::Tail`], or, for a fair thread a pull keeps its
-/// pass ([`WakeLink::Home`]), at the end of `dst`'s front segment, with a
+/// pass ([`WakeLink::Home`]), last of the passes in `dst`'s front segment, with a
 /// request to displace the thread `dst` runs. Neither starts a turn: a thread
 /// moved runs on the turn it has. Returns whether the link was created.
 ///
@@ -203,8 +203,9 @@ pub enum Ticked
 /// Charge one tick to `current` and advance the fair clock. A turn the thread
 /// holds is charged before its slice, cut to the level recorded for it as the
 /// slice is ([`turn::charge_tick`]): while it lasts the slice is left as it
-/// is. A running thread that holds a tail thread past its due point is asked
-/// to leave for the front segment, keeping its turn and the rest of its slice
+/// is. A running thread that a due tail thread, or a passed one it has run its
+/// quantum ahead of, is to go before (`PerCpuScheduler::fair_tick`) is asked to
+/// leave for the front segment, keeping its turn and the rest of its slice
 /// (core/kernel/docs/scheduler.md § Timer-Driven Preemption); one whose slice
 /// expires leaves at this tick anyway.
 ///
@@ -237,12 +238,12 @@ pub unsafe fn tick(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) ->
     // SAFETY: as for the read above.
     unsafe { (*current).slice_remaining = slice };
     // SAFETY: sched's lock is held; current is its running thread (contract).
-    let due = unsafe { sched.fair_tick(current, charge) };
+    let leaves = unsafe { sched.fair_tick(current, charge) };
     if expired
     {
         return Ticked::Expired;
     }
-    if due
+    if leaves
     {
         // SAFETY: sched's lock is held.
         unsafe { sched.request_displacement() };
@@ -254,9 +255,9 @@ pub unsafe fn tick(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) ->
 /// that names it, taking both: an expired slice a tick left owed sends it to
 /// its queue's tail ([`Requeue::Always`]), as the tick would have; otherwise a
 /// displacement request, at a fair level recorded and not stale
-/// (`PerCpuScheduler::takes_displacement`), sends it behind the front segment
-/// ([`Requeue::Displaced`]), so the thread passed there or the due tail thread
-/// runs before it. `None` when neither names it.
+/// (`PerCpuScheduler::takes_displacement`), sends it into the front segment
+/// behind the passes there ([`Requeue::Displaced`]), so a passed thread or a due
+/// tail thread runs before it. `None` when neither names it.
 #[inline]
 pub fn return_requeue(sched: &PerCpuScheduler, current: *mut ThreadControlBlock)
 -> Option<Requeue>
@@ -315,7 +316,9 @@ pub unsafe fn select_next<const PASS: bool>(
             // The passed thread is taken with no dequeue, so no tail pick
             // names it, and its level is recorded here as the running level,
             // under this lock, as a dequeue records a dequeued thread's.
-            sched.record_direct_pass(passed_level);
+            // SAFETY: this CPU's run-queue lock is held; passed is a valid
+            // thread linked nowhere (contract).
+            unsafe { sched.record_direct_pass(passed, passed_level) };
             return passed;
         }
         // SAFETY: this CPU's run-queue lock is held.

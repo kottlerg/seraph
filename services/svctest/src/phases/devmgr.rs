@@ -3,27 +3,36 @@
 
 // services/svctest/src/phases/devmgr.rs
 
-//! devmgr surface — the class, `QUERY_SHUTDOWN_DEVICE`, and `BIND_DRIVERS`
-//! authority gates, the instance ordinal of `QUERY_DEVICE`, the on-demand
+//! devmgr surface — the registry endpoint's request gate, the instance ordinal of `QUERY_DEVICE`, the on-demand
 //! bind with its settle, mid-bootstrap teardown (#176), and withdrawal, DMA
 //! confinement, and MSI delivery, forgery, churn, and release.
 //!
-//! The deny phases send the gated labels on `devmgr.registry`, a client
-//! badge carrying `REGISTRY_QUERY_AUTHORITY` but none of `CLASS_AUTHORITY`,
-//! `SHUTDOWN_DEVICE_AUTHORITY`, and `BIND_AUTHORITY`, and assert
-//! `UNAUTHORIZED`: such a holder cannot reach any class's drivers (the
-//! whole-disk block cap and the debug port among them), mint a class SEND,
-//! acquire the platform shutdown actuators, or have devmgr bind drivers. The
-//! class labels are also checked on `devmgr.bind`, a client badge carrying
-//! `BIND_AUTHORITY`, since only a badge of the class kind reaches them. They
-//! are checked before any device lookup, so they hold on a boot with no
-//! driver of a class too. The class-kind deny phase sends each label of the
-//! client kind on `devmgr.class.serial`, a badge of the class kind carrying
-//! the serial class's rights, and asserts `UNAUTHORIZED`: a class SEND's
-//! rights are driver rights, which grant no registry label.
+//! The deny phases send devmgr requests its registry table
+//! (`ipc::devmgr_labels::REGISTRY_TABLE`) refuses for the badge they arrive
+//! on. On `devmgr.registry`, a client badge carrying
+//! `REGISTRY_QUERY_AUTHORITY` but none of `CLASS_AUTHORITY`,
+//! `SHUTDOWN_DEVICE_AUTHORITY`, and `BIND_AUTHORITY`, each label that needs
+//! one of these is refused for the missing right: such a holder cannot mint a
+//! class SEND, acquire the platform shutdown actuators, or have devmgr bind
+//! drivers. The class labels are refused for the wrong kind there and on
+//! `devmgr.bind`, a client badge carrying `BIND_AUTHORITY`, since only a
+//! badge of the class kind reaches a class's drivers (the whole-disk block cap
+//! and the debug port among them). They are checked before any device lookup,
+//! so they hold on a boot with no driver of a class too. The class-kind deny
+//! phase sends each label of the client kind on `devmgr.class.serial`, a badge
+//! of the class kind carrying the serial class's rights, and asserts the
+//! refusal of the wrong kind: a class SEND's rights are driver rights, which
+//! grant no registry label.
+//!
+//! The registry gate phase sends the requests the table refuses for their
+//! shape: through `devmgr.bind`, which carries GRANT, an unknown label, the
+//! two labels of the drivers' private endpoint, and each label its badge may
+//! send with a word or a cap too few or too many, each cap deleted; and
+//! through `devmgr.class.serial` each class label with a word too few or too
+//! many.
 //!
 //! The ordinal phase asks the `input` class (`devmgr.class.input`) for the
-//! input driver at ordinal 0, absent and explicit, and past the one keyboard
+//! input driver at ordinal 0 and past the one keyboard
 //! every boot's device set carries, and asserts a cap for the first and
 //! `NO_DEVICE` for the second.
 //!
@@ -64,6 +73,13 @@
 //! must have taken an IOMMU fault for the device at that address, which the
 //! fixture reads from devmgr (`DMA_FAULTS`). Without an IOMMU the phase
 //! checks the mapped copies only.
+//!
+//! The DMA gate phase takes a copy of the fixture's SEND on devmgr's DMA
+//! endpoint (`DMA_SEND_COPY`) and asserts that devmgr refuses through it the
+//! requests its table (`ipc::devmgr_dma_labels::TABLE`) does not admit, each
+//! cap they carry deleted: an unknown label, a word or a cap too few or too
+//! many. Every SEND on the endpoint is of the device kind and no label needs a
+//! right, so the table's host tests check the refusal of another kind.
 //!
 //! The MSI delivery phase asks the same fixture to have the `edu` device
 //! raise its interrupt (`INTERRUPT_PROBE`) and asserts that the fixture
@@ -106,7 +122,11 @@
 use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
 
+use ipc::devmgr_labels::{REGISTRY_TABLE, RegistryOp};
+use ipc::gate::BadgeLayout;
+
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::phases::drivers::DEVICE_WAIT_MS;
 use crate::runner::Phase;
 
@@ -136,6 +156,10 @@ pub fn phases() -> &'static [Phase]
             run: bind_deny_phase,
         },
         Phase {
+            name: "devmgr_registry_gate",
+            run: registry_gate_phase,
+        },
+        Phase {
             name: "devmgr_input_instance_ordinal",
             run: input_instance_ordinal_phase,
         },
@@ -150,6 +174,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "devmgr_dma_confinement",
             run: dma_confinement_phase,
+        },
+        Phase {
+            name: "devmgr_dma_gate",
+            run: dma_gate_phase,
         },
         Phase {
             name: "devmgr_msi_delivery",
@@ -174,141 +202,133 @@ pub fn phases() -> &'static [Phase]
     ]
 }
 
-/// A version-current request with the right label.
-fn versioned(label: u64) -> ipc::IpcMessage
+/// The gate of devmgr's registry endpoint, as the badge of `send`, the seed
+/// `name`, meets it in `phase`.
+pub(crate) fn registry_check<'a>(
+    send: u64,
+    name: &str,
+    phase: &'a str,
+) -> GateCheck<'a, RegistryOp, BadgeLayout>
 {
-    ipc::IpcMessage::builder(label)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-        .build()
+    assert!(send != 0, "{phase}: no {name} cap seeded");
+    GateCheck {
+        table: &REGISTRY_TABLE,
+        send,
+        server: "devmgr",
+        phase,
+    }
 }
 
-/// `label` sent on `devmgr.registry`, whose badge lacks the label's right
-/// (`bit_name`), replies `UNAUTHORIZED` and carries no cap.
-fn assert_registry_denies(caps: &Caps, label: u64, label_name: &str, bit_name: &str)
-{
-    let devmgr = caps.devmgr_registry;
-    assert!(
-        devmgr != 0,
-        "{label_name} deny: no devmgr.registry cap seeded"
-    );
-    assert_denies(devmgr, label, label_name, bit_name);
-}
+/// The labels devmgr serves on a class SEND.
+const CLASS_LABELS: [u64; 4] = [
+    ipc::devmgr_labels::QUERY_DEVICE,
+    ipc::devmgr_labels::WATCH_CLASS,
+    ipc::devmgr_labels::DECLINE_RESTART,
+    ipc::devmgr_labels::QUERY_DEVICE_LOCATION,
+];
 
-/// `label` sent on `devmgr`, a SEND on devmgr's registry endpoint whose
-/// badge lacks what the label needs (`bit_name`), replies `UNAUTHORIZED` and
-/// carries no cap.
-fn assert_denies(devmgr: u64, label: u64, label_name: &str, bit_name: &str)
-{
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-
-    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(devmgr, &versioned(label), ipc_buf) }
-        .unwrap_or_else(|_| panic!("{label_name} ipc_call failed"));
-    assert_eq!(
-        reply.label,
-        ipc::devmgr_errors::UNAUTHORIZED,
-        "{label_name} without {bit_name} must reply UNAUTHORIZED"
-    );
-    assert!(
-        reply.caps().is_empty(),
-        "{label_name} deny must carry no cap"
-    );
-}
-
-/// `QUERY_DEVICE`, `QUERY_DEVICE_LOCATION`, `WATCH_CLASS`, and
-/// `MINT_CLASS_SEND` on `devmgr.registry` and on `devmgr.bind`, client
-/// badges neither of which is of the class kind or carries
-/// `CLASS_AUTHORITY`, reply `UNAUTHORIZED`.
+/// The class labels on `devmgr.registry` and on `devmgr.bind`, client badges,
+/// are refused for the wrong kind, and `MINT_CLASS_SEND` for the missing
+/// `CLASS_AUTHORITY`.
 fn class_deny_phase(caps: &Caps)
 {
-    for (cap, shown) in [
+    for (cap, name) in [
         (caps.devmgr_registry, "devmgr.registry"),
         (caps.devmgr_bind, "devmgr.bind"),
     ]
     {
-        assert!(cap != 0, "class deny: no {shown} cap seeded");
-        assert_denies(
-            cap,
-            ipc::devmgr_labels::QUERY_DEVICE,
-            "QUERY_DEVICE",
-            "the class kind",
-        );
-        assert_denies(
-            cap,
-            ipc::devmgr_labels::WATCH_CLASS,
-            "WATCH_CLASS",
-            "the class kind",
-        );
-        assert_denies(
-            cap,
-            ipc::devmgr_labels::QUERY_DEVICE_LOCATION,
-            "QUERY_DEVICE_LOCATION",
-            "the class kind",
-        );
-        assert_denies(
-            cap,
-            ipc::devmgr_labels::MINT_CLASS_SEND,
-            "MINT_CLASS_SEND",
-            "CLASS_AUTHORITY",
-        );
+        let check = registry_check(cap, name, "devmgr_class_deny");
+        for label in CLASS_LABELS
+        {
+            check.refuses_wrong_kind(label);
+        }
+        check.refuses_missing_right(ipc::devmgr_labels::MINT_CLASS_SEND);
     }
 }
 
 /// Every label of the client kind on `devmgr.class.serial`, a badge of the
 /// class kind whose rights (the serial class's write and read) are driver
-/// rights, replies `UNAUTHORIZED`: no registry right rides a class badge.
+/// rights, is refused for the wrong kind: no registry right rides a class
+/// badge.
 fn class_kind_deny_phase(caps: &Caps)
 {
-    use ipc::devmgr_labels as dl;
-
-    assert!(
-        caps.serial_class != 0,
-        "class kind deny: no devmgr.class.serial cap seeded"
+    let check = registry_check(
+        caps.serial_class,
+        "devmgr.class.serial",
+        "devmgr_class_kind_deny",
     );
-    for (label, name) in [
-        (dl::QUERY_ACPI_TABLE, "QUERY_ACPI_TABLE"),
-        (dl::SET_DRIVERS_DIR, "SET_DRIVERS_DIR"),
-        (dl::QUERY_SHUTDOWN_DEVICE, "QUERY_SHUTDOWN_DEVICE"),
-        (dl::BIND_DRIVERS, "BIND_DRIVERS"),
-        (dl::MINT_CLASS_SEND, "MINT_CLASS_SEND"),
-        (dl::ACPI_REGION_GRANT, "ACPI_REGION_GRANT"),
-        (dl::QUERY_HOST_BRIDGE, "QUERY_HOST_BRIDGE"),
-        (dl::QUERY_ACPI_RESOURCES, "QUERY_ACPI_RESOURCES"),
-        (dl::ACPI_PCI_CONFIG, "ACPI_PCI_CONFIG"),
-        (dl::OSC_RESULT, "OSC_RESULT"),
-        (dl::BRIDGE_WINDOWS, "BRIDGE_WINDOWS"),
-        (dl::PRT_TABLE, "PRT_TABLE"),
-        (dl::ACPI_HOTPLUG, "ACPI_HOTPLUG"),
-    ]
+    for label in ipc::devmgr_labels::REGISTRY_LABELS
     {
-        assert_denies(caps.serial_class, label, name, "the client kind");
+        if !CLASS_LABELS.contains(&label)
+        {
+            check.refuses_wrong_kind(label);
+        }
     }
 }
 
+/// `QUERY_SHUTDOWN_DEVICE` on `devmgr.registry` is refused for the missing
+/// `SHUTDOWN_DEVICE_AUTHORITY`.
 fn shutdown_device_deny_phase(caps: &Caps)
 {
-    assert_registry_denies(
-        caps,
-        ipc::devmgr_labels::QUERY_SHUTDOWN_DEVICE,
-        "QUERY_SHUTDOWN_DEVICE",
-        "SHUTDOWN_DEVICE_AUTHORITY",
-    );
+    registry_check(
+        caps.devmgr_registry,
+        "devmgr.registry",
+        "devmgr_shutdown_device_deny",
+    )
+    .refuses_missing_right(ipc::devmgr_labels::QUERY_SHUTDOWN_DEVICE);
 }
 
-/// `QUERY_DEVICE` on the `input` class SEND selecting `ordinal` in
-/// `data[1]`, or sending no `data[1]` for `None`.
-fn query_input(input_class: u64, ordinal: Option<u64>) -> ipc::IpcMessage
+/// devmgr refuses the requests of a shape its table does not admit, on a
+/// badge that may send the label, and deletes the caps they carry. No request
+/// here is one devmgr acts on.
+fn registry_gate_phase(caps: &Caps)
 {
-    let mut req = ipc::IpcMessage::builder(ipc::devmgr_labels::QUERY_DEVICE)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION));
-    if let Some(o) = ordinal
+    use ipc::devmgr_labels as dl;
+    const PHASE: &str = "devmgr_registry_gate";
+
+    let bind = registry_check(caps.devmgr_bind, "devmgr.bind", PHASE);
+    bind.refuses_unknown_label();
+    for label in dl::DRIVER_LABELS
     {
-        req = req.word(1, o);
+        bind.refuses_other_label(label);
     }
+    for label in [
+        dl::QUERY_ACPI_TABLE,
+        dl::QUERY_HOST_BRIDGE,
+        dl::BIND_DRIVERS,
+    ]
+    {
+        bind.refuses_too_few_words(label);
+        bind.refuses_extra_words(label);
+        bind.refuses_extra_caps(label);
+    }
+    bind.refuses_too_few_caps(dl::BIND_DRIVERS);
+
+    let class = registry_check(caps.serial_class, "devmgr.class.serial", PHASE);
+    for label in CLASS_LABELS
+    {
+        class.refuses_extra_words(label);
+    }
+    for label in [
+        dl::QUERY_DEVICE,
+        dl::DECLINE_RESTART,
+        dl::QUERY_DEVICE_LOCATION,
+    ]
+    {
+        class.refuses_too_few_words(label);
+    }
+}
+
+/// `QUERY_DEVICE` on the `input` class SEND selecting `ordinal`.
+fn query_input(input_class: u64, ordinal: u64) -> ipc::IpcMessage
+{
+    let req = ipc::IpcMessage::builder(ipc::devmgr_labels::QUERY_DEVICE)
+        .word(0, ordinal)
+        .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    unsafe { ipc::ipc_call(input_class, &req.build(), ipc_buf) }
-        .unwrap_or_else(|_| panic!("input QUERY_DEVICE ordinal {ordinal:?} ipc_call failed"))
+    unsafe { ipc::ipc_call(input_class, &req, ipc_buf) }
+        .unwrap_or_else(|_| panic!("input QUERY_DEVICE ordinal {ordinal} ipc_call failed"))
 }
 
 /// `reply` is a `SUCCESS` carrying one cap, which is released.
@@ -332,17 +352,10 @@ fn input_instance_ordinal_phase(caps: &Caps)
     let served = await_class(devmgr, "input")
         .unwrap_or_else(|l| panic!("input ordinal: no input driver served (status {l:#x})"));
     let _ = syscall::cap_delete(served);
-    assert_granted(
-        &query_input(devmgr, None),
-        "input QUERY_DEVICE without an ordinal",
-    );
-    assert_granted(
-        &query_input(devmgr, Some(0)),
-        "input QUERY_DEVICE ordinal 0",
-    );
+    assert_granted(&query_input(devmgr, 0), "input QUERY_DEVICE ordinal 0");
     for ordinal in [1, u64::MAX]
     {
-        let reply = query_input(devmgr, Some(ordinal));
+        let reply = query_input(devmgr, ordinal);
         assert_eq!(
             reply.label,
             ipc::devmgr_errors::NO_DEVICE,
@@ -407,16 +420,12 @@ fn free_bytes(memmgr_ep: u64, ipc_buf: *mut u64) -> u64
     reply.word(3)
 }
 
-/// `BIND_DRIVERS` on `devmgr.registry` (no `BIND_AUTHORITY`) replies
-/// `UNAUTHORIZED`.
+/// `BIND_DRIVERS` on `devmgr.registry` is refused for the missing
+/// `BIND_AUTHORITY`.
 fn bind_deny_phase(caps: &Caps)
 {
-    assert_registry_denies(
-        caps,
-        ipc::devmgr_labels::BIND_DRIVERS,
-        "BIND_DRIVERS",
-        "BIND_AUTHORITY",
-    );
+    registry_check(caps.devmgr_registry, "devmgr.registry", "devmgr_bind_deny")
+        .refuses_missing_right(ipc::devmgr_labels::BIND_DRIVERS);
 }
 
 /// `QUERY_DEVICE` on the class SEND `class` at `ordinal`: the driver SEND, or
@@ -553,9 +562,7 @@ fn bind_test_drivers(devmgr_bind: u64)
     assert!(root != 0, "devmgr_on_demand_bind: no root directory cap");
     let dir = std::os::seraph::namespace_lookup_dir(root, TEST_DRIVERS_PATH, rights)
         .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: walk {TEST_DRIVERS_PATH} failed: {e}"));
-    let builder = ipc::IpcMessage::builder(ipc::devmgr_labels::BIND_DRIVERS)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-        .cap(dir);
+    let builder = ipc::IpcMessage::builder(ipc::devmgr_labels::BIND_DRIVERS).cap(dir);
     let Some(builder) = ipc::with_name_block(
         builder,
         ipc::devmgr_labels::DRIVERS_DIR_PATH_WORD,
@@ -633,7 +640,7 @@ fn on_demand_bind_phase(caps: &Caps)
     // it only after the bound.
     let bound = Duration::from_millis(ipc::devmgr_labels::SETTLE_TIMEOUT_MS);
     assert_granted(
-        &query_input(caps.input_class, None),
+        &query_input(caps.input_class, 0),
         "input QUERY_DEVICE during the on-demand settle",
     );
     let served_during = start.elapsed();
@@ -1018,6 +1025,39 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
         "{phase}: the latest fault names another IOVA"
     );
     found
+}
+
+/// devmgr refuses each request on its DMA endpoint its table does not admit,
+/// sent through a copy of the fixture's own SEND.
+fn dma_gate_phase(caps: &Caps)
+{
+    use ipc::devmgr_dma_labels::{DMA_MAP, DMA_UNMAP, LABELS, TABLE};
+    const PHASE: &str = "devmgr_dma_gate";
+
+    let reply = call_test_dma(caps, ipc::test_dma_labels::DMA_SEND_COPY, PHASE);
+    assert_eq!(
+        reply.label,
+        ipc::devmgr_errors::SUCCESS,
+        "{PHASE}: DMA_SEND_COPY status"
+    );
+    let send = reply.caps().first().copied().unwrap_or(0);
+    assert_ne!(send, 0, "{PHASE}: DMA_SEND_COPY carried no cap");
+    let check = GateCheck {
+        table: &TABLE,
+        send,
+        server: "devmgr's DMA endpoint",
+        phase: PHASE,
+    };
+    check.refuses_unknown_label();
+    for label in LABELS
+    {
+        check.refuses_extra_words(label);
+        check.refuses_extra_caps(label);
+    }
+    check.refuses_too_few_words(DMA_MAP);
+    check.refuses_too_few_words(DMA_UNMAP);
+    check.refuses_too_few_caps(DMA_MAP);
+    let _ = syscall::cap_delete(send);
 }
 
 /// The `edu` device's MSI vector, which devmgr gave its driver, delivers: the

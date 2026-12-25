@@ -7,18 +7,14 @@
 
 /// Request handled.
 pub const SUCCESS: u64 = 0;
-/// The request is malformed: no Memory cap, a cap that is not a Memory
-/// cap or lacks the rights the access needs, or an access word that is
+/// The request is malformed: a cap that is not a Memory cap or lacks the rights the access needs, or an access word that is
 /// zero or sets a bit outside `devmgr_dma_labels::ACCESS_MASK`; or devmgr
 /// cannot hold the cap's frames: the cap was revoked, or its region holds
 /// a kernel object (`docs/device-management.md` § DMA-Safe Teardown).
 pub const INVALID_REQUEST: u64 = 1;
 /// The badge names no device devmgr gives DMA: its driver was withdrawn,
-/// or the SEND was never one devmgr minted.
+/// or the device was never given DMA.
 pub const UNAUTHORIZED: u64 = 2;
-/// Caller's compiled `DEVMGR_DMA_LABELS_VERSION`, carried in `data[0]`,
-/// does not match devmgr's.
-pub const LABEL_VERSION_MISMATCH: u64 = 3;
 /// `DMA_UNMAP` names no mapping of the caller's device.
 pub const NO_MAPPING: u64 = 4;
 /// The device already holds its bound of mappings
@@ -43,5 +39,3 @@ pub const OUT_OF_RESOURCES: u64 = 7;
 /// timed out on a device's `DMA_MAP` devmgr refuses that device's later
 /// `DMA_MAP`s until the IOMMU driver restarts.
 pub const IOMMU_FAILED: u64 = 8;
-/// Unknown opcode on the DMA endpoint.
-pub const UNKNOWN_OPCODE: u64 = 0xFF;

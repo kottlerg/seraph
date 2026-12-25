@@ -13,7 +13,7 @@
 //! new instance adopting the units translating from their anchors.
 //! This crate holds what every family shares: what the driver takes from
 //! that list and the unit lookup over the units' scopes ([`delivery`]), the
-//! request handling with its version check, reply framing, and per-domain
+//! request handling with its gate, reply framing, and per-domain
 //! bookkeeping, which bounds each request and catches overlap and misuse
 //! before the family's code runs ([`service`]), the queue of polled faults
 //! ([`faults`]), the [`TableStore`] each family's translation structures are

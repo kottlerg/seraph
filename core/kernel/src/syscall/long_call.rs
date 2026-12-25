@@ -58,19 +58,18 @@ pub(super) enum End
 }
 
 /// What a caller-sized call does after a batch, given the return-work bits
-/// `pending` on this CPU (`percpu::return_work_pending`). It leaves when
-/// `leaving` says the caller is marked to leave its CPU
-/// (`sched::current_leaves_cpu`: stopped, held, or moved by its affinity,
-/// the test the tick makes), whatever else holds, so that every return of a
-/// marked caller deschedules it. Else it returns on a bit of [`STOP_WORK`],
-/// or on `PREEMPT` when `outranked`, consulted only then, says a thread
-/// queued on this CPU outranks the caller (`PerCpuScheduler::outranked`, the
-/// test the return's preemption decision makes first, true for any queued
-/// thread while the level is stale), a home pass, a pull, or a tick that
-/// found a tail thread due asks this CPU to displace it
-/// (`PerCpuScheduler::owes_displacement`), or a tick expired its slice in a
-/// window with a thread queued in its run queue or a higher one
-/// (`PerCpuScheduler::slice_owed`), and otherwise goes on.
+/// `pending` on this CPU (`percpu::return_work_pending`). It leaves when `leaving`
+/// says the caller is marked to leave its CPU (`sched::current_leaves_cpu`:
+/// stopped, held, or moved by its affinity, the test the tick makes), whatever else
+/// holds, so that every return of a marked caller deschedules it. Else it returns
+/// on a bit of [`STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
+/// then, says a thread queued on this CPU outranks the caller
+/// (`PerCpuScheduler::outranked`, the test the return's preemption decision makes
+/// first, true for any queued thread while the level is stale), a home pass, a
+/// pull, or a tick that found a tail thread due, or a passed one waiting past its
+/// quantum, asks this CPU to displace it (`PerCpuScheduler::owes_displacement`), or
+/// a tick expired its slice in a window with a thread queued in its run queue or a
+/// higher one (`PerCpuScheduler::slice_owed`), and otherwise goes on.
 pub(super) fn end_after_batch(
     pending: u32,
     outranked: impl FnOnce() -> bool,

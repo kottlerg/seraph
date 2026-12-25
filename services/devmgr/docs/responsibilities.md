@@ -403,7 +403,7 @@ responsibilities are:
   virtio-blk reply that fails: it needs the driver's client to die, or run out
   of slots, mid-request, and no test process can call the driver, since only
   vfsd and fatfs hold a SEND on it (svctest's devmgr phase checks that
-  `QUERY_DEVICE` on a registry SEND without a class slot replies `UNAUTHORIZED`).
+  `QUERY_DEVICE` on a registry SEND of the client kind is refused for its kind).
 
   The catalog entry of a withdrawn driver, or of one that failed to spawn,
   stays, so a badge is never reused. No `QUERY_DEVICE` reply hands out the endpoint
@@ -428,7 +428,7 @@ responsibilities are:
   request moves a directory cap to devmgr). devmgr replies `SUCCESS` at once; its
   control thread then runs a drivers-directory pass over the directory cap,
   named by the directory's absolute path the request carries as a name block
-  from data word `DRIVERS_DIR_PATH_WORD`, under the same declaration bounds as
+  from data word `DRIVERS_DIR_PATH_WORD` (`decode_dir_path`), under the same declaration bounds as
   the `SET_DRIVERS_DIR` pass (auxiliary tier, no physical access, no IOMMU
   family key) against the device records still unbound,
   starts the drivers it binds in a settle batch of its own, and serves them once
@@ -537,7 +537,7 @@ responsibilities are:
     `LOOKUP | READ | READDIR`-attenuated `/system/services/drivers/` subtree cap via
     `devmgr_labels::SET_DRIVERS_DIR` after handover (gated by `DRIVERS_DIR_AUTHORITY`), with the
     directory's absolute path as a name block from data word `DRIVERS_DIR_PATH_WORD`, so devmgr
-    names each driver `<path>/<entry>` to procmgr (a request with no path is refused
+    names each driver `<path>/<entry>` to procmgr (a malformed path is refused
     `INVALID_REQUEST`), and, when its walk finds it, the directory of the platform description
     tables (`devmgr_labels::PLATFORM_TABLES_PATH`) as an optional `caps[1]` at the same rights;
     devmgr replies SUCCESS immediately (so svcmgr never blocks on driver work), and its control
@@ -578,18 +578,19 @@ responsibilities are:
   label, `QUERY_DEVICE`, serves every class, sent on a *class SEND*: a SEND on
   the registry endpoint whose badge is of the class kind and names a class slot and the
   rights the reply carries (`devmgr_labels::class_badge`). The class and the rights come
-  from the badge, never the message; `data[1]` is the instance ordinal
-  (absent means the first), counted over the class's served drivers (those
+  from the badge, never the message; `data[0]` is the instance ordinal
+  (0 is the first), counted over the class's served drivers (those
   that reported their device ready) in PCI segment, bus, device, function
   order and not stable across boots. A registry SEND not of the class kind
-  (`devmgr.registry`, `devmgr.bind`) gets `UNAUTHORIZED`. A withdrawn driver's
+  (`devmgr.registry`, `devmgr.bind`) is refused for its kind by the request
+  gate. A withdrawn driver's
   ordinal replies `WITHDRAWN` (above) and an ordinal past the last served
   driver of the class `NO_DEVICE`. The query logs nothing.
 
   A second label on a class SEND, `WATCH_CLASS`, registers a watch on the
   class ([driver-binding.md § Device
-  Classes](../../../docs/driver-binding.md#device-classes)), refused
-  `UNAUTHORIZED` to a SEND not of the class kind. A class SEND carries no grant
+  Classes](../../../docs/driver-binding.md#device-classes)), refused for the
+  kind to a SEND not of the class kind. A class SEND carries no grant
   right, so devmgr creates the watch's Notification from its own object slab,
   before it takes the registry lock, and replies with a wait-only copy and the
   class's ordinal count, read in the hold that adds the watch to the class's
@@ -613,7 +614,7 @@ responsibilities are:
   `devmgr_labels::pci_function` packs it. An ordinal only counts the
   class's drivers in serving order; the location names the device. A driver
   of a platform device (the serial, framebuffer, and RTC drivers) gets
-  `NO_LOCATION`. Like the query, it is refused `UNAUTHORIZED` to a SEND
+  `NO_LOCATION`. Like the query, it is refused for the kind to a SEND
   not of the class kind, answers `WITHDRAWN` and `NO_DEVICE` at the same
   ordinals, waits for a settle as the query does, and logs nothing. vfsd
   asks it of each disk it holds ([services/vfsd/README.md](../../vfsd/README.md)).

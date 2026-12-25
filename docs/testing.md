@@ -62,15 +62,15 @@ layer and the layers below and nothing above.
   `/system/config/` and `/data/` that the services read from their own directories. Nothing but a
   program installs in the sysroot's `programs/`, which no image holds: the pack seals each into a
   base app.
-- **The default image holds no test feature.** The pack composes four kinds of image from the
-  record ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle,
-  a services-layer image when svctest or ubench is staged, a test image, the whole system with its
+- **The default image holds no test feature.** The pack composes four kinds of image from the record
+  ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle, a
+  services-layer image when svctest or ubench is staged, a test image, the whole system with its
   test features, when a staged recipe names a test feature (sessiond's usertest-image recipe, a
   case's fixture's) or publishes a negative-test twin (a `provides` name of the form
   `<provider>.deny`, which only a refusal test resolves: pwrmgr's, acpid's and sessiond's test
-  recipes publish `pwrmgr.deny`, `acpid.deny` and `sessiond.deny`), and the default image, the whole
-  system without any test feature, otherwise. Every pack reads its
-  images back and fails when they hold a file their kind does not
+  recipes publish `pwrmgr.deny`, `acpid.deny` and `acpid.power.test`, and `sessiond.deny`), and the
+  default image, the whole system without any test feature, otherwise. Every pack reads its images
+  back and fails when they hold a file their kind does not
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 - The layers have directories: `core/` is the kernel layer, `services/` the services layer, and
   `apps/` the programs layer; `abi/` is the kernel layer, `runtime/` the services layer,
@@ -205,10 +205,10 @@ one exception, and only a test image carries it:
 
 - **The seeds.** sessiond's usertest-image recipe, a test feature, is seeded `pwrmgr.shutdown`,
   `pwrmgr.deny`, `logd.query` and `logd.control` (`sessiond_labels::TEST_SEEDS`), and takes the
-  argument `test-seeds`. No other recipe of sessiond's carries any of
-  them, the services layer's included. `pwrmgr.deny` and `acpid.deny` are published only in images
-  that hold test features, by pwrmgr's and acpid's test recipes, which the svctest and usertest
-  stagings stage.
+  argument `test-seeds`. No other recipe of sessiond's carries any of them, the services layer's
+  included. `pwrmgr.deny`, `acpid.deny` and `acpid.power.test` are published only in images that
+  hold test features, by pwrmgr's and acpid's test recipes, which the svctest and usertest stagings
+  stage.
 - **The shutdown key.** The test profile's `on_exit = shutdown` has sessiond invoke
   `pwrmgr.shutdown` when the session's leader exits: after usertest prints its marker, and on any
   other end of usertest, so a usertest that dies before its marker still ends the boot, without the
@@ -511,7 +511,7 @@ rootfs/system/config/svcmgr/
 │   ├── oomd.svc              # oomd with a 1000 ms cooldown; co-staged with svctest
 │   ├── logdisk.svc           # logdisk with 32 KiB files; co-staged with svctest
 │   ├── pwrmgr.svc            # pwrmgr publishing pwrmgr.deny; co-staged with svctest, usertest
-│   ├── acpid.svc             # acpid publishing acpid.deny; co-staged with svctest, usertest
+│   ├── acpid.svc             # acpid publishing acpid.deny, acpid.power.test; co-staged
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
 │   ├── hotplug-check-disk.svc # hotplug fixture's disk mode; staged by `hotplug` case

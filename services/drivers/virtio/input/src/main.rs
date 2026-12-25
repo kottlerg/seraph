@@ -211,9 +211,7 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
 /// `QUERY_DEVICE_INFO` schema as virtio-blk; the badge identifies the device.
 fn query_device_info(devmgr_ep: u64, ipc_buf: *mut u64) -> VirtioPciStartupInfo
 {
-    let request = IpcMessage::builder(devmgr_labels::QUERY_DEVICE_INFO)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-        .build();
+    let request = IpcMessage::new(devmgr_labels::QUERY_DEVICE_INFO);
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = match unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) }
     {

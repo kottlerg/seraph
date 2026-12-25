@@ -5,7 +5,6 @@
 
 //! x86-64 arch-dispatch surface for devmgr.
 
-use ipc::IpcMessage;
 use ipc::serve::Reply;
 
 use crate::IrqRangeAllocator;
@@ -233,10 +232,10 @@ pub fn prt_rule(mode: firmware::acpid::PrtMode) -> Option<firmware::acpid::PrtRu
     })
 }
 
-/// Reply to an authorised, version-checked `QUERY_SHUTDOWN_DEVICE` with
+/// Reply to an admitted `QUERY_SHUTDOWN_DEVICE` with
 /// `NO_DEVICE`: on x86-64 pwrmgr reaches the ACPI sleep and reset
 /// registers through acpid, which holds them, and devmgr serves it nothing.
-pub fn reply_shutdown_device(_firmware: &Firmware, _msg: &IpcMessage, reply: &mut Reply)
+pub fn reply_shutdown_device(_firmware: &Firmware, reply: &mut Reply)
 {
     reply.set_status(ipc::devmgr_errors::NO_DEVICE);
 }

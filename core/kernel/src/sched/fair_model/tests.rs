@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// core/kernel/src/sched/fair_model/tests.rs
+
+//! The model and the kernel's steps in lockstep, the guarantees over them, and
+//! the rules that break them.
+
+use std::collections::HashSet;
+
+use super::twin::{Kernel, State};
+use super::{Amid, Event, Model, PRESENT, Place, Rule};
+use crate::sched::RT_PRIORITY_MIN;
+
+/// The threads of a machine: each one's level and pin.
+type Threads = &'static [(u8, Option<usize>)];
+
+/// The model, and beside it the kernel's steps when its rule is the present
+/// one, which the kernel keeps.
+struct Pair
+{
+    model: Model,
+    kernel: Option<Kernel>,
+    events: Vec<Event>,
+}
+
+impl Pair
+{
+    fn new(cpus: usize, threads: Threads) -> Self
+    {
+        Self::under(PRESENT, cpus, threads)
+    }
+
+    /// The model under `rule`, which the kernel follows only at the present
+    /// one.
+    fn under(rule: Rule, cpus: usize, threads: Threads) -> Self
+    {
+        Self {
+            model: Model::new(rule, cpus, threads),
+            kernel: (rule == PRESENT).then(|| Kernel::new(cpus, threads)),
+            events: Vec::new(),
+        }
+    }
+
+    /// Apply `e` to both, and compare them.
+    fn apply(&mut self, e: Event)
+    {
+        assert!(self.model.enabled(e), "{e:?} after {:?}", self.events);
+        self.events.push(e);
+        let Some(kernel) = &mut self.kernel
+        else
+        {
+            self.model.apply(e, &mut |_| 0);
+            return;
+        };
+        kernel.apply(e);
+        let mut placed = std::mem::take(&mut kernel.placed);
+        self.model.apply(e, &mut |t| {
+            placed
+                .pop_front()
+                .unwrap_or_else(|| panic!("the kernel woke no thread {t} at a tail"))
+        });
+        let (model, kernel) = (State::of(&self.model), kernel.state());
+        assert!(
+            model == kernel,
+            "the model and the kernel part at the last of {:?}:\n{}",
+            self.events,
+            model.parts_from(&kernel)
+        );
+        assert_eq!(self.model.broken, None, "after {:?}", self.events);
+    }
+
+    fn apply_all(&mut self, events: &[Event])
+    {
+        for &e in events
+        {
+            self.apply(e);
+        }
+    }
+}
+
+/// Every event of a machine of `cpus` CPUs and `threads` threads that is
+/// enabled now, the levels a change names being `levels`. A CPU that owes its
+/// return to user mode takes no further tick before it.
+fn events(m: &Model, levels: &[u8]) -> Vec<Event>
+{
+    let (cpus, threads) = (m.cpus.len(), m.threads.len());
+    let mut all = Vec::new();
+    for cpu in 0..cpus
+    {
+        all.extend([
+            Event::Tick(cpu),
+            Event::KernelTick(cpu),
+            Event::Return(cpu),
+            Event::Dispatch(cpu),
+            Event::Deferred(cpu),
+            Event::Block(cpu),
+            Event::Yield(cpu),
+            Event::Receive(cpu),
+            Event::TryReceive(cpu),
+            Event::Reply(cpu),
+            Event::ReplyReceive(cpu),
+        ]);
+        all.extend((0..threads).map(|t| Event::Call(cpu, t)));
+        all.extend((0..cpus).map(|to| Event::Pull(cpu, to)));
+    }
+    for t in 0..threads
+    {
+        all.extend((0..cpus).map(|cpu| Event::Wake(t, cpu)));
+        all.extend(
+            [Amid::Nothing, Amid::Tick, Amid::Reply, Amid::Exit].map(|a| Event::Cancel(t, a)),
+        );
+        all.extend(levels.iter().map(|&l| Event::Level(t, l)));
+        all.push(Event::Exit(t));
+    }
+    all.retain(|&e| {
+        let owes = ticks(m, e).is_some_and(|cpu| {
+            let c = &m.cpus[cpu];
+            c.displaced || c.owes || c.stale
+        });
+        m.enabled(e) && !owes
+    });
+    all
+}
+
+/// A fixed-seed generator (xorshift64*).
+struct Draws(u64);
+
+impl Draws
+{
+    fn below(&mut self, n: usize) -> usize
+    {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        let draw = self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33;
+        usize::try_from(draw).expect("31 bits") % n
+    }
+}
+
+const RT: u8 = RT_PRIORITY_MIN + 2;
+
+/// How often a random run draws an event of `e`'s kind, against 1 for a rare
+/// one: calls and ticks often, so that queues fill and turns run out.
+fn weight(e: Event) -> usize
+{
+    match e
+    {
+        Event::Dispatch(_) => 40,
+        Event::Tick(_) | Event::Call(..) => 24,
+        Event::ReplyReceive(_) | Event::Receive(_) => 16,
+        Event::Wake(..) => 12,
+        Event::Reply(_)
+        | Event::TryReceive(_)
+        | Event::KernelTick(_)
+        | Event::Return(_)
+        | Event::Pull(..) => 6,
+        Event::Cancel(..) | Event::Yield(_) | Event::Block(_) | Event::Deferred(_) => 3,
+        Event::Level(..) | Event::Exit(_) => 1,
+    }
+}
+
+/// The CPU that takes a tick in `e`.
+fn ticks(m: &Model, e: Event) -> Option<usize>
+{
+    if let Event::Tick(cpu) | Event::KernelTick(cpu) = e
+    {
+        return Some(cpu);
+    }
+    if let Event::Cancel(caller, Amid::Tick) = e
+        && let Place::Called(server) = m.threads[caller].place
+    {
+        return m.threads[server].place.runs_on();
+    }
+    None
+}
+
+/// An event drawn by the weight of its kind, then evenly among its kind's.
+/// No thread exits once 4 are left, and only the first `services` threads
+/// receive, are called, and call none.
+fn draw(m: &Model, draws: &mut Draws, services: usize) -> Option<Event>
+{
+    let live = m.threads.iter().filter(|t| t.place != Place::Gone).count();
+    let serves = |cpu: usize| m.cpus[cpu].runs.is_some_and(|t| t < services);
+    let mut all = events(m, &[1, 4, RT]);
+    all.retain(|e| {
+        if let Event::Call(cpu, server) = *e
+        {
+            return server < services && (services == m.threads.len() || !serves(cpu));
+        }
+        if let Event::Receive(cpu) | Event::TryReceive(cpu) = *e
+        {
+            return serves(cpu);
+        }
+        live > 4 || !matches!(e, Event::Exit(_) | Event::Cancel(_, Amid::Exit))
+    });
+    let kinds: Vec<_> = all.iter().map(std::mem::discriminant).collect();
+    let share = |e: &Event| {
+        let kind = std::mem::discriminant(e);
+        weight(*e) * 5040 / kinds.iter().filter(|&&k| k == kind).count()
+    };
+    let total: usize = all.iter().map(share).sum();
+    let mut at = draws.below(total.max(1));
+    all.iter().copied().find(|e| {
+        let w = share(e);
+        let hit = at < w;
+        at = at.wrapping_sub(w);
+        hit
+    })
+}
+
+/// Unpinned and pinned fair threads and an RT thread, with short slices, so
+/// that turns run out within few events.
+const SMALL: Threads = &[
+    (2, None),
+    (3, None),
+    (2, None),
+    (3, Some(1)),
+    (1, None),
+    (4, Some(0)),
+    (RT, None),
+];
+
+/// Random runs of `threads`, the first `services` of them servers ([`draw`]),
+/// on `cpus` CPUs: `runs` of 1500 events. Returns the due turns they took.
+fn random_runs(cpus: usize, threads: Threads, services: usize, runs: u64) -> u64
+{
+    let mut due_turns = 0;
+    let mut seen = HashSet::new();
+    for seed in 1..=runs
+    {
+        let mut draws = Draws(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut pair = Pair::new(cpus, threads);
+        for _ in 0..1500
+        {
+            let Some(e) = draw(&pair.model, &mut draws, services)
+            else
+            {
+                break;
+            };
+            seen.insert(std::mem::discriminant(&e));
+            pair.apply(e);
+        }
+        due_turns += pair.model.due_turns.iter().sum::<u64>();
+    }
+    // Every kind of event is drawn, a pull only where a second CPU is.
+    assert_eq!(
+        seen.len(),
+        if cpus > 1 { 17 } else { 16 },
+        "event kinds drawn"
+    );
+    due_turns
+}
+
+// Defect caught: a change to a step of the kernel (a link, a turn, a requeue, a
+// selection) or to the rule that the other side does not make; and an event
+// sequence under which the rule breaks a guarantee.
+#[test]
+fn the_kernel_follows_the_model_through_random_runs()
+{
+    random_runs(2, SMALL, SMALL.len(), 60);
+}
+
+// Defect caught: as above, where two servers answer every call, so that passes
+// follow each other past threads that wait at the tail.
+#[test]
+fn the_kernel_follows_the_model_through_random_service_loads()
+{
+    assert!(random_runs(2, SMALL, 2, 60) > 50, "due turns taken");
+}
+
+/// Two servers, three callers and three threads that only compute, most of
+/// them on the first of two CPUs.
+const LOADED: Threads = &[
+    (3, None),
+    (2, Some(0)),
+    (2, Some(0)),
+    (3, Some(0)),
+    (2, Some(1)),
+    (2, Some(0)),
+    (3, Some(0)),
+    (1, None),
+];
+
+// Defect caught: as above, where the passes of a busy service hold threads at
+// the tail past a turn of the queue.
+#[test]
+fn the_kernel_follows_the_model_through_random_runs_of_a_loaded_cpu()
+{
+    assert!(random_runs(2, LOADED, 2, 60) > 50, "due turns taken");
+}
+
+/// Reach every state that the events of a machine lead to within `depth` of
+/// them, on the model and on the kernel's steps. Returns how many there are.
+fn every_state(cpus: usize, threads: Threads, depth: usize) -> usize
+{
+    let mut seen = HashSet::new();
+    let mut paths = vec![Vec::new()];
+    for _ in 0..depth
+    {
+        let mut next = Vec::new();
+        for path in paths
+        {
+            let mut at = Pair::new(cpus, threads);
+            at.apply_all(&path);
+            for e in events(&at.model, &[1, 2, RT])
+            {
+                // The kernel's side has no copy: each event is applied to a
+                // machine brought here by the path.
+                let mut pair = Pair::new(cpus, threads);
+                pair.apply_all(&path);
+                pair.apply(e);
+                if seen.insert(State::of(&pair.model))
+                {
+                    next.push(pair.events);
+                }
+            }
+        }
+        paths = next;
+    }
+    seen.len()
+}
+
+// Defect caught: as for the random runs, on every state a small machine
+// reaches within a few events.
+#[test]
+fn the_kernel_follows_the_model_through_every_short_sequence()
+{
+    let states = every_state(2, &[(2, None), (1, None), (RT, None)], 4);
+    assert!(states > 1000, "{states} states");
+}
+
+/// A server on the first CPU and callers on the second, which keep the server
+/// busy, and a thread that computes at the tail of the server's queue.
+const BUSY: Threads = &[
+    (2, Some(0)),
+    (2, Some(1)),
+    (2, Some(1)),
+    (2, Some(1)),
+    (2, Some(0)),
+];
+
+/// The callers of [`BUSY`] call its server in turn for `ticks` ticks of its
+/// CPU, one request a tick, the last thread waiting at that CPU's tail.
+fn busy_service(run: &mut Pair, ticks: usize)
+{
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+    run.apply_all(&[Event::Wake(1, 1), Event::Wake(2, 1), Event::Wake(3, 1)]);
+    run.apply(Event::Dispatch(1));
+    for tick in 0..ticks
+    {
+        for _ in 0..3
+        {
+            if run.model.enabled(Event::Dispatch(1))
+            {
+                run.apply(Event::Dispatch(1));
+            }
+            if run.model.cpus[1].runs.is_some()
+            {
+                run.apply(Event::Call(1, 0));
+            }
+        }
+        if run.model.enabled(Event::Dispatch(0))
+        {
+            run.apply(Event::Dispatch(0));
+        }
+        if tick == 0
+        {
+            run.apply(Event::Wake(4, 0));
+        }
+        run.apply(Event::Tick(0));
+        if run.model.cpus[0].runs == Some(0) && run.model.enabled(Event::ReplyReceive(0))
+        {
+            run.apply(Event::ReplyReceive(0));
+        }
+    }
+}
+
+// Defect caught: a server whose callers each lend it a turn of one tick runs
+// one out at every tick, and a tick that read the turn after charging it found
+// the server on its own slice, which it did not charge either, so that a due
+// tail thread never displaced it.
+#[test]
+fn a_due_tail_displaces_a_server_whose_callers_turns_last_one_tick()
+{
+    let threads = &[
+        (2, Some(0)),
+        (1, Some(1)),
+        (1, Some(1)),
+        (1, Some(1)),
+        (2, Some(0)),
+    ];
+    let mut run = Pair::new(2, threads);
+    busy_service(&mut run, 40);
+    assert!(run.model.due_turns[0] > 0, "due turns taken");
+}
+
+// Defect caught: a server that takes a call in the middle of its own turn and
+// then runs a whole slice beside it, when the call brings no tick, so that it
+// holds the tail behind it for almost two turns.
+#[test]
+fn a_call_taken_amid_a_servers_own_turn_leaves_it_the_rest_of_that_turn()
+{
+    let threads = &[
+        (1, Some(0)),
+        (4, Some(0)),
+        (2, Some(0)),
+        (8, Some(0)),
+        (4, Some(1)),
+        (4, Some(1)),
+        (2, Some(1)),
+        (1, Some(1)),
+    ];
+    let mut run = Pair::new(2, threads);
+    // Thread 6 runs out the turn thread 7 lent it, and calls 1 with no tick.
+    run.apply_all(&[Event::Wake(6, 1), Event::Dispatch(1), Event::Receive(1)]);
+    run.apply_all(&[Event::Wake(7, 1), Event::Dispatch(1), Event::Call(1, 6)]);
+    run.apply_all(&[Event::Tick(1), Event::Call(1, 1)]);
+    // Threads 4 and 5 call 0, which runs on their turns until the tail behind
+    // it, 1 and then 2, is due.
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+    run.apply_all(&[Event::Wake(3, 0), Event::Dispatch(0)]);
+    for caller in [4, 5]
+    {
+        run.apply_all(&[
+            Event::Wake(caller, 1),
+            Event::Dispatch(1),
+            Event::Call(1, 0),
+        ]);
+    }
+    run.apply_all(&[Event::Wake(1, 0), Event::Block(0), Event::Wake(2, 0)]);
+    run.apply_all(&[Event::Tick(0); 3]);
+    run.apply(Event::ReplyReceive(0));
+    run.apply_all(&[Event::Tick(0); 3]);
+    // Thread 1 takes the call after three of its four ticks.
+    run.apply_all(&[Event::Tick(0); 3]);
+    run.apply(Event::Receive(0));
+    while run.model.cpus[0].runs == Some(1)
+    {
+        run.apply(Event::Tick(0));
+    }
+    assert_eq!(run.model.cpus[0].clock, 10);
+    assert_eq!(run.model.cpus[0].runs, Some(2));
+}
+
+/// A server, two threads that call it in a loop and two that compute, on the
+/// first CPU, and a caller on the second.
+const MEASURED: Threads = &[
+    (3, Some(0)),
+    (12, Some(0)),
+    (12, Some(0)),
+    (4, Some(0)),
+    (4, Some(0)),
+    (12, Some(1)),
+];
+
+// Defect caught: due turns that come more often than a turn of the queue
+// passes, so that a caller meets the threads at the tail in more of its calls
+// than core/kernel/docs/scheduler.md § Service Call Latency says of D.
+#[test]
+fn few_calls_to_a_service_with_a_backlog_meet_a_due_turn()
+{
+    let (server, asked, remote) = (0, 1, 5);
+    let mut run = Pair::new(2, MEASURED);
+    run.apply_all(&[
+        Event::Wake(server, 0),
+        Event::Dispatch(0),
+        Event::Receive(0),
+    ]);
+    run.apply_all(&[3, 4, asked, 2].map(|t| Event::Wake(t, 0)));
+    run.apply(Event::Wake(remote, 1));
+    let (mut made, mut met, mut requests) = (0u64, 0u64, 0u64);
+    let mut due_at_call = None;
+    while made < 400
+    {
+        let due_turns = run.model.due_turns[0];
+        let step = match run.model.cpus[0].runs
+        {
+            None => Event::Dispatch(0),
+            Some(t) if t == asked || t == 2 =>
+            {
+                if t == asked
+                    && let Some(before) = due_at_call.replace(due_turns)
+                {
+                    made += 1;
+                    met += u64::from(due_turns > before);
+                }
+                Event::Call(0, server)
+            }
+            Some(t) if t == server && run.model.enabled(Event::ReplyReceive(0)) =>
+            {
+                requests += 1;
+                // The other CPU's caller finds the server at work, and every
+                // fourth request takes the server a tick.
+                let tick = requests.is_multiple_of(4).then_some(Event::Tick(0));
+                let meanwhile = [Some(Event::Dispatch(1)), Some(Event::Call(1, server)), tick];
+                for e in meanwhile.into_iter().flatten()
+                {
+                    if run.model.enabled(e)
+                    {
+                        run.apply(e);
+                    }
+                }
+                Event::ReplyReceive(0)
+            }
+            Some(_) => Event::Tick(0),
+        };
+        for e in [step, Event::Return(0)]
+        {
+            if run.model.enabled(e)
+            {
+                run.apply(e);
+            }
+        }
+    }
+    let due_turns = run.model.due_turns[0];
+    assert!(met > 0, "no call meets a due turn");
+    assert!(met <= due_turns, "{met} calls meet {due_turns} due turns");
+    assert!(met * 20 < made, "{met} of {made} calls meet a due turn");
+}
+
+/// Run `steps` on the class without the mechanism `without` turns off, which
+/// breaks the guarantee `broken` names, and on the present class, which keeps
+/// every one.
+fn only_the_present_rule_holds(
+    without: Rule,
+    threads: Threads,
+    broken: &str,
+    steps: impl Fn(&mut Pair),
+)
+{
+    let mut before = Pair::under(without, 2, threads);
+    steps(&mut before);
+    let found = before.model.broken.expect("the rule breaks no guarantee");
+    assert!(found.contains(broken), "{found}");
+    steps(&mut Pair::new(2, threads));
+}
+
+// Defect caught: a pull that links a passed server at the tail of the pulling
+// CPU's queue, so that its caller waits for the threads there.
+#[test]
+fn a_pull_that_drops_the_pass_makes_the_passed_thread_wait_for_the_tail()
+{
+    let without = Rule {
+        pull_keeps_pass: false,
+        ..PRESENT
+    };
+    let threads = &[(2, None), (2, None), (2, Some(1)), (2, Some(1)), (RT, None)];
+    only_the_present_rule_holds(without, threads, "before the passed", |run| {
+        // Thread 1 calls the parked server 0; an RT thread takes their CPU.
+        run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+        run.apply_all(&[Event::Wake(1, 0), Event::Dispatch(0), Event::Call(0, 0)]);
+        run.apply_all(&[Event::Wake(4, 0), Event::Return(0)]);
+        // The second CPU, one thread running and one queued, pulls the server.
+        run.apply_all(&[Event::Wake(2, 1), Event::Dispatch(1), Event::Wake(3, 1)]);
+        run.apply_all(&[Event::Pull(0, 1), Event::Return(1)]);
+        if run.model.cpus[1].runs == Some(2)
+        {
+            run.apply(Event::Yield(1));
+        }
+    });
+}
+
+// Defect caught: a caller's side that claims its reply binding and then hands
+// its turn back, touching a server that its claim let be freed.
+#[test]
+fn a_hand_back_after_the_claim_touches_a_freed_server()
+{
+    let without = Rule {
+        hand_back_first: false,
+        ..PRESENT
+    };
+    only_the_present_rule_holds(without, &[(2, None), (2, None)], "freed server", |run| {
+        run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+        run.apply_all(&[Event::Wake(1, 0), Event::Dispatch(0), Event::Call(0, 0)]);
+        run.apply(Event::Cancel(1, Amid::Exit));
+    });
+}
+
+// Defect caught: a tail thread held behind a server that runs on the turns
+// callers on another CPU lend it, for as long as they call.
+#[test]
+fn without_the_due_point_a_busy_service_starves_the_tail()
+{
+    let without = Rule {
+        due_point: false,
+        ..PRESENT
+    };
+    only_the_present_rule_holds(without, BUSY, "waits at the tail", |run| {
+        busy_service(run, 40);
+    });
+}

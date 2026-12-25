@@ -12,18 +12,23 @@
 //! [`TURN_TICKS`] bits count the ticks, and the rest is the tag of whose turn
 //! it is. A zero tag is the thread's own turn, moved out of its slice by its
 //! call, as the call queues for a receive or binds a fair server
-//! ([`lend_turn_out`], [`lend_and_take_turn`]); a caller's tag ([`lender_tag`]) marks a turn
+//! ([`lend_turn_out`], [`lend_and_take_turn`]), and back into it as it
+//! receives ([`keep_own_turn`]); a caller's tag ([`lender_tag`]) marks a turn
 //! the thread took from that caller with the call it serves ([`take_turn`]).
 //! A turn is moved, never copied: the call moves the caller's remainder out
 //! of its slice, the bind moves it to the server, the reply or a claimant that
 //! ends the call unanswered moves what is left back ([`return_turn`],
 //! [`reclaim_turn`]), and the tick charges it ([`charge_tick`]). Each move
-//! of ticks out of a server's word is a compare-and-swap that holds only while
-//! the word carries the caller's tag, so a claimant on another CPU that wins
-//! the binding and a late one that lost it to a later bind never move a turn
-//! twice. A turn begins at a wake that links the thread at the tail of its
-//! queue ([`start_turn`]), as one does at a slice expiry: a call or a pass
-//! never makes one.
+//! of ticks out of a server's word is one atomic step. A hand-back is a
+//! compare-and-swap that holds only while the word carries the caller's tag.
+//! The bind of a call the server makes in turn takes the ticks and leaves the
+//! tag. A bind that replaces a call still unanswered swaps the word whole, and
+//! the replaced caller gets the ticks the swap found under its tag, or, when
+//! the bind moves no turn, a hand-back as any other ([`give_displaced_turn`]).
+//! So a claimant on another CPU that wins the binding and a late one that lost
+//! it to a later bind never move a turn twice. A turn begins at a wake that
+//! links the thread at the tail of its queue ([`start_turn`]), as one does at a
+//! slice expiry: a call or a pass never makes one.
 //!
 //! The turn's own compare-and-swap, not the claim of the reply binding,
 //! decides who moves it, so a claimant on the caller's side hands the turn
@@ -106,11 +111,16 @@ pub const fn with_more_ticks(word: u64, more: u64) -> u64
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TickCharge
 {
-    /// A tick of a lent turn was charged, or a caller's turn the thread serves
-    /// on has just run out: the slice is not charged and the thread runs on.
-    /// The thread then goes on on its own slice, and the reply sends the
-    /// caller to the tail ([`Returned::RanOut`]).
-    Lent,
+    /// A tick of a caller's turn the thread serves on was charged, the last one
+    /// included: the slice is not charged and the thread runs on, after the
+    /// last on its own slice, and the reply then sends the caller to the tail
+    /// ([`Returned::RanOut`]). It ran the tick on ticks that no thread queued
+    /// behind it counted, so a due tail displaces it
+    /// (`PerCpuScheduler::fair_tick`).
+    Callers,
+    /// A tick of the thread's own turn, not its last, was charged: the slice is
+    /// not charged and the thread runs on.
+    OwnTurn,
     /// The last tick of the thread's own turn, which its call moved out of its
     /// slice, was charged: the slice expires now.
     OwnTurnEnds,
@@ -148,14 +158,19 @@ pub const fn charged(word: u64) -> (Option<u64>, TickCharge)
         return (None, TickCharge::Slice);
     }
     let after = tag(word) | left.saturating_sub(1);
-    if left == 1 && tag(word) == 0
+    let charge = if tag(word) != 0
     {
-        (Some(after), TickCharge::OwnTurnEnds)
+        TickCharge::Callers
+    }
+    else if left == 1
+    {
+        TickCharge::OwnTurnEnds
     }
     else
     {
-        (Some(after), TickCharge::Lent)
-    }
+        TickCharge::OwnTurn
+    };
+    (Some(after), charge)
 }
 
 /// How a reply finds the caller's turn ([`return_turn`]).
@@ -227,7 +242,10 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
 ///
 /// # Safety
 /// `caller` is the thread running on this CPU, with interrupts masked, so no
-/// tick of this CPU, the slice's only other writer, runs meanwhile.
+/// tick of this CPU, the slice's only other writer, runs meanwhile. Its call has
+/// not published it yet, on a send queue or in a reply binding, or has taken it
+/// back off the send queue under the `ep.lock` hold that queued it, so no other
+/// CPU writes a word of its that holds no caller's turn.
 pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 {
     // The level is read as a hint through the pointer, without the sched_lock
@@ -267,14 +285,44 @@ pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
     }
 }
 
+/// Move what is left of the running `server`'s own turn from its word back into
+/// its slice as it receives, the reverse of [`lend_turn_out`]: a caller's turn
+/// that a bind puts in the word then replaces no tick of the server's, and once
+/// that turn is out the server runs on what its own had left, not on a slice
+/// beside it. A caller's turn the word holds is left there.
+///
+/// # Safety
+/// `server` is the thread running on this CPU, with interrupts masked, so no
+/// tick of this CPU, the slice's only other writer, runs meanwhile. Its receive
+/// has not published it yet, on a receive queue or in a parked-receiver slot,
+/// from which a call on another CPU may bind it before it blocks and swap that
+/// call's turn into the word.
+pub unsafe fn keep_own_turn(server: *mut ThreadControlBlock)
+{
+    // SAFETY: server valid (contract); lent_turn is atomic.
+    let word = unsafe { &(*server).lent_turn };
+    let own = word.load(Ordering::Relaxed);
+    if own == 0 || tag(own) != 0
+    {
+        return;
+    }
+    // No other CPU writes the word meanwhile: no bind finds server before its
+    // receive publishes it (contract), a claimant moves a turn only under a
+    // caller's tag, and one is given back only to a caller that is bound.
+    word.store(0, Ordering::Relaxed);
+    // SAFETY: server is the running thread (contract): its slice's only other
+    // writer is this CPU's tick, which cannot run while interrupts are masked.
+    unsafe { (*server).slice_remaining = u32::try_from(own).unwrap_or(u32::MAX) };
+}
+
 /// The fair `server` takes the turn of the fair `caller` whose call it binds,
 /// before the binding publishes, so a claimant that wins the binding later
 /// finds the turn under the caller's tag. The caller keeps its own word's tag,
 /// so a turn it serves on that is given back to it goes on to its own caller.
 /// Returns the server's word before the take, for [`untake_turn`] and
 /// [`give_displaced_turn`], or `None` when the pair is not both fair and
-/// no turn moved. A turn of the server's own that the word held is dropped:
-/// a turn is never gained. A pair that is not both fair drops a [spent](SPENT)
+/// no turn moved. The word holds no turn of the server's own, which its
+/// receive moved back into its slice ([`keep_own_turn`]). A pair that is not both fair drops a [spent](SPENT)
 /// mark from the server's word ([`drop_spent`]).
 ///
 /// # Safety
@@ -399,27 +447,44 @@ pub unsafe fn untake_turn(
     }
 }
 
-/// A rebind displaced `displaced`, the caller the server's word `prior`
-/// held a turn of before [`take_turn`] replaced it: give it back what is
-/// left.
+/// A rebind of the running `server` displaced `displaced`, whose call it
+/// had not answered: give that caller back what is left of its turn. A
+/// [`take_turn`] that moved the next caller's turn in replaced it, so it is
+/// in `prior`, the server's word before. One that moved none left it in the
+/// server's word, from which it is taken as by any claimant that ends the call
+/// ([`reclaim_turn`]); a turn that ran out leaves no [spent](SPENT) mark there,
+/// since the rebind ended the binding a reply would read it for.
 ///
 /// # Safety
-/// `displaced` is null or a valid TCB, pinned by the rebind's swap; `prior`
-/// is what `take_turn` returned for the rebind.
-pub unsafe fn give_displaced_turn(displaced: *mut ThreadControlBlock, prior: Option<u64>)
+/// `server` is the running thread's valid TCB. `displaced` is null or a valid
+/// TCB, pinned by the rebind's swap of `server`'s binding; `prior` is what
+/// `take_turn` returned for the rebind.
+pub unsafe fn give_displaced_turn(
+    server: *mut ThreadControlBlock,
+    displaced: *mut ThreadControlBlock,
+    prior: Option<u64>,
+)
 {
-    let Some(prior) = prior
-    else
-    {
-        return;
-    };
-    // SAFETY: displaced is valid when non-null (contract).
-    if displaced.is_null() || tag(prior) != unsafe { caller_tag(displaced) }
+    if displaced.is_null()
     {
         return;
     }
-    // SAFETY: displaced valid and pinned (contract).
-    unsafe { give_ticks(displaced, ticks(prior)) };
+    let Some(prior) = prior
+    else
+    {
+        // SAFETY: both valid, and the rebind's swap won server's binding of
+        // displaced (contract).
+        unsafe { reclaim_turn(server, displaced) };
+        // SAFETY: server is the running thread, whose rebind has committed.
+        unsafe { drop_spent(server) };
+        return;
+    };
+    // SAFETY: displaced valid (contract).
+    if tag(prior) == unsafe { caller_tag(displaced) }
+    {
+        // SAFETY: displaced valid and pinned (contract).
+        unsafe { give_ticks(displaced, ticks(prior)) };
+    }
 }
 
 /// Who moves a caller's turn back out of its server's word ([`take_back`]).
@@ -547,6 +612,70 @@ pub unsafe fn reclaim_turn(server: *mut ThreadControlBlock, caller: *mut ThreadC
     let _ = unsafe { take_back(server, caller, Taker::Claimant) };
 }
 
+/// A point inside [`claim_as_caller`], for a host test that runs another CPU's
+/// step there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClaimPoint
+{
+    /// The turn is handed back; the binding still names the caller.
+    HandedBack,
+    /// The claim is made or lost: the server may be freed from here on.
+    Claimed,
+}
+
+/// A claimant on the caller's side (a cancel, a timed call's expiry, a fault
+/// redelivery, the caller's dealloc) takes `caller`'s turn back from `server`
+/// ([`reclaim_turn`]) and then claims `server`'s reply binding of it.
+/// Returns whether it won the claim. The claim is the last touch of
+/// `server`: once it empties the server's `reply_tcb`, nothing keeps the
+/// server from being freed, so the hand-back comes first.
+///
+/// # Safety
+/// `caller` is a valid TCB whose `sched_lock` the claimant holds, and the
+/// claimant has re-read under that hold the binding of `caller` to `server`,
+/// which keeps `server` live up to the claim (the CLOSURE LEMMA of
+/// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership).
+pub unsafe fn claim_as_caller(
+    server: *mut ThreadControlBlock,
+    caller: *mut ThreadControlBlock,
+) -> bool
+{
+    // SAFETY: the contract, which is claim_as_caller_with's.
+    unsafe { claim_as_caller_with(server, caller, |_| ()) }
+}
+
+/// [`claim_as_caller`], with `at` run at each of its points.
+///
+/// # Safety
+/// As for [`claim_as_caller`]; `at` frees `server` at
+/// [`ClaimPoint::Claimed`] at the earliest.
+#[inline]
+pub(super) unsafe fn claim_as_caller_with(
+    server: *mut ThreadControlBlock,
+    caller: *mut ThreadControlBlock,
+    mut at: impl FnMut(ClaimPoint),
+) -> bool
+{
+    // SAFETY: the re-read binding keeps server live (contract).
+    unsafe { reclaim_turn(server, caller) };
+    at(ClaimPoint::HandedBack);
+    // SAFETY: as above, up to this compare-and-swap, the last access to it;
+    // reply_tcb is atomic.
+    let won = unsafe {
+        (*server)
+            .reply_tcb
+            .compare_exchange(
+                caller,
+                core::ptr::null_mut(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    };
+    at(ClaimPoint::Claimed);
+    won
+}
+
 /// A wake links the fair `tcb`, at level `priority` read under its
 /// `sched_lock`, at the tail of its queue: it starts a fresh turn of its own,
 /// a full quantum in its word, which the tick charges before the slice and
@@ -634,16 +763,16 @@ mod tests
         // which the slice is charged again.
         let mut word = lender_tag(CALLER) | 2;
         let (after, what) = charged(word);
-        assert_eq!(what, TickCharge::Lent);
+        assert_eq!(what, TickCharge::Callers);
         word = after.unwrap();
         let (after, what) = charged(word);
-        assert_eq!(what, TickCharge::Lent);
+        assert_eq!(what, TickCharge::Callers);
         word = after.unwrap();
         assert_eq!(word, lender_tag(CALLER));
         assert_eq!(charged(word), (None, TickCharge::Slice));
 
         // The thread's own turn: its last tick expires the slice.
-        assert_eq!(charged(2), (Some(1), TickCharge::Lent));
+        assert_eq!(charged(2), (Some(1), TickCharge::OwnTurn));
         assert_eq!(charged(1), (Some(0), TickCharge::OwnTurnEnds));
         assert_eq!(charged(0), (None, TickCharge::Slice));
     }
@@ -662,9 +791,9 @@ mod tests
         lend(caller);
         let _ = take(server, caller);
         assert!(holds_callers_turn(word(server)));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         assert!(holds_callers_turn(word(server)));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         assert!(!holds_callers_turn(word(server)));
         reclaim(server, caller);
         assert!(!holds_callers_turn(word(server)));
@@ -721,10 +850,10 @@ mod tests
         unsafe { untake_turn(s, c, prior) }
     }
 
-    fn displaced(d: *mut ThreadControlBlock, prior: Option<u64>)
+    fn displaced(s: *mut ThreadControlBlock, d: *mut ThreadControlBlock, prior: Option<u64>)
     {
         // SAFETY: as above.
-        unsafe { give_displaced_turn(d, prior) }
+        unsafe { give_displaced_turn(s, d, prior) }
     }
 
     fn back(s: *mut ThreadControlBlock, c: *mut ThreadControlBlock) -> Returned
@@ -781,15 +910,15 @@ mod tests
         assert_eq!(take(server, caller), Some(0));
         assert_eq!(word(caller), 0);
         assert_eq!(word(server), lender_tag(CALLER) | 7);
-        assert_eq!(tick(server), TickCharge::Lent);
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
+        assert_eq!(tick(server), TickCharge::Callers);
         assert_eq!(slice(server), 4);
         assert_eq!(back(server, caller), Returned::InTime);
         assert_eq!((word(caller), word(server)), (5, 0));
         // The caller spends what came back, then its slice expires.
         for _ in 0..4
         {
-            assert_eq!(tick(caller), TickCharge::Lent);
+            assert_eq!(tick(caller), TickCharge::OwnTurn);
         }
         assert_eq!(tick(caller), TickCharge::OwnTurnEnds);
         assert_eq!(tick(caller), TickCharge::Slice);
@@ -806,7 +935,7 @@ mod tests
         let server = tcb(SERVER, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         assert_eq!(tick(server), TickCharge::Slice);
         assert_eq!(back(server, caller), Returned::RanOut);
         assert_eq!((word(caller), word(server)), (0, 0));
@@ -830,7 +959,7 @@ mod tests
         assert_eq!(word(thread), quantum());
         for _ in 1..quantum()
         {
-            assert_eq!(tick(thread), TickCharge::Lent);
+            assert_eq!(tick(thread), TickCharge::OwnTurn);
         }
         assert_eq!(tick(thread), TickCharge::OwnTurnEnds);
 
@@ -859,7 +988,7 @@ mod tests
         start(thread);
         for _ in 1..low
         {
-            assert_eq!(tick_at(thread, low), TickCharge::Lent);
+            assert_eq!(tick_at(thread, low), TickCharge::OwnTurn);
         }
         assert_eq!(tick_at(thread, low), TickCharge::OwnTurnEnds);
 
@@ -873,7 +1002,7 @@ mod tests
         let server = tcb(SERVER, low, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick_at(server, 1), TickCharge::Lent);
+        assert_eq!(tick_at(server, 1), TickCharge::Callers);
         assert_eq!(word(server), lender_tag(CALLER + 1) | 4);
         assert_eq!(tick_at(server, rt), TickCharge::Slice);
         assert_eq!(back(server, caller), Returned::RanOut);
@@ -906,7 +1035,7 @@ mod tests
         let spent = spent_tag(lender_tag(CALLER));
         assert_eq!(word(first), spent);
         assert_eq!(word(caller), 0);
-        assert_eq!(tick(second), TickCharge::Lent);
+        assert_eq!(tick(second), TickCharge::Callers);
         assert_eq!(back(second, first), Returned::InTime);
         assert_eq!((word(first), slice(first)), (spent, 4));
         assert_eq!(tick(first), TickCharge::Slice);
@@ -927,7 +1056,7 @@ mod tests
         let ran_out = tcb(CALLER + 3, LEVEL, 1);
         lend(ran_out);
         assert_eq!(take(first, ran_out), Some(0));
-        assert_eq!(tick(first), TickCharge::Lent);
+        assert_eq!(tick(first), TickCharge::Callers);
         reclaim(first, ran_out);
         assert_eq!(word(first), spent_tag(lender_tag(CALLER + 3)));
         let slice_before = slice(first);
@@ -954,7 +1083,7 @@ mod tests
         let server = tcb(SERVER, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         assert_eq!(back(server, caller), Returned::RanOut);
         assert_eq!((word(caller), word(server)), (0, 0));
@@ -963,7 +1092,7 @@ mod tests
         let server = tcb(SERVER + 1, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         assert_eq!(word(caller), 5);
         assert_eq!(back(server, caller), Returned::NotHeld);
@@ -987,7 +1116,7 @@ mod tests
         let nested = tcb(SERVER + 1, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         let spent = spent_tag(lender_tag(CALLER));
         assert_eq!(word(server), spent);
@@ -1013,7 +1142,7 @@ mod tests
         let server = tcb(SERVER, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         assert_ne!(word(server), 0);
 
@@ -1028,7 +1157,7 @@ mod tests
         let server = tcb(SERVER + 1, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         // SAFETY: server is a live TCB of this test.
         unsafe { (*server).priority = rt };
@@ -1064,7 +1193,7 @@ mod tests
         assert_eq!(slice(first), 4);
         assert_eq!(take(second, first), Some(0));
         assert_eq!(word(first), lender_tag(CALLER));
-        assert_eq!(tick(second), TickCharge::Lent);
+        assert_eq!(tick(second), TickCharge::Callers);
         assert_eq!(back(second, first), Returned::InTime);
         assert_eq!(word(first), lender_tag(CALLER) | 5);
         assert_eq!(back(first, caller), Returned::InTime);
@@ -1087,7 +1216,7 @@ mod tests
         let rebind = take(server, late);
         reclaim(server, early);
         assert_eq!(word(server), lender_tag(CALLER + 1) | 3);
-        displaced(early, rebind);
+        displaced(server, early, rebind);
         assert_eq!(word(early), 5);
         untake(server, late, rebind);
         assert_eq!(word(late), 3);
@@ -1098,5 +1227,29 @@ mod tests
         assert_eq!((word(rt), slice(rt)), (0, 10));
         assert_eq!(take(server, rt), None);
         assert_eq!(back(server, rt), Returned::NotHeld);
+    }
+
+    // Defect caught: a bind that moves no turn, over a call still unanswered,
+    // leaving that call's turn with the server, which runs on it beside the
+    // fresh turn its caller wakes on; or leaving a mark on one that ran out.
+    #[test]
+    fn a_bind_that_moves_no_turn_gives_a_displaced_callers_turn_back()
+    {
+        for spent in 0..=2
+        {
+            let early = tcb(CALLER, LEVEL, 2);
+            let rt = tcb(CALLER + 1, super::super::RT_PRIORITY_MIN, 10);
+            let server = tcb(SERVER, LEVEL, 4);
+            lend(early);
+            let _ = take(server, early);
+            for _ in 0..spent
+            {
+                assert_eq!(tick(server), TickCharge::Callers);
+            }
+            let rebind = take(server, rt);
+            assert_eq!(rebind, None);
+            displaced(server, early, rebind);
+            assert_eq!((word(early), word(server)), (2 - spent, 0));
+        }
     }
 }

@@ -904,16 +904,24 @@ pub struct ThreadControlBlock
     /// Remaining preemption timer ticks before this thread is descheduled.
     /// Owned by the CPU the thread is current on: that CPU's `timer_tick`
     /// writes it under that CPU's `scheduler.lock`, and the thread's own call
-    /// moves it into [`lent_turn`](Self::lent_turn) with interrupts masked
-    /// (`sched::turn::lend_turn_out`), so no tick runs between.
+    /// moves it into [`lent_turn`](Self::lent_turn) and its receive back
+    /// (`sched::turn::lend_turn_out`, `keep_own_turn`), with interrupts masked,
+    /// so no tick runs between.
     pub slice_remaining: u32,
 
     /// The turn this thread runs on before its slice, tagged with whose turn
     /// it is ([`sched::turn`](super::turn)): its own, moved out of its slice
     /// at its call, or the caller's whose call it serves. Zero when it holds
-    /// none. Written by atomic read-modify-writes only: by the thread's own
-    /// call, the bind that takes a caller's turn, the reply or the claimant
-    /// that gives one back, and the tick of the CPU running the thread.
+    /// none. Another CPU writes it by an atomic read-modify-write only: the
+    /// bind that takes a caller's turn, the reply or the claimant that gives
+    /// one back, the wake that starts one. So does the tick of the CPU running
+    /// the thread. The thread's own call and receive read the word and then
+    /// store it, with interrupts masked, only when it holds no caller's turn,
+    /// and before they publish the thread on a wait queue, in a
+    /// parked-receiver slot or in a reply binding, or once the call has taken it
+    /// back off the send queue under the lock hold that queued it. While the
+    /// thread is unpublished no other CPU writes such a word; from the publish
+    /// on a bind may, though the thread has not blocked yet.
     pub lent_turn: core::sync::atomic::AtomicU64,
 
     /// Hard CPU affinity (`AFFINITY_ANY` = `0xFFFF_FFFF` means no hard affinity).
@@ -993,9 +1001,7 @@ pub struct ThreadControlBlock
 
     /// Global single-link tag: the priority level this TCB is currently linked
     /// at, or `-1` when not on any run queue. The level is the one its linker
-    /// passed, which names the run queue it is on: a fair thread the load
-    /// balancer pulled is tagged with the lowest fair level, which names the
-    /// same fair queue as its own. Written only under the owning
+    /// passed, which names the run queue it is on. Written only under the owning
     /// `PerCpuScheduler.lock` (set in `PerCpuScheduler::enqueue`, cleared in
     /// `dequeue_highest` / `remove_from_queue`). The enqueue chokepoint rejects a
     /// TCB whose tag is already `>= 0`, enforcing "Ready ⇒ linked on exactly one

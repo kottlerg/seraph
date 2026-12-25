@@ -163,5 +163,6 @@ remount-survive testing is tracked as a follow-up.
 
 ## Summarized By
 
+[Power Management](../../../../docs/power-management.md),
 [Filesystem Driver Protocol](../../docs/fs-driver-protocol.md),
 [services/fs/fat/README.md](../README.md)

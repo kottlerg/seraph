@@ -23,8 +23,10 @@ pub mod stack_guard;
 pub mod tag_allocator;
 #[cfg(not(test))]
 pub mod tlb_shootdown;
+pub mod user_span;
 
 pub use buddy::{BuddyAllocator, PAGE_SIZE};
+pub use user_span::UserSpan;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -80,28 +82,26 @@ pub fn check_user_base(virt_base: u64) -> Result<(), syscall::SyscallError>
     Ok(())
 }
 
-/// The `(base, end)` of the `page_count` pages from `virt_base` that a memory
-/// syscall (`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`,
-/// `SYS_MMIO_MAP`, `SYS_ASPACE_HARVEST`, the source of `SYS_MEMORY_WRITE`)
-/// names, once the range is checked to lie wholly in the user range.
+/// The span of the `page_count` pages from `virt_base` that a memory syscall
+/// (`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`, `SYS_MMIO_MAP`,
+/// `SYS_ASPACE_HARVEST`, the source of `SYS_MEMORY_WRITE`) names, or of the
+/// page `SYS_IPC_BUFFER_SET` registers, once checked to lie wholly in the user
+/// range.
 ///
-/// The range returned is the checked one clamped to the user half as data
-/// (`nospec::mask_span_u64` against `user_va_top()`): architecturally it is
-/// `(virt_base, virt_base + page_count pages)`, and on a path past a
+/// The span is [`UserSpan::new`]'s, clamped as data: on a path past a
 /// mispredicted check it is empty, so a page-table walk over it never reaches
-/// the kernel half of the root (core/kernel/docs/capability-internals.md
-/// § Speculative-Execution Hardening). A caller walks the range returned, not
-/// its arguments.
+/// the kernel half of the root. A caller walks the span returned, not its
+/// arguments.
 ///
 /// # Errors
 /// - `InvalidAddress`: the base fails [`check_user_base`], or the range ends
 ///   past `user_va_top()`.
 /// - `InvalidArgument`: `page_count` is zero, or the range's size or end
 ///   overflows.
-pub fn user_page_range(
+pub fn user_page_range<S>(
     virt_base: u64,
     page_count: usize,
-) -> Result<(u64, u64), syscall::SyscallError>
+) -> Result<UserSpan<S>, syscall::SyscallError>
 {
     use syscall::SyscallError;
 
@@ -110,22 +110,11 @@ pub fn user_page_range(
     {
         return Err(SyscallError::InvalidArgument);
     }
-    let virt_end = page_count
+    let bytes = page_count
         .checked_mul(PAGE_SIZE)
-        .and_then(|bytes| virt_base.checked_add(bytes as u64))
+        .filter(|&bytes| virt_base.checked_add(bytes as u64).is_some())
         .ok_or(SyscallError::InvalidArgument)?;
-    if virt_end > user_va_top()
-    {
-        return Err(SyscallError::InvalidAddress);
-    }
-    // `virt_end` lies above `virt_base`, so the difference does not wrap, and
-    // the clamped span's end is at most `user_va_top()`.
-    let (base, len) = crate::arch::nospec::mask_span_u64(
-        virt_base,
-        virt_end.wrapping_sub(virt_base),
-        user_va_top(),
-    );
-    Ok((base, base.wrapping_add(len)))
+    UserSpan::new(virt_base, bytes)
 }
 
 /// Physical frame allocator, populated as the first act of Phase 3
@@ -203,10 +192,17 @@ where
 #[cfg(test)]
 mod tests
 {
-    use super::{PAGE_SIZE, check_user_base, in_user_range, user_page_range, user_va_top};
+    use super::user_span::Target;
+    use super::{PAGE_SIZE, check_user_base, in_user_range, user_va_top};
     use syscall::{SyscallError, USER_VA_FLOOR};
 
     const PAGE: u64 = PAGE_SIZE as u64;
+
+    /// The `(base, end)` of the range `super::user_page_range` returns.
+    fn user_page_range(base: u64, pages: usize) -> Result<(u64, u64), SyscallError>
+    {
+        super::user_page_range::<Target>(base, pages).map(super::UserSpan::bounds)
+    }
 
     #[test]
     fn the_user_range_starts_at_the_floor_and_ends_below_the_top()

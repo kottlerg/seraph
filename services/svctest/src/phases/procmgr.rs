@@ -2528,12 +2528,12 @@ pub fn procmgr_refusals_phase(_: &Caps)
 /// and env it cannot deliver intact (see
 /// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`,
 /// **argv and env**). Before it acquires anything for the child: a header
-/// longer than its cap, an argv/env cap that is not a Memory cap, the flag
-/// without the cap, and a label still carrying the former inline argv fields
-/// in bits `[32..64]`. During the copy, after it registers the child with
-/// memmgr: a Memory cap the kernel will not map for it, and, on the child's
-/// copy, a blob whose NULs disagree with its count or that lacks its final
-/// NUL. [`create_process_argv_env_refusals`] covers the `CREATE_PROCESS`
+/// longer than its cap, a count of strings in an empty blob, an argv/env cap
+/// that is not a Memory cap, the flag without the cap, and a label still
+/// carrying the former inline argv fields in bits `[32..64]`. During the
+/// copy, after it registers the child with memmgr: a Memory cap the kernel
+/// will not map for it, and, on the child's copy, a blob whose NULs disagree
+/// with its count or that lacks its final NUL. [`create_process_argv_env_refusals`] covers the `CREATE_PROCESS`
 /// side. A spawn afterwards in [`procmgr_refusals_phase`] shows procmgr still
 /// serves.
 fn argv_env_refusals()
@@ -2546,8 +2546,9 @@ fn argv_env_refusals()
     let blob = b"/system/tests/fixtures/programs/spawn-target\0";
     let len = blob.len() as u64;
     let page = syscall_abi::PAGE_SIZE;
-    let cells: [(&str, [u64; 4]); 3] = [
+    let cells: [(&str, [u64; 4]); 4] = [
         ("a header longer than its one-page cap", [page + 1, 1, 0, 0]),
+        ("an argv count on empty blobs", [0, 5, 0, 0]),
         ("an argv count its NULs disagree with", [len, 2, 0, 0]),
         (
             "an argv blob without its final NUL",
@@ -2644,10 +2645,14 @@ fn create_process_argv_env_refusals()
     let blob = b"/system/tests/fixtures/programs/spawn-target\0";
     let len = blob.len() as u64;
     let page = syscall_abi::PAGE_SIZE;
-    let cells: [(&str, [u64; 4]); 2] = [
+    let cells: [(&str, [u64; 4]); 3] = [
         (
             "CREATE_PROCESS with a header longer than its cap",
             [page + 1, 1, 0, 0],
+        ),
+        (
+            "CREATE_PROCESS with an argv count on empty blobs",
+            [0, 5, 0, 0],
         ),
         (
             "CREATE_PROCESS with an argv count its NULs disagree with",

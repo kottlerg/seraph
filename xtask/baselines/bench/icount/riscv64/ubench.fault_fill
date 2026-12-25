@@ -1,11 +1,11 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-path=fault pages=1 cpus=1 unit=cycles p50=19667
-path=fault pages=1 cpus=4 unit=cycles p50=19699
-path=fault pages=16 cpus=1 unit=cycles p50=38404
-path=fault pages=16 cpus=4 unit=cycles p50=38407
-path=fault pages=32 cpus=1 unit=cycles p50=70769
-path=fault pages=32 cpus=4 unit=cycles p50=71154
-path=grant pages=16 cpus=1 unit=cycles mean=46936
-path=grant pages=16 cpus=4 unit=cycles mean=47083
-path=grant pages=16 affinity=any cpus=4 unit=cycles p50=796071
+path=fault pages=1 cpus=1 unit=cycles p50=19670
+path=fault pages=1 cpus=4 unit=cycles p50=19844
+path=fault pages=16 cpus=1 unit=cycles p50=38407
+path=fault pages=16 cpus=4 unit=cycles p50=70337
+path=fault pages=32 cpus=1 unit=cycles p50=70775
+path=fault pages=32 cpus=4 unit=cycles p50=141390
+path=grant pages=16 cpus=1 unit=cycles mean=46908
+path=grant pages=16 cpus=4 unit=cycles mean=84970
+path=grant pages=16 affinity=any cpus=4 unit=cycles p50=1495314

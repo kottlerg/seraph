@@ -1533,7 +1533,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 cspace: new_cs_ptr,
                 cspace_id: new_cs_id,
                 cspace_epoch: new_cs_epoch,
-                ipc_buffer: 0,
+                ipc_buffer: None,
                 wakeup_value: 0,
                 wakeup_tag: 0,
                 iopb: core::ptr::null_mut(),

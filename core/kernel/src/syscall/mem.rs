@@ -23,6 +23,8 @@
 use super::long_call::Pieces;
 #[cfg(not(test))]
 use super::{Progress, UserFrame};
+#[cfg(not(test))]
+use crate::mm::user_span::Target;
 // The host-test stubs keep the arch frame type in their signatures.
 #[cfg(test)]
 use crate::arch::current::trap_frame::TrapFrame;
@@ -74,7 +76,8 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<Progress, SyscallError>
     let (prot_bits, shared_text) = split_prot(prot_bits)?;
     // The range lies wholly in the user range, above `USER_VA_FLOOR`; the
     // walk below covers the range clamped as data (`mm::user_page_range`).
-    let (virt_base, virt_end) = crate::mm::user_page_range(virt_base, page_count)?;
+    let (virt_base, virt_end) =
+        crate::mm::user_page_range::<Target>(virt_base, page_count)?.bounds();
     // Bytes the range spans; `virt_end` lies above `virt_base`, so the
     // difference does not wrap.
     let mapping_size = virt_end.wrapping_sub(virt_base);
@@ -874,7 +877,8 @@ pub fn sys_mem_unmap(tf: UserFrame) -> Result<Progress, SyscallError>
 
     // The range lies wholly in the user range, above `USER_VA_FLOOR`; the
     // walk below covers the range clamped as data (`mm::user_page_range`).
-    let (virt_base, virt_end) = crate::mm::user_page_range(virt_base, page_count)?;
+    let (virt_base, virt_end) =
+        crate::mm::user_page_range::<Target>(virt_base, page_count)?.bounds();
     // The page count the region teardown walks, from the clamped range: it is
     // `page_count` architecturally, and 0 on a path past a mispredicted check.
     let page_count = virt_end
@@ -1000,7 +1004,8 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<Progress, SyscallError>
 
     // The range lies wholly in the user range, above `USER_VA_FLOOR`; the
     // walk below covers the range clamped as data (`mm::user_page_range`).
-    let (virt_base, virt_end) = crate::mm::user_page_range(virt_base, page_count)?;
+    let (virt_base, virt_end) =
+        crate::mm::user_page_range::<Target>(virt_base, page_count)?.bounds();
 
     // Parse new protection bits (MAP_WRITABLE / MAP_EXECUTABLE share the Memory
     // rights bit positions; asserted in abi/syscall).
@@ -1268,7 +1273,8 @@ pub fn sys_aspace_harvest(tf: UserFrame) -> Result<u64, crate::uaccess::Restarta
     let page_count = usize::try_from(pages).map_err(|_| SyscallError::InvalidArgument)?;
     // The range lies wholly in the user range, above `USER_VA_FLOOR`; the
     // walk covers the range clamped as data (`mm::user_page_range`).
-    let (virt_base, virt_end) = crate::mm::user_page_range(virt_base, page_count)?;
+    let (virt_base, virt_end) =
+        crate::mm::user_page_range::<Target>(virt_base, page_count)?.bounds();
     // The page count the walk covers, from the clamped range: `page_count`
     // architecturally, and 0 on a path past a mispredicted range check. The
     // `MAX_HARVEST_PAGES` bound above is a branch, so the count is bounded
@@ -1289,15 +1295,7 @@ pub fn sys_aspace_harvest(tf: UserFrame) -> Result<u64, crate::uaccess::Restarta
     {
         return Err(SyscallError::InvalidArgument.into());
     };
-    // The bitmap must be non-null and lie wholly in the user half.
-    let user_va_top = crate::mm::user_va_top();
-    if bitmap_ptr == 0
-        || bitmap_ptr
-            .checked_add(bitmap.len() as u64)
-            .is_none_or(|end| end > user_va_top)
-    {
-        return Err(SyscallError::InvalidAddress.into());
-    }
+    let bitmap_span = crate::mm::UserSpan::new(bitmap_ptr, bitmap.len())?;
 
     // ── Capability lookup ─────────────────────────────────────────────────────
 
@@ -1329,11 +1327,9 @@ pub fn sys_aspace_harvest(tf: UserFrame) -> Result<u64, crate::uaccess::Restarta
     // holds `page_count.div_ceil(8)` bytes.
     let accessed = unsafe { aspace.read_accessed(virt_base, page_count, bitmap) };
     // Nothing has changed yet, so a fault on the copy restarts the call
-    // cleanly (core/kernel/docs/syscalls.md § Restartable Syscalls). The span
-    // was range-validated above; a fault on it reaches the dispatcher as a
-    // restartable fault.
-    // SAFETY: bitmap is valid for its length; bitmap_ptr is the validated span.
-    unsafe { crate::uaccess::copy_to_user_restartable(bitmap_ptr, bitmap.as_ptr(), bitmap.len()) }?;
+    // cleanly (core/kernel/docs/syscalls.md § Restartable Syscalls): it reaches
+    // the dispatcher as a restartable fault.
+    crate::uaccess::copy_to_user_restartable(bitmap_span, bitmap)?;
     // A split demotes each warm large leaf the clear reaches, so the next
     // harvest reads its pages one by one (core/kernel/docs/memory-internals.md
     // § Large Leaves).
@@ -2436,6 +2432,8 @@ fn copy_rest(
 pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::RestartableError>
 {
     use crate::mm::PAGE_SIZE;
+    use crate::mm::address_space::SourceStop;
+    use crate::mm::user_span::Caller;
     use crate::syscall::current_tcb;
 
     let memory_idx = tf.arg(0);
@@ -2451,7 +2449,7 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::Resta
     // `USER_VA_FLOOR`; the walks read the range clamped as data
     // (`mm::user_page_range`), which a path past a mispredicted check sees
     // empty, at user address 0.
-    let (src_base, _) = crate::mm::user_page_range(tf.arg(3), page_count)?;
+    let src = crate::mm::user_page_range::<Caller>(tf.arg(3), page_count)?;
     // SAFETY: current_tcb() returns the current thread; syscall context
     // ensures it is set.
     let tcb = unsafe { current_tcb() };
@@ -2472,17 +2470,26 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::Resta
 
     // Page `done` of the source: inside the checked range, so neither the
     // product nor the sum wraps.
-    let source = |done: usize| src_base.wrapping_add((done as u64).wrapping_mul(PAGE_SIZE as u64));
+    let source = |done: usize| {
+        src.base()
+            .wrapping_add((done as u64).wrapping_mul(PAGE_SIZE as u64))
+    };
     let pin = |done: usize, pages: usize| {
         let mut pins = SourcePins::new();
-        // SAFETY: aspace stays allocated for the call (above); [src, src +
-        // pages pages) lies in its user half (checked above); the batch holds
-        // no lock yet (store_pages runs this before store_batch), so no
-        // pt_lock and no lock a shootdown IPI's handler takes, and no Memory
-        // object's lock, under which no pt_lock is taken; the pin closure
-        // takes no lock.
-        let walked =
-            unsafe { aspace.pin_source_frames(source(done), pages, |phys| pins.push(phys)) };
+        let batch = src.part(done.wrapping_mul(PAGE_SIZE), pages.wrapping_mul(PAGE_SIZE));
+        let Some(batch) = batch
+        else
+        {
+            // A batch lies in the source architecturally. Past a mispredicted
+            // check the source is empty, and so is its part.
+            return (pins, Err((0, SourceStop::NotRam)));
+        };
+        // SAFETY: aspace is the caller's and stays allocated for the call
+        // (above); the batch holds no lock yet (store_pages runs this before
+        // store_batch), so no pt_lock and no lock a shootdown IPI's handler
+        // takes, and no Memory object's lock, under which no pt_lock is taken;
+        // the pin closure takes no lock.
+        let walked = unsafe { aspace.pin_source_frames(batch, |phys| pins.push(phys)) };
         (pins, walked)
     };
     let end = store_pages(
@@ -2491,7 +2498,7 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::Resta
         page_count,
         pin,
         |done, dst, len, (pins, walked)| {
-            let src = source(done);
+            let batch_va = source(done);
             // At most the span's pages: the span store_batch gives is the
             // batch's, which the pins were taken for, and a span clamped as
             // data is written no further than its length.
@@ -2514,7 +2521,7 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::Resta
             drop(pins);
             walked.map_err(|(stored, stop)| BatchFailure {
                 stored,
-                error: source_stop_error(stop, src, stored),
+                error: source_stop_error(stop, batch_va, stored),
             })
         },
     )?;
@@ -2524,7 +2531,7 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::Resta
         Pieces::Stopped(done) => Progress::Continued(tf.continue_call(&write_rest(
             offset_pages,
             page_count,
-            src_base,
+            src.base(),
             done,
         ))),
     })

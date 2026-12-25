@@ -433,6 +433,7 @@ dependencies = [
  "logd-codec",
  "namespace-protocol",
  "objsig",
+ "procmgr-process-table",
  "sessiond-config",
  "sessiond-owners",
  "storage-statement",

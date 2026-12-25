@@ -29,6 +29,8 @@
 
 #[cfg(not(test))]
 use super::UserFrame;
+#[cfg(not(test))]
+use crate::mm::user_span::Target;
 // The host-test stubs keep the arch frame type in their signatures.
 #[cfg(test)]
 use crate::arch::current::trap_frame::TrapFrame;
@@ -648,7 +650,8 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<super::Progress, SyscallError>
     let page_count = (mmio_size / PAGE_BYTES) as usize;
     // The walk below covers the range clamped as data
     // (`mm::user_page_range`).
-    let (virt_base, virt_end) = crate::mm::user_page_range(virt_base, page_count)?;
+    let (virt_base, virt_end) =
+        crate::mm::user_page_range::<Target>(virt_base, page_count)?.bounds();
     // The region's physical end. A device region the kernel provisioned
     // cannot pass the end of the address space; the check refuses one that
     // would rather than wrap it.

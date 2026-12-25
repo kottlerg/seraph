@@ -94,7 +94,7 @@ is in [core/kernel/docs/syscalls.md](syscalls.md).
 | `SYS_ENDPOINT_BADGE` → the badge of an Endpoint cap the caller holds, to a caller that holds `RECEIVE` on the same endpoint (a derivation badge the endpoint's server or a minter it trusts chose); no capability or kernel address | `cap::sys_endpoint_badge` | c |
 | `SYS_ENDPOINT_IDENTIFY` → whether a cap the caller holds names the endpoint of a cap it holds with `IDENTIFY` (`0` or `1`), a cap of another type answering as one on another endpoint does; no badge, rights word, capability, or kernel address | `cap::sys_endpoint_identify` | d |
 | `SYS_SBI_CALL` → a status (`SBI_CALL_DONE` or `SBI_CALL_FIRMWARE_ERROR`) and the firmware's `sbiret.value` on success or `sbiret.error` on a firmware error (RISC-V; args caller-supplied) | `sbi::sys_sbi_call` | d |
-| `SYS_IPC_BUFFER_SET` → status only (validates user-half, page-aligned VA) | `syscall::sys_ipc_buffer_set` | (no output) |
+| `SYS_IPC_BUFFER_SET` → status only (validates user-range, page-aligned VA) | `syscall::sys_ipc_buffer_set` | (no output) |
 | Cap split / merge / create / derive handlers → opaque cap handles | `mem::sys_memory_split`, `hw::sys_mmio_split`, `hw::sys_mmio_merge`, `cap::sys_cap_derive` | c |
 | IPC `Message` label / badge / data[] / cap_slots[] | `ipc::message::Message`, `ipc::{read_ipc_buf, write_ipc_buf, read_data_words, deliver_data_words, write_cap_results}` | b/c |
 | Fault message `kind` / `d1` / `d2` / `ip` (user VA or hardware code) + label / badge, and, on a forwarded fault, data word 4 (the forwarding handler's reason word) | `ipc::fault::FaultInfo`, `ipc::fault::deliver_once`, `redirect_user_page_fault`, `redirect_user_exception`, `fault_info_for`, `syscall::deliver_copy_fault` | b/d |

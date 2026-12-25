@@ -53,6 +53,8 @@ procmgr/
 │                                 serialisation, and the records of the
 │                                 verified-index handles, the anchor
 │                                 sets and the tree creators
+│   └── fuzz/procmgr-create/seeds/ # The seeds of the create decoders' fuzz
+│                                 target, replayed by a host test
 ├── src/
 │   ├── main.rs                 # main() (std runtime), request workers, reaper
 │   ├── crash.rs                # Crash endpoint, its decliner, the handover

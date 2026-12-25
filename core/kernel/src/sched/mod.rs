@@ -3841,7 +3841,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         cspace: core::ptr::null_mut(),
         cspace_id: 0,
         cspace_epoch: 0,
-        ipc_buffer: 0,
+        ipc_buffer: None,
         wakeup_value: 0,
         wakeup_tag: 0,
         iopb: core::ptr::null_mut(),

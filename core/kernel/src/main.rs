@@ -1786,7 +1786,7 @@ unsafe fn kernel_entry_post_rebase(
                         trap_frame: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                         syscall_nr: core::sync::atomic::AtomicU64::new(u64::MAX),
                         address_space: init_as_ptr,
-                        ipc_buffer: 0,
+                        ipc_buffer: None,
                         wakeup_value: 0,
                         wakeup_tag: 0,
                         iopb: core::ptr::null_mut(),

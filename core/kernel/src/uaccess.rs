@@ -11,12 +11,11 @@
 //! fixup: a fault on an unmapped or read-only user span returns
 //! [`SyscallError::InvalidAddress`] instead of panicking the kernel.
 //!
-//! Callers SHOULD still range-validate the user pointer (user half, alignment,
-//! length) before copying — that rejects the common bad-pointer case cheaply
-//! without taking a fault, and (critically) keeps the copy from touching a
-//! kernel-half VA, which SMAP/SUM do not protect. Fault recovery is the backstop
-//! for an in-range span that is unmapped or read-only, including a TOCTOU unmap
-//! after validation.
+//! Every helper takes the user side as a [`UserSpan`], which only a check that
+//! the range lies in the user range makes (`crate::mm::user_span`), so no copy
+//! touches a kernel-half VA, which SMAP/SUM do not protect. Fault recovery is
+//! for a checked span that is unmapped or read-only, including one unmapped
+//! after the check.
 //!
 //! The restartable copies ([`copy_to_user_restartable`],
 //! [`copy_from_user_restartable`]) report the faulting address instead, so the
@@ -34,6 +33,8 @@
 //! direct map and refuse device memory, so no caller mapping makes one call
 //! touch a page of device registers.
 
+use crate::mm::UserSpan;
+use crate::mm::user_span::Caller;
 #[cfg(not(test))]
 use syscall::SyscallError;
 
@@ -72,62 +73,88 @@ impl From<SyscallError> for RestartableError
     }
 }
 
-/// The faulting VA of a copy of `len` bytes at user address `user` that the
-/// arch primitive left with `left` bytes (at least 1, at most `len`) not copied.
-///
-/// The caller range-validated the span `user..user + len` into the user half,
-/// so the sum cannot wrap.
-fn fault_va(user: u64, len: usize, left: usize) -> u64
+/// The faulting VA of a copy of the whole of `span` that the arch primitive
+/// left with `left` bytes (at least 1, at most the span's size) not copied.
+fn fault_va(span: UserSpan<Caller>, left: usize) -> u64
 {
-    user.wrapping_add(len.saturating_sub(left) as u64)
+    // Inside the span, which does not wrap.
+    span.base()
+        .wrapping_add(span.size().saturating_sub(left) as u64)
 }
 
-/// Copy `len` bytes from kernel `src` into user `dst`. Returns
-/// [`SyscallError::InvalidAddress`] if the user span faults during the copy.
-///
-/// # Safety
-/// `src` must be valid for `len` bytes of reads. `dst` is a user VA in the
-/// caller's address space; it need not be mapped (a fault is recovered), but the
-/// caller must have range-validated it lies in the user half.
+/// The bytes of `words`, for a copy to user memory.
 #[cfg(not(test))]
-pub unsafe fn copy_to_user(dst: u64, src: *const u8, len: usize) -> Result<(), SyscallError>
+pub fn words_as_bytes(words: &[u64]) -> &[u8]
 {
-    // SAFETY: forwarded to the arch primitive; a fault on the user destination is
-    // recovered and reported as a non-zero return.
-    let faulted = unsafe { crate::arch::current::cpu::copy_user(dst as *mut u8, src, len) };
-    if faulted == 0
-    {
-        Ok(())
-    }
-    else
-    {
-        Err(SyscallError::InvalidAddress)
+    // SAFETY: the bytes of initialised words, which `u8` reads with no
+    // alignment or value constraint, for the slice's own lifetime.
+    unsafe {
+        core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), core::mem::size_of_val(words))
     }
 }
 
-/// Copy `len` bytes from user `src` into kernel `dst`. Returns
-/// [`SyscallError::InvalidAddress`] if the user span faults during the copy.
-///
-/// On success the entire `len` bytes were copied; on `Err` an unspecified prefix
-/// may have been written before the fault.
-///
-/// # Safety
-/// `dst` must be valid for `len` bytes of writes. `src` is a user VA in the
-/// caller's address space; it need not be mapped (a fault is recovered), but the
-/// caller must have range-validated it lies in the user half.
+/// The bytes of `words`, for a copy from user memory.
 #[cfg(not(test))]
-pub unsafe fn copy_from_user(dst: *mut u8, src: u64, len: usize) -> Result<(), SyscallError>
+pub fn words_as_bytes_mut(words: &mut [u64]) -> &mut [u8]
 {
-    // SAFETY: forwarded to the arch primitive; a fault on the user source is
-    // recovered and reported as a non-zero return.
-    let faulted = unsafe { crate::arch::current::cpu::copy_user(dst, src as *const u8, len) };
-    if faulted == 0
-    {
-        Ok(())
+    // SAFETY: as in words_as_bytes, through the one borrow of the words, any
+    // bytes of which are a word.
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            words.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of_val(words),
+        )
     }
-    else
+}
+
+/// The arch primitive's copy of `src` to `dst`: the bytes a fault left not
+/// copied, 0 when the copy completed.
+#[cfg(not(test))]
+fn copy_out(dst: UserSpan<Caller>, src: &[u8]) -> usize
+{
+    let size = dst.copy_size(src.len());
+    // SAFETY: ring 0, with SMAP on since boot; src is valid for size bytes of
+    // reads, and dst, in the user half (UserSpan), is the one operand that can
+    // fault.
+    unsafe { crate::arch::current::cpu::copy_user(dst.base() as *mut u8, src.as_ptr(), size) }
+}
+
+/// The arch primitive's copy of `src` to `dst`, as [`copy_out`] in the other
+/// direction. After a fault an unspecified prefix of `dst` is written.
+#[cfg(not(test))]
+fn copy_in(dst: &mut [u8], src: UserSpan<Caller>) -> usize
+{
+    let size = src.copy_size(dst.len());
+    // SAFETY: as in copy_out, dst being valid for size bytes of writes.
+    unsafe { crate::arch::current::cpu::copy_user(dst.as_mut_ptr(), src.base() as *const u8, size) }
+}
+
+/// Copy `src` into the calling thread's memory at `dst`, of `src`'s size.
+///
+/// # Errors
+/// `InvalidAddress`: the user span faulted during the copy.
+#[cfg(not(test))]
+pub fn copy_to_user(dst: UserSpan<Caller>, src: &[u8]) -> Result<(), SyscallError>
+{
+    match copy_out(dst, src)
     {
-        Err(SyscallError::InvalidAddress)
+        0 => Ok(()),
+        _ => Err(SyscallError::InvalidAddress),
+    }
+}
+
+/// Copy the calling thread's memory at `src` into `dst`, of `src`'s size.
+///
+/// # Errors
+/// `InvalidAddress`: the user span faulted during the copy, after which an
+/// unspecified prefix of `dst` is written.
+#[cfg(not(test))]
+pub fn copy_from_user(dst: &mut [u8], src: UserSpan<Caller>) -> Result<(), SyscallError>
+{
+    match copy_in(dst, src)
+    {
+        0 => Ok(()),
+        _ => Err(SyscallError::InvalidAddress),
     }
 }
 
@@ -137,70 +164,45 @@ pub unsafe fn copy_from_user(dst: *mut u8, src: u64, len: usize) -> Result<(), S
 /// The caller's syscall MUST have made no change visible outside the call
 /// before the copy, since the dispatcher re-executes it from the start when
 /// the fault handler resumes the thread.
-///
-/// # Safety
-/// As [`copy_to_user`].
 #[cfg(not(test))]
-pub unsafe fn copy_to_user_restartable(
-    dst: u64,
-    src: *const u8,
-    len: usize,
-) -> Result<(), RestartableError>
+pub fn copy_to_user_restartable(dst: UserSpan<Caller>, src: &[u8]) -> Result<(), RestartableError>
 {
-    // SAFETY: forwarded to the arch primitive, which returns the bytes it did
-    // not copy (0 when the copy completed).
-    let left = unsafe { crate::arch::current::cpu::copy_user(dst as *mut u8, src, len) };
-    if left == 0
+    match copy_out(dst, src)
     {
-        return Ok(());
+        0 => Ok(()),
+        left => Err(RestartableError::Faulted(UserCopyFault {
+            va: fault_va(dst, left),
+            write: true,
+        })),
     }
-    Err(RestartableError::Faulted(UserCopyFault {
-        va: fault_va(dst, len, left),
-        write: true,
-    }))
 }
 
 /// [`copy_from_user`], reporting a fault on the user source as
 /// [`RestartableError::Faulted`] with its address. The caller's syscall is
 /// bound as for [`copy_to_user_restartable`].
-///
-/// # Safety
-/// As [`copy_from_user`].
 #[cfg(not(test))]
-pub unsafe fn copy_from_user_restartable(
-    dst: *mut u8,
-    src: u64,
-    len: usize,
+pub fn copy_from_user_restartable(
+    dst: &mut [u8],
+    src: UserSpan<Caller>,
 ) -> Result<(), RestartableError>
 {
-    // SAFETY: forwarded to the arch primitive, which returns the bytes it did
-    // not copy (0 when the copy completed).
-    let left = unsafe { crate::arch::current::cpu::copy_user(dst, src as *const u8, len) };
-    if left == 0
+    match copy_in(dst, src)
     {
-        return Ok(());
+        0 => Ok(()),
+        left => Err(RestartableError::Faulted(UserCopyFault {
+            va: fault_va(src, left),
+            write: false,
+        })),
     }
-    Err(RestartableError::Faulted(UserCopyFault {
-        va: fault_va(src, len, left),
-        write: false,
-    }))
 }
 
-/// The calling thread's address space and the span `[va, va + len)` clamped
-/// to the user half as data, for a copy through
-/// [`crate::mm::address_space::AddressSpace::copy_caller_memory`], which
-/// walks the caller's page tables in software: on a path past a mispredicted
-/// range check the walk covers nothing, never the kernel half of the root
-/// (core/kernel/docs/capability-internals.md § Speculative-Execution
-/// Hardening). Architecturally the span is unchanged.
+/// The calling thread's address space, for a copy through
+/// [`crate::mm::address_space::AddressSpace::copy_caller_memory`].
 ///
 /// # Errors
 /// `InvalidAddress`: no current thread, or one with no address space.
 #[cfg(not(test))]
-fn caller_span(
-    va: u64,
-    len: usize,
-) -> Result<(&'static crate::mm::address_space::AddressSpace, u64, usize), SyscallError>
+fn caller_aspace() -> Result<&'static crate::mm::address_space::AddressSpace, SyscallError>
 {
     // SAFETY: syscall context, where the per-CPU current thread is installed.
     let tcb = unsafe { crate::syscall::current_tcb() };
@@ -215,14 +217,14 @@ fn caller_span(
     {
         return Err(SyscallError::InvalidAddress);
     }
-    let (va, span) = crate::arch::nospec::mask_span_u64(va, len as u64, crate::mm::user_va_top());
     // SAFETY: aspace is the caller's own address space, non-null, which stays
     // allocated while its thread runs in it, for the whole call.
-    Ok((unsafe { &*aspace }, va, usize::try_from(span).unwrap_or(0)))
+    Ok(unsafe { &*aspace })
 }
 
-/// Copy `src` into the calling thread's memory at user `dst` through the
-/// direct map ([`crate::mm::address_space::AddressSpace::copy_caller_memory`]),
+/// Copy `src` into the calling thread's memory at `dst`, of `src`'s size,
+/// through the direct map
+/// ([`crate::mm::address_space::AddressSpace::copy_caller_memory`]),
 /// for a copy of up to a page or more: the kernel writes no device memory
 /// whatever the caller maps at `dst`. A page the caller cannot write is
 /// reported as [`RestartableError::Faulted`] with its address, and the
@@ -231,38 +233,35 @@ fn caller_span(
 /// Nothing is written on an error.
 ///
 /// # Safety
-/// Syscall context. The caller range-validated `[dst, dst + src.len())` into
-/// the user half, and holds no `pt_lock` and no lock a shootdown IPI's
+/// Syscall context. The caller holds no `pt_lock` and no lock a shootdown IPI's
 /// handler takes.
 #[cfg(not(test))]
-pub unsafe fn copy_to_caller(dst: u64, src: &[u8]) -> Result<(), RestartableError>
+pub unsafe fn copy_to_caller(dst: UserSpan<Caller>, src: &[u8]) -> Result<(), RestartableError>
 {
     use crate::mm::address_space::CallerCopy;
 
-    let (aspace, dst, span) = caller_span(dst, src.len())?;
-    let src = src.get(..span).unwrap_or_default();
-    // SAFETY: aspace is the caller's, and [dst, dst + span) lies in its user
-    // half (validated by the caller, clamped above); no pt_lock or shootdown
-    // lock is held (contract).
-    unsafe { aspace.copy_caller_memory(dst, CallerCopy::To(src)) }
+    // SAFETY: the space is the caller's; no pt_lock or shootdown lock is held
+    // (contract).
+    unsafe { caller_aspace()?.copy_caller_memory(dst, CallerCopy::To(src)) }
 }
 
-/// Copy the calling thread's memory at user `src` into `dst` through the
-/// direct map, as [`copy_to_caller`] writes it: a page the caller cannot
-/// read is [`RestartableError::Faulted`], device memory or a frame past the
-/// top of RAM `InvalidAddress`, and nothing is read on an error.
+/// Copy the calling thread's memory at `src` into `dst`, of `src`'s size,
+/// through the direct map, as [`copy_to_caller`] writes it: a page the caller
+/// cannot read is [`RestartableError::Faulted`], device memory or a frame past
+/// the top of RAM `InvalidAddress`, and nothing is read on an error.
 ///
 /// # Safety
-/// As [`copy_to_caller`], for `[src, src + dst.len())`.
+/// As [`copy_to_caller`].
 #[cfg(not(test))]
-pub unsafe fn copy_from_caller(dst: &mut [u8], src: u64) -> Result<(), RestartableError>
+pub unsafe fn copy_from_caller(
+    dst: &mut [u8],
+    src: UserSpan<Caller>,
+) -> Result<(), RestartableError>
 {
     use crate::mm::address_space::CallerCopy;
 
-    let (aspace, src, span) = caller_span(src, dst.len())?;
-    let dst = dst.get_mut(..span).unwrap_or_default();
     // SAFETY: as in copy_to_caller.
-    unsafe { aspace.copy_caller_memory(src, CallerCopy::From(dst)) }
+    unsafe { caller_aspace()?.copy_caller_memory(src, CallerCopy::From(dst)) }
 }
 
 #[cfg(test)]
@@ -276,8 +275,9 @@ mod tests
     #[test]
     fn fault_va_names_the_first_byte_not_copied()
     {
-        assert_eq!(fault_va(0x4000, 0x20, 0x20), 0x4000);
-        assert_eq!(fault_va(0x4ff0, 0x20, 0x10), 0x5000);
-        assert_eq!(fault_va(0x4000, 0x20, 1), 0x401f);
+        let at = |base, left| fault_va(UserSpan::new(base, 0x20).unwrap(), left);
+        assert_eq!(at(0x1_4000, 0x20), 0x1_4000);
+        assert_eq!(at(0x1_4ff0, 0x10), 0x1_5000);
+        assert_eq!(at(0x1_4000, 1), 0x1_401f);
     }
 }

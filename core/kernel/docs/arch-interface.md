@@ -1050,8 +1050,9 @@ pub unsafe fn wait_on_word(word: &AtomicU32, polling: u32);
 /// address `cpu::user_copy_fixup` gives: a fault in its 64-byte block loop
 /// re-runs the block in single words, which fault again at the faulting word,
 /// and any other fault returns from a fixup. The sole sanctioned path for
-/// kernel access to user pointers; the typed `crate::uaccess::copy_to_user` /
-/// `copy_from_user` wrappers turn a fault into `SyscallError::InvalidAddress`,
+/// kernel access to user pointers, called only by `crate::uaccess`, whose
+/// wrappers take the user side as a checked `mm::UserSpan`: `copy_to_user` /
+/// `copy_from_user` turn a fault into `SyscallError::InvalidAddress`,
 /// and the restartable ones into the faulting address (`len - returned` bytes
 /// in).
 pub unsafe fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize;
@@ -1128,8 +1129,8 @@ The bound primitives the speculation-safe paths are built on (the rule is
 [docs/capability-model.md](../../../docs/capability-model.md) § Capability Spaces; its use is
 [capability-internals.md](capability-internals.md) § Speculative-Execution Hardening).
 Architecture-neutral code calls them through `arch::nospec`, which adds `mask_index`,
-`mask_index_u64`, `mask_span_u64`, `mask_if`, and `select_ptr` over them. The module also holds
-the boot-time enumeration of the CPU's transient-execution vulnerabilities
+`mask_index_u64`, `mask_span_u64`, `mask_span_with`, `mask_if`, and `select_ptr` over them. The
+module also holds the boot-time enumeration of the CPU's transient-execution vulnerabilities
 ([transient-execution.md](transient-execution.md)).
 
 ```rust

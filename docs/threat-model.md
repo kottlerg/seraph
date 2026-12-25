@@ -21,7 +21,9 @@ and by the code it names. The trust boundaries are:
 - the boot chain's signatures, between storage and the code that runs;
 - sessions and apps, between an app and the person, the owner and the other apps of its session;
 - owners and provisioning, between the owners of one machine, and between the machine's
-  configuration and sessiond.
+  configuration and sessiond;
+- system sleep, between the kernel and what runs or reaches memory while it does not (design
+  intent).
 
 Each boundary's section names its **Attacker**, its **Assets**, its **Assumptions**, its
 **Mitigations** with the files that implement them, its **Fuzz targets and proof harnesses**
@@ -79,15 +81,20 @@ controls below as specified.
   `nospec::index_mask` in `core/kernel/src/cap/cspace.rs`, `pin_checked` in
   `core/kernel/src/syscall/mod.rs`, `core/kernel/src/arch/nospec.rs`).
 - User memory is reached only through the fault-recovering copies of `core/kernel/src/uaccess.rs`,
-  which open the SMAP window on x86-64 and `sstatus.SUM` on riscv64 for the copy alone; outside them
-  the kernel can neither execute nor access user pages ([memory-model.md](memory-model.md) § Kernel
-  Isolation — SMEP and SMAP; `core/kernel/src/arch/x86_64/cpu.rs`,
-  `core/kernel/src/arch/riscv64/cpu.rs`). Each handler checks, in its own code, that the user span
-  it copies lies in the user half: against `mm::user_va_top()` before the copy (for example the
-  bitmap of `sys_aspace_harvest` in `core/kernel/src/syscall/mem.rs`), or, for the IPC buffer, when
-  `SYS_IPC_BUFFER_SET` registers it (`core/kernel/src/syscall/mod.rs`). `mm::user_page_range`
-  (`core/kernel/src/mm/mod.rs`) is the matching check of the page range a memory syscall maps,
-  unmaps, protects or harvests.
+  which open the SMAP window on x86-64 and `sstatus.SUM` on riscv64 for the copy alone, and through
+  the direct map, at pages found in the address space's own tables (`copy_caller_memory`,
+  `copy_user_bytes` and `pin_source_frames` in `core/kernel/src/mm/address_space.rs`); outside the
+  copies' window the kernel can neither execute nor access user pages
+  ([memory-model.md](memory-model.md) § Kernel Isolation — SMEP and SMAP;
+  `core/kernel/src/arch/x86_64/cpu.rs`, `core/kernel/src/arch/riscv64/cpu.rs`). SMAP and `SUM` do
+  not stop a kernel-half address, so every one of these copies takes its user side as a `UserSpan`
+  (`core/kernel/src/mm/user_span.rs`), whose one checking constructor admits only a span that lies
+  in the user range `[USER_VA_FLOOR, user_va_top())` and does not wrap, and clamps it as data
+  against a mispredicted check. The type names the address space the span lies in, the caller's or a
+  target's. The IPC buffer is checked once, as a page of that range, when `SYS_IPC_BUFFER_SET`
+  registers it (`core/kernel/src/syscall/mod.rs`). `mm::user_page_range`
+  (`core/kernel/src/mm/mod.rs`) checks the page range a memory syscall maps, unmaps, protects,
+  harvests or reads through the same constructor.
 - No page is writable and executable at once, kernel image included, apart from the AP trampoline
   page during bring-up ([memory-model.md](memory-model.md) § W^X Enforcement; `map_permissions` in
   `core/kernel/src/syscall/mem.rs`, `map_kernel_image` and `map_ap_trampoline` in
@@ -114,14 +121,15 @@ controls below as specified.
   the kernel's small draws for identifiers come from a per-CPU buffered block, whose undrawn bytes,
   at most 136 per CPU, a compromise of the generator's state exposes, and nothing drawn before it.
 
-**Fuzz targets and proof harnesses.** None covers this boundary: no fuzz target drives a syscall,
-and no proof harness covers a syscall's argument checks or a capability lookup.
+**Fuzz targets and proof harnesses.** The `proofs` module of `core/kernel/src/mm/user_span.rs`
+proves, for every address, length and user-half top, that the constructor admits exactly the spans
+in the user range, unchanged, that its clamp passes no span above the top, and that every part taken
+of a span or of the IPC buffer page lies in it ([testing.md](testing.md) § Bounded verification);
+CI's `kani` jobs run them. No fuzz target drives a syscall, and no proof harness covers a syscall's
+other argument checks or a capability lookup.
 
 **Gaps.**
 
-- The user-half check of a copied span is made in each handler's own code; no type carries a checked
-  span, and the copies themselves do not check it (`core/kernel/src/uaccess.rs`). SMAP and `SUM` do
-  not stop a kernel-half address, so a handler that omits the check copies kernel memory.
 - On riscv64 the data bounds of the capability lookup are the only transient-execution defence: the
   RVA23 floor defines no speculation control
   ([core/kernel/docs/transient-execution.md](../core/kernel/docs/transient-execution.md) § Scope).
@@ -390,11 +398,14 @@ service executes as built, since procmgr verified it.
 - A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
   Services, against this attacker as client and as server. (1) Each decoder of less-trusted input
   carries a property, a fuzz target and proofs: the request decoders of `shared/ipc` and
-  `shared/namespace-protocol` listed below, and vfsd's partition-table decoder (`services/vfsd/gpt`,
-  § Disk Images). (2) Each wait on a less-trusted server is bounded: vfsd's mount probe
-  (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and its `FS_UNMOUNT`
-  (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), and its
-  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
+  `shared/namespace-protocol` listed below, procmgr's decoders of a create request's argv, env and
+  memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
+  `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
+  `services/procmgr/process-table/src/lib.rs`), and vfsd's partition-table decoder
+  (`services/vfsd/gpt`, § Disk Images). (2) Each wait on a less-trusted server is bounded: vfsd's
+  mount probe (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and its
+  `FS_UNMOUNT` (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`),
+  and its `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
   `services/vfsd/src/sessions/drivers.rs`); procmgr's calls on a caller-supplied file capability
   (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), within one deadline for a file
   create or a verified read of a sender other than the fatal services (`FILE_REQUEST_DEADLINE_MS`
@@ -502,6 +513,20 @@ service executes as built, since procmgr verified it.
   snapshot part at every offset of a buffer past its size, each syscall wrapper's decoder on
   every message up to its bounds, and the request gate on every label, badge and request up to its
   bounds ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+- `procmgr-create` (`xtask/fuzz/targets/src/bin/procmgr-create.rs`) drives
+  `procmgr_process_table::property::create_request_holds`
+  (`services/procmgr/process-table/src/property.rs`) over a create request's label and words, the
+  sizes of its argv/env cap and region, and the blobs the cap carries, from the seeds in
+  `services/procmgr/process-table/fuzz/procmgr-create/seeds/`: the argv/env header, the bound on its
+  lengths, the memory max, and the tally of the blobs' strings with the process name it reads, fed
+  in chunks of any length; a pull request whose change can affect it runs it locally (`cargo xtask
+  fuzz procmgr-create`), as it runs `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on
+  each push to `master`.
+- The `proofs` modules of `services/procmgr/process-table` (`src/create_blobs.rs`, `src/names.rs`,
+  `src/lib.rs`) prove the header and the memory max on every message, the lengths' sum and its
+  refusals on every header, cap and region, and the tally and the name by their steps (a chunk from
+  any state) and whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's
+  `kani` jobs run them.
 
 **Gaps.**
 
@@ -522,9 +547,8 @@ service executes as built, since procmgr verified it.
   dispatcher, under no shared property, until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
   [#1915](https://github.com/kottlerg/seraph/issues/1915)); devmgr's PCI scan, message-capability
-  and acpid request decoders ([#1920](https://github.com/kottlerg/seraph/issues/1920)) and procmgr's
-  create-blob and memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921))
-  carry no property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
+  and acpid request decoders ([#1920](https://github.com/kottlerg/seraph/issues/1920)) carry no
+  property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
   and every per-client resource, that the Mitigations above do not name is a gap until the inventory
   of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; no reply from
   a less-trusted server is
@@ -1412,6 +1436,64 @@ configuration role ([signing.md](signing.md)).
 
 ---
 
+## System Sleep
+
+Implementation status: design intent, not yet implemented. No path suspends the system today, and
+the kernel's firmware-call floor rejects SBI System Suspend (`core/kernel/src/syscall/sbi.rs`).
+[power-management.md](power-management.md) is authoritative for this boundary; this section
+summarizes what it defends. The work is Issues
+[#1932](https://github.com/kottlerg/seraph/issues/1932) (the kernel's entry),
+[#1935](https://github.com/kottlerg/seraph/issues/1935) and
+[#1937](https://github.com/kottlerg/seraph/issues/1937) (the PCI configuration and the IOMMU) and
+[#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
+
+**Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
+a device that tries to reach memory while no IOMMU translates.
+
+**Assets.** The kernel's control flow at the wake; the memory of every process, which stays powered
+and unencrypted across the sleep; the availability of the machine.
+
+**Assumptions.** The system-wide assumptions above, on which a sleep leans harder than a boot does:
+firmware runs before the kernel on every wake, with all of memory readable and writable, and
+nothing verifies memory afterwards. The kernel trusts firmware to jump to the address the kernel
+gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
+that outlives it.
+
+**Mitigations.** All planned, with the Issues above.
+
+- Only the kernel chooses where it resumes. The sleep call takes no address, no capability is
+  minted over the startup page or the FACS, and `SYS_SBI_CALL` goes on rejecting System Suspend
+  ([power-management.md](power-management.md) § The Sleep Entry).
+- The authority is held by three processes. On x86-64 it is the capability over the sleep register,
+  which acpid and pwrmgr hold and which already lets its holder power the machine off; on riscv64 it
+  is an `SbiControl` right that pwrmgr holds. devmgr keeps the wider capability each is derived
+  from, on both. A client asks pwrmgr, under a badge right of its own. What a misuse costs is
+  availability until something wakes the machine.
+- Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
+  again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
+  function and the bridges above it are excepted. A function that was confined before the sleep is
+  confined again or refused, under either value of `dma-confinement`
+  ([power-management.md](power-management.md) § DMA until the IOMMU is back).
+- A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
+  for one last ([power-management.md](power-management.md) § An event that arrives before the
+  sleep).
+
+**Fuzz targets and proof harnesses.** None.
+
+**Gaps.**
+
+- Memory is readable by whoever has physical access to the sleeping machine, as it is while the
+  machine runs, and for as long as the sleep lasts (§ Attackers Out of Scope).
+- From the wake until the IOMMU driver commits its tables no unit translates. A device that masters
+  the bus with Bus Master Enable clear, and DMA the firmware starts, reach any memory in that time,
+  as they do at boot before the first commit.
+- No person is asked to prove who they are after a wake: a session open before the sleep is open
+  after it. Identity enters with v0.5.0 (§ Attackers Out of Scope).
+- Firmware whose memory map omits memory it writes at a wake corrupts that memory unseen. One build
+  of OVMF does so ([power-management.md](power-management.md) § Evidence).
+
+---
+
 ## Attackers Out of Scope
 
 No section above is held against these attackers yet. Each enters with the milestone named.
@@ -1424,7 +1506,7 @@ No section above is held against these attackers yet. Each enters with the miles
 | A co-resident process attacking another through shared microarchitectural state; capability isolation does not stop it ([capability-model.md](capability-model.md) § Microarchitectural Isolation) | v0.5.0, security domains ([#1086](https://github.com/kottlerg/seraph/issues/1086)) |
 | A supplier of the toolchain, a dependency or the build host | v0.13.0, whose audit covers the build chain ([#686](https://github.com/kottlerg/seraph/issues/686)) |
 | An attacker with the storage while the system is off, against confidentiality | v0.2.7, an encrypted data volume ([#1999](https://github.com/kottlerg/seraph/issues/1999), [#2000](https://github.com/kottlerg/seraph/issues/2000)); v0.2.11, encrypted per-owner datasets ([#2013](https://github.com/kottlerg/seraph/issues/2013)); v0.5.0, per-account unlock at login ([#152](https://github.com/kottlerg/seraph/issues/152)); v0.13.0, root-volume encryption ([#686](https://github.com/kottlerg/seraph/issues/686)) |
-| An attacker with physical access to memory or buses | No milestone yet |
+| An attacker with physical access to memory or buses, a sleeping machine's included | No milestone yet |
 | Malicious firmware | None: firmware is in the trusted base |
 
 ---

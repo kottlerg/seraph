@@ -38,7 +38,10 @@
 //! spinner makes the calls it pulls wait the rest of that slice, past the end of
 //! the spin. The end is recorded and not taken as [`RT_WORK_US`] after the call:
 //! a host that takes home's CPU away while the worker spins there lengthens the
-//! spin and the call alike. The server's pulls are logged, not judged.
+//! spin and the call alike. A wait before the spin is not judged: no pull has
+//! moved the server in that call yet, and it can wait behind a spinner its last
+//! reply displaced on home, or, at the first call, for its own first run. The
+//! server's pulls are logged, not judged.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 

@@ -516,18 +516,17 @@ fn read_block_sector(
     {
         return false;
     }
-    // SAFETY: scratch_va is a writable single-page mapping owned by vfsd. The
-    // driver has just read one block, at most MAX_BLOCK_SIZE (one page), to
-    // offset SECTOR_OFFSET_IN_MEMORY; `buf` is a distinct buffer of that
-    // block's length.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
+    // SAFETY: scratch_va is a single-page mapping vfsd keeps, and the block, at
+    // most MAX_BLOCK_SIZE (one page), lies in it from offset
+    // SECTOR_OFFSET_IN_MEMORY. The device and its driver may write it
+    // meanwhile; vfsd stores nothing there and reads it only here.
+    let block = unsafe {
+        shmem::PeerMemory::new(
             (scratch_va + SECTOR_OFFSET_IN_MEMORY) as *const u8,
-            buf.as_mut_ptr(),
             buf.len(),
-        );
-    }
-    true
+        )
+    };
+    block.read(0, buf).is_ok()
 }
 
 /// Read the GPT of disk `ordinal` (the ordinal only labels the log lines)

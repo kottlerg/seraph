@@ -696,21 +696,6 @@ impl Drop for StripeGuard<'_>
     }
 }
 
-/// The key of the process a request acts for, which picks its stripe
-/// ([`Stripes::of`]): `child`, the process a label of procmgr's names
-/// (`None` for a label that names none), when the caller is procmgr
-/// (`caller` is `procmgr`), else the caller. A label naming a child from
-/// any other caller is refused by its handler, so its stripe is the caller's.
-#[must_use]
-pub const fn acted_for(caller: u64, procmgr: u64, child: Option<u64>) -> u64
-{
-    match child
-    {
-        Some(child) if caller == procmgr => child,
-        _ => caller,
-    }
-}
-
 /// A value one claimant reaches at a time: [`Self::claim`] hands out the
 /// only way to it, and a second claim while the first is held panics rather
 /// than alias it. For state one lock already serialises (memmgr's eviction
@@ -1138,7 +1123,6 @@ mod tests
     #[test]
     fn a_grants_zero_holds_no_lock_its_requesters_others_wait_on()
     {
-        const PROCMGR: u64 = 7;
         const REQUESTER: u64 = 42;
         /// The requests that act for the requester during its grant's zero:
         /// two of its own and procmgr's `PROCESS_DIED` for it.
@@ -1168,7 +1152,7 @@ mod tests
                 Arc::clone(&done),
             );
             thread::spawn(move || {
-                let key = acted_for(REQUESTER, PROCMGR, None);
+                let key = REQUESTER;
                 let mut stripe = Some(stripes.lock(key));
                 let mut g = ledger.write();
                 g.charged = true;
@@ -1204,15 +1188,7 @@ mod tests
                     // The last is procmgr's `PROCESS_DIED`, which names the
                     // requester; the others are the requester's own.
                     let death = i == OTHERS - 1;
-                    let key = if death
-                    {
-                        acted_for(PROCMGR, PROCMGR, Some(REQUESTER))
-                    }
-                    else
-                    {
-                        acted_for(REQUESTER, PROCMGR, None)
-                    };
-                    let _stripe = stripes.lock(key);
+                    let _stripe = stripes.lock(REQUESTER);
                     let mut g = ledger.write();
                     let seen = *g;
                     if death
@@ -1241,14 +1217,6 @@ mod tests
                 alive: false
             }
         );
-    }
-
-    #[test]
-    fn a_procmgr_label_acts_for_the_child_it_names()
-    {
-        assert_eq!(acted_for(7, 7, Some(42)), 42);
-        assert_eq!(acted_for(7, 7, None), 7);
-        assert_eq!(acted_for(9, 7, Some(42)), 9);
     }
 
     #[test]

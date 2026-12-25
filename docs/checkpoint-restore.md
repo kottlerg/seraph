@@ -254,10 +254,11 @@ memmgr serves the checkpoint and the restore with three labels:
 
 - **`MARK_CHECKPOINT`**, procmgr-only, marks the object whose handle it carries as a checkpoint,
   when the account it carries is memmgr's own (§ Checkpoint). memmgr knows the caller is procmgr as
-  for its other procmgr-only labels: the request arrives on the cap init transfers to procmgr at
-  its bootstrap round, which memmgr identifies by badge, and any other badge is refused
-  `UNAUTHORIZED` ([memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md) § Badge
-  Discipline). memmgr keeps the mark with the object for its life; no other label sets or clears it.
+  for its other procmgr-only labels: the request arrives on a badge carrying the right
+  `memmgr_labels::PROCESS_AUTHORITY`, which init mints into procmgr's badge alone, and the request
+  gate refuses any other badge ([memmgr IPC
+  Interface](../services/memmgr/docs/ipc-interface.md) § Badge Discipline). memmgr keeps the mark
+  with the object for its life; no other label sets or clears it.
 - **`OBJECT_READ`**, open to any process, copies pages of a memory object into Memory caps the
   caller presents, and its reply says whether the object carries the checkpoint mark. The caller
   sends it on its own memmgr SEND and presents the object's handle as a cap: a handle the restorer

@@ -8,8 +8,8 @@
 //! 19).
 //!
 //! The phase makes a sub-node of svctest's own node (`CREATE_SUB_NODE`) and
-//! checks, over its handle, the node labels, the class refusals of both kinds
-//! of badge, the clamp of a sub-node's max, the limit event of a max set at the
+//! checks, over its handle, the node labels, the refusals of memmgr's request
+//! gate, the clamp of a sub-node's max, the limit event of a max set at the
 //! usage, and that a released handle is refused. It then creates a
 //! `node-handle-child` ([`node_child_main`]) with `CREATE_NODE_HANDLE`, sets
 //! the child's max through the handle while the child runs, and checks that
@@ -29,6 +29,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 
 use crate::bootstrap::Caps;
 use crate::phases::budget;
+use crate::phases::memmgr::refuses_by_table;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -216,8 +217,8 @@ fn await_limit(sig: u64, what: &str)
     );
 }
 
-/// svctest's own sub-node: its handle serves the node labels and nothing else,
-/// svctest's own badge none of them; a sub-node of it takes no more than it
+/// svctest's own sub-node: memmgr's gate refuses on its handle every request
+/// its table has no row for; a sub-node of it takes no more than it
 /// has left; a max set at the usage signals the limit event; a released
 /// handle is refused.
 fn own_sub_node()
@@ -225,7 +226,7 @@ fn own_sub_node()
     let reply = expect(
         startup_info().memmgr_endpoint,
         memmgr_labels::CREATE_SUB_NODE,
-        &[SUB_NODE_MAX],
+        &[SUB_NODE_MAX, 0],
         memmgr_errors::SUCCESS,
         "CREATE_SUB_NODE",
     );
@@ -235,56 +236,18 @@ fn own_sub_node()
         node_usage(node, "NODE_QUERY_USAGE of the sub-node"),
         (0, SUB_NODE_MAX, 0)
     );
-    class_refusals(node);
+    refuses_by_table(
+        node,
+        memmgr_labels::NODE_HANDLE,
+        memmgr_labels::NODE_HANDLE_RIGHTS,
+        "memmgr_node_handles",
+    );
     let inner = sub_node_clamped(node);
     limit_on_set_max(node);
     // The inner sub-node first, so that the outer's release leaves no handle
     // state of the phase behind.
     release_refused(inner, "the inner sub-node");
     release_refused(node, "the sub-node");
-}
-
-/// Each class of label is served only over its own kind of badge: the node
-/// labels over the node handle `node`, and no other label over it.
-fn class_refusals(node: u64)
-{
-    let memmgr = startup_info().memmgr_endpoint;
-    let unauthorized = memmgr_errors::UNAUTHORIZED;
-    for (target, label, word, what) in [
-        (
-            memmgr,
-            memmgr_labels::NODE_QUERY_USAGE,
-            0,
-            "NODE_QUERY_USAGE over svctest's own badge",
-        ),
-        (
-            memmgr,
-            memmgr_labels::NODE_SET_MAX,
-            NO_MAX,
-            "NODE_SET_MAX over svctest's own badge",
-        ),
-        (
-            node,
-            memmgr_labels::QUERY_MEMORY_USAGE,
-            0,
-            "QUERY_MEMORY_USAGE over a node handle",
-        ),
-        (
-            node,
-            memmgr_labels::REQUEST_MEMORY_CAPS,
-            1,
-            "REQUEST_MEMORY_CAPS over a node handle",
-        ),
-        (
-            node,
-            memmgr_labels::CREATE_SUB_NODE,
-            1,
-            "CREATE_SUB_NODE over a node handle",
-        ),
-    ]
-    {
-        expect(target, label, &[word], unauthorized, what);
-    }
 }
 
 /// A sub-node made under the unused `node` with a max above `node`'s
@@ -295,7 +258,7 @@ fn sub_node_clamped(node: u64) -> u64
     let reply = expect(
         node,
         memmgr_labels::NODE_CREATE,
-        &[SUB_NODE_MAX.saturating_mul(2)],
+        &[SUB_NODE_MAX.saturating_mul(2), 0],
         memmgr_errors::SUCCESS,
         "NODE_CREATE",
     );
@@ -312,8 +275,7 @@ fn sub_node_clamped(node: u64) -> u64
     handle_of(&reply, "NODE_CREATE")
 }
 
-/// Zero bits, a missing registrant and a node handle as the registrant are
-/// refused; a max set at the usage of `node`, the page its sub-node's slots
+/// Zero bits and a node handle as the registrant are refused; a max set at the usage of `node`, the page its sub-node's slots
 /// hold, signals its limit event.
 fn limit_on_set_max(node: u64)
 {
@@ -321,28 +283,21 @@ fn limit_on_set_max(node: u64)
     let node_copy = syscall::cap_copy(node, startup_info().self_cspace, syscall::RIGHTS_EP_SEND)
         .expect("copying the sub-node's handle");
     for (bits, registrant, what) in [
-        (
-            0,
-            Some(own_memmgr_send()),
-            "NODE_REGISTER_LIMIT with zero bits",
-        ),
-        (LIMIT_BIT, None, "NODE_REGISTER_LIMIT without a registrant"),
+        (0, own_memmgr_send(), "NODE_REGISTER_LIMIT with zero bits"),
         (
             LIMIT_BIT,
-            Some(node_copy),
+            node_copy,
             "NODE_REGISTER_LIMIT naming a node handle as the registrant",
         ),
     ]
     {
         let spare = syscall::cap_derive(notify, syscall::RIGHTS_NTF_NOTIFY).expect("cap_derive");
-        let mut msg = IpcMessage::builder(memmgr_labels::NODE_REGISTER_LIMIT)
+        let msg = IpcMessage::builder(memmgr_labels::NODE_REGISTER_LIMIT)
             .word(0, bits)
-            .cap(spare);
-        if let Some(cap) = registrant
-        {
-            msg = msg.cap(cap);
-        }
-        let refused = call(node, &msg.build(), what);
+            .cap(spare)
+            .cap(registrant)
+            .build();
+        let refused = call(node, &msg, what);
         assert_eq!(refused.label, memmgr_errors::INVALID_ARGUMENT, "{what}");
     }
     register_limit(node, notify, "NODE_REGISTER_LIMIT of the sub-node");
@@ -404,7 +359,7 @@ fn depth_bound()
     let reply = expect(
         startup_info().memmgr_endpoint,
         memmgr_labels::CREATE_SUB_NODE,
-        &[NO_MAX],
+        &[NO_MAX, 0],
         memmgr_errors::SUCCESS,
         "CREATE_SUB_NODE for the deep chain",
     );
@@ -417,6 +372,7 @@ fn depth_bound()
             last,
             &IpcMessage::builder(memmgr_labels::NODE_CREATE)
                 .word(0, NO_MAX)
+                .word(1, 0)
                 .build(),
             "NODE_CREATE down the deep chain",
         );
@@ -509,7 +465,7 @@ fn shared_sub_node()
     let reply = expect(
         startup_info().memmgr_endpoint,
         memmgr_labels::CREATE_SUB_NODE,
-        &[NO_MAX],
+        &[NO_MAX, 0],
         memmgr_errors::SUCCESS,
         "CREATE_SUB_NODE for the shared children",
     );
@@ -668,7 +624,7 @@ fn arm_child_node(node: u64) -> (u64, u64, u64)
     let reply = expect(
         node,
         memmgr_labels::NODE_CREATE,
-        &[set.saturating_mul(4)],
+        &[set.saturating_mul(4), 0],
         memmgr_errors::SUCCESS,
         "NODE_CREATE under the child's node",
     );

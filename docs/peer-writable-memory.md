@@ -76,30 +76,29 @@ such a layout, the rule admits a volatile read of a field there beside an atomic
 ## Sites
 
 **Following** reads each value once by an atomic or volatile load or by a read-once copy, and
-checks and uses that copy. **Not following** names the read form that breaks a rule;
-[#1919](https://github.com/kottlerg/seraph/issues/1919) converts the userspace sites, and
-**form only** marks a site whose bytes are moved and never checked, where only the read form is
-wrong.
+checks and uses that copy. **Not following** names the read form that breaks a rule. Every site
+follows the rules.
 
 ### Capability mappings and rings
 
 | Site | File | Status |
 |---|---|---|
 | `SpscReader`/`SpscWriter` capacity check (`checked_mask`) | `shared/shmem/src/lib.rs` | Following: one atomic load of the header's capacity, checked against the mapped capacity |
-| `SpscReader::read` body copy | `shared/shmem/src/lib.rs` | Not following, form only: `copy_nonoverlapping` from the ring body |
-| `SharedBuffer::as_bytes_mut` | `shared/shmem/src/lib.rs` | Not following: forms `&mut [u8]` over the peer's pages (no caller) |
+| `SpscReader::read` body copy | `shared/shmem/src/lib.rs` | Following: one `PeerMemory::read` of each of the copy's two segments |
 | `File::read_frame` | `runtime/ruststd/src/sys/fs/seraph.rs` | Following: one volatile read per byte into the caller's buffer |
 | `read_raw` | `services/memmgr/src/evict.rs` | Following: one volatile read per word |
-| `copy_argv_chunk` | `services/procmgr/src/process.rs` | Not following, form only: `copy_nonoverlapping` from the caller's pages; the strings are checked on the copy |
-| `copy_cache_page`, `read_module` | `services/procmgr/src/image.rs` | Not following: plain copies and slices over the file's pages |
-| `copy_out` | `services/procmgr/src/trust_store.rs` | Not following: a slice over the store's pages |
-| `read_block_sector` | `services/vfsd/src/partition.rs` | Not following: a slice over the block driver's pages |
-| `handle_write_memory` | `services/fs/fat/src/main.rs` | Not following: a slice over the client's lent pages |
-| `open_slot` | `services/memmgr/src/disk.rs` | Not following: a slice over the swap device's pages |
-| `with_table` | `services/acpid/src/startup.rs` | Not following: a slice over the firmware table's pages |
-| `with_module` | `services/devmgr/src/decls.rs` | Not following: a slice over a boot module init still holds writable |
-| `with_mapped` | `services/devmgr/src/tables.rs` | Not following: a slice over the firmware table's pages |
-| `Region::copy`, `Region::load` (the pstore region, read by `Writer::append` in `services/logd/codec/src/pstore.rs`) | `services/logd/src/pstore.rs` | Not following: volatile reads of the project's own layout, record lengths among them, where svcmgr holds a writable capability to the region; `Writer::append` reads a record's length from the live region and places its next load by it |
+| `copy_argv_chunk` | `services/procmgr/src/process.rs` | Following: one `PeerMemory::read` of each chunk into the child's pages; the strings are checked on that copy |
+| `copy_cache_page`, `read_module` | `services/procmgr/src/image.rs` | Following: one `PeerMemory::read` into procmgr's own buffer |
+| `copy_out` | `services/procmgr/src/trust_store.rs` | Following: one `PeerMemory::read` into procmgr's own memory |
+| `read_block_sector` | `services/vfsd/src/partition.rs` | Following: one `PeerMemory::read` of the block into the caller's buffer |
+| `handle_write_memory` | `services/fs/fat/src/main.rs` | Following: one `PeerMemory::read` into fatfs's own memory, from which the bytes are written |
+| `open_slot` | `services/memmgr/src/disk.rs` | Following: one `PeerMemory::read` into memmgr's own buffer; the tag check and the decryption read that copy |
+| `with_table` | `services/acpid/src/startup.rs` | Following: `table::copy` (`services/acpid/src/table.rs`) reads each byte of the table once, sized by the copied header's length field; the parsers read that copy |
+| `with_module` | `services/devmgr/src/decls.rs` | Following: `copy_mapped` (`services/devmgr/src/tables.rs`), one `PeerMemory::read` of the module; the parsers read that copy |
+| `with_mapped` | `services/devmgr/src/tables.rs` | Following: `copy_mapped`, one `PeerMemory::read` of the bytes asked for; the parsers read that copy |
+| `Region::copy`, `Region::load` (the pstore region, read by `Writer::append` in `services/logd/codec/src/pstore.rs`) | `services/logd/src/pstore.rs` | Following: `Region::copy` is one `PeerMemory::read` of the ring, and `Region::load` one atomic load; `Writer::append` checks the word it loaded for a record's tag and length before it moves `tail` by that length |
+| `copy_in` | `services/viewd/src/tmpfs/files.rs` | Following: one `PeerMemory::read` of the client's lent page into viewd's own memory |
+| `copy_out` | `services/sessiond/src/statement.rs` | Following: one `PeerMemory::read` of the configuration reader's buffer; sessiond decodes that copy |
 
 ### Device-written memory
 
@@ -111,8 +110,8 @@ wrong.
 | `EventRing::read_event` | `services/drivers/virtio/input/src/input.rs` | Following: one volatile read of each event |
 | `poll_faults` | `services/drivers/iommu/riscv/src/backend.rs` | Following: volatile reads of each fault record, once |
 | `poll_faults` and the queue's wait | `services/drivers/iommu/vtd/src/backend.rs` | Following: each status read is a fresh volatile read, compared at once |
-| `Console::drain_rx` | `services/drivers/virtio/console/src/main.rs` | Not following: a slice over the receive buffer |
-| `reload_sector`, `copy_from_transfer` | `services/fs/fat/src/cache.rs` | Not following: plain copies from the device buffer |
+| `Console::drain_rx` | `services/drivers/virtio/console/src/main.rs` | Following: one `PeerMemory::read` of the received bytes, their length clamped to the buffer |
+| `reload_sector`, `copy_from_transfer` | `services/fs/fat/src/cache.rs` | Following: one `PeerMemory::read` of a sector, or of each page, into fatfs's own memory |
 
 ### The kernel's reads of user memory
 
@@ -138,8 +137,9 @@ wrong.
 - `restored_argv_env` and the restore window (`services/procmgr/src/process.rs`,
   `services/procmgr/src/restore.rs`): procmgr's own scratch, and a run memmgr wrote and whose
   writable copy procmgr deleted before the read.
-- `VerifiedData::bytes` (`runtime/ruststd/src/os/seraph.rs`): procmgr derives a map-only
-  capability and deletes its own before the reply.
+- `VerifiedData::bytes` (`runtime/ruststd/src/os/seraph.rs`), and viewd's `copy_run`
+  (`services/viewd/src/launch/calls.rs`): procmgr derives a map-only capability and deletes its own
+  before the reply.
 - crashd's `Window::bytes` (`services/crashd/src/live.rs`): the object is sealed, and memmgr
   refuses a writable shared attach of it.
 - `services/ubench`: its mappings are its own.

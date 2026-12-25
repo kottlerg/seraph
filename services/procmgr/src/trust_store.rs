@@ -58,17 +58,19 @@ fn copy_out(self_aspace: u64, cap: u64, len: u64) -> Option<Vec<u8>>
         );
         return None;
     }
-    // SAFETY: `scratch` maps the cap's `pages` pages read-only at `va()`, and
-    // `len` is within them; the slice is dropped before `scratch`.
-    let bytes = unsafe {
-        core::slice::from_raw_parts(scratch.va() as *const u8, usize::try_from(len).ok()?)
-    };
+    let len = usize::try_from(len).ok()?;
     let mut copy = Vec::new();
-    if copy.try_reserve_exact(bytes.len()).is_err()
+    if copy.try_reserve_exact(len).is_err()
     {
         std::os::seraph::log!(error: "no memory for the trust store's copy");
         return None;
     }
-    copy.extend_from_slice(bytes);
+    copy.resize(len, 0);
+    // SAFETY: `scratch` maps the cap's `pages` pages read-only at `va()` until
+    // it drops, after the read, and `len` is within them. Another holder of the
+    // cap may write them meanwhile; procmgr reaches them through this value
+    // alone.
+    let store = unsafe { shmem::PeerMemory::new(scratch.va() as *const u8, len) };
+    store.read(0, &mut copy).ok()?;
     Some(copy)
 }

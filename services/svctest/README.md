@@ -56,7 +56,8 @@ services/svctest/
     └── phases/
         ├── mod.rs             # Ordered phase registry; one module per surface under test
         ├── startup.rs         # argv, env, stack envelope, TLS at entry; unset cwd path
-        ├── memmgr.rs          # Heap; donation; stray caps; retyped grant; CSpace funding;
+        ├── memmgr.rs          # Heap; the request gate's refusals; donation; stray caps;
+        │                      # retyped grant; CSpace funding;
         │                      # CSpace low-water hold; CSpace funded from no free slot;
         │                      # object-slab release; deferred
         │                      # reclaim; identity; physical base withheld; frames
@@ -150,7 +151,7 @@ services/svctest/
         │                      #   process per CPU
         ├── budget.rs          # Create-time memory max: clamp, grants to it, LIMIT, decline 10,
         │                      #   pages back after the destroy; reserve and max refusals
-        ├── node_handle.rs     # memmgr node handles: class refusals, sub-node clamp, a max set
+        ├── node_handle.rs     # memmgr node handles: gate refusals, sub-node clamp, a max set
         │                      #   while the child runs, LIMIT, limit event, lowering reclaims
         │                      #   nothing, released and dead handles refused; two children
         │                      #   charged to one sub-node share its budget; a sub-node chain

@@ -910,6 +910,95 @@ pub fn user_copy_fixup(pc: u64) -> Option<u64>
     }
 }
 
+// ── Read-once copy ────────────────────────────────────────────────────────────
+
+/// Copy `len` bytes from `src` to `dst`, loading each byte of `src` once: the
+/// kernel's copy of memory another party can write meanwhile, through the
+/// direct map (docs/coding-standards.md § Peer-Writable Memory). The compiler
+/// neither repeats an assembly block nor reads `src` again in place of `dst`,
+/// as it may for `copy_nonoverlapping`.
+///
+/// The units are `copy_user`'s: when both pointers are 8-byte aligned, 64-byte
+/// blocks, then single words, then the tail in bytes; any other copy in bytes,
+/// so that no access is misaligned.
+///
+/// # Safety
+/// `src` must be valid for `len` bytes of reads and `dst` for `len` bytes of
+/// writes, whatever another party writes to either meanwhile, and neither may
+/// fault: this copy has no recovery, unlike `copy_user`. The two ranges share
+/// no byte, or `src == dst`.
+pub unsafe fn copy_once(dst: *mut u8, src: *const u8, len: usize)
+{
+    // SAFETY: src and dst are valid for len bytes (contract); each loop runs
+    // only while its unit's bytes remain, and moves both pointers and the
+    // count by that unit. A block's loads all precede its stores, which for
+    // ranges that share no byte, or are one range, copies what single bytes
+    // would.
+    unsafe {
+        core::arch::asm!(
+            "or    {t}, {dst}, {src}",
+            "andi  {t}, {t}, 7",
+            "bnez  {t}, 30f", // a pointer is not 8-byte aligned: bytes only
+            "li    {t}, 64",
+            "bltu  {len}, {t}, 20f",
+            "10:",
+            "ld    {w0}, 0({src})",
+            "ld    {w1}, 8({src})",
+            "ld    {w2}, 16({src})",
+            "ld    {w3}, 24({src})",
+            "ld    {w4}, 32({src})",
+            "ld    {w5}, 40({src})",
+            "ld    {w6}, 48({src})",
+            "ld    {w7}, 56({src})",
+            "sd    {w0}, 0({dst})",
+            "sd    {w1}, 8({dst})",
+            "sd    {w2}, 16({dst})",
+            "sd    {w3}, 24({dst})",
+            "sd    {w4}, 32({dst})",
+            "sd    {w5}, 40({dst})",
+            "sd    {w6}, 48({dst})",
+            "sd    {w7}, 56({dst})",
+            "addi  {dst}, {dst}, 64",
+            "addi  {src}, {src}, 64",
+            "addi  {len}, {len}, -64",
+            "bgeu  {len}, {t}, 10b",
+            "20:",
+            "li    {t}, 8",
+            "bltu  {len}, {t}, 30f",
+            "21:",
+            "ld    {w0}, 0({src})",
+            "sd    {w0}, 0({dst})",
+            "addi  {dst}, {dst}, 8",
+            "addi  {src}, {src}, 8",
+            "addi  {len}, {len}, -8",
+            "bgeu  {len}, {t}, 21b",
+            "30:",
+            "beqz  {len}, 40f",
+            "31:",
+            "lb    {w0}, 0({src})",
+            "sb    {w0}, 0({dst})",
+            "addi  {dst}, {dst}, 1",
+            "addi  {src}, {src}, 1",
+            "addi  {len}, {len}, -1",
+            "bnez  {len}, 31b",
+            "40:",
+            dst = inout(reg) dst => _,
+            src = inout(reg) src => _,
+            len = inout(reg) len => _,
+            t = out(reg) _,
+            w0 = out(reg) _,
+            w1 = out(reg) _,
+            w2 = out(reg) _,
+            w3 = out(reg) _,
+            w4 = out(reg) _,
+            w5 = out(reg) _,
+            w6 = out(reg) _,
+            w7 = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
 // ── Interrupt save/restore ────────────────────────────────────────────────────
 //
 // Every `sstatus.SIE` write below omits `nomem`, as `disable_interrupts`

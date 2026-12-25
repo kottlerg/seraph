@@ -509,10 +509,11 @@ These rules bind every read of peer-writable memory, whatever the reader's trust
 - The read MUST be an atomic load, a volatile read of one primitive, or a copy that runs once by
   construction: `shmem::PeerMemory` in userspace, which copies into private memory, loads a word
   once, and loads a header word once and clamps it, and, in the kernel, `uaccess::copy_from_user`
-  and its restartable form, whose assembly copy the compiler cannot repeat. A plain load, a
-  dereference, `copy_nonoverlapping` and a slice formed over the memory MUST NOT be used: the
-  compiler may repeat such a read, or replace a later read of the copy with a read of the source,
-  which makes one read two.
+  and its restartable form, through the caller's mapping, and `cpu::copy_once`, through the direct
+  map, each an assembly copy the compiler cannot repeat. A plain load, a dereference,
+  `copy_nonoverlapping` and a slice formed over the memory MUST NOT be used: the compiler may
+  repeat such a read, or replace a later read of the copy with a read of the source, which makes
+  one read two.
 - A Rust reference (`&T`, `&mut T`, `&[T]`) MUST NOT be formed over peer-writable memory, apart
   from a shared reference to an atomic type or to a `#[repr(C)]` struct whose every field is
   atomic (`SpscHeader`), which MAY be formed: a reference asserts that no other party writes the

@@ -28,7 +28,8 @@ code aside, and covers three classes:
   Memory object's pages through the direct map (`pin_span`, `AddressSpace::pin_source_frames`),
   which user code may write through a mapping meanwhile. `uaccess::copy_from_user` and its
   restartable form copy through assembly the compiler cannot repeat, so a caller of them is listed
-  only when it reads one user range twice in one call; no caller does.
+  only when it reads one user range twice in one call; no caller does. A read through the direct
+  map is listed under the function that calls `cpu::copy_once`, the assembly copy it makes.
 
 A site is listed under the function that reads, with its file. A function that only writes
 peer-writable memory, a device's registers (`shared/mmio`), and a thread's IPC buffer (which the
@@ -120,10 +121,10 @@ wrong.
 | `read_ipc_buf`, `read_cap_handles` | `core/kernel/src/syscall/ipc.rs` | Following: `uaccess::copy_from_user` into kernel memory, once |
 | `sys_entropy_contribute` | `core/kernel/src/syscall/entropy.rs` | Following: `copy_from_user_restartable` into a kernel stage, once |
 | `sys_thread_write_regs` | `core/kernel/src/syscall/thread.rs` | Following: `copy_from_user_restartable` into kernel memory, once |
-| `uaccess::copy_from_caller` (`sys_thread_write_mem`) | `core/kernel/src/uaccess.rs` | Not following, form only: `AddressSpace::copy_caller_memory` copies with `copy_nonoverlapping` through the direct map |
-| `AddressSpace::copy_user_bytes` (`sys_thread_read_mem`, `sys_thread_write_mem`) | `core/kernel/src/mm/address_space.rs` | Not following, form only: a plain copy through the direct map |
-| `sys_memory_write` | `core/kernel/src/syscall/mem.rs` | Not following, form only: `ptr::copy` of the source frame |
-| `copy_batch` (`sys_memory_copy`) | `core/kernel/src/syscall/mem.rs` | Not following, form only: `ptr::copy` of the source span through the direct map |
+| `uaccess::copy_from_caller` (`sys_thread_write_mem`) | `core/kernel/src/uaccess.rs` | Following: `AddressSpace::copy_caller_memory` copies through the direct map with `cpu::copy_once`, once |
+| `AddressSpace::copy_user_bytes` (`sys_thread_read_mem`, `sys_thread_write_mem`) | `core/kernel/src/mm/address_space.rs` | Following: `cpu::copy_once` through the direct map, once |
+| `sys_memory_write` | `core/kernel/src/syscall/mem.rs` | Following: `cpu::copy_once` of each pinned source frame, once |
+| `copy_batch` (`sys_memory_copy`) | `core/kernel/src/syscall/mem.rs` | Following: `cpu::copy_once` of the source span through the direct map, once |
 
 ---
 

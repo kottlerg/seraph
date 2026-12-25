@@ -1057,6 +1057,16 @@ pub unsafe fn wait_on_word(word: &AtomicU32, polling: u32);
 /// in).
 pub unsafe fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize;
 
+/// Copy `len` bytes from `src` to `dst`, loading each byte of `src` once, by
+/// an assembly block the compiler can neither repeat nor replace by a later
+/// read of `src`: the copy of memory another party can write meanwhile, through
+/// the direct map (docs/coding-standards.md § Peer-Writable Memory). It opens
+/// no access window and recovers no fault, so both ranges must be mapped for
+/// the kernel; they share no byte, or are the same range. x86-64 moves words,
+/// then the tail in bytes, with `rep movs`; riscv64 moves 64-byte blocks, words
+/// and the tail when both pointers are 8-byte aligned, and bytes otherwise.
+pub unsafe fn copy_once(dst: *mut u8, src: *const u8, len: usize);
+
 /// Debug-build check that the user-controlled privileged state a kernel entry
 /// must clear is clear; a no-op in release builds. x86-64 asserts RFLAGS AC,
 /// DF and TF clear (SFMASK and the IDT stubs' `cld` / `clac` establish it) and

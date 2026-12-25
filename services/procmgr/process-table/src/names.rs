@@ -123,3 +123,65 @@ mod tests
         assert_eq!(captured(&[]), ProcessName::EMPTY);
     }
 }
+
+/// Proof of the name capture's step (docs/testing.md § Bounded verification,
+/// Parser proofs): the walk of the argv blob's chunks starts from the empty
+/// name, and each chunk moves it as below, so the name is the blob's first
+/// string cut at `NAME_MAX` bytes whatever the chunks. The walk of a chunk
+/// past the proof's bound is the fuzz target `procmgr-create`'s to check.
+#[cfg(kani)]
+mod proofs
+{
+    use super::{NAME_MAX, NameCapture, ProcessName};
+
+    /// The longest chunk the step proof feeds: a byte of the string, its NUL,
+    /// and a byte past it, and one more.
+    const CHUNK: usize = 4;
+
+    /// Any chunk of up to `CHUNK` bytes, fed to a capture that holds a name of
+    /// any length and bytes, appends its bytes up to its first NUL and to
+    /// `NAME_MAX`, changes no byte already held, and ends the capture exactly
+    /// at a NUL; an ended capture takes nothing. One held byte, of any index,
+    /// stands for each. The longest loops walk the chunk, so an unwind bound
+    /// of `CHUNK + 1` covers them.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn each_chunk_extends_the_name_to_its_nul()
+    {
+        const _: () = assert!(CHUNK + 1 == 5);
+        let before = NameCapture {
+            name: ProcessName {
+                bytes: kani::any(),
+                len: kani::any(),
+            },
+            done: kani::any(),
+        };
+        kani::assume(before.name.len <= NAME_MAX);
+        let bytes: [u8; CHUNK] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= CHUNK);
+        let mut after = before;
+        after.feed(&bytes[..len]);
+
+        let mut expected = before.name.len;
+        let mut done = before.done;
+        for &byte in &bytes[..len]
+        {
+            if done || byte == 0
+            {
+                done = true;
+                break;
+            }
+            if expected < NAME_MAX
+            {
+                assert_eq!(after.name.bytes[expected], byte);
+                expected += 1;
+            }
+        }
+        assert_eq!(after.name.len, expected);
+        assert_eq!(after.done, done);
+        let at: usize = kani::any();
+        kani::assume(at < before.name.len);
+        assert_eq!(after.name.bytes[at], before.name.bytes[at]);
+    }
+}

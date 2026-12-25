@@ -72,6 +72,8 @@ pub mod jobs;
 pub mod names;
 pub mod no_lend;
 pub mod observers;
+#[cfg(any(test, kani, fuzzing))]
+pub mod property;
 pub mod quiesce;
 pub mod request_caps;
 pub mod restore;
@@ -2041,11 +2043,11 @@ pub fn child_budget(
     })
 }
 
-/// The memory max a create request labelled `label` carries, whose data
-/// words after the fixed ones start at `first_word` (1 for both
-/// `CREATE_PROCESS` and `CREATE_FROM_FILE`, after the object's length): `None` without `procmgr_labels::CREATE_MEMORY_MAX`,
-/// else the word after the argv/env header when `CREATE_ARGV_ENV` is set, or
-/// at `first_word` without it.
+/// The memory max the create request `req` carries, whose optional data
+/// words start at `first_word` ([`decode_header`]): `None` without
+/// `procmgr_labels::CREATE_MEMORY_MAX`, else the word after the argv/env
+/// header when `CREATE_ARGV_ENV` is set, or at `first_word` without it, at
+/// any value, since memmgr bounds the max it gives the child's node.
 ///
 /// # Errors
 /// [`BudgetRefusal::MissingMax`] when the request did not deliver that word,
@@ -5654,5 +5656,31 @@ mod tests
         assert!(table.trust().set(set).is_some());
         create(&mut table, 0x23, 0x22, None);
         assert_eq!(set_of(&table, 0x23), Some(set));
+    }
+}
+
+/// Proof of the memory max's contract (`property`; docs/testing.md
+/// § Bounded verification, Parser proofs). The module's code is
+/// [`decode_memory_max`]; the argv/env decoders are proven in
+/// `create_blobs.rs`.
+#[cfg(kani)]
+mod proofs
+{
+    use ipc::IpcMessage;
+    use syscall_abi::MSG_DATA_WORDS_MAX;
+
+    /// Every request, of any label, any data words up to the most a message
+    /// carries, and any first word, has its memory max read in place at any
+    /// value, none without the flag, or is refused as short of it. No loop.
+    #[kani::proof]
+    fn every_memory_max_is_read_in_place()
+    {
+        let data: [u64; MSG_DATA_WORDS_MAX] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let msg = IpcMessage::builder(kani::any())
+            .words(0, &data[..len])
+            .build();
+        crate::property::memory_max_holds(&msg, kani::any());
     }
 }

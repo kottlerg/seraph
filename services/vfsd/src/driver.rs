@@ -615,27 +615,36 @@ fn spawn_via_vfs(
     system_root_cap: u64,
 ) -> Option<u64>
 {
-    let (file_cap, file_size) =
-        match std::os::seraph::namespace_lookup_file(system_root_cap, FATFS_PATH)
+    // LOOKUP on each directory the walk passes, READ on the file.
+    let rights = u64::from(namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ);
+    // SAFETY: the calling thread's registered IPC buffer.
+    let walked = unsafe {
+        ns_client::walk_to_file(
+            system_root_cap,
+            FATFS_PATH.trim_start_matches('/').as_bytes(),
+            rights,
+            crate::FALLTHROUGH_TIMEOUT_MS,
+            std::os::seraph::current_ipc_buf(),
+        )
+    };
+    let walked = match walked
+    {
+        Ok(walked) => walked,
+        Err(e) =>
         {
-            Ok(p) => p,
-            Err(e) =>
-            {
-                std::os::seraph::log!(
-                    warn: "fatfs spawn: NS_LOOKUP /system/services/fs/fatfs failed: {e}"
-                );
-                let _ = syscall::cap_delete(badged_creator);
-                delete_bootstrap_caps(bootstrap.blk, bootstrap.service);
-                return None;
-            }
-        };
+            std::os::seraph::log!(warn: "fatfs spawn: {FATFS_PATH} not opened, err={e:?}");
+            let _ = syscall::cap_delete(badged_creator);
+            delete_bootstrap_caps(bootstrap.blk, bootstrap.service);
+            return None;
+        }
+    };
 
     // A refused order has every cap it carries released by the pool, and
     // the worker releases them on each of its failure returns.
     let handle = pool.submit_create_from_file(CreateFromFileOrder {
         procmgr_ep: caps.procmgr_ep,
-        file_cap,
-        file_size,
+        file_cap: walked.file_cap,
+        file_size: walked.size,
         badged_creator,
         death_queue: driver.death_queue,
         argv_env: driver_argv_env(driver.mount_path),

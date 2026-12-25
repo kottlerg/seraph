@@ -457,16 +457,24 @@ impl IommuClient
     }
 
     /// Send `msg` to the instance `to` from the calling thread and return its
-    /// reply, unjudged. `Err` with `HARDWARE_TIMEOUT` when the call fails; an
-    /// instance that does not answer by `until` is destroyed ([`Self::stop`]),
-    /// so its late reply reaches no caller and the capability the request
-    /// moved to it is deleted with its `CSpace`.
+    /// reply, unjudged. `Err` with `HARDWARE_TIMEOUT` when the call fails, no
+    /// capability of `msg` left in devmgr's `CSpace`; an instance that does
+    /// not answer by `until` is destroyed ([`Self::stop`]), so its late reply
+    /// reaches no caller and a capability the request moved to it is deleted
+    /// with its `CSpace`.
     fn ask(&self, to: Called, msg: &IpcMessage, until: Until) -> Result<IpcMessage, u64>
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
         let answer = unsafe { ipc::ipc_call_within(to.ep, msg, ipc_buf, Some(until.left())) };
         answer.map_err(|err| {
+            // A request the driver did not receive left its capabilities
+            // devmgr's; a handle the call moved names nothing, so its delete
+            // fails.
+            for &cap in msg.caps()
+            {
+                let _ = syscall::cap_delete(cap);
+            }
             if err == SyscallError::WouldBlock as i64
             {
                 self.stop(to, "does not answer");

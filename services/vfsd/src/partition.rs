@@ -34,7 +34,7 @@
 //! [`BLK_GET_GEOMETRY`](ipc::blk_labels::BLK_GET_GEOMETRY) before the header
 //! is read.
 
-use std::os::seraph::reserve_pages;
+use std::os::seraph::{reserve_pages, unreserve_pages};
 use std::time::{Duration, Instant};
 
 use gpt::{DiskGpt, GptCopy, GptEntry, GptFault, ScanStop, read_gpt};
@@ -456,31 +456,39 @@ fn query_block_device(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Bloc
 /// Allocate one scratch Memory cap from memmgr, reserve a 1-page VA window,
 /// and map the memory cap into vfsd's AS at that VA.
 ///
-/// vfsd never frees either: the `ReservedRange` has no Drop and the memory cap
-/// is intentionally not released. A page left to a driver ([`Page::Left`]) so
-/// costs one page and one address, at most once for each disk devmgr serves,
-/// since each is read once. No driver is given the cap itself, only a
-/// derivation for one disk's GPT reads ([`parse_gpt`]).
+/// vfsd never frees either once mapped: the `ReservedRange` has no Drop and
+/// the memory cap is intentionally not released. A page left to a driver
+/// ([`Page::Left`]) so costs one page and one address, at most once for each
+/// disk devmgr serves, since each is read once. No driver is given the cap
+/// itself, only a derivation for one disk's GPT reads ([`parse_gpt`]). A
+/// failure keeps neither, so a discovery that tries again costs nothing.
 fn alloc_scratch(memmgr_ep: u64, self_aspace: u64, ipc_buf: *mut u64) -> Option<Scratch>
 {
-    let scratch_va = {
-        let range = reserve_pages(1).ok()?;
-        range.va_start()
+    let range = reserve_pages(1).ok()?;
+    let va = range.va_start();
+    let Some((cap, region)) = request_one_page(memmgr_ep, ipc_buf)
+    else
+    {
+        unreserve_pages(range);
+        return None;
     };
-    let cap = request_one_page(memmgr_ep, ipc_buf)?;
-    // SAFETY: scratch_va is a fresh page reservation from the per-process
-    // arena, owned here for the process's lifetime: VA no Rust object or IPC
-    // page occupies.
-    unsafe { std::os::seraph::mem_map_funded(cap, self_aspace, scratch_va, 0, 1, MAP_WRITABLE) }
-        .ok()?;
-    Some(Scratch {
-        cap,
-        va: scratch_va,
-    })
+    // SAFETY: `va` is a fresh page reservation from the per-process arena,
+    // owned here for the process's lifetime once mapped: VA no Rust object or
+    // IPC page occupies.
+    let mapped =
+        unsafe { std::os::seraph::mem_map_funded(cap, self_aspace, va, 0, 1, MAP_WRITABLE) };
+    if mapped.is_err()
+    {
+        let _ = syscall::cap_delete(cap);
+        crate::sessions::release_page(region, ipc_buf);
+        unreserve_pages(range);
+        return None;
+    }
+    Some(Scratch { cap, va })
 }
 
-/// Acquire one single-page Memory cap from memmgr.
-fn request_one_page(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<u64>
+/// Acquire one single-page run from memmgr: its Memory cap and region id.
+fn request_one_page(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<(u64, u64)>
 {
     let arg = 1u64 | (u64::from(memmgr_labels::REQUIRE_CONTIGUOUS) << 32);
     let req = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
@@ -492,11 +500,11 @@ fn request_one_page(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<u64>
     {
         return None;
     }
-    if reply.word(0) != 1
+    match (reply.caps(), ipc::memmgr_grant_layout(&reply))
     {
-        return None;
+        (&[cap], Some((&[1], &[region]))) => Some((cap, region)),
+        _ => None,
     }
-    reply.caps().first().copied()
 }
 
 /// The device's logical block size and its length in those blocks, from

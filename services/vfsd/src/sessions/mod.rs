@@ -1111,9 +1111,10 @@ fn request_pages(handle: u64, pages: u64, ipc_buf: *mut u64) -> Result<(u64, u64
 }
 
 /// Give the page of region `region`, unmapped and its cap deleted, back to
-/// memmgr, which returns its charge to the session's node. A refused release
-/// is logged: the page then stays charged until vfsd exits.
-fn release_page(region: u64, ipc_buf: *mut u64)
+/// memmgr, which returns its charge to the node it was requested on, a
+/// session's or vfsd's own. A refused release is logged: the page then stays
+/// charged until vfsd exits.
+pub(crate) fn release_page(region: u64, ipc_buf: *mut u64)
 {
     let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
         .word(0, 1)
@@ -1129,7 +1130,7 @@ fn release_page(region: u64, ipc_buf: *mut u64)
             {}
             Ok(_) | Err(_) =>
             {
-                std::os::seraph::log!(warn: "session: a record page was not given back");
+                std::os::seraph::log!(warn: "a page was not given back to memmgr");
                 return;
             }
         }

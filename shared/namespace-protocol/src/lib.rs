@@ -462,15 +462,20 @@ impl<'m> NodeRequest<'m>
         self.words.first().copied().unwrap_or(0)
     }
 
-    /// The path an `NS_LOOKUP`, or an `NS_FORWARD` that carries one, walks.
-    /// `None` for a request of another operation, and for one without a path
-    /// the dispatcher would walk: an `NS_FORWARD` of the node itself, or a
-    /// path it refuses.
+    /// The path an `NS_LOOKUP`, or an `NS_FORWARD` that carries one, walks,
+    /// as the request carries it. `None` for a request of another operation,
+    /// and for one without a path of a length the dispatcher walks: an
+    /// `NS_FORWARD` of the node itself, or a path longer than
+    /// [`MAX_LOOKUP_PATH_LEN`] or than the request's data.
+    ///
+    /// The components are not checked: the server that resolves the walk
+    /// checks every one before it walks any ([`dispatch_request`]), so a
+    /// server that relays the walk leaves the check to that one.
     #[must_use]
     pub fn walk(&self) -> Option<&'m [u8]>
     {
         matches!(self.op, NodeOp::Lookup | NodeOp::Forward)
-            .then(|| self.path().ok())
+            .then(|| request_path(self.label, self.data))
             .flatten()
     }
 
@@ -2447,6 +2452,11 @@ mod tests
             relay(ipc::ns_labels::NS_FORWARD | (1 << 16), 1 << 30),
             None,
             "a reserved bit was relayed"
+        );
+        assert_eq!(
+            relay(ipc::ns_labels::NS_LOOKUP | (9 << 16), 0xFFFF),
+            None,
+            "a path longer than the request's data was relayed"
         );
         assert_eq!(
             relay(ipc::ns_labels::NS_FORWARD, narrow),

@@ -302,8 +302,9 @@ mod tests
 
     // Defect guarded: the kernel forwards an extension whose forwarding breaks
     // a kernel invariant (docs/capability-model.md § `SbiControl`, Kernel
-    // floor): one the kernel drives itself (TIME, IPI, RFENCE, HSM, FWFT,
-    // SSE), PMU, whose counters count every thread on the hart, CPPC, whose
+    // floor): one that reaches state the kernel drives (TIME, RFENCE, HSM,
+    // FWFT, SSE), IPI, which raises on a hart a software interrupt the kernel
+    // does not take, PMU, whose counters count every thread on the hart, CPPC, whose
     // writes set the hart's performance state for every thread it runs, SUSP,
     // whose caller would choose the physical address the hart resumes at in
     // S-mode, DBCN, whose buffer functions name a physical address the

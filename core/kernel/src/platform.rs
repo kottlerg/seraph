@@ -46,16 +46,18 @@ unsafe impl Sync for KernelMmioCell {}
 
 static KERNEL_MMIO_CELL: KernelMmioCell = KernelMmioCell(UnsafeCell::new(KernelMmio::zero()));
 
-/// Current cached `kernel_mmio` snapshot.
+/// The cached `kernel_mmio`, by reference: the record is large, and riscv64
+/// reads a field of it on every IPI it sends.
 ///
-/// Valid once [`capture_kernel_mmio`] has been called (before Phase 5 arch
-/// hardware init). Before then, fields read as zero (the default produced
-/// by [`KernelMmio::zero`]).
+/// Called only once [`capture_kernel_mmio`] has returned (before Phase 5 arch
+/// hardware init), so no reference is live across the one write.
 #[must_use]
-pub fn kernel_mmio() -> KernelMmio
+pub fn kernel_mmio() -> &'static KernelMmio
 {
-    // SAFETY: single-writer invariant documented on `KernelMmioCell`.
-    unsafe { *KERNEL_MMIO_CELL.0.get() }
+    // SAFETY: single-writer invariant documented on `KernelMmioCell`: the one
+    // write precedes every caller, so the referent is never written while the
+    // reference lives.
+    unsafe { &*KERNEL_MMIO_CELL.0.get() }
 }
 
 /// Capture `BootInfo.kernel_mmio` into [`KERNEL_MMIO_CELL`].

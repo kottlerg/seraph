@@ -436,7 +436,11 @@ kernel code, per [arch-interface.md](arch-interface.md) § `cpu`.
    - Clear SPP (so sret returns to U-mode by default)
    - Clear SUM (no supervisor access to user pages)
    - Set FS and VS Off (a thread's first F/D/V instruction traps and makes its state live)
-3. Enable SSIP, STIP, SEIP in sie (software-IPI, timer, and external interrupt enables)
+3. Write sie whole with the timer and external interrupt enables alone (STIE, SEIE), whatever the
+   firmware left, and clear a pending software interrupt (SSIP): the kernel's IPIs arrive as
+   external interrupts (scheduling-internals.md § IPI Taxonomy), so nothing raises one, and a debug
+   build's timer tick asserts that none is pending (each AP does the same in
+   interrupts::init_ap)
 4. Write scounteren whole with CY alone, whatever the firmware left, so U-mode reads the
    cycle counter and no other (a thread `SYS_PMU_BIND` granted also reads the configured counters
    while it runs on a CPU with a user configuration; perfmon.md § The grant; each AP writes the
@@ -500,27 +504,28 @@ or `hardlockup: not armed reason=<r>` ([scheduling-internals.md](scheduling-inte
 § Softlockup Watchdog, detector 4).
 
 Then the BSP initialises its own interrupt-controller state that needs its per-CPU pointer
-(`interrupts::init_bsp_local`; x86-64 has none). RISC-V initialises the BSP's supervisor-level
-IMSIC file, the one the layout places at the BSP's hart id (`BootInfo.cpu_ids[0]`, which need not
-be 0; halts when that id is past the APLIC target's 14-bit hart index or outside the IMSIC
-layout): its first access to the AIA CSRs (`siselect`, `sireg`, `stopei`) recovers from a trap
-and halts the boot by name when the firmware keeps them from S-mode (`mstateen0.CSRIND` or
-`mstateen0.IMSIC` clear), then delivery off, threshold 0, every identity's pending bit cleared
-and enable bit set, then delivery on. It runs after the per-CPU install because the trap entry
-reads the per-CPU stack floor and the recovery reads `current_cpu()`; nothing needs the file
-earlier, since interrupts stay disabled until the timer step and no line is routed or message
-target minted before Phase 9. Each AP initialises its file the same way in `interrupts::init_ap`
-(Phase 8).
+(`interrupts::init_bsp_local`; x86-64 has none). RISC-V initialises the BSP's supervisor-level IMSIC
+file, the one the layout places at the BSP's hart id (`BootInfo.cpu_ids[0]`, which need not be 0;
+halts when that id is past the APLIC target's 14-bit hart index or outside the IMSIC layout, or when
+the file lies at or above the end of RAM, where the direct map every hart sends its IPIs through
+does not reach): its first access to the AIA CSRs (`siselect`, `sireg`, `stopei`) recovers from a
+trap and halts the boot by name when the firmware keeps them from S-mode (`mstateen0.CSRIND` or
+`mstateen0.IMSIC` clear), then delivery off, threshold 0, every identity's pending bit cleared and
+enable bit set, then delivery on. It runs after the per-CPU install because the trap entry reads the
+per-CPU stack floor and the recovery reads `current_cpu()`; nothing needs the file earlier, since
+interrupts stay disabled until the timer step and no line is routed or message target minted before
+Phase 9. Each AP initialises its file the same way in `interrupts::init_ap` (Phase 8), before it
+announces itself online, and no hart is sent an IPI before it has.
 
 Right after the BSP's file, RISC-V probes each admitted APLIC domain (`aia::probe_domains`;
 [aia.rs](../src/arch/riscv64/aia.rs) module doc § Probe): it puts one of the domain's sources in
-Detached mode (Edge1 where Detached does not read back), targets it at an identity of the BSP's
-file, sets its pending bit through `setipnum`, and waits up to 10 ms for the identity's bit in
-the file's `eip` registers, then makes the source inactive and clears the bit. The kernel cannot
-read a supervisor-level domain's MSI address configuration, which the M-mode firmware programs,
-and the forward proves that it reaches the BSP's file. A domain whose forward does not arrive is
-logged as refused (`check=probe`) and implements no id; the boot halts when none is left, with a
-`FATAL:` line naming the first refused domain's base and check.
+Detached mode (Edge1 where Detached does not read back), targets it at an identity of the BSP's file
+other than the IPIs', sets its pending bit through `setipnum`, and waits up to 10 ms for the
+identity's bit in the file's `eip` registers, then makes the source inactive and clears the bit. The
+kernel cannot read a supervisor-level domain's MSI address configuration, which the M-mode firmware
+programs, and the forward proves that it reaches the BSP's file. A domain whose forward does not
+arrive is logged as refused (`check=probe`) and implements no id; the boot halts when none is left,
+with a `FATAL:` line naming the first refused domain's base and check.
 
 Within the architecture hardware path, after interrupt and per-CPU setup and before the
 syscall entry and preemption timer are configured, the BSP checks the boot-gated paging

@@ -85,7 +85,8 @@ on, so the device can write to those harts' supervisor-level files and to no oth
 any machine-level or guest file (devmgr sends `MAP_MSI` before it enables a device's vectors, and
 a device given none reaches no interrupt file). The confinement is per file: a device can write
 any interrupt identity into a file it reaches, so a forged identity can signal another receiver on
-that hart.
+that hart, or raise the kernel's IPI there, which carries no data: the hart looks for a shootdown
+request and a runnable thread, and finds what is really there.
 
 The IOMMU's MSI page tables (`msiptp`, available where the IOMMU offers `MSI_FLAT` and uses the
 64-byte device context) stay Off. The specification requires `msiptp.MODE` Off whenever the second

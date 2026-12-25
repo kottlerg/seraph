@@ -55,7 +55,7 @@ core/kernel/src/arch/
     ├── gdt.rs      ├── idt.rs      ├── sbi.rs        ├── fpu.rs
     ├── platform.rs ├── ap_trampoline.rs ├── entropy.rs ├── speculation.rs
     ├── shadow_stack.rs ├── pmu.rs     ├── sse.rs        # SBI SSE: hardlockup delivery
-    └── encoding.rs # SBI mask, F/D/V, page/tick math, PTE permissions; no arch-module deps
+    └── encoding.rs # F/D/V, page/tick math, PTE permissions; no arch-module deps
 ```
 
 `arch/mod.rs` performs the conditional compilation, and also defines the one type it holds
@@ -788,7 +788,8 @@ pub fn remap_handles() -> Result<u64, irq::RemapError>;
 /// Send a TLB-shootdown or wakeup IPI to the CPU with the given hardware id
 /// (APIC id on x86-64; hart id on RISC-V). The caller's earlier memory accesses
 /// are visible to the target before the interrupt arrives (x86-64: fenced before
-/// an x2APIC ICR write; RISC-V: `fence rw, iorw` before the SBI call).
+/// an x2APIC ICR write; RISC-V: `fence rw, o` before the store to the target's
+/// IMSIC file).
 pub unsafe fn send_tlb_shootdown_ipi(target_hw_id: u32);
 pub unsafe fn send_wakeup_ipi(target_hw_id: u32);
 
@@ -814,7 +815,8 @@ remains arch-private. A CPU's slots are shared by the lines routed to it and the
 placed on it, and a device interrupt is resolved to its source against the slots of the CPU that
 takes it (x86-64: `ioapic::slot_for_vector`, the entry of the vector in the current CPU's row,
 which `idt::irq_dispatch` passes to `irq::dispatch_device_irq`; RISC-V: the entry `aia::claim`
-returns for the claimed identity of the hart's IMSIC row, which `dispatch_external` passes).
+returns for the claimed identity of the hart's IMSIC row, which `dispatch_external` passes; the
+identity the IPIs hold in every file is claimed first and has no entry a source can take).
 
 **Delivery destination.** Each routed line is delivered to one CPU, chosen when the line is
 routed: the boot CPUs in turn, by logical index (`irq::next_target_cpu`), so device

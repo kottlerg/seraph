@@ -1988,10 +1988,11 @@ in program order.
    IPI send orders the sender's earlier memory accesses ahead of the interrupt it raises: on
    x86-64, `apic_send_icr` fences before an x2APIC ICR write (`x2apic_wrmsr_fence`; the MSR
    write is not serializing), and an xAPIC ICR store is ordered after earlier stores by x86 store
-   ordering; on riscv64, `sbi_send_ipi_to` issues `fence rw, iorw` before the SBI ecall, since
-   the SBI specification states no memory ordering for `SEND_IPI` and the firmware raises the
-   remote interrupt by a device write (or, under a hypervisor, by memory writes) that RVWMO does
-   not order after the sender's stores without a fence.
+   ordering; on riscv64, `aia::send_ipi` issues `fence rw, o` before its store to the target's
+   IMSIC file, a device write that RVWMO does not order after the sender's memory accesses
+   without a fence. On the target, `aia::claim` issues `fence io, r` after it claims the IPI, so
+   the claim, which reads the pending bit and clears it, precedes the reads that look for what the
+   IPI announces.
 
 2. **The consumer MUST mask interrupts before checking `has_work`, and MUST unmask only to enter
    `schedule()` or at the atomic wait instruction.** This closes the window between observing
@@ -2134,15 +2135,25 @@ a defined purpose and correctness role.
 
 `core/kernel/src/arch/riscv64/interrupts.rs`:
 
-The riscv64 build uses one SBI IPI extension (EID `0x735049`, FID `0`) for both TLB shootdown and
-wakeup. The supervisor-mode trap handler distinguishes the two by side-channel state — the shootdown
-path scans the per-CPU TLB shootdown request slots and services any whose pending mask names this
-hart; a wakeup-only IPI finds no slot naming it and posts its own hart's `PREEMPT` return-work
-bit, exactly mirroring the x86_64 wakeup-vector handler, and `trap_dispatch` runs the return work
-for a trap taken from U-mode (§ Return Work). The request-slot protocol is specified in
-[memory-internals.md](memory-internals.md#smp-tlb-shootdown). The send (`sbi_send_ipi_to`) issues
-`fence rw, iorw` before the SBI ecall, so the request slot or run-queue link an IPI announces is
-visible to the target before it takes the interrupt (§ Wake Protocol Invariants, invariant 1).
+The riscv64 build uses one message for both TLB shootdown and wakeup: a store of identity 1
+(`IPI_EID`) to the target hart's supervisor-level IMSIC file (`aia::send_ipi`, module doc
+§ Interprocessor interrupts of [aia.rs](../src/arch/riscv64/aia.rs)). The store reaches the one
+file it names, takes no lock and enters no firmware, so sends by different harts do not wait on
+one another. The target takes a supervisor external interrupt, whose claim returns the IPI ahead
+of any device's identity, since a file ranks the lowest identity highest; no routed line or
+message target is ever given it. The handler (`handle_ipi`) does the work of both kinds: it scans
+the per-CPU TLB shootdown request slots and services any whose pending mask names this hart (a
+wakeup-only IPI finds no slot naming it), and posts its own hart's `PREEMPT` return-work bit,
+exactly mirroring the x86_64 wakeup-vector handler, and `trap_dispatch` runs the return work for a
+trap taken from U-mode (§ Return Work). The request-slot protocol is specified in
+[memory-internals.md](memory-internals.md#smp-tlb-shootdown). The fences of the send and of the
+claim make the request slot or run-queue link an IPI announces visible to the handler that takes
+it (§ Wake Protocol Invariants, invariant 1). IPIs sent before the target's claim share its one
+pending bit, so one pass of the handler serves them all.
+
+The SBI IPI extension is not used: the reference firmware (OpenSBI) takes a lock the whole machine
+shares on every call, which 128 harts sending at once wait on. What stays on firmware is a hart's
+start (HSM) and the remote instruction fence (RFENCE, `sync_instruction_fetch`).
 
 The same correctness rules apply: shootdown is required for TLB coherence; wakeup is required for
 the wake protocol.

@@ -37,8 +37,21 @@
 //! `stopei` CSR ([`claim`]), whose entry in the hart's EID row
 //! `irq::dispatch_device_irq` delivers.
 //!
+//! # Interprocessor interrupts
+//! Identity [`IPI_EID`] of every file is the kernel's own: a hart sends another
+//! an IPI, a TLB shootdown or a wake, by a store of it to that hart's file
+//! ([`send_ipi`]), with no firmware call and no state two sends share. It is the
+//! file's highest-priority identity, so [`claim`] returns a pending IPI before
+//! any device's, and it is reserved in every row, so no source holds it
+//! (`aia_encoding::lowest_free_eid`). One pending bit stands for every IPI sent
+//! since the last claim; the handler does all the work an IPI can announce
+//! (`interrupts::handle_ipi`). A device or a process that can write a file can
+//! write this identity too, which costs its hart one such pass and decides
+//! nothing.
+//!
 //! # Identities
-//! Each hart's file has its own identity space, `1..=ids` (`KernelMmio::imsic`).
+//! Each hart's file has its own identity space, `1..=ids` (`KernelMmio::imsic`),
+//! of which a source takes one from [`FIRST_DEVICE_EID`] on.
 //! [`init_eid_storage`] allocates one EID row per CPU, a per-CPU slab sized from
 //! the boot CPU count: entry `e` of CPU `c`'s row is identity `e`'s
 //! `irq::SlotEntry` on that CPU, which names the source that takes the identity,
@@ -111,9 +124,10 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use boot_protocol::MAX_APLICS;
 
 use super::aia_encoding::{
-    APLIC_MAX_HART_INDEX, Domain, DomainCheck, IMSIC_MAX_IDS, SourceRoute, admit_domain,
-    aplic_mode_is_level, aplic_msi_target, aplic_source_mode, domains_below, id_limit,
-    imsic_ids_valid, imsic_reg_words, locate, lowest_free_eid,
+    APLIC_MAX_HART_INDEX, Claimed, Domain, DomainCheck, FIRST_DEVICE_EID, IMSIC_MAX_IDS, IPI_EID,
+    SourceRoute, admit_domain, aplic_mode_is_level, aplic_msi_target, aplic_source_mode, claimed,
+    domains_below, file_direct_mapped, id_limit, imsic_ids_valid, imsic_reg_words, ipi_message,
+    locate, lowest_free_eid,
 };
 use crate::irq::{Slot, SlotEntry};
 use crate::mm::paging::phys_to_virt;
@@ -201,8 +215,10 @@ static DOMAIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The identity the boot probe's forward takes in the boot hart's file
 /// (module doc § Probe): no line is routed and no target minted before Phase
-/// 9, so every identity is free when the probe runs.
-const PROBE_EID: u32 = 1;
+/// 9, so every source's identity is free when the probe runs. It is not the
+/// IPIs', whose pending bit the probe therefore neither reads nor clears.
+const PROBE_EID: u32 = FIRST_DEVICE_EID;
+const _: () = assert!(PROBE_EID != IPI_EID);
 
 /// How long the boot probe waits for a domain's forward, in milliseconds.
 const PROBE_WAIT_MS: u64 = 10;
@@ -288,16 +304,22 @@ fn eid_row(cpu: usize) -> Option<&'static [SlotEntry]>
 
 /// Halt the boot unless the hart with hart id `hart` can be an APLIC MSI target:
 /// its id fits the `target` register's hart index, and its supervisor-level
-/// file lies where the reported IMSIC layout places it.
+/// file lies where the reported IMSIC layout places it; and unless every hart
+/// can write that file through the direct map, as [`send_ipi`] does.
 fn require_hart_target(hart: u32)
 {
-    let imsic = crate::platform::kernel_mmio().imsic;
-    if hart > APLIC_MAX_HART_INDEX || imsic.s_file_address(u64::from(hart)).is_none()
+    let message = ipi_message(&crate::platform::kernel_mmio().imsic, hart);
+    let Some((file, _)) = message.filter(|_| hart <= APLIC_MAX_HART_INDEX)
+    else
     {
         crate::fatal(
             "riscv64: a hart id is past the APLIC target's hart index or outside the \
              IMSIC layout",
         );
+    };
+    if !file_direct_mapped(file, crate::mm::init::ram_top())
+    {
+        crate::fatal("riscv64: a hart's IMSIC file lies above the direct map");
     }
 }
 
@@ -673,10 +695,12 @@ fn route_words() -> &'static [AtomicU64]
 /// threshold 0, every identity's pending bit cleared and enable bit set
 /// (module doc § Identities), then delivery on. `hart` is the executing hart's
 /// hart id, checked here to be a valid APLIC MSI target (the boot halts
-/// otherwise). Its first access to the AIA CSRs is the recovering probe
-/// `cpu::imsic_csrs_reachable`, so a hart whose firmware keeps `siselect`,
-/// `sireg` or `stopei` from S-mode (`mstateen0.CSRIND` or `mstateen0.IMSIC`
-/// clear) halts the boot with a message naming them.
+/// otherwise), whose file the direct map covers. An IPI sent before the pending
+/// bits are cleared would be lost: a hart is sent one only once it has announced
+/// itself online, which it does after this. Its first access to the AIA CSRs is
+/// the recovering probe `cpu::imsic_csrs_reachable`, so a hart whose firmware
+/// keeps `siselect`, `sireg` or `stopei` from S-mode (`mstateen0.CSRIND` or
+/// `mstateen0.IMSIC` clear) halts the boot with a message naming them.
 ///
 /// # Safety
 /// On the hart `hart` names, in supervisor mode with interrupts disabled (the
@@ -765,10 +789,11 @@ fn take_identity(slot: Slot) -> Option<crate::irq::Target>
 }
 
 /// The row entry of identity `target`, or `None` when its CPU is past the boot
-/// CPUs or the identity is 0 or past the file's identities.
+/// CPUs or the identity is not a source's: below [`FIRST_DEVICE_EID`], or past
+/// the file's identities.
 pub fn slot_entry(target: crate::irq::Target) -> Option<&'static SlotEntry>
 {
-    if target.slot == 0
+    if target.slot < FIRST_DEVICE_EID
     {
         return None;
     }
@@ -964,19 +989,80 @@ pub fn unmask(id: u32)
     unsafe { core::arch::asm!("fence o,r", options(nostack, preserves_flags)) };
 }
 
-/// Claim the executing hart's highest-priority pending identity (`stopei`) and
-/// return its entry in the hart's row, which `irq::dispatch_device_irq` reads
-/// inside the hart's delivery gate; `None` when nothing was pending. A free
-/// entry is returned too (module doc § Identities).
+/// Send an IPI to the online hart whose hart id is `hart`: a store of
+/// [`IPI_EID`] to the `seteipnum_le` register of its supervisor-level file.
+///
+/// The caller's earlier memory accesses (a run-queue link, a shootdown request)
+/// are visible to the target before the interrupt is: each file is a device of
+/// its own, before a store to which the AIA specification asks for a FENCE
+/// (§ Interprocessor Interrupts), and a data fence (`fence rw, rw`, a `SeqCst`
+/// fence) does not order a device output, so the send issues `fence rw, o`.
+/// The file sets the pending bit after the store, at a time the specification
+/// leaves open, and the bit stays set until the target claims it.
+pub fn send_ipi(hart: u32)
+{
+    let Some((file, eid)) = ipi_message(&crate::platform::kernel_mmio().imsic, hart)
+    else
+    {
+        // Every hart was checked to have a file at its init.
+        crate::fatal("send_ipi: the IMSIC layout places no file for the hart");
+    };
+    let register = phys_to_virt(file) as *mut u32;
+    // SAFETY: the fence orders memory and device accesses only and changes no
+    // register; without `nomem` the compiler keeps the caller's earlier
+    // accesses ahead of it.
+    unsafe { core::arch::asm!("fence rw, o", options(nostack, preserves_flags)) };
+    // SAFETY: the direct map covers the file's page (`require_hart_target`, at
+    // the hart's init), whose offset 0 is the naturally aligned 32-bit
+    // `seteipnum_le`; a write of an implemented identity sets its pending bit
+    // and changes nothing else. A volatile write is not elided.
+    unsafe { core::ptr::write_volatile(register, eid.to_le()) };
+}
+
+/// An external interrupt [`claim`] took.
+pub enum Claim
+{
+    /// One or more IPIs ([`send_ipi`]).
+    Ipi,
+    /// A source's, with its entry in the hart's row, which
+    /// `irq::dispatch_device_irq` reads inside the hart's delivery gate. A free
+    /// entry is returned too (module doc § Identities).
+    Device(&'static SlotEntry),
+}
+
+/// Claim the executing hart's highest-priority pending identity (`stopei`), an
+/// IPI ahead of any source's; `None` when nothing was pending.
+///
+/// The claim of an IPI is performed before the caller's later memory reads, so
+/// those reads find what each IPI it took announces, and an IPI it did not take
+/// is pending still. A CSR access is not ordered with a memory access except by
+/// a FENCE, which orders a CSR read as a device input and a CSR write as a
+/// device output (the Zicsr extension § CSR Access Ordering). The claim is
+/// both: a read that saw the pending bit, which follows the sender's stores
+/// (`fence rw, o` in [`send_ipi`]), and a write that clears it. With the read
+/// alone ordered, the clear could be performed after the caller's reads and
+/// take an IPI whose request they had missed. So the fence is `fence io, r`.
 ///
 /// Called from the supervisor external-interrupt trap.
-pub fn claim() -> Option<&'static SlotEntry>
+pub fn claim() -> Option<Claim>
 {
-    let eid = imsic_claim();
-    slot_entry(crate::irq::Target {
-        cpu: super::cpu::current_cpu(),
-        slot: eid,
-    })
+    match claimed(imsic_claim())
+    {
+        Claimed::Nothing => None,
+        Claimed::Ipi =>
+        {
+            // SAFETY: the fence orders device and memory accesses only and
+            // changes no register; without `nomem` the compiler keeps the
+            // caller's later reads behind it.
+            unsafe { core::arch::asm!("fence io, r", options(nostack, preserves_flags)) };
+            Some(Claim::Ipi)
+        }
+        Claimed::Device(eid) => slot_entry(crate::irq::Target {
+            cpu: super::cpu::current_cpu(),
+            slot: eid,
+        })
+        .map(Claim::Device),
+    }
 }
 
 // ── Register access ───────────────────────────────────────────────────────────
@@ -1089,8 +1175,8 @@ unsafe fn imsic_clear_pending(eid: u32)
 }
 
 /// Claim the executing hart's top pending identity through `stopei` and
-/// return it, 0 when none is pending.
-fn imsic_claim() -> u32
+/// return the value read, 0 when none is pending (`aia_encoding::claimed`).
+fn imsic_claim() -> u64
 {
     let top: u64;
     // SAFETY: `csrrw rd, stopei, zero` (CSR 0x15C) reads the top pending
@@ -1104,6 +1190,5 @@ fn imsic_claim() -> u32
             options(nostack, nomem, preserves_flags),
         );
     }
-    // stopei bits 26:16 hold the identity (11 bits).
-    ((top >> 16) & 0x7FF) as u32
+    top
 }

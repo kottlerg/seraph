@@ -61,7 +61,7 @@ pub fn lapic_base() -> u64
 /// entries, so an empty `out` yields an empty slice.
 pub fn ioapics_into(out: &mut [IoApicEntry]) -> &[IoApicEntry]
 {
-    select_ioapics(&crate::platform::kernel_mmio(), out)
+    select_ioapics(crate::platform::kernel_mmio(), out)
 }
 
 /// Selection behind [`ioapics_into`], taking the `KernelMmio` snapshot as a

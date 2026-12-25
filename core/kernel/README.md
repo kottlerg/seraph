@@ -65,17 +65,17 @@ core/kernel/
 │   │   └── riscv64/            # RISC-V implementation
 │   │       ├── mod.rs
 │   │       ├── aia.rs          # APLIC (MSI delivery mode) and IMSIC interrupt files
-│   │       ├── aia_encoding.rs # AIA bounds, source modes, MSI targets, EID rows; host-tested
+│   │       ├── aia_encoding.rs # AIA bounds, source modes, MSI targets, EID rows, IPIs; host-tested
 │   │       ├── paging.rs       # Page table management (mode-parameterized)
 │   │       ├── context.rs      # Thread context save/restore, context switch
 │   │       ├── trap_frame.rs   # Trap frame: user register snapshot
-│   │       ├── interrupts.rs   # stvec, trap handler, external-interrupt dispatch
+│   │       ├── interrupts.rs   # stvec, trap handler, IPI and device-interrupt dispatch
 │   │       ├── idt.rs          # IDT stub
 │   │       ├── sbi.rs          # Generic SBI ecall forwarding
 │   │       ├── timer.rs        # Sstc (stimecmp) timer for preemption
 │   │       ├── syscall.rs      # No-op syscall init; interrupts.rs trap_entry calls the dispatcher
 │   │       ├── cpu.rs          # Baseline gate, ASID probe, tp per-hart pointer, user copy
-│   │       ├── encoding.rs     # SBI mask, F/D/V, page/tick math, PTE permissions; host-tested
+│   │       ├── encoding.rs     # F/D/V, page/tick math, PTE permissions; host-tested
 │   │       ├── gdt.rs          # GDT stub
 │   │       ├── fpu.rs          # Extended-state (F/D/V) control
 │   │       ├── ap_trampoline.rs # AP startup trampoline (SBI HSM hart_start)

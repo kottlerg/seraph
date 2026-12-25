@@ -13,8 +13,8 @@
 //!   user-visible `EFER.LMSLE` and `EFER.UAIE` (AMD).
 //! - `IA32_STAR` — segment selectors:
 //!     - bits [47:32] = 0x0008: SYSCALL sets CS=0x08 (kernel), SS=0x10.
-//!     - bits [63:48] = 0x0010: SYSRET64 gives CS=(0x10+16)|3=0x23 (user),
-//!       SS=(0x10+8)|3=0x1B (user DS).
+//!     - bits [63:48] = 0x0013: SYSRET64 gives CS=0x23 (user), SS=0x1B (user
+//!       DS) on Intel and AMD CPUs alike ([`STAR_VALUE`]).
 //! - `IA32_LSTAR` — 64-bit entry point (`syscall_entry`).
 //! - `IA32_SFMASK` — clears RFLAGS IF, TF, DF, AC, NT and IOPL on entry.
 //!
@@ -34,7 +34,8 @@
 //!
 //! A non-canonical return RIP (at or above the boot paging depth's lower-half
 //! limit, `1 << 47`, or `1 << 56` under `CR4.LA57`) is never returned to with
-//! `sysretq`, which would fault in ring 0 after the swap. None can arise: the
+//! `sysretq`, which on an Intel CPU would fault in ring 0 after the swap (the
+//! AMD manual gives `sysretq` no such check). None can arise: the
 //! top user page is unmappable (`paging::user_va_top`), so the address after a
 //! `syscall` is canonical, and configure and `WRITE_REGS` reject a
 //! non-canonical RIP. The exit path checks anyway and terminates such a
@@ -91,9 +92,26 @@ pub(super) const RFLAGS_AC: u64 = 1 << 18;
 const SFMASK_VALUE: u64 = RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC | RFLAGS_NT | RFLAGS_IOPL;
 
 /// STAR value:
-/// - bits [47:32] = 0x0008: SYSCALL → CS=0x08 (kernel), SS=0x10.
-/// - bits [63:48] = 0x0010: SYSRET64 → CS=(0x10+16)|3=0x23, SS=(0x10+8)|3=0x1B.
-const STAR_VALUE: u64 = (0x0010u64 << 48) | (0x0008u64 << 32);
+/// - bits \[47:32\] = 0x0008: SYSCALL → CS=0x08 (kernel), SS=0x08+8=0x10.
+/// - bits \[63:48\] = 0x0013: SYSRET64 → CS=0x13+16=0x23, SS=0x13+8=0x1B.
+///
+/// The field's own RPL is 3 because the vendors differ on the SS `sysretq`
+/// derives from it:
+/// - Intel forces RPL 3 into both: `((field + 16) | 3)` and
+///   `((field + 8) | 3)` (Intel SDM Vol. 2B, SYSRET).
+/// - AMD forces it into CS only: SS is `field + 8` as it stands (AMD64 APM
+///   Vol. 3, SYSRET), and the field's RPL "should be initialized to 11b" (APM
+///   Vol. 2 § 6.1.1).
+///
+/// With RPL 0 in the field, an AMD CPU would run user code with SS 0x18. The
+/// next interrupt saves that selector, and the `iretq` that returns from it
+/// raises `#GP` in ring 0 on an SS whose RPL is not the new CPL, after the
+/// exit's `swapgs` (`idt::exit_swapgs_asm`).
+///
+/// AMD's SYSRET also leaves the hidden SS base, limit and attributes as they
+/// were, where Intel's sets them. 64-bit code uses none of them, and the GDT
+/// has no 32-bit user code segment.
+const STAR_VALUE: u64 = (0x0013u64 << 48) | (0x0008u64 << 32);
 
 /// Set the kernel RSP for the current CPU's SYSCALL entry path.
 ///
@@ -214,8 +232,8 @@ unsafe extern "custom" fn syscall_entry()
         "call {dispatch}",
 
         // ── Phase 4: restore registers for sysretq ────────────────────────
-        // sysretq raises #GP in ring 0, on the user RSP and after the GS swap,
-        // when RCX is not canonical. With the top user page unmappable no
+        // On an Intel CPU sysretq raises #GP in ring 0, on the user RSP and
+        // after the GS swap, when RCX is not canonical. With the top user page unmappable no
         // syscall returns to such an address; a return RIP at or above the
         // depth's lower-half limit (`paging::USER_CANONICAL_LIMIT`, published
         // at entry; a kernel defect) is terminated as a user #GP instead.
@@ -312,3 +330,45 @@ pub unsafe fn init()
 /// No-op test stub.
 #[cfg(test)]
 pub unsafe fn init() {}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests
+{
+    use super::super::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
+    use super::STAR_VALUE;
+
+    /// The 16-bit STAR field that starts at bit `shift`.
+    fn star_field(shift: u32) -> u16
+    {
+        u16::try_from((STAR_VALUE >> shift) & 0xFFFF).unwrap()
+    }
+
+    // Defect caught: a SYSRET field of RPL 0, which gives user code the SS
+    // selector 0x18 on an AMD CPU, whose SYSRET forces no RPL into SS; the
+    // `iretq` that returns from the next interrupt then faults in ring 0
+    // (#2609). No boot under TCG or on an Intel CPU shows it.
+    #[test]
+    fn sysret_selectors_are_the_user_ones_on_both_vendors()
+    {
+        let field = star_field(48);
+        // Both vendors: RPL 3 forced into CS.
+        assert_eq!((field + 16) | 3, USER_CS);
+        // AMD: SS as derived, no RPL forced.
+        assert_eq!(field + 8, USER_DS);
+        // Intel: RPL 3 forced into SS.
+        assert_eq!((field + 8) | 3, USER_DS);
+    }
+
+    // Defect caught: a SYSCALL field that enters the kernel on selectors other
+    // than its own.
+    #[test]
+    fn syscall_selectors_are_the_kernel_ones()
+    {
+        let field = star_field(32);
+        // AMD clears the RPL of CS (Intel does too); SS is as derived.
+        assert_eq!(field & 0xFFFC, KERNEL_CS);
+        assert_eq!(field + 8, KERNEL_DS);
+    }
+}

@@ -122,10 +122,12 @@ On `SYSCALL`:
    names again once every call has returned, and the pointer becomes 0
 9. Kernel restores the user register file, switches to the user `rsp`, and runs `swapgs`:
    the user GS base is back in place
-10. `SYSRET` restores `rip` from `rcx`, `rflags` from `r11`, transitions to CPL 3
+10. `SYSRET` restores `rip` from `rcx`, `rflags` from `r11`, transitions to CPL 3 and
+    derives the user `cs` and `ss` from `STAR[63:48]`. The field holds RPL 3, because an
+    Intel CPU forces that RPL into both selectors and an AMD CPU into `cs` only
 
 No non-canonical return `rip` (at or above the boot paging depth's lower-half limit,
-`1 << 47`, or `1 << 56` under `CR4.LA57`) can reach `SYSRET`, which would fault in
+`1 << 47`, or `1 << 56` under `CR4.LA57`) can reach `SYSRET`, which on an Intel CPU would fault in
 ring 0 on the user stack: the top user page is unmappable (`user_va_top`, see
 [arch-interface.md](arch-interface.md) § `paging`), so the address after a `SYSCALL`
 instruction is canonical, and `SYS_THREAD_CONFIGURE` and `SYS_THREAD_WRITE_REGS` reject

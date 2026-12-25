@@ -306,14 +306,14 @@ pub(super) const PTE_WRITE: u64 = 1 << 2;
 /// PTE bit X: execute permission.
 pub(super) const PTE_EXECUTE: u64 = 1 << 3;
 
-/// The access an S-mode page fault made, for the kernel's spurious-fault
+/// The access an S-mode page fault or store access fault made, for the kernel's spurious-fault
 /// retry (`paging::kernel_fault_is_spurious`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelAccess
 {
     /// A load (`scause` 13).
     Load,
-    /// A store or AMO (`scause` 15).
+    /// A store or AMO (`scause` 15, or 7 through a stale shadow-stack entry).
     Store,
 }
 

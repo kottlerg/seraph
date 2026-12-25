@@ -196,9 +196,12 @@ Features (FWFT) extension, as § Verification Record cites them.
   the trap entry switches to. While shadow stacks are on, the page's direct-map leaf is a
   shadow-stack (SS) leaf (`W=1`, `R=0`, `X=0`; `PageTableEntry::new_shadow_stack_page`), and no
   other mapping of the page exists. Only shadow-stack instructions write it. An ordinary load may
-  read it, and an ordinary store raises a store/AMO access fault. A chain deeper than the page runs
-  into the page below, an ordinary page, where the push raises the same fault
-  ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
+  read it, and an ordinary store raises a store/AMO access fault. When a thread is created, another
+  hart that had the page cached as ordinary memory can still write it until that hart's next timer
+  tick, and longer while it runs with interrupts masked ([memory-internals.md](memory-internals.md)
+  § Shadow-Stack Pages). A chain deeper than the page runs into the page below, an ordinary page,
+  where the push raises the same fault ([memory-internals.md](memory-internals.md) § Shadow-Stack
+  Pages).
 - **`ssp`.** The top word of a thread that is switched out is the address it resumes at.
   - `context::switch` pushes its return address, saves `ssp` in `SavedState::ssp`, loads the
     incoming thread's, and checks the address it is about to return to against the word there. Both

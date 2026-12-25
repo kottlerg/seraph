@@ -17,8 +17,11 @@
 //! encoding in the direct map, under the same lock and from the same reserve
 //! (`core/kernel/docs/memory-internals.md` § Shadow-Stack Pages): each CPU's
 //! and the handoff stack's in Phase 4 and 5 ([`shadow_on_boot_cpu`]), and each
-//! Thread slot's with its guard ([`hole`], which shoots the page down on every
-//! CPU, and [`close`]).
+//! Thread slot's with its guard ([`hole`], [`close`]). A stale translation of
+//! a thread's shadow page is ended by a shootdown at its creation on x86-64 and
+//! by the guard epoch on riscv64 (`paging::SHADOW_STACKS_BY_EPOCH`), where every
+//! CPU also compares its record with the epoch at each timer tick
+//! ([`flush_if_behind`]).
 //!
 //! Neither a Thread guard's hole nor its fill sends a shootdown. [`hole`]
 //! advances the guard epoch and returns it for the new thread's TCB; every
@@ -75,12 +78,23 @@ pub fn reserve_frames(entries: &[MemoryMapEntry]) -> usize
     usize::try_from(frames).unwrap_or(usize::MAX)
 }
 
+/// Whether a CPU whose last whole-TLB flush read the guard epoch `flushed` can
+/// keep a translation that the edits up to the epoch `epoch` made stale.
+const fn is_behind(flushed: u64, epoch: u64) -> bool
+{
+    epoch > flushed
+}
+
 #[cfg(not(test))]
 mod live
 {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+    use super::is_behind;
+    use crate::arch::current::paging::{
+        CACHES_NOT_PRESENT_ENTRIES, SHADOW_STACKS_BY_EPOCH, fill_direct_map_page, flush_kernel_page,
+    };
     use crate::mm::paging::{PagingError, phys_to_virt};
     use crate::sync::Spinlock;
 
@@ -168,12 +182,14 @@ mod live
     /// Frames still in the reserve. Diagnostic only.
     static REMAINING: AtomicUsize = AtomicUsize::new(0);
 
-    /// Thread-guard holes made so far: [`hole`] advances it after each edit
-    /// and stamps the new value in the thread's TCB. A CPU whose last flush
-    /// read an epoch at or past a thread's stamp holds no stale translation
-    /// of that thread's guard, nor a stale not-present entry for a page a
-    /// [`close`] filled before that hole (both edits are made under the
-    /// reserve's lock, so the fill precedes the advance; [`flush_before_run`]).
+    /// The guard epoch: [`hole`] advances it after each edit and stamps the new
+    /// value in the thread's TCB, and where `SHADOW_STACKS_BY_EPOCH` holds
+    /// [`close`] advances it after a fill that ends a shadow stack. A CPU whose
+    /// last flush read an epoch at or past a thread's stamp holds no stale
+    /// translation of that thread's guard or shadow page, nor a stale entry for
+    /// a page a [`close`] filled before that hole (both edits are made under
+    /// the reserve's lock, so the fill precedes the advance;
+    /// [`flush_before_run`]).
     static GUARD_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     /// Seed the reserve with `frames` frames from the buddy.
@@ -305,10 +321,14 @@ mod live
     /// reaches the guard page before the new thread first runs, and every
     /// CPU's record, this one's too, predates the stamp, so each flushes
     /// before it runs the thread ([`flush_before_run`], at a switch-in or in
-    /// `sched::enter`). The shadow page is flushed on every online CPU before
-    /// this returns (a kernel-page shootdown): a stale writable translation
-    /// of it on any CPU, not only on the one that runs the thread, would let
-    /// an ordinary store reach the thread's shadow stack.
+    /// `sched::enter`).
+    ///
+    /// A stale writable translation of the shadow page on any CPU, not only on
+    /// the one that runs the thread, lets an ordinary store reach the thread's
+    /// shadow stack. On x86-64 every online CPU drops its translation before
+    /// this returns (a kernel-page shootdown). On riscv64
+    /// (`SHADOW_STACKS_BY_EPOCH`) this CPU does, and every other one flushes at
+    /// its next timer tick ([`flush_if_behind`]), or before it runs the thread.
     ///
     /// # Errors
     /// As [`hole_on_boot_cpu`].
@@ -327,8 +347,19 @@ mod live
         debug_assert!(!is_mapped(guard), "stack_guard: a holed guard is mapped");
         if let Some(shadow) = shadow
         {
-            // SAFETY: after SMP bringup with no lock held (caller contract).
-            unsafe { flush_everywhere(phys_to_virt(shadow)) };
+            if SHADOW_STACKS_BY_EPOCH
+            {
+                // A migration since the edit is harmless: the epoch covers the
+                // CPU left behind.
+                // SAFETY: ring 0 / S-mode; dropping this CPU's cached entry for
+                // a kernel address is always safe.
+                unsafe { flush_kernel_page(phys_to_virt(shadow)) };
+            }
+            else
+            {
+                // SAFETY: after SMP bringup with no lock held (caller contract).
+                unsafe { flush_everywhere(phys_to_virt(shadow)) };
+            }
         }
         // After the edit, which the reserve lock's release published: a CPU
         // that reads this epoch or a later one sees the hole.
@@ -392,7 +423,7 @@ mod live
     {
         // SAFETY: interrupts disabled and this CPU's per-CPU pointer installed
         // (caller contract).
-        if stamp <= unsafe { crate::percpu::guard_epoch_flushed() }
+        if !is_behind(unsafe { crate::percpu::guard_epoch_flushed() }, stamp)
         {
             return;
         }
@@ -408,21 +439,52 @@ mod live
         unsafe { crate::percpu::set_guard_epoch_flushed(epoch) };
     }
 
+    /// Flush this CPU's whole TLB when the guard epoch has advanced since its
+    /// last such flush, and return whether it did. riscv64 calls it at every
+    /// timer tick and at a store access fault (`SHADOW_STACKS_BY_EPOCH`).
+    ///
+    /// `false` proves that this CPU keeps no stale translation from a [`hole`]
+    /// or [`close`] that happened before this call: each edits the page tables
+    /// before it advances the epoch (Release), the load here reads that advance
+    /// or a later one (Acquire), and the record is the epoch
+    /// [`flush_before_run`] read before its flush, so that flush came after the
+    /// edit was visible here. It takes no lock and writes only this CPU's
+    /// per-CPU record.
+    ///
+    /// # Safety
+    /// As [`flush_before_run`].
+    pub unsafe fn flush_if_behind() -> bool
+    {
+        let epoch = GUARD_EPOCH.load(Ordering::Acquire);
+        // SAFETY: interrupts disabled and this CPU's per-CPU pointer installed
+        // (caller contract).
+        if !is_behind(unsafe { crate::percpu::guard_epoch_flushed() }, epoch)
+        {
+            return false;
+        }
+        // SAFETY: caller contract.
+        unsafe { flush_before_run(epoch) };
+        true
+    }
+
     /// Map the page at `guard`, holed by [`hole`], and the shadow stack at
     /// `shadow` it made, read-write into the direct map again, so the pages
     /// can hold anything once more, and drop this CPU's cached entries for
     /// them: a guard's not-present entry where the architecture caches one
     /// (`CACHES_NOT_PRESENT_ENTRIES`: riscv64; x86-64 caches none), and a
-    /// shadow stack's read-only entry. No other CPU is flushed, but for a
-    /// shadow stack's entry where the retry below does not resolve it
-    /// (`STALE_SHADOW_STACK_RETRIES`: false on riscv64), which every CPU drops
-    /// before this returns (a kernel-page shootdown): one that kept either
-    /// entry flushes before it runs a thread whose kernel stack the
-    /// page becomes (that thread's creation advances the guard epoch after
-    /// this fill; [`flush_before_run`]), and any other use of the page faults
-    /// on a different stack, where the kernel's spurious-fault retry flushes
-    /// the entry and re-executes (`core/kernel/docs/memory-internals.md`
-    /// § Kernel Stack Guards).
+    /// shadow stack's entry. No other CPU is flushed: one that kept either
+    /// entry flushes before it runs a thread whose kernel stack the page
+    /// becomes (that thread's creation advances the guard epoch after this
+    /// fill; [`flush_before_run`]), and any other use of the page faults on a
+    /// different stack, where the kernel's spurious-fault retry flushes the
+    /// entry and re-executes (`core/kernel/docs/memory-internals.md` § Kernel
+    /// Stack Guards).
+    ///
+    /// Where a store through a stale shadow-stack entry raises a fault that has
+    /// other causes too (`SHADOW_STACKS_BY_EPOCH`: riscv64), the retry needs
+    /// proof that the entry can be stale: this advances the guard epoch after
+    /// the fill, so a CPU that kept the entry is behind it, and only such a
+    /// CPU retries ([`flush_if_behind`]).
     ///
     /// # Safety
     /// After SMP bringup, with no lock held. `guard` and `shadow` were holed
@@ -430,11 +492,6 @@ mod live
     /// and are not passed to it again until this returns.
     pub unsafe fn close(guard: u64, shadow: Option<u64>)
     {
-        use crate::arch::current::paging::{
-            CACHES_NOT_PRESENT_ENTRIES, STALE_SHADOW_STACK_RETRIES, fill_direct_map_page,
-            flush_kernel_page,
-        };
-
         RESERVE.with(|_| {
             // SAFETY: the reserve's lock serialises the edit; the hole left a
             // leaf table.
@@ -455,16 +512,13 @@ mod live
         }
         if let Some(shadow) = shadow
         {
-            if STALE_SHADOW_STACK_RETRIES
+            // SAFETY: as above.
+            unsafe { flush_kernel_page(phys_to_virt(shadow)) };
+            if SHADOW_STACKS_BY_EPOCH
             {
-                // SAFETY: as above.
-                unsafe { flush_kernel_page(phys_to_virt(shadow)) };
-            }
-            else
-            {
-                // SAFETY: after SMP bringup with no lock held (caller
-                // contract).
-                unsafe { flush_everywhere(phys_to_virt(shadow)) };
+                // After the fill, which this Release publishes, and before the
+                // page can be reused. Wraps, as `fetch_add` does.
+                GUARD_EPOCH.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -482,8 +536,8 @@ mod live
 
 #[cfg(not(test))]
 pub use live::{
-    close, flush_before_run, hole, hole_on_boot_cpu, is_mapped, remaining_frames, seed,
-    seeded_frames, shadow_on_boot_cpu,
+    close, flush_before_run, flush_if_behind, hole, hole_on_boot_cpu, is_mapped, remaining_frames,
+    seed, seeded_frames, shadow_on_boot_cpu,
 };
 
 #[cfg(test)]
@@ -501,6 +555,199 @@ mod tests
             size,
             memory_type: MemoryType::Usable,
         }
+    }
+
+    /// What a page-table entry, or a CPU's cached copy of it, lets a store do.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Leaf
+    {
+        Writable,
+        Shadow,
+    }
+
+    /// How the two sides of the epoch run. [`Order::KERNEL`] is the kernel's;
+    /// every other value moves one step to a known wrong place.
+    #[derive(Clone, Copy)]
+    struct Order
+    {
+        /// `close` advances the epoch.
+        close_advances: bool,
+        /// Each side edits the page tables before it advances the epoch.
+        edit_first: bool,
+        /// A flush reads the epoch it records before it flushes.
+        read_first: bool,
+    }
+
+    impl Order
+    {
+        const KERNEL: Self = Self {
+            close_advances: true,
+            edit_first: true,
+            read_first: true,
+        };
+    }
+
+    /// One shadow page, the CPU that makes and ends shadow stacks on it, and
+    /// another CPU that caches its translation, in sequentially consistent
+    /// memory. The epoch's Release and Acquire give the kernel the same order.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct State
+    {
+        leaf: Leaf,
+        epoch: u64,
+        /// The epoch the page's last `hole` returned.
+        stamp: u64,
+        /// Steps the first CPU has made: `hole`'s two and `close`'s two, twice.
+        edits: u8,
+        /// The other CPU's cached translation.
+        cached: Option<Leaf>,
+        /// The other CPU's record of its last whole-TLB flush.
+        flushed: u64,
+        /// Steps made of the other CPU's flush in progress, and the epoch it
+        /// read.
+        flush: (u8, u64),
+    }
+
+    const EDITS: u8 = 8;
+
+    impl State
+    {
+        /// The first CPU's next step.
+        fn edit(mut self, order: Order) -> Self
+        {
+            let closes = self.edits % 4 >= 2;
+            if (self.edits % 2 == 0) == order.edit_first
+            {
+                self.leaf = if closes { Leaf::Writable } else { Leaf::Shadow };
+            }
+            else if !closes || order.close_advances
+            {
+                self.epoch += 1;
+            }
+            self.edits += 1;
+            if self.edits % 4 == 2
+            {
+                self.stamp = self.epoch;
+            }
+            self
+        }
+
+        /// The other CPU's next step of a tick's flush, begun only when the CPU
+        /// is behind.
+        fn flush(mut self, order: Order) -> Self
+        {
+            let (step, read) = self.flush;
+            self.flush = match (step, order.read_first)
+            {
+                (0, true) | (1, false) => (step + 1, self.epoch),
+                (0, false) | (1, true) =>
+                {
+                    self.cached = None;
+                    (step + 1, read)
+                }
+                _ =>
+                {
+                    self.flushed = read;
+                    (0, 0)
+                }
+            };
+            self
+        }
+
+        /// Whether the page is ordinary memory that any CPU may store to: a
+        /// `close` has returned and no `hole` has begun.
+        fn reusable(self) -> bool
+        {
+            self.edits % 4 == 0
+        }
+
+        /// The other CPU's store to the reusable page: whether it goes through,
+        /// or the fault finds the CPU up to date and halts it.
+        fn store_succeeds(self) -> bool
+        {
+            self.cached != Some(Leaf::Shadow) || is_behind(self.flushed, self.epoch)
+        }
+
+        /// Whether the other CPU can store to a live shadow stack although it
+        /// flushed after the `hole` that made it.
+        fn writes_shadow_after_flush(self) -> bool
+        {
+            self.edits % 4 == 2 && self.flushed >= self.stamp && self.cached == Some(Leaf::Writable)
+        }
+    }
+
+    /// Run every interleaving under `order`. Returns whether some store to
+    /// reusable memory halts, and whether a CPU that flushed after a `hole`
+    /// keeps a writable translation of its shadow page.
+    fn explore(order: Order) -> (bool, bool)
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut next = std::vec![State {
+            leaf: Leaf::Writable,
+            epoch: 0,
+            stamp: 0,
+            edits: 0,
+            cached: None,
+            flushed: 0,
+            flush: (0, 0),
+        }];
+        let (mut halts, mut writes_shadow) = (false, false);
+        while let Some(s) = next.pop()
+        {
+            if !seen.insert(s)
+            {
+                continue;
+            }
+            // A tick runs with interrupts masked, so no store of the same CPU
+            // falls inside its flush.
+            halts |= s.flush.0 == 0 && s.reusable() && !s.store_succeeds();
+            writes_shadow |= s.writes_shadow_after_flush();
+            if s.edits < EDITS
+            {
+                next.push(s.edit(order));
+            }
+            // The CPU may walk the tables at any time, even for no access.
+            next.push(State {
+                cached: s.cached.or(Some(s.leaf)),
+                ..s
+            });
+            if s.flush.0 != 0 || is_behind(s.flushed, s.epoch)
+            {
+                next.push(s.flush(order));
+            }
+        }
+        (halts, writes_shadow)
+    }
+
+    // The defects caught: a stale shadow-stack entry on a CPU the epoch says is
+    // up to date, whose store to reused memory then halts the machine; and a
+    // CPU that flushed after a thread's creation and can still write its shadow
+    // stack.
+    #[test]
+    fn a_cpu_up_to_date_with_the_epoch_keeps_no_stale_shadow_translation()
+    {
+        assert_eq!(explore(Order::KERNEL), (false, false));
+    }
+
+    // The model finds each defect the order prevents.
+    #[test]
+    fn every_other_order_of_the_epoch_leaves_a_stale_shadow_translation()
+    {
+        let close_silent = Order {
+            close_advances: false,
+            ..Order::KERNEL
+        };
+        assert!(explore(close_silent).0);
+        let advance_first = Order {
+            edit_first: false,
+            ..Order::KERNEL
+        };
+        assert_eq!(explore(advance_first), (true, true));
+        let read_last = Order {
+            read_first: false,
+            ..Order::KERNEL
+        };
+        assert_eq!(explore(read_last), (true, true));
     }
 
     // The defect caught: a region whose ends are not 2 MiB-aligned counted by

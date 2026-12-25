@@ -2651,11 +2651,13 @@ pub unsafe fn direct_map_page_present(virt: u64) -> bool
 
 pub use super::encoding::KernelAccess;
 
-/// Whether an S-mode load or store page fault at the kernel address `va` is
+/// Whether an S-mode load or store fault at the kernel address `va` can be
 /// stale: the kernel's tables map `va` with a 4 KiB leaf that permits the
-/// access, so the hart cached the invalid entry a closed direct-map hole
-/// ([`fill_direct_map_page`]) left, and resolves it on retry after a local
-/// `sfence.vma`.
+/// access. A page fault then met the invalid entry a closed direct-map hole
+/// ([`fill_direct_map_page`]) left in this hart's TLB, and resolves on retry
+/// after a local `sfence.vma`. A store/AMO access fault may have met a stale
+/// shadow-stack entry, which only a hart behind the guard epoch can hold
+/// (`stack_guard::flush_if_behind`).
 ///
 /// A megapage leaf is never stale this way (no megapage of the direct map is
 /// ever invalid), so only a leaf table is consulted.
@@ -2702,12 +2704,13 @@ pub unsafe fn flush_all_contexts()
 /// without Svvptc, which the kernel does not require.
 pub const CACHES_NOT_PRESENT_ENTRIES: bool = true;
 
-/// Whether an ordinary store through a stale translation of a page that is no
-/// longer a shadow stack raises the page fault the kernel's spurious-fault
-/// retry resolves ([`kernel_fault_is_spurious`]): false on RISC-V, where a store
-/// to a shadow-stack page raises an access fault, which names a physical
-/// memory attribute's refusal too and is never retried.
-pub const STALE_SHADOW_STACK_RETRIES: bool = false;
+/// Whether the guard epoch, not a shootdown, ends the other CPUs' stale
+/// translations of a thread's shadow page (`mm::stack_guard`): true on RISC-V.
+/// A hart compares its record with the epoch at every timer tick. A store
+/// through a stale shadow-stack entry raises a store/AMO access fault, which a
+/// physical memory attribute's refusal raises too, so the trap handler retries
+/// one only on a hart that is behind the epoch.
+pub const SHADOW_STACKS_BY_EPOCH: bool = true;
 
 /// Invalidate this hart's cached translations of the kernel address `virt`
 /// in every address space: `sfence.vma virt, zero` covers every ASID.

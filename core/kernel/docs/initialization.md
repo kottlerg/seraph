@@ -968,7 +968,8 @@ calls `sched::enter()`.
       its guard epoch stamped in init's TCB (`mm::stack_guard::hole`), then init's kernel stack
       (KERNEL_STACK_PAGES = 4 pages = 16 KiB), the ThreadObject and TCB page, the
       save area, and with shadow stacks on init's shadow stack, laid out and given the
-      shadow-stack encoding by the same `hole` call, which flushes the page on every CPU
+      shadow-stack encoding by the same `hole` call, which ends stale translations of the page
+      as [memory-internals.md](memory-internals.md) § Shadow-Stack Pages states
    b. new_state(entry=init_image.entry_point, stack_top=kstack_top,
       arg=choose_init_layout().init_info_va, kind=ThreadKind::User) stores entry_point in
       saved_state.rip (x86-64) or .ra (RISC-V) and the InitInfo VA as the arg

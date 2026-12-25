@@ -951,7 +951,8 @@ unsafe fn terminate_faulted_thread(
     }
 }
 
-/// An S-mode exception: retry a stale TLB entry, redirect a faulting user
+/// An S-mode exception: retry a stale TLB entry (a page fault's, or a store
+/// access fault's on a former shadow-stack page), redirect a faulting user
 /// copy, a trapped `seed` CSR read or a trapped firmware-granted CSR access
 /// (`sstateen0`, `senvcfg`, the AIA CSRs) to its fixup, and otherwise report
 /// the exception and halt the hart. Returns the fixup to resume at, or 0 for
@@ -970,6 +971,8 @@ unsafe fn kernel_exception(
     satp_val: u64,
 ) -> u64
 {
+    use super::paging::KernelAccess;
+
     let cpu = super::cpu::current_cpu();
     // An S-mode trap is taken by the kernel thread itself, so no other
     // path reaches this frame; the reference lives for the trap's
@@ -985,8 +988,8 @@ unsafe fn kernel_exception(
     // too; a user-half `stval` is never a kernel spurious fault.
     let access = match cause_code
     {
-        13 => Some(super::paging::KernelAccess::Load),
-        15 => Some(super::paging::KernelAccess::Store),
+        13 => Some(KernelAccess::Load),
+        15 => Some(KernelAccess::Store),
         _ => None,
     };
     if let Some(access) = access
@@ -996,6 +999,30 @@ unsafe fn kernel_exception(
         {
             // SAFETY: S-mode; drops the stale entry for the retry.
             unsafe { super::paging::flush_page(live.stval) };
+            return 0;
+        }
+    }
+
+    // Stale shadow-stack entry: an ordinary store, AMO or store-conditional to
+    // a page that was a thread's shadow stack until `stack_guard::close` raises
+    // a store/AMO access fault (cause 7) on a hart that still caches it as one.
+    // A physical memory refusal raises the same cause, so the access is retried
+    // only when the live tables permit it and this hart is behind the guard
+    // epoch; a hart that is up to date holds no such entry, and halts below.
+    // The store can be any the kernel makes, with a lock held or interrupts
+    // masked: this takes no lock, and up to the retry the trap path stores only
+    // to this hart's per-CPU data and to the stacks it runs on, which are the
+    // boot's or a thread's that this hart flushed for before it ran it
+    // (`stack_guard::flush_before_run`).
+    if cause_code == 7 && super::shadow_stack::enabled()
+    {
+        // SAFETY: S-mode.
+        let permitted =
+            unsafe { super::paging::kernel_fault_is_spurious(live.stval, KernelAccess::Store) };
+        // SAFETY: S-mode with SIE clear; this hart's per-CPU pointer is
+        // installed (`current_cpu` read through it above).
+        if permitted && unsafe { crate::mm::stack_guard::flush_if_behind() }
+        {
             return 0;
         }
     }

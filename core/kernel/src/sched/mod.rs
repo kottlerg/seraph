@@ -12263,7 +12263,8 @@ unsafe fn current_marked_to_leave(
 /// uncharged does not hold it there. A thread queued
 /// here that outranks the running one is not the tick's to decide: the
 /// interrupt's return to user mode does ([`preempt_if_outranked`]).
-/// Also expires this CPU's sleep list, runs the BSP's watchdog checks and the
+/// Also flushes the TLB of a CPU behind the guard epoch (riscv64 with shadow
+/// stacks on; `mm::stack_guard::flush_if_behind`), expires this CPU's sleep list, runs the BSP's watchdog checks and the
 /// per-CPU load balancer, and posts this CPU's `SOLE_REF` return-work bit while the
 /// sole-reference table has work, whichever CPU left it, so the next return to
 /// user mode of any CPU a tick reaches makes a pass
@@ -12281,6 +12282,16 @@ pub unsafe fn timer_tick()
     if BOOT_TRANSIENT_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
     {
         return;
+    }
+
+    // Bounds how long this CPU can keep a writable translation of a page that
+    // became another thread's shadow stack (`mm::stack_guard::hole`).
+    if crate::arch::current::paging::SHADOW_STACKS_BY_EPOCH
+        && crate::arch::current::shadow_stack::enabled()
+    {
+        // SAFETY: an interrupt handler, so interrupts are disabled, on a CPU
+        // whose per-CPU pointer is installed.
+        unsafe { crate::mm::stack_guard::flush_if_behind() };
     }
 
     // A mark, or fired nodes a pass left, on any CPU: this CPU's next return

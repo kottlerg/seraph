@@ -1396,9 +1396,10 @@ impl NamespaceBackend for NoEntries
 
 /// Serve a request on anchor `index` of session `id`, received on a node
 /// cap of `rights`: its own `NS_FORWARD` with no path, and a walk whose path
-/// or rights word the dispatcher refuses, here; every other walk relayed to
-/// the held cap as an `NS_FORWARD` bounded by the caller's rights
-/// ([`NodeRequest::relay`]); an `NS_STAT` or `NS_READDIR`, whose right the
+/// length or rights word the dispatcher refuses, here; every other walk
+/// relayed to the held cap as an `NS_FORWARD` bounded by the caller's rights
+/// ([`NodeRequest::relay`]), its components unchecked, so the driver answers a
+/// malformed one `InvalidName`; an `NS_STAT` or `NS_READDIR`, whose right the
 /// table checked, relayed as it came; any other operation relayed as it
 /// came, caps included, only from a cap of the anchor's whole rights. vfsd's
 /// own refusal is in the codes of the request's protocol

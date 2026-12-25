@@ -14,6 +14,9 @@
 //! the other side:
 //! - a read straddling a page boundary returns what ktest stored, and a
 //!   write lands where ktest reads it;
+//! - a read and a write at each of the 8 alignments of B's address, at
+//!   lengths on both sides of a word and of a 64-byte block, move exactly
+//!   their bytes, whichever units the kernel's copy takes;
 //! - an unmapped page, a kernel-half address, a length of 0 or past
 //!   `MAX_THREAD_MEM_COPY`, an undefined flag, and a cap without `CONTROL`
 //!   are refused, the write all or nothing;
@@ -236,6 +239,7 @@ fn other_space(ctx: &TestContext, frames: &mut Frames) -> TestResult
     };
     let result = map_all(ctx, b, [d0, d1, text, shared, protect, lent])
         .and_then(|()| data_copies(th))
+        .and_then(|()| copies_at_each_alignment(th))
         .and_then(|()| refusals(th))
         .and_then(|()| text_write(th))
         .and_then(|()| shared_text_mark(b, th, text))
@@ -428,6 +432,87 @@ fn data_copies(th: u64) -> TestResult
     if syncs()? <= before
     {
         return Err("integration::thread_memory: a data-page write did not synchronise");
+    }
+    Ok(())
+}
+
+/// Bytes of B's first data page [`copies_at_each_alignment`] uses, from
+/// `ALIGN_AT`: the longest range at the last alignment, and 8 bytes of margin on
+/// either side.
+const ALIGN_SPAN: usize = 8 + 7 + 137 + 8;
+/// Offset in the data page of those bytes, a multiple of 8.
+const ALIGN_AT: u64 = 512;
+
+/// A read and then a write at every alignment of B's address and at lengths
+/// around the copy's units, each checked byte by byte from ktest's side, the
+/// bytes around the written range included.
+fn copies_at_each_alignment(th: u64) -> TestResult
+{
+    // Below, at and above one word, one block, and a block and a word; two
+    // blocks with a word and a byte.
+    const LENGTHS: [usize; 13] = [1, 7, 8, 9, 15, 16, 63, 64, 65, 71, 72, 73, 137];
+    let page = (KT_DATA + ALIGN_AT) as *mut u8;
+    let mut round = 0u8;
+    for lead in 0..8usize
+    {
+        for len in LENGTHS
+        {
+            round = round.wrapping_add(1);
+            // Neighbouring bytes differ, and so does each byte from round to
+            // round, so a byte dropped, repeated or left stale shows.
+            let old = |i: usize| i.to_le_bytes()[0].wrapping_mul(3).wrapping_add(round);
+            for i in 0..ALIGN_SPAN
+            {
+                // SAFETY: KT_DATA's first page is mapped writable and holds the
+                // span; no reference names it.
+                unsafe { page.wrapping_add(i).write_volatile(old(i)) };
+            }
+            let first = 8usize.wrapping_add(lead);
+            let target = B_DATA.wrapping_add(ALIGN_AT).wrapping_add(first as u64);
+            let mut buf = [0u8; 137];
+            let part = buf
+                .get_mut(..len)
+                .ok_or("integration::thread_memory: a length past the buffer")?;
+            if thread_read_mem(th, target, part) != Ok(len as u64)
+            {
+                return Err("integration::thread_memory: an unaligned read failed");
+            }
+            if part
+                .iter()
+                .enumerate()
+                .any(|(i, &byte)| byte != old(first.wrapping_add(i)))
+            {
+                crate::log_u64("integration::thread_memory: lead=", lead as u64);
+                crate::log_u64("integration::thread_memory: len=", len as u64);
+                return Err("integration::thread_memory: a read moved other bytes");
+            }
+            for byte in part.iter_mut()
+            {
+                *byte = !*byte;
+            }
+            // SAFETY: the thread's space is B, not ktest's.
+            unsafe { thread_write_mem(th, target, part, 0) }
+                .map_err(|_| "integration::thread_memory: an unaligned write failed")?;
+            let written = first..first.wrapping_add(len);
+            for i in 0..ALIGN_SPAN
+            {
+                let want = if written.contains(&i)
+                {
+                    !old(i)
+                }
+                else
+                {
+                    old(i)
+                };
+                // SAFETY: as for the store above.
+                if unsafe { page.wrapping_add(i).read_volatile() } != want
+                {
+                    crate::log_u64("integration::thread_memory: lead=", lead as u64);
+                    crate::log_u64("integration::thread_memory: len=", len as u64);
+                    return Err("integration::thread_memory: a write moved other bytes");
+                }
+            }
+        }
     }
     Ok(())
 }

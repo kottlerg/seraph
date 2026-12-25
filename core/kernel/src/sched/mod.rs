@@ -12239,8 +12239,8 @@ unsafe fn current_marked_to_leave(
 /// here that outranks the running one is not the tick's to decide: the
 /// interrupt's return to user mode does ([`preempt_if_outranked`]).
 /// Also flushes the TLB of a CPU behind the guard epoch (riscv64 with shadow
-/// stacks on; `mm::stack_guard::flush_if_behind`), expires this CPU's sleep list, runs the BSP's watchdog checks and the
-/// per-CPU load balancer, and posts this CPU's `SOLE_REF` return-work bit while the
+/// stacks on; `mm::stack_guard::flush_if_behind`), expires this CPU's sleep
+/// list, runs the BSP's watchdog checks and the per-CPU load balancer, and posts this CPU's `SOLE_REF` return-work bit while the
 /// sole-reference table has work, whichever CPU left it, so the next return to
 /// user mode of any CPU a tick reaches makes a pass
 /// (core/kernel/docs/capability-internals.md § Sole-Reference Observers). This

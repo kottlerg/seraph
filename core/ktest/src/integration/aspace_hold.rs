@@ -34,7 +34,8 @@
 //!   code page into the held space. Its registers read `THREAD_REGS_FAULT`
 //!   before and after the resume, and a register write is refused after it.
 //! - Deadline during the hold (F): a call whose timeout expires during the
-//!   hold reports it only after the release.
+//!   hold reports it only after the release. A call that returned before the
+//!   hold, which a loaded host can cause, is set up again.
 //! - Own space (H): a thread's hold of its own space, through a capability
 //!   with Hold, is refused with `InvalidArgument` and leaves the space
 //!   free; a kernel that let it through would wait for its own caller.
@@ -97,6 +98,9 @@ const BUF_WORDS: usize = MSG_REGS_DATA_MAX + 1;
 
 /// Milliseconds a "stays unchanged" check sleeps before it compares.
 const SETTLE_MS: u64 = 10;
+/// Times F sets its timed call up before it gives up on holding the space
+/// ahead of the call's deadline.
+const DEADLINE_ATTEMPTS: u32 = 16;
 /// Poll bound for an "advances" check: about 2 s at 1 ms per poll, applied
 /// through [`crate::scaled_polls`].
 const MAX_POLLS: u32 = 2000;
@@ -725,6 +729,23 @@ fn receive_fault(ctx: &TestContext, ep: u64) -> TestResult
 /// release.
 fn deadline_during_hold(ctx: &TestContext) -> TestResult
 {
+    for _ in 0..DEADLINE_ATTEMPTS
+    {
+        if held_across_deadline(ctx)?
+        {
+            return Ok(());
+        }
+    }
+    Err("aspace_hold: the timed call returned before the hold on every attempt")
+}
+
+/// One attempt at F: hold a fresh space whose thread is in a timed call, and
+/// check the call across its deadline. `false` when the call had returned by
+/// the hold, which says nothing of the kernel: ktest's sleep before the hold has
+/// no upper bound. The held space's records are read once right after the hold,
+/// so a return during the hold is told from one before it.
+fn held_across_deadline(ctx: &TestContext) -> Result<bool, &'static str>
+{
     let mut sp = Space::new(ctx)?;
     sp.endpoint(ctx)?;
     let handle = sp.give_endpoint()?;
@@ -742,6 +763,11 @@ fn deadline_during_hold(ctx: &TestContext) -> TestResult
     sp.start(0)?;
     thread_sleep(5).ok();
     sp.hold()?;
+    if result(0, 0) != SENTINEL || counter(0, 1) != 0
+    {
+        sp.release()?;
+        return Ok(false);
+    }
     thread_sleep(60).ok();
     if result(0, 0) != SENTINEL || counter(0, 1) != 0
     {
@@ -758,7 +784,7 @@ fn deadline_during_hold(ctx: &TestContext) -> TestResult
     {
         return Err("aspace_hold: the timed call did not report WouldBlock");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// H: a thread's hold of its own space is refused, and leaves it free.

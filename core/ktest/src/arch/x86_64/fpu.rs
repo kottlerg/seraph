@@ -14,8 +14,8 @@
 //! live extended state as `core/kernel/docs/scheduler.md` § What Gets Saved and
 //! Restored specifies. Callers: `crate::unit::fpu` and
 //! `crate::integration::fpu_survives_ipc_call`. [`load_and_spin`] instead
-//! holds the loaded values while the thread spins, for a stop to find them in
-//! the image `SYS_THREAD_READ_EXT_REGS` reads (`crate::integration::thread_ext_regs`).
+//! holds the loaded values while the thread spins, for a read of its registers to find them in
+//! the image `SYS_THREAD_READ_REGS` reads (`crate::integration::thread_ext_regs`).
 //! [`initial_state_check`], [`control_state_check`] and
 //! [`inexact_divide_check`] read the control state a thread starts with
 //! (`crate::unit::fpu::initial_state`). [`touch_vector_register`] is the vector-register
@@ -189,7 +189,7 @@ pub fn notification_rendezvous_capture(
 /// Load `pattern` into xmm0..xmm15, spin `spin` iterations, issue `SYS_IPC_CALL`
 /// on `ep` with `msg_label` and no data or caps, then capture the registers on
 /// whichever CPU the thread resumes after the reply; returns the
-/// mismatched-lane count. The caller has registered its IPC buffer.
+/// mismatched-lane count. The caller has an IPC buffer.
 pub fn ipc_call_capture(pattern: u64, spin: u64, ep: u64, msg_label: u64) -> u64
 {
     let pat128 = [pattern, pattern];
@@ -281,7 +281,7 @@ pub fn ipc_call_capture(pattern: u64, spin: u64, ep: u64, msg_label: u64) -> u64
 }
 
 /// Load `ymm0`..`ymm15` with per-register values, then spin for ever, adding
-/// one to `progress` each pass, so a stop finds the values in the thread's
+/// one to `progress` each pass, so an upcall that suspends it finds the values in the thread's
 /// saved extended state. Register `i` holds `pattern ^ i` in both 64-bit
 /// words of its low 128 bits (`xmm{i}`) and `!pattern ^ i` in both words of
 /// its upper 128 bits. [`for_each_ext_word`] states where the image holds
@@ -326,13 +326,14 @@ pub fn load_and_spin(pattern: u64, progress: &core::sync::atomic::AtomicU32) -> 
     }
 }
 
-/// Pass each 64-bit word of the extended-state image `SYS_THREAD_READ_EXT_REGS`
-/// returns that [`load_and_spin`] with `pattern` sets, as its byte offset, the
-/// mask of the bits to compare, and their value, to `check`; stops at the
-/// first word `check` refuses and returns whether every word passed. The image
-/// is the XSAVE standard format (`syscall_abi::EXT_REGS_X86_64_XCR0`): `xmm{i}`
-/// at 160 + 16i, `XSTATE_BV` at 512, whose SSE and AVX bits the loads set, and
-/// the upper halves at 576 + 16i (Intel SDM Vol. 1 § 13.4 and § 13.5.3).
+/// Pass each 64-bit word of the extended area of the image
+/// `SYS_THREAD_READ_REGS` returns that [`load_and_spin`] with `pattern` sets,
+/// as its byte offset, the mask of the bits to compare, and their value, to
+/// `check`; stops at the first word `check` refuses and returns whether every
+/// word passed. The image is the XSAVE standard format
+/// (`syscall_abi::EXT_REGS_X86_64_XCR0`): `xmm{i}` at 160 + 16i, `XSTATE_BV` at
+/// 512, whose SSE and AVX bits the loads set, and the upper halves at 576 + 16i
+/// (Intel SDM Vol. 1 § 13.4 and § 13.5.3).
 pub fn for_each_ext_word(
     pattern: u64,
     _image_bytes: u64,

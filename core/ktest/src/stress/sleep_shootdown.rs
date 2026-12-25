@@ -227,7 +227,7 @@ fn spawn_all(
     {
         let driver = c == n;
         let index = if driver { DRIVER_STACK } else { c };
-        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::sleep_shootdown: create thread failed")?;
         *threads
             .get_mut(c)

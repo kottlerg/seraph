@@ -19,12 +19,10 @@
 //!   * **Phase 1 — wake + churn storm.** Each worker parks on its own
 //!     notification; the controller storms `notification_send` (the wake that
 //!     drives `enqueue_and_wake` while the hosting CPU is in the idle path)
-//!     interleaved with `thread_set_priority` (the #122 remove-and-re-enqueue
-//!     of the Ready TCB's queue entry under the run-queue lock of its
-//!     `resident_cpu` — #380) and periodic
-//!     `thread_set_affinity` flips (the
-//!     `migrate_ready_thread` / cross-CPU `schedule()` outgoing-branch
-//!     re-enqueue). The wake lands while the queue entry is being relocated.
+//!     interleaved with `thread_set_affinity` flips (the
+//!     `migrate_ready_thread` remove-and-re-enqueue of the Ready TCB's queue
+//!     entry, and the cross-CPU `schedule()` outgoing-branch re-enqueue). The
+//!     wake lands while the queue entry is being relocated.
 //!   * **Phase 2 — wake racing dealloc.** For each worker the controller
 //!     issues a wake and *immediately* `cap_delete(Thread)` with no intervening
 //!     yield, so the notification's `enqueue_and_wake` races the dealloc
@@ -43,7 +41,7 @@
 
 use syscall::{
     cap_copy, cap_create_notification, cap_delete, notification_send, thread_set_affinity,
-    thread_set_priority, thread_sleep,
+    thread_sleep,
 };
 use syscall_abi::SystemInfoType;
 
@@ -71,10 +69,9 @@ static WORKER_ARGS: spawn::ArgBlock<WorkerArgs, NUM_WORKERS> = spawn::ArgBlock::
 /// within `MAX_STRESS_THREADS` and the shared `STRESS_STACKS` slab.
 const NUM_WORKERS: usize = 32;
 
-/// Wake + churn cycles in Phase 1. Each cycle issues one wake + one priority
-/// write per worker; 600 cycles issue 19,200 wakes and 19,200 priority writes
-/// (plus 4,800 affinity flips) against the enqueue chokepoint, well under a
-/// second on a healthy kernel.
+/// Wake + churn cycles in Phase 1. Each cycle issues one wake + one affinity
+/// flip per worker: 600 cycles issue 19,200 of each against the enqueue
+/// chokepoint.
 const CYCLES: u32 = 600;
 
 /// Notification bit the controller wakes workers with (any non-zero value;
@@ -162,14 +159,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err(e);
     }
 
-    // ── Phase 1: wake + priority churn ± affinity flips. ─────────────────────
+    // ── Phase 1: wake + affinity flips. ──────────────────────────────────────
     //
-    // Each cycle wakes every worker (enqueue_and_wake) and rewrites its
-    // priority (remove-and-re-enqueue of the queue entry under the run-queue
-    // lock of its resident_cpu — #380).
-    // Affinity flips every 4 cycles relocate the queue entry across CPUs via
-    // migrate_ready_thread / the cross-CPU outgoing branch — so a wake can land
-    // on a TCB mid-relocation, the transient window the #244 class lives in.
+    // Each cycle wakes every worker (enqueue_and_wake) and moves it to the next
+    // CPU, which relocates its queue entry via migrate_ready_thread / the
+    // cross-CPU outgoing branch — so a wake can land on a TCB mid-relocation,
+    // the transient window the #244 class lives in.
     for cycle in 0..CYCLES
     {
         for (i, (child, &cap)) in children.iter().zip(p2c.iter()).enumerate()
@@ -178,23 +173,11 @@ pub fn run(ctx: &TestContext) -> TestResult
             // `try_from` keeps the narrow cast clippy-clean.
             let i_u32 = u32::try_from(i).unwrap_or(0);
             let _ = notification_send(cap, BIT_GO);
-            let prio: u8 = if cycle.wrapping_add(i_u32) & 1 == 0
-            {
-                3
-            }
-            else
-            {
-                9
-            };
-            let _ = thread_set_priority(child.th, prio, ctx.sched_control_cap);
-            if cycle % 4 == 0
-            {
-                let target_cpu = i_u32
-                    .saturating_add(cycle)
-                    .checked_rem(cpu_mod)
-                    .ok_or("stress::double_enqueue_storm: no CPUs")?;
-                let _ = thread_set_affinity(child.th, target_cpu);
-            }
+            let target_cpu = i_u32
+                .saturating_add(cycle)
+                .checked_rem(cpu_mod)
+                .ok_or("stress::double_enqueue_storm: no CPUs")?;
+            let _ = thread_set_affinity(child.th, target_cpu);
         }
         // Periodically sleep so workers actually run and re-park (on the
         // controller's CPU too), keeping the wake path hot instead of
@@ -205,7 +188,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         }
     }
 
-    wake_racing_dealloc(ctx, &mut children, &p2c, cpu_mod)?;
+    wake_racing_dealloc(&mut children, &p2c, cpu_mod)?;
     cap_delete(ready).map_err(|_| "stress::double_enqueue_storm: cap_delete ready failed")?;
 
     Ok(())
@@ -214,7 +197,6 @@ pub fn run(ctx: &TestContext) -> TestResult
 /// Phase 2: for each worker, wake it and delete it, its `CSpace` and its
 /// notification with no intervening yield.
 fn wake_racing_dealloc(
-    ctx: &TestContext,
     children: &mut [spawn::SpawnedChild; NUM_WORKERS],
     p2c: &[u64; NUM_WORKERS],
     cpu_mod: u32,
@@ -236,7 +218,6 @@ fn wake_racing_dealloc(
             .ok_or("stress::double_enqueue_storm: no CPUs")?;
         let _ = thread_set_affinity(child.th, flip_cpu);
         let _ = notification_send(cap, BIT_GO);
-        let _ = thread_set_priority(child.th, 5, ctx.sched_control_cap);
         child
             .delete_thread()
             .map_err(|_| "stress::double_enqueue_storm: cap_delete thread failed")?;

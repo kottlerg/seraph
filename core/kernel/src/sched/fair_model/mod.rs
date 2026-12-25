@@ -147,10 +147,6 @@ pub struct Thread
 }
 
 /// A CPU: its fair queue, its real-time queues, and what it runs.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each is one fact of the running thread, and all their combinations occur"
-)]
 #[derive(Clone, Debug, Default)]
 pub struct Cpu
 {
@@ -170,8 +166,6 @@ pub struct Cpu
     pub runs: Option<Tid>,
     /// The level recorded for the running thread.
     pub level: u8,
-    /// The running thread's level changed since it was recorded.
-    pub stale: bool,
     /// The running thread was taken from the tail.
     pub from_tail: bool,
     /// The running thread is asked to leave for the front segment.
@@ -250,8 +244,6 @@ pub enum Event
     Cancel(Tid, Amid),
     /// The second CPU pulls a thread from the first.
     Pull(usize, usize),
-    /// A thread's level changes.
-    Level(Tid, u8),
     /// A thread exits.
     Exit(Tid),
 }
@@ -347,12 +339,9 @@ struct Promise
     since: u64,
     /// The turn of the queue it was linked behind.
     turn: u64,
-    /// What threads whose level changed as they ran may have added to it.
-    relevelled: u64,
     /// Whether a thread ran, or was linked to run, ahead of it for longer than
-    /// the quantum that turn counts it at: a passed one, one on a caller's
-    /// turn, or one whose level was raised, or lowered into the class, as it
-    /// ran.
+    /// the quantum that turn counts it at: a passed one, or one on a caller's
+    /// turn.
     outrun: bool,
     /// The fair clock when it was found due, and the turn of the queue then.
     due: Option<(u64, u64)>,
@@ -481,7 +470,6 @@ impl Model
             linked,
             since: self.cpus[cpu].clock,
             turn,
-            relevelled: 0,
             outrun: false,
             due: None,
         });
@@ -678,7 +666,6 @@ impl Model
         c.runs = t;
         c.level = t.map_or(0, |t| self.threads[t].level);
         c.from_tail = false;
-        c.stale = false;
         c.displaced = false;
         c.owes = false;
         if let Some(t) = t
@@ -726,24 +713,6 @@ impl Model
 
     // ── The turn ──────────────────────────────────────────────────────────
 
-    /// The longest turn of its own a thread holds at `level`.
-    fn cut(turn: Turn, level: u8) -> Turn
-    {
-        let ticks = if !is_fair_level(level)
-        {
-            0
-        }
-        else if turn.owner.is_none()
-        {
-            turn.ticks.min(u64::from(quantum_ticks(level)))
-        }
-        else
-        {
-            turn.ticks
-        };
-        Turn { ticks, ..turn }
-    }
-
     /// A wake at the tail starts a turn, unless the thread runs on a caller's.
     fn start_turn(&mut self, t: Tid)
     {
@@ -763,7 +732,6 @@ impl Model
             return;
         }
         let c = &mut self.threads[caller];
-        c.turn = Self::cut(c.turn, c.level);
         if c.turn == Turn::default()
         {
             c.turn.ticks = u64::from(c.slice);
@@ -996,10 +964,6 @@ impl Model
                 _ => false,
             },
             Event::Pull(src, dst) => src != dst && self.pulled(src, dst).is_some(),
-            Event::Level(t, level) =>
-            {
-                self.threads[t].place != Place::Gone && self.threads[t].level != level
-            }
             Event::Exit(t) => self.threads[t].place != Place::Gone,
         }
     }
@@ -1079,7 +1043,6 @@ impl Model
             }
             Event::Cancel(caller, amid) => self.cancel(caller, amid, place),
             Event::Pull(src, dst) => self.pull(src, dst),
-            Event::Level(t, level) => self.set_level(t, level),
             Event::Exit(t) => self.exit(t, place),
         }
         self.check(e, budget);
@@ -1128,7 +1091,6 @@ impl Model
             self.outrun(cpu);
         }
         let thread = &mut self.threads[t];
-        thread.turn = Self::cut(thread.turn, level);
         let expired = if thread.turn.ticks > 0
         {
             thread.turn.ticks -= 1;
@@ -1136,7 +1098,7 @@ impl Model
         }
         else
         {
-            thread.slice = thread.slice.min(quantum) - 1;
+            thread.slice -= 1;
             thread.slice == 0
         };
         if expired
@@ -1161,16 +1123,7 @@ impl Model
     /// it owes, for a displacement, or for a thread that outranks it.
     fn returns(&mut self, cpu: usize)
     {
-        let t = self.runner(cpu);
-        let level = self.threads[t].level;
-        self.relevelled(t, cpu);
         let c = &mut self.cpus[cpu];
-        if c.stale
-        {
-            c.from_tail &= level <= c.level;
-            c.level = level;
-            c.stale = false;
-        }
         let outranked =
             c.rt.first()
                 .is_some_and(|&q| is_fair_level(c.level) || self.threads[q].level > c.level);
@@ -1414,23 +1367,6 @@ impl Model
         }
     }
 
-    /// The level of `t` changes: a queued thread moves to its queue's tail, a
-    /// running one's CPU records it at a return to user mode.
-    fn set_level(&mut self, t: Tid, level: u8)
-    {
-        self.threads[t].level = level;
-        match self.threads[t].place
-        {
-            Place::Queued(cpu) =>
-            {
-                self.unlink(t, cpu);
-                self.link_tail(t, cpu);
-            }
-            Place::Runs(cpu) => self.cpus[cpu].stale = true,
-            Place::Waits | Place::Receives | Place::Sends(_) | Place::Called(_) | Place::Gone => (),
-        }
-    }
-
     /// `t` exits: its own call ends, and the caller it owes a reply is woken.
     fn exit(&mut self, t: Tid, place: PlaceTail<'_>)
     {
@@ -1502,38 +1438,11 @@ impl Model
                 (Linked::GaveWay, None) => continue,
             };
             let (p, waited) = (*p, clock - from);
-            if waited > bound + p.relevelled
+            if waited > bound
             {
                 self.breaks(format!(
                     "thread {t} waits {waited} ticks, past {bound}: {p:?}"
                 ));
-            }
-        }
-    }
-
-    /// The CPU `cpu` finds the level of `t`, which it runs, changed: one raised,
-    /// or lowered into the class, runs a turn at its level from here on, which
-    /// is longer than those that wait behind it counted, or one none counted. A
-    /// due tail displaces it at its first tick there.
-    fn relevelled(&mut self, t: Tid, cpu: usize)
-    {
-        let (from, level) = (self.cpus[cpu].level, self.threads[t].level);
-        let lowered = !is_fair_level(from);
-        if !self.cpus[cpu].stale || !is_fair_level(level) || (level <= from && !lowered)
-        {
-            return;
-        }
-        self.outrun(cpu);
-        let waiting = self.promises.iter_mut().zip(&self.threads);
-        for (promise, thread) in waiting.filter(|(_, q)| q.place == Place::Queued(cpu))
-        {
-            if let Some(promise) = promise
-            {
-                promise.relevelled += match promise.linked
-                {
-                    Linked::Tail => u64::from(lowered),
-                    Linked::Passed | Linked::GaveWay => u64::from(level),
-                };
             }
         }
     }

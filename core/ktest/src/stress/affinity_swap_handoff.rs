@@ -144,7 +144,7 @@ fn swap_rounds(
             .saturating_add(1)
             .checked_rem(cpu_mod)
             .ok_or("stress::affinity_swap_handoff: no CPUs")?;
-        *worker = spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY)
+        *worker = spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY, 0)
             .map_err(|_| "stress::affinity_swap_handoff: spawn worker failed")?;
         let child = &*worker;
         let child_moved = cap_copy(moved, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)

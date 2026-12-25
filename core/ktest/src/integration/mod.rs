@@ -11,6 +11,7 @@
 //! and the scenarios here reach their per-arch helpers and constants (for
 //! example `crate::arch::fpu`, `crate::arch::IP_OFFSET`) through it.
 
+pub mod affinity_lent_turn_latency;
 pub mod arena_reclaim;
 pub mod aspace_exit_notification;
 pub mod aspace_fault_notification_late_bind;
@@ -48,15 +49,12 @@ pub mod fault_pager_roundtrip;
 pub mod fault_redirect;
 pub mod fault_reply_placement;
 pub mod fault_resume_modifies_pc;
-pub mod fault_stop_redelivery;
 pub mod fault_syscall_buffer;
 pub mod fpu_survives_ipc_call;
 pub mod freed_object_bytes_zeroed;
 pub mod handoff_pair_progress;
 pub mod idle_past_watchdog_threshold;
 pub mod idle_pull_starved_ready;
-pub mod ipc_call_interrupted_stop_start;
-pub mod ipc_call_timeout_stop;
 pub mod ipc_receiver_order;
 pub mod irq_preserves_user_regs;
 pub mod irq_shared_line;
@@ -64,14 +62,14 @@ pub mod mapping_call_delivery;
 pub mod mem_map_retyped_refused;
 pub mod mem_unmap_preempt;
 pub mod memory_lifecycle;
+pub mod memory_zero_held;
 pub mod memory_zero_preempt;
-pub mod memory_zero_stop;
 pub mod mmio_revoke_unmaps;
 pub mod mmio_spill_withdrawn;
 pub mod multi_caller_ipc_fifo;
 pub mod numa_topology;
 pub mod numa_wake_placement;
-pub mod park_interrupted_stop_start;
+pub mod park_interrupted_upcall;
 pub mod pinned_reply_passes;
 pub mod pmu;
 pub mod priority_preemption;
@@ -91,8 +89,6 @@ pub mod rt_wake_preempt;
 pub mod run_limit;
 pub mod shared_memory_two_aspaces;
 pub mod smt_siblings;
-pub mod stop_lent_turn_latency;
-pub mod stop_read_regs_remote;
 pub mod sync_ipc_placement;
 pub mod thread_ext_regs;
 pub mod thread_lifecycle;
@@ -130,10 +126,6 @@ pub fn run_all(ctx: &TestContext)
 {
     run_integration_test!("integration::thread_lifecycle", thread_lifecycle::run(ctx));
     run_integration_test!(
-        "integration::stop_read_regs_remote",
-        stop_read_regs_remote::run(ctx)
-    );
-    run_integration_test!(
         "integration::death_notification_late_bind",
         death_notification_late_bind::run(ctx)
     );
@@ -166,16 +158,8 @@ pub fn run_all(ctx: &TestContext)
         multi_caller_ipc_fifo::run(ctx)
     );
     run_integration_test!(
-        "integration::ipc_call_interrupted_stop_start",
-        ipc_call_interrupted_stop_start::run(ctx)
-    );
-    run_integration_test!(
-        "integration::ipc_call_timeout_stop",
-        ipc_call_timeout_stop::run(ctx)
-    );
-    run_integration_test!(
-        "integration::park_interrupted_stop_start",
-        park_interrupted_stop_start::run(ctx)
+        "integration::park_interrupted_upcall",
+        park_interrupted_upcall::run(ctx)
     );
     run_integration_test!(
         "integration::reply_binding_displaced",
@@ -243,14 +227,10 @@ pub fn run_all(ctx: &TestContext)
         "integration::memory_zero_preempt",
         memory_zero_preempt::run(ctx)
     );
-    run_integration_test!("integration::memory_zero_stop", memory_zero_stop::run(ctx));
+    run_integration_test!("integration::memory_zero_held", memory_zero_held::run(ctx));
     run_integration_test!(
         "integration::mem_unmap_preempt",
         mem_unmap_preempt::run(ctx)
-    );
-    run_integration_test!(
-        "integration::mem_unmap_stop",
-        mem_unmap_preempt::run_stop(ctx)
     );
     run_integration_test!(
         "integration::mapping_call_delivery_run_limit",
@@ -322,8 +302,8 @@ pub fn run_all(ctx: &TestContext)
     );
     run_integration_test!("integration::rt_reply_pull", rt_reply_pull::run(ctx));
     run_integration_test!(
-        "integration::stop_lent_turn_latency",
-        stop_lent_turn_latency::run(ctx)
+        "integration::affinity_lent_turn_latency",
+        affinity_lent_turn_latency::run(ctx)
     );
     run_integration_test!(
         "integration::ipc_receiver_order",
@@ -379,10 +359,6 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::fault_handler_rebind",
         fault_handler_rebind::run(ctx)
-    );
-    run_integration_test!(
-        "integration::fault_stop_redelivery",
-        fault_stop_redelivery::run(ctx)
     );
     run_integration_test!(
         "integration::fault_class_bindings",

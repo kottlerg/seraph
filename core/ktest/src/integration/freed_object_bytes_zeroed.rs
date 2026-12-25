@@ -75,9 +75,9 @@ pub fn run(ctx: &TestContext) -> TestResult
 /// Retype the `CSpace` at the grant's page 0 and the Thread at page 1.
 fn create(ctx: &TestContext, grant: u64) -> Result<(u64, u64), &'static str>
 {
-    let cs = cap_create_cspace(grant, 0, 1)
+    let cs = cap_create_cspace(grant, 1)
         .map_err(|_| "integration::freed_object_bytes_zeroed: cap_create_cspace failed")?;
-    let Ok(th) = cap_create_thread(grant, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+    let Ok(th) = cap_create_thread(grant, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
     else
     {
         cap_delete(cs).ok();

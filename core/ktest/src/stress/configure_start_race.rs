@@ -9,9 +9,9 @@
 //!
 //! ## The hazard
 //!
-//! `SYS_THREAD_CONFIGURE` requires a `Created` target and rebuilds its
-//! initial user frame on its kernel stack, its `trap_frame` and its
-//! `saved_state`. `SYS_THREAD_START` of a configured `Created` thread commits
+//! `SYS_THREAD_WRITE_REGS` of a `Created` target, which `thread_configure`
+//! wraps, writes its first user frame on its kernel stack, its `trap_frame` and
+//! the TLS base in its `saved_state`. `SYS_THREAD_START` of a configured `Created` thread commits
 //! `Ready` under its `sched_lock` and its resident CPU's lock and links it, and its CPU may
 //! dispatch it at once, reading that frame. Configure used to check `Created` without a
 //! lock, so a start committing between the check and the writes let the
@@ -19,10 +19,10 @@
 //! torn entry, stack or argument, or a configure that returned `Ok` for a
 //! thread already running the old frame. Configure now holds the target's
 //! `sched_lock`, which the start's commit also takes, across the check and
-//! the writes, and refuses (`InvalidArgument`) a target no longer `Created`
+//! the writes, and refuses (`InvalidState`) a target no longer `Created`
 //! under it, so the start commits wholly before (configure refused, the old
 //! frame runs) or after (the new frame runs) the rebuild
-//! (`sys_thread_configure` in core/kernel/src/syscall/thread.rs;
+//! (`sys_thread_write_regs` in core/kernel/src/syscall/thread.rs;
 //! core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State Machine).
 //!
 //! ## How this exercises it
@@ -44,10 +44,10 @@
 //! reach `Exited`, then deletes it.
 //!
 //! Required, per round: the start returned `Ok`; the configure returned `Ok`
-//! or `InvalidArgument`; the thread exited voluntarily; exactly one entry ran,
+//! or `InvalidState`; the thread exited voluntarily; exactly one entry ran,
 //! with its own argument and on its own stack, and it is the one the
 //! configure's result names: [`entry_b`] after an `Ok` (the rebuild preceded
-//! the start's commit), [`entry_a`] after `InvalidArgument` (the start
+//! the start's commit), [`entry_a`] after `InvalidState` (the start
 //! committed first, and the refused configure wrote nothing). Across the
 //! rounds both outcomes must occur. That requirement is statistical, but the
 //! delay sweep forces each order at its extremes, where one side's spin
@@ -66,7 +66,7 @@
 //! [`super::MAX_EXTRA_ROUNDS`], with no delay on either side: for a missing
 //! `Ok` the controller starts the thread only once the helper has published
 //! that it is entering its configure ([`HELPER_ENTERED`]), and for a missing
-//! `InvalidArgument` the helper configures only once the controller has
+//! `InvalidState` the helper configures only once the controller has
 //! published that it is entering its start ([`STARTER_ENTERED`]), so the two
 //! calls still overlap, with the side that must lead known to be running.
 //! The host must run the leading side from its publish into its commit
@@ -160,7 +160,7 @@ static B_TOP: AtomicU64 = AtomicU64::new(0);
 /// The argument each entry ran with this round, 0 if it did not run.
 static RAN_A: AtomicU64 = AtomicU64::new(0);
 static RAN_B: AtomicU64 = AtomicU64::new(0);
-/// Configures by the helper that failed other than with `InvalidArgument`,
+/// Configures by the helper that failed other than with `InvalidState`,
 /// and entries that found themselves off their own stack (with the argument
 /// they ran with).
 static BAD_CONFIGURES: BadTally = BadTally::new();
@@ -188,7 +188,7 @@ enum Timing
     /// A held round for a missing `Ok`: the controller starts the thread
     /// once the helper has published that it is entering its configure.
     ConfigureLeads,
-    /// A held round for a missing `InvalidArgument`: the helper configures
+    /// A held round for a missing `InvalidState`: the helper configures
     /// once the controller has published that it is entering its start.
     StartLeads,
 }
@@ -322,7 +322,7 @@ fn stack_top(index: usize) -> Result<u64, &'static str>
 fn start_helper(ctx: &TestContext, slot: &mut Option<u64>) -> Result<u64, &'static str>
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::configure_start_race: create helper failed")?,
     );
     let helper_top = stack_top(HELPER_STACK)?;
@@ -412,7 +412,7 @@ fn create_target(
 ) -> Result<u64, &'static str>
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::configure_start_race: create thread failed")?,
     );
     // SAFETY: the entry is an `extern "C" fn(u64) -> !` of the entry ABI, and the
@@ -468,7 +468,7 @@ fn race(th: u64, seq: u32, timing: Timing) -> Result<u32, &'static str>
     {
         BAD_CONFIGURES.check(
             CELL,
-            "stress::configure_start_race: a configure failed other than with InvalidArgument",
+            "stress::configure_start_race: a configure failed other than with InvalidState",
         )?;
     }
     await_exit(th)?;
@@ -679,14 +679,14 @@ fn await_round(flag: &AtomicU32, seq: u32) -> bool
     true
 }
 
-/// The helper's outcome for a configure result: `Ok`, `InvalidArgument`
+/// The helper's outcome for a configure result: `Ok`, `InvalidState`
 /// (the start committed first), or anything else, recorded as bad.
 fn classify(result: Result<(), i64>) -> u32
 {
     match result
     {
         Ok(()) => OUTCOME_CONFIGURED,
-        Err(e) if e == SyscallError::InvalidArgument as i64 => OUTCOME_REFUSED,
+        Err(e) if e == SyscallError::InvalidState as i64 => OUTCOME_REFUSED,
         Err(e) =>
         {
             BAD_CONFIGURES.record_error(e);

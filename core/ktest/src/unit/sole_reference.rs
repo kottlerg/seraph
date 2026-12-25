@@ -18,8 +18,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use syscall::{
     RIGHTS_ALL, RIGHTS_EQ_RECV, cap_bind_sole_reference, cap_copy, cap_create_cspace,
     cap_create_notification, cap_delete, cap_derive, cap_info, cap_move,
-    event_queue_create_observed, event_recv_entry, fair_ticks, late_ticks, system_info,
-    thread_exit, thread_set_affinity, thread_yield,
+    event_queue_create_observed, event_recv_entry, fair_ticks, late_ticks, pool_donate,
+    system_info, thread_exit, thread_set_affinity, thread_yield,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_AVAILABLE, LATE_TICKS_LOST, LATE_TICKS_NEXT, LATE_TICKS_SPAN, SyscallError,
@@ -1198,8 +1198,8 @@ fn next_stay_pages(pages: u64, took: u64, target: u64, least: u64) -> u64
 fn stay_probe(ctx: &TestContext, pages: u64) -> Result<u64, &'static str>
 {
     let pool =
-        cap_create_cspace(ctx.memory_base, 0, 1).map_err(|_| "stay: cap_create_cspace failed")?;
-    if cap_create_cspace(ctx.memory_base, pool, pages).is_err()
+        cap_create_cspace(ctx.memory_base, 1).map_err(|_| "stay: cap_create_cspace failed")?;
+    if pool_donate(ctx.memory_base, pool, pages).is_err()
     {
         cap_delete(pool).ok();
         return Err("stay: probe donation failed");
@@ -1223,7 +1223,7 @@ fn stay_attempt(
 ) -> Result<(StayPoll, u64), &'static str>
 {
     let pool =
-        cap_create_cspace(ctx.memory_base, 0, 1).map_err(|_| "stay: cap_create_cspace failed")?;
+        cap_create_cspace(ctx.memory_base, 1).map_err(|_| "stay: cap_create_cspace failed")?;
     let Ok(object) = cap_create_notification(ctx.memory_base)
     else
     {
@@ -1298,8 +1298,7 @@ fn stay_window(
 ) -> Result<(u64, u64), &'static str>
 {
     let pool_cap = pool.ok_or("stay: no pool")?;
-    cap_create_cspace(ctx.memory_base, pool_cap, pages)
-        .map_err(|_| "stay: pool donation failed")?;
+    pool_donate(ctx.memory_base, pool_cap, pages).map_err(|_| "stay: pool donation failed")?;
     let copy = cap_derive(object, RIGHTS_ALL).map_err(|_| "stay: derive failed")?;
     // The pass takes an object's newest bindings first and its first binding
     // last: the leftover queue's go first.
@@ -1480,9 +1479,9 @@ fn moved_copy_on(ctx: &TestContext, eq: u64, object: u64) -> TestResult
 {
     let copy = cap_derive(object, RIGHTS_ALL).map_err(|_| "moved_copy: derive failed")?;
     let cs =
-        cap_create_cspace(ctx.memory_base, 0, 4).map_err(|_| "moved_copy: create_cspace failed")?;
+        cap_create_cspace(ctx.memory_base, 4).map_err(|_| "moved_copy: create_cspace failed")?;
     cap_bind_sole_reference(object, eq, CORRELATOR).map_err(|_| "moved_copy: bind failed")?;
-    let moved = cap_move(copy, cs, 0).map(|_| ());
+    let moved = cap_move(copy, cs).map(|_| ());
     let quiet = expect_none(eq, "moved_copy: a post during the move");
     cap_delete(cs).map_err(|_| "moved_copy: delete_cspace failed")?;
     moved.map_err(|_| "moved_copy: move failed")?;
@@ -1531,8 +1530,7 @@ pub fn death_posts_once(ctx: &TestContext) -> TestResult
     with_queue(ctx, 1, |eq| {
         let object =
             cap_create_notification(ctx.memory_base).map_err(|_| "death: create failed")?;
-        let cs =
-            cap_create_cspace(ctx.memory_base, 0, 4).map_err(|_| "death: create_cspace failed");
+        let cs = cap_create_cspace(ctx.memory_base, 4).map_err(|_| "death: create_cspace failed");
         let cs = match cs
         {
             Ok(cs) => cs,

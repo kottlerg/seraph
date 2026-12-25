@@ -47,7 +47,7 @@
 //! lock is outer to it (see [`WaitSetState::lock`]).
 //!
 //! # Member capacity
-//! The caller sizes the set at `SYS_CAP_CREATE_WAIT_SET` (`1..=
+//! The caller sizes the set at `SYS_CAP_CREATE` (`1..=
 //! WAIT_SET_MAX_MEMBERS`) and pays for it: the member array and the ready
 //! ring live inline after [`WaitSetState`] in the set's retype slot
 //! (`cap::retype::wait_set_dispatch`), as an `EventQueue`'s ring does.
@@ -635,7 +635,7 @@ pub unsafe fn waitset_wait(
         // and Episodes (refused-commit rollbacks).
         // SAFETY: caller was pushed above; ws.lock held throughout.
         unsafe { ws.waiters.remove(caller) };
-        if committed == crate::sched::ParkCommit::RefusedStop
+        if committed == crate::sched::ParkCommit::RefusedCancel
         {
             // SAFETY: caller is a valid TCB; episode owned per the above.
             unsafe {

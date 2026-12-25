@@ -24,6 +24,7 @@
 //!    core/kernel/docs/syscalls.md § Dispatch.
 
 pub mod cap;
+pub mod create;
 pub mod entropy;
 pub mod hw;
 pub mod ipc;
@@ -47,26 +48,20 @@ use syscall::SyscallError;
 
 #[cfg(not(test))]
 use syscall::{
-    SYS_ASPACE_BIND_NOTIFICATION, SYS_ASPACE_EXIT, SYS_ASPACE_HARVEST, SYS_ASPACE_HOLD,
-    SYS_ASPACE_QUERY, SYS_ASPACE_RELEASE, SYS_CAP_BIND_SOLE_REFERENCE, SYS_CAP_COPY,
-    SYS_CAP_CREATE_ASPACE, SYS_CAP_CREATE_CSPACE, SYS_CAP_CREATE_ENDPOINT, SYS_CAP_CREATE_EVENT_Q,
-    SYS_CAP_CREATE_NOTIFICATION, SYS_CAP_CREATE_THREAD, SYS_CAP_CREATE_WAIT_SET, SYS_CAP_DELETE,
-    SYS_CAP_DERIVE, SYS_CAP_DERIVE_BADGE, SYS_CAP_INFO, SYS_CAP_MOVE, SYS_CAP_REVOKE,
-    SYS_ENDPOINT_BADGE, SYS_ENDPOINT_IDENTIFY, SYS_ENTROPY_CONTRIBUTE, SYS_EVENT_POST,
-    SYS_EVENT_RECV, SYS_GETRANDOM, SYS_IOPORT_BIND, SYS_IOPORT_SPLIT, SYS_IPC_BUFFER_SET,
-    SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK, SYS_IRQ_MSG_ALLOC,
-    SYS_IRQ_REGISTER, SYS_IRQ_REMAP, SYS_IRQ_ROUTE, SYS_IRQ_SPLIT, SYS_KERNEL_LOG_BIND,
+    SYS_ASPACE_EXIT, SYS_ASPACE_HARVEST, SYS_ASPACE_HOLD, SYS_ASPACE_RELEASE, SYS_CAP_BIND_DEATH,
+    SYS_CAP_BIND_SOLE_REFERENCE, SYS_CAP_CREATE, SYS_CAP_CREATE_THREAD, SYS_CAP_DELETE,
+    SYS_CAP_DERIVE, SYS_CAP_INFO, SYS_CAP_MOVE, SYS_CAP_REVOKE, SYS_ENDPOINT_BADGE,
+    SYS_ENDPOINT_IDENTIFY, SYS_ENTROPY_CONTRIBUTE, SYS_EVENT_POST, SYS_EVENT_RECV, SYS_GETRANDOM,
+    SYS_IOPORT_BIND, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK,
+    SYS_IRQ_MSG_ALLOC, SYS_IRQ_REGISTER, SYS_IRQ_REMAP, SYS_IRQ_ROUTE, SYS_KERNEL_LOG_BIND,
     SYS_KERNEL_LOG_READ, SYS_MEM_MAP, SYS_MEM_PROTECT, SYS_MEM_UNMAP, SYS_MEMORY_COPY,
     SYS_MEMORY_MERGE, SYS_MEMORY_SPLIT, SYS_MEMORY_WRITE, SYS_MEMORY_ZERO, SYS_MMIO_MAP,
-    SYS_MMIO_MERGE, SYS_MMIO_SPLIT, SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND,
-    SYS_PMU_CONFIGURE, SYS_PMU_INFO, SYS_SBI_CALL, SYS_SCHED_SPLIT, SYS_SYSTEM_INFO,
-    SYS_THREAD_BIND_NOTIFICATION, SYS_THREAD_CONFIGURE, SYS_THREAD_EXIT,
-    SYS_THREAD_GET_FAULT_HANDLER, SYS_THREAD_INHERIT_FAULT_HANDLER, SYS_THREAD_LIST_PAGES,
-    SYS_THREAD_POST_UPCALL, SYS_THREAD_READ_EXT_REGS, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS,
-    SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_PRIORITY,
-    SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_SET_UPCALL_MASK, SYS_THREAD_SLEEP, SYS_THREAD_START,
-    SYS_THREAD_STOP, SYS_THREAD_WRITE_MEM, SYS_THREAD_WRITE_REGS, SYS_THREAD_YIELD,
-    SYS_WAIT_SET_ADD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND,
+    SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_POOL_DONATE,
+    SYS_SBI_CALL, SYS_SYSTEM_INFO, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
+    SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS,
+    SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_RUN_LIMIT,
+    SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_WRITE_MEM, SYS_THREAD_WRITE_REGS,
+    SYS_THREAD_YIELD, SYS_WAIT_SET_ADD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND,
 };
 
 // ── Syscall dispatch ──────────────────────────────────────────────────────────
@@ -119,7 +114,7 @@ unsafe fn stamp_syscall_entry(nr: u64, frame: *mut TrapFrame)
 /// The frame lives on the thread's kernel stack and is published as its
 /// `trap_frame`, through which other CPUs read and write it while the thread
 /// is held off-CPU (`SYS_THREAD_READ_REGS` on a `Stopped` or `Blocked`
-/// thread, `SYS_THREAD_WRITE_REGS` on a `Stopped` or fault-blocked one,
+/// thread, `SYS_THREAD_WRITE_REGS` on a fault-blocked one,
 /// `sched::with_held_frame`), including while the thread is blocked inside a
 /// syscall. A `&mut TrapFrame` held by the handler across such a block would
 /// be live during those foreign accesses. A `UserFrame` instead carries the raw frame pointer, and each
@@ -720,8 +715,10 @@ macro_rules! handler_result {
 /// The syscall handlers, one `number => kind handler` line each, in two
 /// lists (core/kernel/docs/syscalls.md § Dispatch): `hot`, matched in
 /// `dispatch_in_range`, and `cold`, matched in `dispatch_cold`, which
-/// `dispatch_in_range` calls for every other number. The two lists together
-/// define the build-time check of the numbers ([`check_syscall_numbers`]).
+/// `dispatch_in_range` calls for every other number. A third list, `vacant`,
+/// names the numbers below the bound that no syscall has: `dispatch_cold`
+/// refuses them. The three lists together define the build-time check of the
+/// numbers ([`check_syscall_numbers`]).
 /// The arm of a syscall that [`resets_run_count`] names sets the caller's
 /// run-limit count to zero before its handler runs; the test is evaluated at
 /// build time, so no other arm carries it.
@@ -730,6 +727,7 @@ macro_rules! syscall_handlers {
     (
         hot { $($hnr:ident => $hkind:ident $hhandler:path,)* }
         cold { $($cnr:ident => $ckind:ident $chandler:path,)* }
+        vacant { $($vnr:literal,)* }
     ) => {
         /// Call the handler of `nr`, which [`dispatch`] has refused past
         /// [`SYSCALL_NR_BOUND`] and clamped as data: a hot syscall's here, any
@@ -778,7 +776,8 @@ macro_rules! syscall_handlers {
             }
         }
 
-        const _: () = check_syscall_numbers(&[$($hnr,)* $($cnr),*], SYSCALL_NR_BOUND);
+        const _: () =
+            check_syscall_numbers(&[$($hnr,)* $($cnr,)* $($vnr),*], SYSCALL_NR_BOUND);
     };
 }
 
@@ -798,12 +797,9 @@ syscall_handlers! {
         SYS_IPC_REPLY_RECV => plain ipc::sys_ipc_reply_recv,
     }
     cold {
-        SYS_CAP_CREATE_ENDPOINT => plain cap::sys_cap_create_endpoint,
-        SYS_CAP_CREATE_NOTIFICATION => plain cap::sys_cap_create_notification,
-        SYS_CAP_CREATE_ASPACE => plain cap::sys_cap_create_aspace,
-        SYS_CAP_CREATE_CSPACE => plain cap::sys_cap_create_cspace,
+        SYS_CAP_CREATE => plain create::sys_cap_create,
+        SYS_POOL_DONATE => plain create::sys_pool_donate,
         SYS_CAP_CREATE_THREAD => plain cap::sys_cap_create_thread,
-        SYS_CAP_COPY => plain cap::sys_cap_copy,
         SYS_CAP_DERIVE => plain cap::sys_cap_derive,
         SYS_CAP_DELETE => plain cap::sys_cap_delete,
         SYS_CAP_REVOKE => plain cap::sys_cap_revoke,
@@ -813,10 +809,7 @@ syscall_handlers! {
         SYS_MEM_PROTECT => continuing mem::sys_mem_protect,
         SYS_MEMORY_SPLIT => plain mem::sys_memory_split,
         SYS_MEMORY_MERGE => plain mem::sys_memory_merge,
-        SYS_THREAD_CONFIGURE => plain thread::sys_thread_configure,
         SYS_THREAD_START => plain thread::sys_thread_start,
-        SYS_THREAD_STOP => plain thread::sys_thread_stop,
-        SYS_THREAD_SET_PRIORITY => plain thread::sys_thread_set_priority,
         SYS_THREAD_SET_AFFINITY => plain thread::sys_thread_set_affinity,
         SYS_THREAD_READ_REGS => restartable thread::sys_thread_read_regs,
         SYS_THREAD_WRITE_REGS => restartable thread::sys_thread_write_regs,
@@ -824,31 +817,18 @@ syscall_handlers! {
         SYS_THREAD_WRITE_MEM => restartable thread::sys_thread_write_mem,
         SYS_THREAD_SET_FAULT_HANDLER => plain thread::sys_thread_set_fault_handler,
         SYS_THREAD_GET_FAULT_HANDLER => plain thread::sys_thread_get_fault_handler,
-        SYS_THREAD_INHERIT_FAULT_HANDLER => plain thread::sys_thread_inherit_fault_handler,
         SYS_THREAD_POST_UPCALL => plain thread::sys_thread_post_upcall,
-        SYS_THREAD_SET_UPCALL_MASK => plain thread::sys_thread_set_upcall_mask,
-        SYS_IPC_BUFFER_SET => plain sys_ipc_buffer_set,
         SYS_THREAD_EXIT => plain sys_exit,
         SYS_ASPACE_EXIT => plain sys_aspace_exit,
-        SYS_ASPACE_QUERY => plain sysinfo::sys_aspace_query,
         SYS_GETRANDOM => restartable entropy::sys_getrandom,
-        SYS_CAP_CREATE_EVENT_Q => plain cap::sys_cap_create_event_queue,
-        SYS_CAP_CREATE_WAIT_SET => plain cap::sys_cap_create_wait_set,
         SYS_WAIT_SET_ADD => plain ipc::sys_wait_set_add,
         SYS_WAIT_SET_REMOVE => plain ipc::sys_wait_set_remove,
         SYS_IRQ_ACK => plain hw::sys_irq_ack,
         SYS_IRQ_REGISTER => plain hw::sys_irq_register,
         SYS_MMIO_MAP => continuing hw::sys_mmio_map,
         SYS_IOPORT_BIND => plain hw::sys_ioport_bind,
-        SYS_MMIO_SPLIT => plain hw::sys_mmio_split,
-        SYS_IRQ_SPLIT => plain hw::sys_irq_split,
-        SYS_IOPORT_SPLIT => plain hw::sys_ioport_split,
-        SYS_SCHED_SPLIT => plain thread::sys_sched_split,
         SYS_SBI_CALL => plain sbi::sys_sbi_call,
         SYS_THREAD_SLEEP => plain sys_thread_sleep,
-        SYS_THREAD_BIND_NOTIFICATION => plain sys_thread_bind_notification,
-        SYS_ASPACE_BIND_NOTIFICATION => plain sys_aspace_bind_notification,
-        SYS_CAP_DERIVE_BADGE => plain cap::sys_cap_derive_badge,
         SYS_CAP_INFO => plain cap::sys_cap_info,
         SYS_IRQ_MSG_ALLOC => plain hw::sys_irq_msg_alloc,
         SYS_IRQ_ROUTE => plain hw::sys_irq_route,
@@ -856,23 +836,22 @@ syscall_handlers! {
         SYS_ENTROPY_CONTRIBUTE => restartable entropy::sys_entropy_contribute,
         SYS_ASPACE_HARVEST => restartable mem::sys_aspace_harvest,
         SYS_THREAD_LIST_PAGES => restartable thread::sys_thread_list_pages,
-        SYS_THREAD_READ_EXT_REGS => restartable thread::sys_thread_read_ext_regs,
         SYS_ENDPOINT_BADGE => plain cap::sys_endpoint_badge,
-        SYS_MMIO_MERGE => plain hw::sys_mmio_merge,
         SYS_ASPACE_HOLD => plain mem::sys_aspace_hold,
         SYS_ASPACE_RELEASE => plain mem::sys_aspace_release,
         SYS_ENDPOINT_IDENTIFY => plain cap::sys_endpoint_identify,
+        SYS_CAP_BIND_DEATH => plain sys_cap_bind_death,
         SYS_CAP_BIND_SOLE_REFERENCE => plain cap::sys_cap_bind_sole_reference,
         SYS_KERNEL_LOG_READ => restartable klog::sys_kernel_log_read,
         SYS_KERNEL_LOG_BIND => plain klog::sys_kernel_log_bind,
         SYS_THREAD_SET_RUN_LIMIT => plain thread::sys_thread_set_run_limit,
         SYS_MEMORY_ZERO => continuing mem::sys_memory_zero,
-        SYS_PMU_INFO => plain pmu::sys_pmu_info,
         SYS_PMU_CONFIGURE => plain pmu::sys_pmu_configure,
         SYS_PMU_BIND => plain pmu::sys_pmu_bind,
         SYS_MEMORY_WRITE => restartable_continuing mem::sys_memory_write,
         SYS_MEMORY_COPY => continuing mem::sys_memory_copy,
     }
+    vacant { 9, 11, 12, 13, 20, 23, 24, 37, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70, 80, }
 }
 
 /// Whether entry to syscall `nr` sets the caller's run-limit count to zero:
@@ -897,7 +876,7 @@ pub const fn resets_run_count(nr: u64) -> bool
 
 /// Check the numbers of the syscall handler list against `bound`
 /// (`SYSCALL_NR_BOUND`): each is below it, and each number below it appears
-/// once, as abi/syscall assigns every number below the bound.
+/// once, with a handler or as vacant.
 ///
 /// # Panics
 /// When a number is at or past `bound`, appears twice, or, below `bound`, is
@@ -931,8 +910,11 @@ const fn check_syscall_numbers(numbers: &[u64], bound: u64)
             }
             i += 1;
         }
-        assert!(count != 0, "syscall number below its bound with no handler");
-        assert!(count == 1, "syscall number with two handlers");
+        assert!(
+            count != 0,
+            "syscall number below its bound neither handled nor vacant"
+        );
+        assert!(count == 1, "syscall number listed twice");
         nr += 1;
     }
 }
@@ -1124,10 +1106,9 @@ fn sys_thread_sleep(tf: UserFrame) -> Result<u64, SyscallError>
 
     // Commit Running→Blocked under the per-TCB sched_lock (the authoritative
     // serializer for the Scheduling field group). A sleep has no IPC source, so
-    // ipc_state stays None. A refusal means a concurrent stop/exit won, a
-    // pending upcall the thread does not mask refused the park, or a wake was
-    // deposited (refuse-to-park): abandon the sleep.
-    // SAFETY: tcb is this CPU's current (running) thread.
+    // ipc_state stays None. A refusal means a concurrent exit won, a pending
+    // upcall refused the park, or a wake was deposited (refuse-to-park):
+    // abandon the sleep. SAFETY: tcb is this CPU's current (running) thread.
     let committed = unsafe {
         crate::sched::commit_blocked_under_local_lock(
             tcb,
@@ -1151,14 +1132,14 @@ fn sys_thread_sleep(tf: UserFrame) -> Result<u64, SyscallError>
             }
             return Ok(0);
         }
-        crate::sched::ParkCommit::RefusedStop =>
+        crate::sched::ParkCommit::RefusedCancel =>
         {
-            // A stop won against the park, or a pending upcall refused it.
-            // Deschedule in place (the requeue denylist drops a Stopped
-            // thread; a thread the upcall left Running is requeued); on
-            // restart the continuation completes and nothing rewrites the trap
-            // frame afterwards, so the direct error return survives to
-            // userspace, and the upcall is delivered at that return.
+            // A teardown won against the park, or a pending upcall refused it.
+            // Deschedule in place (the requeue denylist drops an Exited
+            // thread; a thread the upcall left Running is requeued). Nothing
+            // rewrites the trap frame after the resume, so the direct error
+            // return survives to userspace, and the upcall is delivered at
+            // that return.
             // SAFETY: tcb valid; no sleep-list entry was added.
             unsafe {
                 (*tcb)
@@ -1171,9 +1152,9 @@ fn sys_thread_sleep(tf: UserFrame) -> Result<u64, SyscallError>
         }
     }
 
-    // A refusal means a stop or teardown cancelled the park between the
-    // commit and the add, stamped it INTERRUPTED, and commits Stopped or
-    // Exited, or an upcall's cancel did, whose poster then wakes the thread
+    // A refusal means a teardown cancelled the park between the commit and
+    // the add, stamped it INTERRUPTED, and commits Exited, or an upcall's
+    // cancel did, whose poster then wakes the thread
     // Ready; schedule() below deschedules the thread (or finds it woken) and
     // the resume takes that stamp. The list has no capacity, so no other
     // refusal exists.
@@ -1196,290 +1177,123 @@ fn sys_thread_sleep(tf: UserFrame) -> Result<u64, SyscallError>
     Ok(0)
 }
 
-// ── SYS_THREAD_BIND_NOTIFICATION ─────────────────────────────────────────────
+// ── SYS_CAP_BIND_DEATH ───────────────────────────────────────────────────────
 
-/// `SYS_THREAD_BIND_NOTIFICATION` (47): register a death-notification
-/// observer on a thread.
+/// `SYS_CAP_BIND_DEATH` (47): bind an observer to the end of a thread or of an
+/// address space.
 ///
-/// arg0 = Thread cap slot (CONTROL right required).
+/// arg0 = Thread or `AddressSpace` cap slot (CONTROL right required).
 /// arg1 = `EventQueue` cap slot (POST right required).
 /// arg2 = caller-chosen `correlator: u64` (opaque routing tag; every bit kept).
 ///
-/// When the target thread exits or faults, the kernel posts the two-word
-/// entry `(exit_reason, correlator)` to the bound `EventQueue`: the exit
-/// reason as the payload word, the correlator as the tag word.
+/// When the object ends, the kernel posts the two-word entry
+/// `(exit reason, correlator)` to each bound `EventQueue`: the reason as the
+/// payload word, the correlator as the tag word. A thread ends by its exit, its
+/// `SYS_ASPACE_EXIT` or its terminal fault; an address space by the first
+/// `SYS_ASPACE_EXIT` or terminal fault of any of its threads
+/// (`docs/fault-handling.md` § Delivery, Resume, and Kill). The kernel only
+/// notifies; it never enumerates or terminates threads.
 ///
-/// Binding onto a thread that has *already* exited posts the retained
-/// `exit_reason` to the `EventQueue` immediately. The bind serialises on the
-/// thread's `sched_lock` against the death transition and the post-death
-/// observer walk, so a death concurrent with the bind is delivered exactly
-/// once and never dropped — letting a supervisor that binds after the thread
-/// was started still observe a death in the bind-after-start window.
+/// A bind onto an object that has already ended posts the retained reason at
+/// once. The bind serialises against the record of the end on the lock that
+/// records it, a thread's `sched_lock` ([`crate::sched::bind_or_retained`]) or
+/// a space's `death_lock` (`AddressSpace::bind_or_retained`), so an end
+/// concurrent with the bind is delivered exactly once.
 ///
-/// A binding holds a reference on the `EventQueue` object until the thread's
-/// teardown releases it, so deleting the queue's last capability leaves the
-/// queue live for the death post (core/kernel/docs/syscalls.md
-/// § `SYS_THREAD_BIND_NOTIFICATION`). A bind onto an exited thread takes none.
+/// A binding holds a reference on the `EventQueue` object, and one
+/// death-observer node of its pool, until the observed object's teardown
+/// (core/kernel/docs/syscalls.md § `SYS_CAP_BIND_DEATH`). A bind after the end
+/// takes neither.
 ///
-/// Multiple independent observers may be registered; all fire on death. Each
-/// live binding holds one death-observer node of the queue's pool
-/// (`SYS_CAP_CREATE_EVENT_Q` arg2) until the thread's teardown. Returns
-/// `OutOfMemory` if the queue has no free node (only reachable while the
-/// thread is still live — a bind onto an already-exited thread takes none).
+/// # Errors
+/// - `InvalidCapability`: arg0 names neither a Thread nor an `AddressSpace`, or
+///   arg1 no `EventQueue`.
+/// - `InsufficientRights`: either cap lacks its right.
+/// - `OutOfMemory`: the queue has no free observer node (only before the end).
+/// - `QuotaExceeded`: the queue's reference count is at its limit.
 #[cfg(not(test))]
-fn sys_thread_bind_notification(tf: UserFrame) -> Result<u64, SyscallError>
+fn sys_cap_bind_death(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::slot::{EqRights, ThreadRights};
-    use crate::sched::thread::ThreadState;
+    use crate::cap::object::{AddressSpaceObject, EventQueueObject, ThreadObject};
+    use crate::cap::slot::{AsRights, CapTag, EqRights, ThreadRights};
+    use crate::mm::address_space::AddressSpace;
 
-    let thread_cap_idx = tf.arg(0);
-    let eq_cap_idx = tf.arg(1);
+    /// The observed object's state, which records its end.
+    enum Observed
+    {
+        Thread(*mut crate::sched::thread::ThreadControlBlock),
+        Space(*mut AddressSpace),
+    }
+
     let correlator = tf.arg(2);
-
-    // SAFETY: current_tcb valid in syscall context.
-    let caller = unsafe { current_tcb() };
-    if caller.is_null()
+    let cspace = running_cspace()?;
+    // SAFETY: cspace is the running thread's bound CSpace; no lock is held.
+    let pin = unsafe { pin_slot(cspace, tf.arg(0)) }?;
+    let observed = if pin.tag == CapTag::Thread
+    {
+        let object = pin.object_with(ThreadRights::CONTROL)?;
+        // SAFETY: a Thread cap's object is a ThreadObject, pinned by `pin`.
+        Observed::Thread(unsafe { (*object.as_ptr().cast::<ThreadObject>()).tcb })
+    }
+    else if pin.tag == CapTag::AddressSpace
+    {
+        let object = pin.object_with(AsRights::CONTROL)?;
+        // SAFETY: an AddressSpace cap's object is an AddressSpaceObject,
+        // pinned by `pin`.
+        Observed::Space(unsafe { (*object.as_ptr().cast::<AddressSpaceObject>()).address_space })
+    }
+    else
     {
         return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: caller validated non-null.
-    let cspace = unsafe { (*caller).cspace };
+    };
 
-    // Look up the Thread cap (CONTROL right required).
-    // SAFETY: cspace from current thread; lookup_cap validates index, tag, rights.
-    let thread_slot = unsafe { lookup_cap(cspace, thread_cap_idx, ThreadRights::CONTROL) }?;
-
-    // Extract target TCB from the Thread cap.
-    let obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
-    // SAFETY: tag confirmed Thread; pointer is valid ThreadObject.
-    let target_tcb = unsafe { (*obj.as_ptr().cast::<crate::cap::object::ThreadObject>()).tcb };
-
-    // Look up the EventQueue cap (POST right required).
-    // SAFETY: cspace from current thread; lookup_cap validates.
-    let eq_slot = unsafe { lookup_cap(cspace, eq_cap_idx, EqRights::POST) }?;
-
-    let eq_obj = eq_slot.object.ok_or(SyscallError::InvalidCapability)?;
-    let eq = eq_obj
+    // SAFETY: cspace is the running thread's bound CSpace; no lock is held.
+    let eq_slot = unsafe { lookup_cap(cspace, tf.arg(1), EqRights::POST) }?;
+    let eq = eq_slot
+        .object
+        .ok_or(SyscallError::InvalidCapability)?
         .as_ptr()
-        .cast::<crate::cap::object::EventQueueObject>();
+        .cast::<EventQueueObject>();
 
-    // Take the observer node from the queue's pool first, under eq.lock
-    // alone: eq.lock is never taken under a thread's sched_lock. A pool with
-    // no free node still lets a bind onto an exited thread succeed below,
-    // since that bind links nothing.
+    // The node comes from the queue's pool first, under eq.lock alone: eq.lock
+    // is never taken under a thread's sched_lock or a space's death_lock. A
+    // pool with no free node still lets a bind onto an ended object succeed
+    // below, since that bind links nothing.
     // SAFETY: eq is the EventQueueObject `eq_slot` pins for the call.
     let eq_state = unsafe { (*eq).state };
     // SAFETY: eq_state is the state of the queue `eq_slot` pins for the call;
     // no lock is held.
     let node = unsafe { crate::ipc::event_queue::event_queue_take_observer(eq_state) };
-
-    // Serialise on the target thread's `sched_lock` against the death
-    // transition (`exit_current` and the `commit_resident` commits) and the post-death
-    // observer walk (`post_death_notification`):
-    //
-    //   * Already `Exited`: the death walk ran without this observer. The
-    //     thread's `exit_reason` was written in the same hold as the
-    //     `Exited` commit (`exit_current`, `commit_cancelling_park`), which
-    //     includes this lock, so it is visible here; re-deliver it to the newly
-    //     bound queue and link nothing (the thread cannot die again). Closes
-    //     the bind-after-death window for services bound after start (#106).
-    //   * Not yet `Exited`: link the node; the eventual death walk posts
-    //     through it.
-    //
-    // Deliver outside the lock — `post_one_death_event` posts to the event
-    // queue and may wake a receiver.
-    // SAFETY: target_tcb is a valid TCB from a validated Thread cap.
-    let lock = unsafe { &(*target_tcb).sched_lock };
-    // SAFETY: lock_raw pairs with an unlock_raw on every path below.
-    let saved = unsafe { lock.lock_raw() };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "both reads are of target_tcb fields that its held sched_lock serialises"
-    )]
-    // SAFETY: state and exit_reason are plain TCB fields read under sched_lock.
-    let (already_exited, retained_reason) = unsafe {
-        (
-            (*target_tcb).state == ThreadState::Exited,
-            (*target_tcb).exit_reason,
-        )
-    };
-    if already_exited || node.is_null()
+    let bound = match observed
     {
-        // SAFETY: target_tcb is a valid TCB from a validated Thread cap.
-        let lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { lock.unlock_raw(saved) };
-        if !node.is_null()
+        Observed::Thread(tcb) =>
         {
-            // SAFETY: eq is pinned by `eq_slot`.
-            let eq_state = unsafe { (*eq).state };
-            // SAFETY: node came from this queue's pool and was never linked;
-            // eq is pinned by `eq_slot`.
-            unsafe { crate::ipc::event_queue::event_queue_return_observer(eq_state, node) };
+            // SAFETY: tcb is the TCB of the Thread object `pin` holds live; eq
+            // is pinned by `eq_slot`; node is null or this queue's, unlinked;
+            // no lock is held.
+            unsafe { crate::sched::bind_or_retained(tcb, eq, node, correlator) }
         }
-        if !already_exited
+        Observed::Space(space) =>
         {
-            return Err(SyscallError::OutOfMemory);
+            // SAFETY: space is the AddressSpace of the object `pin` holds
+            // live; the rest is as for a thread.
+            unsafe { AddressSpace::bind_or_retained(space, eq, node, correlator) }
         }
-        // SAFETY: eq is the EventQueueObject `eq_slot` pins for the call, so
-        // it is live for the post; sched_lock is released.
-        unsafe { crate::sched::post_one_death_event(eq, correlator, retained_reason) };
-        return Ok(0);
-    }
-    // The binding's reference is checked against REF_COUNT_LIMIT: the number
-    // of bindings on one queue grows with the nodes its creator funds. It is
-    // taken while `eq_slot` pins the queue.
-    // SAFETY: eq is pinned by `eq_slot`; header at offset 0.
-    if let Err(e) = unsafe { (*eq).header.try_inc_ref() }
-    {
-        // SAFETY: target_tcb is a valid TCB from a validated Thread cap.
-        let lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { lock.unlock_raw(saved) };
-        // SAFETY: eq is pinned by `eq_slot`.
-        let eq_state = unsafe { (*eq).state };
-        // SAFETY: the node was never linked and eq is pinned by `eq_slot`.
-        unsafe { crate::ipc::event_queue::event_queue_return_observer(eq_state, node) };
-        return Err(e);
-    }
-    // SAFETY: node is this queue's and unlinked, so only this thread reaches
-    // it, and lives in the queue's retype slot, which the reference just taken
-    // keeps live until the thread's teardown returns the node and releases it
-    // (dealloc_object, Thread arm).
-    unsafe { (*node).correlator = correlator };
-    // SAFETY: target_tcb is a valid TCB from a validated Thread cap, and its
-    // held sched_lock owns `death_observers`, so this is the only reference.
-    let observers = unsafe { &mut (*target_tcb).death_observers };
-    // SAFETY: node is valid, unlinked, and outlives its membership (as above);
-    // the owner's sched_lock is held.
-    unsafe { observers.push(node) };
-    // SAFETY: target_tcb is a valid TCB from a validated Thread cap.
-    let lock = unsafe { &(*target_tcb).sched_lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
-    Ok(0)
-}
-
-/// `SYS_ASPACE_BIND_NOTIFICATION` (53): bind a terminal-end death observer
-/// to an address space.
-///
-/// arg0 = `AddressSpace` cap slot index (`CONTROL` right required).
-/// arg1 = `EventQueue` cap slot index (`POST` right required).
-/// arg2 = caller-chosen `correlator: u64` (opaque routing tag; every bit kept).
-///
-/// On the space's terminal end, the first `SYS_ASPACE_EXIT` or terminal fault
-/// by any of its threads (a terminal fault being one with no handler
-/// bound, the handler replied `KILL`, or the fault episode was cancelled by
-/// destruction of the handler thread, by destruction of the handler endpoint
-/// while the fault is still queued on it, or by a later receive on the
-/// handler thread that passes its capability and headroom checks while the
-/// fault reply is pending; a stop of the faulting thread cancels an episode
-/// no reply has claimed, whose fault is delivered again when the thread is
-/// next started, and defers a claimed `KILL`, which takes effect, and is
-/// posted, only if the thread is started again; see docs/fault-handling.md
-/// § Delivery, Resume, and Kill),
-/// the kernel posts the entry `(terminal-end reason, correlator)` to each
-/// bound observer; a later fault or exit of another thread of the space posts
-/// nothing (the space ends once, with the reason retained from its first
-/// end). Only a fault of a thread's own access is terminal: a restartable
-/// syscall's copy fault in any of these cases fails that syscall with
-/// `InvalidAddress` and posts nothing (docs/fault-handling.md § Kernel
-/// Copies). The kernel only notifies; it never enumerates or terminates
-/// threads, and `SYS_THREAD_EXIT` does NOT fire these observers.
-///
-/// A binding holds a reference on the `EventQueue` object until the address
-/// space's teardown releases it (core/kernel/docs/syscalls.md
-/// § `SYS_ASPACE_BIND_NOTIFICATION`); a bind after the end takes none.
-///
-/// Binding onto an address space that has *already* ended posts the retained
-/// reason to the `EventQueue` immediately (serialised on the space's
-/// `death_lock`), so an observer bound after the space was running does not
-/// miss the end. Each live binding holds one death-observer node of the
-/// queue's pool until the address space's teardown; returns `OutOfMemory` if
-/// the queue has no free node (only reachable before the end).
-#[cfg(not(test))]
-fn sys_aspace_bind_notification(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    use crate::cap::slot::{AsRights, EqRights};
-
-    let aspace_cap_idx = tf.arg(0);
-    let eq_cap_idx = tf.arg(1);
-    let correlator = tf.arg(2);
-
-    // SAFETY: current_tcb valid in syscall context.
-    let caller = unsafe { current_tcb() };
-    if caller.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: caller validated non-null.
-    let cspace = unsafe { (*caller).cspace };
-
-    // Look up the AddressSpace cap (CONTROL right required).
-    // SAFETY: cspace from current thread; lookup_cap validates index, tag, rights.
-    let aspace_slot = unsafe { lookup_cap(cspace, aspace_cap_idx, AsRights::CONTROL) }?;
-
-    // Extract the inner AddressSpace from the AddressSpace cap.
-    let aspace_obj = aspace_slot.object.ok_or(SyscallError::InvalidCapability)?;
-    // SAFETY: tag confirmed AddressSpace; pointer is valid AddressSpaceObject.
-    let as_ptr = unsafe {
-        (*aspace_obj
-            .as_ptr()
-            .cast::<crate::cap::object::AddressSpaceObject>())
-        .address_space
-    };
-    if as_ptr.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-
-    // Look up the EventQueue cap (POST right required).
-    // SAFETY: cspace from current thread; lookup_cap validates.
-    let eq_slot = unsafe { lookup_cap(cspace, eq_cap_idx, EqRights::POST) }?;
-
-    let eq_obj = eq_slot.object.ok_or(SyscallError::InvalidCapability)?;
-    let eq = eq_obj
-        .as_ptr()
-        .cast::<crate::cap::object::EventQueueObject>();
-
-    // Bind the observer, or — if the address space already ended — deliver
-    // the retained reason to the new queue immediately.
-    // `bind_or_retained` serialises on the space's `death_lock` against the
-    // terminal-end record, so an end before this bind is not lost (the
-    // address-space analogue of the thread bind-after-death path above).
-    //
-    // The node comes from the queue's pool under eq.lock alone, before
-    // death_lock (the two are never nested).
-    // SAFETY: eq is the EventQueueObject `eq_slot` pins for the call.
-    let eq_state = unsafe { (*eq).state };
-    // SAFETY: eq_state is the state of the queue `eq_slot` pins for the call;
-    // no lock is held.
-    let node = unsafe { crate::ipc::event_queue::event_queue_take_observer(eq_state) };
-    // SAFETY: as_ptr is a valid AddressSpace from a validated AddressSpace cap;
-    // eq is the EventQueueObject `eq_slot` pins for the call; node is null or
-    // this queue's, unlinked.
-    let bound = unsafe {
-        crate::mm::address_space::AddressSpace::bind_or_retained(as_ptr, eq, node, correlator)
     };
     if !matches!(bound, Ok(None)) && !node.is_null()
     {
-        // SAFETY: eq is pinned by `eq_slot`.
-        let eq_state = unsafe { (*eq).state };
         // SAFETY: the node was not linked; eq is pinned by `eq_slot`.
         unsafe { crate::ipc::event_queue::event_queue_return_observer(eq_state, node) };
     }
-    match bound
+    if let Some(reason) = bound?
     {
-        Ok(None) => Ok(0),
-        Ok(Some(reason)) =>
-        {
-            // SAFETY: eq is the EventQueueObject `eq_slot` pins for the call;
-            // death_lock is released.
-            unsafe { crate::sched::post_one_death_event(eq, correlator, reason) };
-            Ok(0)
-        }
-        Err(e) => Err(e),
+        // The object had ended: deliver its retained reason, outside the lock,
+        // since the post may wake a receiver.
+        // SAFETY: eq is the EventQueueObject `eq_slot` pins for the call; no
+        // lock is held.
+        unsafe { crate::sched::post_one_death_event(eq, correlator, reason) };
     }
+    Ok(0)
 }
 
 // ── Scheduler / IPC helpers ───────────────────────────────────────────────────
@@ -1582,6 +1396,35 @@ impl PinnedCap
         crate::arch::nospec::select_ptr(self.tag_mask(tag), raw, core::ptr::null_mut())
     }
 
+    /// The pinned object, for a handler that accepts one of several types, each
+    /// with a right of its own: checked for `K`'s tag and `required`, and
+    /// selected by both as data, as [`Self::object_of`] selects it by its tag.
+    ///
+    /// # Errors
+    /// `InvalidCapability` for another type, `InsufficientRights` without
+    /// `required`.
+    pub fn object_with<K: crate::cap::slot::CapKind>(
+        &self,
+        required: crate::cap::slot::TypedRights<K>,
+    ) -> Result<core::ptr::NonNull<crate::cap::object::KernelObjectHeader>, SyscallError>
+    {
+        let required = required.erase();
+        if self.tag != K::TAG
+        {
+            return Err(SyscallError::InvalidCapability);
+        }
+        if !self.rights.contains(required)
+        {
+            return Err(SyscallError::InsufficientRights);
+        }
+        let object = crate::arch::nospec::select_ptr(
+            self.rights_mask(required),
+            self.object_of(K::TAG),
+            core::ptr::null_mut(),
+        );
+        core::ptr::NonNull::new(object).ok_or(SyscallError::InvalidCapability)
+    }
+
     /// All-ones when the slot's tag is `tag`, else zero, computed from the tag
     /// hidden at resolution, so the comparison stays data inside an arm of a
     /// branch on [`Self::tag`] (`nospec::mask_if`'s input rule).
@@ -1661,6 +1504,31 @@ impl Drop for PinnedCap
     }
 }
 
+/// The `CSpace` bound to the running thread, in which a handler resolves the
+/// handles of its caller. Never null, and live for the call: a bound `CSpace`
+/// is freed only after every thread bound to it is stopped and off every CPU.
+///
+/// # Errors
+/// `InvalidCapability` when the running thread has none.
+#[cfg(not(test))]
+pub(crate) fn running_cspace() -> Result<*mut crate::cap::cspace::CSpace, SyscallError>
+{
+    // SAFETY: a handler runs in syscall context, on a CPU whose per-CPU current
+    // thread is installed.
+    let tcb = unsafe { current_tcb() };
+    if tcb.is_null()
+    {
+        return Err(SyscallError::InvalidCapability);
+    }
+    // SAFETY: the running thread's TCB, checked non-null, is live.
+    let cspace = unsafe { (*tcb).cspace };
+    if cspace.is_null()
+    {
+        return Err(SyscallError::InvalidCapability);
+    }
+    Ok(cspace)
+}
+
 /// Resolve `handle` in `cspace` to an occupied slot of any tag and pin the
 /// object it names (see [`PinnedCap`]).
 ///
@@ -1668,8 +1536,8 @@ impl Drop for PinnedCap
 /// [`syscall::CAP_INDEX_BITS`] bits, per-slot generation in the high bits.
 /// Handlers that accept several tags (`SYS_CAP_INFO`, the wait-set source)
 /// check the tag and rights themselves and reach a typed object through
-/// [`PinnedCap::object_of`] or [`PinnedCap::tag_mask`]; copy, derive, and
-/// derive-badge pass their source's hidden tag to
+/// [`PinnedCap::object_with`], [`PinnedCap::object_of`] or
+/// [`PinnedCap::tag_mask`]; a derive passes its source's hidden tag to
 /// `cap::object::object_for_new_slot`, which masks per tag arm. Every other
 /// handler resolves through [`lookup_cap`].
 ///
@@ -1700,7 +1568,7 @@ pub(crate) unsafe fn pin_slot(
 ///
 /// This is the chokepoint for resolving a user-supplied handle of one
 /// expected type; [`pin_slot`] serves the multi-tag handlers and the
-/// copy and derive sources, and the capability-tree handlers that act on a
+/// derive sources, and the capability-tree handlers that act on a
 /// slot under the derivation lock decode and generation-check the handle
 /// themselves (see core/kernel/docs/capability-internals.md § Per-Slot
 /// Generation).
@@ -1943,36 +1811,6 @@ impl Snapshot
     }
 }
 
-// ── IPC buffer ────────────────────────────────────────────────────────────────
-
-/// `SYS_IPC_BUFFER_SET` (42): register (or clear) the per-thread IPC buffer page.
-///
-/// arg0 = virtual address of the IPC buffer page (0 = deregister; otherwise
-/// must be 4 KiB-aligned, in the user range).
-#[cfg(not(test))]
-fn sys_ipc_buffer_set(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    let virt = tf.arg(0);
-    // The page is checked here, once: the IPC paths copy parts of it with no
-    // further check.
-    let page = match virt
-    {
-        0 => None,
-        virt => Some(crate::mm::user_span::UserPage::new(virt)?),
-    };
-    // SAFETY: current_tcb() is valid from a syscall context.
-    let tcb = unsafe { current_tcb() };
-    if tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: tcb is a valid TCB.
-    unsafe {
-        (*tcb).ipc_buffer = page;
-    }
-    Ok(0)
-}
-
 // Host unit tests for the exit-code encoding (`syscall::encode_exit_code`)
 // that `sys_aspace_exit` applies to the caller's exit code.
 #[cfg(test)]
@@ -2027,14 +1865,14 @@ mod check_syscall_numbers_tests
     }
 
     #[test]
-    #[should_panic(expected = "syscall number with two handlers")]
+    #[should_panic(expected = "syscall number listed twice")]
     fn a_number_with_two_handlers_is_refused()
     {
         check_syscall_numbers(&[0, 1, 1, 2], 3);
     }
 
     #[test]
-    #[should_panic(expected = "syscall number below its bound with no handler")]
+    #[should_panic(expected = "syscall number below its bound neither handled nor vacant")]
     fn a_number_below_the_bound_with_no_handler_is_refused()
     {
         check_syscall_numbers(&[0, 2], 3);

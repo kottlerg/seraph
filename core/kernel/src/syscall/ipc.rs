@@ -13,8 +13,8 @@
 //! Data words (up to `MSG_DATA_WORDS_MAX`) travel in the message registers
 //! MR0..MR5 of the sending and the receiving thread's own frames when a
 //! message has at most `MSG_REGS_DATA_MAX` of them, and are otherwise read
-//! from / written to the per-thread IPC buffer page registered via
-//! `SYS_IPC_BUFFER_SET` ([`read_data_words`], [`deliver_data_words`]).
+//! from / written to the per-thread IPC buffer page the thread was
+//! created with ([`read_data_words`], [`deliver_data_words`]).
 //!
 //! Capability transfer: up to `MSG_CAP_SLOTS_MAX` capabilities move with a
 //! message, all-or-nothing; a refused transfer does not block delivery (see
@@ -81,7 +81,7 @@ fn read_ipc_buf(buf: Option<UserPage>, dst: &mut [u64]) -> Result<(), SyscallErr
 {
     let page = buf.ok_or(SyscallError::InvalidArgument)?;
     let dst = words_as_bytes_mut(dst);
-    // A buffer unmapped after SYS_IPC_BUFFER_SET returns InvalidAddress instead
+    // A buffer not mapped at the copy returns InvalidAddress instead
     // of faulting the kernel. A message's words (at most MSG_DATA_WORDS_MAX) lie
     // inside the page.
     crate::uaccess::copy_from_user(dst, page.part(0, dst.len()))
@@ -226,7 +226,7 @@ fn write_cap_results(buf: Option<UserPage>, handles: &[u64])
 // ── Capability transfer ───────────────────────────────────────────────────────
 
 /// Validate a set of transfer source slots: distinct, non-null, and not
-/// pinned by an in-flight revoke, move, IPC capability transfer, or range split. With the
+/// pinned by an in-flight revoke, move, or IPC capability transfer. With the
 /// reference-ceiling check
 /// ([`check_transfer_ref_limits`](crate::cap::transfer::check_transfer_ref_limits)),
 /// the predicate for every cap-transfer direction — `sys_ipc_call`'s and
@@ -311,7 +311,7 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<()
 ///
 /// All-or-nothing at the start: if either `CSpace` is gone, any slot is
 /// null/invalid, repeated within the same message, pinned by an in-flight
-/// revoke, move, IPC capability transfer, or range split (`CapabilitySlot::pinned`), names
+/// revoke, move, or IPC capability transfer (`CapabilitySlot::pinned`), names
 /// an object whose reference count is at `REF_COUNT_LIMIT` (`QuotaExceeded`),
 /// or the destination is full (`pre_allocate` fails), returns an error and no
 /// caps are transferred.
@@ -519,7 +519,7 @@ unsafe fn transfer_caps_between_threads(
 /// `cancel_ipc_block` / `dealloc_object(Thread)` can clear to null or free. The
 /// server pre-allocated worst-case headroom before blocking, so the move cannot
 /// OOM; on failure — reachable when a source cap goes stale or is pinned by an
-/// in-flight revoke, move, IPC capability transfer, or range split between the send and this
+/// in-flight revoke, move, or IPC capability transfer between the send and this
 /// transfer, or its object reaches the reference ceiling meanwhile — the
 /// message is delivered without caps (the sender keeps them; the
 /// transfer fails atomically) rather than stranding the already-parked caller.
@@ -805,8 +805,8 @@ impl CallFinish for KernelCallFinish
 /// If `cap_count` > 0, the endpoint cap must have `EpRights::GRANT`. Capabilities
 /// at the specified slots are moved from the caller's `CSpace` to the server's
 /// `CSpace` all-or-nothing with the message: doomed transfers (duplicate,
-/// stale, or slots pinned by an in-flight revoke, move, IPC capability
-/// transfer, or range split) are rejected before blocking; a refusal that arises only after the
+/// stale, or slots pinned by an in-flight revoke, move, or IPC capability
+/// transfer) are rejected before blocking; a refusal that arises only after the
 /// caller has blocked degrades to delivery with zero caps (the caller keeps its
 /// capabilities).
 ///
@@ -869,8 +869,7 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         (*ep_obj).state
     };
 
-    // SAFETY: tcb is valid; ipc_buffer is written only by this thread's own
-    // SYS_IPC_BUFFER_SET.
+    // SAFETY: tcb is valid; ipc_buffer is written only at its creation.
     let buf = unsafe { (*tcb).ipc_buffer };
     // Stage the message in place, in this thread's own ipc_msg: endpoint_call
     // copies its valid part into a waiting server, or leaves it there for the
@@ -1213,15 +1212,15 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     // held.
     let result = unsafe { receive_on(ep_state, tcb, timeout_ms, ReceiveOf::Recv) }?;
 
-    // SAFETY: tcb validated above; ipc_buffer is written only by this thread's
-    // own SYS_IPC_BUFFER_SET, so it cannot change during this syscall.
+    // SAFETY: tcb validated above; ipc_buffer is written only at
+    // its creation.
     let server_buf = unsafe { (*tcb).ipc_buffer };
 
     if let Received::Bound(bound) = result
     {
         // A caller was waiting; deliver message immediately. The caller's TCB
         // is not read from here on: once the endpoint lock dropped, a
-        // canceller (a stop, a timed call's expiry, a teardown) may have
+        // canceller (a timed call's expiry, a teardown) may have
         // claimed the binding and woken it, and it may have exited and been
         // freed. Its message was copied into this thread's ipc_msg, and its
         // CSpace identity into `bound`, under the lock.
@@ -1229,7 +1228,7 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
         // Transfer caps from caller to server (if any). The pre_allocate
         // above makes a destination OOM unlikely but does not reserve the
         // headroom. A failure here (a source cap gone stale or pinned by an
-        // in-flight revoke, move, IPC capability transfer, or range split, a cap's object at
+        // in-flight revoke, move, or IPC capability transfer, a cap's object at
         // the reference ceiling, or a destination OOM) is post-commit —
         // endpoint_recv already dequeued the sender and rebound it
         // BlockedOnReply — so the message MUST still be delivered: degrade to
@@ -1316,7 +1315,7 @@ unsafe fn preallocate_receive(
 /// the park's cancellation or deliver the message a waking caller deposited.
 ///
 /// # Errors
-/// `Interrupted` (a stop or upcall cancelled the park), `WouldBlock` (a
+/// `Interrupted` (an upcall cancelled the park), `WouldBlock` (a
 /// timed receive expired), and `NoReceiver` (the endpoint's last capability
 /// with the Receive right went).
 ///
@@ -1354,8 +1353,8 @@ unsafe fn deliver_after_park(
         unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
     }
 
-    // A cancellation claim (stop while parked, or a stop that won against the
-    // park commit) stamped the episode INTERRUPTED, the endpoint's recv-queue
+    // A cancellation claim (an upcall or a teardown while parked, or one that
+    // refused the park commit) stamped the episode INTERRUPTED, the endpoint's recv-queue
     // drain (no receiver left) NO_RECEIVER, and a timed receive's expiry
     // TIMED_OUT; consume it before
     // the ipc_msg read — publishing the stale message into the server's
@@ -1541,8 +1540,8 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
         (unsafe { wake_replied(caller, tcb, hint) }, None)
     };
 
-    // SAFETY: tcb validated above; ipc_buffer is written only by this thread's
-    // own SYS_IPC_BUFFER_SET, so it cannot change during this syscall.
+    // SAFETY: tcb validated above; ipc_buffer is written only at
+    // its creation.
     let server_buf = unsafe { (*tcb).ipc_buffer };
     let result = match received
     {
@@ -2130,7 +2129,7 @@ unsafe fn preallocate_reply_slots(
 /// Capabilities move from the server's `CSpace` to the caller's `CSpace`
 /// all-or-nothing with the reply; a transfer refused after the caller was
 /// claimed (a reply slot stale, repeated, or pinned by an in-flight revoke,
-/// move, IPC capability transfer, or range split) wakes the caller with the synthetic
+/// move, or IPC capability transfer) wakes the caller with the synthetic
 /// `IPC_REPLY_TRANSFER_FAILED` label and returns the error to the server. No
 /// GRANT right check: the server is trusted by virtue of holding RECEIVE on the
 /// endpoint. A reply to a fault-blocked caller moves no capability: its label
@@ -2291,8 +2290,8 @@ unsafe fn deposit_reply_word(
     data_count: usize,
 )
 {
-    // SAFETY: server is the running thread; ipc_buffer is written only by its
-    // own SYS_IPC_BUFFER_SET.
+    // SAFETY: server is the running thread; ipc_buffer is written only at its
+    // creation.
     let buf = unsafe { (*server).ipc_buffer };
     // SAFETY: caller pinned by the won claim, which owns its ipc_msg until the
     // wake (contract).
@@ -2340,8 +2339,8 @@ unsafe fn stage_reply_payload(
     into: *mut crate::sched::thread::ThreadControlBlock,
 ) -> Result<(), SyscallError>
 {
-    // SAFETY: server is the running thread; ipc_buffer is written only by
-    // its own SYS_IPC_BUFFER_SET.
+    // SAFETY: server is the running thread; ipc_buffer is written only at
+    // its creation.
     let buf = unsafe { (*server).ipc_buffer };
     // SAFETY: the caller owns into's ipc_msg (contract); the reads through
     // server below are of other fields.
@@ -2399,8 +2398,8 @@ unsafe fn stage_redirect(
     {
         return Err(SyscallError::InvalidArgument);
     }
-    // SAFETY: server is the running thread; ipc_buffer is written only by its
-    // own SYS_IPC_BUFFER_SET.
+    // SAFETY: server is the running thread; ipc_buffer is written only at its
+    // creation.
     let buf = unsafe { (*server).ipc_buffer };
     let [handle, ..] = read_cap_handles(buf, 1)?;
     // SAFETY: server is the running thread's valid TCB (contract).
@@ -2510,7 +2509,7 @@ pub fn sys_notification_send(tf: UserFrame) -> Result<u64, SyscallError>
 /// On success returns `0` in rax/a0 and the bitmask in the secondary return
 /// register (rdx/a1). A notification wake always carries non-zero bits because
 /// `notification_send` rejects zero-bit sends. A `0` bitmask with a `0` status
-/// means the wait's timeout elapsed. A stop of the caller, or the destruction of the
+/// means the wait's timeout elapsed. An upcall to the caller, or the destruction of the
 /// notification while the caller is parked, returns `Interrupted`. The split
 /// is required because the bitmask is an unrestricted `u64`: an in-band
 /// encoding via `cast_signed` would alias bit-63-set payloads with the
@@ -2593,8 +2592,8 @@ pub fn sys_notification_wait(tf: UserFrame) -> Result<u64, SyscallError>
         crate::sched::schedule(crate::sched::Requeue::IfRunnable);
     }
 
-    // A cancellation claim (stop while parked, or a stop that won against the
-    // park commit) stamped the episode INTERRUPTED, and the timer's expiry
+    // A cancellation claim (an upcall or a teardown while parked, or one that
+    // refused the park commit) stamped the episode INTERRUPTED, and the timer's expiry
     // stamped it TIMED_OUT; consume the stamp before reading the deposit —
     // the resume otherwise surfaces a stale 0-bits success.
     // SAFETY: tcb still valid after resume.
@@ -2715,7 +2714,7 @@ pub fn sys_event_post(tf: UserFrame) -> Result<u64, SyscallError>
 /// The disambiguation between "data wake" and "timer wake" uses the park's
 /// disposition (`PARK_DISPOSITION_TIMED_OUT`, stamped by the timer's expiry)
 /// rather than an in-band sentinel on `wakeup_value`, because event payloads
-/// may be any `u64` including 0. A stop of the caller, or the
+/// may be any `u64` including 0. An upcall to the caller, or the
 /// destruction of the event queue while the caller is parked, returns
 /// `Interrupted`. Blocked receivers queue in arrival order and each post wakes
 /// the longest-waiting one (the try-once form never waits).
@@ -2786,7 +2785,7 @@ pub fn sys_event_recv(tf: UserFrame) -> Result<u64, SyscallError>
     }
 
     // Queue was empty; `event_queue_recv` queued `tcb` on `eq.waiters` (or a
-    // stop/wake_pending refusal rolled the park back — both outcomes resolve
+    // refused commit rolled the park back — both outcomes resolve
     // through `schedule()` below).
 
     // Release the event-queue pin before parking (the pin-before-park rule
@@ -3394,7 +3393,7 @@ pub fn sys_wait_set_remove(tf: UserFrame) -> Result<u64, SyscallError>
 /// Otherwise blocks until any member fires. The opaque badge chosen at
 /// `SYS_WAIT_SET_ADD` time is returned in the secondary return register
 /// (rdx on x86-64, a1 on RISC-V). The caller then reads from the identified
-/// source normally. A stop of the caller, or the destruction of the wait set
+/// source normally. An upcall to the caller, or the destruction of the wait set
 /// while the caller is parked, returns `Interrupted`. Any number of threads
 /// may wait on one set; they queue in arrival order, and each readiness
 /// notification wakes the longest-waiting one.

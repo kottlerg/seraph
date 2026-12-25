@@ -22,14 +22,15 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use syscall::{
-    HARVEST_SPLIT, MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, aspace_harvest_flags, aspace_query,
-    cap_create_aspace, cap_delete, cap_info, cap_info_memory_mappings, mem_map, mem_protect,
-    mem_unmap, mem_unmap_reclaim,
+    HARVEST_SPLIT, MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, aspace_harvest_flags, cap_create_aspace,
+    cap_delete, cap_info, cap_info_memory_mappings, mem_map, mem_protect, mem_unmap,
+    mem_unmap_reclaim,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, PAGE_SIZE, SyscallError, SystemInfoType,
 };
 
+use crate::page_view::{frame_tag, is_mapped, tag_frame};
 use crate::{ChildStack, TestContext, TestResult};
 
 /// Scratch VA (crate docs § Scratch VAs) of the tests' window: 2 MiB
@@ -63,17 +64,18 @@ type Report = (u64, [u8; WINDOW_PAGES / 8]);
 /// The error of a helper's call that failed.
 const CALL_FAILED: &str = "large_leaf: a call failed";
 
-/// [`WINDOW_PAGES`] frames from a 2 MiB-aligned physical address, split off
-/// the top of `memory_base` and merged back by [`LargeRun::release`].
+/// [`WINDOW_PAGES`] frames from a 2 MiB-aligned physical address, each tagged
+/// ([`own_tag`]), split off the top of `memory_base` and merged back by
+/// [`LargeRun::release`].
 struct LargeRun
 {
     cap: u64,
-    phys: u64,
 }
 
 impl LargeRun
 {
-    /// Split the run off `memory_base`, with whatever lies above it.
+    /// Split the run off `memory_base`, with whatever lies above it, and tag its
+    /// frames.
     fn split(ctx: &TestContext, case: &'static str) -> Result<Self, &'static str>
     {
         let base = cap_info(ctx.memory_base, CAP_INFO_MEMORY_PHYS_BASE).map_err(|_| case)?;
@@ -85,7 +87,18 @@ impl LargeRun
             .filter(|&keep| keep > 0)
             .ok_or(case)?;
         let cap = syscall::memory_split(ctx.memory_base, keep).map_err(|_| case)?;
-        Ok(LargeRun { cap, phys })
+        let run = LargeRun { cap };
+        for i in 0..WINDOW_PAGES
+        {
+            // SAFETY: the run is typed RAM just split off `memory_base` and
+            // mapped nowhere, so it holds no Rust object.
+            if unsafe { tag_frame(cap, i as u64, own_tag(i)) }.is_err()
+            {
+                run.release(ctx, case)?;
+                return Err(case);
+            }
+        }
+        Ok(run)
     }
 
     /// Merge the run back into `memory_base`; every mapping of it is gone.
@@ -149,12 +162,12 @@ impl LargeRun
         }
         .map_err(|_| CALL_FAILED)
     }
+}
 
-    /// The physical address of the run's page `i`.
-    fn page_phys(&self, i: usize) -> u64
-    {
-        page(self.phys, i)
-    }
+/// The tag [`LargeRun::split`] writes into the run's frame `i`.
+fn own_tag(i: usize) -> u64
+{
+    0x4C4C_0000 | i as u64
 }
 
 /// Page `i` from `base`; `i` is at most [`WINDOW_PAGES`], so the sum stays
@@ -271,13 +284,13 @@ fn touch_reads(
         .ok_or(err)
 }
 
-/// Whether each window page of ktest's own address space translates to its
-/// own frame of `run`, `except` the page given; that one is not checked.
-fn translates(ctx: &TestContext, run: &LargeRun, except: Option<usize>) -> bool
+/// Whether each window page of ktest's own address space shows its own frame
+/// of the run, `except` the page given; that one is not checked.
+fn translates(ctx: &TestContext, except: Option<usize>) -> bool
 {
     (0..WINDOW_PAGES)
         .filter(|&i| Some(i) != except)
-        .all(|i| aspace_query(ctx.aspace_cap, page(WINDOW_VA, i)) == Ok(run.page_phys(i)))
+        .all(|i| frame_tag(ctx.thread_cap, page(WINDOW_VA, i)) == Ok(own_tag(i)))
 }
 
 /// Unmap the window from ktest's address space.
@@ -349,7 +362,7 @@ fn promote_case(ctx: &TestContext, run: &LargeRun) -> TestResult
     unsafe { run.map(aspace, WINDOW_VA, 0, WINDOW_PAGES, MAP_WRITABLE) }?;
     // SAFETY: as above.
     unsafe { run.map(aspace, ALIAS_VA, 0, WINDOW_PAGES, MAP_WRITABLE) }?;
-    if !translates(ctx, run, None)
+    if !translates(ctx, None)
     {
         return Err(
             "large_leaf::one_map_and_32_chunk_maps_promote: a page does not translate \
@@ -387,8 +400,8 @@ fn promote_case(ctx: &TestContext, run: &LargeRun) -> TestResult
     }
 
     unmap_window(ctx)?;
-    if aspace_query(aspace, WINDOW_VA).is_ok()
-        || aspace_query(aspace, page(WINDOW_VA, WINDOW_PAGES - 1)).is_ok()
+    if is_mapped(ctx.thread_cap, WINDOW_VA)?
+        || is_mapped(ctx.thread_cap, page(WINDOW_VA, WINDOW_PAGES - 1))?
     {
         return Err(
             "large_leaf::one_map_and_32_chunk_maps_promote: an unmapped large leaf \
@@ -408,7 +421,7 @@ fn promote_case(ctx: &TestContext, run: &LargeRun) -> TestResult
             )
         }?;
     }
-    if !translates(ctx, run, None)
+    if !translates(ctx, None)
     {
         return Err(
             "large_leaf::one_map_and_32_chunk_maps_promote: a page mapped by chunks does \
@@ -597,7 +610,7 @@ fn demote_case(ctx: &TestContext, run: &LargeRun, frame: u64) -> TestResult
 
     // SAFETY: as above; no Rust reference into the page is live.
     unsafe { mem_unmap(aspace, page(WINDOW_VA, 5), 1) }.map_err(|_| CALL_FAILED)?;
-    if aspace_query(aspace, page(WINDOW_VA, 5)).is_ok() || !translates(ctx, run, Some(5))
+    if is_mapped(ctx.thread_cap, page(WINDOW_VA, 5))? || !translates(ctx, Some(5))
     {
         return Err(
             "large_leaf::unmap_protect_and_remap_demote: a partial unmap changed another \
@@ -671,13 +684,16 @@ fn demote_case(ctx: &TestContext, run: &LargeRun, frame: u64) -> TestResult
 /// [`demote_case`]'s remap of window page 2 to `frame`, and back.
 fn remap_case(ctx: &TestContext, run: &LargeRun, frame: u64) -> TestResult
 {
+    /// The tag of `frame`, which no frame of the run has.
+    const OTHER_TAG: u64 = 0x4F54;
     let aspace = ctx.aspace_cap;
+    // SAFETY: the frame came from the pool, so it holds no Rust object.
+    unsafe { tag_frame(frame, 0, OTHER_TAG) }.map_err(|_| CALL_FAILED)?;
     // SAFETY: the window is a scratch VA (crate docs § Scratch VAs), and no
     // Rust reference into the page is live.
     unsafe { mem_map(frame, aspace, page(WINDOW_VA, 2), 0, 1, MAP_WRITABLE) }
         .map_err(|_| CALL_FAILED)?;
-    let frame_phys = cap_info(frame, CAP_INFO_MEMORY_PHYS_BASE).map_err(|_| CALL_FAILED)?;
-    if aspace_query(aspace, page(WINDOW_VA, 2)) != Ok(frame_phys) || !translates(ctx, run, Some(2))
+    if frame_tag(ctx.thread_cap, page(WINDOW_VA, 2)) != Ok(OTHER_TAG) || !translates(ctx, Some(2))
     {
         return Err("large_leaf::unmap_protect_and_remap_demote: a remap changed another page");
     }
@@ -691,7 +707,7 @@ fn remap_case(ctx: &TestContext, run: &LargeRun, frame: u64) -> TestResult
     )?;
     // SAFETY: as above.
     unsafe { run.map(aspace, WINDOW_VA, 2, 1, MAP_WRITABLE) }?;
-    if !translates(ctx, run, None)
+    if !translates(ctx, None)
     {
         return Err(
             "large_leaf::unmap_protect_and_remap_demote: a page does not translate to \
@@ -818,7 +834,7 @@ pub fn teardown_releases_frames(ctx: &TestContext) -> TestResult
 /// [`teardown_releases_frames`]'s checks on `run`.
 fn teardown_case(ctx: &TestContext, run: &LargeRun) -> TestResult
 {
-    let other = cap_create_aspace(ctx.memory_base, 0, 8).map_err(|_| CALL_FAILED)?;
+    let other = cap_create_aspace(ctx.memory_base, 8).map_err(|_| CALL_FAILED)?;
     let counts = counts_in(run, other);
     cap_delete(other).map_err(|_| CALL_FAILED)?;
     let after = mappings(run)?;

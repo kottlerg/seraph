@@ -16,7 +16,7 @@
 //! - `reply_tcb`: pointer to the thread to wake on IPC reply.
 //! - `trap_frame`: pointer to the user register snapshot on the kernel stack.
 //! - `is_user`: true for user-mode threads.
-//! - `ipc_buffer`: the per-thread IPC buffer page, checked when registered.
+//! - `ipc_buffer`: the per-thread IPC buffer page, checked at creation.
 //! - `wakeup_value`: value deposited by the waker that claims this thread's IPC
 //!   wait (notification bits, event payload, wait-set badge, or 0 for a timeout
 //!   or drain); `wakeup_tag` carries an event entry's second word beside it.
@@ -215,7 +215,7 @@ impl ExtendedState
 // interrupts masked before the `switch()` that publishes `context_saved = 1`
 // (Release); the load in `switch_in_restore`, which runs after the dispatching
 // CPU's Acquire of the incoming thread's `context_saved`; and the load in the
-// thread's own riscv64 first-use trap. `SYS_THREAD_READ_EXT_REGS` reads it
+// thread's own riscv64 first-use trap. `SYS_THREAD_READ_REGS` reads it
 // only for a held thread, after that edge. The other fields are atomics.
 unsafe impl Send for ExtendedState {}
 
@@ -241,8 +241,9 @@ pub enum IpcThreadState
     /// Distinct from [`Self::BlockedOnReply`] because resume semantics differ:
     /// a fault-blocked thread resumes by re-executing its faulting instruction
     /// (or continuing from a handler-modified PC), not by returning a syscall
-    /// value. Cancellation returns no `Interrupted`. A stop's cancellation
-    /// delivers the fault again when the thread next runs. A cancellation from
+    /// value. Cancellation returns no `Interrupted`. A cancellation by a
+    /// change of the binding delivers the fault again when the thread next runs.
+    /// A cancellation from
     /// the handler's side kills the thread, or, for the fault of a restartable
     /// syscall's user copy, fails that syscall with `InvalidAddress`, or, for an
     /// upcall delivery, drops the upcall and resumes the thread. The
@@ -316,7 +317,9 @@ pub enum ThreadState
     Running,
     /// Waiting on IPC, a notification, or a timer.
     Blocked,
-    /// Stopped by `SYS_THREAD_STOP`.
+    /// Kept from running by a hold of its address space
+    /// (core/kernel/docs/thread-lifecycle-and-sleep.md § Address-Space Hold),
+    /// whose release starts it.
     Stopped,
     /// Finished; TCB will be freed.
     Exited,
@@ -425,8 +428,8 @@ pub const PARK_DISPOSITION_NONE: u8 = 0;
 /// for reply-bound (`sys_ipc_call`) episodes.
 pub const PARK_DISPOSITION_REPLY: u8 = 1;
 
-/// The park was cancelled (thread stop, the dealloc of its notification,
-/// event queue, wait set, or server thread, or a stop that won against the
+/// The park was cancelled (an upcall, the thread's teardown, the dealloc of its
+/// notification, event queue, wait set, or server thread, or a refusal of the
 /// park commit); the resume returns `Interrupted` and must not read the wake
 /// deposit (`ipc_msg`/`wakeup_value`/`wakeup_tag`).
 pub const PARK_DISPOSITION_INTERRUPTED: u8 = 2;
@@ -634,9 +637,9 @@ pub unsafe fn stamp_cancelled_deposit(tcb: *mut ThreadControlBlock, kind: ParkKi
     }
 }
 
-/// Stamp a park episode its own thread's side ended before any reply: a stop's
-/// cancel, a park commit refused (a stop, or a stray coalesced wake), or a
-/// receive's rebind refused because the caller is stopped or dying. A fault
+/// Stamp a park episode its own thread's side ended before any reply: a
+/// teardown's cancel, a park commit refused (a teardown, or a stray coalesced
+/// wake), or a receive's rebind refused because the caller is dying. A fault
 /// episode gets `FAULT_OUTCOME_REDELIVER` plus the episode stamp, so the
 /// fault, or the upcall, is delivered again under the binding current when the
 /// thread next runs (docs/fault-handling.md § Delivery, Resume, and Kill); a
@@ -646,7 +649,7 @@ pub unsafe fn stamp_cancelled_deposit(tcb: *mut ThreadControlBlock, kind: ParkKi
 /// # Safety
 /// Same exclusive-claim contract as [`stamp_park_deposit`].
 #[inline]
-pub unsafe fn stamp_stopped_deposit(tcb: *mut ThreadControlBlock, kind: ParkKind)
+pub unsafe fn stamp_abandoned_deposit(tcb: *mut ThreadControlBlock, kind: ParkKind)
 {
     // SAFETY: the caller's exclusive-claim contract is this callee's.
     unsafe {
@@ -896,9 +899,8 @@ pub struct ThreadControlBlock
     pub state: ThreadState,
 
     /// Scheduling priority; levels and their reservations per
-    /// core/kernel/docs/scheduler.md § Priority Levels. Owned by
-    /// [`sched_lock`](Self::sched_lock): `sys_thread_set_priority` writes it, and
-    /// every link reads it, under that lock.
+    /// core/kernel/docs/scheduler.md § Priority Levels. Fixed at creation, so
+    /// any holder of a live thread reads it with no lock.
     pub priority: u8,
 
     /// Remaining preemption timer ticks before this thread is descheduled.
@@ -1054,11 +1056,10 @@ pub struct ThreadControlBlock
     /// (`commit_blocked_under_local_lock`) to the next even value, a reply
     /// rebind (`commit_reply_rebind_under_local_lock`) by setting the low bit,
     /// so [`call_episode`] names the one `SYS_IPC_CALL` both parks belong to.
-    /// A stop or teardown snapshots it with `state`, cancels the park it saw,
-    /// and commits only if it is unchanged, so it never writes `Stopped` or
-    /// `Exited` over a live park: one it did not cancel was already claimed by
-    /// a waker or a concurrent cancel (core/kernel/docs/thread-lifecycle-and-sleep.md
-    /// § `sys_thread_stop` Cross-CPU Stop Protocol). The timer snapshots it at a
+    /// A teardown snapshots it with `state`, cancels the park it saw,
+    /// and commits only if it is unchanged, so it never writes `Exited` over a
+    /// live park: one it did not cancel was already claimed by a waker or a
+    /// concurrent cancel (`commit_cancelling_park`). The timer snapshots it at a
     /// sleep-list pop and claims only the park it popped (§ Sleep List
     /// Invariants). Atomic (Relaxed) because the timer reads it under
     /// its sleep list's lock or the source lock rather than `sched_lock`; every
@@ -1067,11 +1068,12 @@ pub struct ThreadControlBlock
     pub park_seq: core::sync::atomic::AtomicU32,
 
     /// Start generation: advanced under [`sched_lock`](Self::sched_lock) by
-    /// each `SYS_THREAD_START` `Ready` commit (`commit_start`). The
-    /// start then links the thread only if the generation is unchanged and the
-    /// thread still `Ready`, so a stop (and any restart) landing between its
-    /// commit and its link supersedes it instead of being overwritten by a
-    /// second link (`enqueue_ready_thread`). A plain `u32` owned by
+    /// the `Ready` commit of the thread's start (`commit_start`) and by that of
+    /// each release that starts it (`sched::hold`). The commit's caller then
+    /// links the thread only if the generation is unchanged and the thread
+    /// still `Ready`, so a hold (and its release) landing between a commit and
+    /// its link supersedes the link instead of being followed by a second one
+    /// (`enqueue_ready_thread`). A plain `u32` owned by
     /// `sched_lock`: every read and write holds it (the bare-field exception
     /// of docs/coding-standards.md § Concurrency). A wrapping `u32` suffices: a
     /// snapshot is compared within one commit-to-link window, far shorter than
@@ -1082,8 +1084,7 @@ pub struct ThreadControlBlock
     /// ([`HoldMark`](crate::sched::hold::HoldMark)): `Pending` while the hold
     /// waits for it to leave `Running` or `Blocked`, whose next passage toward
     /// `Ready` commits `Stopped` instead (`enqueue_and_wake`, `schedule()`'s
-    /// requeue), `Stopped` once the hold has stopped it or deferred its start,
-    /// so that the release starts it. Owned by [`sched_lock`](Self::sched_lock):
+    /// requeue) and clears the mark. Owned by [`sched_lock`](Self::sched_lock):
     /// every read and write holds it (the bare-field exception of
     /// docs/coding-standards.md § Concurrency); see
     /// core/kernel/docs/thread-lifecycle-and-sleep.md § Address-Space Hold.
@@ -1193,8 +1194,9 @@ pub struct ThreadControlBlock
     ///
     /// A class's binding is the pair (`fault_handlers[class]`,
     /// [`fault_badges[class]`](Self::fault_badges)), published as one unit: the
-    /// binder (`SYS_THREAD_SET_FAULT_HANDLER` or
-    /// `SYS_THREAD_INHERIT_FAULT_HANDLER`, holding the thread's `CONTROL` cap,
+    /// creation copies its creator's
+    /// (`ipc::fault::InheritedBindings`), and the
+    /// binder (`SYS_THREAD_SET_FAULT_HANDLER`, holding the thread's `CONTROL` cap,
     /// through `ipc::fault::publish_bindings`) writes both under this thread's
     /// [`sched_lock`](Self::sched_lock), and the faulter (`fault_dispatch`)
     /// reads both once under the same lock and takes its own reference on the
@@ -1208,7 +1210,7 @@ pub struct ThreadControlBlock
 
     /// Per class, the derivation badge of the Endpoint cap the binder bound,
     /// delivered as the fault message badge. The binder cannot choose it: a
-    /// badge is attached only by `SYS_CAP_DERIVE_BADGE` and inherited unchanged
+    /// badge is attached only by a `SYS_CAP_DERIVE` and inherited unchanged
     /// by every cap derived from the badged one, and an inherited binding
     /// copies the source thread's (`docs/fault-handling.md` § Security).
     /// Published with [`fault_handlers`](Self::fault_handlers) as one unit,
@@ -1230,8 +1232,8 @@ pub struct ThreadControlBlock
     /// the single wake-claim winner: `RESUME`, `DECLINED`, `FORWARDED`,
     /// `REDIRECTED`, or `REDIRECT_REFUSED` by a genuine reply,
     /// `KILL` by handler-thread destruction or a later receive of the
-    /// handler, `REDELIVER` by a binding change or by a stop (or a park commit
-    /// or rebind refused for the stopped thread), `NO_RECEIVER` by the
+    /// handler, `REDELIVER` by a binding change (or a refused park commit or
+    /// rebind), `NO_RECEIVER` by the
     /// endpoint's drain
     /// (`ipc::endpoint::release_waiters`, through [`stamp_no_receiver_deposit`])
     /// when no Receive-right capability on it is left, so
@@ -1264,7 +1266,8 @@ pub struct ThreadControlBlock
     /// dequeued fault sender to `BlockedOnFault` (rather than `BlockedOnReply`)
     /// or stamp the [`fault_outcome`](Self::fault_outcome): the reply's
     /// outcome for a reply, `KILL` for handler-thread destruction or a later
-    /// receive of the handler, `REDELIVER` for a stop's unlink or CAS, and
+    /// receive of the handler, `REDELIVER` for a refused park or a
+    /// teardown's unlink or CAS, and
     /// `NO_RECEIVER` for the drain (the bare-field exception of
     /// docs/coding-standards.md § Concurrency).
     pub in_fault_delivery: bool,
@@ -1311,13 +1314,6 @@ pub struct ThreadControlBlock
     /// interrupt's return to user mode delivers it too. Written and read as
     /// [`upcall_cookie`](Self::upcall_cookie) is.
     pub upcall_any_instruction: core::sync::atomic::AtomicBool,
-
-    /// The thread's upcall mask: while set, a pending upcall is not delivered
-    /// and a post does not cancel the thread's block. Written only by the
-    /// thread itself (`SYS_THREAD_SET_UPCALL_MASK`) under its
-    /// [`sched_lock`](Self::sched_lock); read under that lock by a post, and
-    /// lock-free by the thread at its own delivery points.
-    pub upcall_masked: core::sync::atomic::AtomicBool,
 
     // === Run limit ===
     /// The thread's run limit in timer ticks, 0 for none
@@ -1378,13 +1374,13 @@ pub struct ThreadControlBlock
     /// Pointer to the `TrapFrame` of the thread's last entry from user mode,
     /// on its kernel stack below `kernel_stack_top` (null for kernel threads).
     ///
-    /// Set by `SYS_THREAD_CONFIGURE` (under the thread's `sched_lock`, while
+    /// Set by `SYS_THREAD_WRITE_REGS` (under the thread's `sched_lock`, while
     /// `Created`), or by `sched::enter` for init, to the slot its first entry
     /// to user mode resumes from, and republished by every entry from user
     /// mode at which the thread can be descheduled (see
     /// `core/kernel/docs/arch-interface.md` § `trap_frame`). The running thread is the only
-    /// writer after configuration; atomic so the cross-CPU load of
-    /// `sys_thread_start`'s unlocked null check is race-free. Relaxed
+    /// writer after its start; atomic so a load of it on another CPU is
+    /// race-free. Relaxed
     /// suffices: the register syscalls read it only after the switch-out's
     /// `context_saved` Release (`sched::with_held_frame`).
     pub trap_frame: core::sync::atomic::AtomicPtr<crate::arch::current::trap_frame::TrapFrame>,
@@ -1422,11 +1418,13 @@ pub struct ThreadControlBlock
     pub cspace_epoch: u32,
 
     // === IPC buffer ===
-    /// The per-thread IPC buffer page, `None` when not registered.
+    /// The per-thread IPC buffer page, `None` for a thread created with none.
     ///
-    /// Registered by `SYS_IPC_BUFFER_SET`. IPC data words are read from / written
-    /// to this page when `data_count > 0`. Owned by the thread itself: only its
-    /// own syscalls read or write it (the IPC buffer row).
+    /// Named by `SYS_CAP_CREATE_THREAD`; for init's first thread it is
+    /// `init_protocol::INIT_IPC_BUFFER_VA`. IPC data words are read from / written
+    /// to this page when a message does not fit the message registers. Immutable
+    /// after construction, and read by the thread's own syscalls (the IPC
+    /// buffer row).
     pub ipc_buffer: Option<crate::mm::user_span::UserPage>,
 
     /// Wakeup value delivered to this thread when its IPC wait is claimed.
@@ -1483,8 +1481,7 @@ pub struct ThreadControlBlock
     /// - `BlockedOnWaitSet` → `*mut WaitSetState`
     ///
     /// Set when entering any IPC-blocked state; cleared on wakeup. Used by
-    /// `cancel_ipc_block` (`SYS_THREAD_STOP`) and `dealloc_object(Thread)` to
-    /// unlink the thread from the blocking object. Owned with
+    /// `cancel_ipc_block` to unlink the thread from the blocking object. Owned with
     /// [`ipc_state`](Self::ipc_state): written under
     /// [`sched_lock`](Self::sched_lock), and arbitrated under the source lock
     /// matching `ipc_state`.
@@ -1524,13 +1521,11 @@ pub struct ThreadControlBlock
     /// whose `reply_tcb` CAS tore the binding down (`cancel_ipc_block`, the
     /// endpoint park rollbacks, the `dealloc_object(Thread)` detach).
     ///
-    /// Two paths wait on it: `dealloc_object(Thread)`, which spins with
+    /// `dealloc_object(Thread)` waits on it: it spins with
     /// Acquire loads after its wait-object unlink and before `retype_free`, so
     /// a thread claimed for wake is not freed under the in-flight wake (the
-    /// wake-side analogue of `context_saved`); and the settle loop of
-    /// `SYS_THREAD_START` (`sched::commit_start`), whose Relaxed
-    /// loads hold the target's `sched_lock` (and, for the commit's re-check,
-    /// its resident CPU's lock), so a restart does not race a late wake. See
+    /// wake-side analogue of `context_saved`). The release of a held space
+    /// starts no thread whose wake is owed (`residence::ready_to_link`). See
     /// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership.
     pub wake_in_flight: core::sync::atomic::AtomicU32,
 
@@ -1549,7 +1544,7 @@ pub struct ThreadControlBlock
     /// Multiple binders (e.g. procmgr auto-reap + svcmgr restart manager)
     /// can each install their own observer; all fire on death independently.
     ///
-    /// Owned by [`sched_lock`](Self::sched_lock): `sys_thread_bind_notification`
+    /// Owned by [`sched_lock`](Self::sched_lock): `sched::bind_or_retained`
     /// pushes under it and `post_death_notification` reads the head under it
     /// (the Death observers row); the Thread teardown takes the chain.
     pub death_observers: DeathObserverChain,
@@ -1577,7 +1572,7 @@ pub struct ThreadControlBlock
     /// Owned by the hold of the `Exited` commit: every write holds
     /// [`sched_lock`](Self::sched_lock) (and the resident CPU's
     /// `scheduler.lock`, for a thread with a residence), so a reader holds
-    /// `sched_lock` (`CAP_INFO_THREAD_STATE`, `sys_thread_bind_notification`;
+    /// `sched_lock` (`CAP_INFO_THREAD_STATE`, `sched::bind_or_retained`;
     /// the Death observers row).
     pub exit_reason: u64,
 

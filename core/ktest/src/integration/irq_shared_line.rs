@@ -16,7 +16,7 @@
 //! transmit-empty interrupt enable while the holding register is empty raises
 //! its line (`crate::arch::serial::raise_tx_interrupt`), and clearing it lowers
 //! the line again before every acknowledgement. Each scenario routes the
-//! carved line through a derivation of its own, which holds the route until
+//! line through a derivation of its own, which holds the route until
 //! the scenario ends (`SYS_IRQ_ROUTE`). Two derivations A and B of the line
 //! bind notifications N1 and N2, and then:
 //!
@@ -130,7 +130,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err("integration::irq_shared_line: UART not initialised");
     }
     let line = crate::unit::hw::isolate_irq_id(ctx, UART_IRQ)
-        .ok_or("integration::irq_shared_line: cannot carve the UART line")?;
+        .ok_or("integration::irq_shared_line: cannot derive the UART line")?;
     let mut held = Held::new();
     let shared = shared_line(ctx, line, &mut held);
     quiet_tx_interrupt();

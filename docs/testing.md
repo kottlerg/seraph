@@ -2598,7 +2598,7 @@ cargo xtask build --arch riscv64
 cargo xtask mkdisk --harness ktest --arch riscv64
 cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 180 \
     --save-logs $T
-cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1140 \
+cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1020 \
     --save-logs $T
 
 # Release-profile boundary boots, riscv64 (release host runs only, once each;
@@ -2609,7 +2609,7 @@ cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1140 \
 cargo xtask build --arch riscv64 --release
 cargo xtask mkdisk --harness ktest --arch riscv64
 cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 180
-cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1140
+cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1020
 
 # Boundary CPU counts, x86_64 (KVM on the 16-core reference host: the 16-vCPU
 # run, at 1x, takes ~40 s; the 128-vCPU run, at 8x vCPU oversubscription,
@@ -2618,16 +2618,16 @@ cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1140
 cargo xtask clean
 cargo xtask build
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 180 \
+cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 120 \
     --save-logs $T
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 900 \
+cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 540 \
     --save-logs $T
 
 # Release-profile boundary boots, x86_64 (release host runs only, as above):
 cargo xtask build --release
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 180
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 900
+cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 120
+cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 540
 
 # Timing report (report only; see below):
 B=xtask/baselines/ktest-timing
@@ -2644,7 +2644,7 @@ provisionally, since no release boot time has been measured at these widths; a r
 outlives one is a HANG to be examined, and its measured time re-derives the budget. Each debug
 budget is the larger of three times the measured run and the measured run plus the longest failing
 bound ktest stretches at that width
-(`split_delete_race`'s 100 s exit poll, through `scaled_polls`: 100 s at 16 CPUs, 800 s at 128),
+(60 s, `lifecycle_storm`'s `WAIT_POLLS` among others: 60 s at 16 CPUs, 480 s at 128),
 rounded up to a minute, so a stuck cell reaches its own FAIL line before `run --runs` classifies
 the run as a HANG. A change to the measured runs or to the longest stretched bound re-derives the
 budgets.
@@ -2813,7 +2813,7 @@ the cells of every surface a non-inert line of its own diff is on.
 
 | Surface | Files, directories, and items | Cells it owes |
 |---|---|---|
-| Shared: devmgr, the VirtIO core, the IRQ delivery path, and the devmgr protocol | `services/devmgr/` and the firmware-table formats it decodes with (`shared/firmware-tables/`), `services/drivers/virtio/core/`, `core/kernel/src/irq.rs`, `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs`, `core/kernel/src/arch/riscv64/aia_encoding.rs`, `core/kernel/src/arch/x86_64/msi.rs`, and `core/kernel/src/arch/x86_64/remap.rs`; the IRQ syscalls (`sys_irq_register`, `sys_irq_ack`, `sys_irq_split`, `sys_irq_msg_alloc`, `sys_irq_route`, and `sys_irq_remap`) and the kernel's Interrupt object (`InterruptObject`); the device-interrupt routing and entry (`route_device_irq`, `unroute_device_irq`, `irq_line_count`, `dispatch_device_irq`, the message-signaled targets' slots (`alloc_message_target`, `free_message_target`, and the slot entry a delivery reads, `slot_entry`), and, on x86_64, `irq_dispatch`, `common_irq_trampoline`, `device_irq_stubs`, `ioapics_into`, `select_ioapics`, and the allocation of the per-CPU device-vector rows the routes and targets take (`init_vector_storage`)); the interrupt-remapping switch and the entries it needs (`set_remap`, `remap_entry`, and `remap_handles`); the interrupt controller's acknowledge, mask, and unmask (by definition alone: `acknowledge`, `mask`, and `unmask` in `core/kernel/src/arch/*/interrupts.rs`); the riscv64 external-interrupt dispatch and claim (`dispatch_external`), the allocation of the IMSIC identity rows the routes and targets take (`init_eid_storage`), and the interrupt id range `SYS_IRQ_REGISTER` admits (`MIN_IRQ_ID` and `MAX_IRQ_ID`); and the devmgr protocol modules, as files (`shared/ipc/src/devmgr_labels.rs`, `shared/ipc/src/devmgr_errors.rs`, `shared/ipc/src/devmgr_dma_labels.rs`, `shared/ipc/src/devmgr_dma_errors.rs`, and `shared/ipc/src/device_info_kind.rs`); and the launchers' IOMMU attachment and the irqchip it decides (`Iommu`, `virtio_property`, `RISCV_IOMMU_DEVICE`, `X86_IOMMU_DEVICE`, `X86_IOMMU_DEVICE_DMA_ONLY`, `InterruptRemapping`, `X86Irqchip`, `X86_MACHINE_SPLIT_IRQCHIP`, and `X86_MACHINE_KVM_IRQCHIP`) | every device cell |
+| Shared: devmgr, the VirtIO core, the IRQ delivery path, and the devmgr protocol | `services/devmgr/` and the firmware-table formats it decodes with (`shared/firmware-tables/`), `services/drivers/virtio/core/`, `core/kernel/src/irq.rs`, `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs`, `core/kernel/src/arch/riscv64/aia_encoding.rs`, `core/kernel/src/arch/x86_64/msi.rs`, and `core/kernel/src/arch/x86_64/remap.rs`; the IRQ syscalls (`sys_irq_register`, `sys_irq_ack`, `sys_irq_msg_alloc`, `sys_irq_route`, and `sys_irq_remap`) and the kernel's Interrupt object (`InterruptObject`); the device-interrupt routing and entry (`route_device_irq`, `unroute_device_irq`, `irq_line_count`, `dispatch_device_irq`, the message-signaled targets' slots (`alloc_message_target`, `free_message_target`, and the slot entry a delivery reads, `slot_entry`), and, on x86_64, `irq_dispatch`, `common_irq_trampoline`, `device_irq_stubs`, `ioapics_into`, `select_ioapics`, and the allocation of the per-CPU device-vector rows the routes and targets take (`init_vector_storage`)); the interrupt-remapping switch and the entries it needs (`set_remap`, `remap_entry`, and `remap_handles`); the interrupt controller's acknowledge, mask, and unmask (by definition alone: `acknowledge`, `mask`, and `unmask` in `core/kernel/src/arch/*/interrupts.rs`); the riscv64 external-interrupt dispatch and claim (`dispatch_external`), the allocation of the IMSIC identity rows the routes and targets take (`init_eid_storage`), and the interrupt id range `SYS_IRQ_REGISTER` admits (`MIN_IRQ_ID` and `MAX_IRQ_ID`); and the devmgr protocol modules, as files (`shared/ipc/src/devmgr_labels.rs`, `shared/ipc/src/devmgr_errors.rs`, `shared/ipc/src/devmgr_dma_labels.rs`, `shared/ipc/src/devmgr_dma_errors.rs`, and `shared/ipc/src/device_info_kind.rs`); and the launchers' IOMMU attachment and the irqchip it decides (`Iommu`, `virtio_property`, `RISCV_IOMMU_DEVICE`, `X86_IOMMU_DEVICE`, `X86_IOMMU_DEVICE_DMA_ONLY`, `InterruptRemapping`, `X86Irqchip`, `X86_MACHINE_SPLIT_IRQCHIP`, and `X86_MACHINE_KVM_IRQCHIP`) | every device cell |
 | Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, and `shared/ipc/src/blk_errors.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
 | virtio-blk | `services/drivers/virtio/blk/` | every storage cell, and no-iommu |
 | fatfs | `services/fs/fat/` and `services/fs/session/` | 4kn |
@@ -2871,7 +2871,7 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     shared/ipc/src/fs_labels.rs shared/ipc/src/fs_errors.rs shared/ipc/src/blk_labels.rs \
     shared/ipc/src/blk_errors.rs shared/ipc/src/test_dma_labels.rs services/drivers/tpm/ \
     xtask/src/commands/test/tpm.rs
-D='sys_irq_(register|ack|split|msg_alloc|route|remap)|(un)?route_device_irq|irq_line_count'
+D='sys_irq_(register|ack|msg_alloc|route|remap)|(un)?route_device_irq|irq_line_count'
 D="$D|dispatch_device_irq|set_remap|remap_entry|remap_handles"
 D="$D|irq_dispatch|common_irq_trampoline|device_irq_stubs|ioapics_into|select_ioapics"
 D="$D|(alloc|free)_message_target|slot_entry|init_vector_storage"

@@ -6,10 +6,10 @@
 //! Body arena: the caller-funded storage of the kernel objects a syscall
 //! makes at runtime without a Memory capability to retype them from.
 //!
-//! A range split (`SYS_MEMORY_SPLIT`, `SYS_MMIO_SPLIT`, `SYS_IRQ_SPLIT`,
-//! `SYS_IOPORT_SPLIT`, `SYS_SCHED_SPLIT`), a copy or derivation of an `Mmio`,
-//! `IoPort`, or `Interrupt` capability, and an `Mmio` object's spilled mapping
-//! records are funded by the `CSpace` the syscall inserts into or resolves
+//! The tail of a `SYS_MEMORY_SPLIT`, the child of a `SYS_CAP_DERIVE` of an
+//! `Mmio`, `IoPort`, or `Interrupt` capability, or of a `SchedControl` over
+//! part of its band, a message-signaled `Interrupt`, and an `Mmio` object's
+//! spilled mapping records are funded by the `CSpace` the syscall inserts into or resolves
 //! through: each takes a 128-byte chunk of a page from that `CSpace`'s
 //! slot-page pool, which its holder funds the way it funds slots. Chunk 0 of
 //! each arena page holds the page's header (`cap::object::ArenaPage`), a kernel

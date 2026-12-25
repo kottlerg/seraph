@@ -254,11 +254,6 @@ pub const fn level_rank(level: u8) -> u32
     queue_of(level) as u32
 }
 
-/// The `outranking` value of a stale level ([`PerCpuScheduler::mark_level_stale`]):
-/// every bit, which no [`queues_above`] value has, since none has the idle
-/// queue's.
-const LEVEL_STALE: u32 = u32::MAX;
-
 /// The level of the threads a run queue other than the fair queue links:
 /// `IDLE_PRIORITY` for the idle queue and its level for an RT queue.
 /// [`PerCpuScheduler::dequeue_highest`] records it as the running level of a
@@ -1135,7 +1130,7 @@ impl RunQueue
     /// `None` when the queue does not link it.
     ///
     /// O(n) in queue length. Used by `remove_from_queue` to drain or relocate
-    /// a queued thread, and by `relink`.
+    /// a queued thread.
     fn remove(&mut self, tcb: *mut ThreadControlBlock) -> Option<Removed>
     {
         let (passes_end, front) = (self.passes_end, self.front);
@@ -1254,18 +1249,13 @@ pub struct PerCpuScheduler
     /// was until the flip; then `schedule()`'s dispatch flip under the incoming
     /// thread's `sched_lock`, its same-thread re-mark under the running
     /// thread's, `IDLE_PRIORITY` when it switches to idle, and `sched::enter`'s
-    /// boot dispatch of init; and where a return to user mode re-records a
-    /// stale level (`sched::preempt_if_outranked`), under the running thread's
-    /// `sched_lock`. Read by this CPU, by its `timer_tick`, through
+    /// boot dispatch of init. Read by this CPU, by its `timer_tick`, through
     /// [`tick_outcome`](Self::tick_outcome) (its returns to user mode compare
     /// its mask, `outranking`); by a tail link on any CPU, under `lock`,
     /// through [`due_point`](Self::due_point); and by a wake's placement on any
     /// CPU, as a hint, through [`ranks`](Self::ranks). It stands in for
-    /// `(*current).priority`, which none of them may read without the thread's
-    /// `sched_lock`, so a priority change of a running thread reaches its slice
-    /// (bounded by the new level's quantum from the first tick after it), its
-    /// count in a due point, and its class at its next dispatch, or at the
-    /// earlier re-record that a stale `outranking` forces. Atomic so a shared
+    /// `(*current).priority`, so none of them reads the thread's block. Atomic
+    /// so a shared
     /// reference can reach it; Relaxed, since one CPU writes it and decides on
     /// it, a tail link reads the dispatch's store under the `lock` it was made
     /// under, and the placement's read from another CPU is a hint no locked
@@ -1276,18 +1266,12 @@ pub struct PerCpuScheduler
     /// ([`queues_above`]), which [`set_current_level`](Self::set_current_level)
     /// stores beside it, so [`outranked`](Self::outranked) is one AND of two
     /// words a return to user mode reaches through its CPU's
-    /// `PerCpuData::scheduler`. Or [`LEVEL_STALE`], every bit, which
-    /// [`mark_level_stale`](Self::mark_level_stale) stores when the running
-    /// thread's priority changed: no level's mask has every bit (none has the
-    /// idle queue's), so the next return to user mode with a thread queued
-    /// sees it and re-records the level before it decides
-    /// (`sched::preempt_if_outranked`). Written by this CPU at every
+    /// `PerCpuData::scheduler`. Written by this CPU alone, at every
     /// [`set_current_level`](Self::set_current_level), and not at the dispatch's
     /// first record of `current_level` under `lock` (`dequeue_highest`,
     /// [`record_direct_pass`](Self::record_direct_pass)), which leaves it as it
-    /// was until the flip; and by `sys_thread_set_priority` on any CPU, under the
-    /// running thread's `sched_lock`, with `LEVEL_STALE` only; read by this CPU
-    /// alone, Relaxed, as `non_empty` is.
+    /// was until the flip. Read by this CPU at each return to user mode, and by
+    /// any CPU at a link here, Relaxed, as `non_empty` is.
     outranking: AtomicU32,
 
     /// Lock protecting the run queues.
@@ -1325,25 +1309,25 @@ pub struct PerCpuScheduler
     /// Relaxed suffices; atomic only so a shared reference can reach it.
     idle_pull_episode: AtomicU32,
 
-    /// This CPU's backlog episode, a wrapping count that is even while a
-    /// thread other than the idle thread is queued, and odd from a removal
+    /// This CPU's backlog episode, a wrapping count that is even while a thread
+    /// other than the idle thread is queued, and odd from a removal
     /// (`remove_from_queue`) that empties the run queues of every such thread
     /// until the link that refills them. `link` into queues holding no such
     /// thread advances an even count by two, starting an episode, and takes an
-    /// odd one up to the even count it had before the removal: a backlog that its
-    /// CPU's dispatch runs dry is followed by a new episode, and one a removal
-    /// empties and a link refills reads as the one before, so a thread
-    /// unlinked and linked again without running keeps its episode (a priority
-    /// change moves it with [`relink`](Self::relink), which leaves the count
-    /// alone; core/kernel/docs/scheduler.md § Load Balancing). `dequeue_highest` never writes it, so the dispatch path
-    /// pays for it only at the link. Owned by `lock`: written only under it,
-    /// by `link` and `remove_from_queue`, each before the `non_empty` Release
-    /// that publishes its change. Read under `lock` by a pull's re-check, and
-    /// without it by an idle CPU's sample, Relaxed after an Acquire load of
-    /// `non_empty`, both through [`backlog`](Self::backlog), which rounds an
-    /// odd count up to the even count of the episode it continues. A wrap can
-    /// make two samples a tick apart match across a break only after 2^31
-    /// backlogs between them, and would cost one pull the bound already allows.
+    /// odd one up to the even count it had before the removal: a backlog that
+    /// its CPU's dispatch runs dry is followed by a new episode, and one a
+    /// removal empties and a link refills reads as the one before, so a thread
+    /// unlinked and linked again without running keeps its episode
+    /// (core/kernel/docs/scheduler.md § Load Balancing). `dequeue_highest`
+    /// never writes it, so the dispatch path pays for it only at the link.
+    /// Owned by `lock`: written only under it, by `link` and
+    /// `remove_from_queue`, each before the `non_empty` Release that publishes
+    /// its change. Read under `lock` by a pull's re-check, and without it by an
+    /// idle CPU's sample, Relaxed after an Acquire load of `non_empty`, both
+    /// through [`backlog`](Self::backlog), which rounds an odd count up to the
+    /// even count of the episode it continues. A wrap can make two samples a
+    /// tick apart match across a break only after 2^31 backlogs between them,
+    /// and would cost one pull the bound already allows.
     backlog_episode: AtomicU32,
 
     /// Whether this CPU's previous idle balance tick held `idle_pull_candidate`
@@ -1397,9 +1381,9 @@ pub struct PerCpuScheduler
 
     /// Interrupt-flag word saved by [`lock_saving_flags`](Self::lock_saving_flags)
     /// while this CPU's lock is held as part of an all-CPU-locks operation
-    /// (the fallbacks `commit_all_locks`, `relocate_all_locks` and the
-    /// address-space hold's `stop_ready_all_locks`, each for a thread linked
-    /// off its resident CPU); read back by
+    /// (the fallbacks `commit_all_locks` and the address-space hold's
+    /// `stop_ready_all_locks`, each for a thread linked off its resident CPU);
+    /// read back by
     /// [`unlock_saved_flags`](Self::unlock_saved_flags). Written and read only
     /// by the holder of this scheduler's lock, so Relaxed suffices; atomic only
     /// so a shared reference can reach it. Off-stack per the per-CPU-field idiom
@@ -1417,7 +1401,7 @@ pub struct PerCpuScheduler
     pub deferred_reclaim_head: AtomicPtr<u8>,
 
     /// This CPU's `PerCpuData::return_work` word, in which a link that leaves
-    /// a queued thread outranking the running one, and a stale level, post
+    /// a queued thread outranking the running one posts
     /// `percpu::return_work::PREEMPT` ([`post_preempt`](Self::post_preempt)).
     /// Written once by `percpu::init_storage`, before the slabs are
     /// published; null before it, and in the host tests that set none.
@@ -1467,16 +1451,11 @@ pub struct PerCpuScheduler
     /// [`dequeue_highest`](Self::dequeue_highest), null when it took no thread
     /// from there, and cleared
     /// ([`record_direct_pass`](Self::record_direct_pass)) where `schedule()`
-    /// switches to a passed thread without a dequeue, and where
-    /// [`set_current_level`](Self::set_current_level) records a level above the
-    /// one recorded (the dispatch flip's or a re-record's read of a raised
-    /// priority), so it names `current` exactly when the dispatch that made
-    /// `current` took it from the tail and no record since has put its level
-    /// above the level recorded before it: it then runs a turn of its own that
-    /// its slice bounds at the quantum the threads behind it counted. Read
-    /// under `lock` by the tick and a hand-back. Every access is this CPU's,
-    /// with interrupts masked, so the clear outside `lock` meets no other
-    /// access. Never dereferenced: it is compared with a thread.
+    /// switches to a passed thread without a dequeue, so it names `current`
+    /// exactly when the dispatch that made `current` took it from the tail: it
+    /// then runs a turn of its own that its slice bounds at the quantum the
+    /// threads behind it counted. Read under `lock` by the tick and a
+    /// hand-back. Never dereferenced: it is compared with a thread.
     tail_pick: AtomicPtr<ThreadControlBlock>,
 }
 
@@ -2504,46 +2483,13 @@ impl PerCpuScheduler
 
     /// Record `level` as the level of the thread this CPU is dispatching, for
     /// [`tick_outcome`](Self::tick_outcome) and [`outranked`](Self::outranked).
-    /// Called only by this CPU, with interrupts masked, at a dispatch or at
-    /// the re-record a stale level forces (see the `current_level` field).
-    ///
-    /// A level above the one recorded ends the tail pick (`tail_pick`): the
-    /// thread the dispatch took from the tail, counted in the due points of the
-    /// threads behind it at the level the dispatch recorded, now runs a longer
-    /// slice than that count, so a due tail displaces it as it does a passed
-    /// thread (core/kernel/docs/scheduler.md § Run Queue Structure, "The due
-    /// point"). Whenever this runs, `tail_pick` names the thread being
-    /// dispatched or running here, or none.
+    /// Called only by this CPU, with interrupts masked, at a dispatch (see the
+    /// `current_level` field).
     pub fn set_current_level(&self, level: u8)
     {
-        if level > self.current_level.load(Ordering::Relaxed)
-        {
-            self.tail_pick
-                .store(core::ptr::null_mut(), Ordering::Relaxed);
-        }
         self.current_level.store(level, Ordering::Relaxed);
         self.outranking
             .store(queues_above(level), Ordering::Relaxed);
-    }
-
-    /// Mark the level recorded for the running thread stale: its priority
-    /// changed, so the next return to user mode on this CPU with a thread
-    /// queued takes the full decision, which re-records the level from the
-    /// thread's `priority` before it compares (`sched::preempt_if_outranked`).
-    /// Called by `sys_thread_set_priority` for a `Running` thread, holding
-    /// that thread's `sched_lock`, on the scheduler of the CPU running it.
-    pub fn mark_level_stale(&self)
-    {
-        self.outranking.store(LEVEL_STALE, Ordering::Relaxed);
-        self.post_preempt();
-    }
-
-    /// Whether [`mark_level_stale`](Self::mark_level_stale) marked the recorded
-    /// level stale since the last [`set_current_level`](Self::set_current_level).
-    /// Read by this CPU only, Relaxed, as [`outranked`](Self::outranked) is.
-    pub fn level_stale(&self) -> bool
-    {
-        self.outranking.load(Ordering::Relaxed) == LEVEL_STALE
     }
 
     /// Ask this CPU to displace the thread it runs, for the thread a home pass,
@@ -2591,9 +2537,9 @@ impl PerCpuScheduler
 
     /// Take the displacement request and decide it for `current`, the thread
     /// this CPU runs: true when the request named `current` and its recorded
-    /// level is fair and not [stale](Self::level_stale), so a request is never
-    /// applied to an RT thread, to the idle thread, or to a thread other than
-    /// the one it names. Called by this CPU with interrupts masked.
+    /// level is fair, so a request is never applied to an RT thread, to the
+    /// idle thread, or to a thread other than the one it names. Called by this
+    /// CPU with interrupts masked.
     pub fn takes_displacement(&self, current: *mut ThreadControlBlock) -> bool
     {
         let named = self.displace.swap(core::ptr::null_mut(), Ordering::Relaxed);
@@ -2601,9 +2547,9 @@ impl PerCpuScheduler
     }
 
     /// Whether a displacement request stands for the thread this CPU runs, at a
-    /// fair recorded level that is not stale: the test a caller-sized
-    /// syscall's batches make beside [`outranked`](Self::outranked), so the
-    /// call ends for the displacement as it does for a preemption
+    /// fair recorded level: the test a caller-sized syscall's batches make
+    /// beside [`outranked`](Self::outranked), so the call ends for the
+    /// displacement as it does for a preemption
     /// (`syscall::long_call::stops_after_batch`). Called by this CPU with
     /// interrupts masked.
     pub fn owes_displacement(&self) -> bool
@@ -2672,22 +2618,19 @@ impl PerCpuScheduler
             .store(core::ptr::null_mut(), Ordering::Relaxed);
     }
 
-    /// Whether the recorded level of the thread this CPU runs is fair and not
-    /// [stale](Self::level_stale). Exact on this CPU, the only writer of the
-    /// level, with interrupts masked.
+    /// Whether the recorded level of the thread this CPU runs is fair. Exact on
+    /// this CPU, the only writer of the level, with interrupts masked.
     fn runs_fair(&self) -> bool
     {
-        !self.level_stale() && super::is_fair_level(self.current_level())
+        super::is_fair_level(self.current_level())
     }
 
     /// Decide what a timer tick does to the running thread, whose slice holds
     /// `slice_remaining` ticks before the tick: a zero slice is the idle
-    /// thread's. Any other slice is first cut to the
+    /// thread's. The tick is taken from any other. A slice that reaches zero
+    /// expires and is refilled with the
     /// [`quantum_ticks`](super::quantum_ticks) of the level `current` was
-    /// dispatched at, so a thread whose level changed runs no longer than its
-    /// new level's slice from its first tick after the dispatch; then the tick
-    /// is taken from it. A slice that reaches zero expires and is refilled with
-    /// that quantum; otherwise it goes on. A thread queued here that outranks
+    /// dispatched at; otherwise it goes on. A thread queued here that outranks
     /// the running one is left to [`outranked`](Self::outranked), which the same
     /// interrupt's return to user mode decides.
     pub fn tick_outcome(&self, slice_remaining: u32) -> TickOutcome
@@ -2696,14 +2639,14 @@ impl PerCpuScheduler
         {
             return TickOutcome::Idle;
         }
-        let level = self.current_level.load(Ordering::Relaxed);
-        let quantum = super::quantum_ticks(level);
-        // Every level's quantum is at least one tick, so the subtraction
-        // never saturates.
-        let remaining = slice_remaining.min(quantum).saturating_sub(1);
+        // The test above leaves at least one tick, so the subtraction never
+        // saturates.
+        let remaining = slice_remaining.saturating_sub(1);
         if remaining == 0
         {
-            TickOutcome::Expired { quantum }
+            TickOutcome::Expired {
+                quantum: super::quantum_ticks(self.current_level()),
+            }
         }
         else
         {
@@ -2715,8 +2658,7 @@ impl PerCpuScheduler
     /// not outranked by: a thread of its own RT level or below that waits while
     /// the running one runs, which the RT push moves to a CPU running lower
     /// (core/kernel/docs/scheduler.md § Load Balancing, "RT push"). One AND of
-    /// `non_empty`, the RT queues, and the complement of `outranking`; empty
-    /// while the level is [stale](Self::level_stale), whose mask has every bit.
+    /// `non_empty`, the RT queues, and the complement of `outranking`.
     ///
     /// Reads `non_empty` and `outranking` Relaxed, holding no lock. Exact for
     /// this CPU's own level, which only this CPU records; the caller is this
@@ -2738,23 +2680,21 @@ impl PerCpuScheduler
     /// queue (core/kernel/docs/scheduler.md § Wake Preemption).
     ///
     /// One AND of `non_empty` and the `outranking` mask, so the test at every
-    /// return to user mode is two loads and a branch; true for any queued
-    /// thread while the level is [stale](Self::level_stale).
+    /// return to user mode is two loads and a branch.
     ///
-    /// Reads `non_empty` and `outranking` Relaxed. Two kinds of caller read
-    /// it. `link` and `relink`, on whichever CPU makes the link or the move,
-    /// read it under this CPU's `lock` to post the preemption the link owes,
-    /// a remote one exact up to the dispatch the wake IPI covers (`link`).
-    /// The other caller is this CPU with interrupts masked and no lock, at a
-    /// return to user mode or between two batches of a `SYS_MEMORY_ZERO`, a
-    /// `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`
-    /// (`syscall::long_call::stops_after_batch`): a link it
+    /// Reads `non_empty` and `outranking` Relaxed. Two kinds of caller read it.
+    /// `link`, on whichever CPU makes the link, reads it under this CPU's
+    /// `lock` to post the preemption the link owes, a remote one exact up to
+    /// the dispatch the wake IPI covers (`link`). The other caller is this CPU
+    /// with interrupts masked and no lock, at a return to user mode or between
+    /// two batches of a `SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a
+    /// `SYS_MEMORY_COPY` (`syscall::long_call::stops_after_batch`): a link it
     /// made itself precedes the read in program order, and a link another CPU
-    /// makes is followed by the wake IPI, whose own return to user mode, or
-    /// the store's test after the next batch, reads again, or, when it cleared
-    /// the idle wake flag, precedes the idle loop's dispatch
-    /// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
-    /// § Lock-free readers of a CPU's run queues). `schedule()` then decides
+    /// makes is followed by the wake IPI, whose own return to user mode, or the
+    /// store's test after the next batch, reads again, or, when it cleared the
+    /// idle wake flag, precedes the idle loop's dispatch
+    /// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants, §
+    /// Lock-free readers of a CPU's run queues). `schedule()` then decides
     /// under `lock`; the store only ends its call.
     #[inline]
     pub fn outranked(&self) -> bool
@@ -2762,13 +2702,12 @@ impl PerCpuScheduler
         self.non_empty.load(Ordering::Relaxed) & self.outranking.load(Ordering::Relaxed) != 0
     }
 
-    /// This CPU's ranks as a wake's placement samples them ([`CpuRanks`]),
-    /// from `current_level` and `non_empty`. Lockless and Relaxed, from any
-    /// CPU: a placement hint that no locked step re-reads, which a dispatch, a
-    /// link or a dequeue here after the loads makes stale; a stale level after
-    /// a priority change of the running thread reads its level before the
-    /// change. core/kernel/docs/scheduling-internals.md § Target CPU selection
-    /// states what a stale sample costs.
+    /// This CPU's ranks as a wake's placement samples them ([`CpuRanks`]), from
+    /// `current_level` and `non_empty`. Lockless and Relaxed, from any CPU: a
+    /// placement hint that no locked step re-reads, which a dispatch, a link or
+    /// a dequeue here after the loads makes stale.
+    /// core/kernel/docs/scheduling-internals.md § Target CPU selection states
+    /// what a stale sample costs.
     pub fn ranks(&self) -> CpuRanks
     {
         CpuRanks::of(
@@ -2881,8 +2820,7 @@ impl PerCpuScheduler
     /// Used by `commit_resident` (and its fallback `commit_all_locks`), and
     /// `relocate_ready_thread` (for `migrate_ready_thread` and
     /// `pull_unpinned_ready`) to move a queued thread to another CPU or destroy
-    /// it; a move between this CPU's own queues is [`relink`](Self::relink)'s,
-    /// which no lock-free reader sees empty the queues. The boolean return is
+    /// it. The boolean return is
     /// the authoritative "located here" check.
     ///
     /// Decrements the load counter iff the remove succeeded — the load
@@ -2936,102 +2874,6 @@ impl PerCpuScheduler
             }
         }
         removed.is_some()
-    }
-
-    /// Move `tcb`, queued on this CPU at `old_priority`, to the tail of the run
-    /// queue of `new_priority` on this CPU, as one step to every reader that
-    /// does not hold `lock`. No-op returning `false` if `tcb` is not on the
-    /// `old_priority` queue.
-    ///
-    /// Used by `relocate_ready_priority` for a priority change of a queued
-    /// thread; its boolean is that function's authoritative "located here"
-    /// check, as [`remove_from_queue`](Self::remove_from_queue)'s is for a
-    /// removal. Unlike that removal and a link after it, the move sets the new
-    /// queue's `non_empty` bit before it clears the old one's, so a lock-free
-    /// reader (the idle loop's `has_runnable`, the idle pull's
-    /// [`backlog`](Self::backlog)) never sees the queues empty in between, and it
-    /// changes neither the load nor the backlog episode: the thread never left
-    /// this CPU's queues (core/kernel/docs/scheduler.md § Load Balancing).
-    ///
-    /// A move that leaves a queued thread outranking the running one posts
-    /// `percpu::return_work::PREEMPT`, as a link does.
-    ///
-    /// A `new_priority` at or above `NUM_PRIORITY_LEVELS` names no run queue
-    /// and halts the kernel, as for [`enqueue`](Self::enqueue).
-    ///
-    /// # Safety
-    /// The caller holds `self.lock`; `tcb` is a valid TCB.
-    #[must_use]
-    #[track_caller]
-    pub unsafe fn relink(
-        &self,
-        tcb: *mut ThreadControlBlock,
-        old_priority: u8,
-        new_priority: u8,
-    ) -> bool
-    {
-        if old_priority as usize >= NUM_PRIORITY_LEVELS
-        {
-            return false;
-        }
-        let from = queue_index(old_priority);
-        let to = queue_index(new_priority);
-        // SAFETY: the caller holds `self.lock` (contract), so no other
-        // reference to the queues is live.
-        let queues = unsafe { self.queues.as_mut_unchecked() };
-        let Some(old) = queues.get_mut(from)
-        else
-        {
-            return false;
-        };
-        let Some(at) = old.remove(tcb)
-        else
-        {
-            return false;
-        };
-        if from == FAIR_QUEUE
-        {
-            old.forget_removed(tcb, at);
-        }
-        let Some(queue) = queues.get_mut(to)
-        else
-        {
-            no_run_queue()
-        };
-        if to == FAIR_QUEUE
-        {
-            self.link_tail(queue, tcb, new_priority);
-        }
-        else
-        {
-            queue.enqueue(tcb);
-        }
-        let left_empty = queues.get(from).is_some_and(RunQueue::is_empty);
-        // The link's tag, now naming the new level; the TCB stays on this
-        // scheduler, so the single-link guard's reading is unchanged.
-        // `new_priority` is a u8 in [0, NUM_PRIORITY_LEVELS), so the widening
-        // to i16 is lossless.
-        let tag = i16::from(new_priority);
-        // SAFETY: tcb valid; owning scheduler.lock held.
-        unsafe { (*tcb).queued_on.store(tag, Ordering::Relaxed) };
-        // Set before clear: every intermediate value of `non_empty` still
-        // names a queue that holds a thread. Release, as for `link` and
-        // `remove_from_queue`: publishes the queue writes above.
-        self.non_empty.fetch_or(1 << to, Ordering::Release);
-        if left_empty
-        {
-            self.non_empty.fetch_and(!(1 << from), Ordering::Release);
-        }
-        // A move that leaves a queued thread outranking the running one posts
-        // PREEMPT as a link does, tested once the old queue's bit is cleared so
-        // a thread moved below the running one posts nothing. A move another
-        // CPU makes is followed by the wake, as for a link
-        // (core/kernel/docs/scheduling-internals.md § Return Work).
-        if self.outranked()
-        {
-            self.post_preempt();
-        }
-        true
     }
 
     /// Whether a scan for a thread to move away reads the fair queue's front
@@ -3488,12 +3330,6 @@ mod tests
         unsafe { s.remove_from_queue(tcb, prio) }
     }
 
-    fn mv(s: &PerCpuScheduler, tcb: *mut ThreadControlBlock, old: u8, new: u8) -> bool
-    {
-        // SAFETY: single-threaded test; tcb is a live boxed TCB.
-        unsafe { s.relink(tcb, old, new) }
-    }
-
     /// The `non_empty` bit of the run queue threads at `level` link on.
     fn bit(level: u8) -> u32
     {
@@ -3665,8 +3501,6 @@ mod tests
                     expected,
                     "running {running}, queued {queued}"
                 );
-                sched.mark_level_stale();
-                assert_eq!(sched.waiting_rt(), 0, "stale, queued {queued}");
             }
         }
     }
@@ -3790,52 +3624,6 @@ mod tests
         );
     }
 
-    // Defect caught: a priority change that moves a queued thread above the
-    // running one without posting PREEMPT, so a raise on the caller's own CPU,
-    // where no wake IPI follows, leaves the raised thread waiting for a tick;
-    // or a move that outranks nothing (one tested before the old queue's bit
-    // is cleared included) posting it.
-    #[test]
-    fn a_relink_posts_preempt_only_when_it_outranks_the_running_thread()
-    {
-        let sched = PerCpuScheduler::new();
-        let word = return_work_word(&sched);
-        sched.set_current_level(RT_PRIORITY_MIN);
-        let mut moved = make_tcb();
-        let p_moved = &raw mut *moved;
-        assert!(enq(&sched, p_moved, 10));
-        // SAFETY: single-threaded test, which owns `sched`; p_moved is a live
-        // box queued at 10.
-        assert!(unsafe { sched.relink(p_moved, 10, RT_PRIORITY_MIN) });
-        assert_eq!(word.load(Ordering::Relaxed), 0);
-        // SAFETY: as above; p_moved is queued at RT_PRIORITY_MIN.
-        assert!(unsafe { sched.relink(p_moved, RT_PRIORITY_MIN, RT_PRIORITY_MIN + 1) });
-        assert_eq!(
-            word.load(Ordering::Relaxed),
-            crate::percpu::return_work::PREEMPT
-        );
-        word.store(0, Ordering::Relaxed);
-        // SAFETY: as above; p_moved is queued at RT_PRIORITY_MIN + 1.
-        assert!(unsafe { sched.relink(p_moved, RT_PRIORITY_MIN + 1, 10) });
-        assert_eq!(word.load(Ordering::Relaxed), 0);
-    }
-
-    // Defect caught: a priority change of the running thread that marks its
-    // level stale without posting PREEMPT, so no return re-records the level and
-    // decides until the next link.
-    #[test]
-    fn a_stale_level_posts_preempt()
-    {
-        let sched = PerCpuScheduler::new();
-        let word = return_work_word(&sched);
-        sched.set_current_level(RT_PRIORITY_MIN);
-        sched.mark_level_stale();
-        assert_eq!(
-            word.load(Ordering::Relaxed),
-            crate::percpu::return_work::PREEMPT
-        );
-    }
-
     // ── Tick decision ─────────────────────────────────────────────────────────
 
     // Defect caught: an idle (zero) slice decremented, or treated as expiring.
@@ -3857,31 +3645,6 @@ mod tests
             TickOutcome::Continue { remaining: 1 }
         );
         assert!(matches!(sched.tick_outcome(1), TickOutcome::Expired { .. }));
-    }
-
-    // Defect caught: a running thread whose level changed keeping the longer
-    // slice of its old level (a fair 20 lowered to 2 running 20 more ticks, or
-    // one raised from fair into RT running past the RT slice).
-    #[test]
-    fn a_slice_longer_than_the_running_levels_quantum_is_cut_to_it()
-    {
-        let sched = PerCpuScheduler::new();
-        sched.set_current_level(2);
-        assert_eq!(
-            sched.tick_outcome(20),
-            TickOutcome::Continue { remaining: 1 }
-        );
-        assert!(matches!(
-            sched.tick_outcome(1),
-            TickOutcome::Expired { quantum: 2 }
-        ));
-        sched.set_current_level(RT_PRIORITY_MIN);
-        assert_eq!(
-            sched.tick_outcome(20),
-            TickOutcome::Continue {
-                remaining: crate::sched::TIME_SLICE_TICKS - 1
-            }
-        );
     }
 
     // Defect caught: `timer_tick` storing the wrong slice for an outcome, or
@@ -4052,7 +3815,6 @@ mod tests
         for level in 0..=u8::try_from(NUM_PRIORITY_LEVELS - 1).unwrap()
         {
             sched.set_current_level(level);
-            assert!(!sched.level_stale(), "level {level}");
             for ne in 0..(1u32 << NUM_RUN_QUEUES)
             {
                 let queued = ne & !(1 << IDLE_QUEUE);
@@ -4065,29 +3827,6 @@ mod tests
                 );
             }
         }
-    }
-
-    // Defect caught: a priority change of the running thread that the return
-    // to user mode never sees, so a thread it now ranks below keeps waiting,
-    // or a stale mark that outlives the re-record.
-    #[test]
-    fn a_stale_level_sends_any_queued_thread_to_the_full_decision_until_re_recorded()
-    {
-        let sched = PerCpuScheduler::new();
-        sched.set_current_level(30);
-        let mut low = make_tcb();
-        let pl = &raw mut *low;
-        assert!(enq(&sched, pl, RT_PRIORITY_MIN));
-        assert!(!sched.outranked());
-        sched.mark_level_stale();
-        assert!(sched.level_stale());
-        assert!(sched.outranked(), "a queued thread under a stale level");
-        sched.set_current_level(syscall::PRIORITY_MIN);
-        assert!(!sched.level_stale());
-        assert!(sched.outranked(), "the re-recorded level ranks below it");
-        assert_eq!(deq(&sched), pl);
-        sched.mark_level_stale();
-        assert!(!sched.outranked(), "a stale level with nothing queued");
     }
 
     // ── RunQueue tests (exercised through PerCpuScheduler at priority 0) ──────
@@ -4246,8 +3985,7 @@ mod tests
         assert!(enq(&sched, p_idle, IDLE_PRIORITY));
         assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
         let episode = sched.backlog().unwrap();
-        // The relocation of a priority change: unlink, then link at the new
-        // level, the queues empty in between.
+        // Unlinked and linked again, the queues empty in between.
         assert!(rm(&sched, pa, syscall::PRIORITY_MIN));
         assert_eq!(sched.backlog(), None);
         assert!(enq(&sched, pa, RT_PRIORITY_MIN));
@@ -4261,103 +3999,6 @@ mod tests
         assert_eq!(deq(&sched), pb);
         assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
         assert_eq!(sched.backlog(), Some(episode.wrapping_add(2)));
-    }
-
-    // The defect caught: a priority change's move of a queued thread to
-    // another level that left the old queue's bit set, set no bit for the
-    // new one, or tagged the link with the old level, so the dispatcher or
-    // the single-link guard read the thread where it no longer is.
-    #[test]
-    fn a_relink_moves_the_thread_to_the_new_level_and_keeps_its_episode()
-    {
-        let sched = PerCpuScheduler::new();
-        let mut idle = make_tcb();
-        let mut a = make_tcb();
-        let mut b = make_tcb();
-        let p_idle = &raw mut *idle;
-        let pa = &raw mut *a;
-        let pb = &raw mut *b;
-        sched.set_idle(p_idle);
-
-        assert!(enq(&sched, p_idle, IDLE_PRIORITY));
-        assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
-        assert!(enq(&sched, pb, syscall::PRIORITY_MIN));
-        let episode = sched.backlog().unwrap();
-        // Not linked at the level named: no move.
-        assert!(!mv(&sched, pa, RT_PRIORITY_MIN, syscall::PRIORITY_MIN));
-        // To an RT level: the RT queue's bit set, the fair queue's kept for b.
-        assert!(mv(&sched, pa, syscall::PRIORITY_MIN, RT_PRIORITY_MIN));
-        assert_eq!(
-            sched.non_empty.load(Ordering::Relaxed),
-            bit(IDLE_PRIORITY) | bit(syscall::PRIORITY_MIN) | bit(RT_PRIORITY_MIN)
-        );
-        // SAFETY: pa valid.
-        let tag = unsafe { (*pa).queued_on.load(Ordering::Relaxed) };
-        assert_eq!(tag, i16::from(RT_PRIORITY_MIN));
-        assert_eq!(sched.backlog(), Some(episode));
-        // Back to the fair queue, at its tail behind b: the RT bit cleared.
-        assert!(mv(&sched, pa, RT_PRIORITY_MIN, syscall::PRIORITY_MIN));
-        assert_eq!(
-            sched.non_empty.load(Ordering::Relaxed),
-            bit(IDLE_PRIORITY) | bit(syscall::PRIORITY_MIN)
-        );
-        assert_eq!(sched.backlog(), Some(episode));
-        assert_eq!(deq(&sched), pb);
-        assert_eq!(deq(&sched), pa);
-        assert_eq!(deq(&sched), p_idle);
-    }
-
-    // The defect caught: a priority change of the only queued thread unlinked
-    // it and linked it again, so between the two a reader without the lock
-    // saw no thread queued: an idle CPU's backlog sample read `None`, and its
-    // confirmation failed or its scan passed the CPU, at every tick that fell
-    // in the window (#1565).
-    #[test]
-    fn a_relink_never_shows_a_lock_free_reader_the_queues_empty()
-    {
-        /// The moved TCB, handed to the moving thread.
-        struct Moved(*mut ThreadControlBlock);
-        // SAFETY: only the moving thread dereferences the pointer, and the
-        // boxed TCB outlives the scope that joins it.
-        unsafe impl Send for Moved {}
-
-        let sched = PerCpuScheduler::new();
-        let mut idle = make_tcb();
-        let mut a = make_tcb();
-        let p_idle = &raw mut *idle;
-        let pa = &raw mut *a;
-        sched.set_idle(p_idle);
-        assert!(enq(&sched, p_idle, IDLE_PRIORITY));
-        assert!(enq(&sched, pa, syscall::PRIORITY_MIN));
-        let episode = sched.backlog().unwrap();
-
-        let done = core::sync::atomic::AtomicBool::new(false);
-        let misses = std::thread::scope(|scope| {
-            let moved = Moved(pa);
-            let (sched, done) = (&sched, &done);
-            scope.spawn(move || {
-                let moved = moved;
-                let mut levels = [syscall::PRIORITY_MIN, RT_PRIORITY_MIN];
-                for _ in 0..200_000
-                {
-                    // SAFETY: this thread is the scheduler's only writer, so it
-                    // stands in for the holder of its lock; the TCB is live.
-                    assert!(unsafe { sched.relink(moved.0, levels[0], levels[1]) });
-                    levels.swap(0, 1);
-                }
-                done.store(true, Ordering::Release);
-            });
-            let mut misses = 0u64;
-            while !done.load(Ordering::Acquire)
-            {
-                if sched.backlog() != Some(episode)
-                {
-                    misses = misses.saturating_add(1);
-                }
-            }
-            misses
-        });
-        assert_eq!(misses, 0);
     }
 
     // The defect caught: a CPU wedged with a thread other than its idle one
@@ -4553,8 +4194,8 @@ mod tests
     #[test]
     fn remove_then_enqueue_returns_true()
     {
-        // The set_priority / relocate shape: a successful remove clears
-        // queued_on, so the follow-up enqueue must create the link.
+        // The relocate shape: a successful remove clears queued_on, so the
+        // follow-up enqueue must create the link.
         let sched = PerCpuScheduler::new();
         let mut a = make_tcb();
         let pa = &raw mut *a;
@@ -4575,126 +4216,6 @@ mod tests
         let mut a = make_tcb();
         let pa = &raw mut *a;
         let _ = enq(&sched, pa, NUM_PRIORITY_LEVELS as u8);
-    }
-
-    // ── Locate-and-relocate (relocate_ready_priority) ────────────────────────
-    //
-    // These exercise the locate logic that `crate::sched::relocate_ready_priority`
-    // applies for `sys_thread_set_priority`: the link read and the `relink` on
-    // the resident CPU, decided by `residence::unlink`, and the ascending walk
-    // that release builds take for a thread linked off its resident CPU. The
-    // production function layers the per-CPU run-queue locking (the resident
-    // CPU's lock; every lock ascending in the fallback) on top of the same
-    // calls. That locking is host-untestable (the syscall is
-    // `#[cfg(not(test))]` and `scheduler_for` reads global per-CPU state) and is
-    // covered by the two-arch ktest stress suite (`double_enqueue_storm`,
-    // `priority_dealloc_race`, `lifecycle_storm`).
-
-    /// Mirror of `relocate_ready_priority`'s locate logic over a scheduler slice,
-    /// minus the run-queue locking: on the resident CPU, read the link and move
-    /// it to `new`; for a link off that CPU, walk ascending and set
-    /// `resident_cpu` to the CPU that holds it. Returns the CPU it relocated
-    /// on, or `None` if unlinked.
-    fn locate_relocate(
-        scheds: &[PerCpuScheduler],
-        tcb: *mut ThreadControlBlock,
-        old: u8,
-        new: u8,
-    ) -> Option<usize>
-    {
-        use crate::sched::residence::{Unlink, unlink};
-
-        // SAFETY: tcb valid for the test's lifetime.
-        let resident = unsafe { (*tcb).resident_cpu } as usize;
-        // SAFETY: as above.
-        let linked = unsafe { (*tcb).queued_on.load(Ordering::Relaxed) } >= 0;
-        let moved = linked && mv(&scheds[resident], tcb, old, new);
-        match unlink(linked, moved)
-        {
-            Unlink::NotLinked => None,
-            Unlink::Removed => Some(resident),
-            Unlink::OffResident =>
-            {
-                for (cpu, sched) in scheds.iter().enumerate()
-                {
-                    if mv(sched, tcb, old, new)
-                    {
-                        // SAFETY: tcb valid for the test's lifetime.
-                        unsafe { (*tcb).resident_cpu = cpu as u32 };
-                        return Some(cpu);
-                    }
-                }
-                None
-            }
-        }
-    }
-
-    // Defect caught: a relocation that misses the link on the CPU the thread
-    // resides on, leaving it queued at its old priority.
-    #[test]
-    fn relocate_on_the_resident_cpu_relinks_at_new_priority()
-    {
-        let scheds = [PerCpuScheduler::new(), PerCpuScheduler::new()];
-        let mut t = make_tcb();
-        let pt = &raw mut *t;
-
-        // Linked on cpu 1 at prio 4, where it resides (R1).
-        assert!(enq(&scheds[1], pt, 4));
-        // SAFETY: pt valid.
-        unsafe { (*pt).resident_cpu = 1 };
-        assert_eq!(locate_relocate(&scheds, pt, 4, 9), Some(1));
-        // Re-linked at the new priority on the same scheduler; cpu 0 untouched.
-        assert_eq!(scheds[0].non_empty.load(Ordering::Relaxed), 0);
-        assert_eq!(scheds[1].non_empty.load(Ordering::Relaxed), bit(9));
-        // SAFETY: pt valid.
-        assert_eq!(unsafe { (*pt).queued_on.load(Ordering::Relaxed) }, 9);
-    }
-
-    // Defect caught: a release build that leaves a link off the resident CPU at
-    // its old priority, or leaves `resident_cpu` naming a CPU that does not
-    // link the thread.
-    #[test]
-    fn relocate_of_a_link_off_the_resident_cpu_walks_and_repairs_residence()
-    {
-        let scheds = [
-            PerCpuScheduler::new(),
-            PerCpuScheduler::new(),
-            PerCpuScheduler::new(),
-        ];
-        let mut t = make_tcb();
-        let pt = &raw mut *t;
-
-        // Linked on cpu 2, but resident_cpu names cpu 0, a broken R1: the move
-        // on the resident CPU misses and the release fallback's ascending walk
-        // must locate it on cpu 2.
-        assert!(enq(&scheds[2], pt, 6));
-        // SAFETY: pt valid.
-        unsafe { (*pt).resident_cpu = 0 };
-        assert_eq!(locate_relocate(&scheds, pt, 6, 3), Some(2));
-        // Relinked at new prio on cpu 2; cpus 0 and 1 untouched.
-        assert_eq!(scheds[0].non_empty.load(Ordering::Relaxed), 0);
-        assert_eq!(scheds[1].non_empty.load(Ordering::Relaxed), 0);
-        assert_eq!(scheds[2].non_empty.load(Ordering::Relaxed), bit(3));
-        // resident_cpu repaired to the located CPU.
-        // SAFETY: pt valid.
-        assert_eq!(unsafe { (*pt).resident_cpu }, 2);
-    }
-
-    // Defect caught: a relocation of an unlinked thread that links it, or
-    // takes the fallback walk for it.
-    #[test]
-    fn relocate_unlinked_is_noop()
-    {
-        // The transient Ready-but-unlinked window: the thread is on no queue
-        // (`queued_on == -1`), so the relocate is a no-op that leaves the
-        // priority to the pending link.
-        let scheds = [PerCpuScheduler::new(), PerCpuScheduler::new()];
-        let mut t = make_tcb();
-        let pt = &raw mut *t;
-
-        assert_eq!(locate_relocate(&scheds, pt, 6, 3), None);
-        assert_eq!(scheds[0].non_empty.load(Ordering::Relaxed), 0);
-        assert_eq!(scheds[1].non_empty.load(Ordering::Relaxed), 0);
     }
 
     // Defect caught: a wake placement that counts the idle thread's link as a
@@ -5104,135 +4625,6 @@ mod tests
         assert_eq!(due(fifth), 20);
     }
 
-    // Defect caught (PR #2066's review at 6e4acb4fc): the quantum a dispatch
-    // recorded for the running thread stood for the rest of its turn, so a tail
-    // link after a change of the running thread's priority, once its level
-    // was re-recorded, counted the level it was dispatched at.
-    #[test]
-    fn a_re_recorded_level_recounts_the_running_thread()
-    {
-        let sched = PerCpuScheduler::new();
-        let (idle, running, first, second, third) = (
-            fair_tcb(1),
-            fair_tcb(20),
-            fair_tcb(10),
-            fair_tcb(10),
-            fair_tcb(10),
-        );
-        let due = |tcb| {
-            // SAFETY: tcb is a valid TCB this queue links, in a
-            // single-threaded test.
-            unsafe { fair_link(tcb) }.due
-        };
-        sched.set_idle(idle);
-        sched.set_current(idle);
-        assert!(tail(&sched, running));
-        assert_eq!(deq(&sched), running);
-        sched.set_current(running);
-        sched.set_current_level(20);
-
-        // Raised to an RT level: it does no fair work, and counts nothing.
-        sched.set_current_level(RT_PRIORITY_MIN);
-        assert!(tail(&sched, first));
-        assert_eq!(due(first), 0);
-
-        // Lowered to fair 2: first's 10 and its 2, not the 20 it was
-        // dispatched at.
-        sched.set_current_level(2);
-        assert!(tail(&sched, second));
-        assert_eq!(due(second), 12);
-
-        // An RT thread lowered to a fair level counts that level.
-        assert_eq!(deq(&sched), first);
-        sched.set_current(first);
-        sched.set_current_level(RT_PRIORITY_MIN);
-        sched.set_current_level(5);
-        assert!(tail(&sched, third));
-        assert_eq!(due(third), 15);
-    }
-
-    /// Run `current`, taken from the tail, tick by tick from the slice `slice`
-    /// until its slice expires or a due tail displaces it, and return the
-    /// fair ticks it ran.
-    fn ticks_until_it_leaves(
-        s: &PerCpuScheduler,
-        current: *mut ThreadControlBlock,
-        mut slice: u32,
-    ) -> u32
-    {
-        let mut ran = 0;
-        loop
-        {
-            ran += 1;
-            let (left, expired) = s
-                .tick_outcome(slice)
-                .slice_and_reschedule()
-                .expect("a fair thread's slice is never zero");
-            slice = left;
-            // SAFETY: single-threaded test; current is the running thread.
-            let displaced = unsafe { s.fair_tick(current, TickCharge::Slice) } && !expired;
-            if expired || displaced
-            {
-                return ran;
-            }
-        }
-    }
-
-    // Defect caught (#1609, PR #2066's review at 6e4acb4fc): a thread taken
-    // from the tail whose priority was raised before its first tick, read by
-    // the dispatch flip or a re-record, ran the rest of its slice at the raised
-    // level's quantum while the threads behind it counted it at the level it
-    // was dispatched at, and no due tail displaced it, so a thread linked
-    // behind it waited past one turn of the queue its link counted.
-    #[test]
-    fn a_tail_pick_raised_after_its_dispatch_is_displaced_by_a_due_tail()
-    {
-        let sched = PerCpuScheduler::new();
-        let (idle, picked, behind) = (fair_tcb(1), fair_tcb(2), fair_tcb(10));
-        let due = |tcb| {
-            // SAFETY: tcb is a valid TCB this queue links, in a
-            // single-threaded test.
-            unsafe { fair_link(tcb) }.due
-        };
-        sched.set_idle(idle);
-        sched.set_current(idle);
-        sched.set_current_level(syscall::PRIORITY_MIN);
-        assert!(tail(&sched, picked));
-        assert!(tail(&sched, behind));
-        // One turn of the queue at behind's link: picked's 2 ticks.
-        assert_eq!(due(behind), 2);
-        assert_eq!(deq(&sched), picked);
-        sched.set_current(picked);
-        // The dispatch flip reads a priority raised to 20 since the dequeue;
-        // picked carries a slice of 20 from a turn at 20 before it was lowered.
-        sched.set_current_level(20);
-        let ran = ticks_until_it_leaves(&sched, picked, 20);
-        // It leaves at the tick past behind's due point: one turn and a tick.
-        assert_eq!(ran, 3);
-        assert_eq!(deq(&sched), behind);
-
-        // Not raised, it keeps its turn of its own, which its slice bounds at
-        // the quantum behind counted, and leaves at its expiry.
-        let (picked, behind) = (fair_tcb(2), fair_tcb(10));
-        sched.set_current(idle);
-        assert!(tail(&sched, picked));
-        assert!(tail(&sched, behind));
-        assert_eq!(deq(&sched), picked);
-        sched.set_current(picked);
-        sched.set_current_level(2);
-        assert!(core::ptr::eq(
-            sched.tail_pick.load(Ordering::Relaxed),
-            picked
-        ));
-        assert_eq!(ticks_until_it_leaves(&sched, picked, 20), 2);
-        // Lowered, it runs less than it was counted at, and keeps its turn.
-        sched.set_current_level(1);
-        assert!(core::ptr::eq(
-            sched.tail_pick.load(Ordering::Relaxed),
-            picked
-        ));
-    }
-
     // Defect caught (#1609, the x86_64 ktest boot of PR #2044 at 902789828,
     // `integration::pinned_reply_passes`): a home pass of the thread its CPU
     // runs, woken inside its block window, linked at the end of the front
@@ -5538,9 +4930,9 @@ mod tests
 
     // Defect caught (#1866): a displacement request applied to a thread other
     // than the one running when the home pass linked (one a switch put there
-    // since), to an RT thread, to a thread whose level is stale, or to the idle
-    // thread; a request left standing after a switch or taken twice; or a
-    // request posted without PREEMPT, so the CPU decides it only at a tick.
+    // since), to an RT thread, or to the idle thread; a request left standing
+    // after a switch or taken twice; or a request posted without PREEMPT, so
+    // the CPU decides it only at a tick.
     #[test]
     fn a_displacement_request_names_the_running_fair_thread_once()
     {
@@ -5578,13 +4970,8 @@ mod tests
         assert!(!sched.displacement_requested());
         assert!(!sched.takes_displacement(running));
 
-        // An RT or stale level refuses it.
+        // An RT level refuses it.
         sched.set_current_level(RT_PRIORITY_MIN);
-        request(&sched);
-        assert!(!sched.owes_displacement());
-        assert!(!sched.takes_displacement(running));
-        sched.set_current_level(fair);
-        sched.mark_level_stale();
         request(&sched);
         assert!(!sched.owes_displacement());
         assert!(!sched.takes_displacement(running));
@@ -5939,9 +5326,9 @@ mod tests
         }
     }
 
-    // Defect caught (#1792): a direct switch refused at its flip (a priority
-    // write made the passed thread RT, or an affinity write sent it to another
-    // CPU, or a stop took it) that leaves it on no queue, so it never runs, or
+    // Defect caught (#1792): a direct switch refused at its flip (an
+    // affinity write sent the passed thread to another CPU, or a hold or a
+    // teardown took it) that leaves it on no queue, so it never runs, or
     // links it where the idle thread this CPU switches to does not find it
     // first, or disturbs the threads queued behind it. From every state in
     // which the selection takes the passed thread directly, its relink (the

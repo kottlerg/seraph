@@ -1152,7 +1152,7 @@ unsafe fn kernel_entry_post_rebase(
                 unsafe { cap::root_cspace_mut() }.unwrap_or_else(|| fatal("ROOT_CSPACE missing"));
 
             let aspace_slot = cs
-                .insert_cap_typed(AsRights::MAP | AsRights::READ, init_as_obj_nn)
+                .insert_cap_typed(AsRights::MAP, init_as_obj_nn)
                 .unwrap_or_else(|_| fatal("cannot insert init AddressSpace cap"));
 
             // Memory caps for each init segment (phys base + size + permissions).
@@ -1707,6 +1707,11 @@ unsafe fn kernel_entry_post_rebase(
                 );
             }
 
+            // init maps a page there itself, before its first message that needs
+            // it: the kernel records the address, as thread creation does.
+            let init_ipc_buffer = mm::user_span::UserPage::new(init_protocol::INIT_IPC_BUFFER_VA)
+                .unwrap_or_else(|_| fatal("init's IPC buffer address is no user page"));
+
             // Prepare saved CPU state for init: user entry point + kernel stack.
             let mut init_saved = arch::current::context::new_state(
                 init_image.entry_point,
@@ -1774,7 +1779,6 @@ unsafe fn kernel_entry_post_rebase(
                         upcall_pending: core::sync::atomic::AtomicBool::new(false),
                         upcall_cookie: core::sync::atomic::AtomicU64::new(0),
                         upcall_any_instruction: core::sync::atomic::AtomicBool::new(false),
-                        upcall_masked: core::sync::atomic::AtomicBool::new(false),
                         run_limit: core::sync::atomic::AtomicU32::new(0),
                         run_count: core::sync::atomic::AtomicU32::new(0),
                         run_limit_pending: core::sync::atomic::AtomicBool::new(false),
@@ -1786,7 +1790,7 @@ unsafe fn kernel_entry_post_rebase(
                         trap_frame: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                         syscall_nr: core::sync::atomic::AtomicU64::new(u64::MAX),
                         address_space: init_as_ptr,
-                        ipc_buffer: None,
+                        ipc_buffer: Some(init_ipc_buffer),
                         wakeup_value: 0,
                         wakeup_tag: 0,
                         iopb: core::ptr::null_mut(),

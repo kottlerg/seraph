@@ -148,7 +148,7 @@ const fn server_suffix(serve: Serve) -> &'static str
     }
 }
 
-/// Serve calls on `ep` through the registered IPC buffer `ipc_buf` with an
+/// Serve calls on `ep` through the IPC buffer `ipc_buf` with an
 /// empty reply, the way `serve` says, until a receive or a reply fails.
 fn serve_calls(ep: u64, ipc_buf: *mut u64, serve: Serve)
 {
@@ -157,7 +157,7 @@ fn serve_calls(ep: u64, ipc_buf: *mut u64, serve: Serve)
     {
         Serve::RecvReply => loop
         {
-            // SAFETY: ipc_buf is this thread's registered IPC buffer.
+            // SAFETY: ipc_buf is this thread's IPC buffer.
             if unsafe { ipc::ipc_recv(ep, ipc_buf) }.is_err()
             {
                 break;
@@ -170,7 +170,7 @@ fn serve_calls(ep: u64, ipc_buf: *mut u64, serve: Serve)
         },
         Serve::ReplyRecv =>
         {
-            // SAFETY: ipc_buf is this thread's registered IPC buffer.
+            // SAFETY: ipc_buf is this thread's IPC buffer.
             if unsafe { ipc::ipc_recv(ep, ipc_buf) }.is_err()
             {
                 return;
@@ -305,21 +305,13 @@ extern "C" fn ipc_caller_entry(arg: u64) -> !
         notification_send(done_slot, 1).ok();
         thread_exit()
     };
-    // SAFETY: entry `case` of `IPC_CALLER_IPC_PAGES` is this child's own IPC page, used by one
-    // thread at a time (`IpcPage`'s rule); no Rust object lives in it, and the child reaches it
-    // only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 1).ok();
-        thread_exit()
-    }
     let ipc_buf = buf_addr as *mut u64;
     let msg = payload(0, words);
 
     for i in 0..n
     {
         touch_fpu(fpu, i);
-        // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+        // SAFETY: buf_addr is the IPC buffer this thread was created with.
         if unsafe { ipc::ipc_call(ep_slot, &msg, ipc_buf) }.is_err()
         {
             break;
@@ -413,7 +405,9 @@ fn bench_case(ctx: &crate::TestContext, h: &mut Harness, case: usize, c: Case) -
         );
         return false;
     };
-    let Ok(mut child) = spawn::new_child(ctx)
+    let Ok(mut child) =
+        crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_CALLER_IPC_PAGES), case)
+            .and_then(|page| spawn::new_child_with_buffer(ctx, page))
     else
     {
         cap_delete(done).ok();
@@ -612,13 +606,13 @@ fn serve_recv_reply(
     for i in 0..n
     {
         let t0 = counters.read();
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         if unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }.is_err()
         {
             break;
         }
         touch_fpu(c.fpu, i);
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         if unsafe { ipc::ipc_reply(&reply, ctx.ipc_buf) }.is_err()
         {
             break;
@@ -647,7 +641,7 @@ fn serve_reply_recv(
 {
     let reply = payload(0, c.words);
     let (mut samples, counters) = h.recorder();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     if unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }.is_err()
     {
         return (samples.summary(), 0);
@@ -656,7 +650,7 @@ fn serve_reply_recv(
     for _ in 0..n
     {
         let t0 = counters.read();
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         if unsafe { ipc::ipc_reply_recv(ep, &reply, ctx.ipc_buf, 0) }.is_err()
         {
             break;
@@ -665,7 +659,7 @@ fn serve_reply_recv(
         samples.record(t1.since(&t0).cycles);
         completed = completed.saturating_add(1);
     }
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     if completed == n && unsafe { ipc::ipc_reply(&reply, ctx.ipc_buf) }.is_err()
     {
         completed = 0;
@@ -773,16 +767,11 @@ static SERVER_ARGS: spawn::ArgBlock<ServerArgs, PLACE_CHILDREN> =
         serve: Serve::RecvReply,
     });
 
-/// The IPC buffer of placement child `slot`, registered for the calling
-/// thread; `None` when it cannot be.
-fn register_place_page(slot: usize) -> Option<*mut u64>
+/// The IPC buffer address of placement child `slot`, which the child is
+/// created with.
+fn place_page(slot: usize) -> Result<u64, &'static str>
 {
-    let buf_addr = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(PLACE_IPC_PAGES), slot).ok()?;
-    // SAFETY: entry `slot` of `PLACE_IPC_PAGES` is this child's own IPC page, used by one thread
-    // at a time (`IpcPage`'s rule); no Rust object lives in it, and the child reaches it only
-    // through the raw pointer returned.
-    unsafe { syscall::ipc_buffer_set(buf_addr) }.ok()?;
-    Some(buf_addr as *mut u64)
+    crate::IpcPage::addr_at(core::ptr::addr_of_mut!(PLACE_IPC_PAGES), slot)
 }
 
 /// A server child: serve calls with an empty reply the way its arguments say
@@ -792,9 +781,9 @@ extern "C" fn ipc_server_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry the bench published for this child.
     let ServerArgs { ep, slot, serve } = unsafe { spawn::child_args(arg) };
-    if let Some(ipc_buf) = register_place_page(slot)
+    if let Ok(buf_addr) = place_page(slot)
     {
-        serve_calls(ep, ipc_buf, serve);
+        serve_calls(ep, buf_addr as *mut u64, serve);
     }
     thread_exit()
 }
@@ -808,7 +797,8 @@ fn start_server(
     cpu: Option<u32>,
 ) -> Result<spawn::SpawnedChild, &'static str>
 {
-    let child = spawn::new_child(ctx).map_err(|_| "new_child failed")?;
+    let child =
+        spawn::new_child_with_buffer(ctx, place_page(slot)?).map_err(|_| "new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, syscall_abi::RIGHTS_EP_RECEIVE)
         .map_err(|_| "cap_copy of endpoint failed")?;
     // SAFETY: entry `slot` belongs to this child alone, which has not been started yet.
@@ -907,7 +897,7 @@ fn time_calls(
     for _ in 0..n
     {
         let t0 = counters.read();
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         if unsafe { ipc::ipc_call(ep, &msg, ctx.ipc_buf) }.is_err()
         {
             return Err("a call failed");
@@ -939,7 +929,7 @@ fn warm_up(
     layout: Layout,
 ) -> Result<(), &'static str>
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_call(ep, &payload(0, 0), ctx.ipc_buf) }.map_err(|_| "first call failed")?;
     if matches!(layout, Layout::Unpinned)
     {
@@ -1005,13 +995,14 @@ extern "C" fn fan_in_caller_entry(arg: u64) -> !
     } = unsafe { spawn::child_args(arg) };
     let bit = 1u64 << index;
     let counters = ::bench::Counters::open();
-    let Some(ipc_buf) = register_place_page(slot)
+    let Ok(buf_addr) = place_page(slot)
     else
     {
         notification_send(ready, bit).ok();
         notification_send(done, bit).ok();
         thread_exit()
     };
+    let ipc_buf = buf_addr as *mut u64;
     notification_send(ready, bit).ok();
     while !FAN_IN_GO.load(Ordering::Acquire)
     {
@@ -1022,7 +1013,7 @@ extern "C" fn fan_in_caller_entry(arg: u64) -> !
     for j in 0..iters
     {
         let t0 = counters.read();
-        // SAFETY: ipc_buf was registered as this thread's IPC buffer above.
+        // SAFETY: ipc_buf is the IPC buffer this thread was created with.
         if unsafe { ipc::ipc_call(ep, &msg, ipc_buf) }.is_err()
         {
             break;
@@ -1184,18 +1175,19 @@ fn start_fan_in_caller(
     iters: usize,
 ) -> Result<spawn::SpawnedChild, &'static str>
 {
-    let child = spawn::new_child(ctx).map_err(|_| "new_child failed")?;
+    let slot = serve
+        .place_base()
+        .saturating_add(FAN_IN_SERVER)
+        .saturating_add(1)
+        .saturating_add(index);
+    let child =
+        spawn::new_child_with_buffer(ctx, place_page(slot)?).map_err(|_| "new_child failed")?;
     let child_ep =
         cap_copy(ep, child.cs, syscall_abi::RIGHTS_EP_SEND).map_err(|_| "cap_copy failed")?;
     let child_ready =
         cap_copy(ready, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY).map_err(|_| "cap_copy failed")?;
     let child_done =
         cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY).map_err(|_| "cap_copy failed")?;
-    let slot = serve
-        .place_base()
-        .saturating_add(FAN_IN_SERVER)
-        .saturating_add(1)
-        .saturating_add(index);
     let cpu = u32::try_from(index.saturating_add(1)).map_err(|_| "caller CPU past u32")?;
     // SAFETY: entry `fan_in_base() + index` belongs to this caller alone, which
     // has not been started yet.
@@ -1298,11 +1290,10 @@ impl StubCaller
         if space == Aspace::Cross
         {
             c.aspace =
-                cap_create_aspace(ctx.memory_base, 0, 8).map_err(|_| "cap_create_aspace failed")?;
+                cap_create_aspace(ctx.memory_base, 8).map_err(|_| "cap_create_aspace failed")?;
         }
         let target = if c.same { ctx.aspace_cap } else { c.aspace };
-        c.cspace =
-            cap_create_cspace(ctx.memory_base, 0, 4).map_err(|_| "cap_create_cspace failed")?;
+        c.cspace = cap_create_cspace(ctx.memory_base, 4).map_err(|_| "cap_create_cspace failed")?;
         c.stub = spawn::install_stub(
             ctx,
             target,
@@ -1328,7 +1319,7 @@ impl StubCaller
             unsafe { mem_map(frame, c.aspace, PROGRAM_VA, 0, 1, MAP_WRITABLE) }
                 .map_err(|_| "caller's program mem_map failed")?;
         }
-        c.thread = cap_create_thread(ctx.memory_base, target, c.cspace, 0, 0)
+        c.thread = cap_create_thread(ctx.memory_base, target, c.cspace, 0, 0, 0)
             .map_err(|_| "cap_create_thread failed")?;
         Ok(c)
     }
@@ -1544,13 +1535,14 @@ extern "C" fn timed_caller_entry(arg: u64) -> !
     // SAFETY: `arg` is the entry the bench published for this caller.
     let TimedArgs { ep, done, iters } = unsafe { spawn::child_args(arg) };
     let counters = ::bench::Counters::open();
-    if let Some(ipc_buf) = register_place_page(IOPB_CALLER)
+    if let Ok(buf_addr) = place_page(IOPB_CALLER)
     {
+        let ipc_buf = buf_addr as *mut u64;
         let msg = payload(0, 0);
         for (j, sample) in CHILD_SAMPLES.iter().take(iters).enumerate()
         {
             let t0 = counters.read();
-            // SAFETY: ipc_buf was registered as this thread's IPC buffer above.
+            // SAFETY: ipc_buf is the IPC buffer this thread was created with.
             if unsafe { ipc::ipc_call(ep, &msg, ipc_buf) }.is_err()
             {
                 break;
@@ -1635,8 +1627,13 @@ fn timed_children(
     super::CHILD_COMPLETED.store(0, Ordering::Relaxed);
     // PRIORITY_MAX == INIT_PRIORITY: the level of the harness thread, the
     // caller of `placement=same`.
-    *caller = spawn::new_child_at(ctx, ctx.sched_control_cap, syscall_abi::PRIORITY_MAX)
-        .map_err(|_| "new_child_at failed")?;
+    *caller = spawn::new_child_at(
+        ctx,
+        ctx.sched_control_cap,
+        syscall_abi::PRIORITY_MAX,
+        place_page(IOPB_CALLER)?,
+    )
+    .map_err(|_| "new_child_at failed")?;
     let child_ep =
         cap_copy(ep, caller.cs, syscall_abi::RIGHTS_EP_SEND).map_err(|_| "cap_copy failed")?;
     let child_done =

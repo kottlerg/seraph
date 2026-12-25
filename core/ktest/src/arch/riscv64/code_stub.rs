@@ -3,11 +3,9 @@
 
 // core/ktest/src/arch/riscv64/code_stub.rs
 
-//! RISC-V machine-code encoders for the stubs `crate::unit::retype` and
-//! `crate::integration::aspace_exit_notification` and
-//! `crate::integration::aspace_hold` map executable in a fresh address space,
-//! and `crate::bench::ipc`'s `aspace=` cases in a fresh one or ktest's own,
-//! and run a child thread from. Each returns the stub's bytes.
+//! RISC-V machine-code encoders for the stubs a case maps executable and runs a child
+//! thread from, in a fresh address space or, for `crate::bench::ipc`'s
+//! `aspace=` cases, ktest's own. Each returns the stub's bytes.
 
 use syscall_abi::{SYS_ASPACE_EXIT, SYS_CAP_DELETE};
 
@@ -19,6 +17,13 @@ const SPIN: u32 = 0x0000_006F;
 pub fn spin() -> [u8; 4]
 {
     SPIN.to_le_bytes()
+}
+
+/// Encode an illegal instruction: the all-zero word, defined to be one.
+#[must_use]
+pub fn illegal_instruction() -> [u8; 4]
+{
+    [0; 4]
 }
 
 /// Encode `cap_delete(handle); loop {}`.

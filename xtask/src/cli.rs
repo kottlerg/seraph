@@ -448,7 +448,7 @@ args! {
         pub ktest_bench_only: bool,
 
         /// Build ktest focused on the tests whose names start with one of
-        /// these comma-separated prefixes (`stress::stop_`, `cap::,ipc::`):
+        /// these comma-separated prefixes (`stress::waiter_`, `cap::,ipc::`):
         /// it runs only those, and no benchmark, ends a passing run with
         /// `[ktest] SELECTED TESTS PASSED` in place of the full run's marker,
         /// and fails a run whose selection matches no test (core/ktest/README.md

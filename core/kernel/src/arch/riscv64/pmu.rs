@@ -249,7 +249,7 @@ unsafe fn describe() -> Result<Layout, &'static str>
 /// hart has no counters the kernel takes ([`describe`]), a user reader's
 /// counts then including the kernel's execution, or leaves no user counter.
 /// Each hart probes itself, so harts that differ describe different
-/// counters, as `SYS_PMU_INFO` reports them per CPU. On a hart with
+/// counters, as `CAP_INFO_PMU_COUNTERS` reports them per CPU. On a hart with
 /// Smcntrpmf it sets the filter of `cycle` and `instret` first
 /// (`reset_fixed`), the one a refused claim's write is undone to.
 ///

@@ -110,13 +110,14 @@ impl SavedState
     }
 }
 
-/// Seed the initial TLS base for a thread being configured.
+/// Record the TLS base a register write (`SYS_THREAD_WRITE_REGS`) gives a
+/// thread.
 ///
 /// x86-64 carries the canonical per-thread TLS pointer in
-/// `SavedState.fs_base`. The first `switch()` into this thread loads the
-/// value into `IA32_FS_BASE` via `wrmsr` before jumping to the user-thread
-/// trampoline; subsequent switches `rdmsr` the live MSR on save and `wrmsr`
-/// on restore.
+/// `SavedState.fs_base`. Each `switch()` into the thread loads it into
+/// `IA32_FS_BASE` (`wrmsr`), and each switch out saves the live register
+/// (`rdmsr`), so a base stored while the thread is switched out holds from its
+/// next switch-in.
 #[inline]
 pub fn seed_tls_base(saved: &mut SavedState, tls_base: u64)
 {
@@ -146,17 +147,6 @@ pub fn set_shadow_stack(saved: &mut SavedState, stack: super::shadow_stack::Shad
 pub fn shadow_stack_token(saved: &SavedState) -> u64
 {
     saved.ssp_token
-}
-
-/// Round a user-supplied stack pointer to the ABI alignment expected at an
-/// `extern "C"` entry point. On x86-64 `SysV`, `rsp` ≡ 8 (mod 16) at function
-/// entry — the 8 accounts for the return address a normal `call` would have
-/// pushed — so the first 16-byte-aligned SSE/AVX access in the callee (e.g. a
-/// compiler-emitted `vmovaps (%rsp)`) does not `#GP`.
-#[inline]
-pub fn align_initial_stack(sp: u64) -> u64
-{
-    (sp & !0xF).wrapping_sub(8)
 }
 
 // ── new_state ─────────────────────────────────────────────────────────────────

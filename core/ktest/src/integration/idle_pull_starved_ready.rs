@@ -144,7 +144,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "idle_pull_starved_ready: cap_create_notification (done) failed")?;
 
-    let mut spinner = crate::spawn::new_child_at(ctx, sched_cap, SPINNER_PRIORITY)
+    let mut spinner = crate::spawn::new_child_at(ctx, sched_cap, SPINNER_PRIORITY, 0)
         .map_err(|_| "idle_pull_starved_ready: spawn::new_child_at (spinner) failed")?;
     let mut low = crate::spawn::SpawnedChild::EMPTY;
     let result = run_children(ctx, sched_cap, done, cpu, &mut spinner, &mut low);
@@ -230,7 +230,7 @@ fn pull_round(
     low: &mut crate::spawn::SpawnedChild,
 ) -> Result<(u64, u64), &'static str>
 {
-    *low = crate::spawn::new_child_at(ctx, sched_cap, LOW_PRIORITY)
+    *low = crate::spawn::new_child_at(ctx, sched_cap, LOW_PRIORITY, 0)
         .map_err(|_| "idle_pull_starved_ready: spawn::new_child_at (low) failed")?;
     let low_done = cap_copy(done, low.cs, RIGHTS_NOTIFY)
         .map_err(|_| "idle_pull_starved_ready: cap_copy low_done failed")?;

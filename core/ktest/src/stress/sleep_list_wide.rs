@@ -101,7 +101,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     {
         counter.store(0, Ordering::Release);
     }
-    let cs = cap_create_cspace(ctx.memory_base, 0, 8)
+    let cs = cap_create_cspace(ctx.memory_base, 8)
         .map_err(|_| "stress::sleep_list_wide: create child cspace failed")?;
     let mut children = [0u64; CHILDREN];
     let mut created = 0usize;
@@ -150,7 +150,7 @@ fn spawn_children(
             // ones reach the list before the wakers start.
             let _ = thread_sleep(SETTLE_MS);
         }
-        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, 0)
             .map_err(|_| "stress::sleep_list_wide: create child failed")?;
         *children
             .get_mut(i)

@@ -14,6 +14,8 @@
 //! ends its park, or the requeue of `schedule()` when it leaves its CPU)
 //! commits `Stopped` instead, the wake's outcome already deposited in its
 //! TCB. A start of a thread of the held space is deferred to the release.
+//! `Stopped` is a held space's state alone: only a hold and what it diverts or
+//! defers commit it, and only the release or the thread's kill ends it.
 //! The rules and their invariants are stated in
 //! core/kernel/docs/thread-lifecycle-and-sleep.md § Address-Space Hold.
 //!
@@ -73,19 +75,18 @@ impl HoldState
     }
 }
 
-/// What a hold or release has done to one thread (`ThreadControlBlock::hold`).
+/// What a hold in progress still owes one thread (`ThreadControlBlock::hold`).
+/// A thread the hold has stopped, diverted, or whose start it deferred is
+/// `Stopped` and carries no mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldMark
 {
-    /// No hold applies to the thread.
+    /// Nothing: no hold applies to the thread, or it is `Stopped`.
     None,
     /// The hold found the thread `Running` or `Blocked`: its next passage
-    /// toward `Ready` commits `Stopped` and moves the mark to
-    /// [`HoldMark::Stopped`].
+    /// toward `Ready` commits `Stopped` and clears the mark, unless the
+    /// thread is only to exit ([`ParkEnd::Exits`]).
     Pending,
-    /// The hold stopped the thread, diverted its passage toward `Ready`, or
-    /// deferred its start; the release starts it.
-    Stopped,
 }
 
 /// What a hold's walk does to one thread of the space.
@@ -93,7 +94,7 @@ pub enum HoldMark
 pub enum HoldVisit
 {
     /// `Ready`: commit `Stopped` under the lock of the CPU it resides on,
-    /// removing its run-queue link, and mark it [`HoldMark::Stopped`].
+    /// removing its run-queue link.
     Stop,
     /// `Running` or `Blocked`: mark it [`HoldMark::Pending`]. A running
     /// thread is diverted when it next leaves its CPU runnable (its slice
@@ -101,7 +102,7 @@ pub enum HoldVisit
     /// park.
     Mark,
     /// `Created`, `Stopped` or `Exited`: nothing. A `Created` thread's start
-    /// is deferred, and a thread a debugger stopped stays stopped.
+    /// is deferred, and one this hold already deferred is `Stopped`.
     Leave,
 }
 
@@ -119,11 +120,60 @@ pub const fn hold_visit(state: ThreadState) -> HoldVisit
 
 /// Whether a thread carrying `mark` commits `Stopped` at its passage toward
 /// `Ready` instead: the wake of its park (`enqueue_and_wake`'s `Blocked`
-/// arm) or the requeue of a runnable outgoing thread (`schedule()`).
+/// arm, unless the park ends as [`ParkEnd::Exits`]) or the requeue of a
+/// runnable outgoing thread (`schedule()`).
 #[must_use]
 pub const fn diverts(mark: HoldMark) -> bool
 {
     matches!(mark, HoldMark::Pending)
+}
+
+/// What a thread does once the wake that ends its park runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkEnd
+{
+    /// It may return to user mode: a hold's mark diverts the wake.
+    Resumes,
+    /// It executes no user instruction before its exit: it was parked in the
+    /// delivery of an exception that the wake leaves unhandled. A hold lets it
+    /// through, its mark cleared, so that a debugger can end the process it
+    /// holds and its end is recorded and posted while the rest stays stopped.
+    Exits,
+}
+
+/// The [`ParkEnd`] of a thread whose fault delivery (`in_delivery`) of class
+/// `class` ended with `outcome`.
+///
+/// Only an exception's: a `CLASS_VM` delivery may be the fault of a
+/// restartable syscall's copy, which returns to user mode with
+/// `InvalidAddress`, and an upcall's always resumes. Each outcome named here
+/// leaves the fault unhandled whatever is bound when the thread runs
+/// (`ipc::fault::fault_dispatch`).
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`in_delivery` is data: the thread's `in_fault_delivery` marker"
+)]
+pub const fn park_end(in_delivery: bool, class: usize, outcome: u8) -> ParkEnd
+{
+    use crate::ipc::fault;
+
+    if in_delivery
+        && class == fault::CLASS_EXCEPTION
+        && matches!(
+            outcome,
+            fault::FAULT_OUTCOME_KILL
+                | fault::FAULT_OUTCOME_DECLINED
+                | fault::FAULT_OUTCOME_REDIRECT_REFUSED
+                | fault::FAULT_OUTCOME_NO_RECEIVER
+        )
+    {
+        ParkEnd::Exits
+    }
+    else
+    {
+        ParkEnd::Resumes
+    }
 }
 
 /// What a `SYS_THREAD_START` commit does.
@@ -132,22 +182,19 @@ pub enum StartDecision
 {
     /// Commit `Ready`; the start links the thread.
     Commit,
-    /// The space is held: commit `Stopped` (from `Created` as from
-    /// `Stopped`) and mark it [`HoldMark::Stopped`], linking nothing; the
-    /// release starts it.
+    /// The space is held: commit `Stopped`, linking nothing; the release
+    /// starts it.
     Defer,
-    /// Refused: the thread is neither `Created` nor `Stopped`, or it is
-    /// stopped only by the hold, so that to its starter it is running.
+    /// Refused: the thread is not `Created`.
     Refuse,
 }
 
-/// The start commit's decision for a thread in `state` carrying `mark`, of
-/// a space in hold state `space`.
+/// The start commit's decision for a thread in `state` of a space in hold
+/// state `space`.
 #[must_use]
-pub const fn start_decision(space: HoldState, state: ThreadState, mark: HoldMark) -> StartDecision
+pub const fn start_decision(space: HoldState, state: ThreadState) -> StartDecision
 {
-    if !matches!(state, ThreadState::Created | ThreadState::Stopped)
-        || matches!(mark, HoldMark::Stopped)
+    if !matches!(state, ThreadState::Created)
     {
         StartDecision::Refuse
     }
@@ -165,16 +212,13 @@ pub const fn start_decision(space: HoldState, state: ThreadState, mark: HoldMark
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseVisit
 {
-    /// `Stopped` and marked [`HoldMark::Stopped`]: start it (commit `Ready`
-    /// and link it), clearing the mark, once it is settled; an unsettled one
-    /// waits for the walk's next pass.
+    /// `Stopped`: start it (commit `Ready` and link it) once it is settled;
+    /// an unsettled one waits for the walk's next pass.
     Start,
     /// Marked [`HoldMark::Pending`]: clear the mark, so the wake of its park
-    /// links it as usual. Also a mark found on a thread that is no longer
-    /// `Stopped`: an `Exited` thread a teardown has not yet unregistered is
-    /// never started, since `Exited` is terminal.
+    /// links it as usual.
     Clear,
-    /// Unmarked: nothing.
+    /// Neither: nothing.
     Leave,
 }
 
@@ -184,24 +228,9 @@ pub const fn release_visit(state: ThreadState, mark: HoldMark) -> ReleaseVisit
 {
     match (mark, state)
     {
-        (HoldMark::Stopped, ThreadState::Stopped) => ReleaseVisit::Start,
-        (HoldMark::Stopped | HoldMark::Pending, _) => ReleaseVisit::Clear,
+        (_, ThreadState::Stopped) => ReleaseVisit::Start,
+        (HoldMark::Pending, _) => ReleaseVisit::Clear,
         (HoldMark::None, _) => ReleaseVisit::Leave,
-    }
-}
-
-/// Whether `SYS_THREAD_STOP` refuses a thread in `state` carrying `mark`
-/// (`InvalidState`). A thread stopped only by a hold is running to its
-/// stopper: the stop succeeds and clears the mark, so the release leaves it
-/// stopped.
-#[must_use]
-pub const fn stop_refused(state: ThreadState, mark: HoldMark) -> bool
-{
-    match state
-    {
-        ThreadState::Created | ThreadState::Exited => true,
-        ThreadState::Stopped => !matches!(mark, HoldMark::Stopped),
-        ThreadState::Ready | ThreadState::Running | ThreadState::Blocked => false,
     }
 }
 
@@ -223,8 +252,8 @@ pub enum HoldOutcome
     /// The space was not `Free`: it is held, or a hold or a release of it is
     /// in progress. Nothing was done.
     Busy,
-    /// The calling thread was itself stopped, killed, or marked by a hold of
-    /// its own space while it waited. The hold was undone, as a release undoes
+    /// The calling thread was itself killed, or marked by a hold of its own
+    /// space, while it waited. The hold was undone, as a release undoes
     /// it, and the caller must leave its CPU.
     Cancelled,
 }
@@ -246,13 +275,13 @@ pub enum HoldOutcome
 /// timer tick, within one quantum, or its own park or yield), which diverts it.
 ///
 /// A pass that must wait first reads the caller, under its `sched_lock`: a
-/// caller stopped, `Exited`, or marked by a hold of its own space is waited
+/// caller `Exited`, or marked by a hold of its own space, is waited
 /// for by others, so its hold is undone (the release walk) and
 /// [`HoldOutcome::Cancelled`] returned; two threads holding each other's
 /// space would otherwise wait for each other forever.
 ///
 /// The walk takes one CPU lock per `Ready` thread of the space, that of the
-/// CPU the thread resides on, as a `SYS_THREAD_STOP` commit does
+/// CPU the thread resides on, as a kill's commit does
 /// (core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
 /// "Residence"), and like the object-teardown walk holds the registry lock,
 /// with interrupts disabled on this CPU, for one batch at a time
@@ -435,11 +464,10 @@ unsafe fn hold_visit_thread(
     super::thread_registry::Visit::Acted
 }
 
-/// Commit the `Ready` thread `tcb` `Stopped` and marked
-/// [`HoldMark::Stopped`] under the scheduler lock of the CPU it resides on,
-/// removing its run-queue link from that CPU's queue, the only one that can
-/// link it (core/kernel/docs/scheduling-internals.md § `ThreadState`
-/// Transitions, "Residence", R1), as a `SYS_THREAD_STOP` commit does. A CPU
+/// Commit the `Ready` thread `tcb` `Stopped` under the scheduler lock of the
+/// CPU it resides on, removing its run-queue link from that CPU's queue, the
+/// only one that can link it (core/kernel/docs/scheduling-internals.md
+/// § `ThreadState` Transitions, "Residence", R1), as a kill's commit does. A CPU
 /// whose dispatch has already dequeued it finds it `Stopped` at its dispatch
 /// flip and runs its idle thread instead.
 ///
@@ -464,7 +492,7 @@ unsafe fn stop_ready_resident(tcb: *mut ThreadControlBlock)
     // SAFETY: only the sched_lock is held, which orders before every CPU lock;
     // paired with the unlock_raw below.
     let f = unsafe { sched.lock.lock_raw() };
-    // SAFETY: tcb valid; priority is written under its sched_lock, held.
+    // SAFETY: tcb valid; priority is fixed at creation.
     let priority = unsafe { (*tcb).priority };
     // SAFETY: tcb valid; queued_on is atomic, and no path links the thread
     // while its sched_lock is held.
@@ -485,16 +513,9 @@ unsafe fn stop_ready_resident(tcb: *mut ThreadControlBlock)
         unsafe { stop_ready_all_locks(tcb) };
         return;
     }
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "fields of one valid TCB under its held sched_lock and resident CPU lock"
-    )]
-    // SAFETY: tcb valid; state and hold are written under its sched_lock,
-    // held.
-    unsafe {
-        (*tcb).state = ThreadState::Stopped;
-        (*tcb).hold = HoldMark::Stopped;
-    }
+    // SAFETY: tcb valid; state is written under its sched_lock, held, with its
+    // resident CPU's lock.
+    unsafe { (*tcb).state = ThreadState::Stopped };
     // SAFETY: paired with the lock_raw above.
     unsafe { sched.lock.unlock_raw(f) };
 }
@@ -522,11 +543,10 @@ unsafe fn stop_ready_all_locks(tcb: *mut ThreadControlBlock)
         clippy::multiple_unsafe_ops_per_block,
         reason = "fields of one valid TCB under its held sched_lock and every CPU lock"
     )]
-    // SAFETY: tcb valid; state, hold and priority are written under its
-    // sched_lock, held.
+    // SAFETY: tcb valid; state is written under its sched_lock, held, and
+    // priority is fixed at creation.
     let priority = unsafe {
         (*tcb).state = ThreadState::Stopped;
-        (*tcb).hold = HoldMark::Stopped;
         (*tcb).priority
     };
     // SAFETY: every CPU's lock is held; tcb valid.
@@ -590,8 +610,9 @@ unsafe fn release_visit_thread(tcb: *mut ThreadControlBlock, aspace: *const Addr
     {
         // SAFETY: tcb valid, registered for the walk.
         let cpu = unsafe { super::select_target_cpu(tcb) };
-        // A stop or an exit landing since the commit supersedes the link, and
-        // takes effect over the release's start, as over a SYS_THREAD_START.
+        // A kill, or a later hold, landing since the commit supersedes
+        // the link, and takes effect over the release's start, as over a
+        // SYS_THREAD_START.
         // SAFETY: tcb valid; `Ready` at `seq` it is unlinked and current
         // nowhere (the commit's checks); cpu is a started CPU; no run-queue
         // lock is held.
@@ -600,16 +621,15 @@ unsafe fn release_visit_thread(tcb: *mut ThreadControlBlock, aspace: *const Addr
     unsettled
 }
 
-/// Commit the hold-stopped `tcb` `Ready` under the scheduler lock of the CPU
-/// it resides on when it is settled (`start_ready_to_link`), advancing its
-/// start generation and clearing its mark; the new generation, or `None`,
-/// writing nothing, when it is not yet settled.
+/// Commit the `Stopped` `tcb` `Ready` under the scheduler lock of the CPU it
+/// resides on when it is settled (`start_ready_to_link`), advancing its
+/// start generation; the new generation, or `None`, writing nothing, when it
+/// is not yet settled.
 ///
 /// A `Stopped` thread is linked on no queue, and it is `current` on no CPU
 /// when that CPU's `current` does not name it and its `context_saved` reads
 /// 1 (core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
-/// "Residence", R3), so the one lock is all the commit needs, as for a
-/// `SYS_THREAD_START` commit.
+/// "Residence", R3), so the one lock is all the commit needs.
 ///
 /// # Safety
 /// `tcb` must be valid and `Stopped`, and the caller must hold its
@@ -634,12 +654,11 @@ unsafe fn start_resident(tcb: *mut ThreadControlBlock) -> Option<u32>
             clippy::multiple_unsafe_ops_per_block,
             reason = "fields of one valid TCB under its held sched_lock and resident CPU lock"
         )]
-        // SAFETY: tcb valid; start_seq, state and hold are written under its
+        // SAFETY: tcb valid; start_seq and state are written under its
         // sched_lock, held.
         unsafe {
             (*tcb).start_seq = (*tcb).start_seq.wrapping_add(1);
             (*tcb).state = ThreadState::Ready;
-            (*tcb).hold = HoldMark::None;
             (*tcb).start_seq
         }
     });
@@ -722,9 +741,9 @@ unsafe fn off_cpu(tcb: *mut ThreadControlBlock) -> bool
     super::residence::off_cpu(on, saved)
 }
 
-/// Whether the holding thread `caller` must leave its CPU instead of
-/// waiting: it is `Stopped` or `Exited`, or a hold of its own space marked
-/// it. Read under its `sched_lock`, which each of those writes holds.
+/// Whether the holding thread `caller` must leave its CPU instead of waiting:
+/// it is `Exited`, or a hold of its own space marked it. Read under its
+/// `sched_lock`, which each of those writes holds.
 ///
 /// # Safety
 /// `caller` must be the running thread's TCB; no lock may be held.
@@ -741,7 +760,7 @@ unsafe fn caller_must_leave(caller: *mut ThreadControlBlock) -> bool
     let mark = unsafe { (*caller).hold };
     // SAFETY: paired with the lock_raw above.
     unsafe { lock.unlock_raw(f) };
-    matches!(state, ThreadState::Stopped | ThreadState::Exited) || mark == HoldMark::Pending
+    state == ThreadState::Exited || mark == HoldMark::Pending
 }
 
 /// Spin, preempt-disabled with interrupts enabled (the #207 envelope, so
@@ -800,15 +819,16 @@ mod tests
     /// Threads in the modelled space.
     const N: usize = 3;
 
-    /// One modelled thread: the scheduler's state and hold mark, whether a
-    /// debugger stop (not the hold) is what holds it `Stopped`, and whether
-    /// the hold or release walk in progress has visited it.
+    /// One modelled thread: the scheduler's state and hold mark, whether an
+    /// exception left unhandled leaves it only its exit to run
+    /// ([`ParkEnd::Exits`]), and whether the hold or release walk in progress
+    /// has visited it.
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Thread
     {
         state: ThreadState,
         mark: HoldMark,
-        debug_stopped: bool,
+        exiting: bool,
         visited: bool,
     }
 
@@ -826,10 +846,7 @@ mod tests
             let mut key = self.hold as u64;
             for t in &self.threads
             {
-                key = key * 64
-                    + (t.state as u64) * 8
-                    + (t.mark as u64) * 2
-                    + u64::from(t.debug_stopped);
+                key = key * 64 + (t.state as u64) * 8 + (t.mark as u64) * 2 + u64::from(t.exiting);
                 key = key * 2 + u64::from(t.visited);
             }
             key
@@ -875,10 +892,7 @@ mod tests
                 t.visited = true;
                 match hold_visit(t.state)
                 {
-                    HoldVisit::Stop =>
-                    {
-                        (t.state, t.mark) = (ThreadState::Stopped, HoldMark::Stopped);
-                    }
+                    HoldVisit::Stop => t.state = ThreadState::Stopped,
                     HoldVisit::Mark => t.mark = HoldMark::Pending,
                     HoldVisit::Leave =>
                     {}
@@ -907,10 +921,6 @@ mod tests
                 {
                     ReleaseVisit::Start =>
                     {
-                        assert!(
-                            !t.debug_stopped,
-                            "the release started a debugger-stopped thread"
-                        );
                         (t.state, t.mark) = (ThreadState::Ready, HoldMark::None);
                     }
                     ReleaseVisit::Clear => t.mark = HoldMark::None,
@@ -942,37 +952,35 @@ mod tests
             {
                 if diverts(t.mark)
                 {
-                    (t.state, t.mark) = (ThreadState::Stopped, HoldMark::Stopped);
+                    (t.state, t.mark) = (ThreadState::Stopped, HoldMark::None);
                 }
                 else
                 {
                     t.state = ThreadState::Ready;
                 }
             }
-            // A running thread commits a park.
-            8 if t.state == ThreadState::Running => t.state = ThreadState::Blocked,
+            // A running thread commits a park. One on its way to its exit makes
+            // none.
+            8 if t.state == ThreadState::Running && !t.exiting => t.state = ThreadState::Blocked,
             // A CPU dispatches a ready thread.
             9 if t.state == ThreadState::Ready => t.state = ThreadState::Running,
             // SYS_THREAD_START.
-            10 => match start_decision(hold, t.state, t.mark)
+            10 => match start_decision(hold, t.state)
             {
-                StartDecision::Commit => (t.state, t.debug_stopped) = (ThreadState::Ready, false),
-                StartDecision::Defer =>
-                {
-                    (t.state, t.mark, t.debug_stopped) =
-                        (ThreadState::Stopped, HoldMark::Stopped, false);
-                }
+                StartDecision::Commit => t.state = ThreadState::Ready,
+                StartDecision::Defer => t.state = ThreadState::Stopped,
                 StartDecision::Refuse => return None,
             },
-            // SYS_THREAD_STOP (a debugger), which cancels any park.
-            11 if !stop_refused(t.state, t.mark) =>
+            // The wake that ends the delivery of an exception with the fault
+            // unhandled (`ParkEnd::Exits`).
+            11 if t.state == ThreadState::Blocked =>
             {
-                (t.state, t.mark, t.debug_stopped) = (ThreadState::Stopped, HoldMark::None, true);
+                (t.state, t.mark, t.exiting) = (ThreadState::Ready, HoldMark::None, true);
             }
             // An exit, or the teardown of the space: Exited clears the mark.
             12 if t.state != ThreadState::Exited =>
             {
-                (t.state, t.mark, t.debug_stopped) = (ThreadState::Exited, HoldMark::None, false);
+                (t.state, t.mark, t.exiting) = (ThreadState::Exited, HoldMark::None, false);
             }
             _ => return None,
         }
@@ -985,38 +993,24 @@ mod tests
     {
         for t in &s.threads
         {
-            match t.mark
+            if t.mark == HoldMark::Pending
             {
-                HoldMark::Stopped =>
-                {
-                    assert_eq!(t.state, ThreadState::Stopped, "a hold-stopped thread runs");
-                }
-                HoldMark::Pending => assert!(
+                assert!(
                     matches!(t.state, ThreadState::Running | ThreadState::Blocked),
                     "a pending mark outlived the thread's run or park"
-                ),
-                HoldMark::None =>
-                {}
-            }
-            if t.debug_stopped
-            {
-                assert_eq!(t.state, ThreadState::Stopped, "a debugger stop was undone");
-                assert_eq!(
-                    t.mark,
-                    HoldMark::None,
-                    "the release would start a debugger-stopped thread"
                 );
             }
             // Containment: a thread the hold has reached is never made runnable
             // while the space is held, and only one already running at the
-            // hold may still run until it leaves its CPU.
+            // hold may still run until it leaves its CPU. A thread with only
+            // its exit to run is let through: it executes no user instruction.
             let reached = match s.hold
             {
                 HoldState::Holding => t.visited,
                 HoldState::Held => true,
                 HoldState::Free | HoldState::Releasing => false,
             };
-            if reached
+            if reached && !t.exiting
             {
                 assert_ne!(
                     t.state,
@@ -1032,14 +1026,16 @@ mod tests
         if s.hold == HoldState::Free
         {
             assert!(
-                s.threads.iter().all(|t| t.mark == HoldMark::None),
-                "a mark survived the release"
+                s.threads
+                    .iter()
+                    .all(|t| t.mark == HoldMark::None && t.state != ThreadState::Stopped),
+                "a mark or a stop survived the release"
             );
         }
     }
 
     #[test]
-    fn the_release_starts_only_a_stopped_thread_and_clears_every_other_mark()
+    fn the_release_starts_every_stopped_thread_and_clears_every_other_mark()
     {
         // A teardown commits Exited before it unregisters the thread, so a
         // release walk can meet an Exited thread; Exited is terminal.
@@ -1052,17 +1048,21 @@ mod tests
             ThreadState::Exited,
         ]
         {
-            let stopped = release_visit(state, HoldMark::Stopped);
             if state == ThreadState::Stopped
             {
-                assert_eq!(stopped, ReleaseVisit::Start);
+                assert_eq!(release_visit(state, HoldMark::None), ReleaseVisit::Start);
+                continue;
             }
-            else
-            {
-                assert_eq!(stopped, ReleaseVisit::Clear, "{state:?}");
-            }
-            assert_eq!(release_visit(state, HoldMark::Pending), ReleaseVisit::Clear);
-            assert_eq!(release_visit(state, HoldMark::None), ReleaseVisit::Leave);
+            assert_eq!(
+                release_visit(state, HoldMark::Pending),
+                ReleaseVisit::Clear,
+                "{state:?}"
+            );
+            assert_eq!(
+                release_visit(state, HoldMark::None),
+                ReleaseVisit::Leave,
+                "{state:?}"
+            );
         }
     }
 
@@ -1070,12 +1070,11 @@ mod tests
     fn every_reachable_state_of_a_held_and_released_space_keeps_the_hold_invariants()
     {
         let starts = [
-            (ThreadState::Created, false),
-            (ThreadState::Ready, false),
-            (ThreadState::Running, false),
-            (ThreadState::Blocked, false),
-            (ThreadState::Stopped, true),
-            (ThreadState::Exited, false),
+            ThreadState::Created,
+            ThreadState::Ready,
+            ThreadState::Running,
+            ThreadState::Blocked,
+            ThreadState::Exited,
         ];
         let mut seen = HashSet::new();
         let mut queue = VecDeque::new();
@@ -1085,10 +1084,10 @@ mod tests
             {
                 for c in starts
                 {
-                    let thread = |(state, debug_stopped): (ThreadState, bool)| Thread {
+                    let thread = |state: ThreadState| Thread {
                         state,
                         mark: HoldMark::None,
-                        debug_stopped,
+                        exiting: false,
                         visited: false,
                     };
                     let s = Space {
@@ -1127,13 +1126,44 @@ mod tests
         assert!(seen.iter().any(|&k| k >> (7 * N) == HoldState::Held as u64));
     }
 
+    // Defect caught: a thread let out of a hold that then runs user code (a
+    // copy fault's, an upcall's, or a delivery made again), or a declined
+    // exception held back, so that a held process cannot be ended.
+    #[test]
+    fn only_an_exception_left_unhandled_leaves_the_hold()
+    {
+        use crate::ipc::fault::*;
+        let unhandled = [
+            FAULT_OUTCOME_KILL,
+            FAULT_OUTCOME_DECLINED,
+            FAULT_OUTCOME_REDIRECT_REFUSED,
+            FAULT_OUTCOME_NO_RECEIVER,
+        ];
+        for outcome in 0..=u8::MAX
+        {
+            let expected = if unhandled.contains(&outcome)
+            {
+                ParkEnd::Exits
+            }
+            else
+            {
+                ParkEnd::Resumes
+            };
+            assert_eq!(park_end(true, CLASS_EXCEPTION, outcome), expected);
+            assert_eq!(park_end(true, CLASS_VM, outcome), ParkEnd::Resumes);
+            assert_eq!(park_end(true, CLASS_UPCALL, outcome), ParkEnd::Resumes);
+            // The markers of a delivery that has ended decide nothing.
+            assert_eq!(park_end(false, CLASS_EXCEPTION, outcome), ParkEnd::Resumes);
+        }
+    }
+
     #[test]
     fn a_wake_during_the_hold_stops_its_thread_and_the_release_starts_it()
     {
         let blocked = Thread {
             state: ThreadState::Blocked,
             mark: HoldMark::None,
-            debug_stopped: false,
+            exiting: false,
             visited: false,
         };
         let mut s = Space {

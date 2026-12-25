@@ -161,7 +161,9 @@ fn remote_wake(ctx: &TestContext, ep: u64, child: &mut spawn::SpawnedChild) -> T
     thread_set_affinity(ctx.thread_cap, PARENT_CPU)
         .map_err(|_| "thread_placement: pin harness failed")?;
 
-    *child = spawn::new_child(ctx).map_err(|_| "thread_placement: spawn failed")?;
+    let ipc_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(CHILD_IPC_PAGE), 0)?;
+    *child = spawn::new_child_with_buffer(ctx, ipc_page)
+        .map_err(|_| "thread_placement: spawn failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "thread_placement: cap_copy endpoint failed")?;
     EP_SLOT.store(child_ep, Ordering::Release);
@@ -175,7 +177,7 @@ fn remote_wake(ctx: &TestContext, ep: u64, child: &mut spawn::SpawnedChild) -> T
     receive_and_await_park(ctx, ep, child.th)?;
 
     let before = read(child.th)?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "thread_placement: ipc_reply failed")?;
     spawn::wait_until_exited(child.th, crate::scaled_polls(EXIT_POLLS))?;
@@ -210,7 +212,7 @@ fn remote_wake(ctx: &TestContext, ep: u64, child: &mut spawn::SpawnedChild) -> T
 /// Receive the child's call and wait until it reads parked in it.
 fn receive_and_await_park(ctx: &TestContext, ep: u64, th: u64) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }.map_err(|_| "thread_placement: ipc_recv failed")?;
     // The kernel reports a call only while the thread is Blocked in it, so the
     // reply below wakes a parked thread.
@@ -233,7 +235,7 @@ fn receive_and_await_park(ctx: &TestContext, ep: u64, th: u64) -> TestResult
     Ok(())
 }
 
-/// Child: register the IPC page, call the endpoint, and exit once replied to.
+/// Child: call the endpoint through its IPC page and exit once replied to.
 extern "C" fn child_entry(_arg: u64) -> !
 {
     let ep = EP_SLOT.load(Ordering::Acquire);
@@ -242,14 +244,7 @@ extern "C" fn child_entry(_arg: u64) -> !
     {
         thread_exit()
     };
-    // SAFETY: `CHILD_IPC_PAGE` is this child's own IPC page, used by one thread
-    // at a time (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr`.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        thread_exit()
-    }
-    // SAFETY: `buf_addr` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf_addr` is the IPC buffer this thread was created with.
     let _ = unsafe { ipc::ipc_call(ep, &IpcMessage::new(1), buf_addr as *mut u64) };
     thread_exit()
 }

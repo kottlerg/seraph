@@ -146,7 +146,7 @@ pub const fn retype_bytes_for(cpu_count: usize) -> u64
 }
 
 /// This boot's raw retype debit of one endpoint, [`retype_bytes_for`] the
-/// boot CPU count: what `SYS_CAP_CREATE_ENDPOINT` debits and its reclaim
+/// boot CPU count: what `SYS_CAP_CREATE` debits and its reclaim
 /// credits back, and `SYS_SYSTEM_INFO` reports as `EndpointRetypeBytes`.
 pub fn retype_bytes() -> u64
 {
@@ -165,7 +165,7 @@ fn boot_cpu_count() -> usize
 /// slots reads ([`RecvQueue`]).
 ///
 /// # Safety
-/// `ep` names a live endpoint that `SYS_CAP_CREATE_ENDPOINT` created, whose
+/// `ep` names a live endpoint that `SYS_CAP_CREATE` created, whose
 /// slot is [`retype_bytes`] long, with provenance over the whole slot (the
 /// object's `state` pointer), live for the life of the slice.
 pub unsafe fn hints<'a>(ep: *mut EndpointState) -> &'a [core::sync::atomic::AtomicU8]
@@ -247,12 +247,12 @@ impl EndpointState
 // ── Endpoint operations ───────────────────────────────────────────────────────
 
 /// Tear down a rendezvous reply linkage whose park commit was refused
-/// (`ParkCommit::RefusedStop`: a concurrent stop or exit, never a pending
+/// (`ParkCommit::RefusedCancel`: a concurrent exit, never a pending
 /// upcall, which a call's park waits out; or `ParkCommit::RefusedWake`: a
 /// coalesced wake; either refusal cancels the call): CAS the server's
 /// `reply_tcb` back to null (the caller's own dealloc may have beaten us; if
 /// so it owns the teardown). On the CAS win (the episode claim), stamp the
-/// stopped disposition (`stamp_stopped_deposit`) so the caller's resume takes
+/// abandoned disposition (`stamp_abandoned_deposit`) so the caller's resume takes
 /// the error path, or a fault delivery is made again, clear a timed call's
 /// deadline, which its sleep-list add then refuses, and release the
 /// wake-in-flight claim so its dealloc can proceed (#160). On a loss, another claimant owns the wake and the deadline,
@@ -287,7 +287,7 @@ unsafe fn rollback_uncommitted_call(
         // SAFETY: caller is a valid TCB per the caller contract, and the CAS
         // win is its episode's exclusive claim.
         unsafe {
-            crate::sched::thread::stamp_stopped_deposit(
+            crate::sched::thread::stamp_abandoned_deposit(
                 caller,
                 crate::sched::thread::ParkKind::of_blocked(parked_state),
             );
@@ -485,7 +485,7 @@ unsafe fn bind_server(
         // The bind did not commit: the turn goes back.
         // SAFETY: as for lend_and_take_turn above.
         unsafe { crate::sched::turn::untake_turn(server, caller, prior_turn) };
-        // Refused park (a stop won, or a stray coalesced wake; a pending
+        // Refused park (a teardown won, or a stray coalesced wake; a pending
         // upcall refuses neither a call's park nor a fault delivery's);
         // tear down the reply linkage. Every refusal cancels the call.
         // SAFETY: caller and server are valid; server is not yet woken.
@@ -495,7 +495,7 @@ unsafe fn bind_server(
     if deadline != 0
     {
         // A claimant may already have cleared the deadline (the server
-        // replied, or a stop cancelled the reply park, since the commit);
+        // replied, or a teardown cancelled the reply park, since the commit);
         // the add then refuses, and the claim owns the episode.
         // SAFETY: caller is the running thread, committed Blocked;
         // a sleep-list lock is a leaf.
@@ -707,7 +707,7 @@ pub unsafe fn endpoint_call(
     };
     if committed != crate::sched::ParkCommit::Committed
     {
-        // Refused park (a stop won, or a stray coalesced wake — each cancels
+        // Refused park (a teardown won, or a stray coalesced wake — each cancels
         // the call; a pending upcall refuses neither a call's park nor a fault
         // delivery's); unlink from the send queue.
         // SAFETY: ep.lock held; caller is a valid TCB.
@@ -717,14 +717,14 @@ pub unsafe fn endpoint_call(
         // SAFETY: ep.lock held.
         unsafe { ep.refresh_send_ready() };
         // ep.lock has been held continuously since the enqueue above, so
-        // this teardown is the episode's sole owner: stamp so the stopped
-        // caller's restart resumes via the disposition.
+        // this teardown is the episode's sole owner: stamp so the
+        // caller resumes via the disposition, unless it is exiting.
         // SAFETY: caller is the running thread, which owns its own
         // in_fault_delivery, and this teardown holds its park claim.
         let kind = unsafe { crate::sched::thread::ParkKind::of_sender(caller) };
         // SAFETY: as above, this teardown is the episode's exclusive claimant
         // (a failed park commit's binding teardown under the held ep.lock).
-        unsafe { crate::sched::thread::stamp_stopped_deposit(caller, kind) };
+        unsafe { crate::sched::thread::stamp_abandoned_deposit(caller, kind) };
         // SAFETY: caller is a valid TCB; context_saved is an atomic.
         unsafe {
             (*caller)
@@ -854,7 +854,7 @@ unsafe fn bind_next_sender(
     server: *mut ThreadControlBlock,
 ) -> Option<(BoundSender, *mut ThreadControlBlock)>
 {
-    // Dequeue successive senders, skipping any that died / were stopped
+    // Dequeue successive senders, skipping any that exited
     // mid-rebind. The BlockedOnSend → BlockedOnReply transition publishes the
     // reply binding (`server.reply_tcb`, the caller's `ipc_state` /
     // `blocked_on_object`), and `dealloc_object(Thread)` uses the caller's
@@ -862,7 +862,7 @@ unsafe fn bind_next_sender(
     // caller dies. `endpoint_call` keeps the two consistent by committing the
     // transition under the scheduler lock (`commit_blocked_under_local_lock`);
     // this path does the same via `commit_reply_rebind_under_local_lock`, which
-    // publishes `reply_tcb` inside that hold. If the caller died or was stopped
+    // publishes `reply_tcb` inside that hold. If the caller exited
     // concurrently the commit refuses and publishes nothing, so no stale
     // `reply_tcb` survives to fire against the freed/reused slot (#289
     // use-after-free / double-enqueue; #284 TCB-field corruption); this path
@@ -886,12 +886,12 @@ unsafe fn bind_next_sender(
         // is on no send queue, so it is not caller.
         unsafe { copy_message(caller, server) };
         // The sender's CSpace identity is copied now, before the commit
-        // publishes the binding: from that publication a canceller (a stop,
-        // a timed call's expiry, a teardown) can claim the binding and wake
+        // publishes the binding: from that publication a canceller (a
+        // timed call's expiry, a teardown) can claim the binding and wake
         // the caller, which can then exit and be freed while the receive's
         // capability transfer is still to run.
-        // SAFETY: caller dequeued from the send queue under ep.lock, which a stop
-        // or dealloc of a BlockedOnSend thread takes to unlink it, so it is
+        // SAFETY: caller dequeued from the send queue under ep.lock, which the
+        // dealloc of a BlockedOnSend thread takes to unlink it, so it is
         // live.
         let cspace = unsafe { crate::cap::CSpaceIdentity::of_thread(caller) };
         // A fault sender (kernel-synthesized delivery) parks as BlockedOnFault
@@ -921,7 +921,7 @@ unsafe fn bind_next_sender(
         }
         // Commit the rebind under the caller's scheduler lock so the
         // (ipc_state, blocked_on_object) publication is serialised with
-        // dealloc_object(Thread)'s Exited mark and SYS_THREAD_STOP.
+        // dealloc_object(Thread)'s Exited mark.
         // A timed call keeps its sleep-list entry: the timeout bounds the
         // reply park too.
         // SAFETY: caller is a valid Blocked TCB dequeued from the send queue;
@@ -932,18 +932,17 @@ unsafe fn bind_next_sender(
         {
             return Some((BoundSender { cspace }, displaced));
         }
-        // Refused: the caller is dying or stopped, and nothing was published.
-        // The send-queue dequeue above is the episode claim (and why a
-        // concurrent cancel_ipc_block's unlink lost and did not stamp): a
-        // STOPPED caller resumes on restart via this disposition, a stopped
-        // faulter delivering its fault again. Stamp
-        // before releasing the wake-in-flight gate — after the release a
-        // dying caller's dealloc may free the TCB. The refusal already
-        // removed a timed call's entry. Then skip this dead sender.
+        // Refused: the caller is dying, and nothing was published. The
+        // send-queue dequeue above is the episode claim (and why a concurrent
+        // cancel_ipc_block's unlink lost and did not stamp), so stamp it as
+        // every claimant does, before releasing the wake-in-flight gate:
+        // after the release the dying caller's dealloc may free the TCB. The
+        // refusal already removed a timed call's entry. Then skip this dead
+        // sender.
         // SAFETY: caller validated; ep.lock held, and the send-queue dequeue
         // is the episode's exclusive claim.
         unsafe {
-            crate::sched::thread::stamp_stopped_deposit(
+            crate::sched::thread::stamp_abandoned_deposit(
                 caller,
                 crate::sched::thread::ParkKind::of_blocked(parked),
             );
@@ -988,7 +987,7 @@ pub enum RecvMiss
 /// Returns [`RecvMiss::NoSender`] if no sender was available and the server is
 /// committed `BlockedOnRecv`, published in its CPU's parked-receiver slot or
 /// on the receive queue, and [`RecvMiss::ParkRefused`] if none was and the
-/// park was refused, in which case the server is withdrawn and, on a stop-won
+/// park was refused, in which case the server is withdrawn and, on a teardown
 /// or upcall refusal that won its withdrawal, its park is stamped INTERRUPTED;
 /// a refusal that lost the withdrawal leaves the claimant's deposit standing,
 /// and one for an upcall commits the park again for the claimant's wake
@@ -1106,14 +1105,14 @@ pub unsafe fn endpoint_recv(
     {
         // Refused park; unlink from the recv queue. ep.lock has been held
         // across enqueue/commit/rollback, so the rollback owns the episode.
-        // A stop-won or upcall refusal stamps INTERRUPTED so the server's
+        // A teardown or upcall refusal stamps INTERRUPTED so the server's
         // resume reports the cancellation instead of publishing a stale
         // ipc_msg; a coalesced-wake refusal leaves the deposit standing.
         // SAFETY: ep.lock held; server is a valid TCB, its slot pointer null.
         unsafe {
             let _ = ep.recv.remove(server);
         }
-        if committed == crate::sched::ParkCommit::RefusedStop
+        if committed == crate::sched::ParkCommit::RefusedCancel
         {
             // SAFETY: the rollback under the continuously held ep.lock is
             // the episode's exclusive claimant.
@@ -1163,7 +1162,7 @@ pub unsafe fn endpoint_recv(
 /// The server's record is claimable from its publish, by a call on another
 /// CPU or a drain, before its park commits: such a claim deposits and wakes,
 /// the wake coalesces, and the commit refuses (`ParkCommit::RefusedWake`), so
-/// the resume reads the deposit. A commit refused for a stop or an upcall
+/// the resume reads the deposit. A commit refused for a teardown or an upcall
 /// withdraws the record; when a claimant won it first, the server commits
 /// again with the upcall ignored ([`crate::sched::commit_blocked_claimed`]),
 /// so that it resumes only at the claimant's wake, after the deposit. A timed
@@ -1256,13 +1255,13 @@ unsafe fn park_in_slot(
         return Some(RecvMiss::NoSender);
     }
     // Refused. A won withdrawal makes the refusal the episode's owner: a
-    // stop-won or upcall refusal stamps INTERRUPTED; a coalesced-wake refusal
+    // cancelled or upcall refusal stamps INTERRUPTED; a coalesced-wake refusal
     // leaves the deposit standing.
     if table.withdraw(index, stamp)
     {
         // SAFETY: server is the running thread; both fields are atomics.
         unsafe { undo_slot_park(server) };
-        if committed == crate::sched::ParkCommit::RefusedStop
+        if committed == crate::sched::ParkCommit::RefusedCancel
         {
             // SAFETY: the won withdrawal is the episode's exclusive claim.
             unsafe {
@@ -1275,7 +1274,7 @@ unsafe fn park_in_slot(
         return Some(RecvMiss::ParkRefused);
     }
     // A lost withdrawal: a claimant owns the episode. A coalesced-wake refusal
-    // follows its deposit; a stop or an upcall refusal may come before it, so
+    // follows its deposit; a teardown or an upcall refusal may come before it, so
     // the server parks for the claimant's wake.
     // SAFETY: as for the commit above; ep is live (contract).
     Some(unsafe { settle_lost_withdrawal(ep, server, committed) })
@@ -1283,9 +1282,9 @@ unsafe fn park_in_slot(
 
 /// The end of a [`park_in_slot`] whose commit was refused (`committed`) and
 /// whose withdrawal lost: a claimant owns `server`'s episode and resumes it
-/// with its wake, after its deposit. A refusal for a stop or an upcall came
+/// with its wake, after its deposit. A refusal for a teardown or an upcall came
 /// before that wake, so the server commits again with the upcall ignored and,
-/// once committed, waits for the wake. A stop that won leaves the server to
+/// once committed, waits for the wake. A teardown that won leaves the server to
 /// its `schedule()`'s drain, which waits out the claimant's pin: the claimant
 /// set it under the endpoint's lock in the hold that won the record, so one
 /// pass through that lock orders the pin before the drain reads it. A claim
@@ -1304,7 +1303,7 @@ unsafe fn settle_lost_withdrawal(
 {
     use crate::sched::ParkCommit;
 
-    let committed = if committed == ParkCommit::RefusedStop
+    let committed = if committed == ParkCommit::RefusedCancel
     {
         // SAFETY: server is the current CPU's running thread (contract).
         unsafe {
@@ -1324,7 +1323,7 @@ unsafe fn settle_lost_withdrawal(
         // The claim cleared any deadline, so no sleep-list add is owed.
         return RecvMiss::NoSender;
     }
-    if committed == ParkCommit::RefusedStop
+    if committed == ParkCommit::RefusedCancel
     {
         #[expect(
             clippy::multiple_unsafe_ops_per_block,

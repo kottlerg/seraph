@@ -159,26 +159,6 @@ pub enum TickCharge
     Slice,
 }
 
-/// `word` as the tick of a thread running at `level` finds it: at a fair
-/// level a turn of the thread's own cut to the level's quantum, and at any other
-/// level no tick of any turn, the tag kept. A thread whose level changed thus
-/// runs on a turn no longer than its new level's slice, as its slice is cut
-/// (`PerCpuScheduler::tick_outcome`); a caller's turn that a server raised
-/// out of the fair class held is spent, so the reply sends the caller to the
-/// tail ([`Returned::RanOut`]).
-pub fn cut_to_level(word: u64, level: u8) -> u64
-{
-    if !super::is_fair_level(level)
-    {
-        return tag(word);
-    }
-    if tag(word) != 0
-    {
-        return word;
-    }
-    ticks(word).min(u64::from(super::quantum_ticks(level)))
-}
-
 /// The tick's charge of `word`: the word after it, `None` when the word
 /// holds no tick, and what it means for the slice.
 pub const fn charged(word: u64) -> (Option<u64>, TickCharge)
@@ -279,11 +259,8 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
 /// CPU writes a word of its that holds no caller's turn.
 pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 {
-    // The level is read as a hint through the pointer, without the sched_lock
-    // its writer on another CPU holds, as take_turn and the placement read it:
-    // a level changed meanwhile is the tick's to cut the turn to
-    // (cut_to_level), as it cuts the slice. No reference to the whole TCB is
-    // made, since other CPUs write its fields meanwhile.
+    // The level, fixed at creation, is read through the pointer. No reference
+    // to the whole TCB is made, since other CPUs write its fields meanwhile.
     // SAFETY: caller is a valid TCB (contract).
     let level = unsafe { (*caller).priority };
     if !super::is_fair_level(level)
@@ -293,15 +270,7 @@ pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
     // SAFETY: as above; lent_turn is atomic, so a shared reference to it is
     // sound beside the claimants' compare-and-swaps.
     let lent = unsafe { &(*caller).lent_turn };
-    let held = lent.load(Ordering::Relaxed);
-    // A turn of its own started at a level the caller has left since is cut
-    // to its level's quantum before the bind moves it, as the tick cuts it.
-    let word = cut_to_level(held, level);
-    if word != held
-    {
-        let _ = lent.compare_exchange(held, word, Ordering::Relaxed, Ordering::Relaxed);
-    }
-    if word != 0
+    if lent.load(Ordering::Relaxed) != 0
     {
         return;
     }
@@ -369,8 +338,7 @@ pub unsafe fn take_turn(
     caller: *mut ThreadControlBlock,
 ) -> Option<u64>
 {
-    // SAFETY: both valid (contract); the levels are read as hints, as the
-    // placement reads them.
+    // SAFETY: both valid (contract); a level is fixed at creation.
     let server_fair = super::is_fair_level(unsafe { (*server).priority });
     // SAFETY: as above.
     let caller_fair = super::is_fair_level(unsafe { (*caller).priority });
@@ -407,8 +375,7 @@ pub unsafe fn lend_and_take_turn(
     caller: *mut ThreadControlBlock,
 ) -> Option<u64>
 {
-    // SAFETY: both valid (contract); the levels are read as hints, as the
-    // placement reads them.
+    // SAFETY: both valid (contract); a level is fixed at creation.
     let fair = super::is_fair_level(unsafe { (*server).priority })
         && super::is_fair_level(unsafe { (*caller).priority });
     if !fair
@@ -790,23 +757,21 @@ pub unsafe fn start_turn(tcb: *mut ThreadControlBlock, priority: u8)
     };
 }
 
-/// Charge this CPU's tick to the turn `current`, the thread running here at
-/// the recorded `level`, holds in its word, if any, after cutting the word to
-/// that level ([`cut_to_level`], [`charged`]). A claimant on another CPU may
+/// Charge this CPU's tick to the turn `current`, the thread running here,
+/// holds in its word, if any ([`charged`]). A claimant on another CPU may
 /// take the turn back at any moment, so the charge is a compare-and-swap.
 ///
 /// # Safety
 /// `current` is the thread running on this CPU, a valid TCB.
-pub unsafe fn charge_tick(current: *mut ThreadControlBlock, level: u8) -> TickCharge
+pub unsafe fn charge_tick(current: *mut ThreadControlBlock) -> TickCharge
 {
     // SAFETY: current valid (contract); lent_turn is atomic.
     let word = unsafe { &(*current).lent_turn };
     let mut charge = TickCharge::Slice;
     let _ = word.try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-        let cut = cut_to_level(w, level);
-        let (after, what) = charged(cut);
+        let (after, what) = charged(w);
         charge = what;
-        after.or_else(|| (cut != w).then_some(cut))
+        after
     });
     charge
 }
@@ -957,14 +922,7 @@ mod tests
     fn tick(t: *mut ThreadControlBlock) -> TickCharge
     {
         // SAFETY: as above.
-        let level = unsafe { (*t).priority };
-        tick_at(t, level)
-    }
-
-    fn tick_at(t: *mut ThreadControlBlock, level: u8) -> TickCharge
-    {
-        // SAFETY: as above.
-        unsafe { charge_tick(t, level) }
+        unsafe { charge_tick(t) }
     }
 
     fn start(t: *mut ThreadControlBlock)
@@ -1059,48 +1017,6 @@ mod tests
         let rt = tcb(CALLER + 2, super::super::RT_PRIORITY_MIN, 10);
         start(rt);
         assert_eq!(word(rt), 0);
-    }
-
-    // Defect caught (#1732): a turn a tail wake started at one level that runs
-    // on in full after the thread's level changed, so a thread lowered to a
-    // shorter quantum, or raised into the RT class, runs past the slice its
-    // new level allows; or a caller's turn cut by its server's level.
-    #[test]
-    fn a_turn_is_cut_to_the_level_the_thread_runs_at()
-    {
-        let low = LEVEL / 2;
-        let rt = super::super::RT_PRIORITY_MIN;
-        let thread = tcb(CALLER, LEVEL, 3);
-        start(thread);
-        for _ in 1..low
-        {
-            assert_eq!(tick_at(thread, low), TickCharge::OwnTurn);
-        }
-        assert_eq!(tick_at(thread, low), TickCharge::OwnTurnEnds);
-
-        start(thread);
-        assert_eq!(tick_at(thread, rt), TickCharge::Slice);
-        assert_eq!(word(thread), 0);
-
-        // A caller's turn is the caller's: a fair level of its server's
-        // leaves it, a level outside the fair class spends it.
-        let caller = tcb(CALLER + 1, LEVEL, 5);
-        let server = tcb(SERVER, low, 4);
-        lend(caller);
-        assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick_at(server, 1), TickCharge::Callers);
-        assert_eq!(word(server), lender_tag(CALLER + 1) | 4);
-        assert_eq!(tick_at(server, rt), TickCharge::Slice);
-        assert_eq!(back(server, caller), Returned::RanOut);
-
-        // A call made before the first tick at the new level lends the cut
-        // turn.
-        let lowered = tcb(CALLER + 2, LEVEL, 3);
-        start(lowered);
-        // SAFETY: lowered is a live TCB of this test.
-        unsafe { (*lowered).priority = low };
-        lend(lowered);
-        assert_eq!(word(lowered), u64::from(low));
     }
 
     // Defect caught (#1732): a claimant that ends a call while its server has

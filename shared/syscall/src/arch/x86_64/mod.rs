@@ -5,6 +5,11 @@
 
 //! x86-64 raw syscall entry: the `SYSCALL` instruction wrappers.
 
+use syscall_abi::{
+    REGS_X86_64_FS_BASE_OFFSET, REGS_X86_64_IP_OFFSET, REGS_X86_64_RDI_OFFSET, REGS_X86_64_SIZE,
+    REGS_X86_64_SP_OFFSET,
+};
+
 /// Issue a syscall with up to 2 arguments. Returns the primary return value.
 ///
 /// # Safety
@@ -122,6 +127,47 @@ pub unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> 
     ret
 }
 
+/// Issue a syscall with 6 arguments. Returns the primary return value.
+///
+/// # Safety
+///
+/// The raw-wrapper contract in [`crate::arch`] § Safety.
+#[expect(
+    clippy::inline_always,
+    clippy::cast_possible_wrap,
+    reason = "syscall wrapper contains inline asm and must inline to the call site; the u64 \
+              syscall number is reinterpreted as an i64 register value with its bit pattern \
+              preserved"
+)]
+#[inline(always)]
+pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64
+{
+    let ret: i64;
+    let nr = nr as i64;
+    // SAFETY: inline asm issues syscall instruction per x86-64 ABI; syscall number in rax,
+    // args in rdi/rsi/rdx/r10/r8/r9; clobbers rcx/r11 as documented.
+    // The kernel may read or write user memory that pointer arguments or the registered
+    // IPC buffer name, and may change the caller's mappings, so `nomem`/`readonly` are
+    // deliberately omitted; `nostack` holds because the asm itself does not use the Rust
+    // stack.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") nr => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            in("r8")  a4,
+            in("r9")  a5,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
 /// Issue a syscall with up to 3 arguments.
 ///
 /// # Safety
@@ -160,20 +206,20 @@ pub unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64
     ret
 }
 
-/// Issue any syscall with 4 argument registers and every register the kernel
+/// Issue any syscall with all 6 argument registers and every register the kernel
 /// can write on return declared clobbered. Returns the primary return value.
 ///
 /// Unlike [`syscall3`], which declares `rdi`/`rsi`/`rdx` input-only and so
 /// serves only syscalls that return in `rax` alone, this declares every
 /// argument register (`rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`) as discarded on
 /// output, and the message registers `r12` to `r15` with them, so a syscall
-/// whose return also writes them (`SYS_SCHED_SPLIT`'s second handle in `rdx`,
+/// whose return also writes them (a second return value in `rdx`,
 /// an IPC delivery's message registers) leaves no register the compiler
-/// assumes preserved. `r8`/`r9` carry 0.
+/// assumes preserved.
 ///
 /// # Safety
 ///
-/// The `# Safety` contract of `crate::raw_syscall4`, its only caller, which
+/// The `# Safety` contract of `crate::raw_syscall6`, its only caller, which
 /// replaces the raw-wrapper contract in [`crate::arch`] § Safety. The call must
 /// leave untouched everything the calling program runs on (see that contract's
 /// four conditions). Under it any argument value is admissible, and `nr` need
@@ -186,12 +232,12 @@ pub unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64
               preserved"
 )]
 #[inline(always)]
-pub unsafe fn syscall4_any(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64
+pub unsafe fn syscall6_any(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64
 {
     let ret: i64;
     let nr = nr as i64;
     // SAFETY: inline asm issues syscall instruction per x86-64 ABI; syscall number in rax,
-    // args in rdi/rsi/rdx/r10 (r8/r9 zero); every argument register and the message
+    // args in rdi/rsi/rdx/r10/r8/r9; every argument register and the message
     // registers r12-r15 are declared clobbered because the kernel may write return values
     // into any of them, and rcx/r11 are clobbered by SYSCALL. `nomem` is omitted as in
     // `syscall3`; `nostack` holds because the asm itself does not use the Rust stack.
@@ -203,8 +249,8 @@ pub unsafe fn syscall4_any(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64
             inout("rsi") a1 => _,
             inout("rdx") a2 => _,
             inout("r10") a3 => _,
-            inout("r8") 0u64 => _,
-            inout("r9") 0u64 => _,
+            inout("r8") a4 => _,
+            inout("r9") a5 => _,
             out("r12") _,
             out("r13") _,
             out("r14") _,
@@ -301,6 +347,71 @@ pub unsafe fn syscall2_ret3(nr: u64, a0: u64, a1: u64) -> (i64, u64, u64)
         );
     }
     (ret, secondary, tertiary)
+}
+
+/// Issue a syscall with 4 arguments. Returns (primary, secondary, tertiary).
+///
+/// Used by the register read wrapper to retrieve `(copied, size, held)` from
+/// `rax`, `rdx` and `rsi`.
+///
+/// # Safety
+///
+/// The raw-wrapper contract in [`crate::arch`] § Safety.
+#[expect(
+    clippy::inline_always,
+    clippy::cast_possible_wrap,
+    reason = "syscall wrapper contains inline asm and must inline to the call site; the u64 \
+              syscall number is reinterpreted as an i64 register value with its bit pattern \
+              preserved"
+)]
+#[inline(always)]
+pub unsafe fn syscall4_ret3(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> (i64, u64, u64)
+{
+    let ret: i64;
+    let secondary: u64;
+    let tertiary: u64;
+    let nr = nr as i64;
+    // SAFETY: inline asm issues syscall instruction per x86-64 ABI; syscall number in rax,
+    // args in rdi/rsi/rdx/r10; clobbers rcx/r11, and r8/r9 defensively (IPC message
+    // registers); reads secondary return from rdx and tertiary from rsi (inout).
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") nr => ret,
+            in("rdi") a0,
+            inout("rsi") a1 => tertiary,
+            inout("rdx") a2 => secondary,
+            in("r10") a3,
+            out("rcx") _,
+            out("r11") _,
+            out("r8")  _,
+            out("r9")  _,
+            options(nostack),
+        );
+    }
+    (ret, secondary, tertiary)
+}
+
+/// The register file [`crate::thread_configure_with_tls`] writes: `entry`,
+/// `stack_ptr`, `arg` as the entry function's first argument and `tls_base` as
+/// the TLS base, every other register zero.
+///
+/// The entry function runs as if called, so its stack pointer is 8 below a
+/// multiple of 16 (System V AMD64 ABI § 3.2.2, The Stack Frame). A `stack_ptr`
+/// too low to hold that gives one the kernel refuses.
+pub fn entry_regs(
+    entry: u64,
+    stack_ptr: u64,
+    arg: u64,
+    tls_base: u64,
+) -> [u64; REGS_X86_64_SIZE / 8]
+{
+    let mut regs = [0u64; REGS_X86_64_SIZE / 8];
+    regs[REGS_X86_64_IP_OFFSET / 8] = entry;
+    regs[REGS_X86_64_SP_OFFSET / 8] = (stack_ptr & !0xF).wrapping_sub(8);
+    regs[REGS_X86_64_RDI_OFFSET / 8] = arg;
+    regs[REGS_X86_64_FS_BASE_OFFSET / 8] = tls_base;
+    regs
 }
 
 /// Issue `SYS_IPC_CALL`: `a0` to `a3` in `rdi`, `rsi`, `rdx`, `r10`, and the

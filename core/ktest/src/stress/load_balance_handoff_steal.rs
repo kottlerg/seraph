@@ -41,9 +41,8 @@
 //!
 //! ## Anti-vacuous guard
 //!
-//! The `cs == 0` sub-window is not observable from userspace, so (as in
-//! `stop_reply_race`/`stop_resume_race`) the guard proves the *armable setup*,
-//! not the exact stolen interleaving:
+//! The `cs == 0` sub-window is not observable from userspace, so the guard
+//! proves the *armable setup*, not the exact stolen interleaving:
 //!   * **Churn volume** — clients fold completed round-trips into [`ROUNDTRIPS`];
 //!     the controller asserts `== NUM_PAIRS` times the round-trips each client
 //!     issued ([`ITERS`]), so every client completed every
@@ -95,7 +94,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_info_thread_placement,
-    ipc_buffer_set, notification_send, notification_wait, system_info, thread_exit,
+    notification_send, notification_wait, system_info, thread_exit,
 };
 use syscall_abi::{
     RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT, SystemInfoType, THREAD_PLACEMENT_FRONT_STEALS,
@@ -131,12 +130,10 @@ const PULL_GUARD_MAX_CPUS: u64 = 32;
 /// Notification NOTIFY right — what a client needs to `notification_send`.
 const RIGHTS_SIGNAL: u64 = syscall_abi::RIGHTS_NTF_NOTIFY;
 
-/// A page-aligned 4 KiB IPC buffer page (512 `u64` words, the same shape as ktest's
-/// own `IPC_BUF`). One per concurrent child: clients and servers issue IPC
-/// simultaneously on different CPUs, so they must not share a page (that would
-/// be a data race in the *test*, not the kernel bug under test — see
-/// `stop_reply_race`). Indices `[0, NUM_PAIRS)` are clients, `[NUM_PAIRS,
-/// 2*NUM_PAIRS)` are servers.
+/// A page-aligned 4 KiB IPC buffer page (512 `u64` words, the same shape as ktest's own `IPC_BUF`).
+/// One per concurrent child: clients and servers issue IPC simultaneously on different CPUs, so
+/// they must not share a page (that would be a data race in the *test*, not the kernel bug under
+/// test). Indices `[0, NUM_PAIRS)` are clients, `[NUM_PAIRS, 2*NUM_PAIRS)` are servers.
 #[repr(C, align(4096))]
 struct IpcBufPage([u64; 512]);
 
@@ -235,7 +232,12 @@ pub fn run(ctx: &TestContext) -> TestResult
             .map_err(|_| "stress::load_balance_handoff_steal: cap_create_endpoint failed")?;
         *ep_slot = ep;
 
-        let server = spawn::new_child(ctx)
+        let server_page = crate::elem_ptr_mut(
+            core::ptr::addr_of_mut!(IPC_BUFS),
+            NUM_PAIRS.saturating_add(j),
+        )
+        .ok_or("stress::load_balance_handoff_steal: server IPC page index past its array")?;
+        let server = spawn::new_child_with_buffer(ctx, server_page as u64)
             .map_err(|_| "stress::load_balance_handoff_steal: spawn server failed")?;
         let server_ep = cap_copy(ep, server.cs, RIGHTS_EP_RECEIVE)
             .map_err(|_| "stress::load_balance_handoff_steal: cap_copy server ep failed")?;
@@ -310,7 +312,9 @@ pub fn run(ctx: &TestContext) -> TestResult
     // ── Clients: UNPINNED (AFFINITY_ANY) so the balancer may steal them. ─────
     for (i, (client_slot, &ep)) in clients.iter_mut().zip(eps.iter()).enumerate()
     {
-        let client = spawn::new_child(ctx)
+        let client_page = crate::elem_ptr_mut(core::ptr::addr_of_mut!(IPC_BUFS), i)
+            .ok_or("stress::load_balance_handoff_steal: client IPC page index past its array")?;
+        let client = spawn::new_child_with_buffer(ctx, client_page as u64)
             .map_err(|_| "stress::load_balance_handoff_steal: spawn client failed")?;
         let client_ep = cap_copy(ep, client.cs, RIGHTS_EP_SEND_GRANT)
             .map_err(|_| "stress::load_balance_handoff_steal: cap_copy client ep failed")?;
@@ -430,13 +434,15 @@ pub fn run(ctx: &TestContext) -> TestResult
     if front_steals != 0
     {
         return Err(
-            "stress::load_balance_handoff_steal: a pull took a thread from a front segment its scan skips",
+            "stress::load_balance_handoff_steal: a pull took a thread from a front segment its \
+             scan skips",
         );
     }
     if client_pulls == 0 && cpus <= PULL_GUARD_MAX_CPUS
     {
         return Err(
-            "stress::load_balance_handoff_steal: the balancer pulled no client (steal path unarmed)",
+            "stress::load_balance_handoff_steal: the balancer pulled no client (steal path \
+             unarmed)",
         );
     }
 
@@ -461,21 +467,13 @@ extern "C" fn client_entry(arg: u64) -> !
         thread_exit()
     };
     let buf = page.cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        notification_send(done, done_bit).ok();
-        thread_exit()
-    }
 
     let msg = IpcMessage::new(0);
     let mut completed = 0u64;
     let mut cpu_mask = sample_cpu_bit();
     for n in 0..ITERS
     {
-        // SAFETY: `buf` was registered as this thread's IPC buffer above.
+        // SAFETY: `buf` is the IPC buffer this thread was created with.
         if unsafe { ipc::ipc_call(ep, &msg, buf) }.is_ok()
         {
             completed = completed.saturating_add(1);
@@ -513,25 +511,18 @@ extern "C" fn server_entry(arg: u64) -> !
         thread_exit()
     };
     let buf = page.cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        thread_exit()
-    }
 
     let reply = IpcMessage::new(0);
     // A failed send fails the controller's bounded wait for the bit.
     notification_send(ready, 1u64 << idx).ok();
     loop
     {
-        // SAFETY: `buf` was registered as this thread's IPC buffer above.
+        // SAFETY: `buf` is the IPC buffer this thread was created with.
         match unsafe { ipc::ipc_recv(ep, buf) }
         {
             Ok(_) =>
             {
-                // SAFETY: same registered buffer; reply to the bound caller.
+                // SAFETY: same buffer; reply to the bound caller.
                 let _ = unsafe { ipc::ipc_reply(&reply, buf) };
             }
             // Endpoint gone (teardown raced the delete) — nothing left to serve.

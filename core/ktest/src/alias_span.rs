@@ -24,9 +24,9 @@
 //! Syscalls) leaves its argument registers advanced, its syscall-number
 //! register as the thread entered with it, and its instruction pointer at the
 //! syscall instruction; [`AliasSpan::is_continuation`] and [`ip_at_syscall`]
-//! read them from a `SYS_THREAD_READ_REGS` frame, as `crate::zero_loop` does
-//! for a continued `SYS_MEMORY_ZERO` with [`ip_at_syscall`] and the argument
-//! offsets here.
+//! read them from a `SYS_THREAD_READ_REGS` frame, as
+//! `integration::memory_zero_held` does for a continued `SYS_MEMORY_ZERO`
+//! with the argument offsets here.
 
 use syscall::{
     cap_create_aspace, cap_create_cspace, cap_delete, cap_info, mem_map, mem_unmap_reclaim,
@@ -107,7 +107,7 @@ impl<'a> AliasSpan<'a>
         let pool = leaf_tables
             .saturating_add(leaf_tables.div_ceil(PIECE_PAGES))
             .saturating_add(POOL_SLACK_PAGES);
-        let Ok(aspace) = cap_create_aspace(ctx.memory_base, 0, pool)
+        let Ok(aspace) = cap_create_aspace(ctx.memory_base, pool)
         else
         {
             if memory_merge(ctx.memory_base, piece).is_err()
@@ -171,7 +171,7 @@ impl<'a> AliasSpan<'a>
     /// be deleted.
     pub fn all_unmapped(&self) -> Result<bool, &'static str>
     {
-        match cap_create_cspace(self.piece, 0, 1)
+        match cap_create_cspace(self.piece, 1)
         {
             Ok(cs) =>
             {
@@ -252,31 +252,23 @@ impl Drop for AliasSpan<'_>
     }
 }
 
-/// Whether the 4 bytes at the instruction pointer of the register file
-/// `regs` are the architecture's syscall instruction (x86-64 `syscall`,
-/// bytes `0F 05`; riscv64 `ecall`, the word `0x0000_0073`).
+/// The architecture's syscall instruction (x86-64 `syscall`; riscv64 `ecall`).
+#[cfg(target_arch = "x86_64")]
+pub const SYSCALL_INSN: [u8; 2] = [0x0F, 0x05];
+/// The architecture's syscall instruction (x86-64 `syscall`; riscv64 `ecall`).
+#[cfg(target_arch = "riscv64")]
+pub const SYSCALL_INSN: [u8; 4] = [0x73, 0x00, 0x00, 0x00];
+
+/// Whether the instruction pointer of the register file `regs`, a thread's of
+/// ktest's own space, is at a syscall instruction.
 #[must_use]
 pub fn ip_at_syscall(regs: &[u8]) -> bool
 {
-    let Ok(ip) = crate::spawn::reg_word(regs, crate::arch::IP_OFFSET)
-    else
-    {
-        return false;
-    };
-    if ip == 0
-    {
-        return false;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: the instruction pointer of a ktest thread lies in ktest's
-        // own mapped image, which is readable.
-        unsafe { core::ptr::read_unaligned(ip as *const u16) == 0x050F }
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        // SAFETY: the instruction pointer of a ktest thread lies in ktest's
-        // own mapped image, which is readable.
-        unsafe { core::ptr::read_unaligned(ip as *const u32) == 0x0000_0073 }
-    }
+    crate::spawn::reg_word(regs, crate::arch::IP_OFFSET).is_ok_and(|ip| {
+        // SAFETY: the instruction pointer of a ktest thread lies in ktest's own
+        // mapped image, which is readable, or reads 0, which is tested first.
+        ip != 0
+            && unsafe { core::ptr::read_unaligned(ip as *const [u8; SYSCALL_INSN.len()]) }
+                == SYSCALL_INSN
+    })
 }

@@ -11,19 +11,16 @@
 //!
 //! ## Allocation pattern
 //!
-//! Most kernel objects are *retyped* from a Memory capability with the
-//! `Retype` right: the kernel allocates a sub-region inside the Memory cap's
-//! backing memory via [`crate::cap::retype::retype_allocate`], constructs
-//! the object in place at the returned offset, and stores the source
-//! `MemoryObject`'s header pointer in `header.ancestor` so dealloc can
-//! reclaim the bytes back to the source cap. Init's bootstrap state
-//! (the root `CSpace`, which is init's `CSpace`, and init's `AddressSpace`
-//! and `Thread`) and the Phase-7 boot-time identity wrappers are retyped from the SEED reserve
-//! (`boot_retype_*`, `mint_phase7_body`) and carry the SEED ancestor. The
-//! bodies a split or an `Mmio`, `IoPort`, or `Interrupt` copy creates at
-//! runtime are chunks of
-//! the receiving `CSpace`'s body arena ([`CSpaceKernelObject::alloc_body`]) and
-//! carry the arena page that holds them ([`ArenaPage`]) as their ancestor.
+//! Most kernel objects are *retyped* from a Memory capability with the `Retype` right: the kernel
+//! allocates a sub-region inside the Memory cap's backing memory via
+//! [`crate::cap::retype::retype_allocate`], constructs the object in place at the returned offset,
+//! and stores the source `MemoryObject`'s header pointer in `header.ancestor` so dealloc can
+//! reclaim the bytes back to the source cap. Init's bootstrap state (the root `CSpace`, which is
+//! init's `CSpace`, and init's `AddressSpace` and `Thread`) and the Phase-7 boot-time identity
+//! wrappers are retyped from the SEED reserve (`boot_retype_*`, `mint_phase7_body`) and carry the
+//! SEED ancestor. The bodies a Memory split or a `SYS_CAP_DERIVE` of a range capability creates at
+//! runtime are chunks of the receiving `CSpace`'s body arena ([`CSpaceKernelObject::alloc_body`])
+//! and carry the arena page that holds them ([`ArenaPage`]) as their ancestor.
 //!
 //! Deallocation: read `header.obj_type` from the raw pointer, drop the
 //! object in place, and return its bytes to its ancestor: `retype_free`
@@ -772,10 +769,10 @@ impl Drop for MemoryReadGuard<'_>
 }
 
 /// Most copies of one range-capability lineage that may be live at once: the
-/// `SYS_CAP_COPY`, `SYS_CAP_DERIVE`, and `SYS_CAP_DERIVE_BADGE` copies of an
-/// `Mmio`, `IoPort`, or `Interrupt` capability, each a fresh object funded by
-/// the arena of the `CSpace` that receives it ([`object_for_new_slot`]). A copy
-/// past it returns `QuotaExceeded` rather than carry the lineage count into
+/// `SYS_CAP_DERIVE` children of an `Mmio`, `IoPort`, or `Interrupt`
+/// capability, over its whole range or part of it, each a fresh object funded
+/// by the arena of the `CSpace` that receives it ([`object_for_new_slot`]). A
+/// copy past it returns `QuotaExceeded` rather than carry the lineage count into
 /// [`ROOT_SHARE`]. The bound is the count's encoding, not a capacity: each copy
 /// costs its funder a 72-byte slot and a 128-byte chunk, so the limit's
 /// 2^31 - 1 copies would hold more than 400 GiB of `CSpace` pools against one
@@ -784,16 +781,17 @@ pub const RANGE_COPY_LIMIT: u32 = ROOT_SHARE - 1;
 
 /// The lineage an `Mmio`, `IoPort`, or `Interrupt` object belongs to.
 ///
-/// A boot mint, a range split, or an `Mmio` merge produces a lineage *root*;
-/// copying a capability of any of these types produces a fresh object whose
-/// lineage names that root, so each capability slot owns its own object and the
-/// mappings, port bindings, or interrupt binding made through it are withdrawn
-/// when that object is freed (docs/capability-model.md § Interrupt, § Mmio,
-/// § `IoPort`). The root's `live` holds
-/// [`ROOT_SHARE`] while the root has references (dropped when its reference
-/// count reaches zero) plus one per live copy; the root's body is freed when
-/// `live` reaches zero, so a copy's lineage pointer never dangles, and the copy
-/// limit counts copies alone, whether the root is still referenced or not.
+/// A boot mint, or a message-signaled `Interrupt` mint, produces a lineage
+/// *root*; deriving from a capability of any of these types produces a fresh
+/// object, over the same range or part of it, whose lineage names that root, so
+/// each capability slot owns its own object and the mappings, port bindings, or
+/// interrupt binding made through it are withdrawn when that object is freed
+/// (docs/capability-model.md § Interrupt, § Mmio, § `IoPort`). The root's
+/// `live` holds [`ROOT_SHARE`] while the root has references (dropped when its
+/// reference count reaches zero) plus one per live copy; the root's body is
+/// freed when `live` reaches zero, so a copy's lineage pointer never dangles,
+/// and the copy limit counts copies alone, whether the root is still referenced
+/// or not.
 #[repr(C)]
 pub struct RangeLineage
 {
@@ -1023,8 +1021,8 @@ pub struct MmioObject
     pub base: u64,
     /// Size of the MMIO region in bytes.
     pub size: u64,
-    /// Flags word; always `0` today (boot mints set `0`, `sys_mmio_split` and
-    /// copies take the source's value, and no mapping path reads it).
+    /// Flags word; always `0` today (boot mints set `0`, derived children take
+    /// the source's value, and no mapping path reads it).
     pub flags: u32,
     _pad: u32,
     /// The lineage this object belongs to (see [`RangeLineage`]).
@@ -1042,8 +1040,8 @@ const _: () = assert!(core::mem::size_of::<MmioObject>() <= 128);
 impl MmioObject
 {
     /// A lineage-root `Mmio` object over `[base, base + size)`, with SEED as its
-    /// ancestor; a split or copy restamps it with its funding `CSpace`
-    /// ([`CSpaceKernelObject::alloc_body`]).
+    /// ancestor; a body allocated in an arena is restamped with its funding
+    /// `CSpace` ([`CSpaceKernelObject::alloc_body`]).
     pub fn new_root(base: u64, size: u64, flags: u32) -> Self
     {
         Self {
@@ -1241,7 +1239,7 @@ impl MmioObject
 ///
 /// A cap with `count == 1` is a single-IRQ cap usable with
 /// `sys_irq_register` / `sys_irq_ack`. Wider caps are delegatable
-/// range authorities: narrow them with `sys_irq_split` before use.
+/// range authorities: derive a one-line child to use a line of the range.
 ///
 /// A message-signaled target's cap (`SYS_IRQ_MSG_ALLOC`) is a lineage root over
 /// its one id (`irq::is_message`), and that root, funded by the minting
@@ -1279,8 +1277,8 @@ const _: () = assert!(core::mem::size_of::<InterruptObject>() <= 128);
 impl InterruptObject
 {
     /// A lineage-root, unbound `Interrupt` object over `count` lines from
-    /// `start`, with SEED as its ancestor; a split or copy restamps it with its
-    /// funding `CSpace` ([`CSpaceKernelObject::alloc_body`]).
+    /// `start`, with SEED as its ancestor; a body allocated in an arena is
+    /// restamped with its funding `CSpace` ([`CSpaceKernelObject::alloc_body`]).
     pub fn new_root(start: u32, count: u32) -> Self
     {
         Self {
@@ -1318,8 +1316,8 @@ pub struct IoPortObject
 impl IoPortObject
 {
     /// A lineage-root `IoPort` object over `size` ports from `base` (`size == 0`
-    /// for all 65536), with SEED as its ancestor; a split or copy restamps it
-    /// with its funding `CSpace` ([`CSpaceKernelObject::alloc_body`]).
+    /// for all 65536), with SEED as its ancestor; a body allocated in an arena is
+    /// restamped with its funding `CSpace` ([`CSpaceKernelObject::alloc_body`]).
     pub fn new_root(base: u16, size: u16) -> Self
     {
         Self {
@@ -1332,6 +1330,23 @@ impl IoPortObject
             _pad: 0,
             lineage: RangeLineage::new_root(),
         }
+    }
+
+    /// The `base` and `size` fields of an object over `ports` ports from
+    /// `base`.
+    ///
+    /// # Errors
+    /// `InvalidArgument` for a range that no port space holds.
+    pub fn encode(base: u64, ports: u64) -> Result<(u16, u16), syscall::SyscallError>
+    {
+        let invalid = |_| syscall::SyscallError::InvalidArgument;
+        let base = u16::try_from(base).map_err(invalid)?;
+        let size = match ports
+        {
+            65536 => 0,
+            _ => u16::try_from(ports).map_err(invalid)?,
+        };
+        Ok((base, size))
     }
 
     /// The number of ports the object covers (65536 for the root encoding).
@@ -1351,12 +1366,10 @@ impl IoPortObject
 /// Kernel object for scheduling control authority (`SchedControl` capability).
 ///
 /// Carries the priority band `[min, max]` the cap authorises. Holding a
-/// `SchedControl` cap whose band covers a level is the authority to assign
-/// that level via `SYS_THREAD_SET_PRIORITY`, or to create a thread at it via
-/// `SYS_CAP_CREATE_THREAD`'s priority arguments (creation at the floor,
+/// `SchedControl` cap whose band covers a level is the authority to create a
+/// thread at that level (`SYS_CAP_CREATE_THREAD`; creation at the floor,
 /// `PRIORITY_MIN`, needs no `SchedControl`). The root cap (spanning the full
-/// userspace range) is minted at boot; narrower bands are produced by
-/// `SYS_SCHED_SPLIT`.
+/// userspace range) is minted at boot; `SYS_CAP_DERIVE` makes narrower ones.
 #[repr(C)]
 pub struct SchedControlObject
 {
@@ -1365,6 +1378,30 @@ pub struct SchedControlObject
     pub min: u8,
     /// Highest priority level this cap authorises (inclusive).
     pub max: u8,
+}
+
+impl SchedControlObject
+{
+    /// The lowest and highest level of the part of the band that `range`
+    /// names.
+    ///
+    /// # Errors
+    /// As for [`SubRange::within`](super::sub_range::SubRange::within).
+    pub fn band_within(
+        &self,
+        range: super::sub_range::SubRange,
+    ) -> Result<(u8, u8), syscall::SyscallError>
+    {
+        let (min, levels) = range.within(
+            u64::from(self.min),
+            u64::from(self.max.saturating_sub(self.min)).saturating_add(1),
+        )?;
+        // At least one level, so the highest is at or above the lowest; both
+        // lie in this band, so they fit its u8.
+        let max = min.saturating_add(levels.saturating_sub(1));
+        let level = |l: u64| u8::try_from(l).map_err(|_| syscall::SyscallError::InvalidArgument);
+        Ok((level(min)?, level(max)?))
+    }
 }
 
 /// Kernel object for SBI forwarding authority (`SbiControl` capability).
@@ -1406,11 +1443,11 @@ pub struct KernelLogObject
 /// Kernel object for performance-counter authority (`PmuControl`
 /// capability).
 ///
-/// There is exactly one `PmuControl` object, created at boot. Grants the
-/// holder authority to read the PMU's description (`SYS_PMU_INFO`), to program
-/// user counters on the CPU it runs on (`SYS_PMU_CONFIGURE`), and to grant a
-/// thread user-mode counter reads (`SYS_PMU_BIND`); it carries no fields, the
-/// counters being per-CPU state.
+/// There is exactly one `PmuControl` object, created at boot. Grants the holder
+/// authority to read the PMU's description (`CAP_INFO_PMU_COUNTERS`), to
+/// program user counters on the CPU it runs on (`SYS_PMU_CONFIGURE`), and to
+/// grant a thread user-mode counter reads (`SYS_PMU_BIND`); it carries no
+/// fields, the counters being per-CPU state.
 #[repr(C)]
 pub struct PmuControlObject
 {
@@ -1442,7 +1479,7 @@ unsafe impl Sync for ThreadObject {}
 
 /// Number of donation records held inline in a wrapper's [`PagePool`].
 ///
-/// The create-time slab occupies record 0; the next fifteen augment-mode
+/// The create-time slab occupies record 0; the next fifteen
 /// donations fill the rest. Further donations spill into record pages
 /// carved from the donations themselves (see `PagePool::add_donation`).
 const INLINE_RECORDS: usize = 16;
@@ -1622,7 +1659,7 @@ impl BatchWindows
 
     /// Count one step of `weight` units, as an event-queue creation counts
     /// a step of its ring or its observer pool by its bytes
-    /// (`syscall::cap`, `sys_cap_create_event_queue`); `true` when a window opens
+    /// (`syscall::create`, `build_event_queue`); `true` when a window opens
     /// before it: when the units since the last window, with this step's,
     /// would pass `size`. A batch so holds at most `size` units, or one
     /// step heavier than `size` alone, and no window opens before the first
@@ -1647,9 +1684,7 @@ impl BatchWindows
 /// chooses, and so do the retype free's clear of a dead object's bytes
 /// between its batches (`cap::retype`, § Freed bytes), an event-queue
 /// creation between the batches of its ring and observer pool
-/// (`syscall::cap`, `sys_cap_create_event_queue`), an explicit
-/// placement's pre-grow between its `CSpace`-lock holds
-/// (`syscall::cap`, `pre_grow_for_explicit_slot`), every derivation-lock
+/// (`syscall::create`, `build_event_queue`), every derivation-lock
 /// loop between its holds
 /// ([`DerivationLock::write_unlock_between_batches`](crate::cap::derivation::DerivationLock::write_unlock_between_batches))
 /// a dying `CSpace`'s pass over its arena pages
@@ -1670,8 +1705,8 @@ impl BatchWindows
 /// Derivation Lock; core/kernel/docs/memory-internals.md § Interrupt Windows
 /// of the Mapping Syscalls).
 ///
-/// No lock may be held across it. Every pool is created, every retyped
-/// object freed, and every explicit placement pre-grown, after the timer is
+/// No lock may be held across it. Every pool is created, and every retyped
+/// object freed, after the timer is
 /// initialised, which enables interrupts with the trap vector in place, so
 /// every caller runs where interrupts may be taken; the idle drain, which
 /// runs with them enabled, keeps them enabled.
@@ -1832,8 +1867,8 @@ impl PagePool
     ///
     /// `Err(())` only when there is no record space and `pool_pages == 0`,
     /// so the donation cannot supply a record page; nothing is recorded,
-    /// seeded, or credited then. No current caller can provoke it — an
-    /// augment always carries a pool page and a create finds record 0
+    /// seeded, or credited then. No current caller can provoke it — a
+    /// donation always carries a pool page and a create finds record 0
     /// vacant — so the callers' rollbacks are the contract for a future
     /// caller, not a reachable path. A `pool_pages` above `total_pages`, a
     /// caller error, is refused the same way. The record is written under the first lock
@@ -2159,16 +2194,14 @@ pub struct AddressSpaceObject
 {
     pub header: KernelObjectHeader,
     /// Pointer to the `AddressSpace`, constructed in place in the wrapper
-    /// page immediately after this struct (`sys_cap_create_aspace`,
+    /// page immediately after this struct (`build_address_space`,
     /// `boot_retype_aspace`); the PT pool below is retype-backed too.
     pub address_space: *mut crate::mm::address_space::AddressSpace,
     /// Bytes available to back new intermediate page-table pages on `mem_map`.
     ///
     /// Starts at `0`; credited with the pool pages each donation seeds — the
-    /// create-time slab's pool pages, then each augment-mode donation (see
+    /// create-time slab's pool pages, then each `SYS_POOL_DONATE` donation (see
     /// `PagePool::add_donation`).
-    /// Refilled via augment-mode on `SYS_CAP_CREATE_ASPACE`
-    /// (`cap_create_aspace(memory_cap, target_aspace_cap, init_pages)`).
     /// `mem_map` returns `OutOfMemory` if a new PT page is needed but the
     /// budget is exhausted.
     pub pt_growth_budget_bytes: AtomicU64,
@@ -2203,7 +2236,7 @@ impl AddressSpaceObject
 {
     /// The object whose wrapper page holds `aspace`: every `AddressSpace` is
     /// constructed in place directly after its object, at offset
-    /// `size_of::<AddressSpaceObject>()` of the page (`sys_cap_create_aspace`,
+    /// `size_of::<AddressSpaceObject>()` of the page (`build_address_space`,
     /// `boot_retype_aspace`). Pointer arithmetic only; nothing is read.
     #[expect(
         clippy::cast_ptr_alignment,
@@ -2236,10 +2269,8 @@ pub struct CSpaceKernelObject
     /// Bytes available to back new slot pages when the `CSpace` grows.
     ///
     /// Starts at `0`; credited with the pool pages each donation seeds — the
-    /// create-time slab's pool pages, then each augment-mode donation (see
+    /// create-time slab's pool pages, then each `SYS_POOL_DONATE` donation (see
     /// `PagePool::add_donation`).
-    /// Refilled via augment-mode on `SYS_CAP_CREATE_CSPACE`
-    /// (`cap_create_cspace(memory_cap, target_cspace_cap, init_pages)`).
     /// `CSpace::grow` returns `OutOfMemory` if a new slot page is needed but the
     /// budget is exhausted.
     pub cspace_growth_budget_bytes: AtomicU64,
@@ -2429,7 +2460,7 @@ impl AddressSpaceObject
     /// create-time donation, so its page-table pages come from its own pool.
     ///
     /// Both constructors record the donation before the object is published
-    /// (`sys_cap_create_aspace` rolls the create back, and
+    /// (`build_address_space` rolls the create back, and
     /// `boot_retype_aspace` halts the boot, if `add_donation` fails; record 0
     /// of a new pool is always vacant), and record 0 is cleared only at
     /// dealloc. So the check cannot fail on a live object, and no map
@@ -3209,16 +3240,14 @@ unsafe fn deferred_link(ptr: NonNull<KernelObjectHeader>) -> *mut *mut KernelObj
 ///
 /// The release half of a syscall's pin ([`crate::syscall::PinnedCap`]), of the
 /// reference a moved capability's freed source slot held
-/// (`cap::transfer::release_moved_object`), of the slot references a range
-/// split's consumed original and a memory merge's consumed tail held, of a
-/// copy's or derive's unpublished new-slot reference, of the address-space
-/// reference an Mmio mapping record held (`MmioObject::withdraw_mappings`), of
-/// the fault-handler binding a rebind or unbind replaces
-/// (`sys_thread_set_fault_handler` and `sys_thread_inherit_fault_handler`,
-/// through `ipc::fault::release_endpoints`), of the Notification reference an
-/// interrupt binding a rebind replaces (`sys_irq_register`), of the endpoint
-/// pin a fault delivery holds until before its park
-/// (`ipc::fault::fault_dispatch`), and of the address-space pin a
+/// (`cap::transfer::release_moved_object`), of the slot reference a memory
+/// merge's consumed tail held, of a derive's unpublished new-slot reference, of
+/// the address-space reference an Mmio mapping record held
+/// (`MmioObject::withdraw_mappings`), of the fault-handler binding a rebind or
+/// unbind replaces (`sys_thread_set_fault_handler`, through
+/// `ipc::fault::release_endpoints`), of the Notification reference an interrupt
+/// binding a rebind replaces (`sys_irq_register`), of the endpoint pin a fault
+/// delivery holds until before its park (`ipc::fault::fault_dispatch`), and of the address-space pin a
 /// thread-memory syscall takes on the space a thread executes in
 /// (`sched::pin_thread_aspace`, released when the syscall's `AspacePin`
 /// drops). Pins, moves, and mapping records may name an object bound to the
@@ -3529,7 +3558,7 @@ unsafe fn reclaim_deferred_stack()
 ///
 /// Reached only when the running thread is `Exited`, which the idle-loop
 /// drain can never be: an idle TCB is unregistered, binds no `CSpace` or
-/// address space, and is named by no capability, so no teardown or stop
+/// address space, and is named by no capability, so no teardown
 /// can mark it. Every caller is therefore on the syscall path (a handler,
 /// or the epilogue drain), where interrupts are disabled.
 ///
@@ -4041,19 +4070,20 @@ unsafe fn release_range_object<T>(
     false
 }
 
-/// The object a new capability slot made by `SYS_CAP_COPY`, `SYS_CAP_DERIVE`,
-/// or `SYS_CAP_DERIVE_BADGE` from a slot naming `src` references, with the
-/// reference the new slot holds already taken.
+/// The object a new capability slot that `SYS_CAP_DERIVE` makes from a slot
+/// naming `src` references, over the part of `src`'s range that `range` names,
+/// with the reference the new slot holds already taken.
 ///
 /// For an `Mmio`, `IoPort`, or `Interrupt` capability this is a fresh object
-/// over the same range, in `src`'s lineage, funded by the arena of `dest`, the
-/// `CSpace` that receives the new slot, so mappings, port bindings, and the
-/// interrupt binding made through the new capability are withdrawn when it is
-/// deleted, consumed by a split (an `Mmio` also by a merge), or revoked through
-/// an ancestor, whatever other capabilities to the range survive
-/// (docs/capability-model.md § Interrupt, § Mmio, § `IoPort`); an `Interrupt`
-/// copy starts unbound. Every other type shares `src`, whose reference count is
-/// incremented.
+/// in `src`'s lineage, funded by the arena of `dest`, the `CSpace` that
+/// receives the new slot, so mappings, port bindings, and the interrupt
+/// binding made through the new capability are withdrawn when it is deleted or
+/// revoked through an ancestor, whatever other capabilities to the range
+/// survive (docs/capability-model.md § Interrupt, § Mmio, § `IoPort`); a fresh
+/// `Interrupt` starts unbound. A `SchedControl` over part of the band is a
+/// fresh object of `dest`'s arena too; it records nothing made through it, so
+/// it has no lineage. Every other new slot shares `src`, whose reference count
+/// is incremented.
 ///
 /// The caller releases the returned reference with [`release_ref`] if the
 /// slot is never published.
@@ -4062,10 +4092,12 @@ unsafe fn release_range_object<T>(
 /// the value each tag arm masks `src` by.
 ///
 /// # Errors
-/// For `Mmio`, `IoPort`, and `Interrupt`: `QuotaExceeded` when the lineage
-/// already has [`RANGE_COPY_LIMIT`] live copies, and `OutOfMemory` when
-/// `dest`'s arena cannot back the copy. For every other type: `QuotaExceeded`
-/// when `src`'s reference count is at [`REF_COUNT_LIMIT`].
+/// `InvalidArgument` when `range` does not lie in `src`'s, is not page-aligned
+/// for an `Mmio`, or names a part of a type without a range. For `Mmio`,
+/// `IoPort`, and `Interrupt`: `QuotaExceeded` when the lineage already has
+/// [`RANGE_COPY_LIMIT`] live copies. For every fresh object: `OutOfMemory`
+/// when `dest`'s arena cannot back it. For a shared one: `QuotaExceeded` when
+/// `src`'s reference count is at [`REF_COUNT_LIMIT`].
 ///
 /// # Safety
 /// `src` is the live object of a slot tagged `tag`, pinned by the caller,
@@ -4076,6 +4108,7 @@ pub unsafe fn object_for_new_slot(
     tag: crate::cap::slot::CapTag,
     hidden_tag: usize,
     src: NonNull<KernelObjectHeader>,
+    range: super::sub_range::SubRange,
     dest: *mut crate::cap::cspace::CSpace,
 ) -> Result<NonNull<KernelObjectHeader>, syscall::SyscallError>
 {
@@ -4101,60 +4134,56 @@ pub unsafe fn object_for_new_slot(
         {
             // SAFETY: tag Mmio; src pinned (contract); `typed` returns src for it.
             let mo = unsafe { &*typed(CapTag::Mmio).cast::<MmioObject>() };
-            let root = mo.lineage.root_of(src);
-            // SAFETY: src is a pinned member of root's lineage, so root's live
-            // count is above zero.
-            let lineage = unsafe { RangeLineage::reserve_copy(root) }?;
-            let mut body = MmioObject::new_root(mo.base, mo.size, mo.flags);
-            body.lineage = lineage;
-            // SAFETY: dest is pinned (contract).
-            unsafe { arena_of(dest) }
-                .and_then(|funder| funder.alloc_body(body))
-                .inspect_err(|_| {
-                    // SAFETY: undoes the reservation above; src's own share keeps
-                    // root's count above zero.
-                    unsafe { lineage_of(root) }
-                        .live
-                        .fetch_sub(1, Ordering::AcqRel);
+            let (base, size) = range.pages_within(mo.base, mo.size)?;
+            // SAFETY: src is pinned and mo's header, dest is pinned (contract).
+            unsafe {
+                lineage_copy(src, &mo.lineage, dest, |lineage| MmioObject {
+                    lineage,
+                    ..MmioObject::new_root(base, size, mo.flags)
                 })
+            }
         }
         CapTag::IoPort =>
         {
             // SAFETY: tag IoPort; src pinned (contract); `typed` returns src for it.
             let po = unsafe { &*typed(CapTag::IoPort).cast::<IoPortObject>() };
-            let root = po.lineage.root_of(src);
-            // SAFETY: as the Mmio arm.
-            let lineage = unsafe { RangeLineage::reserve_copy(root) }?;
-            let mut body = IoPortObject::new_root(po.base, po.size);
-            body.lineage = lineage;
-            // SAFETY: as the Mmio arm.
-            unsafe { arena_of(dest) }
-                .and_then(|funder| funder.alloc_body(body))
-                .inspect_err(|_| {
-                    // SAFETY: as the Mmio arm.
-                    unsafe { lineage_of(root) }
-                        .live
-                        .fetch_sub(1, Ordering::AcqRel);
+            let (base, ports) = range.within(u64::from(po.base), u64::from(po.port_count()))?;
+            let (base, size) = IoPortObject::encode(base, ports)?;
+            // SAFETY: src is pinned and po's header, dest is pinned (contract).
+            unsafe {
+                lineage_copy(src, &po.lineage, dest, |lineage| IoPortObject {
+                    lineage,
+                    ..IoPortObject::new_root(base, size)
                 })
+            }
         }
         CapTag::Interrupt =>
         {
             // SAFETY: tag Interrupt; src pinned (contract); `typed` returns src for it.
             let io = unsafe { &*typed(CapTag::Interrupt).cast::<InterruptObject>() };
-            let root = io.lineage.root_of(src);
-            // SAFETY: as the Mmio arm.
-            let lineage = unsafe { RangeLineage::reserve_copy(root) }?;
-            let mut body = InterruptObject::new_root(io.start, io.count);
-            body.lineage = lineage;
-            // SAFETY: as the Mmio arm.
-            unsafe { arena_of(dest) }
-                .and_then(|funder| funder.alloc_body(body))
-                .inspect_err(|_| {
-                    // SAFETY: as the Mmio arm.
-                    unsafe { lineage_of(root) }
-                        .live
-                        .fetch_sub(1, Ordering::AcqRel);
+            let (start, count) = range.within(u64::from(io.start), u64::from(io.count))?;
+            // Both lie in the source's range, whose ids fit a u32.
+            let start = u32::try_from(start).map_err(|_| syscall::SyscallError::InvalidArgument)?;
+            let count = u32::try_from(count).map_err(|_| syscall::SyscallError::InvalidArgument)?;
+            // SAFETY: src is pinned and io's header, dest is pinned (contract).
+            unsafe {
+                lineage_copy(src, &io.lineage, dest, |lineage| InterruptObject {
+                    lineage,
+                    ..InterruptObject::new_root(start, count)
                 })
+            }
+        }
+        CapTag::SchedControl if !range.is_whole() =>
+        {
+            // SAFETY: tag SchedControl; src pinned (contract); `typed` returns src for it.
+            let sc = unsafe { &*typed(CapTag::SchedControl).cast::<SchedControlObject>() };
+            let (min, max) = sc.band_within(range)?;
+            // SAFETY: dest is pinned (contract).
+            unsafe { arena_of(dest) }?.alloc_body(SchedControlObject {
+                header: KernelObjectHeader::new(ObjectType::SchedControl),
+                min,
+                max,
+            })
         }
         CapTag::Null
         | CapTag::Memory
@@ -4171,6 +4200,10 @@ pub unsafe fn object_for_new_slot(
         | CapTag::KernelLog
         | CapTag::PmuControl =>
         {
+            if !range.is_whole()
+            {
+                return Err(syscall::SyscallError::InvalidArgument);
+            }
             // A new slot is the reference userspace can multiply, so it is
             // refused at the ceiling (`REF_COUNT_LIMIT`).
             // SAFETY: src is pinned, so its count is above zero.
@@ -4178,6 +4211,42 @@ pub unsafe fn object_for_new_slot(
             Ok(src)
         }
     }
+}
+
+/// A fresh object in the lineage of `src`, whose own lineage is `lineage`:
+/// reserve the copy against the root's limit, then put the body `build` makes
+/// around it in `dest`'s arena, giving the reservation back when the arena
+/// cannot back it.
+///
+/// # Errors
+/// `QuotaExceeded` at [`RANGE_COPY_LIMIT`], `OutOfMemory` from the arena.
+///
+/// # Safety
+/// `src` is the live header, pinned by the caller, of the range object
+/// `lineage` lies in; `T` is that object's type; `dest` is a live `CSpace`
+/// the caller pins.
+#[cfg(not(test))]
+unsafe fn lineage_copy<T>(
+    src: NonNull<KernelObjectHeader>,
+    lineage: &RangeLineage,
+    dest: *mut crate::cap::cspace::CSpace,
+    build: impl FnOnce(RangeLineage) -> T,
+) -> Result<NonNull<KernelObjectHeader>, syscall::SyscallError>
+{
+    let root = lineage.root_of(src);
+    // SAFETY: src is a pinned member of root's lineage (contract), so root's
+    // live count is above zero.
+    let copy = unsafe { RangeLineage::reserve_copy(root) }?;
+    // SAFETY: dest is pinned (contract).
+    unsafe { arena_of(dest) }
+        .and_then(|funder| funder.alloc_body(build(copy)))
+        .inspect_err(|_| {
+            // SAFETY: undoes the reservation above; src's own share keeps
+            // root's count above zero.
+            unsafe { lineage_of(root) }
+                .live
+                .fetch_sub(1, Ordering::AcqRel);
+        })
 }
 
 /// Free a kernel object that no capability slot references: its reference
@@ -4193,8 +4262,8 @@ pub unsafe fn object_for_new_slot(
 /// - `ptr` must be the header of a live object constructed in place in
 ///   retype-backed storage (the header sits at offset 0 of its wrapper).
 /// - No capability slot may reference the object: its reference count is 0,
-///   or it is a fresh body that was never published (a range split's
-///   rollback frees such bodies at their initial count of 1).
+///   or it is a fresh body that was never published (a create whose insert
+///   fails frees such a body at its initial count of 1).
 /// - The CPU index must be stable — syscall context with interrupts disabled,
 ///   fault delivery with interrupts disabled before its park, the end of an
 ///   interrupt taken from user mode with interrupts disabled, or the idle
@@ -4667,7 +4736,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
         //
         // All `AddressSpace` objects are retype-backed: init's bootstrap AS
         // lands in a slab from `SEED_MEMORY` (Phase 9), and every userspace
-        // AS lands in a slab from a Memory cap (`sys_cap_create_aspace`).
+        // AS lands in a slab from a Memory cap (`build_address_space`).
         // Both inline `AddressSpace` into the same wrapper page as
         // `AddressSpaceObject`; both record the create-time slab (wrapper,
         // root PT, and PT growth pool) as the pool's first donation.
@@ -4788,7 +4857,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
         //
         // All `CSpaceKernelObject`s are retype-backed: the root CSpace lands
         // in a slab from `SEED_MEMORY` (Phase 7), and every userspace CSpace
-        // lands in a slab from a Memory cap (`sys_cap_create_cspace`). Both
+        // lands in a slab from a Memory cap (`build_cspace`). Both
         // inline `CSpace` directly into the wrapper page; both record the
         // create-time slab (wrapper plus slot-page pool) as the pool's first
         // donation.
@@ -5052,7 +5121,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             debug_assert!(
                 !ancestor_ptr.is_null(),
-                "Endpoint: every production cap is retype-backed via cap_create_endpoint"
+                "Endpoint: every endpoint is retype-backed"
             );
             // Wrapper + state live in-place inside the ancestor Memory cap's
             // region. Drop in place, return the slot to the per-Memory
@@ -5199,7 +5268,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             debug_assert!(
                 !ancestor_ptr.is_null(),
-                "Notification: every production cap is retype-backed via cap_create_notification"
+                "Notification: every notification is retype-backed"
             );
             // Wrapper + state are in-place inside the ancestor Memory cap's
             // region.
@@ -5313,7 +5382,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             debug_assert!(
                 !ancestor_ptr.is_null(),
-                "EventQueue: every production cap is retype-backed via cap_create_event_queue"
+                "EventQueue: every production cap is retype-backed via SYS_CAP_CREATE"
             );
             use crate::cap::retype::retype_free;
             // The same ABI formula `dispatch_for` debited at creation.
@@ -5397,7 +5466,7 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             debug_assert!(
                 !ancestor_ptr.is_null(),
-                "WaitSet: every production cap is retype-backed via cap_create_wait_set"
+                "WaitSet: every production cap is retype-backed via SYS_CAP_CREATE"
             );
             use crate::cap::retype::retype_free;
             // The same ABI formula `wait_set_dispatch` debited at creation.
@@ -5528,7 +5597,7 @@ unsafe fn dealloc_thread(
             unsafe {
                 // Committing Exited: a refusal means a teardown
                 // already did.
-                let _ = crate::sched::commit_state(tcb, crate::sched::thread::ThreadState::Exited);
+                let _ = crate::sched::commit_exited(tcb);
             }
             // SAFETY: object exclusively owned (refcount 0), now Exited
             // and drained; queue it for off-CPU reclaim on this CPU.
@@ -5539,28 +5608,18 @@ unsafe fn dealloc_thread(
 
     if !tcb.is_null()
     {
-        // Drain protocol per core/kernel/docs/thread-lifecycle-and-sleep.md
-        // § `dealloc_object(Thread)` Drain Protocol. Steps 1-7: commit Exited
-        // through the park-cancelling commit, as a stop and the object-teardown
-        // kill do. It takes the thread off the wait queue of any park first,
-        // under that source's lock, and commits only if no park was made since,
-        // so the Exited thread is on no wait queue and no waker can dequeue it
-        // after the mark. Under the thread's sched_lock and its resident CPU's
-        // lock the commit also removes its run-queue link, clears the hold mark
-        // and posts the stopped check. A refusal means the thread is already Exited (its
-        // own exit, a kill, or the self arm's mark), and that commit did the
-        // same.
-        // SAFETY: tcb validated non-null and live, owned by this dealloc;
-        // dealloc_object holds no lock and runs where an interrupt window may
-        // open (its preconditions), as the commit's windows between passes
-        // need.
-        let _ = unsafe {
-            crate::sched::commit_cancelling_park(
-                tcb,
-                crate::sched::thread::ThreadState::Exited,
-                None,
-            )
-        };
+        // Drain protocol per core/kernel/docs/thread-lifecycle-and-sleep.md §
+        // `dealloc_object(Thread)` Drain Protocol. Steps 1-7: commit Exited through the
+        // park-cancelling commit, as the object-teardown kill does. It takes the thread off the
+        // wait queue of any park first, under that source's lock, and commits only if no park was
+        // made since, so the Exited thread is on no wait queue and no waker can dequeue it after
+        // the mark. Under the thread's sched_lock and its resident CPU's lock the commit also
+        // removes its run-queue link, clears the hold mark and posts the stopped check. A refusal
+        // means the thread is already Exited (its own exit, a kill, or the self arm's mark), and
+        // that commit did the same. SAFETY: tcb validated non-null and live, owned by this dealloc;
+        // dealloc_object holds no lock and runs where an interrupt window may open (its
+        // preconditions), as the commit's windows between passes need.
+        let _ = unsafe { crate::sched::commit_cancelling_park(tcb, None) };
 
         // UAF gate (steps 8-9): a TCB that is `current` on any CPU MUST NOT
         // be reclaimed until every CPU has switched away from it AND the

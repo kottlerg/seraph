@@ -1421,10 +1421,9 @@ pub fn sys_aspace_hold(tf: UserFrame) -> Result<u64, SyscallError>
         HoldOutcome::Busy => Err(SyscallError::InvalidState),
         HoldOutcome::Cancelled =>
         {
-            // The caller was stopped, killed or held while it waited, and the
-            // hold was undone: leave the CPU now, as a stopped start does (the
-            // wait's preempt-disabled window made the timer skip its
-            // reschedule). The pin goes first (the pin-before-park rule of
+            // The caller was killed or held while it waited, and the hold was
+            // undone: leave the CPU now (the wait's preempt-disabled window
+            // made the timer skip its reschedule). The pin goes first (the pin-before-park rule of
             // `PinnedCap`).
             drop(slot);
             // SAFETY: syscall context on a valid kernel stack, no lock held.

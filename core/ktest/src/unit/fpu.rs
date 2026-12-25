@@ -26,8 +26,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use syscall::system_info;
 use syscall::{
     cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification, cap_create_thread,
-    cap_delete, ipc_buffer_set, notification_send, notification_wait, thread_configure,
-    thread_exit, thread_set_affinity, thread_start,
+    cap_delete, notification_send, notification_wait, thread_configure, thread_exit,
+    thread_set_affinity, thread_start,
 };
 use syscall_abi::SystemInfoType;
 
@@ -98,19 +98,19 @@ pub fn preempt_isolation(ctx: &TestContext) -> TestResult
         .map_err(|_| "create_notification a for fpu::preempt_isolation failed")?;
     let sig_b = cap_create_notification(ctx.memory_base)
         .map_err(|_| "create_notification b for fpu::preempt_isolation failed")?;
-    let cs_a = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs_a = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "create_cspace a for fpu::preempt_isolation failed")?;
-    let cs_b = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs_b = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "create_cspace b for fpu::preempt_isolation failed")?;
     let child_sig_a = cap_copy(sig_a, cs_a, RIGHTS_NOTIFY)
         .map_err(|_| "cap_copy sig_a for fpu::preempt_isolation failed")?;
     let child_sig_b = cap_copy(sig_b, cs_b, RIGHTS_NOTIFY)
         .map_err(|_| "cap_copy sig_b for fpu::preempt_isolation failed")?;
 
-    let th_a = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs_a, 0, 0)
+    let th_a = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs_a, 0, 0, 0)
         .map_err(|_| "cap_create_thread a for fpu::preempt_isolation failed")?;
     let mut child_a = crate::spawn::SpawnedChild { th: th_a, cs: cs_a };
-    let th_b = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs_b, 0, 0)
+    let th_b = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs_b, 0, 0, 0)
         .map_err(|_| "cap_create_thread b for fpu::preempt_isolation failed")?;
     let mut child_b = crate::spawn::SpawnedChild { th: th_b, cs: cs_b };
 
@@ -254,7 +254,7 @@ pub fn preempt_isolation_cross_cpu(ctx: &TestContext) -> TestResult
         .map_err(|_| "create_notification resume for preempt_isolation_cross_cpu failed")?;
     let sig_done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "create_notification done for preempt_isolation_cross_cpu failed")?;
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "create_cspace for preempt_isolation_cross_cpu failed")?;
 
     let child_ready = cap_copy(sig_ready, cs, RIGHTS_NOTIFY)
@@ -268,7 +268,7 @@ pub fn preempt_isolation_cross_cpu(ctx: &TestContext) -> TestResult
     CROSS_SIG_RESUME.store(child_resume, Ordering::Release);
     CROSS_SIG_DONE.store(child_done, Ordering::Release);
 
-    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, 0)
         .map_err(|_| "cap_create_thread for preempt_isolation_cross_cpu failed")?;
     let mut child = crate::spawn::SpawnedChild { th, cs };
 
@@ -378,14 +378,6 @@ fn current_cpu() -> u32
 /// hold [`PATTERN_A`].
 extern "C" fn round_trip_entry(_arg: u64) -> !
 {
-    let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(ROUND_IPC_PAGE));
-    // SAFETY: `ROUND_IPC_PAGE` is this child's own IPC page, used by one thread
-    // at a time (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { ipc_buffer_set(buf_addr) }.is_err()
-    {
-        thread_exit();
-    }
     let ep = ROUND_EP.load(Ordering::Acquire);
     let legs = [PATTERN_A, PATTERN_B]
         .into_iter()
@@ -452,8 +444,11 @@ fn migrate_round_trip_body(ctx: &TestContext) -> TestResult
         .map_err(|_| "fpu::migrate_round_trip: cap_create_endpoint failed")?;
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "fpu::migrate_round_trip: create_notification failed")?;
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "fpu::migrate_round_trip: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(ROUND_IPC_PAGE)),
+    )
+    .map_err(|_| "fpu::migrate_round_trip: spawn::new_child failed")?;
 
     let legs = round_trip_legs(ctx, &child, ep, done);
 
@@ -529,7 +524,7 @@ fn round_trip_legs(
         .map_err(|_| "fpu::migrate_round_trip: configure_and_start_pinned failed")?;
     for cpu in [1, 0]
     {
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
             .map_err(|_| "fpu::migrate_round_trip: ipc_recv failed")?;
         if msg.label != ROUND_LABEL
@@ -538,7 +533,7 @@ fn round_trip_legs(
         }
         thread_set_affinity(child.th, cpu)
             .map_err(|_| "fpu::migrate_round_trip: thread_set_affinity(child) failed")?;
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(ROUND_LABEL), ctx.ipc_buf) }
             .map_err(|_| "fpu::migrate_round_trip: ipc_reply failed")?;
     }

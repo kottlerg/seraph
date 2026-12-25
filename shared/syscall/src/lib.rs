@@ -10,9 +10,9 @@
 //! the kernel result.
 //!
 //! IPC calls that transfer more than [`MSG_REGS_DATA_MAX`] data words, or any
-//! capability, require the caller to have registered an IPC buffer page via
-//! [`ipc_buffer_set`] first; a message of at most that many words travels in
-//! the message registers ([`MsgRegs`]).
+//! capability, need the calling thread's IPC buffer page, which its creator
+//! named in [`cap_create_thread`]; a message of at most that many words travels
+//! in the message registers ([`MsgRegs`]).
 //!
 //! # ABI
 //! Register assignment follows `core/kernel/docs/syscalls.md` § Calling
@@ -52,28 +52,22 @@ const _: &str = core::env!("SERAPH_STD_DEPS_DIGEST");
 use core::prelude::rust_2024::*;
 
 use syscall_abi::{
-    MEM_UNMAP_RECLAIM_PTS, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SYS_ASPACE_BIND_NOTIFICATION,
-    SYS_ASPACE_EXIT, SYS_ASPACE_HARVEST, SYS_ASPACE_HOLD, SYS_ASPACE_QUERY, SYS_ASPACE_RELEASE,
-    SYS_CAP_BIND_SOLE_REFERENCE, SYS_CAP_COPY, SYS_CAP_CREATE_ASPACE, SYS_CAP_CREATE_CSPACE,
-    SYS_CAP_CREATE_ENDPOINT, SYS_CAP_CREATE_EVENT_Q, SYS_CAP_CREATE_NOTIFICATION,
-    SYS_CAP_CREATE_THREAD, SYS_CAP_CREATE_WAIT_SET, SYS_CAP_DELETE, SYS_CAP_DERIVE,
-    SYS_CAP_DERIVE_BADGE, SYS_CAP_INFO, SYS_CAP_MOVE, SYS_CAP_REVOKE, SYS_ENDPOINT_BADGE,
+    MEM_UNMAP_RECLAIM_PTS, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SYS_ASPACE_EXIT,
+    SYS_ASPACE_HARVEST, SYS_ASPACE_HOLD, SYS_ASPACE_RELEASE, SYS_CAP_BIND_DEATH,
+    SYS_CAP_BIND_SOLE_REFERENCE, SYS_CAP_CREATE, SYS_CAP_CREATE_THREAD, SYS_CAP_DELETE,
+    SYS_CAP_DERIVE, SYS_CAP_INFO, SYS_CAP_MOVE, SYS_CAP_REVOKE, SYS_ENDPOINT_BADGE,
     SYS_ENDPOINT_IDENTIFY, SYS_ENTROPY_CONTRIBUTE, SYS_EVENT_POST, SYS_EVENT_RECV, SYS_GETRANDOM,
-    SYS_IOPORT_BIND, SYS_IOPORT_SPLIT, SYS_IPC_BUFFER_SET, SYS_IPC_CALL, SYS_IPC_RECV,
-    SYS_IPC_REPLY, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK, SYS_IRQ_MSG_ALLOC, SYS_IRQ_REGISTER,
-    SYS_IRQ_REMAP, SYS_IRQ_ROUTE, SYS_IRQ_SPLIT, SYS_KERNEL_LOG_BIND, SYS_KERNEL_LOG_READ,
-    SYS_MEM_MAP, SYS_MEM_PROTECT, SYS_MEM_UNMAP, SYS_MEMORY_COPY, SYS_MEMORY_MERGE,
-    SYS_MEMORY_SPLIT, SYS_MEMORY_WRITE, SYS_MEMORY_ZERO, SYS_MMIO_MAP, SYS_MMIO_MERGE,
-    SYS_MMIO_SPLIT, SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE,
-    SYS_PMU_INFO, SYS_SBI_CALL, SYS_SCHED_SPLIT, SYS_SYSTEM_INFO, SYS_THREAD_BIND_NOTIFICATION,
-    SYS_THREAD_CONFIGURE, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
-    SYS_THREAD_INHERIT_FAULT_HANDLER, SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL,
-    SYS_THREAD_READ_EXT_REGS, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS, SYS_THREAD_SET_AFFINITY,
-    SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_PRIORITY, SYS_THREAD_SET_RUN_LIMIT,
-    SYS_THREAD_SET_UPCALL_MASK, SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_STOP,
-    SYS_THREAD_WRITE_MEM, SYS_THREAD_WRITE_REGS, SYS_THREAD_YIELD, SYS_WAIT_SET_ADD,
-    SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SyscallError, ipc_delivered_cap_count,
-    ipc_delivered_data_count,
+    SYS_IOPORT_BIND, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK,
+    SYS_IRQ_MSG_ALLOC, SYS_IRQ_REGISTER, SYS_IRQ_REMAP, SYS_IRQ_ROUTE, SYS_KERNEL_LOG_BIND,
+    SYS_KERNEL_LOG_READ, SYS_MEM_MAP, SYS_MEM_PROTECT, SYS_MEM_UNMAP, SYS_MEMORY_COPY,
+    SYS_MEMORY_MERGE, SYS_MEMORY_SPLIT, SYS_MEMORY_WRITE, SYS_MEMORY_ZERO, SYS_MMIO_MAP,
+    SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_POOL_DONATE,
+    SYS_SBI_CALL, SYS_SYSTEM_INFO, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
+    SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS,
+    SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_RUN_LIMIT,
+    SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_WRITE_MEM, SYS_THREAD_WRITE_REGS,
+    SYS_THREAD_YIELD, SYS_WAIT_SET_ADD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SyscallError,
+    ipc_delivered_cap_count, ipc_delivered_data_count,
 };
 
 pub use syscall_abi::MAP_SHARED_TEXT;
@@ -82,15 +76,16 @@ pub use syscall_abi::{
     CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED, CAP_INFO_IRQ_MSG_ADDRESS,
     CAP_INFO_IRQ_MSG_DATA, CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_HAS_RETYPE,
     CAP_INFO_MEMORY_MAPPINGS, CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES, CAP_INFO_MEMORY_NODE,
-    CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE, CAP_INFO_TAG_RIGHTS,
-    CAP_INFO_THREAD_PLACEMENT, CAP_TAG_ENDPOINT, CAP_TAG_MEMORY, CAP_TAG_NOTIFICATION,
-    EXIT_FAULT_BASE, EXIT_KILLED, EXIT_VOLUNTARY, HARVEST_SPLIT, IPC_REPLY_TRANSFER_FAILED,
-    IRQ_MODE_ACTIVE_LOW, IRQ_MODE_LEVEL, IRQ_MODE_MASK, KLOG_FLAG_TRUNCATED, KLOG_HEADER_BYTES,
-    KLOG_LINE_MAX, KLOG_READ_MAX, KLOG_RECORD_MAX, KLOG_STALL_MS, KernelLogRecord,
-    KernelLogRecords, MAP_EXECUTABLE, MAP_FROM_CAP, MAP_READ, MAP_WRITABLE,
-    MAX_ENTROPY_CONTRIBUTE_LEN, MAX_GETRANDOM_LEN, MAX_HARVEST_PAGES, MSG_REGS_DATA_MAX,
-    RIGHTS_ALL, RIGHTS_AS_CONTROL, RIGHTS_AS_DELEGATE, RIGHTS_AS_HOLD, RIGHTS_AS_MAP,
-    RIGHTS_AS_READ, RIGHTS_CS_ALL, RIGHTS_CS_DELETE, RIGHTS_CS_DERIVE, RIGHTS_CS_INSERT,
+    CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, CAP_INFO_PMU_COUNTERS,
+    CAP_INFO_SOLE_REFERENCE, CAP_INFO_TAG_RIGHTS, CAP_INFO_THREAD_PLACEMENT, CAP_TAG_ADDRESS_SPACE,
+    CAP_TAG_CSPACE, CAP_TAG_ENDPOINT, CAP_TAG_EVENT_QUEUE, CAP_TAG_MEMORY, CAP_TAG_NOTIFICATION,
+    CAP_TAG_WAIT_SET, EXIT_FAULT_BASE, EXIT_KILLED, EXIT_VOLUNTARY, HARVEST_SPLIT,
+    IPC_REPLY_TRANSFER_FAILED, IRQ_MODE_ACTIVE_LOW, IRQ_MODE_LEVEL, IRQ_MODE_MASK,
+    KLOG_FLAG_TRUNCATED, KLOG_HEADER_BYTES, KLOG_LINE_MAX, KLOG_READ_MAX, KLOG_RECORD_MAX,
+    KLOG_STALL_MS, KernelLogRecord, KernelLogRecords, MAP_EXECUTABLE, MAP_FROM_CAP, MAP_READ,
+    MAP_WRITABLE, MAX_ENTROPY_CONTRIBUTE_LEN, MAX_GETRANDOM_LEN, MAX_HARVEST_PAGES,
+    MSG_REGS_DATA_MAX, RIGHTS_ALL, RIGHTS_AS_CONTROL, RIGHTS_AS_DELEGATE, RIGHTS_AS_HOLD,
+    RIGHTS_AS_MAP, RIGHTS_CS_ALL, RIGHTS_CS_DELETE, RIGHTS_CS_DERIVE, RIGHTS_CS_INSERT,
     RIGHTS_CS_REVOKE, RIGHTS_ENTROPY_CONTRIBUTE, RIGHTS_EP_GRANT, RIGHTS_EP_IDENTIFY,
     RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, RIGHTS_EP_SEND_GRANT, RIGHTS_EQ_POST, RIGHTS_EQ_RECV,
     RIGHTS_IOPORT_USE, RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY, RIGHTS_KLOG_READ, RIGHTS_MEM_EXECUTE,
@@ -111,9 +106,10 @@ pub use syscall_abi::{
 mod arch;
 
 use arch::current::{
-    syscall_ipc_call, syscall_ipc_recv, syscall_ipc_reply, syscall_ipc_reply_recv, syscall2,
-    syscall2_ret3, syscall3, syscall3_continued, syscall4, syscall4_any, syscall4_continued,
-    syscall5, syscall5_continued, syscall5_ret2, syscall6_continued, syscall6_ret2,
+    entry_regs, syscall_ipc_call, syscall_ipc_recv, syscall_ipc_reply, syscall_ipc_reply_recv,
+    syscall2, syscall2_ret3, syscall3, syscall3_continued, syscall4, syscall4_continued,
+    syscall4_ret3, syscall5, syscall5_continued, syscall5_ret2, syscall6, syscall6_any,
+    syscall6_continued, syscall6_ret2,
 };
 
 /// Issue syscall `nr` with three argument registers exactly as given, bypassing
@@ -121,10 +117,9 @@ use arch::current::{
 /// (negative = error code). Any secondary return values are discarded.
 ///
 /// For harness tests of the kernel's own argument validation, which must hand
-/// it register values no typed wrapper can express (a priority above 255, a
-/// CPU id above `u32::MAX`). Everything else uses the typed wrappers. No
-/// register the kernel can write on return is assumed preserved, including the
-/// argument register that carries `SYS_SCHED_SPLIT`'s second handle.
+/// it register values no typed wrapper can express (a CPU id above
+/// `u32::MAX`). Everything else uses the typed wrappers. No
+/// register the kernel can write on return is assumed preserved.
 ///
 /// # Safety
 /// The call must leave untouched everything the calling program runs on. Each
@@ -132,17 +127,16 @@ use arch::current::{
 /// - it takes no user-pointer argument and uses no IPC buffer;
 /// - it changes none of the caller's mappings;
 /// - it changes no thread of the caller's address space that has started,
-///   other than the calling thread's registers that `syscall4_any` declares
+///   other than the calling thread's registers that `syscall6_any` declares
 ///   clobbered (its return registers and, on x86-64, the `rcx` / `r11` that
 ///   `SYSCALL` overwrites);
 /// - it changes the caller's `CSpace` only at the slots its capability
 ///   arguments name and in fresh slots the kernel fills.
 ///
 /// The calls the kernel's validation tests make meet all four:
-/// `SYS_THREAD_SET_PRIORITY` and `SYS_THREAD_SET_AFFINITY` on a thread never
-/// started, and `SYS_SCHED_SPLIT` on a capability copy (it consumes the copy's
-/// slot and fills two fresh ones). Every argument is then a value the kernel
-/// validates, so any value is admissible. `nr` need not be a defined syscall:
+/// `SYS_THREAD_SET_AFFINITY` on a thread never started, and `SYS_CAP_CREATE`
+/// and `SYS_POOL_DONATE` of memory nothing maps. Every argument is then a value
+/// the kernel validates, so any value is admissible. `nr` need not be a defined syscall:
 /// an undefined number returns `UnknownSyscall` in the primary return register
 /// and changes nothing else.
 #[inline]
@@ -165,11 +159,25 @@ pub unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64
 #[must_use]
 pub unsafe fn raw_syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64
 {
+    // SAFETY: the caller contract is raw_syscall6's, with two arguments of 0.
+    unsafe { raw_syscall6(nr, a0, a1, a2, a3, 0, 0) }
+}
+
+/// [`raw_syscall3`] with every argument register, for validation tests of a
+/// combination of arguments no typed wrapper makes (an anchor for an event
+/// queue, a range offset with no length).
+///
+/// # Safety
+/// The `# Safety` contract of [`raw_syscall3`].
+#[inline]
+#[must_use]
+pub unsafe fn raw_syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64
+{
     // SAFETY: the caller contract keeps the call's effects off everything this
-    // program runs on; `syscall4_any` accepts any `nr` and arguments under this
+    // program runs on; `syscall6_any` accepts any `nr` and arguments under this
     // same contract (its `# Safety`) and declares every register the kernel can
     // write on return as clobbered.
-    unsafe { syscall4_any(nr, a0, a1, a2, a3) }
+    unsafe { syscall6_any(nr, a0, a1, a2, a3, a4, a5) }
 }
 
 // ── Public syscall wrappers ───────────────────────────────────────────────────
@@ -220,43 +228,6 @@ pub fn process_exit(code: u32) -> !
     {
         core::hint::spin_loop();
     }
-}
-
-/// Register (or clear) the calling thread's IPC buffer page.
-///
-/// `virt` must be 4 KiB-aligned (or 0 to deregister). The kernel checks only
-/// the alignment and that `virt` lies in the user range, from `USER_VA_FLOOR` to
-/// the top of the user half; it does not check that the page is mapped
-/// (`core/kernel/docs/syscalls.md` § `SYS_IPC_BUFFER_SET`).
-/// Once registered, the kernel reads the page for every `SYS_IPC_CALL`
-/// request and `SYS_IPC_REPLY` that carries more than [`MSG_REGS_DATA_MAX`]
-/// data words or any cap, and writes it on every `SYS_IPC_RECV` delivery and
-/// `SYS_IPC_CALL` reply that does, until the thread registers another page
-/// or 0.
-///
-/// # Safety
-/// A call that registers a page (a non-zero, page-aligned, user-range `virt`;
-/// any other value registers nothing) dedicates that page to the kernel's IPC
-/// access for as long as it stays registered:
-/// - the page holds no Rust object other than the IPC buffer itself, which is
-///   accessed only through raw pointers;
-/// - no Rust reference into the page is live across any IPC syscall the
-///   calling thread makes;
-/// - no other thread registers the same page while this one holds it.
-///
-/// # Errors
-/// Returns a negative `i64` error code: `InvalidAddress` (non-zero `virt` not
-/// page-aligned, or outside the user range), or `InvalidCapability` (no current
-/// thread).
-#[inline]
-pub unsafe fn ipc_buffer_set(virt: u64) -> Result<(), i64>
-{
-    // SAFETY: syscall2 issues the raw syscall; `virt` is a scalar the kernel
-    // validates for alignment and the user range. The caller's contract
-    // dedicates the page it registers, which is what the raw-wrapper contract's
-    // IPC-buffer clause requires of every later IPC syscall on this thread.
-    let ret = unsafe { syscall2(SYS_IPC_BUFFER_SET, virt, 0) };
-    if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
 /// The message registers MR0..MR5 of an IPC syscall: the data words of a
@@ -323,10 +294,10 @@ impl IpcDelivery
 /// Endpoint cap, or a cap slot is stale or Null), `InsufficientRights` (`ep`
 /// lacks Send, or Grant on a cap-bearing call), `InvalidArgument` (a cap
 /// slot repeated in one message, or `data_count > MSG_REGS_DATA_MAX` or
-/// `cap_count > 0` with no IPC buffer page registered), `InvalidAddress` (the
-/// registered IPC buffer page is unmapped), `InvalidState` (a cap slot is
-/// pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability
-/// transfer, or range split), `NoReceiver` (no capability with the Receive right on the
+/// `cap_count > 0` from a thread with no IPC buffer page), `InvalidAddress` (the
+/// IPC buffer page is unmapped), `InvalidState` (a cap slot is
+/// pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
+/// transfer), `NoReceiver` (no capability with the Receive right on the
 /// endpoint is left, at the call or while it was queued), or `Interrupted`
 /// (the call was cancelled while blocked, including by the receiver receiving
 /// again before it replied). A `data_count` above `MSG_DATA_WORDS_MAX` or a
@@ -372,10 +343,10 @@ pub fn raw_ipc_call_timeout(
     // scalar the kernel validates, and the message registers are values. The
     // kernel reads the request words of a message beyond MSG_REGS_DATA_MAX words
     // and the cap handles from, and writes such a reply and delivered handles
-    // into, this thread's registered IPC buffer page; registering it required
-    // `ipc_buffer_set`'s contract, under which no Rust reference into the page
-    // is live across this call, which is the raw-wrapper contract's IPC-buffer
-    // clause.
+    // into, this thread's IPC buffer page; the contract that started
+    // this thread dedicates the page to it ([`thread_configure_with_tls`]), so no
+    // Rust reference into it is live across this call, which is the raw-wrapper
+    // contract's IPC-buffer clause.
     let (ret, reply_label, counts, regs) =
         unsafe { syscall_ipc_call(SYS_IPC_CALL, ep, label, count_arg, cap_count_u64, *mr) };
     if ret < 0
@@ -404,7 +375,7 @@ pub fn raw_ipc_call_timeout(
 /// cap transfer), `OutOfMemory` (the `CSpace` slot-page pool is exhausted),
 /// `NoReceiver` (every capability with the Receive right on the endpoint,
 /// `ep` among them, was freed, before the receive or while it was blocked),
-/// or `Interrupted` (this thread was stopped or interrupted by an
+/// or `Interrupted` (this thread was interrupted by an
 /// upcall while the receive was blocked). The first four refuse the receive
 /// before any pending reply is released.
 #[doc(hidden)]
@@ -429,9 +400,10 @@ pub fn raw_ipc_recv_timeout(ep: u64, timeout_ms: u64) -> Result<IpcDelivery, i64
     // SAFETY: syscall_ipc_recv issues the raw syscall; `ep` and `timeout_ms`
     // are scalars the kernel validates. The kernel writes a delivered message
     // beyond MSG_REGS_DATA_MAX words and delivered handles into this thread's
-    // registered IPC buffer page; registering it required `ipc_buffer_set`'s
-    // contract, under which no Rust reference into the page is live across
-    // this call, which is the raw-wrapper contract's IPC-buffer clause.
+    // IPC buffer page; the contract that started this thread
+    // dedicates the page to it ([`thread_configure_with_tls`]), so no Rust
+    // reference into it is live across this call, which is the raw-wrapper
+    // contract's IPC-buffer clause.
     let (ret, label, badge, counts, regs) =
         unsafe { syscall_ipc_recv(SYS_IPC_RECV, ep, timeout_ms) };
     if ret < 0
@@ -455,10 +427,10 @@ pub fn raw_ipc_recv_timeout(ep: u64, timeout_ms: u64) -> Result<IpcDelivery, i64
 /// `core/kernel/docs/syscalls.md`: `InvalidCapability` (no pending reply, or
 /// a reply cap slot is stale or Null), `InvalidArgument` (a cap slot
 /// repeated in the reply, or `data_count > MSG_REGS_DATA_MAX` or
-/// `cap_count > 0` with no IPC buffer page registered), `InvalidAddress` (the
-/// registered IPC buffer page is unmapped), `InvalidState` (a reply cap slot
-/// is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC
-/// capability transfer, or range split), or `QuotaExceeded` / `OutOfMemory` (the caller's
+/// `cap_count > 0` from a thread with no IPC buffer page), `InvalidAddress` (the
+/// IPC buffer page is unmapped), `InvalidState` (a reply cap slot
+/// is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC
+/// capability transfer), or `QuotaExceeded` / `OutOfMemory` (the caller's
 /// `CSpace` cannot accept the reply caps). The reply never blocks, so it never
 /// returns `Interrupted`. A `data_count` above `MSG_DATA_WORDS_MAX` or a
 /// `cap_count` above `MSG_CAP_SLOTS_MAX` is clamped to the maximum, not
@@ -479,10 +451,10 @@ pub fn raw_ipc_reply(
     // SAFETY: syscall_ipc_reply issues the raw syscall; every argument is a
     // scalar the kernel validates, and the message registers are values. The
     // kernel reads the words of a reply beyond MSG_REGS_DATA_MAX words and the
-    // cap handles from this thread's registered IPC buffer page; registering it
-    // required `ipc_buffer_set`'s contract, under which no Rust reference into
-    // the page is live across this call, which is the raw-wrapper contract's
-    // IPC-buffer clause.
+    // cap handles from this thread's IPC buffer page; the contract that
+    // started this thread dedicates the page to it
+    // ([`thread_configure_with_tls`]), so no Rust reference into it is live
+    // across this call, which is the raw-wrapper contract's IPC-buffer clause.
     let ret =
         unsafe { syscall_ipc_reply(SYS_IPC_REPLY, label, data_count_u64, cap_count_u64, *mr) };
     if ret < 0 { Err(ret) } else { Ok(()) }
@@ -522,11 +494,11 @@ pub fn raw_ipc_reply_recv(
     // SAFETY: syscall_ipc_reply_recv issues the raw syscall; every argument is
     // a scalar the kernel validates, and the message registers are values. The
     // kernel reads a reply beyond MSG_REGS_DATA_MAX words and its cap handles
-    // from this thread's registered IPC buffer page, and writes a received
+    // from this thread's IPC buffer page, and writes a received
     // message beyond MSG_REGS_DATA_MAX words and delivered handles there;
-    // registering it required `ipc_buffer_set`'s contract, under which no Rust
-    // reference into the page is live across this call, which is the
-    // raw-wrapper contract's IPC-buffer clause.
+    // the contract that started this thread dedicates the page to it
+    // ([`thread_configure_with_tls`]), so no Rust reference into it is live
+    // across this call, which is the raw-wrapper contract's IPC-buffer clause.
     let (ret, label, badge, counts, regs) =
         unsafe { syscall_ipc_reply_recv(SYS_IPC_REPLY_RECV, ep, label, counts, timeout_ms, *mr) };
     if ret < 0
@@ -563,9 +535,8 @@ pub fn notification_send(sig: u64, bits: u64) -> Result<(), i64>
 ///
 /// # Errors
 /// Returns a negative `i64` error code if the notification cap is invalid or
-/// lacks Wait rights; `-16` (`Interrupted`) if the caller is stopped or
-/// interrupted by an upcall while waiting or the notification is destroyed
-/// under it.
+/// lacks Wait rights; `-16` (`Interrupted`) if the caller is interrupted by an
+/// upcall while waiting or the notification is destroyed under it.
 #[inline]
 pub fn notification_wait(sig: u64) -> Result<u64, i64>
 {
@@ -590,9 +561,8 @@ pub fn notification_wait(sig: u64) -> Result<u64, i64>
 ///
 /// # Errors
 /// Returns a negative `i64` error code if the notification cap is invalid or
-/// lacks Wait rights; `-16` (`Interrupted`) if the caller is stopped or
-/// interrupted by an upcall while waiting or the notification is destroyed
-/// under it.
+/// lacks Wait rights; `-16` (`Interrupted`) if the caller is interrupted by an
+/// upcall while waiting or the notification is destroyed under it.
 #[inline]
 pub fn notification_wait_timeout(sig: u64, timeout_ms: u64) -> Result<u64, i64>
 {
@@ -614,6 +584,49 @@ pub fn notification_try_wait(sig: u64) -> Result<u64, i64>
     notification_wait_timeout(sig, WAIT_TRY_ONCE)
 }
 
+/// Raw `SYS_CAP_CREATE`: retype `memory_cap` into one new object of
+/// `object_type` (a `CAP_TAG_*` value), and return the new capability's handle
+/// (slot index plus generation). `core/kernel/docs/syscalls.md`
+/// § `SYS_CAP_CREATE` (7) says what `anchor`, `size` and `observers` mean for
+/// each type.
+///
+/// For harness tests of the kernel's own argument validation. Everything else
+/// uses the wrapper of the type it creates.
+///
+/// # Errors
+/// Returns a negative `i64` error code, per `SYS_CAP_CREATE`.
+#[doc(hidden)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
+              (syscall_abi::CAP_GEN_BITS)"
+)]
+#[inline]
+pub fn raw_cap_create(
+    memory_cap: u64,
+    object_type: u64,
+    anchor: u64,
+    size: u64,
+    observers: u64,
+) -> Result<u64, i64>
+{
+    // SAFETY: syscall5 issues the raw syscall; every argument is a cap handle
+    // or a scalar the kernel validates, and the call reaches no memory the
+    // caller has mapped: the kernel refuses bytes below the retype cursor to
+    // every mapping.
+    let ret = unsafe {
+        syscall5(
+            SYS_CAP_CREATE,
+            memory_cap,
+            object_type,
+            anchor,
+            size,
+            observers,
+        )
+    };
+    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+}
+
 /// Retype a Memory cap into a new Endpoint. Returns the new capability handle
 /// (slot index plus generation).
 ///
@@ -630,19 +643,10 @@ pub fn notification_try_wait(sig: u64) -> Result<u64, i64>
 /// `CSpace`'s slot pool cannot back a fresh slot (`OutOfMemory`; `QuotaExceeded` at the
 /// structural ceiling). `QuotaExceeded` also means the Memory object's reference
 /// count is at its 2^30 ceiling.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
 #[inline]
 pub fn cap_create_endpoint(memory_cap: u64) -> Result<u64, i64>
 {
-    // SAFETY: syscall2 issues raw syscall instruction; no pointer arguments;
-    // kernel retypes the Memory-cap region and returns the new capability handle (slot index
-    // plus generation).
-    let ret = unsafe { syscall2(SYS_CAP_CREATE_ENDPOINT, memory_cap, 0) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_create(memory_cap, u64::from(CAP_TAG_ENDPOINT), 0, 0, 0)
 }
 
 /// Retype a Memory cap into a new Notification. Returns the new capability
@@ -653,24 +657,11 @@ pub fn cap_create_endpoint(memory_cap: u64) -> Result<u64, i64>
 /// from the Memory cap and credited back when the Notification is destroyed.
 ///
 /// # Errors
-/// Returns a negative `i64` error code if `memory_cap` is invalid, lacks
-/// `RIGHTS_MEM_RETYPE`, has insufficient `available_bytes`, or the caller's
-/// `CSpace`'s slot pool cannot back a fresh slot (`OutOfMemory`; `QuotaExceeded` at the
-/// structural ceiling). `QuotaExceeded` also means the Memory object's reference
-/// count is at its 2^30 ceiling.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
+/// As [`cap_create_endpoint`].
 #[inline]
 pub fn cap_create_notification(memory_cap: u64) -> Result<u64, i64>
 {
-    // SAFETY: syscall2 issues raw syscall instruction; no pointer arguments;
-    // kernel retypes the Memory-cap region and returns the new capability handle (slot index
-    // plus generation).
-    let ret = unsafe { syscall2(SYS_CAP_CREATE_NOTIFICATION, memory_cap, 0) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_create(memory_cap, u64::from(CAP_TAG_NOTIFICATION), 0, 0, 0)
 }
 
 /// Retype a Memory cap into a new Endpoint whose capability is linked under
@@ -682,19 +673,14 @@ pub fn cap_create_notification(memory_cap: u64) -> Result<u64, i64>
 /// in the caller's `CSpace` (no right required), so a revoke of `anchor` or of
 /// any ancestor of it frees the new Endpoint and every capability derived from
 /// it, wherever they went. See `core/kernel/docs/syscalls.md`
-/// § `SYS_CAP_CREATE_ENDPOINT` (7).
+/// § `SYS_CAP_CREATE` (7).
 ///
 /// # Errors
 /// As [`cap_create_endpoint`], and `InvalidCapability` if `anchor` is not a
 /// live Endpoint capability (a null handle, 0, is refused here, since the
 /// kernel reads it as no anchor and would insert a derivation root), or
-/// `InvalidState` if a revoke, move, IPC capability transfer, or range split is
-/// in flight on it. A refused call carves nothing and inserts nothing.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
+/// `InvalidState` if a revoke, move, or IPC capability transfer is in flight
+/// on it. A refused call carves nothing and inserts nothing.
 #[inline]
 pub fn cap_create_endpoint_anchored(memory_cap: u64, anchor: u64) -> Result<u64, i64>
 {
@@ -702,11 +688,7 @@ pub fn cap_create_endpoint_anchored(memory_cap: u64, anchor: u64) -> Result<u64,
     {
         return Err(SyscallError::InvalidCapability as i64);
     }
-    // SAFETY: syscall2 issues raw syscall instruction; no pointer arguments;
-    // kernel retypes the Memory-cap region and returns the new capability handle (slot index
-    // plus generation).
-    let ret = unsafe { syscall2(SYS_CAP_CREATE_ENDPOINT, memory_cap, anchor) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_create(memory_cap, u64::from(CAP_TAG_ENDPOINT), anchor, 0, 0)
 }
 
 /// Retype a Memory cap into a new Notification whose capability is linked
@@ -714,16 +696,10 @@ pub fn cap_create_endpoint_anchored(memory_cap: u64, anchor: u64) -> Result<u64,
 /// (slot index plus generation).
 ///
 /// As [`cap_create_notification`], with `anchor` as for
-/// [`cap_create_endpoint_anchored`]. See `core/kernel/docs/syscalls.md`
-/// § `SYS_CAP_CREATE_NOTIFICATION` (8).
+/// [`cap_create_endpoint_anchored`].
 ///
 /// # Errors
 /// As [`cap_create_endpoint_anchored`].
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
 #[inline]
 pub fn cap_create_notification_anchored(memory_cap: u64, anchor: u64) -> Result<u64, i64>
 {
@@ -731,142 +707,87 @@ pub fn cap_create_notification_anchored(memory_cap: u64, anchor: u64) -> Result<
     {
         return Err(SyscallError::InvalidCapability as i64);
     }
-    // SAFETY: syscall2 issues raw syscall instruction; no pointer arguments;
-    // kernel retypes the Memory-cap region and returns the new capability handle (slot index
-    // plus generation).
-    let ret = unsafe { syscall2(SYS_CAP_CREATE_NOTIFICATION, memory_cap, anchor) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_create(memory_cap, u64::from(CAP_TAG_NOTIFICATION), anchor, 0, 0)
 }
 
-/// Retype a Memory cap into a new `AddressSpace`, or augment an existing
-/// one's PT growth budget.
+/// Retype `pages` pages of a Memory cap into a new `AddressSpace`. Returns the
+/// new capability handle (slot index plus generation).
 ///
-/// `memory_cap`, a generation-checked capability handle, must carry
-/// `MemRights::RETYPE` and have at least `init_pages * PAGE_SIZE` of
-/// `available_bytes`. In create mode page 0 of the slab is the kernel wrapper
-/// page, page 1 the root PT, and pages `2..init_pages` seed the PT growth
-/// pool; `init_pages` must be `>= 2`.
-///
-/// `augment_target` selects the mode:
-/// - `0` → create a new `AddressSpace`; returns the new capability handle
-///   (slot index plus generation).
-/// - non-zero `AddressSpace` capability handle (generation-checked, with Map
-///   rights) → augment that AS's PT growth pool with the `init_pages` carved
-///   pages (`init_pages >= 1`); returns `0`. Once per record page of the
-///   kernel's donation bookkeeping, a donation keeps its first page for that
-///   bookkeeping and seeds `init_pages - 1`, so a one-page donation can leave
-///   the budget unchanged; read the budget back with
-///   `CAP_INFO_ASPACE_PT_BUDGET` rather than assuming the count.
+/// `memory_cap` must carry `MemRights::RETYPE` and have at least
+/// `pages * PAGE_SIZE` of `available_bytes`. The first page is the kernel's
+/// wrapper page and the second the root page table; the rest seed the
+/// page-table growth pool, which [`pool_donate`] extends. `pages` must be
+/// `>= 2`.
 ///
 /// # Errors
-/// Returns a negative `i64` error code, per `SYS_CAP_CREATE_ASPACE` in
-/// `core/kernel/docs/syscalls.md`: `InvalidArgument` if `init_pages` is 0,
-/// `init_pages * PAGE_SIZE` overflows, or create mode has `init_pages < 2`;
-/// `InvalidCapability` if either handle is invalid, stale, or names the wrong
-/// object type; `InsufficientRights` if `memory_cap` lacks Retype or the
-/// augment target lacks Map; `OutOfMemory` if `memory_cap`'s region or the
-/// caller's `CSpace` slot-page pool is exhausted; `QuotaExceeded` if the
-/// caller's `CSpace` directory is structurally full or `memory_cap`'s object has
-/// its reference count at its 2^30 ceiling.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is 0 (augment mode) or a non-negative cap handle; the kernel keeps bit 63 of \
-              every handle clear (syscall_abi::CAP_GEN_BITS)"
-)]
+/// Returns a negative `i64` error code, per `SYS_CAP_CREATE` in
+/// `core/kernel/docs/syscalls.md`: `InvalidArgument` if `pages` is below 2 or
+/// `pages * PAGE_SIZE` overflows; `InvalidCapability` if `memory_cap` is
+/// invalid, stale, or no Memory cap; `InsufficientRights` if it lacks Retype;
+/// `OutOfMemory` if its region or the caller's `CSpace` slot-page pool is
+/// exhausted; `QuotaExceeded` if the caller's `CSpace` directory is
+/// structurally full or `memory_cap`'s object has its reference count at its
+/// 2^30 ceiling.
 #[inline]
-pub fn cap_create_aspace(memory_cap: u64, augment_target: u64, init_pages: u64)
--> Result<u64, i64>
+pub fn cap_create_aspace(memory_cap: u64, pages: u64) -> Result<u64, i64>
 {
-    // SAFETY: syscall3 issues a raw syscall; arguments are scalar.
-    let ret = unsafe {
-        syscall3(
-            SYS_CAP_CREATE_ASPACE,
-            memory_cap,
-            augment_target,
-            init_pages,
-        )
-    };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_create(memory_cap, u64::from(CAP_TAG_ADDRESS_SPACE), 0, pages, 0)
 }
 
-/// Retype a Memory cap into a new `CSpace`, or augment an existing one's
-/// slot-page growth budget.
+/// Retype `pages` pages of a Memory cap into a new `CSpace`. Returns the new
+/// capability handle (slot index plus generation).
 ///
-/// `memory_cap`, a generation-checked capability handle, must carry
-/// `MemRights::RETYPE` and have at least `init_pages * PAGE_SIZE` of
-/// `available_bytes`. In create mode the slab's page 0 is the kernel wrapper
-/// page; pages `1..init_pages` seed the slot-page pool (each backs 56 slots).
-/// `init_pages` must be `>= 1`.
-///
-/// `augment_target`:
-/// - `0` → create new; returns the new capability handle (slot index plus
-///   generation).
-/// - non-zero `CSpace` capability handle (generation-checked, with Insert
-///   rights) → augment that `CSpace`'s growth pool with the `init_pages`
-///   carved pages; returns `0`. As for `cap_create_aspace`, once per record
-///   page of the kernel's donation bookkeeping a donation seeds
-///   `init_pages - 1`; read the budget back with `CAP_INFO_CSPACE_BUDGET`.
+/// `memory_cap` must carry `MemRights::RETYPE` and have at least
+/// `pages * PAGE_SIZE` of `available_bytes`. The first page is the kernel's
+/// wrapper page; the rest seed the slot-page pool (each backs 56 slots), which
+/// [`pool_donate`] extends. `pages` must be `>= 1`.
 ///
 /// A `CSpace` has no slot quota: its capacity is whatever its slot-page
 /// pool backs (query via `CAP_INFO_CSPACE_CAPACITY`), bounded only by the
 /// directory's structural ceiling.
 ///
 /// # Errors
-/// Returns a negative `i64` error code, per `SYS_CAP_CREATE_CSPACE` in
-/// `core/kernel/docs/syscalls.md`: `InvalidArgument` if `init_pages` is 0 or
-/// `init_pages * PAGE_SIZE` overflows; `InvalidCapability` if either handle
-/// is invalid, stale, or names the wrong object type; `InsufficientRights` if
-/// `memory_cap` lacks Retype or the augment target lacks Insert;
-/// `OutOfMemory` if `memory_cap`'s region or the caller's `CSpace` slot-page
-/// pool is exhausted, or, in create mode, every id of the kernel's `CSpace`
-/// registry is live (the registry holds one id per DRAM page);
-/// `QuotaExceeded` if the caller's `CSpace` directory is
-/// structurally full or `memory_cap`'s object has its reference count at its
-/// 2^30 ceiling. A later cap insert into the new `CSpace` fails with
-/// `OutOfMemory` (-8) when the seeded pool is exhausted (refill via augment
-/// mode) and `QuotaExceeded` (-17) at the structural ceiling.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is 0 (augment mode) or a non-negative cap handle; the kernel keeps bit 63 of \
-              every handle clear (syscall_abi::CAP_GEN_BITS)"
-)]
+/// As [`cap_create_aspace`], `pages` being refused only when 0 or
+/// overflowing, and `OutOfMemory` also if every id of the kernel's `CSpace`
+/// registry is live (the registry holds one id per DRAM page). A later cap
+/// insert into the new `CSpace` fails with `OutOfMemory` (-8) when the seeded
+/// pool is exhausted (refill it with [`pool_donate`]) and `QuotaExceeded`
+/// (-17) at the structural ceiling.
 #[inline]
-pub fn cap_create_cspace(memory_cap: u64, augment_target: u64, init_pages: u64)
--> Result<u64, i64>
+pub fn cap_create_cspace(memory_cap: u64, pages: u64) -> Result<u64, i64>
 {
-    // arg3 is reserved (the removed `max_slots` quota) and must be 0.
-    let ret = raw_cap_create_cspace(memory_cap, augment_target, init_pages, 0);
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_create(memory_cap, u64::from(CAP_TAG_CSPACE), 0, pages, 0)
 }
 
-/// Raw `SYS_CAP_CREATE_CSPACE` with a caller-controlled reserved arg 3.
-/// Intended for test harnesses probing the kernel's reserved-argument
-/// rejection; other callers should use [`cap_create_cspace`], which
-/// always passes `0`.
+/// Give `pages` pages of a Memory cap to the growth pool of `target_cap`, an
+/// `AddressSpace` capability with Map rights, whose pool backs its page tables,
+/// or a `CSpace` capability with Insert rights, whose pool backs its slot pages
+/// and capability bodies.
 ///
-/// Returns the kernel's raw `i64`: the new capability handle (slot index plus
-/// generation) in create-mode, or `0` in augment-mode, on success; a negative
-/// `SyscallError` code on failure.
-#[doc(hidden)]
-#[must_use]
+/// `memory_cap` must carry `MemRights::RETYPE` and have at least
+/// `pages * PAGE_SIZE` of `available_bytes`; the pages return to it when the
+/// target is destroyed. Once per record page of the kernel's donation
+/// bookkeeping, a donation keeps its first page for that bookkeeping and adds
+/// `pages - 1`, so a one-page donation can leave the budget unchanged; read
+/// the budget back with `CAP_INFO_ASPACE_PT_BUDGET` or `CAP_INFO_CSPACE_BUDGET`
+/// rather than assuming the count.
+///
+/// # Errors
+/// Returns a negative `i64` error code, per `SYS_POOL_DONATE` in
+/// `core/kernel/docs/syscalls.md`: `InvalidArgument` if `pages` is 0 or
+/// `pages * PAGE_SIZE` overflows; `InvalidCapability` if either handle is
+/// invalid, stale, or names another object type; `InsufficientRights` if
+/// `memory_cap` lacks Retype or the target its right; `OutOfMemory` if
+/// `memory_cap`'s region is exhausted; `QuotaExceeded` if its object has its
+/// reference count at its 2^30 ceiling.
 #[inline]
-pub fn raw_cap_create_cspace(
-    memory_cap: u64,
-    augment_target: u64,
-    init_pages: u64,
-    reserved: u64,
-) -> i64
+pub fn pool_donate(memory_cap: u64, target_cap: u64, pages: u64) -> Result<(), i64>
 {
-    // SAFETY: syscall4 issues a raw syscall; arguments are scalar.
-    unsafe {
-        syscall4(
-            SYS_CAP_CREATE_CSPACE,
-            memory_cap,
-            augment_target,
-            init_pages,
-            reserved,
-        )
-    }
+    // SAFETY: syscall3 issues the raw syscall; the arguments are two cap
+    // handles and a page count the kernel validates, and the pages it takes
+    // are mapped nowhere, as for `raw_cap_create`.
+    let ret = unsafe { syscall3(SYS_POOL_DONATE, memory_cap, target_cap, pages) };
+    if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
 /// Retype a Memory cap into a new Thread bound to `aspace_cap` and
@@ -883,22 +804,28 @@ pub fn raw_cap_create_cspace(
 /// the thread is created at `PRIORITY_MIN` (floor-only creation needs no
 /// scheduling authority). With a `SchedControl` cap, `priority == 0` selects
 /// the cap's band floor; a nonzero `priority` must lie within the cap's
-/// `[min, max]` band.
+/// `[min, max]` band. The priority holds for the thread's life.
+///
+/// `ipc_buffer` is the user address of the thread's IPC buffer page
+/// (`core/kernel/docs/syscalls.md` § IPC Buffer), page-aligned, or 0 for a
+/// thread whose messages carry at most [`MSG_REGS_DATA_MAX`] data words and no
+/// capability. The kernel checks the address, not that a page is mapped there.
+/// The page is dedicated to the thread by the contract that starts it
+/// ([`thread_configure_with_tls`]).
+///
+/// A thread of the caller's own address space starts with the calling thread's
+/// fault handlers, every class, and any other thread with none.
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` (a cap is
 /// invalid), `InsufficientRights` (a source cap lacks Retype/Map/Insert, or
 /// `priority` is outside the `SchedControl` band), `InvalidArgument` (nonzero
 /// `priority` without a `SchedControl` cap, or `priority` above
-/// `PRIORITY_MAX`), `OutOfMemory` (the Memory cap's `available_bytes` or the
+/// `PRIORITY_MAX`), `InvalidAddress` (`ipc_buffer` not page-aligned, or
+/// outside the user range), `OutOfMemory` (the Memory cap's `available_bytes` or the
 /// caller's `CSpace` slot pool is exhausted), or `QuotaExceeded` (the `CSpace`
-/// directory is structurally full, or the Memory object's reference count is at
-/// its 2^30 ceiling).
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
+/// directory is structurally full, or the reference count of the Memory object
+/// or of an endpoint an inherited binding names is at its 2^30 ceiling).
 #[inline]
 pub fn cap_create_thread(
     memory_cap: u64,
@@ -906,18 +833,52 @@ pub fn cap_create_thread(
     cspace_cap: u64,
     sched_cap: u64,
     priority: u8,
+    ipc_buffer: u64,
 ) -> Result<u64, i64>
 {
-    // SAFETY: syscall5 issues a raw syscall instruction; all arguments are
-    // scalar cap indices / a priority level; the kernel validates them.
+    raw_cap_create_thread(
+        memory_cap,
+        aspace_cap,
+        cspace_cap,
+        sched_cap,
+        u64::from(priority),
+        ipc_buffer,
+    )
+}
+
+/// Raw `SYS_CAP_CREATE_THREAD`: [`cap_create_thread`] with the whole priority
+/// register given, for tests of the kernel's check of it.
+///
+/// # Errors
+/// As [`cap_create_thread`].
+#[doc(hidden)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
+              (syscall_abi::CAP_GEN_BITS)"
+)]
+#[inline]
+pub fn raw_cap_create_thread(
+    memory_cap: u64,
+    aspace_cap: u64,
+    cspace_cap: u64,
+    sched_cap: u64,
+    priority: u64,
+    ipc_buffer: u64,
+) -> Result<u64, i64>
+{
+    // SAFETY: syscall6 issues a raw syscall instruction; all arguments are
+    // scalars the kernel validates. The new thread reaches `ipc_buffer` only
+    // once it runs, under the contract of the call that sets its entry state.
     let ret = unsafe {
-        syscall5(
+        syscall6(
             SYS_CAP_CREATE_THREAD,
             memory_cap,
             aspace_cap,
             cspace_cap,
             sched_cap,
-            u64::from(priority),
+            priority,
+            ipc_buffer,
         )
     };
     if ret < 0 { Err(ret) } else { Ok(ret as u64) }
@@ -948,7 +909,7 @@ pub fn cap_create_thread(
 /// # Safety
 /// When `aspace_cap` names the calling program's own address space, no page
 /// of the span `[virt, virt + page_count * 4096)` may hold a live Rust object
-/// or the registered IPC buffer page of any of its threads: the call replaces
+/// or the IPC buffer page of any of its threads: the call replaces
 /// whatever the span maps, changing those bytes outside the compiler's
 /// knowledge. A part of a live object counts only when the program reads or
 /// writes it after the call or a live reference or `Box` covers it: a part
@@ -985,7 +946,7 @@ pub unsafe fn mem_map(
     // scalar the kernel validates (cap indices, virtual address, page offset,
     // count, prot bits), and every argument register is declared clobbered, as
     // a continued call rewrites them. The caller's contract keeps the span off
-    // live Rust objects and the registered IPC page, which is the raw-wrapper
+    // live Rust objects and the IPC buffer page, which is the raw-wrapper
     // contract's mapping clause.
     let ret = unsafe {
         syscall6_continued(
@@ -1013,7 +974,7 @@ pub unsafe fn mem_map(
 /// # Safety
 /// When `aspace_cap` names the calling program's own address space, no page
 /// of the span `[virt, virt + page_count * 4096)` may hold a live Rust object
-/// or the registered IPC buffer page of any of its threads: an access to an
+/// or the IPC buffer page of any of its threads: an access to an
 /// unmapped page faults where the compiler assumes the object valid. A part
 /// of a live object counts only when the program reads or writes it after
 /// the call or a live reference or `Box` covers it: a part the program
@@ -1033,7 +994,7 @@ pub unsafe fn mem_unmap(aspace_cap: u64, virt: u64, page_count: u64) -> Result<(
     // flags = 0; arg3 is passed explicitly so it is never an uninitialised
     // register, as the flag path keys on it), and every argument register is
     // declared clobbered, as a continued call rewrites them. The caller's
-    // contract keeps the span off live Rust objects and the registered IPC
+    // contract keeps the span off live Rust objects and the IPC
     // page, the raw-wrapper mapping clause.
     let ret = unsafe { syscall4_continued(SYS_MEM_UNMAP, aspace_cap, virt, page_count, 0) };
     if ret < 0 { Err(ret) } else { Ok(()) }
@@ -1062,7 +1023,7 @@ pub unsafe fn mem_unmap_reclaim(aspace_cap: u64, virt: u64, page_count: u64) -> 
     // scalar the kernel validates (cap index, virtual address, page count,
     // reclaim flag), and every argument register is declared clobbered, as a
     // continued call rewrites them. The caller's contract (`mem_unmap`'s)
-    // keeps the span off live Rust objects and the registered IPC page, the
+    // keeps the span off live Rust objects and the IPC buffer page, the
     // raw-wrapper mapping clause.
     let ret = unsafe {
         syscall4_continued(
@@ -1089,7 +1050,7 @@ pub unsafe fn mem_unmap_reclaim(aspace_cap: u64, virt: u64, page_count: u64) -> 
 /// # Safety
 /// When `aspace_cap` names the calling program's own address space, no page
 /// of the span `[virt, virt + page_count * 4096)` may hold a live Rust object
-/// or the registered IPC buffer page of any of its threads whose accesses the
+/// or the IPC buffer page of any of its threads whose accesses the
 /// new permissions would refuse: an access the compiler assumes valid would
 /// fault. A part of a live object counts only when the program accesses it
 /// after the call or a live reference or `Box` covers it: a part the program
@@ -1117,7 +1078,7 @@ pub unsafe fn mem_protect(
     // scalar the kernel validates (cap indices, virtual address, page count,
     // protection flags), and every argument register is declared clobbered, as
     // a continued call rewrites them. The caller's contract keeps the span off
-    // live Rust objects and the registered IPC page, the raw-wrapper mapping
+    // live Rust objects and the IPC buffer page, the raw-wrapper mapping
     // clause.
     let ret = unsafe {
         syscall5_continued(
@@ -1215,7 +1176,7 @@ pub fn memory_merge(parent_cap: u64, tail_cap: u64) -> Result<(), i64>
 ///
 /// Returns once every page is zeroed. The kernel zeroes 16-page batches and
 /// may end an entry between two of them so that the caller can be preempted,
-/// stopped or given an upcall; it then continues the call from the first page
+/// held or given an upcall; it then continues the call from the first page
 /// not zeroed (`core/kernel/docs/syscalls.md` § Continued Syscalls), which the
 /// caller does not see.
 ///
@@ -1322,7 +1283,7 @@ pub unsafe fn memory_write(
 ///
 /// Returns once every page is copied. The kernel copies 16-page batches and
 /// may end an entry between two of them so that the caller can be preempted,
-/// stopped or given an upcall; it then continues the call from the first page
+/// held or given an upcall; it then continues the call from the first page
 /// not copied (`core/kernel/docs/syscalls.md` § Continued Syscalls), which the
 /// caller does not see.
 ///
@@ -1368,239 +1329,6 @@ pub unsafe fn memory_copy(
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
-/// Split `mmio_cap` into two non-overlapping child `Mmio` caps.
-///
-/// `split_offset` is in bytes and must be page-aligned, > 0, and < the region
-/// size. The original cap is consumed. Returns `(lower_handle, upper_handle)`,
-/// two capability handles: the lower covers `[base, base+split_offset)` and
-/// the upper `[base+split_offset, end)`.
-///
-/// Consuming the original frees its object, which unmaps every [`mmio_map`]
-/// mapping made through it, with TLB shootdown, before the call returns
-/// (or, when a concurrent syscall still pins the object, when that syscall
-/// releases it); a caller that needs the region mapped maps it again through
-/// a child (`core/kernel/docs/syscalls.md` § `SYS_MMIO_SPLIT`). The
-/// withdrawal reaches no Rust object, because [`mmio_map`]'s `# Safety`
-/// contract keeps Rust references out of every MMIO mapping, so this wrapper
-/// is safe.
-///
-/// # Errors
-/// Returns a negative `i64` error code if the cap is invalid
-/// (`InvalidCapability`) or lacks Map (`InsufficientRights`), or
-/// `split_offset` is not page-aligned or out of range for the region
-/// (`InvalidArgument`).
-///
-/// The split consumes the original under the derivation lock. `InvalidState`
-/// if a concurrent delete removed the original or a `SYS_CAP_REVOKE`,
-/// `SYS_CAP_MOVE`, IPC capability transfer, or range split on it is in flight;
-/// `Interrupted` if a concurrent deriver extended its child list faster than
-/// the batched reparent could move it (retry); `OutOfMemory` if the caller's
-/// `CSpace` pool cannot back two more slots or the children's bodies, which
-/// come from its body arena (`syscall_abi::cspace_topup_pages`;
-/// `QuotaExceeded` at the structural ceiling).
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "both returned handles are non-negative; the kernel keeps bit 63 of every handle \
-              clear (syscall_abi::CAP_GEN_BITS)"
-)]
-#[inline]
-pub fn mmio_split(mmio_cap: u64, split_offset: u64) -> Result<(u64, u64), i64>
-{
-    // SAFETY: syscall5_ret2 issues raw syscall instruction; mmio_cap is cap index as
-    // u64, split_offset is byte offset; kernel validates cap and offset and returns
-    // the first child handle in the primary register, the second in the secondary.
-    let (ret, handle2) = unsafe { syscall5_ret2(SYS_MMIO_SPLIT, mmio_cap, split_offset, 0, 0, 0) };
-    if ret < 0
-    {
-        Err(ret)
-    }
-    else
-    {
-        Ok((ret as u64, handle2))
-    }
-}
-
-/// Merge `lower_cap` and `upper_cap`, two sibling `Mmio` caps over adjacent
-/// ranges, into one `Mmio` cap over the joined range; the inverse of
-/// [`mmio_split`]. Both caps are consumed. Returns the handle of the joined
-/// cap, which carries their rights and takes their place in the derivation
-/// tree.
-///
-/// `lower_cap` must end where `upper_cap` starts, both must carry Map and
-/// identical rights, share their derivation parent (or both have none), and
-/// have no derivation child (`core/kernel/docs/syscalls.md`
-/// § `SYS_MMIO_MERGE`). Consuming both frees their objects, which unmaps
-/// every [`mmio_map`] mapping made through either, with TLB shootdown, before
-/// the call returns (or, when a concurrent syscall still pins an object, when
-/// that syscall releases it); a caller that needs the region mapped maps it
-/// again through the joined cap. The withdrawal reaches no Rust object,
-/// because [`mmio_map`]'s `# Safety` contract keeps Rust references out of
-/// every MMIO mapping, so this wrapper is safe.
-///
-/// # Errors
-/// Returns a negative `i64` error code, with neither cap changed:
-/// `InvalidCapability` (either cap invalid or not `Mmio`),
-/// `InsufficientRights` (either lacks Map), `InvalidArgument` (the same cap
-/// twice, rights or flags differ, the ranges are not adjacent in argument
-/// order, or the caps are not derivation siblings), `InvalidState` (either
-/// cap has a derivation child, or a `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC
-/// capability transfer, or range split in flight),
-/// `OutOfMemory` (the caller's `CSpace` pool cannot back the joined cap's
-/// slot or body; `syscall_abi::cspace_topup_pages`), or `QuotaExceeded`
-/// (the `CSpace` directory is structurally full).
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "the returned handle is non-negative; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
-#[inline]
-pub fn mmio_merge(lower_cap: u64, upper_cap: u64) -> Result<u64, i64>
-{
-    // SAFETY: syscall3 issues the raw syscall instruction; both arguments are
-    // cap handles the kernel validates, and the call reaches no caller memory.
-    let ret = unsafe { syscall3(SYS_MMIO_MERGE, lower_cap, upper_cap, 0) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
-}
-
-/// Split an `Interrupt` range cap into two non-overlapping children.
-///
-/// `split_at` is the first IRQ id of the upper child (and the exclusive
-/// upper bound of the lower child); it must satisfy
-/// `start < split_at < start + count` on the cap being split. The
-/// original cap is consumed on success; both children inherit the parent's
-/// rights. Returns `(lower_handle, upper_handle)`, two capability handles.
-///
-/// # Errors
-/// Returns a negative `i64` error code if the cap is invalid
-/// (`InvalidCapability`) or lacks Notify (`InsufficientRights`), or
-/// `split_at` falls outside the cap's range (`InvalidArgument`).
-///
-/// The split consumes the original under the derivation lock. `InvalidState`
-/// if a concurrent delete removed the original or a `SYS_CAP_REVOKE`,
-/// `SYS_CAP_MOVE`, IPC capability transfer, or range split on it is in flight;
-/// `Interrupted` if a concurrent deriver extended its child list faster than
-/// the batched reparent could move it (retry); `OutOfMemory` if the caller's
-/// `CSpace` pool cannot back two more slots or the children's bodies, which
-/// come from its body arena (`syscall_abi::cspace_topup_pages`;
-/// `QuotaExceeded` at the structural ceiling).
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "both returned handles are non-negative; the kernel keeps bit 63 of every handle \
-              clear (syscall_abi::CAP_GEN_BITS)"
-)]
-#[inline]
-pub fn irq_split(irq_cap: u64, split_at: u32) -> Result<(u64, u64), i64>
-{
-    // SAFETY: syscall5_ret2 issues raw syscall instruction; kernel validates cap and
-    // split point, returning the two child handles in the primary/secondary registers.
-    let (ret, handle2) =
-        unsafe { syscall5_ret2(SYS_IRQ_SPLIT, irq_cap, u64::from(split_at), 0, 0, 0) };
-    if ret < 0
-    {
-        Err(ret)
-    }
-    else
-    {
-        Ok((ret as u64, handle2))
-    }
-}
-
-/// Split an `IoPort` cap into two non-overlapping children.
-///
-/// `split_at` is the first port of the upper child (and the exclusive upper
-/// bound of the lower child); it must satisfy `base < split_at < base + size`
-/// on the cap being split, with `size == 0` interpreted as the full 64K
-/// range. Additionally `split_at` must be non-zero (a zero split would
-/// yield an empty lower half) and lie in `1..=0xFFFF`; the kernel rejects
-/// values outside that range with `InvalidArgument` before loading the cap.
-/// The original cap is consumed on success; both children inherit the
-/// parent's rights. Returns `(lower_handle, upper_handle)`, two capability
-/// handles. Consuming the original withdraws every [`ioport_bind`] binding
-/// made through it, from every bound thread on every CPU (the caller
-/// included); bind a child to keep the port access
-/// (`core/kernel/docs/syscalls.md` § `SYS_IOPORT_SPLIT`).
-///
-/// On RISC-V: always returns `NotSupported`.
-///
-/// # Errors
-/// Returns a negative `i64` error code if the cap is invalid
-/// (`InvalidCapability`) or lacks Use (`InsufficientRights`), `split_at`
-/// falls outside the cap's range (`InvalidArgument`), or the syscall is not
-/// supported on this architecture (`NotSupported`).
-///
-/// The split consumes the original under the derivation lock. `InvalidState`
-/// if a concurrent delete removed the original or a `SYS_CAP_REVOKE`,
-/// `SYS_CAP_MOVE`, IPC capability transfer, or range split on it is in flight;
-/// `Interrupted` if a concurrent deriver extended its child list faster than
-/// the batched reparent could move it (retry); `OutOfMemory` if the caller's
-/// `CSpace` pool cannot back two more slots or the children's bodies, which
-/// come from its body arena (`syscall_abi::cspace_topup_pages`;
-/// `QuotaExceeded` at the structural ceiling).
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "both returned handles are non-negative; the kernel keeps bit 63 of every handle \
-              clear (syscall_abi::CAP_GEN_BITS)"
-)]
-#[inline]
-pub fn ioport_split(ioport_cap: u64, split_at: u16) -> Result<(u64, u64), i64>
-{
-    // SAFETY: syscall5_ret2 issues raw syscall instruction; kernel validates cap and
-    // split point, returning the two child handles in the primary/secondary registers.
-    let (ret, handle2) =
-        unsafe { syscall5_ret2(SYS_IOPORT_SPLIT, ioport_cap, u64::from(split_at), 0, 0, 0) };
-    if ret < 0
-    {
-        Err(ret)
-    }
-    else
-    {
-        Ok((ret as u64, handle2))
-    }
-}
-
-/// Split a `SchedControl` cap into two children covering disjoint priority bands.
-///
-/// `split_at` is the lowest priority level of the upper child (and one past the
-/// top of the lower child); it must satisfy `min < split_at <= max` on the cap
-/// being split. The lower child covers `[min, split_at - 1]`, the upper child
-/// `[split_at, max]`. The original cap is consumed on success. Returns
-/// `(lower_handle, upper_handle)`, two capability handles. `cap_derive` cannot
-/// narrow a band, so this is the only way to hand out a sub-band.
-///
-/// # Errors
-/// Returns a negative `i64` error code if the cap is invalid or `split_at`
-/// falls outside the cap's band.
-///
-/// The split consumes the original under the derivation lock. `InvalidState`
-/// if a concurrent delete removed the original or a `SYS_CAP_REVOKE`,
-/// `SYS_CAP_MOVE`, IPC capability transfer, or range split on it is in flight;
-/// `Interrupted` if a concurrent deriver extended its child list faster than
-/// the batched reparent could move it (retry); `OutOfMemory` if the caller's
-/// `CSpace` pool cannot back two more slots or the children's bodies, which
-/// come from its body arena (`syscall_abi::cspace_topup_pages`;
-/// `QuotaExceeded` at the structural ceiling).
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "both returned handles are non-negative; the kernel keeps bit 63 of every handle \
-              clear (syscall_abi::CAP_GEN_BITS)"
-)]
-#[inline]
-pub fn sched_split(sched_cap: u64, split_at: u8) -> Result<(u64, u64), i64>
-{
-    // SAFETY: syscall5_ret2 issues raw syscall instruction; kernel validates cap and
-    // split point, returning the two child handles in the primary/secondary registers.
-    let (ret, handle2) =
-        unsafe { syscall5_ret2(SYS_SCHED_SPLIT, sched_cap, u64::from(split_at), 0, 0, 0) };
-    if ret < 0
-    {
-        Err(ret)
-    }
-    else
-    {
-        Ok((ret as u64, handle2))
-    }
-}
-
 /// Set the entry point, stack, and initial argument for a thread cap.
 ///
 /// The thread must be in `Created` state (not yet started). Call
@@ -1612,12 +1340,7 @@ pub fn sched_split(sched_cap: u64, split_at: u8) -> Result<(u64, u64), i64>
 /// The contract of [`thread_configure_with_tls`], with `tls_base` 0.
 ///
 /// # Errors
-/// Returns a negative `i64` error code: `InvalidCapability` if the thread cap
-/// is invalid, `InsufficientRights` if it lacks Control rights, or
-/// `InvalidArgument` if the thread is not in `Created` state, `entry` is at or
-/// above the user VA top, or `stack_ptr`, as passed or after rounding to the
-/// entry ABI's stack alignment, is above it (`core/kernel/docs/arch-interface.md`
-/// § `context` gives each architecture's `align_initial_stack`).
+/// As [`thread_configure_with_tls`].
 #[inline]
 pub unsafe fn thread_configure(
     thread_cap: u64,
@@ -1633,8 +1356,11 @@ pub unsafe fn thread_configure(
 
 /// Same as [`thread_configure`] but also sets the initial `tls_base`.
 ///
-/// `tls_base` is loaded into `IA32_FS_BASE` (x86-64) or `tp` (RISC-V) when
-/// the thread first runs. Pass `0` for a thread that does not use TLS.
+/// Writes, with `SYS_THREAD_WRITE_REGS`, a register file whose other registers
+/// are zero. `stack_ptr` is rounded down to the stack pointer the entry ABI
+/// gives a function at its first instruction. `tls_base` is the thread's
+/// `IA32_FS_BASE` (x86-64) or `tp` (RISC-V) when it first runs. Pass `0` for a
+/// thread that does not use TLS.
 ///
 /// # Safety
 /// When the thread is bound to the calling program's own address space, the
@@ -1647,18 +1373,22 @@ pub unsafe fn thread_configure(
 ///   lies in the part the thread uses;
 /// - `tls_base` must be 0 or the thread pointer of a TLS block dedicated to
 ///   this thread in the same way, laid out as the program's TLS model
-///   requires.
+///   requires;
+/// - the IPC buffer page [`cap_create_thread`] gave the thread, if any, is
+///   dedicated to it in the same way: it holds no Rust object other than the
+///   IPC buffer itself, which is accessed only through raw pointers; no Rust
+///   reference into it is live across an IPC syscall the thread makes; and no
+///   other thread has the same page.
 ///
 /// A thread bound to another address space touches none of the calling
 /// program's memory, and a call the kernel refuses configures nothing.
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` if the thread cap
-/// is invalid, `InsufficientRights` if it lacks Control rights, or
-/// `InvalidArgument` if the thread is not in `Created` state, `entry` or
-/// `tls_base` is at or above the user VA top, or `stack_ptr`, as passed or
-/// after rounding to the entry ABI's stack alignment, is above it (see
-/// [`thread_configure`]).
+/// is invalid, `InsufficientRights` if it lacks Control rights,
+/// `InvalidState` if the thread has started and is in no fault delivery, or
+/// `InvalidArgument` if `entry`, `stack_ptr` or, on x86-64, `tls_base` is not a
+/// user address.
 #[inline]
 pub unsafe fn thread_configure_with_tls(
     thread_cap: u64,
@@ -1668,63 +1398,28 @@ pub unsafe fn thread_configure_with_tls(
     tls_base: u64,
 ) -> Result<(), i64>
 {
-    // SAFETY: syscall5 issues the raw syscall; every argument is a scalar the
-    // kernel validates (cap index, entry point, stack pointer, initial arg, tls
-    // base). The caller's contract dedicates the entry, stack, and TLS block,
-    // the raw-wrapper contract's thread-entry clause.
-    let ret = unsafe {
-        syscall5(
-            SYS_THREAD_CONFIGURE,
-            thread_cap,
-            entry,
-            stack_ptr,
-            arg,
-            tls_base,
-        )
-    };
-    if ret < 0 { Err(ret) } else { Ok(()) }
+    let regs = entry_regs(entry, stack_ptr, arg, tls_base);
+    // SAFETY: `regs` is a live register file of the size named; the caller's
+    // contract dedicates the entry, the stack, the TLS block and the IPC buffer
+    // page to the thread, which is this callee's.
+    unsafe { thread_write_regs_raw(thread_cap, regs.as_ptr().cast(), size_of_val(&regs)) }
 }
 
-/// Move a configured `Created` thread, or a `Stopped` one (resume), to
-/// `Ready` (enqueue it).
+/// Start a `Created` thread: move it to `Ready` and enqueue it. A thread
+/// starts once.
 ///
-/// The thread must have been configured via [`thread_configure`] first.
+/// Its registers must have been written first, with [`thread_configure`],
+/// [`thread_configure_with_tls`] or [`thread_write_regs`].
 ///
 /// A thread of a held address space (`SYS_ASPACE_HOLD`) is not started: the
 /// call returns `Ok` and the release starts it (`core/kernel/docs/syscalls.md`
-/// § `SYS_ASPACE_HOLD` (71)). A thread the hold stopped, not one a stop
-/// stopped, is refused with `InvalidArgument`.
-///
-/// A `Stopped` thread whose fault or upcall delivery a stop cancelled before
-/// any reply claimed it has the delivery made again, under the binding current
-/// then, and takes the outcome its handler's reply gives it ([`thread_stop`]).
-/// A `Stopped` thread whose handler's claiming reply was `FAULT_REPLY_KILL` (or
-/// a `FAULT_REPLY_FORWARD` of a delivery other than a virtual-memory one, of
-/// one with no exception handler bound, or of the fault of a restartable
-/// syscall's user copy, or a `FAULT_REPLY_REDIRECT` that named no endpoint), is
-/// not resumed: starting it kills it as an unhandled fault, which posts its
-/// death observers and, when the fault is its address space's terminal end (the
-/// first fault or exit of any of its threads), the space's observers, or, for
-/// the fault of a restartable syscall's user copy, fails that syscall with
-/// `InvalidAddress` (docs/fault-handling.md § Delivery, Resume, and Kill).
-/// Starting one whose claiming reply was a `FAULT_REPLY_REDIRECT` that named an
-/// endpoint delivers the fault there. An upcall delivery (`FAULT_KIND_UPCALL`)
-/// that the claiming reply declined (`FAULT_REPLY_KILL`, or
-/// `FAULT_REPLY_FORWARD`, a decline for an upcall) drops the upcall instead,
-/// and the start resumes the thread at its registers (docs/fault-handling.md
-/// § Asynchronous Upcalls).
+/// § `SYS_ASPACE_HOLD` (71)).
 ///
 /// # Errors
-/// Returns a negative `i64` error code if the thread cap is invalid
-/// (`InvalidCapability`) or lacks Control rights (`InsufficientRights`); if
-/// the thread has not been configured yet, is the calling thread itself, or
-/// is not `Created`/`Stopped` under the locked commit — including one a
-/// concurrent start already resumed, or one that exited or was killed by an
-/// object teardown after the first check (`InvalidArgument`); or `-16`
-/// (`Interrupted`) if the calling thread is stopped while the start waits for
-/// the target to leave its CPU or for an owed wake: the caller is descheduled
-/// in place and sees `Interrupted` once restarted; nothing was started and a
-/// retry is safe.
+/// Returns a negative `i64` error code: `InvalidCapability` if the thread cap
+/// is invalid, `InsufficientRights` if it lacks Control rights, or
+/// `InvalidArgument` if the thread's registers were never written or it is not
+/// `Created` when the start commits.
 #[inline]
 pub fn thread_start(thread_cap: u64) -> Result<(), i64>
 {
@@ -1734,35 +1429,51 @@ pub fn thread_start(thread_cap: u64) -> Result<(), i64>
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
-/// Move a configured `Created` thread to `Stopped` without running it
-/// (`SYS_THREAD_START` with `THREAD_START_SUSPENDED`).
+/// Raw `SYS_CAP_DERIVE`: make a child of `source` and return its handle in
+/// the `CSpace` that received it. `core/kernel/docs/syscalls.md`
+/// § `SYS_CAP_DERIVE` (14) says what each argument means; 0 for the
+/// destination, the badge, the offset and the length keeps the caller's
+/// `CSpace`, the source's badge, and its whole range.
 ///
-/// The thread is linked on no run queue and executes no user instruction: its
-/// register file, read with [`thread_read_regs`], holds the configured entry,
-/// stack, and argument, and [`thread_write_regs`] may change it. A later
-/// [`thread_start`] resumes it as for any `Stopped` thread.
+/// [`cap_derive`], [`cap_derive_badge`], [`cap_derive_range`] and
+/// [`cap_copy`] each set the arguments their name says.
 ///
 /// # Errors
-/// Returns a negative `i64` error code if the thread cap is invalid
-/// (`InvalidCapability`) or lacks Control rights (`InsufficientRights`), or if
-/// the thread has not been configured yet, is the calling thread itself, or is
-/// not `Created` when the call commits (`InvalidArgument`).
+/// Returns a negative `i64` error code, per `SYS_CAP_DERIVE`.
+#[doc(hidden)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
+              (syscall_abi::CAP_GEN_BITS)"
+)]
 #[inline]
-pub fn thread_start_suspended(thread_cap: u64) -> Result<(), i64>
+pub fn raw_cap_derive(
+    source: u64,
+    rights_mask: u64,
+    dest_cspace_cap: u64,
+    badge: u64,
+    offset: u64,
+    length: u64,
+) -> Result<u64, i64>
 {
-    // SAFETY: syscall2 issues the raw syscall instruction; both arguments are
-    // scalars the kernel validates (cap index, flags word).
+    // SAFETY: syscall6 issues the raw syscall; every argument is a cap handle
+    // or a scalar the kernel validates, and the call reaches no caller memory.
     let ret = unsafe {
-        syscall2(
-            SYS_THREAD_START,
-            thread_cap,
-            syscall_abi::THREAD_START_SUSPENDED,
+        syscall6(
+            SYS_CAP_DERIVE,
+            source,
+            rights_mask,
+            dest_cspace_cap,
+            badge,
+            offset,
+            length,
         )
     };
-    if ret < 0 { Err(ret) } else { Ok(()) }
+    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
 }
 
-/// Copy a capability slot from the calling thread's `CSpace` into another `CSpace`.
+/// Give another `CSpace` a copy of a capability of the caller's
+/// (`SYS_CAP_DERIVE` with a destination).
 ///
 /// - `src_slot`: capability handle (slot index plus generation) of the source
 ///   in the caller's `CSpace`.
@@ -1773,37 +1484,35 @@ pub fn thread_start_suspended(thread_cap: u64) -> Result<(), i64>
 ///
 /// Returns the new capability's handle in the destination `CSpace` (slot
 /// index and generation, per docs/capability-model.md § Capability Handle
-/// Format). The copy of an `Mmio`, `IoPort`, or `Interrupt` capability
+/// Format). The copy is a derivation child of the source and inherits its
+/// badge. The copy of an `Mmio`, `IoPort`, or `Interrupt` capability
 /// references a fresh object over the same range, so mappings, port bindings,
 /// and the interrupt binding made through it are withdrawn when it goes
 /// (docs/capability-model.md § Interrupt, § Mmio, § `IoPort`).
 ///
 /// # Errors
-/// Returns a negative `i64` error code if either cap is invalid, the caller
-/// lacks sufficient rights, or the destination `CSpace`'s slot pool cannot
-/// back a fresh slot (`OutOfMemory`; refill it with `cap_create_cspace` in
-/// augment mode; `QuotaExceeded` at the structural ceiling). For an `Mmio`,
+/// Returns a negative `i64` error code if either cap is invalid,
+/// `dest_cspace_cap` lacks Insert, or the destination `CSpace`'s slot pool
+/// cannot back a fresh slot (`OutOfMemory`; refill it with [`pool_donate`];
+/// `QuotaExceeded` at the structural ceiling). For an `Mmio`,
 /// `IoPort`, or `Interrupt` source, `QuotaExceeded` also means its range
 /// already has 2^31 - 1 live copies, and `OutOfMemory` that the destination
 /// `CSpace`'s pool cannot back the fresh object; for any other source,
 /// `QuotaExceeded` also means the object's reference count is at its 2^30
 /// ceiling. `InvalidCapability`
 /// also covers a source a concurrent delete, move, or revoke freed before the
-/// copy was linked; `InvalidState` means a `cap_revoke`, `cap_move`, IPC
-/// capability transfer, or range split is in flight on the source.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
+/// copy was linked; `InvalidState` means a `cap_revoke`, `cap_move`, or IPC
+/// capability transfer is in flight on the source. A `dest_cspace_cap` of 0 is
+/// refused here with `InvalidCapability`: the kernel reads it as the caller's
+/// own `CSpace`.
 #[inline]
 pub fn cap_copy(src_slot: u64, dest_cspace_cap: u64, rights_mask: u64) -> Result<u64, i64>
 {
-    // SAFETY: syscall4 issues raw syscall instruction; all arguments are scalar u64 values
-    // (source handle, dest CSpace cap, dest slot, rights mask); a dest slot of 0 asks the
-    // kernel to allocate a free slot, whose handle it returns.
-    let ret = unsafe { syscall4(SYS_CAP_COPY, src_slot, dest_cspace_cap, 0, rights_mask) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    if dest_cspace_cap == 0
+    {
+        return Err(SyscallError::InvalidCapability as i64);
+    }
+    raw_cap_derive(src_slot, rights_mask, dest_cspace_cap, 0, 0, 0)
 }
 
 /// Attenuate a capability within the caller's own `CSpace` (`SYS_CAP_DERIVE`).
@@ -1816,60 +1525,89 @@ pub fn cap_copy(src_slot: u64, dest_cspace_cap: u64, rights_mask: u64) -> Result
 /// Returns the new capability handle (slot index plus generation).
 ///
 /// # Errors
-/// Returns a negative `i64` error code if the source cap is invalid or the
-/// `CSpace`'s slot pool cannot back a fresh slot (`OutOfMemory`;
-/// `QuotaExceeded` at the structural ceiling), or, as for [`cap_copy`],
-/// `QuotaExceeded` past 2^31 - 1 live copies of an `Mmio`, `IoPort`, or
-/// `Interrupt` source's range or at any other source object's 2^30
-/// reference-count ceiling, and `OutOfMemory` when the caller's `CSpace` pool
-/// cannot back an `Mmio`, `IoPort`, or `Interrupt` object. `InvalidCapability`
-/// also covers a source a concurrent delete, move, or revoke freed before the
-/// new slot was linked;
-/// `InvalidState` means a `cap_revoke`, `cap_move`, IPC capability
-/// transfer, or range split is in flight on the source.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
+/// As [`cap_copy`], the caller's own `CSpace` being the destination.
+#[inline]
 pub fn cap_derive(src_slot: u64, rights_mask: u64) -> Result<u64, i64>
 {
-    // SAFETY: syscall2 issues raw syscall instruction; src_slot is cap index as u64, rights_mask
-    // is bitmask; kernel validates cap, creates attenuated derivative, returns its cap handle.
-    let ret = unsafe { syscall2(SYS_CAP_DERIVE, src_slot, rights_mask) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_derive(src_slot, rights_mask, 0, 0, 0, 0)
 }
 
-/// Derive a capability with a badge attached (`SYS_CAP_DERIVE_BADGE`).
+/// [`cap_derive`] with a badge attached (`SYS_CAP_DERIVE` with a badge).
 ///
-/// Creates a new slot in the caller's `CSpace` with attenuated rights and the
-/// specified `badge` value. The badge is delivered to the receiver on `ipc_recv`
+/// The badge is delivered to the receiver on `ipc_recv`
 /// when the capability is used for IPC.
 ///
 /// `badge` must be non-zero. The source capability must have `badge == 0`
 /// (no re-badging).
 ///
 /// # Errors
-/// Returns a negative `i64` error code if the source cap is invalid, the badge
-/// is zero, the source already has a badge, or the `CSpace`'s slot pool cannot
-/// back a fresh slot (`OutOfMemory`; `QuotaExceeded` at the structural ceiling),
-/// or as for [`cap_copy`] (the `Mmio`, `IoPort`, and `Interrupt` copy limits, and any other
-/// source object's 2^30 reference-count ceiling).
-/// `InvalidCapability` also covers a source a concurrent delete, move, or
-/// revoke freed before the new slot was linked; `InvalidState` means a
-/// `cap_revoke`, `cap_move`, IPC capability transfer, or range split is in
-/// flight on the source.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
+/// As [`cap_derive`], and `InvalidArgument` if the source already has a badge
+/// or `badge` is 0 (refused here, since the kernel reads 0 as no badge of its
+/// own for the child).
+#[inline]
 pub fn cap_derive_badge(src_slot: u64, rights_mask: u64, badge: u64) -> Result<u64, i64>
 {
-    // SAFETY: syscall3 issues raw syscall instruction; src_slot is cap index, rights_mask
-    // is bitmask, badge is the badge value; kernel validates and creates badged derivative.
-    let ret = unsafe { syscall3(SYS_CAP_DERIVE_BADGE, src_slot, rights_mask, badge) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    if badge == 0
+    {
+        return Err(SyscallError::InvalidArgument as i64);
+    }
+    raw_cap_derive(src_slot, rights_mask, 0, badge, 0, 0)
+}
+
+/// [`cap_derive`] over part of the source's range (`SYS_CAP_DERIVE` with a
+/// range): `length` units from `offset`, which counts from the start of the
+/// source's range.
+///
+/// The source is an `Mmio` capability (bytes, both page-aligned), an
+/// `Interrupt` capability (interrupt ids), an `IoPort` capability (ports), or a
+/// `SchedControl` capability (priority levels). It keeps its whole range, and
+/// two children of it may overlap, so a caller that hands out ranges as
+/// exclusive keeps the account of them itself.
+///
+/// # Errors
+/// As [`cap_derive`], and `InvalidArgument` for a source of another type, a
+/// range that does not lie in the source's, one that is not page-aligned for
+/// `Mmio`, or a `length` of 0 (refused here, since the kernel reads it as the
+/// whole range).
+#[inline]
+pub fn cap_derive_range(
+    src_slot: u64,
+    rights_mask: u64,
+    offset: u64,
+    length: u64,
+) -> Result<u64, i64>
+{
+    if length == 0
+    {
+        return Err(SyscallError::InvalidArgument as i64);
+    }
+    raw_cap_derive(src_slot, rights_mask, 0, 0, offset, length)
+}
+
+/// [`cap_derive_range`] into another `CSpace` (`SYS_CAP_DERIVE` with a range and
+/// a destination): the child's slot and its object are `dest_cspace_cap`'s to
+/// fund, and the returned handle is one of that `CSpace`.
+///
+/// # Errors
+/// As [`cap_copy`] for the destination and [`cap_derive_range`] for the range.
+#[inline]
+pub fn cap_copy_range(
+    src_slot: u64,
+    dest_cspace_cap: u64,
+    rights_mask: u64,
+    offset: u64,
+    length: u64,
+) -> Result<u64, i64>
+{
+    if dest_cspace_cap == 0
+    {
+        return Err(SyscallError::InvalidCapability as i64);
+    }
+    if length == 0
+    {
+        return Err(SyscallError::InvalidArgument as i64);
+    }
+    raw_cap_derive(src_slot, rights_mask, dest_cspace_cap, 0, offset, length)
 }
 
 /// Read the badge of `cap`, an Endpoint capability the caller holds, proving
@@ -1980,7 +1718,7 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// Returns a negative `i64` error code: `InvalidCapability` if the handle
 /// is out of range or carries a stale generation (deleting a Null slot
 /// succeeds); `InvalidState` if the slot names the caller's own thread or a
-/// `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range split on it is in
+/// `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer on it is in
 /// flight; `Interrupted` if a concurrent deriver extended the slot's child
 /// list faster than the batched reparent could move it (retry).
 pub fn cap_delete(slot: u64) -> Result<(), i64>
@@ -2001,8 +1739,8 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 /// # Errors
 /// - `InvalidCapability` (-2) — the handle names no live slot, or its
 ///   generation is stale.
-/// - `InvalidState` (-15) — another revoke, a move, an IPC capability
-///   transfer, or a range split is already in flight on this slot, or the kernel found a
+/// - `InvalidState` (-15) — another revoke, a move, or an IPC capability
+///   transfer is already in flight on this slot, or the kernel found a
 ///   corrupted derivation link (the revoke is incomplete).
 /// - `Interrupted` (-16) — the kernel's liveness backstop tripped: the
 ///   subtree was larger than one call covers (about 5 × 10^5 nodes), or
@@ -2053,31 +1791,22 @@ pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
 
 /// Move a capability to another `CSpace` (`SYS_CAP_MOVE`).
 ///
-/// `src_cap` is a capability handle (generation-checked). `dest_index` = 0
-/// auto-allocates a slot; non-zero inserts at that index. The source slot
+/// `src_cap` is a capability handle (generation-checked). The source slot
 /// is cleared and every capability derived from it follows the move; the
 /// object refcount is unchanged.
 ///
 /// Returns the destination capability handle.
 ///
-/// With a non-zero `dest_index`, if every other reference to the destination
-/// `CSpace` goes while the call is backing the leaves up to it, the call
-/// reclaims that `CSpace` and returns `InvalidCapability`; when the caller
-/// itself is bound to it, the caller is stopped and the call never returns.
-///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` if either cap is
 /// invalid or stale, or an ancestor's revoke freed the capability while the
 /// move was in flight; `InsufficientRights` if the destination `CSpace` cap
-/// lacks Insert; `InvalidArgument` if `dest_index` is occupied or out of
-/// range (including above `CAP_INDEX_MASK`); `OutOfMemory` if the
-/// destination's slot pool cannot back the slot (for a non-zero
-/// `dest_index`, every leaf up to that index must be backed;
-/// `QuotaExceeded` at the structural ceiling, or when the object's reference
-/// count is at its 2^30 ceiling, since the destination takes its reference
-/// before the source releases its own);
-/// `InvalidState` if a revoke, another move, an IPC capability transfer, or
-/// a range split is in flight on the source, or the destination slot was freed mid-move
+/// lacks Insert; `OutOfMemory` if the destination's slot pool cannot back the
+/// slot; `QuotaExceeded` at the structural ceiling, or when the object's
+/// reference count is at its 2^30 ceiling, since the destination takes its
+/// reference before the source releases its own;
+/// `InvalidState` if a revoke, another move, or an IPC capability transfer is
+/// in flight on the source, or the destination slot was freed mid-move
 /// (the source keeps the capability);
 /// `Interrupted` if a concurrent deriver kept extending the child list past
 /// the kernel's batch backstop — the capability then lives in both slots,
@@ -2088,80 +1817,12 @@ pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
     reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
               (syscall_abi::CAP_GEN_BITS)"
 )]
-pub fn cap_move(src_cap: u64, dest_cspace_cap: u64, dest_index: u32) -> Result<u64, i64>
+#[inline]
+pub fn cap_move(src_cap: u64, dest_cspace_cap: u64) -> Result<u64, i64>
 {
-    // SAFETY: syscall3 issues raw syscall instruction; all arguments are scalar u64 values
-    // (source handle, dest CSpace cap, dest index); kernel validates and moves cap, returns
-    // the destination cap handle.
-    let ret = unsafe {
-        syscall3(
-            SYS_CAP_MOVE,
-            src_cap,
-            dest_cspace_cap,
-            u64::from(dest_index),
-        )
-    };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
-}
-
-/// Insert a capability at a specific slot index in another `CSpace`.
-///
-/// Like `cap_copy` but the destination slot index is caller-chosen — a
-/// shorthand over `SYS_CAP_COPY` with a non-zero destination slot.
-///
-/// If every other reference to the destination `CSpace` goes while the call
-/// is backing the leaves up to `dest_index`, the call reclaims it and
-/// returns `InvalidCapability`; when the caller itself is bound to that
-/// `CSpace`, the caller is stopped and the call never returns.
-///
-/// Returns the new capability's handle in the destination `CSpace`: its slot
-/// index is `dest_index` and its generation is the slot's current one, which
-/// advances each time the slot is recycled, so the handle, not the bare
-/// index, addresses the capability (docs/capability-model.md § Capability
-/// Handle Format).
-///
-/// # Errors
-/// Returns a negative `i64` error code if either cap is invalid, the caller
-/// lacks sufficient rights, `dest_index` is 0, already occupied, or out of
-/// range, including above `CAP_INDEX_MASK` (`InvalidArgument`; the wrapper
-/// returns it for 0 without a syscall), or the destination
-/// `CSpace`'s slot pool cannot back every leaf up to `dest_index`
-/// (`OutOfMemory`; `QuotaExceeded` at the structural ceiling), or as for
-/// [`cap_copy`] (`QuotaExceeded` at the copy limits and the 2^30
-/// reference-count ceiling). `InvalidCapability` also covers a source a
-/// concurrent delete, move, or revoke freed before the copy was linked; `InvalidState` means a
-/// `cap_revoke`, `cap_move`, IPC capability transfer, or range split is in flight
-/// on the source.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
-pub fn cap_insert(
-    src_slot: u64,
-    dest_cspace_cap: u64,
-    dest_index: u32,
-    rights_mask: u64,
-) -> Result<u64, i64>
-{
-    // The kernel reads a destination of 0 as "allocate a slot", which would
-    // place the copy elsewhere.
-    if dest_index == 0
-    {
-        return Err(SyscallError::InvalidArgument as i64);
-    }
-    // SAFETY: syscall4 issues raw syscall instruction; all arguments are scalar u64 values
-    // (source slot, dest CSpace cap, dest slot, rights mask); kernel validates and inserts cap
-    // at the caller-chosen slot and returns its handle.
-    let ret = unsafe {
-        syscall4(
-            SYS_CAP_COPY,
-            src_slot,
-            dest_cspace_cap,
-            u64::from(dest_index),
-            rights_mask,
-        )
-    };
+    // SAFETY: syscall2 issues the raw syscall instruction; both arguments are
+    // cap handles the kernel validates, and it returns the destination handle.
+    let ret = unsafe { syscall2(SYS_CAP_MOVE, src_cap, dest_cspace_cap) };
     if ret < 0 { Err(ret) } else { Ok(ret as u64) }
 }
 
@@ -2589,32 +2250,6 @@ pub fn cap_info_thread_placement(thread_cap: u64, view: u64) -> Result<u64, i64>
     if ret < 0 { Err(ret) } else { Ok(ret as u64) }
 }
 
-/// Translate a virtual address in an address space to its mapped physical address.
-///
-/// `aspace_cap` — capability handle (slot index plus generation) of the
-/// `AddressSpace` (must have READ right).
-/// `virt` — page-aligned virtual address in the user half.
-///
-/// Returns the physical address on success, or a negative `SyscallError`
-/// code if the address is not mapped or the cap is invalid.
-///
-/// # Errors
-/// Returns a negative `i64` error code: `InvalidAddress` (`virt` unaligned,
-/// outside the user half, or not currently mapped), `InvalidCapability`, or
-/// `InsufficientRights` (cap lacks READ).
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is proven non-negative in the Ok branch"
-)]
-#[inline]
-pub fn aspace_query(aspace_cap: u64, virt: u64) -> Result<u64, i64>
-{
-    // SAFETY: syscall2 issues raw syscall instruction; aspace_cap is cap index as u64, virt is
-    // virtual address; kernel validates cap and mapping, returns physical address.
-    let ret = unsafe { syscall2(SYS_ASPACE_QUERY, aspace_cap, virt) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
-}
-
 /// Read and clear the accessed bit of each mapped page of the `pages` pages
 /// from `virt`, at or above `USER_VA_FLOOR`, in an address space, writing one
 /// bit per page into `bitmap`:
@@ -2732,7 +2367,7 @@ pub unsafe fn aspace_harvest_raw(
 /// `InsufficientRights` (the capability lacks Hold), `InvalidArgument`
 /// (the caller's own address space), `InvalidState` (the space is already
 /// held, or a hold or release of it is in progress), or `Interrupted` (the
-/// caller was stopped, killed or held while it waited; the hold was undone).
+/// caller's own space was held while the call waited; the hold was undone).
 #[inline]
 pub fn aspace_hold(aspace_cap: u64) -> Result<(), i64>
 {
@@ -2790,19 +2425,13 @@ pub fn event_queue_create(memory_cap: u64, capacity: u32) -> Result<u64, i64>
 /// `observers` observer nodes (`0..=EVENT_QUEUE_MAX_CAPACITY`).
 ///
 /// Each node funds one binding of this queue as a death observer
-/// ([`thread_bind_notification`], [`aspace_bind_notification`]); a bind
-/// beyond them returns `OutOfMemory` until a bound thread or address space is
-/// destroyed and its node returns. The debit is
+/// ([`cap_bind_death`]); a bind beyond them returns `OutOfMemory` until a bound
+/// thread or address space is destroyed and its node returns. The debit is
 /// `syscall_abi::event_queue_retype_bytes(capacity, observers)`.
 ///
 /// # Errors
 /// As [`event_queue_create`], and `InvalidArgument` if `observers` is out of
 /// range.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
 #[inline]
 pub fn event_queue_create_observed(
     memory_cap: u64,
@@ -2810,18 +2439,13 @@ pub fn event_queue_create_observed(
     observers: u32,
 ) -> Result<u64, i64>
 {
-    // SAFETY: syscall3 issues raw syscall instruction; arg0 = source Memory
-    // cap slot, arg1 = capacity, arg2 = observer-node count. Kernel retypes
-    // the region.
-    let ret = unsafe {
-        syscall3(
-            SYS_CAP_CREATE_EVENT_Q,
-            memory_cap,
-            u64::from(capacity),
-            u64::from(observers),
-        )
-    };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_create(
+        memory_cap,
+        u64::from(CAP_TAG_EVENT_QUEUE),
+        0,
+        u64::from(capacity),
+        u64::from(observers),
+    )
 }
 
 /// One event-queue entry: the two words `SYS_EVENT_POST` appends and
@@ -2836,7 +2460,7 @@ pub struct EventEntry
 }
 
 /// A death event as the kernel posts it to a death observer's queue
-/// (`thread_bind_notification`, `aspace_bind_notification`): the exit reason
+/// (`cap_bind_death`): the exit reason
 /// in the payload word and the binder's full `u64` correlator in the tag word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeathEvent
@@ -2895,7 +2519,7 @@ pub fn event_post_entry(queue_cap: u64, entry: EventEntry) -> Result<(), i64>
 ///
 /// # Errors
 /// Returns `-6` (`WouldBlock`) on timeout or empty try-once; `-16`
-/// (`Interrupted`) if the caller is stopped or interrupted by an upcall while
+/// (`Interrupted`) if the caller is interrupted by an upcall while
 /// waiting or the queue is destroyed under it; or another negative `i64` error
 /// code if the queue cap is invalid or lacks Recv rights.
 #[inline]
@@ -2921,7 +2545,7 @@ pub fn event_recv_entry(queue_cap: u64, timeout_ms: u64) -> Result<EventEntry, i
 ///
 /// # Errors
 /// Returns a negative `i64` error code if the queue cap is invalid or lacks
-/// Recv rights; `-16` (`Interrupted`) if the caller is stopped or interrupted
+/// Recv rights; `-16` (`Interrupted`) if the caller is interrupted
 /// by an upcall while waiting or the queue is destroyed under it.
 #[inline]
 pub fn event_recv(queue_cap: u64) -> Result<u64, i64>
@@ -2959,7 +2583,7 @@ pub fn event_try_recv_death(queue_cap: u64) -> Result<DeathEvent, i64>
 ///
 /// # Errors
 /// Returns `-6` (`WouldBlock`) on timeout or empty try-once; `-16`
-/// (`Interrupted`) if the caller is stopped or interrupted by an upcall while
+/// (`Interrupted`) if the caller is interrupted by an upcall while
 /// waiting or the queue is destroyed under it; or another negative `i64` error
 /// code if the queue cap is invalid or lacks Recv rights.
 #[inline]
@@ -2983,18 +2607,16 @@ pub fn event_recv_timeout(queue_cap: u64, timeout_ms: u64) -> Result<u64, i64>
 /// the `CSpace`'s slot pool cannot back a fresh slot
 /// (`OutOfMemory`; `QuotaExceeded` at the structural ceiling). `QuotaExceeded`
 /// also means the Memory object's reference count is at its 2^30 ceiling.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
-              (syscall_abi::CAP_GEN_BITS)"
-)]
 #[inline]
 pub fn wait_set_create(memory_cap: u64, capacity: u32) -> Result<u64, i64>
 {
-    // SAFETY: syscall2 issues raw syscall instruction; arg0 = source Memory
-    // cap slot, arg1 = member capacity. Kernel retypes the region.
-    let ret = unsafe { syscall2(SYS_CAP_CREATE_WAIT_SET, memory_cap, u64::from(capacity)) };
-    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+    raw_cap_create(
+        memory_cap,
+        u64::from(CAP_TAG_WAIT_SET),
+        0,
+        u64::from(capacity),
+        0,
+    )
 }
 
 /// Register `source_cap` (Endpoint/Notification/EventQueue) in `ws_cap` with a
@@ -3041,14 +2663,14 @@ pub fn wait_set_remove(ws_cap: u64, source_cap: u64) -> Result<(), i64>
 /// re-blocking. Several threads may wait on one set; they queue in arrival
 /// order and each readiness notification wakes the longest-waiting one. The
 /// source's readiness can lapse before the caller receives on it (a queued
-/// sender stopped or destroyed, or another thread waiting on the set took
+/// sender cancelled or destroyed, or another thread waiting on the set took
 /// what made it ready), so that receive can find nothing.
 ///
 /// # Errors
 /// Returns a negative `i64` error code if the wait set cap is invalid or lacks
 /// Wait rights; `-16` (`Interrupted`) if the caller is
-/// stopped or interrupted by an upcall while waiting or the wait set is
-/// destroyed under it.
+/// interrupted by an upcall while waiting or the wait set is destroyed under
+/// it.
 #[inline]
 pub fn wait_set_wait(ws_cap: u64) -> Result<u64, i64>
 {
@@ -3225,21 +2847,18 @@ pub fn irq_remap(authority: u64, setting: u64) -> Result<(), i64>
 ///   carries the Write right, and never executable.
 /// - All pages are mapped uncacheable (PCD|PWT on `x86_64`, Svpbmt
 ///   PBMT=IO on `riscv64`).
-/// - The mapping lasts while `mmio_cap` does: deleting it, consuming it with a
-///   split or a merge, or revoking an ancestor of it unmaps the mapping
+/// - The mapping lasts while `mmio_cap` does: deleting it or revoking an ancestor of it
+///   unmaps the mapping
 ///   (`core/kernel/docs/syscalls.md` § `SYS_MMIO_MAP`).
 ///
 /// # Safety
-/// The contract of [`mem_map`], for the span the MMIO region covers at
-/// `virt`. Besides, the mapping can be withdrawn at any time: by this
-/// program deleting, splitting or merging the capability or revoking an
-/// ancestor of it, or by any holder of an ancestor capability, in any process,
-/// revoking it. When `aspace_cap` names the calling program's own address space, the
-/// program therefore reaches the span only through raw-pointer accesses,
-/// never through a Rust reference, and puts the span's virtual addresses to no
-/// other use while such an access can still run. A withdrawn mapping then
-/// reaches no Rust object, which is why [`cap_delete`], [`cap_revoke`],
-/// [`mmio_split`], and [`mmio_merge`] stay safe functions.
+/// The contract of [`mem_map`], for the span the MMIO region covers at `virt`. Besides, the mapping
+/// can be withdrawn at any time: by this program deleting the capability or revoking an ancestor of
+/// it, or by any holder of an ancestor capability, in any process, revoking it. When `aspace_cap`
+/// names the calling program's own address space, the program therefore reaches the span only
+/// through raw-pointer accesses, never through a Rust reference, and puts the span's virtual
+/// addresses to no other use while such an access can still run. A withdrawn mapping then reaches
+/// no Rust object, which is why [`cap_delete`] and [`cap_revoke`] stay safe functions.
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidAddress` (`virt` unaligned,
@@ -3247,9 +2866,9 @@ pub fn irq_remap(authority: u64, setting: u64) -> Result<(), i64>
 /// half), `InvalidCapability`,
 /// `InsufficientRights` (a cap lacks Map), `InvalidArgument` (MMIO region
 /// size zero, unaligned, or overflowing), `OutOfMemory` (page-table growth
-/// pool exhausted; refill with [`cap_create_aspace`] in augment mode; or, for a
+/// pool exhausted; refill with [`pool_donate`]; or, for a
 /// mapping past the object's four inline records, the caller's `CSpace` pool
-/// cannot fund a spill chunk; refill with [`cap_create_cspace`]), or
+/// cannot fund a spill chunk; refill it the same way), or
 /// `QuotaExceeded` (the address space's reference count is at its 2^30
 /// ceiling, which the mapping's record is checked against; nothing is
 /// recorded or mapped). An `OutOfMemory` failure keeps the mapping's record
@@ -3263,7 +2882,7 @@ pub unsafe fn mmio_map(aspace_cap: u64, mmio_cap: u64, virt: u64, flags: u64) ->
     // the first page, 0, so the call maps the whole region), and every
     // argument register is declared clobbered, as a continued call rewrites
     // them. The caller's contract (`mem_map`'s) keeps the span off live Rust
-    // objects and the registered IPC page, the raw-wrapper mapping clause.
+    // objects and the IPC buffer page, the raw-wrapper mapping clause.
     let ret = unsafe { syscall5_continued(SYS_MMIO_MAP, aspace_cap, mmio_cap, virt, flags, 0) };
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
@@ -3272,8 +2891,8 @@ pub unsafe fn mmio_map(aspace_cap: u64, mmio_cap: u64, virt: u64, flags: u64) ->
 ///
 /// On RISC-V this always returns an error (`NotSupported`).
 ///
-/// The binding lasts while `ioport_cap` does: deleting it, consuming it with a
-/// split, or revoking an ancestor of it withdraws the binding
+/// The binding lasts while `ioport_cap` does: deleting it or revoking an
+/// ancestor of it withdraws the binding
 /// (`core/kernel/docs/syscalls.md` § `SYS_IOPORT_BIND`).
 ///
 /// # Errors
@@ -3288,93 +2907,6 @@ pub fn ioport_bind(thread_cap: u64, ioport_cap: u64) -> Result<(), i64>
     // SAFETY: syscall2 issues raw syscall instruction; thread_cap and ioport_cap are cap indices as u64;
     // kernel validates caps and grants I/O port access (x86-64 only; returns NotSupported on RISC-V).
     let ret = unsafe { syscall2(SYS_IOPORT_BIND, thread_cap, ioport_cap) };
-    if ret < 0 { Err(ret) } else { Ok(()) }
-}
-
-/// Stop a running, ready, or blocked thread. The thread transitions to `Stopped`.
-///
-/// If the thread was blocked (on IPC or in [`thread_sleep`]), or blocks while
-/// the stop is in progress, the blocking syscall returns `Interrupted` once
-/// the thread is restarted, unless its wake was claimed first; the full
-/// contract is in `core/kernel/docs/syscalls.md` § `SYS_THREAD_STOP`. A thread may stop
-/// itself (pass its own thread cap).
-///
-/// If the thread is blocked on a fault, its delivery is cancelled, unless the
-/// handler's reply claimed it first, in which case that reply's outcome is
-/// kept; no syscall returns on the target. A handler that received the
-/// cancelled delivery finds no pending reply, and the next [`thread_start`]
-/// delivers the fault again under the binding current then, so a stop and a
-/// start never kill a thread whose fault a handler would have resolved. A
-/// kept outcome takes effect at the next [`thread_start`], which kills the
-/// thread on `FAULT_REPLY_KILL` (for the fault of a restartable syscall's
-/// user copy, fails that syscall with `InvalidAddress`), resumes its faulting
-/// instruction on `FAULT_REPLY_RESUME`, and on `FAULT_REPLY_FORWARD` delivers
-/// the fault through the thread's exception-class handler when the reply
-/// answered the virtual-memory class's delivery of a fault other than a kernel
-/// copy's and an exception handler is bound, and otherwise takes the kill
-/// outcome; on `FAULT_REPLY_REDIRECT` it delivers the fault to the endpoint
-/// the reply named, or takes the kill outcome when it named none, as
-/// [`thread_start`] says (docs/fault-handling.md § Delivery, Resume, and
-/// Kill). A thread blocked in an upcall delivery is never killed: a stop
-/// before any reply makes the start deliver the upcall again, and otherwise
-/// the upcall is settled or dropped and the start resumes the thread at its
-/// registers, except after a `FAULT_REPLY_REDIRECT` that named an endpoint,
-/// when the start delivers the upcall there and the thread stays
-/// fault-blocked until that endpoint's reply disposes of it
-/// (docs/fault-handling.md § Asynchronous Upcalls).
-///
-/// If the thread is running on another CPU, the call returns once that CPU
-/// has descheduled it and published its register save, or once an object
-/// teardown, or the target's own exit, has made it `Exited` (a stop landing
-/// inside the target's exit returns `Ok`, and the exit commits `Exited` over
-/// it, so a later [`thread_start`] returns `InvalidArgument`). A caller that is
-/// itself stopped while it
-/// waits returns at once when restarted if `thread_cap` no longer names the
-/// target with Control rights, even while the target still runs, and
-/// otherwise keeps waiting as above; [`thread_read_regs`] and
-/// [`thread_write_regs`] refuse such a target with `InvalidState` until it
-/// has left its CPU (`core/kernel/docs/syscalls.md`
-/// § `SYS_THREAD_STOP`).
-///
-/// # Errors
-/// Returns a negative `i64` error code if the thread cap is invalid or lacks
-/// Control rights, or `-15` (`InvalidState`) if the thread is not yet
-/// started, already stopped other than by an address-space hold (which a stop
-/// overrides, leaving it stopped), or exited.
-#[inline]
-pub fn thread_stop(thread_cap: u64) -> Result<(), i64>
-{
-    // SAFETY: syscall2 issues raw syscall instruction; thread_cap is cap index as u64;
-    // kernel validates cap and transitions thread to Stopped state.
-    let ret = unsafe { syscall2(SYS_THREAD_STOP, thread_cap, 0) };
-    if ret < 0 { Err(ret) } else { Ok(()) }
-}
-
-/// Change a thread's scheduling priority.
-///
-/// `priority` must be in `[1, PRIORITY_MAX]`. `sched_cap` must be a
-/// `SchedControl` cap whose `[min, max]` band covers `priority`; it is always
-/// required. There is no ambient priority authority — holding no `SchedControl`
-/// (or one whose band excludes `priority`) cannot set any priority. Narrow a
-/// band with [`sched_split`].
-///
-/// # Errors
-/// Returns a negative `i64` error code if the thread cap is invalid,
-/// `priority` is out of range, `sched_cap` is not a `SchedControl`, or its band
-/// does not cover `priority`.
-#[inline]
-pub fn thread_set_priority(thread_cap: u64, priority: u8, sched_cap: u64) -> Result<(), i64>
-{
-    // SAFETY: syscall3 issues raw syscall instruction; all arguments are scalar u64 values
-    // (thread cap, priority level, sched cap); kernel validates caps and priority range.
-    let ret = unsafe {
-        syscall3(
-            SYS_THREAD_SET_PRIORITY,
-            thread_cap,
-            u64::from(priority),
-            sched_cap,
-        )
-    };
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
@@ -3413,8 +2945,8 @@ pub fn thread_set_run_limit(thread_cap: u64, sched_cap: u64, ticks: u32) -> Resu
 /// thread queued on another CPU is migrated to the target CPU's run queue; a
 /// Running thread on another CPU is sent a reschedule IPI and moves at its
 /// next `schedule()` entry (worst case one time slice later); a blocked,
-/// stopped, or not-yet-started thread observes the new affinity on its next
-/// enqueue (a wake, or `SYS_THREAD_START` on start or resume).
+/// held, or not-yet-started thread observes the new affinity on its next
+/// enqueue (a wake, a release, or `SYS_THREAD_START`).
 ///
 /// See `core/kernel/docs/syscalls.md` § `SYS_THREAD_SET_AFFINITY` for the
 /// call's full contract.
@@ -3503,46 +3035,12 @@ pub fn thread_get_fault_handler(thread_cap: u64, class: u64) -> Result<Option<u6
     }
 }
 
-/// Copy `src_thread`'s fault-handler bindings onto `dst_thread` for the
-/// classes `fault_class_mask` selects (`SYS_THREAD_INHERIT_FAULT_HANDLER`):
-/// each selected class of `dst_thread` is bound to `src_thread`'s endpoint
-/// with its badge, or unbound where `src_thread` has none. No capability to
-/// the endpoint is needed. A runtime binds a thread it spawns to the
-/// spawning thread's handlers this way.
-///
-/// Requires `CONTROL` on both thread caps. See `docs/fault-handling.md`
-/// § Inheritance is userspace policy.
-///
-/// # Errors
-/// Returns a negative `i64` error code: `InvalidArgument` (`fault_class_mask`
-/// refused, as for [`thread_set_fault_handler`]), `InvalidCapability` (a bad
-/// thread cap), or `InsufficientRights` (a thread cap lacks `CONTROL`).
-#[inline]
-pub fn thread_inherit_fault_handler(
-    dst_thread: u64,
-    src_thread: u64,
-    fault_class_mask: u64,
-) -> Result<(), i64>
-{
-    // SAFETY: syscall3 issues a raw syscall; all arguments are scalars the
-    // kernel validates.
-    let ret = unsafe {
-        syscall3(
-            SYS_THREAD_INHERIT_FAULT_HANDLER,
-            dst_thread,
-            src_thread,
-            fault_class_mask,
-        )
-    };
-    if ret < 0 { Err(ret) } else { Ok(()) }
-}
-
 /// Post an asynchronous upcall carrying `cookie` to `thread`
 /// (`SYS_THREAD_POST_UPCALL`). The thread's `FAULT_CLASS_UPCALL` handler
 /// receives a `FAULT_KIND_UPCALL` message at the thread's next syscall return,
 /// or, with `flags` = `UPCALL_ANY_INSTRUCTION`, at any return to user mode.
 ///
-/// Unless the thread masks upcalls, a block of it in one of the blocking
+/// A block of the thread in one of the blocking
 /// syscalls (`SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`,
 /// `SYS_EVENT_RECV`, `SYS_WAIT_SET_WAIT`, `SYS_THREAD_SLEEP`) returns
 /// `Interrupted`, unless its wake (a delivery, or the elapsed deadline of a
@@ -3574,64 +3072,57 @@ pub fn thread_post_upcall(thread: u64, cookie: u64, flags: u64) -> Result<(), i6
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
-/// Mask (`true`) or unmask (`false`) upcalls to the calling thread
-/// (`SYS_THREAD_SET_UPCALL_MASK`); returns whether they were masked before.
-/// While masked, a posted upcall stays pending and does not interrupt a
-/// blocking syscall; unmasking delivers it at this call's return.
-///
-/// # Errors
-/// Returns a negative `i64` error code; none is expected for a valid call.
-#[inline]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`masked` is the upcall mask the syscall stores for the thread, passed in its \
-              argument register"
-)]
-pub fn thread_set_upcall_mask(masked: bool) -> Result<bool, i64>
+/// What [`thread_read_regs`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegsRead
 {
-    // SAFETY: syscall2 issues a raw syscall; the argument is a scalar the
-    // kernel validates. The crate has no one-argument entry, so the second
-    // argument register carries an unused 0, as for `thread_yield`.
-    let ret = unsafe { syscall2(SYS_THREAD_SET_UPCALL_MASK, u64::from(masked), 0) };
-    if ret < 0 { Err(ret) } else { Ok(ret != 0) }
+    /// Bytes copied: the window's length, less where the image ends inside it,
+    /// 0 for an offset at or past the end.
+    pub copied: u64,
+    /// The image's size in bytes.
+    pub size: u64,
+    /// The state the thread was read in: `THREAD_REGS_STOPPED`,
+    /// `THREAD_REGS_FAULT`, or `THREAD_REGS_SYSCALL`, whose result registers
+    /// the syscall's return has not yet written.
+    pub held: u64,
 }
 
-/// Copy the register state of a stopped or blocked thread into `buf`.
+/// Copy the bytes from `offset` of the register image of `thread_cap`'s thread
+/// into `buf` (`SYS_THREAD_READ_REGS`). `buf.len()` must be in
+/// `1..=MAX_THREAD_MEM_COPY`.
 ///
-/// The thread must be `Stopped` and descheduled (off every CPU, its register
-/// save published), or `Blocked`: in a fault or an upcall delivery, awaiting a
-/// fault-handler reply or queued for its receive, or blocked in a syscall; a `Stopped` thread still on a CPU is
-/// refused with `InvalidState` (`core/kernel/docs/syscalls.md`
-/// § `SYS_THREAD_READ_REGS`). `buf` must be at least `size_of::<TrapFrame>()`
-/// bytes (architecture-defined). Returns the number of bytes written and the
-/// state the thread was read in: `THREAD_REGS_STOPPED`, `THREAD_REGS_FAULT`,
-/// or `THREAD_REGS_SYSCALL`, whose result registers the syscall's return has
-/// not yet written. A thread an address-space hold stopped inside a delivery
-/// or a syscall reads as that delivery or syscall. A caller that looks for the
-/// thread held at a fault or a stop checks this state: a thread blocked in a
-/// syscall reads too.
+/// The image is the general registers, `REGS_X86_64_SIZE` or
+/// `REGS_RISCV64_SIZE` bytes, then the extended state (floating point, SIMD,
+/// vector) the `EXT_REGS_*` offsets describe.
+///
+/// The thread must be stopped by a hold of its address space, or `Blocked`: in
+/// a fault or an upcall delivery, awaiting a fault-handler reply or queued for
+/// its receive, or in a syscall. A caller that looks for the thread held at a
+/// fault or a hold checks [`RegsRead::held`]: a thread blocked in a syscall
+/// reads too, and one a hold stopped inside a delivery or a syscall reads as
+/// that delivery or syscall.
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` (the thread cap
 /// is invalid), `InsufficientRights` (it lacks Observe), `InvalidState` (the
-/// thread is neither `Blocked` nor `Stopped` and descheduled),
-/// `InvalidArgument` (`buf` is shorter than the frame, or the thread has no
-/// register frame), or `InvalidAddress` (`buf` is not wholly in the user range,
-/// or a fault on it is unhandled: the call is restartable, and with a fault
-/// handler bound a fault on `buf` is delivered to it and the call re-executes
-/// on resume, `core/kernel/docs/syscalls.md` § Restartable Syscalls).
+/// thread is neither stopped by a hold nor blocked), `InvalidArgument` (a
+/// length of 0 or above `MAX_THREAD_MEM_COPY`), or `InvalidAddress` (`buf` is
+/// not wholly in the user range, or a fault on it is unhandled: the call is
+/// restartable, and with a fault handler bound a fault on `buf` is delivered to
+/// it and the call re-executes on resume, `core/kernel/docs/syscalls.md`
+/// § Restartable Syscalls).
 #[inline]
-pub fn thread_read_regs(thread_cap: u64, buf: &mut [u8]) -> Result<(u64, u64), i64>
+pub fn thread_read_regs(thread_cap: u64, offset: u64, buf: &mut [u8]) -> Result<RegsRead, i64>
 {
     // SAFETY: `buf` is a live, exclusively borrowed slice, so the kernel's
     // writes of at most `buf.len()` bytes land in memory no other Rust
     // reference names, and any byte value is a valid `u8`.
-    unsafe { thread_read_regs_raw(thread_cap, buf.as_mut_ptr(), buf.len()) }
+    unsafe { thread_read_regs_raw(thread_cap, offset, buf.as_mut_ptr(), buf.len()) }
 }
 
-/// Raw `SYS_THREAD_READ_REGS`: the kernel writes the thread's register frame,
-/// at most `len` bytes, through `buf`, and returns the bytes written and the
-/// state the thread was read in, as [`thread_read_regs`].
+/// Raw `SYS_THREAD_READ_REGS`: the kernel writes the bytes from `offset` of the
+/// thread's register image, at most `len`, through `buf`, as
+/// [`thread_read_regs`].
 ///
 /// The call is restartable: a fault on the span is delivered to the calling
 /// thread's fault handler, when one is bound, and the call re-executes on its
@@ -3648,48 +3139,49 @@ pub fn thread_read_regs(thread_cap: u64, buf: &mut [u8]) -> Result<(u64, u64), i
 #[inline]
 pub unsafe fn thread_read_regs_raw(
     thread_cap: u64,
+    offset: u64,
     buf: *mut u8,
     len: usize,
-) -> Result<(u64, u64), i64>
+) -> Result<RegsRead, i64>
 {
-    // SAFETY: syscall5_ret2 issues the raw syscall, its last two argument
-    // registers unused; the caller's contract makes the span one the kernel's
-    // writes cannot disturb; the call changes no mapping, IPC page, or thread
-    // entry state.
-    let (ret, held) = unsafe {
-        syscall5_ret2(
+    // SAFETY: syscall4_ret3 issues the raw syscall; the caller's contract makes
+    // the span one the kernel's writes cannot disturb; the call changes no
+    // mapping, IPC page, or thread entry state.
+    let (ret, size, held) = unsafe {
+        syscall4_ret3(
             SYS_THREAD_READ_REGS,
             thread_cap,
+            offset,
             buf as u64,
             len as u64,
-            0,
-            0,
         )
     };
     // A non-negative count converts; a negative one is the error code.
-    u64::try_from(ret).map_or(Err(ret), |written| Ok((written, held)))
+    u64::try_from(ret).map_or(Err(ret), |copied| Ok(RegsRead { copied, size, held }))
 }
 
-/// Write register state from `buf` into a stopped or fault-blocked thread.
+/// Write the general registers in `buf` to a thread that has not started, or
+/// to one in a fault or an upcall delivery (`SYS_THREAD_WRITE_REGS`).
 ///
-/// The thread must be `Stopped` and descheduled, or fault-blocked awaiting a
-/// fault-handler reply; a `Stopped` thread still on a CPU is refused with
-/// `InvalidState` (`core/kernel/docs/syscalls.md` § `SYS_THREAD_WRITE_REGS`).
-/// `buf` must contain a complete `TrapFrame`
-/// (`buf.len() >= size_of::<TrapFrame>()`). The kernel sanitizes the frame per
+/// For a `Created` thread they are the registers it enters user mode with at
+/// its start ([`thread_configure`] writes the usual ones). Otherwise the thread
+/// must be awaiting its fault handler's reply.
+/// `buf` must hold the architecture's register file (`REGS_X86_64_SIZE` or
+/// `REGS_RISCV64_SIZE` bytes at least). The kernel sanitizes the file per
 /// architecture before applying it (`core/kernel/docs/arch-interface.md`
 /// § `trap_frame` — `arch::current::trap_frame`): on x86-64 it requires a
-/// canonical user instruction and stack pointer, forces the ring-3 segment
-/// selectors, and clears the privilege bits of `rflags`; on RISC-V it requires
-/// a user `sepc`, clears the trap-cause fields, and replaces the supplied
-/// `sstatus` with the user-resume value.
+/// user instruction pointer, stack pointer and TLS base, forces the ring-3
+/// segment selectors, and clears the privilege bits of `rflags`; on RISC-V it
+/// requires a user `sepc`, clears the trap-cause fields, and replaces the
+/// supplied `sstatus` with the user-resume value.
 ///
 /// # Safety
 /// When the thread is bound to the calling program's own address space, the
-/// frame resumes it where the frame says, so its instruction pointer must be
-/// code the thread may run at that point and its stack pointer must lie in
-/// the stack dedicated to that thread (the thread-entry clause of
-/// [`thread_configure_with_tls`]'s contract, for a resume): a frame read with
+/// file starts or resumes it where the file says. For a `Created` thread the
+/// contract of [`thread_configure_with_tls`] holds for the values in the file.
+/// For a delivery's thread the instruction pointer must be
+/// code the thread may run at that point and the stack pointer must lie in
+/// the stack dedicated to that thread: a file read with
 /// [`thread_read_regs`] and changed only in registers the resumed code
 /// expects to be changed meets this. A thread bound to another address space
 /// touches none of the calling program's memory, and a call the kernel
@@ -3698,11 +3190,11 @@ pub unsafe fn thread_read_regs_raw(
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` (the thread cap
 /// is invalid), `InsufficientRights` (it lacks Control), `InvalidState` (the
-/// thread is neither fault-blocked nor `Stopped` and descheduled, or an
+/// thread is neither `Created` nor awaiting a fault reply, or an
 /// address-space hold stopped it),
-/// `InvalidArgument` (`buf` is shorter than the frame, the thread has no
-/// register frame, or the instruction pointer, on x86-64 also the stack
-/// pointer, is not a user address), or `InvalidAddress` (`buf` is not wholly
+/// `InvalidArgument` (`buf` is shorter than the file, or the instruction
+/// pointer, on x86-64 also the stack pointer or `fs_base`, is not a user
+/// address), or `InvalidAddress` (`buf` is not wholly
 /// in the user range, or a fault on it is unhandled; restartable, as
 /// [`thread_read_regs`] states).
 #[inline]
@@ -3713,15 +3205,15 @@ pub unsafe fn thread_write_regs(thread_cap: u64, buf: &[u8]) -> Result<(), i64>
     unsafe { thread_write_regs_raw(thread_cap, buf.as_ptr(), buf.len()) }
 }
 
-/// Raw `SYS_THREAD_WRITE_REGS`: the kernel reads the `len`-byte register frame
-/// it writes into the thread through `buf`.
+/// Raw `SYS_THREAD_WRITE_REGS`: the kernel reads the `len`-byte register file
+/// it writes to the thread through `buf`.
 ///
 /// The call is restartable: a fault on the span is delivered to the calling
 /// thread's fault handler, when one is bound, and the call re-executes on its
 /// resume (`core/kernel/docs/syscalls.md` § Restartable Syscalls).
 ///
 /// # Safety
-/// As [`thread_write_regs`], for the frame the kernel reads; and the span at
+/// As [`thread_write_regs`], for the file the kernel reads; and the span at
 /// `buf` holds no Rust object a write could disturb (the kernel only reads it).
 /// It need not be mapped: an unmapped span is backed by the caller's fault
 /// handler or refused.
@@ -3733,7 +3225,7 @@ pub unsafe fn thread_write_regs_raw(thread_cap: u64, buf: *const u8, len: usize)
 -> Result<(), i64>
 {
     // SAFETY: syscall3 issues the raw syscall; the kernel only reads the span,
-    // and the caller's contract keeps the installed frame on code and a stack
+    // and the caller's contract keeps the installed file on code and a stack
     // dedicated to the thread, the raw-wrapper contract's thread-entry clause.
     let ret = unsafe { syscall3(SYS_THREAD_WRITE_REGS, thread_cap, buf as u64, len as u64) };
     if ret < 0 { Err(ret) } else { Ok(()) }
@@ -3743,9 +3235,9 @@ pub unsafe fn thread_write_regs_raw(thread_cap: u64, buf: *const u8, len: usize)
 /// executes in into `buf` (`SYS_THREAD_READ_MEM`). `buf.len()` must be in
 /// `1..=MAX_THREAD_MEM_COPY`; every page of the range must be mapped (the
 /// kernel does not fault a page in for the read), normal memory, and below
-/// the top of RAM. The
-/// thread need not be stopped, but a debugger stops it for a coherent view
-/// (`docs/fault-handling.md` § Debugging). Returns the byte count.
+/// the top of RAM. The thread need not be held, but a debugger holds its address
+/// space for a coherent view (`docs/fault-handling.md` § Debugging). Returns the
+/// byte count.
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` (the thread cap
@@ -3803,8 +3295,8 @@ pub unsafe fn thread_read_mem_raw(
 /// List the mapped user pages of the address space `thread_cap`'s thread
 /// executes in, from the page-aligned `start`, into `runs` as runs of pages
 /// of one protection (`SYS_THREAD_LIST_PAGES`). `runs.len()` must be in
-/// `1..=MAX_PAGE_RUNS`. The thread need not be stopped, but a core writer
-/// stops the space's threads for a coherent view (`docs/fault-handling.md`
+/// `1..=MAX_PAGE_RUNS`. The thread need not be held, but a core writer
+/// holds the address space for a coherent view (`docs/fault-handling.md`
 /// § Debugging). Returns the runs written and the first VA not listed, from
 /// which the next call continues: the top of the user half once the listing
 /// is complete. A call that writes no run below the top has only spent its
@@ -3842,46 +3334,6 @@ pub fn thread_list_pages(
     };
     // A non-negative count converts; a negative one is the error code.
     usize::try_from(ret).map_or(Err(ret), |count| Ok((count, resume)))
-}
-
-/// Copy the extended register state (floating point, SIMD, vector) of
-/// `thread_cap`'s thread from byte `offset` of its image into `buf`
-/// (`SYS_THREAD_READ_EXT_REGS`). `buf.len()` must be in
-/// `1..=MAX_THREAD_MEM_COPY`. The thread must be held still as for
-/// [`thread_read_regs`]. The image is the x86-64 XSAVE area for
-/// `EXT_REGS_X86_64_XCR0`, or the riscv64 layout the `EXT_REGS_RISCV64_*`
-/// offsets state. Returns the bytes copied, 0 for an offset at or past the
-/// image's end, and the image's size.
-///
-/// # Errors
-/// Returns a negative `i64` error code: `InvalidCapability` (the thread cap
-/// is invalid), `InsufficientRights` (it lacks Observe), `InvalidState` (the
-/// thread is neither `Blocked` nor `Stopped` and descheduled),
-/// `InvalidArgument` (a length of 0 or above `MAX_THREAD_MEM_COPY`, or the
-/// thread has no extended-state area), or `InvalidAddress` (`buf` is not
-/// wholly in the user range, or a fault on it is unhandled: the call is
-/// restartable, as [`thread_read_regs`] states).
-#[inline]
-pub fn thread_read_ext_regs(thread_cap: u64, offset: u64, buf: &mut [u8])
--> Result<(u64, u64), i64>
-{
-    // SAFETY: syscall5_ret2 issues the raw syscall; `buf` is a live,
-    // exclusively borrowed slice, so the kernel's writes of at most
-    // `buf.len()` bytes land in memory no other Rust reference names, and any
-    // byte value is a valid `u8`. The call changes no mapping, IPC page, or
-    // thread entry state.
-    let (ret, size) = unsafe {
-        syscall5_ret2(
-            SYS_THREAD_READ_EXT_REGS,
-            thread_cap,
-            offset,
-            buf.as_mut_ptr() as u64,
-            buf.len() as u64,
-            0,
-        )
-    };
-    // A non-negative count converts; a negative one is the error code.
-    u64::try_from(ret).map_or(Err(ret), |copied| Ok((copied, size)))
 }
 
 /// Copy `buf` to `va` in the address space `thread_cap`'s thread executes in
@@ -4219,24 +3671,23 @@ pub fn kernel_log_bind(klog_cap: u64, ntf_cap: u64, bits: u64) -> Result<(), i64
 
 // ── Performance counters ─────────────────────────────────────────────────────
 
-/// Describe the calling CPU's performance counters (`SYS_PMU_INFO`), through
-/// `pmu_cap`, a `PmuControl` capability carrying `RIGHTS_PMU_CONFIGURE`.
+/// Describe the calling CPU's performance counters (`CAP_INFO_PMU_COUNTERS`),
+/// through `pmu_cap`, a `PmuControl` capability carrying
+/// `RIGHTS_PMU_CONFIGURE`.
 ///
 /// Returns the packed description: the user counter count, their width and
 /// the supported-event mask, at the `PMU_INFO_*` shifts. `shared/pmu`'s
 /// `Info::unpack` reads it.
 ///
 /// # Errors
-/// Returns a negative `i64` error code: `InvalidCapability` if `pmu_cap`
-/// names no `PmuControl` capability, `InsufficientRights` if it lacks
-/// `RIGHTS_PMU_CONFIGURE`, or `NotSupported` if the calling CPU has no PMU.
+/// Returns a negative `i64` error code: `InvalidCapability` if `pmu_cap` is
+/// invalid, `InvalidArgument` if it names no `PmuControl` capability,
+/// `InsufficientRights` if it lacks `RIGHTS_PMU_CONFIGURE`, or `NotSupported`
+/// if the calling CPU has no counters the kernel drives.
 #[inline]
 pub fn pmu_info(pmu_cap: u64) -> Result<u64, i64>
 {
-    // SAFETY: syscall2 issues the raw syscall; it passes only a capability
-    // handle, and changes no mapping, IPC page, or thread entry state.
-    let ret = unsafe { syscall2(SYS_PMU_INFO, pmu_cap, 0) };
-    u64::try_from(ret).map_err(|_| ret)
+    cap_info(pmu_cap, CAP_INFO_PMU_COUNTERS)
 }
 
 /// Program the calling CPU's user counters with the `n` events of `events`,
@@ -4350,8 +3801,8 @@ pub fn sbi_call(
 /// § `SYS_THREAD_SLEEP`).
 ///
 /// # Errors
-/// Returns `-16` (`Interrupted`) if the thread is stopped (and restarted), or
-/// interrupted by an upcall, before or during the sleep, unless the timer had
+/// Returns `-16` (`Interrupted`) if the thread is interrupted by an upcall
+/// before or during the sleep, unless the timer had
 /// already claimed the elapsed deadline (the sleep returns `Ok`), or another
 /// negative `i64` error code on failure.
 #[inline]
@@ -4362,120 +3813,53 @@ pub fn thread_sleep(ms: u64) -> Result<(), i64>
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 
-/// Register a death-notification observer on a thread.
+/// Bind `event_queue_cap` to the end of the thread or the address space `cap`
+/// names (`SYS_CAP_BIND_DEATH`).
 ///
-/// When the target thread exits (clean or fault), the kernel posts the
-/// two-word entry `(exit_reason, correlator)` to `event_queue_cap` (decode it
-/// with [`DeathEvent::from_entry`]); every bit of both is kept. If the thread
-/// has already exited, the kernel posts the retained reason to
-/// `event_queue_cap` at once and the call still succeeds.
+/// At the end the kernel posts the two-word entry `(exit_reason, correlator)`
+/// to the queue, once (decode it with [`DeathEvent::from_entry`]); every bit of
+/// both is kept. An object that has already ended posts its retained reason at
+/// once, and the call still succeeds.
 ///
-/// Multiple observers can be registered on the same thread; each binding
-/// takes one death-observer node from `event_queue_cap`'s pool
-/// ([`event_queue_create_observed`]) until the thread is destroyed. Returns
-/// `SyscallError::OutOfMemory` (-8) if the queue has no free node; a bind
-/// onto an already-exited thread takes none.
+/// - A thread ends by [`thread_exit`], by [`process_exit`], or by a terminal
+///   fault of its own.
+/// - An address space ends by the first [`process_exit`] or terminal fault of
+///   any of its threads. It ends once: a later one of another thread posts
+///   nothing here, and [`thread_exit`] does not end the space.
+///
+/// `exit_reason` is the encoded exit code for an exit, and for a fault its
+/// class (`EXIT_FAULT_BASE + vector` on x86-64, `EXIT_FAULT_BASE + cause` on
+/// riscv64, or `EXIT_RUN_LIMIT`). Which outcomes of the fault protocol make a
+/// fault terminal is in docs/fault-handling.md § Delivery, Resume, and Kill;
+/// the fault of a restartable syscall's copy of a user buffer never is
+/// (§ Kernel Copies).
+///
+/// Several observers can be bound to one object. Each binding takes one
+/// death-observer node of `event_queue_cap`'s pool
+/// ([`event_queue_create_observed`]) until the observed object is destroyed; a
+/// bind after the end takes none. The kernel only notifies; it never enumerates
+/// or terminates threads.
 ///
 /// `correlator` is opaque to the kernel. Its meaning is scoped to one
-/// `(event queue, binder)` pair — not a system-wide identifier, not a
-/// process id. Typical use: the binder stashes an internal routing tag
-/// (e.g. procmgr's `ProcessTable` badge) so it can dispatch the death
-/// event to the right bookkeeping without a secondary lookup.
+/// `(event queue, binder)` pair: it is no system-wide identifier. Typical use:
+/// the binder stashes an internal routing tag (e.g. procmgr's `ProcessTable`
+/// badge) so it can dispatch the event to the right bookkeeping without a
+/// second lookup.
 ///
-/// Requires `CONTROL` on `thread_cap` and `POST` on `event_queue_cap`.
+/// Requires `CONTROL` on `cap` and `POST` on `event_queue_cap`.
 ///
 /// # Errors
-/// Returns a negative `i64` error code: `InvalidCapability`,
-/// `InsufficientRights` (the thread lacks Control or the event queue lacks
-/// Post), or `OutOfMemory` (the event queue has no free observer node).
+/// Returns a negative `i64` error code: `InvalidCapability` (`cap` names
+/// neither a Thread nor an `AddressSpace`, or `event_queue_cap` no event
+/// queue), `InsufficientRights`, `OutOfMemory` (the event queue has no free
+/// observer node), or `QuotaExceeded` (the event queue's reference count is at
+/// its 2^30 ceiling).
 #[inline]
-pub fn thread_bind_notification(
-    thread_cap: u64,
-    event_queue_cap: u64,
-    correlator: u64,
-) -> Result<(), i64>
+pub fn cap_bind_death(cap: u64, event_queue_cap: u64, correlator: u64) -> Result<(), i64>
 {
     // SAFETY: syscall3 issues raw syscall instruction; cap indices and
     // correlator are plain scalar values.
-    let ret = unsafe {
-        syscall3(
-            SYS_THREAD_BIND_NOTIFICATION,
-            thread_cap,
-            event_queue_cap,
-            correlator,
-        )
-    };
-    if ret < 0 { Err(ret) } else { Ok(()) }
-}
-
-/// Register a terminal-end death-notification observer on an address space.
-///
-/// At the space's terminal end, the first `SYS_ASPACE_EXIT` ([`process_exit`])
-/// or *terminal* fault of any of its threads, the kernel posts the two-word
-/// entry `(exit_reason, correlator)` to `event_queue_cap` (see
-/// [`DeathEvent`]), where `exit_reason` is the encoded exit code for an exit
-/// and the fault class for a fault (`EXIT_FAULT_BASE + vector` on x86-64,
-/// `EXIT_FAULT_BASE + cause` on riscv64, or `EXIT_RUN_LIMIT`). The space ends once: a later fault
-/// or exit of another of its threads posts nothing, so a binding receives one
-/// entry. A fault of a thread's own access is terminal on any kill outcome of
-/// the fault protocol:
-///
-/// - no fault handler bound;
-/// - a `KILL` reply;
-/// - a fault episode cancelled by destruction of the handler thread;
-/// - a fault episode cancelled by destruction of the handler endpoint while
-///   the fault is still queued on it;
-/// - a fault episode cancelled by a later receive on the handler thread that
-///   passes its capability and headroom checks while the fault reply is
-///   pending.
-///
-/// A stop of the faulting thread after a `KILL` reply claimed the fault
-/// defers the terminal fault, which takes effect, and is posted, only if the
-/// thread is started again; a stop before any reply cancels the delivery,
-/// and the start delivers the fault again (docs/fault-handling.md
-/// § Delivery, Resume, and Kill). The fault of a
-/// restartable syscall's copy of a user buffer is never terminal: in each of
-/// these cases it fails that syscall with `InvalidAddress` and posts nothing
-/// (docs/fault-handling.md § Kernel Copies).
-///
-/// [`thread_exit`] does NOT post to these observers. If the address
-/// space has already ended, the kernel
-/// posts the retained reason to `event_queue_cap` at once and the call still
-/// succeeds.
-///
-/// `aspace_cap` requires the `CONTROL` right; `event_queue_cap` requires the
-/// `POST` right. Multiple observers can be registered; each binding takes one
-/// death-observer node from `event_queue_cap`'s pool until the address space
-/// is destroyed (a bind after the end takes none). The kernel only
-/// notifies; it never enumerates or terminates threads.
-///
-/// `correlator` is opaque to the kernel. Its meaning is scoped to one
-/// `(event queue, binder)` pair — not a system-wide identifier, not a
-/// process id. Typical use: procmgr stashes its `ProcessTable` badge so the
-/// terminal-end event routes into its teardown bookkeeping.
-///
-/// # Errors
-/// Returns a negative `i64` error code: `InvalidCapability`,
-/// `InsufficientRights` (the address space lacks Control or the event queue
-/// lacks Post), or `OutOfMemory` (the event queue has no free observer
-/// node).
-#[inline]
-pub fn aspace_bind_notification(
-    aspace_cap: u64,
-    event_queue_cap: u64,
-    correlator: u64,
-) -> Result<(), i64>
-{
-    // SAFETY: syscall3 issues raw syscall instruction; cap indices and
-    // correlator are plain scalar values.
-    let ret = unsafe {
-        syscall3(
-            SYS_ASPACE_BIND_NOTIFICATION,
-            aspace_cap,
-            event_queue_cap,
-            correlator,
-        )
-    };
+    let ret = unsafe { syscall3(SYS_CAP_BIND_DEATH, cap, event_queue_cap, correlator) };
     if ret < 0 { Err(ret) } else { Ok(()) }
 }
 

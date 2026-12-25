@@ -1172,16 +1172,19 @@ mod tests
     fn a_focused_ktest_marker_is_recorded()
     {
         let text = "[    1.000000] INFO   [ktest] starting\n\
-                    [    1.000000] INFO   [ktest] selection stress::stop_\n\
+                    [    1.000000] INFO   [ktest] selection stress::waiter_\n\
                     [    1.000000] INFO   [ktest] --- Tier S: stress ---\n\
-                    [    1.000000] INFO   [ktest] stress::stop_repark starting\n\
-                    [    2.000000] INFO   [ktest] PASS stress::stop_repark\n\
+                    [    1.000000] INFO   [ktest] stress::waiter_claimed_delete starting\n\
+                    [    2.000000] INFO   [ktest] PASS stress::waiter_claimed_delete\n\
                     [    2.000000] INFO   [ktest] passed=1\n\
                     [    2.000000] INFO   [ktest] failed=0\n\
                     [    2.000000] INFO   [ktest] SELECTED TESTS PASSED\n";
         let t = parse_log(text).unwrap();
         assert_eq!(t.marker.as_deref(), Some("SELECTED TESTS PASSED"));
-        assert_eq!(cell(&t, "stress::stop_repark").outcome, CellOutcome::Pass);
+        assert_eq!(
+            cell(&t, "stress::waiter_claimed_delete").outcome,
+            CellOutcome::Pass
+        );
     }
 
     #[test]
@@ -1192,14 +1195,14 @@ mod tests
                     [    1.000000] INFO   [ktest] ipc::call_reply starting\n\
                     [    1.500000] INFO   [ktest] FAIL ipc::call_reply\n\
                     [    1.500000] INFO   [ktest] reason text\n\
-                    [    2.000000] INFO   [ktest] stress::mutual_stop starting\n\
-                    [    9.000000] INFO   [ktest] stress::mutual_stop: round 3\n\
+                    [    2.000000] INFO   [ktest] stress::mutual_hold starting\n\
+                    [    9.000000] INFO   [ktest] stress::mutual_hold: round 3\n\
                     [   12.000000] CRIT   [kernel] === WATCHDOG owed wake\n";
         let t = parse_log(text).unwrap();
         assert_eq!(cell(&t, "ipc::call_reply").outcome, CellOutcome::Fail);
         // The hung cell and its tier run to the log's last stamp, the
         // kernel's watchdog dump, not to the last ktest line.
-        let hung = cell(&t, "stress::mutual_stop");
+        let hung = cell(&t, "stress::mutual_hold");
         assert_eq!(hung.outcome, CellOutcome::Unfinished);
         assert!(close(hung.secs, 10.0));
         assert!(t.marker.is_none());

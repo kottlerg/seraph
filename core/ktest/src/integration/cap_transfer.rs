@@ -80,7 +80,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     //   child_ep       — SEND | GRANT copy of ep (needed to call and transfer caps)
     //   child_test_sig — NOTIFY-only copy of test_sig (the cap to transfer)
     //   child_sync_sig — NOTIFY-only copy of sync_sig (for reporting back)
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "integration::cap_transfer: cap_create_cspace failed")?;
     crate::log("cap_transfer: cspace created");
 
@@ -106,7 +106,8 @@ pub fn run(ctx: &TestContext) -> TestResult
         )
     };
 
-    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+    let ipc_page = crate::IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC_PAGE));
+    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, ipc_page)
         .map_err(|_| "integration::cap_transfer: cap_create_thread failed")?;
     let mut child = crate::spawn::SpawnedChild { th, cs };
     crate::log("cap_transfer: child thread created");
@@ -124,7 +125,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     // ── Server: receive the child's IPC call. ─────────────────────────────────
     crate::log("cap_transfer: server blocking on ipc_recv");
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::cap_transfer: ipc_recv failed")?;
     crate::log("cap_transfer: server ipc_recv returned");
@@ -146,7 +147,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     crate::log("cap_transfer: notification_send OK, calling ipc_reply");
 
     // Reply to the child (no caps, no data).
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "integration::cap_transfer: ipc_reply failed")?;
     crate::log("cap_transfer: ipc_reply done, waiting for child sync");
@@ -187,19 +188,11 @@ extern "C" fn child_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC_PAGE));
-    // SAFETY: `CHILD_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(sync_sig_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     // Call the endpoint, passing test_sig in cap_slots[0].
     // IPC transfer moves test_sig (docs/capability-model.md § Transfer).
     let msg = IpcMessage::builder(0).cap(test_sig_slot).build();
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     if unsafe { ipc::ipc_call(ep_slot, &msg, buf_addr as *mut u64) }.is_err()
     {
         notification_send(sync_sig_slot, 0xBAD).ok();

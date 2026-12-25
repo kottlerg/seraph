@@ -1,78 +1,79 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// core/ktest/src/stress/stop_source_delete.rs
+// core/ktest/src/stress/waiter_source_delete.rs
 
-//! Stress: race a stop of a parked waiter, and then the delete of the
-//! waiter's last Thread capability, against the delete of the last
-//! capability to the source it is parked on, for every kind of source.
+//! Stress: race an upcall posted to a parked waiter, and then the delete of
+//! the waiter's last Thread capability, against the delete of the last
+//! capability to the source it is parked on, for every kind of source (an
+//! upcall for every kind but an endpoint call, whose parks it does not end).
 //!
 //! ## The hazard
 //!
 //! A thread parked on a source records the source in its park binding
 //! (`ipc_state`, `blocked_on_object`), and nothing pins the source through it.
-//! Two paths reach the source through the binding alone: a stop's
-//! `cancel_ipc_block`, which unlinks the waiter so the stopped thread's blocked
-//! syscall returns `Interrupted` on restart, and the drain of
-//! `dealloc_object(Thread)` (step 11 of
-//! core/kernel/docs/thread-lifecycle-and-sleep.md § `dealloc_object(Thread)`
-//! Drain Protocol), which unlinks a dying waiter. Each once read the binding
+//! Two paths reach the source through the binding alone: an upcall's cancel
+//! (`cancel_ipc_block`), which unlinks the waiter so its blocked syscall
+//! returns `Interrupted`, and the drain of `dealloc_object(Thread)`
+//! (core/kernel/docs/thread-lifecycle-and-sleep.md § `dealloc_object(Thread)`
+//! Drain Protocol), which unlinks a dying waiter. A path that read the binding
 //! under the waiter's `sched_lock`, released it, and then locked the source
-//! through the pointer it read. The source's last-capability delete could claim
-//! the waiter and free the source in between, so the stop or the drain locked
-//! and edited freed memory (#501). Both now reach the source through
-//! `ipc::lock_bound_source`, which re-reads the binding under the waiter's
-//! `sched_lock` and takes a ticket on the source's lock while it still holds
-//! that lock: a binding still observed there names a source whose teardown has
-//! not yet claimed the waiter, so it is not yet freed, and the source's free
-//! waits out that ticket (core/kernel/docs/scheduling-internals.md § Lock
-//! Hierarchy, rule 7).
+//! through the pointer it read could lock and edit freed memory: the source's
+//! last-capability delete can claim the waiter and free the source in between.
+//! Both reach the source through `ipc::lock_bound_source`, which re-reads the
+//! binding under the waiter's `sched_lock` and takes a ticket on the source's
+//! lock while it still holds that lock: a binding still observed there names a
+//! source whose teardown has not yet claimed the waiter, so it is not yet
+//! freed, and the source's free waits out that ticket
+//! (core/kernel/docs/scheduling-internals.md § Lock Hierarchy, rule 7).
 //!
 //! That argument needs every claimant that takes a waiter off its source to
-//! retire the binding before the source can go. One claimant once did not: a
-//! server's `ipc_recv` that dequeued a queued caller whose stop or teardown
-//! had just committed found the caller's reply rebind refused
-//! (`commit_reply_rebind_under_local_lock`), rolled the reply binding back,
-//! and skipped the caller, leaving its `BlockedOnSend` binding naming the
-//! endpoint though no queue held it. The endpoint's teardown then no longer
-//! reached the caller, and the caller's drain re-read a binding to a freed
-//! endpoint. The refused rebind now retires that binding under the caller's
-//! `sched_lock`.
+//! retire the binding before the source can go. One such claimant is a
+//! server's `ipc_recv` that dequeues a queued caller whose teardown has just
+//! committed: the caller's reply rebind is refused
+//! (`commit_reply_rebind_under_local_lock`), and the server rolls the reply
+//! binding back and skips the caller. It retires the caller's `BlockedOnSend`
+//! binding under the caller's `sched_lock`; left in place, it would name an
+//! endpoint that no queue holds the caller on, the endpoint's teardown would
+//! not reach the caller, and the caller's drain would follow the binding to a
+//! freed endpoint.
 //!
 //! ## How this exercises it
 //!
-//! Twelve phases: for each source kind — a notification, an event queue, a wait
-//! set with a notification member, an endpoint receive (`ipc_recv`, the waiter
-//! queued as a receiver), an endpoint call (`ipc_call` with no receiver, the
-//! waiter queued as a sender), and a served endpoint call (the same, with a
-//! server receiving on the endpoint) — one phase racing a stop and one racing a
-//! Thread delete. A long-lived racer, pinned to CPU 2, takes the phase's action
-//! (stop the waiter, or delete its Thread capability) in each round it is armed
-//! for. The controller, pinned to CPU 0, runs [`CYCLES`] fixed rounds per phase
-//! (and the held rounds below). Each round creates a fresh source and a waiter
-//! pinned to CPU 1 that loops waiting on it, counting each wait it enters and
-//! classifying each result; the controller waits until the waiter has entered a
-//! wait (bounded by [`ENTRY_WAIT_US`]; a round that times out is tallied),
-//! spins a varying settle so the race lands before, during, or after the park,
-//! arms the racer, spins a short varying delay of its own, and deletes the
-//! source's capability, so the racer's action and the source's teardown overlap
-//! in both orders. The source, the waiter, and the racer all use ktest's own
-//! `CSpace` and the controller's handles, so the source's delete and the
-//! racer's Thread delete each drop the object's last capability.
+//! Ten phases. Four race an upcall, one for each of: a notification, an event
+//! queue, a wait set with a notification member, and an endpoint receive
+//! (`ipc_recv`, the waiter queued as a receiver). Six race a Thread delete:
+//! those four, an endpoint call (`ipc_call` with no receiver, the waiter
+//! queued as a sender), and a served endpoint call (the same, with a server
+//! receiving on the endpoint). A long-lived racer, pinned to CPU 2, takes the
+//! phase's action (post an upcall to the waiter, or delete its Thread
+//! capability) in each round it is armed for. The controller, pinned to CPU 0,
+//! runs [`CYCLES`] fixed rounds per phase (and the held rounds below). Each
+//! round creates a fresh source and a waiter pinned to CPU 1 that loops waiting
+//! on it, counting each wait it enters and classifying each result; the
+//! controller waits until the waiter has entered a wait (bounded by
+//! [`ENTRY_WAIT_US`]; a round that times out is tallied), spins a varying
+//! settle so the race lands before, during, or after the park, arms the racer,
+//! spins a short varying delay of its own, and deletes the source's
+//! capability, so the racer's action and the source's teardown overlap in both
+//! orders. The source, the waiter, and the racer all use ktest's own `CSpace`
+//! and the controller's handles, so the source's delete and the racer's Thread
+//! delete each drop the object's last capability.
 //!
-//! In a stop phase the controller then restarts the waiter (a waiter the
-//! stop found already exited — the teardown woke it first and its next wait
-//! met the deleted handle — answers the stop `InvalidState` and the start
-//! `InvalidArgument`) and waits, bounded by [`EXIT_WAIT_US`], for it to exit:
-//! its interrupted wait returns `Interrupted` when the stop's cancel claimed
-//! the park, and what the source's teardown stamps when that claimed it:
-//! `Interrupted` for a notification, an event queue or a wait set,
-//! `NoReceiver` for an endpoint, whose deleted capability was its last
-//! with the Receive right. Its next wait meets the deleted handle and returns
-//! `InvalidCapability`, after which it exits. In a Thread-delete phase the racer's delete ends the
-//! waiter wherever it is.
+//! An upcall phase starts one [`UpcallHandler`] on the waiter's CPU and binds
+//! each round's waiter to it before starting the waiter. An upcall delivered to
+//! the waiter is replied to with resume, so the waiter runs on. The waiter's
+//! wait returns `Interrupted` when the post's cancel claimed the park, and what
+//! the source's teardown stamps when that claimed it: `Interrupted` for a
+//! notification, an event queue or a wait set, `NoReceiver` for an endpoint,
+//! whose deleted capability was its last with the Receive right. Its next wait
+//! meets the deleted handle and returns `InvalidCapability`, after which it
+//! exits; an upcall still pending then is discarded with it. The controller
+//! waits, bounded by [`EXIT_WAIT_US`], for the exit, then deletes the Thread.
+//! A post that finds the waiter exited answers `InvalidState`. In a
+//! Thread-delete phase the racer's delete ends the waiter wherever it is.
 //!
-//! The served-call phases aim at the refused-rebind claimant. A long-lived
+//! The served-call phase aims at the refused-rebind claimant. A long-lived
 //! server, pinned to CPU 3, is armed with each round alongside the racer:
 //! after a varying delay of its own it receives on the round's endpoint,
 //! replies at once to any caller it receives (the waiter counts a served call
@@ -80,19 +81,16 @@
 //! endpoint: `NoReceiver` (the delete of the last Receive right released it
 //! while it was parked, or came between its handle's lookup and its park) or
 //! `InvalidCapability` (the handle was gone at entry). Its receive can thus
-//! dequeue a caller whose stop, or whose Thread delete, commits between the
-//! dequeue and the reply rebind. The controller deletes the endpoint, waits
-//! for the racer and the server, and in the stop phase does not restart the
-//! stopped caller: the round's teardown deletes its last Thread capability,
-//! so its drain runs after the endpoint's free. Userspace cannot see which
-//! receive met a refused rebind; the kernel's debug assertions are the
-//! tripwire for a binding that outlives the endpoint, and the cell requires
-//! that the race armed (an action landed on a caller inside a call) and that
-//! at least [`MIN_PARKED`] server receives were parked on the endpoint when
-//! it was deleted. `NoReceiver` alone does not say a receive was parked, so
-//! right before each delete the controller reads the server's state
-//! (`SYS_THREAD_READ_REGS`), and a receive counts as parked only when the
-//! controller read the server blocked in it and it then ended in
+//! dequeue a caller whose Thread delete commits between the dequeue and the
+//! reply rebind. The controller deletes the endpoint and waits for the racer
+//! and the server. Userspace cannot see which receive met a refused rebind; the
+//! kernel's debug assertions are the tripwire for a binding that outlives the
+//! endpoint, and the cell requires that the race armed (a delete ended a caller
+//! inside a call) and that at least [`MIN_PARKED`] server receives were parked
+//! on the endpoint when it was deleted. `NoReceiver` alone does not say a
+//! receive was parked, so right before each delete the controller reads the
+//! server's state (`SYS_THREAD_READ_REGS`), and a receive counts as parked
+//! only when the controller read the server blocked in it and it then ended in
 //! `NoReceiver` ([`server_parked_receive`]).
 //!
 //! ## What the host must give
@@ -100,76 +98,69 @@
 //! A fixed round's race needs the host to run the guest's CPUs at once. The
 //! racer acts within a few microseconds of the controller's arm only if CPU 2
 //! runs then; a racer whose CPU the host runs late acts after the source's
-//! teardown has woken the waiter and the waiter has exited, so its stop finds
-//! the waiter `Exited` and its Thread delete ends the waiter between waits.
-//! In a served-call phase a server receive is parked when the endpoint is
-//! deleted only if CPU 3 runs at once with CPU 0: the controller deletes
-//! within a few microseconds of arming the server. A host that runs fewer of
-//! the guest's CPUs at a time than the guest has (one 4-CPU guest on two
-//! cores, or the burn-in's two on four), or that runs other guests' CPUs on
-//! the cores this guest's use, does so in few rounds or none. So, after the
-//! fixed rounds, while the phase has no action landed on a waiter inside a
-//! wait, or, served, fewer than [`MIN_PARKED`] parked receives, it runs held
-//! rounds, up to [`super::MAX_EXTRA_ROUNDS`] of them. A held round's controller
-//! arms the racer (and the server) as in a fixed round and waits, bounded by
+//! teardown has woken the waiter and the waiter has exited, so its post finds
+//! the waiter exited and its Thread delete ends the waiter between waits. In
+//! the served-call phase a server receive is parked when the endpoint is
+//! deleted only if CPU 3 runs at once with CPU 0: the controller deletes within
+//! a few microseconds of arming the server. A host that runs fewer of the
+//! guest's CPUs at a time than the guest has (one 4-CPU guest on two cores, or
+//! the burn-in's two on four), or that runs other guests' CPUs on the cores
+//! this guest's use, does so in few rounds or none. So, after the fixed rounds,
+//! while the phase's requirements below are unmet, it runs held rounds, up to
+//! [`super::MAX_EXTRA_ROUNDS`] of them. A held round's controller arms the
+//! racer (and the server) as in a fixed round and waits, bounded by
 //! [`ACK_WAIT_US`], for the racer to publish that it is taking its action
-//! ([`RACER_ENTERED`]). In any other phase it then deletes the source at
-//! once, its wait busy at first, so the action and the delete still meet
-//! within microseconds, in either order, with the racer known to be running.
-//! In a served-call phase it polls in 1 ms sleeps that leave its host core to
-//! the others, for the server's publish that it is entering its receive
-//! ([`SERVER_ENTERED`]) as well, sleeps [`HOLD_MS`] more so the receive
-//! parks, and deletes the endpoint; the racer's action, begun by then, lands
-//! on a caller the server is serving, is about to dequeue, or has not yet
-//! reached. The host must run the racer from its publish into its action
-//! before the woken waiter exits in one held round, and, served, the server
-//! from its publish into its park within the hold in [`MIN_PARKED`] of them,
-//! not run CPUs at once throughout; an action that no longer reaches a waiter
-//! inside a wait, or a delete that no longer meets a parked receive, leaves
-//! the floor unmet after every held round and fails.
+//! ([`RACER_ENTERED`]). In any phase but the served-call one it then deletes
+//! the source at once, its wait busy at first, so the action and the delete
+//! still meet within microseconds, in either order, with the racer known to be
+//! running. In the served-call phase it polls in 1 ms sleeps that leave its
+//! host core to the others, for the server's publish that it is entering its
+//! receive ([`SERVER_ENTERED`]) as well, sleeps [`HOLD_MS`] more so the
+//! receive parks, and deletes the endpoint; the racer's action, begun by then,
+//! lands on a caller the server is serving, is about to dequeue, or has not yet
+//! reached. The host must run the racer from its publish into its action before
+//! the woken waiter exits in one held round, and, served, the server from its
+//! publish into its park within the hold in [`MIN_PARKED`] of them, not run
+//! CPUs at once throughout; an action that no longer reaches a waiter, or a
+//! delete that no longer meets a parked receive, leaves a requirement unmet
+//! after every held round and fails.
 //!
 //! Required, per phase: every wait returned `Interrupted`, `NoReceiver` (an
-//! endpoint's), or `InvalidCapability` (nothing is ever delivered); every racer action returned
-//! an accepted result (a stop `Ok` or `InvalidState`, a Thread delete `Ok`),
-//! and every restart after an `Ok` stop returned `Ok`, or `InvalidArgument` on
-//! a waiter the stop caught inside its exit syscall, whose exit then committed
-//! `Exited` over the stop; in a stop phase some stop landed on a waiter inside
-//! a wait (the waiter's counts, read once it is stopped, show the wait entered
-//! and not finished) and some wait returned `Interrupted` or `NoReceiver`; in
-//! a Thread-delete
-//! phase some delete ended a waiter inside a wait. Which of the racer's action
-//! and the source's teardown claimed a park is reached statistically across the
-//! rounds; the kernel's own tripwires (a freed object's lock or magic word, the
-//! wait-queue and spurious-resume assertions) are what catch an access to a
-//! freed source, so the cell's checks are that the kernel survives and that the
-//! race armed. A served-call wait may also return the server's reply (tallied
-//! as served, never required), and in the served-call stop phase, with no
-//! restart, neither is required. A served-call phase also requires
-//! [`MIN_PARKED`] server receives parked on a deleted endpoint. Each
-//! requirement counts the phase's held rounds, and each phase logs the held
-//! rounds it ran.
+//! endpoint's), or `InvalidCapability` (nothing is ever delivered), or, on a
+//! served call, the server's reply (tallied as served, never required); every
+//! racer action returned an accepted result (a post `Ok` or `InvalidState`, a
+//! Thread delete `Ok`). In an upcall phase some post returned `Ok`, the
+//! handler delivered at least one upcall, and some wait returned `Interrupted`
+//! or `NoReceiver`. In a Thread-delete phase some delete ended a waiter inside
+//! a wait. A served-call phase also requires [`MIN_PARKED`] server receives
+//! parked on a deleted endpoint. Which of the racer's action and the source's
+//! teardown claimed a park is reached statistically across the rounds; the
+//! kernel's own tripwires (a freed object's lock or magic word, the wait-queue
+//! and spurious-resume assertions) are what catch an access to a freed source,
+//! so the cell's checks are that the kernel survives and that the race armed.
+//! Each requirement counts the phase's held rounds, and each phase logs the
+//! held rounds it ran.
 //!
-//! Needs **≥ 3 CPUs**; the served-call phases need a fourth (for the server)
-//! and are skipped below it.
+//! Needs **≥ 3 CPUs**; the served-call phase needs a fourth (for the server)
+//! and is skipped below it.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
     cap_create_endpoint, cap_create_notification, cap_create_thread, cap_delete,
-    event_queue_create, event_recv, ipc_buffer_set, notification_wait, system_info,
-    thread_configure, thread_exit, thread_read_regs, thread_set_affinity, thread_sleep,
-    thread_start, thread_stop, wait_set_add, wait_set_create, wait_set_wait,
+    event_queue_create, event_recv, notification_wait, system_info, thread_configure, thread_exit,
+    thread_post_upcall, thread_read_regs, thread_set_affinity, thread_sleep, thread_start,
+    wait_set_add, wait_set_create, wait_set_wait,
 };
-use syscall_abi::{
-    REGS_RISCV64_SIZE, REGS_X86_64_SIZE, SyscallError, SystemInfoType, THREAD_REGS_SYSCALL,
-};
+use syscall_abi::{SyscallError, SystemInfoType, THREAD_REGS_SYSCALL};
 
 use crate::tally::{BadTally, log_cell_u64};
+use crate::upcall::UpcallHandler;
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// This cell's log name.
-const CELL: &str = "stress::stop_source_delete";
+const CELL: &str = "stress::waiter_source_delete";
 
 /// Fixed rounds per phase; each creates and deletes one source and one
 /// waiter.
@@ -220,7 +211,7 @@ const ENTRY_WAIT_US: u64 = 100_000;
 /// [`crate::UNSCALED_CPUS`] CPUs.
 const ACK_WAIT_US: u64 = 2_000_000;
 
-/// Bound on the controller's wait for a restarted waiter to exit, in
+/// Bound on the controller's wait for an upcall round's waiter to exit, in
 /// microseconds.
 ///
 /// Applied through [`crate::scaled_bound`], which stretches it past
@@ -229,11 +220,6 @@ const EXIT_WAIT_US: u64 = 2_000_000;
 
 /// Polls a bounded wait spins busily before it polls in 1 ms sleeps.
 const BUSY_POLLS: u32 = 100_000;
-
-/// Size of the buffer [`server_parked_receive`] reads the server's register
-/// file into: at least either architecture's.
-const REGS_BUF_SIZE: usize = 512;
-const _: () = assert!(REGS_BUF_SIZE >= REGS_X86_64_SIZE && REGS_BUF_SIZE >= REGS_RISCV64_SIZE);
 
 /// Label of the served-call server's reply.
 const SERVER_REPLY_LABEL: u64 = 0x5D;
@@ -265,8 +251,8 @@ static RACER_ENTERED: AtomicU32 = AtomicU32::new(0);
 /// The result of the racer's last action: [`RESULT_OK`] or an error word.
 static RACER_RESULT: AtomicU64 = AtomicU64::new(RESULT_OK);
 /// Waits the phase's waiters entered, and waits whose result they tallied.
-/// Read once a waiter is stopped or dead, their difference is one if it was
-/// inside a wait and zero if it was between waits.
+/// Read once a waiter is dead, their difference is one if it was inside a
+/// wait and zero if it was between waits.
 static WAITS_ENTERED: AtomicU32 = AtomicU32::new(0);
 static WAITS_DONE: AtomicU32 = AtomicU32::new(0);
 /// Waits that returned `Interrupted`, waits that returned `NoReceiver` (an
@@ -298,8 +284,8 @@ static SERVER_RECEIVES: AtomicU32 = AtomicU32::new(0);
 static SERVER_MISSED: AtomicU32 = AtomicU32::new(0);
 /// Waits that returned anything else (with the wait's value or error).
 static BAD_WAITS: BadTally = BadTally::new();
-/// Racer actions, and restarts, outside the accepted results (with the
-/// error word, or the start's result after an `Ok` stop).
+/// Racer actions, and server receives, outside the accepted results (with the
+/// error word).
 static BAD_ACTIONS: BadTally = BadTally::new();
 
 /// The waiters' IPC buffer, for the endpoint phases (one waiter is live at a
@@ -361,8 +347,8 @@ impl Kind
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Race
 {
-    /// `thread_stop` the waiter; the controller restarts it.
-    Stop,
+    /// Post an upcall to the waiter; its handler resumes it.
+    Upcall,
     /// Delete the waiter's last Thread capability.
     ThreadDelete,
 }
@@ -374,7 +360,7 @@ impl Race
     {
         match self
         {
-            Race::Stop => 0,
+            Race::Upcall => 0,
             Race::ThreadDelete => 1,
         }
     }
@@ -384,7 +370,7 @@ impl Race
     {
         if arg == 0
         {
-            Race::Stop
+            Race::Upcall
         }
         else
         {
@@ -422,17 +408,13 @@ struct Seen
 {
     /// Rounds in which the waiter entered no wait within [`ENTRY_WAIT_US`].
     starved: u32,
-    /// Stop phase: rounds whose stop landed on a waiter inside a wait, and
-    /// between waits.
-    stopped_in_wait: u32,
-    stopped_between: u32,
-    /// Stop phase: rounds whose stop found the waiter already exited
+    /// Upcall phase: rounds whose post returned `Ok`.
+    posts_ok: u32,
+    /// Upcall phase: rounds whose post found the waiter already exited
     /// (`InvalidState`).
-    stops_after_exit: u32,
-    /// Stop phase: rounds whose `Ok` stop landed inside the waiter's exit
-    /// syscall, which then committed `Exited` over the stop (the restart
-    /// answers `InvalidArgument` on an exited waiter).
-    stops_into_exit: u32,
+    posts_after_exit: u32,
+    /// Upcall phase: upcalls the handler delivered.
+    delivered: u64,
     /// Thread-delete phase: rounds whose delete ended a waiter inside a
     /// wait, and between waits (or after its exit).
     died_in_wait: u32,
@@ -453,142 +435,149 @@ struct Seen
 pub fn run(ctx: &TestContext) -> TestResult
 {
     let cpus = system_info(SystemInfoType::CpuCount as u64)
-        .map_err(|_| "stress::stop_source_delete: system_info(CpuCount) failed")?;
+        .map_err(|_| "stress::waiter_source_delete: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("stress::stop_source_delete SKIP (need 3+ CPUs)");
+        crate::log("stress::waiter_source_delete SKIP (need 3+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
-        .map_err(|_| "stress::stop_source_delete: pin controller failed")?;
+        .map_err(|_| "stress::waiter_source_delete: pin controller failed")?;
     let result = phases(ctx, cpus);
     let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
-        .map_err(|_| "stress::stop_source_delete: restore controller affinity failed");
+        .map_err(|_| "stress::waiter_source_delete: restore controller affinity failed");
     result?;
     restore
 }
 
-/// Run every phase of [`CYCLES`] rounds and check each; the served-call phases
+/// Every phase: its source kind, its race, and its log line.
+const PHASES: [(Kind, Race, &str); 10] = [
+    (
+        Kind::Notification,
+        Race::Upcall,
+        "stress::waiter_source_delete phase upcall notification",
+    ),
+    (
+        Kind::EventQueue,
+        Race::Upcall,
+        "stress::waiter_source_delete phase upcall event-queue",
+    ),
+    (
+        Kind::WaitSet,
+        Race::Upcall,
+        "stress::waiter_source_delete phase upcall wait-set",
+    ),
+    (
+        Kind::Recv,
+        Race::Upcall,
+        "stress::waiter_source_delete phase upcall endpoint-recv",
+    ),
+    (
+        Kind::Notification,
+        Race::ThreadDelete,
+        "stress::waiter_source_delete phase thread-delete notification",
+    ),
+    (
+        Kind::EventQueue,
+        Race::ThreadDelete,
+        "stress::waiter_source_delete phase thread-delete event-queue",
+    ),
+    (
+        Kind::WaitSet,
+        Race::ThreadDelete,
+        "stress::waiter_source_delete phase thread-delete wait-set",
+    ),
+    (
+        Kind::Recv,
+        Race::ThreadDelete,
+        "stress::waiter_source_delete phase thread-delete endpoint-recv",
+    ),
+    (
+        Kind::Call,
+        Race::ThreadDelete,
+        "stress::waiter_source_delete phase thread-delete endpoint-call",
+    ),
+    (
+        Kind::CallServed,
+        Race::ThreadDelete,
+        "stress::waiter_source_delete phase thread-delete endpoint-call-served",
+    ),
+];
+
+/// Run every phase of [`CYCLES`] rounds and check each; the served-call phase
 /// only with [`SERVED_MIN_CPUS`] CPUs.
 fn phases(ctx: &TestContext, cpus: u64) -> TestResult
 {
-    for race in [Race::Stop, Race::ThreadDelete]
+    for (kind, race, name) in PHASES
     {
-        for kind in [
-            Kind::Notification,
-            Kind::EventQueue,
-            Kind::WaitSet,
-            Kind::Recv,
-            Kind::Call,
-            Kind::CallServed,
-        ]
+        if kind == Kind::CallServed && cpus < SERVED_MIN_CPUS
         {
-            if kind == Kind::CallServed && cpus < SERVED_MIN_CPUS
-            {
-                crate::log("stress::stop_source_delete served-call phase SKIP (need 4+ CPUs)");
-                continue;
-            }
-            crate::log(phase_name(kind, race));
-            let seen = phase(ctx, kind, race)?;
-            log_seen(&seen);
-            check(&seen, kind, race)?;
+            crate::log("stress::waiter_source_delete served-call phase SKIP (need 4+ CPUs)");
+            continue;
         }
+        crate::log(name);
+        let seen = phase(ctx, kind, race)?;
+        log_seen(&seen);
+        check(&seen, kind, race)?;
     }
     Ok(())
-}
-
-/// A phase's log line.
-fn phase_name(kind: Kind, race: Race) -> &'static str
-{
-    match (race, kind)
-    {
-        (Race::Stop, Kind::Notification) => "stress::stop_source_delete phase stop notification",
-        (Race::Stop, Kind::EventQueue) => "stress::stop_source_delete phase stop event-queue",
-        (Race::Stop, Kind::WaitSet) => "stress::stop_source_delete phase stop wait-set",
-        (Race::Stop, Kind::Recv) => "stress::stop_source_delete phase stop endpoint-recv",
-        (Race::Stop, Kind::Call) => "stress::stop_source_delete phase stop endpoint-call",
-        (Race::Stop, Kind::CallServed) =>
-        {
-            "stress::stop_source_delete phase stop endpoint-call-served"
-        }
-        (Race::ThreadDelete, Kind::Notification) =>
-        {
-            "stress::stop_source_delete phase thread-delete notification"
-        }
-        (Race::ThreadDelete, Kind::EventQueue) =>
-        {
-            "stress::stop_source_delete phase thread-delete event-queue"
-        }
-        (Race::ThreadDelete, Kind::WaitSet) =>
-        {
-            "stress::stop_source_delete phase thread-delete wait-set"
-        }
-        (Race::ThreadDelete, Kind::Recv) =>
-        {
-            "stress::stop_source_delete phase thread-delete endpoint-recv"
-        }
-        (Race::ThreadDelete, Kind::Call) =>
-        {
-            "stress::stop_source_delete phase thread-delete endpoint-call"
-        }
-        (Race::ThreadDelete, Kind::CallServed) =>
-        {
-            "stress::stop_source_delete phase thread-delete endpoint-call-served"
-        }
-    }
 }
 
 /// Log a phase's tallies.
 fn log_seen(seen: &Seen)
 {
     for (label, value) in [
-        (" starved=", seen.starved),
-        (" stopped_in_wait=", seen.stopped_in_wait),
-        (" stopped_between=", seen.stopped_between),
-        (" stops_after_exit=", seen.stops_after_exit),
-        (" stops_into_exit=", seen.stops_into_exit),
-        (" died_in_wait=", seen.died_in_wait),
-        (" died_between=", seen.died_between),
-        (" interrupted=", seen.interrupted),
-        (" no_receiver=", seen.no_receiver),
-        (" gone=", seen.gone),
-        (" served=", seen.served),
-        (" server_parked=", seen.server_parked),
-        (" extra_rounds=", seen.extra_rounds),
+        (" starved=", u64::from(seen.starved)),
+        (" posts_ok=", u64::from(seen.posts_ok)),
+        (" posts_after_exit=", u64::from(seen.posts_after_exit)),
+        (" delivered=", seen.delivered),
+        (" died_in_wait=", u64::from(seen.died_in_wait)),
+        (" died_between=", u64::from(seen.died_between)),
+        (" interrupted=", u64::from(seen.interrupted)),
+        (" no_receiver=", u64::from(seen.no_receiver)),
+        (" gone=", u64::from(seen.gone)),
+        (" served=", u64::from(seen.served)),
+        (" server_parked=", u64::from(seen.server_parked)),
+        (" extra_rounds=", u64::from(seen.extra_rounds)),
     ]
     {
-        log_cell_u64(CELL, label, u64::from(value));
+        log_cell_u64(CELL, label, value);
     }
 }
 
-/// Check a phase's tallies: nothing failed, and the race armed (a stop or a
-/// Thread delete landed on a waiter inside a wait; a stop phase's restarted
-/// waiters saw `Interrupted` or `NoReceiver`; a served-call phase's server was parked on the
+/// Check a phase's tallies: nothing failed, and the race armed (in an upcall
+/// phase a post returned `Ok`, an upcall was delivered, and some wait returned
+/// `Interrupted` or `NoReceiver`; in a Thread-delete phase a delete ended a
+/// waiter inside a wait; in a served-call phase the server was parked on the
 /// endpoint at [`MIN_PARKED`] deletes, as [`server_parked_receive`] reads it).
 fn check(seen: &Seen, kind: Kind, race: Race) -> TestResult
 {
     BAD_WAITS.check(
         CELL,
-        "stress::stop_source_delete: a wait returned none of Interrupted, NoReceiver, and \
+        "stress::waiter_source_delete: a wait returned none of Interrupted, NoReceiver, and \
          InvalidCapability",
     )?;
     BAD_ACTIONS.check(
         CELL,
-        "stress::stop_source_delete: a racer action or a restart returned an unaccepted result",
+        "stress::waiter_source_delete: a racer action or a server receive returned an \
+         unaccepted result",
     )?;
     match race
     {
-        Race::Stop =>
+        Race::Upcall =>
         {
-            if seen.stopped_in_wait == 0
+            if seen.posts_ok == 0
             {
-                return Err("stress::stop_source_delete: no stop landed on a waiter inside a wait");
+                return Err("stress::waiter_source_delete: no upcall post returned Ok");
             }
-            if kind != Kind::CallServed && seen.interrupted == 0 && seen.no_receiver == 0
+            if seen.delivered == 0
+            {
+                return Err("stress::waiter_source_delete: no upcall was delivered");
+            }
+            if seen.interrupted == 0 && seen.no_receiver == 0
             {
                 return Err(
-                    "stress::stop_source_delete: no restarted wait returned Interrupted or \
-                     NoReceiver",
+                    "stress::waiter_source_delete: no wait returned Interrupted or NoReceiver",
                 );
             }
         }
@@ -597,7 +586,7 @@ fn check(seen: &Seen, kind: Kind, race: Race) -> TestResult
             if seen.died_in_wait == 0
             {
                 return Err(
-                    "stress::stop_source_delete: no Thread delete ended a waiter inside a wait",
+                    "stress::waiter_source_delete: no Thread delete ended a waiter inside a wait",
                 );
             }
         }
@@ -605,7 +594,8 @@ fn check(seen: &Seen, kind: Kind, race: Race) -> TestResult
     if kind == Kind::CallServed && seen.server_parked < MIN_PARKED
     {
         return Err(
-            "stress::stop_source_delete: too few server receives were parked on a deleted endpoint",
+            "stress::waiter_source_delete: too few server receives were parked on a deleted \
+             endpoint",
         );
     }
     Ok(())
@@ -646,6 +636,12 @@ fn phase(ctx: &TestContext, kind: Kind, race: Race) -> Result<Seen, &'static str
         tally.reset();
     }
 
+    // Declared before the rounds: it outlives the phase's last waiter.
+    let upcalls = match race
+    {
+        Race::Upcall => Some(UpcallHandler::start(ctx, WAITER_CPU)?),
+        Race::ThreadDelete => None,
+    };
     let mut racer = None;
     let mut server = None;
     let result = create_thread(
@@ -655,10 +651,11 @@ fn phase(ctx: &TestContext, kind: Kind, race: Race) -> Result<Seen, &'static str
         RACER_STACK,
         race.encode(),
         RACER_CPU,
+        0,
     )
-    .and_then(|th| thread_start(th).map_err(|_| "stress::stop_source_delete: start racer failed"))
+    .and_then(|th| thread_start(th).map_err(|_| "stress::waiter_source_delete: start racer failed"))
     .and_then(|()| start_server(ctx, kind, &mut server))
-    .and_then(|()| rounds(ctx, kind, race));
+    .and_then(|()| rounds(ctx, kind, race, upcalls.as_ref()));
     // QUIT ends the racer and the server alike.
     let ended = finish_racer();
     let server_ended = if server.is_some()
@@ -674,7 +671,7 @@ fn phase(ctx: &TestContext, kind: Kind, race: Race) -> Result<Seen, &'static str
     {
         if cap_delete(th).is_err()
         {
-            released = Err("stress::stop_source_delete: delete racer or server failed");
+            released = Err("stress::waiter_source_delete: delete racer or server failed");
         }
     }
     let mut seen = result?;
@@ -685,6 +682,7 @@ fn phase(ctx: &TestContext, kind: Kind, race: Race) -> Result<Seen, &'static str
     seen.no_receiver = NO_RECEIVER.load(Ordering::Acquire);
     seen.gone = GONE.load(Ordering::Acquire);
     seen.served = SERVED.load(Ordering::Acquire);
+    seen.delivered = upcalls.as_ref().map_or(0, UpcallHandler::delivered);
     Ok(seen)
 }
 
@@ -695,9 +693,18 @@ fn start_server(ctx: &TestContext, kind: Kind, server: &mut Option<u64>) -> Test
     {
         return Ok(());
     }
-    let th = create_thread(ctx, server, server_entry, SERVER_STACK, 0, SERVER_CPU)?;
+    let ipc_buffer = core::ptr::addr_of!(SERVER_IPC_BUF) as u64;
+    let th = create_thread(
+        ctx,
+        server,
+        server_entry,
+        SERVER_STACK,
+        0,
+        SERVER_CPU,
+        ipc_buffer,
+    )?;
     SERVER_THREAD.store(th, Ordering::Release);
-    thread_start(th).map_err(|_| "stress::stop_source_delete: start server failed")
+    thread_start(th).map_err(|_| "stress::waiter_source_delete: start server failed")
 }
 
 /// Wait for the server to exit ([`QUIT`] is already set).
@@ -711,7 +718,7 @@ fn finish_server() -> TestResult
     }
     else
     {
-        Err("stress::stop_source_delete: the server did not exit")
+        Err("stress::waiter_source_delete: the server did not exit")
     }
 }
 
@@ -727,41 +734,55 @@ fn finish_racer() -> TestResult
     }
     else
     {
-        Err("stress::stop_source_delete: the racer did not exit")
+        Err("stress::waiter_source_delete: the racer did not exit")
     }
 }
 
 /// Run the phase's [`CYCLES`] fixed rounds and then, while the race the
 /// phase requires has not armed ([`race_unarmed`]), held rounds until it has
 /// or [`super::MAX_EXTRA_ROUNDS`] have run, stopping at the first round that
-/// fails. Returns the controller-side tallies.
-fn rounds(ctx: &TestContext, kind: Kind, race: Race) -> Result<Seen, &'static str>
+/// fails. `upcalls` is the upcall phase's handler. Returns the controller-side
+/// tallies.
+fn rounds(
+    ctx: &TestContext,
+    kind: Kind,
+    race: Race,
+    upcalls: Option<&UpcallHandler>,
+) -> Result<Seen, &'static str>
 {
     let mut seen = Seen::default();
     for cycle in 0..CYCLES
     {
-        run_round(ctx, kind, race, cycle, Timing::Raced, &mut seen)?;
+        run_round(ctx, kind, race, upcalls, cycle, Timing::Raced, &mut seen)?;
     }
-    while race_unarmed(&seen, kind, race) && seen.extra_rounds < super::MAX_EXTRA_ROUNDS
+    while race_unarmed(&seen, kind, race, upcalls) && seen.extra_rounds < super::MAX_EXTRA_ROUNDS
     {
         let cycle = CYCLES.saturating_add(seen.extra_rounds);
-        run_round(ctx, kind, race, cycle, Timing::Held, &mut seen)?;
+        run_round(ctx, kind, race, upcalls, cycle, Timing::Held, &mut seen)?;
         seen.extra_rounds = seen.extra_rounds.saturating_add(1);
     }
     Ok(seen)
 }
 
-/// Whether the phase still lacks what [`check`] requires of its race: an
-/// action that landed on a waiter inside a wait, and, in a served-call phase,
-/// [`MIN_PARKED`] server receives parked on a deleted endpoint.
-fn race_unarmed(seen: &Seen, kind: Kind, race: Race) -> bool
+/// Whether the phase still lacks what [`check`] requires of its race: in an
+/// upcall phase, an `Ok` post, a delivered upcall, and a wait that returned
+/// `Interrupted` or `NoReceiver`; in a Thread-delete phase, a delete that
+/// ended a waiter inside a wait, and, served, [`MIN_PARKED`] server receives
+/// parked on a deleted endpoint.
+fn race_unarmed(seen: &Seen, kind: Kind, race: Race, upcalls: Option<&UpcallHandler>) -> bool
 {
-    let landed_in_wait = match race
+    let unarmed = match race
     {
-        Race::Stop => seen.stopped_in_wait,
-        Race::ThreadDelete => seen.died_in_wait,
+        Race::Upcall =>
+        {
+            seen.posts_ok == 0
+                || upcalls.map_or(0, UpcallHandler::delivered) == 0
+                || (INTERRUPTED.load(Ordering::Acquire) == 0
+                    && NO_RECEIVER.load(Ordering::Acquire) == 0)
+        }
+        Race::ThreadDelete => seen.died_in_wait == 0,
     };
-    landed_in_wait == 0 || (kind == Kind::CallServed && seen.server_parked < MIN_PARKED)
+    unarmed || (kind == Kind::CallServed && seen.server_parked < MIN_PARKED)
 }
 
 /// Run round `cycle` ([`round`]) and delete what remains of it.
@@ -769,26 +790,32 @@ fn run_round(
     ctx: &TestContext,
     kind: Kind,
     race: Race,
+    upcalls: Option<&UpcallHandler>,
     cycle: u32,
     timing: Timing,
     seen: &mut Seen,
 ) -> TestResult
 {
     let mut parts = RoundParts::default();
-    let result = round(ctx, kind, race, cycle, timing, &mut parts, seen);
+    let result = round(ctx, kind, race, upcalls, cycle, timing, &mut parts, seen);
     let released = release_round(&parts);
     result?;
     released
 }
 
 /// One round: create the source and a waiter on it, race the racer's action
-/// against the source's last-capability delete, and settle the waiter
-/// (restart it and wait for its exit after a stop). `timing` says when the
-/// controller deletes the source.
+/// against the source's last-capability delete, and settle the waiter (wait
+/// for its exit after an upcall post). `timing` says when the controller
+/// deletes the source.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a round takes the phase's parameters and the round's records"
+)]
 fn round(
     ctx: &TestContext,
     kind: Kind,
     race: Race,
+    upcalls: Option<&UpcallHandler>,
     cycle: u32,
     timing: Timing,
     parts: &mut RoundParts,
@@ -799,7 +826,7 @@ fn round(
     let done_before = WAITS_DONE.load(Ordering::Acquire);
     let source = create_source(ctx, kind, parts)?;
     SOURCE.store(source, Ordering::Release);
-    let waiter = start_waiter(ctx, kind, entered_before, parts, seen)?;
+    let waiter = start_waiter(ctx, kind, upcalls, entered_before, parts, seen)?;
     // 0 to 16383 spins (a multiplicative hash of the round), so the race
     // lands before the waiter's park commits, during it, or on a parked
     // waiter.
@@ -838,7 +865,7 @@ fn round(
     let deleted = cap_delete(source);
     // The source's capability is gone whatever the delete returned.
     parts.source = None;
-    deleted.map_err(|_| "stress::stop_source_delete: delete of the source failed")?;
+    deleted.map_err(|_| "stress::waiter_source_delete: delete of the source failed")?;
     settle_round(kind, race, cycle, entered_before, done_before, parts, seen)?;
     // The server stored its last `NoReceiver` receive before the
     // `SERVER_DONE` that `settle_round` waited for.
@@ -862,16 +889,18 @@ fn round(
 fn server_parked_receive() -> Result<u32, &'static str>
 {
     let receive = SERVER_RECEIVES.load(Ordering::Acquire);
-    let mut regs = [0u8; REGS_BUF_SIZE];
-    match thread_read_regs(SERVER_THREAD.load(Ordering::Acquire), &mut regs)
+    let mut regs = [0u8; 8];
+    match thread_read_regs(SERVER_THREAD.load(Ordering::Acquire), 0, &mut regs)
     {
-        Ok((_, THREAD_REGS_SYSCALL)) if SERVER_RECEIVES.load(Ordering::Acquire) == receive =>
+        Ok(read)
+            if read.held == THREAD_REGS_SYSCALL
+                && SERVER_RECEIVES.load(Ordering::Acquire) == receive =>
         {
             Ok(receive)
         }
         Ok(_) => Ok(0),
         Err(e) if e == SyscallError::InvalidState as i64 => Ok(0),
-        Err(_) => Err("stress::stop_source_delete: read of the server's state failed"),
+        Err(_) => Err("stress::waiter_source_delete: read of the server's state failed"),
     }
 }
 
@@ -894,7 +923,7 @@ fn hold(kind: Kind, cycle: u32) -> TestResult
         }
         else
         {
-            Err("stress::stop_source_delete: the racer did not reach its action")
+            Err("stress::waiter_source_delete: the racer did not reach its action")
         };
     }
     let start = elapsed_us()?;
@@ -905,30 +934,37 @@ fn hold(kind: Kind, cycle: u32) -> TestResult
             return Err(
                 if acting()
                 {
-                    "stress::stop_source_delete: the server did not reach its receive"
+                    "stress::waiter_source_delete: the server did not reach its receive"
                 }
                 else
                 {
-                    "stress::stop_source_delete: the racer did not reach its action"
+                    "stress::waiter_source_delete: the racer did not reach its action"
                 },
             );
         }
         let _ = thread_sleep(1);
     }
-    thread_sleep(HOLD_MS).map_err(|_| "stress::stop_source_delete: hold sleep failed")
+    thread_sleep(HOLD_MS).map_err(|_| "stress::waiter_source_delete: hold sleep failed")
 }
 
-/// Create and start the round's waiter, and wait (bounded) for it to enter
-/// its wait; a waiter that has not entered by then counts as starved.
-/// `entered_before` is the waiter's entered count from before the round.
+/// Create the round's waiter, bind its upcalls to `upcalls` in an upcall
+/// phase, start it, and wait (bounded) for it to enter its wait; a waiter that
+/// has not entered by then counts as starved. `entered_before` is the
+/// waiter's entered count from before the round.
 fn start_waiter(
     ctx: &TestContext,
     kind: Kind,
+    upcalls: Option<&UpcallHandler>,
     entered_before: u32,
     parts: &mut RoundParts,
     seen: &mut Seen,
 ) -> Result<u64, &'static str>
 {
+    let ipc_buffer = match kind
+    {
+        Kind::Recv | Kind::Call | Kind::CallServed => core::ptr::addr_of!(WAITER_IPC_BUF) as u64,
+        Kind::Notification | Kind::EventQueue | Kind::WaitSet => 0,
+    };
     let waiter = create_thread(
         ctx,
         &mut parts.waiter,
@@ -936,8 +972,13 @@ fn start_waiter(
         WAITER_STACK,
         kind.encode(),
         WAITER_CPU,
+        ipc_buffer,
     )?;
-    thread_start(waiter).map_err(|_| "stress::stop_source_delete: start waiter failed")?;
+    if let Some(upcalls) = upcalls
+    {
+        upcalls.serve(waiter)?;
+    }
+    thread_start(waiter).map_err(|_| "stress::waiter_source_delete: start waiter failed")?;
     if !await_within(ENTRY_WAIT_US, || {
         WAITS_ENTERED.load(Ordering::Acquire) != entered_before
     })?
@@ -966,66 +1007,44 @@ fn settle_round(
         RACER_DONE.load(Ordering::Acquire) == cycle.saturating_add(1)
     })?
     {
-        return Err("stress::stop_source_delete: the racer did not finish its action");
+        return Err("stress::waiter_source_delete: the racer did not finish its action");
     }
     if kind == Kind::CallServed
         && !await_within(crate::scaled_bound(ACK_WAIT_US), || {
             SERVER_DONE.load(Ordering::Acquire) == cycle.saturating_add(1)
         })?
     {
-        return Err("stress::stop_source_delete: the server's receives did not end");
+        return Err("stress::waiter_source_delete: the server's receives did not end");
     }
     let action = RACER_RESULT.load(Ordering::Acquire);
     match race
     {
-        // The stopped caller is not restarted: the round's teardown deletes
-        // its last Thread capability after the endpoint's free.
-        Race::Stop if kind == Kind::CallServed =>
-        {
-            classify_stop(action, entered_before, done_before, seen)
-        }
-        Race::Stop =>
+        Race::Upcall =>
         {
             let waiter = parts
                 .waiter
-                .ok_or("stress::stop_source_delete: the round has no waiter")?;
-            settle_stopped(waiter, action, entered_before, done_before, seen)
+                .ok_or("stress::waiter_source_delete: the round has no waiter")?;
+            settle_posted(waiter, action, seen)
         }
         Race::ThreadDelete => settle_deleted(parts, action, entered_before, done_before, seen),
     }
 }
 
-/// After a stop: classify where it landed from the waiter's counts (stable,
-/// the waiter stopped and off its CPU), restart the waiter, and wait for it
-/// to exit on the deleted handle. A stop that found the waiter already
-/// exited answers `InvalidState`, and its restart `InvalidArgument`.
-fn settle_stopped(
-    waiter: u64,
-    action: u64,
-    entered_before: u32,
-    done_before: u32,
-    seen: &mut Seen,
-) -> TestResult
+/// After an upcall post: tally its result, and wait for the waiter, resumed
+/// by its handler if the upcall was delivered, to exit on the deleted handle.
+fn settle_posted(waiter: u64, action: u64, seen: &mut Seen) -> TestResult
 {
-    classify_stop(action, entered_before, done_before, seen)?;
-    let stopped = action == RESULT_OK;
-    match thread_start(waiter)
+    if action == RESULT_OK
     {
-        Ok(()) =>
-        {}
-        Err(e) if !stopped && e == SyscallError::InvalidArgument as i64 =>
-        {}
-        // A stop that lands while the waiter is inside its exit syscall
-        // commits `Stopped`, and the exit then commits `Exited` over it, so
-        // the restart finds the waiter already exited.
-        Err(e)
-            if stopped
-                && e == SyscallError::InvalidArgument as i64
-                && matches!(spawn::is_exited(waiter), Ok(true)) =>
-        {
-            seen.stops_into_exit = seen.stops_into_exit.saturating_add(1);
-        }
-        Err(e) => BAD_ACTIONS.record_error(e),
+        seen.posts_ok = seen.posts_ok.saturating_add(1);
+    }
+    else if action == error_word(SyscallError::InvalidState)
+    {
+        seen.posts_after_exit = seen.posts_after_exit.saturating_add(1);
+    }
+    else
+    {
+        BAD_ACTIONS.record(action);
     }
     if await_within(crate::scaled_bound(EXIT_WAIT_US), || {
         matches!(spawn::is_exited(waiter), Ok(true))
@@ -1035,36 +1054,8 @@ fn settle_stopped(
     }
     else
     {
-        Err("stress::stop_source_delete: the restarted waiter did not exit")
+        Err("stress::waiter_source_delete: the waiter did not exit")
     }
-}
-
-/// Classify where a stop landed from the waiter's counts (stable: the waiter
-/// is stopped and off its CPU, or already exited), or record an unaccepted
-/// result.
-fn classify_stop(action: u64, entered_before: u32, done_before: u32, seen: &mut Seen)
--> TestResult
-{
-    if action == RESULT_OK
-    {
-        if waiter_in_wait(entered_before, done_before)?
-        {
-            seen.stopped_in_wait = seen.stopped_in_wait.saturating_add(1);
-        }
-        else
-        {
-            seen.stopped_between = seen.stopped_between.saturating_add(1);
-        }
-    }
-    else if action == error_word(SyscallError::InvalidState)
-    {
-        seen.stops_after_exit = seen.stops_after_exit.saturating_add(1);
-    }
-    else
-    {
-        BAD_ACTIONS.record(action);
-    }
-    Ok(())
 }
 
 /// After a Thread delete: the waiter is gone (its counts are stable: its
@@ -1095,7 +1086,7 @@ fn settle_deleted(
     Ok(())
 }
 
-/// Whether the round's waiter, stopped or dead, is inside a wait: it entered
+/// Whether the round's dead waiter died inside a wait: it entered
 /// one more wait than it tallied since the round began.
 fn waiter_in_wait(entered_before: u32, done_before: u32) -> Result<bool, &'static str>
 {
@@ -1107,7 +1098,7 @@ fn waiter_in_wait(entered_before: u32, done_before: u32) -> Result<bool, &'stati
     {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err("stress::stop_source_delete: the waiter's counts do not add up"),
+        _ => Err("stress::waiter_source_delete: the waiter's counts do not add up"),
     }
 }
 
@@ -1130,7 +1121,7 @@ fn release_round(parts: &RoundParts) -> TestResult
     }
     else
     {
-        Err("stress::stop_source_delete: round teardown failed")
+        Err("stress::waiter_source_delete: round teardown failed")
     }
 }
 
@@ -1149,15 +1140,15 @@ fn create_source(ctx: &TestContext, kind: Kind, parts: &mut RoundParts)
     };
     let source = *parts
         .source
-        .insert(created.map_err(|_| "stress::stop_source_delete: create source failed")?);
+        .insert(created.map_err(|_| "stress::waiter_source_delete: create source failed")?);
     if kind == Kind::WaitSet
     {
         let member = *parts.member.insert(
             cap_create_notification(ctx.memory_base)
-                .map_err(|_| "stress::stop_source_delete: create member failed")?,
+                .map_err(|_| "stress::waiter_source_delete: create member failed")?,
         );
         wait_set_add(source, member, MEMBER_BADGE)
-            .map_err(|_| "stress::stop_source_delete: wait_set_add failed")?;
+            .map_err(|_| "stress::waiter_source_delete: wait_set_add failed")?;
     }
     Ok(source)
 }
@@ -1165,7 +1156,7 @@ fn create_source(ctx: &TestContext, kind: Kind, parts: &mut RoundParts)
 /// Create a thread in ktest's own `CSpace`, configured to enter `entry(arg)`
 /// on stress stack `stack` and pinned to `cpu`, not yet started. The thread
 /// is recorded in `slot` before anything else can fail; its handle is
-/// returned.
+/// returned. `ipc_buffer` is the thread's IPC buffer page, or 0 for none.
 fn create_thread(
     ctx: &TestContext,
     slot: &mut Option<u64>,
@@ -1173,11 +1164,19 @@ fn create_thread(
     stack: usize,
     arg: u64,
     cpu: u32,
+    ipc_buffer: u64,
 ) -> Result<u64, &'static str>
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
-            .map_err(|_| "stress::stop_source_delete: create thread failed")?,
+        cap_create_thread(
+            ctx.memory_base,
+            ctx.aspace_cap,
+            ctx.cspace_cap,
+            0,
+            0,
+            ipc_buffer,
+        )
+        .map_err(|_| "stress::waiter_source_delete: create thread failed")?,
     );
     // stress stacks 0, 1 and 2 belong to this test's waiter, racer
     // and served-call server; stress tests run sequentially, each round's
@@ -1190,8 +1189,8 @@ fn create_thread(
     // stack is this child's own, on which no other live thread runs (`ChildStack`'s
     // rule, as noted where the stack is chosen).
     unsafe { thread_configure(th, entry as *const () as u64, top, arg) }
-        .map_err(|_| "stress::stop_source_delete: thread_configure failed")?;
-    thread_set_affinity(th, cpu).map_err(|_| "stress::stop_source_delete: pin thread failed")?;
+        .map_err(|_| "stress::waiter_source_delete: thread_configure failed")?;
+    thread_set_affinity(th, cpu).map_err(|_| "stress::waiter_source_delete: pin thread failed")?;
     Ok(th)
 }
 
@@ -1227,7 +1226,7 @@ fn await_within(bound_us: u64, mut done: impl FnMut() -> bool) -> Result<bool, &
 fn elapsed_us() -> Result<u64, &'static str>
 {
     system_info(SystemInfoType::ElapsedUs as u64)
-        .map_err(|_| "stress::stop_source_delete: system_info(ElapsedUs) failed")
+        .map_err(|_| "stress::waiter_source_delete: system_info(ElapsedUs) failed")
 }
 
 /// The racer's result word for `error`.
@@ -1250,8 +1249,8 @@ fn wait(kind: Kind, source: u64, buf: *mut u64) -> Result<u64, i64>
         Kind::Notification => notification_wait(source),
         Kind::EventQueue => event_recv(source),
         Kind::WaitSet => wait_set_wait(source),
-        // SAFETY: `buf` is this thread's registered IPC buffer
-        // (`waiter_entry`).
+        // SAFETY: `buf` is this thread's IPC buffer, named at its creation
+        // (`start_waiter`).
         Kind::Recv => unsafe { ipc::ipc_recv(source, buf) }.map(|m| m.label),
         Kind::Call | Kind::CallServed =>
         {
@@ -1263,8 +1262,8 @@ fn wait(kind: Kind, source: u64, buf: *mut u64) -> Result<u64, i64>
 
 /// Waiter: wait on the round's source, counting each entry and classifying
 /// each result, until a wait meets the deleted handle (`InvalidCapability`)
-/// or returns anything unaccepted; then exit. `Interrupted` (the stop's
-/// cancel, or the teardown of a source other than an endpoint) and an
+/// or returns anything unaccepted; then exit. `Interrupted` (an upcall, or
+/// the teardown of a source other than an endpoint) and an
 /// endpoint's `NoReceiver` (its teardown) re-enter the loop.
 extern "C" fn waiter_entry(arg: u64) -> !
 {
@@ -1272,15 +1271,6 @@ extern "C" fn waiter_entry(arg: u64) -> !
     let source = SOURCE.load(Ordering::Acquire);
     // Sole live user of WAITER_IPC_BUF (one waiter at a time).
     let buf = core::ptr::addr_of_mut!(WAITER_IPC_BUF).cast::<u64>();
-    if matches!(kind, Kind::Recv | Kind::Call | Kind::CallServed)
-        // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-        // registered by one thread at a time; no Rust object lives in it, and the
-        // thread reaches it only through the raw `buf` pointer.
-        && unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        BAD_WAITS.record(u64::MAX);
-        thread_exit()
-    }
     loop
     {
         WAITS_ENTERED.fetch_add(1, Ordering::AcqRel);
@@ -1332,8 +1322,8 @@ extern "C" fn waiter_entry(arg: u64) -> !
 /// Racer: until told to quit, act on the waiter of each round it is armed
 /// for: spin a varying short delay, so its action lands before, with, or
 /// after the controller's delete of the source, publish that it is taking
-/// the action ([`RACER_ENTERED`]), then stop the waiter or delete its Thread
-/// capability, publish the result, and acknowledge the round. Between rounds
+/// the action ([`RACER_ENTERED`]), then post the waiter an upcall or delete its
+/// Thread capability, publish the result, and acknowledge the round. Between rounds
 /// it spins on its own CPU.
 extern "C" fn racer_entry(arg: u64) -> !
 {
@@ -1357,7 +1347,7 @@ extern "C" fn racer_entry(arg: u64) -> !
         RACER_ENTERED.store(armed, Ordering::Release);
         let result = match race
         {
-            Race::Stop => thread_stop(waiter),
+            Race::Upcall => thread_post_upcall(waiter, 0, 0),
             Race::ThreadDelete => cap_delete(waiter),
         };
         #[expect(
@@ -1386,15 +1376,6 @@ extern "C" fn server_entry(_arg: u64) -> !
 {
     // Sole live user of SERVER_IPC_BUF (one server per phase).
     let buf = core::ptr::addr_of_mut!(SERVER_IPC_BUF).cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        BAD_ACTIONS.record(u64::MAX);
-        SERVER_EXITED.store(1, Ordering::Release);
-        thread_exit()
-    }
     let mut done = 0u32;
     while QUIT.load(Ordering::Acquire) == 0
     {
@@ -1418,7 +1399,8 @@ extern "C" fn server_entry(_arg: u64) -> !
             let receive = SERVER_RECEIVES
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            // SAFETY: buf is this thread's registered IPC buffer.
+            // SAFETY: buf is this thread's IPC buffer, named at its creation
+            // (`start_server`).
             match unsafe { ipc::ipc_recv(endpoint, buf) }
             {
                 Ok(_) =>

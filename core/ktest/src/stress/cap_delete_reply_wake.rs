@@ -41,10 +41,8 @@
 //!
 //! ## Liveness gate (not just anti-vacuous)
 //!
-//! Unlike `stop_reply_race` — which races `thread_stop(client)` against the
-//! free and so *cannot* require the client to wake (a stopped client stays
-//! `Stopped`) — this cell drives **only** the server dealloc. The kernel
-//! contract therefore guarantees the client wakes with `Interrupted`, so the
+//! The cell drives **only** the server dealloc against the parked client, so
+//! the kernel contract guarantees the client wakes with `Interrupted`, and the
 //! controller **requires** `BIT_CLIENT_WOKE` every cycle. A lost wake never
 //! arrives: the controller's `notification_wait` blocks and every CPU goes
 //! idle, which the kernel's softlockup watchdog does not report (an idle
@@ -63,15 +61,15 @@
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, ipc_buffer_set,
-    notification_send, notification_wait, thread_exit,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
+    notification_wait, thread_exit,
 };
 use syscall_abi::{RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT, SyscallError, SystemInfoType};
 
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
-/// Reply-wake races to run. Higher than `stop_reply_race`'s 300: the lost wake
-/// is rarer than the #317 UAF, so give the cross-CPU strand many chances.
+/// Reply-wake races to run: the lost wake is rare, so the cross-CPU strand
+/// gets many chances.
 const CYCLES: u32 = 2000;
 
 /// Notification NOTIFY right — what a child needs to `notification_send`.
@@ -174,8 +172,9 @@ pub fn run(ctx: &TestContext) -> TestResult
             .map_err(|_| "stress::cap_delete_reply_wake: cap_create_notification failed")?;
 
         // ── Client child: SEND|GRANT on ep, signal on done. ─────────────────
-        let mut client = spawn::new_child(ctx)
-            .map_err(|_| "stress::cap_delete_reply_wake: spawn::new_child client failed")?;
+        let mut client =
+            spawn::new_child_with_buffer(ctx, core::ptr::addr_of_mut!(CLIENT_IPC_BUF) as u64)
+                .map_err(|_| "stress::cap_delete_reply_wake: spawn::new_child client failed")?;
         let client_ep = cap_copy(ep, client.cs, RIGHTS_EP_SEND_GRANT)
             .map_err(|_| "stress::cap_delete_reply_wake: cap_copy client ep failed")?;
         let client_done = cap_copy(done, client.cs, RIGHTS_SIGNAL)
@@ -220,8 +219,9 @@ pub fn run(ctx: &TestContext) -> TestResult
         )?;
 
         // ── Server child: RECEIVE on ep, signal on done. ────────────────────
-        let mut server = spawn::new_child(ctx)
-            .map_err(|_| "stress::cap_delete_reply_wake: spawn::new_child server failed")?;
+        let mut server =
+            spawn::new_child_with_buffer(ctx, core::ptr::addr_of_mut!(SERVER_IPC_BUF) as u64)
+                .map_err(|_| "stress::cap_delete_reply_wake: spawn::new_child server failed")?;
         let server_ep = cap_copy(ep, server.cs, RIGHTS_EP_RECEIVE)
             .map_err(|_| "stress::cap_delete_reply_wake: cap_copy server ep failed")?;
         let server_done = cap_copy(done, server.cs, RIGHTS_SIGNAL)
@@ -344,15 +344,7 @@ extern "C" fn server_entry(arg: u64) -> !
     // SERVER_IPC_BUF; sequential cycles never alias it.
     let buf = core::ptr::addr_of_mut!(SERVER_IPC_BUF).cast::<u64>();
 
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        thread_exit()
-    }
-
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     if unsafe { ipc::ipc_recv(ep_slot, buf) }.is_ok()
     {
         // Recv succeeded ⇒ a client is now BlockedOnReply on us. Announce the
@@ -380,16 +372,8 @@ extern "C" fn client_entry(arg: u64) -> !
     // CLIENT_IPC_BUF; sequential cycles never alias it.
     let buf = core::ptr::addr_of_mut!(CLIENT_IPC_BUF).cast::<u64>();
 
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        thread_exit()
-    }
-
     notification_send(done_slot, BIT_CLIENT_CALLING).ok();
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     let bit = match unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(0), buf) }
     {
         Err(e) if e == SyscallError::Interrupted as i64 => BIT_CLIENT_WOKE,

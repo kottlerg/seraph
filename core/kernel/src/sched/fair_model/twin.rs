@@ -53,10 +53,6 @@ pub struct State
 }
 
 #[derive(PartialEq, Eq, Hash, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each is one fact of the running thread, and all their combinations occur"
-)]
 struct CpuState
 {
     clock: u64,
@@ -66,7 +62,6 @@ struct CpuState
     rt: Vec<Tid>,
     runs: Option<Tid>,
     level: u8,
-    stale: bool,
     from_tail: bool,
     displaced: bool,
     owes: bool,
@@ -116,7 +111,6 @@ impl State
                     rt: c.rt.clone(),
                     runs: c.runs,
                     level: c.level,
-                    stale: c.stale,
                     from_tail: c.from_tail,
                     displaced: c.displaced,
                     owes: c.owes,
@@ -319,7 +313,6 @@ impl Kernel
                         rt: v.rt.iter().map(|&t| id(t)).collect(),
                         runs,
                         level: s.current_level(),
-                        stale: s.level_stale(),
                         from_tail: runs.is_some() && core::ptr::eq(v.from_tail, s.current()),
                         displaced: self.named(cpu, v.displaces),
                         owes: self.named(cpu, v.owes),
@@ -606,7 +599,6 @@ impl Kernel
             }
             Event::Cancel(caller, amid) => self.cancel(caller, amid),
             Event::Pull(src, dst) => self.pull(src, dst),
-            Event::Level(t, level) => self.set_level(t, level),
             Event::Exit(t) => self.exit(t),
         }
     }
@@ -635,11 +627,6 @@ impl Kernel
     {
         let sched = &self.scheds[cpu];
         let current = sched.current();
-        if sched.outranked() && sched.level_stale()
-        {
-            // SAFETY: the CPU's running thread, a live test TCB.
-            sched.set_current_level(unsafe { (*current).priority });
-        }
         let requeue = fair::return_requeue(sched, current)
             .or_else(|| sched.outranked().then_some(Requeue::Preempted));
         if let Some(requeue) = requeue
@@ -829,24 +816,6 @@ impl Kernel
         assert!(unsafe { fair::link_pulled(to, tcb, level, link) });
         let t = self.id(tcb).expect("a test thread");
         self.linked(t, dst);
-    }
-
-    /// `sys_thread_set_priority`.
-    fn set_level(&mut self, t: Tid, level: u8)
-    {
-        let old = self.level(t);
-        // SAFETY: a live test TCB.
-        unsafe { (*self.tcbs[t]).priority = level };
-        match self.places[t]
-        {
-            Place::Queued(cpu) =>
-            {
-                // SAFETY: the thread is linked there at its old level.
-                assert!(unsafe { self.scheds[cpu].relink(self.tcbs[t], old, level) });
-            }
-            Place::Runs(cpu) => self.scheds[cpu].mark_level_stale(),
-            Place::Waits | Place::Receives | Place::Sends(_) | Place::Called(_) | Place::Gone => (),
-        }
     }
 
     /// `dealloc_thread`: `t` leaves its queue or CPU, ends its call, and

@@ -39,8 +39,9 @@
 //! the kernel's placement check admits an image up to
 //! `process_layout::FIXED_IMAGE_ZONE_END`, so the image clears the high band
 //! only because ktest's image is far smaller than the 24 GiB below it. The
-//! framebuffer and serial MMIO mappings end below the low band
-//! ([`SCRATCH_LOW_BASE`], checked where they are mapped); ktest has no heap. A
+//! framebuffer and serial MMIO mappings end below the main thread's IPC page at
+//! `INIT_IPC_BUFFER_VA`, checked where they are mapped, and the page below the
+//! low band ([`SCRATCH_LOW_BASE`]); ktest has no heap. A
 //! test that forms a Rust reference into a scratch page ends it before the page
 //! is unmapped or remapped, so a mapping change at a scratch VA meets the
 //! `# Safety` contracts of `syscall::mem_map` and its siblings. Tests run one
@@ -51,7 +52,8 @@
 //! No code reads, writes or references a guard, so the unmap meets
 //! `syscall::mem_unmap`'s contract for a part of a live object reached only
 //! through raw pointers. Besides the scratch VAs, the only other mapping
-//! changes are the framebuffer and serial MMIO mappings above.
+//! changes are the framebuffer and serial MMIO mappings above and the main
+//! thread's IPC page (`map_ipc_buffer`), all made before the first test.
 
 #![no_std]
 #![no_main]
@@ -73,11 +75,14 @@ mod init_info;
 mod integration;
 mod klog;
 mod latency;
+mod page_view;
+mod program_space;
 mod serial;
 mod spawn;
 mod stress;
 mod tally;
 mod unit;
+mod upcall;
 mod zero_loop;
 
 /// `SYS_SYSTEM_INFO(InstructionCacheSyncs)` as ktest's entry reads it, before
@@ -92,8 +97,7 @@ pub(crate) static BOOT_ICACHE_SYNCS: AtomicU64 = AtomicU64::new(BOOT_ICACHE_SYNC
 /// failure rather than as a boot without a sync. No boot's count reaches it.
 pub(crate) const BOOT_ICACHE_SYNCS_UNREAD: u64 = u64::MAX;
 
-/// Base of the low scratch band (crate docs § Scratch VAs); ktest's fixed
-/// device mappings end below it.
+/// Base of the low scratch band (crate docs § Scratch VAs).
 pub(crate) const SCRATCH_LOW_BASE: u64 = 0x1_4000_0000;
 
 // ── Test infrastructure ───────────────────────────────────────────────────────
@@ -232,13 +236,13 @@ pub struct TestContext
 
     /// ktest's own `Thread` capability slot (CONTROL right), provided by
     /// the kernel via `InitInfo::thread_cap`. Tests that need to pin the
-    /// harness thread to a specific CPU or adjust its priority for the
-    /// duration of a test use this cap.
+    /// harness thread to a specific CPU for the duration of a test use this
+    /// cap.
     pub thread_cap: u64,
 
-    /// Pointer to the registered IPC buffer page (4 KiB, page-aligned).
+    /// Pointer to the main thread's IPC buffer page (4 KiB, page-aligned).
     ///
-    /// Registered with `ipc_buffer_set` before any tests run. Passed into
+    /// Mapped by `map_ipc_buffer` before any tests run. Passed into
     /// `ipc::ipc_call` / `ipc::ipc_recv` / `ipc::ipc_reply` as the buffer
     /// for the snapshot copy. The returned `IpcMessage` owns data words
     /// and received cap-slot indices.
@@ -260,8 +264,8 @@ pub struct TestContext
     /// Root `SchedControl` cap (slot index), kernel-minted in init's initial
     /// cap set, spanning the full userspace priority range `[1, PRIORITY_MAX]`.
     /// ktest is loaded as init, so it holds the unsplit root. Priority tests
-    /// pass it (or a `sched_split` child) as the `SchedControl` argument to
-    /// `SYS_THREAD_SET_PRIORITY`.
+    /// pass it (or a narrower derivation) as the `SchedControl` argument of
+    /// `SYS_CAP_CREATE_THREAD`.
     pub sched_control_cap: u64,
 
     /// Root `EntropyControl` cap (Contribute), kernel-minted in init's initial
@@ -464,30 +468,15 @@ impl<const PAGES: usize> GuardedStack<PAGES>
 
 // ── IPC buffer ────────────────────────────────────────────────────────────────
 
-/// Static IPC buffer — 4 KiB, page-aligned.
-///
-/// One page is the ABI's IPC buffer size: `SYS_IPC_BUFFER_SET` registers a
-/// single page per thread, which holds the whole message layout.
-///
-/// Registered once in `run()` via `ipc_buffer_set`, for ktest's main thread
-/// alone. The kernel writes received message data and capability slot indices
-/// here; the `ipc::IpcMessage` wrappers snapshot those values into a
-/// stack-owned message before returning, so tests read from the returned
-/// `IpcMessage` rather than from the buffer directly. A child thread that
-/// runs IPC registers an [`IpcPage`] of its own.
-#[repr(C, align(4096))]
-struct IpcBuf([u64; 512]);
-
-pub(crate) static mut IPC_BUF: IpcBuf = IpcBuf([0u64; 512]);
-
-/// A page-aligned IPC buffer page for one child thread, one page for the
-/// reason `IPC_BUF` is.
+/// A page-aligned IPC buffer page for one child thread: the ABI's IPC buffer is
+/// one page per thread, which holds the whole message layout.
 ///
 /// Declare one per concurrently running child as a `static mut` (or an array
-/// of them), as for [`ChildStack`], and have the child register it with
-/// `ipc_buffer_set` before its first IPC. A page serves one thread at a time:
-/// a child registers it only once the page's previous user has exited, which
-/// holds across test boundaries for the reason the [`ChildStack`] rule does.
+/// of them), as for [`ChildStack`], and create the child with its address
+/// (`spawn::new_child_with_buffer`). A page serves one thread at a time: a
+/// child is started with it only once the page's previous user has exited,
+/// which holds across test boundaries for the reason the [`ChildStack`] rule
+/// does. ktest's main thread has its own page (`map_ipc_buffer`).
 #[repr(C, align(4096))]
 pub struct IpcPage([u64; 512]);
 
@@ -495,7 +484,8 @@ impl IpcPage
 {
     pub const ZERO: IpcPage = IpcPage([0u64; 512]);
 
-    /// Address of the page at `ptr`, the value to pass to `ipc_buffer_set`.
+    /// Address of the page at `ptr`, the IPC buffer address to
+    /// create a thread with.
     ///
     /// Takes a raw pointer to avoid creating a reference to a `static mut` —
     /// pass `core::ptr::addr_of_mut!(PAGE)`.
@@ -549,8 +539,41 @@ pub extern "C" fn _start(info_ptr: u64) -> !
     run(info_ptr)
 }
 
+/// Map a pool frame, held for the boot, as the IPC buffer page of ktest's main
+/// thread, and return its address. ktest is loaded as init, so the kernel
+/// created that thread with its buffer at `INIT_IPC_BUFFER_VA`. A failure is
+/// fatal to the run: it logs and halts, since every IPC test needs the page.
+fn map_ipc_buffer(aspace_cap: u64) -> *mut u64
+{
+    use init_protocol::INIT_IPC_BUFFER_VA;
+    let mapped = frame_pool::alloc().is_some_and(|frame| {
+        // SAFETY: nothing of ktest's lies at `INIT_IPC_BUFFER_VA`: its image,
+        // boot stack and `InitInfo` are above it, and the framebuffer and
+        // serial mappings end below it, which each checks where it is mapped. The
+        // page stays mapped for the boot, reached only through the raw
+        // `TestContext::ipc_buf` pointer.
+        unsafe {
+            syscall::mem_map(
+                frame,
+                aspace_cap,
+                INIT_IPC_BUFFER_VA,
+                0,
+                1,
+                syscall::MAP_WRITABLE,
+            )
+        }
+        .is_ok()
+    });
+    if !mapped
+    {
+        log("FATAL: mapping the main thread's IPC page failed");
+        halt();
+    }
+    INIT_IPC_BUFFER_VA as *mut u64
+}
+
 /// Fund extra page-table growth budget on ktest's own (boot) `AddressSpace`
-/// via the real userspace mechanism — `cap_create_aspace` augment-mode off an
+/// via the real userspace mechanism, `pool_donate` off an
 /// inherited RAM Memory cap. Drivers fund this way after obtaining a Memory cap
 /// from memmgr; ktest has no memmgr, so it draws on the kernel-minted RAM caps it
 /// inherits as init.
@@ -591,7 +614,7 @@ fn fund_boot_aspace_pt(info: &init_protocol::InitInfo)
         let want = avail_pages.min(PER_AUGMENT_MAX);
         // Best-effort: a refused donation leaves the budget short, and the
         // loop moves on to the next spare cap.
-        let _ = syscall::cap_create_aspace(slot, info.aspace_cap, want);
+        let _ = syscall::pool_donate(slot, info.aspace_cap, want);
     }
 }
 
@@ -622,8 +645,8 @@ fn spare_ram_slots(info: &init_protocol::InitInfo) -> core::ops::Range<u64>
 /// exhausts the pool with `OutOfMemory`.
 const CSPACE_FUND_PAGES: u64 = 16;
 
-/// Donate [`CSPACE_FUND_PAGES`] to ktest's own `CSpace` (augment-mode
-/// `cap_create_cspace`) from spare RAM caps, as [`fund_boot_aspace_pt`] funds
+/// Donate [`CSPACE_FUND_PAGES`] to ktest's own `CSpace` (`pool_donate`)
+/// from spare RAM caps, as [`fund_boot_aspace_pt`] funds
 /// the address space and for the same reason: every inherited RAM cap except
 /// `memory_base`, which `frame_pool` splits and the retype-heavy cases draw
 /// on. Best-effort, accumulating across several caps; it runs before
@@ -646,7 +669,7 @@ fn fund_own_cspace(info: &init_protocol::InitInfo)
         }
         // Best-effort: a refused donation leaves the fund short, and the loop
         // moves on to the next spare cap.
-        if syscall::cap_create_cspace(slot, info.cspace_cap, want).is_ok()
+        if syscall::pool_donate(slot, info.cspace_cap, want).is_ok()
         {
             left = left.saturating_sub(want);
         }
@@ -674,8 +697,8 @@ extern "C" fn run(info_ptr: u64) -> !
         Ordering::Relaxed,
     );
 
-    // Fund ktest's own CSpace's body arena before the first split or port
-    // binding (the I/O-port subdivider and `serial::init` below), and before
+    // Fund ktest's own CSpace's body arena before the first derive or port
+    // binding (the I/O-port ranges and `serial::init` below), and before
     // the address-space top-up, so the spare caps fund the CSpace first.
     fund_own_cspace(info);
 
@@ -684,8 +707,8 @@ extern "C" fn run(info_ptr: u64) -> !
     // aperture later). Must precede `serial::init`/`framebuffer::init`.
     fund_boot_aspace_pt(info);
 
-    // Seed the I/O port subdivider (x86-64) with the root IoPort cap so
-    // `serial::init` and `arch::shutdown` can each carve only the ports
+    // Seed the I/O port ranges (x86-64) with the root IoPort cap so
+    // `serial::init` and `arch::shutdown` can each derive only the ports
     // they need instead of binding the full 64K range.
     arch::init_io_ports(info);
 
@@ -702,30 +725,19 @@ extern "C" fn run(info_ptr: u64) -> !
     let aspace_cap = info.aspace_cap;
     SELF_ASPACE.store(aspace_cap, Ordering::Release);
 
-    // Register the IPC buffer before any IPC syscall. All Tier 1 IPC tests
-    // and integration tests depend on this.
-    let ipc_buf_ptr = core::ptr::addr_of_mut!(IPC_BUF).cast::<u64>();
-    // SAFETY: IPC_BUF is a page-aligned static in ktest's BSS, registered by
-    // the main thread alone (children register their own `IpcPage`); no Rust
-    // object lives in it besides the buffer, which ktest reaches only through
-    // the raw `ipc_buf` pointer, holding no reference across an IPC syscall.
-    unsafe { syscall::ipc_buffer_set(ipc_buf_ptr as u64) }.unwrap_or_else(|_| {
-        log("FATAL: ipc_buffer_set failed");
-        halt()
-    });
-
     // Initialize the frame pool before running tests. Tests consume Memory caps
     // via splits; without pooling, resources are exhausted after ~10 tests.
     // SAFETY: Called once before any tests run; no concurrent access yet.
     unsafe {
         frame_pool::init(info);
     }
+    let ipc_buf = map_ipc_buffer(aspace_cap);
 
     let ctx = TestContext {
         aspace_cap,
         cspace_cap: info.cspace_cap,
         thread_cap: info.thread_cap,
-        ipc_buf: ipc_buf_ptr,
+        ipc_buf,
         memory_base: info.memory_base,
         sbi_control_cap: info.sbi_control_cap,
         sched_control_cap: info.sched_control_cap,
@@ -1145,7 +1157,7 @@ pub fn bind_fault_handler_classes(
 /// docs/limits.md § Cross-Cutting Findings, Unpinned couplings.
 pub const KERNEL_STACK_BYTES: u64 = 4 * syscall_abi::PAGE_SIZE;
 
-/// Member capacity of the wait sets the cells create (`SYS_CAP_CREATE_WAIT_SET`
+/// Member capacity of the wait sets the cells create (`SYS_CAP_CREATE`
 /// arg1); every cell adds fewer members than this, except the ones that size
 /// their own set to test the capacity.
 pub const WS_CAPACITY: u32 = 16;

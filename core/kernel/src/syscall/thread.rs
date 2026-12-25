@@ -16,7 +16,7 @@
     expect(
         clippy::cast_possible_truncation,
         reason = "the u64→usize casts of trap-frame byte counts are lossless (Seraph is 64-bit \
-                  only). Value args with a range contract (priority levels, split points, CPU IDs) \
+                  only). Value args with a range contract (CPU IDs, run limits) \
                   are narrowed with `try_from` and rejected when out of range; the casts are in \
                   the cfg(not(test)) handlers, so the lint fires outside the host test build alone"
     )
@@ -35,846 +35,65 @@ use crate::uaccess::RestartableError;
 use crate::arch::current::trap_frame::TrapFrame;
 use syscall::SyscallError;
 
-/// `SYS_THREAD_CONFIGURE` (23): set entry point, stack, argument, and TLS base
-/// for a thread.
+/// `SYS_THREAD_START` (19): move a `Created` thread whose registers were
+/// written to `Ready` and link it on the CPU `select_target_cpu` chooses.
 ///
 /// arg0 = Thread cap index (must have CONTROL).
-/// arg1 = user entry point (virtual address).
-/// arg2 = user stack pointer (virtual address).
-/// arg3 = argument value (passed in rdi/a0 when the thread first runs).
-/// arg4 = initial TLS base (x86-64 `IA32_FS_BASE`; RISC-V `tp`).
-///        Pass 0 for a thread that does not use thread-local storage.
 ///
-/// The thread must be in `Created` state (not yet started). Builds the initial
-/// user-mode `TrapFrame` on the thread's kernel stack. The thread is not enqueued;
-/// call `SYS_THREAD_START` to start it.
-///
-/// Returns 0 on success. Returns `InvalidArgument` if the thread is not in
-/// `Created` state, if `entry >= user_va_top()`, if the stack pointer (as passed
-/// or after alignment) lies above `user_va_top()`, or if the TLS base is
-/// `>= user_va_top()`.
-#[cfg(not(test))]
-pub fn sys_thread_configure(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    use crate::arch::current::trap_frame::TrapFrame as ArchTrapFrame;
-    use crate::cap::object::ThreadObject;
-    use crate::cap::slot::ThreadRights;
-    use crate::sched::thread::ThreadState;
-    use crate::syscall::current_tcb;
-    use core::mem::size_of;
-
-    let thread_idx = tf.arg(0);
-    let entry = tf.arg(1);
-    // Round the user stack pointer to the entry point's `extern "C"` ABI
-    // alignment (arch-specific; see `context::align_initial_stack`).
-    let stack_ptr = crate::arch::current::context::align_initial_stack(tf.arg(2));
-    let arg = tf.arg(3);
-    let tls_base = tf.arg(4);
-
-    // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
-    let caller_tcb = unsafe { current_tcb() };
-    if caller_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
-    let caller_cspace = unsafe { (*caller_tcb).cspace };
-
-    // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
-    let thread_slot =
-        unsafe { super::lookup_cap(caller_cspace, thread_idx, ThreadRights::CONTROL) }?;
-
-    let target_tcb = {
-        let obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: tag confirmed Thread; pointer is valid.
-        let to = unsafe { &*(obj.as_ptr().cast::<ThreadObject>()) };
-        to.tcb
-    };
-
-    if target_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-
-    // The entry point, the aligned stack pointer and the TLS base must be user
-    // addresses: the thread's first return to user mode resumes at the entry on
-    // that stack. On x86-64 an `iretq` to a non-canonical RIP faults in ring 0
-    // after the GS swap back to the user base, and a non-canonical TLS base makes
-    // the context switch's `wrmsr` to `IA32_FS_BASE` #GP in ring 0, on the kernel
-    // GS base, on the first switch into the thread.
-    let user_top = crate::mm::user_va_top();
-    if entry >= user_top || tf.arg(2) > user_top || stack_ptr > user_top || tls_base >= user_top
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // SAFETY: target_tcb validated non-null; kernel_stack_top set at creation.
-    let kstack_top = unsafe { (*target_tcb).kernel_stack_top };
-
-    // Build the initial TrapFrame on the thread's kernel stack, just below
-    // the stack top. This mirrors the setup in `sched::enter()`. A kernel stack
-    // top lies in the kernel half, far above one frame, so the subtraction
-    // cannot wrap.
-    let tf_size = size_of::<ArchTrapFrame>() as u64;
-    let tf_ptr = kstack_top.wrapping_sub(tf_size) as *mut ArchTrapFrame;
-
-    // The thread must be `Created`, decided under its sched_lock and held for
-    // the writes below: a concurrent SYS_THREAD_START's commit takes the same
-    // lock, so it either commits before (and this call is refused) or after
-    // the frame, `trap_frame` and `saved_state` are complete. A `Created`
-    // thread is current on no CPU.
-    // SAFETY: target_tcb validated non-null; the Thread object `thread_slot`
-    // pins keeps it live.
-    let lock = unsafe { &(*target_tcb).sched_lock };
-    // SAFETY: lock_raw paired with the unlock_raw on both paths below.
-    let sched_saved = unsafe { lock.lock_raw() };
-    // SAFETY: state is written under the held sched_lock.
-    if unsafe { (*target_tcb).state } != ThreadState::Created
-    {
-        // SAFETY: target_tcb validated non-null and pinned (as above).
-        let lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { lock.unlock_raw(sched_saved) };
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // Zero then populate user-mode entry fields.
-    // SAFETY: kstack_top - tf_size is within the allocated kernel stack (4
-    // pages), so the frame's tf_size bytes are valid for writes.
-    unsafe { core::ptr::write_bytes(tf_ptr.cast::<u8>(), 0, tf_size as usize) };
-    // SAFETY: tf_ptr is the frame-sized slot just below the kernel stack top,
-    // zeroed above (an all-zero TrapFrame is valid), and the thread is
-    // `Created` under the held sched_lock, so it is current on no CPU and no
-    // switch or register syscall reaches the frame meanwhile.
-    unsafe { (*tf_ptr).init_user(entry, stack_ptr) };
-    // Pass the argument in the first argument register.
-    // SAFETY: as for `init_user` above.
-    unsafe { (*tf_ptr).set_arg0(arg) };
-    // SAFETY: as for `init_user` above.
-    unsafe { (*tf_ptr).set_tls_base(tls_base) };
-
-    // Store the trap frame pointer so sched::schedule() can find it.
-    // SAFETY: target_tcb validated non-null; trap_frame field assignment is valid.
-    unsafe {
-        (*target_tcb)
-            .trap_frame
-            .store(tf_ptr, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    // The first scheduler switch into this thread pulls `SavedState.fs_base`
-    // from the TCB directly into `IA32_FS_BASE` (x86-64). Seed it from the
-    // caller-supplied value; no-op on architectures that carry TLS state in
-    // the trap frame (RISC-V uses `tp` there).
-    // SAFETY: target_tcb validated non-null; saved_state has no interior
-    // mutability, and the thread is `Created` under the held sched_lock, so
-    // no switch reads it meanwhile.
-    unsafe {
-        crate::arch::current::context::seed_tls_base(&mut (*target_tcb).saved_state, tls_base);
-    }
-    // SAFETY: target_tcb validated non-null and pinned (as above).
-    let lock = unsafe { &(*target_tcb).sched_lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(sched_saved) };
-
-    Ok(0)
-}
-
-/// `SYS_THREAD_START` (19): move a configured `Created` thread, or a
-/// `Stopped` one (resume), to `Ready` and link it on the CPU
-/// `select_target_cpu` chooses; with [`syscall::THREAD_START_SUSPENDED`],
-/// move a configured `Created` thread to `Stopped` instead, linked nowhere.
-///
-/// arg0 = Thread cap index (must have CONTROL).
-/// arg1 = flags: [`syscall::THREAD_START_SUSPENDED`] or `0`; every other bit
-///        is reserved.
-///
-/// The thread must have been configured via `SYS_THREAD_CONFIGURE` first
-/// (`trap_frame` must be non-null). Returns 0 on success, including a start
-/// that a concurrent `SYS_THREAD_STOP` overtakes after its commit (the thread
-/// is then left `Stopped`, unlinked), and a start of a thread whose address
-/// space is held, which commits it `Stopped` for the release to start
+/// Returns 0 on success, including a start of a thread whose address space is
+/// held, which commits it `Stopped` for the release to start
 /// (core/kernel/docs/thread-lifecycle-and-sleep.md § Address-Space Hold).
 ///
 /// # Errors
-/// - `InvalidArgument`: arg1 sets a reserved bit (checked first).
 /// - `InvalidCapability`: the cap is invalid or not a Thread.
 /// - `InsufficientRights`: the cap lacks CONTROL.
-/// - `InvalidArgument`: the target is the caller, is not configured, or is not
-///   `Created`/`Stopped` when the start commits (a concurrent start resumed it,
-///   or it exited or was killed), or is stopped by an address-space hold; for a
-///   suspended start, is not `Created` when it commits.
-/// - `Interrupted`: the caller was itself stopped while the start waited for
-///   the target to settle.
+/// - `InvalidArgument`: the target's registers were never written
+///   (`SYS_THREAD_WRITE_REGS`), or it is not `Created` when the start commits
+///   (it was started, or its `CSpace` or address space was destroyed).
 #[cfg(not(test))]
 pub fn sys_thread_start(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::object::ThreadObject;
-    use crate::cap::slot::ThreadRights;
-    use crate::sched::thread::ThreadState;
-    use crate::syscall::current_tcb;
-
-    let thread_idx = tf.arg(0);
-    let flags = tf.arg(1);
-    if flags & !syscall::THREAD_START_SUSPENDED != 0
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
-    let caller_tcb = unsafe { current_tcb() };
+    // SAFETY: current_tcb() returns the current thread; syscall context.
+    let caller_tcb = unsafe { crate::syscall::current_tcb() };
     if caller_tcb.is_null()
     {
         return Err(SyscallError::InvalidCapability);
     }
     // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
-    let caller_cspace = unsafe { (*caller_tcb).cspace };
+    let cspace = unsafe { (*caller_tcb).cspace };
+    // SAFETY: cspace is the caller's; no lock is held.
+    let (_pin, target) = unsafe { control_thread(cspace, tf.arg(0)) }?;
 
-    // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
-    let thread_slot =
-        unsafe { super::lookup_cap(caller_cspace, thread_idx, ThreadRights::CONTROL) }?;
-
-    let target_tcb = {
-        let obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: tag confirmed Thread; pointer is valid ThreadObject.
-        let to = unsafe { &*(obj.as_ptr().cast::<ThreadObject>()) };
-        to.tcb
-    };
-
-    if target_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-
-    if flags & syscall::THREAD_START_SUSPENDED != 0
-    {
-        // The caller is running, never `Created`, so the commit refuses a
-        // self-start without a separate check.
-        // SAFETY: target_tcb is the TCB of the Thread object `thread_slot`
-        // pins; no lock is held.
-        return unsafe { commit_suspended_start(target_tcb) };
-    }
-
-    // Thread must be in Created or Stopped state with a configured trap_frame.
-    // Stopped → Ready acts as a resume operation (no new trap_frame needed).
-    // SAFETY: target_tcb validated non-null, the TCB of the Thread object
-    // `thread_slot` pins; the state field is always valid.
-    let state = unsafe { (*target_tcb).state };
-    if state != ThreadState::Created && state != ThreadState::Stopped
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
-    // SAFETY: target_tcb is valid (as above); trap_frame is atomic and always
-    // valid.
-    if unsafe {
-        (*target_tcb)
-            .trap_frame
-            .load(core::sync::atomic::Ordering::Relaxed)
-    }
-    .is_null()
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // A thread stopped while Running may still be `current` on a remote
-    // CPU, or owed a wake by a waker that claimed its park before the stop;
-    // commit_start waits for both to settle and commits `Ready`
-    // under its `sched_lock` and its resident CPU's lock only if the target is
-    // still `Created` or `Stopped`, off every CPU, and owed no wake (see
-    // core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State
-    // Machine and § `sys_thread_stop` Cross-CPU Stop Protocol). The state
-    // read above ran without a lock: a concurrent start may have resumed
-    // the target, or a teardown or exit ended it, and the commit then
-    // refuses. A thread cannot start itself: it is running, and a stop
-    // landing while it waited would leave it waiting for its own
-    // deschedule.
-    if core::ptr::eq(target_tcb, caller_tcb)
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
-    // SAFETY: target_tcb is a valid TCB other than the calling thread's
-    // (checked above), and the caller holds no lock.
-    let start_seq = match unsafe { crate::sched::commit_start(target_tcb, caller_tcb) }
+    // The commit decides the state and the written frame under the target's
+    // sched_lock, so of several concurrent starts one succeeds. A `Created`
+    // thread has never run, so there is nothing to wait for; a caller is
+    // running, never `Created`, so it cannot start itself.
+    // SAFETY: target is a valid TCB, pinned by `_pin`; no lock is held.
+    let start_seq = match unsafe { crate::sched::commit_start(target) }
     {
         crate::sched::StartCommit::Committed(seq) => seq,
         crate::sched::StartCommit::Refused => return Err(SyscallError::InvalidArgument),
         // The target's address space is held: the release starts it.
         crate::sched::StartCommit::Deferred => return Ok(0),
-        crate::sched::StartCommit::CallerStopped =>
-        {
-            // Deschedule now, as a self-stop does: the settle loop's
-            // preempt-disabled window made the timer skip its reschedule,
-            // and the syscall epilogue reschedules only an Exited
-            // thread. The restart resumes here. The target pin goes first
-            // (the pin-before-park rule of `PinnedCap`): a caller killed
-            // while stopped would otherwise hold it for good.
-            drop(thread_slot);
-            // SAFETY: syscall context on a valid kernel stack, no lock held.
-            unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
-            return Err(SyscallError::Interrupted);
-        }
     };
-    // Route to correct CPU based on affinity. The thread is already Ready
+    // Route to the CPU the affinity admits. The thread is already Ready
     // (committed above), so use enqueue_ready_thread to link it: the gated
     // enqueue_and_wake would coalesce an already-Ready thread and drop it.
-    // The link is made only if this commit is still current: a concurrent
-    // stop (and any restart, which links the thread itself) may have
-    // superseded it, and the start then took effect and was stopped.
-    // SAFETY: target_tcb is a valid, initialized TCB, pinned by `thread_slot`.
-    let target_cpu = unsafe { crate::sched::select_target_cpu(target_tcb) };
-    // SAFETY: target_tcb is valid and pinned; Ready at `start_seq` it is
-    // neither live nor linked on any CPU (the commit drained it); target_cpu comes from
+    // The link is made only if this commit is still current: a hold of the
+    // target's space may have stopped it since, and the hold's release then
+    // links it.
+    // SAFETY: target is a valid, initialized TCB, pinned by `_pin`.
+    let target_cpu = unsafe { crate::sched::select_target_cpu(target) };
+    // SAFETY: target is valid and pinned; Ready at `start_seq` it is neither
+    // live nor linked on any CPU (it has never run); target_cpu comes from
     // select_target_cpu, so it is an initialised CPU; no run-queue lock is
     // held.
-    if unsafe { crate::sched::enqueue_ready_thread(target_tcb, target_cpu, start_seq) }
+    if unsafe { crate::sched::enqueue_ready_thread(target, target_cpu, start_seq) }
         == crate::sched::ReadyLink::Exited
     {
         return Err(SyscallError::InvalidArgument);
     }
-
     Ok(0)
-}
-
-/// Commit a suspended start: `Created → Stopped` for a configured `tcb`,
-/// linked on no run queue.
-///
-/// The state and the configured frame are decided under `tcb`'s `sched_lock`,
-/// the owner of `state` (core/kernel/docs/scheduling-internals.md
-/// § Cross-CPU TCB Ownership), which `SYS_THREAD_CONFIGURE` holds across its
-/// frame writes and every start and teardown commit takes; a start or
-/// teardown that lands first leaves the thread other than `Created`, and this
-/// commit is refused. A `Created` thread has never run: it is `current` on no CPU, its
-/// save flag is set, no waker owes it a wake, and it is on no run queue, so
-/// the `Stopped` it leaves is settled for `SYS_THREAD_READ_REGS` and a later
-/// resume at once, and no queue drain or CPU scan is owed.
-///
-/// # Errors
-/// `InvalidArgument` when `tcb` is not `Created` or not configured.
-///
-/// # Safety
-/// `tcb` must be a valid TCB the caller pins; the caller holds no lock.
-#[cfg(not(test))]
-unsafe fn commit_suspended_start(
-    tcb: *mut crate::sched::thread::ThreadControlBlock,
-) -> Result<u64, SyscallError>
-{
-    use crate::sched::thread::ThreadState;
-    // SAFETY: tcb is a valid TCB the caller pins (contract).
-    let lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: lock_raw paired with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "both reads are of tcb fields its held sched_lock serialises"
-    )]
-    // SAFETY: tcb is valid (contract); state and trap_frame are written under
-    // the held sched_lock.
-    let startable = unsafe {
-        (*tcb).state == ThreadState::Created
-            && !(*tcb)
-                .trap_frame
-                .load(core::sync::atomic::Ordering::Relaxed)
-                .is_null()
-    };
-    if startable
-    {
-        // SAFETY: tcb is valid (contract); state is written under the held
-        // sched_lock, its owner.
-        unsafe { (*tcb).state = ThreadState::Stopped };
-    }
-    // SAFETY: tcb is valid (contract).
-    let lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
-    if startable
-    {
-        Ok(0)
-    }
-    else
-    {
-        Err(SyscallError::InvalidArgument)
-    }
-}
-
-/// Commit `Stopped` for `tcb` over any park it holds, cancelling that park
-/// (`commit_cancelling_park`), and return the CPU running it (if any). An
-/// `Exited` target is terminal and refused with `InvalidState`.
-///
-/// # Safety
-/// `tcb` must be a valid TCB pointer the caller pins; the caller holds no
-/// lock, in syscall context, where the commit's interrupt windows between
-/// passes may open.
-#[cfg(not(test))]
-unsafe fn commit_stopped(
-    tcb: *mut crate::sched::thread::ThreadControlBlock,
-) -> Result<Option<usize>, SyscallError>
-{
-    use crate::sched::thread::ThreadState;
-    // SAFETY: caller contract.
-    match unsafe { crate::sched::commit_cancelling_park(tcb, ThreadState::Stopped, None) }
-    {
-        crate::sched::StateCommit::Committed(running_on) => Ok(running_on),
-        // RefusedState and Deferred answer a start commit, which a stop
-        // commit is not.
-        crate::sched::StateCommit::RefusedExited
-        | crate::sched::StateCommit::RefusedState
-        | crate::sched::StateCommit::Deferred => Err(SyscallError::InvalidState),
-    }
-}
-
-/// `SYS_THREAD_STOP` (20): transition a thread to the Stopped state.
-///
-/// arg0 = Thread cap index (must have CONTROL).
-///
-/// Cancels any park — an IPC wait or a `SYS_THREAD_SLEEP` — including one the
-/// target commits while the stop is in progress: on restart the stopped
-/// thread's blocked syscall returns `Interrupted`, and a thread blocked in a
-/// fault or upcall delivery delivers that fault or upcall again, under the
-/// binding current then (see `core/kernel/docs/syscalls.md`
-/// § `SYS_THREAD_STOP`), unless a genuine waker, the elapsed deadline of a
-/// sleep or a timed wait, or a handler's reply claimed it first.
-/// A target parked on an endpoint, notification, event queue, or wait set
-/// whose last capability is deleted concurrently is claimed by the stop or by
-/// the source's teardown, which stamps the same `Interrupted`. A thread may
-/// stop itself (arg0 refers to the calling thread).
-///
-/// Returns 0 on success.
-///
-/// # Errors
-/// - `InvalidCapability`: no current thread, or arg0 names no Thread cap.
-/// - `InsufficientRights`: the cap lacks CONTROL.
-/// - `InvalidState`: the target is `Created`, `Stopped` (other than by an
-///   address-space hold, whose stopped thread the stop leaves stopped past the
-///   release), or `Exited` when the call reads it, or exits before the
-///   commit. Two concurrent stops of one running thread can both succeed.
-#[cfg(not(test))]
-pub fn sys_thread_stop(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    use crate::cap::object::ThreadObject;
-    use crate::cap::slot::ThreadRights;
-    use crate::syscall::current_tcb;
-
-    let thread_idx = tf.arg(0);
-
-    // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
-    let caller_tcb = unsafe { current_tcb() };
-    if caller_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
-    let caller_cspace = unsafe { (*caller_tcb).cspace };
-
-    // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
-    let thread_slot =
-        unsafe { super::lookup_cap(caller_cspace, thread_idx, ThreadRights::CONTROL) }?;
-
-    let target_tcb = {
-        let obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: tag confirmed Thread; pointer is valid ThreadObject.
-        let to = unsafe { &*(obj.as_ptr().cast::<ThreadObject>()) };
-        to.tcb
-    };
-
-    if target_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-
-    // Precheck for the InvalidState answer, read under the target's
-    // sched_lock, the owner of its state and hold mark; the commit
-    // re-decides only `Exited`, so a stop racing another stop writes
-    // Stopped again and both succeed. A thread stopped only by an
-    // address-space hold is running to its stopper: its stop succeeds and
-    // clears the mark, so the release leaves it stopped.
-    // SAFETY: target_tcb validated non-null, the TCB of the Thread object
-    // `thread_slot` pins.
-    let target_lock = unsafe { &(*target_tcb).sched_lock };
-    // SAFETY: no lock is held; paired with the unlock_raw below.
-    let f = unsafe { target_lock.lock_raw() };
-    // SAFETY: target_tcb is valid (as above); state is written under its
-    // sched_lock, held here.
-    let state = unsafe { (*target_tcb).state };
-    // SAFETY: as for state; the hold mark is written under the same lock.
-    let mark = unsafe { (*target_tcb).hold };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { target_lock.unlock_raw(f) };
-    if crate::sched::hold::stop_refused(state, mark)
-    {
-        return Err(SyscallError::InvalidState);
-    }
-
-    // Cancel any park (the stopped thread's blocked syscall returns
-    // Interrupted on restart) and commit Stopped over it; a Ready target
-    // is unlinked by the commit's write, and a remote Running target by
-    // the drain below (its CPU's next timer_tick reschedule). See
-    // core/kernel/docs/thread-lifecycle-and-sleep.md § `sys_thread_stop`
-    // Cross-CPU Stop Protocol; an `Exited` target is refused (terminal).
-    // SAFETY: target_tcb is a valid TCB (pinned); no scheduler or IPC source
-    // lock is held.
-    let running_on = unsafe { commit_stopped(target_tcb) }?;
-
-    // If stopping self (Running → Stopped): yield so another thread runs,
-    // releasing the pin on this thread's own object first (the
-    // pin-before-park rule of `PinnedCap`).
-    if core::ptr::eq(target_tcb, caller_tcb)
-    {
-        drop(thread_slot);
-        // SAFETY: syscall context on a valid kernel stack, no lock held.
-        unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
-    }
-    else if let Some(run_cpu) = running_on
-    {
-        // SAFETY: caller_tcb is the running thread's valid TCB, target_tcb the
-        // TCB of the Thread object `thread_slot` pins, caller_cspace the
-        // caller's CSpace, run_cpu a CPU the commit returned (< CPU_COUNT),
-        // and no lock is held.
-        unsafe {
-            drain_remote_stopped(
-                target_tcb,
-                caller_tcb,
-                caller_cspace,
-                thread_idx,
-                run_cpu,
-                thread_slot,
-            );
-        }
-    }
-    else
-    {
-        // SAFETY: target_tcb is a valid TCB (pinned), and no lock is held.
-        unsafe { await_stopped_save(target_tcb) };
-    }
-
-    Ok(0)
-}
-
-/// Wait for a `Stopped` target that no CPU ran at the stop's commit to
-/// publish its last register save (`context_saved`), so a register read
-/// after the stop returns finds the frame settled. A target that left its
-/// CPU just before the commit may still be mid-switch there; the wait is that
-/// switch's tail. It ends early when an object teardown commits `Exited`.
-///
-/// # Safety
-/// `target_tcb` must be a valid TCB, and no lock may be held.
-#[cfg(not(test))]
-unsafe fn await_stopped_save(target_tcb: *mut crate::sched::thread::ThreadControlBlock)
-{
-    use crate::sched::thread::ThreadState;
-    use core::sync::atomic::Ordering;
-
-    let unsaved = || {
-        // SAFETY: target_tcb valid per contract.
-        let lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: lock_raw paired with the unlock_raw below.
-        let f = unsafe { lock.lock_raw() };
-        // SAFETY: target_tcb valid per contract; state is read under the
-        // sched_lock every Stopped/Exited commit holds.
-        let stopped = unsafe { (*target_tcb).state } == ThreadState::Stopped;
-        // SAFETY: target_tcb valid per contract.
-        let lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { lock.unlock_raw(f) };
-        // SAFETY: target_tcb valid per contract; context_saved is atomic.
-        stopped && unsafe { (*target_tcb).context_saved.load(Ordering::Acquire) } == 0
-    };
-    if !unsaved()
-    {
-        return;
-    }
-    // Spin with interrupts enabled and preemption disabled, as the drain does,
-    // so an inbound TLB-shootdown IPI is still acknowledged.
-    crate::percpu::preempt_disable();
-    // SAFETY: ring 0; restored below.
-    let saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
-    // SAFETY: ring 0; IDT loaded; preempt disabled.
-    unsafe { crate::arch::current::interrupts::enable() };
-    crate::sched::spin_site_enter(crate::sched::SPIN_SITE_STOP_SAVE);
-    while unsaved()
-    {
-        core::hint::spin_loop();
-    }
-    crate::sched::spin_site_exit();
-    // SAFETY: saved_int from save_and_disable_interrupts above.
-    unsafe { crate::arch::current::cpu::restore_interrupts(saved_int) };
-    crate::percpu::preempt_enable();
-}
-
-/// Wait for `run_cpu`, which still runs `target_tcb` after `commit_stopped`
-/// marked it `Stopped`, to deschedule it and publish its register save
-/// (`context_saved`), so the register snapshot `sys_thread_read_regs` reads
-/// is the one that trap leaves. Returns at once
-/// when `run_cpu` is this CPU, and when an object teardown commits `Exited`
-/// over the target. `target_pin` pins the target's `Thread` object for the
-/// drain. A stop of the calling thread landing meanwhile deschedules it in
-/// place, releasing the pin first; once restarted it re-resolves
-/// `thread_idx` in `caller_cspace` and resumes the drain under the new pin if
-/// the slot still names `target_tcb` with Control rights, and leaves it
-/// otherwise.
-///
-/// # Safety
-/// `caller_tcb` must be the running thread's valid TCB, `target_tcb` the TCB
-/// of the `Thread` object `target_pin` pins, `caller_cspace` the caller's
-/// `CSpace`, `run_cpu < CPU_COUNT`, and no lock may be held.
-#[cfg(not(test))]
-unsafe fn drain_remote_stopped(
-    target_tcb: *mut crate::sched::thread::ThreadControlBlock,
-    caller_tcb: *mut crate::sched::thread::ThreadControlBlock,
-    caller_cspace: *mut crate::cap::cspace::CSpace,
-    thread_idx: u64,
-    run_cpu: usize,
-    mut target_pin: super::PinnedCap,
-)
-{
-    use crate::sched::thread::ThreadState;
-
-    if run_cpu == crate::arch::current::cpu::current_cpu() as usize
-    {
-        return;
-    }
-    // The IPI's trap snapshots the target's user registers; the remote CPU
-    // drops the Stopped target at its next reschedule (its next tick with
-    // preemption enabled, or its preemption by an outranking thread at a
-    // return to user mode) or its own park or yield, whose trap leaves the
-    // snapshot sys_thread_read_regs reads once this drain completes.
-    // SAFETY: run_cpu < CPU_COUNT per contract.
-    unsafe { crate::sched::prod_remote_cpu(run_cpu) };
-    // SAFETY: run_cpu < CPU_COUNT; the scheduler slab is initialised.
-    let sched_remote = unsafe { crate::sched::scheduler_for(run_cpu) };
-    let spin_start = crate::arch::current::timer::current_tick();
-    let mut warned = false;
-    // The drain spins until the remote CPU deschedules `target_tcb`. This
-    // syscall runs with IF=0; spinning at IF=0 would block an inbound
-    // TLB-shootdown IPI targeted at this CPU and deadlock it (the initiator
-    // spins for our ACK with IF enabled). Enable interrupts across the spin
-    // and disable preemption so the scheduler cannot migrate us mid-drain —
-    // the #207 pattern dealloc's UAF gate uses.
-    crate::percpu::preempt_disable();
-    // SAFETY: ring 0; restored on every exit below.
-    let mut drain_saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
-    // SAFETY: ring 0; IDT loaded; preempt disabled.
-    unsafe { crate::arch::current::interrupts::enable() };
-    loop
-    {
-        // A start cannot commit while the target is current here, but an
-        // object teardown, or the target's own exit, can commit Exited over
-        // it; the state is read under the target's sched_lock, which every
-        // writer of it holds, and the drain ends once the target is no longer
-        // Stopped so a teardown that then reaps it is not waited on.
-        // SAFETY: target_tcb valid per contract.
-        let target_lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: no lock is held here; lock_raw paired with the unlock_raw
-        // below.
-        let t = unsafe { target_lock.lock_raw() };
-        // SAFETY: taken under the target's sched_lock, the canonical order;
-        // paired with the unlock_raw below.
-        let s = unsafe { sched_remote.lock.lock_raw() };
-        let still_current = sched_remote.current() == target_tcb;
-        // SAFETY: target_tcb valid per contract; state is read under its held
-        // sched_lock.
-        let still_stopped = unsafe { (*target_tcb).state } == ThreadState::Stopped;
-        // SAFETY: paired with the lock_raw above.
-        unsafe { sched_remote.lock.unlock_raw(s) };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { target_lock.unlock_raw(t) };
-        // The drain also outlasts the switch-out's save: `current` moves
-        // off the target before `switch()` publishes `context_saved`.
-        // SAFETY: target_tcb valid per contract; context_saved is atomic.
-        let unsaved = unsafe {
-            (*target_tcb)
-                .context_saved
-                .load(core::sync::atomic::Ordering::Acquire)
-        } == 0;
-        let draining = still_stopped && (still_current || unsaved);
-        if !draining
-        {
-            break;
-        }
-        if !warned
-        {
-            // SAFETY: target_tcb valid per contract; run_cpu < CPU_COUNT.
-            warned = unsafe { warn_slow_drain(target_tcb, run_cpu, spin_start) };
-        }
-        // SAFETY: caller_tcb is the running thread.
-        if unsafe { stopper_stopped(caller_tcb) }
-        {
-            // This preempt-disabled window suppresses the timer's reschedule
-            // that would deschedule a stopped stopper: deschedule in place,
-            // and resume the drain once restarted. Two threads stopping each
-            // other thus both end Stopped instead of both spinning.
-            // SAFETY: drain_saved_int from save_and_disable_interrupts.
-            unsafe { crate::arch::current::cpu::restore_interrupts(drain_saved_int) };
-            crate::percpu::preempt_enable();
-            // The target pin goes before the park (the pin-before-park rule
-            // of `PinnedCap`): a stopper killed while stopped never resumes
-            // to release it.
-            drop(target_pin);
-            // SAFETY: the running thread deschedules itself with no lock held.
-            unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
-            // SAFETY: caller_cspace is the caller's CSpace per contract; no
-            // lock held.
-            let Some(repinned) =
-                (unsafe { slot_names_thread(caller_cspace, thread_idx, target_tcb) })
-            else
-            {
-                return;
-            };
-            target_pin = repinned;
-            crate::percpu::preempt_disable();
-            // SAFETY: ring 0; restored on every exit.
-            drain_saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
-            // SAFETY: ring 0; IDT loaded; preempt disabled.
-            unsafe { crate::arch::current::interrupts::enable() };
-            continue;
-        }
-        core::hint::spin_loop();
-    }
-    // SAFETY: drain_saved_int from save_and_disable_interrupts above.
-    unsafe { crate::arch::current::cpu::restore_interrupts(drain_saved_int) };
-    crate::percpu::preempt_enable();
-    // The drain is over: release the target pin with interrupts restored and
-    // no lock held.
-    drop(target_pin);
-}
-
-/// Print the single-shot diagnostic once a stop drain has spun for over
-/// 100 ms; returns whether it printed.
-///
-/// # Safety
-/// `target_tcb` must be a valid TCB, `run_cpu < CPU_COUNT`, and the caller
-/// must hold no `sched_lock` and no scheduler lock.
-#[cfg(not(test))]
-unsafe fn warn_slow_drain(
-    target_tcb: *mut crate::sched::thread::ThreadControlBlock,
-    run_cpu: usize,
-    spin_start: u64,
-) -> bool
-{
-    let now = crate::arch::current::timer::current_tick();
-    let tps = crate::arch::current::timer::ticks_per_second();
-    if tps == 0 || now.saturating_sub(spin_start) <= tps / 10
-    {
-        return false;
-    }
-    // The target's state is read under its `sched_lock`, and the remote CPU's
-    // `current` under that CPU's scheduler lock; both are try-locked, so the
-    // diagnostic never waits.
-    // SAFETY: run_cpu < CPU_COUNT per contract, and the scheduler is
-    // initialised for every online CPU.
-    let sched = unsafe { crate::sched::scheduler_for(run_cpu) };
-    // SAFETY: target_tcb is valid per contract; `thread_id` is immutable.
-    let tid = unsafe { (*target_tcb).thread_id };
-    // SAFETY: target_tcb is valid per contract.
-    let lock = unsafe { &(*target_tcb).sched_lock };
-    // SAFETY: on `Some` the saved flags are passed to the unlock_raw in the
-    // closure, which runs only then.
-    let st = unsafe { lock.try_lock_raw() }.map(|saved| {
-        // SAFETY: target_tcb is valid per contract; state is read under its
-        // held sched_lock.
-        let st = unsafe { (*target_tcb).state };
-        // SAFETY: target_tcb is valid per contract.
-        let lock = unsafe { &(*target_tcb).sched_lock };
-        // SAFETY: paired with the try_lock_raw above.
-        unsafe { lock.unlock_raw(saved) };
-        st
-    });
-    // SAFETY: on `Some` the saved flags are passed to the unlock_raw in the
-    // closure, which runs only then.
-    let cur_tid = unsafe { sched.lock.try_lock_raw() }.map(|saved| {
-        let cur = sched.current();
-        let cur_tid = if cur.is_null()
-        {
-            0
-        }
-        else
-        {
-            // SAFETY: cur is the remote CPU's `current`, which its held
-            // scheduler lock keeps from being freed (dealloc's not-current
-            // scan reads under the same lock); `thread_id` is immutable.
-            unsafe { (*cur).thread_id }
-        };
-        // SAFETY: paired with the try_lock_raw above.
-        unsafe { sched.lock.unlock_raw(saved) };
-        cur_tid
-    });
-    crate::kprintln!(
-        warn: "sched: spin over 100 ms, site=sys_thread_stop target_tid={} state={} run_cpu={} \
-               cur_tid={}",
-        tid,
-        OrHeld(st),
-        run_cpu,
-        OrHeld(cur_tid)
-    );
-    true
-}
-
-/// A field the slow-drain warning read under a try-lock: its value, or
-/// `held` when the lock was contended.
-#[cfg(not(test))]
-struct OrHeld<T>(Option<T>);
-
-#[cfg(not(test))]
-impl<T: core::fmt::Debug> core::fmt::Display for OrHeld<T>
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-    {
-        match &self.0
-        {
-            Some(value) => write!(f, "{value:?}"),
-            None => f.write_str("held"),
-        }
-    }
-}
-
-/// Whether the calling thread has itself been stopped or exited while it
-/// drains (a peer stopping its stopper, or an object teardown), read under its
-/// own `sched_lock`, which every such commit holds.
-///
-/// # Safety
-/// `caller_tcb` must be the running thread's valid TCB.
-#[cfg(not(test))]
-unsafe fn stopper_stopped(caller_tcb: *mut crate::sched::thread::ThreadControlBlock) -> bool
-{
-    use crate::sched::thread::ThreadState;
-    // SAFETY: caller_tcb is the running thread's valid TCB (contract).
-    let lock = unsafe { &(*caller_tcb).sched_lock };
-    // SAFETY: lock_raw paired with the unlock_raw below.
-    let f = unsafe { lock.lock_raw() };
-    // SAFETY: caller_tcb is valid (contract); state is read under its held
-    // sched_lock.
-    let st = unsafe { (*caller_tcb).state };
-    // SAFETY: caller_tcb is valid (contract).
-    let lock = unsafe { &(*caller_tcb).sched_lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(f) };
-    matches!(st, ThreadState::Stopped | ThreadState::Exited)
-}
-
-/// Re-resolve `thread_idx` in `cspace` after an in-place park and return
-/// the new pin if the slot still names `target_tcb` with Control rights, so a
-/// stopper restarted after the park neither touches a target deleted
-/// meanwhile (the slot's generation check refuses a recycled slot) nor holds
-/// a pin across the park (the pin-before-park rule of `PinnedCap`).
-///
-/// # Safety
-/// `cspace` must be the calling thread's valid `CSpace`, and no lock may be
-/// held.
-#[cfg(not(test))]
-unsafe fn slot_names_thread(
-    cspace: *mut crate::cap::cspace::CSpace,
-    thread_idx: u64,
-    target_tcb: *mut crate::sched::thread::ThreadControlBlock,
-) -> Option<super::PinnedCap>
-{
-    use crate::cap::object::ThreadObject;
-    use crate::cap::slot::ThreadRights;
-    // SAFETY: cspace valid per contract and no lock held; lookup_cap checks
-    // tag, generation and rights.
-    let pin = unsafe { super::lookup_cap(cspace, thread_idx, ThreadRights::CONTROL) }.ok()?;
-    let obj = pin.object?;
-    // SAFETY: `pin` keeps the object live, and a Thread slot's object is a
-    // ThreadObject.
-    let names = unsafe { core::ptr::eq((*obj.as_ptr().cast::<ThreadObject>()).tcb, target_tcb) };
-    names.then_some(pin)
 }
 
 /// Clear a park binding whose claim the caller just won, inside the
@@ -905,7 +124,8 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
     }
 }
 
-/// Cancel the IPC block on a thread that is in `Blocked` state.
+/// Cancel the IPC block on a thread that an object teardown is about to commit
+/// `Exited`, and that is in `Blocked` state.
 ///
 /// Unlinks the thread from the relevant IPC queue, for a source waiter only the
 /// park it snapshotted (a later park on the same source is left to the caller's
@@ -913,14 +133,12 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 /// instead and may cancel a later park on the same server), and, on each arm's
 /// exclusive wake-claim win, stamps the park episode
 /// [`PARK_DISPOSITION_INTERRUPTED`] (fault episodes get
-/// `FAULT_OUTCOME_REDELIVER`)
-/// so the restarted thread's resume consumes the cancellation instead of a
-/// stale wake deposit, and clears the thread's park binding inside the claim's
-/// `sched_lock` hold, whatever state a concurrent stop or teardown commits over
-/// the claimed park afterwards. A lost claim means another claimant owns the
-/// episode, its deposit stands, and rule 7 of
-/// core/kernel/docs/scheduling-internals.md § Lock Hierarchy names who retires
-/// the binding.
+/// `FAULT_OUTCOME_REDELIVER`), which closes the episode, and clears the
+/// thread's park binding inside the claim's `sched_lock` hold, whatever state a
+/// concurrent hold or teardown commits over the claimed park afterwards. A lost
+/// claim means another claimant owns the episode, its deposit stands, and rule
+/// 7 of core/kernel/docs/scheduling-internals.md § Lock Hierarchy names who
+/// retires the binding.
 ///
 /// [`PARK_DISPOSITION_INTERRUPTED`]: crate::sched::thread::PARK_DISPOSITION_INTERRUPTED
 ///
@@ -950,19 +168,18 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 pub(crate) unsafe fn cancel_ipc_block(tcb: *mut crate::sched::thread::ThreadControlBlock)
 {
     // SAFETY: this fn's contract is cancel_park's.
-    let _ = unsafe { cancel_park(tcb, CancelMode::Stop) };
+    let _ = unsafe { cancel_park(tcb, CancelMode::Exit) };
 }
 
-/// Cancel the block of `tcb` for a posted upcall
-/// (`docs/fault-handling.md` § Asynchronous Upcalls), as [`cancel_ipc_block`]
-/// cancels it for a stop, and keep the wake the cancel's claim owes: returns
-/// true when this call won the park's claim, with `wake_in_flight` set inside
-/// the claim's hold, and the caller MUST then wake the thread
-/// (`enqueue_and_wake`), whose interrupted syscall returns `Interrupted`.
-/// Nothing is cancelled, and false is returned, when the thread is not
-/// `Blocked` or [`upcall_may_cancel`] refuses its park: a call's (the upcall
-/// waits for the call's return), a fault or upcall delivery's (the upcall
-/// waits for it to resolve), a masked thread's, or one with no upcall
+/// Cancel the block of `tcb` for a posted upcall (`docs/fault-handling.md` §
+/// Asynchronous Upcalls), as [`cancel_ipc_block`] cancels it for a teardown,
+/// and keep the wake the cancel's claim owes: returns true when this call won
+/// the park's claim, with `wake_in_flight` set inside the claim's hold, and the
+/// caller MUST then wake the thread (`enqueue_and_wake`), whose interrupted
+/// syscall returns `Interrupted`. Nothing is cancelled, and false is returned,
+/// when the thread is not `Blocked` or [`upcall_may_cancel`] refuses its park:
+/// a call's (the upcall waits for the call's return), a fault or upcall
+/// delivery's (the upcall waits for it to resolve), or one with no upcall
 /// pending, each read under its `sched_lock` with the park's snapshot
 /// (core/kernel/docs/thread-lifecycle-and-sleep.md § Upcall Cancel-and-Wake
 /// Protocol).
@@ -988,7 +205,7 @@ pub(crate) unsafe fn cancel_for_upcall(tcb: *mut crate::sched::thread::ThreadCon
 /// park may still be the popped one, and the caller carries the expiry to a
 /// later tick (`sched::sleep_check_wakeups`). With [`ExpiryLock::Ticket`], the timer's retry
 /// of the expiry carried longest, the source lock is waited for in its ticket
-/// queue as a stop waits for it (`ipc::lock_bound_source`), and the outcome is
+/// queue as a teardown waits for it (`ipc::lock_bound_source`), and the outcome is
 /// never `Contended`.
 ///
 /// `popped` and `park_seq` are the pop's snapshot of the park. Only that park
@@ -1082,7 +299,7 @@ pub(crate) enum ExpiryLock
     /// [`TIMER_SOURCE_TRIES`]: crate::sched::TIMER_SOURCE_TRIES
     Tries,
     /// A turn in the lock's ticket queue, waited for with the thread's
-    /// `sched_lock` released, as a stop's cancel takes it
+    /// `sched_lock` released, as a teardown's cancel takes it
     /// (`ipc::lock_bound_source`); the cancel never ends `Contended`.
     Ticket,
 }
@@ -1096,7 +313,7 @@ pub(crate) enum CancelOutcome
     /// thread its wake.
     Won,
     /// Nothing was claimed for a wake: the park was claimed or ended by
-    /// another, refused, or cancelled by a stop (which keeps no wake).
+    /// another, refused, or cancelled by a teardown (which keeps no wake).
     Lost,
     /// The timer's cancel, with [`ExpiryLock::Tries`], found the park's source lock
     /// busy on every one of its bounded tries and claimed nothing; the park
@@ -1109,9 +326,9 @@ pub(crate) enum CancelOutcome
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CancelMode
 {
-    /// A stop or an object teardown: the park is stamped INTERRUPTED and no
-    /// wake is kept (the stop's commit decides the thread's state).
-    Stop,
+    /// An object teardown that ends the thread: the park is stamped
+    /// INTERRUPTED and no wake is kept, since the thread runs no more.
+    Exit,
     /// A posted upcall ([`cancel_for_upcall`]): stamped INTERRUPTED, and the
     /// wake is kept for the poster.
     Upcall,
@@ -1139,17 +356,17 @@ impl CancelMode
         match self
         {
             Self::Timeout { .. } => crate::sched::thread::PARK_DISPOSITION_TIMED_OUT,
-            Self::Stop | Self::Upcall => crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
+            Self::Exit | Self::Upcall => crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
         }
     }
 }
 
-/// Whether a posted upcall may end `tcb`'s park `ipc` now: one is pending,
-/// the thread does not mask upcalls, it is in no fault or upcall delivery, and
-/// the park is not a call's. A call, queued on the endpoint (`BlockedOnSend`
-/// outside a delivery) or awaiting its reply (`BlockedOnReply`), is atomic
-/// with respect to upcalls: the upcall stays pending and is delivered at the
-/// call's own return (`docs/fault-handling.md` § Asynchronous Upcalls).
+/// Whether a posted upcall may end `tcb`'s park `ipc` now: one is pending, the
+/// thread is in no fault or upcall delivery, and the park is not a call's. A
+/// call, queued on the endpoint (`BlockedOnSend` outside a delivery) or
+/// awaiting its reply (`BlockedOnReply`), is atomic with respect to upcalls:
+/// the upcall stays pending and is delivered at the call's own return
+/// (`docs/fault-handling.md` § Asynchronous Upcalls).
 ///
 /// The one predicate decides both an upcall's cancel of a committed park
 /// ([`cancel_for_upcall`], with the snapshotted `ipc_state`) and the refusal
@@ -1181,29 +398,18 @@ pub(crate) unsafe fn upcall_may_cancel(
     }
     // SAFETY: tcb is valid; upcall_pending is atomic, written under the
     // sched_lock the caller holds.
-    if !unsafe {
+    unsafe {
         (*tcb)
             .upcall_pending
             .load(core::sync::atomic::Ordering::Relaxed)
     }
-    {
-        return false;
-    }
-    // SAFETY: tcb is valid; upcall_masked is atomic, written under the
-    // sched_lock the caller holds.
-    !unsafe {
-        (*tcb)
-            .upcall_masked
-            .load(core::sync::atomic::Ordering::Relaxed)
-    }
 }
 
-/// Keep the wake a won cancel claim owes when the cancel is an upcall's or
-/// the timer's: set `wake_in_flight` inside the claim's `sched_lock` hold, as
-/// every waker's claim does, so a restart waits for the wake (the caller of
-/// [`cancel_for_upcall`] or [`cancel_for_timeout`] makes it) rather than
-/// starting the thread under it, and return whether the claim was won for a
-/// wake.
+/// Keep the wake a won cancel claim owes when the cancel is an upcall's or the
+/// timer's: set `wake_in_flight` inside the claim's `sched_lock` hold, as every
+/// waker's claim does, so the thread's free waits for the wake (the caller of
+/// [`cancel_for_upcall`] or [`cancel_for_timeout`] makes it), and return
+/// whether the claim was won for a wake.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds, inside the
@@ -1211,7 +417,7 @@ pub(crate) unsafe fn upcall_may_cancel(
 #[cfg(not(test))]
 unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: CancelMode) -> bool
 {
-    let keep = mode != CancelMode::Stop;
+    let keep = mode != CancelMode::Exit;
     if keep
     {
         // SAFETY: caller holds tcb.sched_lock inside the won claim.
@@ -1226,7 +432,7 @@ unsafe fn keep_wake(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: Ca
 
 /// The cancel of [`cancel_ipc_block`], [`cancel_for_upcall`], and
 /// [`cancel_for_timeout`]; returns whether an upcall's or the timer's cancel
-/// won the park's claim (never [`CancelOutcome::Won`] for a stop's), and
+/// won the park's claim (never [`CancelOutcome::Won`] for a teardown's), and
 /// [`CancelOutcome::Contended`] when the timer's bounded source lock gave up
 /// ([`lock_park_source`]).
 ///
@@ -1268,12 +474,10 @@ unsafe fn cancel_park(
     // nothing, so a cancellation stamp is the only deposit.
     //
     // An upcall's cancel also requires, in the same hold, that
-    // upcall_may_cancel admits the snapshotted park: a pending upcall, no
-    // mask, no fault or upcall delivery, and a park that is not a call's. A
-    // call or a fault park is never cancelled for an upcall, which waits for
-    // the call's return or the fault's resolution, and the mask is written
-    // under this lock, so a thread that masked before it parked keeps its
-    // block. The timer's expiry requires the park it popped (for a call,
+    // upcall_may_cancel admits the snapshotted park: a pending upcall, no fault
+    // or upcall delivery, and a park that is not a call's. A call or a fault
+    // park is never cancelled for an upcall, which waits for the call's return
+    // or the fault's resolution. The timer's expiry requires the park it popped (for a call,
     // the call episode it popped) and no fault delivery; it never targets a
     // plain sleeper, which the timer claims at its pop.
     let mut claimed = false;
@@ -1301,7 +505,7 @@ unsafe fn cancel_park(
     let blocked = unsafe { (*tcb).state } == crate::sched::thread::ThreadState::Blocked;
     let refused = match mode
     {
-        CancelMode::Stop => false,
+        CancelMode::Exit => false,
         CancelMode::Upcall =>
         {
             // SAFETY: tcb is valid and its sched_lock is held.
@@ -1405,17 +609,12 @@ unsafe fn cancel_park(
                 // dequeues under the same lock, so winning it makes this
                 // the episode's sole depositor). A fault sender (queued
                 // for delivery) whose fault this cancel claimed takes the
-                // redeliver outcome: its resume runs the fault helper,
-                // which has no syscall to return `Interrupted` to, and
-                // delivers the fault (or upcall) again under the binding
-                // current then (docs/fault-handling.md § Delivery, Resume,
-                // and Kill). The cancel is a stop's or a teardown's (no
-                // fault park is timed, and an upcall cancels none); a
-                // torn-down thread never reads the outcome.
+                // redeliver outcome, which closes the episode: only a teardown
+                // cancels a fault park (none is timed, and an upcall cancels
+                // none), and a torn-down thread never reads the outcome.
                 // `in_fault_delivery` is read only behind
                 // the won unlink, the claim that orders it after the
-                // faulter's own write. A stopped sys_ipc_call caller
-                // resumes via the disposition. A lost unlink hands the
+                // faulter's own write. A lost unlink hands the
                 // episode to a racing receive's rebind chain (a
                 // handler reply, or its teardown, which owns the
                 // disposition; a REDELIVER stored here would overwrite a
@@ -1547,7 +746,7 @@ unsafe fn cancel_park(
                 let same_park = seq == park_seq;
                 let may_cancel = match mode
                 {
-                    CancelMode::Stop => true,
+                    CancelMode::Exit => true,
                     CancelMode::Upcall => false,
                     CancelMode::Timeout { .. } =>
                     {
@@ -1578,7 +777,7 @@ unsafe fn cancel_park(
                     // thread became BlockedOnReply, so a concurrent
                     // dealloc_object(Thread) does not wait for a wake that will
                     // never fire (#160). The CAS win is the episode claim:
-                    // stamp Interrupted so the stopped caller's resume takes
+                    // stamp Interrupted, so a caller the timer expires takes
                     // the error path instead of reading a stale ipc_msg.
                     if cancelled
                     {
@@ -1621,10 +820,9 @@ unsafe fn cancel_park(
             // Mirror BlockedOnReply: `blocked_on` is the handler (server) TCB,
             // whose `reply_tcb` points at this faulter. CAS-clear it so a later
             // handler reply cannot double-wake. On a successful cancel, mark the
-            // disposition Redeliver (on resume the fault helper delivers the
-            // fault, or the upcall, again under the binding current then; a
-            // torn-down thread never resumes) and release the wake-in-flight
-            // claim. If
+            // disposition Redeliver, which closes the episode (only a teardown
+            // reaches this arm, whose thread never resumes to read it), and
+            // release the wake-in-flight claim. If
             // the CAS loses, a genuine reply already won and committed its own
             // disposition — leave it untouched.
             if !blocked_on.is_null()
@@ -2212,54 +1410,6 @@ pub fn sys_thread_get_fault_handler(tf: UserFrame) -> Result<u64, SyscallError>
     Ok(flag)
 }
 
-/// `SYS_THREAD_INHERIT_FAULT_HANDLER` (57): copy one thread's fault-handler
-/// bindings, per class, onto another.
-///
-/// arg0 = destination Thread cap index (must have CONTROL).
-/// arg1 = source Thread cap index (must have CONTROL).
-/// arg2 = `fault_class_mask`, as for `SYS_THREAD_SET_FAULT_HANDLER`.
-///
-/// For each selected class the destination is bound to the source's endpoint
-/// with the source's badge, or unbound where the source has none. The
-/// source's pairs are read once under its `sched_lock`, each endpoint pinned
-/// by a reference that becomes the destination binding's own
-/// (`ipc::fault::pin_bindings`), then published on the destination as
-/// `SYS_THREAD_SET_FAULT_HANDLER` publishes, with the same cancellation of a
-/// delivery in flight under a changed binding (`apply_bindings`). No
-/// capability to the endpoint is created: the binder needs none to copy a
-/// binding, only `CONTROL` on both threads (`docs/fault-handling.md`
-/// § Inheritance is userspace policy).
-///
-/// Returns 0 on success.
-///
-/// # Errors
-/// `InvalidArgument` for a refused mask (checked first); `InvalidCapability`
-/// and `InsufficientRights` for either thread cap.
-#[cfg(not(test))]
-pub fn sys_thread_inherit_fault_handler(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    let selected =
-        crate::ipc::fault::classes_of_mask(tf.arg(2)).ok_or(SyscallError::InvalidArgument)?;
-    // SAFETY: current_tcb() returns current thread; valid in syscall context.
-    let caller_tcb = unsafe { crate::syscall::current_tcb() };
-    if caller_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
-    let cspace = unsafe { (*caller_tcb).cspace };
-    // SAFETY: cspace is the caller's; no lock is held.
-    let (_dst_pin, dst) = unsafe { control_thread(cspace, tf.arg(0)) }?;
-    // SAFETY: as above.
-    let (_src_pin, src) = unsafe { control_thread(cspace, tf.arg(1)) }?;
-    // SAFETY: src is pinned by `_src_pin`; no lock is held.
-    let new = unsafe { crate::ipc::fault::pin_bindings(src, selected) };
-    // SAFETY: dst is pinned by `_dst_pin`; `new` carries one reference per
-    // selected non-null endpoint; no lock is held.
-    unsafe { apply_bindings(dst, selected, new) };
-    Ok(0)
-}
-
 /// `SYS_THREAD_POST_UPCALL` (58): post an asynchronous upcall to a thread.
 ///
 /// arg0 = Thread cap index (must have UPCALL, and CONTROL beside it for
@@ -2309,341 +1459,11 @@ pub fn sys_thread_post_upcall(tf: UserFrame) -> Result<u64, SyscallError>
     Ok(0)
 }
 
-/// `SYS_THREAD_SET_UPCALL_MASK` (59): set or clear the calling thread's upcall
-/// mask.
-///
-/// arg0 = 1 to mask upcalls, 0 to unmask them.
-///
-/// Returns the previous mask (0 or 1). A pending upcall that the unmask
-/// releases is delivered at this syscall's return.
-///
-/// # Errors
-/// `InvalidArgument` for an argument other than 0 or 1.
-#[cfg(not(test))]
-pub fn sys_thread_set_upcall_mask(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    let masked = match tf.arg(0)
-    {
-        0 => false,
-        1 => true,
-        _ => return Err(SyscallError::InvalidArgument),
-    };
-    // SAFETY: current_tcb() returns current thread; valid in syscall context.
-    let tcb = unsafe { crate::syscall::current_tcb() };
-    if tcb.is_null()
-    {
-        return Err(SyscallError::InvalidState);
-    }
-    // SAFETY: tcb is the calling thread; no lock held.
-    let previous = unsafe { crate::ipc::upcall::set_mask(tcb, masked) };
-    Ok(u64::from(previous))
-}
-
-/// `SYS_THREAD_SET_PRIORITY` (37): change a thread's scheduling priority.
-///
-/// arg0 = Thread cap index (selects *which* thread; must have CONTROL).
-/// arg1 = New priority (`1`–`PRIORITY_MAX`; 0 and 31 are rejected).
-/// arg2 = `SchedControl` cap index (governs *which level*; always required).
-///
-/// Composition: the Thread/CONTROL cap authorises mutating that thread; the
-/// `SchedControl` cap authorises the requested level — it must be a
-/// `SchedControl` whose `[min, max]` band covers `arg1`. Holding no
-/// `SchedControl` (or one whose band excludes the level) cannot set any
-/// priority. There is no ambient priority authority.
-///
-/// If the thread is currently in the Ready state, it is re-linked on the new
-/// level's run queue immediately (at its tail, even when both levels share the
-/// fair queue). If it is Running, the level its CPU recorded for it is marked
-/// stale and that CPU prodded, so its next return to user mode re-records the
-/// level and yields to a thread queued there that now outranks it
-/// (core/kernel/docs/scheduler.md § Wake Preemption); the caller's own change
-/// does so at this syscall's return.
-///
-/// Returns 0 on success.
-#[cfg(not(test))]
-pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    use crate::cap::object::{SchedControlObject, ThreadObject};
-    use crate::cap::slot::{SchedRights, ThreadRights};
-    use crate::sched::thread::ThreadState;
-    use crate::syscall::current_tcb;
-    use syscall::PRIORITY_MAX;
-
-    let thread_idx = tf.arg(0);
-    // Validate the full 64-bit argument: a value above u8 is out of range, not
-    // its low byte.
-    let priority = u8::try_from(tf.arg(1)).map_err(|_| SyscallError::InvalidArgument)?;
-    let sched_idx = tf.arg(2);
-
-    // Validate priority range: 0 (idle) and 31 (reserved) are rejected.
-    if priority == 0 || priority > PRIORITY_MAX
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
-    // Every later use, the run-queue level index among them, reads the level
-    // clamped as data, so a path past a mispredicted refusal links level 0,
-    // never a queue past the array (core/kernel/docs/capability-internals.md
-    // § Speculative-Execution Hardening). The clamped level is at most
-    // `PRIORITY_MAX`, so the narrowing cannot fail.
-    let priority = u8::try_from(crate::arch::nospec::mask_index(
-        usize::from(priority),
-        usize::from(PRIORITY_MAX).saturating_add(1),
-    ))
-    .unwrap_or(0);
-
-    // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
-    let caller_tcb = unsafe { current_tcb() };
-    if caller_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
-    let caller_cspace = unsafe { (*caller_tcb).cspace };
-
-    // Setting any priority requires a SchedControl cap whose band covers the
-    // requested level. Presence-only — no rights bit to check.
-    // SAFETY: caller_cspace validated; lookup_cap checks the tag.
-    let sched_slot = unsafe { super::lookup_cap(caller_cspace, sched_idx, SchedRights::NONE) }?;
-    let sched_obj = sched_slot.object.ok_or(SyscallError::InvalidCapability)?;
-    // SAFETY: tag confirmed SchedControl; pointer is a valid SchedControlObject.
-    let sched = unsafe { &*(sched_obj.as_ptr().cast::<SchedControlObject>()) };
-    if priority < sched.min || priority > sched.max
-    {
-        return Err(SyscallError::InsufficientRights);
-    }
-
-    // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
-    let thread_slot =
-        unsafe { super::lookup_cap(caller_cspace, thread_idx, ThreadRights::CONTROL) }?;
-
-    let target_tcb = {
-        let obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: tag confirmed Thread; pointer is valid ThreadObject.
-        let to = unsafe { &*(obj.as_ptr().cast::<ThreadObject>()) };
-        to.tcb
-    };
-
-    if target_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-
-    // `priority`, `state`, and the run-queue link are in the Scheduling field
-    // group, whose authoritative serializer is the per-TCB `sched_lock`
-    // (core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership). Hold it across
-    // the `state` read, the `priority` write, and the relocate so they cannot
-    // race `enqueue_and_wake` / `commit_blocked` / `schedule`, which write the
-    // same fields under the same lock. `sched_lock` — not the run-queue locks —
-    // is the serializer for the scalar fields; the run-queue lock is needed only
-    // to relink the queue entry, which `relocate_ready_priority` acquires (the
-    // lock of the CPU the thread resides on).
-    let cpu_count = crate::sched::CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-
-    // SAFETY: target_tcb validated non-null.
-    let lock = unsafe { &(*target_tcb).sched_lock };
-    // SAFETY: no lock is held; lock_raw paired with the unlock_raw below
-    // (released last, restoring the caller's interrupt state).
-    let tcb_sched_saved = unsafe { lock.lock_raw() };
-
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access is to a target_tcb Scheduling-group field its held sched_lock \
-                  serialises"
-    )]
-    // SAFETY: target_tcb validated non-null. `sched_lock` (held) serializes these
-    // Scheduling-group accesses against every other writer.
-    let (old_prio, state) = unsafe {
-        let old_prio = (*target_tcb).priority;
-        let state = (*target_tcb).state;
-        (*target_tcb).priority = priority;
-        (old_prio, state)
-    };
-
-    // The CPU whose run queue the relocation re-linked the thread on, or that
-    // runs the thread, if any.
-    let mut relinked_on = None;
-    if state == ThreadState::Ready && old_prio != priority
-    {
-        // A linked Ready TCB is linked on the run queue of the CPU its
-        // `resident_cpu` names (core/kernel/docs/scheduling-internals.md
-        // § `ThreadState` Transitions, "Residence", R1), which
-        // `relocate_ready_priority` locks to move the queue entry to the new
-        // priority. It returns `None` when the TCB is linked nowhere: a
-        // dispatch dequeued it, or a start or a release committed it `Ready`
-        // and has not yet linked it. The new priority is already committed
-        // above, and the pending link re-reads `(*tcb).priority` under the
-        // destination run-queue lock, so the link lands at the new priority.
-        // SAFETY: target_tcb is valid and its sched_lock is held; no run-queue
-        // lock is held.
-        relinked_on =
-            unsafe { crate::sched::relocate_ready_priority(target_tcb, old_prio, priority) };
-    }
-    else if state == ThreadState::Running && old_prio != priority
-    {
-        // A Running thread's resident_cpu names the CPU running it, written
-        // with the state flip under the held sched_lock. That CPU recorded the
-        // thread's level from `priority` under this same lock, at the dispatch
-        // flip or the same-thread re-mark, so the record predates the write
-        // above; mark it stale, still under the lock, so a re-record cannot
-        // fall between the write and the mark.
-        // SAFETY: target_tcb validated non-null; `sched_lock` (held)
-        // serializes resident_cpu.
-        let cpu = unsafe { (*target_tcb).resident_cpu } as usize;
-        if cpu < cpu_count
-        {
-            // SAFETY: cpu < CPU_COUNT, and the schedulers are initialised.
-            unsafe { crate::sched::scheduler_for(cpu) }.mark_level_stale();
-            relinked_on = Some(cpu);
-        }
-    }
-
-    // Release `sched_lock`, restoring the caller's interrupt state.
-    // SAFETY: target_tcb validated non-null.
-    let lock = unsafe { &(*target_tcb).sched_lock };
-    // SAFETY: tcb_sched_saved from the lock_raw above.
-    unsafe { lock.unlock_raw(tcb_sched_saved) };
-
-    // The move can set the bit of a queue that outranks the thread running on
-    // that CPU, so, like every link on another CPU, it is followed by the wake
-    // IPI, sent after the unlock (core/kernel/docs/scheduling-internals.md
-    // § Wake Protocol Invariants, invariant 1).
-    // A CPU running the thread takes the IPI's return to user mode through the
-    // stale level's full decision; for the caller's own CPU the prod is a
-    // no-op and this syscall's return decides.
-    if let Some(cpu) = relinked_on
-    {
-        // SAFETY: relocate_ready_priority returns a CPU that links the thread,
-        // and the Running arm a resident_cpu below cpu_count: a started CPU.
-        unsafe { crate::sched::prod_remote_cpu(cpu) };
-    }
-
-    Ok(0)
-}
-
-/// `SYS_SCHED_SPLIT` (52): split a `SchedControl` cap into two children
-/// covering disjoint priority bands.
-///
-/// arg0 = `SchedControl` cap index.
-/// arg1 = `split_at`: the lowest priority level of the upper child. Must
-///        satisfy `min < split_at <= max` on the cap being split. The lower
-///        child covers `[min, split_at - 1]`; the upper child covers
-///        `[split_at, max]`.
-///
-/// Consumes the original cap and creates two new `SchedControl` caps covering
-/// the two bands; both are reparented to the original's derivation parent.
-/// `cap_derive` cannot narrow a band (it attenuates rights only), so this is
-/// the sole way to hand out a sub-band. Presence-only authority; no rights bit.
-///
-/// Returns the two child handles in the primary and secondary return
-/// registers.
-#[cfg(not(test))]
-pub fn sys_sched_split(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    use crate::cap::object::{KernelObjectHeader, ObjectType, SchedControlObject, dealloc_object};
-    use crate::cap::slot::{CapTag, SchedRights};
-    use crate::cap::split::install_split_children;
-    use crate::syscall::current_tcb;
-
-    let sched_handle = tf.arg(0);
-    // A value above u8 cannot name a level; reject it rather than its low byte.
-    let split_at = u8::try_from(tf.arg(1)).map_err(|_| SyscallError::InvalidArgument)?;
-    // arg2 reserved.
-
-    // ── Capability lookup ─────────────────────────────────────────────────────
-
-    // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
-    let tcb = unsafe { current_tcb() };
-    if tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: tcb validated non-null; cspace set at thread creation.
-    let caller_cspace = unsafe { (*tcb).cspace };
-    if caller_cspace.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-
-    // `_orig_pin` keeps the original pinned until the split has consumed it,
-    // so the object the split revalidates under the derivation lock is live.
-    let (min, max, rights, cspace_id, orig_obj_ptr, _orig_pin) = {
-        // SAFETY: caller_cspace validated; lookup_cap checks the tag (presence-only).
-        let slot = unsafe { super::lookup_cap(caller_cspace, sched_handle, SchedRights::NONE) }?;
-        let obj_ptr = slot.object.ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: tag confirmed SchedControl; pointer is a valid SchedControlObject.
-        let sc = unsafe { &*(obj_ptr.as_ptr().cast::<SchedControlObject>()) };
-        // SAFETY: caller_cspace validated non-null; id() reads discriminator.
-        let cspace_id = unsafe { (*caller_cspace).id() };
-        (sc.min, sc.max, slot.rights, cspace_id, obj_ptr, slot)
-    };
-
-    // ── Validation ────────────────────────────────────────────────────────────
-
-    // split_at is the first level of the upper child; both halves must be
-    // non-empty: lower = [min, split_at - 1], upper = [split_at, max].
-    let lower_max = split_at
-        .checked_sub(1)
-        .filter(|&lower_max| lower_max >= min && split_at <= max)
-        .ok_or(SyscallError::InvalidArgument)?;
-
-    // ── Create two child SchedControlObjects ───────────────────────────────────
-
-    // The caller's CSpace, which receives both children, funds their
-    // bodies from its arena (core/kernel/docs/capability-internals.md
-    // § Body Arena); dealloc returns each chunk there.
-    // SAFETY: caller_cspace is the running thread's own CSpace, live
-    // while the thread runs.
-    let funder = unsafe { crate::cap::object::arena_of(caller_cspace) }?;
-    let child1_ptr = funder.alloc_body(SchedControlObject {
-        header: KernelObjectHeader::new(ObjectType::SchedControl),
-        min,
-        max: lower_max,
-    })?;
-
-    let child2_ptr = match funder.alloc_body(SchedControlObject {
-        header: KernelObjectHeader::new(ObjectType::SchedControl),
-        min: split_at,
-        max,
-    })
-    {
-        Ok(p) => p,
-        Err(e) =>
-        {
-            // SAFETY: child1_ptr is a freshly-allocated arena-backed body with
-            // refcount 1 and not yet inserted into any CSpace.
-            unsafe { dealloc_object(child1_ptr) };
-            return Err(e);
-        }
-    };
-
-    // Install both children, rewire the derivation tree, and consume the
-    // original — shared with the hardware range splits.
-    // SAFETY: caller_cspace validated non-null; cspace_id is its id; both
-    // children are freshly-allocated arena-backed SchedControlObjects (refcount 1);
-    // orig_obj_ptr is the live original from lookup_cap.
-    let (handle1, handle2) = unsafe {
-        install_split_children(
-            caller_cspace,
-            cspace_id,
-            sched_handle,
-            CapTag::SchedControl,
-            rights,
-            orig_obj_ptr,
-            child1_ptr,
-            child2_ptr,
-        )
-    }?;
-    // Deliver both child handles: first in the primary return register, second
-    // in the secondary (rdx / a1). Never packed into one word (#349).
-    tf.set_ipc_return(handle1, handle2);
-    Ok(handle1)
-}
-
 /// `SYS_THREAD_SET_RUN_LIMIT` (78): set a thread's run limit.
 ///
 /// arg0 = Thread cap index (must have CONTROL).
-/// arg1 = `SchedControl` cap index (presence only, as for the RT class of
-/// `SYS_THREAD_SET_PRIORITY`).
+/// arg1 = `SchedControl` cap index (presence only: no rights bit and no
+/// band is checked).
 /// arg2 = Limit in timer ticks, 0 for none; at most `u32::MAX`.
 ///
 /// Sets the limit, sets the thread's count to zero and drops a run-limit fault
@@ -2702,8 +1522,8 @@ pub fn sys_thread_set_run_limit(tf: UserFrame) -> Result<u64, SyscallError>
 ///   one time slice.
 /// - **Blocked / Stopped / Created**: the new affinity takes effect on
 ///   the next enqueue (`enqueue_and_wake` on wake, `sys_thread_start` on
-///   start or resume), each of which re-reads the affinity under the
-///   thread's `sched_lock` at its link.
+///   start, the release of an address-space hold), each of which re-reads the
+///   affinity under the thread's `sched_lock` at its link.
 ///
 /// The affinity write, the `resident_cpu` / `state` reads, and the action run
 /// under the target's `sched_lock`, and the IPI is sent after it is released.
@@ -2992,7 +1812,7 @@ fn thread_mem_args(tf: UserFrame) -> Result<(UserSpan<Target>, UserSpan<Caller>)
 /// arg2 = Destination buffer (caller's user VA).
 /// arg3 = Byte count, `1..=MAX_THREAD_MEM_COPY`.
 ///
-/// The thread need not be stopped. The bytes are staged in the CPU's syscall
+/// The thread need not be held. The bytes are staged in the CPU's syscall
 /// scratch buffer (`syscall::scratch`) under the target space's page-table
 /// lock, then copied out. Returns the count.
 ///
@@ -3108,7 +1928,7 @@ pub fn sys_thread_write_mem(tf: UserFrame) -> Result<u64, RestartableError>
 /// arg2 = Run buffer (caller's user VA), `arg3` `syscall::PageRun`s.
 /// arg3 = Most runs to write, `1..=MAX_PAGE_RUNS`.
 ///
-/// The thread need not be stopped. The runs are built in the CPU's syscall
+/// The thread need not be held. The runs are built in the CPU's syscall
 /// scratch buffer (`syscall::scratch`) under the target space's page-table
 /// lock (`AddressSpace::list_pages`), then copied out. Returns the runs
 /// written, and in the secondary return register the first VA not listed:
@@ -3185,33 +2005,41 @@ pub fn sys_thread_list_pages(tf: UserFrame) -> Result<u64, RestartableError>
     Ok(count as u64)
 }
 
-/// `SYS_THREAD_READ_EXT_REGS` (68): copy part of a stopped or blocked thread's
-/// extended register state (floating point, SIMD, vector).
+/// `SYS_THREAD_READ_REGS` (39): copy a window of the register state of a held
+/// or blocked thread.
 ///
 /// arg0 = Thread cap index (must have OBSERVE).
 /// arg1 = Byte offset into the state's image.
 /// arg2 = Destination buffer (caller's user VA).
 /// arg3 = Byte count, `1..=MAX_THREAD_MEM_COPY`.
 ///
-/// The thread must be held still as for `SYS_THREAD_READ_REGS`: `Stopped` and
-/// descheduled, or `Blocked` (`sched::with_held_frame`, a read).
-/// The image is the thread's save area, which every switch-out writes, so a
-/// thread held still has its registers there. The bytes are staged in the CPU's syscall
-/// scratch buffer under the thread's `sched_lock`, then copied out. Returns
-/// the bytes copied, 0 for an offset at or past the image's end, and in the
-/// secondary return register the image's size.
+/// The image is the thread's `TrapFrame`, on x86-64 with its `fs_base` word
+/// the TLS base from the saved switch state, then its extended-state save
+/// area, which every switch-out writes. The thread must be `Stopped` by a hold
+/// of its address space and descheduled, or `Blocked` in any IPC state
+/// (`sched::with_held_frame`, a read). The window is staged in the CPU's
+/// syscall scratch buffer under the thread's `sched_lock`, then copied out.
+/// The frame of a thread blocked in a syscall is the one its syscall entry
+/// built, whose result registers the syscall's return has not yet written.
+///
+/// Returns the bytes copied, 0 for an offset at or past the image's end; in
+/// the second return register the image's size; and in the third the state the
+/// thread was held in (`THREAD_REGS_STOPPED`, `THREAD_REGS_FAULT`,
+/// `THREAD_REGS_SYSCALL`), which the same `sched_lock` hold as the copy
+/// decides.
 ///
 /// # Errors
-/// As in core/kernel/docs/syscalls.md § `SYS_THREAD_READ_EXT_REGS` (68), and
-/// a [`RestartableError::Faulted`] copy to the buffer, which re-executes the
+/// As in core/kernel/docs/syscalls.md § `SYS_THREAD_READ_REGS` (39), and a
+/// [`RestartableError::Faulted`] copy to the buffer, which re-executes the
 /// whole call on the caller's resume.
 #[cfg(not(test))]
-pub fn sys_thread_read_ext_regs(tf: UserFrame) -> Result<u64, RestartableError>
+pub fn sys_thread_read_regs(tf: UserFrame) -> Result<u64, RestartableError>
 {
-    use crate::cap::object::ThreadObject;
+    use crate::arch::current::trap_frame::TrapFrame as ArchTF;
     use crate::cap::slot::ThreadRights;
-    use crate::sched::thread_slot::{extended_bytes, extended_span};
+    use crate::sched::thread_slot::{extended_bytes, image_window};
     use crate::sched::{FrameAccess, FrameHold};
+    use core::mem::{MaybeUninit, size_of};
 
     let offset = tf.arg(1);
     let buf = tf.arg(2);
@@ -3237,229 +2065,102 @@ pub fn sys_thread_read_ext_regs(tf: UserFrame) -> Result<u64, RestartableError>
         return Err(SyscallError::InvalidCapability.into());
     }
     // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
-    let caller_cspace = unsafe { (*caller_tcb).cspace };
-    // SAFETY: caller_cspace is the caller's; lookup_cap checks tag and rights.
-    let thread_slot =
-        unsafe { super::lookup_cap(caller_cspace, tf.arg(0), ThreadRights::OBSERVE) }?;
-    let obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
-    // SAFETY: tag confirmed Thread; thread_slot pins the object.
-    let target_tcb = unsafe { (*obj.as_ptr().cast::<ThreadObject>()).tcb };
-    if target_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability.into());
-    }
+    let cspace = unsafe { (*caller_tcb).cspace };
+    // SAFETY: cspace is the caller's; no lock is held.
+    let (_pin, target) = unsafe { thread_with_rights(cspace, tf.arg(0), ThreadRights::OBSERVE) }?;
 
-    let size = extended_bytes();
-    let (from, n) = extended_span(offset, len, size);
+    let window = image_window(offset, len, size_of::<ArchTF>() as u64, extended_bytes());
+    let copied = window.frame.1.saturating_add(window.area.1);
     // SAFETY: a syscall handler, which holds `staged` only until it returns
     // and neither parks nor yields meanwhile (a faulted user copy returns,
     // and the call is re-executed from its start).
     let stage = unsafe { super::scratch::thread_mem() };
-    // n <= len <= the buffer's size.
-    let staged = stage.get_mut(..n).ok_or(SyscallError::InvalidArgument)?;
-    let take = |_frame: *mut u8, _hold: FrameHold| {
-        // SAFETY: target_tcb is valid while thread_slot pins its object; the
-        // area pointer is set at thread creation and never changes.
-        let area = unsafe { (*target_tcb).extended.area };
-        if area.is_null()
-        {
-            return false;
-        }
-        // from + n <= size, the area's size (extended_span), so the offset
-        // stays in the area.
-        let src = area.wrapping_add(usize::try_from(from).unwrap_or(0));
-        // SAFETY: the thread is held still, so no CPU saves into or restores
-        // from its area meanwhile and its last switch-out save is published;
-        // src is n readable bytes of the area and staged n writable bytes.
-        unsafe { core::ptr::copy_nonoverlapping(src.cast_const(), staged.as_mut_ptr(), n) };
-        true
-    };
-    // SAFETY: target_tcb validated non-null; no lock is held; the closure only
-    // copies kernel memory into the scratch buffer, which cannot fault.
-    match unsafe { crate::sched::with_held_frame(target_tcb, FrameAccess::Read, take) }
-    {
-        None => return Err(SyscallError::InvalidState.into()),
-        Some(false) => return Err(SyscallError::InvalidArgument.into()),
-        Some(true) =>
-        {}
-    }
-    // Nothing before this copy changed anything visible outside the call, so
-    // a fault re-executes it from the start; the secondary return register,
-    // an argument register, is written only after it.
-    let dst = buf.part(0, n).ok_or(SyscallError::InvalidAddress)?;
-    // SAFETY: syscall context; no lock is held.
-    unsafe { crate::uaccess::copy_to_caller(dst, staged)? };
-    tf.set_ipc_return(n as u64, size);
-    Ok(n as u64)
-}
-
-/// `SYS_THREAD_READ_REGS` (39): read register state of a stopped or blocked
-/// thread.
-///
-/// arg0 = Thread cap index (must have OBSERVE).
-/// arg1 = Pointer to caller-supplied buffer (user VA).
-/// arg2 = Size of the buffer in bytes.
-///
-/// The thread must be `Stopped` and descheduled, or `Blocked` in any IPC
-/// state (`sched::with_held_frame`, a read). Copies the full `TrapFrame` to
-/// the caller's buffer, on x86-64 with its `fs_base` word the thread's TLS
-/// base from its saved switch state, which every entry leaves out of the
-/// frame. Returns the number of bytes written, and in the
-/// secondary return register the state the thread was held in
-/// (`THREAD_REGS_STOPPED`, `THREAD_REGS_FAULT`, `THREAD_REGS_SYSCALL`), which
-/// the same `sched_lock` hold as the snapshot decides. The frame of a thread
-/// blocked in a syscall is the one its syscall entry built, whose result
-/// registers the syscall's return has not yet written.
-///
-/// # Errors
-/// - `InvalidCapability`: no current thread, or arg0 names no Thread cap.
-/// - `InsufficientRights`: the cap lacks OBSERVE.
-/// - `InvalidState`: the thread is neither `Stopped` and descheduled nor
-///   `Blocked`.
-/// - `InvalidArgument`: the buffer is too small or null, or the thread has no
-///   register frame.
-/// - `InvalidAddress`: the buffer lies outside the user range or is not
-///   writable.
-/// - A [`RestartableError::Faulted`] copy, which the dispatcher delivers to the
-///   caller's fault handler (re-executing the call on resume) or fails with
-///   `InvalidAddress` (core/kernel/docs/syscalls.md § Restartable Syscalls).
-#[cfg(not(test))]
-pub fn sys_thread_read_regs(tf: UserFrame) -> Result<u64, RestartableError>
-{
-    use crate::arch::current::trap_frame::TrapFrame as ArchTF;
-    use crate::cap::object::ThreadObject;
-    use crate::cap::slot::ThreadRights;
-    use crate::sched::{FrameAccess, FrameHold};
-    use crate::syscall::current_tcb;
-    use core::mem::{MaybeUninit, size_of};
-
-    let thread_idx = tf.arg(0);
-    let buf_ptr = tf.arg(1);
-    let buf_size = tf.arg(2) as usize;
-
-    // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
-    let caller_tcb = unsafe { current_tcb() };
-    if caller_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability.into());
-    }
-    // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
-    let caller_cspace = unsafe { (*caller_tcb).cspace };
-
-    // OBSERVE right is sufficient for reading registers.
-    // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
-    let thread_slot =
-        unsafe { super::lookup_cap(caller_cspace, thread_idx, ThreadRights::OBSERVE) }?;
-
-    let target_tcb = {
-        let obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: tag confirmed Thread; pointer is valid ThreadObject.
-        let to = unsafe { &*(obj.as_ptr().cast::<ThreadObject>()) };
-        to.tcb
-    };
-
-    if target_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability.into());
-    }
-
-    // Snapshot the frame while the target is held still, so the copy never
-    // races the target's own trap entry or return. A fault-blocked thread
-    // exposes its faulting frame for the bound handler to read and modify
-    // before replying (`docs/fault-handling.md` § Modifying the faulting
-    // thread); a thread blocked in a syscall is read only, since no path but
-    // the thread itself writes its frame before it runs again. The hold is
-    // taken from the same locked look as the frame, so the two agree.
-    let copy_size = size_of::<ArchTF>();
-    let mut frame: MaybeUninit<ArchTF> = MaybeUninit::zeroed();
-    let take_snapshot = |src: *mut u8, hold: FrameHold| {
-        if src.is_null()
+    // copied <= len <= the buffer's size.
+    let staged = stage
+        .get_mut(..copied)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let (head, tail) = staged
+        .split_at_mut_checked(window.frame.1)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let take = |frame: *mut ArchTF, hold: FrameHold| {
+        // SAFETY: target is a valid TCB while `_pin` pins its object; the area
+        // pointer is set at thread creation and never changes.
+        let area = unsafe { (*target).extended.area };
+        if frame.is_null() || area.is_null()
         {
             return None;
         }
-        // SAFETY: src is the target's non-null trap_frame, valid for
-        // copy_size reads; frame is valid for copy_size writes.
+        let mut regs: MaybeUninit<ArchTF> = MaybeUninit::uninit();
+        // SAFETY: frame is the target's non-null trap_frame, a readable
+        // ArchTF that nothing writes while the thread is held still.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                src.cast_const(),
-                frame.as_mut_ptr().cast::<u8>(),
-                copy_size,
-            );
+            core::ptr::copy_nonoverlapping(frame.cast_const(), regs.as_mut_ptr(), 1);
         };
-        // x86-64 keeps a user thread's TLS base in its saved switch state,
-        // and every entry zeroes the frame's `fs_base` word; the register
-        // file reports the base there.
-        #[cfg(target_arch = "x86_64")]
-        {
-            // SAFETY: target_tcb is valid, and the hold keeps the thread off
-            // every CPU with its last switch save published, so its saved
-            // state does not change under the read.
-            let tls_base = unsafe { (*target_tcb).saved_state.fs_base };
-            // SAFETY: frame was written whole just above.
-            unsafe { (*frame.as_mut_ptr()).fs_base = tls_base };
-        }
+        // SAFETY: regs was written whole just above.
+        let regs = unsafe { regs.assume_init_mut() };
+        // SAFETY: target is valid, and the hold keeps the thread off every CPU
+        // with its last switch save published, so its saved state does not
+        // change under the read.
+        regs.report_tls_base(unsafe { &(*target).saved_state });
+        let src = core::ptr::from_ref(regs)
+            .cast::<u8>()
+            .wrapping_add(window.frame.0);
+        // SAFETY: the frame's part of the window lies inside the ArchTF
+        // (image_window), and head is as many writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(src, head.as_mut_ptr(), head.len()) };
+        let src = area.wrapping_add(window.area.0).cast_const();
+        // SAFETY: the area's part of the window lies inside the save area
+        // (image_window), whose last switch-out save is published and which
+        // no CPU saves into or restores from while the thread is held still;
+        // tail is as many writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(src, tail.as_mut_ptr(), tail.len()) };
         Some(hold)
     };
-    // SAFETY: target_tcb validated non-null; the closure only copies the
-    // frame into a kernel stack buffer, which cannot fault.
-    let snapshot =
-        unsafe { crate::sched::with_held_frame(target_tcb, FrameAccess::Read, take_snapshot) };
-    let hold = match snapshot
-    {
-        None => return Err(SyscallError::InvalidState.into()),
-        Some(None) => return Err(SyscallError::InvalidArgument.into()),
-        Some(Some(hold)) => hold,
-    };
-
-    if buf_size < copy_size || buf_ptr == 0
-    {
-        return Err(SyscallError::InvalidArgument.into());
-    }
-    let buf = UserSpan::new(buf_ptr, copy_size)?;
-
-    // Copy the snapshot to the user buffer with fault recovery: an unbacked or
-    // read-only buffer reaches the dispatcher as a restartable fault instead of
-    // faulting the kernel. Nothing before the copy changed anything visible
-    // outside the call, so a re-execution reads the target afresh; the
-    // secondary return register, an argument register, is written only after
-    // it.
-    // SAFETY: frame was zeroed and then written whole, so its copy_size bytes
-    // are initialised; it outlives the slice.
-    let image = unsafe { core::slice::from_raw_parts(frame.as_ptr().cast::<u8>(), copy_size) };
-    crate::uaccess::copy_to_user_restartable(buf, image)?;
-
-    let state_code = match hold
+    // SAFETY: target is valid and no lock is held; the closure only copies
+    // kernel memory, which cannot fault.
+    let hold = unsafe { crate::sched::with_held_frame(target, FrameAccess::Read, take) }
+        .flatten()
+        .ok_or(SyscallError::InvalidState)?;
+    let held_as = match hold
     {
         FrameHold::Stopped => syscall::THREAD_REGS_STOPPED,
         FrameHold::Fault => syscall::THREAD_REGS_FAULT,
         FrameHold::Syscall => syscall::THREAD_REGS_SYSCALL,
+        // A read admits no `Created` thread (`sched::with_held_frame`).
+        FrameHold::Created => return Err(SyscallError::InvalidState.into()),
     };
-    tf.set_ipc_return(copy_size as u64, state_code);
-    Ok(copy_size as u64)
+
+    // Nothing before this copy changed anything visible outside the call, so
+    // a fault re-executes it from the start; the other return registers,
+    // argument registers, are written only after it.
+    let dst = buf.part(0, copied).ok_or(SyscallError::InvalidAddress)?;
+    // SAFETY: syscall context; no lock is held.
+    unsafe { crate::uaccess::copy_to_caller(dst, staged)? };
+    tf.set_ipc_return_with_badge(copied as u64, window.size, held_as);
+    Ok(copied as u64)
 }
 
-/// `SYS_THREAD_WRITE_REGS` (40): write register state into a stopped or
-/// fault-blocked thread.
+/// `SYS_THREAD_WRITE_REGS` (40): write the registers of a thread that has not
+/// started, or of one in a fault or an upcall delivery.
 ///
 /// arg0 = Thread cap index (must have CONTROL).
 /// arg1 = Pointer to register-file buffer in caller's address space.
 /// arg2 = Size of the buffer in bytes.
 ///
-/// The thread must be fault-blocked, or `Stopped` and descheduled
-/// (`sched::with_held_frame`, a write); a thread blocked in a syscall is
+/// The thread must be `Created`, whose first entry to user mode the file then
+/// gives, or awaiting a fault handler's reply
+/// (`docs/fault-handling.md` § Modifying the faulting thread;
+/// `sched::with_held_frame`, a write). A thread blocked in a syscall is
 /// refused, since the syscall's return still writes its frame. The kernel
-/// sanitizes the frame per architecture
-/// (`core/kernel/docs/arch-interface.md` § `trap_frame`) before writing; RISC-V
-/// replaces the supplied `sstatus` with the user-resume value. Returns 0 on
-/// success.
+/// sanitizes the file per architecture (`core/kernel/docs/arch-interface.md`
+/// § `trap_frame`) before writing it. Returns 0 on success.
 ///
 /// # Errors
 /// - `InvalidCapability`: no current thread, or arg0 names no Thread cap.
 /// - `InsufficientRights`: the cap lacks CONTROL.
-/// - `InvalidState`: the thread is neither `Stopped` and descheduled nor
-///   fault-blocked.
-/// - `InvalidArgument`: the buffer is too small or null, the thread has no
-///   register frame, or the frame carries illegal register values.
+/// - `InvalidState`: the thread is neither `Created` nor fault-blocked.
+/// - `InvalidArgument`: the buffer is too small or null, or the file carries
+///   illegal register values.
 /// - `InvalidAddress`: the buffer lies outside the user range or is not
 ///   readable.
 /// - A [`RestartableError::Faulted`] copy, handled as for
@@ -3467,49 +2168,24 @@ pub fn sys_thread_read_regs(tf: UserFrame) -> Result<u64, RestartableError>
 #[cfg(not(test))]
 pub fn sys_thread_write_regs(tf: UserFrame) -> Result<u64, RestartableError>
 {
+    use crate::arch::current::context::seed_tls_base;
     use crate::arch::current::trap_frame::TrapFrame as ArchTF;
-    use crate::cap::object::ThreadObject;
-    use crate::cap::slot::ThreadRights;
-    use crate::sched::FrameAccess;
-    use crate::syscall::current_tcb;
+    use crate::sched::{FrameAccess, FrameHold};
     use core::mem::{MaybeUninit, size_of};
 
-    let thread_idx = tf.arg(0);
     let buf_ptr = tf.arg(1);
     let buf_size = tf.arg(2) as usize;
 
     // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
-    let caller_tcb = unsafe { current_tcb() };
+    let caller_tcb = unsafe { super::current_tcb() };
     if caller_tcb.is_null()
     {
         return Err(SyscallError::InvalidCapability.into());
     }
     // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
-    let caller_cspace = unsafe { (*caller_tcb).cspace };
-
-    // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
-    let thread_slot =
-        unsafe { super::lookup_cap(caller_cspace, thread_idx, ThreadRights::CONTROL) }?;
-
-    let target_tcb = {
-        let obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: tag confirmed Thread; pointer is valid ThreadObject.
-        let to = unsafe { &*(obj.as_ptr().cast::<ThreadObject>()) };
-        to.tcb
-    };
-
-    if target_tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability.into());
-    }
-
-    // A fault-blocked thread (Blocked + BlockedOnFault) exposes its faulting
-    // register frame for the bound handler to read and modify before replying,
-    // so the fault-handler protocol permits register access in that state too,
-    // not only `Stopped` (see `docs/fault-handling.md` § Modifying the faulting
-    // thread). A thread blocked in a syscall is refused: the syscall's return
-    // writes the frame after any edit. The state is decided only under the
-    // target's sched_lock, by the write below.
+    let cspace = unsafe { (*caller_tcb).cspace };
+    // SAFETY: cspace is the caller's; no lock is held.
+    let (_pin, target) = unsafe { control_thread(cspace, tf.arg(0)) }?;
 
     let copy_size = size_of::<ArchTF>();
     if buf_size < copy_size || buf_ptr == 0
@@ -3536,29 +2212,50 @@ pub fn sys_thread_write_regs(tf: UserFrame) -> Result<u64, RestartableError>
     // Architecture-specific register safety validation.
     validate_write_regs(&mut regs)?;
 
-    // Write the validated TrapFrame into the target while it is held still, so
-    // the write never races the target's own trap entry or return.
-    let write_frame = |dst: *mut u8, _hold| {
+    // The first frame of a `Created` thread lies just below its kernel stack
+    // top, where the trampoline's stack does not reach
+    // (`sys_cap_create_thread`). A stack top lies in the kernel half, far above
+    // one frame, so the subtraction cannot wrap.
+    // SAFETY: target is a valid TCB; kernel_stack_top is set at creation and
+    // never changes.
+    let first = unsafe { (*target).kernel_stack_top }.wrapping_sub(copy_size as u64) as *mut ArchTF;
+
+    // Write the validated TrapFrame into the target while it is held still
+    // under its sched_lock, so the write never races a start, or the target's
+    // own trap entry or return.
+    let write_frame = |frame: *mut ArchTF, hold: FrameHold| {
+        let dst = if hold == FrameHold::Created
+        {
+            first
+        }
+        else
+        {
+            frame
+        };
         if dst.is_null()
         {
             return false;
         }
-        // SAFETY: dst is the target's non-null trap_frame, valid for
-        // copy_size writes; regs is valid for copy_size reads.
-        unsafe {
-            core::ptr::copy_nonoverlapping(core::ptr::addr_of!(regs).cast::<u8>(), dst, copy_size);
-        };
+        // The first switch-in takes the TLS base from the saved switch state on
+        // x86-64, as every later one does; on riscv64 the frame's `tp` is it.
+        // SAFETY: target is valid and held still under its sched_lock, so no
+        // switch reads or writes its saved state meanwhile.
+        seed_tls_base(unsafe { &mut (*target).saved_state }, regs.tls_base());
+        // SAFETY: dst is the target's frame, or the frame-sized slot below its
+        // kernel stack top, which nothing else reaches while it is held still.
+        unsafe { dst.write(regs) };
+        // The frame is found through trap_frame by the first switch-in and,
+        // non-null, admits the start.
+        // SAFETY: target is a valid TCB; trap_frame is atomic.
+        unsafe { &(*target).trap_frame }.store(dst, core::sync::atomic::Ordering::Relaxed);
         true
     };
-    // SAFETY: target_tcb validated non-null; the closure only copies a kernel
-    // stack buffer into the frame, which cannot fault.
-    let written =
-        unsafe { crate::sched::with_held_frame(target_tcb, FrameAccess::Write, write_frame) };
-    match written
+    // SAFETY: target is a valid TCB and no lock is held; the closure only
+    // writes kernel memory, which cannot fault.
+    match unsafe { crate::sched::with_held_frame(target, FrameAccess::Write, write_frame) }
     {
-        None => Err(SyscallError::InvalidState.into()),
-        Some(false) => Err(SyscallError::InvalidArgument.into()),
         Some(true) => Ok(0),
+        Some(false) | None => Err(SyscallError::InvalidState.into()),
     }
 }
 
@@ -3583,31 +2280,7 @@ fn validate_write_regs(
 
 // Test stubs.
 #[cfg(test)]
-pub fn sys_thread_configure(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
-{
-    Err(SyscallError::NotSupported)
-}
-
-#[cfg(test)]
 pub fn sys_thread_start(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
-{
-    Err(SyscallError::NotSupported)
-}
-
-#[cfg(test)]
-pub fn sys_thread_stop(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
-{
-    Err(SyscallError::NotSupported)
-}
-
-#[cfg(test)]
-pub fn sys_thread_set_priority(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
-{
-    Err(SyscallError::NotSupported)
-}
-
-#[cfg(test)]
-pub fn sys_sched_split(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 {
     Err(SyscallError::NotSupported)
 }
@@ -3644,12 +2317,6 @@ pub fn sys_thread_write_mem(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 
 #[cfg(test)]
 pub fn sys_thread_list_pages(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
-{
-    Err(SyscallError::NotSupported)
-}
-
-#[cfg(test)]
-pub fn sys_thread_read_ext_regs(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 {
     Err(SyscallError::NotSupported)
 }

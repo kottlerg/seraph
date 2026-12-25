@@ -18,7 +18,7 @@
 
 use syscall::{
     MAP_READ, MAP_WRITABLE, cap_create_cspace, cap_delete, cap_info, mem_map, mem_unmap,
-    memory_merge, memory_split,
+    memory_merge, memory_split, pool_donate,
 };
 use syscall_abi::{CAP_INFO_MEMORY_SIZE, SyscallError};
 
@@ -53,7 +53,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 /// against them and the page after. Leaves the grant virgin again.
 fn check_boundary(ctx: &TestContext, grant: u64) -> TestResult
 {
-    let cs = cap_create_cspace(grant, 0, 1)
+    let cs = cap_create_cspace(grant, 1)
         .map_err(|_| "integration::mem_map_retyped_refused: cap_create_cspace failed")?;
     let result = probe(ctx, grant, cs);
     // Returns both retyped pages to the grant; the cursor drains back to 0.
@@ -64,8 +64,8 @@ fn check_boundary(ctx: &TestContext, grant: u64) -> TestResult
 
 fn probe(ctx: &TestContext, grant: u64, cs: u64) -> TestResult
 {
-    cap_create_cspace(grant, cs, 1)
-        .map_err(|_| "integration::mem_map_retyped_refused: augment cap_create_cspace failed")?;
+    pool_donate(grant, cs, 1)
+        .map_err(|_| "integration::mem_map_retyped_refused: pool_donate failed")?;
 
     let refused = SyscallError::InvalidArgument as i64;
     for page in 0..2

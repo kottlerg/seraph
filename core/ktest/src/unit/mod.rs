@@ -89,6 +89,10 @@ pub fn run_all(ctx: &TestContext)
         dispatch::number_reaches_its_own_handler(ctx)
     );
     run_test!(
+        "dispatch::vacant_numbers_are_unknown",
+        dispatch::vacant_numbers_are_unknown(ctx)
+    );
+    run_test!(
         "dispatch::numbers_past_the_bound_are_unknown",
         dispatch::numbers_past_the_bound_are_unknown(ctx)
     );
@@ -104,13 +108,16 @@ pub fn run_all(ctx: &TestContext)
         "cap::anchored_create_refusals_leave_nothing",
         cap::anchored_create_refusals_leave_nothing(ctx)
     );
+    run_test!(
+        "cap::create_untaken_argument_err",
+        cap::create_untaken_argument_err(ctx)
+    );
     run_test!("cap::create_event_q", cap::create_event_q(ctx));
     run_test!("cap::create_cspace", cap::create_cspace(ctx));
     run_test!("cap::create_aspace", cap::create_aspace(ctx));
     run_test!("cap::create_thread", cap::create_thread(ctx));
     run_test!("cap::create_wait_set", cap::create_wait_set(ctx));
     run_test!("cap::copy", cap::copy(ctx));
-    run_test!("cap::insert", cap::insert(ctx));
     run_test!("cap::move", cap::r#move(ctx));
     run_test!("cap::derive_attenuation", cap::derive_attenuation(ctx));
     run_test!("cap::revoke_invalidates", cap::revoke_invalidates(ctx));
@@ -122,24 +129,16 @@ pub fn run_all(ctx: &TestContext)
     );
     run_test!("cap::delete", cap::delete(ctx));
     run_test!(
-        "cap::insert_to_occupied_slot_err",
-        cap::insert_to_occupied_slot_err(ctx)
-    );
-    run_test!(
         "cap::copy_into_non_cspace_err",
         cap::copy_into_non_cspace_err(ctx)
     );
     run_test!("cap::delete_null_slot_ok", cap::delete_null_slot_ok(ctx));
-    run_test!(
-        "cap::insert_out_of_bounds_err",
-        cap::insert_out_of_bounds_err(ctx)
-    );
-    run_test!(
-        "cap::move_out_of_bounds_err",
-        cap::move_out_of_bounds_err(ctx)
-    );
     run_test!("cap::lookup_bounds", cap::lookup_bounds(ctx));
     run_test!("cap::derive_zero_rights", cap::derive_zero_rights(ctx));
+    run_test!(
+        "cap::derive_untaken_range_err",
+        cap::derive_untaken_range_err(ctx)
+    );
     run_test!("cap::revoke_null_slot_err", cap::revoke_null_slot_err(ctx));
     run_test!(
         "cap::create_event_q_zero_capacity_err",
@@ -249,10 +248,6 @@ pub fn run_all(ctx: &TestContext)
         "cap_info::unknown_field_invalid_arg",
         cap_info::unknown_field_invalid_arg(ctx)
     );
-    run_test!(
-        "cap_info::cspace_create_rejects_nonzero_arg3",
-        cap_info::cspace_create_rejects_nonzero_arg3(ctx)
-    );
 
     // ── Retype primitive (augment, budget exhaustion, deep PT walk) ──────────
     run_test!(
@@ -284,18 +279,6 @@ pub fn run_all(ctx: &TestContext)
         retype::cspace_grow_consumes_pool(ctx)
     );
     run_test!(
-        "retype::cspace_indirect_region",
-        retype::cspace_indirect_region(ctx)
-    );
-    run_test!(
-        "retype::cspace_double_indirect_region",
-        retype::cspace_double_indirect_region(ctx)
-    );
-    run_test!(
-        "retype::cspace_explicit_placement_fast_fail",
-        retype::cspace_explicit_placement_fast_fail(ctx)
-    );
-    run_test!(
         "retype::cspace_dir_page_survives_failed_grow",
         retype::cspace_dir_page_survives_failed_grow(ctx)
     );
@@ -324,10 +307,6 @@ pub fn run_all(ctx: &TestContext)
         retype::pool_seeding_takes_interrupts(ctx)
     );
     run_test!(
-        "retype::explicit_placement_takes_interrupts",
-        retype::explicit_placement_takes_interrupts(ctx)
-    );
-    run_test!(
         "retype::cspace_teardown_takes_interrupts",
         retype::cspace_teardown_takes_interrupts(ctx)
     );
@@ -346,10 +325,6 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "cap_batches::move_takes_interrupts",
         cap_batches::move_takes_interrupts(ctx)
-    );
-    run_test!(
-        "cap_batches::sched_split_takes_interrupts",
-        cap_batches::sched_split_takes_interrupts(ctx)
     );
     run_test!(
         "cap_batches::cspace_drain_takes_interrupts",
@@ -442,11 +417,6 @@ pub fn run_all(ctx: &TestContext)
         mm::mem_protect_unmapped_err(ctx)
     );
     run_test!("mm::mem_unmap_idempotent", mm::mem_unmap_idempotent(ctx));
-    run_test!("mm::aspace_query_mapped", mm::aspace_query_mapped(ctx));
-    run_test!(
-        "mm::aspace_query_unmapped_err",
-        mm::aspace_query_unmapped_err(ctx)
-    );
     run_test!(
         "mm::mem_map_unaligned_vaddr_err",
         mm::mem_map_unaligned_vaddr_err(ctx)
@@ -909,10 +879,7 @@ pub fn run_all(ctx: &TestContext)
         "ipc::call_timeout_late_reply_refused",
         ipc::call_timeout_late_reply_refused(ctx)
     );
-    run_test!(
-        "ipc::ipc_buffer_misaligned_err",
-        ipc::ipc_buffer_misaligned_err(ctx)
-    );
+    run_test!("ipc::buffer_address_err", ipc::buffer_address_err(ctx));
     run_test!(
         "ipc::send_insufficient_rights_err",
         ipc::send_insufficient_rights_err(ctx)
@@ -1009,39 +976,26 @@ pub fn run_all(ctx: &TestContext)
     // ── Thread syscalls ───────────────────────────────────────────────────────
     run_test!("thread::configure_start", thread::configure_start(ctx));
     run_test!("thread::yield", thread::r#yield(ctx));
-    run_test!("thread::stop_read_regs", thread::stop_read_regs(ctx));
-    run_test!(
-        "thread::stop_again_invalid_state",
-        thread::stop_again_invalid_state(ctx)
-    );
+    run_test!("thread::read_regs_windows", thread::read_regs_windows(ctx));
     run_test!(
         "thread::start_self_invalid_argument",
         thread::start_self_invalid_argument(ctx)
     );
     run_test!(
-        "thread::start_suspended_resume",
-        thread::start_suspended_resume(ctx)
-    );
-    run_test!("thread::write_regs_resume", thread::write_regs_resume(ctx));
-    run_test!(
-        "thread::set_priority_in_band",
-        thread::set_priority_in_band(ctx)
+        "thread::rewrite_before_start",
+        thread::rewrite_before_start(ctx)
     );
     run_test!(
-        "thread::set_priority_no_cap_err",
-        thread::set_priority_no_cap_err(ctx)
+        "thread::derive_band_enforced",
+        thread::derive_band_enforced(ctx)
     );
     run_test!(
-        "thread::sched_split_enforces_bands",
-        thread::sched_split_enforces_bands(ctx)
+        "thread::derive_band_after_slot_reuse",
+        thread::derive_band_after_slot_reuse(ctx)
     );
     run_test!(
-        "thread::sched_split_after_slot_reuse",
-        thread::sched_split_after_slot_reuse(ctx)
-    );
-    run_test!(
-        "thread::sched_split_rollback_on_full_cspace",
-        thread::sched_split_rollback_on_full_cspace(ctx)
+        "thread::derive_band_full_cspace",
+        thread::derive_band_full_cspace(ctx)
     );
     run_test!(
         "thread::create_priority_args",
@@ -1064,28 +1018,12 @@ pub fn run_all(ctx: &TestContext)
         thread::set_fault_handler_badge_arg_err(ctx)
     );
     run_test!(
-        "thread::set_priority_wide_arg_err",
-        thread::set_priority_wide_arg_err(ctx)
-    );
-    run_test!(
-        "thread::sched_split_wide_arg_err",
-        thread::sched_split_wide_arg_err(ctx)
-    );
-    run_test!(
         "thread::configure_running_thread_err",
         thread::configure_running_thread_err(ctx)
     );
     run_test!(
         "thread::configure_non_user_address_err",
         thread::configure_non_user_address_err(ctx)
-    );
-    run_test!(
-        "thread::set_priority_zero_err",
-        thread::set_priority_zero_err(ctx)
-    );
-    run_test!(
-        "thread::set_priority_31_err",
-        thread::set_priority_31_err(ctx)
     );
     run_test!(
         "thread::affinity_bind_cpu1",
@@ -1121,16 +1059,16 @@ pub fn run_all(ctx: &TestContext)
         thread::sleep_zero_is_noop(ctx)
     );
     run_test!(
-        "thread::bind_notification_fires_on_exit",
-        thread::bind_notification_fires_on_exit(ctx)
+        "thread::bind_death_fires_on_exit",
+        thread::bind_death_fires_on_exit(ctx)
     );
     run_test!(
-        "thread::bind_notification_nodes_come_from_the_queue",
-        thread::bind_notification_nodes_come_from_the_queue(ctx)
+        "thread::bind_death_nodes_come_from_the_queue",
+        thread::bind_death_nodes_come_from_the_queue(ctx)
     );
     run_test!(
-        "thread::bind_notification_invalid_cap_err",
-        thread::bind_notification_invalid_cap_err(ctx)
+        "thread::bind_death_invalid_cap_err",
+        thread::bind_death_invalid_cap_err(ctx)
     );
 
     // ── Extended-state (FPU / SIMD / V) isolation ────────────────────────────
@@ -1143,20 +1081,12 @@ pub fn run_all(ctx: &TestContext)
     run_test!("fpu::initial_state", fpu::initial_state(ctx));
 
     // ── Hardware access syscalls ──────────────────────────────────────────────
-    // The merge tests run first: each splits a copy of a boot `Mmio` cap,
-    // which the split tests below consume.
-    run_test!("hw::mmio_merge_joins", hw::mmio_merge_joins(ctx));
-    run_test!("hw::mmio_merge_refusals", hw::mmio_merge_refusals(ctx));
     run_test!("hw::mmio_map", hw::mmio_map(ctx));
     run_test!(
         "hw::mmio_map_below_floor_err",
         hw::mmio_map_below_floor_err(ctx)
     );
-    run_test!("hw::mmio_split_carves", hw::mmio_split_carves(ctx));
-    run_test!(
-        "hw::mmio_split_wrong_tag_err",
-        hw::mmio_split_wrong_tag_err(ctx)
-    );
+    run_test!("hw::mmio_derive_range", hw::mmio_derive_range(ctx));
     run_test!(
         "hw::irq_register_unroutable_id_err",
         hw::irq_register_unroutable_id_err(ctx)
@@ -1189,15 +1119,7 @@ pub fn run_all(ctx: &TestContext)
         "hw::irq_msg_every_slot_one_notification",
         hw::irq_msg_every_slot_one_notification(ctx)
     );
-    run_test!("hw::irq_split_carves", hw::irq_split_carves(ctx));
-    run_test!(
-        "hw::irq_split_wrong_tag_err",
-        hw::irq_split_wrong_tag_err(ctx)
-    );
-    run_test!(
-        "hw::irq_split_wide_arg_err",
-        hw::irq_split_wide_arg_err(ctx)
-    );
+    run_test!("hw::irq_derive_range", hw::irq_derive_range(ctx));
 
     // ── Architecture-specific tests (`crate::arch::run_unit`) ────────────────────
     crate::arch::run_unit(ctx);

@@ -33,6 +33,8 @@ struct MapperArgs
     done: u64,
     memory: u64,
     aspace: u64,
+    /// ktest's main thread, whose pages are the space's.
+    reader: u64,
     done_bit: u64,
 }
 
@@ -40,6 +42,7 @@ static MAPPER_ARGS: spawn::ArgBlock<MapperArgs, NUM_CHILDREN> = spawn::ArgBlock:
     done: 0,
     memory: 0,
     aspace: 0,
+    reader: 0,
     done_bit: 0,
 });
 
@@ -113,8 +116,8 @@ fn start_mappers(ctx: &TestContext, done: u64, mappers: &mut Mappers) -> TestRes
         mappers.allocated = i.saturating_add(1);
     }
 
-    // Each child gets copies of its Memory cap and the aspace cap in its own
-    // CSpace.
+    // Each child gets copies of its Memory cap, the aspace cap and ktest's
+    // Thread cap in its own CSpace.
     for (i, (va_slot, (child_slot, &frame))) in VA_PER_CHILD
         .iter()
         .zip(mappers.children.iter_mut().zip(mappers.frames.iter()))
@@ -139,6 +142,15 @@ fn start_mappers(ctx: &TestContext, done: u64, mappers: &mut Mappers) -> TestRes
                     "concurrent_map_unmap: cap_copy aspace failed",
                 )
             })?;
+        let child_reader = cap_copy(ctx.thread_cap, child.cs, syscall_abi::RIGHTS_THREAD_CONTROL)
+            .map_err(|e| {
+            copy_failed(
+                i,
+                ctx.thread_cap,
+                e,
+                "concurrent_map_unmap: cap_copy thread failed",
+            )
+        })?;
 
         // SAFETY: child `i` has not been started yet; the block is reused
         // only after every child has been reaped.
@@ -149,6 +161,7 @@ fn start_mappers(ctx: &TestContext, done: u64, mappers: &mut Mappers) -> TestRes
                     done: child_done,
                     memory: child_memory,
                     aspace: child_aspace,
+                    reader: child_reader,
                     done_bit: 1u64 << i,
                 },
             )
@@ -209,18 +222,18 @@ fn release(ctx: &TestContext, mappers: &mut Mappers) -> TestResult
     {
         let va = child_va(i)?;
         // A VA its child left unmapped refuses the unmap; either way the
-        // query below decides.
+        // listing below decides.
         // SAFETY: `va` is a scratch VA (crate docs § Scratch VAs), so the
         // span holds no Rust object or IPC page of ktest.
         let _ = unsafe { mem_unmap(ctx.aspace_cap, va, 1) };
-        if syscall::aspace_query(ctx.aspace_cap, va).is_ok()
+        if crate::page_view::is_mapped(ctx.thread_cap, va)?
         {
             result = Err("concurrent_map_unmap: a child's VA stayed mapped");
             continue;
         }
         // SAFETY: the frame came from the pool, every child that could map
-        // it was deleted above, and its only VA is unmapped (the query just
-        // failed), so `frame_pool::free`'s unmapped precondition holds.
+        // it was deleted above, and its only VA is unmapped (the listing just
+        // showed it), so `frame_pool::free`'s unmapped precondition holds.
         unsafe { crate::frame_pool::free(frame) };
     }
     result
@@ -239,6 +252,7 @@ extern "C" fn mapper_entry(arg: u64) -> !
         done: done_slot,
         memory: memory_cap,
         aspace,
+        reader,
         done_bit,
     } = unsafe { spawn::child_args(arg) };
 
@@ -264,11 +278,11 @@ extern "C" fn mapper_entry(arg: u64) -> !
             thread_exit();
         }
 
-        // Verify the mapping exists via aspace_query (non-destructive). The
+        // Verify the mapping exists by listing it (non-destructive). The
         // test exercises page-table map/unmap only and never touches the
         // frame's contents; pool frames are carved from a RAM cap, not from
         // ktest's image (core/ktest/src/frame_pool.rs).
-        if syscall::aspace_query(aspace, va).is_err()
+        if crate::page_view::is_mapped(reader, va) != Ok(true)
         {
             notification_send(done_slot, done_bit | ERROR_BIT).ok();
             thread_exit();

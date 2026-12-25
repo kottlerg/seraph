@@ -201,13 +201,13 @@ pub enum Ticked
 }
 
 /// Charge one tick to `current` and advance the fair clock. A turn the thread
-/// holds is charged before its slice, cut to the level recorded for it as the
-/// slice is ([`turn::charge_tick`]): while it lasts the slice is left as it
-/// is. A running thread that a due tail thread, or a passed one it has run its
-/// quantum ahead of, is to go before (`PerCpuScheduler::fair_tick`) is asked to
-/// leave for the front segment, keeping its turn and the rest of its slice
-/// (core/kernel/docs/scheduler.md § Timer-Driven Preemption); one whose slice
-/// expires leaves at this tick anyway.
+/// holds is charged before its slice ([`turn::charge_tick`]): while it lasts
+/// the slice is left as it is. A running thread that a due tail thread, or a
+/// passed one it has run its quantum ahead of, is to go before
+/// (`PerCpuScheduler::fair_tick`) is asked to leave for the front segment,
+/// keeping its turn and the rest of its slice (core/kernel/docs/scheduler.md §
+/// Timer-Driven Preemption); one whose slice expires leaves at this tick
+/// anyway.
 ///
 /// # Safety
 /// `current` is the running thread of `sched`'s CPU, whose lock the caller
@@ -223,7 +223,7 @@ pub unsafe fn tick(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) ->
     // CPU's tick under the lock held here.
     let remaining = unsafe { (*current).slice_remaining };
     // SAFETY: current is this CPU's running thread (contract).
-    let charge = unsafe { turn::charge_tick(current, sched.current_level()) };
+    let charge = unsafe { turn::charge_tick(current) };
     let charged = match charge
     {
         TickCharge::Callers | TickCharge::OwnTurn => Some((remaining, false)),
@@ -254,7 +254,7 @@ pub unsafe fn tick(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) ->
 /// The requeue a return to user mode owes `current` for a debt or a request
 /// that names it, taking both: an expired slice a tick left owed sends it to
 /// its queue's tail ([`Requeue::Always`]), as the tick would have; otherwise a
-/// displacement request, at a fair level recorded and not stale
+/// displacement request, at a fair level
 /// (`PerCpuScheduler::takes_displacement`), sends it into the front segment
 /// behind the passes there ([`Requeue::Displaced`]), so a passed thread or a due
 /// tail thread runs before it. `None` when neither names it.

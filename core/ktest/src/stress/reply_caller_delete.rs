@@ -81,7 +81,7 @@
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_info, ipc_buffer_set,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_info,
     notification_send, notification_wait, notification_wait_timeout, system_info, thread_exit,
     thread_set_affinity,
 };
@@ -347,8 +347,17 @@ fn run_round(
     cycle: u32,
 ) -> Result<u64, &'static str>
 {
-    let caller =
-        spawn::new_child(ctx).map_err(|_| "stress::reply_caller_delete: spawn caller failed")?;
+    // The faulting caller uses no IPC buffer.
+    let ipc_buffer = if kind == KIND_FAULT
+    {
+        0
+    }
+    else
+    {
+        core::ptr::addr_of_mut!(CALLER_IPC_BUF) as u64
+    };
+    let caller = spawn::new_child_with_buffer(ctx, ipc_buffer)
+        .map_err(|_| "stress::reply_caller_delete: spawn caller failed")?;
     let c_ep = cap_copy(round.ep, caller.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "stress::reply_caller_delete: cap_copy caller ep failed");
     let c_done = cap_copy(round.done, caller.cs, RIGHTS_SIGNAL)
@@ -463,8 +472,8 @@ fn run_round(
 /// reply transfers copied into its `CSpace`.
 fn start_server(ctx: &TestContext, round: &mut Round, kind: u32, cycle: u32) -> TestResult
 {
-    let server =
-        spawn::new_child(ctx).map_err(|_| "stress::reply_caller_delete: spawn server failed")?;
+    let server = spawn::new_child_with_buffer(ctx, core::ptr::addr_of_mut!(SERVER_IPC_BUF) as u64)
+        .map_err(|_| "stress::reply_caller_delete: spawn server failed")?;
     let cs = server.cs;
     round.server = Some(server);
     let s_ep = cap_copy(round.ep, cs, RIGHTS_EP_RECEIVE)
@@ -607,16 +616,7 @@ extern "C" fn server_entry(arg: u64) -> !
     // SAFETY: arg is SERVER_ARGS entry 0's address, published before the start.
     let args: ServerArgs = unsafe { spawn::child_args(arg) };
     let buf = core::ptr::addr_of_mut!(SERVER_IPC_BUF).cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        BAD_SERVER.record(0);
-        notification_send(args.done, BIT_SERVER_BAD).ok();
-        thread_exit()
-    }
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is the IPC buffer this thread was created with.
     let msg = match unsafe { ipc::ipc_recv(args.ep, buf) }
     {
         Ok(msg) => msg,
@@ -661,7 +661,7 @@ extern "C" fn server_entry(arg: u64) -> !
         KIND_DATA => IpcMessage::builder(REPLY_LABEL).word(0, REPLY_WORD).build(),
         _ => IpcMessage::new(FAULT_REPLY_RESUME),
     };
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is the IPC buffer this thread was created with.
     let bit = match unsafe { ipc::ipc_reply(&reply, buf) }
     {
         Ok(()) => BIT_REPLY_OK,
@@ -704,18 +704,9 @@ extern "C" fn caller_entry(arg: u64) -> !
 {
     let (ep, done) = unpack(arg);
     let buf = core::ptr::addr_of_mut!(CALLER_IPC_BUF).cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        BAD_CALLER.record(0);
-        notification_send(done, BIT_CALLER_BAD).ok();
-        thread_exit()
-    }
     // A failed send fails the controller's bounded wait for the bit.
     notification_send(done, BIT_CALLING).ok();
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is the IPC buffer this thread was created with.
     let bit = match unsafe { ipc::ipc_call(ep, &IpcMessage::new(CALL_LABEL), buf) }
     {
         Ok(reply)

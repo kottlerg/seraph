@@ -6,14 +6,11 @@
 //! Tier 1 tests for IPC syscalls.
 //!
 //! Covers: `SYS_IPC_CALL`, `SYS_IPC_REPLY`, `SYS_IPC_RECV`,
-//! `SYS_IPC_REPLY_RECV`, `SYS_IPC_BUFFER_SET`.
+//! `SYS_IPC_REPLY_RECV`, and the IPC buffer of `SYS_CAP_CREATE_THREAD`.
 //!
-//! `SYS_IPC_BUFFER_SET`'s success path is tested implicitly: `run()` registers
-//! the harness thread's buffer before any test executes and each child entry
-//! registers its own, so any IPC test failure would surface a missing or broken
-//! registration. Only the rejection path is tested directly
-//! (`ipc_buffer_misaligned_err`); re-registering the harness thread's buffer
-//! would disturb the global registration.
+//! The kernel creates the harness thread with its buffer, and each child that
+//! uses one is created with its own, so a broken buffer fails the tests that
+//! send through it. `buffer_address_err` tests the addresses a create refuses.
 //!
 //! The round-trip test spawns a child thread as the "caller" and uses the main
 //! ktest thread as the "server". The child calls the endpoint, the server
@@ -22,8 +19,7 @@
 use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification, cap_create_thread,
-    cap_delete, cap_derive, ipc_buffer_set, notification_send, notification_wait, thread_configure,
-    thread_exit, thread_sleep, thread_start,
+    cap_delete, cap_derive, notification_send, notification_wait, thread_exit, thread_sleep,
 };
 use syscall_abi::RIGHTS_EP_SEND_GRANT;
 
@@ -145,8 +141,11 @@ pub fn call_reply_recv(ctx: &TestContext) -> TestResult
         .map_err(|_| "cap_create_notification for IPC notify failed")?;
 
     // Build child CSpace: endpoint (SEND | GRANT) + notify notification (NOTIFY only).
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "ipc::call_reply_recv: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "ipc::call_reply_recv: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep into child CSpace failed")?;
     let child_notify = cap_copy(notify, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -171,7 +170,7 @@ pub fn call_reply_recv(ctx: &TestContext) -> TestResult
         .map_err(|_| "ipc::call_reply_recv: configure_and_start failed")?;
 
     // Server: wait for the child's IPC call.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }.map_err(|_| "ipc_recv failed")?;
     if msg.label != 0xCAFE
     {
@@ -179,7 +178,7 @@ pub fn call_reply_recv(ctx: &TestContext) -> TestResult
     }
 
     // Reply with label 0xBEEF and no data or caps.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0xBEEF), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply failed")?;
 
@@ -223,8 +222,11 @@ pub fn recv_finds_queued_caller(ctx: &TestContext) -> TestResult
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "cap_create_notification for recv_finds_queued_caller failed")?;
 
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "ipc::recv_finds_queued_caller: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(QUEUED_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "ipc::recv_finds_queued_caller: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for recv_finds_queued_caller failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -253,7 +255,7 @@ pub fn recv_finds_queued_caller(ctx: &TestContext) -> TestResult
     thread_sleep(1).map_err(|_| "thread_sleep for recv_finds_queued_caller failed")?;
 
     // Now call ipc_recv — the child should be on the send queue.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for recv_finds_queued_caller failed")?;
     if msg.label != 0xFACE
@@ -261,7 +263,7 @@ pub fn recv_finds_queued_caller(ctx: &TestContext) -> TestResult
         return Err("ipc_recv returned wrong label (expected 0xFACE)");
     }
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0xC0DE), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply for recv_finds_queued_caller failed")?;
 
@@ -279,20 +281,37 @@ pub fn recv_finds_queued_caller(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── SYS_IPC_BUFFER_SET negative ──────────────────────────────────────────────
+// ── SYS_CAP_CREATE_THREAD's IPC buffer (negative) ────────────────────────────
 
-/// `ipc_buffer_set` with a non-page-aligned address must return an error.
-///
-/// Address 1 is obviously not page-aligned; the kernel must reject it before
-/// modifying any state, so the currently registered buffer remains valid.
-pub fn ipc_buffer_misaligned_err(_ctx: &TestContext) -> TestResult
+/// A thread create refuses an IPC buffer address that is not page-aligned or
+/// not in the user range (`InvalidAddress`), and takes no memory for it.
+pub fn buffer_address_err(ctx: &TestContext) -> TestResult
 {
-    // SAFETY: address 1 is not page-aligned, so the kernel registers nothing (the
-    // test's premise) and ktest's registered buffer stays as it was.
-    let err = unsafe { ipc_buffer_set(1) };
-    if err.is_ok()
+    /// The first page of the upper half, outside every user range.
+    const UPPER_HALF: u64 = 1 << 63;
+
+    let cs = cap_create_cspace(ctx.memory_base, 4)
+        .map_err(|_| "ipc::buffer_address_err: cap_create_cspace failed")?;
+    let available = || {
+        syscall::cap_info(ctx.memory_base, syscall_abi::CAP_INFO_MEMORY_AVAILABLE)
+            .map_err(|_| "ipc::buffer_address_err: cap_info(available) failed")
+    };
+    let before = available()?;
+    let refused = [1, (ctx.ipc_buf as u64).wrapping_add(8), UPPER_HALF]
+        .iter()
+        .all(|&buffer| {
+            cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, buffer)
+                == Err(syscall_abi::SyscallError::InvalidAddress as i64)
+        });
+    let after = available()?;
+    cap_delete(cs).map_err(|_| "ipc::buffer_address_err: cap_delete cs failed")?;
+    if !refused
     {
-        return Err("ipc_buffer_set with non-page-aligned address should fail");
+        return Err("ipc::buffer_address_err: a bad IPC buffer address was not refused");
+    }
+    if after != before
+    {
+        return Err("ipc::buffer_address_err: a refused create kept memory");
     }
     Ok(())
 }
@@ -310,7 +329,7 @@ pub fn send_insufficient_rights_err(ctx: &TestContext) -> TestResult
         cap_derive(ep, RIGHTS_RECV_ONLY).map_err(|_| "cap_derive for send_rights test failed")?;
 
     // ipc_call requires SEND right.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let err = unsafe { ipc::ipc_call(recv_only, &IpcMessage::new(0xABCD), ctx.ipc_buf) };
     if err.is_ok()
     {
@@ -340,8 +359,11 @@ pub fn call_with_data_words(ctx: &TestContext) -> TestResult
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "cap_create_notification for data_words test failed")?;
 
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "ipc::call_with_data_words: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(DATA_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "ipc::call_with_data_words: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for data_words test failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -365,7 +387,7 @@ pub fn call_with_data_words(ctx: &TestContext) -> TestResult
         .map_err(|_| "ipc::call_with_data_words: configure_and_start failed")?;
 
     // Server: receive the call.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for data_words test failed")?;
     if msg.label != 0xDA7A
@@ -381,7 +403,7 @@ pub fn call_with_data_words(ctx: &TestContext) -> TestResult
     let word0 = msg.word(0);
     let word1 = msg.word(1);
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply for data_words test failed")?;
 
@@ -425,8 +447,11 @@ pub fn call_with_cap_transfer(ctx: &TestContext) -> TestResult
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "cap_create_notification for cap_xfer test failed")?;
 
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "ipc::call_with_cap_transfer: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(CAP_XFER_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "ipc::call_with_cap_transfer: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for cap_xfer test failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -455,7 +480,7 @@ pub fn call_with_cap_transfer(ctx: &TestContext) -> TestResult
     .map_err(|_| "ipc::call_with_cap_transfer: configure_and_start failed")?;
 
     // Server: receive the call with cap transfer.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for cap_xfer test failed")?;
     if msg.label != 0xCAFE
@@ -477,17 +502,17 @@ pub fn call_with_cap_transfer(ctx: &TestContext) -> TestResult
         .ok_or("expected 1 transferred cap, got different count")?;
     let send_result = syscall::notification_send(transferred_sig, 0x1);
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply for cap_xfer test failed")?;
 
     // The capless call that follows delivers no cap, so the kernel leaves the
     // cap result block holding the first delivery's handle; the message must
     // carry no cap all the same.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let capless = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv of the capless call for cap_xfer test failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply to the capless call for cap_xfer test failed")?;
 
@@ -535,8 +560,11 @@ pub fn recv_delivers_badge(ctx: &TestContext) -> TestResult
     let badged_ep = syscall::cap_derive_badge(ep, RIGHTS_EP_SEND_GRANT, 0x1234)
         .map_err(|_| "cap_derive_badge for recv_delivers_badge failed")?;
 
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "ipc::recv_delivers_badge: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(BADGE_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "ipc::recv_delivers_badge: spawn::new_child failed")?;
     let child_ep = cap_copy(badged_ep, child.cs, syscall::RIGHTS_ALL)
         .map_err(|_| "cap_copy badged ep for recv_delivers_badge failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -560,7 +588,7 @@ pub fn recv_delivers_badge(ctx: &TestContext) -> TestResult
         .map_err(|_| "ipc::recv_delivers_badge: configure_and_start failed")?;
 
     // Server: receive and check badge.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for recv_delivers_badge failed")?;
 
@@ -574,7 +602,7 @@ pub fn recv_delivers_badge(ctx: &TestContext) -> TestResult
     }
 
     // Reply so child can finish.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply for recv_delivers_badge failed")?;
 
@@ -602,8 +630,11 @@ pub fn recv_unbadged_returns_zero(ctx: &TestContext) -> TestResult
         .map_err(|_| "cap_create_notification for recv_unbadged failed")?;
 
     // Give child an unbadged send+grant cap (regular derive, no badge).
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "ipc::recv_unbadged_returns_zero: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "ipc::recv_unbadged_returns_zero: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for recv_unbadged failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -627,7 +658,7 @@ pub fn recv_unbadged_returns_zero(ctx: &TestContext) -> TestResult
     unsafe { crate::spawn::configure_and_start(&child, caller_entry, stack_top, child_arg) }
         .map_err(|_| "ipc::recv_unbadged_returns_zero: configure_and_start failed")?;
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for recv_unbadged failed")?;
 
@@ -640,7 +671,7 @@ pub fn recv_unbadged_returns_zero(ctx: &TestContext) -> TestResult
         return Err("recv_unbadged: badge should be 0 for unbadged cap");
     }
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0xBEEF), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply for recv_unbadged failed")?;
 
@@ -700,17 +731,9 @@ extern "C" fn caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(CALLER_IPC_PAGE));
-    // SAFETY: `CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(notify_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     // Call the server. Blocks until server calls ipc_reply.
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let reply = unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(0xCAFE), buf_addr as *mut u64) };
     match reply
     {
@@ -746,17 +769,9 @@ extern "C" fn queued_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(QUEUED_CALLER_IPC_PAGE));
-    // SAFETY: `QUEUED_CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     // ipc_call with no server yet — blocks on the endpoint's send queue.
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let reply = unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(0xFACE), buf_addr as *mut u64) };
     match reply
     {
@@ -773,8 +788,8 @@ extern "C" fn queued_caller_entry(arg: u64) -> !
     thread_exit()
 }
 
-/// Child for `call_with_data_words`: registers its IPC buffer, builds a two-word
-/// message, then calls.
+/// Child for `call_with_data_words`, created with an IPC buffer: builds a
+/// two-word message, then calls.
 ///
 /// `arg`: address of the child's [`EpDoneArgs`].
 extern "C" fn data_caller_entry(arg: u64) -> !
@@ -786,21 +801,13 @@ extern "C" fn data_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(DATA_CALLER_IPC_PAGE));
-    // SAFETY: `DATA_CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     let msg = IpcMessage::builder(0xDA7A)
         .word(0, 0xAAAA_BBBB)
         .word(1, 0xCCCC_DDDD)
         .build();
 
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     match unsafe { ipc::ipc_call(ep_slot, &msg, buf_addr as *mut u64) }
     {
         Ok(_) => notification_send(done_slot, 0xDEAD).ok(),
@@ -822,14 +829,6 @@ extern "C" fn cap_xfer_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(CAP_XFER_CALLER_IPC_PAGE));
-    // SAFETY: `CAP_XFER_CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     // Create a notification in the child's CSpace.
     let Ok(sig) = syscall::cap_create_notification(memory_slot)
@@ -841,10 +840,10 @@ extern "C" fn cap_xfer_caller_entry(arg: u64) -> !
 
     // Call with 1 cap to transfer, then once with none.
     let msg = IpcMessage::builder(0xCAFE).cap(sig).build();
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let with_cap = unsafe { ipc::ipc_call(ep_slot, &msg, buf_addr as *mut u64) };
     let capless = with_cap.and_then(|_| {
-        // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+        // SAFETY: buf_addr is the IPC buffer this thread was created with.
         unsafe {
             ipc::ipc_call(
                 ep_slot,
@@ -873,16 +872,8 @@ extern "C" fn badge_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(BADGE_CALLER_IPC_PAGE));
-    // SAFETY: `BADGE_CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     match unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(0xD00D), buf_addr as *mut u64) }
     {
         Ok(_) => notification_send(done_slot, 0xDEAD).ok(),
@@ -918,8 +909,11 @@ pub fn recv_snapshot_survives_buffer_clobber(ctx: &TestContext) -> TestResult
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "cap_create_notification for snapshot test failed")?;
 
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "ipc::recv_snapshot_survives_buffer_clobber: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(SNAPSHOT_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "ipc::recv_snapshot_survives_buffer_clobber: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for snapshot test failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -945,7 +939,7 @@ pub fn recv_snapshot_survives_buffer_clobber(ctx: &TestContext) -> TestResult
     .map_err(|_| "ipc::recv_snapshot_survives_buffer_clobber: configure_and_start failed")?;
 
     // Server: receive the call with two known data words.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for snapshot test failed")?;
     if msg.label != 0x5A15
@@ -967,7 +961,7 @@ pub fn recv_snapshot_survives_buffer_clobber(ctx: &TestContext) -> TestResult
         // SAFETY: i is bounded by MSG_DATA_WORDS_MAX, well within the 4 KiB
         // IPC buffer page.
         let slot = unsafe { ctx.ipc_buf.add(i) };
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer, and
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer, and
         // `slot` is a word inside it.
         unsafe { core::ptr::write_volatile(slot, 0xDEAD_BEEF_DEAD_BEEF) };
     }
@@ -976,7 +970,7 @@ pub fn recv_snapshot_survives_buffer_clobber(ctx: &TestContext) -> TestResult
     let word0 = msg.word(0);
     let word1 = msg.word(1);
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply for snapshot test failed")?;
 
@@ -1009,14 +1003,6 @@ extern "C" fn snapshot_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(SNAPSHOT_CALLER_IPC_PAGE));
-    // SAFETY: `SNAPSHOT_CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     // One word more than the message registers carry, so the message
     // travels in the server's IPC buffer, which the test then clobbers.
@@ -1026,7 +1012,7 @@ extern "C" fn snapshot_caller_entry(arg: u64) -> !
         .word_count(syscall_abi::MSG_REGS_DATA_MAX + 1)
         .build();
 
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     match unsafe { ipc::ipc_call(ep_slot, &msg, buf_addr as *mut u64) }
     {
         Ok(_) => notification_send(done_slot, 0xDEAD).ok(),
@@ -1081,7 +1067,7 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
     // pool shape is part of the test contract, so this site bypasses
     // `spawn::new_child` per the convention documented in
     // `crate::spawn::new_child_at`.
-    let child_cs = cap_create_cspace(ctx.memory_base, 0, 2)
+    let child_cs = cap_create_cspace(ctx.memory_base, 2)
         .map_err(|_| "cap_create_cspace for reply_oom test failed")?;
     let child_ep = cap_copy(ep, child_cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for reply_oom test failed")?;
@@ -1105,27 +1091,27 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
         )
     };
 
-    let child_th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, child_cs, 0, 0)
-        .map_err(|_| "cap_create_thread for reply_oom test failed")?;
+    let child_th = cap_create_thread(
+        ctx.memory_base,
+        ctx.aspace_cap,
+        child_cs,
+        0,
+        0,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(REPLY_OOM_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "cap_create_thread for reply_oom test failed")?;
     let mut child = crate::spawn::SpawnedChild {
         th: child_th,
         cs: child_cs,
     };
     // SAFETY: `REPLY_OOM_STACK` is a static stack, reached only through `addr_of!`.
     let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(REPLY_OOM_STACK)) };
-    // SAFETY: the entry is an `extern "C" fn(u64) -> !` of the entry ABI, and the
-    // stack is this child's own, on which no other live thread runs (`ChildStack`'s
-    // rule, as noted where the stack is chosen).
+    // SAFETY: the stack is `REPLY_OOM_STACK`, this child's own `ChildStack`, on
+    // which no other live thread runs (`ChildStack`'s rule).
     unsafe {
-        thread_configure(
-            child_th,
-            reply_oom_caller_entry as *const () as u64,
-            stack_top,
-            child_arg,
-        )
+        crate::spawn::configure_and_start(&child, reply_oom_caller_entry, stack_top, child_arg)
     }
-    .map_err(|_| "thread_configure for reply_oom test failed")?;
-    thread_start(child_th).map_err(|_| "thread_start for reply_oom test failed")?;
+    .map_err(|_| "start of the reply_oom child failed")?;
 
     // Wait until the child has filled its CSpace and is about to ipc_call.
     let ready_bits =
@@ -1140,19 +1126,19 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
     // `pre_allocate(MSG_CAP_SLOTS_MAX)` succeeds; only the child's general
     // slots are exhausted. Reply with four caps: they take the child's
     // reserve.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for reply_oom test failed")?;
     if msg.label != 0xCAFE
     {
         return Err("reply_oom: ipc_recv returned wrong label");
     }
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&four_cap_message(0xBEEF, reserve_caps), ctx.ipc_buf) }
         .map_err(|_| "reply_oom: the reply into the caller's reserve failed")?;
 
     // The second call: the reserve is spent.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "second ipc_recv for reply_oom test failed")?;
     if msg.label != 0xCAFE
@@ -1165,7 +1151,7 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
     // OutOfMemory to the server *and* wakes the caller with the
     // synthetic IPC_REPLY_TRANSFER_FAILED label.
     let cap_reply = IpcMessage::builder(0xBEEF).cap(xfer).build();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let attempt = unsafe { ipc::ipc_reply(&cap_reply, ctx.ipc_buf) };
     match attempt
     {
@@ -1183,9 +1169,7 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
         notification_wait(done).map_err(|_| "notification_wait(done) for reply_oom failed")?;
     if done_bits != 0xFA11
     {
-        return Err(
-            "reply_oom: child did not get 4 caps, then IPC_REPLY_TRANSFER_FAILED, then the third reply",
-        );
+        return Err("reply_oom: child did not get 4 caps, a transfer-failed reply, then the third");
     }
 
     child.delete_thread().ok();
@@ -1209,14 +1193,14 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
 /// (core/kernel/docs/scheduler.md § Time Slice Policy, "Lent turns").
 fn serve_call_after_failed_reply(ctx: &TestContext, ep: u64) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "reply_oom: ipc_recv after the failed reply failed")?;
     if msg.label != 0xCA11
     {
         return Err("reply_oom: the call after the failed reply had the wrong label");
     }
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0xD0E), ctx.ipc_buf) }
         .map_err(|_| "reply_oom: the reply after the failed reply failed")
 }
@@ -1226,11 +1210,11 @@ fn serve_call_after_failed_reply(ctx: &TestContext, ep: u64) -> TestResult
 /// `Result` of a whole message takes no stack of its own in the caller.
 ///
 /// # Safety
-/// `buf` is the calling thread's registered IPC buffer.
+/// `buf` is the calling thread's IPC buffer.
 #[inline(never)]
 unsafe fn call_reply_label(ep: u64, label: u64, buf: u64) -> Option<(u64, usize)>
 {
-    // SAFETY: buf is the calling thread's registered IPC buffer (contract).
+    // SAFETY: buf is the calling thread's IPC buffer (contract).
     unsafe { ipc::ipc_call(ep, &IpcMessage::new(label), buf as *mut u64) }
         .ok()
         .map(|msg| (msg.label, msg.caps().len()))
@@ -1260,8 +1244,8 @@ fn four_cap_message(label: u64, caps: [u64; 4]) -> IpcMessage
         .build()
 }
 
-/// Child for `reply_oom_wakes_caller_with_transfer_failed`: registers IPC
-/// buffer, fills its own `CSpace`'s general slots, signals readiness, then
+/// Child for `reply_oom_wakes_caller_with_transfer_failed`, created with an
+/// IPC buffer: fills its own `CSpace`'s general slots, signals readiness, then
 /// issues three `ipc_call`s. Reports `0xFA11` if the first reply delivers four
 /// caps, the second is the kernel-synthesised `IPC_REPLY_TRANSFER_FAILED`
 /// label, and the third is the server's `0xD0E`, `0xBAD` otherwise.
@@ -1276,14 +1260,6 @@ extern "C" fn reply_oom_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(REPLY_OOM_CALLER_IPC_PAGE));
-    // SAFETY: `REPLY_OOM_CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(ready_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     // Saturate the child's general slots, leaving only the IPC receive
     // reserve. Bounded loop guards against an unbounded CSpace if the test
@@ -1304,7 +1280,7 @@ extern "C" fn reply_oom_caller_entry(arg: u64) -> !
 
     notification_send(ready_slot, 0x1).ok();
 
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let first = unsafe { call_reply_label(ep_slot, 0xCAFE, buf_addr) };
     let reserve_filled = first == Some((0xBEEF, 4));
     // SAFETY: as above.
@@ -1355,7 +1331,7 @@ pub fn call_stale_cap_handle_rejected(ctx: &TestContext) -> TestResult
     }
 
     let msg = IpcMessage::builder(0x57A1).cap(victim).build();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let attempt = unsafe { ipc::ipc_call(ep, &msg, ctx.ipc_buf) };
     let outcome = match attempt
     {
@@ -1389,7 +1365,7 @@ pub fn call_duplicate_cap_slot_rejected(ctx: &TestContext) -> TestResult
         .map_err(|_| "cap_create_notification for call_dup test failed")?;
 
     let msg = IpcMessage::builder(0xD0D0).cap(xfer).cap(xfer).build();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let attempt = unsafe { ipc::ipc_call(ep, &msg, ctx.ipc_buf) };
     match attempt
     {
@@ -1425,8 +1401,11 @@ pub fn reply_duplicate_cap_slot_rejected(ctx: &TestContext) -> TestResult
     let xfer = cap_create_notification(ctx.memory_base)
         .map_err(|_| "cap_create_notification(xfer) for reply_dup test failed")?;
 
-    let mut child =
-        crate::spawn::new_child(ctx).map_err(|_| "reply_dup: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(DUP_REPLY_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "reply_dup: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for reply_dup test failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -1451,7 +1430,7 @@ pub fn reply_duplicate_cap_slot_rejected(ctx: &TestContext) -> TestResult
     .map_err(|_| "reply_dup: configure_and_start failed")?;
 
     // Receive the child's call, then reply with one slot repeated.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for reply_dup test failed")?;
     if msg.label != 0xCAFE
@@ -1459,7 +1438,7 @@ pub fn reply_duplicate_cap_slot_rejected(ctx: &TestContext) -> TestResult
         return Err("reply_dup: ipc_recv returned wrong label");
     }
     let cap_reply = IpcMessage::builder(0xBEEF).cap(xfer).cap(xfer).build();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let attempt = unsafe { ipc::ipc_reply(&cap_reply, ctx.ipc_buf) };
     match attempt
     {
@@ -1488,7 +1467,7 @@ pub fn reply_duplicate_cap_slot_rejected(ctx: &TestContext) -> TestResult
 }
 
 /// Child for `reply_duplicate_cap_slot_rejected` and
-/// `reply_stale_cap_handle_rejected`: registers its IPC buffer and issues
+/// `reply_stale_cap_handle_rejected`, created with an IPC buffer: issues
 /// an `ipc_call`; reports `0xFA11` if the kernel-synthesised
 /// `IPC_REPLY_TRANSFER_FAILED` label arrives, `0xBAD` otherwise.
 extern "C" fn dup_reply_caller_entry(arg: u64) -> !
@@ -1500,16 +1479,8 @@ extern "C" fn dup_reply_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(DUP_REPLY_CALLER_IPC_PAGE));
-    // SAFETY: `DUP_REPLY_CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let reply = unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(0xCAFE), buf_addr as *mut u64) };
     let bits = match reply
     {
@@ -1569,8 +1540,11 @@ pub fn reply_stale_cap_handle_rejected(ctx: &TestContext) -> TestResult
         return Err("reply_stale: freed slot was not recycled once per create");
     }
 
-    let mut child =
-        crate::spawn::new_child(ctx).map_err(|_| "reply_stale: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(DUP_REPLY_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "reply_stale: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for reply_stale test failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -1595,7 +1569,7 @@ pub fn reply_stale_cap_handle_rejected(ctx: &TestContext) -> TestResult
     .map_err(|_| "reply_stale: configure_and_start failed")?;
 
     // Receive the child's call, then reply naming the stale handle.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for reply_stale test failed")?;
     if msg.label != 0xCAFE
@@ -1603,7 +1577,7 @@ pub fn reply_stale_cap_handle_rejected(ctx: &TestContext) -> TestResult
         return Err("reply_stale: ipc_recv returned wrong label");
     }
     let cap_reply = IpcMessage::builder(0xBEEF).cap(victim).build();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let attempt = unsafe { ipc::ipc_reply(&cap_reply, ctx.ipc_buf) };
     match attempt
     {
@@ -1653,8 +1627,11 @@ pub fn call_four_caps_transfer(ctx: &TestContext) -> TestResult
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "cap_create_notification for four_caps test failed")?;
 
-    let mut child =
-        crate::spawn::new_child(ctx).map_err(|_| "four_caps: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(FOUR_CAPS_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "four_caps: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cap_copy ep for four_caps test failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -1682,7 +1659,7 @@ pub fn call_four_caps_transfer(ctx: &TestContext) -> TestResult
     }
     .map_err(|_| "four_caps: configure_and_start failed")?;
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "ipc_recv for four_caps test failed")?;
     if msg.label != 0x4CA5
@@ -1710,7 +1687,7 @@ pub fn call_four_caps_transfer(ctx: &TestContext) -> TestResult
         }
     }
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "ipc_reply for four_caps test failed")?;
     notification_wait(done).map_err(|_| "notification_wait for four_caps test failed")?;
@@ -1743,14 +1720,6 @@ extern "C" fn four_caps_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(FOUR_CAPS_CALLER_IPC_PAGE));
-    // SAFETY: `FOUR_CAPS_CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     let mut caps = [0u64; 4];
     for c in &mut caps
@@ -1770,7 +1739,7 @@ extern "C" fn four_caps_caller_entry(arg: u64) -> !
         .cap(caps[2])
         .cap(caps[3])
         .build();
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     match unsafe { ipc::ipc_call(ep_slot, &msg, buf_addr as *mut u64) }
     {
         Ok(_) => notification_send(done_slot, 0xD00D).ok(),
@@ -1811,7 +1780,7 @@ pub fn recv_succeeds_on_exhausted_general_slots(ctx: &TestContext) -> TestResult
     // contract: the victim fills its general slots. Bypasses
     // `spawn::new_child` per the convention documented in
     // `crate::spawn::new_child_at`.
-    let victim_cs = cap_create_cspace(ctx.memory_base, 0, 2)
+    let victim_cs = cap_create_cspace(ctx.memory_base, 2)
         .map_err(|_| "recv_reserve: cap_create_cspace failed")?;
     let victim_ep = cap_copy(ep, victim_cs, syscall_abi::RIGHTS_EP_RECEIVE)
         .map_err(|_| "recv_reserve: cap_copy ep failed")?;
@@ -1842,14 +1811,28 @@ pub fn recv_succeeds_on_exhausted_general_slots(ctx: &TestContext) -> TestResult
         )
     };
 
-    let victim_th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, victim_cs, 0, 0)
-        .map_err(|_| "recv_reserve: cap_create_thread(victim) failed")?;
+    let victim_th = cap_create_thread(
+        ctx.memory_base,
+        ctx.aspace_cap,
+        victim_cs,
+        0,
+        0,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(RECV_RESERVE_VICTIM_IPC_PAGE)),
+    )
+    .map_err(|_| "recv_reserve: cap_create_thread(victim) failed")?;
     let mut victim = crate::spawn::SpawnedChild {
         th: victim_th,
         cs: victim_cs,
     };
-    let caller_th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
-        .map_err(|_| "recv_reserve: cap_create_thread(caller) failed")?;
+    let caller_th = cap_create_thread(
+        ctx.memory_base,
+        ctx.aspace_cap,
+        ctx.cspace_cap,
+        0,
+        0,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(RECV_RESERVE_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "recv_reserve: cap_create_thread(caller) failed")?;
 
     let outcome = recv_reserve_drive(
         [victim_th, caller_th],
@@ -1930,14 +1913,6 @@ extern "C" fn recv_reserve_victim_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(RECV_RESERVE_VICTIM_IPC_PAGE));
-    // SAFETY: `RECV_RESERVE_VICTIM_IPC_PAGE` is this child's own IPC page, used by one thread at
-    // a time (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     // General allocations fail first, with a caller-visible OutOfMemory.
     let mut filled = false;
@@ -1964,14 +1939,14 @@ extern "C" fn recv_reserve_victim_entry(arg: u64) -> !
     let mut rounds: u64 = 0;
     loop
     {
-        // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+        // SAFETY: buf_addr is the IPC buffer this thread was created with.
         match unsafe { ipc::ipc_recv(ep_slot, buf_addr as *mut u64) }
         {
             Ok(msg) if rounds < 8 =>
             {
                 rounds = rounds.saturating_add(1);
                 let reply = IpcMessage::new(msg.caps().len() as u64);
-                // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+                // SAFETY: buf_addr is the IPC buffer this thread was created with.
                 if unsafe { ipc::ipc_reply(&reply, buf_addr as *mut u64) }.is_err()
                 {
                     notification_send(done_slot, 0xBAD).ok();
@@ -2010,14 +1985,6 @@ extern "C" fn recv_reserve_caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(RECV_RESERVE_CALLER_IPC_PAGE));
-    // SAFETY: `RECV_RESERVE_CALLER_IPC_PAGE` is this thread's own IPC page, used by one thread at
-    // a time (`IpcPage`'s rule); no Rust object lives in it, and the thread
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(result_slot, 0xBAD).ok();
-        thread_exit()
-    }
 
     let mut caps = [0u64; 4];
     for c in &mut caps
@@ -2036,7 +2003,7 @@ extern "C" fn recv_reserve_caller_entry(arg: u64) -> !
         .cap(caps[2])
         .cap(caps[3])
         .build();
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let bits = match unsafe { ipc::ipc_call(ep_slot, &msg, buf_addr as *mut u64) }
     {
         Ok(reply) => 0x1000 | (reply.label & 0xFFF),
@@ -2058,6 +2025,17 @@ const WAIT_SLOT_LATE: usize = 2;
 const WAIT_SLOT_REGS_SERVER: usize = 3;
 /// `WaitArgs` slot of `regs_and_buffer_delivery`'s caller.
 const WAIT_SLOT_REGS_CALLER: usize = 4;
+/// `WaitArgs` slot of `regs_round_trip_no_buffer`'s caller.
+const WAIT_SLOT_UNBUFFERED_CALLER: usize = 5;
+/// `WaitArgs` slot of `fault_message_in_registers`' handler.
+const WAIT_SLOT_FAULT_HANDLER: usize = 6;
+/// The slots, and those whose child has no IPC buffer.
+const WAIT_SLOTS: usize = 7;
+const WAIT_SLOTS_UNBUFFERED: [usize; 3] = [
+    WAIT_SLOT_REGS_SERVER,
+    WAIT_SLOT_UNBUFFERED_CALLER,
+    WAIT_SLOT_FAULT_HANDLER,
+];
 
 /// Bound on each wait for a child's report, before `crate::scaled_bound`.
 const WAIT_REPORT_MS: u64 = 5000;
@@ -2078,8 +2056,9 @@ const LATE_CALL_ATTEMPTS: u64 = 50;
 const WAIT_CALL_LABEL: u64 = 0x7001;
 
 /// Arguments of the timed-wait children, handed to their entries by address;
-/// `page` is the address of the child's own IPC page, and `go` a notification
-/// the child waits on (0 for a child that waits on none).
+/// `page` is the address of the child's own IPC page (0 for a child with none),
+/// and `go` a notification the child waits on (0 for a child that waits on
+/// none).
 #[derive(Clone, Copy)]
 struct WaitArgs
 {
@@ -2089,14 +2068,14 @@ struct WaitArgs
     page: u64,
 }
 
-static WAIT_ARGS: ArgBlock<WaitArgs, 5> = ArgBlock::new(WaitArgs {
+static WAIT_ARGS: ArgBlock<WaitArgs, WAIT_SLOTS> = ArgBlock::new(WaitArgs {
     ep: 0,
     done: 0,
     go: 0,
     page: 0,
 });
-static mut WAIT_STACKS: [ChildStack; 5] = [ChildStack::ZERO; 5];
-static mut WAIT_PAGES: [crate::IpcPage; 5] = [crate::IpcPage::ZERO; 5];
+static mut WAIT_STACKS: [ChildStack; WAIT_SLOTS] = [ChildStack::ZERO; WAIT_SLOTS];
+static mut WAIT_PAGES: [crate::IpcPage; WAIT_SLOTS] = [crate::IpcPage::ZERO; WAIT_SLOTS];
 
 /// Microseconds since boot.
 fn now_us() -> Result<u64, &'static str>
@@ -2107,7 +2086,8 @@ fn now_us() -> Result<u64, &'static str>
 
 /// Create a child holding `ep` with `ep_rights`, `done` (NOTIFY), and, when
 /// non-zero, `go` (WAIT), and start it at `entry` on slot `slot` of the
-/// timed-wait stacks and pages.
+/// timed-wait stacks and pages; the child of a slot of
+/// [`WAIT_SLOTS_UNBUFFERED`] is created with no IPC buffer.
 fn start_wait_child(
     ctx: &TestContext,
     ep: u64,
@@ -2118,7 +2098,16 @@ fn start_wait_child(
     entry: extern "C" fn(u64) -> !,
 ) -> Result<crate::spawn::SpawnedChild, &'static str>
 {
-    let child = crate::spawn::new_child(ctx).map_err(|_| "ipc wait child: new_child failed")?;
+    let page = if WAIT_SLOTS_UNBUFFERED.contains(&slot)
+    {
+        0
+    }
+    else
+    {
+        crate::IpcPage::addr_at(core::ptr::addr_of_mut!(WAIT_PAGES), slot)?
+    };
+    let child = crate::spawn::new_child_with_buffer(ctx, page)
+        .map_err(|_| "ipc wait child: new_child failed")?;
     let child_ep =
         cap_copy(ep, child.cs, ep_rights).map_err(|_| "ipc wait child: cap_copy ep failed")?;
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -2132,7 +2121,6 @@ fn start_wait_child(
         cap_copy(go, child.cs, syscall_abi::RIGHTS_NTF_WAIT)
             .map_err(|_| "ipc wait child: cap_copy go failed")?
     };
-    let page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(WAIT_PAGES), slot)?;
     // SAFETY: the slot's child has not been started yet.
     let arg = unsafe {
         WAIT_ARGS.publish(
@@ -2509,13 +2497,6 @@ extern "C" fn wait_caller_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry the test published for this child.
     let args: WaitArgs = unsafe { child_args(arg) };
-    // SAFETY: `args.page` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child reaches it
-    // only through the raw address.
-    if unsafe { syscall::ipc_buffer_set(args.page) }.is_err()
-    {
-        wait_child_fail(args)
-    }
     let bits =
         match syscall::raw_ipc_call(args.ep, WAIT_CALL_LABEL, 0, 0, &syscall::MsgRegs::default())
         {
@@ -2534,13 +2515,6 @@ extern "C" fn wait_late_server_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry the test published for this child.
     let args: WaitArgs = unsafe { child_args(arg) };
-    // SAFETY: `args.page` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child reaches it
-    // only through the raw address.
-    if unsafe { syscall::ipc_buffer_set(args.page) }.is_err()
-    {
-        wait_child_fail(args)
-    }
     let bound = crate::scaled_bound(WAIT_REPORT_MS);
     if syscall::raw_ipc_recv_timeout(args.ep, bound).is_err()
     {
@@ -2568,6 +2542,11 @@ const REGS_CALL_LABEL: u64 = 0x7E61;
 const REGS_REPLY_LABEL: u64 = 0x7E62;
 /// Report bits of a register-transport child whose every check passed.
 const REGS_OK: u64 = 0x600D;
+/// Report bits of [`regs_unbuffered_caller_entry`], apart from [`REGS_OK`]'s
+/// and [`WAIT_BAD`]'s: its over-long messages were refused, and its reply
+/// arrived intact.
+const REGS_REFUSED: u64 = 1 << 41;
+const REGS_REPLY_OK: u64 = 1 << 42;
 /// Data words of a message that fills the message registers.
 const REGS_WORDS: syscall::MsgRegs = [
     0x0101_0101_0101_0101,
@@ -2600,7 +2579,7 @@ fn reply_words<const N: usize>(words: &[u64; N]) -> [u64; N]
 ///
 /// # Safety
 ///
-/// `buf` is the calling thread's registered IPC buffer, and `words` is no
+/// `buf` is the calling thread's IPC buffer, and `words` is no
 /// longer than `MSG_DATA_WORDS_MAX`.
 unsafe fn buf_write(buf: *mut u64, words: &[u64])
 {
@@ -2631,12 +2610,11 @@ unsafe fn buf_holds(buf: *const u64, words: &[u64]) -> bool
     })
 }
 
-/// A message of `MSG_REGS_DATA_MAX` data words travels with no IPC buffer
-/// registered on either side, as a call and as its reply, and one of a word
+/// A message of `MSG_REGS_DATA_MAX` data words travels with no IPC buffer on
+/// either side, as a call and as its reply, and one of a word
 /// more is refused `InvalidArgument` there, as a call and as a reply.
 ///
-/// The harness thread deregisters its buffer for the test, and the child
-/// server never registers one.
+/// The caller and the server are children created with no buffer.
 pub fn regs_round_trip_no_buffer(ctx: &TestContext) -> TestResult
 {
     let ep = cap_create_endpoint(ctx.memory_base)
@@ -2649,68 +2627,67 @@ pub fn regs_round_trip_no_buffer(ctx: &TestContext) -> TestResult
     result
 }
 
-/// The results of [`regs_unbuffered_calls`]: the over-long call and reply,
-/// the round trip's reply, and the server child.
-type UnbufferedCalls = (
-    Result<syscall::IpcDelivery, i64>,
-    Result<(), i64>,
-    Result<syscall::IpcDelivery, i64>,
-    crate::spawn::SpawnedChild,
-);
-
 fn regs_round_trip_no_buffer_on(ctx: &TestContext, ep: u64, done: u64) -> TestResult
 {
-    // SAFETY: deregistering (0) dedicates no page.
-    unsafe { ipc_buffer_set(0) }
-        .map_err(|_| "ipc::regs_round_trip_no_buffer: ipc_buffer_set(0) failed")?;
-    let calls = regs_unbuffered_calls(ctx, ep, done);
-    // SAFETY: ctx.ipc_buf is the page ktest registered at startup, dedicated
-    // to the kernel's IPC access under the contract it was first registered
-    // with; re-registering it restores that state.
-    unsafe { ipc_buffer_set(ctx.ipc_buf as u64) }
-        .map_err(|_| "ipc::regs_round_trip_no_buffer: re-registering the IPC buffer failed")?;
-    let (long_call, long_reply, reply, mut child) = calls?;
-
-    let invalid = Err(syscall_abi::SyscallError::InvalidArgument as i64);
-    if long_call.map(|_| ()) != invalid
-    {
-        return Err("ipc::regs_round_trip_no_buffer: a 7-word call with no buffer was not refused");
-    }
-    if long_reply != invalid
+    let mut caller = start_wait_child(
+        ctx,
+        ep,
+        RIGHTS_EP_SEND_GRANT,
+        done,
+        0,
+        WAIT_SLOT_UNBUFFERED_CALLER,
+        regs_unbuffered_caller_entry,
+    )?;
+    // The caller's refusals come before any server: a long call the kernel
+    // admitted would wait for this one, which would report its length.
+    let refusals = wait_report(done)?;
+    if refusals != REGS_REFUSED
     {
         return Err(
-            "ipc::regs_round_trip_no_buffer: a 7-word reply with no buffer was not refused",
+            "ipc::regs_round_trip_no_buffer: a 7-word call or reply with no buffer was not refused",
         );
     }
-    let reply = reply.map_err(|_| "ipc::regs_round_trip_no_buffer: the 6-word call failed")?;
-    if reply.label != REGS_REPLY_LABEL
-        || reply.data_count != syscall_abi::MSG_REGS_DATA_MAX
-        || reply.cap_count != 0
-        || reply.regs != reply_words(&REGS_WORDS)
+    let mut server = start_wait_child(
+        ctx,
+        ep,
+        syscall_abi::RIGHTS_EP_RECEIVE,
+        done,
+        0,
+        WAIT_SLOT_REGS_SERVER,
+        regs_server_entry,
+    )?;
+    // The two reports may arrive as one word.
+    let mut reports = 0;
+    while reports & (REGS_OK | REGS_REPLY_OK) != REGS_OK | REGS_REPLY_OK
     {
-        return Err("ipc::regs_round_trip_no_buffer: the 6-word reply arrived altered");
+        let bits = wait_report(done)?;
+        if bits & WAIT_BAD == WAIT_BAD
+        {
+            return Err("ipc::regs_round_trip_no_buffer: a 6-word message arrived altered");
+        }
+        reports |= bits;
     }
-    if wait_report(done)? != REGS_OK
+    for child in [&mut caller, &mut server]
     {
-        return Err("ipc::regs_round_trip_no_buffer: the server saw the 6-word call altered");
+        child.delete_thread().ok();
+        child.delete_cspace().ok();
     }
-    child.delete_thread().ok();
-    child.delete_cspace().ok();
     Ok(())
 }
 
-/// With the harness thread's buffer deregistered: an over-long call and
-/// reply, then a round trip of `MSG_REGS_DATA_MAX` words with a server child.
-fn regs_unbuffered_calls(
-    ctx: &TestContext,
-    ep: u64,
-    done: u64,
-) -> Result<UnbufferedCalls, &'static str>
+/// Child caller with no IPC buffer: an over-long call and an over-long reply,
+/// reported as [`REGS_REFUSED`] when both were refused `InvalidArgument`, then
+/// a call of `MSG_REGS_DATA_MAX` words, reported as [`REGS_REPLY_OK`] when its
+/// reply arrived intact; [`WAIT_BAD`] otherwise.
+extern "C" fn regs_unbuffered_caller_entry(arg: u64) -> !
 {
+    // SAFETY: `arg` is the entry the test published for this child.
+    let args: WaitArgs = unsafe { child_args(arg) };
+    let invalid = Err(syscall_abi::SyscallError::InvalidArgument as i64);
     // Nothing receives yet: a long call that passed its checks would wait
     // out its bound, and a long reply that did would find no caller.
     let long_call = syscall::raw_ipc_call_timeout(
-        ep,
+        args.ep,
         REGS_CALL_LABEL,
         syscall_abi::MSG_REGS_DATA_MAX + 1,
         0,
@@ -2723,25 +2700,34 @@ fn regs_unbuffered_calls(
         0,
         &REGS_WORDS,
     );
-    let child = start_wait_child(
-        ctx,
-        ep,
-        syscall_abi::RIGHTS_EP_RECEIVE,
-        done,
-        0,
-        WAIT_SLOT_REGS_SERVER,
-        regs_server_entry,
-    )?;
+    if long_call.map(|_| ()) != invalid || long_reply != invalid
+    {
+        wait_child_fail(args)
+    }
+    notification_send(args.done, REGS_REFUSED).ok();
+
     let bound = u32::try_from(crate::scaled_bound(WAIT_REPORT_MS)).unwrap_or(u32::MAX);
-    let reply = syscall::raw_ipc_call_timeout(
-        ep,
+    let Ok(reply) = syscall::raw_ipc_call_timeout(
+        args.ep,
         REGS_CALL_LABEL,
         syscall_abi::MSG_REGS_DATA_MAX,
         0,
         bound,
         &REGS_WORDS,
-    );
-    Ok((long_call, long_reply, reply, child))
+    )
+    else
+    {
+        wait_child_fail(args)
+    };
+    if reply.label != REGS_REPLY_LABEL
+        || reply.data_count != syscall_abi::MSG_REGS_DATA_MAX
+        || reply.cap_count != 0
+        || reply.regs != reply_words(&REGS_WORDS)
+    {
+        wait_child_fail(args)
+    }
+    notification_send(args.done, REGS_REPLY_OK).ok();
+    thread_exit()
 }
 
 /// Child server with no IPC buffer: receives one call, replies with its
@@ -2799,7 +2785,7 @@ pub fn regs_and_buffer_delivery(ctx: &TestContext) -> TestResult
 fn regs_and_buffer_delivery_on(ctx: &TestContext, ep: u64, done: u64) -> TestResult
 {
     let sentinels = [BUF_SENTINEL; syscall_abi::MSG_REGS_DATA_MAX + 1];
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer, and
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer, and
     // `sentinels` is 7 words long.
     unsafe { buf_write(ctx.ipc_buf, &sentinels) };
     let mut child = start_wait_child(
@@ -2880,13 +2866,6 @@ extern "C" fn regs_caller_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry the test published for this child.
     let args: WaitArgs = unsafe { child_args(arg) };
-    // SAFETY: `args.page` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child reaches it
-    // only through the raw address.
-    if unsafe { syscall::ipc_buffer_set(args.page) }.is_err()
-    {
-        wait_child_fail(args)
-    }
     let buf = args.page as *mut u64;
 
     let Ok(first) = syscall::raw_ipc_call(
@@ -2900,7 +2879,7 @@ extern "C" fn regs_caller_entry(arg: u64) -> !
     {
         wait_child_fail(args)
     };
-    // SAFETY: buf is this thread's registered IPC buffer; the slices are 7
+    // SAFETY: buf is this thread's IPC buffer; the slices are 7
     // words long.
     let first_ok = first.label == REGS_REPLY_LABEL
         && first.data_count == BUF_WORDS.len()
@@ -2941,20 +2920,41 @@ const FAULT_MSG_VA: u64 = 0x3E_A100_0000;
 const FAULT_MSG_BADGE: u64 = 0xFA17_0040;
 static mut FAULT_MSG_STACK: ChildStack = ChildStack::ZERO;
 
+/// Report of [`fault_msg_handler_entry`]: every check passed, or the first
+/// that failed.
+const FAULT_MSG_OK: u64 = 1 << 0;
+const FAULT_MSG_LATE: u64 = 1 << 1;
+const FAULT_MSG_WHOSE: u64 = 1 << 2;
+const FAULT_MSG_COUNTS: u64 = 1 << 3;
+const FAULT_MSG_WORDS: u64 = 1 << 4;
+const FAULT_MSG_REPLY: u64 = 1 << 5;
+
 /// A kernel-made fault message (4 data words) reaches a handler intact in
-/// the message registers, with no IPC buffer registered on the handler.
+/// the message registers, with the handler created without an IPC buffer.
 pub fn fault_message_in_registers(ctx: &TestContext) -> TestResult
 {
     let ep = cap_create_endpoint(ctx.memory_base)
         .map_err(|_| "ipc::fault_message_in_registers: cap_create_endpoint failed")?;
-    let result = fault_message_in_registers_on(ctx, ep);
+    let done = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "ipc::fault_message_in_registers: cap_create_notification failed")?;
+    let result = fault_message_in_registers_on(ctx, ep, done);
     cap_delete(ep).ok();
+    cap_delete(done).ok();
     result
 }
 
-fn fault_message_in_registers_on(ctx: &TestContext, ep: u64) -> TestResult
+fn fault_message_in_registers_on(ctx: &TestContext, ep: u64, done: u64) -> TestResult
 {
-    let mut child = crate::spawn::new_child(ctx)
+    let _handler = start_wait_child(
+        ctx,
+        ep,
+        syscall_abi::RIGHTS_EP_RECEIVE,
+        done,
+        0,
+        WAIT_SLOT_FAULT_HANDLER,
+        fault_msg_handler_entry,
+    )?;
+    let child = crate::spawn::new_child(ctx)
         .map_err(|_| "ipc::fault_message_in_registers: spawn::new_child failed")?;
     crate::bind_fault_handler(child.th, ep, FAULT_MSG_BADGE)
         .map_err(|_| "ipc::fault_message_in_registers: bind_fault_handler failed")?;
@@ -2965,46 +2965,64 @@ fn fault_message_in_registers_on(ctx: &TestContext, ep: u64) -> TestResult
     unsafe { crate::spawn::configure_and_start(&child, fault_msg_entry, stack_top, 0) }
         .map_err(|_| "ipc::fault_message_in_registers: configure_and_start failed")?;
 
-    // SAFETY: deregistering (0) dedicates no page.
-    unsafe { ipc_buffer_set(0) }
-        .map_err(|_| "ipc::fault_message_in_registers: ipc_buffer_set(0) failed")?;
-    let fault = syscall::raw_ipc_recv_timeout(ep, crate::scaled_bound(WAIT_REPORT_MS));
-    let killed = fault.as_ref().map_or(Ok(()), |_| {
-        syscall::raw_ipc_reply(
-            syscall_abi::FAULT_REPLY_KILL,
-            0,
-            0,
-            &syscall::MsgRegs::default(),
-        )
-    });
-    // SAFETY: ctx.ipc_buf is the page ktest registered at startup, dedicated
-    // to the kernel's IPC access under the contract it was first registered
-    // with; re-registering it restores that state.
-    unsafe { ipc_buffer_set(ctx.ipc_buf as u64) }
-        .map_err(|_| "ipc::fault_message_in_registers: re-registering the IPC buffer failed")?;
+    match wait_report(done)?
+    {
+        FAULT_MSG_OK => Ok(()),
+        FAULT_MSG_LATE => Err("ipc::fault_message_in_registers: no fault message in time"),
+        FAULT_MSG_WHOSE => Err("ipc::fault_message_in_registers: not the child's fault"),
+        FAULT_MSG_COUNTS => Err("ipc::fault_message_in_registers: wrong message counts"),
+        FAULT_MSG_WORDS => Err("ipc::fault_message_in_registers: the words arrived altered"),
+        _ => Err("ipc::fault_message_in_registers: the KILL reply failed"),
+    }
+}
 
-    let fault =
-        fault.map_err(|_| "ipc::fault_message_in_registers: no fault message within the bound")?;
-    killed.map_err(|_| "ipc::fault_message_in_registers: the KILL reply failed")?;
-    if fault.label != syscall_abi::FAULT_LABEL || fault.badge != FAULT_MSG_BADGE
+/// Handler of [`fault_message_in_registers`], with no IPC buffer: takes the
+/// fault message, kills the faulter, and reports which check failed, or
+/// [`FAULT_MSG_OK`].
+extern "C" fn fault_msg_handler_entry(arg: u64) -> !
+{
+    // SAFETY: `arg` is the entry the test published for this child.
+    let args: WaitArgs = unsafe { child_args(arg) };
+    let fault = syscall::raw_ipc_recv_timeout(args.ep, crate::scaled_bound(WAIT_REPORT_MS) / 2);
+    let bits = match fault
     {
-        return Err("ipc::fault_message_in_registers: the message is not the child's fault");
-    }
-    if fault.data_count != 4 || fault.cap_count != 0
-    {
-        return Err("ipc::fault_message_in_registers: the fault message has the wrong counts");
-    }
-    let [kind, va, access, ip, ..] = fault.regs;
-    if kind != syscall_abi::FAULT_KIND_VM
-        || va != FAULT_MSG_VA
-        || access & syscall_abi::FAULT_ACCESS_WRITE == 0
-        || ip == 0
-    {
-        return Err("ipc::fault_message_in_registers: the fault message's words arrived altered");
-    }
-    child.delete_thread().ok();
-    child.delete_cspace().ok();
-    Ok(())
+        Err(_) => FAULT_MSG_LATE,
+        Ok(fault) =>
+        {
+            let killed = syscall::raw_ipc_reply(
+                syscall_abi::FAULT_REPLY_KILL,
+                0,
+                0,
+                &syscall::MsgRegs::default(),
+            );
+            let [kind, va, access, ip, ..] = fault.regs;
+            if killed.is_err()
+            {
+                FAULT_MSG_REPLY
+            }
+            else if fault.label != syscall_abi::FAULT_LABEL || fault.badge != FAULT_MSG_BADGE
+            {
+                FAULT_MSG_WHOSE
+            }
+            else if fault.data_count != 4 || fault.cap_count != 0
+            {
+                FAULT_MSG_COUNTS
+            }
+            else if kind != syscall_abi::FAULT_KIND_VM
+                || va != FAULT_MSG_VA
+                || access & syscall_abi::FAULT_ACCESS_WRITE == 0
+                || ip == 0
+            {
+                FAULT_MSG_WORDS
+            }
+            else
+            {
+                FAULT_MSG_OK
+            }
+        }
+    };
+    notification_send(args.done, bits).ok();
+    thread_exit()
 }
 
 /// Child for [`fault_message_in_registers`]: stores to [`FAULT_MSG_VA`],
@@ -3060,7 +3078,7 @@ fn fill_words(buf: *mut u64, range: core::ops::Range<usize>, value: impl Fn(usiz
     {
         // SAFETY: i < MSG_DATA_WORDS_MAX, within the 4 KiB page at `buf`.
         let slot = unsafe { buf.add(i) };
-        // SAFETY: `slot` is a word of this thread's registered IPC buffer,
+        // SAFETY: `slot` is a word of this thread's IPC buffer,
         // which no Rust reference covers.
         unsafe { core::ptr::write_volatile(slot, value(i)) };
     }
@@ -3109,8 +3127,11 @@ pub fn words_past_count_never_reach_recipient(ctx: &TestContext) -> TestResult
         .map_err(|_| "ipc::words_past_count: cap_create_endpoint failed")?;
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "ipc::words_past_count: cap_create_notification failed")?;
-    let mut child = crate::spawn::new_child(ctx)
-        .map_err(|_| "ipc::words_past_count: spawn::new_child failed")?;
+    let mut child = crate::spawn::new_child_with_buffer(
+        ctx,
+        crate::IpcPage::addr(core::ptr::addr_of_mut!(PAST_COUNT_CALLER_IPC_PAGE)),
+    )
+    .map_err(|_| "ipc::words_past_count: spawn::new_child failed")?;
     let result = past_count_rounds(ctx, ep, done, &child);
     child.delete_thread().ok();
     cap_delete(ep).ok();
@@ -3296,11 +3317,7 @@ extern "C" fn words_past_count_caller_entry(arg: u64) -> !
     // SAFETY: `arg` is the entry the test published for this child.
     let EpDoneArgs { ep, done } = unsafe { child_args(arg) };
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(PAST_COUNT_CALLER_IPC_PAGE));
-    // SAFETY: `PAST_COUNT_CALLER_IPC_PAGE` is this child's own IPC page, used by
-    // one thread at a time (`IpcPage`'s rule); no Rust object lives in it, and
-    // the child reaches it only through the raw `buf` pointer.
-    let ok = unsafe { syscall::ipc_buffer_set(buf_addr) }.is_ok()
-        && past_count_calls(ep, buf_addr as *mut u64);
+    let ok = past_count_calls(ep, buf_addr as *mut u64);
     notification_send(done, if ok { 0xDEAD } else { 0xBAD }).ok();
     thread_exit()
 }

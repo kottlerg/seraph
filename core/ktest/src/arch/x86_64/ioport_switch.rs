@@ -105,17 +105,17 @@ impl Drop for Caps
 
 pub fn run(ctx: &TestContext) -> TestResult
 {
-    let Some(p) = super::ioport::carve_port_range(PORT_P, 1)
+    let Some(p) = super::ioport::derive_ports(PORT_P, 1)
     else
     {
-        crate::log("integration::ioport_switch SKIP (cannot carve ports 0x4D1-0x4D2)");
+        crate::log("integration::ioport_switch SKIP (cannot derive ports 0x4D1-0x4D2)");
         return Ok(());
     };
-    let Some(q) = super::ioport::carve_port_range(PORT_Q, 1)
+    let Some(q) = super::ioport::derive_ports(PORT_Q, 1)
     else
     {
         cap_delete(p).ok();
-        crate::log("integration::ioport_switch SKIP (cannot carve ports 0x4D1-0x4D2)");
+        crate::log("integration::ioport_switch SKIP (cannot derive ports 0x4D1-0x4D2)");
         return Ok(());
     };
     let result =
@@ -207,9 +207,9 @@ fn wait_parked() -> TestResult
 fn new_bindable_child(ctx: &TestContext) -> Result<SpawnedChild, &'static str>
 {
     let pages = 4 + syscall_abi::IOPORT_BINDING_TABLE_PAGES;
-    let cs = syscall::cap_create_cspace(ctx.memory_base, 0, pages)
+    let cs = syscall::cap_create_cspace(ctx.memory_base, pages)
         .map_err(|_| "integration::ioport_switch: cap_create_cspace failed")?;
-    let Ok(th) = syscall::cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+    let Ok(th) = syscall::cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, 0)
     else
     {
         cap_delete(cs).ok();

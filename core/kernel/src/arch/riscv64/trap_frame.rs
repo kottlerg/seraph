@@ -215,24 +215,31 @@ impl TrapFrame
     }
 
     /// Set the first argument register (a0 = x10) in the frame.
-    ///
-    /// Used by `SYS_THREAD_CONFIGURE` to pass the initial argument value to
-    /// the new thread when it first enters user mode.
+    /// `sched::enter`
+    /// passes init's argument with it.
     pub fn set_arg0(&mut self, val: u64)
     {
         self.a0 = val;
     }
 
-    /// Set the thread-local-storage pointer (`tp`, x4) in the frame.
-    ///
-    /// `return_to_user` and the `trap_entry` U-mode return path both restore `tp`
-    /// from this field on every U-mode entry,
-    /// so this is the canonical per-thread TLS storage on RISC-V. Pass 0 for
-    /// a thread that does not use TLS.
-    pub fn set_tls_base(&mut self, tls_base: u64)
+    /// The TLS base a register write names, its `tp` (x4), which
+    /// `return_to_user` and the `trap_entry` U-mode return path restore from
+    /// the frame on every U-mode entry.
+    pub fn tls_base(&self) -> u64
     {
-        self.tp = tls_base;
+        self.tp
     }
+
+    /// Put the thread's TLS base into a copy of its frame: a no-op, since the
+    /// frame's `tp` is the TLS base on riscv64.
+    #[expect(
+        clippy::unused_self,
+        clippy::needless_pass_by_ref_mut,
+        reason = "the method is the riscv64 half of a cross-architecture `TrapFrame` method \
+                  (core/kernel/docs/arch-interface.md § `trap_frame`), whose x86-64 half writes \
+                  `fs_base`; riscv64 needs no write"
+    )]
+    pub fn report_tls_base(&mut self, _saved: &super::context::SavedState) {}
 
     /// User-mode instruction pointer (`sepc`). Used by diagnostics that report
     /// where a thread last entered the kernel.
@@ -298,12 +305,7 @@ impl TrapFrame
     /// to `SyscallError::InvalidArgument`.
     pub fn sanitize_for_user_resume(&mut self) -> Result<(), ()>
     {
-        // sepc must be a valid user address. In every paging mode the user
-        // half tops out at or below 1 << 56, so any address with bit 63 set
-        // (or anywhere >= 1 << 63) is non-user; addresses in the
-        // non-canonical gap fault on their own at sret.
-        const USER_ADDR_LIMIT: u64 = 0x8000_0000_0000_0000;
-        if self.sepc >= USER_ADDR_LIMIT
+        if self.sepc >= crate::mm::user_va_top()
         {
             return Err(());
         }
@@ -393,5 +395,25 @@ mod tests
         tf.sstatus = (1 << 1) | (1 << 8) | (1 << 18) | (1 << 19) | (0x3 << 13) | (0x3 << 9);
         assert_eq!(tf.sanitize_for_user_resume(), Ok(()));
         assert_eq!(tf.sstatus, 1 << 5);
+    }
+
+    // The defect caught: a bound that admits an address no paging mode's user half
+    // holds, so a write that names one is accepted.
+    #[test]
+    fn sanitize_refuses_a_pc_outside_the_user_half()
+    {
+        let top = crate::mm::user_va_top();
+        for (sepc, admitted) in [
+            (top - 2, true),
+            (top, false),
+            (1 << 56, false),
+            (1 << 63, false),
+        ]
+        {
+            // SAFETY: TrapFrame is a plain struct of u64 fields; all-zero is valid.
+            let mut tf: TrapFrame = unsafe { core::mem::zeroed() };
+            tf.sepc = sepc;
+            assert_eq!(tf.sanitize_for_user_resume().is_ok(), admitted, "{sepc:#x}");
+        }
     }
 }

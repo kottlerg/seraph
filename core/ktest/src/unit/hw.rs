@@ -5,27 +5,24 @@
 
 //! Tier 1 tests for hardware access syscalls.
 //!
-//! Covers: `SYS_MMIO_MAP`, `SYS_MMIO_SPLIT`, `SYS_MMIO_MERGE`, `SYS_IRQ_REGISTER`,
-//! `SYS_IRQ_ACK`, `SYS_IRQ_SPLIT`, `SYS_IRQ_MSG_ALLOC`, `SYS_IRQ_ROUTE`,
-//! `SYS_IRQ_REMAP`, and the message and remapping selectors of
-//! `SYS_CAP_INFO`. The per-architecture `SYS_IOPORT_BIND`,
-//! `SYS_IOPORT_SPLIT`, and `SYS_SBI_CALL` tests live behind `crate::arch`.
+//! Covers: `SYS_MMIO_MAP`, `SYS_CAP_DERIVE` over a range of an `Mmio` or
+//! Interrupt cap, `SYS_IRQ_REGISTER`, `SYS_IRQ_ACK`, `SYS_IRQ_MSG_ALLOC`,
+//! `SYS_IRQ_ROUTE`, `SYS_IRQ_REMAP`, and the message and remapping selectors of
+//! `SYS_CAP_INFO`. The per-architecture `SYS_IOPORT_BIND` and `SYS_SBI_CALL`
+//! tests, and the range derivation of an `IoPort` cap, live behind
+//! `crate::arch`.
 //!
 //! Tests that require an `Mmio` or an Interrupt cap look up a matching boot
 //! cap among the `InitInfo` descriptors ([`boot_caps`]). If none is found in
-//! the current boot configuration, the test is skipped and reports Ok. An
-//! `IoPort` cap comes from `crate::arch` instead (`io_port_cap`; on x86-64
-//! the wide cap and the carves of `arch/x86_64/ioport.rs`): serial init's
-//! carve of COM1 consumes the root `IoPort` boot cap at startup, so its
-//! descriptor's handle no longer resolves.
+//! the current boot configuration, the test is skipped and reports Ok.
 //! Skips are logged to serial so they are visible in the test run output.
 
 use init_protocol::{CapDescriptor, CapType, InitInfo};
 use syscall::{
-    aspace_query, cap_create_notification, irq_ack, irq_msg_alloc, irq_register, irq_remap,
-    irq_route, irq_split, mem_unmap, mmio_merge, mmio_split,
+    cap_create_notification, cap_derive_range, irq_ack, irq_msg_alloc, irq_register, irq_remap,
+    irq_route, mem_unmap,
 };
-use syscall_abi::{CAP_INFO_IRQ_MSG_ADDRESS, CAP_INFO_IRQ_MSG_DATA, SyscallError};
+use syscall_abi::{CAP_INFO_IRQ_MSG_ADDRESS, CAP_INFO_IRQ_MSG_DATA, RIGHTS_ALL, SyscallError};
 
 use crate::{TestContext, TestResult};
 
@@ -36,8 +33,8 @@ const MMIO_TEST_VA: u64 = 0x1_5000_0000;
 
 /// The boot capabilities of `cap_type` that `InitInfo` describes, each
 /// descriptor's `slot` the cap's handle. A boot cap's slot is never recycled
-/// while the cap lives, so the handle stays valid; a test that splits one works
-/// on a derived copy, which leaves the boot cap whole.
+/// while the cap lives, so the handle stays valid; a test that needs a part of
+/// one derives a child over it, which leaves the boot cap whole.
 pub fn boot_caps(
     ctx: &TestContext,
     cap_type: CapType,
@@ -55,62 +52,32 @@ pub fn boot_caps(
 
 /// `mmio_map` maps a hardware MMIO region into the address space.
 ///
-/// Maps only a single page, split off a derived copy of the first boot `Mmio`
-/// cap of at least two pages, not the whole aperture: `sys_mmio_map` draws
-/// intermediate PT pages from the *target* AS's own pool, and an aperture can
-/// span hundreds of MiB (hundreds of PT pages), which would drain
-/// `ctx.aspace_cap`'s pool, which the `mem_map` integration and bench tests
-/// share. One page suffices to exercise the map + `aspace_query` path. The
-/// split consumes the copy, so the boot cap stays whole. Skipped if no `Mmio` of
-/// at least two pages exists in this boot config.
+/// Maps one page, through a child over the first page of the first boot `Mmio`
+/// cap, not the whole aperture: `sys_mmio_map` draws intermediate PT pages from
+/// the *target* AS's own pool, and an aperture can span hundreds of MiB
+/// (hundreds of PT pages), which would drain `ctx.aspace_cap`'s pool, which the
+/// `mem_map` integration and bench tests share. Skipped if the boot config has no
+/// `Mmio`.
 pub fn mmio_map(ctx: &TestContext) -> TestResult
 {
-    for boot in boot_caps(ctx, CapType::Mmio).filter(|d| d.aux1 >= 0x2000)
+    let Some(page) = boot_caps(ctx, CapType::Mmio)
+        .find_map(|d| cap_derive_range(d.slot, RIGHTS_ALL, 0, PAGE).ok())
+    else
     {
-        let Some((lo, hi)) = split_copy(boot.slot)
-        else
-        {
-            continue;
-        };
-        syscall::cap_delete(hi).ok();
-        let result = (|| -> TestResult {
-            // SAFETY: `MMIO_TEST_VA` is a scratch VA (crate docs § Scratch VAs), so the
-            // span holds no Rust object or IPC page of ktest.
-            // The test only queries the mapping (`aspace_query`), never accesses it,
-            // and unmaps it before MMIO_TEST_VA's next use (`mmio_map` § Safety).
-            unsafe { syscall::mmio_map(ctx.aspace_cap, lo, MMIO_TEST_VA, 0) }
-                .map_err(|_| "mmio_map of carved page failed")?;
-            let phys = aspace_query(ctx.aspace_cap, MMIO_TEST_VA)
-                .map_err(|_| "aspace_query after mmio_map failed")?;
-            if phys == 0 || phys & 0xFFF != 0
-            {
-                return Err("aspace_query returned invalid phys after mmio_map");
-            }
-            Ok(())
-        })();
-        // SAFETY: `MMIO_TEST_VA` is a scratch VA (crate docs § Scratch VAs), so the
-        // span holds no Rust object or IPC page of ktest.
-        let _ = unsafe { mem_unmap(ctx.aspace_cap, MMIO_TEST_VA, 1) };
-        syscall::cap_delete(lo).ok();
-        return result;
+        crate::log("hw::mmio_map SKIP (no Mmio in initial cap set)");
+        return Ok(());
+    };
+    let mapped = pages_mapped_through(ctx, page);
+    syscall::cap_delete(page).ok();
+    if mapped? != [true, false, false]
+    {
+        return Err("hw::mmio_map: the page is not mapped, or more than the cap's page is");
     }
-
-    crate::log("hw::mmio_map SKIP (no Mmio >= 2 pages in initial cap set)");
+    if crate::page_view::is_mapped(ctx.thread_cap, MMIO_TEST_VA)?
+    {
+        return Err("hw::mmio_map: the page is still mapped after mem_unmap");
+    }
     Ok(())
-}
-
-/// Split a derived copy of the `Mmio` cap `boot` one page in; the two halves,
-/// or `None` when the derive or the split is refused (a boot cap an earlier test
-/// consumed, or one under two pages), the copy then deleted.
-fn split_copy(boot: u64) -> Option<(u64, u64)>
-{
-    let copy = syscall::cap_derive(boot, syscall::RIGHTS_ALL).ok()?;
-    let halves = mmio_split(copy, 0x1000).ok();
-    if halves.is_none()
-    {
-        syscall::cap_delete(copy).ok();
-    }
-    halves
 }
 
 /// `mmio_map` at VA 0, and at the page below `USER_VA_FLOOR`, fails with
@@ -355,272 +322,142 @@ fn remap_refusals(authority: u64, line: u64) -> TestResult
     Ok(())
 }
 
-// ── SYS_MMIO_SPLIT ────────────────────────────────────────────────────────────
+// ── SYS_CAP_DERIVE over a range ───────────────────────────────────────────────
 
-/// `mmio_split` on a derived copy of the first boot `Mmio` cap of at least two
-/// pages returns two valid, distinct children. Skipped if no suitable cap
-/// exists.
-pub fn mmio_split_carves(ctx: &TestContext) -> TestResult
-{
-    let Some((lo, hi)) = boot_caps(ctx, CapType::Mmio)
-        .filter(|d| d.aux1 >= 0x2000)
-        .find_map(|d| split_copy(d.slot))
-    else
-    {
-        crate::log("hw::mmio_split_carves SKIP (no Mmio >= 2 pages in initial cap set)");
-        return Ok(());
-    };
-    syscall::cap_delete(lo).ok();
-    syscall::cap_delete(hi).ok();
-    if lo == 0 || hi == 0 || lo == hi
-    {
-        return Err("hw::mmio_split_carves: split returned bad slot ids");
-    }
-    Ok(())
-}
-
-/// `mmio_split` on a Memory cap (wrong tag) must return `InvalidCapability`.
-pub fn mmio_split_wrong_tag_err(ctx: &TestContext) -> TestResult
-{
-    let err = mmio_split(ctx.memory_base, 0x1000);
-    if err != Err(SyscallError::InvalidCapability as i64)
-    {
-        return Err("hw::mmio_split_wrong_tag_err: did not return InvalidCapability");
-    }
-    Ok(())
-}
-
-// ── SYS_MMIO_MERGE ────────────────────────────────────────────────────────────
-
-/// One page, the granule of `SYS_MMIO_SPLIT` and `SYS_MMIO_MERGE`.
+/// One page, the granule of a range of an `Mmio` cap.
 const PAGE: u64 = 0x1000;
 
-/// Four sibling `Mmio` caps over adjacent ranges, `a`, `b` and `c` one page
-/// each from the base and `d` the rest, split from a derived copy of `boot`,
-/// a boot `Mmio` cap, so the boot cap stays whole and every piece is a child
-/// of it.
-#[derive(Clone, Copy)]
-struct Pieces
+/// Whether each `(offset, length)` of `ranges` is refused as a range of `source`
+/// with `InvalidArgument`; a child the kernel makes is deleted.
+fn ranges_refused(source: u64, ranges: &[(u64, u64)]) -> bool
 {
-    boot: u64,
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-}
-
-impl Pieces
-{
-    /// Split a copy of the first boot `Mmio` cap of at least four pages;
-    /// `None` when the boot configuration has none.
-    fn split(ctx: &TestContext) -> Option<Self>
-    {
-        // SAFETY: the kernel maps the read-only InitInfo page at init_info_va for
-        // ktest's lifetime.
-        let info = unsafe { &*(ctx.init_info_va as *const init_protocol::InitInfo) };
-        crate::init_info::descriptors(info)
-            .iter()
-            .filter(|d| d.cap_type == init_protocol::CapType::Mmio && d.aux1 >= 4 * PAGE)
-            .find_map(|d| Self::split_copy(d.slot))
-    }
-
-    /// Split a copy of `boot` page by page into the pieces; `None`, with
-    /// every cap made deleted, when a step fails.
-    fn split_copy(boot: u64) -> Option<Self>
-    {
-        let copy = syscall::cap_derive(boot, syscall::RIGHTS_ALL).ok()?;
-        let mut made = [0u64; 3];
-        let mut rest = copy;
-        for piece in &mut made
+    ranges.iter().all(|&(offset, length)| {
+        match cap_derive_range(source, RIGHTS_ALL, offset, length)
         {
-            let Ok((page, upper)) = mmio_split(rest, PAGE)
-            else
+            Err(e) => e == SyscallError::InvalidArgument as i64,
+            Ok(child) =>
             {
-                delete_all(&made);
-                syscall::cap_delete(rest).ok();
-                return None;
-            };
-            *piece = page;
-            rest = upper;
+                syscall::cap_delete(child).ok();
+                false
+            }
         }
-        let [a, b, c] = made;
-        Some(Self {
-            boot,
-            a,
-            b,
-            c,
-            d: rest,
-        })
-    }
-
-    fn all(self) -> [u64; 4]
-    {
-        [self.a, self.b, self.c, self.d]
-    }
+    })
 }
 
-/// Delete every cap of `caps`; a handle a merge consumed, or a 0, no longer
-/// resolves, and its delete fails harmlessly.
-fn delete_all(caps: &[u64])
+/// A child over part of an `Mmio` cap maps that part's pages and no other, a part
+/// of a part included, and its source keeps its whole range. A range that is
+/// not page-aligned or does not lie in the source's is refused, as is a range
+/// of a Memory cap. Skipped if the boot config has no `Mmio` of four pages.
+pub fn mmio_derive_range(ctx: &TestContext) -> TestResult
 {
-    for &cap in caps
-    {
-        syscall::cap_delete(cap).ok();
-    }
-}
-
-/// `mmio_merge` joins two adjacent sibling caps: both handles stop
-/// resolving, a mapping made through either is withdrawn, the joined cap maps
-/// both pages contiguously from the lower base, and it merges again with the
-/// next sibling (a chain).
-pub fn mmio_merge_joins(ctx: &TestContext) -> TestResult
-{
-    let Some(p) = Pieces::split(ctx)
+    let Some(outer) = boot_caps(ctx, CapType::Mmio)
+        .filter(|d| d.aux1 >= 4 * PAGE)
+        .find_map(|d| cap_derive_range(d.slot, RIGHTS_ALL, PAGE, 2 * PAGE).ok())
     else
     {
-        crate::log("hw::mmio_merge_joins SKIP (no Mmio >= 4 pages in initial cap set)");
+        crate::log("hw::mmio_derive_range SKIP (no Mmio >= 4 pages in initial cap set)");
         return Ok(());
     };
-    let mut joined = [0u64; 2];
-    let result = merge_joins(ctx, p, &mut joined);
-    // SAFETY: `MMIO_TEST_VA` is a scratch VA (crate docs § Scratch VAs), so the
-    // span holds no Rust object or IPC page of ktest.
-    let _ = unsafe { mem_unmap(ctx.aspace_cap, MMIO_TEST_VA, 3) };
-    delete_all(&p.all());
-    delete_all(&joined);
+    let result = mmio_ranges(ctx, outer);
+    // Deleting the cap withdraws what was mapped through it; a child's own
+    // mappings went with the child.
+    syscall::cap_delete(outer).ok();
     result
 }
 
-/// The checks of [`mmio_merge_joins`], recording each joined cap in `joined`
-/// for the caller's cleanup.
-fn merge_joins(ctx: &TestContext, p: Pieces, joined: &mut [u64; 2]) -> TestResult
+/// The checks of [`mmio_derive_range`] on `outer`, a cap over two pages.
+fn mmio_ranges(ctx: &TestContext, outer: u64) -> TestResult
+{
+    let inner = cap_derive_range(outer, RIGHTS_ALL, PAGE, PAGE)
+        .map_err(|_| "hw::mmio_derive_range: a part of a part failed")?;
+    let one = pages_mapped_through(ctx, inner);
+    syscall::cap_delete(inner).ok();
+    if one? != [true, false, false]
+    {
+        return Err("hw::mmio_derive_range: a one-page child did not map exactly one page");
+    }
+    if pages_mapped_through(ctx, outer)? != [true, true, false]
+    {
+        return Err("hw::mmio_derive_range: the source does not map its whole range");
+    }
+    let refused = ranges_refused(
+        outer,
+        &[
+            (0, 3 * PAGE),
+            (PAGE, 2 * PAGE),
+            (2 * PAGE, PAGE),
+            (PAGE / 2, PAGE),
+            (0, PAGE / 2),
+            (0u64.wrapping_sub(PAGE), 2 * PAGE),
+        ],
+    );
+    if !refused || !ranges_refused(ctx.memory_base, &[(0, PAGE)])
+    {
+        return Err("hw::mmio_derive_range: a range not of the source's was not refused");
+    }
+    Ok(())
+}
+
+/// Map the `Mmio` cap `cap` at `MMIO_TEST_VA`, read which of the three pages
+/// from there are mapped, and unmap them again.
+fn pages_mapped_through(ctx: &TestContext, cap: u64) -> Result<[bool; 3], &'static str>
 {
     // SAFETY: `MMIO_TEST_VA` is a scratch VA (crate docs § Scratch VAs), so the
-    // span holds no Rust object or IPC page of ktest. The test only queries
-    // the mappings, never accesses them, and the caller unmaps the span before
-    // the VA's next use (`mmio_map` § Safety).
-    unsafe { syscall::mmio_map(ctx.aspace_cap, p.a, MMIO_TEST_VA, 0) }
-        .map_err(|_| "hw::mmio_merge_joins: mmio_map of the lower piece failed")?;
-    let base = aspace_query(ctx.aspace_cap, MMIO_TEST_VA)
-        .map_err(|_| "hw::mmio_merge_joins: aspace_query of the lower piece failed")?;
-
-    let ab = mmio_merge(p.a, p.b).map_err(|_| "hw::mmio_merge_joins: mmio_merge(a, b) failed")?;
-    joined[0] = ab;
-    if aspace_query(ctx.aspace_cap, MMIO_TEST_VA).is_ok()
-    {
-        return Err("hw::mmio_merge_joins: the lower piece's mapping survived the merge");
-    }
-    let gone = Err(SyscallError::InvalidCapability as i64);
-    if syscall::cap_info(p.a, syscall_abi::CAP_INFO_TAG_RIGHTS).map(|_| ()) != gone
-        || syscall::cap_info(p.b, syscall_abi::CAP_INFO_TAG_RIGHTS).map(|_| ()) != gone
-    {
-        return Err("hw::mmio_merge_joins: a merged cap still resolves");
-    }
-
-    // SAFETY: as for the first map; the lower piece's mapping is gone.
-    unsafe { syscall::mmio_map(ctx.aspace_cap, ab, MMIO_TEST_VA, 0) }
-        .map_err(|_| "hw::mmio_merge_joins: mmio_map of the joined cap failed")?;
-    if aspace_query(ctx.aspace_cap, MMIO_TEST_VA + PAGE) != Ok(base.wrapping_add(PAGE))
-    {
-        return Err(
-            "hw::mmio_merge_joins: the joined cap does not map the upper page after the base",
-        );
-    }
-
-    let abc = mmio_merge(ab, p.c).map_err(|_| "hw::mmio_merge_joins: mmio_merge(ab, c) failed")?;
-    joined[0] = abc;
-    if aspace_query(ctx.aspace_cap, MMIO_TEST_VA).is_ok()
-    {
-        return Err("hw::mmio_merge_joins: the joined cap's mapping survived the second merge");
-    }
-    // SAFETY: as for the first map; nothing is mapped in the span.
-    unsafe { syscall::mmio_map(ctx.aspace_cap, abc, MMIO_TEST_VA, 0) }
-        .map_err(|_| "hw::mmio_merge_joins: mmio_map of the chain failed")?;
-    if aspace_query(ctx.aspace_cap, MMIO_TEST_VA + 2 * PAGE) != Ok(base.wrapping_add(2 * PAGE))
-    {
-        return Err("hw::mmio_merge_joins: the chain does not map its third page after the base");
-    }
-    // The chain joins the rest of the copy, its one remaining neighbour.
-    let all =
-        mmio_merge(abc, p.d).map_err(|_| "hw::mmio_merge_joins: mmio_merge(abc, d) failed")?;
-    joined[0] = all;
-    Ok(())
+    // span holds no Rust object or IPC page of ktest; nothing accesses the
+    // mapping, and it is unmapped before the VA's next use.
+    unsafe { syscall::mmio_map(ctx.aspace_cap, cap, MMIO_TEST_VA, 0) }
+        .map_err(|_| "hw: mmio_map at the test VA failed")?;
+    let mapped = [MMIO_TEST_VA, MMIO_TEST_VA + PAGE, MMIO_TEST_VA + 2 * PAGE]
+        .map(|va| crate::page_view::is_mapped(ctx.thread_cap, va));
+    // SAFETY: as above.
+    let unmapped = unsafe { mem_unmap(ctx.aspace_cap, MMIO_TEST_VA, 3) };
+    unmapped.map_err(|_| "hw: mem_unmap at the test VA failed")?;
+    let [first, second, third] = mapped;
+    Ok([first?, second?, third?])
 }
 
-/// `mmio_merge` refuses, changing neither cap: ranges with a gap between
-/// them, ranges in the wrong order, the same cap twice, a non-`Mmio` cap,
-/// caps whose rights differ, caps that are not derivation siblings, and a
-/// cap with a derivation child, which merges once the child is gone.
-pub fn mmio_merge_refusals(ctx: &TestContext) -> TestResult
+/// A child over part of an Interrupt cap's ids, and one over part of that, are
+/// made while the source stays whole; a range outside the source's is refused,
+/// one that reaches it only with the high half of a register dropped included.
+/// Skipped if the boot config has no Interrupt cap of four ids.
+pub fn irq_derive_range(ctx: &TestContext) -> TestResult
 {
-    let Some(p) = Pieces::split(ctx)
+    let Some(outer) = boot_caps(ctx, CapType::Interrupt)
+        .filter(|d| d.aux1 >= 4)
+        .find_map(|d| cap_derive_range(d.slot, RIGHTS_ALL, 1, 3).ok())
     else
     {
-        crate::log("hw::mmio_merge_refusals SKIP (no Mmio >= 4 pages in initial cap set)");
+        crate::log("hw::irq_derive_range SKIP (no Interrupt cap of 4 ids)");
         return Ok(());
     };
-    let mut made = [0u64; 4];
-    let result = merge_refusals(ctx, p, &mut made);
-    delete_all(&made);
-    delete_all(&p.all());
-    result
-}
-
-/// The checks of [`mmio_merge_refusals`], recording each cap it makes in
-/// `made` for the caller's cleanup.
-fn merge_refusals(ctx: &TestContext, p: Pieces, made: &mut [u64; 4]) -> TestResult
-{
-    let invalid = Err(SyscallError::InvalidArgument as i64);
-    if mmio_merge(p.a, p.c) != invalid
+    // Twice: the first child takes nothing from the source.
+    let inner = [(1, 1), (0, 3)].map(|(offset, length)| {
+        cap_derive_range(outer, RIGHTS_ALL, offset, length).and_then(syscall::cap_delete)
+    });
+    let refused = ranges_refused(
+        outer,
+        &[
+            (0, 4),
+            (1, 3),
+            (3, 1),
+            (u64::MAX, 1),
+            (1 << 32, 1),
+            (0, (1 << 32) | 1),
+        ],
+    );
+    syscall::cap_delete(outer).ok();
+    if inner.iter().any(Result::is_err)
     {
-        return Err("hw::mmio_merge_refusals: caps with a gap between them merged");
+        return Err("hw::irq_derive_range: a range of the source's was refused");
     }
-    if mmio_merge(p.b, p.a) != invalid
+    if !refused
     {
-        return Err("hw::mmio_merge_refusals: caps in the wrong order merged");
+        return Err("hw::irq_derive_range: a range outside the source's was not refused");
     }
-    if mmio_merge(p.a, p.a) != invalid
-    {
-        return Err("hw::mmio_merge_refusals: a cap merged with itself");
-    }
-    if mmio_merge(ctx.memory_base, p.a) != Err(SyscallError::InvalidCapability as i64)
-    {
-        return Err("hw::mmio_merge_refusals: a Memory cap was not refused as a capability");
-    }
-
-    // A Map-only sibling copy of the boot cap, split: its upper piece starts
-    // where `a` ends, under the same parent, with fewer rights.
-    let narrow = syscall::cap_derive(p.boot, syscall_abi::RIGHTS_MMIO_MAP)
-        .map_err(|_| "hw::mmio_merge_refusals: cap_derive of a Map-only copy failed")?;
-    made[0] = narrow;
-    let (narrow_lo, narrow_hi) = mmio_split(narrow, PAGE)
-        .map_err(|_| "hw::mmio_merge_refusals: mmio_split of the Map-only copy failed")?;
-    made[0] = narrow_lo;
-    made[1] = narrow_hi;
-    if mmio_merge(p.a, narrow_hi) != invalid
-    {
-        return Err("hw::mmio_merge_refusals: caps with different rights merged");
-    }
-
-    // `child` covers `a`'s range and ends where `b` starts, but its parent
-    // is `a`, not the boot cap.
-    let child = syscall::cap_derive(p.a, syscall::RIGHTS_ALL)
-        .map_err(|_| "hw::mmio_merge_refusals: cap_derive of a child failed")?;
-    made[2] = child;
-    if mmio_merge(child, p.b) != invalid
-    {
-        return Err("hw::mmio_merge_refusals: caps that are not siblings merged");
-    }
-    if mmio_merge(p.a, p.b) != Err(SyscallError::InvalidState as i64)
-    {
-        return Err("hw::mmio_merge_refusals: a cap with a derivation child merged");
-    }
-    syscall::cap_delete(child)
-        .map_err(|_| "hw::mmio_merge_refusals: cap_delete of the child failed")?;
-    made[3] = mmio_merge(p.a, p.b)
-        .map_err(|_| "hw::mmio_merge_refusals: the refused caps did not merge once childless")?;
     Ok(())
 }
+
+// ── SYS_IRQ_REGISTER ──────────────────────────────────────────────────────────
 
 /// An Interrupt cap naming an id no discovered interrupt controller
 /// implements is refused by `irq_register` with `InvalidArgument`, and
@@ -630,10 +467,8 @@ fn merge_refusals(ctx: &TestContext, p: Pieces, made: &mut [u64; 4]) -> TestResu
 /// both architectures: on riscv64 the 32768-id space against the ids
 /// the APLIC domains implement, on x86-64 32768 GSIs against the pins the I/O APICs
 /// report, which size the kernel's routing table. Each id of
-/// `crate::arch::UNROUTABLE_IRQ_IDS` is isolated as a single-id cap split off a
-/// derived copy of the first cap whose range contains it, so the original range
-/// stays whole for later tests (the IRQ stress cell carves a device line from
-/// the root).
+/// `crate::arch::UNROUTABLE_IRQ_IDS` is tried through a single-id cap
+/// ([`isolate_irq_id`]).
 pub fn irq_register_unroutable_id_err(ctx: &TestContext) -> TestResult
 {
     let irq_sig = cap_create_notification(ctx.memory_base)
@@ -694,54 +529,18 @@ fn refuse_unroutable_id(ctx: &TestContext, id: u32, irq_sig: u64) -> TestResult
     deleted.map_err(|_| "hw::irq_register_unroutable_id_err: cap_delete of the id failed")
 }
 
-/// A single-id Interrupt cap for `id`, split off a derived copy of the first
-/// cap in the test's `CSpace` whose range contains it; `None` when no cap does
-/// or the split that cuts the id off from the ids above it is refused.
+/// A single-id Interrupt cap for `id`, derived from the first boot Interrupt
+/// cap whose range contains it; `None` when none does.
 pub fn isolate_irq_id(ctx: &TestContext, id: u32) -> Option<u64>
 {
-    for boot in boot_caps(ctx, CapType::Interrupt)
-    {
-        // A boot cap an earlier test consumed refuses the derive; keep
-        // looking.
-        let Ok(copy) = syscall::cap_derive(boot.slot, syscall::RIGHTS_ALL)
-        else
+    boot_caps(ctx, CapType::Interrupt).find_map(|d| {
+        let offset = u64::from(id).checked_sub(d.aux0)?;
+        if offset >= d.aux1
         {
-            continue;
-        };
-        // Wrong-tag and out-of-range responses leave the copy intact.
-        let Ok((below, from_id)) = irq_split(copy, id)
-        else
-        {
-            syscall::cap_delete(copy).ok();
-            continue;
-        };
-        syscall::cap_delete(below).ok();
-        let Some(next) = id.checked_add(1)
-        else
-        {
-            syscall::cap_delete(from_id).ok();
             return None;
-        };
-        return match irq_split(from_id, next)
-        {
-            Ok((single, above)) =>
-            {
-                syscall::cap_delete(above).ok();
-                Some(single)
-            }
-            // `id + 1` is not strictly inside `from_id`, whose range starts at
-            // `id`: the range ends at `id`, and `from_id` is the id alone.
-            Err(e) if e == SyscallError::InvalidArgument as i64 => Some(from_id),
-            // Any other refusal leaves a multi-id cap, which `irq_register`
-            // would refuse for its width, not its id; fail instead.
-            Err(_) =>
-            {
-                syscall::cap_delete(from_id).ok();
-                None
-            }
-        };
-    }
-    None
+        }
+        cap_derive_range(d.slot, RIGHTS_ALL, offset, 1).ok()
+    })
 }
 
 // ── SYS_IRQ_MSG_ALLOC ─────────────────────────────────────────────────────────
@@ -1043,7 +842,7 @@ pub fn irq_msg_exhaustion_and_reuse(ctx: &TestContext) -> TestResult
 {
     let (mint_limit, donation_limit) = msg_exhaustion_bounds()?;
     let authority = msg_authority(ctx)?;
-    // The line is carved before the mints fill the `CSpace`.
+    // The line is derived before the mints fill the `CSpace`.
     let line = crate::arch::ROUTABLE_HIGH_IRQ_IDS
         .first()
         .and_then(|&id| isolate_irq_id(ctx, id));
@@ -1068,7 +867,7 @@ pub fn irq_msg_exhaustion_and_reuse(ctx: &TestContext) -> TestResult
                 Err(e) if e == SyscallError::QuotaExceeded as i64 => break,
                 Err(e) if e == SyscallError::OutOfMemory as i64 && donated < donation_limit =>
                 {
-                    syscall::cap_create_cspace(ctx.memory_base, ctx.cspace_cap, MSG_AUGMENT_PAGES)
+                    syscall::pool_donate(ctx.memory_base, ctx.cspace_cap, MSG_AUGMENT_PAGES)
                         .map_err(|_| "hw::irq_msg_exhaustion_and_reuse: CSpace augment failed")?;
                     donated = donated.saturating_add(MSG_AUGMENT_PAGES);
                 }
@@ -1280,10 +1079,9 @@ fn mint_every_slot(ctx: &TestContext, authority: u64, sig: Option<u64>)
             }
             Err(e) if e == SyscallError::OutOfMemory as i64 && donated < donation_limit =>
             {
-                syscall::cap_create_cspace(ctx.memory_base, ctx.cspace_cap, MSG_AUGMENT_PAGES)
-                    .map_err(
-                        |_| "hw::irq_msg_every_slot_one_notification: CSpace augment failed",
-                    )?;
+                syscall::pool_donate(ctx.memory_base, ctx.cspace_cap, MSG_AUGMENT_PAGES).map_err(
+                    |_| "hw::irq_msg_every_slot_one_notification: CSpace augment failed",
+                )?;
                 donated = donated.saturating_add(MSG_AUGMENT_PAGES);
                 refills = refills.saturating_add(1);
                 refilled = true;
@@ -1364,119 +1162,6 @@ fn every_slot_probe(ctx: &TestContext, authority: u64, memory: u64) -> TestResul
     if second != first
     {
         return Err("hw::irq_msg_every_slot_one_notification: a re-mint found another slot count");
-    }
-    Ok(())
-}
-
-// ── SYS_IRQ_SPLIT ─────────────────────────────────────────────────────────────
-
-/// `irq_split` at IRQ id 1 on a derived copy of the first Interrupt-range cap
-/// whose range strictly contains it (start 0, `count > 1`) returns two
-/// disjoint children. The copy, not the original, is consumed, so the
-/// original range stays whole for later tests. Skipped if no such cap exists.
-pub fn irq_split_carves(ctx: &TestContext) -> TestResult
-{
-    for boot in boot_caps(ctx, CapType::Interrupt)
-    {
-        // A boot cap an earlier test consumed refuses the derive; keep
-        // looking.
-        let Ok(copy) = syscall::cap_derive(boot.slot, syscall::RIGHTS_ALL)
-        else
-        {
-            continue;
-        };
-        // Probe: split at IRQ id 1 (`split_at` is absolute), which only a cap
-        // starting at IRQ 0 with count > 1 accepts. Wrong-tag and out-of-range
-        // responses both leave the copy intact.
-        match irq_split(copy, 1)
-        {
-            Err(_) =>
-            {
-                // Wrong tag or non-splittable; keep scanning.
-                syscall::cap_delete(copy).ok();
-            }
-            Ok((slot1, slot2)) =>
-            {
-                if slot1 == 0 || slot2 == 0 || slot1 == slot2
-                {
-                    return Err("hw::irq_split_carves: split returned bad slot ids");
-                }
-                syscall::cap_delete(slot1).ok();
-                syscall::cap_delete(slot2).ok();
-                return Ok(());
-            }
-        }
-    }
-
-    crate::log("hw::irq_split_carves SKIP (no Interrupt range caps with count>1)");
-    Ok(())
-}
-
-/// A raw `SYS_IRQ_SPLIT` whose split-point register has a bit set above bit 31
-/// returns `InvalidArgument` and leaves the cap unsplit, even when its low 32
-/// bits lie inside the range: `0x1_0000_0001` would otherwise split a range
-/// starting at IRQ id 0 at id 1. Run on a derived copy of the first
-/// Interrupt-range cap that the plain split at id 1 then carves, so the refusal
-/// is the register's, not the range's. Skipped if no such cap exists.
-pub fn irq_split_wide_arg_err(ctx: &TestContext) -> TestResult
-{
-    const WIDE_SPLIT_AT: u64 = (1 << 32) | 1;
-    for boot in boot_caps(ctx, CapType::Interrupt)
-    {
-        // A boot cap an earlier test consumed refuses the derive; keep
-        // looking.
-        let Ok(copy) = syscall::cap_derive(boot.slot, syscall::RIGHTS_ALL)
-        else
-        {
-            continue;
-        };
-        // SAFETY: raw_syscall3's four conditions hold. SYS_IRQ_SPLIT takes no
-        // pointer and uses no IPC buffer; it changes no mapping and no thread
-        // beyond the registers the call clobbers in this thread; and in
-        // ktest's CSpace it changes only the slot `copy` names and the fresh
-        // slots it fills with the two children.
-        let ret =
-            unsafe { syscall::raw_syscall3(syscall_abi::SYS_IRQ_SPLIT, copy, WIDE_SPLIT_AT, 0) };
-        if ret >= 0
-        {
-            // The split consumed `copy`; its children are in fresh slots this
-            // call cannot name without the secondary return register.
-            return Err("hw::irq_split_wide_arg_err: split accepted a split point above u32::MAX");
-        }
-        if ret != SyscallError::InvalidArgument as i64
-        {
-            // Wrong tag; keep scanning.
-            syscall::cap_delete(copy).ok();
-            continue;
-        }
-        // The refused split left the copy whole: the plain split at id 1
-        // carves it when its range starts at 0 with more than one id.
-        match irq_split(copy, 1)
-        {
-            Ok((below, above)) =>
-            {
-                syscall::cap_delete(below).ok();
-                syscall::cap_delete(above).ok();
-                return Ok(());
-            }
-            Err(_) =>
-            {
-                syscall::cap_delete(copy).ok();
-            }
-        }
-    }
-
-    crate::log("hw::irq_split_wide_arg_err SKIP (no Interrupt range caps with count>1)");
-    Ok(())
-}
-
-/// `irq_split` on a Memory cap (wrong tag) must return `InvalidCapability`.
-pub fn irq_split_wrong_tag_err(ctx: &TestContext) -> TestResult
-{
-    let err = irq_split(ctx.memory_base, 0);
-    if err != Err(SyscallError::InvalidCapability as i64)
-    {
-        return Err("hw::irq_split_wrong_tag_err: did not return InvalidCapability");
     }
     Ok(())
 }

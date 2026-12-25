@@ -9,7 +9,7 @@
 //! A bind onto an already-`Exited` thread delivers the retained exit reason to
 //! the newly bound `EventQueue` (see `core/kernel/docs/scheduling-internals.md`
 //! § Process-Death and Parked-Thread Protocol and `core/kernel/docs/syscalls.md`
-//! § `SYS_THREAD_BIND_NOTIFICATION` (47)). This is the bind-after-start window
+//! § `SYS_CAP_BIND_DEATH` (47)). This is the bind-after-start window
 //! a supervisor (svcmgr) hits when it binds a service init had already started
 //! (#106 Window 2).
 //!
@@ -26,8 +26,8 @@
 //!      proving the process-exit syscall records the encoded code on the thread.
 
 use syscall::{
-    DeathEvent, cap_delete, event_queue_create, event_queue_create_observed, event_try_recv,
-    event_try_recv_death, process_exit, thread_bind_notification, thread_exit, thread_sleep,
+    DeathEvent, cap_bind_death, cap_delete, event_queue_create, event_queue_create_observed,
+    event_try_recv, event_try_recv_death, process_exit, thread_exit, thread_sleep,
 };
 use syscall_abi::{EXIT_FAULT_BASE, SyscallError, encode_exit_code};
 
@@ -113,7 +113,7 @@ fn late_bind_after_death(
     // retained reason synchronously inside the bind syscall.
     let eq = event_queue_create(ctx.memory_base, 4)
         .map_err(|_| "death_notification_late_bind: event_queue_create failed")?;
-    thread_bind_notification(child.th, eq, correlator)
+    cap_bind_death(child.th, eq, correlator)
         .map_err(|_| "death_notification_late_bind: bind onto exited thread failed")?;
 
     let death = event_try_recv_death(eq).map_err(
@@ -150,7 +150,7 @@ fn bind_before_start_fires_once(ctx: &TestContext) -> TestResult
     let eq = event_queue_create_observed(ctx.memory_base, 4, 1)
         .map_err(|_| "death_notification_late_bind: event_queue_create (control) failed")?;
     // Thread is Created (not started): the append path.
-    thread_bind_notification(child.th, eq, CORR_LIVE)
+    cap_bind_death(child.th, eq, CORR_LIVE)
         .map_err(|_| "death_notification_late_bind: bind before start failed")?;
 
     // SAFETY: `CHILD_STACK` is a static stack, reached only through `addr_of!`.

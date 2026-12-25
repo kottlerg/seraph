@@ -42,7 +42,7 @@
 //!   alias), the text write, and a data write, whose frame could be mapped
 //!   executable elsewhere (the path-taken check: under QEMU a missing
 //!   synchronisation does not fail);
-//! - a device page (an `Mmio` page ktest maps into B through a Map-only copy)
+//! - a device page (an `Mmio` page ktest maps into B through a Map-only capability over it)
 //!   is refused (`InvalidAddress`), and still refused after a `mem_protect` of
 //!   it to read-only; a `mem_protect` of it to writable or executable is
 //!   refused (`InsufficientRights`), when the boot hands ktest an `Mmio`;
@@ -53,8 +53,8 @@
 
 use syscall::{
     MAP_EXECUTABLE, MAP_READ, MAP_SHARED_TEXT, MAP_WRITABLE, cap_create_aspace, cap_create_cspace,
-    cap_create_thread, cap_delete, cap_derive, mem_map, mem_protect, mem_unmap, mmio_map,
-    mmio_split, system_info, thread_read_mem, thread_write_mem,
+    cap_create_thread, cap_delete, cap_derive, cap_derive_range, mem_map, mem_protect, mem_unmap,
+    mmio_map, system_info, thread_read_mem, thread_write_mem,
 };
 use syscall_abi::{
     MAX_THREAD_MEM_COPY, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RX, RIGHTS_MMIO_MAP, RIGHTS_THREAD_OBSERVE,
@@ -222,15 +222,15 @@ fn own_space(ctx: &TestContext) -> TestResult
 fn other_space(ctx: &TestContext, frames: &mut Frames) -> TestResult
 {
     let [d0, d1, text, shared, protect, lent] = frames.0;
-    let b = cap_create_aspace(ctx.memory_base, 0, 8)
+    let b = cap_create_aspace(ctx.memory_base, 8)
         .map_err(|_| "integration::thread_memory: cap_create_aspace failed")?;
-    let Ok(cs) = cap_create_cspace(ctx.memory_base, 0, 4)
+    let Ok(cs) = cap_create_cspace(ctx.memory_base, 4)
     else
     {
         cap_delete(b).ok();
         return Err("integration::thread_memory: cap_create_cspace failed");
     };
-    let Ok(th) = cap_create_thread(ctx.memory_base, b, cs, 0, 0)
+    let Ok(th) = cap_create_thread(ctx.memory_base, b, cs, 0, 0, 0)
     else
     {
         cap_delete(cs).ok();
@@ -708,47 +708,26 @@ fn lent_page_refused(b: u64, th: u64, lent: u64) -> TestResult
         .map_err(|_| "integration::thread_memory: a read-only protect of the lent page failed")
 }
 
-/// A device page of B is refused. ktest takes a Map-only copy of the first
-/// boot `Mmio` cap, its handle the `InitInfo` descriptor's
-/// ([`crate::unit::hw::boot_caps`]; a copy, so no mapping of the original is
-/// withdrawn),
-/// carves one page off it, or uses it whole when it is one page, and maps the
-/// page into B; with no `Mmio`, the case is skipped. `memory` is a
-/// full-rights Memory cap for the protects.
+/// A device page of B is refused. ktest derives a Map-only cap over the first
+/// page of the first boot `Mmio` cap ([`crate::unit::hw::boot_caps`]), so no
+/// mapping of the original is withdrawn, and maps the page into B; with no
+/// `Mmio`, the case is skipped. `memory` is a full-rights Memory cap for the
+/// protects.
 fn device_refused(ctx: &TestContext, b: u64, th: u64, memory: u64) -> TestResult
 {
-    for boot in crate::unit::hw::boot_caps(ctx, init_protocol::CapType::Mmio)
+    let Some(page) = crate::unit::hw::boot_caps(ctx, init_protocol::CapType::Mmio)
+        .find_map(|boot| cap_derive_range(boot.slot, RIGHTS_MMIO_MAP, 0, 0x1000).ok())
+    else
     {
-        let Ok(copy) = cap_derive(boot.slot, RIGHTS_MMIO_MAP)
-        else
-        {
-            continue;
-        };
-        // A one-page region cannot be split at its first page
-        // (`InvalidArgument`); any other refusal moves on to the next.
-        let lo = match mmio_split(copy, 0x1000)
-        {
-            Ok((lo, hi)) =>
-            {
-                cap_delete(hi).ok();
-                lo
-            }
-            Err(e) if e == err(SyscallError::InvalidArgument) => copy,
-            Err(_) =>
-            {
-                cap_delete(copy).ok();
-                continue;
-            }
-        };
-        // SAFETY: `b` is an address space this test created, not ktest's own.
-        let mapped = unsafe { mmio_map(b, lo, B_DEVICE, 0) };
-        let result = device_reads_refused(b, th, memory, mapped);
-        // Deleting the page's cap withdraws its mapping from B.
-        cap_delete(lo).ok();
-        return result;
-    }
-    crate::log("integration::thread_memory device case SKIP (no Mmio)");
-    Ok(())
+        crate::log("integration::thread_memory device case SKIP (no Mmio)");
+        return Ok(());
+    };
+    // SAFETY: `b` is an address space this test created, not ktest's own.
+    let mapped = unsafe { mmio_map(b, page, B_DEVICE, 0) };
+    let result = device_reads_refused(b, th, memory, mapped);
+    // Deleting the page's cap withdraws its mapping from B.
+    cap_delete(page).ok();
+    result
 }
 
 /// The reads of B's device page: refused as mapped, and refused again after a

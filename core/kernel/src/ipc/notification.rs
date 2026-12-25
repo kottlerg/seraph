@@ -302,7 +302,7 @@ pub unsafe fn notification_wait(
         // SAFETY: caller was pushed above; sig.lock held throughout.
         unsafe { sig.waiters.remove(caller) };
         sig.refresh_observer();
-        if committed == crate::sched::ParkCommit::RefusedStop
+        if committed == crate::sched::ParkCommit::RefusedCancel
         {
             // SAFETY: caller TCB is valid; episode owned per the above.
             unsafe {

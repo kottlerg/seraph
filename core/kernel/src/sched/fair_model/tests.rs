@@ -80,9 +80,9 @@ impl Pair
 }
 
 /// Every event of a machine of `cpus` CPUs and `threads` threads that is
-/// enabled now, the levels a change names being `levels`. A CPU that owes its
-/// return to user mode takes no further tick before it.
-fn events(m: &Model, levels: &[u8]) -> Vec<Event>
+/// enabled now. A CPU that owes its return to user mode takes no further tick
+/// before it.
+fn events(m: &Model) -> Vec<Event>
 {
     let (cpus, threads) = (m.cpus.len(), m.threads.len());
     let mut all = Vec::new();
@@ -111,13 +111,12 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
         all.extend(
             [Amid::Nothing, Amid::Tick, Amid::Reply, Amid::Exit].map(|a| Event::Cancel(t, a)),
         );
-        all.extend(levels.iter().map(|&l| Event::Level(t, l)));
         all.push(Event::Exit(t));
     }
     all.retain(|&e| {
         let owes = ticks(m, e).is_some_and(|cpu| {
             let c = &m.cpus[cpu];
-            c.displaced || c.owes || c.stale
+            c.displaced || c.owes
         });
         m.enabled(e) && !owes
     });
@@ -161,7 +160,7 @@ fn weight(e: Event) -> usize
         | Event::Block(_)
         | Event::Deferred(..)
         | Event::CallUnsaved(..) => 3,
-        Event::Level(..) | Event::Exit(_) => 1,
+        Event::Exit(_) => 1,
     }
 }
 
@@ -187,7 +186,7 @@ fn draw(m: &Model, draws: &mut Draws, services: usize) -> Option<Event>
 {
     let live = m.threads.iter().filter(|t| t.place != Place::Gone).count();
     let serves = |cpu: usize| m.cpus[cpu].runs.is_some_and(|t| t < services);
-    let mut all = events(m, &[1, 4, RT]);
+    let mut all = events(m);
     all.retain(|e| {
         if let Event::Call(cpu, server) | Event::CallUnsaved(cpu, server) = *e
         {
@@ -251,7 +250,7 @@ fn random_runs(cpus: usize, threads: Threads, services: usize, runs: u64) -> u64
     // Every kind of event is drawn, a pull only where a second CPU is.
     assert_eq!(
         seen.len(),
-        if cpus > 1 { 18 } else { 17 },
+        if cpus > 1 { 17 } else { 16 },
         "event kinds drawn"
     );
     due_turns
@@ -394,7 +393,7 @@ fn every_state(cpus: usize, threads: Threads, depth: usize) -> usize
         {
             let mut at = Pair::new(cpus, threads);
             at.apply_all(&path);
-            for e in events(&at.model, &[1, 2, RT])
+            for e in events(&at.model)
             {
                 // The kernel's side has no copy: each event is applied to a
                 // machine brought here by the path.
@@ -417,7 +416,7 @@ fn every_state(cpus: usize, threads: Threads, depth: usize) -> usize
 #[test]
 fn the_kernel_follows_the_model_through_every_short_sequence()
 {
-    let states = every_state(2, &[(2, None), (1, None), (RT, None)], 4);
+    let states = every_state(2, &[(2, None), (1, None), (RT, None)], 5);
     assert!(states > 1000, "{states} states");
 }
 
@@ -767,35 +766,6 @@ fn a_server_that_rt_work_cuts_short_leaves_for_the_caller_it_answered()
             run.apply(Event::ReplyReceive(0));
         }
     });
-}
-
-// Defect caught (#2610): a server raised while a caller it answered waits
-// behind it, whose run starts again at its new quantum, or never ends.
-#[test]
-fn a_server_raised_after_its_answer_leaves_once_it_has_run_its_new_quantum()
-{
-    let mut run = Pair::new(2, REFILLED);
-    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
-    run.apply_all(&[Event::Wake(3, 0), Event::Dispatch(0), Event::Call(0, 0)]);
-    run.apply_all(&[Event::Wake(1, 1), Event::Wake(2, 1)]);
-    refill(&mut run);
-    run.apply(Event::ReplyReceive(0));
-    for tick in 1..200
-    {
-        refill(&mut run);
-        run.apply(Event::Tick(0));
-        if run.model.cpus[0].runs == Some(3)
-        {
-            assert_eq!(tick, 10, "the server runs its new quantum, no more");
-            return;
-        }
-        if tick == 1
-        {
-            run.apply_all(&[Event::Level(0, 10), Event::Return(0)]);
-        }
-        run.apply(Event::ReplyReceive(0));
-    }
-    panic!("the answered caller never ran");
 }
 
 /// As [`REFILLED`], with a second caller on the first CPU and a thread that

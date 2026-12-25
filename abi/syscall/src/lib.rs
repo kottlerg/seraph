@@ -176,7 +176,7 @@ pub const fn retype_class_bytes(bytes: u64) -> u64
 /// Raw retype debit of one `Notification`, in bytes.
 pub const NOTIFICATION_RETYPE_BYTES: u64 = 64;
 
-/// Largest member capacity of a `WaitSet` (`SYS_CAP_CREATE_WAIT_SET` arg1 is
+/// Largest member capacity of a `WaitSet` (`SYS_CAP_CREATE` arg3 is
 /// in `1..=WAIT_SET_MAX_MEMBERS`).
 ///
 /// The set is caller-funded ([`wait_set_retype_bytes`]), so the ceiling
@@ -241,25 +241,19 @@ pub const SYS_EVENT_POST: u64 = 5;
 /// `EventQueue`: receive an entry (blocking, try-once, or with a timeout).
 /// See `core/kernel/docs/syscalls.md` § `SYS_EVENT_RECV` (6).
 pub const SYS_EVENT_RECV: u64 = 6;
-/// Capability: create an `Endpoint` object, a derivation root or, with a
-/// non-zero anchor in arg1, a child of that Endpoint capability. See
-/// `core/kernel/docs/syscalls.md` § `SYS_CAP_CREATE_ENDPOINT` (7).
-pub const SYS_CAP_CREATE_ENDPOINT: u64 = 7;
-/// Capability: create a `Notification` object, a derivation root or, with a
-/// non-zero anchor in arg1, a child of that Endpoint capability. See
-/// `core/kernel/docs/syscalls.md` § `SYS_CAP_CREATE_NOTIFICATION` (8).
-pub const SYS_CAP_CREATE_NOTIFICATION: u64 = 8;
-/// Capability: create an `EventQueue` object.
-pub const SYS_CAP_CREATE_EVENT_Q: u64 = 9;
+/// Capability: retype a Memory capability into one new object of the type a
+/// `CAP_TAG_*` value names. See `core/kernel/docs/syscalls.md`
+/// § `SYS_CAP_CREATE` (7).
+pub const SYS_CAP_CREATE: u64 = 7;
+/// Capability: give pages of a Memory capability to the growth pool of an
+/// address space or a `CSpace`. See `core/kernel/docs/syscalls.md`
+/// § `SYS_POOL_DONATE` (8).
+pub const SYS_POOL_DONATE: u64 = 8;
 /// Capability: create a `Thread` object.
 pub const SYS_CAP_CREATE_THREAD: u64 = 10;
-/// Capability: create an `AddressSpace` object.
-pub const SYS_CAP_CREATE_ASPACE: u64 = 11;
-/// Capability: create a `CSpace` object.
-pub const SYS_CAP_CREATE_CSPACE: u64 = 12;
-/// Capability: create a `WaitSet` object.
-pub const SYS_CAP_CREATE_WAIT_SET: u64 = 13;
-/// Capability: derive (attenuate rights).
+/// Capability: make a child of a capability, with equal or fewer rights, over
+/// an equal or smaller range, in the caller's `CSpace` or another. See
+/// `core/kernel/docs/syscalls.md` § `SYS_CAP_DERIVE` (14).
 pub const SYS_CAP_DERIVE: u64 = 14;
 /// Capability: revoke a capability and all descendants.
 pub const SYS_CAP_REVOKE: u64 = 15;
@@ -271,17 +265,10 @@ pub const SYS_MEM_UNMAP: u64 = 17;
 pub const SYS_MEM_PROTECT: u64 = 18;
 /// Thread: start execution.
 pub const SYS_THREAD_START: u64 = 19;
-/// Thread: stop execution.
-pub const SYS_THREAD_STOP: u64 = 20;
 /// Thread: yield the CPU.
 pub const SYS_THREAD_YIELD: u64 = 21;
 /// Thread: exit the calling thread.
 pub const SYS_THREAD_EXIT: u64 = 22;
-/// Thread: configure (set entry, stack, arg, TLS base).
-pub const SYS_THREAD_CONFIGURE: u64 = 23;
-/// Capability: copy a slot into another `CSpace`, at a chosen slot or one the
-/// kernel allocates. See `core/kernel/docs/syscalls.md` § `SYS_CAP_COPY` (24).
-pub const SYS_CAP_COPY: u64 = 24;
 /// Capability: move a slot (destroying the source).
 pub const SYS_CAP_MOVE: u64 = 25;
 /// `WaitSet`: add a member.
@@ -358,8 +345,8 @@ pub const CAP_INFO_ASPACE_PT_BUDGET: u64 = 4;
 /// Returns the slots already threaded onto allocated pages plus the slots
 /// the remaining growth-budget pages would back, clamped to the highest
 /// reachable count (the directory's structural ceiling minus the
-/// permanently reserved slot 0). Grows with augment-mode
-/// `cap_create_cspace` donations. Pages the `CSpace`'s body arena or a thread's
+/// permanently reserved slot 0). Grows with `SYS_POOL_DONATE`
+/// donations. Pages the `CSpace`'s body arena or a thread's
 /// port-binding table takes spend the same budget ([`CAP_INFO_CSPACE_BUDGET`]),
 /// so the capacity falls by a page's slots for each. A mild over-estimate: the first page's
 /// reserved slot 0 is counted before that page exists, and deep growth
@@ -488,7 +475,7 @@ pub const CAP_INFO_SOLE_REFERENCE: u64 = 13;
 /// them (the encoded exit code, `0` for a clean exit, so the flag, not the
 /// reason, tells an ended space from a running one). [`aspace_end_reason`]
 /// decodes the answer. The reason is the one an
-/// `SYS_ASPACE_BIND_NOTIFICATION` observer receives, so a holder that missed
+/// `SYS_CAP_BIND_DEATH` observer of the space receives, so a holder that missed
 /// the event post reads it back here. Calling on a non-`AddressSpace` slot
 /// returns [`SyscallError::InvalidArgument`].
 pub const CAP_INFO_ASPACE_END: u64 = 14;
@@ -557,20 +544,16 @@ pub const CAP_INFO_IRQ_REMAP_ENTRY: u64 = 17;
 pub const CAP_INFO_IRQ_REMAP_HANDLES: u64 = 18;
 
 /// Thread only — the thread's upcall state, read in one hold of its scheduler
-/// lock: the [`THREAD_UPCALL_PENDING`], [`THREAD_UPCALL_MASKED`], and
-/// [`THREAD_UPCALL_IN_CALL`] bits, every other bit zero. A thread in a call
-/// with an upcall pending and unmasked runs no user instruction before the
-/// upcall is delivered at the call's return (docs/fault-handling.md
-/// § Asynchronous Upcalls), so a debugger counts it stopped. Holding the slot
-/// suffices, as for [`CAP_INFO_THREAD_STATE`]. Calling on a non-Thread slot
-/// returns [`SyscallError::InvalidArgument`].
+/// lock: the [`THREAD_UPCALL_PENDING`] and [`THREAD_UPCALL_IN_CALL`] bits,
+/// every other bit zero. A thread in a call with an upcall pending runs no user
+/// instruction before the upcall is delivered at the call's return
+/// (docs/fault-handling.md § Asynchronous Upcalls), so a debugger counts it
+/// stopped. Holding the slot suffices, as for [`CAP_INFO_THREAD_STATE`].
+/// Calling on a non-Thread slot returns [`SyscallError::InvalidArgument`].
 pub const CAP_INFO_THREAD_UPCALL: u64 = 19;
 
 /// [`CAP_INFO_THREAD_UPCALL`] bit: an upcall is pending on the thread.
 pub const THREAD_UPCALL_PENDING: u64 = 1 << 0;
-/// [`CAP_INFO_THREAD_UPCALL`] bit: the thread masks upcalls
-/// (`SYS_THREAD_SET_UPCALL_MASK`).
-pub const THREAD_UPCALL_MASKED: u64 = 1 << 1;
 /// [`CAP_INFO_THREAD_UPCALL`] bit: the thread is blocked in `SYS_IPC_CALL`,
 /// queued on the endpoint or awaiting the reply, where an upcall waits for the
 /// call's return.
@@ -601,6 +584,14 @@ pub const CAP_INFO_THREAD_PLACEMENT: u64 = 20;
 /// address. Calling on a non-Memory slot returns
 /// [`SyscallError::InvalidArgument`].
 pub const CAP_INFO_MEMORY_NODE: u64 = 21;
+
+/// `cap_info` selector: the performance counters of the CPU the caller runs
+/// on, through a `PmuControl` cap carrying [`RIGHTS_PMU_CONFIGURE`]: the user
+/// counter count, their width and the events they count, packed at the
+/// `PMU_INFO_*` shifts. `NotSupported` on a CPU with no counters the kernel
+/// drives, `InsufficientRights` without the right, and `InvalidArgument` on
+/// any other capability type.
+pub const CAP_INFO_PMU_COUNTERS: u64 = 22;
 
 /// [`CAP_INFO_MEMORY_NODE`]'s answer for a region no one node holds: above
 /// every node number, and non-negative as the `i64` a syscall returns, so no
@@ -697,12 +688,15 @@ pub const fn remap_entry_unpack(word: u64) -> (u16, u8, u32)
 
 // ── CapTag discriminants ─────────────────────────────────────────────────────
 //
-// Userspace constants matching the kernel `CapTag` enum, for callers that
-// extract the tag from a [`CAP_INFO_TAG_RIGHTS`] result. Only the variants
-// userspace currently needs to identify are exposed.
+// Userspace constants matching the kernel `CapTag` enum: the types
+// `SYS_CAP_CREATE` takes, and the tag of a [`CAP_INFO_TAG_RIGHTS`] result.
+// Only the variants userspace names are exposed.
 
 /// `CapTag::Memory` discriminant.
 pub const CAP_TAG_MEMORY: u8 = 1;
+
+/// `CapTag::AddressSpace` discriminant.
+pub const CAP_TAG_ADDRESS_SPACE: u8 = 2;
 
 /// `CapTag::Endpoint` discriminant.
 pub const CAP_TAG_ENDPOINT: u8 = 3;
@@ -713,42 +707,36 @@ pub const CAP_TAG_NOTIFICATION: u8 = 4;
 /// `CapTag::EventQueue` discriminant.
 pub const CAP_TAG_EVENT_QUEUE: u8 = 5;
 
+/// `CapTag::CSpace` discriminant.
+pub const CAP_TAG_CSPACE: u8 = 9;
+
+/// `CapTag::WaitSet` discriminant.
+pub const CAP_TAG_WAIT_SET: u8 = 10;
+
 // ── Syscall numbers (continued) ──────────────────────────────────────────────
-/// Thread: set scheduling priority.
-pub const SYS_THREAD_SET_PRIORITY: u64 = 37;
 /// Thread: set CPU affinity.
 pub const SYS_THREAD_SET_AFFINITY: u64 = 38;
-/// Thread: read register state (debug / ptrace).
+/// Thread: copy a window of a held or blocked thread's registers, the general
+/// ones and the extended state in one image, into the caller's buffer, through
+/// a Thread capability carrying [`RIGHTS_THREAD_OBSERVE`]. See
+/// `core/kernel/docs/syscalls.md` § `SYS_THREAD_READ_REGS` (39).
 pub const SYS_THREAD_READ_REGS: u64 = 39;
-/// Thread: write register state (debug / ptrace).
+/// Thread: write the general registers of a thread that has not started, its
+/// entry state, or of one in a fault or an upcall delivery, through a Thread
+/// capability carrying [`RIGHTS_THREAD_CONTROL`]. See
+/// `core/kernel/docs/syscalls.md` § `SYS_THREAD_WRITE_REGS` (40).
 pub const SYS_THREAD_WRITE_REGS: u64 = 40;
-/// `AddressSpace`: query mapping information.
-pub const SYS_ASPACE_QUERY: u64 = 41;
-/// IPC: set the IPC buffer address for the calling thread.
-pub const SYS_IPC_BUFFER_SET: u64 = 42;
 /// System: query kernel capabilities / version.
 pub const SYS_SYSTEM_INFO: u64 = 43;
 /// SBI: forward an SBI call to M-mode firmware (RISC-V only).
 pub const SYS_SBI_CALL: u64 = 44;
-/// Split an `Mmio` cap into two non-overlapping children.
-pub const SYS_MMIO_SPLIT: u64 = 45;
 /// Sleep the calling thread for a specified number of milliseconds.
 pub const SYS_THREAD_SLEEP: u64 = 46;
-/// Bind a death notification `EventQueue` to a thread.
-pub const SYS_THREAD_BIND_NOTIFICATION: u64 = 47;
-/// Capability: derive with an attached badge value.
-pub const SYS_CAP_DERIVE_BADGE: u64 = 48;
-/// Split an `Interrupt` range cap into two non-overlapping children.
-pub const SYS_IRQ_SPLIT: u64 = 49;
+/// Capability: bind an `EventQueue` to the end of a thread or of an address
+/// space. See `core/kernel/docs/syscalls.md` § `SYS_CAP_BIND_DEATH` (47).
+pub const SYS_CAP_BIND_DEATH: u64 = 47;
 /// Merge two adjacent sibling Memory caps into one covering both ranges.
 pub const SYS_MEMORY_MERGE: u64 = 50;
-/// Split an `IoPort` cap into two non-overlapping children (`x86_64` only).
-pub const SYS_IOPORT_SPLIT: u64 = 51;
-/// Split a `SchedControl` cap into two children covering disjoint priority bands.
-pub const SYS_SCHED_SPLIT: u64 = 52;
-/// Bind a death notification `EventQueue` to an address space (its terminal
-/// end: the first terminal fault or `SYS_ASPACE_EXIT` of any of its threads).
-pub const SYS_ASPACE_BIND_NOTIFICATION: u64 = 53;
 /// End the caller's address space with a caller-chosen exit code: the calling
 /// thread exits, and the code becomes the space's terminal end
 /// (`core/kernel/docs/syscalls.md` § `SYS_ASPACE_EXIT` (54)).
@@ -761,17 +749,10 @@ pub const SYS_GETRANDOM: u64 = 55;
 /// or not, and the bound badge). See `core/kernel/docs/syscalls.md`
 /// § `SYS_THREAD_GET_FAULT_HANDLER` (56).
 pub const SYS_THREAD_GET_FAULT_HANDLER: u64 = 56;
-/// Thread: copy one thread's fault-handler bindings, per class, onto another.
-/// See `core/kernel/docs/syscalls.md` § `SYS_THREAD_INHERIT_FAULT_HANDLER` (57).
-pub const SYS_THREAD_INHERIT_FAULT_HANDLER: u64 = 57;
 /// Thread: post an asynchronous upcall to a thread, delivered to its
 /// [`FAULT_CLASS_UPCALL`] handler at its next delivery point. See
 /// `core/kernel/docs/syscalls.md` § `SYS_THREAD_POST_UPCALL` (58).
 pub const SYS_THREAD_POST_UPCALL: u64 = 58;
-/// Thread: set or clear the calling thread's upcall mask, which defers
-/// delivery of a posted upcall. See `core/kernel/docs/syscalls.md`
-/// § `SYS_THREAD_SET_UPCALL_MASK` (59).
-pub const SYS_THREAD_SET_UPCALL_MASK: u64 = 59;
 /// Thread: copy bytes from the thread's address space into the caller's
 /// buffer. See `core/kernel/docs/syscalls.md` § `SYS_THREAD_READ_MEM` (60).
 pub const SYS_THREAD_READ_MEM: u64 = 60;
@@ -805,20 +786,11 @@ pub const SYS_ASPACE_HARVEST: u64 = 66;
 /// [`RIGHTS_THREAD_CONTROL`]. See `core/kernel/docs/syscalls.md`
 /// § `SYS_THREAD_LIST_PAGES` (67).
 pub const SYS_THREAD_LIST_PAGES: u64 = 67;
-/// Thread: copy part of a held-still thread's extended register state
-/// (floating point, SIMD, vector) into the caller's buffer, through a Thread
-/// capability carrying [`RIGHTS_THREAD_OBSERVE`]. See
-/// `core/kernel/docs/syscalls.md` § `SYS_THREAD_READ_EXT_REGS` (68).
-pub const SYS_THREAD_READ_EXT_REGS: u64 = 68;
 /// Endpoint: read the badge of an Endpoint capability the caller holds, to a
 /// caller that proves it serves that endpoint by a capability carrying
 /// [`RIGHTS_EP_RECEIVE`] on the same endpoint. See
 /// `core/kernel/docs/syscalls.md` § `SYS_ENDPOINT_BADGE` (69).
 pub const SYS_ENDPOINT_BADGE: u64 = 69;
-/// Merge two sibling `Mmio` caps over adjacent ranges into one cap over the
-/// joined range, consuming both. See `core/kernel/docs/syscalls.md`
-/// § `SYS_MMIO_MERGE` (70).
-pub const SYS_MMIO_MERGE: u64 = 70;
 /// `AddressSpace`: stop every thread of an address space without cancelling
 /// any park, and defer every start of one, until [`SYS_ASPACE_RELEASE`],
 /// through a capability carrying [`RIGHTS_AS_HOLD`]. See
@@ -860,11 +832,6 @@ pub const SYS_THREAD_SET_RUN_LIMIT: u64 = 78;
 /// `core/kernel/docs/syscalls.md` § `SYS_MEMORY_ZERO` (79) and § Continued
 /// Syscalls.
 pub const SYS_MEMORY_ZERO: u64 = 79;
-/// `PmuControl`: describe the calling CPU's performance counters (the user
-/// counter count, their width and the events they count), through a
-/// `PmuControl` capability carrying [`RIGHTS_PMU_CONFIGURE`]. See
-/// `core/kernel/docs/syscalls.md` § `SYS_PMU_INFO` (80).
-pub const SYS_PMU_INFO: u64 = 80;
 /// `PmuControl`: program the calling CPU's user counters with up to
 /// [`PMU_CONFIGURE_MAX`] events, or release them, through a `PmuControl`
 /// capability carrying [`RIGHTS_PMU_CONFIGURE`]. See
@@ -889,17 +856,18 @@ pub const SYS_MEMORY_WRITE: u64 = 83;
 /// Syscalls.
 pub const SYS_MEMORY_COPY: u64 = 84;
 
-/// One past the highest syscall number. Every number below it is assigned,
-/// and the kernel bounds its dispatch table by it, so a syscall numbered at or
-/// above it raises it.
+/// One past the highest syscall number. The kernel bounds its dispatch table by
+/// it, so a syscall numbered at or above it raises it. A number below it that
+/// no constant here names is vacant and answers `UnknownSyscall`.
 pub const SYSCALL_NR_BOUND: u64 = SYS_MEMORY_COPY + 1;
 
 // ── Performance counters ─────────────────────────────────────────────────────
 //
 // The portable events, the mode filter and the register packing of
-// `SYS_PMU_INFO`, `SYS_PMU_CONFIGURE` and `SYS_PMU_BIND`
+// `CAP_INFO_PMU_COUNTERS`, `SYS_PMU_CONFIGURE` and `SYS_PMU_BIND`
 // (`core/kernel/docs/syscalls.md` § `SYS_PMU_CONFIGURE` (81)). An event id is
-// also its bit in the supported-event mask `SYS_PMU_INFO` returns.
+// also its bit in the supported-event mask
+// `CAP_INFO_PMU_COUNTERS` returns.
 
 /// Event id: core clock cycles, at the rate the core runs.
 pub const PMU_EVENT_CYCLES: u8 = 0;
@@ -934,19 +902,19 @@ pub const PMU_ENTRY_BITS: u32 = 8;
 /// Mask of one entry of the event word or the handle word.
 pub const PMU_ENTRY_MASK: u64 = (1 << PMU_ENTRY_BITS) - 1;
 
-/// `SYS_PMU_INFO`'s result: the shift of the user counter count.
+/// `CAP_INFO_PMU_COUNTERS`'s result: the shift of the user counter count.
 pub const PMU_INFO_COUNTERS_SHIFT: u32 = 0;
-/// `SYS_PMU_INFO`'s result: the mask of the user counter count, after the
+/// `CAP_INFO_PMU_COUNTERS`'s result: the mask of the user counter count, after the
 /// shift.
 pub const PMU_INFO_COUNTERS_MASK: u64 = 0xFF;
-/// `SYS_PMU_INFO`'s result: the shift of the counter width in bits.
+/// `CAP_INFO_PMU_COUNTERS`'s result: the shift of the counter width in bits.
 pub const PMU_INFO_WIDTH_SHIFT: u32 = 8;
-/// `SYS_PMU_INFO`'s result: the mask of the counter width, after the shift.
+/// `CAP_INFO_PMU_COUNTERS`'s result: the mask of the counter width, after the shift.
 pub const PMU_INFO_WIDTH_MASK: u64 = 0xFF;
-/// `SYS_PMU_INFO`'s result: the shift of the supported-event mask, one bit
+/// `CAP_INFO_PMU_COUNTERS`'s result: the shift of the supported-event mask, one bit
 /// per event id.
 pub const PMU_INFO_EVENTS_SHIFT: u32 = 16;
-/// `SYS_PMU_INFO`'s result: the mask of the supported-event mask, after the
+/// `CAP_INFO_PMU_COUNTERS`'s result: the mask of the supported-event mask, after the
 /// shift.
 pub const PMU_INFO_EVENTS_MASK: u64 = 0xFFFF;
 
@@ -1161,21 +1129,21 @@ pub enum SyscallError
     /// call queries, or no current `LateTicks` record for
     /// `LATE_TICKS_SPAN`.
     InvalidState = -15,
-    /// A blocking operation was cancelled: the thread was stopped or
-    /// interrupted by an upcall, the notification, event queue, or wait set it
-    /// was blocked on was destroyed, or, for a call, the server received
-    /// again, or was destroyed, before replying. The thread sees this as the
-    /// return value of its blocked syscall. `SYS_THREAD_START` also returns
-    /// it when its caller is stopped while the start waits for the target to
-    /// settle (nothing is started).
-    /// Batched capability operations (revoke, delete, move, a range split)
-    /// also return it at their liveness backstop; each syscall's entry in
+    /// A blocking operation was cancelled: the thread was interrupted by an
+    /// upcall, the notification, event queue, or wait set it was blocked on
+    /// was destroyed, or, for a call, the server received again, or was
+    /// destroyed, before replying. The thread sees this as the return value of
+    /// its blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
+    /// its caller's own space reaches the caller while it waits (the hold it
+    /// asked for is undone).
+    /// Batched capability operations (revoke, delete, move) also return it at
+    /// their liveness backstop; each syscall's entry in
     /// core/kernel/docs/syscalls.md gives the state the backstop leaves.
     Interrupted = -16,
     /// A structural per-object ceiling was reached (e.g. a `CSpace`'s
     /// directory is full, or the object a new capability or a retype would
     /// reference already holds 2^30 references). Unlike `OutOfMemory`,
-    /// donating memory (augment mode) cannot satisfy the request.
+    /// donating memory (`SYS_POOL_DONATE`) cannot satisfy the request.
     QuotaExceeded = -17,
     /// No capability with the Receive right on the endpoint is left, so no
     /// thread can receive on it again. A call on such an endpoint fails with
@@ -1200,21 +1168,10 @@ pub const PRIORITY_MIN: u8 = 1;
 /// specified in `core/kernel/docs/scheduler.md` § Scheduling Classes.
 pub const PRIORITY_MAX: u8 = 30;
 
-// ── Thread start flags (SYS_THREAD_START arg1) ────────────────────────────────
-
-/// `SYS_THREAD_START` flag: leave a configured `Created` thread `Stopped`
-/// instead of `Ready`. The thread is linked on no run queue and executes
-/// nothing until a later `SYS_THREAD_START` without the flag resumes it at
-/// its configured entry; meanwhile its register file is readable and
-/// writable with `SYS_THREAD_READ_REGS` / `SYS_THREAD_WRITE_REGS`. Valid only
-/// for a configured `Created` target. Every other bit of the flags word is reserved and
-/// MUST be clear. See `core/kernel/docs/syscalls.md` § `SYS_THREAD_START`.
-pub const THREAD_START_SUSPENDED: u64 = 1 << 0;
-
 // ── Event Queue constants ─────────────────────────────────────────────────────
 
 /// Maximum capacity (entry count), and maximum observer node count, for
-/// an event queue created via `SYS_CAP_CREATE_EVENT_Q`: capacity in
+/// an event queue created via `SYS_CAP_CREATE`: capacity in
 /// `1..=EVENT_QUEUE_MAX_CAPACITY`, observers in `0..=EVENT_QUEUE_MAX_CAPACITY`.
 ///
 /// The ring and the node pool are caller-funded per queue, so the ceiling
@@ -1389,14 +1346,14 @@ pub const fn ipc_reply_recv_cap_count(arg2: u64) -> u64
 /// `CAP_INFO_CSPACE_CAPACITY - CAP_INFO_CSPACE_USED - CSPACE_IPC_RECV_RESERVE`.
 pub const CSPACE_IPC_RECV_RESERVE: u64 = MSG_CAP_SLOTS_MAX as u64;
 
-/// Capability slots one `CSpace` slot-page backs: each page an augment-mode
-/// `cap_create_cspace` donates adds this many slots to
+/// Capability slots one `CSpace` slot-page backs: each page a
+/// `SYS_POOL_DONATE` gives it adds this many slots to
 /// [`CAP_INFO_CSPACE_CAPACITY`] (less an occasional page spent on a
 /// directory page past the direct region).
 pub const CSPACE_SLOTS_PER_PAGE: u64 = 56;
 
 /// Capability bodies one page of a `CSpace`'s body arena holds: the objects a
-/// split, an `Mmio`, `IoPort`, or `Interrupt` copy or derivation, or a spilled
+/// Memory split, an `Mmio`, `IoPort`, or `Interrupt` derivation, or a spilled
 /// `Mmio` mapping record funded by the `CSpace` needs, one 128-byte chunk
 /// each, past the page's header chunk. Each arena page spends one page of
 /// [`CAP_INFO_CSPACE_BUDGET`]; a funder that knows how many bodies it will
@@ -1409,15 +1366,15 @@ pub const CSPACE_BODIES_PER_PAGE: u64 = 31;
 /// on RISC-V.
 pub const IOPORT_BINDING_TABLE_PAGES: u64 = 3;
 
-/// Pages to donate to a `CSpace` (augment-mode `cap_create_cspace`) so that it
+/// Pages to donate to a `CSpace` (`SYS_POOL_DONATE`) so that it
 /// holds `slots` general slots of headroom and, beyond them, one page of growth
 /// budget for its body arena; zero when it already does.
 ///
 /// `headroom` is the `CSpace`'s general headroom
 /// (`CAP_INFO_CSPACE_CAPACITY - CAP_INFO_CSPACE_USED - CSPACE_IPC_RECV_RESERVE`)
 /// and `budget_bytes` its [`CAP_INFO_CSPACE_BUDGET`]. The body arena takes
-/// whole pages from the same budget as slot pages, for the objects a split, an
-/// `Mmio`, `IoPort`, or `Interrupt` copy, or a spilled `Mmio` mapping record
+/// whole pages from the same budget as slot pages, for the objects a Memory split, an
+/// `Mmio`, `IoPort`, or `Interrupt` derivation, or a spilled `Mmio` mapping record
 /// needs: headroom
 /// of one page beyond `slots` keeps a page for it after `slots` allocations
 /// drawn from the budget, and a budget of a page keeps one when the slots come
@@ -1550,7 +1507,7 @@ pub const IRQ_MODE_MASK: u64 = IRQ_MODE_LEVEL | IRQ_MODE_ACTIVE_LOW;
 
 // ── Capability rights masks ─────────────────────────────────────────────────
 //
-// `u64` masks for `cap_derive` / `cap_copy` / `cap_insert` rights parameters
+// `u64` masks for the rights parameters of `cap_derive` and `cap_copy`
 // and the rights half of `CAP_INFO_TAG_RIGHTS`. Rights are scoped per
 // capability type: the kernel stores one 16-bit rights word per slot and
 // interprets it through the slot's type tag, so every type numbers its bits
@@ -1616,13 +1573,8 @@ pub const RIGHTS_MEM_MAP_RX: u64 = RIGHTS_MEM_MAP | RIGHTS_MEM_EXECUTE;
 /// pages' accessed bits (`SYS_ASPACE_HARVEST`).
 pub const RIGHTS_AS_MAP: u64 = 1 << 0;
 
-/// `AddressSpace`: may read/inspect mappings (`SYS_ASPACE_QUERY`, which
-/// returns physical addresses). `SYS_CAP_CREATE_ASPACE` mints it only from a
-/// source Memory cap carrying [`RIGHTS_MEM_PHYS`].
-pub const RIGHTS_AS_READ: u64 = 1 << 1;
-
-/// `AddressSpace`: control authority — permits registering terminal-fault
-/// death observers (`aspace_bind_notification`). Held by the object's
+/// `AddressSpace`: control authority — permits registering observers of the
+/// space's end (`SYS_CAP_BIND_DEATH`). Held by the object's
 /// creator; mask it out of derived copies handed to components that only need
 /// to map within the space.
 pub const RIGHTS_AS_CONTROL: u64 = 1 << 2;
@@ -1630,7 +1582,7 @@ pub const RIGHTS_AS_CONTROL: u64 = 1 << 2;
 /// `AddressSpace`: may hold and release the space's threads
 /// ([`SYS_ASPACE_HOLD`], [`SYS_ASPACE_RELEASE`]).
 ///
-/// `SYS_CAP_CREATE_ASPACE` mints it on the creator's capability, and a copy
+/// `SYS_CAP_CREATE` mints it on the creator's capability, and a copy
 /// or derive keeps it only when its mask does. A creator hands no other
 /// process a copy that carries it, the process whose space it is included, so
 /// the creator alone holds and releases the space (docs/capability-model.md
@@ -1642,7 +1594,7 @@ pub const RIGHTS_AS_HOLD: u64 = 1 << 3;
 /// space it is, or a service that maps into it and captures nothing. A site
 /// that withholds more narrows this mask; none hands out a copy taken with
 /// [`RIGHTS_ALL`] (docs/capability-model.md § Address Space).
-pub const RIGHTS_AS_DELEGATE: u64 = RIGHTS_AS_MAP | RIGHTS_AS_READ | RIGHTS_AS_CONTROL;
+pub const RIGHTS_AS_DELEGATE: u64 = RIGHTS_AS_MAP | RIGHTS_AS_CONTROL;
 
 // Endpoint ──
 
@@ -1658,7 +1610,7 @@ pub const RIGHTS_EP_GRANT: u64 = 1 << 2;
 /// Endpoint: may ask whether another capability the holder has names this
 /// endpoint ([`SYS_ENDPOINT_IDENTIFY`]), and learn nothing else.
 ///
-/// `SYS_CAP_CREATE_ENDPOINT` mints it on the creator's capability, and a copy
+/// `SYS_CAP_CREATE` mints it on the creator's capability, and a copy
 /// or derive keeps it only when its mask does: every narrower mask,
 /// [`RIGHTS_EP_SEND`] and [`RIGHTS_EP_SEND_GRANT`] among them, strips it.
 pub const RIGHTS_EP_IDENTIFY: u64 = 1 << 3;
@@ -1677,8 +1629,8 @@ pub const RIGHTS_NTF_WAIT: u64 = 1 << 1;
 // EventQueue ──
 
 /// `EventQueue`: post-only. Permits `event_post` and binding as a
-/// notification observer (`thread_bind_notification` /
-/// `aspace_bind_notification`), but not draining (`RECV`). Derive a copy
+/// notification observer (`cap_bind_death` /
+/// `cap_bind_death`), but not draining (`RECV`). Derive a copy
 /// narrowed to this right to hand a queue to another component as a
 /// write-only sink while retaining `RECV` on the original.
 pub const RIGHTS_EQ_POST: u64 = 1 << 0;
@@ -1709,7 +1661,7 @@ pub const RIGHTS_MMIO_WRITE: u64 = 1 << 1;
 
 // Thread ──
 
-/// Thread: may start, stop, and configure the thread, write its registers,
+/// Thread: may start and configure the thread, write its registers,
 /// and read and write the memory of the address space it executes in
 /// (`SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`; docs/capability-model.md
 /// § Thread).
@@ -1722,7 +1674,7 @@ pub const RIGHTS_THREAD_OBSERVE: u64 = 1 << 1;
 /// with [`UPCALL_ANY_INSTRUCTION`] also needs [`RIGHTS_THREAD_CONTROL`].
 pub const RIGHTS_THREAD_UPCALL: u64 = 1 << 2;
 
-/// Thread: full control (start, stop, configure, write registers, read and
+/// Thread: full control (start, configure, write registers, read and
 /// write the thread's address space, observe, post an upcall).
 pub const RIGHTS_THREAD: u64 = RIGHTS_THREAD_CONTROL | RIGHTS_THREAD_OBSERVE | RIGHTS_THREAD_UPCALL;
 
@@ -1841,7 +1793,7 @@ pub const RIGHTS_KLOG_READ: u64 = 1 << 0;
 // PmuControl ──
 
 /// `PmuControl`: may describe the calling CPU's performance counters with
-/// [`SYS_PMU_INFO`], program them with [`SYS_PMU_CONFIGURE`], and grant a
+/// [`CAP_INFO_PMU_COUNTERS`], program them with [`SYS_PMU_CONFIGURE`], and grant a
 /// thread their direct reads with [`SYS_PMU_BIND`].
 pub const RIGHTS_PMU_CONFIGURE: u64 = 1 << 0;
 
@@ -2153,29 +2105,32 @@ pub const FAULT_CLASS_EXCEPTION: u64 = 1 << 1;
 pub const FAULT_CLASS_UPCALL: u64 = 1 << 2;
 
 /// `fault_class_mask` value covering every fault class, present and future.
-/// `SYS_THREAD_SET_FAULT_HANDLER` and `SYS_THREAD_INHERIT_FAULT_HANDLER`
-/// accept it beside any nonzero combination of the class bits; any other mask
-/// is refused with `InvalidArgument`.
+/// `SYS_THREAD_SET_FAULT_HANDLER` accepts it beside any nonzero combination of
+/// the class bits; any other mask is refused with `InvalidArgument`.
 pub const FAULT_CLASS_ALL: u64 = !0u64;
 
 // ── Register file (SYS_THREAD_READ_REGS / SYS_THREAD_WRITE_REGS) ──────────────
 //
-// The buffer `SYS_THREAD_READ_REGS` fills and `SYS_THREAD_WRITE_REGS` reads is
-// the architecture's user register file: an array of `u64` fields in native
-// byte order. Its size and the offsets userspace edits are fixed here per
-// architecture (both are named on every target, so a consumer selects by its
-// own target); the kernel asserts its `TrapFrame` against them at compile time.
+// `SYS_THREAD_READ_REGS` reads windows of one image: the architecture's
+// general registers, an array of `u64` fields in native byte order, then the
+// extended state the `EXT_REGS_*` offsets below describe, which starts at the
+// `REGS_*_SIZE` of the architecture. `SYS_THREAD_WRITE_REGS` takes the general
+// registers alone. Their size and the offsets userspace edits are fixed here
+// per architecture (both are named on every target, so a consumer selects by
+// its own target); the kernel asserts its `TrapFrame` against them at compile
+// time.
 
-/// `SYS_THREAD_READ_REGS` secondary return: the thread was `Stopped`.
+/// `SYS_THREAD_READ_REGS` third return: an address-space hold stopped the
+/// thread in user mode.
 pub const THREAD_REGS_STOPPED: u64 = 0;
-/// `SYS_THREAD_READ_REGS` secondary return: the thread was blocked in a fault
-/// or an upcall delivery, awaiting its handler's reply or queued for its
-/// handler's receive, or an address-space hold stopped it inside one.
+/// `SYS_THREAD_READ_REGS` third return: the thread was blocked in a fault or
+/// an upcall delivery, awaiting its handler's reply or queued for its handler's
+/// receive, or an address-space hold stopped it inside one.
 pub const THREAD_REGS_FAULT: u64 = 1;
-/// `SYS_THREAD_READ_REGS` secondary return: the thread was blocked in a
-/// syscall, or an address-space hold stopped it inside one. The frame is the one its syscall entry built; the result
-/// registers hold what the thread entered with until the syscall returns, and
-/// `SYS_THREAD_WRITE_REGS` refuses the thread.
+/// `SYS_THREAD_READ_REGS` third return: the thread was blocked in a syscall, or
+/// an address-space hold stopped it inside one. The frame is the one its
+/// syscall entry built; the result registers hold what the thread entered with
+/// until the syscall returns, and `SYS_THREAD_WRITE_REGS` refuses the thread.
 pub const THREAD_REGS_SYSCALL: u64 = 2;
 
 /// x86-64 register-file size in bytes.
@@ -2192,21 +2147,20 @@ pub const REGS_X86_64_RAX_OFFSET: usize = 0;
 /// Byte offset of `rdi` in the x86-64 register file: a syscall's first
 /// argument.
 pub const REGS_X86_64_RDI_OFFSET: usize = 40;
-/// Byte offset of `fs_base` in the x86-64 register file: `SYS_THREAD_READ_REGS`
-/// gives the thread's TLS base there, and `SYS_THREAD_WRITE_REGS` ignores
-/// the word. The user GS base is not thread state: ring 3 cannot change it
+/// Byte offset of `fs_base`, the thread's TLS base, in the x86-64 register
+/// file: `SYS_THREAD_READ_REGS` gives it there, and `SYS_THREAD_WRITE_REGS`
+/// sets it from there. The user GS base is not thread state: ring 3 cannot change it
 /// from 0.
 pub const REGS_X86_64_FS_BASE_OFFSET: usize = 160;
-/// The x86-64 trap flag in `rflags`. A debugger single-steps a stopped thread
-/// by setting it with `SYS_THREAD_WRITE_REGS`: the thread takes `#DB` after
+/// The x86-64 trap flag in `rflags`. A debugger single-steps a thread in a fault
+/// or an upcall delivery by setting it with `SYS_THREAD_WRITE_REGS`: the thread takes `#DB` after
 /// each instruction, delivered to its exception handler as
 /// [`FAULT_EXC_DEBUG`]. The first `#DB` depends on the thread's return to user
 /// mode: through an interrupt or exception return or a first entry (a resume
-/// from a user-mode fault or exception, an interrupt-point upcall, a stop of a
-/// preempted thread, or the first start of a thread created stopped) it comes
-/// after one instruction; through a syscall return (an upcall at the
-/// syscall point, a stop inside a syscall, or a syscall restarted after a
-/// fault of its user copy) it comes at once, before any instruction runs
+/// from a user-mode fault or exception, an interrupt-point upcall, or a
+/// thread's start with the flag set) it comes after one instruction; through a
+/// syscall return (an upcall at the syscall point, or a syscall restarted after
+/// a fault of its user copy) it comes at once, before any instruction runs
 /// (`docs/fault-handling.md` § Debugging).
 pub const X86_64_RFLAGS_TF: u64 = 1 << 8;
 
@@ -2290,9 +2244,10 @@ const _: () = assert!(
     "a full run buffer fits the kernel's staging bytes"
 );
 
-// ── Extended register state (SYS_THREAD_READ_EXT_REGS) ──────────────────────
+// ── Extended register state (SYS_THREAD_READ_REGS) ──────────────────────────
 
-/// The XCR0 value whose XSAVE area is the x86-64 extended-state image: x87,
+/// The XCR0 value whose XSAVE area is the x86-64 extended-state image, the part
+/// of `SYS_THREAD_READ_REGS`'s image past [`REGS_X86_64_SIZE`]: x87,
 /// SSE and AVX. The image is the standard-format XSAVE area for these
 /// components: the legacy region at 0, the XSAVE header (`XSTATE_BV` first)
 /// at 512, and the upper halves of the YMM registers at 576. A component
@@ -2300,7 +2255,8 @@ const _: () = assert!(
 /// bytes hold, apart from `MXCSR` (bytes 24..28), which the image always
 /// holds. Bytes 464..512 of the legacy region are not written.
 pub const EXT_REGS_X86_64_XCR0: u64 = 0b111;
-/// Byte offset of `f0` in the riscv64 extended-state image: `fN` sits at
+/// Byte offset of `f0` in the riscv64 extended-state image, the part of
+/// `SYS_THREAD_READ_REGS`'s image past [`REGS_RISCV64_SIZE`]: `fN` sits at
 /// this offset plus `N * 8`, NaN-boxed when it holds a single.
 pub const EXT_REGS_RISCV64_F0_OFFSET: usize = 0;
 /// Byte offset of `fcsr` (8 bytes, the CSR zero-extended) in the riscv64
@@ -2963,7 +2919,7 @@ mod tests
         assert_eq!(RIGHTS_AS_DELEGATE & RIGHTS_AS_HOLD, 0);
         assert_eq!(
             RIGHTS_AS_DELEGATE | RIGHTS_AS_HOLD,
-            RIGHTS_AS_MAP | RIGHTS_AS_READ | RIGHTS_AS_CONTROL | RIGHTS_AS_HOLD
+            RIGHTS_AS_MAP | RIGHTS_AS_CONTROL | RIGHTS_AS_HOLD
         );
     }
 
@@ -2984,12 +2940,7 @@ mod tests
                 RIGHTS_MEM_PHYS,
             ],
             // AddressSpace
-            &[
-                RIGHTS_AS_MAP,
-                RIGHTS_AS_READ,
-                RIGHTS_AS_CONTROL,
-                RIGHTS_AS_HOLD,
-            ],
+            &[RIGHTS_AS_MAP, RIGHTS_AS_CONTROL, RIGHTS_AS_HOLD],
             // Endpoint
             &[
                 RIGHTS_EP_SEND,

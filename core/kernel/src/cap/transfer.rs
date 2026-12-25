@@ -81,7 +81,7 @@ pub enum MoveStep
     /// child list kept growing (deriving from the pinned source is refused, but
     /// deleting one of its children promotes that child's children to it; see
     /// capability-internals.md § Move). Both slots stay live and unpinned, the
-    /// destination a derived child of the source — the shape `SYS_CAP_COPY`
+    /// destination a derived child of the source — the shape `SYS_CAP_DERIVE`
     /// produces — so a revoke on the source reclaims it.
     Abandoned
     {
@@ -94,14 +94,12 @@ pub enum MoveStep
 pub enum Placement
 {
     /// Any free slot, leaving the destination's IPC receive reserve free
-    /// (`SYS_CAP_MOVE` without an explicit index).
+    /// (`SYS_CAP_MOVE`).
     Any,
     /// Any free slot, the IPC receive reserve included (IPC capability
     /// transfer; core/kernel/docs/capability-internals.md § IPC Receive
     /// Reserve).
     IpcTransfer,
-    /// This index (`insert_cap_at`, whose leaves the syscall path pre-grows).
-    At(NonZeroU32),
 }
 
 /// Who holds the source `CSpace` lock when a batch frees the source slot.
@@ -171,8 +169,8 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
 /// destination slot ([`Placement`]).
 ///
 /// On error both slots and the object's reference count are as they were;
-/// an explicit-index insert may have materialised leaves in the destination,
-/// which stay as free capacity.
+/// a failed insert may have materialised a leaf in the destination, which
+/// stays as free capacity.
 ///
 /// # Contract
 ///
@@ -225,7 +223,7 @@ unsafe fn stage_move(
         {
             return Err(SyscallError::InvalidCapability);
         }
-        // A multi-batch revoke, move, IPC capability transfer, or range split already in
+        // A multi-batch revoke, move, or IPC capability transfer already in
         // flight on this slot (see `CapabilitySlot::pinned`). Transient —
         // retry once it ends.
         if slot.pinned()
@@ -273,12 +271,6 @@ unsafe fn stage_move(
         {
             // SAFETY: caller contract; the destination lock is held.
             unsafe { (*dst_cspace).insert_cap_transfer(tag, rights, badge, object) }
-        }
-        Placement::At(idx) =>
-        {
-            // SAFETY: caller contract; the destination lock is held.
-            unsafe { (*dst_cspace).insert_cap_at(idx.get(), tag, rights, badge, object) }
-                .map(|()| idx)
         }
     };
     let dst_idx_nz = match inserted
@@ -914,31 +906,6 @@ mod tests
     }
 
     #[test]
-    fn explicit_destination_index()
-    {
-        const ID_A: CSpaceId = 3205;
-        const ID_B: CSpaceId = 3206;
-        let a = mk_registered_cspace(ID_A);
-        let b = mk_registered_cspace(ID_B);
-        let obj = mk_object();
-        let (root, src, sib, kids, handle) = mk_tree(a, ID_A, 2, obj);
-        let want = NonZeroU32::new(40).expect("non-zero");
-
-        let step = begin(a, handle, b, Placement::At(want)).expect("begin");
-        let MoveStep::Done { handle, release } = step
-        else
-        {
-            panic!("two children complete in one batch: {step:?}");
-        };
-        assert_eq!(syscall::cap_handle_index(handle), want.get());
-        // SAFETY: the reference handed back above.
-        unsafe { release_moved_object(release.expect("release")) };
-        assert_moved(root, src, sib, &kids, SlotId::current(ID_B, want), obj);
-        crate::cap::unregister_cspace(ID_A);
-        crate::cap::unregister_cspace(ID_B);
-    }
-
-    #[test]
     fn pinned_or_stale_source_is_refused_untouched()
     {
         const ID_A: CSpaceId = 3207;
@@ -1434,10 +1401,11 @@ mod tests
         let b = mk_registered_cspace(ID_B);
         let obj = mk_object();
         let (_root, _src, _sib, _kids, handle) = mk_tree(a, ID_A, 1, obj);
-        let taken = occupy(b, ID_B);
+        // SAFETY: the registered CSpace is live and this test is its only user.
+        unsafe { (*b).set_test_page_budget(0) };
         let before = refcount(obj);
 
-        begin(a, handle, b, Placement::At(taken.index)).unwrap_err();
+        begin(a, handle, b, Placement::Any).unwrap_err();
         assert_eq!(refcount(obj), before);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);

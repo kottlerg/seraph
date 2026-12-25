@@ -522,7 +522,8 @@ on").
    directly when it would be dispatched next;
    with WakeHint::WakerRuns otherwise, the server running on: a fair caller
    is passed, whatever the server's class, linked in the front segment of
-   this CPU's fair queue to run when the server blocks (a fair caller pinned
+   this CPU's fair queue to run when the server blocks or, being fair, has
+   run its quantum (a fair caller pinned
    to another CPU is passed home there under either hint, its CPU displacing
    the fair thread it runs: scheduling-internals.md § Wake Protocol
    Invariants, "The home pass"), and this CPU is left

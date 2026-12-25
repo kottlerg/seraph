@@ -99,6 +99,37 @@ pub const fn holds_callers_turn(word: u64) -> bool
     word & LENT != 0 && ticks(word) > 0
 }
 
+/// Whose turn a thread that stops running, its turn kept, runs on
+/// ([`runs_on`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunsOn
+{
+    /// Its own turn or slice: it gives way, and a pass links ahead of it until
+    /// it is due.
+    Own,
+    /// A caller's: it serves a call, and links as a pass does, ahead of no
+    /// pass before it and behind none after it.
+    Callers,
+}
+
+/// Whose turn `tcb` runs on, read once, Relaxed: a claimant that takes the
+/// caller's turn back meanwhile leaves the thread one link of the other kind.
+///
+/// # Safety
+/// `tcb` is a valid thread.
+pub unsafe fn runs_on(tcb: *mut ThreadControlBlock) -> RunsOn
+{
+    // SAFETY: tcb is valid (contract); lent_turn is atomic.
+    if holds_callers_turn(unsafe { (*tcb).lent_turn.load(Ordering::Relaxed) })
+    {
+        RunsOn::Callers
+    }
+    else
+    {
+        RunsOn::Own
+    }
+}
+
 /// `word` with `more` ticks added, its tag kept.
 pub const fn with_more_ticks(word: u64, more: u64) -> u64
 {

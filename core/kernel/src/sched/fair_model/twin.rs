@@ -60,7 +60,8 @@ pub struct State
 struct CpuState
 {
     clock: u64,
-    front: Vec<Tid>,
+    passes: Vec<Tid>,
+    gave_way: Vec<(Tid, u64)>,
     tail: Vec<(Tid, u64)>,
     rt: Vec<Tid>,
     runs: Option<Tid>,
@@ -75,6 +76,8 @@ struct CpuState
 struct ThreadState_
 {
     level: u8,
+    /// To the end of the kernel's range.
+    ran: u8,
     slice: u32,
     turn: Turn,
     place: Place,
@@ -107,7 +110,8 @@ impl State
                 .iter()
                 .map(|c| CpuState {
                     clock: c.clock,
-                    front: c.front.iter().copied().collect(),
+                    passes: c.passes.iter().copied().collect(),
+                    gave_way: c.gave_way.iter().copied().collect(),
                     tail: c.tail.iter().copied().collect(),
                     rt: c.rt.clone(),
                     runs: c.runs,
@@ -123,6 +127,7 @@ impl State
                 .iter()
                 .map(|t| ThreadState_ {
                     level: t.level,
+                    ran: u8::try_from(t.ran).unwrap_or(u8::MAX),
                     slice: t.slice,
                     turn: t.turn,
                     place: t.place,
@@ -194,7 +199,8 @@ impl WakeView for Woken<'_>
     fn load(&self, cpu: usize) -> u32
     {
         let v = self.k.scheds[cpu].view();
-        u32::try_from(v.front.len() + v.tail.len() + v.rt.len()).expect("a few threads")
+        u32::try_from(v.passes.len() + v.gave_way.len() + v.tail.len() + v.rt.len())
+            .expect("a few threads")
             + u32::from(self.k.runner(cpu).is_some())
     }
     fn ranks(&self, cpu: usize) -> CpuRanks
@@ -293,10 +299,9 @@ impl Kernel
     /// The state the model compares.
     pub fn state(&self) -> State
     {
-        let ids = |tcbs: &[Tcb]| -> Vec<Tid> {
-            tcbs.iter()
-                .map(|&t| self.id(t).expect("a queued test thread"))
-                .collect()
+        let id = |t: Tcb| self.id(t).expect("a queued test thread");
+        let dues = |tcbs: &[(Tcb, u64)]| -> Vec<(Tid, u64)> {
+            tcbs.iter().map(|&(t, due)| (id(t), due)).collect()
         };
         State {
             cpus: self
@@ -308,13 +313,10 @@ impl Kernel
                     let runs = self.runner(cpu);
                     CpuState {
                         clock: v.clock,
-                        front: ids(&v.front),
-                        tail: v
-                            .tail
-                            .iter()
-                            .map(|&(t, due)| (self.id(t).expect("a queued test thread"), due))
-                            .collect(),
-                        rt: ids(&v.rt),
+                        passes: v.passes.iter().map(|&t| id(t)).collect(),
+                        gave_way: dues(&v.gave_way),
+                        tail: dues(&v.tail),
+                        rt: v.rt.iter().map(|&t| id(t)).collect(),
                         runs,
                         level: s.current_level(),
                         stale: s.level_stale(),
@@ -334,8 +336,11 @@ impl Kernel
                     // SAFETY: as above.
                     let slice = unsafe { (*tcb).slice_remaining };
                     let lender = usize::try_from(word >> 32).expect("a small id");
+                    // SAFETY: as above.
+                    let ran = unsafe { (*tcb).fair.ran };
                     ThreadState_ {
                         level: self.level(t),
+                        ran,
                         slice,
                         turn: Turn {
                             owner: (word & LENT != 0).then(|| lender - 1),
@@ -557,6 +562,7 @@ impl Kernel
                 self.wake_at(t, WakeTarget::tail(cpu), 0);
             }
             Event::Call(cpu, server) => self.call(cpu, server),
+            Event::CallUnsaved(cpu, server) => self.call_unsaved(cpu, server),
             Event::Receive(cpu) =>
             {
                 let server = self.running(cpu);
@@ -676,10 +682,7 @@ impl Kernel
             self.schedule(cpu, Requeue::IfRunnable, None);
             return;
         }
-        // SAFETY: both are live test TCBs.
-        let _ = unsafe { turn::lend_and_take_turn(self.tcbs[server], self.tcbs[caller]) };
-        self.bind(server, Some(caller));
-        self.block(caller, Place::Called(server));
+        self.bind_parked(caller, server);
         let view = Woken {
             k: self,
             tcb: self.tcbs[server],
@@ -693,6 +696,33 @@ impl Kernel
         }
         self.wake_at(server, target, cpu);
         self.schedule(cpu, Requeue::IfRunnable, None);
+    }
+
+    /// The bind of the parked `server` in `endpoint_call`.
+    fn bind_parked(&mut self, caller: Tid, server: Tid)
+    {
+        // SAFETY: both are live test TCBs.
+        let _ = unsafe { turn::lend_and_take_turn(self.tcbs[server], self.tcbs[caller]) };
+        self.bind(server, Some(caller));
+        self.block(caller, Place::Called(server));
+    }
+
+    /// The call of a parked server whose direct switch `flip_passed` defers:
+    /// the server's registers are not saved, so the CPU hands it back and idles.
+    fn call_unsaved(&mut self, cpu: usize, server: Tid)
+    {
+        self.bind_parked(self.running(cpu), server);
+        let (sched, passed) = (&self.scheds[cpu], self.tcbs[server]);
+        // SAFETY: the test's queues link live TCBs, and the passed one none.
+        let next = unsafe { fair::select_next::<true>(sched, passed, self.level(server)) };
+        assert!(core::ptr::eq(next, passed), "the direct switch takes it");
+        fair::name_running(sched, passed);
+        // SAFETY: passed is the CPU's claimed current thread, linked nowhere.
+        assert!(unsafe { hand_back(sched, passed, self.level(server)) });
+        self.linked(server, cpu);
+        let sched = &self.scheds[cpu];
+        fair::name_running(sched, sched.idle());
+        sched.set_current_level(IDLE_PRIORITY);
     }
 
     /// The claim of a reply and the turn's move back.

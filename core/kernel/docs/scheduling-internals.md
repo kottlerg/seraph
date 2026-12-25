@@ -1042,7 +1042,7 @@ consistency window as for any other `enqueue_and_wake` racing
 insertion — `enqueue_and_wake`, `enqueue_ready_thread` (`sys_thread_start` and the address-space
 release),
 `schedule()`'s outgoing requeue, `schedule()`'s deferred-dispatch re-link (`sched::hand_back`, under
-`next.sched_lock`, at the head of its run queue, or at the end of the front segment for a thread a
+`next.sched_lock`, at the head of its run queue, or behind the front segment's passes for a thread a
 displacement request named), and `relocate_ready_thread`'s destination link
 (`migrate_ready_thread` and the load balancer's `pull_unpinned_ready`) — funnels through
 `PerCpuScheduler::enqueue` (the deferred re-link through its head-of-queue form,
@@ -1186,7 +1186,7 @@ Outgoing CPU (in schedule()):
        else if next.context_saved.load(Acquire) == 0:                 // under next.sched_lock
          hand_back(next): re-link it Ready at the head of its queue,   // no wait
            first at the tail with its due point if taken from there,
-           or at the segment's end if a displacement named it; next = idle
+           or behind the segment's passes if a displacement named it; next = idle
   4. arch::current::context::switch(&out.saved_state, &in.saved_state)
   5. context_saved.store(1, Release)               // after switch completes
 
@@ -1226,7 +1226,7 @@ CPU with a non-idle outgoing thread reads `next.context_saved` under `next.sched
 dispatch flip; on `0` it leaves `next` `Ready`, re-links it at the head of its run queue on its own
 queue (so it keeps the round-robin turn it was dequeued in), or, when it was taken from the tail of
 the fair queue, first at the tail with the due point it had there
-(`PerCpuScheduler::enqueue_handed_back`), or at the end of the front segment when a displacement
+(`PerCpuScheduler::enqueue_handed_back`), or behind the front segment's passes when a displacement
 request names it (§ Wake Protocol Invariants), and switches to idle.
 Idle's next pass of its loop (after its deferred-reclaim drain) finds the link in its masked
 `has_runnable` check and calls `schedule()`, which dispatches the highest queued thread, through the
@@ -1434,7 +1434,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `resident_cpu`; the dispatching CPU; its own |
 | `RUN_LIMIT` | the timer tick that brings its current thread's run-limit count to the limit (`sched::run_limit::tick`); `schedule()`'s switch to a thread with a run-limit fault pending, after its `context_saved` Acquire (`sched::run_limit::follow_to_cpu`; [scheduler.md](scheduler.md#run-limit) § Run Limit) | its own; the switching CPU |
 | `PMU_GRANT` | `SYS_PMU_BIND` of a `Running` thread, under its `sched_lock` (`perfmon::bind`; [perfmon.md](perfmon.md) § The grant) | the target's `resident_cpu`, its own included |
-| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a displacement request of a home pass, of a pull that keeps a pass, or of a tick that finds a tail thread due (`request_displacement`); a tick that expires the running thread's slice in a preemption-disabled window with a thread queued in its run queue or a higher one, for a fair thread any fair thread (`owe_expired_slice`); the wake IPI's handler; a preemption, displacement or owed slice the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
+| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a displacement request of a home pass, of a pull that keeps a pass, or of a tick that finds a tail thread due or a passed one waiting past the running thread's quantum (`request_displacement`); a tick that expires the running thread's slice in a preemption-disabled window with a thread queued in its run queue or a higher one, for a fair thread any fair thread (`owe_expired_slice`); the wake IPI's handler; a preemption, displacement or owed slice the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
 
 The return points and the bits they handle:
 
@@ -1617,21 +1617,22 @@ paths, the link with `schedule()` and the direct switch, run the CPU's threads i
   `SYS_IPC_REPLY_RECV` drops its pin before its wake.
 - **The selection.** `schedule_passing` is `schedule()` with `Requeue::IfRunnable`. Under k's
   run-queue lock, after the outgoing requeue and before each dequeue of the skip loop, it reads
-  `PerCpuScheduler::pass_runs_next`: no RT queue is non-empty, the fair queue's front segment is
-  empty and no thread at its tail is due ([scheduler.md](scheduler.md) § Run Queue Structure, "The
-  due point"). That is exactly when a pass linked at that point would be the thread dequeued next;
-  the host test of `run_queue` checks it against the link and the dequeue over every queue state of
-  up to three steps. When it holds, the selection takes the reserved thread with no link and no
-  dequeue, and leaves the load count, `non_empty` and the front segment's end as the link and the
-  dequeue would. When it fails, the selection is the link path's, and the reserved thread is linked
-  as a wake made then links it (`link_passed`) after the selection releases its locks and before the
-  selected thread's flip; on the `next == current` path, before the caller's interrupt state is
-  restored. A link made after the dequeue rather than before it gives the same order, the head link
-  of a deferred dispatch included (host-tested).
+  `PerCpuScheduler::pass_runs_next`: no RT queue is non-empty, the fair queue holds no pass and
+  no thread that gave way and is due, and no thread at its tail is due ([scheduler.md](scheduler.md)
+  § Run Queue Structure, "The due point"). That is exactly when a pass linked at that point would be
+  the thread dequeued next; the host test of `run_queue` checks it against the link and the dequeue
+  over every queue state of up to three steps. When it holds, the selection takes the reserved
+  thread with no link and no dequeue, and leaves the load count, `non_empty` and the ends of the
+  queue's parts as the link and the dequeue would, but that a thread which gave way and is due
+  counts as a pass only from a link. When it fails, the selection is the link path's, and the
+  reserved thread is linked as a wake made then links it (`link_passed`) after the selection
+  releases its locks and before the selected thread's flip; on the `next == current` path, before
+  the caller's interrupt state is restored. A link made after the dequeue rather than before it
+  gives the same order, the head link of a deferred dispatch included (host-tested).
 - **The flip.** The dispatch flip of a reserved thread takes its `sched_lock` and dispatches it
   when it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle
   outgoing thread may not wait for is handed back with `sched::hand_back` (to the head of k's
-  fair queue, or at the end of the front segment when a displacement request names it), as the
+  fair queue, or behind the front segment's passes when a displacement request names it), as the
   deferred dispatch hands back a dequeued thread. A thread that a priority or affinity write, a
   stop, a hold or an exit has reached since the reservation is linked as a wake made then links it
   (`link_passed_held`: the front segment on k, the tail of its level's queue on the CPU its
@@ -1664,7 +1665,7 @@ paths, the link with `schedule()` and the direct switch, run the CPU's threads i
 waker's CPU k, with a hint other than `WakeHint::None`, targets b with `WakeLink::Home`
 (`select_reply_target`, from `wake_replied` and `wake_replied_passing`, the reply to a fault
 included). `enqueue_and_wake_at` links it through `wake_linking`'s home copy, which runs producer
-steps 1 to 5 as a tail wake does: `link_woken` links it at the end of b's front segment
+steps 1 to 5 as a tail wake does: `link_woken` links it last of the passes in b's front segment
 (`WakeTarget::link_on` keeps the home link only on b, so a hard affinity read under `sched_lock`
 that names a third CPU links it at the tail there, through `link_woken_fair_tail`, and
 `enqueue_woken_off_fair_tail` links a level read as RT at the tail), starts no turn, and, under
@@ -1678,18 +1679,18 @@ IPI follows as for any remote link. `set_running` clears the request under b's l
 a new `current`, so a request names b's running thread or none. A deferred dispatch (step 3.5 of
 § Cross-CPU TCB Ownership) hands back a thread b's `schedule()` made current with
 `sched::hand_back`, under b's lock: it takes the request, and a thread the request names, at a fair
-level, goes to the end of the front segment (`PerCpuScheduler::enqueue_displaced`) instead of to the
-head, or to the first place at the tail for a thread taken from there, so a caller passed home in
-the window between the claim and the flip runs first (host-tested).
-b's return to user mode takes the request (`displace` swapped to null, after the Acquire take of the
-return-work word) when no queued thread outranks the running one, and displaces that thread with
+level, goes behind the front segment's passes (`PerCpuScheduler::enqueue_displaced`) instead of to
+the head, or to the first place at the tail for a thread taken from there, so a caller passed home
+in the window between the claim and the flip runs first (host-tested). b's return to user mode takes
+the request (`displace` swapped to null, after the Acquire take of the return-work word) when no
+queued thread outranks the running one, and displaces that thread with
 `schedule(Requeue::Displaced)` only when the request names it and its recorded level is fair and not
 stale ([scheduler.md](scheduler.md) § Wake Preemption). A stop, a hold, an exit or an affinity
 change of the displaced thread is handled by `schedule()`'s outgoing requeue as for any requeue:
-`Requeue::Displaced` links only a thread that requeue would link, on this CPU at the end of the
-front segment (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at the tail of
-the CPU it names. A request the caller's link found b idle for is not made: the idle loop dispatches
-the caller.
+`Requeue::Displaced` links only a thread that requeue would link, on this CPU in the front segment
+behind the passes there (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at the
+tail of the CPU it names. A request the caller's link found b idle for is not made: the idle loop
+dispatches the caller.
 
 ### Target CPU selection (`select_target_cpu`)
 
@@ -1732,23 +1733,23 @@ waker's CPU k is eligible (`passes`: below `CPU_COUNT` and not the excluded CPU)
 with `WakeLink::Front`, ahead of the save-window pin and every later rule. A thread whose hard
 affinity names k passes too; one whose affinity names another CPU goes there at the tail, unless the
 wake is a reply that passes it home there (§ Wake Protocol Invariants, "The home pass").
-`enqueue_and_wake_at` links a `Front` target at the end of the front segment of k's fair queue
-(`PerCpuScheduler::enqueue_woken`, `QueueEnd::Front`; [scheduler.md](scheduler.md) § Run Queue
-Structure), behind the threads passed there before it and ahead of every thread linked at the
-tail, when the CPU it links on is still k (`WakeTarget::link_on`: a hard affinity read under
-`sched_lock` that sends it elsewhere links it at the tail there) and the level it reads under
-`sched_lock` is still fair. On a `Sync` wake the waker blocks in the same syscall, so k dispatches
-the thread next unless RT work is queued there; on a `WakerRuns` wake the server runs on, and k
-dispatches the thread when the server blocks, yields or expires; a `Sync` pass on the waker's
-CPU is reserved for the waker's dispatch and switched to directly when it would be dispatched
-next (§ Wake Protocol Invariants, "The direct switch"). A `Sync` pass counts as a
+`enqueue_and_wake_at` links a `Front` target last of the passes in the front segment of k's fair
+queue (`PerCpuScheduler::enqueue_woken`, `QueueEnd::Pass`; [scheduler.md](scheduler.md) § Run Queue
+Structure), behind the threads passed there before it and ahead of every thread that gave way and is
+not due, or is linked at the tail, when the CPU it links on is still k (`WakeTarget::link_on`: a
+hard affinity read under `sched_lock` that sends it elsewhere links it at the tail there) and the
+level it reads under `sched_lock` is still fair. On a `Sync` wake the waker blocks in the same
+syscall, so k dispatches the thread next unless RT work is queued there; on a `WakerRuns` wake the
+server runs on, and k dispatches the thread when the server blocks, yields or expires; a `Sync` pass
+on the waker's CPU is reserved for the waker's dispatch and switched to directly when it would be
+dispatched next (§ Wake Protocol Invariants, "The direct switch"). A `Sync` pass counts as a
 synchronous wake placed on the waker's CPU (`SyncDecision::WakersCpu`). The pass ignores the
 save-window pin: a thread still saving on its previous CPU is linked on k, whose dispatch waits on
-the save as any dispatch does, rather than at the tail of its previous CPU behind that CPU's
-running thread. It reads only the waker's CPU index and the two ranks, so a passed wake reads no
-queue. Only a wake whose waker the scheduler knows runs a call, a reply or a fault delivery
-passes; every other wake passes `WakeHint::None` and links at the tail. The bound the pass gives,
-and the turn it runs on, are [scheduler.md](scheduler.md) § Service Call Latency's.
+the save as any dispatch does, rather than at the tail of its previous CPU behind that CPU's running
+thread. It reads only the waker's CPU index and the two ranks, so a passed wake reads no queue. Only
+a wake whose waker the scheduler knows runs a call, a reply or a fault delivery passes; every other
+wake passes `WakeHint::None` and links at the tail. The bound the pass gives, and the turn it runs
+on, are [scheduler.md](scheduler.md) § Service Call Latency's.
 
 **The synchronous wake (rule 3).** A wake passes `WakeHint::Sync` only when its waker is the
 thread running on this CPU, its park committed in the same syscall, and its `schedule()` follows
@@ -1816,27 +1817,26 @@ fault-blocked thread as to a caller. Its CPU k is busy whatever its
 load reads. A reply whose caller's turn ran out during the request passes `WakeHint::None` instead
 (`turn::Returned::RanOut`), so the caller goes to the tail with a fresh turn
 ([scheduler.md](scheduler.md) § Time Slice Policy). A fair caller is passed on k (rule P), whatever
-the server's class, and runs when the server blocks: it waits in the front segment. While a fair
-server serves its backlog on the turns of the callers that queued it, only an idle CPU's pull
-reads the segment; while an RT server runs on k, every pull reads it
+the server's class, and runs when the server blocks, or, when the server is fair, once it has run
+its quantum ([scheduler.md](scheduler.md) § Timer-Driven Preemption): it waits in the front segment.
+While a fair server serves its backlog on the turns of the callers that queued it, only an idle
+CPU's pull reads the segment; while an RT server runs on k, every pull reads it
 ([scheduler.md](scheduler.md) § Load Balancing), so an RT server that serves a backlog holds a
-passed caller no longer than the load balancer leaves it there.
-When the server outranks an RT caller, `wake_replied` places the wake with k excluded
-(`reply_wake_exclusion`, `select_target_cpu_excluding`): every rule after rule 1 leaves k out,
-since the server keeps k past any slice the caller could wait for and an RT caller is placed to run
-at once, and only a caller pinned to k lands there.
-The RT rule skips k as a preferred pick: an RT caller goes to its preferred CPU when that is
-another where it runs at once, and to the CPU of the lowest rank otherwise. A fair caller reaches
-rule 4 on such a wake only off k (its affinity naming another CPU), so rule 4 needs no exception
-for it. For a server that does not outrank an RT caller, rules 1 and 2, and the RT
-rule's scan, may still place the caller on k. When one
-does, `wake_replied` reports it and the server yields to the caller (`schedule(Requeue::Always)`, at
-the tail of its level) before it returns to user mode, after
-delivering a bound message or before returning an error; a refused park yields through its own
-`schedule()` ([ipc-internals.md](ipc-internals.md) § Reply-and-Receive Path). A caller placed
-there would otherwise wait behind the server until the server parks or its slice ends. A passed
-caller has no yield: the server runs on, and the caller runs when it blocks, ahead of the fair
-threads linked at the tail, unless an idle CPU pulls it first. Every other wake passes
+passed caller no longer than the load balancer leaves it there. When the server outranks an RT
+caller, `wake_replied` places the wake with k excluded (`reply_wake_exclusion`,
+`select_target_cpu_excluding`): every rule after rule 1 leaves k out, since the server keeps k past
+any slice the caller could wait for and an RT caller is placed to run at once, and only a caller
+pinned to k lands there. The RT rule skips k as a preferred pick: an RT caller goes to its preferred
+CPU when that is another where it runs at once, and to the CPU of the lowest rank otherwise. A fair
+caller reaches rule 4 on such a wake only off k (its affinity naming another CPU), so rule 4 needs
+no exception for it. For a server that does not outrank an RT caller, rules 1 and 2, and the RT
+rule's scan, may still place the caller on k. When one does, `wake_replied` reports it and the
+server yields to the caller (`schedule(Requeue::Always)`, at the tail of its level) before it
+returns to user mode, after delivering a bound message or before returning an error; a refused park
+yields through its own `schedule()` ([ipc-internals.md](ipc-internals.md) § Reply-and-Receive Path).
+A caller placed there would otherwise wait behind the server until the server parks or its slice
+ends. A passed caller has no yield: the server runs on, and the caller runs when it blocks, ahead of
+the fair threads linked at the tail, unless an idle CPU pulls it first. Every other wake passes
 `WakeHint::None`.
 
 When the guard holds, the woken thread is the thread k's `schedule()` dispatches when the waker
@@ -2382,8 +2382,8 @@ take no lock:
   `current_level`): the owning CPU alone, with interrupts masked, at a return to user mode and
   between two batches of a direct-map store, after the Acquire take of a `PREEMPT` the request's
   Release post published it with (§ Wake Protocol Invariants, "The home pass"). The request is no
-  queue state: it is written under `scheduler.lock` by a home link and by `schedule()`, and the take
-  is a swap.
+  queue state: it is written under `scheduler.lock` by a home link, the tick and `schedule()`, and
+  the take is a swap.
 
 Four invariants make their samples sound:
 

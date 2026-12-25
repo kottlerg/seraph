@@ -1594,8 +1594,9 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
 /// (core/kernel/docs/ipc-internals.md § Reply-and-Receive Path). A caller
 /// above the server's rank would preempt it at that return anyway; one at the
 /// same rank would otherwise wait behind it until it blocks or its slice ends.
-/// A caller the wake passed waits for that in the front segment, where the
-/// server's run-on is bounded by the turns of the callers it serves.
+/// A caller the wake passed waits for that in the front segment, for which the
+/// server leaves once it has run its quantum, on whatever turns
+/// (core/kernel/docs/scheduler.md § Timer-Driven Preemption).
 ///
 /// [`reply_wake_exclusion`]: crate::sched::reply_wake_exclusion
 ///

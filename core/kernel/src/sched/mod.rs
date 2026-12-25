@@ -13025,9 +13025,11 @@ pub unsafe fn enter() -> !
     unsafe {
         crate::arch::current::cpu::set_kernel_trap_stack(kernel_stack_top);
     }
-    // Point the shadow-stack token register at init's shadow stack for the
-    // same reason, with shadow stacks on (x86-64 `IA32_PL0_SSP`; a no-op
-    // otherwise): `switch` loads it at every later switch-in.
+    // Give the CPU init's shadow stack, with shadow stacks on; `switch` does so
+    // at every later switch-in. x86-64 points `IA32_PL0_SSP` at its token, for
+    // the first entry from user mode. riscv64 moves `ssp` to it here, so no
+    // frame live before this call may return after it, but this one, which
+    // never does.
     // SAFETY: ring 0 / S-mode with interrupts disabled above, on the BSP,
     // which runs init next.
     unsafe {

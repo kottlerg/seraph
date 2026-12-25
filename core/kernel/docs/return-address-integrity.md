@@ -363,8 +363,8 @@ shadow stacks on or off.
 ## Verification Record
 
 The four facts the riscv64 implementation depends on (checks 1 to 4), the x86-64 mechanism on
-hardware (checks 5 to 7), and the riscv64 mechanism under TCG (check 8), each verified as stated. Probes were
-throwaway and are not in the tree.
+hardware (checks 5 to 7), and the riscv64 mechanism under TCG (check 8), each verified as stated.
+Probes were throwaway and are not in the tree.
 
 1. **The pinned toolchain does not emit Zicfiss instructions.** A two-function `no_core` crate
    and `core` were compiled for a copy of `xtask/targets/riscv64imac-seraph-none.json` with

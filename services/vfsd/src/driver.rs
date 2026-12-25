@@ -31,7 +31,7 @@
 
 use std::os::seraph::process::ArgvEnvCap;
 
-use ipc::{FS_LABELS_VERSION, IpcMessage, fs_labels, procmgr_labels};
+use ipc::{IpcMessage, fs_labels, procmgr_labels};
 
 use crate::VfsdCaps;
 use crate::worker_pool::{
@@ -315,12 +315,9 @@ fn probe_driver(endpoint: u64, ipc_buf: *mut u64) -> Option<u64>
     // in `do_mount`.
     let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT).ok()?;
 
-    // Probe the driver with FS_MOUNT: fatfs validates the FS_LABELS_VERSION
-    // handshake and the BPB in its handler and replies with
-    // fs_errors::SUCCESS or an error label.
-    let mount_msg = IpcMessage::builder(fs_labels::FS_MOUNT)
-        .word(0, u64::from(FS_LABELS_VERSION))
-        .build();
+    // Probe the driver with FS_MOUNT: fatfs validates the BPB in its handler
+    // and replies with fs_errors::SUCCESS or an error label.
+    let mount_msg = IpcMessage::new(fs_labels::FS_MOUNT);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let mount_reply =
         match unsafe { ipc::ipc_call_timeout(send, &mount_msg, ipc_buf, PROBE_TIMEOUT_MS) }

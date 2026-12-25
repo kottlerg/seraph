@@ -149,14 +149,15 @@ use fs_session::request::{
     sweep_sessions,
 };
 use fs_session::sweep::SweepSchedule;
-use ipc::fs_labels::EndpointRequest;
+use ipc::fs_labels::{EndpointOp, EndpointRequest};
+use ipc::gate::Admitted;
 use ipc::serve::{Reply, next_request};
-use ipc::{IpcMessage, fs_labels, ns_labels};
+use ipc::{IpcMessage, fs_labels};
+use namespace_protocol::driver::{self, CreateOpen, DriverOp, Holder, WriteMemory};
 use namespace_protocol::{
-    GateError, NamespaceRights, NodeId, NodeKind, OpenRef, gate, gate_open, is_open_instance,
-    pack as pack_badge,
+    NamespaceRights, NodeId, NodeKind, NodeRequest, OpenRef, pack as pack_badge,
 };
-use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE, RIGHTS_MEM_MAP};
+use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP};
 
 /// [`PAGE_SIZE`] as a `usize`, for buffer and offset arithmetic.
 #[expect(clippy::cast_possible_truncation, reason = "PAGE_SIZE is 4096")]
@@ -834,26 +835,28 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
     }
 }
 
-/// Serve one request that came in on `ep`, under the driver lock `d`.
-///
-/// Four request shapes share each endpoint:
-/// - Unbadged (badge == 0), on the service endpoint alone: vfsd's
-///   `FS_MOUNT`, its BPB-validation probe; `FS_UNMOUNT`
+/// Serve one request that came in on `ep`, under the driver lock `d`: pass it
+/// through the request gate on `namespace_protocol::driver::TABLE`, which
+/// checks its label, its badge's kind and rights and its word and capability
+/// counts, then match the admitted operation. Its badge ([`driver::holder`])
+/// names one of:
+/// - The un-badged service SEND, admitted here on the service endpoint alone:
+///   vfsd's `FS_MOUNT`, its BPB-validation probe; `FS_UNMOUNT`
 ///   ([`handle_unmount`]); and the per-session endpoint requests
 ///   ([`handle_session_endpoint`]).
-/// - `NS_LOOKUP` / `NS_FORWARD` / `NS_STAT` / `NS_READDIR` — namespace
-///   dispatch via the protocol crate, minting on `ep`.
-/// - Per-node `FS_*` requests — badge packs `(NodeId, NamespaceRights)`
-///   and the node is resolved through `NodeTable`: `FS_SESSION`, `FS_OPEN`, the stateless
-///   file ops (`FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE`), and
-///   directory mutation (`FS_CREATE`, `FS_REMOVE`, `FS_MKDIR`,
-///   `FS_RENAME`).
-/// - Per-open `FS_*` requests — badge packs `(open id, NamespaceRights)`
-///   with `OPEN_INSTANCE` set and the open is resolved through [`Opens`]:
-///   the open's own `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE`, and
-///   the stateless file ops on the open's node. A session cap, whose badge
-///   sets `SESSION` alone, carries no request of its own: the gate refuses
-///   it, and `FS_OPEN` reads it from the cap it carries.
+/// - A node, resolved through `NodeTable`: the `NS_*` requests, dispatched
+///   via the protocol crate, minting on `ep`; `FS_SESSION`, `FS_OPEN`, the
+///   stateless file ops (`FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`,
+///   `FS_TRUNCATE`), and directory mutation (`FS_CREATE`, `FS_REMOVE`,
+///   `FS_MKDIR`, `FS_RENAME`).
+/// - An open, resolved through [`Opens`]: the open's own `FS_READ_MEMORY`,
+///   `FS_RELEASE_MEMORY`, and `FS_CLOSE`, and the stateless file ops on the
+///   open's node.
+///
+/// A session cap carries no request of its own: no row of the table admits
+/// it, and `FS_OPEN` reads it from the cap it carries. The table's other
+/// labels, the socket and FIFO ones, name nodes FAT cannot hold and are
+/// answered `UNKNOWN_OPCODE`.
 ///
 /// The opens are shared with the eviction worker via a `Mutex`. A turn takes
 /// that lock to resolve an open cap; `FS_SESSION` and `FS_OPEN` take it only
@@ -878,354 +881,14 @@ fn serve(
     pending: &mut Option<Undo>,
 )
 {
-    let Dispatch {
-        state,
-        nodes,
-        sweeps,
-        endpoints,
-        sets,
-    } = d;
     let opens = &sh.opens;
     let cache = sh.cache;
     let eviction = &*sh.eviction;
-    let opcode = msg.label & 0xFFFF;
     // Logs the request when the turn ends, if it was held too long: ahead of
     // the reply when the handler left it for the next receive (`held`
     // module).
-    let held = held::HeldRequest::start(opcode);
-
-    // Unbadged service-level requests, which only vfsd sends, and only on
-    // the service endpoint: FS_MOUNT, FS_UNMOUNT, and the per-session
-    // endpoint requests. On a per-session endpoint an unbadged request is
-    // none of them: vfsd mints every cap it sends there, and the driver's own
-    // SEND on it carries none.
-    if msg.badge == 0 && ep.tag != 0
-    {
-        reply_dropping_caps(msg, opcode, ipc::fs_errors::UNKNOWN_OPCODE, reply);
-        return;
-    }
-    if msg.badge == 0 && opcode == fs_labels::FS_UNMOUNT
-    {
-        drop_caps(msg.caps());
-        let unmounted = handle_unmount(msg, state, opens, cache, ipc_buf, reply);
-        if unmounted
-        {
-            // The turn ends with the process, which runs no destructor:
-            // the held-request check runs first, and the lines the thread
-            // holds are sent before the exit.
-            drop(held);
-            std::os::seraph::log::send_held();
-            std::process::exit(fs_labels::EXIT_UNMOUNTED.cast_signed());
-        }
-        return;
-    }
-    if msg.badge == 0 && fs_labels::ENDPOINT_LABELS.contains(&opcode)
-    {
-        handle_session_endpoint(msg, endpoints, sets, sh, reply);
-        return;
-    }
-    if msg.badge == 0
-    {
-        // FS_MOUNT carries no caps, so none a request carried is kept.
-        let code = if opcode == fs_labels::FS_MOUNT
-        {
-            if msg.word(0) != u64::from(ipc::FS_LABELS_VERSION)
-            {
-                ipc::fs_errors::LABEL_VERSION_MISMATCH
-            }
-            else if state.fat_size == 0
-            {
-                validate_bpb(&sh.caps, state, cache, ipc_buf)
-            }
-            else
-            {
-                ipc::fs_errors::SUCCESS
-            }
-        }
-        else
-        {
-            ipc::fs_errors::UNKNOWN_OPCODE
-        };
-        reply_dropping_caps(msg, opcode, code, reply);
-        return;
-    }
-
-    // NS_* requests dispatch through the protocol crate, which owns
-    // both the wire-code namespace (NsError) and the rights checks
-    // for those opcodes.
-    if matches!(
-        opcode,
-        ns_labels::NS_LOOKUP | ns_labels::NS_FORWARD | ns_labels::NS_STAT | ns_labels::NS_READDIR
-    )
-    {
-        // No NS_* request carries a cap; any it does carry is deleted
-        // so a caller cannot fill fatfs's CSpace with them.
-        drop_caps(msg.caps());
-        let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
-        namespace_protocol::dispatch_request(&mut backend, msg, ep.mint, reply);
-        return;
-    }
-
-    // A label fatfs does not serve is answered so whatever the cap's kind and
-    // rights: the rights table below also lists other servers' labels.
-    if fat_parse::labels::label_name(opcode).is_none()
-    {
-        reply_dropping_caps(msg, opcode, ipc::fs_errors::UNKNOWN_OPCODE, reply);
-        return;
-    }
-
-    // FS_* requests: gate on the rights table, replying with
-    // fs_errors codes. `parent_rights` is the caller's
-    // per-operation rights ceiling — the cap returned by
-    // FS_CREATE/FS_MKDIR must not exceed it, or a caller holding
-    // a `MUTATE_DIR`-only parent would silently gain `READ` /
-    // `WRITE` / `EXEC` on every child they create. An open cap
-    // resolves to its open and the open's node; `open_id` is `None`
-    // for a node cap. A label sent on the wrong kind of cap is refused
-    // before its rights are checked (fs-driver-protocol.md § Label 18).
-    let kind = if is_open_instance(msg.badge)
-    {
-        CapKind::Open
-    }
-    else
-    {
-        CapKind::Node
-    };
-    if !label_accepts(opcode, kind)
-    {
-        reply_dropping_caps(msg, opcode, ipc::fs_errors::INVALID_BADGE, reply);
-        return;
-    }
-    let gated = if kind == CapKind::Open
-    {
-        gate_open(msg.label, msg.badge).map(|(open, rights)| (None, rights, Some(open)))
-    }
-    else
-    {
-        gate(msg.label, msg.badge).map(|(node, rights)| (Some(node), rights, None))
-    };
-    let (node_id, parent_rights, open_ref) = match gated
-    {
-        Ok((node, rights, open)) =>
-        {
-            let node = node.or_else(|| {
-                let opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
-                open.and_then(|open| opens_g.node(open))
-            });
-            let Some(node) = node
-            else
-            {
-                reply_dropping_caps(msg, opcode, ipc::fs_errors::INVALID_BADGE, reply);
-                return;
-            };
-            (node, rights, open)
-        }
-        Err(err) =>
-        {
-            let code = match err
-            {
-                GateError::UnknownLabel => ipc::fs_errors::UNKNOWN_OPCODE,
-                GateError::PermissionDenied => ipc::fs_errors::PERMISSION_DENIED,
-                GateError::WrongKind => ipc::fs_errors::INVALID_BADGE,
-            };
-            reply_dropping_caps(msg, opcode, code, reply);
-            return;
-        }
-    };
-
-    // Only FS_SESSION (a charge-only handle), FS_OPEN and FS_CREATE with
-    // CREATE_OPEN (a session cap and a release SEND) and FS_WRITE_MEMORY
-    // (the source page) take caps; their handlers keep, return, or delete
-    // each one. Every other request's caps are deleted here, so no cap a
-    // request carries stays in fatfs's CSpace.
-    let takes_caps = matches!(
-        opcode,
-        fs_labels::FS_SESSION | fs_labels::FS_OPEN | fs_labels::FS_WRITE_MEMORY
-    ) || (opcode == fs_labels::FS_CREATE
-        && msg.label & fs_labels::CREATE_OPEN != 0);
-    if !takes_caps
-    {
-        drop_caps(msg.caps());
-    }
-
-    if opcode == fs_labels::FS_READ
-    {
-        handle_read(node_id, msg, state, nodes, cache, ipc_buf, reply);
-        return;
-    }
-
-    // Mutation handlers do not need the OpenFile table lock; they
-    // operate on the NodeTable + cluster allocator + dir mutation
-    // + cache write-through.
-    match opcode
-    {
-        fs_labels::FS_SESSION =>
-        {
-            // Takes the opens' lock itself, only around a sweep and the
-            // session's start: its page request, CSpace top-up, and
-            // liveness object's retype call memmgr.
-            *pending =
-                handle_session_node_cap(node_id, msg, nodes, opens, sweeps, ep, cache, reply);
-            return;
-        }
-        fs_labels::FS_OPEN =>
-        {
-            // Takes the opens' lock itself, only around the records'
-            // update: its CSpace top-up and its session's page request
-            // may call memmgr.
-            *pending =
-                handle_open_node_cap(node_id, parent_rights, msg, nodes, opens, ep, cache, reply);
-            return;
-        }
-        fs_labels::FS_WRITE =>
-        {
-            handle_write(node_id, msg, state, nodes, cache, ipc_buf, reply);
-            return;
-        }
-        fs_labels::FS_WRITE_MEMORY =>
-        {
-            handle_write_memory(node_id, msg, state, nodes, cache, ipc_buf, reply);
-            return;
-        }
-        fs_labels::FS_CREATE =>
-        {
-            // With CREATE_OPEN, takes the opens' lock itself, as FS_OPEN
-            // does.
-            *pending = handle_create_node_cap(
-                node_id,
-                parent_rights,
-                msg,
-                state,
-                nodes,
-                opens,
-                cache,
-                ep,
-                ipc_buf,
-                reply,
-            );
-            return;
-        }
-        fs_labels::FS_REMOVE =>
-        {
-            handle_remove_node_cap(
-                node_id, msg, state, nodes, cache, ipc_buf, reply, ep.receive,
-            );
-            release_orphaned_open_files(nodes, opens, cache);
-            return;
-        }
-        fs_labels::FS_MKDIR =>
-        {
-            handle_mkdir_node_cap(
-                node_id,
-                parent_rights,
-                msg,
-                state,
-                nodes,
-                cache,
-                ep,
-                ipc_buf,
-                reply,
-            );
-            return;
-        }
-        fs_labels::FS_RENAME =>
-        {
-            handle_rename_node_cap(
-                node_id, msg, state, nodes, cache, ipc_buf, reply, ep.receive,
-            );
-            release_orphaned_open_files(nodes, opens, cache);
-            return;
-        }
-        fs_labels::FS_TRUNCATE =>
-        {
-            handle_truncate(node_id, msg, state, nodes, cache, ipc_buf, reply);
-            return;
-        }
-        _ =>
-        {}
-    }
-
-    // A memory-cap read takes general slots for its page's ancestor and,
-    // in a session, its record's page: top the CSpace up first, as
-    // FS_SESSION and FS_OPEN do, since the pages outstanding across opens,
-    // each open bounded alone by the slot ceiling, can outnumber the
-    // per-slot ancestors the funding counts.
-    if opcode == fs_labels::FS_READ_MEMORY
-        && !cache.fund_run_time_headroom(startup_info().self_cspace)
-    {
-        reply_err(ipc::fs_errors::TOO_MANY_OPEN, reply);
-        return;
-    }
-    // A memory-cap read in a session first makes room for the record of
-    // the page it holds, taking the session a page with the lock released, and
-    // reads under the lock the room was found under: the eviction worker, which
-    // holds that lock alone, could otherwise take a held page off and the
-    // room's page with it.
-    let mut opens_g = match open_ref
-    {
-        Some(open) if opcode == fs_labels::FS_READ_MEMORY =>
-        {
-            match lock_with_held_room(open, opens)
-            {
-                Ok(locked) => locked,
-                Err(code) =>
-                {
-                    reply_err(code, reply);
-                    return;
-                }
-            }
-        }
-        _ => opens.lock().unwrap_or_else(PoisonError::into_inner),
-    };
-    match (opcode, open_ref)
-    {
-        (fs_labels::FS_READ_MEMORY, Some(open)) =>
-        {
-            *pending = handle_read_memory_open_cap(
-                node_id,
-                open,
-                msg,
-                state,
-                nodes,
-                &mut opens_g,
-                cache,
-                ipc_buf,
-                eviction,
-                reply,
-            )
-            .map(|cookie| Undo::Page { open, cookie });
-        }
-        (fs_labels::FS_RELEASE_MEMORY, Some(open)) =>
-        {
-            handle_release_memory_open_cap(open, msg, &mut opens_g, cache, reply);
-        }
-        (fs_labels::FS_CLOSE, Some(open)) =>
-        {
-            handle_close_open_cap(open, &mut opens_g, cache, reply);
-        }
-        _ =>
-        {
-            reply.set_status(ipc::fs_errors::UNKNOWN_OPCODE);
-        }
-    }
-}
-
-// ── Per-session endpoints ──────────────────────────────────────────────────
-
-/// `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
-/// (services/fs/docs/fs-driver-protocol.md § Label 25, § Label 26), unbadged
-/// on the service endpoint: checked against `fs_labels::ENDPOINT_TABLE`, read
-/// by `fs_labels::decode_endpoint`, and answered with a status alone. Every
-/// cap of a refused request is deleted.
-fn handle_session_endpoint(
-    msg: &IpcMessage,
-    endpoints: &mut Endpoints<SessionEndpoint>,
-    sets: &mut [u64; MAX_ENDPOINT_SETS],
-    sh: &'static Shared,
-    reply: &mut Reply,
-)
-{
-    let admitted = match ipc::gate::gate(&fs_labels::ENDPOINT_TABLE, msg)
+    let held = held::HeldRequest::start(msg.label & 0xFFFF);
+    let admitted = match ipc::gate::gate(&driver::TABLE, msg)
     {
         Ok(admitted) => admitted,
         Err(refused) =>
@@ -1234,7 +897,260 @@ fn handle_session_endpoint(
             return;
         }
     };
-    let code = match fs_labels::decode_endpoint(&admitted)
+    let admitted = &admitted;
+
+    // `parent_rights` is the caller's per-operation rights ceiling: the cap
+    // FS_CREATE and FS_MKDIR return must not exceed it, or a caller holding a
+    // `MUTATE_DIR`-only parent would gain `READ`, `WRITE` or `EXEC` on every
+    // child it creates. An open cap resolves to its open and the open's node;
+    // `open_ref` is `None` for a node cap.
+    let (node_id, parent_rights, open_ref) = match driver::holder(admitted)
+    {
+        // vfsd mints every cap it sends on a per-session endpoint, and the
+        // driver's own SEND there carries no request, so an un-badged one is
+        // vfsd's service request on neither.
+        Holder::Service if ep.tag != 0 =>
+        {
+            reply_dropping_caps(admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply);
+            return;
+        }
+        Holder::Service =>
+        {
+            if serve_service(admitted, d, sh, ipc_buf, reply)
+            {
+                // The turn ends with the process, which runs no destructor:
+                // the held-request check runs first, and the lines the thread
+                // holds are sent before the exit.
+                drop(held);
+                std::os::seraph::log::send_held();
+                std::process::exit(fs_labels::EXIT_UNMOUNTED.cast_signed());
+            }
+            return;
+        }
+        Holder::Node(node, rights) => (node, rights, None),
+        Holder::Open(open, rights) =>
+        {
+            let node = opens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .node(open);
+            let Some(node) = node
+            else
+            {
+                reply_dropping_caps(admitted, ipc::fs_errors::INVALID_BADGE, reply);
+                return;
+            };
+            (node, rights, Some(open))
+        }
+    };
+    let Dispatch {
+        state,
+        nodes,
+        sweeps,
+        ..
+    } = d;
+
+    match (admitted.op(), open_ref)
+    {
+        (DriverOp::Node(op), _) =>
+        {
+            let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
+            namespace_protocol::dispatch_request(
+                &mut backend,
+                &NodeRequest::new(op, admitted),
+                ep.mint,
+                reply,
+            );
+        }
+        (DriverOp::Read, _) =>
+        {
+            handle_read(node_id, admitted, state, nodes, cache, ipc_buf, reply);
+        }
+        // The mutation handlers take the opens' lock only to close the opens
+        // of a node an entry's removal freed: they operate on the NodeTable,
+        // the cluster allocator, the directory and the write-through cache.
+        (DriverOp::Write, _) =>
+        {
+            handle_write(node_id, admitted, state, nodes, cache, ipc_buf, reply);
+        }
+        (DriverOp::WriteMemory, _) =>
+        {
+            handle_write_memory(node_id, admitted, state, nodes, cache, ipc_buf, reply);
+        }
+        (DriverOp::Truncate, _) =>
+        {
+            handle_truncate(node_id, admitted, state, nodes, cache, ipc_buf, reply);
+        }
+        (DriverOp::Session, None) =>
+        {
+            // Takes the opens' lock itself, only around a sweep and the
+            // session's start: its page request, CSpace top-up, and
+            // liveness object's retype call memmgr.
+            *pending =
+                handle_session_node_cap(node_id, admitted, nodes, opens, sweeps, ep, cache, reply);
+        }
+        (DriverOp::Open, None) =>
+        {
+            // Takes the opens' lock itself, only around the records'
+            // update: its CSpace top-up and its session's page request
+            // may call memmgr.
+            *pending = handle_open_node_cap(
+                node_id,
+                parent_rights,
+                admitted,
+                nodes,
+                opens,
+                ep,
+                cache,
+                reply,
+            );
+        }
+        (DriverOp::Create, None) =>
+        {
+            // With CREATE_OPEN, takes the opens' lock itself, as FS_OPEN
+            // does.
+            *pending = handle_create_node_cap(
+                node_id,
+                parent_rights,
+                admitted,
+                state,
+                nodes,
+                opens,
+                cache,
+                ep,
+                ipc_buf,
+                reply,
+            );
+        }
+        (DriverOp::Mkdir, None) =>
+        {
+            handle_mkdir_node_cap(
+                node_id,
+                parent_rights,
+                admitted,
+                state,
+                nodes,
+                cache,
+                ep,
+                ipc_buf,
+                reply,
+            );
+        }
+        (DriverOp::Remove, None) =>
+        {
+            handle_remove_node_cap(
+                node_id, admitted, state, nodes, cache, ipc_buf, reply, ep.receive,
+            );
+            release_orphaned_open_files(nodes, opens, cache);
+        }
+        (DriverOp::Rename, None) =>
+        {
+            handle_rename_node_cap(
+                node_id, admitted, state, nodes, cache, ipc_buf, reply, ep.receive,
+            );
+            release_orphaned_open_files(nodes, opens, cache);
+        }
+        (DriverOp::ReadMemory, Some(open)) =>
+        {
+            *pending = handle_read_memory_open_cap(
+                node_id, open, admitted, state, nodes, opens, cache, ipc_buf, eviction, reply,
+            )
+            .map(|cookie| Undo::Page { open, cookie });
+        }
+        (DriverOp::ReleaseMemory, Some(open)) =>
+        {
+            handle_release_memory_open_cap(open, admitted, opens, cache, reply);
+        }
+        (DriverOp::Close, Some(open)) => handle_close_open_cap(open, opens, cache, reply),
+        // A FAT volume holds no socket and no FIFO. The rest is never
+        // reached: the table admits the service labels only on the un-badged
+        // SEND, the open's own labels only on an open cap, and the session,
+        // open and directory labels only on a node cap.
+        (
+            DriverOp::Bind
+            | DriverOp::Connect
+            | DriverOp::Mkfifo
+            | DriverOp::OpenFifoRead
+            | DriverOp::OpenFifoWrite
+            | DriverOp::Mount
+            | DriverOp::Unmount
+            | DriverOp::Endpoint(_)
+            | DriverOp::Session
+            | DriverOp::Open
+            | DriverOp::Create
+            | DriverOp::Mkdir
+            | DriverOp::Remove
+            | DriverOp::Rename
+            | DriverOp::ReadMemory
+            | DriverOp::ReleaseMemory
+            | DriverOp::Close,
+            _,
+        ) => reply_dropping_caps(admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply),
+    }
+}
+
+/// Serve `admitted`, a request of vfsd's on the un-badged service SEND:
+/// `FS_MOUNT`, `FS_UNMOUNT`, or a per-session endpoint request. Returns
+/// whether the driver is unmounted, and its process to exit.
+fn serve_service(
+    admitted: &Admitted<'_, DriverOp>,
+    d: &mut Dispatch,
+    sh: &'static Shared,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+) -> bool
+{
+    let state = &mut d.state;
+    match admitted.op()
+    {
+        DriverOp::Mount =>
+        {
+            let code = if state.fat_size == 0
+            {
+                validate_bpb(&sh.caps, state, sh.cache, ipc_buf)
+            }
+            else
+            {
+                ipc::fs_errors::SUCCESS
+            };
+            reply.set_status(code);
+            false
+        }
+        DriverOp::Unmount =>
+        {
+            let force = admitted.label() & fs_labels::UNMOUNT_FORCE != 0;
+            handle_unmount(force, state, &sh.opens, sh.cache, ipc_buf, reply)
+        }
+        DriverOp::Endpoint(op) =>
+        {
+            handle_session_endpoint(op, admitted, &mut d.endpoints, &mut d.sets, sh, reply);
+            false
+        }
+        // The table admits no other label on the un-badged SEND.
+        _ =>
+        {
+            reply_dropping_caps(admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply);
+            false
+        }
+    }
+}
+
+// ── Per-session endpoints ──────────────────────────────────────────────────
+
+/// `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
+/// (services/fs/docs/fs-driver-protocol.md § Label 25, § Label 26), un-badged
+/// on the service endpoint: read by `fs_labels::decode_endpoint` and answered
+/// with a status alone. Every cap of a refused request is deleted.
+fn handle_session_endpoint(
+    op: EndpointOp,
+    admitted: &Admitted<'_, DriverOp>,
+    endpoints: &mut Endpoints<SessionEndpoint>,
+    sets: &mut [u64; MAX_ENDPOINT_SETS],
+    sh: &'static Shared,
+    reply: &mut Reply,
+)
+{
+    let code = match fs_labels::decode_endpoint(op, admitted.words(), admitted.caps())
     {
         Ok(EndpointRequest::Add { key, receive, send }) =>
         {
@@ -1243,7 +1159,7 @@ fn handle_session_endpoint(
         Ok(EndpointRequest::End { key }) => end_session_endpoint(key, endpoints, sets, sh),
         Err(code) =>
         {
-            drop_caps(msg.caps());
+            drop_caps(admitted.caps());
             code
         }
     };
@@ -1358,44 +1274,6 @@ fn end_session_endpoint(
     ipc::fs_errors::SUCCESS
 }
 
-/// The kind of cap a badged request arrived on, told apart by the badge's
-/// `OPEN_INSTANCE` bit: a node cap (one `NS_LOOKUP`, `FS_CREATE`, or
-/// `FS_MKDIR` minted, or the mount's root cap vfsd derives) or an open cap
-/// (one `FS_OPEN` minted).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CapKind
-{
-    Node,
-    Open,
-}
-
-/// Whether `opcode` may be sent on a cap of `kind`, per
-/// services/fs/docs/fs-driver-protocol.md § Label 18. An open's own labels
-/// (`FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) need an open cap;
-/// `FS_OPEN` and directory mutation need a node cap; the stateless file
-/// labels take either. `FS_SESSION` needs a node cap
-/// (services/fs/docs/fs-driver-protocol.md § Label 23). A misdirected label is
-/// answered `INVALID_BADGE`. Any other label fatfs serves passes: a stateless
-/// file label, and one that is served unbadged alone, which the rights gate
-/// answers `UNKNOWN_OPCODE`.
-fn label_accepts(opcode: u64, kind: CapKind) -> bool
-{
-    match opcode
-    {
-        fs_labels::FS_READ_MEMORY | fs_labels::FS_RELEASE_MEMORY | fs_labels::FS_CLOSE =>
-        {
-            kind == CapKind::Open
-        }
-        fs_labels::FS_SESSION
-        | fs_labels::FS_OPEN
-        | fs_labels::FS_CREATE
-        | fs_labels::FS_REMOVE
-        | fs_labels::FS_MKDIR
-        | fs_labels::FS_RENAME => kind == CapKind::Node,
-        _ => true,
-    }
-}
-
 /// Delete every cap in `caps` from fatfs's `CSpace`: caps a request carried
 /// that its handler neither records nor returns.
 fn drop_caps(caps: &[u64])
@@ -1414,7 +1292,7 @@ fn drop_caps(caps: &[u64])
 /// no release bookkeeping.
 fn handle_read(
     node_id: NodeId,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &NodeTable,
     cache: &PageCache,
@@ -1434,10 +1312,7 @@ fn handle_read(
         return;
     }
 
-    let offset = msg.word(0);
-    // The reply carries the count in word 0, so the data fits in the
-    // remaining MSG_DATA_WORDS_MAX - 1 words.
-    let max_len = msg.word(1).min(((MSG_DATA_WORDS_MAX - 1) * 8) as u64);
+    let (offset, max_len) = driver::decode_read(admitted);
 
     let mut out = [0u8; MAX_SECTOR_SIZE];
     let bytes_read = match read_file_data(
@@ -1445,7 +1320,7 @@ fn handle_read(
             start_cluster: node.cluster,
             file_size: node.size,
             offset,
-            max_len,
+            max_len: max_len as u64,
         },
         state,
         cache,
@@ -1494,7 +1369,7 @@ fn handle_read(
               copy; on the 32 KiB main-thread stack of fatfs"
 )]
 fn read_memory_for_open(
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     node: &backend::FatNode,
     open: OpenRef,
     state: &mut FatState,
@@ -1505,15 +1380,17 @@ fn read_memory_for_open(
     reply: &mut Reply,
 ) -> Option<u64>
 {
-    let offset = msg.word(0);
-    let cookie = msg.word(1);
-
-    if cookie == 0
+    // Cookie 0, which the decoder refuses, is the OutstandingPage::None
+    // sentinel.
+    let (offset, cookie) = match driver::decode_read_memory(admitted)
     {
-        // Cookie 0 collides with the OutstandingPage::None sentinel.
-        reply.set_status(ipc::fs_errors::BAD_MEMORY_OFFSET);
-        return None;
-    }
+        Ok(asked) => asked,
+        Err(code) =>
+        {
+            reply_err(code, reply);
+            return None;
+        }
+    };
 
     let Some(left_in_file) = u64::from(node.size).checked_sub(offset).filter(|&n| n > 0)
     else
@@ -1774,7 +1651,7 @@ fn relieve_pressure(opens: &mut Opens, cache: &PageCache, eviction: &EvictionSta
 
 /// `FS_SESSION` against a node cap (services/fs/docs/fs-driver-protocol.md
 /// § Label 23): start a session charged through the charge-only handle
-/// `caps[0]` carries (any further cap is deleted), in a first page memmgr
+/// `caps[0]` carries, in a first page memmgr
 /// charges to that handle's node, which the session keeps for its life; reply
 /// with a session cap whose badge names it, carrying `RIGHTS_EP_IDENTIFY`
 /// beside `SEND`, and the session's liveness cap.
@@ -1791,7 +1668,7 @@ fn relieve_pressure(opens: &mut Opens, cache: &PageCache, eviction: &EvictionSta
 )]
 fn handle_session_node_cap(
     node_id: NodeId,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     nodes: &NodeTable,
     opens: &Mutex<Opens>,
     session_sweeps: &mut SweepSchedule,
@@ -1800,21 +1677,20 @@ fn handle_session_node_cap(
     reply: &mut Reply,
 ) -> Option<Undo>
 {
-    let opcode = fs_labels::FS_SESSION;
     // The mount's root cap names `NodeId(0)`, which the node table never
     // holds; any other id names a node the table must still hold.
     if node_id.raw() != 0 && nodes.get(node_id).is_none()
     {
-        reply_dropping_caps(msg, opcode, ipc::fs_errors::INVALID_BADGE, reply);
+        reply_dropping_caps(admitted, ipc::fs_errors::INVALID_BADGE, reply);
         return None;
     }
-    let Some((&handle, rest)) = msg.caps().split_first()
+    // The gate admits one cap at most, and none when its transfer failed.
+    let Some(&handle) = admitted.caps().first()
     else
     {
         reply_err(ipc::fs_errors::INVALID_ARGUMENT, reply);
         return None;
     };
-    drop_caps(rest);
     let started = start_session(handle, ep.mint, ep.tag, opens, session_sweeps, cache);
     let Started {
         id,
@@ -1850,7 +1726,7 @@ fn handle_session_node_cap(
 fn handle_open_node_cap(
     node_id: NodeId,
     rights: NamespaceRights,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     nodes: &NodeTable,
     opens: &Mutex<Opens>,
     ep: Ep,
@@ -1858,18 +1734,17 @@ fn handle_open_node_cap(
     reply: &mut Reply,
 ) -> Option<Undo>
 {
-    let opcode = fs_labels::FS_OPEN;
     if nodes.get(node_id).is_none_or(|n| n.kind != NodeKind::File)
     {
-        reply_dropping_caps(msg, opcode, ipc::fs_errors::INVALID_BADGE, reply);
+        reply_dropping_caps(admitted, ipc::fs_errors::INVALID_BADGE, reply);
         return None;
     }
-    let (id, release_send) = match request_session(msg, ep.receive)
+    let (id, release_send) = match request_session(admitted.caps(), ep.receive)
     {
         Ok(session) => session,
         Err(code) =>
         {
-            reply_dropping_caps(msg, opcode, code, reply);
+            reply_dropping_caps(admitted, code, reply);
             return None;
         }
     };
@@ -1930,7 +1805,7 @@ fn open_in_session(
 /// `FS_UNMOUNT` (services/fs/docs/fs-driver-protocol.md § Label 19): sweep
 /// the sessions whose client is gone, then refuse with `BUSY` and the count
 /// of live opens, unless none is left or
-/// the request carries `UNMOUNT_FORCE`; a session with no open does not
+/// `force` is set (the request carries `UNMOUNT_FORCE`); a session with no open does not
 /// count. Otherwise release every open as `FS_CLOSE` would and end every
 /// session, which revokes the client's liveness and page caps and gives the
 /// session pages back, write the `FSInfo` hints of a mounted
@@ -1942,7 +1817,7 @@ fn open_in_session(
 /// next takes
 /// their lock.
 fn handle_unmount(
-    msg: &IpcMessage,
+    force: bool,
     state: &mut FatState,
     opens: &Mutex<Opens>,
     cache: &PageCache,
@@ -1950,15 +1825,10 @@ fn handle_unmount(
     reply: &mut Reply,
 ) -> bool
 {
-    if msg.word(0) != u64::from(ipc::FS_LABELS_VERSION)
-    {
-        reply_err(ipc::fs_errors::LABEL_VERSION_MISMATCH, reply);
-        return false;
-    }
     let mut opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
     opens_g.sweep_sessions(cache);
     let live = opens_g.live_opens();
-    if live != 0 && msg.label & fs_labels::UNMOUNT_FORCE == 0
+    if live != 0 && !force
     {
         drop(opens_g);
         reply.set(
@@ -1991,16 +1861,40 @@ fn handle_unmount(
 fn handle_read_memory_open_cap(
     node_id: NodeId,
     open: OpenRef,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &NodeTable,
-    opens: &mut Opens,
+    opens: &Mutex<Opens>,
     cache: &PageCache,
     ipc_buf: *mut u64,
     eviction: &EvictionState,
     reply: &mut Reply,
 ) -> Option<u64>
 {
+    // The read takes general slots for its page's ancestor and, in a
+    // session, its record's page: top the CSpace up first, as FS_SESSION and
+    // FS_OPEN do, since the pages outstanding across opens, each open bounded
+    // alone by the slot ceiling, can outnumber the per-slot ancestors the
+    // funding counts.
+    if !cache.fund_run_time_headroom(startup_info().self_cspace)
+    {
+        reply_err(ipc::fs_errors::TOO_MANY_OPEN, reply);
+        return None;
+    }
+    // Make room for the record of the page first, taking the session a page
+    // with the lock released, and read under the lock the room was found
+    // under: the eviction worker, which holds that lock alone, could otherwise
+    // take a held page off and the room's page with it.
+    let mut opens_g = match lock_with_held_room(open, opens)
+    {
+        Ok(locked) => locked,
+        Err(code) =>
+        {
+            reply_err(code, reply);
+            return None;
+        }
+    };
+    let opens = &mut *opens_g;
     let Some(node) = nodes.get(node_id)
     else
     {
@@ -2013,24 +1907,22 @@ fn handle_read_memory_open_cap(
         return None;
     }
     read_memory_for_open(
-        msg, &node, open, state, opens, cache, ipc_buf, eviction, reply,
+        admitted, &node, open, state, opens, cache, ipc_buf, eviction, reply,
     )
 }
 
-/// Reply `code` holding none of the caps the request carried: an
-/// `FS_WRITE_MEMORY` source page goes back in the reply, as § Label 12
-/// promises in every outcome, and any other cap (an `FS_OPEN` session cap or
-/// release SEND, an `FS_SESSION` handle) is deleted. Used for requests refused before any cap they
-/// carry is recorded or consumed (the dispatching thread's rights-gate and
-/// unknown or unbadged label refusals, the cap-kind refusal, and the
-/// `FS_OPEN` handler's refusals before it records the SEND) and for
-/// `FS_MOUNT`, which carries no caps.
-fn reply_dropping_caps(msg: &IpcMessage, opcode: u64, code: u64, reply: &mut Reply)
+/// Reply `code` to a request the gate admitted, holding none of the caps it
+/// carried: an `FS_WRITE_MEMORY` source page goes back in the reply, as
+/// § Label 12 promises of every request the gate admits, and any other cap (an
+/// `FS_OPEN` session cap or release SEND, an `FS_SESSION` handle) is
+/// deleted. Used for requests refused before any cap they carry is recorded
+/// or consumed.
+fn reply_dropping_caps(admitted: &Admitted<'_, DriverOp>, code: u64, reply: &mut Reply)
 {
     let mut builder = IpcMessage::builder(code);
-    for &cap in msg.caps()
+    for &cap in admitted.caps()
     {
-        if opcode == fs_labels::FS_WRITE_MEMORY
+        if admitted.op() == DriverOp::WriteMemory
         {
             builder = builder.cap(cap);
         }
@@ -2047,13 +1939,14 @@ fn reply_dropping_caps(msg: &IpcMessage, opcode: u64, code: u64, reply: &mut Rep
 /// success (release is idempotent); a closed open is `INVALID_BADGE`.
 fn handle_release_memory_open_cap(
     open: OpenRef,
-    msg: &IpcMessage,
-    opens: &mut Opens,
+    admitted: &Admitted<'_, DriverOp>,
+    opens: &Mutex<Opens>,
     cache: &PageCache,
     reply: &mut Reply,
 )
 {
-    let code = if opens.release_held(open, msg.word(0), cache)
+    let mut opens = opens.lock().unwrap_or_else(PoisonError::into_inner);
+    let code = if opens.release_held(open, admitted.word(0), cache)
     {
         ipc::fs_errors::SUCCESS
     }
@@ -2069,8 +1962,9 @@ fn handle_release_memory_open_cap(
 /// node are untouched, and the node lives until its entry is removed
 /// ([`NodeTable`]); a session lives on with its other opens. The kernel-side
 /// cap reference is dropped by the caller's paired `cap_delete`.
-fn handle_close_open_cap(open: OpenRef, opens: &mut Opens, cache: &PageCache, reply: &mut Reply)
+fn handle_close_open_cap(open: OpenRef, opens: &Mutex<Opens>, cache: &PageCache, reply: &mut Reply)
 {
+    let mut opens = opens.lock().unwrap_or_else(PoisonError::into_inner);
     let code = if opens.close(open, cache)
     {
         ipc::fs_errors::SUCCESS
@@ -2434,7 +2328,7 @@ impl fat_parse::file_write::SectorIo for CacheIo<'_>
 /// bytes packed from word 1 onward.
 fn handle_write(
     node_id: NodeId,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
@@ -2453,18 +2347,14 @@ fn handle_write(
         reply_err(ipc::fs_errors::IS_A_DIRECTORY, reply);
         return;
     }
-    let byte_len = ((msg.label >> 16) & 0xFFFF) as usize;
-    let offset = msg.word(0);
-    // The payload follows the offset word.
-    let Some(payload) = msg
-        .data_bytes()
-        .get(8..)
-        .and_then(|bytes| bytes.get(..byte_len))
-        .filter(|_| byte_len != 0)
-    else
+    let (offset, payload) = match driver::decode_write(admitted)
     {
-        reply_err(ipc::fs_errors::INVALID_ARGUMENT, reply);
-        return;
+        Ok(write) => write,
+        Err(code) =>
+        {
+            reply_err(code, reply);
+            return;
+        }
     };
 
     let (new_cluster, new_size) = match write_file_bytes(
@@ -2496,7 +2386,7 @@ fn handle_write(
     }
 
     let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-        .word(0, byte_len as u64)
+        .word(0, payload.len() as u64)
         .build();
     reply.set(answer);
 }
@@ -2516,7 +2406,7 @@ fn handle_write(
 )]
 fn handle_write_memory(
     node_id: NodeId,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
@@ -2524,10 +2414,8 @@ fn handle_write_memory(
     reply: &mut Reply,
 )
 {
-    let src_cap = msg.caps().first().copied().unwrap_or(0);
-    // Only the source page is part of the request; any further cap is
-    // deleted rather than kept.
-    drop_caps(msg.caps().get(1..).unwrap_or(&[]));
+    // The gate admits one cap at most, and none when its transfer failed.
+    let src_cap = admitted.caps().first().copied().unwrap_or(0);
 
     let reply_with = |code: u64, reply: &mut Reply| {
         let mut builder = IpcMessage::builder(code);
@@ -2555,21 +2443,19 @@ fn handle_write_memory(
         return;
     }
 
-    let offset = msg.word(0);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "fatfs builds only for 64-bit targets, where `usize` holds every `u64`; both \
-                  values are range-checked below"
-    )]
-    let (byte_count, memory_data_offset) = (msg.word(1) as usize, msg.word(2) as usize);
-    if byte_count == 0
-        || PAGE_BYTES
-            .checked_sub(memory_data_offset)
-            .is_none_or(|page_left| byte_count > page_left)
+    let WriteMemory {
+        offset,
+        count: byte_count,
+        page_offset: memory_data_offset,
+    } = match driver::decode_write_memory(admitted)
     {
-        reply_with(ipc::fs_errors::BAD_MEMORY_OFFSET, reply);
-        return;
-    }
+        Ok(run) => run,
+        Err(code) =>
+        {
+            reply_with(code, reply);
+            return;
+        }
+    };
 
     // Validate the source memory cap: Memory cap with at least MAP rights.
     let Ok(tag_rights) = syscall::cap_info(src_cap, syscall::CAP_INFO_TAG_RIGHTS)
@@ -2744,9 +2630,9 @@ fn self_aspace_cap() -> Option<u64>
 /// from word 0. `parent_rights` is the caller's effective rights on
 /// the parent dir; the returned cap is attenuated by it. With
 /// `CREATE_OPEN` the file is opened in the same request
-/// ([`create_and_open`]); `CREATE_OPEN_EXISTING` without it is refused
-/// `INVALID_ARGUMENT`, the caps it carried already deleted. Returns what the
-/// loop undoes when a create-open's reply is not delivered.
+/// ([`create_and_open`]); a create without it takes none of the caps it
+/// carries. Returns what the loop undoes when a create-open's reply is not
+/// delivered.
 #[expect(
     clippy::too_many_arguments,
     reason = "an entry point that forwards the request and the driver state to \
@@ -2755,7 +2641,7 @@ fn self_aspace_cap() -> Option<u64>
 fn handle_create_node_cap(
     node_id: NodeId,
     parent_rights: NamespaceRights,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &mut NodeTable,
     opens: &Mutex<Opens>,
@@ -2765,34 +2651,22 @@ fn handle_create_node_cap(
     reply: &mut Reply,
 ) -> Option<Undo>
 {
-    let open = msg.label & fs_labels::CREATE_OPEN != 0;
-    let existing = msg.label & fs_labels::CREATE_OPEN_EXISTING != 0;
-    if open
+    let (name, open) = match entry_name(admitted)
     {
-        create_and_open(
-            node_id,
-            parent_rights,
-            msg,
-            state,
-            nodes,
-            opens,
-            cache,
-            ep,
-            ipc_buf,
-            reply,
-        )
-    }
-    else if existing
+        Ok(named) => named,
+        Err(code) =>
+        {
+            reply_dropping_caps(admitted, code, reply);
+            return None;
+        }
+    };
+    if open == CreateOpen::No
     {
-        reply_err(ipc::fs_errors::INVALID_ARGUMENT, reply);
-        None
-    }
-    else
-    {
+        drop_caps(admitted.caps());
         create_entry_common(
             node_id,
             parent_rights,
-            msg,
+            name,
             NewEntryKind::File,
             state,
             nodes,
@@ -2801,8 +2675,22 @@ fn handle_create_node_cap(
             ipc_buf,
             reply,
         );
-        None
+        return None;
     }
+    create_and_open(
+        node_id,
+        parent_rights,
+        name,
+        open,
+        admitted,
+        state,
+        nodes,
+        opens,
+        cache,
+        ep,
+        ipc_buf,
+        reply,
+    )
 }
 
 /// `FS_MKDIR`: create a new directory in a directory. It takes neither
@@ -2815,7 +2703,7 @@ fn handle_create_node_cap(
 fn handle_mkdir_node_cap(
     node_id: NodeId,
     parent_rights: NamespaceRights,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
@@ -2824,15 +2712,19 @@ fn handle_mkdir_node_cap(
     reply: &mut Reply,
 )
 {
-    if msg.label & (fs_labels::CREATE_OPEN | fs_labels::CREATE_OPEN_EXISTING) != 0
+    let name = match entry_name(admitted)
     {
-        reply_err(ipc::fs_errors::INVALID_ARGUMENT, reply);
-        return;
-    }
+        Ok((name, _)) => name,
+        Err(code) =>
+        {
+            reply_err(code, reply);
+            return;
+        }
+    };
     create_entry_common(
         node_id,
         parent_rights,
-        msg,
+        name,
         NewEntryKind::Dir,
         state,
         nodes,
@@ -2860,18 +2752,18 @@ fn new_entry_rights_ceiling(kind: NewEntryKind) -> NamespaceRights
     }
 }
 
-/// The name an `FS_CREATE` or `FS_MKDIR` carries: `label[16..32]` bytes
-/// from word 0. `None` when it is empty, longer than the message, not a
-/// valid name (`namespace_protocol::validate_name`), or one no long name
-/// can hold (`fat_parse::is_storable_name`).
-fn create_name(msg: &IpcMessage) -> Option<&[u8]>
+/// The name an `FS_CREATE` or `FS_MKDIR` carries, and how an `FS_CREATE`
+/// opens its file ([`driver::decode_named`]). The error is the `fs_errors`
+/// code: the decoder's, or `INVALID_ARGUMENT` for a name no long name can
+/// hold (`fat_parse::is_storable_name`).
+fn entry_name<'a>(admitted: &Admitted<'a, DriverOp>) -> Result<(&'a [u8], CreateOpen), u64>
 {
-    let name_len = ((msg.label >> 16) & 0xFFFF) as usize;
-    msg.data_bytes().get(..name_len).filter(|name| {
-        !name.is_empty()
-            && namespace_protocol::validate_name(name).is_ok()
-            && fat_parse::is_storable_name(name)
-    })
+    let (name, open) = driver::decode_named(admitted)?;
+    if !fat_parse::is_storable_name(name)
+    {
+        return Err(ipc::fs_errors::INVALID_ARGUMENT);
+    }
+    Ok((name, open))
 }
 
 /// Write a new entry `name` of `kind` in the directory at `parent_cluster`:
@@ -2931,17 +2823,17 @@ fn make_entry(
     })
 }
 
-/// A plain `FS_CREATE` or an `FS_MKDIR`: write the entry and reply with a
-/// node cap on it.
+/// A plain `FS_CREATE` or an `FS_MKDIR`: write the entry `name` and reply
+/// with a node cap on it.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the request, the parent node and its rights, the entry kind, and the driver state \
+    reason = "the parent node and its rights, the entry's name and kind, and the driver state \
               creation writes through"
 )]
 fn create_entry_common(
     node_id: NodeId,
     parent_rights: NamespaceRights,
-    msg: &IpcMessage,
+    name: &[u8],
     kind: NewEntryKind,
     state: &mut FatState,
     nodes: &mut NodeTable,
@@ -2972,12 +2864,6 @@ fn create_entry_common(
             reply_err(code, reply);
             return;
         }
-    };
-    let Some(name) = create_name(msg)
-    else
-    {
-        reply_err(ipc::fs_errors::INVALID_ARGUMENT, reply);
-        return;
     };
     // The node's slot is taken before the entry is written, so a node table
     // that cannot grow refuses the create with no entry made.
@@ -3046,7 +2932,9 @@ fn create_entry_common(
 fn create_and_open(
     node_id: NodeId,
     parent_rights: NamespaceRights,
-    msg: &IpcMessage,
+    name: &[u8],
+    open: CreateOpen,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &mut NodeTable,
     opens: &Mutex<Opens>,
@@ -3059,7 +2947,7 @@ fn create_and_open(
     let prepared = prepare_create_open(
         node_id,
         parent_rights,
-        msg,
+        admitted,
         state,
         nodes,
         opens,
@@ -3076,11 +2964,11 @@ fn create_and_open(
             .close(OpenRef(prepared.id), cache);
         reply_err(code, reply);
     };
-    let open_existing = (msg.label & fs_labels::CREATE_OPEN_EXISTING != 0).then_some(parent_rights);
+    let open_existing = (open == CreateOpen::NewOrExisting).then_some(parent_rights);
     let node = match file_to_open(
         open_existing,
         prepared.parent_cluster,
-        prepared.name,
+        name,
         state,
         cache,
         ipc_buf,
@@ -3117,19 +3005,18 @@ fn create_and_open(
 }
 
 /// What [`prepare_create_open`] settled before a create that opens its file
-/// writes anything: the parent directory's cluster, the validated name (in
-/// the request), the open's id, and its open cap.
-struct PreparedCreateOpen<'a>
+/// writes anything: the parent directory's cluster, the open's id, and its
+/// open cap.
+struct PreparedCreateOpen
 {
     parent_cluster: u32,
-    name: &'a [u8],
     id: u64,
     open_cap: u64,
 }
 
 /// The steps of [`create_and_open`] that can refuse the open, in the order
 /// fs-driver-protocol.md § Label 13 lists their refusals: the rights the open
-/// cap would carry, the session cap, the parent directory, the name, the
+/// cap would carry, the session cap, the parent directory, the
 /// open's record in the session ([`record_open`], which names the root until
 /// the file's node exists), the node table's slot, and the open cap. On a
 /// refusal the request's caps are deleted, an open already recorded is
@@ -3139,32 +3026,31 @@ struct PreparedCreateOpen<'a>
     reason = "the request, the parent node and its rights, and the driver state an open's \
               record touches (FAT state, node table, opens, endpoint caps, cache, IPC buffer)"
 )]
-fn prepare_create_open<'a>(
+fn prepare_create_open(
     node_id: NodeId,
     parent_rights: NamespaceRights,
-    msg: &'a IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &FatState,
     nodes: &mut NodeTable,
     opens: &Mutex<Opens>,
     cache: &PageCache,
     ep: Ep,
     reply: &mut Reply,
-) -> Option<PreparedCreateOpen<'a>>
+) -> Option<PreparedCreateOpen>
 {
-    let opcode = fs_labels::FS_CREATE;
     // The open cap carries the rights a node cap on the new file would.
     let rights = parent_rights.intersect(new_entry_rights_ceiling(NewEntryKind::File));
     if rights.is_empty()
     {
-        reply_dropping_caps(msg, opcode, ipc::fs_errors::PERMISSION_DENIED, reply);
+        reply_dropping_caps(admitted, ipc::fs_errors::PERMISSION_DENIED, reply);
         return None;
     }
-    let (session, release_send) = match request_session(msg, ep.receive)
+    let (session, release_send) = match request_session(admitted.caps(), ep.receive)
     {
         Ok(session) => session,
         Err(code) =>
         {
-            reply_dropping_caps(msg, opcode, code, reply);
+            reply_dropping_caps(admitted, code, reply);
             return None;
         }
     };
@@ -3185,12 +3071,6 @@ fn prepare_create_open<'a>(
             return None;
         }
     };
-    let Some(name) = create_name(msg)
-    else
-    {
-        reply_err(open.refuse(ipc::fs_errors::INVALID_ARGUMENT), reply);
-        return None;
-    };
     let id = match record_open(session, open, opens, cache)
     {
         Ok(id) => id,
@@ -3209,7 +3089,6 @@ fn prepare_create_open<'a>(
     {
         Ok(open_cap) => Some(PreparedCreateOpen {
             parent_cluster,
-            name,
             id,
             open_cap,
         }),
@@ -3297,7 +3176,7 @@ fn file_to_open(
 )]
 fn handle_remove_node_cap(
     node_id: NodeId,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
@@ -3315,12 +3194,14 @@ fn handle_remove_node_cap(
             return;
         }
     };
-    let name_len = ((msg.label >> 16) & 0xFFFF) as usize;
-    let Some(name) = msg.data_bytes().get(..name_len).filter(|_| name_len != 0)
-    else
+    let name = match driver::decode_named(admitted)
     {
-        reply_err_now(ipc::fs_errors::INVALID_ARGUMENT, reply, service, ipc_buf);
-        return;
+        Ok((name, _)) => name,
+        Err(code) =>
+        {
+            reply_err_now(code, reply, service, ipc_buf);
+            return;
+        }
     };
 
     let (entry, removed_loc) =
@@ -3455,28 +3336,19 @@ fn restore_lfn_slots(
     }
 }
 
-/// The source and destination names of an `FS_RENAME` request, or `None`
-/// when the request is malformed: a length of zero, a name past the data, an
-/// invalid name, or a destination FAT cannot store. A source no long name can
-/// hold names no entry, so it is answered `NOT_FOUND` by the lookup.
-fn rename_names(msg: &IpcMessage) -> Option<(&[u8], &[u8])>
+/// The source and destination names of an `FS_RENAME` request
+/// ([`driver::decode_rename`]). The error is the `fs_errors` code: the
+/// decoder's, or `INVALID_ARGUMENT` for a destination no long name can hold.
+/// A source no long name can hold names no entry, so it is answered
+/// `NOT_FOUND` by the lookup.
+fn rename_names<'a>(admitted: &Admitted<'a, DriverOp>) -> Result<(&'a [u8], &'a [u8]), u64>
 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "fatfs builds only for 64-bit targets, where `usize` holds every `u64`; both \
-                  lengths are bounded below"
-    )]
-    let (src_len, dst_len) = (msg.word(0) as usize, msg.word(1) as usize);
-    // Words 0 and 1 hold the lengths (16 bytes); the names follow from word
-    // 2. Both lengths are client words: a name past the data is refused.
-    let names = msg.data_bytes().get(16..).unwrap_or_default();
-    let (src_name, dst_name) = names.split_at_checked(src_len).and_then(|(src, rest)| {
-        (src_len != 0 && dst_len != 0).then_some((src, rest.get(..dst_len)?))
-    })?;
-    let valid = namespace_protocol::validate_name(src_name).is_ok()
-        && namespace_protocol::validate_name(dst_name).is_ok()
-        && fat_parse::is_storable_name(dst_name);
-    valid.then_some((src_name, dst_name))
+    let (src_name, dst_name) = driver::decode_rename(admitted)?;
+    if !fat_parse::is_storable_name(dst_name)
+    {
+        return Err(ipc::fs_errors::INVALID_ARGUMENT);
+    }
+    Ok((src_name, dst_name))
 }
 
 /// `FS_RENAME`: rename an entry within a single directory.
@@ -3486,7 +3358,7 @@ fn rename_names(msg: &IpcMessage) -> Option<(&[u8], &[u8])>
 )]
 fn handle_rename_node_cap(
     node_id: NodeId,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
@@ -3504,11 +3376,14 @@ fn handle_rename_node_cap(
             return;
         }
     };
-    let Some((src_name, dst_name)) = rename_names(msg)
-    else
+    let (src_name, dst_name) = match rename_names(admitted)
     {
-        reply_err_now(ipc::fs_errors::INVALID_ARGUMENT, reply, service, ipc_buf);
-        return;
+        Ok(names) => names,
+        Err(code) =>
+        {
+            reply_err_now(code, reply, service, ipc_buf);
+            return;
+        }
     };
 
     let (entry, src_loc) =
@@ -3625,7 +3500,7 @@ fn handle_rename_node_cap(
 /// Issue.
 fn handle_truncate(
     node_id: NodeId,
-    msg: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
@@ -3644,7 +3519,7 @@ fn handle_truncate(
         reply_err(ipc::fs_errors::IS_A_DIRECTORY, reply);
         return;
     }
-    let new_len = msg.word(0);
+    let new_len = admitted.word(0);
     if new_len != 0
     {
         // v1: only size=0 is supported. Non-zero is the extend-with-

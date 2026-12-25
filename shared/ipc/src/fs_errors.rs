@@ -43,13 +43,9 @@ pub const BAD_MEMORY_OFFSET: u64 = 6;
 /// Caller's node-cap badge lacks a rights bit required by the
 /// requested operation (see `namespace-protocol::rights`).
 pub const PERMISSION_DENIED: u64 = 7;
-/// Caller's compiled `FS_LABELS_VERSION` does not match the receiver's.
-/// `FS_MOUNT` is the handshake entry point and carries the caller's
-/// version as `data[0]`; mismatch here means the caller was built
-/// against a different revision of `shared/ipc`.
-pub const LABEL_VERSION_MISMATCH: u64 = 8;
 /// Mutation refused: the target name already exists in the parent
-/// directory (`FS_CREATE`, `FS_MKDIR`, `FS_RENAME` destination).
+/// directory (`FS_CREATE`, `FS_MKDIR`, `FS_RENAME` destination). Code 8 is
+/// retired and not reused.
 pub const EXISTS: u64 = 9;
 /// Mutation refused: the volume has no free cluster, the parent
 /// directory has no room for a new entry (FAT16 fixed root full;

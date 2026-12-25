@@ -14,6 +14,9 @@
 //! first; the refusal here holds whatever rights a cap carries.
 
 use ipc::fs_errors;
+#[cfg(any(test, kani))]
+use ipc::fs_labels::EndpointOp;
+use namespace_protocol::NodeOp;
 use namespace_protocol::driver::{DriverOp, Holder};
 
 /// The cap an admitted request came on (`namespace_protocol::driver::Holder`).
@@ -49,7 +52,7 @@ pub enum Action
 {
     /// `NS_LOOKUP`, `NS_STAT`, `NS_READDIR` or `NS_FORWARD`, through
     /// `namespace_protocol::dispatch_request`.
-    Namespace,
+    Namespace(NodeOp),
     /// `FS_SESSION` on a node cap.
     Session,
     /// `FS_OPEN` on a node cap.
@@ -69,7 +72,7 @@ pub enum Action
 /// Whether `op` would change a tree or the mounts, or reach a socket or a
 /// FIFO: a create, a directory made, a remove, a rename, a write, a
 /// truncate, a mount or an unmount, a socket bound or connected to, a FIFO
-/// made or opened. An app tree holds no node for a socket or a FIFO, so
+/// made or opened, a session endpoint added or ended. An app tree holds no node for a socket or a FIFO, so
 /// [`action`] refuses each such operation on every cap, whatever rights the
 /// cap carries: the gate admits some on an app cap (`FS_OPEN_FIFO_READ`
 /// needs only `READ`).
@@ -87,15 +90,13 @@ pub const fn mutates(op: DriverOp) -> bool
         | DriverOp::Truncate
         | DriverOp::Mount
         | DriverOp::Unmount
+        | DriverOp::Endpoint(_)
         | DriverOp::Bind
         | DriverOp::Connect
         | DriverOp::Mkfifo
         | DriverOp::OpenFifoRead
         | DriverOp::OpenFifoWrite => true,
-        DriverOp::Lookup
-        | DriverOp::Stat
-        | DriverOp::Readdir
-        | DriverOp::Forward
+        DriverOp::Node(_)
         | DriverOp::Session
         | DriverOp::Open
         | DriverOp::Close
@@ -120,10 +121,7 @@ pub const fn action(op: DriverOp, held: Held) -> Action
     match (op, held)
     {
         (_, Held::Service) => Action::Refuse(fs_errors::UNKNOWN_OPCODE),
-        (DriverOp::Lookup | DriverOp::Stat | DriverOp::Readdir | DriverOp::Forward, _) =>
-        {
-            Action::Namespace
-        }
+        (DriverOp::Node(op), _) => Action::Namespace(op),
         (DriverOp::Session, Held::Node) => Action::Session,
         (DriverOp::Open, Held::Node) => Action::Open,
         (DriverOp::Read, _) => Action::Read,
@@ -142,6 +140,7 @@ pub const fn action(op: DriverOp, held: Held) -> Action
             | DriverOp::Truncate
             | DriverOp::Mount
             | DriverOp::Unmount
+            | DriverOp::Endpoint(_)
             | DriverOp::Bind
             | DriverOp::Connect
             | DriverOp::Mkfifo
@@ -154,13 +153,15 @@ pub const fn action(op: DriverOp, held: Held) -> Action
 
 /// Every operation, for the tests and proofs that range over them.
 #[cfg(any(test, kani))]
-pub(crate) const OPS: [DriverOp; 24] = [
-    DriverOp::Lookup,
-    DriverOp::Stat,
-    DriverOp::Readdir,
-    DriverOp::Forward,
+pub(crate) const OPS: [DriverOp; 26] = [
+    DriverOp::Node(NodeOp::Lookup),
+    DriverOp::Node(NodeOp::Stat),
+    DriverOp::Node(NodeOp::Readdir),
+    DriverOp::Node(NodeOp::Forward),
     DriverOp::Mount,
     DriverOp::Unmount,
+    DriverOp::Endpoint(EndpointOp::Add),
+    DriverOp::Endpoint(EndpointOp::End),
     DriverOp::Session,
     DriverOp::Open,
     DriverOp::Close,
@@ -202,7 +203,7 @@ mod tests
                 );
             }
         }
-        assert_eq!(OPS.into_iter().filter(|&op| mutates(op)).count(), 14);
+        assert_eq!(OPS.into_iter().filter(|&op| mutates(op)).count(), 16);
     }
 
     // Defect caught: a read served on the un-badged SEND, or an open's
@@ -215,7 +216,10 @@ mod tests
         assert_eq!(action(DriverOp::Read, Held::Open), Action::Read);
         assert_eq!(action(DriverOp::Read, Held::Node), Action::Read);
         assert_eq!(action(DriverOp::ReadMemory, Held::Open), Action::ReadMemory);
-        assert_eq!(action(DriverOp::Lookup, Held::Node), Action::Namespace);
+        assert_eq!(
+            action(DriverOp::Node(NodeOp::Lookup), Held::Node),
+            Action::Namespace(NodeOp::Lookup)
+        );
         for op in [
             DriverOp::ReadMemory,
             DriverOp::ReleaseMemory,
@@ -246,10 +250,10 @@ mod proofs
     /// The read-only refusals: on every cap, an operation that changes a tree
     /// is refused `PERMISSION_DENIED`, and no operation is served on the
     /// un-badged SEND; an open's own operations are served only on an open
-    /// cap, and a session's or an open's start only on a node cap. Unwind 25:
-    /// the operations are picked from [`OPS`]'s 24.
+    /// cap, and a session's or an open's start only on a node cap. Unwind 27:
+    /// the operations are picked from [`OPS`]'s 26.
     #[kani::proof]
-    #[kani::unwind(25)]
+    #[kani::unwind(27)]
     fn every_change_is_refused_and_every_read_takes_its_cap()
     {
         let at: usize = kani::any();
@@ -277,7 +281,7 @@ mod proofs
             {
                 assert!(held == Held::Open);
             }
-            Action::Namespace | Action::Read => assert!(held != Held::Service && !mutates(op)),
+            Action::Namespace(_) | Action::Read => assert!(held != Held::Service && !mutates(op)),
             Action::Refuse(_) =>
             {}
         }

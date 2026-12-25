@@ -299,6 +299,13 @@ time, except that a restart waits for step 4.
   policy.
 - **The TPM and the RTC.** Their drivers are restarted under the ordinary policy.
 
+Where a failure after the wake ends the machine, a write that a file server has answered is not
+lost. fatfs answers a write only once the disk has completed it, and `virtio-blk` runs its device
+without a volatile write cache
+([services/fs/fat/docs/crash-safety.md](../services/fs/fat/docs/crash-safety.md) § What v0.1.0 does
+*not* do), so a sleep has nothing to write out first. A `block` driver that uses such a cache has
+to flush it in its `SUSPEND`.
+
 The shutdown must not depend on the disk that failed. The processes on this path (procmgr, memmgr,
 svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, pwrmgr) hold no page that can be swapped out,
 and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last resort. It asks

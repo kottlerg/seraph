@@ -7,11 +7,11 @@
 
 use ipc::IpcMessage;
 use ipc::badge::Badge;
-use ipc::gate::Refused;
-use ipc::procmgr_labels::{self, ProcmgrOp};
+use ipc::gate::Admitted;
+use ipc::procmgr_labels::ProcmgrOp;
 
 /// A request on procmgr's service endpoint that its row of
-/// [`procmgr_labels::TABLE`] admitted: the label is served on the kind of
+/// `procmgr_labels::TABLE` admitted: the label is served on the kind of
 /// badge it came on, the badge carries the row's rights, and the word and cap
 /// counts are within the row's. No handler checks these again. A cap slot
 /// that is counted may still be null, and what a word or a cap holds is the
@@ -28,21 +28,17 @@ pub struct Request<'m>
 
 impl<'m> Request<'m>
 {
-    /// Check `msg` against its row.
-    ///
-    /// # Errors
-    /// The refusal of the first check that failed, whose reply the sender is
-    /// sent; every cap `msg` delivered is deleted.
-    pub fn admit(msg: &'m IpcMessage) -> Result<Self, Refused>
+    /// The request the gate admitted as `admitted`.
+    pub const fn new(admitted: &Admitted<'m, ProcmgrOp>) -> Self
     {
-        let admitted = ipc::gate::gate(&procmgr_labels::TABLE, msg)?;
-        Ok(Self {
+        let msg = admitted.message();
+        Self {
             op: admitted.op(),
             msg,
             badge: process_table::request_badge(msg.badge),
             sender: Badge::from_raw(msg.badge),
             tree_set: None,
-        })
+        }
     }
 
     /// The request, a create on a tree creator, as one sent on `creator`,

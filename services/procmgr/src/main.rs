@@ -44,6 +44,7 @@ mod trust_store;
 mod unsealed;
 mod view_install;
 
+use ipc::gate::Admitted;
 use ipc::procmgr_labels::ProcmgrOp;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
@@ -212,6 +213,7 @@ fn main() -> !
 
     let pool = recv_pool::RecvPool::new(
         boot.service_ep,
+        procmgr_labels::TABLE,
         recv_pool::log_recv_failure,
         move |req, buf, reply| {
             dispatch_ipc(req, buf.as_ptr(), ctx, reply);
@@ -685,33 +687,30 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
 }
 
 /// Serve one request a worker received on the service endpoint, on that
-/// worker's IPC buffer `ipc_buf`. The request gate
-/// (`procmgr_labels::TABLE`) admits it first ([`Request::admit`]), so an arm
-/// runs only for a label its table serves on the request's badge, with the
-/// rights and the word and cap counts of its row. Each arm takes the table
-/// lock only for its own reads and writes of the table, and makes its IPC
-/// calls with no lock held (services/procmgr/README.md § Concurrency).
+/// worker's IPC buffer `ipc_buf`. The worker's request gate
+/// (`procmgr_labels::TABLE`) admitted it, so an arm runs only for a label its
+/// table serves on the request's badge, with the rights and the word and cap
+/// counts of its row. Each arm takes the table lock only for its own reads and
+/// writes of the table, and makes its IPC calls with no lock held
+/// (services/procmgr/README.md § Concurrency).
 #[expect(
     clippy::too_many_lines,
     reason = "one match arm per procmgr label, each a few lines that hand the request to its \
               handler; splitting the match would scatter the dispatch table"
 )]
-fn dispatch_ipc(msg: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn dispatch_ipc(
+    admitted: &Admitted<'_, ProcmgrOp>,
+    ipc_buf: *mut u64,
+    ctx: &ProcmgrCtx,
+    reply: &mut Reply,
+)
 {
     let headroom = hold_cspace_headroom(ctx.self_cspace);
     // A crash service or a debugger watch that is a thread other than its
     // process's main thread posts no death when it exits, so every request
     // makes the checks before it is served, as the reaper does on a death.
     reap_checks(ctx);
-    let req = match Request::admit(msg)
-    {
-        Ok(req) => req,
-        Err(refused) =>
-        {
-            reply.set(refused.reply());
-            return;
-        }
-    };
+    let req = Request::new(admitted);
     if headroom == process_table::Headroom::Short
         && let Some(code) = process_table::headroom_refusal(req.op())
     {

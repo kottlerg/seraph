@@ -9,7 +9,9 @@
 //! `probe`, `view` and `job` commands call an endpoint the table holds a
 //! SEND on, or the SEND its `resolve` command last resolved under the name.
 //!
-//! The endpoint's protocol, which only this fixture speaks:
+//! The endpoint's protocol, which only this fixture speaks, each request on a
+//! client's badge, any rights, and through the request gate ([`TABLE`]), which
+//! refuses every other:
 //!
 //! - [`ECHO`]: the reply's word 0 is the caller's badge.
 //! - [`KEEP`]: the message carries one capability, which the server keeps;
@@ -32,7 +34,8 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::thread;
 
-use ipc::badge::Badge;
+use ipc::badge::{Badge, Kind};
+use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL, gate};
 use ipc::{IpcMessage, viewd_labels};
 use std::os::seraph::current_ipc_buf;
 
@@ -54,6 +57,51 @@ const VIEW: u64 = 4;
 /// How the server's view service resolves the server's own app on a job
 /// badge.
 const JOB: u64 = 5;
+
+/// The operations of the endpoint, one for each label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op
+{
+    /// [`ECHO`].
+    Echo,
+    /// [`KEEP`].
+    Keep,
+    /// [`PROBE`].
+    Probe,
+    /// [`VIEW`].
+    View,
+    /// [`JOB`].
+    Job,
+}
+
+/// The row of one label: any client badge, `words` data words and `caps`
+/// capabilities.
+const fn row(op: Op, opcode: u64, words: u8, caps: u8) -> Row<Op>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Nothing,
+        words: Count::exactly(words),
+        caps: Count::exactly(caps),
+    }
+}
+
+/// The table the endpoint checks every request against.
+const TABLE: Table<Op, BadgeLayout> = Table::new(&[
+    row(Op::Echo, ECHO, 0, 0),
+    row(Op::Keep, KEEP, 0, 1),
+    row(Op::Probe, PROBE, 1, 0),
+    row(Op::View, VIEW, 0, 0),
+    row(Op::Job, JOB, 0, 0),
+]);
+
+const _: () = assert!(
+    TABLE.serves_labels(&[ECHO, KEEP, PROBE, VIEW, JOB]),
+    "a label has no row, or a row no label"
+);
 
 /// The app of the server that answers [`JOB`], the `app-server` profile's
 /// leader (`rootfs/system/config/sessiond/tests/app-server.profile`).
@@ -98,7 +146,8 @@ pub fn serve_if_given()
     }
 }
 
-/// Receive and answer each request on `endpoint` until a receive fails.
+/// Receive each request on `endpoint` and answer it, one the gate refuses
+/// with its refusal, until a receive fails.
 fn serve(endpoint: u64) -> !
 {
     let buf = current_ipc_buf();
@@ -113,29 +162,38 @@ fn serve(endpoint: u64) -> !
                 thread::park();
             }
         };
-        let (label, words) = answer(&request);
-        let reply = IpcMessage::builder(label)
-            .word(0, words[0])
-            .word(1, words[1])
-            .word(2, words[2])
-            .build();
+        let reply = match gate(&TABLE, &request)
+        {
+            Ok(request) =>
+            {
+                let (label, words) = answer(&request);
+                IpcMessage::builder(label).words(0, &words).build()
+            }
+            Err(refused) => refused.reply(),
+        };
         // SAFETY: as above.
         let _ = unsafe { ipc::ipc_reply(&reply, buf) };
     }
 }
 
-/// The reply label and words 0 to 2 for `request`.
-fn answer(request: &IpcMessage) -> (u64, [u64; 3])
+/// The reply label and words 0 to 2 for the admitted `request`.
+fn answer(request: &Admitted<'_, Op>) -> (u64, [u64; 3])
 {
     let kept = || {
         KEPT.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    match (request.label, request.caps())
+    match request.op()
     {
-        (ECHO, _) => (OK, [request.badge, 0, 0]),
-        (KEEP, &[cap]) =>
+        Op::Echo => (OK, [request.badge(), 0, 0]),
+        Op::Keep =>
         {
+            // The gate admits exactly one.
+            let &[cap] = request.caps()
+            else
+            {
+                return (REFUSED, [0; 3]);
+            };
             let index = {
                 let mut kept = kept();
                 kept.push(cap);
@@ -143,7 +201,7 @@ fn answer(request: &IpcMessage) -> (u64, [u64; 3])
             };
             (OK, [u64::try_from(index).unwrap_or(u64::MAX), 0, 0])
         }
-        (PROBE, _) =>
+        Op::Probe =>
         {
             let cap = usize::try_from(request.word(0))
                 .ok()
@@ -153,7 +211,7 @@ fn answer(request: &IpcMessage) -> (u64, [u64; 3])
                 (OK, [u64::from(alive), 0, 0])
             })
         }
-        (VIEW, _) =>
+        Op::View =>
         {
             let listed = std::fs::read_dir("/").is_ok_and(|entries| {
                 entries
@@ -162,8 +220,7 @@ fn answer(request: &IpcMessage) -> (u64, [u64; 3])
             });
             (OK, [u64::from(listed), looked("/files"), looked("/temp")])
         }
-        (JOB, _) => own_app_on_a_job().map_or((REFUSED, [0; 3]), |code| (OK, [code, 0, 0])),
-        _ => (REFUSED, [0; 3]),
+        Op::Job => own_app_on_a_job().map_or((REFUSED, [0; 3]), |code| (OK, [code, 0, 0])),
     }
 }
 

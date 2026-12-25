@@ -88,9 +88,10 @@ feature (§ x86-64 Mechanism, Decision):
   Zicfiss enabled they enforce, and without it they do nothing. The path is testable under the
   emulator CI uses.
 - **x86-64: CET supervisor shadow stacks (SHSTK)**, tracked in
-  [#1083](https://github.com/kottlerg/seraph/issues/1083). CI, which runs only under TCG, can
-  validate only the path without CET; a local KVM boot on CET hardware validates the enabled
-  path.
+  [#1083](https://github.com/kottlerg/seraph/issues/1083). CI can
+  validate only the path without CET: TCG does not emulate CET, and the QEMU of the CI image
+  cannot offer it to the ktest cell's KVM boot. A local KVM boot on CET hardware validates the
+  enabled path.
 - **No software ShadowCallStack on either architecture.** On riscv64 it is a compile-time
   alternative to Zicfiss, not a complement: both instrument the same prologues and epilogues, and
   the software form protects less (§ Options). On x86-64 the toolchain does not offer it.

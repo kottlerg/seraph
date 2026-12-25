@@ -40,8 +40,8 @@
 //! A registration, its undoing, and the check that takes the endpoint back
 //! run on procmgr's request workers and on its reaper thread, so each holds
 //! [`REGISTRATION`] throughout: two registrations cannot both find no
-//! registrant, and a check cannot take back a registration whose park call
-//! is still in flight. An undoing runs after its registration released the
+//! registrant, and a check cannot take back a registration whose decliner
+//! has not parked yet. An undoing runs after its registration released the
 //! lock, so it names the registration by its generation ([`Registered`]) and
 //! undoes nothing once a check has taken that one back.
 

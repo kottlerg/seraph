@@ -300,31 +300,33 @@ bounds these requests per client and per process tree as well
   ten labels of one tree are served one at a time, one refused `BUSY` while another sender of its
   tree has one in flight, even with a place free, so a session's jobs that spawn at once take
   turns, each resent after `ipc::procmgr_busy`'s pause.
-- **Order.** A tree whose request is refused for want of a free place is queued, one entry per
-  tree, in the order of its first refusal, and the free places are kept for the queued trees,
-  oldest first: a request of a tree is admitted only while the free places outnumber the trees
-  queued before its own, or all the queued trees when its own is not queued. Each request of a
-  queued tree refused again keeps its entry; an entry no sender of its tree has asked on for
-  `WAITER_EXPIRY_MS` (256 ms, 16 times `PAUSE_MAX_MS`) is dropped, so a tree that stopped asking
-  (its deadline passed, or it ended) keeps no place from the others, and a sender held off the CPU
-  past it loses its tree's order, never its admission: it is queued again, last. The queue holds one
-  entry per tree, and trees are bounded by the process table, since only a create by a fatal
-  service or on a session creator makes one; a service svcmgr restarts is a new process with a new
-  tree, and the old tree's entry expires. So a request of a tree that holds no place, whose senders
-  go on asking, is admitted after at most one request of each tree queued before its own, beside
-  the fatal services' requests, and at once while fewer than `OTHERS_MAX` other trees hold a place,
-  fewer than `WAITS_MAX` requests are in flight in all, and no tree is queued. Each request holds
-  its place for a bounded time: `FILE_REQUEST_DEADLINE_MS` for a file create or a
-  verified read (below), `APP_REQUEST_DEADLINE_MS` for an app's read or create (§ Label 38) and
-  for an index's open, a member's read or a trust extension (§ Label 54, § Label 55, § Label 57),
-  and the bounds of § Label 33 and § Label 35 for a capture.
-- **The file read's deadline.** A `CREATE_FROM_FILE`, a `READ_VERIFIED` or a `CREATE_UNSEALED` of a
-  sender other than the fatal services is given `FILE_REQUEST_DEADLINE_MS` (30 s) in all from its
-  admission, each call on the file cap's server what remains of it, at most
-  `FILE_CAP_CALL_TIMEOUT_MS`; past it the request fails with `IO_ERROR`, so a server that answers
-  each read just within its call bound holds the place no longer. A fatal service's has no such
-  deadline, each of its calls bounded alone, so its creates and reads at boot gain no failure on a
-  loaded machine, and its place is its own.
+- **Order.** A tree whose request is refused for want of a free place is queued, one entry per tree,
+  in the order of its first refusal, and the free places are kept for the queued trees, oldest
+  first: a request of a tree is admitted only while the free places outnumber the trees queued
+  before its own, or all the queued trees when its own is not queued. Each request of a queued tree
+  refused again keeps its entry; an entry no sender of its tree has asked on for `WAITER_EXPIRY_MS`
+  (256 ms, 16 times `PAUSE_MAX_MS`) is dropped, so a tree that stopped asking (its deadline passed,
+  or it ended) keeps no place from the others, and a sender held off the CPU past it loses its
+  tree's order, never its admission: it is queued again, last. The queue holds one entry per tree,
+  and trees are bounded by the process table, since only a create by a fatal service or on a session
+  creator makes one; a service svcmgr restarts is a new process with a new tree, and the old tree's
+  entry expires. So a request of a tree that holds no place, whose senders go on asking, is admitted
+  after at most one request of each tree queued before its own, beside the fatal services' requests,
+  and at once while fewer than `OTHERS_MAX` other trees hold a place, fewer than `WAITS_MAX`
+  requests are in flight in all, and no tree is queued. Each request holds its place for a bounded
+  time: the file read's deadline for a file create or a verified read (below),
+  `APP_REQUEST_DEADLINE_MS` for an app's read or create (§ Label 38) and for an index's open, a
+  member's read or a trust extension (§ Label 54, § Label 55, § Label 57), and the bounds of § Label
+  33 and § Label 35 for a capture.
+- **The file read's deadline.** The file read of a `CREATE_FROM_FILE`, a `READ_VERIFIED` or a
+  `CREATE_UNSEALED` is given `FILE_REQUEST_DEADLINE_MS` (30 s) in all from its admission, each call
+  on the file cap's server what remains of it, at most `FILE_CAP_CALL_TIMEOUT_MS`; past it the
+  request fails with `IO_ERROR`, so a server that answers each read just within its call bound holds
+  the place no longer. A fatal service's is given 40 ms more (`FATAL_READ_PAGE_MS`) for each page of
+  the length the file cap's server stated, so its creates and reads at boot gain no failure on a
+  loaded machine; its place is its own, and it holds one worker. The length is the server's word, so
+  at most 4096 pages count (`FATAL_READ_PAGES_MAX`), and no file read holds a worker longer than 194
+  s (`FATAL_READ_DEADLINE_MAX_MS`).
 - **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
   still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
   until its handler is done with the sender's servers: every request but a capture leaves the count
@@ -706,8 +708,8 @@ carries at most two of the creator endpoint, the argv/env cap and the relay.
 child as a fatal service, a member of the set [docs/supervision.md](../../../docs/supervision.md)
 § Fatal Services defines. The record has four effects: the child takes the place § Requests that
 wait on a sender's server keeps for the fatal services (**The fatal services' place**); its file
-creates and verified reads carry no `FILE_REQUEST_DEADLINE_MS` (**The file read's deadline**);
-each child it creates roots a process tree of its own (**One place per tree**); and it may set the
+creates and verified reads are given a longer deadline (**The file read's deadline**); each child it
+creates roots a process tree of its own (**One place per tree**); and it may set the
 **Session-creator flag** below. procmgr honours the flag only from the un-badged creator, and from
 any other, a fatal service among them, replies `INVALID_ARGUMENT` before any resource is acquired:
 the standing is the child's own, and its children take none of it. init sets it on the fatal
@@ -1092,13 +1094,12 @@ refusal of the sub-node or its handle fails the create as a refusal of the copy 
 The file cap's server is the caller's to choose, so procmgr bounds each call it makes on the file
 cap and on its open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) at
 `FILE_CAP_CALL_TIMEOUT_MS` (10 s): an `FS_SESSION`, an `FS_OPEN` or a read the server has not
-answered by then fails the create with `IO_ERROR`, as a refused one does (so does a read of a sender
-other than the fatal services that passes `FILE_REQUEST_DEADLINE_MS` in all), and an unanswered
-release or close is given up as a failed one is. procmgr makes no further read of the file once one
-has failed or gone unanswered, so a server that stops answering costs the create one such wait on
-its reads. The create is one of the requests that wait on a sender's server, admitted after
-`CREATE_PROCESS`'s checks or refused `BUSY` with its caps (§ Requests that wait on a sender's
-server).
+answered by then fails the create with `IO_ERROR`, as a refused one does (so does a read that passes
+its deadline, § Requests that wait on a sender's server), and an unanswered release or close is
+given up as a failed one is. procmgr makes no further read of the file once one has failed or gone
+unanswered, so a server that stops answering costs the create one such wait on its reads. The create
+is one of the requests that wait on a sender's server, admitted after `CREATE_PROCESS`'s checks or
+refused `BUSY` with its caps (§ Requests that wait on a sender's server).
 
 **Reply (success):** as for `CREATE_PROCESS` (data[0] the max the child's
 budget node took, cap[0] process handle, cap[1] child `Thread` cap, and, with
@@ -3470,15 +3471,18 @@ it as those of any other object. After the locks:
    `SEAL_OBJECT`).
 
 The account is a cap the sender presents, and procmgr cannot tell that it names memmgr: each call
-on it (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`, `SEAL_OBJECT`, `OBJECT_RELEASE`) waits at
-most `ACCOUNT_CALL_TIMEOUT_MS` (10 s), and a server behind it that does not answer fails the
-capture, and releases a held target, once the bound passes. The first failure of any step fails
-the capture: procmgr releases the hold and returns every grant it took to the account, and then
-logs a failure it replies `OUT_OF_MEMORY` for, naming the step that failed and memmgr's refusal
-label or the call's error where there is one. Under the hold procmgr calls only memmgr, on its own
-endpoint and on the account, waits on the swap service for at most `CAPTURE_STALL_PAUSES` pauses
-in a row that restore nothing, and writes no log line, so a held target that serves procmgr or the
-swap service, logd among them, cannot stall the capture.
+on it (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`, `SEAL_OBJECT`, `OBJECT_RELEASE`) waits at most
+`ACCOUNT_CALL_TIMEOUT_MS` (10 s), and a server behind it that does not answer fails the capture, and
+releases a held target, once the bound passes. The calls of one capture wait `ACCOUNT_WAIT_MS` (30
+s) in all, so a server that grants a page a call just within the bound holds the worker and the
+target no longer; once that is spent no call is made, and a grant procmgr had yet to return stays
+charged to the account. The first failure of any step fails the capture: procmgr releases the hold
+and returns every grant it took to the account, and then logs a failure it replies `OUT_OF_MEMORY`
+for, naming the step that failed and memmgr's refusal label or the call's error where there is one.
+Under the hold procmgr calls only memmgr, on its own endpoint and on the account, waits on the swap
+service for at most `CAPTURE_STALL_PAUSES` pauses in a row that restore nothing, and writes no log
+line, so a held target that serves procmgr or the swap service, logd among them, cannot stall the
+capture.
 
 The capture has two authorities over the target's user half. memmgr's ledger holds every page of a
 region the target registered or attached, mapped or not, so memmgr describes each such page, and

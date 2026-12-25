@@ -36,7 +36,8 @@ use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
 /// `FS_RELEASE_MEMORY`, `FS_CLOSE`): 10 s. The cap's server is untrusted,
 /// so a server that never answers fails the create with `IO_ERROR` once the
 /// bound passes instead of holding the request worker for good
-/// (services/procmgr/README.md § Concurrency).
+/// (services/procmgr/README.md § Concurrency); the request's deadline bounds
+/// what the calls take in all.
 const FILE_CAP_CALL_TIMEOUT_MS: u32 = ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
 
 /// Region ids one `RELEASE_MEMORY_CAPS` names: every data word after the
@@ -778,6 +779,22 @@ unsafe fn file_call(
     unsafe { client_call(cap, msg, ipc_buf, deadline) }
 }
 
+/// The words and caps of `reply`, a file server's answer to one of this
+/// file's calls. The file cap is client-supplied, so its server is untrusted:
+/// a reply is taken whole or not at all, and every cap of one that is not is
+/// deleted (`ipc::reply::take`).
+///
+/// # Errors
+/// [`process_table::fs_reads::fs_refusal`] of the server's refusal, or of a
+/// reply whose counts are not the protocol's.
+fn file_reply<const WORDS: usize, const CAPS: usize>(
+    reply: &IpcMessage,
+) -> Result<([u64; WORDS], [u64; CAPS]), u64>
+{
+    ipc::reply::take(reply, &process_table::fs_reads::CHARGE_REFUSALS)
+        .map_err(process_table::fs_reads::fs_refusal)
+}
+
 /// Call the server of a cap a sender supplied, or one such a server
 /// returned: bounded by [`FILE_CAP_CALL_TIMEOUT_MS`], and by what remains of
 /// `deadline` when that is less (`process_table::app_read::Deadline`). A
@@ -834,15 +851,13 @@ fn next_memory_cookie() -> Option<u64>
 /// memory-cap tail — callers must iterate from `offset + bytes_valid` to read
 /// past the boundary.
 ///
-/// The file cap is client-supplied, so its server is untrusted: every reply
-/// cap other than the returned one is deleted, and on a failed or empty reply
-/// every reply cap ([`process_table::fs_reads::read_memory_reply_caps`]).
+/// The file cap is client-supplied, so its server is untrusted: its reply is
+/// taken whole or not at all ([`file_reply`]).
 ///
 /// # Errors
-/// [`process_table::fs_reads::fs_refusal`] of the server's refusal, so a
-/// want of memory at the server is `OUT_OF_MEMORY`; `IO_ERROR` when the
-/// cookie cannot be drawn, the call fails, or a success reply lends no bytes
-/// or no cap.
+/// [`file_reply`]'s, so a want of memory at the server is `OUT_OF_MEMORY`;
+/// `IO_ERROR` when the cookie cannot be drawn, the call fails, or a success
+/// reply answers another cookie or lends no bytes.
 fn vfs_read_memory(
     file_cap: u64,
     ipc_buf: *mut u64,
@@ -859,13 +874,14 @@ fn vfs_read_memory(
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { file_call(file_cap, &msg, ipc_buf, deadline) }
         .map_err(|_| procmgr_errors::IO_ERROR)?;
-    let bytes_valid = reply.word(0) as usize;
-    let (kept, surplus) =
-        process_table::fs_reads::read_memory_reply_caps(reply.label, bytes_valid, reply.caps());
-    crate::release_caps(surplus);
-    let memory_data_offset = reply.word(2) as usize;
-    let kept = kept.ok_or(process_table::fs_reads::fs_refusal(reply.label))?;
-    Ok((kept, bytes_valid, memory_data_offset, cookie))
+    let ([bytes_valid, echoed, data_offset], [lent]) = file_reply(&reply)?;
+    if echoed != cookie || bytes_valid == 0
+    {
+        let _ = syscall::cap_delete(lent);
+        return Err(procmgr_errors::IO_ERROR);
+    }
+    // `usize` is 64 bits on both architectures.
+    Ok((lent, bytes_valid as usize, data_offset as usize, cookie))
 }
 
 /// The session one file read opens its file in
@@ -1002,12 +1018,10 @@ fn node_call_cap(node: u64, label: u64, ipc_buf: *mut u64) -> Option<u64>
 
 /// `FS_SESSION` on the caller-supplied node cap `node_cap`, moving the
 /// charge-only handle `charge`: the reply's session cap and liveness cap.
-/// The handle is deleted when the kernel did not move it, and every surplus
-/// reply cap.
+/// The handle is deleted when the kernel did not move it.
 ///
 /// # Errors
-/// [`process_table::fs_reads::fs_refusal`] of the server's refusal;
-/// `IO_ERROR` when the call fails or a success carries no two caps.
+/// [`file_reply`]'s; `IO_ERROR` when the call fails.
 fn request_session(
     node_cap: u64,
     charge: u64,
@@ -1024,10 +1038,8 @@ fn request_session(
     // moved one's slot is stale, and the delete is refused.
     let _ = syscall::cap_delete(charge);
     let reply = reply.map_err(|_| procmgr_errors::IO_ERROR)?;
-    let (kept, surplus) = process_table::fs_reads::session_reply_caps(reply.label, reply.caps());
-    // The file cap is client-supplied, so its server is untrusted.
-    crate::release_caps(surplus);
-    kept.ok_or(process_table::fs_reads::fs_refusal(reply.label))
+    let ([], [session, liveness]) = file_reply(&reply)?;
+    Ok((session, liveness))
 }
 
 /// Open the file a caller-transferred file node cap names in the read's
@@ -1036,13 +1048,12 @@ fn request_session(
 /// out of cooperative release), and delete the node cap. Returns the open
 /// cap every later read and the closing `FS_CLOSE` go to, so procmgr's pages
 /// and close touch no other opener's state (`fs/docs/fs-driver-protocol.md`
-/// § Label 18); every other reply cap is deleted.
+/// § Label 18).
 ///
 /// # Errors
-/// `LIMIT` when the session's max refuses the open; `OUT_OF_MEMORY` when the
-/// server refuses its page for want of memory
-/// ([`process_table::fs_reads::fs_refusal`]); `IO_ERROR` when the call fails
-/// or the server refuses otherwise, or the reply carries no open cap.
+/// [`file_reply`]'s: `LIMIT` when the session's max refuses the open,
+/// `OUT_OF_MEMORY` when the server refuses its page for want of memory;
+/// `IO_ERROR` when the call fails.
 fn vfs_open(
     node_cap: u64,
     session_cap: u64,
@@ -1059,21 +1070,20 @@ fn vfs_open(
     let _ = syscall::cap_delete(session_cap);
     let _ = syscall::cap_delete(node_cap);
     let reply = reply.map_err(|_| procmgr_errors::IO_ERROR)?;
-    let (opened, surplus) = process_table::fs_reads::open_reply_caps(reply.label, reply.caps());
-    // The file cap is client-supplied, so its server is untrusted.
-    crate::release_caps(surplus);
-    opened.ok_or(process_table::fs_reads::fs_refusal(reply.label))
+    let ([], [open]) = file_reply(&reply)?;
+    Ok(open)
 }
 
-/// Close an open file via its open cap, then delete the open cap.
+/// Close an open file via its open cap, then delete the open cap. Whether the
+/// server closed it changes nothing here: the session's end closes it too.
 fn vfs_close(file_cap: u64, ipc_buf: *mut u64, deadline: Deadline)
 {
     let msg = IpcMessage::new(ipc::fs_labels::FS_CLOSE);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Ok(reply) = unsafe { file_call(file_cap, &msg, ipc_buf, deadline) }
     {
-        // FS_CLOSE replies carry no caps; the untrusted server's are deleted.
-        crate::release_caps(reply.caps());
+        // Judged for its caps, which the reply gate deletes.
+        let _: Result<([u64; 0], [u64; 0]), u64> = file_reply(&reply);
     }
     let _ = syscall::cap_delete(file_cap);
 }
@@ -1090,8 +1100,7 @@ fn vfs_release_memory(file_cap: u64, ipc_buf: *mut u64, deadline: Deadline, cook
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Ok(reply) = unsafe { file_call(file_cap, &msg, ipc_buf, deadline) }
     {
-        // FS_RELEASE_MEMORY replies carry no caps; the untrusted server's
-        // are deleted.
-        crate::release_caps(reply.caps());
+        // Judged for its caps, which the reply gate deletes.
+        let _: Result<([u64; 0], [u64; 0]), u64> = file_reply(&reply);
     }
 }

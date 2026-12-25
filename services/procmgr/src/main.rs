@@ -2713,7 +2713,7 @@ fn handle_create(
             name: checked.name,
             deadline: wait
                 .as_ref()
-                .map_or(Deadline::NONE, client_wait::ClientWait::file_deadline),
+                .map_or(Deadline::PASSED, |wait| wait.file_deadline(req.word(0))),
         },
         creator_ep: caps.creator,
         argv_env: checked.argv_env,
@@ -2822,7 +2822,7 @@ fn handle_read_verified(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, 
         },
         ipc_buf,
         image::Shape::Contiguous,
-        wait.file_deadline(),
+        wait.file_deadline(read.len),
     )
     .and_then(|buffer| {
         let verified = image::verify(ctx, buffer.bytes(), read.name, read.roles())
@@ -3340,7 +3340,8 @@ enum Object<'a>
         /// The name the object must be signed under.
         name: &'a [u8],
         /// The deadline of a file's read
-        /// ([`client_wait::ClientWait::file_deadline`]); none for a module.
+        /// ([`client_wait::ClientWait::file_deadline`]);
+        /// [`Deadline::PASSED`] for a module, whose read calls no server.
         deadline: Deadline,
     },
     /// An app's executable (`CREATE_FROM_APP`), found and checked through

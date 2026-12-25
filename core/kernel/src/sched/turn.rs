@@ -106,11 +106,16 @@ pub const fn with_more_ticks(word: u64, more: u64) -> u64
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TickCharge
 {
-    /// A tick of a lent turn was charged, or a caller's turn the thread serves
-    /// on has just run out: the slice is not charged and the thread runs on.
-    /// The thread then goes on on its own slice, and the reply sends the
-    /// caller to the tail ([`Returned::RanOut`]).
-    Lent,
+    /// A tick of a caller's turn the thread serves on was charged, the last one
+    /// included: the slice is not charged and the thread runs on, after the
+    /// last on its own slice, and the reply then sends the caller to the tail
+    /// ([`Returned::RanOut`]). It ran the tick on ticks that no thread queued
+    /// behind it counted, so a due tail displaces it
+    /// (`PerCpuScheduler::fair_tick`).
+    Callers,
+    /// A tick of the thread's own turn, not its last, was charged: the slice is
+    /// not charged and the thread runs on.
+    OwnTurn,
     /// The last tick of the thread's own turn, which its call moved out of its
     /// slice, was charged: the slice expires now.
     OwnTurnEnds,
@@ -148,14 +153,19 @@ pub const fn charged(word: u64) -> (Option<u64>, TickCharge)
         return (None, TickCharge::Slice);
     }
     let after = tag(word) | left.saturating_sub(1);
-    if left == 1 && tag(word) == 0
+    let charge = if tag(word) != 0
     {
-        (Some(after), TickCharge::OwnTurnEnds)
+        TickCharge::Callers
+    }
+    else if left == 1
+    {
+        TickCharge::OwnTurnEnds
     }
     else
     {
-        (Some(after), TickCharge::Lent)
-    }
+        TickCharge::OwnTurn
+    };
+    (Some(after), charge)
 }
 
 /// How a reply finds the caller's turn ([`return_turn`]).
@@ -547,6 +557,70 @@ pub unsafe fn reclaim_turn(server: *mut ThreadControlBlock, caller: *mut ThreadC
     let _ = unsafe { take_back(server, caller, Taker::Claimant) };
 }
 
+/// A point inside [`claim_as_caller`], for a host test that runs another CPU's
+/// step there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClaimPoint
+{
+    /// The turn is handed back; the binding still names the caller.
+    HandedBack,
+    /// The claim is made or lost: the server may be freed from here on.
+    Claimed,
+}
+
+/// A claimant on the caller's side (a cancel, a timed call's expiry, a fault
+/// redelivery, the caller's dealloc) takes `caller`'s turn back from `server`
+/// ([`reclaim_turn`]) and then claims `server`'s reply binding of it.
+/// Returns whether it won the claim. The claim is the last touch of
+/// `server`: once it empties the server's `reply_tcb`, nothing keeps the
+/// server from being freed, so the hand-back comes first.
+///
+/// # Safety
+/// `caller` is a valid TCB whose `sched_lock` the claimant holds, and the
+/// claimant has re-read under that hold the binding of `caller` to `server`,
+/// which keeps `server` live up to the claim (the CLOSURE LEMMA of
+/// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership).
+pub unsafe fn claim_as_caller(
+    server: *mut ThreadControlBlock,
+    caller: *mut ThreadControlBlock,
+) -> bool
+{
+    // SAFETY: the contract, which is claim_as_caller_with's.
+    unsafe { claim_as_caller_with(server, caller, |_| ()) }
+}
+
+/// [`claim_as_caller`], with `at` run at each of its points.
+///
+/// # Safety
+/// As for [`claim_as_caller`]; `at` frees `server` at
+/// [`ClaimPoint::Claimed`] at the earliest.
+#[inline]
+pub(super) unsafe fn claim_as_caller_with(
+    server: *mut ThreadControlBlock,
+    caller: *mut ThreadControlBlock,
+    mut at: impl FnMut(ClaimPoint),
+) -> bool
+{
+    // SAFETY: the re-read binding keeps server live (contract).
+    unsafe { reclaim_turn(server, caller) };
+    at(ClaimPoint::HandedBack);
+    // SAFETY: as above, up to this compare-and-swap, the last access to it;
+    // reply_tcb is atomic.
+    let won = unsafe {
+        (*server)
+            .reply_tcb
+            .compare_exchange(
+                caller,
+                core::ptr::null_mut(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    };
+    at(ClaimPoint::Claimed);
+    won
+}
+
 /// A wake links the fair `tcb`, at level `priority` read under its
 /// `sched_lock`, at the tail of its queue: it starts a fresh turn of its own,
 /// a full quantum in its word, which the tick charges before the slice and
@@ -634,16 +708,16 @@ mod tests
         // which the slice is charged again.
         let mut word = lender_tag(CALLER) | 2;
         let (after, what) = charged(word);
-        assert_eq!(what, TickCharge::Lent);
+        assert_eq!(what, TickCharge::Callers);
         word = after.unwrap();
         let (after, what) = charged(word);
-        assert_eq!(what, TickCharge::Lent);
+        assert_eq!(what, TickCharge::Callers);
         word = after.unwrap();
         assert_eq!(word, lender_tag(CALLER));
         assert_eq!(charged(word), (None, TickCharge::Slice));
 
         // The thread's own turn: its last tick expires the slice.
-        assert_eq!(charged(2), (Some(1), TickCharge::Lent));
+        assert_eq!(charged(2), (Some(1), TickCharge::OwnTurn));
         assert_eq!(charged(1), (Some(0), TickCharge::OwnTurnEnds));
         assert_eq!(charged(0), (None, TickCharge::Slice));
     }
@@ -662,9 +736,9 @@ mod tests
         lend(caller);
         let _ = take(server, caller);
         assert!(holds_callers_turn(word(server)));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         assert!(holds_callers_turn(word(server)));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         assert!(!holds_callers_turn(word(server)));
         reclaim(server, caller);
         assert!(!holds_callers_turn(word(server)));
@@ -781,15 +855,15 @@ mod tests
         assert_eq!(take(server, caller), Some(0));
         assert_eq!(word(caller), 0);
         assert_eq!(word(server), lender_tag(CALLER) | 7);
-        assert_eq!(tick(server), TickCharge::Lent);
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
+        assert_eq!(tick(server), TickCharge::Callers);
         assert_eq!(slice(server), 4);
         assert_eq!(back(server, caller), Returned::InTime);
         assert_eq!((word(caller), word(server)), (5, 0));
         // The caller spends what came back, then its slice expires.
         for _ in 0..4
         {
-            assert_eq!(tick(caller), TickCharge::Lent);
+            assert_eq!(tick(caller), TickCharge::OwnTurn);
         }
         assert_eq!(tick(caller), TickCharge::OwnTurnEnds);
         assert_eq!(tick(caller), TickCharge::Slice);
@@ -806,7 +880,7 @@ mod tests
         let server = tcb(SERVER, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         assert_eq!(tick(server), TickCharge::Slice);
         assert_eq!(back(server, caller), Returned::RanOut);
         assert_eq!((word(caller), word(server)), (0, 0));
@@ -830,7 +904,7 @@ mod tests
         assert_eq!(word(thread), quantum());
         for _ in 1..quantum()
         {
-            assert_eq!(tick(thread), TickCharge::Lent);
+            assert_eq!(tick(thread), TickCharge::OwnTurn);
         }
         assert_eq!(tick(thread), TickCharge::OwnTurnEnds);
 
@@ -859,7 +933,7 @@ mod tests
         start(thread);
         for _ in 1..low
         {
-            assert_eq!(tick_at(thread, low), TickCharge::Lent);
+            assert_eq!(tick_at(thread, low), TickCharge::OwnTurn);
         }
         assert_eq!(tick_at(thread, low), TickCharge::OwnTurnEnds);
 
@@ -873,7 +947,7 @@ mod tests
         let server = tcb(SERVER, low, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick_at(server, 1), TickCharge::Lent);
+        assert_eq!(tick_at(server, 1), TickCharge::Callers);
         assert_eq!(word(server), lender_tag(CALLER + 1) | 4);
         assert_eq!(tick_at(server, rt), TickCharge::Slice);
         assert_eq!(back(server, caller), Returned::RanOut);
@@ -906,7 +980,7 @@ mod tests
         let spent = spent_tag(lender_tag(CALLER));
         assert_eq!(word(first), spent);
         assert_eq!(word(caller), 0);
-        assert_eq!(tick(second), TickCharge::Lent);
+        assert_eq!(tick(second), TickCharge::Callers);
         assert_eq!(back(second, first), Returned::InTime);
         assert_eq!((word(first), slice(first)), (spent, 4));
         assert_eq!(tick(first), TickCharge::Slice);
@@ -927,7 +1001,7 @@ mod tests
         let ran_out = tcb(CALLER + 3, LEVEL, 1);
         lend(ran_out);
         assert_eq!(take(first, ran_out), Some(0));
-        assert_eq!(tick(first), TickCharge::Lent);
+        assert_eq!(tick(first), TickCharge::Callers);
         reclaim(first, ran_out);
         assert_eq!(word(first), spent_tag(lender_tag(CALLER + 3)));
         let slice_before = slice(first);
@@ -954,7 +1028,7 @@ mod tests
         let server = tcb(SERVER, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         assert_eq!(back(server, caller), Returned::RanOut);
         assert_eq!((word(caller), word(server)), (0, 0));
@@ -963,7 +1037,7 @@ mod tests
         let server = tcb(SERVER + 1, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         assert_eq!(word(caller), 5);
         assert_eq!(back(server, caller), Returned::NotHeld);
@@ -987,7 +1061,7 @@ mod tests
         let nested = tcb(SERVER + 1, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         let spent = spent_tag(lender_tag(CALLER));
         assert_eq!(word(server), spent);
@@ -1013,7 +1087,7 @@ mod tests
         let server = tcb(SERVER, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         assert_ne!(word(server), 0);
 
@@ -1028,7 +1102,7 @@ mod tests
         let server = tcb(SERVER + 1, LEVEL, 4);
         lend(caller);
         assert_eq!(take(server, caller), Some(0));
-        assert_eq!(tick(server), TickCharge::Lent);
+        assert_eq!(tick(server), TickCharge::Callers);
         reclaim(server, caller);
         // SAFETY: server is a live TCB of this test.
         unsafe { (*server).priority = rt };
@@ -1064,7 +1138,7 @@ mod tests
         assert_eq!(slice(first), 4);
         assert_eq!(take(second, first), Some(0));
         assert_eq!(word(first), lender_tag(CALLER));
-        assert_eq!(tick(second), TickCharge::Lent);
+        assert_eq!(tick(second), TickCharge::Callers);
         assert_eq!(back(second, first), Returned::InTime);
         assert_eq!(word(first), lender_tag(CALLER) | 5);
         assert_eq!(back(first, caller), Returned::InTime);

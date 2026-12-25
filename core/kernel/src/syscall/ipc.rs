@@ -1583,18 +1583,8 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     // is read before the wake, after which it may run and exit elsewhere. A
     // parked receive's wake may reserve the caller for the schedule() of
     // deliver_after_park below.
-    let hint = if returned == crate::sched::turn::Returned::RanOut
-    {
-        crate::sched::WakeHint::None
-    }
-    else if matches!(received, Ok(Received::Parked))
-    {
-        crate::sched::WakeHint::Sync
-    }
-    else
-    {
-        crate::sched::WakeHint::WakerRuns
-    };
+    let hint =
+        crate::sched::fair::reply_hint(returned, || matches!(received, Ok(Received::Parked)));
     let (runs_first, passed) = if hint == crate::sched::WakeHint::Sync
     {
         // SAFETY: caller is pinned by the claim; its deposit is stamped, and
@@ -2244,17 +2234,8 @@ pub fn sys_ipc_reply(tf: UserFrame) -> Result<u64, SyscallError>
 
     // SAFETY: caller is pinned by the claim.
     debug_assert_eq!(unsafe { (*caller).magic }, crate::sched::thread::TCB_MAGIC);
-    // The reply has given the caller back its turn; the server runs on, so
-    // the wake is a WakerRuns one, unless the turn ran out and the caller goes
-    // to the tail.
-    let hint = match returned
-    {
-        crate::sched::turn::Returned::RanOut => crate::sched::WakeHint::None,
-        crate::sched::turn::Returned::NotHeld | crate::sched::turn::Returned::InTime =>
-        {
-            crate::sched::WakeHint::WakerRuns
-        }
-    };
+    // The reply has given the caller back its turn, and the server runs on.
+    let hint = crate::sched::fair::reply_hint(returned, || false);
     // SAFETY: caller pinned by the claim, its deposit stamped, and this its
     // only wake; tcb is the running thread, the waker, which runs on.
     if unsafe { wake_replied(caller, tcb, hint) }

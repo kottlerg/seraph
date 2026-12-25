@@ -1051,9 +1051,8 @@ displacement request named), and `relocate_ready_thread`'s destination link
 segment, a wake through its two forms: `enqueue_at_fair_tail` for a fair thread at the tail,
 `enqueue_woken_off_fair_tail` for every other link). That chokepoint refuses a
 double-link via the per-TCB `queued_on` tag: the priority level the TCB is
-currently linked at (the level its linker passed, which names its run queue; a
-fair thread the load balancer pulled carries the lowest fair level), or `-1` when
-unlinked, written only under the owning
+currently linked at (the level its linker passed, which names its run queue), or
+`-1` when unlinked, written only under the owning
 `scheduler.lock` (set on link, cleared in `dequeue_highest` /
 `remove_from_queue`). If `queued_on >= 0` the TCB is already linked on *some*
 CPU's run queue, and re-linking would self-cycle the intrusive list

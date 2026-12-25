@@ -5847,32 +5847,17 @@ unsafe fn dealloc_thread(
                         if core::ptr::eq(still_bound, blocked_obj)
                         {
                             // The server keeps no turn of a dying client, which
-                            // takes it back before the claim: after the claim
-                            // nothing keeps the server live
-                            // (sched::turn::reclaim_turn).
-                            // SAFETY: the binding re-read under tcb's held
-                            // sched_lock keeps server live (CLOSURE LEMMA).
-                            unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
+                            // takes it back and then claims the binding, its
+                            // last access to the server.
                             // Win ⇒ we cancelled the reply wake; clear
                             // wake_in_flight so the #160 gate below does not
                             // wait for a wake that will never fire. Lose ⇒ a
                             // reply is in flight and its enqueue_and_wake
                             // clears the flag; the gate waits for it.
-                            // SAFETY: the client's sched_lock is held and the
-                            // `blocked_on == server` re-read above succeeded, so the
-                            // CLOSURE LEMMA pins the server alive across the CAS,
-                            // this arm's last access to it.
-                            let cancelled = unsafe {
-                                (*server)
-                                    .reply_tcb
-                                    .compare_exchange(
-                                        tcb,
-                                        core::ptr::null_mut(),
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                            };
+                            // SAFETY: the binding of tcb to server is re-read
+                            // above under tcb's held sched_lock.
+                            let cancelled =
+                                unsafe { crate::sched::turn::claim_as_caller(server, tcb) };
                             if cancelled
                             {
                                 // SAFETY: tcb is valid (not yet freed).
@@ -5905,27 +5890,11 @@ unsafe fn dealloc_thread(
                         let still_bound = unsafe { (*tcb).blocked_on_object };
                         if core::ptr::eq(still_bound, blocked_obj)
                         {
-                            // The server keeps no turn of a dying faulter,
-                            // which takes it back before the claim, as in the
-                            // BlockedOnReply arm above.
-                            // SAFETY: the binding re-read under tcb's held
-                            // sched_lock keeps server live (CLOSURE LEMMA).
-                            unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
-                            // SAFETY: the client's sched_lock is held and the
-                            // `blocked_on == server` re-read above succeeded, so the
-                            // CLOSURE LEMMA pins the server alive across the CAS,
-                            // this arm's last access to it.
-                            let cancelled = unsafe {
-                                (*server)
-                                    .reply_tcb
-                                    .compare_exchange(
-                                        tcb,
-                                        core::ptr::null_mut(),
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                            };
+                            // As in the BlockedOnReply arm above.
+                            // SAFETY: the binding of tcb to server is re-read
+                            // above under tcb's held sched_lock.
+                            let cancelled =
+                                unsafe { crate::sched::turn::claim_as_caller(server, tcb) };
                             if cancelled
                             {
                                 // SAFETY: tcb is valid (not yet freed).

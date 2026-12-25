@@ -191,9 +191,9 @@ to the measuring thread alone.
   gives the harts counters), the argument and capability refusals, every event the CPU reports and
   no other, an unbound read's fault, a bound thread's counted reads, a bound read's fault once the
   counters are released, and the revoke of a thread spinning alone on another CPU; where it has
-  none (x86-64 in CI, under QEMU's TCG), the same refusals with `NotSupported` once a call reaches
-  the counters, a configure, a release and a bind refused `NotSupported`, and an unbound read's
-  fault.
+  none (x86-64 in CI's boots under QEMU's TCG), the same refusals with `NotSupported` once a call
+  reaches the counters, a configure, a release and a bind refused `NotSupported`, and an unbound
+  read's fault.
 - **ktest** `icount::pmu_exact` (Tier I, the benchmark image's boots under icount in CI's `bench`
   cell; [core/ktest/README.md § Tier I](../../ktest/README.md#tier-i--archrun_icount)): on riscv64,
   a bound `Instructions` counter in user mode read around two assembly windows whose user-mode

@@ -330,8 +330,9 @@ jobs:
 
       - name: Report the runner's performance counters
         # Reported only: CI boots x86-64 under TCG, which offers the guest no
-        # PMU, so ktest's integration::pmu checks the x86-64 case of a CPU
-        # with no counters here (core/kernel/docs/perfmon.md § Testing).
+        # PMU, but for the ktest cell's KVM boot (below), so in every other
+        # boot ktest's integration::pmu checks the x86-64 case of a CPU with
+        # no counters (core/kernel/docs/perfmon.md § Testing).
         run: |
           echo "arch_perfmon CPUs: $(grep -c arch_perfmon /proc/cpuinfo || true)"
           echo "perfctr_core CPUs: $(grep -c perfctr_core /proc/cpuinfo || true)"
@@ -597,6 +598,31 @@ jobs:
             --save-logs target/xtask/run-saved/crash-endpoint --test-devices \
             --crash-reports none
 
+      - name: Run ktest under KVM
+        # The ktest image the cell just booted, again on the runner's own CPU
+        # (docs/testing.md § KVM boot (ktest cell)). KVM is required: the
+        # step fails without /dev/kvm, and SERAPH_ACCEL=kvm keeps the launch
+        # from falling back to TCG. The runner's user may not open the
+        # device, so the step opens its mode and restores it on exit: the
+        # cell's later boots detect their accelerator, and stay under TCG.
+        # The log names the CPU, whose vendor no job can request. The budget
+        # is a bound until CI's passes give a worst pass to derive it from.
+        if: matrix.arch == 'x86_64' && matrix.profile == 'debug' && matrix.tester == 'ktest'
+        run: |
+          grep -m1 vendor_id /proc/cpuinfo
+          grep -m1 'model name' /proc/cpuinfo
+          if [ ! -c /dev/kvm ]; then
+            echo "::error title=no KVM::this runner has no /dev/kvm, which the KVM boot requires"
+            exit 1
+          fi
+          mode=$(stat -c %a /dev/kvm)
+          trap 'sudo chmod "$mode" /dev/kvm' EXIT
+          sudo chmod 666 /dev/kvm
+          SERAPH_ACCEL=kvm xtask run --arch x86_64 \
+            --runs 1 --timeout 300 --save-logs target/xtask/run-saved/kvm \
+            --require 'mapredo knob present; redoing steps 6 and 7' \
+            --fail-also ' SKIP '
+
       - name: Run ${{ matrix.tester }}'s cases
         # The host-driven cases of `cargo xtask test`'s registry this cell's
         # tester runs (xtask/README.md § `cargo xtask test`; docs/testing.md
@@ -681,6 +707,9 @@ jobs:
             target/xtask/run-saved/idle-wait/*.log
             target/xtask/run-saved/idle-wait/*.crash.txt
             target/xtask/run-saved/idle-wait/*.stall.txt
+            target/xtask/run-saved/kvm/*.log
+            target/xtask/run-saved/kvm/*.crash.txt
+            target/xtask/run-saved/kvm/*.stall.txt
           if-no-files-found: ignore
           retention-days: 14
 

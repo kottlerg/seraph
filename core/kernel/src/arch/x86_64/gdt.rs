@@ -20,7 +20,8 @@
 //!
 //! User DS appears before user CS because SYSRET loads:
 //!   CS = STAR[63:48]+16, SS = STAR[63:48]+8
-//! so the layout `user_ds(0x18), user_cs(0x20)` is required for SYSRET.
+//! (`syscall::STAR_VALUE` covers their RPL), so the layout `user_ds(0x18),
+//! user_cs(0x20)` is required for SYSRET.
 //!
 //! IST stacks for double-fault and machine-check (IST1) and NMI (IST2) are
 //! passed in by the caller: the BSP's are carved from the `BSP_IST_STACKS`
@@ -571,7 +572,7 @@ pub unsafe fn set_rsp0(stack_top: u64)
 /// TSS pointer in `(*per_cpu_ptr(cpu_id)).tss_ptr`.
 ///
 /// Called from `kernel_entry_ap` during AP startup, before `percpu::init_ap`
-/// installs GS-base (the segment reload here zeroes the GS base). The BSP
+/// installs GS-base (the segment reload here may clear the GS base). The BSP
 /// calls `gdt::init()` (static [`GDT`] / [`TSS`]) — this function is only for APs.
 ///
 /// # Safety
@@ -664,8 +665,10 @@ pub unsafe fn init_ap(cpu_id: u32, rsp0: u64, ist1_top: u64, ist2_top: u64)
     }
 
     // Store TSS pointer directly in per-CPU data. GS-relative addressing is not
-    // available here because the segment reload above (`mov gs, 0`) reset the
-    // GS shadow-register base to 0; percpu::init_ap() reinstalls it afterward.
+    // available here: percpu::init_ap() installs the GS base afterward, since
+    // the segment reload above (`mov gs, 0`) may clear it (a null selector
+    // leaves the base as it was on an AMD CPU without NullSelectorClearsBase,
+    // CPUID Fn8000_0021 EAX bit 6).
     // SAFETY: cpu_id < CPU_COUNT (caller guarantee); the PerCpuData slab entry
     // is not yet in use by any other CPU; single-CPU access during AP bringup.
     unsafe {

@@ -393,14 +393,22 @@ macro_rules! entry_swapgs_asm {
 /// non-canonical return RIP or an invalid CS or SS selector; it does not check
 /// the RSP it pops (Intel SDM Vol. 2A, IRET), so a non-canonical user RSP faults
 /// in ring 3, at the thread's first stack access. Every ring-3 return carries
-/// kernel-set CS and SS selectors and a canonical user RIP:
-/// `sys_thread_configure` rejects a non-user entry or stack, `SYS_THREAD_WRITE_REGS`
-/// sanitizes the frame via `TrapFrame::sanitize_for_user_resume`, the RIP the
-/// hardware saves on a ring-3 interrupt or trap is canonical because
-/// `paging::user_va_top` keeps the top user page unmappable, so no user
-/// instruction ends at the canonical boundary, and `syscall_entry` diverts a
-/// non-canonical return RIP to a user `#GP` instead of `sysretq`. So no stub can
-/// enter with a ring-0 frame on the user GS base.
+/// valid selectors and a canonical user RIP:
+///
+/// - The selectors are `USER_CS` and `USER_DS`. The kernel writes them in a
+///   thread's first frame and in a syscall's. An interrupt or trap from ring 3
+///   saves those the last return to ring 3 loaded, by `iretq` from a frame or
+///   by `sysretq` from `syscall::STAR_VALUE`, since the GDT gives ring 3 no
+///   other code or stack segment.
+/// - `sys_thread_configure` rejects a non-user entry or stack, and
+///   `SYS_THREAD_WRITE_REGS` sanitizes the frame via
+///   `TrapFrame::sanitize_for_user_resume`.
+/// - The RIP the hardware saves on a ring-3 interrupt or trap is canonical
+///   because `paging::user_va_top` keeps the top user page unmappable, so no
+///   user instruction ends at the canonical boundary, and `syscall_entry`
+///   diverts a non-canonical return RIP to a user `#GP` instead of `sysretq`.
+///
+/// So no stub can enter with a ring-0 frame on the user GS base.
 ///
 /// On the ring-3 path the swap is followed by `mitigation::verw_asm`, the
 /// `VERW` of the transient-execution selection, the last memory access before

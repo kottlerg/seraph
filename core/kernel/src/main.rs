@@ -2050,8 +2050,8 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
 
     // 1. Load per-CPU GDT + TSS with the idle thread's kernel stack as RSP0.
     //    Must come before percpu::init_ap because lgdt reloads all segment
-    //    registers (including GS ← null selector), which resets the GS
-    //    shadow-register base to 0. percpu::init_ap reinstalls it afterward.
+    //    registers (including GS ← null selector), which may clear the GS
+    //    shadow-register base. percpu::init_ap installs it afterward.
     // SAFETY: the idle stacks and IDLE_STACK_TOPS slab were allocated in Phase 4
     // (BSP, sched::init_storage) and the idle TCBs initialised in Phase 8
     // (sched::init); cpu_id < CPU_COUNT.

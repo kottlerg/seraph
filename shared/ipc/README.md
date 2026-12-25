@@ -185,9 +185,12 @@ from `stop_labels::rows`. The requests served this way are:
 
 A receive that serves no protocol has no table. devmgr answers every call queued on a dead IOMMU
 driver's endpoint with one status, and reads none of them (`drain` in
-`services/devmgr/src/iommu.rs`). The other receives with no table are in test programs, which stand
-in for a server, a creator or a fault handler of a test, or, in `ubench`, answer a benchmark's
-calls.
+`services/devmgr/src/iommu.rs`). The other receives with no table are in test programs and in
+`ubench`, whose server answers a benchmark's calls. Most take a fault message or a label the test
+defines. Some stand in for a file server, a release endpoint or a memory account, and answer labels
+of those protocols: the component under test is their only caller, the badges are the test's own,
+and the test checks or withholds each answer itself. svctest's ramdisk stands in for a whole block
+driver and serves by `blk_labels::TABLE`.
 
 ---
 

@@ -304,7 +304,7 @@ Every server checks each request it receives against one constant table before a
 through one generic gate in `shared/ipc` (`ipc::gate`). A request the table does not admit is
 refused by the gate with one reply, and no handler sees it.
 [shared/ipc/README.md](../shared/ipc/README.md) § Serving lists each server's table, and the
-receives that serve no protocol and so have none.
+receives that have none and why, test stand-ins among them.
 
 ### Gate table
 

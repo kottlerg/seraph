@@ -10,13 +10,14 @@
 //! lengths and counts in an [`ArgvEnvHeader`] of four data words (see
 //! `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`).
 //! Every field and every blob byte is client input. procmgr decodes the
-//! header ([`decode_header`]) and bounds the blobs by the cap and by the
-//! argv/env region ([`checked_total`]) before it acquires anything for the
-//! child. It then copies the blobs, a window at a time, into pages only it
-//! and the child will map, and checks each blob's strings on that copy
-//! ([`ArgvEnvTally`]), so a request it cannot deliver intact is refused with
-//! `INVALID_ARGUMENT` rather than degraded, and a caller that rewrites its
-//! pages during the copy cannot change what is checked.
+//! header ([`decode_header`]), bounds the blobs by the cap and by the
+//! argv/env region, and refuses a count its blob is too short to hold
+//! ([`checked_total`]), before it acquires anything for the child. It then
+//! copies the blobs, a window at a time, into pages only it and the child
+//! will map, and checks each blob's strings on that copy ([`ArgvEnvTally`]),
+//! so a request it cannot deliver intact is refused with `INVALID_ARGUMENT`
+//! rather than degraded, and a caller that rewrites its pages during the copy
+//! cannot change what is checked.
 
 use ipc::IpcMessage;
 use ipc::procmgr_labels::{ARGV_ENV_HEADER_WORDS, ArgvEnvHeader};
@@ -39,8 +40,8 @@ pub enum ArgvEnvRefusal
     /// The blobs exceed the argv/env region
     /// (`process_abi::ARGV_ENV_MAX_BYTES`).
     PastRegion,
-    /// A blob's NULs disagree with its declared count, or a nonempty blob
-    /// does not end in a NUL.
+    /// A blob's declared count is more than its bytes, or its NULs disagree
+    /// with the count, or a nonempty blob does not end in a NUL.
     Malformed,
 }
 
@@ -72,12 +73,15 @@ pub fn decode_header(req: &IpcMessage, first_word: usize) -> Result<ArgvEnvHeade
 
 /// The combined byte length of `header`'s blobs, checked against the
 /// `cap_bytes` the carrying cap holds and the `region_bytes` the child's
-/// argv/env region can map.
+/// argv/env region can map. Each blob's count is checked against its length
+/// too, since each string takes at least its NUL; so a total of 0 is that of
+/// a request with no strings, whose copy a caller may skip.
 ///
 /// # Errors
 /// [`ArgvEnvRefusal::LengthOverflow`] when the two lengths overflow a
-/// `u64`, [`ArgvEnvRefusal::PastRegion`] when they exceed the region, and
-/// [`ArgvEnvRefusal::PastCap`] when they reach past the cap.
+/// `u64`, [`ArgvEnvRefusal::PastRegion`] when they exceed the region,
+/// [`ArgvEnvRefusal::PastCap`] when they reach past the cap, and
+/// [`ArgvEnvRefusal::Malformed`] when a blob's count is more than its bytes.
 pub fn checked_total(
     header: ArgvEnvHeader,
     cap_bytes: u64,
@@ -92,6 +96,10 @@ pub fn checked_total(
     if total > cap_bytes
     {
         return Err(ArgvEnvRefusal::PastCap);
+    }
+    if header.args_count > header.args_bytes || header.env_count > header.env_bytes
+    {
+        return Err(ArgvEnvRefusal::Malformed);
     }
     Ok(total)
 }
@@ -296,6 +304,29 @@ mod tests
         assert_eq!(checked_total(header(0, 0, 0, 0), 0, REGION), Ok(0));
     }
 
+    // Defect guarded: a request of two empty blobs that counts strings in
+    // them, whose copy, and with it the tally, procmgr skips: the child was
+    // created with no argv where the creator declared some.
+    #[test]
+    fn a_count_its_blob_cannot_hold_is_refused_before_the_copy()
+    {
+        for refused in [
+            header(0, 1, 0, 0),
+            header(0, 0, 0, 5),
+            header(2, 3, 9, 1),
+            header(9, 1, 2, u64::MAX),
+        ]
+        {
+            assert_eq!(
+                checked_total(refused, CAP, REGION),
+                Err(ArgvEnvRefusal::Malformed),
+                "{refused:?}"
+            );
+        }
+        // Empty strings alone: a NUL each.
+        assert_eq!(checked_total(header(2, 2, 3, 3), CAP, REGION), Ok(5));
+    }
+
     // Defect guarded: a tally that splits argv from env at the wrong byte,
     // or loses a NUL or a blob's last byte at a chunk boundary, so a
     // well-formed request is refused only when its blobs straddle a window.
@@ -427,8 +458,8 @@ mod proofs
         property::header_holds(&msg, kani::any());
     }
 
-    /// Every header's lengths, against every cap and region, sum exactly or
-    /// are refused by the first check they fail. No loop.
+    /// Every header's lengths and counts, against every cap and region, give
+    /// the exact sum or the refusal of the first check they fail. No loop.
     #[kani::proof]
     fn every_total_is_exact_or_refused_by_its_cause()
     {

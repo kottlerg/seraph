@@ -213,9 +213,10 @@ pub(crate) fn memory_max_holds(msg: &IpcMessage, first_word: usize)
 }
 
 /// [`checked_total`] of `header` is the exact sum of its two lengths when a
-/// `u64` holds it and neither the region nor the cap is shorter, and
-/// otherwise the refusal of the first of those checks to fail: the sum, the
-/// region, the cap.
+/// `u64` holds it, neither the region nor the cap is shorter, and neither
+/// blob counts more strings than it has bytes, and otherwise the refusal of
+/// the first of those checks to fail: the sum, the region, the cap, the
+/// counts.
 pub(crate) fn total_holds(header: ArgvEnvHeader, cap_bytes: u64, region_bytes: u64)
 {
     let sum = u128::from(header.args_bytes).saturating_add(u128::from(header.env_bytes));
@@ -231,6 +232,10 @@ pub(crate) fn total_holds(header: ArgvEnvHeader, cap_bytes: u64, region_bytes: u
     else if sum > u128::from(cap_bytes)
     {
         assert_eq!(result, Err(ArgvEnvRefusal::PastCap));
+    }
+    else if header.args_count > header.args_bytes || header.env_count > header.env_bytes
+    {
+        assert_eq!(result, Err(ArgvEnvRefusal::Malformed));
     }
     else
     {

@@ -484,23 +484,23 @@ words. The cap is the last one before the death relay (**Death relay** below), o
 without one, so the creator endpoint stays at cap[1]. Without the flag the child gets no argv and no
 env, and the request carries neither the header nor the cap. procmgr refuses the request with
 `INVALID_ARGUMENT`, before it acquires anything for the child, when the flag is set without a cap of
-its own, a header word was not delivered, the cap is not a Memory cap, or the blobs reach past the
-cap or together exceed `process_abi::ARGV_ENV_MAX_BYTES`. Otherwise, once it has registered the
-child with memmgr and before it creates anything else, procmgr copies the blobs into fresh pages on
-the child's account, through two windows of `ARGV_ENV_COPY_WINDOW_PAGES` (64) pages re-mapped for
-each chunk, so its own page-table cost per create stays that of two 256 KiB spans whatever the
-blobs' size. That copy also refuses the create with `INVALID_ARGUMENT` when the caller's cap cannot
-be mapped (it lacks the map right, or the kernel refuses its pages for a reason other than procmgr's
-memory), and when, on the copy, a blob's NULs disagree with its count or a nonempty blob does not
-end in a NUL; a caller that rewrites its pages meanwhile changes only the copy that is checked. A
-shortfall of procmgr's or the child's memory replies `OUT_OF_MEMORY`, and a refusal by the max of
-the child's node `LIMIT`. Should procmgr fail to unmap a
-copy window, which may then still map the caller's pages read-only and the child's writable, it
-replies `ARGV_ENV_STILL_MAPPED` (14), keeps the window's VA reserved, and withholds the child's
-memmgr record (sends no `PROCESS_DIED` for it); the caller MUST then withhold its run too (not
-return it to memmgr), so memmgr re-grants no frame procmgr may still map. `ArgvEnvCap::settle` does
-so. procmgr maps the copy read-only directly after the child's `ProcessInfo` page, where
-`ProcessInfo`'s `args_offset` and `env_offset` locate it
+its own, a header word was not delivered, the cap is not a Memory cap, the blobs reach past the cap
+or together exceed `process_abi::ARGV_ENV_MAX_BYTES`, or a blob's count is more than its bytes (so a
+count on an empty blob is refused). Otherwise, once it has registered the child with memmgr and
+before it creates anything else, procmgr copies the blobs into fresh pages on the child's account,
+through two windows of `ARGV_ENV_COPY_WINDOW_PAGES` (64) pages re-mapped for each chunk, so its own
+page-table cost per create stays that of two 256 KiB spans whatever the blobs' size. That copy also
+refuses the create with `INVALID_ARGUMENT` when the caller's cap cannot be mapped (it lacks the map
+right, or the kernel refuses its pages for a reason other than procmgr's memory), and when, on the
+copy, a blob's NULs disagree with its count or a nonempty blob does not end in a NUL; a caller that
+rewrites its pages meanwhile changes only the copy that is checked. A shortfall of procmgr's or the
+child's memory replies `OUT_OF_MEMORY`, and a refusal by the max of the child's node `LIMIT`. Should
+procmgr fail to unmap a copy window, which may then still map the caller's pages read-only and the
+child's writable, it replies `ARGV_ENV_STILL_MAPPED` (14), keeps the window's VA reserved, and
+withholds the child's memmgr record (sends no `PROCESS_DIED` for it); the caller MUST then withhold
+its run too (not return it to memmgr), so memmgr re-grants no frame procmgr may still map.
+`ArgvEnvCap::settle` does so. procmgr maps the copy read-only directly after the child's
+`ProcessInfo` page, where `ProcessInfo`'s `args_offset` and `env_offset` locate it
 ([abi/process-abi/README.md](../../../abi/process-abi/README.md) § argv / env region), funding the
 child's page tables for a region past one last-level table's span (512 pages) from the child's
 account. procmgr deletes its copy of the cap before it replies, so the caller can return the run to

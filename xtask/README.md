@@ -203,8 +203,8 @@ CI's ([docs/testing.md](../docs/testing.md#troubleshooting) § Troubleshooting).
 
 A riscv64 kernel build runs with `-Zunstable-options -Zemit-stack-sizes` and the LLVM arguments of
 its shadow stacks in `RUSTFLAGS`, which reach the `-Z build-std` crates as well, and its Clippy pass
-with the same flags; the build proper also runs under the wrapper shim's `shadow-stack-rustc`
-mode ([docs/build-system.md](../docs/build-system.md) § riscv64 Kernel Shadow Stacks). An x86-64
+with the same flags, both under the wrapper shim's `shadow-stack-rustc` mode
+([docs/build-system.md](../docs/build-system.md) § riscv64 Kernel Shadow Stacks). An x86-64
 kernel build and its Clippy pass run with
 `RUSTFLAGS="-Zunstable-options -Zretpoline-external-thunk"`, which sends every indirect branch of
 the kernel and its `-Z build-std` crates through the kernel's retpoline thunk. After the link,

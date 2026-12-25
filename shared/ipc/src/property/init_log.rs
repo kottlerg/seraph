@@ -42,13 +42,53 @@ pub(crate) fn table_holds(label: u64, badge: u64, words: usize, caps: usize)
         .map(|a| InitLogOp::Log(a.op));
     let expected = match (handover, badge)
     {
-        (Some(_), 1..) => Err(Refusal::WrongKind),
+        (None, 0) if real == Err(Refusal::UnknownLabel) => Err(Refusal::UnknownLabel),
+        (Some(_), 1..) | (None, 0) => Err(Refusal::WrongKind),
         (Some(_), 0) if words != 0 => Err(Refusal::WordCount),
         (Some(_), 0) if caps != 0 => Err(Refusal::CapCount),
         (Some(op), 0) => Ok(op),
-        (None, 0) if real == Err(Refusal::UnknownLabel) => Err(Refusal::UnknownLabel),
-        (None, 0) => Err(Refusal::WrongKind),
         (None, 1..) => real,
     };
     assert!(got == expected, "init-logd's gate misjudged a request");
+}
+
+#[cfg(test)]
+mod tests
+{
+    extern crate std;
+
+    use std::vec::Vec;
+
+    use super::super::seeds::badged_seeds;
+    use crate::gate::{Refusal, gate_with};
+    use crate::init_log::{InitLogOp, TABLE};
+    use crate::log_labels::{LogOp, StreamOp};
+
+    // Defect caught: seeds that reach neither a handover label on real-logd's
+    // SEND, nor a sender's line, nor a line on the session minter's badge, so
+    // the search starts from none of the requests init-logd tells apart.
+    #[test]
+    fn the_seeds_reach_the_handover_and_a_stream_label()
+    {
+        let decided: Vec<_> = badged_seeds()
+            .iter()
+            .map(|msg| {
+                gate_with(&TABLE, msg, |_| {})
+                    .map(|request| request.op())
+                    .map_err(|refused| (msg.label & 0xFFFF, refused.refusal()))
+            })
+            .collect();
+        for op in [
+            InitLogOp::HandoverPull,
+            InitLogOp::HandoverRelease,
+            InitLogOp::Log(LogOp::Stream(StreamOp::Bytes)),
+        ]
+        {
+            assert!(decided.contains(&Ok(op)), "no seed reaches {op:?}");
+        }
+        assert!(decided.contains(&Err((
+            crate::stream_labels::STREAM_BYTES,
+            Refusal::WrongKind
+        ))));
+    }
 }

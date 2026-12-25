@@ -40,7 +40,7 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::badge::{Badge, Kind, Rights};
+use crate::badge::{Badge, Kind};
 use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL, gate_with};
 use crate::{IpcMessage, bootstrap_errors};
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SyscallError};
@@ -84,30 +84,13 @@ const _: () = core::assert!(
 );
 
 /// Draw the badge a creator mints for one child on its bootstrap endpoint: the
-/// badge [`TABLE`] admits, a client badge with no right, over 48 random bits of
-/// nonzero identity. `None` when the kernel's entropy draw fails.
-///
-/// The creator tells its children's requests apart by the exact badge. A random
-/// identity, unlike a count, leaves how many children the creator has spawned
-/// unguessable, and a nonzero one is no unbadged SEND's (0).
+/// badge [`TABLE`] admits, a client badge with no right over a random nonzero
+/// identity ([`Badge::draw_client`]), by which the creator tells its
+/// children's requests apart. `None` when the kernel's entropy draw fails.
 #[must_use]
 pub fn draw_child_badge() -> Option<u64>
 {
-    child_badge_from(|| syscall::random_u64().ok())
-}
-
-/// [`draw_child_badge`] over the words `random` gives, drawn again while the
-/// identity is 0, at 2^-48 a draw.
-fn child_badge_from(mut random: impl FnMut() -> Option<u64>) -> Option<u64>
-{
-    loop
-    {
-        let badge = Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, random()?).raw();
-        if badge != 0
-        {
-            return Some(badge);
-        }
-    }
+    Badge::draw_client().map(Badge::raw)
 }
 
 /// Creator → child: caps delivered; more rounds pending.
@@ -1858,19 +1841,6 @@ mod tests
                 "label {label:#x} on {badge:#x}, {words} words, {caps} caps"
             );
         }
-    }
-
-    // Defect caught: a child's badge with a kind or a right among its random
-    // bits, whose every request the creator's gate refuses, or an identity of 0.
-    #[test]
-    fn a_childs_badge_is_one_the_bootstrap_gate_admits()
-    {
-        let mut words = [0, 0xFFFF << 48, u64::MAX].into_iter();
-        let badge = child_badge_from(|| words.next());
-        assert_eq!(badge, Some((1 << 48) - 1));
-        let admitted = badge.map(|b| TABLE.admit(REQUEST, b, 0, 0).map(|a| a.op));
-        assert_eq!(admitted, Some(Ok(Op::Request)));
-        assert_eq!(child_badge_from(|| None), None);
     }
 
     #[test]

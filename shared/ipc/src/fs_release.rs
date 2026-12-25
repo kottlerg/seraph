@@ -18,7 +18,7 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::badge::{Badge, Kind, Rights};
+use crate::badge::{Badge, Kind};
 use crate::fs_labels::FS_RELEASE_MEMORY;
 use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 
@@ -57,30 +57,14 @@ const _: () = core::assert!(
 );
 
 /// Draw the badge of one `File`'s SEND on the release endpoint: the badge
-/// [`TABLE`] admits, a client badge with no right, over 48 random bits of
-/// nonzero identity. `None` when the kernel's entropy draw fails.
-///
-/// The driver holds the SEND, so a random identity, unlike a count, tells it
-/// nothing of how many files the process has opened, and a nonzero one is no
-/// un-badged SEND's (0).
+/// [`TABLE`] admits, a client badge with no right over a random nonzero
+/// identity ([`Badge::draw_client`]), so the driver that holds the SEND learns
+/// nothing of how many files the process has opened. `None` when the kernel's
+/// entropy draw fails.
 #[must_use]
 pub fn draw_file_badge() -> Option<u64>
 {
-    file_badge_from(|| syscall::random_u64().ok())
-}
-
-/// [`draw_file_badge`] over the words `random` gives, drawn again while the
-/// identity is 0, at 2^-48 a draw.
-fn file_badge_from(mut random: impl FnMut() -> Option<u64>) -> Option<u64>
-{
-    loop
-    {
-        let badge = Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, random()?).raw();
-        if badge != 0
-        {
-            return Some(badge);
-        }
-    }
+    Badge::draw_client().map(Badge::raw)
 }
 
 #[cfg(kani)]
@@ -127,8 +111,14 @@ mod tests
         assert_eq!(decide(FS_RELEASE_MEMORY, 9, 1, 0), Ok(Op::ReleaseMemory));
         for (label, badge, words, caps, why) in [
             (FS_RELEASE_MEMORY + 1, 9, 1, 0, Refusal::UnknownLabel),
-            (FS_RELEASE_MEMORY | 1 << 16, 9, 1, 0, Refusal::UnknownLabel),
-            (FS_RELEASE_MEMORY, 1 << 60 | 9, 1, 0, Refusal::WrongKind),
+            (
+                FS_RELEASE_MEMORY | (1 << 16),
+                9,
+                1,
+                0,
+                Refusal::UnknownLabel,
+            ),
+            (FS_RELEASE_MEMORY, (1 << 60) | 9, 1, 0, Refusal::WrongKind),
             (FS_RELEASE_MEMORY, 9, 0, 0, Refusal::WordCount),
             (FS_RELEASE_MEMORY, 9, 2, 0, Refusal::WordCount),
             (FS_RELEASE_MEMORY, 9, 1, 1, Refusal::CapCount),
@@ -140,18 +130,5 @@ mod tests
                 "{label:#x} {badge:#x}"
             );
         }
-    }
-
-    // Defect caught: a File's badge with a kind among its random bits, whose
-    // every release the handler's gate refuses, or an identity of 0.
-    #[test]
-    fn a_files_badge_is_one_the_release_gate_admits()
-    {
-        let mut words = [0, 0xFFFF << 48, u64::MAX].into_iter();
-        let badge = file_badge_from(|| words.next());
-        assert_eq!(badge, Some((1 << 48) - 1));
-        let admitted = badge.map(|b| TABLE.admit(FS_RELEASE_MEMORY, b, 1, 0).map(|a| a.op));
-        assert_eq!(admitted, Some(Ok(Op::ReleaseMemory)));
-        assert_eq!(file_badge_from(|| None), None);
     }
 }

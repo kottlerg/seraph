@@ -78,11 +78,12 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | a word containing `/` | Starts the app executable at that path (`/apps/<identifier>/bin/<exec>`, such as `/apps/test.seraph.crashme/bin/crashme`) as a job, with the rest of the line as its arguments, launched as the shell launches a command: the leader mints a job badge on its resolver (`viewd.resolver`) with the ceiling `/`, charged to a sub-node of its own memory node made on first use, for each job, and spawns on it. Its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed mint or start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
 
-The endpoint `echo` it serves under `:echo` answers five requests, which only this fixture speaks:
-label 1 replies the caller's badge, label 2 keeps the one capability the message carries and
-replies its index, label 3 replies whether the capability kept at the index its word gives still
-names an object, label 4 replies what the server's own view holds of `/files` and `/temp`, and
-label 5 replies the code its view service answers a `RESOLVE_APP` of the server's own app
+The endpoint `echo` it serves under `:echo` answers five requests, which only this fixture speaks,
+and refuses any other through the request gate ([IPC Design](../../../docs/ipc-design.md) § Request
+Contract): label 1 replies the caller's badge, label 2 keeps the one capability the message carries
+and replies its index, label 3 replies whether the capability kept at the index its word gives still
+names an object, label 4 replies what the server's own view holds of `/files` and `/temp`, and label
+5 replies the code its view service answers a `RESOLVE_APP` of the server's own app
 (`test.seraph.server`) with on a job badge, or is refused when no answer comes within 5 s
 (`src/endpoint.rs`).
 

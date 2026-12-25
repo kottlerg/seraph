@@ -248,6 +248,8 @@ pub mod ns_labels;
 pub const FS_LABELS_VERSION: u32 = 12;
 pub mod fs_labels;
 
+pub mod fs_release;
+
 /// Wire-protocol version of [`devmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
 pub const DEVMGR_LABELS_VERSION: u32 = 32;
@@ -337,6 +339,8 @@ pub mod log_badges;
 /// the label modules describes, which also lists its runtime check, if any.
 pub const LOG_LABELS_VERSION: u32 = 18;
 pub mod log_labels;
+
+pub mod init_log;
 
 // ── Bootstrap protocol ──────────────────────────────────────────────────────
 //

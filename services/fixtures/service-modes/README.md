@@ -54,17 +54,19 @@ is. The role takes the provided name's service endpoint from bootstrap slot 0, l
 serving`, and serves `ipc::restart_probe_labels`: `PROBE_INSTANCE` replies a per-instance random
 nonce in word 0, and `PROBE_FAULT_WORKER` replies, then receives nothing more while a worker thread
 takes a terminal fault after `FAULT_DELAY_MS` (200 ms), logging `worker-fault: worker thread
-faulting`. The role starts that thread before it serves and lets it go on the request, so the fault
-takes no memory when it is asked for, and one asked for while memory is critical still happens. An
-instance that cannot start the thread (memmgr refuses its IPC buffer's grant while memory is
-critical) logs `worker-fault: worker thread not started` at warn level and tries again every 50 ms,
-serving once it runs. procmgr tears the process down, and svcmgr restarts it through its
-address-space observer; svctest's `svcmgr_worker_fault_restart` phase, which skips when the staged
-fixture set does not declare `crasher-worker`, reads a new nonce from the restarted instance.
-`oom_stop = yes` makes it a service of that boot a stop-authority holder may stop, as the `memhog`
-fixture does ([memhog](#memhog)): svctest's `svcmgr_stop_service` phase lists it, has svcmgr stop
-it, and reads the restarted instance's nonce the same way. A role that lacks its endpoint or nonce
-logs `FATAL: worker-fault: ...`.
+faulting`. Its request gate (`ipc::restart_probe_labels::TABLE`) admits each on a client badge, with
+no data word and no capability, and refuses any other request `REQUEST_REFUSED`. The role starts
+that thread before it serves and lets it go on the request, so the fault takes no memory when it is
+asked for, and one asked for while memory is critical still happens. An instance that cannot start
+the thread (memmgr refuses its IPC buffer's grant while memory is critical) logs `worker-fault:
+worker thread not started` at warn level and tries again every 50 ms, serving once it runs. procmgr
+tears the process down, and svcmgr restarts it through its address-space observer; svctest's
+`svcmgr_worker_fault_restart` phase, which skips when the staged fixture set does not declare
+`crasher-worker`, reads a new nonce from the restarted instance. `oom_stop = yes` makes it a service
+of that boot a stop-authority holder may stop, as the `memhog` fixture does ([memhog](#memhog)):
+svctest's `svcmgr_stop_service` phase lists it, has svcmgr stop it, and reads the restarted
+instance's nonce the same way. A role that lacks its endpoint or nonce logs `FATAL: worker-fault:
+...`.
 
 With the argument `state` after the role, an instance of this role or of the next records its nonce
 before it serves: it writes the nonce, little-endian, to its namespace's `/instance`, the recipe's
@@ -153,7 +155,9 @@ its fill's ballast, touches its stack, logs `serving`, and serves `ipc::memhog_l
 |---|---|
 | `PROBE` (1) | `SUCCESS`, word 0 a per-instance random nonce, word 1 the pages it holds |
 | `HOG` (2) | `SUCCESS` with word 0 the pages it holds, once nothing is left to take and the level has read `CRITICAL` for 500 ms; `NOT_CRITICAL` when that does not happen within 30 s, or memmgr does not answer |
-| any other | `UNKNOWN_OPCODE` |
+
+Its request gate (`ipc::memhog_labels::TABLE`) admits each on a client badge, with no data word and
+no capability, and refuses any other request `REQUEST_REFUSED`.
 
 The fill is [`mem-fill`](../../../shared/mem-fill/README.md)'s, shared with crashme's `oom-fill`
 mode: it commits what memmgr can still promise a process outside the reserve through the heap and

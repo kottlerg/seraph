@@ -70,7 +70,7 @@ const fn row(op: Op, opcode: u64, rights: Need, words: u8) -> Row<Op>
 
 /// The gate table of the pool's endpoint.
 const TABLE: Table<Op, BadgeLayout> = Table::new(&[
-    row(Op::Echo, RP_ECHO, Need::Nothing, ECHO_WORDS as u8),
+    row(Op::Echo, RP_ECHO, Need::Nothing, ECHO_WORD_COUNT),
     row(Op::Gather, RP_GATHER, Need::Every(GATHER_RIGHT), 0),
 ]);
 
@@ -91,7 +91,10 @@ const CLIENTS: u64 = 4;
 /// `RP_ECHO` calls per client.
 const ROUNDS: u64 = 32;
 /// Words of an echo request and its reply.
-const ECHO_WORDS: usize = 16;
+const ECHO_WORDS: usize = ECHO_WORD_COUNT as usize;
+
+/// [`ECHO_WORDS`] as the gate's table counts words.
+const ECHO_WORD_COUNT: u8 = 16;
 /// The mask the handler applies to the words it forwards to the echo server.
 const FORWARD_MASK: u64 = 0x5A5A_5A5A_5A5A_5A5A;
 /// Total time a gather handler waits for the other workers.

@@ -17,11 +17,8 @@
 use core::fmt::Write;
 
 use ipc::IpcMessage;
-use ipc::gate::REQUEST_REFUSED;
 use ipc::log_flush::FlushAnswer;
-use ipc::log_labels::{
-    GET_LOG_CAP, HANDOVER_PULL, HANDOVER_RELEASE, LogOp, SESSION_NOT_SERVED, TABLE,
-};
+use ipc::log_labels::{LogOp, SESSION_NOT_SERVED};
 use ipc::log_query::{CrashOrigin, QUERY_STALE, crash_origin_reply};
 use ipc::log_record::RECORD_MAX_BYTES;
 use ipc::stream_labels::{length_bits, level_bits, level_of};
@@ -73,38 +70,18 @@ pub const RECORD_BYTES_WORD: usize = 4;
 // never clips one.
 const _: () = assert!(RECORD_MAX_BYTES <= (MSG_DATA_WORDS_MAX - RECORD_BYTES_WORD) * 8);
 
-/// The badge of the SEND real-logd drives the handover through: svcmgr
-/// derives it unbadged from the master log endpoint, while every log
-/// sender's SEND carries a nonzero badge (`ipc::log_badges`).
-pub const HANDOVER_SENDER_BADGE: u64 = 0;
-
-/// Whether a request that arrived with badge `badge` may drive the handover
-/// (`HANDOVER_PULL`, `HANDOVER_RELEASE`): only real-logd's unbadged SEND
-/// may, so a log sender can neither pull the drain nor end init-logd. Any
-/// other sender's handover label is refused [`HANDOVER_REFUSED`]
-/// ([`unserved_reply`]).
-#[must_use]
-pub const fn drives_handover(badge: u64) -> bool
-{
-    badge == HANDOVER_SENDER_BADGE
-}
-
 /// The retry hint init-logd gives a flush once real-logd's drain has begun
 /// ([`unserved_reply`]): real-logd's owner thread takes the endpoint's calls
 /// within the handover, milliseconds away.
 pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 
-/// init-logd's answer to a request on the master log endpoint that it does
-/// not serve: any label but the stream labels, and the handover labels on
-/// real-logd's SEND (`services/logd/docs/handover-protocol.md` § Answers
-/// before the release). Each of logd's protocols gets the answer it reads
-/// as a refusal, never the empty reply that reads as success in every one:
+/// init-logd's answer to a request on the master log endpoint that its gate
+/// (`ipc::init_log::TABLE`) admitted and only real-logd serves
+/// (`services/logd/docs/handover-protocol.md` § Answers before the release).
+/// Each of logd's protocols gets the answer that holds of init-logd, or the
+/// one it reads as no logd serving it yet, never the empty reply that reads as
+/// success in every one:
 ///
-/// * `HANDOVER_PULL` and `HANDOVER_RELEASE`: [`HANDOVER_REFUSED`].
-/// * `GET_LOG_CAP`: the empty reply, in which its caller finds no
-///   capability.
-/// * A request logd's request gate refuses (`ipc::log_labels::TABLE`), an
-///   unknown label among them: the gate's refusal, as logd answers it.
 /// * A query, a `LOG_SUBSCRIBE`, a `SINK_LIST` or a `SINK_SET`:
 ///   `QUERY_STALE`, which a follower reads as the end of the logd instance it
 ///   reached and subscribes again.
@@ -131,26 +108,9 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
     reason = "`drain_begun` is the one fact of init-logd's loop the answer turns on, named and \
               documented here"
 )]
-pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
+pub fn unserved_reply(drain_begun: bool, op: LogOp, msg: &IpcMessage) -> IpcMessage
 {
-    match msg.label & STATUS_MASK
-    {
-        HANDOVER_PULL | HANDOVER_RELEASE => return IpcMessage::new(HANDOVER_REFUSED),
-        GET_LOG_CAP => return IpcMessage::new(0),
-        _ =>
-        {}
-    }
-    let admission = match TABLE.admit(msg.label, msg.badge, msg.word_count(), msg.caps().len())
-    {
-        Ok(admission) => admission,
-        Err(refusal) =>
-        {
-            return IpcMessage::builder(REQUEST_REFUSED)
-                .word(0, refusal.code())
-                .build();
-        }
-    };
-    match admission.op
+    match op
     {
         LogOp::Read(_) | LogOp::SinkList | LogOp::SinkSet => ipc::log_query::refusal(QUERY_STALE),
         LogOp::Flush => match ipc::log_flush::decode_request(msg)
@@ -179,11 +139,6 @@ pub const RELEASE_ACK: u64 = 0;
 /// after the last `DONE`); init-logd keeps serving and real-logd pulls again
 /// before releasing.
 pub const RELEASE_PENDING: u64 = 1;
-
-/// `HANDOVER_PULL` and `HANDOVER_RELEASE` reply status: refused, to a sender
-/// that does not drive the handover ([`drives_handover`]). It is neither a
-/// chunk's status nor a release's, so no caller reads it as either.
-pub const HANDOVER_REFUSED: u64 = 2;
 
 /// Number of times init-logd answers `HANDOVER_RELEASE` with
 /// [`RELEASE_PENDING`] before it acknowledges regardless, so a sender that
@@ -708,29 +663,35 @@ mod tests
 {
     use ipc::log_labels::authority_badge;
 
-    /// Defect caught: init-logd served `HANDOVER_PULL` and
-    /// `HANDOVER_RELEASE` whatever the sender's badge, so a log sender could
-    /// pull the drain or end init-logd.
-    #[test]
-    fn only_the_unbadged_handover_send_drives_the_handover()
-    {
-        assert!(super::drives_handover(0));
-        for badge in [
-            ipc::log_badges::LOG_BADGE_INIT,
-            ipc::log_badges::LOG_BADGE_PROCMGR,
-            ipc::log_badges::LOG_BADGE_FIRST_CHILD,
-            u64::MAX,
-        ]
-        {
-            assert!(!super::drives_handover(badge));
-        }
-    }
-
     /// `msg` as received with `badge`.
     fn badged(mut msg: ipc::IpcMessage, badge: u64) -> ipc::IpcMessage
     {
         msg.badge = badge;
         msg
+    }
+
+    /// init-logd's answer to `msg`, a request that is neither a stream label
+    /// nor real-logd's handover: its gate's refusal, or [`unserved_reply`].
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "`drain_begun` is [`unserved_reply`]'s own parameter"
+    )]
+    fn answer(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
+    {
+        match ipc::init_log::TABLE.admit(msg.label, msg.badge, msg.word_count(), msg.caps().len())
+        {
+            Ok(admission) => match admission.op
+            {
+                InitLogOp::Log(op) => unserved_reply(drain_begun, op, msg),
+                op @ (InitLogOp::HandoverPull | InitLogOp::HandoverRelease) =>
+                {
+                    panic!("{op:?} is served")
+                }
+            },
+            Err(refusal) => IpcMessage::builder(REQUEST_REFUSED)
+                .word(0, refusal.code())
+                .build(),
+        }
     }
 
     /// Defect caught: init-logd answered every label it does not serve with
@@ -751,17 +712,17 @@ mod tests
             authority_badge(LOG_QUERY_AUTHORITY),
         ]
         {
-            let reply = super::unserved_reply(false, &badged(subscribe_request(5), badge));
+            let reply = answer(false, &badged(subscribe_request(5), badge));
             assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_STALE));
-            let reply = super::unserved_reply(false, &badged(slots_request(None), badge));
+            let reply = answer(false, &badged(slots_request(None), badge));
             assert_eq!(reply_status(reply.label), QUERY_STALE);
             let history = ipc::IpcMessage::builder(QUERY_HISTORY)
                 .words(0, &[0; 5])
                 .build();
-            let reply = super::unserved_reply(false, &badged(history, badge));
+            let reply = answer(false, &badged(history, badge));
             assert_eq!(reply_status(reply.label), QUERY_STALE);
         }
-        let reply = super::unserved_reply(
+        let reply = answer(
             false,
             &badged(subscribe_request(5), ipc::log_badges::LOG_BADGE_FIRST_CHILD),
         );
@@ -800,10 +761,7 @@ mod tests
         {
             for drain_begun in [false, true]
             {
-                assert_eq!(
-                    refusal_of(&super::unserved_reply(drain_begun, &msg)),
-                    Some(refusal)
-                );
+                assert_eq!(refusal_of(&answer(drain_begun, &msg)), Some(refusal));
             }
         }
     }
@@ -815,19 +773,18 @@ mod tests
         use ipc::log_labels::{LOG_CONTROL_AUTHORITY, LOG_QUERY_AUTHORITY, SINK_SET};
         use ipc::log_query::{QUERY_NOT_ADMITTED, QUERY_STALE, reply_status};
 
-        let reply = super::unserved_reply(
+        let reply = answer(
             false,
             &badged(list_request(0), authority_badge(LOG_CONTROL_AUTHORITY)),
         );
         assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_STALE));
-        let reply = super::unserved_reply(
+        let reply = answer(
             false,
             &badged(list_request(0), authority_badge(LOG_QUERY_AUTHORITY)),
         );
         assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_NOT_ADMITTED));
         let set = ipc::IpcMessage::builder(SINK_SET).word(0, 0).build();
-        let reply =
-            super::unserved_reply(false, &badged(set, authority_badge(LOG_CONTROL_AUTHORITY)));
+        let reply = answer(false, &badged(set, authority_badge(LOG_CONTROL_AUTHORITY)));
         assert_eq!(reply_status(reply.label), QUERY_STALE);
     }
 
@@ -841,7 +798,7 @@ mod tests
 
         for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
         {
-            let reply = super::unserved_reply(
+            let reply = answer(
                 false,
                 &badged(request(None, kind), authority_badge(LOG_FLUSH_AUTHORITY)),
             );
@@ -849,7 +806,7 @@ mod tests
                 FlushAnswer::decode(&reply),
                 Ok(FlushAnswer::Flushed { token: 0 })
             );
-            let reply = super::unserved_reply(
+            let reply = answer(
                 false,
                 &badged(request(Some(7), kind), authority_badge(LOG_FLUSH_AUTHORITY)),
             );
@@ -858,7 +815,7 @@ mod tests
                 Ok(FlushAnswer::Flushed { token: 7 })
             );
         }
-        let reply = super::unserved_reply(
+        let reply = answer(
             false,
             &badged(
                 request(None, Flush::Barrier),
@@ -870,7 +827,7 @@ mod tests
             .word(0, 8)
             .word(1, 0)
             .build();
-        let reply = super::unserved_reply(
+        let reply = answer(
             false,
             &badged(unknown, authority_badge(LOG_FLUSH_AUTHORITY)),
         );
@@ -892,7 +849,7 @@ mod tests
         {
             for token in [None, Some(7)]
             {
-                let reply = super::unserved_reply(
+                let reply = answer(
                     true,
                     &badged(request(token, kind), authority_badge(LOG_FLUSH_AUTHORITY)),
                 );
@@ -923,7 +880,7 @@ mod tests
                 );
             }
         }
-        let reply = super::unserved_reply(
+        let reply = answer(
             true,
             &badged(
                 request(None, Flush::OrderlyEnd),
@@ -951,7 +908,7 @@ mod tests
         };
 
         let reset = badged(minter_message(&MinterRequest::Reset), SESSION_MINTER_BADGE);
-        let reply = super::unserved_reply(false, &reset);
+        let reply = answer(false, &reset);
         assert_eq!(reply.label, SESSION_NOT_SERVED);
         assert_ne!(reply.label, SESSION_OK);
         let open = badged(
@@ -960,22 +917,22 @@ mod tests
                 .build(),
             SESSION_MINTER_BADGE,
         );
-        assert_eq!(super::unserved_reply(true, &open).label, SESSION_NOT_SERVED);
+        assert_eq!(answer(true, &open).label, SESSION_NOT_SERVED);
         let origin = badged(origin_request(1), authority_badge(LOG_QUERY_AUTHORITY));
-        let status = reply_status(super::unserved_reply(false, &origin).label);
+        let status = reply_status(answer(false, &origin).label);
         assert_eq!(status, QUERY_STALE);
         assert_ne!(status, QUERY_OK);
         let identity = badged(
             slot_identity_request(1),
             authority_badge(LOG_QUERY_AUTHORITY),
         );
-        let status = reply_status(super::unserved_reply(false, &identity).label);
+        let status = reply_status(answer(false, &identity).label);
         assert_eq!(status, QUERY_STALE);
         let unserved = badged(
             slot_identity_request(1),
             authority_badge(LOG_CONTROL_AUTHORITY),
         );
-        let status = reply_status(super::unserved_reply(false, &unserved).label);
+        let status = reply_status(answer(false, &unserved).label);
         assert_eq!(status, QUERY_NOT_ADMITTED);
     }
 
@@ -995,45 +952,47 @@ mod tests
         for drain_begun in [false, true]
         {
             assert_eq!(
-                crash_origin(&super::unserved_reply(drain_begun, &asked)),
+                crash_origin(&answer(drain_begun, &asked)),
                 Some(CrashOrigin::System)
             );
         }
         let other = badged(crash_origin_request(), child);
-        let status = reply_status(super::unserved_reply(false, &other).label);
+        let status = reply_status(answer(false, &other).label);
         assert_eq!(status, QUERY_NOT_ADMITTED);
     }
 
-    /// Defect caught: a log sender's `HANDOVER_RELEASE` got the empty reply,
-    /// which reads `RELEASE_ACK` while init-logd went on serving.
+    /// Defect caught: a log sender's `HANDOVER_RELEASE` answered as a release's
+    /// or a chunk's status, which read as an acknowledgement or a drained
+    /// table while init-logd went on serving; or a `GET_LOG_CAP` served.
     #[test]
     fn init_logd_refuses_a_senders_handover_label()
     {
+        use ipc::gate::{Refusal, refusal_of};
         use ipc::log_labels::{GET_LOG_CAP, HANDOVER_PULL, HANDOVER_RELEASE};
 
-        for label in [HANDOVER_PULL, HANDOVER_RELEASE]
+        for (label, refusal) in [
+            (HANDOVER_PULL, Refusal::WrongKind),
+            (HANDOVER_RELEASE, Refusal::WrongKind),
+            (GET_LOG_CAP, Refusal::UnknownLabel),
+        ]
         {
             let msg = badged(
                 ipc::IpcMessage::new(label),
                 ipc::log_badges::LOG_BADGE_FIRST_CHILD,
             );
-            let reply = super::unserved_reply(false, &msg);
-            assert_eq!(reply.label, super::HANDOVER_REFUSED);
+            let reply = answer(false, &msg);
+            assert_eq!(refusal_of(&reply), Some(refusal));
             assert!(!super::is_done(reply.label));
             assert!(!super::is_release_pending(reply.label));
             assert_ne!(reply.label, super::RELEASE_ACK);
-            assert_ne!(reply.label & 0xFFFF, super::REPLY_MORE);
+            assert_ne!(reply.label & STATUS_MASK, super::REPLY_MORE);
+            assert_eq!(reply.caps(), &[] as &[u64]);
         }
-        let msg = badged(
-            ipc::IpcMessage::new(GET_LOG_CAP),
-            ipc::log_badges::LOG_BADGE_FIRST_CHILD,
-        );
-        let reply = super::unserved_reply(false, &msg);
-        assert_eq!(reply.label, 0);
-        assert_eq!(reply.caps(), &[] as &[u64]);
     }
 
     use super::*;
+    use ipc::gate::REQUEST_REFUSED;
+    use ipc::init_log::InitLogOp;
     use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
 
     /// A `SLOT` chunk whose declared length the test chooses freely, unlike

@@ -129,7 +129,8 @@ services/svctest/
         │                      #   through `bench::EventCounters`, or the open refused
         ├── recv_guard.rs      # Shared `RecvGuard` recv-loop failure policy
         ├── recv_pool.rs       # Worker-pool receive helper under concurrent nested IPC;
-        │                      #   concurrent logging through logd
+        │                      #   the pool's request gate; concurrent logging through logd
+        ├── bootstrap_gate.rs  # The request gate of a creator's bootstrap rounds
         ├── no_receiver.rs     # A call queued on an endpoint whose last Receive right dies,
         │                      #   and the call after it, fail with `NoReceiver`
         ├── devmgr.rs          # Block, shutdown, bind, class-kind deny; the registry's gate;
@@ -911,6 +912,18 @@ without its word or with one too many; through `caps[20]`, `QUERY_ENDPOINT` with
 too many or with a cap; and through each, an unknown label. The `svcmgr_published_send_badged` phase
 requires the published `svcmgr` SEND to be badged and the gate to refuse the publish and the
 handover through it for their missing right.
+
+Three phases check the gate of an endpoint svctest or its child serves with the shared code a
+service serves its own with. `recv_pool` requires a `RecvPool` to refuse an unknown label, a request
+with a word too few, one with a cap, one for a missing right and one for the badge's kind.
+`bootstrap_gate` serves a child's round on a thread, sends it, in the child's place, an unknown
+label and `REQUEST` with a word, with a cap and on a badge of another kind, and requires each
+refused, each to fail the round it met, and the `REQUEST` after them to be served the round.
+`std_release_matched_by_open` has its fake file server send a `File`'s release SEND an unknown
+label, another label of the driver's and a release without its cookie or with a word too many, all
+that the SEND, which carries no `GRANT` and one badge, lets a driver send that std's release handler
+must refuse. init-logd has exited before svctest starts, so host tests check its table
+(`shared/ipc/src/init_log.rs`).
 
 The `stopsrc_gate` phase skips when the staged fixture set does not declare `stopsrc`; declared, it
 requires the fixture's request gate to refuse, through `caps[32]`, an unknown label, each of the

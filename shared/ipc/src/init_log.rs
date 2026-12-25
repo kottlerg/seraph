@@ -219,7 +219,7 @@ mod tests
             assert_eq!(decide(label, 1), served);
             assert_eq!(decide(label, crash_report_badge(9)), served);
             assert_eq!(decide(label, authority_badge(LOG_QUERY_AUTHORITY)), served);
-            for badge in [SESSION_MINTER_BADGE, reader, 0, 15 << 60, 14 << 60 | 1]
+            for badge in [SESSION_MINTER_BADGE, reader, 0, 15 << 60, (14 << 60) | 1]
             {
                 assert_eq!(
                     decide(label, badge),

@@ -7,11 +7,11 @@ from the reserved log-sink sources init endows (see
 [`services/svcmgr/docs/service-definitions.md`](../../svcmgr/docs/service-definitions.md)).
 On its **first launch**, real-logd holds a single-use SEND cap on the
 master log endpoint (bootstrap `cap[1]`, unbadged) and calls
-`log_labels::HANDOVER_PULL` repeatedly on it. Init-logd serves the two
-handover labels only on that unbadged SEND
-(`logd_codec::handover::drives_handover`); from a log sender's badged SEND
-it refuses them `HANDOVER_REFUSED` (§ Answers before the release), so no
-sender can pull the drain or end init-logd. Init-logd's receive loop,
+`log_labels::HANDOVER_PULL` repeatedly on it. Init-logd's request gate
+(`ipc::init_log::TABLE`) admits the two handover labels only on that
+unbadged SEND and refuses them on a log sender's badged one (§ Answers
+before the release), so no sender can pull the drain or end init-logd.
+Init-logd's receive loop,
 on seeing the label, replies one chunk at a time until its captured
 state is drained (`DONE`). Real-logd then issues
 `log_labels::HANDOVER_RELEASE`; init-logd breaks its loop and calls
@@ -133,8 +133,9 @@ clients). A signal never blocks, so logd waits on svcmgr at no step.
   (see [Termination](#termination)).
 * Every handover call, pull and release, is bounded by `HANDOVER_CALL_TIMEOUT_MS` (1000 ms),
   the wait for a receiver and for the reply together.
-* A pull or a release on any other SEND than real-logd's unbadged one is refused
-  `label = HANDOVER_REFUSED (2)`, which is neither a chunk's status nor a release's.
+* A pull or a release on any other SEND than real-logd's unbadged one, or with a data word or a
+  capability, is refused by init-logd's request gate (§ Answers before the release), whose reply is
+  neither a chunk's status nor a release's.
 
 Bits 16-25 of the reply label (`ipc::stream_labels::length_bits`) carry the
 inline byte length on `SLOT`, `LINE`, `RECORD`, and `COUNT` chunk kinds, and bits
@@ -147,16 +148,23 @@ bottom 16 bits to extract the status code.
 
 Until it acknowledges the release, init-logd receives on the master log endpoint, so every client of
 logd's interface can reach it: a sink that subscribes at its start, a flush before an early
-power-off. It serves the stream labels and real-logd's handover, and answers every other label
-with the reply its protocol reads as a refusal, or, for the flush barrier, with the answer that
-holds, never with an empty reply that reads as success (`logd_codec::handover::unserved_reply`,
-host-tested):
+power-off. It checks each request through the request gate
+([IPC Design](../../../docs/ipc-design.md) § Request Contract) against `ipc::init_log::TABLE`
+before it reads it. The table holds logd's rows on the master endpoint (`log_labels::TABLE`,
+[ipc-interface.md](ipc-interface.md) § Request gate) and one for each handover label, which it
+admits on the unbadged SEND alone, with no data word and no capability. It reads badge 0 as a kind
+of its own, so no other label is served on that SEND. A request logd would refuse is so refused
+here with the same reply, `REQUEST_REFUSED` with the reason in `data[0]` and its capabilities
+deleted, `GET_LOG_CAP` as an unknown label, and only a sender logd makes a slot for gets one from
+init-logd, which the handover passes on: a stream label on the session minter's badge makes none.
+
+init-logd serves the stream labels and real-logd's handover, and answers every other request the
+gate admits with the reply its protocol reads as a refusal, or, for the flush barrier and the crash
+origin, with the answer that holds, never with an empty reply that reads as success
+(`logd_codec::handover::unserved_reply`, host-tested):
 
 | Label | init-logd's answer |
 |---|---|
-| `HANDOVER_PULL`, `HANDOVER_RELEASE` on a log sender's SEND | `HANDOVER_REFUSED` |
-| `GET_LOG_CAP` | the empty reply, which carries no capability |
-| a request logd's request gate refuses (`log_labels::TABLE`), a label no protocol defines among them | the gate's refusal, `REQUEST_REFUSED` with the reason in `data[0]` ([ipc-interface.md](ipc-interface.md) § Request gate) |
 | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` | `QUERY_STALE` |
 | `LOG_FLUSH` | `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` before real-logd's first `HANDOVER_PULL` or `HANDOVER_RELEASE`, and `FLUSH_PENDING` (token 0, which asks the client for a new flush, and a 10 ms retry hint) from then on |
 | `CRASH_ORIGIN` | the system's origin (`CrashOrigin::System`): every sender init-logd receives from is on the master log endpoint |
@@ -399,7 +407,7 @@ cleared when its notification was freed, and the new one's bind replaces any bin
 
 ## Reference
 
-The wire contract — the reply, chunk-kind, release-status, and refusal codes, init-logd's answers
+The wire contract — the reply, chunk-kind, and release-status codes, init-logd's answers
 before the release,
 `MAX_RELEASE_DEFERRALS`, `RELEASE_RETRY_BUDGET_US`, `HANDOVER_CALL_TIMEOUT_MS`, the sender's chunk
 encoders, history ring, and record of names to send again and of deferred releases, and the

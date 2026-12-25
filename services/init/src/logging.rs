@@ -570,26 +570,11 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
                 continue;
             }
         };
-        let byte_len = length_of(recv.label);
         match request.op()
         {
-            InitLogOp::Log(LogOp::Stream(StreamOp::Bytes)) =>
+            InitLogOp::Log(LogOp::Stream(op)) =>
             {
-                consume_bytes(senders, history, &recv, recv.badge, byte_len);
-                reply.set_status(0);
-            }
-            InitLogOp::Log(LogOp::Stream(StreamOp::Record)) =>
-            {
-                let status = consume_record(senders, history, &recv, recv.badge, byte_len);
-                reply.set_status(status);
-            }
-            InitLogOp::Log(LogOp::Stream(StreamOp::RegisterName)) =>
-            {
-                if let Some(slot_idx) = register_sender_name(senders, &recv, recv.badge, byte_len)
-                {
-                    drain.name_resend.note_name_change(slot_idx);
-                }
-                reply.set_status(0);
+                reply.set_status(take_stream(op, senders, history, &mut drain, &recv));
             }
             InitLogOp::HandoverPull =>
             {
@@ -634,6 +619,37 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             }
         }
         delete_moved_caps(&recv);
+    }
+}
+
+/// Take an admitted stream message, and return the status to answer it with:
+/// the lines and names go to the sender's slot, which the message's badge
+/// names.
+fn take_stream(
+    op: StreamOp,
+    senders: &mut SenderTable<MAX_SENDERS>,
+    history: &mut HistoryRing<HISTORY_RING_BYTES>,
+    drain: &mut HandoverDrain,
+    recv: &ipc::IpcMessage,
+) -> u64
+{
+    let byte_len = length_of(recv.label);
+    match op
+    {
+        StreamOp::Bytes =>
+        {
+            consume_bytes(senders, history, recv, recv.badge, byte_len);
+            0
+        }
+        StreamOp::Record => consume_record(senders, history, recv, recv.badge, byte_len),
+        StreamOp::RegisterName =>
+        {
+            if let Some(slot_idx) = register_sender_name(senders, recv, recv.badge, byte_len)
+            {
+                drain.name_resend.note_name_change(slot_idx);
+            }
+            0
+        }
     }
 }
 

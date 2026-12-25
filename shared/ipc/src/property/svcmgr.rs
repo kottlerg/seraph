@@ -19,14 +19,17 @@ use crate::svcmgr_labels::{
     pack_name, pack_stop_source, unpack_exact_name, unpack_name, unpack_name_block,
     unpack_named_request, unpack_stop_source,
 };
-use crate::{stopsrc_labels, svcmgr_labels};
+use crate::{memhog_labels, restart_probe_labels, stopsrc_labels, svcmgr_labels};
 
-/// The checks of svcmgr's protocol and of the stop protocol on `input`.
+/// The checks of svcmgr's protocol, of the stop protocol and of the fixtures
+/// svcmgr supervises on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
     let data = input.data();
     input.gate_holds(&svcmgr_labels::TABLE);
     input.gate_holds(&stopsrc_labels::TABLE);
+    input.gate_holds(&memhog_labels::TABLE);
+    input.gate_holds(&restart_probe_labels::TABLE);
     named_request_holds(input.label(), data);
     name_block_words_hold(data);
     pack_holds(input.body());
@@ -360,13 +363,13 @@ mod tests
     use crate::IpcMessage;
     use crate::gate::gate_with;
     use crate::stop_labels::unpack_candidate;
-    use crate::{stopsrc_labels, svcmgr_labels};
+    use crate::{memhog_labels, restart_probe_labels, stopsrc_labels, svcmgr_labels};
 
     // Defect caught: no seed that reaches a row of svcmgr's table with a name
-    // its decoder reads, or a row of the stopsrc fixture's, so the search
-    // starts from no input past the refusal.
+    // its decoder reads, or a row of a fixture's, so the search starts from no
+    // input past the refusal.
     #[test]
-    fn the_seeds_reach_both_tables_and_a_name()
+    fn the_seeds_reach_each_table_and_a_name()
     {
         assert!(badged_seeds().iter().any(|msg| {
             gate_with(&svcmgr_labels::TABLE, msg, |_| {}).is_ok_and(|request| {
@@ -374,6 +377,8 @@ mod tests
             })
         }));
         assert!(reach(&stopsrc_labels::TABLE));
+        assert!(reach(&memhog_labels::TABLE));
+        assert!(reach(&restart_probe_labels::TABLE));
     }
 
     // Defect caught: seeds that no longer reach a stop source's candidate (a

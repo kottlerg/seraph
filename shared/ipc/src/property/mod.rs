@@ -45,6 +45,7 @@ pub(crate) mod crashd;
 pub(crate) mod devmgr;
 pub(crate) mod drivers;
 pub(crate) mod fs;
+pub(crate) mod init_log;
 pub(crate) mod iommu;
 pub(crate) mod log;
 pub(crate) mod memmgr;
@@ -229,6 +230,7 @@ pub fn ipc_holds(input: &[u8])
     devmgr::holds(&input);
     drivers::holds(&input);
     fs::holds(&input);
+    init_log::holds(&input);
     iommu::holds(&input);
     log::holds(&input);
     memmgr::holds(&input);

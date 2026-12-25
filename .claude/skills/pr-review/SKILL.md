@@ -44,7 +44,7 @@ Give the reviewer, in addition:
   and the merge bases at `since` and at the head (`git merge-base <sha> origin/master` for
   each). It judges only those fixes and the delta's own change (docs/conventions.md § Rounds),
   and, when a sync owes the run, how the sync composes with the PR's change: say so;
-- for a release fix PR (docs/conventions.md § Release Production step 2), the list of defects it
+- for a release fix PR (docs/conventions.md § Release Production step 3), the list of defects it
   fixes, and that this run is the release fix verification.
 
 While the PR body's `## Validation` section reports a run as pending, make the run with
@@ -165,10 +165,10 @@ The PR meets the merge condition of docs/conventions.md § Pre-merge review when
 each defect a run recorded off the surface is on its Issue before the merge. For a PR whose
 records are of the earlier form, read its `gate-findings-recorded` warning, when it prints one,
 and confirm that each finding it counts is recorded and none is contested. For the
-release PR the command prints `gate-release-approval`: that PR meets the condition only once the
-maintainer has approved its merge. A worker then hands its gate report to the orchestrator,
-which verifies the gate and merges. A standalone session tells the maintainer that the PR meets
-the condition and merges on their instruction. The merge command is
+release PR the command prints `gate-release-approval`: the maintainer approves the release at its
+merge (docs/conventions.md § Release Production, step 6). A worker then hands its gate report to
+the orchestrator, which verifies the gate and merges. A standalone session tells the maintainer
+that the PR meets the condition and merges on their instruction. The merge command is
 `gh pr merge <N> --merge --delete-branch` (docs/conventions.md § Merge method).
 
 After the merge, the composition check of docs/conventions.md § Composition check is owed when

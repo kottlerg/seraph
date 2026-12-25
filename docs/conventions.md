@@ -118,13 +118,13 @@ it, which its body names. A planning Issue's sequence of planned milestones, eac
 is the maintainer's to approve. The size of a milestone and the date of a release are not reasons
 for a later milestone or for none, nor for moving an Issue out of its milestone. A follow-up Issue
 the pre-merge review files (§ Follow-up Issues) MUST carry the current milestone: it records
-findings on work the current release contains, and step 8 of § Release Production settles it
-when the release closes. A rolling Issue belongs to that one milestone: step 8 closes it, and it
+findings on work the current release contains, and step 7 of § Release Production settles it
+when the release closes. A rolling Issue belongs to that one milestone: step 7 closes it, and it
 is never moved to a later milestone. The rule applies to open Issues filed before it: the
 maintainer assigns each a milestone or confirms which of the three reasons keeps it unassigned.
 An Issue that closes without a milestone, or under one other than the current milestone, MUST
-be assigned the current milestone when it closes, apart from a rolling Issue, which step 8 of
-§ Release Production closes in its own milestone; step 8 decides the release a closed Issue
+be assigned the current milestone when it closes, apart from a rolling Issue, which step 7 of
+§ Release Production closes in its own milestone; step 7 decides the release a closed Issue
 settles on. A pull request MUST NOT carry a milestone; milestones are assigned to Issues only.
 
 ### Commit and PR cross-references
@@ -296,11 +296,8 @@ checks the part of the condition a script can decide and names the rest for its 
 release PR's need of an approval included. In an orchestrated batch the orchestrator merges a PR
 that meets it, with no further decision of the maintainer. A session working alone with the
 maintainer reports that the PR meets the condition, and the maintainer's instruction to merge is
-the one decision left. Whatever the gate says, in § Release Production the merge of the release PR
-(step 3), the tag (step 5), the publishing of the Release (step 7), and the milestone work of
-step 8 each need the maintainer's approval of that step, and the release PR does not meet the
-merge condition before its merge is approved. Who carries an approved step out is not fixed:
-the orchestrator of the batch or a session does, or the maintainer.
+the one decision left. The release PR does not meet the merge condition before the maintainer has
+approved the release (§ Release Production, step 6).
 
 Every defect a run reports is fixed or recorded as the subsections below say. A finding MUST NOT
 be waived or ruled outside the standards.
@@ -497,7 +494,7 @@ items:
   `Fixes #N` beside the `Refs #N`;
 - MUST NOT close a rolling Issue. The rolling Issue is the one recording sink of its scope for
   its milestone, so that a scope has one such Issue per milestone and not one per PR. It
-  belongs to that milestone alone: step 8 of § Release Production closes it, and it is never
+  belongs to that milestone alone: step 7 of § Release Production closes it, and it is never
   moved to a later milestone. An item still open then, or ticked by a PR the tag does not
   contain, is first moved to a new Issue of the next milestone: a standalone Issue, or, when
   the items are minor, the new rolling Issue of the scope in that milestone.
@@ -518,8 +515,8 @@ records a finding is the first of these that applies:
    in that scope).
 4. The rolling Issue of its scope.
 
-The release review records each defect the maintainer decides to ship as a known issue, as
-step 2 of § Release Production says.
+A defect the release review found and the release ships is recorded as step 3 of § Release
+Production says.
 
 ### Ledger
 
@@ -720,10 +717,10 @@ be read, every cell is owed.
 
 `host-tests` runs on every change. No pull request's run and no push run of `master` holds a Kani
 or a fuzz job: the bounded proofs and the fuzz tier run in `kani-fuzz.yml`, on every push to
-`master`, on a tag push and on a manual dispatch, and gate nothing, so the length of a proof or a
+`master` and on a manual dispatch, and gate no merge, so the length of a proof or a
 fuzz run holds no merge. A newer push to `master` cancels an older
 push's run of it, so at most one runs, of the newest tip, and it proves and fuzzes every merge below
-that tip; a tag's run and a dispatched run are never cancelled. Its jobs run at most four side by
+that tip; a dispatched run is never cancelled. Its jobs run at most four side by
 side, so a run leaves the repository's other runners to the `build-test` runs that gate. No check
 of it enters a pull request's check rollup, and the merge gate reads `build-test`'s run of
 `master`'s tip alone (`cargo xtask pr-check --gate`), so a `kani-fuzz` run that is pending or
@@ -763,107 +760,67 @@ See [docs/releases/README.md](releases/README.md) for per-tag release notes disc
 
 Producing a release for tag `v<X>.<Y>.<Z>`:
 
-1. Once every Issue of the milestone `v<X>.<Y>.<Z>` is closed or is a
-   follow-up Issue of § Branch and PR Workflow (any other open Issue is
-   moved to a later milestone first, as the maintainer decides), run the
-   release review once on `master` before the version bump: the
-   `release-review` workflow (`.claude/workflows/release-review.js`) in
-   `full` mode, from the previous release tag. Its `scope` mode first states
-   the agents the run plans, and a run whose plan exceeds the ceiling it is
-   given does not start. The verification below is outside the plan and the
-   ceiling, so the cost of a run is not known in advance. It reviews the
-   composition of the PRs merged since that tag and reports defects only
-   (§ Findings): each code file two or more of them touched line by line,
-   one lens over the documents and instruction files the range touched,
-   and lenses over the whole range (agreement across `abi/`, the kernel, and
-   the runtime; new `unsafe` code and its safety contracts;
-   [limits.md](limits.md) and [platform-requirements.md](platform-requirements.md)
-   against the code). Its ledger is the saved run records of those PRs and
-   of the release's own runs, under the ledger rule of § Branch and PR
-   Workflow, read with `cargo xtask review-ledger --release`. A defect an
-   open Issue names (an Issue's body, an item of a rolling Issue, or a
-   finding listed in an Issue comment) is not a blocker; it is a known
-   issue of the release. Every other defect, however many there are, is
-   put to two independent refuters, and one both refute on evidence is
-   dropped. A defect present at the previous release tag predates the
-   range: it is reported apart, and is a known issue unless the
-   maintainer decides otherwise. The workflow computes the verdict:
-   `RELEASE BLOCKED` when a reviewer returned no result, when the audit
-   fails, or when a confirmed defect stands that no open Issue names and
-   that does not predate the range; `RELEASE READY` otherwise. Its
-   release audit checks the milestone state, the version, the release
-   notes, the known issues, and the release host runs.
-2. The run's confirmed defects go to the maintainer as one list, each with
-   a recommendation: fix before the tag, or ship as a known issue. A
-   defect the maintainer decides to ship gets an open Issue that names it.
-   The defects the maintainer decides to fix go into release fix PRs
-   through the normal PR workflow, and each audit failure into its fix.
-   A release fix PR names the listed defects it fixes; its review checks
-   that each of them is fixed and that its fix has a test
-   ([coding-standards.md](coding-standards.md) § D. Testing Invariants),
-   and judges the fix's own hunks as § Rounds judges a delta run's own
-   change; it raises no new finding on the surrounding code. The release
-   review is not run again over the fixes. A refuted, contested, or
-   unverified finding goes to the maintainer with the list, and is
-   recorded only as they decide.
-3. The run returns the draft of `docs/releases/v<X>.<Y>.<Z>.md`, built from
-   `docs/releases/TEMPLATE.md`, its Known Issues from the known issues of
-   step 1. One release PR bumps `[workspace.package] version` in the root
-   `Cargo.toml` to `<X>.<Y>.<Z>` and adds the notes file from the draft,
-   every section filled and the Known Issues as the maintainer decided
-   them. It also regenerates both hot-path accounts, every configuration
-   of each
-   ([core/kernel/docs/hot-path-account.md](../core/kernel/docs/hot-path-account.md#regenerating-it)
-   § Regenerating It), at a head of the PR from which the change to its
-   merge is documentation or comments only, so that each block names a
-   head whose code is the merge's. It goes through the normal PR
-   workflow, and merges once the maintainer approves its merge
-   (§ Pre-merge review). The tag MUST point at a commit that contains the
-   bump and the notes file.
-4. Run the release host runs ([testing.md](testing.md#coverage-tiers)
-   § Coverage tiers) on the commit to be tagged, a `master` commit that
-   contains the bump and the notes file and whose own CI run is green (a
-   release is cut only from a green `master`, § CI Gating): each boot,
-   bounded proof and fuzz campaign that section lists under Release host
-   runs, at the count it gives. A run at an earlier `master` commit that
-   contains the bump stands for the commit to be tagged when the change between the two is
-   documentation or comments only, as [testing.md](testing.md#coverage-tiers)
-   § Coverage tiers defines it.
-   Their report, each run's command, `--runs` count, outcome, and head,
-   with the host-mode boots' `bench-check --mode host` report, which
-   blocks nothing, is written to `target/xtask/review/release-v<X>.<Y>.<Z>/host-runs.md`, the
-   file the release audit reads; the release PR's body states its own local
-   host runs as § PR-body checklist discipline requires.
-5. Run the release review in `audit` mode at that commit, with that report:
-   the release audit alone. The tag condition is that the release host runs
-   and the commit's CI pass, that the release audit passes, and that the
-   maintainer has decided the list of step 2. Once the maintainer approves
-   the tag, tag that commit and push the tag:
-   `git tag v<X>.<Y>.<Z> && git push origin v<X>.<Y>.<Z>`.
-6. The tag push triggers `release.yml`, `burnin.yml` and `kani-fuzz.yml`. The `preflight` job in
-   `release.yml` aborts the run before any image is built if the workspace
-   version does not match the tag or the notes file is missing or does not
-   follow `TEMPLATE.md`'s structure. Otherwise the run builds each
-   architecture's release disk image and archives that build's symbols store
-   ([build-system.md](build-system.md#symbols-store) § Symbols Store), and
-   the draft Release carries each image and each archive, compressed, with
-   their checksums in `SHA256SUMS`.
-7. The draft Release is published once the `burnin.yml` and `kani-fuzz.yml` runs for the same
-   tag have completed successfully and the maintainer approves the publishing. No
-   workflow publishes it.
-8. On the maintainer's approval of this step's milestone work: `v<X>.<Y>.<Z+1>` is created
-   when no `v<X>.<Y>.*` milestone above `v<X>.<Y>.<Z>` is open. Every Issue in `v<X>.<Y>.<Z>`
-   or a lower open milestone other than a rolling follow-up Issue of § Branch and PR Workflow
-   moves to `v<X>.<Y>.<Z>` when it is closed and no commit outside the tag closed it, and
-   otherwise to the lowest-versioned open milestone above `v<X>.<Y>.<Z>`. `v<X>.<Y>.<Z>` and
-   every lower open milestone are then closed; the lowest-versioned open milestone is current
-   (§ Milestones). Last, each rolling Issue of the closed milestones is closed where it stands
-   and never moved to a later milestone. Each of its items still open, or ticked by a PR merged
-   after the tag, is first moved to a new Issue of the current milestone: a standalone Issue,
-   or, when the items are minor, the scope's new rolling Issue (§ Follow-up Issues). A moved
-   item leaves the closed Issue's body (`cargo xtask issue-edit` with `--allow-removal`), whose
-   closing comment names the Issue that now holds it, so that a fix the tag lacks is recorded
-   against the release that ships it.
+1. **Start.** The release starts once every Issue of the milestone `v<X>.<Y>.<Z>` is closed, is a
+   follow-up Issue (§ Follow-up Issues), or records a slowdown the host-mode set after a merge
+   measured ([testing.md](testing.md#benchmarks) § Benchmarks). It needs no approval, and no step
+   before step 6 does. An Issue filed in the milestone after the start does not hold the release:
+   step 7 moves it on.
+2. **Candidate checks.** Until the tag, only release fix PRs (step 3), the release PR and
+   documentation-only or comment-only changes merge, so that the checks' results hold for the
+   release. Work on every other PR, those of the next milestone included, goes on up to its gate.
+   These start together on `master`:
+   - the release review: the `release-review` workflow (`.claude/workflows/release-review.js`) in
+     `full` mode, from the previous release tag. It reviews the composition of the PRs merged since
+     that tag: each code file two or more of them touched, the documents and instruction files, and
+     the whole range through its lenses. It reports defects only (§ Findings), under the ledger rule
+     of § Ledger (`cargo xtask review-ledger --release`), and puts each defect no open Issue names
+     to two independent refuters; one both refute is dropped. A defect an open Issue names is a
+     known issue of the release;
+   - the release host runs ([testing.md](testing.md#coverage-tiers) § Coverage tiers);
+   - the fuzz campaign and the burn-in, dispatches of `fuzz.yml` and `burnin.yml`;
+   - the bounded proofs: the `kani-fuzz.yml` run of `master`'s newest tip, which each push starts
+     and which cancels the run of the push before it.
+
+   Each check's command or run, count, outcome and head go into
+   `target/xtask/review/release-v<X>.<Y>.<Z>/host-runs.md`.
+3. **Fixes.** Every confirmed defect of the review and every failed check is fixed, minor ones
+   included, through the normal PR workflow, in release fix PRs. So is a defect that a composition
+   check (§ Composition check) or `master`'s CI finds before the tag, in any merge since the
+   previous release tag. Who coordinates the release decides the contested and unverified findings
+   and the split into PRs. The review of a release fix PR checks that each listed defect is fixed
+   with a test ([coding-standards.md](coding-standards.md) § D. Testing Invariants), judges the
+   fix's own hunks as § Rounds judges a delta run's own change, and raises no finding on the
+   surrounding code. A defect whose fix is too large for the release gets an open Issue, filed
+   without asking, and is a known issue. The review has passed once every reviewer of it returned,
+   each contested or unverified finding is decided, and each defect, confirmed or so decided, is
+   fixed or a known issue; a run a reviewer failed in is completed, and no run is made over the
+   fixes.
+4. **Rerun.** A failed check is run again alone, on a `master` commit that contains its fix. Every
+   other result stands, across the fixes, the version bump and the release notes, except the
+   proofs': the run that counts is that of the newest `master` commit the release PR contains. A
+   release PR whose commit had its run cancelled by a later push syncs with `master`.
+5. **Release PR.** It bumps `[workspace.package] version` in the root `Cargo.toml` to
+   `<X>.<Y>.<Z>` and adds `docs/releases/v<X>.<Y>.<Z>.md`, from the draft the release review
+   returned, with every known issue. The release review in `audit` mode runs on its head: the
+   release audit of the milestone, version, notes, known issues and candidate checks.
+6. **Approval.** The maintainer approves the release notes and their Known Issues, the one approval
+   of a release. It is asked at the release PR's merge, once every candidate check, the audit and
+   the PR's gate have passed, and covers step 7.
+7. **Release.** The release PR is merged, and its merge is tagged once its CI is green:
+   `git tag v<X>.<Y>.<Z> && git push origin v<X>.<Y>.<Z>`. The tag starts `release.yml` alone, which
+   checks the version and the notes file, builds each architecture's release disk image and symbols
+   archive ([build-system.md](build-system.md#symbols-store) § Symbols Store), and creates the draft
+   Release with their checksums in `SHA256SUMS`. The draft is published once that run has succeeded
+   and the draft holds every asset. The milestone work follows:
+   - `v<X>.<Y>.<Z+1>` is created when no `v<X>.<Y>.*` milestone above `v<X>.<Y>.<Z>` is open.
+   - Every Issue in `v<X>.<Y>.<Z>` or a lower open milestone, a rolling Issue aside, moves to
+     `v<X>.<Y>.<Z>` when it is closed and no commit outside the tag closed it, and otherwise to the
+     lowest-versioned open milestone above it. `v<X>.<Y>.<Z>` and every lower open milestone are
+     then closed.
+   - Each rolling Issue of the closed milestones is closed where it stands. Its items still open, or
+     ticked by a PR merged after the tag, are first moved to a new Issue of the current milestone (a
+     standalone Issue, or, when they are minor, the scope's new rolling Issue) and leave its body
+     (`cargo xtask issue-edit` with `--allow-removal`); its closing comment names that Issue.
 
 ---
 

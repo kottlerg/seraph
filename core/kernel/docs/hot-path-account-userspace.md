@@ -33,7 +33,7 @@ regenerate one are in [xtask/README.md](../../../xtask/README.md) § `cargo xtas
 The block's first table names, for each configuration, the head of the tree it was taken at,
 the date, the QEMU version, and the reference it was checked against. The block, and every
 figure the prose below draws from it, describe the tree at that head, not `master`'s current
-one. Which PRs regenerate this account, and its regeneration at each release, are stated in
+one. Which PRs regenerate this account is stated in
 [hot-path-account.md](hot-path-account.md) § Regenerating It; a regeneration covers both
 architectures. Beside ubench's and fsbench's own code, the windows run the kernel's syscall,
 IPC, page-fault and scheduling paths, memmgr, vfsd, the root volume's fatfs, the framebuffer driver

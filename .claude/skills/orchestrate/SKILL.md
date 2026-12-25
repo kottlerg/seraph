@@ -46,9 +46,12 @@ over the session's. When this session runs on a larger model, say so once and co
      orchestrator (its id, `park`, a spawn answer, a confirmed stop, `resume`, a request for its
      state among them) are no relay and go to it directly.
 
-   Never paraphrase in either direction, and decide nothing. The maintainer's words go no
-   further than the orchestrator and its local record; nothing tracked or outward-facing quotes
-   them (docs/documentation-standards.md § Tone and Language; docs/conventions.md § Style).
+   Never paraphrase in either direction, decide nothing, and do not repeat a question the
+   maintainer has not answered. One reply is yours: when they answer the approval of a release in
+   chat, tell them at once that its prompt is still open and that the release waits for it, and
+   relay their words as above. The maintainer's words go no further than the orchestrator and its
+   local record; nothing tracked or outward-facing quotes them (docs/documentation-standards.md
+   § Tone and Language; docs/conventions.md § Style).
 3. **Replace the orchestrator at about 250,000 tokens.** Its context size is the input of its
    last turn, which the `usage` of its last model reply in its output file records: the last
    `assistant` entry whose `model` is not `<synthetic>`. The harness writes `<synthetic>`
@@ -96,8 +99,8 @@ over the session's. When this session runs on a larger model, say so once and co
 6. **Do for the orchestrator what only the top session can**: stop an agent it names and tell it
    once the stop is confirmed (a respawn into that agent's worktree waits for it), schedule
    or cancel a tick it asks for, and make a `release-review` workflow call it
-   gives you: save the report and the returned object to the paths it names, show the
-   maintainer both verdict lines, and answer the orchestrator with those lines and the paths.
+   gives you: save the report and the returned object to the paths it names, and answer the
+   orchestrator with both verdict lines and the paths.
 7. **Wake a drifted orchestrator.** A turn of the orchestrator that ran in a worker's worktree
    and deferred work sends "drift: wake me" as its last action (`.claude/agents/orchestrator.md`
    § Failure modes). On it, reply "resume" at once and show the maintainer nothing.

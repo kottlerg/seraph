@@ -43,10 +43,8 @@ This section states when both hot-path accounts are regenerated, this one and
 it uses it: when it claims a cut measured on the account, or adds a gated row to the harness the
 account covers (ktest's rows here, ubench's and fsbench's in the userspace account). Such a PR
 regenerates every configuration of that account, rewrites its block, and revises the prose where
-its numbers moved. Both accounts are also regenerated once per release, in the release PR
-([docs/conventions.md](../../../docs/conventions.md) § Release Production, step 3). No other PR
-regenerates them, a change to a path their rows run included: the benchmark cell's icount
-baselines catch a moved row in that PR's CI run
+its numbers moved. No other PR regenerates them, a change to a path their rows run included: the
+benchmark cell's icount baselines catch a moved row in that PR's CI run
 ([docs/testing.md](../../../docs/testing.md) § Benchmarks). Between regenerations the
 per-function figures drift from `master`'s, so a PR that ranks the next cut (§ Ranked Cuts)
 regenerates the account first.

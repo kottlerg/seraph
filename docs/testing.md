@@ -1116,12 +1116,18 @@ its baseline, and its band if it had none, written from those logs (`cargo xtask
 merge base the same way under the same grant and reports both sets, so that a drift of the stored
 baseline since it was taken is told apart from the PR's own change. The command rewrites a baseline
 file whole, so every file it rewrites stands as written, and the body names each measurement in it
-that the PR did not mean to move, with both sets. Any other PR owes no host-mode run. The release
-host runs take the same report once per release candidate (Coverage tiers, Release host runs), so a
-time that PRs with no performance purpose moved is seen before the tag. The bands and the baselines
-are calibrated together, from 10 runs of each boot (`cargo xtask bench-baseline --host --all
---bands`), and again when the reference host, its kernel or its QEMU changes, as `bench-check`'s
-`WARNING:` lines on the baselines' `ENV` show.
+that the PR did not mean to move, with both sets. The bands and the baselines are calibrated
+together, from 10 runs of each boot (`cargo xtask bench-baseline --host --all --bands`), and again
+when the reference host, its kernel or its QEMU changes, as `bench-check`'s `WARNING:` lines on the
+baselines' `ENV` show.
+
+Any other PR owes no host-mode run before it merges. When one changes code on a benchmarked kernel
+or IPC path in a way that can cost time (a lock, a fence, a TLB or page-table-root operation, a
+context switch, a fault, an allocation), whoever coordinates the work makes the host-mode runs, 5 of
+each boot, on `master` after the merge, when the host is free: one set for the merges since the last
+set. A measurement slower than its band is recorded as an Issue that names the set and those
+merges. The set and that Issue hold no merge and no release, and when the host's clocksource is not
+`tsc` the set waits for the host's next reboot, which nobody is asked for.
 
 The bound on the cost confinement adds to a block transfer
 ([device-management.md](device-management.md#dma-authorisation) § DMA Authorisation) is measured
@@ -2226,10 +2232,10 @@ to the tiers below.
 | Tier | Where | When | Coverage |
 |---|---|---|---|
 | Canonical | `build-test.yml` | every push / PR: the cells its change owes ([conventions.md § CI Gating](conventions.md#ci-gating)) | full arch × profile × harness at the fixed defaults, and the `bench` cell (Cells below) |
-| Burn-in | `burnin.yml` | tag push; manual dispatch on any ref | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots) |
-| Proofs and fuzz | `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run), tag push, manual dispatch; no schedule; gates nothing ([conventions.md § CI Gating](conventions.md#ci-gating)) | every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)), and every fuzz target ([Fuzzing](#fuzzing)) |
+| Burn-in | `burnin.yml` | manual dispatch on any ref, one on `master` for each release | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots) |
+| Proofs and fuzz | `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run), manual dispatch; no schedule; gates no merge ([conventions.md § CI Gating](conventions.md#ci-gating)) | every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)), and every fuzz target ([Fuzzing](#fuzzing)) |
 | Local host runs | developer host, commands below | REQUIRED for a PR whose own diff changes the CPU-count surface, the memory surface, or a device surface, or that states a concurrency-fix purpose as Repeat count defines it and makes a non-inert change (see Boundary surface, Memory surface, Device surfaces, and Repeat count below; a stated concurrency-fix purpose owes the boundary set on its own), once per PR (see When the runs are owed below) | CPU-count and memory variations CI runners cannot reach, and the device cells CI does not boot |
-| Release host runs | local host, commands below | before each tag, on the commit to be tagged or an earlier one with the bump and a documentation- or comment-only change since | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) once in the debug profile and once in the release profile, the userspace boundary boots once, and the memory variation, the large-memory cell, the one-CPU cell, and every device cell (the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell, the CET cell, and the TPM cell) once, the host-mode boots of Benchmarks on x86_64, 5 runs each, and every bounded proof, whatever the release's PRs touched, and the fuzz campaign, a manual dispatch of `fuzz.yml` (see Release host runs below) |
+| Release host runs | local host, commands below | once for each release, on `master` | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) in the debug and the release profile, the userspace boundary boots, the memory variation, the large-memory cell, the one-CPU cell, and every device cell, whatever the release's PRs touched (see Release host runs below) |
 
 **Cells.** A cell is one launch configuration and the boots made on it; each differs from every
 other cell in that configuration, which is why it stands alone. The table states every cell, its
@@ -2266,7 +2272,7 @@ registry runs it on (its `md-test-cells` rule).
 16-vCPU guest is a ~4× thread oversubscription and a 128-vCPU guest a
 ~32×. High `-smp` coverage is local by design, not an oversight. The local
 host runs below are procedurally REQUIRED for the PRs that owe them, and the
-release host runs for each tag — binding the same way the
+release host runs for each release — binding the same way the
 [pre-merge review](conventions.md#branch-and-pr-workflow) is, with no CI
 surface.
 
@@ -2317,8 +2323,8 @@ surface.
   boot QEMU std VGA beside it (Framebuffer cell below). Every code PR's CI cells
   boot the main set. A driver joins it only by replacing the main device of its type; any other
   driver adds cells to its own device surface (Device surfaces below), not to the main set.
-- **Tag set.** The main set and every driver with a QEMU-testable device, filesystem drivers
-  included, each through its cells: the release host runs boot every device cell before each tag
+- **Release set.** The main set and every driver with a QEMU-testable device, filesystem drivers
+  included, each through its cells: the release host runs boot every device cell for each release
   (Release host runs below), and burn-in repeats the canonical cells' boots, its svctest boots
   headless in both profiles. The framebuffer driver's device, QEMU std VGA, is outside the main set
   because the boot with no display is the one every canonical harness makes; the release svctest
@@ -2490,7 +2496,7 @@ element types of the per-CPU arrays and slabs. A line that names any other liste
 lies within a listed item's definition, stays on the surface.
 
 A change anywhere else, however close to the scheduler or the SMP paths, is off the surface. The
-release host runs (Release host runs below) boot every boundary before each tag and are the
+release host runs (Release host runs below) boot every boundary for each release and are the
 backstop for a scaling defect this surface misses. A boundary set MAY also be run for a PR that
 does not owe it, when whoever coordinates the work (the orchestrator of a batch, or the
 maintainer) judges that the change warrants it; nothing schedules such a run, and the PR body
@@ -3091,38 +3097,21 @@ cargo xtask mkdisk --arch x86_64 --harness init
 cargo xtask test tpm
 ```
 
-**Release host runs.** Before each tag ([conventions.md](conventions.md#release-production) §
-Release Production, step 4), these MUST be run on the commit to be tagged, or on an earlier commit
-that contains the version bump when the change from it to the commit to be tagged is documentation
-or comments only as this section defines that: the whole boundary set (riscv64 16 and 128 harts,
-x86_64 16 and 128 vCPUs) once each (`--runs 1`) in the debug profile and once each in the release
-profile (`cargo xtask build --release`, then the same `run` command, per the boundary commands
-above), the userspace boundary boots once each in the debug profile, and the memory variation, the
-large-memory cell, the one-CPU cell, and every device cell
-(the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug
-cell, the CET cell, and the TPM cell) once each, the host-mode boots of
-[Benchmarks](#benchmarks-bench-cell) (the release build's bench-only ktest image and its ubench
-boot, 5 runs each on x86_64 with `--timing`), and every bounded proof (`cargo xtask kani` with no
-option, which reads no stored pass, [Bounded verification](#bounded-verification)), and the fuzz
-campaign (§ Fuzzing): a manual dispatch of `fuzz.yml` on `master` while the commit to be tagged is
-its head (`gh workflow run fuzz.yml --ref master`), at the default time per target, whose run's head
-commit is that commit and whose conclusion is `success`, the report giving the run's URL as its
-command, `--runs 1`, and `PASS` as its outcome when the conclusion is `success`; so every tag boots
-at each boundary CPU count in both profiles (CI boots release builds only at 4 CPUs), from a 4Kn
-disk, from two disks, with no IOMMU, with a framebuffer, with a debug port, with a hot-added device,
-on CET shadow stacks, with a TPM, with 8 GiB of RAM under svctest, at one CPU under svctest and
-usertest, and at 16 CPUs under them (and 128 on x86_64), carries every proof a stored pass may
-have left unverified
-and a campaign of every fuzz target, and runs the timing report on the boundary logs and
-`bench-check --mode host` on the host-mode logs, each of which is reported and blocks nothing.
-A tag's repeated-run check is the burn-in tier, which the tag push starts. The no-IOMMU variant, the
+**Release host runs.** These are candidate checks of a release
+([conventions.md](conventions.md#release-production) § Release Production, steps 2 and 4), run once
+each (`--runs 1`) on `master`: the whole boundary set (riscv64 16 and 128 harts, x86_64 16 and 128
+vCPUs) in the debug profile and in the release profile (`cargo xtask build --release`, then the same
+`run` command, per the boundary commands above), and, in the debug profile, the userspace boundary
+boots, the memory variation, the large-memory cell, the one-CPU cell, and every device cell (the
+disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell,
+the CET cell, and the TPM cell). The no-IOMMU variant, the
 no-iommu device cell, boots svctest once on each architecture with the machine's IOMMU detached, so
 devmgr's unconfined path still serves every driver (svctest staged as `build-test.yml` stages it, on
 a debug-profile sysroot). Its budget, 840 s, is the larger of three times its riscv64 boot on the
 reference host (278 s) and that boot plus 100 s, rounded up to a minute, the rule the disk
 variations' budget follows; a change to that boot's time re-derives it. A run whose outcome is not
-a pass, as When the runs are owed classifies outcomes, blocks the tag, MUST be filed as an Issue,
-and is bisected over the release's PRs.
+a pass, as When the runs are owed classifies outcomes, blocks the release until its cause is fixed
+and that run alone has passed again.
 
 ```sh
 # No-IOMMU variant, each architecture (svctest staged, debug profile):
@@ -3341,9 +3330,9 @@ fails as the search did, on any host. The run exits non-zero.
 
 | Tier | Where | When | Runs |
 |---|---|---|---|
-| Master | CI, the `fuzz` job of `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run), each tag push and manual dispatch; it gates nothing, and a failure is a defect of `master`, recorded and fixed before the release ([conventions.md § CI Gating](conventions.md#ci-gating)) | `cargo xtask fuzz --self-test`, then every target side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes |
+| Master | CI, the `fuzz` job of `kani-fuzz.yml` | every push to `master` (a newer push cancels an older push's run) and manual dispatch; it gates no merge, and a failure is a defect of `master`, recorded and fixed before the release ([conventions.md § CI Gating](conventions.md#ci-gating)) | `cargo xtask fuzz --self-test`, then every target side by side, as many as the runner has CPUs, each for the default 200,000 executions from seed 0, from the checked-in inputs alone, under a wall-clock cap of 16 minutes |
 | Pull request | developer host | a pull request whose change reaches a target: the target, its checked-in inputs, or the code of a crate it fuzzes, the engine, the targets' crate or the fuzz driver, as `cargo xtask cells` lists them (`==> local fuzz runs owed`), which leaves out a file the change alters in comment and blank lines alone (§ Coverage tiers, Documentation-only and comment-only changes) | `cargo xtask fuzz <target>` for each, at the default count, reported with its outcome and head in the PR body's `## Validation` section; no CI run of a pull request fuzzes |
-| Campaign | CI, `fuzz.yml` | a manual dispatch, one of them in the release host runs before each tag (§ Coverage tiers) | every target for 30 minutes, one job per target side by side, from a seed that changes each run, over the checked-in inputs and the target's working corpus of an earlier run when the Actions cache still holds one; failing inputs upload as an artifact |
+| Campaign | CI, `fuzz.yml` | a manual dispatch, one on `master` for each release | every target for 30 minutes, one job per target side by side, from a seed that changes each run, over the checked-in inputs and the target's working corpus of an earlier run when the Actions cache still holds one; failing inputs upload as an artifact |
 | Local | developer host | at will | `cargo xtask fuzz <target>` with `--runs` or `--time` |
 
 **Time.** The default count's time is a stated budget. Each target's run of the default count is
@@ -3365,9 +3354,8 @@ three nested records with no checksum) and fails unless each is found within its
 from seed 0, twice, at the same execution with the same minimized input.
 
 The campaign gates no merge: a red campaign run is a finding, recorded as
-[conventions.md](conventions.md#recording-findings) § Recording findings says. The campaign the
-release host runs dispatch on the commit to be tagged gates the tag (§ Coverage tiers, Release host
-runs).
+[conventions.md](conventions.md#recording-findings) § Recording findings says. A release needs a
+passing one ([conventions.md](conventions.md#release-production) § Release Production, step 2).
 
 **Predating defects.** A failing input a pull request's owed local run finds, when the PR's own diff
 does not introduce the defect (the same run fails at the merge base), is a defect of `master`, as a
@@ -3401,9 +3389,9 @@ harness at a wall-clock time limit, so a harness that runs past it fails, named 
 and it closes with every harness's verdict and verification time, then the ten slowest.
 
 **Where the proofs run.** In CI's `kani` jobs (`.github/workflows/kani.yml`), which `kani-fuzz.yml`
-calls on every push to `master`, each tag push and each manual dispatch
+calls on every push to `master` and each manual dispatch
 ([build-system.md](build-system.md#continuous-integration) § Continuous Integration). No pull
-request's run and no push run of `build-test.yml` holds a proof job: the proofs gate nothing, a
+request's run and no push run of `build-test.yml` holds a proof job: the proofs gate no merge, a
 newer push to `master` cancels an older push's run, and a failure is a defect of `master`, recorded
 and fixed before the release ([conventions.md](conventions.md#ci-gating) § CI Gating). A `plan` job
 selects the jobs (`cargo xtask kani --plan`): every crate that holds a harness, each one job or one
@@ -3423,9 +3411,8 @@ exercised by the next run that owes a `prove` job, or at once by a dispatch with
 run that owes no job runs no `prove` job and says so in a notice. The `kani-result` job judges the
 jobs: it fails when the plan failed, or a `prove` job failed, ran past its timeout or was cancelled.
 A pull request proves locally each harness it adds or changes, and each whose property its change
-changes (Local sizing, below). The release host runs prove the whole set past every stored pass (§
-Coverage tiers; [conventions.md](conventions.md#release-production) § Release Production), so a
-change a key missed is found before a tag.
+changes (Local sizing, below). A release needs a passing run of `master`'s newest tip
+([conventions.md](conventions.md#release-production) § Release Production, step 2).
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under 450 s by
@@ -3483,9 +3470,9 @@ pass only from one that has not expired and that a run of this repository made, 
 the repository itself: a fork's run, which can upload an artifact of any name, never counts. A job a
 pass covers runs no `prove` job, and the plan's log names its pass and the run that proved it. A
 pass is found by its name from any run, so every CI run that proves respects the stored passes, and
-stores the passes it proves: `kani-fuzz.yml`'s run of a push to `master`, of a tag and of a
-dispatch. The `kani-prove-all` input of a dispatch of `kani-fuzz.yml` proves every job the plan
-selects, stored passes or not.
+stores the passes it proves: `kani-fuzz.yml`'s run of a push to `master` and of a dispatch. The
+`kani-prove-all` input of a dispatch of `kani-fuzz.yml` proves every job the plan selects, stored
+passes or not.
 
 A pass is kept 90 days, the longest GitHub keeps an artifact of a public repository, and a run that
 uses it does not store it again: each job in use is proved again once a quarter, when its pass

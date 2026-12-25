@@ -817,8 +817,7 @@ pub fn ledger(records: &[Record]) -> Value
 /// The ledger part of a release review's own runs. The workflow marks a
 /// finding `contested` when its two refuters split, which settles nothing,
 /// and lists it with the unverified ones under `undecided`: such a finding
-/// enters the ledger only once the maintainer's decision is saved on it as
-/// `ruling`.
+/// enters the ledger only once the decision on it is saved as its `ruling`.
 fn release_ledger(records: &[Record]) -> Vec<Value>
 {
     let ruled = |f: &Value| {
@@ -1840,7 +1839,7 @@ mod tests
     {
         let mut split = defect("refuters split", "contested");
         let mut ruled = defect("ruled", "contested");
-        ruled["ruling"] = json!("a known issue, the maintainer decided");
+        ruled["ruling"] = json!("a known issue");
         let r = defect_record("BLOCKING ISSUES", vec![split.clone(), ruled]);
         let records = vec![("full-0a82b0aa.json".to_owned(), r.clone())];
         let claims: Vec<Value> = release_ledger(&records)

@@ -95,8 +95,9 @@ struct RangeFile
     kind: &'static str,
 }
 
-/// One first-parent commit of the range, with the files its own diff
-/// (`<sha>^1..<sha>`) names, each as its path at the head (`head_paths`).
+/// One unit of the range (`read_units`): a first-parent commit of `master`,
+/// or a branch's own change, with the files its diff names, each as its path
+/// at the head (`head_paths`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Unit
 {
@@ -692,44 +693,57 @@ fn version_at(root: &Path, sha: &str) -> Result<String>
         .with_context(|| format!("no [workspace.package] version in Cargo.toml at {sha}"))
 }
 
+/// The title of the unit that holds a branch's own change.
+const BRANCH_UNIT: &str = "the branch's own change, not on master yet";
+
+/// The units of `from_sha..head`, the newest first. The first-parent walk
+/// starts at the merge base of the head and `origin/master`: a branch's own
+/// first-parent history hides each merge a sync of `master` brought in, so
+/// the branch's change is one unit of its own above that walk.
 fn read_units(root: &Path, from_sha: &str, head: &str) -> Result<Vec<Unit>>
 {
+    let base = git(root, &["merge-base", head, "origin/master"])?;
+    let base = base.trim();
     let shas = git(
         root,
         &[
             "log",
             "--first-parent",
             "--format=%H",
-            &format!("{from_sha}..{head}"),
+            &format!("{from_sha}..{base}"),
         ],
     )?;
-    // `git log` lists the newest first; `head_paths` reads the units oldest
-    // first.
-    let mut metas = Vec::new();
-    let mut changes = Vec::new();
-    for sha in shas
+    // Each unit's commit and the commit its change is taken from. `git log`
+    // lists the newest first; `head_paths` reads the units oldest first.
+    let mut spans: Vec<(&str, String)> = shas
         .lines()
         .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
+        .map(|sha| (sha, format!("{sha}^1")))
+        .collect();
+    spans.reverse();
+    if base != head
     {
-        let message = git(root, &["log", "-1", "--format=%s%x00%b", sha])?;
-        let (subject, body) = message.split_once('\0').unwrap_or((message.trim(), ""));
-        let (pr, title) = title_of(subject, body);
+        spans.push((head, base.to_owned()));
+    }
+    let mut metas = Vec::new();
+    let mut changes = Vec::new();
+    for (sha, before) in spans
+    {
+        let (pr, title) = if before == base
+        {
+            (0, BRANCH_UNIT.to_owned())
+        }
+        else
+        {
+            let message = git(root, &["log", "-1", "--format=%s%x00%b", sha])?;
+            let (subject, body) = message.split_once('\0').unwrap_or((message.trim(), ""));
+            title_of(subject, body)
+        };
         // `-l0` lifts the rename limit, so a rename of a whole tree is found
         // whatever its size.
         changes.push(name_status(&git(
             root,
-            &[
-                "diff",
-                "--name-status",
-                "-M",
-                "-l0",
-                "-z",
-                &format!("{sha}^1"),
-                sha,
-            ],
+            &["diff", "--name-status", "-M", "-l0", "-z", &before, sha],
         )?)?);
         metas.push((sha.to_owned(), pr, title));
     }
@@ -906,6 +920,63 @@ mod tests
             ]
         );
         name_status("R100\0only-source.rs\0").unwrap_err();
+    }
+
+    // Defect caught: the units of a branch that merged `master` read from the
+    // branch's own first-parent history, which hides each pull request the
+    // sync brought in.
+    #[test]
+    fn a_synced_branch_keeps_each_merge_of_master_and_adds_its_own_change()
+    {
+        let root =
+            std::env::temp_dir().join(format!("seraph-release-units-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |args: &[&str]| git(&root, args).unwrap().trim().to_owned();
+        let commit = |file: &str| {
+            std::fs::write(root.join(file), file).unwrap();
+            run(&["add", file]);
+            run(&["commit", "-q", "-m", file]);
+        };
+        let merge_pr = |n: u32| {
+            run(&["checkout", "-q", "-b", &format!("pr{n}"), "master"]);
+            commit(&format!("p{n}.rs"));
+            run(&["checkout", "-q", "master"]);
+            let subject = format!("Merge pull request #{n} from b");
+            let body = format!("title {n}");
+            let branch = format!("pr{n}");
+            run(&[
+                "merge", "-q", "--no-ff", "-m", &subject, "-m", &body, &branch,
+            ]);
+        };
+        run(&["init", "-q", "-b", "master"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        commit("a.rs");
+        let from = run(&["rev-parse", "HEAD"]);
+        merge_pr(1);
+        run(&["checkout", "-q", "-b", "release"]);
+        commit("notes.md");
+        run(&["checkout", "-q", "master"]);
+        merge_pr(2);
+        run(&["update-ref", "refs/remotes/origin/master", "master"]);
+        let units = |head: &str| -> Vec<(u64, String, Vec<String>)> {
+            let head = run(&["rev-parse", head]);
+            read_units(&root, &from, &head)
+                .unwrap()
+                .into_iter()
+                .map(|u| (u.pr, u.title, u.files))
+                .collect()
+        };
+        let pr = |n: u64| (n, format!("title {n}"), vec![format!("p{n}.rs")]);
+        let own = (0, BRANCH_UNIT.to_owned(), vec!["notes.md".to_owned()]);
+        assert_eq!(units("master"), vec![pr(2), pr(1)]);
+        assert_eq!(units("release"), vec![own.clone(), pr(1)]);
+        run(&["checkout", "-q", "release"]);
+        run(&["merge", "-q", "-m", "sync", "master"]);
+        assert_eq!(units("release"), vec![own, pr(2), pr(1)]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

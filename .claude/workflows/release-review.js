@@ -9,11 +9,12 @@
 // workflow reviews what none of them saw, the composition of the merged PRs
 // between the previous release tag and the candidate head
 // (docs/conventions.md § Release Production says when it runs and what
-// follows from it). It runs once per release, before the version bump; it is
-// not run again over the fixes. Its reviewers report defects only
+// follows from it). It runs once per release and is not run again over the
+// fixes. Its reviewers report defects only
 // (docs/conventions.md § Findings).
 //
-// Scope reads the range, its first-parent units (one per merged PR), each
+// Scope reads the range, its units (one per merged PR, and one for the change
+// of a head that is not on `master`), each
 // unit's files, and the open Issues from `cargo xtask release-scope`
 // (xtask/README.md), never from an agent's own reading of git, and no model
 // reproduces them: the command writes them as data scripts this script loads
@@ -27,16 +28,12 @@
 // line), one lens over every Markdown document and instruction file the range
 // touched, and the whole-range lenses, in parallel. Verify puts every defect
 // that can block (one no open Issue names) to two independent refuters once
-// every reviewer has returned; the reality refuter also judges whether the
-// defect was already present at the previous release, which sets it apart as
-// predating the range. A defect an open Issue names is a known issue and
-// takes no refuters. Audit runs the `release-auditor` with the known-issue
+// every reviewer has returned. A defect an open Issue names is a known issue
+// and takes no refuters. Audit runs the `release-auditor` with the known-issue
 // candidates. Synthesize renders one report and drafts the release notes from
 // docs/releases/TEMPLATE.md. The script computes the verdict line itself:
 // `RELEASE BLOCKED` when a reviewer failed, a confirmed defect stands that no
-// open Issue names and that does not predate the range, or the audit fails;
-// `RELEASE READY` otherwise. The confirmed
-// defects go to the maintainer as one list, each with a recommendation.
+// open Issue names, or the audit fails; `RELEASE READY` otherwise.
 //
 // The ledger is the union of the saved run records of the range's PRs and of
 // this release's own runs; reviewers read it with `cargo xtask review-ledger
@@ -45,7 +42,7 @@
 // clone, is listed, not counted.
 //
 // args: { mode: 'scope' | 'full' | 'audit', from: string, version: string,
-//         host_runs?: string, max_agents?: number, tree?: string }
+//         host_runs?: string, tree?: string }
 //   from         the previous release tag (or any commit) the range starts at.
 //   version      the target version `X.Y.Z`; `vX.Y.Z` must be the current
 //                milestone (docs/conventions.md § Milestones).
@@ -53,27 +50,21 @@
 //   mode 'scope' stops after Scope and returns the agent plan, its agent
 //                count before verification, and sample prompts (the scope's
 //                agent only: the one that runs `cargo xtask release-scope`).
-//   mode 'audit' runs the release audit alone at the head (Release Production
-//                step 5): Scope, then the `release-auditor`.
-//   host_runs    path of the release host-run report; the audit requires it
-//                once the head carries the version bump.
-//   max_agents   the ceiling of the plan (default 250): every agent but the
-//                refuters. A run whose plan exceeds it stops before it
-//                reviews. Verification is outside it: the total is the plan
-//                plus two agents per defect that can block, which no plan
-//                can know (fewer when that would pass the runtime's own
-//                limit, RUNTIME_AGENTS below); the report's last line states
-//                the agents used.
-//   tree         scope mode only: the absolute path of the working tree the
-//                scope is read in, instead of the session's. It lets a branch
-//                that changes this script or `cargo xtask release-scope` run
-//                its scope before it merges.
+//   mode 'audit' runs the release audit alone at the head of the release PR
+//                (Release Production, step 5): Scope, then the
+//                `release-auditor`.
+//   host_runs    absolute path of the candidate checks' report; the audit
+//                requires it once the head carries the version bump.
+//   tree         scope and audit modes: the absolute path of the working tree
+//                the scope is read in, instead of the session's. The audit
+//                takes the release PR's worktree; a scope run, that of a
+//                branch that changes this script or
+//                `cargo xtask release-scope`.
 //
 // The agent types below resolve from the definitions the session loaded at its
-// start, so the session that runs this workflow must have started after
-// `.claude/agents/pr-reviewer.md`, `release-verifier.md` and
-// `release-auditor.md` were on the checked-out branch. A change to this script alone needs no new session: the
-// call names it by `scriptPath`.
+// start. An agent whose definition the range changed is told to read it at the
+// head first (`run` below), and the call names a changed script by
+// `scriptPath`, so neither change needs a new session.
 //
 // Every stage takes the diff from the local tree (`git diff`), never from
 // `gh pr diff` or the `files` field of `gh pr view`, which GitHub caps.
@@ -101,19 +92,17 @@ const FROM = args ? text_arg(args.from) : null
 const VERSION = args ? text_arg(args.version) : null
 const HOST_RUNS = args ? text_arg(args.host_runs) : null
 const TREE = args ? text_arg(args.tree) : null
-const DEFAULT_MAX_AGENTS = 250
-const MAX_AGENTS =
-    args && Number.isInteger(args.max_agents) && args.max_agents > 0
-        ? args.max_agents
-        : DEFAULT_MAX_AGENTS
 
 if (MODE === null) return { error: "args.mode must be 'full', 'scope', or 'audit'" }
 if (FROM === null) return { error: 'args.from must name the previous release tag' }
 if (VERSION === null || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(VERSION)) {
     return { error: 'args.version must be the target version X.Y.Z' }
 }
-if (TREE !== null && (MODE !== 'scope' || !TREE.startsWith('/'))) {
-    return { error: 'args.tree is an absolute path, and only scope mode takes it' }
+if (TREE !== null && (MODE === 'full' || !TREE.startsWith('/'))) {
+    return { error: 'args.tree is an absolute path, and full mode does not take it' }
+}
+if (HOST_RUNS !== null && !HOST_RUNS.startsWith('/')) {
+    return { error: 'args.host_runs is an absolute path' }
 }
 
 const TAG = 'v' + VERSION
@@ -215,16 +204,10 @@ const FINDINGS_SCHEMA = {
 
 const VERDICT_SCHEMA = {
     type: 'object',
-    required: ['defect', 'refuted', 'predates', 'confidence', 'evidence'],
+    required: ['defect', 'refuted', 'confidence', 'evidence'],
     properties: {
         defect: { type: 'integer', description: 'The number the prompt gives the defect.' },
         refuted: { type: 'boolean' },
-        predates: {
-            type: 'boolean',
-            description:
-                'The defect was already present at the previous release. Always false when ' +
-                'the prompt does not ask.',
-        },
         confidence: { enum: ['high', 'medium', 'low'] },
         evidence: { type: 'string' },
     },
@@ -295,9 +278,16 @@ let agent_calls = 0
 const failed_review = [] // shard and lens reviewers that returned nothing: unreviewed composition
 const failed_other = [] // auditor, renderer, notes, and verifier failures
 
+// The agent definitions the range changed, known once the scope is read: the
+// session may have loaded the old ones.
+const changed_agents = new Map()
+
 function run(prompt, opts) {
     agent_calls += 1
-    return agent(prompt, opts)
+    const file = changed_agents.get(opts.agentType)
+    const first = file ? 'Read your agent file first (`git show ' + file + '`); it governs ' +
+        'where it differs from the copy you were given.\n\n' : ''
+    return agent(first + prompt, opts)
 }
 
 const NESTED = ['core', 'services', 'runtime', 'abi', 'shared', 'apps']
@@ -543,8 +533,8 @@ if (
     list_digest('units', units, unit_fields) !== summary.units_digest
 ) {
     return {
-        error: 'the scope\'s units do not match the ' + summary.unit_count + ' first-parent ' +
-            'commits of ' + range + ': ' + units.length + ' units arrived, or a commit or its ' +
+        error: 'the scope\'s units do not match the ' + summary.unit_count + ' units of ' +
+            'the range ' + range + ': ' + units.length + ' units arrived, or a commit or its ' +
             'files differ; no plan was made',
     }
 }
@@ -614,6 +604,13 @@ if (current_milestone !== TAG) {
     }
 }
 
+for (const type of [INVESTIGATOR, REVIEWER, AUDITOR]) {
+    const path = '.claude/agents/' + type + '.md'
+    if (scope.range_files.some((f) => f.path === path && f.at_head)) {
+        changed_agents.set(type, scope.head + ':' + path)
+    }
+}
+
 // Every path a reviewer returns joins by string equality below, so normalize
 // the forms an agent may emit despite the schema description.
 const root_prefix = scope.repo_root.replace(/\/+$/, '') + '/'
@@ -632,21 +629,19 @@ const open_issue_numbers = new Set(scope.open_issues.map((i) => i.number))
 
 // ─── The audit (every mode but scope) ───
 
-// The known-issue candidates: in a full run, the defects an open Issue names
-// (a defect that predates the range has no Issue yet, so it is not one); in
-// audit mode, the Known Issues the release notes at the head list, which
-// record the maintainer's decision on the full run's list.
+// The known-issue candidates: in a full run, the defects an open Issue names;
+// in audit mode, the Known Issues the release notes at the head list.
 const audit_prompt = (candidates) => [
     'Release audit for ' + TAG + ' (mode ' + MODE + '): previous release ' + FROM + ' (' +
         scope.from_sha + '), candidate head ' + scope.head + '.',
     'Workspace version at the head ' + scope.version_at_head + ', at the previous release ' +
         scope.version_at_from + '; the head ' + (bumped ? 'carries' : 'predates') +
         ' the bump to ' + VERSION + '.',
-    'Release host-run report: ' + (HOST_RUNS ? '`' + HOST_RUNS + '`.' : 'none given.'),
+    'Report of the candidate checks: ' + (HOST_RUNS ? '`' + HOST_RUNS + '`.' : 'none given.'),
     MODE === 'audit'
         ? 'Known-issue candidates: the entries of the Known Issues section of ' +
-            '`docs/releases/' + TAG + '.md` at the head, which records the maintainer\'s ' +
-            'decision on the release review\'s list.'
+            '`docs/releases/' + TAG + '.md` at the head, checked out at `' +
+            scope.repo_root + '`.'
         : 'Known-issue candidates of the review (an open Issue names each defect):\n' +
             bullets(candidates, (k) => '- #' + k.number + ': ' + k.summary),
     'Units of the range:',
@@ -923,8 +918,8 @@ const lens_prompt = (lens) =>
     ].join('\n')
 
 // The agents the run makes before Verify (the scope's and the reviewers), and
-// after it: the plan `max_agents` bounds. Verify adds two per defect that can
-// block, outside that bound, a number no plan can know.
+// after it. Verify adds two per defect that can block, a number no plan can
+// know.
 const review_agents = shards.length + lenses.length
 const fixed_agents = scope_agents + review_agents + AFTER_VERIFY
 
@@ -948,14 +943,13 @@ const plan = {
     review_agents,
     agents_without_verify: fixed_agents,
     verify_agents_per_defect: VERIFY_LENSES.length,
-    max_agents: MAX_AGENTS,
 }
 
 log(
     TAG + ' ' + MODE + ': ' + scope.units.length + ' units, ' + scope.range_files.length +
         ' range files, ' + shard_files.length + ' multi-PR code files in ' + shards.length +
-        ' shards, ' + lenses.length + ' lenses; ' + fixed_agents + ' agents planned (ceiling ' +
-        MAX_AGENTS + '); the total is the plan plus 2 per defect that can block',
+        ' shards, ' + lenses.length + ' lenses; ' + fixed_agents + ' agents planned; the ' +
+        'total is the plan plus 2 per defect that can block',
 )
 
 if (MODE === 'scope') {
@@ -967,15 +961,6 @@ if (MODE === 'scope') {
             lens: lenses.length ? lens_prompt(lenses[0]) : null,
             audit: audit_prompt([]),
         },
-    }
-}
-
-if (fixed_agents > MAX_AGENTS) {
-    return {
-        error: 'the run plans ' + fixed_agents + ' agents before verification, over the ' +
-            'ceiling of ' + MAX_AGENTS + '; ask the maintainer, then run with a higher ' +
-            'max_agents',
-        plan,
     }
 }
 
@@ -1025,14 +1010,8 @@ function verify_prompt(group, lens) {
                 'stated, that the code or document already handles the case, or that the ' +
                 'evidence does not support the claim. refuted=false when you can point to the ' +
                 'place that exhibits the defect, and also when you can neither confirm nor ' +
-                'refute it; say so, with confidence low. Evidence must cite file:line. When the ' +
-                'defect stands, also judge whether it was already present at the previous ' +
-                'release ' + FROM + ': read the same place there (`git show ' + scope.from_sha +
-                ':<path>`) and set predates=true when it exhibits the same defect. A path ' +
-                'absent there may be a file the range renamed: before you judge, read the file ' +
-                'under the name it had there, one of its earlier names above or the name ' +
-                '`git diff --name-status -M -l0 ' + scope.from_sha + ' ' + scope.head +
-                '` pairs it with. Structured output only.',
+                'refute it; say so, with confidence low. Evidence must cite file:line. ' +
+                'Structured output only.',
         ].join('\n')
     }
     return [
@@ -1047,8 +1026,7 @@ function verify_prompt(group, lens) {
             'not a defect (docs/conventions.md § Findings: wrong or unsafe behaviour, a broken ' +
             'contract, or a document statement that would make its reader write wrong code). ' +
             'refuted=false when the location breaks it, and also when you can neither confirm ' +
-            'nor refute it; say so, with confidence low. Return predates=false: that judgement ' +
-            'is the reality refuter\'s. Structured output only.',
+            'nor refute it; say so, with confidence low. Structured output only.',
     ].join('\n')
 }
 
@@ -1077,7 +1055,7 @@ const nearest = (list, f, source) =>
 
 const new_record = (f, source) => ({
     ...f, prs: [...new Set(f.prs)], sources: [source], duplicates: 0, status: 'pending',
-    predates: false, votes: [], annotations: [],
+    votes: [], annotations: [],
 })
 
 function absorb(dup, f, source) {
@@ -1203,31 +1181,26 @@ await parallel(groups.map((group) => async () => {
         else if (all_refute) f.status = 'dropped'
         else if (refutes > 0) f.status = 'contested'
         else f.status = 'confirmed'
-        f.predates = valid.some((v) => v.lens === 'reality' && !v.refuted && v.predates)
         f.votes = valid
     })
 }))
 
 const dropped = all.filter((f) => f.status === 'dropped')
-// Only a confirmed defect that no open Issue names and that does not predate
-// the range blocks the release; it is recommended for a fix before the tag.
-// A defect an open Issue names, and a confirmed one that predates the range,
-// is a known issue by default. A contested or unverified finding goes to the
-// maintainer with the list, undecided.
-const findings = all.filter((f) => f.status === 'confirmed' && !f.predates)
-const predating = all.filter((f) => f.status === 'confirmed' && f.predates)
+// A confirmed defect that no open Issue names blocks the release and is fixed;
+// a defect an open Issue names is a known issue. A contested or unverified
+// finding is left to whoever coordinates the release.
+const findings = all.filter((f) => f.status === 'confirmed')
 const known = all.filter((f) => f.status === 'known')
 const undecided = all.filter((f) => f.status === 'contested' || f.status === 'unverified')
 for (const f of findings) f.recommendation = 'fix'
-for (const f of [...predating, ...known]) f.recommendation = 'known issue'
-for (const f of undecided) f.recommendation = 'maintainer to decide'
-const recorded = [...known, ...predating]
-for (const f of recorded) f.disposition = 'known issue'
+for (const f of known) f.recommendation = 'known issue'
+for (const f of undecided) f.recommendation = 'to be decided'
+for (const f of known) f.disposition = 'known issue'
 
 log(
     'Review done: ' + all.length + ' defects; ' + findings.length + ' blocking, ' +
-        predating.length + ' predating the range, ' + known.length + ' named by an open ' +
-        'Issue, ' + undecided.length + ' contested or unverified, ' + dropped.length +
+        known.length + ' named by an open Issue, ' + undecided.length +
+        ' contested or unverified, ' + dropped.length +
         ' dropped, ' + ledgered.length + ' in the ledger' +
         (failed_review.length ? '; failed reviewers: ' + failed_review.join(', ') : ''),
 )
@@ -1237,7 +1210,7 @@ log(
 phase('Audit')
 
 const candidates = []
-for (const f of recorded) {
+for (const f of known) {
     if (f.issue && !candidates.some((e) => e.number === f.issue)) {
         candidates.push({ number: f.issue, summary: f.claim })
     }
@@ -1273,7 +1246,7 @@ const known_issues = []
 for (const k of (audit && audit.known_issues) || []) {
     if (!known_issues.some((e) => e.number === k.number)) known_issues.push(k)
 }
-for (const f of recorded) {
+for (const f of known) {
     if (f.issue && !known_issues.some((e) => e.number === f.issue)) {
         known_issues.push({ number: f.issue, title: issue_title(f.issue), summary: f.claim })
     }
@@ -1293,12 +1266,10 @@ const stats = {
     shards: shards.length,
     lenses: lenses.map((l) => l.name),
     blocking: findings.length,
-    predating: predating.length,
     known: known.length,
     undecided: undecided.length,
     dropped: dropped.length,
     ledgered: ledgered.length,
-    max_agents: MAX_AGENTS,
     verify_agents,
     max_defects_per_refuter: group_size,
     get failed() {
@@ -1339,18 +1310,14 @@ const SYNTH_PROMPT = [
         'confidence, and evidence. Dropped and ledgered findings take one line each. The audit ' +
         'section lists each audit section with its verdict and items, then the known issues.',
     '',
-    'Headings, in this order: `# Release review: ' + TAG + '`, `## For the maintainer: fix ' +
-        'before the tag` (the blocking defects), `## Predating the range` (confirmed defects ' +
-        'already present at ' + FROM + '; known issues by default), `## Named by an open ' +
-        'Issue` (known issues; each names its Issue), `## Contested or unverified`, `## ' +
-        'Dropped by verification`, `## Ledger (not re-raised)`, `## Audit`. Write `(none)` ' +
-        'under an empty heading. Do not write verdict lines; the workflow appends them.',
+    'Headings, in this order: `# Release review: ' + TAG + '`, `## To fix` (the ' +
+        'blocking defects), `## Named by an open Issue` (known issues; each names its ' +
+        'Issue), `## Contested or unverified`, `## Dropped by verification`, `## Ledger (not ' +
+        're-raised)`, `## Audit`. Write `(none)` under an empty heading. Do not write verdict ' +
+        'lines; the workflow appends them.',
     '',
     'Blocking (JSON):',
     JSON.stringify(findings.map(for_render), null, 1),
-    '',
-    'Predating (JSON):',
-    JSON.stringify(predating.map(for_render), null, 1),
     '',
     'Named by an open Issue (JSON):',
     JSON.stringify(known.map(for_render), null, 1),
@@ -1386,8 +1353,7 @@ const NOTES_PROMPT = [
         ' ' + scope.head + '` for the ABI and protocol version constants ' +
         '(docs/conventions.md § ABI / wire-protocol versions names where they live; list each ' +
         'whose value changed, with its new value). Known Issues lists exactly the entries ' +
-        'below, each linking its Issue, or `None` when there are none; the release PR adds ' +
-        'the defects the maintainer decides to ship.',
+        'below, each linking its Issue, or `None` when there are none.',
     '',
     'PRs of the range:',
     bullets(scope.units, unit_line),
@@ -1419,7 +1385,7 @@ if (!drafted) {
 const body = synthesized
     ? synthesized.report
     : '# Release review: ' + TAG + '\n\nSynthesis agent returned no result; the raw findings ' +
-        'are in the `findings`, `predating`, `recorded`, `undecided`, `ledgered`, `dropped`, ' +
+        'are in the `findings`, `recorded`, `undecided`, `ledgered`, `dropped`, ' +
         'and `audit` fields.\n'
 
 notes_lines.push('Agents used: ' + agent_calls + ', of which ' + verify_agents +
@@ -1441,8 +1407,7 @@ return {
     report,
     notes: drafted ? drafted.notes : null,
     findings: findings,
-    predating: predating,
-    recorded: recorded,
+    recorded: known,
     undecided: undecided,
     ledgered: ledgered,
     dropped: dropped,

@@ -228,7 +228,9 @@ The order is fixed, and the later steps depend on the earlier ones:
 1. **Configuration.** devmgr turns bus mastering off on every function and bridge, whatever the
    firmware left there, then restores each function's saved configuration except Bus Master Enable,
    its message-signaled interrupts included, and compares the bus with what it saved. A device that
-   is gone or new takes the hotplug path.
+   is gone is withdrawn as a removed one. One that is new is only noted: its driver is bound with
+   the starts of step 4, since its file is on a disk that does not serve yet and no unit translates
+   for it.
 2. **The IOMMU.** devmgr starts a new IOMMU driver instance from the image copy it keeps and
    replays its records into it, as [device-management.md](device-management.md) § IOMMU Driver
    Restart describes, except that the instance adopts no unit. Where the unit is itself a PCI
@@ -239,13 +241,18 @@ The order is fixed, and the later steps depend on the earlier ones:
    saved, which a driver's bind never does, and the old instance is destroyed and its hold
    released. Without an IOMMU, only the bridges are left to do. When devmgr has to fail closed
    instead (§ DMA until the IOMMU is back), it restores the bridges once it has withdrawn every
-   confined device, since no commit will come and a function that ran unconfined needs them.
+   confined device, since no commit will come and a function that ran unconfined needs them. The
+   exception is a machine that ran with interrupt remapping on, as x86-64 does where the firmware
+   offers it. Every line and message there names a remapping entry, so without its IOMMU driver no
+   interrupt has a valid route, the root disk's included, and the machine cannot go on: devmgr
+   answers that the phase failed, and pwrmgr powers the machine off itself, with an abrupt end.
 3. **The kept drivers.** For each `block` driver, then `tpm` and `rtc`, devmgr turns on the
    function's bus mastering and sends `RESUME`.
-4. **The rest.** devmgr answers pwrmgr that the devices are back, and then starts the withdrawn
-   drivers again as it starts drivers at boot, from their files, which the disks now serve. pwrmgr
-   waits for none of them, since reading a file takes as long as the disk needs, and their clients
-   wait for them as after a crash. Each start turns bus mastering on at the point a bind does.
+4. **The rest.** devmgr answers pwrmgr that the devices are back, and then starts drivers as it
+   does at boot, from their files, which the disks now serve: the withdrawn ones, those of new
+   devices, and any kept driver that failed its `RESUME` and may be restarted. pwrmgr waits for
+   none of them, since reading a file takes as long as the disk needs, and their clients wait for
+   them as after a crash. Each start turns bus mastering on at the point a bind does.
 
 pwrmgr tells acpid once devmgr has answered, and acpid acknowledges its event line only then; until
 then the line is masked, and an event waits at its source (§ Wake Sources says what becomes of a
@@ -264,7 +271,8 @@ is held by its own bit. This order holds under both values of `dma-confinement`:
 - A function that was confined before the sleep is confined again before its bus mastering is on,
   or it is refused. It is never given unconfined DMA because its unit failed to come back, under
   `opportunistic` either. If the IOMMU driver cannot be started within its restart budget, devmgr
-  fails closed as it does at any other time, which withdraws every confined device.
+  fails closed as it does at any other time, which withdraws every confined device, or ends the
+  machine where interrupts depend on the IOMMU (§ After the wake).
 - A function that ran unconfined before the sleep, which `required` never allows, runs unconfined
   after it. For it step 2 protects nothing, and it is as exposed as it was before.
 
@@ -277,7 +285,7 @@ Nothing can be aborted once the machine has slept. devmgr sends each `RESUME` on
 most 60 s, longer than the 50 s after which `virtio-blk` itself gives a request up, so that a slow
 disk is not taken for a dead one. A kept driver that refuses or misses that bound is treated as one
 that died: devmgr kills and withdraws it, and what follows is what follows its death at any other
-time.
+time, except that a restart waits for step 4.
 
 - **The root disk.** Its driver is not restarted, since its loss is fatal. vfsd logs `FATAL: root
   filesystem lost` and exits, and svcmgr shuts the system down through pwrmgr as after any failure
@@ -296,11 +304,11 @@ svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, pwrmgr) hold no page that c
 and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last resort. It asks
 devmgr for the device phase one step at a time, a step being one driver withdrawn, suspended or
 resumed, the configuration, or one attempt to start the IOMMU driver, and devmgr answers each with
-whether another follows. The start of a withdrawn driver is no step. A step waits for one driver at
-most, for no longer than the 60 s of a `RESUME`, and reads no file, so the number of drivers does
-not enter pwrmgr's bound: it waits at most 180 s for one step, three times that, and takes devmgr
-for hung past it. Then pwrmgr aborts before the sleep, and after the wake it powers the machine off
-itself, with an abrupt end.
+whether another follows. No driver but the IOMMU's is started in a step, and that one from the copy
+devmgr keeps in memory. A step waits for one driver at most, for no longer than the 60 s of a
+`RESUME`, and reads no file, so the number of drivers does not enter pwrmgr's bound: it waits at
+most 180 s for one step, three times that, and takes devmgr for hung past it. Then pwrmgr aborts
+before the sleep, and after the wake it powers the machine off itself, with an abrupt end.
 
 ### Abort
 

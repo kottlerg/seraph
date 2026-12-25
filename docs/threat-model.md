@@ -1448,8 +1448,9 @@ that outlives it.
   from, on both. A client asks pwrmgr, under a badge right of its own. What a misuse costs is
   availability until something wakes the machine.
 - Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
-  again, apart from a RISC-V IOMMU's own function and the bridges above it, and a function that was
-  confined before the sleep is confined again or refused, under either value of `dma-confinement`
+  again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
+  function and the bridges above it are excepted. A function that was confined before the sleep is
+  confined again or refused, under either value of `dma-confinement`
   ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
   for one last ([power-management.md](power-management.md) § An event that arrives before the

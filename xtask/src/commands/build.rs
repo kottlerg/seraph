@@ -1212,6 +1212,7 @@ fn build_group(
 
     let flags_ref: Vec<&str> = flags.iter().map(String::as_str).collect();
     let mut env_owned = profile_env(args.arch, profile);
+    env_owned.extend(shadow_stack_wrapper(ctx, args.arch, profile)?);
     env_owned.extend(selection_env(args, &names));
     let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     if !args.skip_lints
@@ -1231,10 +1232,6 @@ fn build_group(
     }
     cmd.args(opt_level_config_flags(args));
     cmd.envs(env.iter().copied());
-    if let Some(wrapper) = shadow_stack_wrapper(ctx, args.arch, profile)?
-    {
-        cmd.env("RUSTC_WRAPPER", wrapper);
-    }
     if let Some(s) = seraph.as_ref()
     {
         s.apply_env(&mut cmd);
@@ -1469,6 +1466,7 @@ fn build_spec(ctx: &BuildContext, args: &BuildArgs, spec: &Spec) -> Result<()>
 
     let flags_ref: Vec<&str> = flags.iter().map(String::as_str).collect();
     let mut env_owned = profile_env(args.arch, spec.profile);
+    env_owned.extend(shadow_stack_wrapper(ctx, args.arch, spec.profile)?);
     env_owned.extend(selection_env(args, &[spec.name]));
     let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     if !args.skip_lints
@@ -1482,10 +1480,6 @@ fn build_spec(ctx: &BuildContext, args: &BuildArgs, spec: &Spec) -> Result<()>
     cmd.args(debug_config_flags(args, spec.name));
     cmd.args(opt_level_config_flags(args));
     cmd.envs(env.iter().copied());
-    if let Some(wrapper) = shadow_stack_wrapper(ctx, args.arch, spec.profile)?
-    {
-        cmd.env("RUSTC_WRAPPER", wrapper);
-    }
     if let Some(s) = seraph.as_ref()
     {
         // Routes RUSTC + RUSTC_WORKSPACE_WRAPPER through the shim,
@@ -1661,25 +1655,32 @@ fn profile_env(arch: Arch, profile: BuildProfile) -> Vec<(&'static str, String)>
     env
 }
 
-/// The `RUSTC_WRAPPER` of a build of `profile` for `arch`, installed: for the
-/// riscv64 kernel, the shim that has LLVM protect every function of each unit
-/// with the shadow stack, which the pinned rustc has no option for
-/// (rust-lang/rust#165215); for any other build none.
+/// `RUSTC_WRAPPER` for a build of `profile` for `arch` and its lint pass, with
+/// the wrapper installed: for the riscv64 kernel, the shim that has LLVM
+/// protect every function of each unit with the shadow stack, which the pinned
+/// rustc has no option for (rust-lang/rust#165215); for any other build none.
+/// The lint pass comes first and compiles `core` and `compiler_builtins` in
+/// full, which the build then reuses, so it needs the wrapper as the build does.
 ///
 /// # Errors
 ///
-/// The shim cannot be built or installed.
+/// The shim cannot be built or installed, or its path is not UTF-8.
 fn shadow_stack_wrapper(
     ctx: &BuildContext,
     arch: Arch,
     profile: BuildProfile,
-) -> Result<Option<PathBuf>>
+) -> Result<Option<(&'static str, String)>>
 {
     if arch != Arch::Riscv64 || profile != BuildProfile::Kernel
     {
         return Ok(None);
     }
-    rust_src::install_rustc_wrapper(ctx, "kernel-shim", rust_src::SHADOW_STACK_WRAPPER).map(Some)
+    let wrapper =
+        rust_src::install_rustc_wrapper(ctx, "kernel-shim", rust_src::SHADOW_STACK_WRAPPER)?;
+    let wrapper = wrapper
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", wrapper.display()))?;
+    Ok(Some(("RUSTC_WRAPPER", wrapper.to_owned())))
 }
 
 /// `rustflags` with the `-T` link argument that passes `script`, a linker

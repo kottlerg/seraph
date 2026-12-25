@@ -287,14 +287,14 @@ Mechanism). LLVM emits `sspush` and `sspopchk` for a function with its `hw-shado
 which the pinned rustc has no option to set
 ([rust-lang/rust#165215](https://github.com/rust-lang/rust/pull/165215)), so the build sets it:
 
-- The kernel build runs with `RUSTC_WRAPPER` set to `xtask/wrapper-shim`, installed as
-  `target/xtask/kernel-shim/shadow-stack-rustc`. It compiles each unit twice: to LLVM IR before any
-  LLVM pass, whose definitions are the unit's functions, and then for its artifacts, with LLVM's
-  `-forceattrs-csv-path` naming a list of those functions. LLVM's clones and merges of a function
-  inherit its attributes, so one list is complete.
+- The kernel build and its lint pass, which compiles `core` for both, run with `RUSTC_WRAPPER` set
+  to `xtask/wrapper-shim`, installed as `target/xtask/kernel-shim/shadow-stack-rustc`. It compiles
+  each unit twice: to LLVM IR before any LLVM pass, whose definitions are the unit's functions, and
+  then for its artifacts, with LLVM's `-forceattrs-csv-path` naming a list of those functions.
+  LLVM's clones and merges of a function inherit its attributes, so one list is complete.
 - `RUSTFLAGS` carries `-forceattrs-csv-path` with a placeholder that only the shim replaces, so a
   unit that reaches rustc without the shim stops the build instead of being built unprotected. Cargo
-  tracks the shim's path and not its content, so `cargo xtask clean` follows a change to the shim.
+  does not track the wrapper, so `cargo xtask clean --all` follows a change to the shim.
 - LLVM reports a listed name the module does not hold, and the shim makes any such report an error.
   The debug kernel is built as one codegen unit (`CARGO_PROFILE_DEV_CODEGEN_UNITS`), as the release
   kernel is, so that a unit's list and its module hold the same functions.

@@ -22,24 +22,25 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   without exactly one register range of 1 to `MAX_UNIT_REGISTER_PAGES` whole pages, an `IoPort`,
   more than one interrupt per unit, a missing endpoint, or a DMA capability. The driver reads no
   firmware table.
-- **Service.** The receive loop checks every request against `iommu_labels::TABLE`, the request gate's
-  table ([docs/ipc-design.md § Request Contract](../../../../docs/ipc-design.md#request-contract)),
-  and refuses one it does not admit, its caps deleted. Before the backend runs, the service
-  checks the unit or domain the request names, that an `ATTACH`'s requester ID is one the unit
-  translates (the first unit whose scope names it, else its segment's catch-all unit), that a
-  `MAP`'s cap is a Memory cap with the rights its access needs, that a range is page-aligned,
-  nonempty, within the unit's width, and clear of the domain's other ranges, and the bounds on
-  domains and ranges ([docs/limits.md](../../../../docs/limits.md)). It keeps a mapped cap while its
-  range is installed and deletes it at `UNMAP`, at `BLOCK`, or at once on a refusal. A
-  `MAP_RESERVED` range, a firmware-reserved range devmgr names by its physical address, is installed
-  at that address, read-write, with no cap; `UNMAP` refuses it and `BLOCK` withdraws it. A `MAP_MSI`
-  page, an interrupt file devmgr names by its physical address, is installed the same way by the
-  family's backend, under a bound of its own; VT-d's backend refuses it. A function attached twice
-  keeps its first domain; domain ID 0 is never given. An `ATTACH` names the handle (`data[2]`) and
-  the domain ID (`data[3]`) to take, 0 for either to have the driver pick the handle or the lowest
-  free ID, and replies the handle and the domain ID (`data[1]`); a handle or an ID another domain
-  holds, or one the unit does not have, is refused. A unit whose backend times out is treated as
-  failed and refuses every later request.
+- **Service.** The receive loop checks every request against `iommu_labels::TABLE`, the request
+  gate's table ([docs/ipc-design.md § Request
+  Contract](../../../../docs/ipc-design.md#request-contract)), and refuses one it does not admit,
+  its caps deleted. Before the backend runs, the service checks the unit or domain the request
+  names, that an `ATTACH`'s requester ID is one the unit translates (the first unit whose scope
+  names it, else its segment's catch-all unit), that a `MAP`'s cap is a Memory cap with the rights
+  its access needs, that a range is page-aligned, nonempty, within the unit's width, and clear of
+  the domain's other ranges, and the bounds on domains and ranges
+  ([docs/limits.md](../../../../docs/limits.md)). It keeps a mapped cap while its range is installed
+  and deletes it at `UNMAP`, at `BLOCK`, or at once on a refusal. A `MAP_RESERVED` range, a
+  firmware-reserved range devmgr names by its physical address, is installed at that address,
+  read-write, with no cap; `UNMAP` refuses it and `BLOCK` withdraws it. A `MAP_MSI` page, an
+  interrupt file devmgr names by its physical address, is installed the same way by the family's
+  backend, under a bound of its own; VT-d's backend refuses it. A function attached twice keeps its
+  first domain; domain ID 0 is never given. An `ATTACH` names the handle (`data[2]`) and the domain
+  ID (`data[3]`) to take, 0 for either to have the driver pick the handle or the lowest free ID, and
+  replies the handle and the domain ID (`data[1]`); a handle or an ID another domain holds, or one
+  the unit does not have, is refused. A unit whose backend times out is treated as failed and
+  refuses every later request.
 - **Interrupt remapping.** `REMAP_SETUP` sets up one remapping table for every unit, of a power of
   two of entries up to `MAX_REMAP_ENTRIES`, once (0 entries turns it off again), in the zeroed,
   physically contiguous memory of the Memory cap devmgr gives in `caps[0]` (at least 16 bytes an

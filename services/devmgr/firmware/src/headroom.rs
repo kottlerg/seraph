@@ -15,16 +15,36 @@
 
 use ipc::{devmgr_dma_errors, devmgr_dma_labels, devmgr_errors, devmgr_labels};
 
-/// The error devmgr's registry refuses `label` with while its `CSpace` is
+/// The error devmgr's registry refuses `op` with while its `CSpace` is
 /// short: `OUT_OF_RESOURCES` for `WATCH_CLASS`, each of which keeps a
-/// Notification; `None` for every other label. `SET_DRIVERS_DIR` keeps two
-/// directory caps at most, the drivers directory's and the platform tables',
-/// once per boot, `BIND_DRIVERS` one while its pass is pending, and the rest
-/// keep nothing past the reply.
+/// Notification; `None` for every other operation. `SET_DRIVERS_DIR` keeps
+/// two directory caps at most, the drivers directory's and the platform
+/// tables', once per boot, `BIND_DRIVERS` one while its pass is pending, and
+/// the rest keep nothing past the reply.
 #[must_use]
-pub fn registry_refusal(label: u64) -> Option<u64>
+pub fn registry_refusal(op: devmgr_labels::RegistryOp) -> Option<u64>
 {
-    (label == devmgr_labels::WATCH_CLASS).then_some(devmgr_errors::OUT_OF_RESOURCES)
+    use devmgr_labels::RegistryOp as Op;
+    match op
+    {
+        Op::WatchClass => Some(devmgr_errors::OUT_OF_RESOURCES),
+        Op::AcpiTable
+        | Op::HostBridge
+        | Op::SetDriversDir
+        | Op::ShutdownDevice
+        | Op::BindDrivers
+        | Op::MintClassSend
+        | Op::AcpiResources
+        | Op::RegionGrant
+        | Op::PciConfig
+        | Op::OscResult
+        | Op::BridgeWindows
+        | Op::PrtTable
+        | Op::Hotplug
+        | Op::Device
+        | Op::DeclineRestart
+        | Op::DeviceLocation => None,
+    }
 }
 
 /// The error devmgr's DMA thread refuses `op` with while its `CSpace` is
@@ -77,16 +97,11 @@ mod tests
     #[test]
     fn the_registry_refuses_only_a_class_watch()
     {
-        assert_eq!(
-            registry_refusal(devmgr_labels::WATCH_CLASS),
-            Some(devmgr_errors::OUT_OF_RESOURCES)
-        );
-        for label in (0..=64).chain([devmgr_errors::UNKNOWN_OPCODE])
+        for row in devmgr_labels::REGISTRY_TABLE.rows()
         {
-            if label != devmgr_labels::WATCH_CLASS
-            {
-                assert_eq!(registry_refusal(label), None, "label {label}");
-            }
+            let refusal = (row.opcode == devmgr_labels::WATCH_CLASS)
+                .then_some(devmgr_errors::OUT_OF_RESOURCES);
+            assert_eq!(registry_refusal(row.op), refusal, "label {}", row.opcode);
         }
     }
 

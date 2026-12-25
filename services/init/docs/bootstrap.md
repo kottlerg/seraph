@@ -335,11 +335,11 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     `QUERY_ENDPOINT` never yields `GRANT` for any name; a seed is `SEND`, and
     `SEND|GRANT` for the names that section lists.
 
-  `pwrmgr.shutdown`, `acpid.power`, `timed`, and, only in an image that stages pwrmgr's and
-  acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and `acpid.deny` are
-  published by svcmgr's provider path on each provider's launch (see
-  [`provides`](../../svcmgr/docs/service-definitions.md#provides)). Name constants are
-  centralised in `ipc::published_names`.
+  `pwrmgr.shutdown`, `acpid.power`, `timed`, and, only in an image that stages pwrmgr's and acpid's
+  test recipes (an svctest image or a test image), `pwrmgr.deny`, `acpid.deny` and the seed-only
+  `acpid.power.test` are published by svcmgr's provider path on each provider's launch (see
+  [`provides`](../../svcmgr/docs/service-definitions.md#provides)). Name constants are centralised
+  in `ipc::published_names`.
 - The wallclock chain and pwrmgr are **not** spawned by init. `timed`
   and `pwrmgr` are svcmgr-launched providers (`timed.svc` / `pwrmgr.svc`),
   brought up post-handover; each resolves its authority from devmgr at

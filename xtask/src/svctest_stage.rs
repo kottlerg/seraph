@@ -29,7 +29,8 @@
 //! is shorter than the default's, over the default one; logdisk's svctest
 //! recipe, which rotates at a smaller size, over the default one; pwrmgr's
 //! and acpid's test recipes, which publish the no-authority `pwrmgr.deny` and
-//! `acpid.deny` the refusal phases resolve, over the default ones; the test
+//! `acpid.deny` the refusal phases resolve and the `acpid.power.test` svctest
+//! seeds, over the default ones; the test
 //! class files of `system/config/devmgr/tests/` copied into
 //! `system/config/devmgr/classes/`; and the
 //! set's record, and its phase selection when it makes one, written into the
@@ -45,7 +46,8 @@
 //! stages no services layer: usertest is the leader of a sessiond session of
 //! the test profile, not a service. It copies sessiond's usertest recipe, which
 //! seeds sessiond the test seeds, over the default one; pwrmgr's and acpid's
-//! test recipes, which publish `pwrmgr.deny` and `acpid.deny`, over the
+//! test recipes, which publish `pwrmgr.deny`, `acpid.deny` and
+//! `acpid.power.test`, over the
 //! default ones; removes the terminal's recipe; and copies the test profile
 //! from `system/config/sessiond/usertest/` into `system/config/profiles/`,
 //! which sessiond starts at boot, and its image grants from there into

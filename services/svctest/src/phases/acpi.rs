@@ -20,7 +20,7 @@
 //! at least one boot function.
 //!
 //! The deny phase sends each label gated by `ACPI_AUTHORITY` on
-//! `devmgr.registry`, whose badge lacks it, and asserts `UNAUTHORIZED`: no
+//! `devmgr.registry`, whose badge lacks it, and asserts the refusal: no
 //! holder of the registry cap can take an operation region, reach a PCI
 //! function's configuration space, or replace what acpid pushed.
 //!
@@ -43,6 +43,7 @@ use ipc::gate::BadgeLayout;
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
+use crate::phases::devmgr::registry_check;
 use crate::runner::Phase;
 
 /// How long the host-bridge phase waits for devmgr to hold acpid's pushes:
@@ -105,8 +106,7 @@ impl Bridge
 fn query_bridge(devmgr: u64, ordinal: u64) -> Result<Bridge, u64>
 {
     let req = ipc::IpcMessage::builder(ipc::devmgr_labels::QUERY_HOST_BRIDGE)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-        .word(1, ordinal)
+        .word(0, ordinal)
         .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
@@ -195,36 +195,26 @@ fn host_bridges_phase(caps: &Caps)
     std::os::seraph::log!("acpi_host_bridges: found={found:?}");
 }
 
+/// Each label gated by `ACPI_AUTHORITY` is refused on `devmgr.registry` for
+/// that right.
 fn authority_deny_phase(caps: &Caps)
 {
-    let devmgr = caps.devmgr_registry;
-    assert!(devmgr != 0, "acpi deny: no devmgr.registry cap seeded");
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    for (label, name) in [
-        (
-            ipc::devmgr_labels::QUERY_ACPI_RESOURCES,
-            "QUERY_ACPI_RESOURCES",
-        ),
-        (ipc::devmgr_labels::ACPI_REGION_GRANT, "ACPI_REGION_GRANT"),
-        (ipc::devmgr_labels::ACPI_PCI_CONFIG, "ACPI_PCI_CONFIG"),
-        (ipc::devmgr_labels::OSC_RESULT, "OSC_RESULT"),
-        (ipc::devmgr_labels::BRIDGE_WINDOWS, "BRIDGE_WINDOWS"),
-        (ipc::devmgr_labels::PRT_TABLE, "PRT_TABLE"),
-        (ipc::devmgr_labels::ACPI_HOTPLUG, "ACPI_HOTPLUG"),
+    let check = registry_check(
+        caps.devmgr_registry,
+        "devmgr.registry",
+        "acpi_authority_deny",
+    );
+    for label in [
+        ipc::devmgr_labels::QUERY_ACPI_RESOURCES,
+        ipc::devmgr_labels::ACPI_REGION_GRANT,
+        ipc::devmgr_labels::ACPI_PCI_CONFIG,
+        ipc::devmgr_labels::OSC_RESULT,
+        ipc::devmgr_labels::BRIDGE_WINDOWS,
+        ipc::devmgr_labels::PRT_TABLE,
+        ipc::devmgr_labels::ACPI_HOTPLUG,
     ]
     {
-        let req = ipc::IpcMessage::builder(label)
-            .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-            .build();
-        // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(devmgr, &req, ipc_buf) }
-            .unwrap_or_else(|_| panic!("{name} ipc_call failed"));
-        assert_eq!(
-            reply.label,
-            ipc::devmgr_errors::UNAUTHORIZED,
-            "{name} without ACPI_AUTHORITY must reply UNAUTHORIZED"
-        );
-        assert!(reply.caps().is_empty(), "{name} deny must carry no cap");
+        check.refuses_missing_right(label);
     }
 }
 

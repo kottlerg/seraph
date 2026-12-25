@@ -56,7 +56,6 @@ use firmware::dma::{
     check_access,
 };
 use firmware::pci::FileUnreached;
-use ipc::badge::Badge;
 use ipc::devmgr_dma_labels::Op;
 use ipc::gate::{Admitted, gate};
 use ipc::recv_guard::RecvGuard;
@@ -64,6 +63,7 @@ use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, devmgr_dma_errors, devmgr_dma_labels, iommu_errors};
 
 use crate::iommu::{Iommu, IommuClient};
+use crate::{badge_of, delete_caps};
 
 /// The shared table, locked. A poisoned lock means the other thread panicked
 /// mid-operation; every table operation leaves the table consistent before it
@@ -697,24 +697,17 @@ fn serve(ep: u64, shared: &Shared)
         if !crate::headroom::hold()
             && let Some(code) = firmware::headroom::dma_refusal(req.op())
         {
-            release_caps(req.caps());
+            delete_caps(req.caps());
             slot.set_status(code);
             continue;
         }
         match req.op()
         {
             Op::Map => handle_map(&req, shared, ep, ipc_buf, &mut slot),
-            Op::Unmap => slot.set_status(unmap(shared, device_of(&req), req.word(0))),
-            Op::Faults => slot.set(faults(shared, device_of(&req))),
+            Op::Unmap => slot.set_status(unmap(shared, badge_of(&req), req.word(0))),
+            Op::Faults => slot.set(faults(shared, badge_of(&req))),
         }
     }
-}
-
-/// The badge `req` arrived with: the device badge the DMA table is keyed by,
-/// or, with a right set, a badge devmgr gives no device.
-fn device_of(req: &Admitted<'_, Op>) -> u64
-{
-    Badge::with_identity_bits(req.kind(), req.rights(), req.identity()).raw()
 }
 
 /// Serve a `DMA_MAP` on `ep`: map the carried Memory cap, which devmgr keeps
@@ -732,7 +725,7 @@ fn handle_map(req: &Admitted<'_, Op>, shared: &Shared, ep: u64, ipc_buf: *mut u6
         slot.set_status(devmgr_dma_errors::INVALID_REQUEST);
         return;
     };
-    let badge = device_of(req);
+    let badge = badge_of(req);
     let device_addr = match map(badge, req.word(0), cap, shared)
     {
         Ok(device_addr) => device_addr,
@@ -1119,14 +1112,5 @@ fn map_error_code(e: MapError) -> u64
         {
             devmgr_dma_errors::OUT_OF_RESOURCES
         }
-    }
-}
-
-/// Delete caps a request carried that the label does not take.
-fn release_caps(caps: &[u64])
-{
-    for &c in caps
-    {
-        let _ = syscall::cap_delete(c);
     }
 }

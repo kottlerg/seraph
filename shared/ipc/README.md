@@ -155,7 +155,11 @@ from `stop_labels::rows`. The requests served this way are:
 - logd's on its session minter and its sessions' endpoints (`log_labels::MINTER_TABLE`,
   `SESSION_TABLE`);
 - vfsd's on its session minter (`vfsd_labels::MINTER_TABLE`);
-- a filesystem driver's on its per-session endpoints (`fs_labels::ENDPOINT_TABLE`).
+- a filesystem driver's on its per-session endpoints (`fs_labels::ENDPOINT_TABLE`);
+- devmgr's on its registry, its drivers' query endpoints and its DMA endpoint
+  (`devmgr_labels::REGISTRY_TABLE`, `DRIVER_TABLE`, `devmgr_dma_labels::TABLE`);
+- acpid's on its service endpoint (`acpid_labels::TABLE`);
+- an IOMMU driver's on its service endpoint (`iommu_labels::TABLE`).
 
 Every other request moves to the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
 [#1918](https://github.com/kottlerg/seraph/issues/1918).
@@ -180,11 +184,10 @@ and the version words its clients send. The constant of a protocol served throug
 nothing and is checked nowhere: no code reads it, and it is no longer bumped. The constants fall
 into four categories, which describe a protocol until its server's move.
 Handshake-checked namespaces carry the version in their first-contact handshake, and the receiver
-rejects a mismatch; `devmgr_labels` and `devmgr_dma_labels` instead carry it in `data[0]` of every
-request, which devmgr checks each time, and `iommu_labels` does the same, checked by the IOMMU
-driver, as does `log_labels` for its labels `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`,
+rejects a mismatch; `log_labels` instead carries it in `data[0]` of each request of its labels
+`QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`,
 `QUERY_SLOT_IDENTITY`, `LOG_FLUSH`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` and
-`CRASH_ORIGIN`, checked by logd, and `acpid_labels`, checked by acpid.
+`CRASH_ORIGIN`, checked by logd.
 Only `ns_labels` is implicitly covered: its caps descend from the `vfsd_labels::GET_SYSTEM_ROOT_CAP`
 and `fs_labels::FS_MOUNT` handshakes, so
 the parent channel stands in for the version check. The remaining constants are markers that exist

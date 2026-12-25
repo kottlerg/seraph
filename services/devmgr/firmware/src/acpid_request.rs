@@ -4,14 +4,15 @@
 // services/devmgr/firmware/src/acpid_request.rs
 
 //! The requests acpid sends devmgr that its control thread runs, decoded
-//! from a message's label and the data words it carries
-//! (`ipc::devmgr_labels` states each request's layout).
+//! from an admitted request's operation and data words (`ipc::devmgr_labels`
+//! states each request's layout).
 //!
-//! The decode is over the words alone, so a word a request does not carry is
-//! a refusal and never reads as 0. It checks what a word can say: a selector
+//! The decode is over the words alone, so a request that carries other than
+//! its layout's words is refused, and no word reads as 0 for being absent. It checks what a word can say: a selector
 //! among its values, a field in its width, a count in its bound. Whether the
 //! sender may ask, and whether devmgr grants it, are judged elsewhere: the
-//! badge and version by the registry worker, the rest by [`crate::acpid`].
+//! first by the request gate (`ipc::devmgr_labels::REGISTRY_TABLE`), the rest
+//! by [`crate::acpid`].
 
 extern crate alloc;
 
@@ -19,7 +20,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use ipc::devmgr_errors as errors;
-use ipc::devmgr_labels as labels;
+use ipc::devmgr_labels::{self as labels, RegistryOp};
 
 use crate::acpi::SleepRegister;
 use crate::acpid::{
@@ -100,27 +101,34 @@ pub enum Request
     },
 }
 
-/// Decode the request of `label` whose message carries `words`, the version
-/// word first.
+/// Decode the request for `op` that carries `words`.
 ///
 /// # Errors
 ///
-/// The reply label: `INVALID_REQUEST` for a request shorter than its layout
-/// or with a word its layout does not allow, `UNKNOWN_OPCODE` for a label
+/// `INVALID_REQUEST`, the reply label, for a request of other words than its
+/// layout's or with a word its layout does not allow, and for an operation
 /// that is none of these requests.
-pub fn decode(label: u64, words: &[u64]) -> Result<Request, u64>
+pub fn decode(op: RegistryOp, words: &[u64]) -> Result<Request, u64>
 {
-    match label
+    match op
     {
-        labels::ACPI_REGION_GRANT => region_request(words),
-        labels::ACPI_PCI_CONFIG => config_request(words),
-        labels::OSC_RESULT => osc_request(words),
-        labels::BRIDGE_WINDOWS => windows_request(words),
-        labels::PRT_TABLE => prt_request(words),
-        labels::QUERY_HOST_BRIDGE => host_bridge_request(words),
-        labels::QUERY_ACPI_RESOURCES => resources_request(words),
-        labels::ACPI_HOTPLUG => hotplug_request(words),
-        _ => return Err(errors::UNKNOWN_OPCODE),
+        RegistryOp::RegionGrant => region_request(words),
+        RegistryOp::PciConfig => config_request(words),
+        RegistryOp::OscResult => osc_request(words),
+        RegistryOp::BridgeWindows => windows_request(words),
+        RegistryOp::PrtTable => prt_request(words),
+        RegistryOp::HostBridge => host_bridge_request(words),
+        RegistryOp::AcpiResources => resources_request(words),
+        RegistryOp::Hotplug => hotplug_request(words),
+        RegistryOp::AcpiTable
+        | RegistryOp::SetDriversDir
+        | RegistryOp::ShutdownDevice
+        | RegistryOp::BindDrivers
+        | RegistryOp::MintClassSend
+        | RegistryOp::Device
+        | RegistryOp::WatchClass
+        | RegistryOp::DeclineRestart
+        | RegistryOp::DeviceLocation => None,
     }
     .ok_or(errors::INVALID_REQUEST)
 }
@@ -128,7 +136,7 @@ pub fn decode(label: u64, words: &[u64]) -> Result<Request, u64>
 /// `ACPI_REGION_GRANT`; `None` for an unknown space.
 fn region_request(words: &[u64]) -> Option<Request>
 {
-    let &[_, space, base, len, ..] = words
+    let &[space, base, len] = words
     else
     {
         return None;
@@ -146,7 +154,7 @@ fn region_request(words: &[u64]) -> Option<Request>
 /// The offset and width are judged by [`crate::acpid::config_access`].
 fn config_request(words: &[u64]) -> Option<Request>
 {
-    let &[_, op, function, offset, width, value, ..] = words
+    let &[op, function, offset, width, value] = words
     else
     {
         return None;
@@ -170,7 +178,7 @@ fn config_request(words: &[u64]) -> Option<Request>
 /// 0 and 1, or a dword wider than 32 bits.
 fn osc_request(words: &[u64]) -> Option<Request>
 {
-    let &[_, segment, bus, evaluated, status, control, asked, ..] = words
+    let &[segment, bus, evaluated, status, control, asked] = words
     else
     {
         return None;
@@ -195,10 +203,11 @@ fn osc_request(words: &[u64]) -> Option<Request>
 }
 
 /// `BRIDGE_WINDOWS`; `None` for a malformed bridge, a count above
-/// `MAX_BRIDGE_WINDOWS` or past the words carried, or a malformed window.
+/// `MAX_BRIDGE_WINDOWS` or other than the windows carried, or a malformed
+/// window.
 fn windows_request(words: &[u64]) -> Option<Request>
 {
-    let &[_, segment, bus, count, ref triples @ ..] = words
+    let &[segment, bus, count, ref triples @ ..] = words
     else
     {
         return None;
@@ -207,26 +216,34 @@ fn windows_request(words: &[u64]) -> Option<Request>
     let count = usize::try_from(count)
         .ok()
         .filter(|&c| c <= labels::MAX_BRIDGE_WINDOWS)?;
+    if triples.len() != count.checked_mul(3)?
+    {
+        return None;
+    }
     Some(Request::Windows {
         segment,
         bus,
-        windows: windows_from_words(triples.get(..count.checked_mul(3)?)?)?,
+        windows: windows_from_words(triples)?,
     })
 }
 
-// The words before the table: the version, the bridge's segment and bus, the
-// mode, and the PCI-to-PCI bridge.
-const _: () = assert!(labels::PRT_TABLE_WORDS == 5 + PRT_DEVICES);
+// The words before the table: the bridge's segment and bus, the mode, and the
+// PCI-to-PCI bridge.
+const _: () = assert!(labels::PRT_TABLE_WORDS == 4 + PRT_DEVICES);
 
-/// `PRT_TABLE`; `None` for an unknown mode, or a malformed bridge or
-/// PCI-to-PCI bridge.
+/// `PRT_TABLE`; `None` for an unknown mode, a malformed bridge or
+/// PCI-to-PCI bridge, or a table of other than [`PRT_DEVICES`] words.
 fn prt_request(words: &[u64]) -> Option<Request>
 {
-    let &[_, segment, bus, mode, behind, ref table @ ..] = words
+    let &[segment, bus, mode, behind, ref table @ ..] = words
     else
     {
         return None;
     };
+    if table.len() != PRT_DEVICES
+    {
+        return None;
+    }
     let (segment, bus) = bridge(segment, bus)?;
     let mode = match mode
     {
@@ -244,14 +261,14 @@ fn prt_request(words: &[u64]) -> Option<Request>
         bus,
         bridge,
         mode,
-        table: Box::new(prt_from_words(table.get(..PRT_DEVICES)?)?),
+        table: Box::new(prt_from_words(table)?),
     })
 }
 
 /// `QUERY_HOST_BRIDGE`.
 fn host_bridge_request(words: &[u64]) -> Option<Request>
 {
-    let &[_, ordinal, ..] = words
+    let &[ordinal] = words
     else
     {
         return None;
@@ -263,7 +280,7 @@ fn host_bridge_request(words: &[u64]) -> Option<Request>
 /// registry worker answers or none.
 fn resources_request(words: &[u64]) -> Option<Request>
 {
-    let &[_, which, ..] = words
+    let &[which] = words
     else
     {
         return None;
@@ -281,7 +298,7 @@ fn resources_request(words: &[u64]) -> Option<Request>
 /// `ACPI_HOTPLUG`; `None` for an unknown event or a malformed address.
 fn hotplug_request(words: &[u64]) -> Option<Request>
 {
-    let &[_, event, port, ..] = words
+    let &[event, port] = words
     else
     {
         return None;
@@ -339,8 +356,8 @@ mod tests
         let requests: Vec<Request> = crate::tests::fuzz_inputs("devmgr-acpid", &["seeds"])
             .iter()
             .filter_map(|s| {
-                let (label, words) = property::acpid::message(s)?;
-                decode(label, &words).ok()
+                let (op, words) = property::acpid::message(s)?;
+                decode(op, &words).ok()
             })
             .collect();
         let kinds: [Kind; 10] = [
@@ -375,30 +392,37 @@ mod tests
     }
 
     // Defect caught: a request that carries fewer words than its layout is
-    // served with the missing words read as 0.
+    // served with the missing words read as 0, or one that carries more is
+    // served.
     #[test]
-    fn a_request_one_word_short_is_refused()
+    fn a_request_one_word_short_or_long_is_refused()
     {
         let mut prt = [0; labels::PRT_TABLE_WORDS];
-        prt[4] = labels::PRT_ROOT_BUS;
-        let whole: [(u64, &[u64]); 8] = [
-            (labels::ACPI_REGION_GRANT, &[0; 4]),
-            (labels::ACPI_PCI_CONFIG, &[0; 6]),
-            (labels::OSC_RESULT, &[0; 7]),
-            (labels::BRIDGE_WINDOWS, &[0, 0, 0, 2, 0, 0, 1, 1, 0, 1]),
-            (labels::PRT_TABLE, &prt),
-            (labels::QUERY_HOST_BRIDGE, &[0; 2]),
-            (labels::QUERY_ACPI_RESOURCES, &[0, labels::ACPI_SCI]),
-            (labels::ACPI_HOTPLUG, &[0; 3]),
+        prt[3] = labels::PRT_ROOT_BUS;
+        let whole: [(RegistryOp, &[u64]); 8] = [
+            (RegistryOp::RegionGrant, &[0; 3]),
+            (RegistryOp::PciConfig, &[0; 5]),
+            (RegistryOp::OscResult, &[0; 6]),
+            (RegistryOp::BridgeWindows, &[0, 0, 2, 0, 0, 1, 1, 0, 1]),
+            (RegistryOp::PrtTable, &prt),
+            (RegistryOp::HostBridge, &[0; 1]),
+            (RegistryOp::AcpiResources, &[labels::ACPI_SCI]),
+            (RegistryOp::Hotplug, &[0; 2]),
         ];
-        for (label, words) in whole
+        for (op, words) in whole
         {
-            assert!(decode(label, words).is_ok(), "label {label}");
-            assert_eq!(
-                decode(label, &words[..words.len() - 1]),
-                Err(errors::INVALID_REQUEST),
-                "label {label}"
-            );
+            assert!(decode(op, words).is_ok(), "{op:?}");
+            let mut long = words.to_vec();
+            long.push(0);
+            for sent in [&words[..words.len() - 1], &long]
+            {
+                assert_eq!(
+                    decode(op, sent),
+                    Err(errors::INVALID_REQUEST),
+                    "{op:?} of {} words",
+                    sent.len()
+                );
+            }
         }
     }
 
@@ -407,34 +431,34 @@ mod tests
     {
         let wide = 1 << 32;
         let past = labels::MAX_BRIDGE_WINDOWS as u64 + 1;
-        let mut windows = [0; 4 + 3 * (labels::MAX_BRIDGE_WINDOWS + 1)];
-        windows[3] = past;
-        let refused: [(u64, &[u64]); 13] = [
-            (labels::ACPI_REGION_GRANT, &[0, 2, 0, 1]),
-            (labels::ACPI_PCI_CONFIG, &[0, 2, 0, 0, 1, 0]),
-            (labels::ACPI_PCI_CONFIG, &[0, 0, wide, 0, 1, 0]),
-            (labels::OSC_RESULT, &[0, 0x1_0000, 0, 1, 0, 0, 0]),
-            (labels::OSC_RESULT, &[0, 0, 0x100, 1, 0, 0, 0]),
-            (labels::OSC_RESULT, &[0, 0, 0, 2, 0, 0, 0]),
-            (labels::OSC_RESULT, &[0, 0, 0, 1, wide, 0, 0]),
-            (labels::OSC_RESULT, &[0, 0, 0, 1, 0, 0, wide]),
-            (labels::BRIDGE_WINDOWS, &windows),
-            (labels::PRT_TABLE, &[2; labels::PRT_TABLE_WORDS]),
-            (labels::QUERY_ACPI_RESOURCES, &[0, labels::ACPI_PM1A_EVT]),
-            (labels::ACPI_HOTPLUG, &[0, 2, 0]),
-            (labels::ACPI_HOTPLUG, &[0, 0, wide]),
+        let mut windows = [0; 3 + 3 * (labels::MAX_BRIDGE_WINDOWS + 1)];
+        windows[2] = past;
+        let refused: [(RegistryOp, &[u64]); 13] = [
+            (RegistryOp::RegionGrant, &[2, 0, 1]),
+            (RegistryOp::PciConfig, &[2, 0, 0, 1, 0]),
+            (RegistryOp::PciConfig, &[0, wide, 0, 1, 0]),
+            (RegistryOp::OscResult, &[0x1_0000, 0, 1, 0, 0, 0]),
+            (RegistryOp::OscResult, &[0, 0x100, 1, 0, 0, 0]),
+            (RegistryOp::OscResult, &[0, 0, 2, 0, 0, 0]),
+            (RegistryOp::OscResult, &[0, 0, 1, wide, 0, 0]),
+            (RegistryOp::OscResult, &[0, 0, 1, 0, 0, wide]),
+            (RegistryOp::BridgeWindows, &windows),
+            (RegistryOp::PrtTable, &[2; labels::PRT_TABLE_WORDS]),
+            (RegistryOp::AcpiResources, &[labels::ACPI_PM1A_EVT]),
+            (RegistryOp::Hotplug, &[2, 0]),
+            (RegistryOp::Hotplug, &[0, wide]),
         ];
-        for (label, words) in refused
+        for (op, words) in refused
         {
             assert_eq!(
-                decode(label, words),
+                decode(op, words),
                 Err(errors::INVALID_REQUEST),
-                "label {label} words {words:?}"
+                "{op:?} words {words:?}"
             );
         }
         assert_eq!(
-            decode(labels::QUERY_DEVICE, &[0; 8]),
-            Err(errors::UNKNOWN_OPCODE)
+            decode(RegistryOp::Device, &[0]),
+            Err(errors::INVALID_REQUEST)
         );
     }
 }
@@ -443,86 +467,88 @@ mod tests
 mod proofs
 {
     //! Every request but `PRT_TABLE` and a `BRIDGE_WINDOWS` of more than one
-    //! window is proven on any words, one label at a time: all of them
+    //! window is proven on any words, one operation at a time: all of them
     //! in one problem take more than 12 GiB. A window is proven on any three
     //! words and a table's device on any word (`crate::acpid`'s `proofs`), so
     //! the loops over a push's windows and devices are left to the fuzz
     //! target `devmgr-acpid`, with a `PRT_TABLE`'s words before its table
     //! proven here over a table of zeros.
 
-    use super::labels;
+    use super::{RegistryOp, labels};
     use crate::property::acpid as property;
 
-    /// A request of `label` with any words, at most `N`.
-    fn holds_to<const N: usize>(label: u64)
+    /// A request for `op` with any words, at most `N`.
+    fn holds_to<const N: usize>(op: RegistryOp)
     {
         let words: [u64; N] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= N);
-        property::request_holds(label, &words[..len]);
+        property::request_holds(op, &words[..len]);
     }
 
-    /// Every label with no word: one that is no request, or a request too
-    /// short. The loop is the search of the property's 8 labels.
+    /// Every operation with no word: one that is none of these requests, or a
+    /// request too short. No loop runs past the property's 3 dwords.
     #[kani::proof]
-    #[kani::unwind(9)]
-    fn every_label_without_words_is_refused()
+    #[kani::unwind(5)]
+    fn every_operation_without_words_is_refused()
     {
-        property::request_holds(kani::any(), &[]);
+        let op: usize = kani::any();
+        kani::assume(op < property::OPS.len());
+        property::request_holds(property::OPS[op], &[]);
     }
 
     /// Every request of a fixed layout, one word past the longest, that of
-    /// `OSC_RESULT`. The loops are those over the 6 labels, the property's 8
-    /// labels and its 3 dwords.
+    /// `OSC_RESULT`. The loops are those over the 6 operations and the
+    /// property's 3 dwords.
     #[kani::proof]
     #[kani::unwind(9)]
     fn every_fixed_request_reads_as_its_layout()
     {
-        for label in [
-            labels::ACPI_REGION_GRANT,
-            labels::ACPI_PCI_CONFIG,
-            labels::OSC_RESULT,
-            labels::QUERY_HOST_BRIDGE,
-            labels::QUERY_ACPI_RESOURCES,
-            labels::ACPI_HOTPLUG,
+        for op in [
+            RegistryOp::RegionGrant,
+            RegistryOp::PciConfig,
+            RegistryOp::OscResult,
+            RegistryOp::HostBridge,
+            RegistryOp::AcpiResources,
+            RegistryOp::Hotplug,
         ]
         {
-            holds_to::<8>(label);
+            holds_to::<7>(op);
         }
     }
 
-    /// A `BRIDGE_WINDOWS` of no window, of one, of one cut short, and of more
-    /// than `MAX_BRIDGE_WINDOWS`, with any other words. The count is fixed in
-    /// each: with any count the vector's growth takes more than 12 GiB. The
-    /// loops are the walk over the window, by the decoder and by the property,
-    /// the search of the property's 8 labels, that over the 5 cases, and the
-    /// comparison of a window's 24 bytes.
+    /// A `BRIDGE_WINDOWS` of no window, of one, of one cut short, of one with a
+    /// word past it, and of more than `MAX_BRIDGE_WINDOWS`, with any other
+    /// words. The count is fixed in each: with any count the vector's growth
+    /// takes more than 12 GiB. The loops are the walk over the window, by the
+    /// decoder and by the property, that over the 6 cases, and the comparison
+    /// of a window's 24 bytes.
     #[kani::proof]
     #[kani::unwind(25)]
     fn every_push_of_one_window_reads_as_its_words()
     {
         let over = labels::MAX_BRIDGE_WINDOWS as u64 + 1;
-        for (count, len) in [(0, 4), (1, 7), (1, 6), (over, 7), (u64::MAX, 7)]
+        for (count, len) in [(0, 3), (1, 6), (1, 5), (1, 7), (over, 6), (u64::MAX, 6)]
         {
             let mut words: [u64; 7] = kani::any();
-            words[3] = count;
-            property::request_holds(labels::BRIDGE_WINDOWS, &words[..len]);
+            words[2] = count;
+            property::request_holds(RegistryOp::BridgeWindows, &words[..len]);
         }
     }
 
-    /// Every `PRT_TABLE` of at most its 37 words, any before the table and a
-    /// table of zeros. The loops are the 32 devices'.
+    /// Every `PRT_TABLE` of at most one word past its 36, any before the table
+    /// and a table of zeros. The loops are the 32 devices'.
     #[kani::proof]
     #[kani::unwind(38)]
     fn every_table_push_reads_as_its_header()
     {
-        let mut words = [0u64; labels::PRT_TABLE_WORDS];
-        for word in words.iter_mut().take(5)
+        let mut words = [0u64; labels::PRT_TABLE_WORDS + 1];
+        for word in words.iter_mut().take(4)
         {
             *word = kani::any();
         }
         let len: usize = kani::any();
         kani::assume(len <= words.len());
-        property::request_holds(labels::PRT_TABLE, &words[..len]);
+        property::request_holds(RegistryOp::PrtTable, &words[..len]);
     }
 }

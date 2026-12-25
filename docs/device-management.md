@@ -850,7 +850,7 @@ for every driver of a batch to report, die, or overrun the bound before it serve
 classes (devmgr's
 [responsibilities.md § Responsibilities](../services/devmgr/docs/responsibilities.md#responsibilities)
 gives the settle, the bound's derivation, and the serving order). `QUERY_DEVICE` selects one of a
-class's drivers by an optional instance ordinal in `data[1]` (absent means the first): the
+class's drivers by an instance ordinal in `data[0]` (0 is the first): the
 ordinal counts the served drivers of that class in PCI segment, bus, device, function order, is
 not stable across boots, and is fixed once the class settles. devmgr
 observes the death of every driver for the rest of the boot (an exit of its main thread, or a

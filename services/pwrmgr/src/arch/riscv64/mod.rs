@@ -43,9 +43,7 @@ pub fn resolve(bootstrap: &Bootstrap, ipc_buf: *mut u64) -> Option<Actuator>
     {
         return None;
     }
-    let msg = IpcMessage::builder(devmgr_labels::QUERY_SHUTDOWN_DEVICE)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-        .build();
+    let msg = IpcMessage::new(devmgr_labels::QUERY_SHUTDOWN_DEVICE);
     // SAFETY: `ipc_buf` is the kernel-registered per-thread IPC buffer.
     let reply = unsafe { ipc::ipc_call(registry, &msg, ipc_buf) };
     let _ = syscall::cap_delete(registry);

@@ -731,9 +731,7 @@ fn send_drivers_dir(
     ipc_buf: *mut u64,
 ) -> Result<u64, drivers_dir::Sent>
 {
-    let builder = IpcMessage::builder(ipc::devmgr_labels::SET_DRIVERS_DIR)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-        .cap(drivers_dir);
+    let builder = IpcMessage::builder(ipc::devmgr_labels::SET_DRIVERS_DIR).cap(drivers_dir);
     let builder = match tables_dir
     {
         Some(cap) => builder.cap(cap),

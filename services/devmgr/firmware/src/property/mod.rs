@@ -30,13 +30,25 @@
 //! templates, the Devicetree Specification 0.4), with the skip and end rules each
 //! decoder documents: the walk's steps one by one, and every iterator the decoder builds
 //! on the walk, in step with it.
+//!
+//! Two more properties cover the crate's decoders of bytes no firmware table
+//! holds, each with its own fuzz target and inputs: [`pci_holds`] the walk of
+//! PCI configuration space, which a device answers (`devmgr-pci`; the
+//! `proofs` of `pci.rs` and `scan.rs`), and [`acpid_holds`] the requests
+//! acpid sends (`devmgr-acpid`; the `proofs` of `acpid_request.rs` and
+//! `acpid.rs`).
 
 pub(crate) mod acpi;
+pub(crate) mod acpid;
 pub(crate) mod aml;
 pub(crate) mod dmar;
 pub(crate) mod dtb;
+pub(crate) mod pci;
 pub(crate) mod rimt;
 pub(crate) mod routes;
+
+pub use acpid::acpid_holds;
+pub use pci::pci_holds;
 
 /// Check the contract of every firmware-table decoder on `input`.
 ///

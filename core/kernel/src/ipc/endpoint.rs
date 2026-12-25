@@ -924,25 +924,14 @@ unsafe fn bind_next_sender(
         // dealloc_object(Thread)'s Exited mark and SYS_THREAD_STOP.
         // A timed call keeps its sleep-list entry: the timeout bounds the
         // reply park too.
-        // The receive serves this call on the caller's turn, taken before the
-        // rebind publishes.
-        // SAFETY: server is the running thread; caller is pinned; ep.lock is
-        // held with interrupts masked.
-        let prior_turn = unsafe { crate::sched::turn::take_turn(server, caller) };
         // SAFETY: caller is a valid Blocked TCB dequeued from the send queue;
         // server is the running thread.
         let committed =
             unsafe { crate::sched::commit_reply_rebind_under_local_lock(caller, parked, server) };
         if let Some(displaced) = committed
         {
-            // A displaced binding's caller gets back what is left of its turn.
-            // SAFETY: server is the running thread; displaced is null or
-            // pinned by the rebind's swap; prior_turn is the rebind's take.
-            unsafe { crate::sched::turn::give_displaced_turn(server, displaced, prior_turn) };
             return Some((BoundSender { cspace }, displaced));
         }
-        // SAFETY: as for take_turn above.
-        unsafe { crate::sched::turn::untake_turn(server, caller, prior_turn) };
         // Refused: the caller is dying or stopped, and nothing was published.
         // The send-queue dequeue above is the episode claim (and why a
         // concurrent cancel_ipc_block's unlink lost and did not stamp): a

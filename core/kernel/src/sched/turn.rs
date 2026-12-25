@@ -99,6 +99,37 @@ pub const fn holds_callers_turn(word: u64) -> bool
     word & LENT != 0 && ticks(word) > 0
 }
 
+/// Whose turn a thread that stops running, its turn kept, runs on
+/// ([`runs_on`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunsOn
+{
+    /// Its own turn or slice: it gives way, and a pass links ahead of it until
+    /// it is due.
+    Own,
+    /// A caller's: it serves a call, and links as a pass does, ahead of no
+    /// pass before it and behind none after it.
+    Callers,
+}
+
+/// Whose turn `tcb` runs on, read once, Relaxed: a claimant that takes the
+/// caller's turn back meanwhile leaves the thread one link of the other kind.
+///
+/// # Safety
+/// `tcb` is a valid thread.
+pub unsafe fn runs_on(tcb: *mut ThreadControlBlock) -> RunsOn
+{
+    // SAFETY: tcb is valid (contract); lent_turn is atomic.
+    if holds_callers_turn(unsafe { (*tcb).lent_turn.load(Ordering::Relaxed) })
+    {
+        RunsOn::Callers
+    }
+    else
+    {
+        RunsOn::Own
+    }
+}
+
 /// `word` with `more` ticks added, its tag kept.
 pub const fn with_more_ticks(word: u64, more: u64) -> u64
 {
@@ -316,7 +347,8 @@ pub unsafe fn keep_own_turn(server: *mut ThreadControlBlock)
 }
 
 /// The fair `server` takes the turn of the fair `caller` whose call it binds,
-/// before the binding publishes, so a claimant that wins the binding later
+/// before any claimant can win the binding: before it publishes, or, in a
+/// rebind, under the lock that keeps them out ([`rebind_reply`]). So a claimant
 /// finds the turn under the caller's tag. The caller keeps its own word's tag,
 /// so a turn it serves on that is given back to it goes on to its own caller.
 /// Returns the server's word before the take, for [`untake_turn`] and
@@ -413,12 +445,13 @@ unsafe fn drop_spent(server: *mut ThreadControlBlock)
     }
 }
 
-/// Undo [`take_turn`] for a bind that did not commit: `server` gets back the
+/// Undo [`lend_and_take_turn`] for a call whose park did not commit: the
+/// parked `server`, whose receive left it bound to no caller, gets back the
 /// word `prior` and `caller` what is left of its turn, unless a claimant
 /// already took the turn back.
 ///
 /// # Safety
-/// As for [`take_turn`]; `prior` is what it returned for this pair.
+/// As for [`lend_and_take_turn`]; `prior` is what it returned for this pair.
 pub unsafe fn untake_turn(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
@@ -447,6 +480,59 @@ pub unsafe fn untake_turn(
     }
 }
 
+/// Rebind the running `server`'s reply slot to `caller`, whose call its
+/// receive takes: the swap of `reply_tcb` publishes the binding (Release: the
+/// caller's wake-in-flight pin, set before, is visible to a claimant that
+/// Acquires it) and claims the binding it displaces, the server takes the
+/// caller's turn ([`take_turn`]), and the displaced caller gets back what is
+/// left of its own ([`give_displaced_turn`]). Returns the displaced caller, null
+/// for none.
+///
+/// A receive calls it once the rebind can no longer be refused, so it is never
+/// undone. The swap comes first, so that a claimant on the displaced caller's
+/// side that still wins the binding found that caller's turn in the server's
+/// word, and moved it back before its claim; one that comes after the swap wins
+/// nothing, and the turn moves back once, by its hand-back or by the rebind's.
+///
+/// # Safety
+/// As for [`take_turn`], with `server` the running thread and `caller`'s
+/// `sched_lock` held, which keeps the claimants of the new binding out until
+/// the turn has moved: one on the caller's side holds that lock
+/// ([`claim_as_caller`]), and the server's dealloc claims only once the server
+/// runs nowhere. The caller of this function releases the displaced caller,
+/// which the swap pins.
+pub unsafe fn rebind_reply(
+    server: *mut ThreadControlBlock,
+    caller: *mut ThreadControlBlock,
+) -> *mut ThreadControlBlock
+{
+    // SAFETY: the contract, which is rebind_reply_with's.
+    unsafe { rebind_reply_with(server, caller, || ()) }
+}
+
+/// [`rebind_reply`], with `amid` run between the swap and the turn's move, for
+/// a host test that runs another CPU's step there.
+///
+/// # Safety
+/// As for [`rebind_reply`].
+#[inline]
+unsafe fn rebind_reply_with(
+    server: *mut ThreadControlBlock,
+    caller: *mut ThreadControlBlock,
+    amid: impl FnOnce(),
+) -> *mut ThreadControlBlock
+{
+    // SAFETY: server valid (contract); reply_tcb is atomic.
+    let displaced = unsafe { (*server).reply_tcb.swap(caller, Ordering::AcqRel) };
+    amid();
+    // SAFETY: the contract, which is take_turn's.
+    let prior = unsafe { take_turn(server, caller) };
+    // SAFETY: server is the running thread (contract); displaced is null or
+    // pinned by the swap; prior is this rebind's take.
+    unsafe { give_displaced_turn(server, displaced, prior) };
+    displaced
+}
+
 /// A rebind of the running `server` displaced `displaced`, whose call it
 /// had not answered: give that caller back what is left of its turn. A
 /// [`take_turn`] that moved the next caller's turn in replaced it, so it is
@@ -459,7 +545,7 @@ pub unsafe fn untake_turn(
 /// `server` is the running thread's valid TCB. `displaced` is null or a valid
 /// TCB, pinned by the rebind's swap of `server`'s binding; `prior` is what
 /// `take_turn` returned for the rebind.
-pub unsafe fn give_displaced_turn(
+unsafe fn give_displaced_turn(
     server: *mut ThreadControlBlock,
     displaced: *mut ThreadControlBlock,
     prior: Option<u64>,
@@ -1227,6 +1313,61 @@ mod tests
         assert_eq!((word(rt), slice(rt)), (0, 10));
         assert_eq!(take(server, rt), None);
         assert_eq!(back(server, rt), Returned::NotHeld);
+    }
+
+    // Defect caught (#2612): a rebind whose turn moves and binding part, so that
+    // the server is left with the turn of a caller it is not bound to.
+    #[test]
+    fn a_rebind_moves_the_binding_and_both_callers_turns()
+    {
+        let bound = |server: *mut ThreadControlBlock| {
+            // SAFETY: a live TCB of the test.
+            unsafe { (*server).reply_tcb.load(Ordering::Relaxed) }
+        };
+        let early = tcb(CALLER, LEVEL, 5);
+        let late = tcb(CALLER + 1, LEVEL, 3);
+        let server = tcb(SERVER, LEVEL, 4);
+        lend(early);
+        lend(late);
+        // SAFETY: live TCBs of the test.
+        assert!(unsafe { rebind_reply(server, early) }.is_null());
+        assert_eq!(
+            (bound(server), word(server)),
+            (early, lender_tag(CALLER) | 5)
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { rebind_reply(server, late) }, early);
+        assert_eq!(
+            (bound(server), word(server)),
+            (late, lender_tag(CALLER + 1) | 3)
+        );
+        assert_eq!((word(early), word(late)), (5, 0));
+    }
+
+    // Defect caught (PR #2623's review): a rebind that takes the new caller's
+    // turn before it claims the binding it displaces, so that a claimant on the
+    // displaced caller's side wins that binding with the turn already swapped out
+    // of the server's word, and nobody gives it back.
+    #[test]
+    fn a_claim_beside_a_rebind_gives_the_displaced_callers_turn_back_once()
+    {
+        let early = tcb(CALLER, LEVEL, 5);
+        let late = tcb(CALLER + 1, LEVEL, 3);
+        let server = tcb(SERVER, LEVEL, 4);
+        lend(early);
+        lend(late);
+        // SAFETY: live TCBs of the test.
+        assert!(unsafe { rebind_reply(server, early) }.is_null());
+        let mut won = false;
+        // A claimant that re-read the binding before the rebind.
+        // SAFETY: as above.
+        let claim = || won = unsafe { claim_as_caller(server, early) };
+        // SAFETY: as above.
+        let displaced = unsafe { rebind_reply_with(server, late, claim) };
+        assert!(!won, "the rebind claimed the binding first");
+        assert_eq!(displaced, early);
+        assert_eq!((word(early), word(late)), (5, 0));
+        assert_eq!(word(server), lender_tag(CALLER + 1) | 3);
     }
 
     // Defect caught: a bind that moves no turn, over a call still unanswered,

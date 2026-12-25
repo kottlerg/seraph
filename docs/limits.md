@@ -798,7 +798,7 @@ Every entry here is `correct as is`; none is tracked.
 | svc-defs argv and env limit (`check_startup_blobs`) | `services/svcmgr/svc-defs/src/parse.rs` | argv and env together at most `ARGV_ENV_MAX_BYTES` | the process ABI's argv/env region | none | correct as is | None |
 | reconcile correlator (`ServiceTable::reserve`) | `services/svcmgr/src/definitions/reconcile.rs` | `DeathTag`, `(instance << 32) \| slot` | encoding artefact (slots are never reused; a stale post for a restarted instance is dropped on its instance) | none | correct as is | None |
 | endowment `CAPS_SLOTS`, `ROUND_DATA_WORDS`, `CAPS_ROUNDS` | `services/svcmgr/endowment/src/lib.rs` | 12 / `SUBSTRATE_HEADER_WORDS` + `NAME_WORDS` / derived | provably unreachable (enumerated roles; a round's name is bounded by the shared svcmgr name limit, `NAME_MAX`) | none | correct as is | None |
-| bootstrap badge | `shared/ipc/src/bootstrap.rs` (`draw_child_badge`) | 48 random bits of nonzero identity in the `u64` badge, a client badge with no right | ABI width (the badge's identity field) | none | correct as is | None |
+| bootstrap badge, and the badge of a `File`'s SEND on its process's release endpoint | `shared/ipc/src/badge.rs` (`Badge::draw_client`) | 48 random bits of nonzero identity in the `u64` badge, a client badge with no right | ABI width (the badge's identity field) | none | correct as is | None |
 
 ### vfsd and namespace
 
@@ -1116,7 +1116,7 @@ Every entry here is `correct as is`.
 | acpid's held hotplug events (`HotplugSlots`) and the hotplug thread's channel | `services/acpid/src/hotplug.rs`, `services/acpid/src/server.rs` | growable `Vec` and unbounded `mpsc` channel | provably unreachable (at most one event of each kind per slot device the namespace holds, a repeat dropped, and one call asked per slot) | one entry per held event | correct as is | None; an event that cannot be held is logged and dropped |
 | Platform records (`MAX_PLATFORM_RECORDS`, `MAX_RECORD_RESOURCES`, `MAX_INFO_BYTES`) | `services/devmgr/firmware/src/records.rs` | 64 records; 8 resources per record; 32 B of device info | tuning (QEMU describes four platform devices; the bound keeps a malformed table from growing devmgr's record set) | about 330 B per record | correct as is | None; a device past the set's bound is dropped, logged, and a description's further resources are dropped |
 | Platform description table (`MAX_TABLE_BYTES`, `MAX_PLATFORM_DEVICES`, `MAX_PLATFORM_KEY_BYTES`, `MAX_PLATFORM_RESOURCES`) | `services/devmgr/firmware/src/platform.rs` | 8192 B; 16 devices; 32 B key; 4 resources per device | encoding artefact for the key (the declaration's `MAX_PLATFORM_KEY_BYTES`), tuning for the rest (the one table in tree lists one device in under 1 KiB) | the parsed table for the boot | correct as is | None; a table past any bound is rejected whole, logged, and its module released |
-| `draw_child_badge` redraw | `shared/ipc/src/bootstrap.rs` | unbounded | provably unreachable (2^-48 per draw) | none | correct as is | None |
+| `Badge::draw_client` redraw | `shared/ipc/src/badge.rs` | unbounded | provably unreachable (2^-48 per draw) | none | correct as is | None |
 | riscv64 platform defaults | `services/devmgr/src/arch/riscv64/mod.rs` | QEMU `virt` constants | hardware spec (QEMU `virt`) | none | correct as is | Data-driven binding is #165 |
 
 ### Drivers

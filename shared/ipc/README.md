@@ -154,18 +154,23 @@ from `stop_labels::rows`. The requests served this way are:
 - crashd's on its live-core endpoint (`crashd_labels::TABLE`), and the faults it receives
   (`FAULT_TABLE`);
 - a debugger's, the faults of the threads it binds (`procmgr_labels::DEBUGGER_TABLE`);
-- the `stopsrc` test fixture's (`stopsrc_labels::TABLE`);
+- the `stopsrc`, `memhog` and `crasher` test fixtures' (`stopsrc_labels::TABLE`,
+  `memhog_labels::TABLE`, `restart_probe_labels::TABLE`), and the `leader` fixture's (a table of its
+  own);
 - memmgr's, on its one endpoint (`memmgr_labels::TABLE`), a fault message included;
 - the view service's on its request, jobs and namespace endpoints (`viewd_labels::TABLE`), and on
   its tmpfs and apps endpoints (`namespace_protocol::driver::TABLE`);
 - procmgr's (`procmgr_labels::TABLE`), and the faults of its crash endpoint while no crash service
   is registered (`CRASH_TABLE`);
 - logd's on the master log endpoint and its sessions' endpoints (`log_labels::TABLE`,
-  `SESSION_TABLE`);
+  `SESSION_TABLE`), and init-logd's on the master endpoint before the handover
+  (`init_log::TABLE`);
 - vfsd's on its service endpoint (`vfsd_labels::TABLE`), and on its namespace endpoint and its
   sessions' endpoints (`namespace_protocol::driver::TABLE`);
 - a filesystem driver's on its service endpoint and its per-session endpoints
   (`namespace_protocol::driver::TABLE`);
+- a filesystem driver's on a process's release endpoint, which std's release handler serves
+  (`fs_release::TABLE`);
 - the faults memmgr redirects to swapd (`swapd_labels::TABLE`);
 - devmgr's on its registry, its drivers' query endpoints and its DMA endpoint
   (`devmgr_labels::REGISTRY_TABLE`, `DRIVER_TABLE`, `devmgr_dma_labels::TABLE`);
@@ -193,7 +198,7 @@ Until its server serves its requests through the request gate
 or a payload shape changed. The change that moves a server to the gate removes the constant's checks
 and the version words its clients send. The constant of a protocol served through the gate names
 nothing and is checked nowhere: no code reads it, and it is no longer bumped. The constants fall
-into three categories, which describe a protocol until its server's move. Handshake-checked
+into two categories, which describe a protocol until its server's move. Handshake-checked
 namespaces carry the version in their first-contact handshake, and the receiver rejects a mismatch.
 The remaining constants are markers that exist for the bump discipline. `STREAM_LABELS_VERSION` is
 in practice marker-only: every process that holds a stream cap has it pre-installed, in

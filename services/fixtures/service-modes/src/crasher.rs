@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use ipc::{IpcMessage, restart_probe_labels};
+use ipc::IpcMessage;
+use ipc::gate::gate;
+use ipc::restart_probe_labels::{self, Op};
 
 pub fn main()
 {
@@ -259,7 +261,8 @@ enum NonceRecord
 /// The `worker-fault` role: take the provided name's service endpoint from
 /// bootstrap slot 0, draw this instance's nonce, write it to
 /// [`INSTANCE_FILE`] and read it back when `record` says so, and serve
-/// `restart_probe_labels` until a `PROBE_FAULT_WORKER` request, after which a
+/// the requests the gate admits (`restart_probe_labels::TABLE`) until a
+/// `PROBE_FAULT_WORKER` request, after which a
 /// worker thread faults while the main thread parks.
 fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64, record: NonceRecord) -> !
 {
@@ -298,27 +301,18 @@ fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64, record: NonceRecord) ->
             }
         };
         guard.on_success();
-        for &c in msg.caps()
+        let op = gate(&restart_probe_labels::TABLE, &msg).map(|request| request.op());
+        let reply = match op
         {
-            let _ = syscall::cap_delete(c);
-        }
-        let reply = match msg.label
-        {
-            restart_probe_labels::PROBE_INSTANCE =>
-            {
-                IpcMessage::builder(restart_probe_labels::SUCCESS)
-                    .word(0, nonce)
-                    .build()
-            }
-            restart_probe_labels::PROBE_FAULT_WORKER =>
-            {
-                IpcMessage::new(restart_probe_labels::SUCCESS)
-            }
-            _ => IpcMessage::new(restart_probe_labels::UNKNOWN_OPCODE),
+            Ok(Op::ProbeInstance) => IpcMessage::builder(restart_probe_labels::SUCCESS)
+                .word(0, nonce)
+                .build(),
+            Ok(Op::FaultWorker) => IpcMessage::new(restart_probe_labels::SUCCESS),
+            Err(refused) => refused.reply(),
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-        if msg.label == restart_probe_labels::PROBE_FAULT_WORKER
+        if op == Ok(Op::FaultWorker)
         {
             fault_worker(&worker);
         }

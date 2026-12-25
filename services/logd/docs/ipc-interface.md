@@ -417,7 +417,8 @@ cap, sends no bit and is never refused.
 One-shot init-logd → real-logd state transfer. Documented in
 [`handover-protocol.md`](handover-protocol.md). real-logd is the caller,
 not a handler: its request gate has no row for this label, and refuses it as
-unknown. init-logd is the only receiver of the label.
+unknown. init-logd alone serves the label, by a row of its own gate's table
+(`ipc::init_log::TABLE`).
 
 ### `log_labels::GET_LOG_CAP` (12) — legacy
 
@@ -426,8 +427,8 @@ compatibility but no caller in the current codebase issues it
 (every spawn receives a pre-installed badged SEND cap in
 `ProcessInfo.log_send_cap`, per
 [`docs/process-lifecycle.md`](../../../docs/process-lifecycle.md) § ProcessInfo / InitInfo
-Handover Discipline). logd's request gate has no row for it and refuses it as
-unknown, with no capability in the reply.
+Handover Discipline). Neither logd's request gate nor init-logd's has a row for
+it, so each refuses it as unknown, with no capability in the reply.
 
 ## History
 

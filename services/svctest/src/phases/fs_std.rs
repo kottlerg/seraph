@@ -6,6 +6,7 @@
 //! `std::fs` surface (PAL layer over the FS-IPC contract).
 
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 const STD_BULK_LEN: usize = 16 * 1024;
@@ -694,7 +695,9 @@ struct FakeFsReport
 /// While that `FS_READ_MEMORY` is still unanswered, so its cookie is
 /// mid-read, the fake sends a release of the cookie on `/a`'s SEND, which
 /// names a `File` that holds no such page and is acked at once, and then
-/// two on `/b`'s. The child exits through `std::process::exit` holding both
+/// two on `/b`'s. Between the two files' releases it sends `/a`'s SEND what the
+/// release endpoint's gate refuses ([`release_gate_refuses`]).
+/// The child exits through `std::process::exit` holding both
 /// `File`s, so its exit hook must send one `FS_CLOSE` on each open.
 pub fn std_release_matched_by_open_phase(_: &Caps)
 {
@@ -967,6 +970,7 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
             }
             let cookie = msg.word(1);
             report.cross = Some(release_once(releases[0], cookie));
+            release_gate_refuses(releases[0]);
             report.own = Some((
                 release_once(releases[1], cookie),
                 release_once(releases[1], cookie),
@@ -1046,6 +1050,32 @@ fn release_once(release: u64, cookie: u64) -> ReleaseReply
     })
     .join()
     .expect("fake fs: release thread panicked")
+}
+
+/// The release handler of the `File` whose release SEND is `release` refuses,
+/// by its request gate (`ipc::fs_release::TABLE`), a label it does not serve,
+/// the driver's own labels among them, and a release with no cookie or a word
+/// past it. The SEND a driver holds carries no `GRANT` and one badge of the
+/// kind the table admits, whose rows ask no right, so no driver can send the
+/// gate's other refusals. From a helper thread, as [`release_once`].
+fn release_gate_refuses(release: u64)
+{
+    use ipc::fs_labels::{FS_READ_MEMORY, FS_RELEASE_MEMORY};
+
+    std::thread::spawn(move || {
+        let check = GateCheck {
+            table: &ipc::fs_release::TABLE,
+            send: release,
+            server: "std's release handler",
+            phase: "std_release_matched_by_open",
+        };
+        check.refuses_unknown_label();
+        check.refuses_other_label(FS_READ_MEMORY);
+        check.refuses_too_few_words(FS_RELEASE_MEMORY);
+        check.refuses_extra_words(FS_RELEASE_MEMORY);
+    })
+    .join()
+    .expect("fake fs: release gate thread panicked");
 }
 
 /// The index, from 0, of the `write-child`'s `FS_WRITE_MEMORY` the fake fs

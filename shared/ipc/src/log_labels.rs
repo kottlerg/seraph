@@ -40,10 +40,10 @@ use crate::stream_labels::{STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME};
 ///
 /// The number is kept for a request for a freshly minted badged SEND cap on
 /// the log endpoint, which no caller issues: every process's badged cap
-/// arrives pre-installed in `ProcessInfo.log_send_cap`. [`TABLE`] holds no
-/// row of it, so real-logd's request gate refuses it as an unknown label, and
-/// init-logd answers it with an empty reply; neither reply carries a cap, so
-/// an out-of-tree caller fails closed (see
+/// arrives pre-installed in `ProcessInfo.log_send_cap`. Neither [`TABLE`],
+/// real-logd's, nor `crate::init_log::TABLE`, init-logd's, holds a row of it,
+/// so the request gate of either refuses it as an unknown label, with no cap
+/// in the reply, and an out-of-tree caller fails closed (see
 /// `services/logd/docs/ipc-interface.md`).
 pub const GET_LOG_CAP: u64 = 12;
 
@@ -1016,9 +1016,9 @@ const ROWS: [Row<LogOp>; 17] = [
 ];
 
 /// The table logd checks every request on the master log endpoint against
-/// before it serves it. A label with no row ([`GET_LOG_CAP`],
-/// [`HANDOVER_PULL`] and [`HANDOVER_RELEASE`] among them, which init-logd
-/// alone answers) is refused `crate::gate::Refusal::UnknownLabel`, and a
+/// before it serves it. A label with no row ([`GET_LOG_CAP`] among them, and
+/// [`HANDOVER_PULL`] and [`HANDOVER_RELEASE`], which init-logd alone serves,
+/// by `crate::init_log::TABLE`) is refused `crate::gate::Refusal::UnknownLabel`, and a
 /// label on a badge of another kind than its rows'
 /// `crate::gate::Refusal::WrongKind`. Specified in
 /// `services/logd/docs/ipc-interface.md` § Endpoint.

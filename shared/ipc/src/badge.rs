@@ -214,6 +214,31 @@ impl Badge
         )
     }
 
+    /// A client badge with no right over 48 random bits of nonzero identity,
+    /// for a minter that tells its clients apart by the exact badge: a random
+    /// identity, unlike a count, tells a client nothing of how many the minter
+    /// has served, and a nonzero one is no un-badged SEND's (0). `None` when
+    /// the kernel's entropy draw fails.
+    #[must_use]
+    pub fn draw_client() -> Option<Self>
+    {
+        Self::client_from(|| syscall::random_u64().ok())
+    }
+
+    /// [`Badge::draw_client`] over the words `random` gives, drawn again while
+    /// the identity is 0, at 2^-48 a draw.
+    fn client_from(mut random: impl FnMut() -> Option<u64>) -> Option<Self>
+    {
+        loop
+        {
+            let badge = Self::with_identity_bits(Kind::CLIENT, Rights::NONE, random()?);
+            if badge.identity() != 0
+            {
+                return Some(badge);
+            }
+        }
+    }
+
     /// The badge `raw` is: its kind, rights and identity, each within its
     /// field.
     #[must_use]
@@ -627,6 +652,19 @@ const _: () = core::assert!(
 mod tests
 {
     use super::*;
+
+    // Defect caught: a drawn client badge with a kind or a right among its
+    // random bits, whose every request its minter's gate refuses or, worse,
+    // serves as an authority's; or one of identity 0, an un-badged SEND's.
+    #[test]
+    fn a_drawn_badge_is_a_clients_with_no_right_and_an_identity()
+    {
+        let mut words = [0, 0xFFFF << 48, u64::MAX].into_iter();
+        let badge = Badge::client_from(|| words.next());
+        assert_eq!(badge, Badge::new(Kind::CLIENT, Rights::NONE, IDENTITY_MASK));
+        assert!(badge.is_some());
+        assert_eq!(Badge::client_from(|| None), None);
+    }
 
     // Defect caught: an encoder that spills an identity bit past bit 47 into
     // the rights field instead of refusing it, so an identity minter mints

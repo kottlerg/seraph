@@ -174,6 +174,8 @@ Options:
           Guest RISC-V paging-mode ceiling (riscv64 only; ignored on `x86_64`). The kernel negotiates the highest advertised mode at boot, so this selects the mode a run exercises [default: sv48] [possible values: sv39, sv48, sv57]
       --riscv-zkr <RISCV_ZKR>
           Whether the guest RISC-V CPU implements the Zkr entropy source (riscv64 only; ignored on `x86_64`). `off` boots the kernel's hardware-RNG path without a source: its probe of the `seed` CSR traps and the pool seeds from the firmware boot seed and jitter [default: on] [possible values: on, off]
+      --riscv-zicfiss <RISCV_ZICFISS>
+          Whether the guest RISC-V CPU implements Zicfiss shadow stacks (riscv64 only; ignored on `x86_64`). `on` boots the kernel on shadow stacks when the firmware grants them; `off` boots it without, as on a hart that lacks the extension [default: on] [possible values: on, off]
       --idle-wait <IDLE_WAIT>
           Whether the guest CPU offers the monitored wait the kernel's idle loop waits in (`MONITOR`/`MWAIT` on `x86_64`, Zawrs on riscv64). `on` boots the polling idle and the IPI-free wake of an idle CPU (core/kernel/docs/scheduler.md "Idle Thread"); under TCG an idle vCPU then spins on its host thread. `off` boots the halting idle [default: off] [possible values: off, on]
       --x86-paging <X86_PAGING>
@@ -293,6 +295,15 @@ Options:
           Possible values:
           - on:  Implement `Zkr` (`zkr=on`) — the default
           - off: Leave `Zkr` out (`zkr=off`)
+          
+          [default: on]
+
+      --riscv-zicfiss <RISCV_ZICFISS>
+          Whether the guest RISC-V CPU implements Zicfiss shadow stacks (riscv64 only; ignored on `x86_64`). `on` boots the kernel on shadow stacks when the firmware grants them; `off` boots it without, as on a hart that lacks the extension
+
+          Possible values:
+          - on:  Implement `Zicfiss` (`zicfiss=on`) — the default
+          - off: Leave `Zicfiss` out (`zicfiss=off`)
           
           [default: on]
 
@@ -468,7 +479,7 @@ Run Seraph's tests: without a case, check formatting and lint the test code (and
 Usage: xtask test [OPTIONS] [CASE]
 
 Arguments:
-  [CASE]  The host-driven QEMU case to run against the populated sysroot (see xtask/README.md for each). Without a case or `--cell`, `test` checks formatting, lints the test code (and over the whole workspace the host crates) and runs the unit tests [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, tpm, shutdown, debug-port]
+  [CASE]  The host-driven QEMU case to run against the populated sysroot (see xtask/README.md for each). Without a case or `--cell`, `test` checks formatting, lints the test code (and over the whole workspace the host crates) and runs the unit tests [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, zicfiss, tpm, shutdown, debug-port]
 
 Options:
       --cell <TESTER>            Run every case the CI validate cell of TESTER runs on `--arch`, in the registry's order, each whatever another's outcome, and fail when one failed [possible values: svctest, usertest, ktest]
@@ -516,6 +527,7 @@ Arguments:
           - blk-stall:       The virtio-blk driver logs a request that stays in flight, and finds a completion whose interrupt never arrives
           - launch-stall:    svcmgr retries a restart whose binary was not read while the root filesystem stalls, and the restart completes once it ends
           - cet:             The kernel's CET supervisor shadow stacks, under KVM (`x86_64` only)
+          - zicfiss:         The kernel's Zicfiss supervisor shadow stacks, and the kernel on a CPU without them (`riscv64` only)
           - tpm:             The TPM 2.0 driver behind `tpm-tis` and `tpm-crb` (`x86_64` only)
           - shutdown:        The machine shuts down for each cause: a reboot, the power button, and the death of each core or critical service
           - debug-port:      The debug port's transport, then the GDB stub driven by the host's GDB over it

@@ -651,7 +651,7 @@ ok build wait_host=["7"] host_override
 ok build arch=["x86_64"] release component=["kernel"] debug=["kernel"] skip_lints wait_host=["7"] host_override
 
 ["run"]
-ok-all run arch=default["x86_64"] cpus=default["4"] threads_per_core=default["1"] numa_nodes=default["1"] mem=default["512"] riscv_mmu=default["sv48"] riscv_zkr=default["on"] idle_wait=default["off"] x86_paging=default["4"] x86_shadow_stack=default["off"] iommu=default["attached"] second_disk_shared_line=default test_devices=default icount=default ktest_only_ok=default gdb=default debug_listen=default verbose=default parallel=default["1"] timeout=default["30"] fail=default["SOME TESTS FAILED|KERNEL EXCEPTION|FATAL:|PANIC( at |: )|=== WATCHDOG|entropy: SELFTEST FAIL"] hold_on_hang=default fail_grace_secs=default["10"] host_override=default alone=default timing=default
+ok-all run arch=default["x86_64"] cpus=default["4"] threads_per_core=default["1"] numa_nodes=default["1"] mem=default["512"] riscv_mmu=default["sv48"] riscv_zkr=default["on"] riscv_zicfiss=default["on"] idle_wait=default["off"] x86_paging=default["4"] x86_shadow_stack=default["off"] iommu=default["attached"] second_disk_shared_line=default test_devices=default icount=default ktest_only_ok=default gdb=default debug_listen=default verbose=default parallel=default["1"] timeout=default["30"] fail=default["SOME TESTS FAILED|KERNEL EXCEPTION|FATAL:|PANIC( at |: )|=== WATCHDOG|entropy: SELFTEST FAIL"] hold_on_hang=default fail_grace_secs=default["10"] host_override=default alone=default timing=default
 
 ["run","-h"]
 help xtask run -h
@@ -982,6 +982,55 @@ ok run riscv_zkr=["off"]
 ["run","--riscv-zkr","7","--riscv-zkr","7"]
 InvalidValue
 error: invalid value '7' for '--riscv-zkr <RISCV_ZKR>'
+  [possible values: on, off]
+
+["run","--riscv-zicfiss"]
+InvalidValue
+error: a value is required for '--riscv-zicfiss <RISCV_ZICFISS>' but none was supplied
+  [possible values: on, off]
+
+["run","--riscv-zicfiss","7"]
+InvalidValue
+error: invalid value '7' for '--riscv-zicfiss <RISCV_ZICFISS>'
+  [possible values: on, off]
+
+["run","--riscv-zicfiss","-1"]
+UnknownArgument
+error: unexpected argument '-1' found
+
+["run","--riscv-zicfiss",""]
+InvalidValue
+error: a value is required for '--riscv-zicfiss <RISCV_ZICFISS>' but none was supplied
+  [possible values: on, off]
+
+["run","--riscv-zicfiss","--"]
+InvalidValue
+error: a value is required for '--riscv-zicfiss <RISCV_ZICFISS>' but none was supplied
+  [possible values: on, off]
+
+["run","--riscv-zicfiss=--"]
+InvalidValue
+error: invalid value '--' for '--riscv-zicfiss <RISCV_ZICFISS>'
+  [possible values: on, off]
+
+["run","--riscv-zicfiss","--x"]
+UnknownArgument
+error: unexpected argument '--x' found
+
+["run","--riscv-zicfiss=--x"]
+InvalidValue
+error: invalid value '--x' for '--riscv-zicfiss <RISCV_ZICFISS>'
+  [possible values: on, off]
+
+["run","--riscv-zicfiss","on"]
+ok run riscv_zicfiss=["on"]
+
+["run","--riscv-zicfiss","off"]
+ok run riscv_zicfiss=["off"]
+
+["run","--riscv-zicfiss","7","--riscv-zicfiss","7"]
+InvalidValue
+error: invalid value '7' for '--riscv-zicfiss <RISCV_ZICFISS>'
   [possible values: on, off]
 
 ["run","--riscv-zkr","on","--riscv-zkr","on"]
@@ -2890,7 +2939,7 @@ help xtask test --help
 ["test","bogus"]
 InvalidValue
 error: invalid value 'bogus' for '[CASE]'
-  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, tpm, shutdown, debug-port]
+  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, zicfiss, tpm, shutdown, debug-port]
 
 ["test","--bogus"]
 UnknownArgument
@@ -2899,7 +2948,7 @@ error: unexpected argument '--bogus' found
 ["test","--","x"]
 InvalidValue
 error: invalid value 'x' for '[CASE]'
-  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, tpm, shutdown, debug-port]
+  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, zicfiss, tpm, shutdown, debug-port]
 
 ["test","-h","bogus"]
 help xtask test -h
@@ -2907,7 +2956,7 @@ help xtask test -h
 ["test","bogus","-h"]
 InvalidValue
 error: invalid value 'bogus' for '[CASE]'
-  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, tpm, shutdown, debug-port]
+  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, zicfiss, tpm, shutdown, debug-port]
 
 ["help","test"]
 help xtask test --help
@@ -3072,6 +3121,9 @@ ok test case=["hotplug"]
 ["test","cet"]
 ok test case=["cet"]
 
+["test","zicfiss"]
+ok test case=["zicfiss"]
+
 ["test","tpm"]
 ok test case=["tpm"]
 
@@ -3084,12 +3136,12 @@ ok test case=["debug-port"]
 ["test","7"]
 InvalidValue
 error: invalid value '7' for '[CASE]'
-  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, tpm, shutdown, debug-port]
+  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, zicfiss, tpm, shutdown, debug-port]
 
 ["test",""]
 InvalidValue
 error: a value is required for '[CASE]' but none was supplied
-  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, tpm, shutdown, debug-port]
+  [possible values: terminal, kaslr, pstore, varstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, blk-stall, launch-stall, cet, zicfiss, tpm, shutdown, debug-port]
 
 ["test","terminal","kaslr"]
 UnknownArgument
@@ -4015,7 +4067,7 @@ ok fuzz list host_override
 ok fuzz target=["gpt","extra"]
 
 ["run","--parallel","1","--runs","1"]
-ok-all run arch=default["x86_64"] cpus=default["4"] threads_per_core=default["1"] numa_nodes=default["1"] mem=default["512"] riscv_mmu=default["sv48"] riscv_zkr=default["on"] idle_wait=default["off"] x86_paging=default["4"] x86_shadow_stack=default["off"] iommu=default["attached"] second_disk_shared_line=default test_devices=default icount=default runs=["1"] ktest_only_ok=default gdb=default debug_listen=default verbose=default parallel=["1"] timeout=default["30"] fail=default["SOME TESTS FAILED|KERNEL EXCEPTION|FATAL:|PANIC( at |: )|=== WATCHDOG|entropy: SELFTEST FAIL"] hold_on_hang=default fail_grace_secs=default["10"] host_override=default alone=default timing=default
+ok-all run arch=default["x86_64"] cpus=default["4"] threads_per_core=default["1"] numa_nodes=default["1"] mem=default["512"] riscv_mmu=default["sv48"] riscv_zkr=default["on"] riscv_zicfiss=default["on"] idle_wait=default["off"] x86_paging=default["4"] x86_shadow_stack=default["off"] iommu=default["attached"] second_disk_shared_line=default test_devices=default icount=default runs=["1"] ktest_only_ok=default gdb=default debug_listen=default verbose=default parallel=["1"] timeout=default["30"] fail=default["SOME TESTS FAILED|KERNEL EXCEPTION|FATAL:|PANIC( at |: )|=== WATCHDOG|entropy: SELFTEST FAIL"] hold_on_hang=default fail_grace_secs=default["10"] host_override=default alone=default timing=default
 
 ["run","--parallel","1","--runs","1","-h"]
 help xtask run -h

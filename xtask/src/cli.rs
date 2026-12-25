@@ -20,7 +20,7 @@ use crate::context::Profile;
 use crate::disk::BlockSize;
 use crate::esp::Knob;
 use crate::qemu::{
-    DiskLine, Execution, IdleWait, Iommu, QemuDisplay, RiscvMmu, RiscvZkr, X86Paging,
+    DiskLine, Execution, IdleWait, Iommu, QemuDisplay, RiscvMmu, RiscvZicfiss, RiscvZkr, X86Paging,
     X86ShadowStack,
 };
 use crate::svctest_stage::SvctestSet;
@@ -636,6 +636,13 @@ args! {
         /// and the pool seeds from the firmware boot seed and jitter.
         #[arg(long, default_value = "on")]
         pub riscv_zkr: RiscvZkr,
+
+        /// Whether the guest RISC-V CPU implements Zicfiss shadow stacks
+        /// (riscv64 only; ignored on `x86_64`). `on` boots the kernel on shadow
+        /// stacks when the firmware grants them; `off` boots it without, as on a
+        /// hart that lacks the extension.
+        #[arg(long, default_value = "on")]
+        pub riscv_zicfiss: RiscvZicfiss,
 
         /// Whether the guest CPU offers the monitored wait the kernel's idle
         /// loop waits in (`MONITOR`/`MWAIT` on `x86_64`, Zawrs on riscv64).
@@ -1611,6 +1618,9 @@ value_enum! {
         /// The kernel's CET supervisor shadow stacks, under KVM (`x86_64`
         /// only).
         Cet,
+        /// The kernel's Zicfiss supervisor shadow stacks, and the kernel on a
+        /// CPU without them (`riscv64` only).
+        Zicfiss,
         /// The TPM 2.0 driver behind `tpm-tis` and `tpm-crb` (`x86_64`
         /// only).
         Tpm,

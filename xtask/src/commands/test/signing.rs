@@ -151,8 +151,9 @@ use crate::disk::{DiskLayout, Substitute};
 use crate::error::{Context as _, Result, bail, ensure, err};
 use crate::guest::{QemuStderr, explain_exit};
 use crate::qemu::{
-    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu, RiscvZkr,
-    SecondDisk, X86Paging, X86ShadowStack, build_qemu_argv, validate_sysroot_for_launch,
+    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu,
+    RiscvZicfiss, RiscvZkr, SecondDisk, X86Paging, X86ShadowStack, build_qemu_argv,
+    validate_sysroot_for_launch,
 };
 use crate::signing::chain::{Grant, Key, replace_certificate};
 use crate::signing::{Config, Signer, os_random, prepend_records};
@@ -1948,6 +1949,7 @@ fn launch(
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,
         riscv_zkr: RiscvZkr::On,
+        riscv_zicfiss: RiscvZicfiss::On,
         idle_wait: crate::qemu::IdleWait::Off,
         x86_paging: X86Paging::Four,
         x86_shadow_stack: X86ShadowStack::Off,

@@ -254,19 +254,36 @@ enum Kind
 
 impl Kind
 {
-    /// The failure of a phase in which no stop cancelled a park.
-    const fn never_armed(self) -> &'static str
+    const fn labels(self) -> KindLabels
     {
         match self
         {
-            Self::Notification =>
-            {
-                "stress::stop_park_race: no stop cancelled a notification wait (never armed)"
-            }
-            Self::Call => "stress::stop_park_race: no stop cancelled an IPC call (never armed)",
-            Self::Sleep => "stress::stop_park_race: no stop cancelled a sleep (never armed)",
+            Self::Notification => KindLabels {
+                interrupted: "stress::stop_park_race notification interrupted=",
+                extra_rounds: "stress::stop_park_race notification extra_rounds=",
+                never_armed: "stress::stop_park_race: no stop cancelled a notification wait \
+                              (never armed)",
+            },
+            Self::Call => KindLabels {
+                interrupted: "stress::stop_park_race call interrupted=",
+                extra_rounds: "stress::stop_park_race call extra_rounds=",
+                never_armed: "stress::stop_park_race: no stop cancelled an IPC call (never armed)",
+            },
+            Self::Sleep => KindLabels {
+                interrupted: "stress::stop_park_race sleep interrupted=",
+                extra_rounds: "stress::stop_park_race sleep extra_rounds=",
+                never_armed: "stress::stop_park_race: no stop cancelled a sleep (never armed)",
+            },
         }
     }
+}
+
+/// One kind's log labels and its never-armed failure.
+struct KindLabels
+{
+    interrupted: &'static str,
+    extra_rounds: &'static str,
+    never_armed: &'static str,
 }
 
 pub fn run(ctx: &TestContext) -> TestResult
@@ -292,43 +309,12 @@ pub fn run(ctx: &TestContext) -> TestResult
     restore
 }
 
-/// One kind's log labels.
-struct KindLabels
-{
-    interrupted: &'static str,
-    extra_rounds: &'static str,
-}
-
 /// Run one phase per kind.
 fn all_phases(ctx: &TestContext, server_cpu: u32, watches: &Watches) -> TestResult
 {
-    for (kind, labels) in [
-        (
-            Kind::Notification,
-            KindLabels {
-                interrupted: "stress::stop_park_race notification interrupted=",
-                extra_rounds: "stress::stop_park_race notification extra_rounds=",
-            },
-        ),
-        (
-            Kind::Call,
-            KindLabels {
-                interrupted: "stress::stop_park_race call interrupted=",
-                extra_rounds: "stress::stop_park_race call extra_rounds=",
-            },
-        ),
-        (
-            Kind::Sleep,
-            KindLabels {
-                interrupted: "stress::stop_park_race sleep interrupted=",
-                extra_rounds: "stress::stop_park_race sleep extra_rounds=",
-            },
-        ),
-    ]
+    for kind in [Kind::Notification, Kind::Call, Kind::Sleep]
     {
-        let seen = phase(ctx, kind, server_cpu, watches)?;
-        crate::log_u64(labels.interrupted, seen.interrupted);
-        crate::log_u64(labels.extra_rounds, u64::from(seen.extra_rounds));
+        phase(ctx, kind, server_cpu, watches)?;
     }
     Ok(())
 }
@@ -362,16 +348,11 @@ struct PhaseObjects
 }
 
 /// Run [`CYCLES`] stop/start races against one peer of `kind`, then held
-/// rounds ([`rounds`]), one of which must see a cancelled park; returns what
-/// they saw. Everything the phase created
-/// is deleted on every path, the race's own error taking precedence and
-/// logged about ([`report`]) while the peer still stands.
-fn phase(
-    ctx: &TestContext,
-    kind: Kind,
-    server_cpu: u32,
-    watches: &Watches,
-) -> Result<Seen, &'static str>
+/// rounds ([`rounds`]), log what they saw, and fail when no stop cancelled a
+/// park in any. Everything the phase created is deleted on every path, the
+/// race's own error taking precedence and logged about ([`report`]) while the
+/// peer still stands.
+fn phase(ctx: &TestContext, kind: Kind, server_cpu: u32, watches: &Watches) -> TestResult
 {
     for counter in [&PARKING, &FINISHED, &ACKED, &HELD, &RECEIVED, &REPLY_GATE]
     {
@@ -387,19 +368,22 @@ fn phase(
     let result = setup(ctx, kind, server_cpu, &mut objects, &mut peer).and_then(|()| {
         let peer_th = peer.as_ref().map_or(0, |p: &spawn::SpawnedChild| p.th);
         let seen = rounds(kind, peer_th, objects.source)?;
+        let labels = kind.labels();
+        crate::log_u64(labels.interrupted, seen.interrupted);
+        crate::log_u64(labels.extra_rounds, u64::from(seen.extra_rounds));
         if seen.interrupted == 0
         {
-            return Err(kind.never_armed());
+            return Err(labels.never_armed);
         }
-        Ok(seen)
+        Ok(())
     });
     if result.is_err()
     {
         report(watches);
     }
     let torn_down = teardown(peer.as_mut(), &mut objects);
-    let seen = result?;
-    torn_down.map(|()| seen)
+    result?;
+    torn_down
 }
 
 /// Run the [`CYCLES`] fixed rounds and then, while no stop has cancelled a

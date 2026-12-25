@@ -546,7 +546,7 @@ pub extern "C" fn _start(info_ptr: u64) -> !
 fn map_ipc_buffer(aspace_cap: u64) -> *mut u64
 {
     use init_protocol::INIT_IPC_BUFFER_VA;
-    let mapped = frame_pool::alloc().is_some_and(|frame| {
+    let mapped = frame_pool::alloc_for_boot().is_some_and(|frame| {
         // SAFETY: nothing of ktest's lies at `INIT_IPC_BUFFER_VA`: its image,
         // boot stack and `InitInfo` are above it, and the framebuffer and
         // serial mappings end below it, which each checks where it is mapped. The

@@ -5,10 +5,9 @@
 
 //! Argv/env checks for procmgr's create requests.
 //!
-//! A `CREATE_PROCESS` or `CREATE_FROM_FILE` that sets
-//! `procmgr_labels::CREATE_ARGV_ENV` carries the child's argv and env in a
-//! Memory cap the caller sized, with their byte lengths and counts in an
-//! [`ArgvEnvHeader`] of four data words (see
+//! A create request that sets `procmgr_labels::CREATE_ARGV_ENV` carries the
+//! child's argv and env in a Memory cap the caller sized, with their byte
+//! lengths and counts in an [`ArgvEnvHeader`] of four data words (see
 //! `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`).
 //! Every field and every blob byte is client input. procmgr decodes the
 //! header ([`decode_header`]) and bounds the blobs by the cap and by the
@@ -46,8 +45,9 @@ pub enum ArgvEnvRefusal
 }
 
 /// Decode the [`ArgvEnvHeader`] from `req`'s data words, starting at
-/// `first_word`: `procmgr_labels::CREATE_FIRST_WORD` for either create
-/// label, after the object's length or `file_size` in word 0.
+/// `first_word`: `procmgr_labels::CREATE_FIRST_WORD` for the create labels
+/// whose word 0 is the object's length or `file_size`, 0 for
+/// `CREATE_FROM_APP`, which has no such word.
 ///
 /// # Errors
 /// [`ArgvEnvRefusal::MissingHeader`] when the request delivered fewer than
@@ -328,5 +328,209 @@ mod tests
         assert_eq!(tally(b"ab\0", header(2, 0, 1, 1), 1), malformed);
         // Fewer bytes fed than declared.
         assert_eq!(tally(b"a\0", header(2, 1, 4, 1), 1), malformed);
+    }
+}
+
+/// Proofs of the decoders' contract (`crate::property`; docs/testing.md
+/// § Bounded verification, Parser proofs), the tally's in the induction form.
+///
+/// The header proof covers every message a request can be. The total
+/// proof covers every header, cap and region. The tally walks the blobs'
+/// bytes in chunks: its base proof shows that a new tally has counted
+/// nothing; its step proof, that a chunk fed to a tally in any state its
+/// header allows moves each blob's count by the NULs of that blob's share of
+/// the chunk, sets whether the blob ends in a NUL from the share's last byte,
+/// and leaves a state the header allows; and its finish proof, that any state
+/// is accepted exactly when every declared byte was fed and each blob's count
+/// and last byte are what the header asks. By induction over the chunks, blobs
+/// of any length are judged by the strings they hold. The whole proof runs the
+/// property itself on short streams, with the process's name, whose own step
+/// `names.rs` proves. What lies outside the proofs is the walk of a
+/// chunk past the step proof's bound (a fold over its bytes and its last
+/// byte) and the caller's loop over the chunks; the fuzz target
+/// `procmgr-create` and the replay of the checked-in inputs check both.
+#[cfg(kani)]
+mod proofs
+{
+    use ipc::IpcMessage;
+    use ipc::procmgr_labels::ArgvEnvHeader;
+    use syscall_abi::MSG_DATA_WORDS_MAX;
+
+    use super::{ArgvEnvRefusal, ArgvEnvTally, BlobTally};
+    use crate::names::NameCapture;
+    use crate::property;
+
+    /// The longest chunk the step proof feeds: a byte of each blob, one more
+    /// of either, and one past both.
+    const CHUNK: usize = 4;
+
+    /// The longest stream the whole proof feeds: two one-character strings of
+    /// argv, or one of argv and one of env, and a byte past them.
+    const STREAM: usize = 5;
+
+    fn any_header() -> ArgvEnvHeader
+    {
+        ArgvEnvHeader::from_words(kani::any())
+    }
+
+    fn any_blob() -> BlobTally
+    {
+        BlobTally {
+            nuls: kani::any(),
+            ends_in_nul: kani::any(),
+        }
+    }
+
+    /// Any tally of `header` that has fed at most the bytes it declares and
+    /// counted in each blob at most the bytes fed of it.
+    fn any_tally(header: ArgvEnvHeader) -> ArgvEnvTally
+    {
+        let tally = ArgvEnvTally {
+            header,
+            fed: kani::any(),
+            args: any_blob(),
+            env: any_blob(),
+            name: NameCapture::default(),
+        };
+        kani::assume(allowed(&tally));
+        tally
+    }
+
+    /// The invariant of the step proof.
+    fn allowed(tally: &ArgvEnvTally) -> bool
+    {
+        let args = tally.fed.min(tally.header.args_bytes);
+        header_sum(tally.header) >= u128::from(tally.fed)
+            && tally.args.nuls <= args
+            && tally.env.nuls <= tally.fed - args
+    }
+
+    fn header_sum(header: ArgvEnvHeader) -> u128
+    {
+        u128::from(header.args_bytes) + u128::from(header.env_bytes)
+    }
+
+    /// Every request, of any label, any data words up to the most a message
+    /// carries, and any first word, has its header read in place or is
+    /// refused as short of it. The one loop is the comparison of the four
+    /// header words, so an unwind bound of 5 covers it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_header_is_read_in_place()
+    {
+        let data: [u64; MSG_DATA_WORDS_MAX] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let msg = IpcMessage::builder(kani::any())
+            .words(0, &data[..len])
+            .build();
+        property::header_holds(&msg, kani::any());
+    }
+
+    /// Every header's lengths, against every cap and region, sum exactly or
+    /// are refused by the first check they fail. No loop.
+    #[kani::proof]
+    fn every_total_is_exact_or_refused_by_its_cause()
+    {
+        property::total_holds(any_header(), kani::any(), kani::any());
+    }
+
+    /// Base of the tally's walk: a new tally of any header is in the
+    /// invariant, with nothing fed or counted. No loop.
+    #[kani::proof]
+    fn a_new_tally_has_counted_nothing()
+    {
+        let tally = ArgvEnvTally::new(any_header());
+        assert!(allowed(&tally));
+        assert_eq!(tally.fed, 0);
+        assert_eq!((tally.args.nuls, tally.env.nuls), (0, 0));
+    }
+
+    /// Step of the tally's walk: any chunk of up to `CHUNK` bytes, fed to a
+    /// tally in any state of the invariant under any header, adds each
+    /// blob's share of its NULs and keeps the invariant. `CHUNK` bytes hold
+    /// the end of argv, bytes of env and bytes past both in one chunk, the
+    /// three shares the feed cuts. The longest loops walk the chunk's bytes,
+    /// so an unwind bound of `CHUNK + 1` covers them.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn each_chunk_moves_each_blob_by_its_share()
+    {
+        const _: () = assert!(CHUNK + 1 == 5);
+        let before = any_tally(any_header());
+        let bytes: [u8; CHUNK] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= CHUNK);
+        let mut after = before;
+        after.feed(&bytes[..len]);
+
+        let mut fed = u128::from(before.fed);
+        let (mut args, mut env) = (before.args, before.env);
+        for &byte in &bytes[..len]
+        {
+            let blob = if fed < u128::from(before.header.args_bytes)
+            {
+                &mut args
+            }
+            else if fed < header_sum(before.header)
+            {
+                &mut env
+            }
+            else
+            {
+                break;
+            };
+            blob.nuls += u64::from(byte == 0);
+            blob.ends_in_nul = byte == 0;
+            fed += 1;
+        }
+        // A `u64` counts the bytes fed, so a header whose sum passes one is
+        // never complete (`every_final_state_is_judged`).
+        if fed <= u128::from(u64::MAX)
+        {
+            assert_eq!(u128::from(after.fed), fed);
+            assert_eq!(after.args.nuls, args.nuls);
+            assert_eq!(after.args.ends_in_nul, args.ends_in_nul);
+            assert_eq!(after.env.nuls, env.nuls);
+            assert_eq!(after.env.ends_in_nul, env.ends_in_nul);
+            assert!(allowed(&after));
+        }
+    }
+
+    /// End of the tally's walk: any state is accepted exactly when the bytes
+    /// fed are the header's exact sum, each blob's count is the header's, and
+    /// each nonempty blob ended in a NUL, and is refused as malformed
+    /// otherwise. No loop.
+    #[kani::proof]
+    fn every_final_state_is_judged()
+    {
+        let header = any_header();
+        let tally = any_tally(header);
+        let accepted = u128::from(tally.fed) == header_sum(header)
+            && tally.args.nuls == header.args_count
+            && tally.env.nuls == header.env_count
+            && (header.args_bytes == 0 || tally.args.ends_in_nul)
+            && (header.env_bytes == 0 || tally.env.ends_in_nul);
+        assert_eq!(tally.finish().is_ok(), accepted);
+        if !accepted
+        {
+            assert_eq!(tally.finish(), Err(ArgvEnvRefusal::Malformed));
+        }
+    }
+
+    /// The whole property on every stream of up to `STREAM` bytes, in chunks
+    /// of any length, under every header. The longest loops walk the stream,
+    /// so an unwind bound of `STREAM + 1` covers them.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_short_stream_is_judged_by_its_strings()
+    {
+        const _: () = assert!(STREAM + 1 == 6);
+        let stream: [u8; STREAM] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= STREAM);
+        let chunk: usize = kani::any();
+        kani::assume(chunk >= 1 && chunk <= STREAM);
+        property::tally_holds(any_header(), &stream[..len], chunk);
     }
 }

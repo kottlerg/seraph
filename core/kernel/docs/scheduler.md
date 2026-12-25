@@ -368,30 +368,29 @@ holds ticks, `timer_tick` charges them before its slice, which is left as it is.
 cuts the word to the recorded level, as it cuts the slice (`turn::cut_to_level`): a turn of the
 thread's own to that level's quantum, and every turn to no tick at a level outside the fair class,
 so a level change bounds a turn as it bounds a slice; a call cuts its caller's own turn the same
-way before it lends it. Every reply
-moves what is left back to the caller, as does every path that ends a call unanswered (the next
-receive, a cancel, a timed call's expiry, a dealloc, a fault redelivery), each by a compare-and-swap
-on the tag or, where a receive that never parks binds a call that lends its turn over one still
-unanswered, by the swap that takes the word whole, so a turn is moved back once. A path on the
-caller's side moves it before it claims the reply binding, since after that claim nothing keeps the
-server live ([scheduling-internals.md](scheduling-internals.md#cross-cpu-tcb-ownership) § Cross-CPU
-TCB Ownership), and leaves a turn that ran out marked spent under the caller's tag, which a reply
-that still wins the binding reads as run out. The mark stays until the server next binds a call: a call
+way before it lends it. Every reply moves what is left back to the caller, as does every path that
+ends a call unanswered (the next receive, a cancel, a timed call's expiry, a dealloc, a fault
+redelivery), each by a compare-and-swap on the tag or, where a receive that never parks binds a call
+that lends its turn over one still unanswered, by the swap that takes the word whole, so a turn is
+moved back once. A path on the caller's side moves it before it claims the reply binding, since
+after that claim nothing keeps the server live
+([scheduling-internals.md](scheduling-internals.md#cross-cpu-tcb-ownership) § Cross-CPU TCB
+Ownership), and leaves a turn that ran out marked spent under the caller's tag, which a reply that
+still wins the binding reads as run out. The mark stays until the server next binds a call: a call
 the server makes and a tail wake keep it, as they keep a caller's turn that ran out. A turn that
 runs out while the server works on the request leaves the server on its own slice, and the reply
 then sends the caller to the tail of its queue. A wake that links a fair thread at the tail of its
 queue starts a fresh turn there, a full quantum in its word, as a slice expiry does
 (`turn::start_turn`); a word that holds a caller's turn, which a server woken mid-request runs on,
-is kept. A call, a reply and
-a pass start no turn, so between two tail links a fair thread runs one turn of its own, plus the
-marker tick, however calls and passes carry it, and a thread that blocks outside IPC, as one that
-sleeps or waits for a notification does, makes its next calls on a whole turn. A call between
-threads that are not both fair moves no turn. A receive moves what is left of the thread's own turn,
-a fresh one or one a reply gave back, from its word back into its slice (`turn::keep_own_turn`), so
-the turn a call brings never stands beside a whole slice: once it is out, the server runs on what
-its own turn had left. A claimant that ends a call whose turn its server has lent on to a call of
-its own leaves the server's word spent, so the nested reply's rest of that turn is dropped rather
-than credited to the server: a thread never gains a turn by lending.
+is kept. A call, a reply and a pass start no turn, so between two tail links a fair thread runs one
+turn of its own, plus the marker tick, however calls and passes carry it, and a thread that blocks
+outside IPC, as one that sleeps or waits for a notification does, makes its next calls on a whole
+turn. A call between threads that are not both fair moves no turn. A receive moves what is left of
+the thread's own turn, a fresh one or one a reply gave back, from its word back into its slice
+(`turn::keep_own_turn`), so the turn a call brings never stands beside a whole slice: once it is
+out, the server runs on what its own turn had left. A claimant that ends a call whose turn its
+server has lent on to a call of its own leaves the server's word spent, so the nested reply's rest
+of that turn is dropped rather than credited to the server: a thread never gains a turn by lending.
 
 Slice expiry never hands the CPU to a lower RT level, nor from an RT thread to a fair one: the
 expiring thread is requeued at its run queue's tail and the highest non-empty queue runs next.

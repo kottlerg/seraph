@@ -1668,7 +1668,7 @@ mod tests
             reason: 1,
             iova: i << 12,
         };
-        for i in 0..crate::faults::FAULT_QUEUE_CAPACITY as u64
+        for i in 0..iommu_labels::FAULT_QUEUE_CAPACITY as u64
         {
             s.backend.pending.push(fault(i));
         }

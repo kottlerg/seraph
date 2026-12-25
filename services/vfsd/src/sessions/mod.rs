@@ -45,15 +45,18 @@
 use std::os::seraph::{mem_map_funded, reserve_pages, startup_info};
 
 use ipc::gate::{Admitted, gate};
+use ipc::reply::Fault;
 use ipc::serve::Reply;
 use ipc::vfsd_labels::{
     self, MAX_ANCHORS, Minter, MinterOp, MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId,
     RootPath, SessionId, VfsdOp,
 };
 use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels, ns_labels, vfsd_errors};
+use namespace_protocol::client::remint_reply;
 use namespace_protocol::driver::{self as fs_driver, DriverOp, Holder};
 use namespace_protocol::{
-    NamespaceBackend, NamespaceRights, NodeId, NodeOp, NodeRequest, NsError, forward_rights_word,
+    NamespaceBackend, NamespaceRights, NodeId, NodeKind, NodeOp, NodeRequest, NsError,
+    forward_rights_word,
 };
 use root_backend::{SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
@@ -882,8 +885,8 @@ const fn ns_error(unreached: Unreached) -> NsError
 ///
 /// # Errors
 ///
-/// The driver's error, or `IoError` when it does not answer, or answers with
-/// no cap or no known code.
+/// The driver's error, or `IoError` when it does not answer, or answers as
+/// the protocol does not allow ([`remint_reply`]).
 fn narrow(cap: u64, rights: NamespaceRights, ipc_buf: *mut u64) -> Result<u64, NsError>
 {
     let msg = IpcMessage::builder(ns_labels::NS_FORWARD)
@@ -892,14 +895,12 @@ fn narrow(cap: u64, rights: NamespaceRights, ipc_buf: *mut u64) -> Result<u64, N
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
     let reply = unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
         .map_err(|_| NsError::IoError)?;
-    let first = reply.caps().first().copied();
-    if reply.label != 0
+    let narrowed = remint_reply(reply.label, reply.words(), reply.caps());
+    if narrowed.is_err()
     {
         delete_caps(reply.caps());
-        return Err(NsError::from_label(reply.label).unwrap_or(NsError::IoError));
     }
-    delete_caps(reply.caps().get(1..).unwrap_or_default());
-    first.ok_or(NsError::IoError)
+    narrowed
 }
 
 /// [`vfsd_labels::OWNER_ROOT`].
@@ -981,56 +982,35 @@ fn owner_directory(
 /// [`FALLTHROUGH_TIMEOUT_MS`].
 fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
 {
+    let failed = |_: NsError| vfsd_errors::IO_ERROR;
+    match crate::walk_root_mount_path(parent, name, ipc_buf)
+    {
+        Err(NsError::NotFound) =>
+        {}
+        found => return found.map_err(failed),
+    }
     let name_len = u64::try_from(name.len()).map_err(|_| vfsd_errors::IO_ERROR)?;
-    let lookup = IpcMessage::builder(ns_labels::NS_LOOKUP | (name_len << 16))
-        .word(0, 0xFFFF)
-        .bytes(1, name)
-        .build();
     let mkdir = IpcMessage::builder(fs_labels::FS_MKDIR | (name_len << 16))
         .bytes(0, name)
         .build();
-    // A lookup, then a creation when it finds nothing, then a lookup again
-    // when a creation raced it.
-    for (step, is_lookup) in [(&lookup, true), (&mkdir, false), (&lookup, true)]
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call_timeout(parent, &mkdir, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
+        .map_err(|_| vfsd_errors::IO_ERROR)?;
+    match ipc::reply::take::<1, 1>(&reply, &[fs_errors::EXISTS])
     {
-        // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-        let Ok(reply) =
-            (unsafe { ipc::ipc_call_timeout(parent, step, ipc_buf, FALLTHROUGH_TIMEOUT_MS) })
-        else
+        Ok(([kind], [cap])) if kind == NodeKind::Dir as u64 => Ok(cap),
+        Ok((_, [cap])) =>
         {
-            return Err(vfsd_errors::IO_ERROR);
-        };
-        let cap = reply.caps().first().copied();
-        let found = if is_lookup
-        {
-            reply.label == 0
+            let _ = syscall::cap_delete(cap);
+            Err(vfsd_errors::IO_ERROR)
         }
-        else
+        // A creation raced this one: the directory is there.
+        Err(Fault::Refused(_)) =>
         {
-            reply.label == fs_errors::SUCCESS
-        };
-        if found
-            && reply.word(0) == namespace_protocol::NodeKind::Dir as u64
-            && let Some(cap) = cap
-        {
-            delete_caps(reply.caps().get(1..).unwrap_or_default());
-            return Ok(cap);
+            crate::walk_root_mount_path(parent, name, ipc_buf).map_err(failed)
         }
-        delete_caps(reply.caps());
-        let absent = if is_lookup
-        {
-            reply.label == NsError::NotFound.as_label()
-        }
-        else
-        {
-            reply.label == fs_errors::EXISTS
-        };
-        if !absent
-        {
-            return Err(vfsd_errors::IO_ERROR);
-        }
+        Err(Fault::Malformed) => Err(vfsd_errors::IO_ERROR),
     }
-    Err(vfsd_errors::IO_ERROR)
 }
 
 /// [`vfsd_labels::WATCH_OWNERS`].

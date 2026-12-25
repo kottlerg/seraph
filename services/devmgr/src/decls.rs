@@ -37,6 +37,7 @@
 
 use std::io::ErrorKind;
 use std::os::seraph::{VerifiedData, VerifiedRole, reserve_pages};
+use std::time::{Duration, Instant};
 
 use objsig::INDEX_NAME;
 use objsig::index::{Digest, Entry, Index};
@@ -46,6 +47,7 @@ use driver_binding::decl::DriverDecl;
 use firmware::platform::{ModuleError, PlatformTable};
 use ipc::IpcMessage;
 use namespace_protocol::NsError;
+use namespace_protocol::client::readdir_reply;
 use process_abi::{NT_SERAPH_DRIVER, SERAPH_NOTE_OWNER};
 use syscall_abi::PAGE_SIZE;
 
@@ -65,9 +67,12 @@ const HEADER_BYTES: usize = 4096;
 /// never answers `END_OF_DIR` ends the listing here.
 const MAX_DIR_ENTRIES: u32 = 4096;
 
-/// The longest entry name devmgr walks to: the namespace's own bound on a
-/// name.
-const MAX_ENTRY_NAME: usize = 255;
+/// How long devmgr waits for a directory server's answer to one call.
+const ANSWER_TIMEOUT: Duration = Duration::from_millis(ipc::fs_labels::FS_ANSWER_TIMEOUT_MS as u64);
+
+/// How long one listing of a directory runs ([`list_dir`]): three answers at
+/// their bound, so one slow answer does not end it.
+const LIST_TIMEOUT: Duration = ANSWER_TIMEOUT.saturating_mul(3);
 
 /// The first bytes of an ELF file, by which a boot module is told to be a
 /// driver module rather than a platform description table.
@@ -659,7 +664,7 @@ pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
 /// does not admit (`PermissionDenied`) holds for any later read of the same
 /// file, and is final. A read creates nothing, so a call that failed is
 /// retried as a refusal is.
-fn read_retryable(kind: ErrorKind) -> bool
+pub fn read_retryable(kind: ErrorKind) -> bool
 {
     matches!(
         kind,
@@ -801,7 +806,7 @@ impl DirIndex
     /// the directory server's (`NS_READDIR`, [`list_dir`]).
     pub fn report_unnamed(&self, dir_cap: u64, dir_path: &[u8], ipc_buf: *mut u64)
     {
-        list_dir(dir_cap, ipc_buf, |name| {
+        let listed = list_dir(dir_cap, ipc_buf, |name| {
             if name == INDEX_NAME || name == b"." || name == b".." || self.digest(name).is_some()
             {
                 return;
@@ -812,6 +817,10 @@ impl DirIndex
                 name.escape_ascii()
             );
         });
+        if let Err(e) = listed
+        {
+            std::os::seraph::log!(warn: "{}: listing ended, err={e:?}", dir_path.escape_ascii());
+        }
     }
 }
 
@@ -834,46 +843,45 @@ pub fn install_path(dir_path: &[u8], entry: &[u8]) -> Option<Box<[u8]>>
 }
 
 /// Call `visit` with the name of each entry of the directory `dir_cap`
-/// names, in the server's order (`NS_READDIR`), up to [`MAX_DIR_ENTRIES`];
-/// the listing ends at `END_OF_DIR` or any error reply.
-pub fn list_dir(dir_cap: u64, ipc_buf: *mut u64, mut visit: impl FnMut(&[u8]))
+/// names, in the server's order (`NS_READDIR`), until `END_OF_DIR` or
+/// [`MAX_DIR_ENTRIES`]. No call is made once [`LIST_TIMEOUT`] has passed
+/// since the listing began, the visits included.
+///
+/// # Errors
+/// The server's error; [`NsError::IoError`] when it does not answer in time
+/// or its reply is not one the protocol allows. The entries before it were
+/// visited.
+pub fn list_dir(
+    dir_cap: u64,
+    ipc_buf: *mut u64,
+    mut visit: impl FnMut(&[u8]),
+) -> Result<(), NsError>
 {
+    let began = Instant::now();
     for index in 0..MAX_DIR_ENTRIES
     {
         let msg = IpcMessage::builder(ipc::ns_labels::NS_READDIR)
             .word(0, u64::from(index))
             .build();
+        let left = LIST_TIMEOUT
+            .saturating_sub(began.elapsed())
+            .min(ANSWER_TIMEOUT);
         // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
-        let Ok(reply) = (unsafe { ipc::ipc_call(dir_cap, &msg, ipc_buf) })
-        else
+        let reply = unsafe { ipc::ipc_call_within(dir_cap, &msg, ipc_buf, Some(left)) }
+            .map_err(|_| NsError::IoError)?;
+        match readdir_reply(reply.label, reply.data_bytes(), reply.caps())
         {
-            return;
-        };
-        for &cap in reply.caps()
-        {
-            let _ = syscall::cap_delete(cap);
+            Ok(Some(entry)) => visit(entry.name),
+            Ok(None) => return Ok(()),
+            Err(e) =>
+            {
+                for &cap in reply.caps()
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                return Err(e);
+            }
         }
-        if reply.label != 0
-        {
-            return;
-        }
-        let name_len = usize::try_from(reply.word(1)).unwrap_or(usize::MAX);
-        let data = reply.data_bytes();
-        let Some(name) = data
-            .get(core::mem::size_of::<[u64; 2]>()..)
-            .and_then(|bytes| bytes.get(..name_len))
-            .filter(|name| !name.is_empty() && name.len() <= MAX_ENTRY_NAME)
-        else
-        {
-            continue;
-        };
-        let mut copy = [0u8; MAX_ENTRY_NAME];
-        let Some(out) = copy.get_mut(..name.len())
-        else
-        {
-            continue;
-        };
-        out.copy_from_slice(name);
-        visit(out);
     }
+    Ok(())
 }

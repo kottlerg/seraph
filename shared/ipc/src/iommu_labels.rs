@@ -187,6 +187,18 @@ pub const MAX_REMAP_ENTRIES: u64 = 1 << 16;
 /// count, within the message's data words.
 pub const MAX_FAULTS_PER_REPLY: usize = (crate::MSG_DATA_WORDS_MAX - 1) / 2;
 
+/// Faults a driver queues between two takes. Past it a newly polled fault is
+/// counted as dropped and not kept; `docs/limits.md` classifies the bound.
+pub const FAULT_QUEUE_CAPACITY: usize = 64;
+
+/// How long, in milliseconds, devmgr waits for the answer to one request:
+/// longer than any request the driver gives up on, which ends at the first
+/// command its unit does not complete within the driver's 1 s, after at most
+/// one further such wait for each unit to turn interrupt remapping off again.
+/// Each driver asserts the bound against its own. An instance that has not
+/// answered by then is destroyed, and restarted.
+pub const IOMMU_ANSWER_TIMEOUT_MS: u64 = 30_000;
+
 /// The requester ID of a PCI function: segment in bits 16..32, bus in
 /// bits 8..16, device in bits 3..8, function in bits 0..3.
 #[must_use]

@@ -11,8 +11,9 @@
 //! protocol states, for each request, how many data words and capabilities
 //! its success reply carries and the codes it refuses with, and its client
 //! passes each reply to [`take`]. What a word may hold is the caller's to
-//! check. A reply whose length varies has a decoder of its own in its
-//! protocol's module.
+//! check. A reply that carries a count and that many items of a fixed size
+//! goes to [`take_items`]; a reply of any other varying length has a decoder
+//! of its own in its protocol's module.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -83,18 +84,62 @@ pub(crate) fn take_with<const WORDS: usize, const CAPS: usize>(
     {
         return Ok((words, caps));
     }
+    Err(refuse(reply, refusals, delete))
+}
+
+/// The items of the success reply `reply`, which carries their count as its
+/// first data word, then `ITEM` words for each, and no capability.
+///
+/// # Errors
+///
+/// As [`take`]; a count that is not the count of the items that follow is
+/// [`Fault::Malformed`].
+pub fn take_items<'r, const ITEM: usize>(
+    reply: &'r IpcMessage,
+    refusals: &[u64],
+) -> Result<&'r [[u64; ITEM]], Fault>
+{
+    take_items_with(reply, refusals, |cap| {
+        // As in [`take`].
+        let _ = syscall::cap_delete(cap);
+    })
+}
+
+/// [`take_items`], deleting each capability of a reply that carries no
+/// result with `delete`.
+pub(crate) fn take_items_with<'r, const ITEM: usize>(
+    reply: &'r IpcMessage,
+    refusals: &[u64],
+    delete: impl FnMut(u64),
+) -> Result<&'r [[u64; ITEM]], Fault>
+{
+    const { assert!(ITEM > 0, "an item has no word") };
+    if reply.label == SUCCESS
+        && reply.caps().is_empty()
+        && let Some((&count, rest)) = reply.words().split_first()
+        && let (items, []) = rest.as_chunks::<ITEM>()
+        && count == items.len() as u64
+    {
+        return Ok(items);
+    }
+    Err(refuse(reply, refusals, delete))
+}
+
+/// Delete every capability of `reply`, which carries no result, with
+/// `delete`, and say why it carries none: refused by a bare nonzero label of
+/// `refusals`, malformed otherwise.
+fn refuse(reply: &IpcMessage, refusals: &[u64], delete: impl FnMut(u64)) -> Fault
+{
     let bare = reply.word_count() == 0 && reply.caps().is_empty();
     reply.caps().iter().copied().for_each(delete);
-    Err(
-        if bare && reply.label != SUCCESS && refusals.contains(&reply.label)
-        {
-            Fault::Refused(reply.label)
-        }
-        else
-        {
-            Fault::Malformed
-        },
-    )
+    if bare && reply.label != SUCCESS && refusals.contains(&reply.label)
+    {
+        Fault::Refused(reply.label)
+    }
+    else
+    {
+        Fault::Malformed
+    }
 }
 
 #[cfg(kani)]
@@ -107,8 +152,9 @@ mod proofs
     /// Every reply of up to 3 data words is taken with exactly its words and
     /// capabilities, refused with its code, or malformed, by its label and
     /// counts alone, and its capabilities are deleted exactly when it is not
-    /// taken (`property::reply_is_taken_whole`), for each shape the block and
-    /// IOMMU protocols state and any 3 refusal codes. The longest loop is the
+    /// taken (`property::reply_is_taken_whole`), for each shape a fatal
+    /// service takes from a block, IOMMU or file server and from a memmgr a
+    /// client names, and any 3 refusal codes. The longest loop is the
     /// walk of the 4 capabilities, so an unwind bound of 10 covers it.
     #[kani::proof]
     #[kani::unwind(10)]
@@ -121,6 +167,23 @@ mod proofs
         property::reply_is_taken_whole::<0, 2>(&msg, &refusals);
         property::reply_is_taken_whole::<1, 0>(&msg, &refusals);
         property::reply_is_taken_whole::<2, 0>(&msg, &refusals);
+        property::reply_is_taken_whole::<1, 1>(&msg, &refusals);
+        property::reply_is_taken_whole::<3, 1>(&msg, &refusals);
+    }
+
+    /// Every reply of up to 5 data words, read as a count and items of two
+    /// words, the shape of a take of the IOMMU's faults, is taken with
+    /// exactly its items, refused with its code, or malformed, by its label
+    /// and counts alone, and its capabilities are deleted exactly when it is
+    /// not taken (`property::items_are_taken_whole`). The longest loop is the
+    /// walk of the 5 data words, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_counted_reply_is_taken_whole_or_not_at_all()
+    {
+        let msg = property::any_message::<5>();
+        let refusals: [u64; 3] = kani::any();
+        property::items_are_taken_whole::<2>(&msg, &refusals);
     }
 }
 
@@ -171,6 +234,40 @@ mod tests
             let left: &[u64] = if expected.is_ok() { &[] } else { reply.caps() };
             assert_eq!(deleted, left, "label {}", reply.label);
         }
+    }
+
+    // Defect caught: a count taken at its word past the items that came, so
+    // its reader reads words the server did not send, or items past the count
+    // or part of one dropped unseen.
+    #[test]
+    fn a_counted_reply_is_taken_only_with_exactly_its_items()
+    {
+        let counted = |words: &[u64]| IpcMessage::builder(SUCCESS).words(0, words).build();
+        let taken = |words: &[u64]| {
+            take_items_with::<2>(&counted(words), &[5], |_| {}).map(<[[u64; 2]]>::to_vec)
+        };
+        assert_eq!(taken(&[0]), Ok(std::vec![]));
+        assert_eq!(taken(&[2, 1, 2, 3, 4]), Ok(std::vec![[1, 2], [3, 4]]));
+        for words in [
+            &[][..],
+            &[1],
+            &[1, 7],
+            &[1, 7, 8, 9],
+            &[0, 7, 8],
+            &[u64::MAX, 7, 8],
+        ]
+        {
+            assert_eq!(taken(words), Err(Fault::Malformed), "{words:?}");
+        }
+        let refused = IpcMessage::new(5);
+        assert_eq!(
+            take_items_with::<2>(&refused, &[5], |_| {}),
+            Err(Fault::Refused(5))
+        );
+        let mut deleted = std::vec::Vec::new();
+        let with_cap = IpcMessage::builder(SUCCESS).word(0, 0).cap(9).build();
+        let got = take_items_with::<2>(&with_cap, &[], |cap| deleted.push(cap));
+        assert_eq!((got, deleted), (Err(Fault::Malformed), std::vec![9]));
     }
 
     // Defect caught: a refusal list that names the success label turning a

@@ -315,8 +315,8 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
   with a new death queue, as a runtime `MOUNT` does: from the installed `/system/services/fs/fatfs`,
   through `CREATE_FROM_FILE`, never from the boot module, named `fatfs:` and the mount's path, and
   probed with `FS_MOUNT`. Every spawn, a `MOUNT`'s and a restart's, ends: the wait for the new
-  driver's bootstrap round ends at its death, and the probe at a bound (`PROBE_TIMEOUT_MS`, 10 s),
-  after which a driver that did not answer is destroyed.
+  driver's bootstrap round ends at its death or at a bound (`bootstrap::ROUNDS_BOUND_MS`, 12 s),
+  and the probe at another (`PROBE_TIMEOUT_MS`, 10 s); a driver past either is destroyed.
 - **End.** In one hold the new driver's death queue joins the set and its record replaces the dead
   one's (`VfsdRootBackend::finish_restart`), the new record keeping the new grant; lookups cross
   into it from then on, so a client resolves the mount's path again and reaches the new driver. The
@@ -409,7 +409,11 @@ children first, then the fall-through directory's entries (skipping
 any name shadowed by a local child or refused by `relay_refused`), via
 `try_forward_readdir_fallthrough` in `services/vfsd/src/main.rs`. A
 listing therefore shows both the node's mounts and the underlying
-root-fs contents, consistent with lookup fall-through. `NS_STAT`
+root-fs contents, consistent with lookup fall-through. The calls one
+request makes to the root filesystem's driver share one bound
+(`FALLTHROUGH_TIMEOUT_MS`, 10 s), and each reply is decoded whole
+(`client::readdir_reply`): past the bound, or at a reply the protocol
+does not allow, the listing is answered `IoError`. `NS_STAT`
 against a synthetic node reports the node itself (a directory) and
 does not consult the fall-through.
 
@@ -626,7 +630,7 @@ vfsd holds two un-badged endpoints:
   held across another request's, calls the service endpoint, since what a `MOUNT` handler blocks on
   (the worker pool, procmgr's `CREATE_FROM_FILE`, whose `FS_READ_MEMORY`s go to the fs driver that
   minted the file cap, the `/system/services/fs/fatfs` walk the namespace dispatcher serves, the new
-  driver's bootstrap round, which its death ends, and the `FS_MOUNT` probe, within a bound) and what
+  driver's bootstrap round and the `FS_MOUNT` probe, each within a bound) and what
   an `UNMOUNT` handler blocks on (the driver's `FS_UNMOUNT` and its death, each within a bound,
   procmgr's `DESTROY_PROCESS`, and the root-mount walk for a fall-through cap) never calls the
   service endpoint, and neither does the discovery of new disks a `MOUNT` and each

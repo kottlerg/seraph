@@ -31,6 +31,7 @@
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
+use driver_binding::resources::MAX_IOMMU_UNITS;
 use iommu_core::anchor::{self, Step};
 use iommu_core::table::TABLE_WORDS;
 use iommu_core::{Access, Backend, BackendError, Fault, RemapEntry, Start, UnitInfo};
@@ -52,6 +53,14 @@ use iommu_store::Store;
 /// bound is a hang guard, not a tuning value. `docs/limits.md` classifies
 /// it.
 pub const INVALIDATION_TIMEOUT: Duration = Duration::from_secs(1);
+
+// The driver answers a request before devmgr stops waiting for it: a request
+// ends at its first command a unit does not complete, and a `REMAP_SETUP`
+// then waits once more for each unit to turn interrupt remapping off.
+const _: () = assert!(
+    INVALIDATION_TIMEOUT.as_millis() * (MAX_IOMMU_UNITS as u128 + 1)
+        < ipc::iommu_labels::IOMMU_ANSWER_TIMEOUT_MS as u128
+);
 
 /// One remapping unit: its mapped registers, decoded capabilities,
 /// invalidation queue, root table, and the context table of each bus that

@@ -14,14 +14,13 @@ decoder to its documented contract on any input: a driver's request gate
 decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
 relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path
 (`validate_name` on each component), its answer to the reply of a forwarded
-walk (`ForwardedWalk`), and a client's decode of a lookup reply
-(`PathWalk::take_reply`). Its drivers are the fuzz target `namespace-protocol`
-(`xtask/fuzz/targets`), which starts from the seeds under
+walk (`ForwardedWalk`), and a client's decode of the replies it takes (`PathWalk::take_reply`,
+`readdir_reply`, `stat_reply` and `remint_reply`). Its drivers are the fuzz target
+`namespace-protocol` (`xtask/fuzz/targets`), which starts from the seeds under
 `fuzz/namespace-protocol/seeds/`; the replay of those seeds and any
-`fuzz/namespace-protocol/regressions/` in the crate's tests; and the Kani
-proofs in `badge.rs`, `driver.rs`, `name.rs`, `lib.rs`, `client.rs` and
-`forward.rs`, whose module comments state their bounds and how the name and
-path checks compose from proven steps.
+`fuzz/namespace-protocol/regressions/` in the crate's tests; and the Kani proofs in `badge.rs`,
+`driver.rs`, `name.rs`, `lib.rs`, `client.rs` and `forward.rs`, whose module comments state their
+bounds and how the name and path checks compose from proven steps.
 
 ---
 
@@ -332,6 +331,10 @@ rights bit: the request gate does, with its own refusal;
 `dispatch_request` rejects with `PermissionDenied` a request a table
 admitted without that check.
 
+A client reads the reply with `client::readdir_reply`, which refuses one that
+carries a capability, an unknown kind, a name of no byte or of more than
+`MAX_NAME_LEN`, or other words than its name fills.
+
 `NS_READDIR` returns names only; clients follow up with `NS_LOOKUP`
 to obtain a node cap for an entry of interest.
 
@@ -577,7 +580,8 @@ namespace-protocol/
     │                  #   NS_LOOKUP and NS_FORWARD walk and its path scan, MAX_LOOKUP_PATH_LEN;
     │                  #   the proofs of the path decode
     ├── badge.rs       # NodeId and badge packing (pack)
-    ├── client.rs      # PathWalk: the client's NS_LOOKUP requests and continuation
+    ├── client.rs      # PathWalk: the client's NS_LOOKUP requests and continuation; the client's
+    │                  #   decoders of the NS_* replies; their proofs
     ├── driver.rs      # The fs-driver request gate: TABLE, DriverLayout, DriverOp, holder, and
     │                  #   the decoders of its variable-length requests; their proofs
     ├── forward.rs     # ForwardedWalk, the NS_FORWARD rights word (forward_rights_word,

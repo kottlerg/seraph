@@ -492,11 +492,43 @@ pub fn endpoint_reply(reply: &IpcMessage) -> Option<EndpointReply>
         .then_some(EndpointReply::Refused(reply.label))
 }
 
+/// The codes [`FS_MOUNT`] is refused with.
+pub const MOUNT_REFUSALS: [u64; 3] = [
+    crate::fs_errors::NOT_FOUND,
+    crate::fs_errors::IO_ERROR,
+    crate::fs_errors::LIMIT,
+];
+
+/// A driver's answer to [`FS_UNMOUNT`], as [`unmount_reply`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmountReply
+{
+    /// It released every open and exits.
+    Done,
+    /// It serves on: this many opens are live.
+    Busy(u64),
+}
+
+/// Read a driver's reply to [`FS_UNMOUNT`]: `SUCCESS` with no data word, or
+/// `BUSY` with the one word that counts the live opens. `None` for a reply
+/// with a cap, another label or other words, which vfsd takes as the driver's
+/// failure. The caller deletes any cap the reply carries.
+#[must_use]
+pub fn unmount_reply(reply: &IpcMessage) -> Option<UnmountReply>
+{
+    match (reply.label, reply.words(), reply.caps())
+    {
+        (crate::fs_errors::SUCCESS, [], []) => Some(UnmountReply::Done),
+        (crate::fs_errors::BUSY, &[live], []) => Some(UnmountReply::Busy(live)),
+        _ => None,
+    }
+}
+
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of a per-session endpoint's requests and replies
-    //! (`crate::property`).
+    //! The contract of a per-session endpoint's requests and replies and of
+    //! the reply to an unmount (`crate::property`).
 
     use crate::property;
 
@@ -523,6 +555,18 @@ mod proofs
     fn every_endpoint_reply_reads_what_it_carries()
     {
         property::fs::fs_endpoint_reply_reads_what_it_carries(&property::any_message::<4>());
+    }
+
+    /// Every message of up to 2 data words read as a driver's reply to an
+    /// unmount is done, busy or failed by its label, its words and its caps
+    /// alone (`property::fs::fs_unmount_reply_reads_what_it_carries`). 2 words
+    /// hold every reply and one word past it. The longest loop is the walk of
+    /// the 4 capabilities, so an unwind bound of 8 covers it.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn every_unmount_reply_reads_what_it_carries()
+    {
+        property::fs::fs_unmount_reply_reads_what_it_carries(&property::any_message::<2>());
     }
 }
 

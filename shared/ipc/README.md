@@ -137,7 +137,8 @@ alone. No reply is lost or sent twice, and a reply's failure is never returned a
 failure. The state machine is host-tested over a stand-in for the three syscalls.
 
 A client that does not trust its server passes each reply to `reply::take` with the count of data
-words and capabilities the protocol's success reply carries and the codes it refuses with. The reply
+words and capabilities the protocol's success reply carries and the codes it refuses with, or, when
+the reply carries a count and that many items of a fixed size, to `reply::take_items`. The reply
 is taken whole, or read as the server's refusal or as malformed with every capability it delivered
 deleted, as [Supervision](../../docs/supervision.md) § Fatal Services requires of a fatal service.
 

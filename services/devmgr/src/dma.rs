@@ -56,6 +56,9 @@ use firmware::dma::{
     check_access,
 };
 use firmware::pci::FileUnreached;
+use ipc::badge::Badge;
+use ipc::devmgr_dma_labels::Op;
+use ipc::gate::{Admitted, gate};
 use ipc::recv_guard::RecvGuard;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, devmgr_dma_errors, devmgr_dma_labels, iommu_errors};
@@ -682,49 +685,36 @@ fn serve(ep: u64, shared: &Shared)
             }
         };
         guard.on_success();
-        if !crate::headroom::hold()
-            && let Some(code) = firmware::headroom::dma_refusal(msg.label)
+        let req = match gate(&devmgr_dma_labels::TABLE, &msg)
         {
-            release_caps(msg.caps());
+            Ok(req) => req,
+            Err(refused) =>
+            {
+                slot.set(refused.reply());
+                continue;
+            }
+        };
+        if !crate::headroom::hold()
+            && let Some(code) = firmware::headroom::dma_refusal(req.op())
+        {
+            release_caps(req.caps());
             slot.set_status(code);
             continue;
         }
-        match msg.label
+        match req.op()
         {
-            devmgr_dma_labels::DMA_MAP => handle_map(&msg, shared, ep, ipc_buf, &mut slot),
-            devmgr_dma_labels::DMA_FAULTS =>
-            {
-                release_caps(msg.caps());
-                let reply_msg = if msg.word(0) == u64::from(ipc::DEVMGR_DMA_LABELS_VERSION)
-                {
-                    faults(shared, msg.badge)
-                }
-                else
-                {
-                    IpcMessage::new(devmgr_dma_errors::LABEL_VERSION_MISMATCH)
-                };
-                slot.set(reply_msg);
-            }
-            devmgr_dma_labels::DMA_UNMAP =>
-            {
-                release_caps(msg.caps());
-                let code = if msg.word(0) == u64::from(ipc::DEVMGR_DMA_LABELS_VERSION)
-                {
-                    unmap(shared, msg.badge, msg.word(1))
-                }
-                else
-                {
-                    devmgr_dma_errors::LABEL_VERSION_MISMATCH
-                };
-                slot.set_status(code);
-            }
-            _ =>
-            {
-                release_caps(msg.caps());
-                slot.set_status(devmgr_dma_errors::UNKNOWN_OPCODE);
-            }
+            Op::Map => handle_map(&req, shared, ep, ipc_buf, &mut slot),
+            Op::Unmap => slot.set_status(unmap(shared, device_of(&req), req.word(0))),
+            Op::Faults => slot.set(faults(shared, device_of(&req))),
         }
     }
+}
+
+/// The badge `req` arrived with: the device badge the DMA table is keyed by,
+/// or, with a right set, a badge devmgr gives no device.
+fn device_of(req: &Admitted<'_, Op>) -> u64
+{
+    Badge::with_identity_bits(req.kind(), req.rights(), req.identity()).raw()
 }
 
 /// Serve a `DMA_MAP` on `ep`: map the carried Memory cap, which devmgr keeps
@@ -733,16 +723,17 @@ fn serve(ep: u64, shared: &Shared)
 /// receiving thread ([`Reply::flush`]), so that a reply the caller cannot take
 /// ([`Reply::undelivered`]) undoes the mapping, and deletes the cap, before
 /// the next request is served.
-fn handle_map(msg: &IpcMessage, shared: &Shared, ep: u64, ipc_buf: *mut u64, slot: &mut Reply)
+fn handle_map(req: &Admitted<'_, Op>, shared: &Shared, ep: u64, ipc_buf: *mut u64, slot: &mut Reply)
 {
-    let Some((&cap, extra)) = msg.caps().split_first()
+    // The gate admits a `DMA_MAP` with its one cap only.
+    let Some(&cap) = req.caps().first()
     else
     {
         slot.set_status(devmgr_dma_errors::INVALID_REQUEST);
         return;
     };
-    release_caps(extra);
-    let device_addr = match map(msg, cap, shared)
+    let badge = device_of(req);
+    let device_addr = match map(badge, req.word(0), cap, shared)
     {
         Ok(device_addr) => device_addr,
         Err(code) =>
@@ -761,21 +752,17 @@ fn handle_map(msg: &IpcMessage, shared: &Shared, ep: u64, ipc_buf: *mut u64, slo
     unsafe { slot.flush(ep, ipc_buf) };
     if slot.undelivered()
     {
-        let _ = unmap(shared, msg.badge, device_addr);
+        let _ = unmap(shared, badge, device_addr);
     }
 }
 
-/// Check a `DMA_MAP` of `cap`, reserve its device address, have the IOMMU
-/// driver install it for a confined device, and commit it; the device
-/// address of its first byte, or the `devmgr_dma_errors` code to reply.
-fn map(msg: &IpcMessage, cap: u64, shared: &Shared) -> Result<u64, u64>
+/// Check a `DMA_MAP` of `cap` for the device `badge` with the access word
+/// `access`, reserve its device address, have the IOMMU driver install it for
+/// a confined device, and commit it; the device address of its first byte, or
+/// the `devmgr_dma_errors` code to reply.
+fn map(badge: u64, access: u64, cap: u64, shared: &Shared) -> Result<u64, u64>
 {
-    if msg.word(0) != u64::from(ipc::DEVMGR_DMA_LABELS_VERSION)
-    {
-        return Err(devmgr_dma_errors::LABEL_VERSION_MISMATCH);
-    }
     let invalid = devmgr_dma_errors::INVALID_REQUEST;
-    let access = msg.word(1);
     let tag_rights = syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).map_err(|_| invalid)?;
     // CAP_INFO_TAG_RIGHTS packs the tag above bit 32 and the rights below it.
     if tag_rights >> 32 != u64::from(syscall::CAP_TAG_MEMORY)
@@ -785,7 +772,7 @@ fn map(msg: &IpcMessage, cap: u64, shared: &Shared) -> Result<u64, u64>
     check_access(access, tag_rights & 0xFFFF_FFFF).map_err(map_error_code)?;
     let len = syscall::cap_info(cap, syscall::CAP_INFO_MEMORY_SIZE).map_err(|_| invalid)?;
     let confinement = lock(&shared.table)
-        .confinement(msg.badge)
+        .confinement(badge)
         .ok_or(devmgr_dma_errors::UNAUTHORIZED)?;
     let handle = match confinement
     {
@@ -806,7 +793,7 @@ fn map(msg: &IpcMessage, cap: u64, shared: &Shared) -> Result<u64, u64>
         None
     };
     let mapping = lock(&shared.table)
-        .reserve(msg.badge, cap, len, access, phys)
+        .reserve(badge, cap, len, access, phys)
         .map_err(map_error_code)?;
     // Hold the frames before the device can be given them: from here a
     // revoke of the cap leaves them mapped in the hold space, and a revoke
@@ -814,12 +801,12 @@ fn map(msg: &IpcMessage, cap: u64, shared: &Shared) -> Result<u64, u64>
     if let Err(code) = shared.hold.map(&mapping)
     {
         release_hold(shared, &mapping);
-        lock(&shared.table).abort(msg.badge, mapping.device_addr);
+        lock(&shared.table).abort(badge, mapping.device_addr);
         return Err(code);
     }
     let committed = match handle
     {
-        Some(handle) => match install(shared, msg.badge, handle, &mapping)
+        Some(handle) => match install(shared, badge, handle, &mapping)
         {
             Installed::Committed => true,
             Installed::Withdrawn => false,
@@ -830,11 +817,11 @@ fn map(msg: &IpcMessage, cap: u64, shared: &Shared) -> Result<u64, u64>
             }
             Installed::Unknown =>
             {
-                keep_hold(msg.badge, &mapping);
+                keep_hold(badge, &mapping);
                 return Err(devmgr_dma_errors::IOMMU_FAILED);
             }
         },
-        None => lock(&shared.table).commit(msg.badge, mapping.device_addr),
+        None => lock(&shared.table).commit(badge, mapping.device_addr),
     };
     if !committed
     {
@@ -844,7 +831,7 @@ fn map(msg: &IpcMessage, cap: u64, shared: &Shared) -> Result<u64, u64>
         // unconfined device was given no address.
         if handle.is_some()
         {
-            keep_hold(msg.badge, &mapping);
+            keep_hold(badge, &mapping);
         }
         else
         {

@@ -153,7 +153,7 @@ const LOGDISK_RECIPE: &str = "logdisk.svc";
 /// publishes `pwrmgr.deny`.
 const PWRMGR_RECIPE: &str = "pwrmgr.svc";
 /// acpid's recipe's file name, the default's and the test one's, which alone
-/// publishes `acpid.deny`.
+/// publishes `acpid.deny` and `acpid.power.test`.
 const ACPID_RECIPE: &str = "acpid.svc";
 /// The terminal's recipe, which the services-layer staging removes by name:
 /// the terminal is exercised in its own boot (the `terminal` case), and in a
@@ -1796,7 +1796,8 @@ mod tests
                 ACPID_RECIPE,
                 &[(
                     "provides = acpid.power:client+power",
-                    "provides = acpid.power:client+power acpid.deny:client",
+                    "provides = acpid.power:client+power acpid.deny:client \
+                     acpid.power.test:client+power:grant",
                 )],
             ),
         ]

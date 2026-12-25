@@ -26,6 +26,7 @@ pub(super) fn holds(input: &Input<'_>)
     devmgr_gate_holds(input.label(), input.badge(), input.more_rights(2));
     class_name_holds(msg, 2);
     class_name_holds(msg, usize::from(input.shape_byte(6)));
+    input.gate_holds(&devmgr_dma_labels::TABLE);
     devmgr_replies_hold(msg);
     dma_replies_hold(msg);
     pci_location_holds(input.label());

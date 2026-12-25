@@ -27,14 +27,17 @@ pub fn registry_refusal(label: u64) -> Option<u64>
     (label == devmgr_labels::WATCH_CLASS).then_some(devmgr_errors::OUT_OF_RESOURCES)
 }
 
-/// The error devmgr's DMA thread refuses `label` with while its `CSpace` is
+/// The error devmgr's DMA thread refuses `op` with while its `CSpace` is
 /// short: `OUT_OF_RESOURCES` for `DMA_MAP`, which keeps the mapped Memory
-/// cap; `None` for `DMA_UNMAP`, `DMA_FAULTS` and every other label, which
-/// keep nothing.
+/// cap; `None` for `DMA_UNMAP` and `DMA_FAULTS`, which keep nothing.
 #[must_use]
-pub fn dma_refusal(label: u64) -> Option<u64>
+pub fn dma_refusal(op: devmgr_dma_labels::Op) -> Option<u64>
 {
-    (label == devmgr_dma_labels::DMA_MAP).then_some(devmgr_dma_errors::OUT_OF_RESOURCES)
+    match op
+    {
+        devmgr_dma_labels::Op::Map => Some(devmgr_dma_errors::OUT_OF_RESOURCES),
+        devmgr_dma_labels::Op::Unmap | devmgr_dma_labels::Op::Faults => None,
+    }
 }
 
 /// The error devmgr refuses a hotplug job of `event` with while its
@@ -90,16 +93,12 @@ mod tests
     #[test]
     fn the_dma_thread_refuses_only_a_map()
     {
+        use devmgr_dma_labels::Op;
         assert_eq!(
-            dma_refusal(devmgr_dma_labels::DMA_MAP),
+            dma_refusal(Op::Map),
             Some(devmgr_dma_errors::OUT_OF_RESOURCES)
         );
-        for label in 0..=64
-        {
-            if label != devmgr_dma_labels::DMA_MAP
-            {
-                assert_eq!(dma_refusal(label), None, "label {label}");
-            }
-        }
+        assert_eq!(dma_refusal(Op::Unmap), None);
+        assert_eq!(dma_refusal(Op::Faults), None);
     }
 }

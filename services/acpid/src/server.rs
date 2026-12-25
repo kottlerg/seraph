@@ -34,6 +34,7 @@ use acpid::hotplug::{self, Event, Held, HotplugJob, HotplugSlots, Outcome};
 use acpid::power::{self, Derived, Request};
 use aml::namespace::NodeId;
 use aml::{Evaluator, Namespace};
+use ipc::gate::gate;
 use ipc::log_flush::Flush;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, acpid_errors, acpid_labels, devmgr_errors, devmgr_labels};
@@ -715,11 +716,16 @@ fn receive(service: u64, mailbox: &Mailbox, work: &Sender<Work>) -> !
             }
         };
         guard.on_success();
-        for &cap in msg.caps()
+        let req = match gate(&acpid_labels::TABLE, &msg)
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        match power::decode(msg.label, msg.badge, msg.word(0), msg.word(1), msg.word(2))
+            Ok(req) => req,
+            Err(refused) =>
+            {
+                slot.set(refused.reply());
+                continue;
+            }
+        };
+        match power::decode(&req)
         {
             Ok(Request::WaitEvent) => wait_event(mailbox, work, service, ipc_buf, &mut slot),
             Ok(Request::QuerySleep(state)) =>
@@ -843,8 +849,8 @@ fn wait_event(
 }
 
 /// Serve the requests received on `service` for acpid's lifetime without
-/// the means to act on any: each request that passes the checks of
-/// [`power::decode`] is answered `NO_DEVICE`. acpid's bootstrap round
+/// the means to act on any: each request that the gate admits and
+/// [`power::decode`] reads is answered `NO_DEVICE`. acpid's bootstrap round
 /// delivered its endpoint but no `devmgr.acpi` seed.
 pub fn refuse(service: u64) -> !
 {
@@ -864,13 +870,14 @@ pub fn refuse(service: u64) -> !
             }
         };
         guard.on_success();
-        for &cap in msg.caps()
+        match gate(&acpid_labels::TABLE, &msg)
         {
-            let _ = syscall::cap_delete(cap);
+            Ok(req) => reply(
+                power::decode(&req).err().unwrap_or(acpid_errors::NO_DEVICE),
+                &mut slot,
+            ),
+            Err(refused) => slot.set(refused.reply()),
         }
-        let status = power::decode(msg.label, msg.badge, msg.word(0), msg.word(1), msg.word(2))
-            .map_or_else(|code| code, |_| acpid_errors::NO_DEVICE);
-        reply(status, &mut slot);
     }
 }
 

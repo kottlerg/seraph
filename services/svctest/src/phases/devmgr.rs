@@ -65,6 +65,13 @@
 //! fixture reads from devmgr (`DMA_FAULTS`). Without an IOMMU the phase
 //! checks the mapped copies only.
 //!
+//! The DMA gate phase takes a copy of the fixture's SEND on devmgr's DMA
+//! endpoint (`DMA_SEND_COPY`) and asserts that devmgr refuses through it the
+//! requests its table (`ipc::devmgr_dma_labels::TABLE`) does not admit, each
+//! cap they carry deleted: an unknown label, a word or a cap too few or too
+//! many. Every SEND on the endpoint is of the device kind and no label needs a
+//! right, so the table's host tests check the refusal of another kind.
+//!
 //! The MSI delivery phase asks the same fixture to have the `edu` device
 //! raise its interrupt (`INTERRUPT_PROBE`) and asserts that the fixture
 //! holds the device's MSI vector, not its wired line, and that the message
@@ -107,6 +114,7 @@ use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
 
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::phases::drivers::DEVICE_WAIT_MS;
 use crate::runner::Phase;
 
@@ -150,6 +158,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "devmgr_dma_confinement",
             run: dma_confinement_phase,
+        },
+        Phase {
+            name: "devmgr_dma_gate",
+            run: dma_gate_phase,
         },
         Phase {
             name: "devmgr_msi_delivery",
@@ -1018,6 +1030,39 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
         "{phase}: the latest fault names another IOVA"
     );
     found
+}
+
+/// devmgr refuses each request on its DMA endpoint its table does not admit,
+/// sent through a copy of the fixture's own SEND.
+fn dma_gate_phase(caps: &Caps)
+{
+    use ipc::devmgr_dma_labels::{DMA_MAP, DMA_UNMAP, LABELS, TABLE};
+    const PHASE: &str = "devmgr_dma_gate";
+
+    let reply = call_test_dma(caps, ipc::test_dma_labels::DMA_SEND_COPY, PHASE);
+    assert_eq!(
+        reply.label,
+        ipc::devmgr_errors::SUCCESS,
+        "{PHASE}: DMA_SEND_COPY status"
+    );
+    let send = reply.caps().first().copied().unwrap_or(0);
+    assert_ne!(send, 0, "{PHASE}: DMA_SEND_COPY carried no cap");
+    let check = GateCheck {
+        table: &TABLE,
+        send,
+        server: "devmgr's DMA endpoint",
+        phase: PHASE,
+    };
+    check.refuses_unknown_label();
+    for label in LABELS
+    {
+        check.refuses_extra_words(label);
+        check.refuses_extra_caps(label);
+    }
+    check.refuses_too_few_words(DMA_MAP);
+    check.refuses_too_few_words(DMA_UNMAP);
+    check.refuses_too_few_caps(DMA_MAP);
+    let _ = syscall::cap_delete(send);
 }
 
 /// The `edu` device's MSI vector, which devmgr gave its driver, delivers: the

@@ -916,9 +916,11 @@ pub struct ThreadControlBlock
     /// bind that takes a caller's turn, the reply or the claimant that gives
     /// one back, the wake that starts one. So does the tick of the CPU running
     /// the thread. The thread's own call and receive read the word and then
-    /// store it, with interrupts masked, only when it holds no caller's turn:
-    /// no other CPU writes such a word while its thread runs, since each move
-    /// goes by a caller's tag or to a thread that is blocked.
+    /// store it, with interrupts masked, only when it holds no caller's turn,
+    /// and before they publish the thread on a wait queue, in a
+    /// parked-receiver slot or in a reply binding. Until that publish no other
+    /// CPU writes such a word; from it on a bind may, though the thread has not
+    /// blocked yet.
     pub lent_turn: core::sync::atomic::AtomicU64,
 
     /// Hard CPU affinity (`AFFINITY_ANY` = `0xFFFF_FFFF` means no hard affinity).

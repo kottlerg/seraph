@@ -644,8 +644,8 @@ pub unsafe fn endpoint_call(
     {
         // No server available: queue as a sender. A fair caller's turn goes
         // with its call (sched::turn), for the receive that binds it to take.
-        // SAFETY: caller is the running thread; ep.lock is held with
-        // interrupts masked.
+        // SAFETY: caller is the running thread, published only by the push
+        // below; ep.lock is held with interrupts masked.
         unsafe { crate::sched::turn::lend_turn_out(caller) };
         // Clear context_saved before enqueuing on the send queue.
         // See notification.rs notification_wait for the full rationale.
@@ -1038,7 +1038,7 @@ pub unsafe fn endpoint_recv(
     // SAFETY: server is the running thread; no lock held (contract).
     unsafe { release_unreplied_caller(server) };
     // SAFETY: server is the running thread, in a syscall, whose interrupts are
-    // masked.
+    // masked, and is published as a receiver only below.
     unsafe { crate::sched::turn::keep_own_turn(server) };
 
     // The raw pointer, whose provenance covers the slot hints after the state.
@@ -1526,7 +1526,7 @@ pub unsafe fn endpoint_try_recv(
 ) -> Result<BoundSender, RecvMiss>
 {
     // SAFETY: server is the running thread, in a syscall, whose interrupts are
-    // masked.
+    // masked, and a receive that parks no thread publishes none.
     unsafe { crate::sched::turn::keep_own_turn(server) };
     // SAFETY: ep validated by caller.
     let ep = unsafe { &mut *ep };

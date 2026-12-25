@@ -238,7 +238,9 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
 ///
 /// # Safety
 /// `caller` is the thread running on this CPU, with interrupts masked, so no
-/// tick of this CPU, the slice's only other writer, runs meanwhile.
+/// tick of this CPU, the slice's only other writer, runs meanwhile. Its call has
+/// not published it yet, on a send queue or in a reply binding, so no other CPU
+/// writes a word of its that holds no caller's turn.
 pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 {
     // The level is read as a hint through the pointer, without the sched_lock
@@ -286,7 +288,10 @@ pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 ///
 /// # Safety
 /// `server` is the thread running on this CPU, with interrupts masked, so no
-/// tick of this CPU, the slice's only other writer, runs meanwhile.
+/// tick of this CPU, the slice's only other writer, runs meanwhile. Its receive
+/// has not published it yet, on a receive queue or in a parked-receiver slot,
+/// from which a call on another CPU may bind it before it blocks and swap that
+/// call's turn into the word.
 pub unsafe fn keep_own_turn(server: *mut ThreadControlBlock)
 {
     // SAFETY: server valid (contract); lent_turn is atomic.
@@ -296,8 +301,9 @@ pub unsafe fn keep_own_turn(server: *mut ThreadControlBlock)
     {
         return;
     }
-    // No claimant writes the word meanwhile: each moves a turn under a tag, or
-    // gives one back to a caller whose call it ends, and server runs.
+    // No other CPU writes the word meanwhile: no bind finds server before its
+    // receive publishes it (contract), a claimant moves a turn only under a
+    // caller's tag, and one is given back only to a caller that is bound.
     word.store(0, Ordering::Relaxed);
     // SAFETY: server is the running thread (contract): its slice's only other
     // writer is this CPU's tick, which cannot run while interrupts are masked.

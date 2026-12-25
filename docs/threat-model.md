@@ -411,6 +411,11 @@ service executes as built, since procmgr verified it.
   `shared/ipc/src/log_control.rs`, `shared/ipc/src/procmgr_snapshot.rs`,
   `shared/ipc/src/memmgr_capture.rs` and the label modules), `shared/namespace-protocol` and
   `shared/hwrng-protocol`.
+- A server reads memory a client lent it, and can still write, once: each byte is loaded once into
+  the server's own memory, and every check and use reads that copy
+  ([coding-standards.md](coding-standards.md) § Peer-Writable Memory; `shmem::PeerMemory` in
+  `shared/shmem/src/peer.rs`). [peer-writable-memory.md](peer-writable-memory.md) lists every site
+  that reads such memory.
 - A log sender chooses the stamp of its lines only within a bound: logd and init-logd stamp a line
   with its receipt less the age the sender's label carries, which saturates at `AGE_MAX_US` (about
   134 s), so a line is backdated by at most that and is never stamped after its receipt; logd's
@@ -570,12 +575,6 @@ service executes as built, since procmgr verified it.
   [#1918](https://github.com/kottlerg/seraph/issues/1918)), and no review has yet covered every
   label of every service against this attacker. The audit of this section
   ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
-- [coding-standards.md](coding-standards.md) § Peer-Writable Memory governs how a server reads
-  memory a client lent it and can still write: each value is read once, and every check and use
-  reads that copy. The sites [peer-writable-memory.md](peer-writable-memory.md) marks as not
-  following it still read such memory through a slice or a plain copy, where a check and a later
-  read of the same bytes can see different values, until
-  [#1919](https://github.com/kottlerg/seraph/issues/1919) converts them.
 - The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
   dispatcher, under no shared property, until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to

@@ -473,10 +473,13 @@ fn classify(name: &[u8], bytes: &[u8]) -> Classified
     }
 }
 
-/// Call `read` on the `module_bytes` bytes of the boot module `module_cap`,
-/// mapped read-only, whole, for the call and unmapped after; `None`, logged,
-/// when the module cannot be mapped. The cap covers whole pages: the bytes
-/// past `module_bytes` are not the module's, and `read` never sees them.
+/// Call `read` on a private copy of the `module_bytes` bytes of the boot
+/// module `module_cap` ([`crate::tables::copy_mapped`]), so what is checked is
+/// what is used whatever init, which can still write the module, does
+/// meanwhile. The module is mapped read-only, whole, for the copy; `None`,
+/// logged, when it cannot be mapped or there is no memory for the copy. The
+/// cap covers whole pages: the bytes past `module_bytes` are not the
+/// module's, and `read` never sees them.
 pub fn with_module<R>(
     caps: &caps::DevmgrCaps,
     module_cap: u64,
@@ -519,15 +522,18 @@ pub fn with_module<R>(
         return None;
     }
     // SAFETY: `span` bytes, at most `pages` pages, are mapped read-only from
-    // `va` above, and nothing writes the module while it is mapped: init
-    // handed devmgr the module and keeps no writable mapping of it.
-    let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, span) };
-    let out = read(bytes);
-    // SAFETY: the span is this call's own reservation, and `bytes`, the only
-    // reference into it, is not used past `read`, whose result borrows none
-    // of it.
+    // `va` above, and devmgr reaches them only here.
+    let copy = unsafe { crate::tables::copy_mapped(va, span) };
+    // SAFETY: the span is this call's own reservation, and no reference into
+    // it is live.
     unsafe { crate::unmap_window(caps.self_aspace, range) };
-    Some(out)
+    let Some(copy) = copy
+    else
+    {
+        std::os::seraph::log!(warn: "boot module not read: no memory for its copy");
+        return None;
+    };
+    Some(read(&copy))
 }
 
 /// Why a drivers-directory entry gave no declaration ([`verified_decl`]).

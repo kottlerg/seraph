@@ -594,8 +594,8 @@ The shared state is behind these locks:
   makes syscalls that do not block on another process, the create reply among them (sent alone
   from the worker's `Reply::pooled` slot by its `flush`, under the lock so a destroy marks the
   child either before the reply or after it), and no IPC call but the two below; every other call,
-  to memmgr for a child or for a verified read's sender, to a file server, or to the crash
-  decliner, is made after it is released. A
+  to memmgr for a child or for a verified read's sender, or to a file server, is made after it is
+  released. A
   verified read derives its copy of the sender's memmgr SEND under it, a syscall, and makes its
   calls with that copy after.
 - The death-set lock guards the death queues and their wait set. A bind that grows the set funds
@@ -605,8 +605,9 @@ The shared state is behind these locks:
   death observers on the death set while it holds it.
 - The crash-registration lock is held by `REGISTER_CRASH_SERVICE`, by the undoing of a refused
   registration, and by the check that takes the crash endpoint back from a crash service that is
-  gone, so two registrations cannot both find no registrant. A registration holds it across its
-  park call to the crash decliner, which answers without taking any lock.
+  gone, so two registrations cannot both find no registrant. A registration holds it while it waits
+  for the crash decliner to park, at most about `PARK_CHECK_MS`: the decliner is procmgr's own
+  thread and parks without taking any lock.
 - The table lock also guards each process's space holds (`process_table::holds`), a stop's and a
   capture's share of the one kernel hold of its address space. A `STOP`, `CONTINUE` or capture
   marks the change in flight under the lock, releases it, makes its `SYS_ASPACE_HOLD` or

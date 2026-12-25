@@ -30,7 +30,10 @@
 //! helper, after which procmgr takes the endpoint back: a
 //! `crashme exception` child it spawns dies of its fault though
 //! svctest receives nothing. A second registration then succeeds, and is
-//! given back the same way. With crashd staged (a manual boot of any other set)
+//! given back the same way, with a thread of svctest still waiting in a
+//! receive on it: a third registration succeeds all the same, since the
+//! handover sends that thread nothing, and the second's cap receives nothing
+//! more. With crashd staged (a manual boot of any other set)
 //! the endpoint is taken and the phase checks only the refusal.
 
 use std::os::seraph::process::ChildExt;
@@ -42,7 +45,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use syscall_abi::{
     CAP_INFO_THREAD_STATE, EXIT_FAULT_BASE, EXIT_KILLED, FAULT_CLASS_EXCEPTION, FAULT_CLASS_UPCALL,
     FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, REGS_RISCV64_SIZE,
-    REGS_X86_64_SIZE, RIGHTS_THREAD, RIGHTS_THREAD_OBSERVE, THREAD_STATE_EXITED,
+    REGS_X86_64_SIZE, RIGHTS_THREAD, RIGHTS_THREAD_OBSERVE, SyscallError, THREAD_STATE_EXITED,
 };
 
 use crate::bootstrap::Caps;
@@ -119,6 +122,48 @@ impl Registrant
             let _ = syscall::thread_yield();
         }
         let _ = syscall::cap_delete(self.watch);
+    }
+}
+
+/// How long [`StaleReceiver`]'s receive waits: past the registration made
+/// while it waits, which takes procmgr's decliner `PARK_CHECK_MS` (100 ms) on
+/// an idle machine.
+const STALE_RECEIVE_MS: u64 = 5_000;
+
+/// A thread of a crash service that is gone, waiting in a receive its cap was
+/// taken back under.
+struct StaleReceiver(std::thread::JoinHandle<Result<(), i64>>);
+
+impl StaleReceiver
+{
+    /// Receive on `endpoint` on a thread of its own, and return once it is
+    /// about to wait. A fault it takes is declined.
+    fn wait_on(endpoint: u64) -> Self
+    {
+        let (ready, waiting) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let ipc_buf = std::os::seraph::current_ipc_buf();
+            let _ = ready.send(());
+            // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+            unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, STALE_RECEIVE_MS) }.map(|_| {
+                // SAFETY: as above.
+                let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_KILL), ipc_buf) };
+            })
+        });
+        waiting
+            .recv()
+            .expect("crash_endpoint: starting the stale receiver");
+        // Past the send above only the receive is left; let it park.
+        std::thread::sleep(Duration::from_millis(100));
+        Self(handle)
+    }
+
+    /// The receive's end: `Ok` when it took a message.
+    fn end(self) -> Result<(), i64>
+    {
+        self.0
+            .join()
+            .expect("crash_endpoint: joining the stale receiver")
     }
 }
 
@@ -769,11 +814,40 @@ pub fn crash_endpoint_phase(caps: &Caps)
         procmgr_errors::SUCCESS,
         "crash_endpoint: registration after the take-back"
     );
+    let stale = *reply
+        .caps()
+        .first()
+        .expect("crash_endpoint: the second registration returned no RECV cap");
+    let receiver = StaleReceiver::wait_on(stale);
+    again.end();
+    let third = Registrant::spawn();
+    let start = Instant::now();
+    let reply = register(authority, third.thread);
+    assert_eq!(
+        reply.label,
+        procmgr_errors::SUCCESS,
+        "crash_endpoint: registration beside a stale receiver"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(STALE_RECEIVE_MS),
+        "crash_endpoint: the registration waited for the stale receiver"
+    );
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let after = unsafe { ipc::ipc_try_recv(stale, std::os::seraph::current_ipc_buf()) };
+    assert!(
+        matches!(after, Err(e) if e == SyscallError::InvalidCapability as i64),
+        "crash_endpoint: a RECV cap taken back still receives"
+    );
+    assert_eq!(
+        receiver.end(),
+        Err(SyscallError::WouldBlock as i64),
+        "crash_endpoint: the handover sent the stale receiver a message"
+    );
     for &cap in reply.caps()
     {
         let _ = syscall::cap_delete(cap);
     }
-    again.end();
+    third.end();
     // A request, before which procmgr's check takes the endpoint back.
     let reply = call(
         authority,

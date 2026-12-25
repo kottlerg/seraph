@@ -1504,8 +1504,8 @@ While no crash service is registered, a procmgr thread of its own, the **decline
 the endpoint and declines each fault with `FAULT_REPLY_KILL`, carrying the forwarder's reason for a
 forwarded page fault (data word 4) and no reason for an exception: the fault takes the outcome it
 has with no handler bound, and the kernel's decline line for a forwarded fault is the one the
-pager's own decline printed. The decliner shares nothing with procmgr's request workers but a wake
-notification, so a receive on the endpoint never waits behind a request.
+pager's own decline printed. The decliner shares nothing with procmgr's request workers but the
+handover's notifications, so a receive on the endpoint never waits behind a request.
 
 Labels 19–21, 23, 24, 30, 32, 33 and 36 are the **debug authority**, label 22 the **thread
 registry** it reads, and label 26 the **core-path declaration** its `ATTACH_PROCESS` reply reports.
@@ -1528,22 +1528,26 @@ stages no such service has no attach path. The crash service
 | `caps[0]` | A Thread cap of the service's main thread (any rights) |
 
 procmgr parks the decliner, keeps the thread cap, and replies `SUCCESS` with one cap, `RECV` on the
-crash endpoint. The park is a message on the endpoint itself: the request worker serving the
-registration calls the endpoint, un-badged and with a label no fault carries, and the decliner,
-which receives it only after every fault queued ahead of it and declines those, answers it and waits
-on its wake notification. The service then receives every fault on the endpoint. procmgr checks the
+crash endpoint. The park sends nothing on the endpoint: the request worker serving the registration
+signals the decliner, which looks for the signal between two receives, each of at most
+`PARK_CHECK_MS` (100 ms), so it holds no fault when it parks, and signals back. The worker so waits
+on procmgr's own thread alone, for a bounded time, whatever an earlier crash service does. The
+service then receives every fault on the endpoint, those already queued included. procmgr checks the
 kept cap on every pass of its reaper, which the service's own death wakes, before it serves any
 request, and after the teardown of a `DESTROY_PROCESS`, which posts no death ([README](../README.md)
 § Concurrency): once the cap is gone (procmgr's teardown of the service revokes every cap derived
-from its main thread) or its thread has exited, procmgr deletes the cap and signals the decliner,
-which receives again, declining the faults already queued. Replies: `INVALID_ARGUMENT` for a null
+from its main thread) or its thread has exited, procmgr revokes the service's `RECV` cap, deletes
+the kept cap and signals the decliner, which receives again, declining the faults already queued. A
+receive a thread of the service was already waiting in does not end with the revoke: such a thread,
+if it outlives the registered one, can take one fault more, and the faulting thread then waits until
+that thread answers or ends. Replies: `INVALID_ARGUMENT` for a null
 `caps[0]`, or when procmgr has no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered service
-lives; `OUT_OF_MEMORY` when the `RECV` cap cannot be derived or the park fails. A refused request's
+lives; `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. A refused request's
 caps are deleted. A `SUCCESS` reply that cannot deliver the `RECV` cap (the caller's `CSpace` cannot
 take it, or the caller is gone) registers nothing: procmgr deletes the `RECV` cap and the kept
 thread cap and signals the decliner, as at the take-back. svctest's `crash_endpoint` phase drives
 the registration, the refusal of a second one, the handover, the take-back, and a registration after
-it.
+it, with a thread of the service before it still waiting in a receive.
 
 ### Label 20: `ATTACH_PROCESS`
 

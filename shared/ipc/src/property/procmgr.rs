@@ -1954,7 +1954,7 @@ mod tests
     }
 
     // Defect caught: seeds that no longer reach the crash endpoint's rows of
-    // a fault and of the handover, or the refusal of a fault on a binding
+    // a fault, or the refusal of a fault on a binding
     // procmgr's decliner never receives, which a debugger's table admits, so
     // the search starts from no message of either endpoint past the gate's
     // kind check.
@@ -1971,11 +1971,7 @@ mod tests
                     .map_err(|refused| refused.refusal())
             })
             .collect();
-        for reached in [
-            Ok(CrashOp::Fault),
-            Ok(CrashOp::Park),
-            Err(Refusal::WrongKind),
-        ]
+        for reached in [Ok(CrashOp::Fault), Err(Refusal::WrongKind)]
         {
             assert!(decided.contains(&reached), "no seed reaches {reached:?}");
         }

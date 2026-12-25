@@ -930,7 +930,7 @@ fn dispatch_ipc(
         ProcmgrOp::InitTeardownDone => init_reap::handle_done(req, reply),
         ProcmgrOp::QueryInitReap => init_reap::handle_query(reply),
 
-        // It reads no table and calls the crash decliner.
+        // It reads no table and waits for the crash decliner to park.
         ProcmgrOp::RegisterCrashService =>
         {
             handle_register_crash_service(req, ipc_buf, ctx.self_endpoint, reply);
@@ -1085,8 +1085,7 @@ fn handle_register_thread(
 /// `caps[0]` is a Thread cap of the service's main thread. Reply: `SUCCESS`
 /// with a `RECV` cap on the crash endpoint; `INVALID_ARGUMENT` for a null
 /// thread cap or with no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
-/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived or the decliner
-/// cannot be parked. The cap of a refused request is deleted. The reply is sent before the registration's log
+/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. The cap of a refused request is deleted. The reply is sent before the registration's log
 /// line, alone from the worker's slot ([`reply_now`]), and one that does not
 /// reach the caller undoes the registration.
 fn handle_register_crash_service(
@@ -1096,7 +1095,7 @@ fn handle_register_crash_service(
     reply: &mut Reply,
 )
 {
-    match crash::register(req.cap(0), ipc_buf)
+    match crash::register(req.cap(0))
     {
         Ok(registered) =>
         {

@@ -130,9 +130,10 @@ services/svctest/
         ├── recv_guard.rs      # Shared `RecvGuard` recv-loop failure policy
         ├── recv_pool.rs       # Worker-pool receive helper under concurrent nested IPC;
         │                      #   the pool's request gate; concurrent logging through logd
-        ├── bootstrap_gate.rs  # The request gate of a creator's bootstrap rounds
         ├── no_receiver.rs     # A call queued on an endpoint whose last Receive right dies,
         │                      #   and the call after it, fail with `NoReceiver`
+        ├── bootstrap_rounds.rs # The bootstrap rounds' request gate, svctest the creator:
+        │                      #   refusals, each ending its round, then the round served
         ├── devmgr.rs          # Block, shutdown, bind, class-kind deny; the registry's gate;
         │                      #   input ordinal; on-demand driver bind; DMA confinement and
         │                      #   the DMA endpoint's gate; MSI delivery, forge, churn, and
@@ -913,22 +914,25 @@ too many or with a cap; and through each, an unknown label. The `svcmgr_publishe
 requires the published `svcmgr` SEND to be badged and the gate to refuse the publish and the
 handover through it for their missing right.
 
-Three phases check the gate of an endpoint svctest or its child serves with the shared code a
-service serves its own with. `recv_pool` requires a `RecvPool` to refuse an unknown label, a request
-with a word too few, one with a cap, one for a missing right and one for the badge's kind.
-`bootstrap_gate` serves a child's round on a thread, sends it, in the child's place, an unknown
-label and `REQUEST` with a word, with a cap and on a badge of another kind, and requires each
-refused, each to fail the round it met, and the `REQUEST` after them to be served the round.
-`std_release_matched_by_open` has its fake file server send a `File`'s release SEND an unknown
-label, another label of the driver's and a release without its cookie or with a word too many, all
-that the SEND, which carries no `GRANT` and one badge, lets a driver send that std's release handler
-must refuse. init-logd has exited before svctest starts, so host tests check its table
-(`shared/ipc/src/init_log.rs`).
+Two phases, and `bootstrap_gate` below, check the gate of an endpoint svctest or its child serves
+with the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
+unknown label, a request with a word too few, one with a cap, one for a missing right and one for
+the badge's kind. `std_release_matched_by_open` has its fake file server send a `File`'s release
+SEND an unknown label, another label of the driver's and a release without its cookie or with a word
+too many, all that the SEND, which carries no `GRANT` and one badge, lets a driver send that std's
+release handler must refuse. init-logd has exited before svctest starts, so host tests check its
+table (`shared/ipc/src/init_log.rs`).
 
 The `stopsrc_gate` phase skips when the staged fixture set does not declare `stopsrc`; declared, it
 requires the fixture's request gate to refuse, through `caps[32]`, an unknown label, each of the
 fixture's own labels with a word or a cap too many, those that carry a word without it, and
 `STOP_CANDIDATE` and `LIST_CANDIDATES` for the badge's kind.
+
+The `bootstrap_gate` phase uses no seed: it creates an endpoint, serves a child's bootstrap rounds
+on it from a thread of its own (`ipc::bootstrap::serve_round_watched`), and sends as the child. It
+requires the rounds' request gate to refuse an unknown label, `REQUEST` with a word or a cap too
+many, and `REQUEST` on a badge of the stop kind, each refusal to end the round it reached, and the
+child's well-formed `REQUEST` after them to be served its round.
 
 The `svcmgr_worker_fault_restart` phase skips when the staged fixture set does not declare
 `crasher-worker`; declared, it fails if `crasher.worker` is not published within 10 s. It reads the

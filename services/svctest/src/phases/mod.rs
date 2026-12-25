@@ -137,7 +137,7 @@ mod app_agents;
 pub mod app_create;
 pub mod app_read;
 pub mod blk_regions;
-pub mod bootstrap_gate;
+pub mod bootstrap_rounds;
 pub mod budget;
 pub mod capture_bound;
 pub mod charge_node;
@@ -295,13 +295,12 @@ fn logd_session_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(crash_reports::phases());
 }
 
-/// The phases of an endpoint's receive side, in order: a worker pool, a
-/// bootstrap round, and a call that finds no receiver.
-fn receive_phases(out: &mut Vec<Phase>)
+/// The phases of the IPC receive, call and bootstrap-serve helpers, in order.
+fn ipc_phases(out: &mut Vec<Phase>)
 {
     out.extend_from_slice(recv_pool::phases());
-    out.extend_from_slice(bootstrap_gate::phases());
     out.extend_from_slice(no_receiver::phases());
+    out.extend_from_slice(bootstrap_rounds::phases());
 }
 
 /// The phases of a child's pipes and of std's use of them, in order.
@@ -337,7 +336,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(recv_guard::phases());
     out.extend_from_slice(procmgr::concurrent_spawn());
     out.extend_from_slice(log_client::phases());
-    receive_phases(&mut out);
+    ipc_phases(&mut out);
     out.extend_from_slice(devmgr::phases());
     out.extend_from_slice(iommu_gate::phases());
     out.extend_from_slice(pager::phases());

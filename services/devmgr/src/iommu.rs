@@ -449,7 +449,8 @@ impl IommuClient
     /// `WORDS` data words ([`call_on`]). `Err` with the driver's error label,
     /// or `HARDWARE_TIMEOUT` when none serves or the call itself fails (the
     /// instance died with it in flight, or was destroyed for want of an
-    /// answer). For the control thread: a restart runs on it.
+    /// answer). For the control thread: a restart runs on it. `msg` carries no
+    /// capability, since one would stay devmgr's when none serves.
     fn call<const WORDS: usize>(&self, msg: &IpcMessage) -> Result<[u64; WORDS], u64>
     {
         let to = self.serving().ok_or(iommu_errors::HARDWARE_TIMEOUT)?;
@@ -457,24 +458,26 @@ impl IommuClient
     }
 
     /// Send `msg` to the instance `to` from the calling thread and return its
-    /// reply, unjudged. `Err` with `HARDWARE_TIMEOUT` when the call fails, no
-    /// capability of `msg` left in devmgr's `CSpace`; an instance that does
-    /// not answer by `until` is destroyed ([`Self::stop`]), so its late reply
-    /// reaches no caller and a capability the request moved to it is deleted
-    /// with its `CSpace`.
+    /// reply, unjudged. `Err` with `HARDWARE_TIMEOUT` when the call fails.
+    /// Whatever the outcome, no capability of `msg` is left in devmgr's
+    /// `CSpace`. An instance that does not answer by `until` is destroyed
+    /// ([`Self::stop`]), so its late reply reaches no caller and a capability
+    /// the request moved to it is deleted with its `CSpace`.
     fn ask(&self, to: Called, msg: &IpcMessage, until: Until) -> Result<IpcMessage, u64>
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
         let answer = unsafe { ipc::ipc_call_within(to.ep, msg, ipc_buf, Some(until.left())) };
+        // A failed call moves no capability unless the driver had received the
+        // request, and an answered one moved each unless the kernel refused
+        // the transfer, which leaves them devmgr's (docs/ipc-design.md
+        // § Message Format). A moved capability's handle is stale, so its
+        // delete fails.
+        for &cap in msg.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
         answer.map_err(|err| {
-            // A request the driver did not receive left its capabilities
-            // devmgr's; a handle the call moved names nothing, so its delete
-            // fails.
-            for &cap in msg.caps()
-            {
-                let _ = syscall::cap_delete(cap);
-            }
             if err == SyscallError::WouldBlock as i64
             {
                 self.stop(to, "does not answer");
@@ -610,9 +613,9 @@ impl IommuClient
     /// the domain `handle` with `access` (`MAP`), on the instance `to`.
     ///
     /// # Errors
-    /// The driver's error label, the derivation deleted;
-    /// `OUT_OF_RESOURCES` when no derivation can be made; `HARDWARE_TIMEOUT`
-    /// when the call fails.
+    /// The driver's error label; `OUT_OF_RESOURCES` when no derivation can be
+    /// made; `HARDWARE_TIMEOUT` when the call fails. After each, devmgr holds
+    /// no derivation ([`Self::ask`]).
     pub fn map_on(
         &self,
         to: Called,
@@ -706,17 +709,20 @@ impl IommuClient
     /// it.
     ///
     /// # Errors
-    /// The driver's error label, or `OUT_OF_RESOURCES` when `table` cannot
-    /// be derived; remapping stays off, and the caller keeps `table`.
+    /// The driver's error label, `HARDWARE_TIMEOUT` when none serves or the
+    /// call fails, or `OUT_OF_RESOURCES` when `table` cannot be derived;
+    /// remapping stays off, and the caller keeps `table`.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "`extended` is a word of the `REMAP_SETUP` message"
     )]
     pub fn remap_setup(&self, entries: u64, extended: bool, table: u64) -> Result<bool, u64>
     {
+        // Before the derivation, which only a call made deletes.
+        let to = self.serving().ok_or(iommu_errors::HARDWARE_TIMEOUT)?;
         let msg =
             remap_setup_msg(entries, extended, table).ok_or(iommu_errors::OUT_OF_RESOURCES)?;
-        let [extended] = self.call(&msg)?;
+        let [extended] = self.call_on(to, &msg, Until::answer())?;
         let granted = extended == 1;
         self.remaps().set_table(RemapTable {
             cap: table,

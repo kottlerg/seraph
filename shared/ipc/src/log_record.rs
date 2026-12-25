@@ -764,7 +764,7 @@ mod proofs
         let key: [u8; KEY_MAX_LEN + 1] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= key.len());
-        property::key_holds(&key[..len]);
+        property::log::key_holds(&key[..len]);
     }
 
     /// A span of any start and length names its bytes of any payload of up
@@ -775,7 +775,7 @@ mod proofs
         let payload: [u8; 4] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= payload.len());
-        property::span_holds(kani::any(), kani::any(), &payload[..len]);
+        property::log::span_holds(kani::any(), kani::any(), &payload[..len]);
     }
 
     /// A one- or two-byte length prefix at any offset of any payload of up to
@@ -790,7 +790,7 @@ mod proofs
         kani::assume(len <= payload.len());
         let width: usize = kani::any();
         kani::assume(width == 1 || width == 2);
-        property::prefixed_holds(&payload[..len], kani::any(), width);
+        property::log::prefixed_holds(&payload[..len], kani::any(), width);
     }
 
     /// Step of a record's walk: a field at any offset of any payload of up to
@@ -809,7 +809,7 @@ mod proofs
         let payload: [u8; FIELD_BASE] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= payload.len());
-        property::field_holds(&payload[..len], kani::any());
+        property::log::field_holds(&payload[..len], kani::any());
     }
 
     /// Step of [`super::Fields`]: from any offset of any payload of up to
@@ -823,7 +823,7 @@ mod proofs
         let payload: [u8; FIELD_BASE] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= payload.len());
-        property::fields_step_holds(&payload[..len], kani::any());
+        property::log::fields_step_holds(&payload[..len], kani::any());
     }
 
     /// Base of a record's walk: every payload of up to `RECORD_BASE` bytes is
@@ -839,7 +839,7 @@ mod proofs
         let payload: [u8; RECORD_BASE] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= payload.len());
-        property::record_holds(&payload[..len]);
+        property::log::record_holds(&payload[..len]);
     }
 
     /// A payload one byte past [`RECORD_MAX_BYTES`], of any bytes, is refused
@@ -850,6 +850,6 @@ mod proofs
     fn a_record_past_the_largest_is_refused()
     {
         let payload: [u8; RECORD_MAX_BYTES + 1] = kani::any();
-        property::record_holds(&payload);
+        property::log::record_holds(&payload);
     }
 }

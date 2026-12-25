@@ -516,7 +516,7 @@ mod proofs
     #[kani::proof]
     fn every_descriptor_is_read_exactly()
     {
-        property::descriptor_holds(kani::any());
+        property::memmgr::descriptor_holds(kani::any());
     }
 
     /// Every destination is split into its caps' spans exactly or refused.
@@ -529,6 +529,6 @@ mod proofs
         let pages: [u64; MSG_CAP_SLOTS_MAX] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= pages.len());
-        property::dest_spans_holds(kani::any(), &pages[..count], kani::any(), kani::any());
+        property::memmgr::dest_spans_holds(kani::any(), &pages[..count], kani::any(), kani::any());
     }
 }

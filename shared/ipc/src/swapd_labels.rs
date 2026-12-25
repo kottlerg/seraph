@@ -52,6 +52,23 @@ pub const fn redirect_admitted(badge: u64) -> bool
     badge.grants(Kind::CLIENT, REDIRECT_AUTHORITY) && badge.identity() == 0
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of the endpoint's gate (`crate::property`) on every label,
+    //! badge and added rights.
+
+    use crate::property;
+
+    /// The gate serves a redirected fault on the redirect right over identity 0
+    /// alone, and adding a right never refuses one. No loop.
+    #[kani::proof]
+    fn the_gate_serves_by_kind_and_additive_rights()
+    {
+        property::swapd::gate_holds(kani::any(), kani::any(), kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

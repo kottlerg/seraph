@@ -976,7 +976,7 @@ mod proofs
     #[kani::proof]
     fn every_layout_is_sized_exactly()
     {
-        property::layout_holds(kani::any(), kani::any());
+        property::snapshot::layout_holds(kani::any(), kani::any());
     }
 
     /// Every header of [`HEADER_BYTES`] is decoded exactly and re-encodes to
@@ -989,7 +989,7 @@ mod proofs
     {
         const _: () = assert!(HEADER_BYTES + 2 == 154);
         let bytes: [u8; HEADER_BYTES] = kani::any();
-        property::header_holds(&bytes);
+        property::snapshot::header_holds(&bytes);
     }
 
     /// Every buffer shorter than [`HEADER_BYTES`] is refused. The longest
@@ -1002,7 +1002,7 @@ mod proofs
         let bytes: [u8; HEADER_BYTES - 1] = kani::any();
         let len: usize = kani::any();
         kani::assume(len < HEADER_BYTES);
-        property::header_holds(&bytes[..len]);
+        property::snapshot::header_holds(&bytes[..len]);
     }
 
     /// A checkpoint section at any offset of a buffer a word past
@@ -1016,7 +1016,7 @@ mod proofs
     {
         const _: () = assert!(CHECKPOINT_BYTES + 2 == 170);
         let bytes: [u8; CHECKPOINT_BYTES + 8] = kani::any();
-        property::checkpoint_holds(&bytes, kani::any());
+        property::snapshot::checkpoint_holds(&bytes, kani::any());
     }
 
     /// A region entry of any index of a layout of one entry past the header
@@ -1030,7 +1030,7 @@ mod proofs
     {
         const _: () = assert!(ENTRY_BYTES + 2 == 34);
         let bytes: [u8; ENTRY_BASE] = kani::any();
-        property::region_holds::<ENTRY_BASE>(&bytes, kani::any());
+        property::snapshot::region_holds::<ENTRY_BASE>(&bytes, kani::any());
     }
 
     /// A run entry of any index, after any count of regions, of a layout of
@@ -1042,7 +1042,7 @@ mod proofs
     fn every_run_entry_is_decoded_exactly()
     {
         let bytes: [u8; ENTRY_BASE] = kani::any();
-        property::run_holds::<ENTRY_BASE>(&bytes, kani::any(), kani::any());
+        property::snapshot::run_holds::<ENTRY_BASE>(&bytes, kani::any(), kani::any());
     }
 
     /// A thread record at any offset of a buffer of `THREAD_BASE` bytes is
@@ -1054,7 +1054,7 @@ mod proofs
     fn every_thread_record_is_decoded_exactly()
     {
         let bytes: [u8; THREAD_BASE] = kani::any();
-        property::thread_holds(&bytes, kani::any());
+        property::snapshot::thread_holds(&bytes, kani::any());
     }
 
     /// A thread record decoded at any offset of a buffer of `THREAD_BASE`
@@ -1067,6 +1067,6 @@ mod proofs
     {
         const _: () = assert!(THREAD_BASE + 2 == 50);
         let bytes: [u8; THREAD_BASE] = kani::any();
-        property::thread_round_trip_holds::<THREAD_BASE>(&bytes, kani::any());
+        property::snapshot::thread_round_trip_holds::<THREAD_BASE>(&bytes, kani::any());
     }
 }

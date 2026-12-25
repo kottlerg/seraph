@@ -66,6 +66,24 @@ pub const LIVE_CORE: u64 = 1;
 /// listed, as procmgr's `SNAPSHOT_COMPLETE`.
 pub const LIVE_CORE_COMPLETE: u64 = 1;
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of the endpoint's gate (`crate::property`) on every label,
+    //! badge and added rights.
+
+    use crate::property;
+
+    /// The gate serves each label on a client badge with its right alone, and
+    /// adding a right to a badge never refuses a label. Loops only over the
+    /// fixed label table.
+    #[kani::proof]
+    fn the_gate_serves_by_kind_and_additive_rights()
+    {
+        property::crashd::gate_holds(kani::any(), kani::any(), kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

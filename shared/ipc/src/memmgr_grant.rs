@@ -57,7 +57,9 @@ mod proofs
     #[kani::unwind(6)]
     fn every_grant_reply_is_split_exactly()
     {
-        property::grant_layout_holds(&property::any_message::<{ 2 * MSG_CAP_SLOTS_MAX + 2 }>());
+        property::memmgr::grant_layout_holds(
+            &property::any_message::<{ 2 * MSG_CAP_SLOTS_MAX + 2 }>(),
+        );
     }
 }
 

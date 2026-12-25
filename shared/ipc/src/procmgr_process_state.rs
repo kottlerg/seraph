@@ -70,7 +70,7 @@ mod proofs
     #[kani::proof]
     fn every_answer_gives_its_reason()
     {
-        property::process_reason_holds(kani::any(), kani::any(), kani::any());
+        property::procmgr::process_reason_holds(kani::any(), kani::any(), kani::any());
     }
 }
 

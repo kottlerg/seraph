@@ -224,7 +224,10 @@ mod proofs
     #[kani::unwind(6)]
     fn every_busy_reply_is_taken_exactly()
     {
-        property::busy_reply_holds(&property::any_message::<3>(), &property::any_message::<3>());
+        property::procmgr::busy_reply_holds(
+            &property::any_message::<3>(),
+            &property::any_message::<3>(),
+        );
     }
 }
 

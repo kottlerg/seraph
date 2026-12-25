@@ -50,6 +50,7 @@ services/svctest/
     ├── ipc_util/
     │   ├── mod.rs             # Raw-IPC helpers shared across phase modules
     │   ├── fs.rs              # `FS_*` wire transactions
+    │   ├── gate.rs            # `GateCheck`: the refusals of a server's request gate
     │   ├── ns.rs              # `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`, `NS_READDIR`
     │   └── time.rs            # Wall-clock conversion helpers
     └── phases/
@@ -1002,20 +1003,24 @@ holds that many of sessiond's entries, where logd may have dropped the oldest of
 missing from fewer entries was never logged.
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
-`caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and no
-cap: a label sessiond does not define (an unknown label); each service-endpoint label through the
-stop SEND svcmgr hands svctest for sessiond (on sessiond's stop endpoint), and each stop label
-through the operator SEND, as a label the endpoint does not serve (`Refusal::UnknownLabel`);
+`caps[15]` is not set. sessiond's request gate must refuse, as `GateCheck` (`ipc_util/gate.rs`)
+checks it, with `REQUEST_REFUSED`, its reason and no cap, and must delete the request's
+capabilities: a label sessiond does not define (an unknown label); each service-endpoint label
+through the stop SEND svcmgr hands svctest for sessiond (on sessiond's stop endpoint), and each stop
+label through the operator SEND, as a label the endpoint does not serve (`Refusal::UnknownLabel`);
 operator labels through `sessiond.deny` (a missing right); `END_SESSIONS` and `RESUME_SESSIONS`
 through the operator SEND and through `sessiond.deny` (the missing shutdown right);
 `REGISTER_INTERFACE` with a second data word (the word count); and `REGISTER_INTERFACE` without its
-cap and `OPEN_SESSION` with a second one (the cap count). `OPEN_SESSION` under an unregistered nonce
-replies `UNKNOWN_INTERFACE`, and a second `REGISTER_INTERFACE` under one nonce `INVALID_ARGUMENT`. A
-cap of the wrong type or rights replies `INVALID_ARGUMENT`: a POST cap as `REGISTER_INTERFACE`'s end
-queue, a RECV cap as `OPEN_SESSION`'s relay, and a notification as `SESSION_STDIO`'s memory cap,
-which also ends the session, whose relay is then posted. A session runs the
-[`leader`](../fixtures/leader/README.md) fixture (`echo`), lists with `RANK_SESSION` (2^32) under
-its key and its job (`/apps/test.seraph.crashme/bin/crashme oom-hold 16`) with `RANK_JOB` (0) under
+cap and `OPEN_SESSION` with a second one (the cap count). `GateCheck` builds a refused request from
+the server's table, with the Receive right of a fresh endpoint as each capability (none on a cap
+without `GRANT`, such as the stop SEND), and a call on each endpoint once the refusal is seen must
+fail with `NoReceiver`. `OPEN_SESSION` under an unregistered nonce replies `UNKNOWN_INTERFACE`, and
+a second `REGISTER_INTERFACE` under one nonce `INVALID_ARGUMENT`. A cap of the wrong type or rights
+replies `INVALID_ARGUMENT`: a POST cap as `REGISTER_INTERFACE`'s end queue, a RECV cap as
+`OPEN_SESSION`'s relay, and a notification as `SESSION_STDIO`'s memory cap, which also ends the
+session, whose relay is then posted. A session runs the [`leader`](../fixtures/leader/README.md)
+fixture (`echo`), lists with `RANK_SESSION` (2^32) under its key and its job
+(`/apps/test.seraph.crashme/bin/crashme oom-hold 16`) with `RANK_JOB` (0) under
 `/apps/test.seraph.crashme/bin/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job leaves
 the leader answering. The leader's exit gives status 0 on the relay and its key `NO_CANDIDATE` once
 sessiond no longer lists it; a second session stopped whole gives `EXIT_KILLED`

@@ -922,7 +922,7 @@ mod tests
 mod proofs
 {
     //! [`unpack_open`] on every request of up to one word past
-    //! [`OPEN_WORDS_MAX`], through `property::open_holds`.
+    //! [`OPEN_WORDS_MAX`], through `property::sessiond::open_holds`.
 
     use super::OPEN_WORDS_MAX;
     use crate::property;
@@ -940,6 +940,67 @@ mod proofs
         let words: [u64; OPEN_WORDS_MAX + 1] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::open_holds(&words[..count]);
+        property::sessiond::open_holds(&words[..count]);
+    }
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the service table's first check that fails, its badge
+    /// decoded at its bits, its capabilities deleted when it is refused, and
+    /// its reply the refusal's. The longest loop is the byte compare of the
+    /// admitted request's 6 data words with the message's, 48 bytes, so an
+    /// unwind bound of 50 covers it, the search of the table's rows and the
+    /// walks of the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_service_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::SERVICE_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over the stop table.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_stop_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::STOP_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over the resolve table.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_resolve_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::RESOLVE_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over the bootstrap table.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_bootstrap_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::BOOTSTRAP_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
     }
 }

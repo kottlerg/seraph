@@ -28,11 +28,15 @@ The decoders of a received message read input another process sent, and their co
 property, `property::ipc_holds`, which the fuzz target `ipc` drives, a unit test replays on every
 checked-in input under `fuzz/ipc/`, and the `proofs` module of each decoder's file proves the
 decoders' checks to their bounds ([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded
-verification). The syscall wrappers take their verdicts from pure decoders in the same property: a
-bootstrap round and request, and the reply checks of `devmgr_client`, `devmgr_dma_client` and
-`procmgr_debug_client`. The request gate's decision is in it too (`property::request_gate_holds`),
-and so is the retry's rewrite of a `BUSY` refusal's returned caps into the request it sends again
-(`property::busy_reply_holds`).
+verification). The property is split by server: `property/<server>.rs` checks everything that server
+and its clients read or gate, and holds the tests that the checked-in seeds reach its decoders, so a
+change to one server's protocols edits its label file and that file. `property/mod.rs` holds the
+read of an input and the checks of what the protocols share, the request gate's decision among them
+(`property::request_gate_holds`), which each gated protocol's `proofs` module proves on its own
+table. The syscall wrappers take their verdicts from pure decoders in the same property: a bootstrap
+round and request, and the reply checks of `devmgr_client`, `devmgr_dma_client` and
+`procmgr_debug_client`. The retry's rewrite of a `BUSY` refusal's returned caps into the request it
+sends again is in it too (`property::procmgr::busy_reply_holds`).
 
 ---
 
@@ -63,8 +67,10 @@ shared/ipc/
     ├── vfsd_bootstrap.rs       # Data-word layout of init's round 1 to vfsd: the boot device record
     ├── procmgr_snapshot.rs     # Layout of the memory object procmgr's SNAPSHOT and
     │                           #   CHECKPOINT reply with
-    ├── property.rs             # The decoders' contract as one property, ipc_holds (test,
-    │                           #   kani and fuzzing builds only)
+    ├── property/               # The decoders' contract as one property (test, kani and
+    │   │                       #   fuzzing builds only)
+    │   ├── mod.rs              # ipc_holds, the read of an input, the shared checks, the replay
+    │   └── <server>.rs         # One file per server: the checks of its protocols, seed tests
     ├── devmgr_client.rs        # report_driver_ready, query_device, watch_class,
     │                           #   refresh_device, ...
     ├── devmgr_dma_client.rs    # dma_map, dma_unmap, dma_faults
@@ -169,9 +175,10 @@ version word, and procmgr checks the release each binary declares when it create
 Until its server serves its requests through the request gate
 ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), each module keeps a
 `*_LABELS_VERSION` constant, bumped on any breaking change: a label added, removed, or repurposed,
-or a payload shape changed. The change that moves a server to the gate removes its constants and
-their checks, as the move of sessiond removed `SESSIOND_LABELS_VERSION`. The constants fall into
-four categories.
+or a payload shape changed. The change that moves a server to the gate removes the constant's checks
+and the version words its clients send. The constant of a protocol served through the gate names
+nothing and is checked nowhere: no code reads it, and it is no longer bumped. The constants fall
+into four categories, which describe a protocol until its server's move.
 Handshake-checked namespaces carry the version in their first-contact handshake, and the receiver
 rejects a mismatch; `devmgr_labels` and `devmgr_dma_labels` instead carry it in `data[0]` of every
 request, which devmgr checks each time, and `iommu_labels` does the same, checked by the IOMMU

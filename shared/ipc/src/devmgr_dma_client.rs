@@ -207,7 +207,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_dma_reply_is_read_exactly()
     {
-        property::dma_replies_hold(&property::any_message::<3>());
+        property::devmgr::dma_replies_hold(&property::any_message::<3>());
     }
 }
 

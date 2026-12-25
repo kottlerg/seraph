@@ -10,6 +10,7 @@
 //! and reply-decoder boilerplate.
 
 pub mod fs;
+pub mod gate;
 pub mod ns;
 pub mod time;
 

@@ -1345,7 +1345,7 @@ mod proofs
     #[kani::proof]
     fn every_label_is_classed_exactly()
     {
-        property::memmgr_label_holds(kani::any());
+        property::memmgr::memmgr_label_holds(kani::any());
     }
 
     /// The request gate serves each label on its own kind alone, and adding a
@@ -1353,7 +1353,7 @@ mod proofs
     #[kani::proof]
     fn the_gate_serves_by_kind_and_additive_rights()
     {
-        property::memmgr_gate_holds(kani::any(), kani::any(), kani::any());
+        property::memmgr::memmgr_gate_holds(kani::any(), kani::any(), kani::any());
     }
 
     /// Each register flag mints its own right alone, an unknown flag is
@@ -1361,7 +1361,7 @@ mod proofs
     #[kani::proof]
     fn register_flags_mint_their_rights_alone()
     {
-        property::memmgr_register_holds(kani::any());
+        property::memmgr::memmgr_register_holds(kani::any());
     }
 
     /// No coarse reply word carries a quantity, and a coarse reply reads back
@@ -1370,7 +1370,7 @@ mod proofs
     fn the_coarse_reply_carries_no_quantity()
     {
         let words: [u64; 4] = kani::any();
-        property::memmgr_pressure_holds(&words);
+        property::memmgr::memmgr_pressure_holds(&words);
     }
 }
 

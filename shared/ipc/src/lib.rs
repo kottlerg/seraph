@@ -60,8 +60,9 @@ use syscall_abi::{
 // its namespace. When it is bumped, and what each of the four categories
 // below means, is specified in shared/ipc/README.md § Wire Stability; this
 // block keeps the per-namespace assignment, with the handshake each check
-// rides on. A namespace whose server serves through the request gate
-// (`gate`) has no version constant: sessiond_labels, viewd_labels.
+// rides on. An assignment holds until the namespace's server serves its
+// requests through the request gate (`gate`): from then on no request of it
+// carries a version, and its constant names nothing and is checked nowhere.
 //
 //   Handshake-checked at first contact (`data[0]` unless noted):
 //     FS_LABELS_VERSION     — fs_labels::FS_MOUNT             (vfsd ↔ fatfs),

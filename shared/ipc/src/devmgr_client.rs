@@ -752,7 +752,7 @@ mod proofs
     {
         let at: usize = kani::any();
         kani::assume(at <= 6);
-        property::class_name_holds(&property::any_message::<6>(), at);
+        property::devmgr::class_name_holds(&property::any_message::<6>(), at);
     }
 
     /// Every reply of devmgr's driver-ready and class calls, of any label,
@@ -762,7 +762,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_class_reply_is_read_exactly()
     {
-        property::devmgr_replies_hold(&property::any_message::<3>());
+        property::devmgr::devmgr_replies_hold(&property::any_message::<3>());
     }
 }
 

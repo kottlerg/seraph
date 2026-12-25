@@ -5009,7 +5009,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_request_name_is_read_in_place()
     {
-        property::procmgr_names_hold(&property::any_message::<8>());
+        property::procmgr::procmgr_names_hold(&property::any_message::<8>());
     }
 
     /// An entry of any index of any list reply up to `LIST_BASE` words is read
@@ -5027,7 +5027,7 @@ mod proofs
         let words: [u64; LIST_BASE] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::list_entry_holds(&words[..count], kani::any());
+        property::procmgr::list_entry_holds(&words[..count], kani::any());
     }
 
     /// A process entry read from any list reply up to `LIST_BASE` words
@@ -5039,7 +5039,7 @@ mod proofs
         let words: [u64; LIST_BASE] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::list_entry_round_trip_holds(&words[..count], kani::any());
+        property::procmgr::list_entry_round_trip_holds(&words[..count], kani::any());
     }
 
     /// An entry of any index of any list reply up to `LIST_BASE` words is read
@@ -5051,7 +5051,7 @@ mod proofs
         let words: [u64; LIST_BASE] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::child_entry_holds(&words[..count], kani::any());
+        property::procmgr::child_entry_holds(&words[..count], kani::any());
     }
 
     /// A child entry read from any list reply up to `LIST_BASE` words
@@ -5063,7 +5063,7 @@ mod proofs
         let words: [u64; LIST_BASE] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::child_entry_round_trip_holds(&words[..count], kani::any());
+        property::procmgr::child_entry_round_trip_holds(&words[..count], kani::any());
     }
 
     /// Every request of up to 8 data words is decoded as a `READ_VERIFIED`
@@ -5074,7 +5074,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_read_verified_request_is_decoded_in_place()
     {
-        property::read_verified_request_holds(&property::any_message::<8>());
+        property::procmgr::read_verified_request_holds(&property::any_message::<8>());
     }
 
     /// Every reply of up to 20 data words, one past a whole reply, is
@@ -5089,7 +5089,7 @@ mod proofs
         let words: [u64; 20] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::read_verified_reply_holds(&words[..count]);
+        property::procmgr::read_verified_reply_holds(&words[..count]);
     }
 
     /// Every request of up to 18 data words is decoded as a `READ_APP_FILE`
@@ -5103,7 +5103,7 @@ mod proofs
     #[kani::unwind(19)]
     fn every_read_app_file_request_is_decoded_in_place()
     {
-        property::read_app_file_request_holds(&property::any_message::<18>());
+        property::procmgr::read_app_file_request_holds(&property::any_message::<18>());
     }
     /// Every request of up to 20 data words labelled `CREATE_FROM_APP` alone
     /// has its entry form's app block decoded exactly at word 0: 20 words
@@ -5122,7 +5122,7 @@ mod proofs
     {
         let mut msg = property::any_message::<20>();
         msg.label = CREATE_FROM_APP;
-        let _ = property::create_from_app_request_decoded(&msg);
+        let _ = property::procmgr::create_from_app_request_decoded(&msg);
     }
 
     /// Every request of up to 13 data words labelled `CREATE_FROM_APP` with
@@ -5139,7 +5139,7 @@ mod proofs
     {
         let mut msg = property::any_message::<13>();
         msg.label = OWN_PROGRAM_PAST_FIELDS;
-        let _ = property::create_from_app_request_decoded(&msg);
+        let _ = property::procmgr::create_from_app_request_decoded(&msg);
     }
 
     /// Every entry-form app block of names of up to 9 bytes, one past a word
@@ -5161,7 +5161,7 @@ mod proofs
             identifier: property::any_name(&first),
             entry: property::any_name(&second),
         };
-        property::app_target_round_trip_holds(CREATE_FROM_APP, 0, read);
+        property::procmgr::app_target_round_trip_holds(CREATE_FROM_APP, 0, read);
     }
 
     /// Every program path of up to 9 bytes, encoded and placed at word 5 of a
@@ -5176,7 +5176,7 @@ mod proofs
         let read = AppTarget::OwnProgram {
             path: property::any_name(&path),
         };
-        property::app_target_round_trip_holds(
+        property::procmgr::app_target_round_trip_holds(
             OWN_PROGRAM_PAST_FIELDS,
             create_app_word(OWN_PROGRAM_PAST_FIELDS),
             read,
@@ -5197,7 +5197,7 @@ mod proofs
     {
         let mut reply = property::any_message::<26>();
         reply.label = 0;
-        let _ = property::identity_answer_decoded(&reply);
+        let _ = property::procmgr::identity_answer_decoded(&reply);
     }
 
     /// Every `QUERY_IDENTITY` answer, unrecorded or a record of any flags
@@ -5237,21 +5237,21 @@ mod proofs
                 entry: property::any_name(&second),
             })
         };
-        property::identity_round_trip_holds(kani::any(), read);
+        property::procmgr::identity_round_trip_holds(kani::any(), read);
     }
 
     /// Every reply of up to 6 data words is decoded as a `QUERY_ROOT`
     /// answer exactly: 5 words reach the scope and every byte of the label,
     /// and a sixth a word past it. What it reads is a valid scope, whose
     /// round trip [`every_root_scope_is_encoded_exactly`] proves for every
-    /// valid scope, so the two make [`property::root_scope_holds`]. The
+    /// valid scope, so the two make [`property::procmgr::root_scope_holds`]. The
     /// label's 32 bytes are the longest loop, so an unwind bound of 33
     /// covers it.
     #[kani::proof]
     #[kani::unwind(33)]
     fn every_root_scope_is_decoded_exactly()
     {
-        let _ = property::root_scope_decoded(&property::any_message::<6>());
+        let _ = property::procmgr::root_scope_decoded(&property::any_message::<6>());
     }
 
     /// Every root scope of any scope word and a label of up to 32 bytes of
@@ -5264,7 +5264,7 @@ mod proofs
         let label: [u8; ROOT_LABEL_MAX] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= ROOT_LABEL_MAX);
-        property::root_scope_round_trip_holds(
+        property::procmgr::root_scope_round_trip_holds(
             kani::any(),
             RootScope {
                 scope: kani::any(),
@@ -5275,53 +5275,53 @@ mod proofs
 
     /// Every request of up to 9 data words is decoded as a `QUERY_ROOT`
     /// exactly when it carries 8, and read back as it was built
-    /// (`property::query_root_request_holds`). The harness's fill of the 9
+    /// (`property::procmgr::query_root_request_holds`). The harness's fill of the 9
     /// words is the longest loop, so an unwind bound of 10 covers it.
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_query_root_request_is_decoded_exactly()
     {
-        property::query_root_request_holds(&property::any_message::<9>());
+        property::procmgr::query_root_request_holds(&property::any_message::<9>());
     }
 
     /// Every request of up to 3 data words is decoded as a
     /// `QUERY_SENDER_IDENTITY` exactly when it carries 2, and read back as it
-    /// was built (`property::sender_identity_request_holds`). The harness's
+    /// was built (`property::procmgr::sender_identity_request_holds`). The harness's
     /// fill of the 3 words is the longest loop, so an unwind bound of 4 covers
     /// it.
     #[kani::proof]
     #[kani::unwind(4)]
     fn every_sender_identity_request_is_decoded_exactly()
     {
-        property::sender_identity_request_holds(&property::any_message::<3>());
+        property::procmgr::sender_identity_request_holds(&property::any_message::<3>());
     }
 
     /// Every request of up to 3 data words is decoded as a `NARROW` exactly
     /// when its 2 words name a kind procmgr narrows to and rights within
     /// that kind's, and read back as it was built
-    /// (`property::narrow_request_holds`); 3 words reach a request one word
+    /// (`property::procmgr::narrow_request_holds`); 3 words reach a request one word
     /// too long. The longest loop is the builder's walk of the 2 words, so an
     /// unwind bound of 4 covers it.
     #[kani::proof]
     #[kani::unwind(4)]
     fn every_narrow_request_is_decoded_exactly()
     {
-        property::narrow_request_holds(&property::any_message::<3>());
+        property::procmgr::narrow_request_holds(&property::any_message::<3>());
     }
 
     /// Every request of up to 3 data words is decoded as an `OBSERVE` exactly
     /// when its flags word sets no bit but `OBSERVE_TRANSITIONS`, and read
-    /// back as it was built (`property::observe_request_holds`). Unwind bound
+    /// back as it was built (`property::procmgr::observe_request_holds`). Unwind bound
     /// as for `every_narrow_request_is_decoded_exactly`.
     #[kani::proof]
     #[kani::unwind(4)]
     fn every_observe_request_is_decoded_exactly()
     {
-        property::observe_request_holds(&property::any_message::<3>());
+        property::procmgr::observe_request_holds(&property::any_message::<3>());
     }
 
     /// The numbers of every `START_PROCESS` request of up to 3 data words are
-    /// read exactly (`property::start_numbers_holds`); 3 words reach a request
+    /// read exactly (`property::procmgr::start_numbers_holds`); 3 words reach a request
     /// one word too long. No loop runs, so no unwind bound is needed.
     #[kani::proof]
     fn every_start_request_has_its_numbers_read_exactly()
@@ -5329,44 +5329,44 @@ mod proofs
         let words: [u64; 3] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::start_numbers_holds(&words[..count]);
+        property::procmgr::start_numbers_holds(&words[..count]);
     }
 
     /// Every payload word: an observer's event is read exactly
-    /// (`property::observer_event_holds`). No loop runs, so no unwind bound
+    /// (`property::procmgr::observer_event_holds`). No loop runs, so no unwind bound
     /// is needed.
     #[kani::proof]
     fn every_observer_event_is_read_exactly()
     {
-        property::observer_event_holds(kani::any());
+        property::procmgr::observer_event_holds(kani::any());
     }
 
     /// Every request of up to 3 data words is decoded as an `INTERRUPT`
     /// exactly when its 2 words are a code below 2^32 and a default's code,
-    /// and read back as it was built (`property::interrupt_request_holds`).
+    /// and read back as it was built (`property::procmgr::interrupt_request_holds`).
     /// The longest loop is the builder's walk of the 2 words, so an unwind
     /// bound of 4 covers it.
     #[kani::proof]
     #[kani::unwind(4)]
     fn every_interrupt_request_is_decoded_exactly()
     {
-        property::interrupt_request_holds(&property::any_message::<3>());
+        property::procmgr::interrupt_request_holds(&property::any_message::<3>());
     }
 
     /// Every request of up to 3 data words is decoded as an `EXIT_AS`
     /// exactly when its 2 words are an end's cause and a code below 2^32, read
     /// back as it was built, and given a voluntary reason or `EXIT_KILLED`
-    /// (`property::exit_as_request_holds`). Unwind bound as for
+    /// (`property::procmgr::exit_as_request_holds`). Unwind bound as for
     /// `every_interrupt_request_is_decoded_exactly`.
     #[kani::proof]
     #[kani::unwind(4)]
     fn every_exit_as_request_is_decoded_exactly()
     {
-        property::exit_as_request_holds(&property::any_message::<3>());
+        property::procmgr::exit_as_request_holds(&property::any_message::<3>());
     }
 
     /// Every request of up to 3 data words is read as an `INSTALL_VIEW` round
-    /// exactly when its layout holds one (`property::install_round_read_holds`).
+    /// exactly when its layout holds one (`property::procmgr::install_round_read_holds`).
     /// 3 words hold every OPEN, COMMIT and ABORT, and a GRANTS round of names
     /// of up to 8 bytes, whose longer names, and the write back of each round
     /// read, the fuzz target and the host tests reach. The longest loops are
@@ -5376,58 +5376,58 @@ mod proofs
     #[kani::unwind(10)]
     fn every_install_round_is_decoded_exactly()
     {
-        property::install_round_read_holds(&property::any_message::<3>());
+        property::procmgr::install_round_read_holds(&property::any_message::<3>());
     }
 
     /// Every request of up to 3 data words is read as a `CONFIGURE_TREE`
     /// round exactly when it carries a mark or commit word and one cap, or a
     /// log source's two words and its caps, and read back as it was built
-    /// (`property::tree_round_holds`); 3 words reach a request one word too
+    /// (`property::procmgr::tree_round_holds`); 3 words reach a request one word too
     /// long. The longest loop is the builder's walk of the message's caps, up
     /// to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound of 5 covers it.
     #[kani::proof]
     #[kani::unwind(5)]
     fn every_tree_round_is_decoded_exactly()
     {
-        property::tree_round_holds(&property::any_message::<3>());
+        property::procmgr::tree_round_holds(&property::any_message::<3>());
     }
 
     /// Every request of up to 3 data words is read as a `LIST_JOBS` request
     /// exactly when its words are a first page's or a resumed page's
-    /// (`property::list_jobs_request_holds`); 3 words reach a request one
+    /// (`property::procmgr::list_jobs_request_holds`); 3 words reach a request one
     /// word too long. No loop runs past the words, so an unwind bound of 4
     /// covers it.
     #[kani::proof]
     #[kani::unwind(4)]
     fn every_list_jobs_request_is_read_exactly()
     {
-        property::list_jobs_request_holds(&property::any_message::<3>());
+        property::procmgr::list_jobs_request_holds(&property::any_message::<3>());
     }
 
     /// Every reply of up to `EVENTS_MAX` + 2 data words is read as a
     /// `TAKE_EVENTS` reply exactly when it holds the count and at most
     /// `EVENTS_MAX` codes below 2^32, and written back as it was read
-    /// (`property::taken_events_holds`). The longest loop walks the
+    /// (`property::procmgr::taken_events_holds`). The longest loop walks the
     /// `EVENTS_MAX` + 2 words, so an unwind bound of `EVENTS_MAX` + 3, 19,
     /// covers it.
     #[kani::proof]
     #[kani::unwind(19)]
     fn every_take_events_reply_is_read_exactly()
     {
-        property::taken_events_holds(&property::any_message::<{ super::EVENTS_MAX + 2 }>());
+        property::procmgr::taken_events_holds(&property::any_message::<{ super::EVENTS_MAX + 2 }>());
     }
 
     /// Every request of 11 data words is decoded as an `OPEN_INDEX` request
     /// exactly when its words are the counts, the number's word, one pin and
     /// no more, and read from their places
-    /// (`property::open_index_request_read_holds`); 11 words are the layout
+    /// (`property::procmgr::open_index_request_read_holds`); 11 words are the layout
     /// of one pin, and reach every refusal of the number's word and of each
     /// count. With
     /// [`every_open_index_request_shorter_than_one_pin_is_decoded_exactly`]
     /// it covers every request of up to 11 words, split at the layout of one
     /// pin so that neither harness carries the time of the whole bound. Layouts of
     /// two to four pins, whose words the decoder reads by the same walk, and
-    /// the write back of a request read (`property::open_index_request_holds`),
+    /// the write back of a request read (`property::procmgr::open_index_request_holds`),
     /// the fuzz target and the host tests reach. The longest loop is the
     /// builder's fill of the 11 words, so an unwind bound of 12 covers it.
     #[kani::proof]
@@ -5439,36 +5439,36 @@ mod proofs
         let count: usize = kani::any();
         kani::assume(count <= crate::MSG_CAP_SLOTS_MAX);
         let req = property::message(kani::any(), &caps[..count], &data);
-        let _ = property::open_index_request_read_holds(&req);
+        let _ = property::procmgr::open_index_request_read_holds(&req);
     }
 
     /// Every request of up to 10 data words, fewer than the layout of one pin,
     /// is decoded as an `OPEN_INDEX` request exactly when it is the 3 words
     /// of a request that admits the local root alone, and read from their
-    /// places (`property::open_index_request_read_holds`). The longest loop is
+    /// places (`property::procmgr::open_index_request_read_holds`). The longest loop is
     /// the harness's fill of the 10 words, so an unwind bound of 11 covers it.
     #[kani::proof]
     #[kani::unwind(11)]
     fn every_open_index_request_shorter_than_one_pin_is_decoded_exactly()
     {
-        let _ = property::open_index_request_read_holds(&property::any_message::<10>());
+        let _ = property::procmgr::open_index_request_read_holds(&property::any_message::<10>());
     }
 
     /// Every reply of up to 10 data words is decoded as an `OPEN_INDEX` reply
     /// exactly when it holds the sequence and the pin, and written back as it
-    /// was read (`property::open_index_reply_holds`); 10 words reach a reply
+    /// was read (`property::procmgr::open_index_reply_holds`); 10 words reach a reply
     /// one word longer than its words. The longest loop is the harness's fill
     /// of the 10 words, so an unwind bound of 11 covers it.
     #[kani::proof]
     #[kani::unwind(11)]
     fn every_open_index_reply_is_decoded_exactly()
     {
-        property::open_index_reply_holds(&property::any_message::<10>());
+        property::procmgr::open_index_reply_holds(&property::any_message::<10>());
     }
 
     /// Every request of up to 2 data words is decoded as a `READ_MEMBER`
     /// request exactly when its name block is read, and read back as it was
-    /// built (`property::read_member_request_holds`): 2 words reach the
+    /// built (`property::procmgr::read_member_request_holds`): 2 words reach the
     /// length and a name of up to 8 bytes, and every refusal of the block. The
     /// decoder reads the block as `name_block` does, whose own proof covers
     /// longer blocks. The longest loop is the copy of the name's 8 bytes, so
@@ -5477,19 +5477,37 @@ mod proofs
     #[kani::unwind(10)]
     fn every_read_member_request_is_decoded_in_place()
     {
-        property::read_member_request_holds(&property::any_message::<2>());
+        property::procmgr::read_member_request_holds(&property::any_message::<2>());
     }
 
     /// Every request of up to 2 data words is read as a `TRUST_EXTEND`
     /// request's directories exactly when it carries the machine's directory
-    /// alone (`property::trust_dirs_holds`); 2 words reach a request one word
+    /// alone (`property::procmgr::trust_dirs_holds`); 2 words reach a request one word
     /// too long. The longest loop is the builder's walk of the capabilities, up
     /// to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound of 5 covers it.
     #[kani::proof]
     #[kani::unwind(5)]
     fn every_trust_extend_request_names_its_directories_exactly()
     {
-        property::trust_dirs_holds(&property::any_message::<2>());
+        property::procmgr::trust_dirs_holds(&property::any_message::<2>());
+    }
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the first check of procmgr's handle table that fails
+    /// (`property::request_gate_holds`). The longest loop is the byte compare
+    /// of the admitted request's 6 data words with the message's, 48 bytes, so
+    /// an unwind bound of 50 covers it, the search of the table's rows and the
+    /// walks of the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_handle_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::HANDLE_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
     }
 }
 

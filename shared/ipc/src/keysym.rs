@@ -112,6 +112,6 @@ mod proofs
     #[kani::proof]
     fn every_event_is_read_exactly()
     {
-        property::event_holds(kani::any());
+        property::drivers::event_holds(kani::any());
     }
 }

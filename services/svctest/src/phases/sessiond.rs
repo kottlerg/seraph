@@ -20,13 +20,14 @@ use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use ipc::gate::{REQUEST_REFUSED, Refusal, refusal_of};
+use ipc::gate::BadgeLayout;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, sessiond_labels as sl, stop_labels};
 use syscall::EXIT_KILLED;
 
 use logd_slot_table::PER_SLOT_HISTORY_MIN;
 
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 use svctest_fixtures::apps::{CRASHME_APP, CRASHME_EXEC, LEADER_APP, LEADER_ENTRY};
 
@@ -535,43 +536,6 @@ fn open_call(cap: u64, words: &[u64], relay: u64, phase: &str) -> (u64, u64, u64
     let reply = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
         .unwrap_or_else(|e| panic!("{phase}: OPEN_SESSION failed: {e:?}"));
     (reply.label, reply.word(0), reply.word(1))
-}
-
-/// Call `label` on `cap` with the data words `words` and the caps `caps`, a
-/// request sessiond's gate refuses: fails `phase` unless the reply is
-/// `REQUEST_REFUSED` with `reason` and no cap. The gate deletes `caps`. Its
-/// own frame holds the message.
-#[inline(never)]
-fn expect_refused(
-    cap: u64,
-    label: u64,
-    words: &[u64],
-    caps: &[u64],
-    reason: Refusal,
-    what: &str,
-    phase: &str,
-)
-{
-    let mut builder = IpcMessage::builder(label).words(0, words);
-    for &held in caps
-    {
-        builder = builder.cap(held);
-    }
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(cap, &builder.build(), ipc_buf) }
-        .unwrap_or_else(|e| panic!("{phase}: call of label {label} failed: {e:?}"));
-    assert_eq!(
-        (reply.label, refusal_of(&reply)),
-        (REQUEST_REFUSED, Some(reason)),
-        "{phase}: {what} (label {label}) replied {:#x} with data[0] {}",
-        reply.label,
-        reply.word(0)
-    );
-    assert!(
-        reply.caps().is_empty(),
-        "{phase}: the refusal of {what} (label {label}) carried a cap"
-    );
 }
 
 /// The nonce svctest is registered with sessiond under, registering an end
@@ -1362,45 +1326,40 @@ fn write_ran_page(authority: u64, process: u64, page: u64, wrote: Result<(), i64
     );
 }
 
+/// sessiond's service endpoint's gate, as `send`'s badge meets it.
+fn service_gate(send: u64, phase: &str) -> GateCheck<'_, sl::ServiceOp, BadgeLayout>
+{
+    GateCheck {
+        table: &sl::SERVICE_TABLE,
+        send,
+        server: "sessiond's service endpoint",
+        phase,
+    }
+}
+
 /// The gates' refusals by label and right, and the refusal of an open under
 /// an unregistered nonce.
 fn gates(operator: u64, send: u64, phase: &str)
 {
     let deny = std::os::seraph::registry::lookup(ipc::published_names::SESSIOND_DENY)
         .unwrap_or_else(|| panic!("{phase}: sessiond.deny must resolve"));
-    expect_refused(
-        operator,
-        0,
-        &[],
-        &[],
-        Refusal::UnknownLabel,
-        "a label sessiond does not define",
+    let service = service_gate(operator, phase);
+    service.refuses_unknown_label();
+    let stop = GateCheck {
+        table: &sl::STOP_TABLE,
+        send,
+        server: "sessiond's stop endpoint",
         phase,
-    );
+    };
     for label in sl::SERVICE_LABELS
     {
-        expect_refused(
-            send,
-            label,
-            &[],
-            &[],
-            Refusal::UnknownLabel,
-            "a service-endpoint label through the stop SEND",
-            phase,
-        );
+        stop.refuses_other_label(label);
     }
     for label in [sl::END_SESSIONS, sl::RESUME_SESSIONS]
     {
-        expect_refused(
-            operator,
-            label,
-            &[],
-            &[],
-            Refusal::MissingRight,
-            "a shutdown label through the operator SEND",
-            phase,
-        );
+        service.refuses_missing_right(label);
     }
+    let denied = service_gate(deny, phase);
     for label in [
         sl::REGISTER_INTERFACE,
         sl::OPEN_SESSION,
@@ -1411,65 +1370,18 @@ fn gates(operator: u64, send: u64, phase: &str)
         sl::HOLD_ROOTS,
     ]
     {
-        expect_refused(
-            deny,
-            label,
-            &[],
-            &[],
-            Refusal::MissingRight,
-            "an operator label through sessiond.deny",
-            phase,
-        );
+        denied.refuses_missing_right(label);
     }
     let _ = syscall::cap_delete(deny);
     for label in stop_labels::LABELS
     {
-        expect_refused(
-            operator,
-            label,
-            &[0],
-            &[],
-            Refusal::UnknownLabel,
-            "a stop label through the operator SEND",
-            phase,
-        );
+        service.refuses_other_label(label);
     }
     let got = open_label(operator, fresh_nonce(phase), OPERATOR_PROFILE, phase);
     assert_eq!(
         got,
         sl::UNKNOWN_INTERFACE,
         "{phase}: OPEN_SESSION under an unregistered nonce replied {got:#x}"
-    );
-}
-
-/// `OPEN_SESSION`'s refusals by shape: a second cap, and no profile name.
-fn open_shapes(operator: u64, nonce: u64, phase: &str)
-{
-    let queue = END_QUEUE.load(Ordering::Relaxed);
-    let derive = |rights: u64| {
-        syscall::cap_derive(queue, rights)
-            .unwrap_or_else(|e| panic!("{phase}: derivation of rights {rights:#x} failed: {e}"))
-    };
-    expect_refused(
-        operator,
-        sl::OPEN_SESSION,
-        &open_words(nonce, OPERATOR_PROFILE),
-        &[
-            derive(syscall::RIGHTS_EQ_POST),
-            derive(syscall::RIGHTS_EQ_POST),
-        ],
-        Refusal::CapCount,
-        "OPEN_SESSION with a second cap",
-        phase,
-    );
-    expect_refused(
-        operator,
-        sl::OPEN_SESSION,
-        &[nonce],
-        &[derive(syscall::RIGHTS_EQ_POST)],
-        Refusal::WordCount,
-        "OPEN_SESSION with no profile name",
-        phase,
     );
 }
 
@@ -1484,25 +1396,11 @@ fn cap_checks(operator: u64, phase: &str)
         syscall::cap_derive(queue, rights)
             .unwrap_or_else(|e| panic!("{phase}: derivation of rights {rights:#x} failed: {e}"))
     };
-    expect_refused(
-        operator,
-        sl::REGISTER_INTERFACE,
-        &[fresh_nonce(phase), 2],
-        &[derive(syscall::RIGHTS_EQ_RECV)],
-        Refusal::WordCount,
-        "REGISTER_INTERFACE with a second data word",
-        phase,
-    );
-    expect_refused(
-        operator,
-        sl::REGISTER_INTERFACE,
-        &[fresh_nonce(phase)],
-        &[],
-        Refusal::CapCount,
-        "REGISTER_INTERFACE without its cap",
-        phase,
-    );
-    open_shapes(operator, nonce, phase);
+    let service = service_gate(operator, phase);
+    service.refuses_extra_words(sl::REGISTER_INTERFACE);
+    service.refuses_too_few_caps(sl::REGISTER_INTERFACE);
+    service.refuses_extra_caps(sl::OPEN_SESSION);
+    service.refuses_too_few_words(sl::OPEN_SESSION);
     let (got, _) = call(
         operator,
         sl::REGISTER_INTERFACE,
@@ -2253,40 +2151,27 @@ fn session_view(view: u64, resolver: u64, phase: &str)
         Some(namespace_protocol::NsError::NotFound.as_label()),
         "{phase}: data, which the session does not hold, is not answered not found"
     );
-    refused_by_kind(
-        resolver,
-        &IpcMessage::new(ipc::ns_labels::NS_STAT),
-        "NS_STAT on the view service's request endpoint",
-        phase,
-    );
-    let name = b"identity";
-    refused_by_kind(
-        view,
-        &IpcMessage::builder(ipc::viewd_labels::RESOLVE_COMMAND)
-            .word(0, name.len() as u64)
-            .bytes(1, name)
-            .build(),
-        "RESOLVE_COMMAND on the view service's namespace endpoint",
-        phase,
-    );
-}
-
-/// `msg`, `what`, on `cap` is refused by the request gate for its badge's
-/// kind.
-#[inline(never)]
-fn refused_by_kind(cap: u64, msg: &IpcMessage, what: &str, phase: &str)
-{
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(cap, msg, ipc_buf) }
-        .unwrap_or_else(|e| panic!("{phase}: {what} failed: {e:?}"));
-    assert_eq!(
-        refusal_of(&reply),
-        Some(Refusal::WrongKind),
-        "{phase}: {what} replied {:#x} ({})",
-        reply.label,
-        reply.word(0)
-    );
+    for (send, label, server) in [
+        (
+            resolver,
+            ipc::ns_labels::NS_STAT,
+            "the view service's request endpoint",
+        ),
+        (
+            view,
+            ipc::viewd_labels::RESOLVE_COMMAND,
+            "the view service's namespace endpoint",
+        ),
+    ]
+    {
+        let gate = GateCheck {
+            table: &ipc::viewd_labels::TABLE,
+            send,
+            server,
+            phase,
+        };
+        gate.refuses_wrong_kind(label);
+    }
 }
 
 /// A session of the operator profile, which uses owner storage, opened, and

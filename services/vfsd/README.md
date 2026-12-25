@@ -177,8 +177,10 @@ vfsd/
   and parses each disk's GPT
   partition table through one scratch page reused across disks: per disk it registers the page on
   the whole-disk cap (`BLK_REGISTER_REGION`), reads each sector with `BLK_READ_REGION`, copies it
-  out and unregisters the region when the disk's discovery ends (a refused registration leaves that
-  disk with no partitions, logged), keeping every
+  out and unregisters the region when the disk's discovery ends (a refused registration, or a
+  driver that does not answer within `BLK_ANSWER_TIMEOUT_MS` over the whole read, leaves that disk
+  with no partitions, logged, and a driver that did not confirm the end of its region keeps the
+  page, the next disk being read through a fresh one), keeping every
   used entry of each header's `num_parts`-entry array, at most
   `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary
   fails its CRC32 or `MyLBA` checks or holds more used entries than that,

@@ -30,14 +30,17 @@
 //! [`badge_identity_bits_hold`]); the request gate, which decides a request on
 //! its table as the rows say ([`gate::gate`], [`request_gate_holds`]), its
 //! any-of rights through [`Rights::intersects`] ([`rights_intersect_holds`]);
-//! and the name block of a request ([`name_block`], [`name_block_holds`]).
+//! the reply gate, which takes a reply of a stated shape whole or not at all
+//! ([`reply::take`], [`reply_is_taken_whole`]); and the name block of a request
+//! ([`name_block`], [`name_block_holds`]).
 
 use syscall_abi::{FAULT_LABEL, FAULT_REPLY_KILL, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{self, BadgeLayout, Need, REQUEST_REFUSED, Refusal, Row, Table};
+use crate::reply::{self, Fault};
 use crate::svcmgr_labels::{NAME_MAX, NAME_WORDS};
-use crate::{IpcMessage, name_block};
+use crate::{IpcMessage, blk_labels, name_block};
 
 pub(crate) mod acpid;
 pub(crate) mod bootstrap;
@@ -247,8 +250,9 @@ pub fn ipc_holds(input: &[u8])
 /// The checks of what the protocols share: a request's name block, the badge
 /// layout on each data word, its top byte, next two bytes and whole value as a
 /// kind code, a rights value and an identity to encode as a badge, and, cut to
-/// the kind and rights fields, as the badge over the word's identity bits, and
-/// two rights sets of the shape's bytes 2 to 5.
+/// the kind and rights fields, as the badge over the word's identity bits, two
+/// rights sets of the shape's bytes 2 to 5, and the reply gate on each shape a
+/// block driver's replies have.
 fn shared_holds(input: &Input<'_>)
 {
     name_block_holds(
@@ -271,6 +275,11 @@ fn shared_holds(input: &Input<'_>)
         );
     }
     rights_intersect_holds(input.shape_pair(2), input.shape_pair(4));
+    let (msg, refusals) = (input.message(), &blk_labels::REFUSALS);
+    reply_is_taken_whole::<0, 0>(msg, refusals);
+    reply_is_taken_whole::<0, 1>(msg, refusals);
+    reply_is_taken_whole::<0, 2>(msg, refusals);
+    reply_is_taken_whole::<2, 0>(msg, refusals);
 }
 
 /// Up to eight bytes of `chunk`, zero-padded to eight.
@@ -595,6 +604,58 @@ fn packs_name(words: &[u64], name: &[u8; NAME_MAX]) -> bool
             .all(|(chunk, &word)| word == u64::from_le_bytes(padded(chunk)))
 }
 
+/// [`reply::take`] takes `msg`, for a request whose success reply carries
+/// `WORDS` data words and `CAPS` capabilities and which is refused with the
+/// codes `refusals`, exactly when it is a success of those counts, with every
+/// word and capability as delivered; reads it as refused exactly when it is
+/// bare and its label a nonzero one of `refusals`; and deletes each capability
+/// it delivered once, in order, exactly when it takes none.
+pub(crate) fn reply_is_taken_whole<const WORDS: usize, const CAPS: usize>(
+    msg: &IpcMessage,
+    refusals: &[u64],
+)
+{
+    let mut deleted = [0u64; MSG_CAP_SLOTS_MAX];
+    let mut count = 0usize;
+    let got = reply::take_with::<WORDS, CAPS>(msg, refusals, |cap| {
+        if let Some(slot) = deleted.get_mut(count)
+        {
+            *slot = cap;
+        }
+        count = count.saturating_add(1);
+    });
+    let shaped = msg.label == 0 && msg.word_count() == WORDS && msg.caps().len() == CAPS;
+    match got
+    {
+        Ok((words, caps)) => assert!(
+            shaped && count == 0 && same_words(&words, msg.words()) && caps == *msg.caps(),
+            "a reply was taken that has another shape, or not as delivered"
+        ),
+        Err(fault) =>
+        {
+            let bare = msg.word_count() == 0 && msg.caps().is_empty();
+            let refused = bare && msg.label != 0 && refusals.contains(&msg.label);
+            assert!(
+                !shaped
+                    && fault
+                        == if refused
+                        {
+                            Fault::Refused(msg.label)
+                        }
+                        else
+                        {
+                            Fault::Malformed
+                        },
+                "a reply was refused for another reason than its own"
+            );
+            assert!(
+                deleted.get(..count) == Some(msg.caps()),
+                "a reply that carries no result kept a capability"
+            );
+        }
+    }
+}
+
 /// The width of the identity field, by the layout's own statement
 /// (docs/capability-model.md § Kind and rights pattern): bits 0 to 47.
 const BADGE_IDENTITY: u64 = (1 << 48) - 1;
@@ -774,7 +835,8 @@ mod seeds
 mod tests
 {
     use super::ipc_holds;
-    use super::seeds::fuzz_inputs;
+    use super::seeds::{fuzz_inputs, seed_messages};
+    use crate::reply::{Fault, take_with};
 
     // Defect caught: a decoder change that breaks its contract on an input
     // the fuzz target once found or started from; `cargo xtask test` replays
@@ -788,5 +850,23 @@ mod tests
         {
             ipc_holds(bytes);
         }
+    }
+
+    // Defect caught: no seed that a shape of a block driver's reply takes, or
+    // that its refusals name, so the search starts from malformed replies only.
+    #[test]
+    fn the_seeds_reach_each_block_reply()
+    {
+        let refusals = &crate::blk_labels::REFUSALS;
+        let seeds = seed_messages();
+        let any =
+            |taken: &dyn Fn(&crate::IpcMessage) -> bool| seeds.iter().any(|(msg, _)| taken(msg));
+        assert!(any(&|m| take_with::<2, 0>(m, refusals, |_| {}).is_ok()));
+        assert!(any(&|m| take_with::<0, 1>(m, refusals, |_| {}).is_ok()));
+        assert!(any(&|m| take_with::<0, 2>(m, refusals, |_| {}).is_ok()));
+        assert!(any(&|m| matches!(
+            take_with::<0, 0>(m, refusals, |_| {}),
+            Err(Fault::Refused(_))
+        )));
     }
 }

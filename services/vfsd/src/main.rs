@@ -39,6 +39,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ipc::gate::{Admitted, gate};
+use ipc::reply::Fault;
 use ipc::serve::{Reply, next_request};
 use ipc::vfsd_labels::{MAX_MOUNT_PATH, MountRole, SessionId, VfsdOp};
 use ipc::{IpcMessage, blk_labels, ns_labels};
@@ -47,6 +48,8 @@ use namespace_protocol::driver::{self as fs_driver, DriverOp};
 use namespace_protocol::{NodeOp, NodeRequest, NsError};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
+
+use crate::partition::{BlockCalls, BlockFault};
 
 /// Number of threads that recv on the service endpoint. A concurrency
 /// knob that bounds no capacity: a request that finds every handler busy
@@ -2477,30 +2480,31 @@ impl grant::GrantOps for PartitionIo
     /// `BLK_RETIRE_PARTITION` on `cap`
     /// (`services/drivers/virtio/blk/README.md` § Label 10:
     /// `BLK_RETIRE_PARTITION`), classified by [`grant::Step::of_retire`].
-    /// Anything but its success is logged.
+    /// Anything but its success is logged. A driver that does not answer in
+    /// time leaves the grant as a refused retire does.
     fn retire(&mut self, cap: u64) -> grant::Step
     {
         let msg = IpcMessage::new(blk_labels::BLK_RETIRE_PARTITION);
-        // SAFETY: self.0 is the registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(cap, &msg, self.0) };
-        match &reply
+        let reply = BlockCalls::new(self.0).call(cap, &msg).map(|([], [])| ());
+        match reply
         {
-            Ok(r) if r.label == ipc::blk_errors::SUCCESS =>
+            Ok(()) =>
             {}
-            Ok(r) if r.label == ipc::blk_errors::OUT_OF_BOUNDS =>
+            Err(BlockFault::Reply(Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS))) =>
             {
                 std::os::seraph::log!(debug: "partition grant already retired");
             }
-            Ok(r) =>
+            Err(e) =>
             {
-                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION refused, label={:#x}", r.label);
-            }
-            Err(code) =>
-            {
-                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION call failed, code={code}");
+                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION failed, {e}");
             }
         }
-        grant::Step::of_retire(reply.as_ref().map(|r| r.label).map_err(|&code| code))
+        grant::Step::of_retire(match reply
+        {
+            Ok(()) => Ok(Ok(())),
+            Err(BlockFault::Reply(fault)) => Ok(Err(fault)),
+            Err(BlockFault::Call(code)) => Err(code),
+        })
     }
 
     fn delete(&mut self, cap: u64)
@@ -2623,7 +2627,9 @@ fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
 /// kernel rejects re-badging of a badged source. Partition cap
 /// derivation lives server-side in virtio-blk; this call just sends the
 /// bounds and consumes the cap from the reply. Each call is a new grant,
-/// under a badge no earlier one had.
+/// under a badge no earlier one had. A driver that does not answer in time
+/// ([`BlockCalls`]) cannot deliver its late reply, and retires the grant it
+/// carried.
 pub(crate) fn derive_and_register_partition(
     blk_ep: u64,
     base_lba: u64,
@@ -2635,17 +2641,13 @@ pub(crate) fn derive_and_register_partition(
         .word(0, base_lba)
         .word(1, length_lba)
         .build();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let Ok(reply) = (unsafe { ipc::ipc_call(blk_ep, &msg, ipc_buf) })
-    else
+    match BlockCalls::new(ipc_buf).call(blk_ep, &msg)
     {
-        std::os::seraph::log!(warn: "REGISTER_PARTITION ipc_call failed");
-        return None;
-    };
-    if reply.label != ipc::blk_errors::SUCCESS
-    {
-        std::os::seraph::log!(warn: "REGISTER_PARTITION refused, label={:#x}", reply.label);
-        return None;
+        Ok(([], [partition])) => Some(partition),
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "REGISTER_PARTITION failed, {e}");
+            None
+        }
     }
-    reply.caps().first().copied()
 }

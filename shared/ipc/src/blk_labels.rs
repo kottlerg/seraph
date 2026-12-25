@@ -6,7 +6,10 @@
 //! IPC labels for block device drivers.
 //!
 //! A driver's request gate admits a request by [`TABLE`] and refuses any
-//! other with [`crate::gate::REQUEST_REFUSED`], deleting its capabilities.
+//! other with [`crate::gate::REQUEST_REFUSED`], deleting its capabilities. A
+//! client that does not trust the driver reads each reply through
+//! [`crate::reply::take`] with [`REFUSALS`], and waits
+//! [`BLK_ANSWER_TIMEOUT_MS`] for it.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -150,6 +153,31 @@ pub const REGION_DEVICE_READS: u64 = 1;
 /// [`BLK_REGISTER_REGION`] access: the device reads and writes the region,
 /// which serves both transfer labels.
 pub const REGION_DEVICE_READS_WRITES: u64 = 3;
+
+/// How long, in milliseconds, a client that does not trust a block driver
+/// (vfsd) waits for it to answer. The driver gives a request up 50 s after it
+/// queued it with the device and then answers `DEVICE_FAULT`, and it asserts
+/// that its bound is below this one (`services/drivers/virtio/blk/src/io.rs`,
+/// `REQUEST_TIMEOUT`), so a driver that has not answered by then has failed,
+/// not its device. A reply past it fails at the driver, which takes back the
+/// grant or region it carried.
+pub const BLK_ANSWER_TIMEOUT_MS: u32 = 60_000;
+
+/// Every code a block driver refuses a request with.
+pub const REFUSALS: [u64; 7] = {
+    use crate::blk_errors as e;
+    [
+        e::DEVICE_STATUS_IOERR,
+        e::DEVICE_STATUS_UNSUPP,
+        e::OUT_OF_BOUNDS,
+        e::REGISTER_REJECTED,
+        e::INVALID_MEMORY_CAP,
+        e::DEVICE_FAULT,
+        e::REGION_LIMIT,
+    ]
+};
+
+const _: () = core::assert!(crate::blk_errors::SUCCESS == crate::reply::SUCCESS);
 
 /// The operations of the block protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

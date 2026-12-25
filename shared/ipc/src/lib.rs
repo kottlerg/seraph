@@ -233,6 +233,8 @@ pub mod badge;
 
 pub mod gate;
 
+pub mod reply;
+
 pub mod swapd_labels;
 
 pub mod log_badges;

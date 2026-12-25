@@ -636,12 +636,13 @@ vfsd holds two un-badged endpoints:
   withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION` also waits for the discovery
   lock, held across one discovery, and for the swap lock, which its holder keeps across a hand-out:
   one `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver and one
-  discovery. A `PATH_ROOT` or `OWNER_ROOT` that reaches a driver waits for `Sessions::making` (§
-  Per-session driver endpoints), held across one request to memmgr and one `FS_ADD_SESSION_ENDPOINT`
-  call, so a driver that does not answer delays each such request, those to other drivers included,
-  by up to `FALLTHROUGH_TIMEOUT_MS` for each making ahead of it. None of devmgr, memmgr, the block
-  drivers and the filesystem drivers calls vfsd's service endpoint. A request past the last free
-  handler waits in the endpoint queue.
+  discovery, each call, and each disk's GPT read, within `BLK_ANSWER_TIMEOUT_MS`. A `PATH_ROOT` or
+  `OWNER_ROOT` that reaches a driver waits for `Sessions::making` (§ Per-session driver endpoints),
+  held across one request to memmgr and one `FS_ADD_SESSION_ENDPOINT` call, so a driver that does
+  not answer delays each such request, those to other drivers included, by up to
+  `FALLTHROUGH_TIMEOUT_MS` for each making ahead of it. None of devmgr, memmgr, the block drivers
+  and the filesystem drivers calls vfsd's service endpoint. A request past the last free handler
+  waits in the endpoint queue.
 - **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`,
   `NS_READDIR`. Single dispatcher thread; the `NamespaceBackend` methods
   are in-memory walks of one node's children or ancestors, and the only

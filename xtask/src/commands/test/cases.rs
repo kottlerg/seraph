@@ -308,7 +308,7 @@ pub fn case(case: TestCase) -> Case
             bundle: Harness::Ktest,
             cell: Cell::Ci(Tester::Ktest),
             options: &[],
-            weight: None,
+            weight: Some(105),
             run: zicfiss::run,
         },
         // `tpm-tis`, then `tpm-crb`.

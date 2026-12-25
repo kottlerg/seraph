@@ -12,6 +12,7 @@
 
 use crate::ProcmgrCtx;
 use crate::process::CapGuard;
+use crate::request::Request;
 use ipc::badge::Badge;
 use ipc::procmgr_labels::{
     JOB_CONTROL_HANDLE, JOB_ROOT, JOB_ROOT_RIGHTS, LAUNCHER_HANDLE, LogSource, PROCESS_HANDLE,
@@ -20,9 +21,9 @@ use ipc::procmgr_labels::{
 use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 
-/// Serve `CONFIGURE_TREE`, admitted by `procmgr_labels::HANDLE_TABLE`: a
+/// Serve `CONFIGURE_TREE`, admitted by `procmgr_labels::TABLE`: a
 /// session creator with `SESSION_RIGHT_CONFIGURE_TREE`, whose holder is
-/// `req.badge` (`process_table::request_badge`), one or two words and one
+/// `req.badge()` (`process_table::request_badge`), one or two words and one
 /// or two caps. cap[0] names the process: a process, launcher or job-control
 /// handle on it, with any rights; it is deleted whatever the outcome. cap[1],
 /// a `TREE_LOG_SOURCE` round's session endpoint, is the entry's log source
@@ -37,15 +38,15 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 /// (`process_table::ProcessTable::configure_tree`); `OUT_OF_MEMORY` when the
 /// mint fails.
 #[inline(never)]
-pub fn handle_configure_tree(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_configure_tree(req: &Request<'_>, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let handle = CapGuard::new(req.caps().first().copied().unwrap_or(0));
-    let endpoint = CapGuard::new(req.caps().get(1).copied().unwrap_or(0));
+    let handle = CapGuard::new(req.cap(0));
+    let endpoint = CapGuard::new(req.cap(1));
     let configured = configure(req, ctx, handle.cap());
     drop(handle);
     if configured.is_ok()
         && matches!(
-            TreeRound::decode(req),
+            TreeRound::decode(req.message()),
             Some(TreeRound::LogSource(LogSource::Session { .. }))
         )
     {
@@ -66,9 +67,9 @@ pub fn handle_configure_tree(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Rep
 
 /// Apply the round `req` carries to the process `handle` names
 /// ([`handle_configure_tree`]); `Some` the job root a commit minted.
-fn configure(req: &IpcMessage, ctx: &ProcmgrCtx, handle: u64) -> Result<Option<u64>, u64>
+fn configure(req: &Request<'_>, ctx: &ProcmgrCtx, handle: u64) -> Result<Option<u64>, u64>
 {
-    let round = TreeRound::decode(req).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
+    let round = TreeRound::decode(req.message()).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
     let target = crate::view_install::handle_badge(ctx, handle)
         .filter(|badge| {
             let kind = badge.kind();
@@ -83,7 +84,7 @@ fn configure(req: &IpcMessage, ctx: &ProcmgrCtx, handle: u64) -> Result<Option<u
         .tables
         .lock()
         .table
-        .configure_tree(req.badge, target, round, || {
+        .configure_tree(req.badge(), target, round, || {
             minted = syscall::cap_derive_badge(
                 ctx.self_endpoint,
                 syscall::RIGHTS_EP_SEND_GRANT,
@@ -95,8 +96,8 @@ fn configure(req: &IpcMessage, ctx: &ProcmgrCtx, handle: u64) -> Result<Option<u
     Ok(marked.then_some(minted))
 }
 
-/// Serve `LIST_JOBS`, admitted by `procmgr_labels::HANDLE_TABLE`: a job root
-/// with `JOB_ROOT_RIGHT_LIST`, whose root is `req.badge`, one or two words,
+/// Serve `LIST_JOBS`, admitted by `procmgr_labels::TABLE`: a job root
+/// with `JOB_ROOT_RIGHT_LIST`, whose root is `req.badge()`, one or two words,
 /// no cap. Replies one page of the root's jobs, each with its key, its first
 /// process's name and its pages.
 ///
@@ -113,9 +114,9 @@ fn configure(req: &IpcMessage, ctx: &ProcmgrCtx, handle: u64) -> Result<Option<u
 /// fails, the list of a job's members among them, so no live job is listed
 /// with `0` pages for want of procmgr's memory.
 #[inline(never)]
-pub fn handle_list_jobs(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_list_jobs(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let Some(after) = procmgr_labels::list_jobs_after(req)
+    let Some(after) = procmgr_labels::list_jobs_after(req.message())
     else
     {
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
@@ -124,7 +125,7 @@ pub fn handle_list_jobs(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
     let mut page =
         [(0u64, 0u64, process_table::ProcessName::EMPTY); procmgr_labels::LIST_JOBS_PAGE];
     let listed = ctx.tables.lock().table.list_jobs(
-        req.badge,
+        req.badge(),
         after,
         || syscall::random_u64().ok(),
         &mut page,
@@ -194,16 +195,16 @@ fn job_pages(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx) -> Result<u64, u64>
     }))
 }
 
-/// Serve `DESTROY_JOB`, admitted by `procmgr_labels::HANDLE_TABLE`: a job
-/// root with `JOB_ROOT_RIGHT_DESTROY`, whose root is `req.badge`, one word,
+/// Serve `DESTROY_JOB`, admitted by `procmgr_labels::TABLE`: a job
+/// root with `JOB_ROOT_RIGHT_DESTROY`, whose root is `req.badge()`, one word,
 /// no cap. The job the key `data[0]` names (`ProcessTable::job_of_key`)
 /// is destroyed as `process::destroy_job` destroys it, and the reply follows
 /// every teardown it began. `INVALID_ARGUMENT` for a key that names no live
 /// job of the root; `INVALID_BADGE` when the root no longer lives.
 #[inline(never)]
-pub fn handle_destroy_job(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_destroy_job(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let job = ctx.tables.lock().table.job_of_key(req.badge, req.word(0));
+    let job = ctx.tables.lock().table.job_of_key(req.badge(), req.word(0));
     match job
     {
         Ok(id) =>

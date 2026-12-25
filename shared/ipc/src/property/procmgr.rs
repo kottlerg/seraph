@@ -59,8 +59,8 @@ use crate::{IpcMessage, memmgr_labels, name_block, procmgr_errors};
 pub(super) fn holds(input: &Input<'_>)
 {
     let (msg, data) = (input.message(), input.data());
-    input.gate_holds(&procmgr_labels::APP_TABLE);
-    input.gate_holds(&procmgr_labels::HANDLE_TABLE);
+    input.gate_holds(&procmgr_labels::TABLE);
+    input.gate_holds(&procmgr_labels::CRASH_TABLE);
     procmgr_names_hold(msg);
     verified_requests_hold(msg);
     procmgr_replies_hold(msg, input.caps(), data, input.datum(0), input.shape());
@@ -1776,6 +1776,7 @@ mod tests
     use super::super::seeds::{input_message, named_seeds, seed_messages};
     use super::super::word_of;
     use crate::IpcMessage;
+    use crate::badge::Kind;
     use crate::procmgr_debug_client::{
         Next as ResidentNext, next as resident_next, resident_reply,
     };
@@ -1785,6 +1786,15 @@ mod tests
         unpack_child_entry, unpack_list_entry,
     };
     use crate::svcmgr_labels::NAME_MAX;
+
+    /// `msg` on the badge `ipc_holds` reads it on, its first data word.
+    fn badged(msg: &IpcMessage) -> IpcMessage
+    {
+        IpcMessage {
+            badge: word_of(msg, 0),
+            ..*msg
+        }
+    }
 
     // Defect caught: seeds that no longer reach a decoder of procmgr's
     // requests, replies or list entries (a changed format leaves each refused
@@ -1836,8 +1846,9 @@ mod tests
                 badge: word_of(&msg, 0),
                 ..msg
             };
-            crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, &msg, |_| {})
-                .is_ok_and(|admitted| admitted.op() == crate::procmgr_labels::AppOp::QuerySender)
+            crate::gate::gate_with(&crate::procmgr_labels::TABLE, &msg, |_| {}).is_ok_and(
+                |admitted| admitted.op() == crate::procmgr_labels::ProcmgrOp::QuerySenderIdentity,
+            )
         });
         assert!(reached);
     }
@@ -1854,50 +1865,118 @@ mod tests
                 badge: word_of(&msg, 0),
                 ..msg
             };
-            crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, &msg, |_| {})
-                .is_ok_and(|admitted| admitted.op() == crate::procmgr_labels::AppOp::CrashReporter)
+            crate::gate::gate_with(&crate::procmgr_labels::TABLE, &msg, |_| {}).is_ok_and(
+                |admitted| admitted.op() == crate::procmgr_labels::ProcmgrOp::CrashReporter,
+            )
         });
         assert!(reached);
     }
 
-    // Defect caught: seeds that no longer reach a create admitted on a
-    // session creator, through either table that serves one, so the search
+    // Defect caught: seeds that no longer reach the creates admitted on a
+    // session creator, of an app's entry and of a file, with and without the
+    // flag for a creator endpoint that serves named rounds, so the search
     // starts from no input past the gate's kind check there.
     #[test]
     fn the_seeds_reach_the_session_creator_rows()
     {
-        let creator = crate::procmgr_labels::SESSION_CREATOR.code();
-        // `ipc_holds` reads the badge from `data[0]`.
-        let messages: Vec<IpcMessage> = named_seeds()
+        use crate::procmgr_labels::{CREATE_CREATOR_NAMED, ProcmgrOp, SESSION_CREATOR, TABLE};
+        for (op, named) in [
+            (ProcmgrOp::CreateFromApp, false),
+            (ProcmgrOp::CreateFromApp, true),
+            (ProcmgrOp::CreateFromFile, false),
+            (ProcmgrOp::CreateFromFile, true),
+        ]
+        {
+            assert!(
+                named_seeds().iter().any(|(_, bytes)| {
+                    let msg = badged(&input_message(bytes));
+                    (msg.label & CREATE_CREATOR_NAMED != 0) == named
+                        && crate::gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
+                            admitted.op() == op && admitted.kind().code() == SESSION_CREATOR.code()
+                        })
+                }),
+                "no seed reaches {op:?}, named {named}"
+            );
+        }
+    }
+
+    // Defect caught: seeds that no longer reach the rows of a client badge's
+    // and a process handle's labels, on the badge kind and the right each
+    // asks for, so the search starts from no input past the gate's checks.
+    #[test]
+    fn the_seeds_reach_the_client_and_process_handle_rows()
+    {
+        use crate::procmgr_labels::{PROCESS_HANDLE, ProcmgrOp, TABLE};
+        for (kind, ops) in [
+            (
+                Kind::CLIENT,
+                &[
+                    ProcmgrOp::CreateFromFile,
+                    ProcmgrOp::ReadVerified,
+                    ProcmgrOp::RegisterEndQueue,
+                    ProcmgrOp::RegisterInitTeardown,
+                    ProcmgrOp::DeclareNoDebug,
+                    ProcmgrOp::RegisterThread,
+                    ProcmgrOp::QueryLiveProcesses,
+                    ProcmgrOp::AttachProcess,
+                    ProcmgrOp::ListProcesses,
+                    ProcmgrOp::MakeResident,
+                    ProcmgrOp::QueryResidency,
+                    ProcmgrOp::Snapshot,
+                ][..],
+            ),
+            (
+                PROCESS_HANDLE,
+                &[
+                    ProcmgrOp::ConfigurePipe,
+                    ProcmgrOp::ConfigureCreator,
+                    ProcmgrOp::BindDeathObserver,
+                    ProcmgrOp::ListChildren,
+                    ProcmgrOp::DestroyChild,
+                ][..],
+            ),
+        ]
+        {
+            for &op in ops
+            {
+                assert!(
+                    named_seeds().iter().any(|(_, bytes)| {
+                        crate::gate::gate_with(&TABLE, &badged(&input_message(bytes)), |_| {})
+                            .is_ok_and(|admitted| {
+                                admitted.op() == op && admitted.kind().code() == kind.code()
+                            })
+                    }),
+                    "no seed reaches {op:?}"
+                );
+            }
+        }
+    }
+
+    // Defect caught: seeds that no longer reach the crash endpoint's rows of
+    // a fault and of the handover, or the refusal of a fault on a binding
+    // procmgr's decliner never receives, so the search starts from no message
+    // of that endpoint past the gate's kind check.
+    #[test]
+    fn the_seeds_reach_the_crash_rows()
+    {
+        use crate::gate::{Refusal, gate_with};
+        use crate::procmgr_labels::{CRASH_TABLE, CrashOp};
+        let decided: Vec<Result<CrashOp, Refusal>> = named_seeds()
             .iter()
             .map(|(_, bytes)| {
-                let msg = input_message(bytes);
-                IpcMessage {
-                    badge: word_of(&msg, 0),
-                    ..msg
-                }
+                gate_with(&CRASH_TABLE, &badged(&input_message(bytes)), |_| {})
+                    .map(|admitted| admitted.op())
+                    .map_err(|refused| refused.refusal())
             })
             .collect();
-        assert!(messages.iter().any(|m| {
-            crate::gate::gate_with(&crate::procmgr_labels::HANDLE_TABLE, m, |_| {})
-                .is_ok_and(|admitted| admitted.kind().code() == creator)
-        }));
-        assert!(messages.iter().any(|m| {
-            crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, m, |_| {})
-                .is_ok_and(|admitted| admitted.kind().code() == creator)
-        }));
-        // A create whose creator endpoint serves named rounds, on each table.
-        let named = crate::procmgr_labels::CREATE_CREATOR_NAMED;
-        assert!(messages.iter().any(|m| {
-            m.label & named != 0
-                && crate::gate::gate_with(&crate::procmgr_labels::HANDLE_TABLE, m, |_| {})
-                    .is_ok_and(|admitted| admitted.kind().code() == creator)
-        }));
-        assert!(messages.iter().any(|m| {
-            m.label & named != 0
-                && crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, m, |_| {})
-                    .is_ok_and(|admitted| admitted.kind().code() == creator)
-        }));
+        for reached in [
+            Ok(CrashOp::Fault),
+            Ok(CrashOp::Park),
+            Err(Refusal::WrongKind),
+        ]
+        {
+            assert!(decided.contains(&reached), "no seed reaches {reached:?}");
+        }
     }
 
     // Defect caught: seeds that no longer reach the launcher's
@@ -1907,7 +1986,7 @@ mod tests
     #[test]
     fn the_seeds_reach_a_numbered_start()
     {
-        use crate::procmgr_labels::{HANDLE_TABLE, LAUNCHER_HANDLE, START_PROCESS};
+        use crate::procmgr_labels::{LAUNCHER_HANDLE, START_PROCESS, TABLE};
         let launcher = LAUNCHER_HANDLE.code();
         // `ipc_holds` reads the badge from `data[0]`.
         assert!(named_seeds().iter().any(|(_, bytes)| {
@@ -1918,7 +1997,7 @@ mod tests
             };
             msg.label == START_PROCESS
                 && msg.words().len() == 2
-                && crate::gate::gate_with(&HANDLE_TABLE, &msg, |_| {})
+                && crate::gate::gate_with(&TABLE, &msg, |_| {})
                     .is_ok_and(|admitted| admitted.kind().code() == launcher)
         }));
         assert!(named_seeds().iter().any(|(_, bytes)| {
@@ -1938,7 +2017,7 @@ mod tests
     fn the_seeds_reach_the_view_installer_rows()
     {
         use crate::gate::Refusal;
-        use crate::procmgr_labels::{HANDLE_TABLE, HandleOp, InstallRound, MINT_VIEW_INSTALLER};
+        use crate::procmgr_labels::{InstallRound, MINT_VIEW_INSTALLER, ProcmgrOp, TABLE};
         // `ipc_holds` reads the badge from `data[0]`.
         let messages: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -1951,8 +2030,8 @@ mod tests
             })
             .collect();
         assert!(messages.iter().any(|m| {
-            crate::gate::gate_with(&HANDLE_TABLE, m, |_| {})
-                .is_ok_and(|admitted| admitted.op() == HandleOp::InstallView)
+            crate::gate::gate_with(&TABLE, m, |_| {})
+                .is_ok_and(|admitted| admitted.op() == ProcmgrOp::InstallView)
         }));
         // Past the gate, the round decoder reads an OPEN with a root and a
         // GRANTS round.
@@ -1970,7 +2049,7 @@ mod tests
         // right held.
         assert!(messages.iter().any(|m| {
             m.label == MINT_VIEW_INSTALLER
-                && crate::gate::gate_with(&HANDLE_TABLE, m, |_| {})
+                && crate::gate::gate_with(&TABLE, m, |_| {})
                     .is_err_and(|refused| refused.refusal() == Refusal::WordCount)
         }));
     }
@@ -1982,8 +2061,8 @@ mod tests
     fn the_seeds_reach_the_job_rows_and_decoders()
     {
         use crate::procmgr_labels::{
-            HANDLE_TABLE, HandleOp, LogSource, OBSERVE, OBSERVE_CAUSE_JOB_ENDED, ObserveRequest,
-            ObserverEvent, TreeRound, list_jobs_after, unpack_job_entry,
+            LogSource, OBSERVE, OBSERVE_CAUSE_JOB_ENDED, ObserveRequest, ObserverEvent, ProcmgrOp,
+            TABLE, TreeRound, list_jobs_after, unpack_job_entry,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -1995,14 +2074,14 @@ mod tests
             ..*m
         };
         for op in [
-            HandleOp::ConfigureTree,
-            HandleOp::ListJobs,
-            HandleOp::DestroyJob,
+            ProcmgrOp::ConfigureTree,
+            ProcmgrOp::ListJobs,
+            ProcmgrOp::DestroyJob,
         ]
         {
             assert!(
                 seeds.iter().any(|m| {
-                    crate::gate::gate_with(&HANDLE_TABLE, &badged(m), |_| {})
+                    crate::gate::gate_with(&TABLE, &badged(m), |_| {})
                         .is_ok_and(|admitted| admitted.op() == op)
                 }),
                 "no seed reaches {op:?}"
@@ -2063,8 +2142,8 @@ mod tests
     {
         use crate::gate::Refusal;
         use crate::procmgr_labels::{
-            HANDLE_TABLE, HandleOp, OpenIndexReply, OpenIndexRequest, ReadMemberRequest,
-            TREE_CREATOR, TRUST_EXTEND, VERIFIED_INDEX,
+            OpenIndexReply, OpenIndexRequest, ProcmgrOp, ReadMemberRequest, TABLE, TREE_CREATOR,
+            TRUST_EXTEND, VERIFIED_INDEX,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -2076,14 +2155,14 @@ mod tests
             ..*m
         };
         for op in [
-            HandleOp::OpenIndex,
-            HandleOp::ReadMember,
-            HandleOp::TrustExtend,
+            ProcmgrOp::OpenIndex,
+            ProcmgrOp::ReadMember,
+            ProcmgrOp::TrustExtend,
         ]
         {
             assert!(
                 seeds.iter().any(|m| {
-                    crate::gate::gate_with(&HANDLE_TABLE, &badged(m), |_| {})
+                    crate::gate::gate_with(&TABLE, &badged(m), |_| {})
                         .is_ok_and(|admitted| admitted.op() == op)
                 }),
                 "no seed reaches {op:?}"
@@ -2093,8 +2172,8 @@ mod tests
         // seed's `data[0]` is the badge of a handle of their kind: each is
         // admitted on the badge of its kind, as the table's rows say.
         for (op, kind) in [
-            (HandleOp::CloseIndex, VERIFIED_INDEX),
-            (HandleOp::ReleaseTreeCreator, TREE_CREATOR),
+            (ProcmgrOp::CloseIndex, VERIFIED_INDEX),
+            (ProcmgrOp::ReleaseTreeCreator, TREE_CREATOR),
         ]
         {
             assert!(
@@ -2103,7 +2182,7 @@ mod tests
                         badge: (u64::from(kind.code()) << 60) | 5,
                         ..*m
                     };
-                    crate::gate::gate_with(&HANDLE_TABLE, &m, |_| {})
+                    crate::gate::gate_with(&TABLE, &m, |_| {})
                         .is_ok_and(|admitted| admitted.op() == op)
                 }),
                 "no seed reaches {op:?}"
@@ -2113,7 +2192,7 @@ mod tests
         assert!(seeds.iter().any(|m| {
             m.label == TRUST_EXTEND
                 && word_of(m, 0) >> 60 == u64::from(TREE_CREATOR.code())
-                && crate::gate::gate_with(&HANDLE_TABLE, &badged(m), |_| {})
+                && crate::gate::gate_with(&TABLE, &badged(m), |_| {})
                     .is_err_and(|refused| refused.refusal() == Refusal::WrongKind)
         }));
         assert!(seeds.iter().any(|m| OpenIndexRequest::decode(m).is_some()));

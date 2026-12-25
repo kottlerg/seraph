@@ -12,8 +12,10 @@
 //! child drove may still be writing the child's frames until the creator has
 //! confirmed its DMA stopped (`docs/process-lifecycle.md` § Process Death).
 //! [`DmaHolds`] keeps the held records and reserves the room for each when
-//! its child is armed, so the teardown that parks a record never allocates;
-//! [`release_target`] is the token's authority check.
+//! its child is armed, so the teardown that parks a record never allocates.
+//! The request gate serves `RELEASE_HOLD` on a release token alone
+//! (`procmgr_labels::TABLE`), under the child's badge
+//! (`crate::request_badge`).
 
 extern crate alloc;
 
@@ -29,9 +31,9 @@ use crate::ProcessEntry;
 /// `badge`: kind `procmgr_labels::RELEASE_TOKEN` with no rights over the
 /// child's process badge. A process badge is of kind 0
 /// (`crate::badge_is_acceptable`), so the token's badge names no live
-/// process, and procmgr serves it `RELEASE_HOLD` alone
-/// (`crate::sender_refusal`). `None` for a `badge` past the identity field, which no process
-/// badge is.
+/// process, and procmgr's request gate serves it `RELEASE_HOLD` alone
+/// (`procmgr_labels::TABLE`). `None` for a `badge` past the identity field,
+/// which no process badge is.
 #[must_use]
 pub const fn release_token_badge(badge: u64) -> Option<u64>
 {
@@ -40,37 +42,6 @@ pub const fn release_token_badge(badge: u64) -> Option<u64>
         Some(token) => Some(token.raw()),
         None => None,
     }
-}
-
-/// The child whose held reclaim a `RELEASE_HOLD` received with badge
-/// `sender` may release: the badge's identity, when it is of kind
-/// `procmgr_labels::RELEASE_TOKEN`. `None` for any other sender (the
-/// child's process handle, the child's own procmgr cap, or any other SEND),
-/// which procmgr refuses `UNAUTHORIZED`.
-#[must_use]
-pub const fn release_target(sender: u64) -> Option<u64>
-{
-    let badge = Badge::from_raw(sender);
-    if badge.grants(RELEASE_TOKEN, Rights::NONE)
-    {
-        Some(badge.identity())
-    }
-    else
-    {
-        None
-    }
-}
-
-/// Why a `RELEASE_HOLD` released nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReleaseRefusal
-{
-    /// The sender's badge is no `procmgr_labels::RELEASE_TOKEN`
-    /// ([`release_target`]); any hold stays.
-    Unauthorized,
-    /// No record is held for the token's child: it is live, was never armed,
-    /// was released already, or never existed.
-    NotHeld,
 }
 
 /// The memmgr record of a torn-down child whose reclaim is held back: what
@@ -152,23 +123,14 @@ impl DmaHolds
         true
     }
 
-    /// Take the held record a `RELEASE_HOLD` received with badge `sender`
-    /// names, for its `PROCESS_DIED`.
-    ///
-    /// # Errors
-    /// [`ReleaseRefusal::Unauthorized`] when `sender` is no release token
-    /// ([`release_target`]), every record left held;
-    /// [`ReleaseRefusal::NotHeld`] when no record is held for the token's
-    /// child.
-    pub fn release(&mut self, sender: u64) -> Result<HeldReclaim, ReleaseRefusal>
+    /// Take the held record of the child `badge`, which a `RELEASE_HOLD`
+    /// names, for its `PROCESS_DIED`: `None` when no record is held for it,
+    /// since it is live, was never armed, was released already, or never
+    /// existed.
+    pub fn release(&mut self, badge: u64) -> Option<HeldReclaim>
     {
-        let badge = release_target(sender).ok_or(ReleaseRefusal::Unauthorized)?;
-        let at = self
-            .held
-            .iter()
-            .position(|r| r.badge == badge)
-            .ok_or(ReleaseRefusal::NotHeld)?;
-        Ok(self.held.swap_remove(at))
+        let at = self.held.iter().position(|r| r.badge == badge)?;
+        Some(self.held.swap_remove(at))
     }
 
     /// Whether a record is held for `badge`.
@@ -271,13 +233,7 @@ mod tests
         let mut holds = DmaHolds::new();
         assert!(!holds.park(&entry(7, false, true)));
         assert!(holds.is_empty());
-        assert_eq!(holds.release(token(7)), Err(ReleaseRefusal::NotHeld));
-    }
-
-    /// The release token of the child `badge`.
-    fn token(badge: u64) -> u64
-    {
-        release_token_badge(badge).expect("a process badge fits the identity field")
+        assert_eq!(holds.release(7), None);
     }
 
     #[test]
@@ -288,72 +244,31 @@ mod tests
         assert!(holds.park(&entry(7, true, true)));
         assert!(holds.holds(7));
         assert_eq!(
-            holds.release(token(7)),
-            Ok(HeldReclaim {
+            holds.release(7),
+            Some(HeldReclaim {
                 badge: 7,
                 memmgr_badge: 7 ^ 0xFF,
                 memmgr_send_cap: 41,
             })
         );
         assert!(!holds.holds(7));
-        assert_eq!(holds.release(token(7)), Err(ReleaseRefusal::NotHeld));
-    }
-
-    #[test]
-    fn a_release_from_a_badge_of_another_kind_is_refused_and_the_hold_stays()
-    {
-        // procmgr serves the process handle (its identity) and the child's
-        // own procmgr cap under the plain process badge; logd's cap is a client
-        // badge carrying a right; an un-badged SEND carries 0; a handle carries
-        // the child's identity under its own kind. None of them may release
-        // the hold.
-        use ipc::badge::Kind;
-        use ipc::procmgr_labels::{DEATH_EQ_AUTHORITY, PROCESS_HANDLE};
-        let badge = 0x0000_0123_0000_0040;
-        let client = |rights, identity| Badge::new(Kind::CLIENT, rights, identity).unwrap().raw();
-        let mut holds = DmaHolds::new();
-        holds.arm().unwrap();
-        assert!(holds.park(&entry(badge, true, true)));
-        for sender in [
-            badge,
-            client(DEATH_EQ_AUTHORITY, badge),
-            client(DEATH_EQ_AUTHORITY, 0),
-            Badge::new(PROCESS_HANDLE, Rights::NONE, badge)
-                .unwrap()
-                .raw(),
-            0,
-        ]
-        {
-            assert_eq!(holds.release(sender), Err(ReleaseRefusal::Unauthorized));
-            assert!(holds.holds(badge));
-        }
-        assert_eq!(holds.release(token(badge)).map(|r| r.badge), Ok(badge));
+        assert_eq!(holds.release(7), None);
     }
 
     #[test]
     fn a_token_names_exactly_the_child_it_was_derived_for()
     {
         // Every bit a process badge may carry survives the split, and none
-        // of the token's kind leaks into the child the token names.
+        // of the token's kind leaks into the child the token is served under.
         let top = ipc::badge::IDENTITY_MASK;
         for badge in [16, 0x0000_0001_0000_0010, top, top & !0xF]
         {
-            let token = token(badge);
+            let token = release_token_badge(badge).unwrap();
             assert_ne!(token, badge);
-            assert_eq!(release_target(token), Some(badge));
+            assert_eq!(crate::request_badge(token), badge);
         }
-        assert_eq!(release_target(16), None);
         // No token over a value past the identity field.
         assert_eq!(release_token_badge(top + 1), None);
-        // A token carrying rights still names only its child.
-        assert_eq!(
-            release_target(
-                Badge::new(RELEASE_TOKEN, Rights::bit::<0>(), 16)
-                    .unwrap()
-                    .raw()
-            ),
-            Some(16)
-        );
     }
 
     #[test]
@@ -372,9 +287,9 @@ mod tests
         // must not let the reap free the frames.
         let mut holds = DmaHolds::new();
         holds.arm().unwrap();
-        assert_eq!(holds.release(token(7)), Err(ReleaseRefusal::NotHeld));
+        assert_eq!(holds.release(7), None);
         assert!(holds.park(&entry(7, true, true)));
-        holds.release(token(7)).unwrap();
+        holds.release(7).unwrap();
     }
 
     #[test]
@@ -404,7 +319,7 @@ mod tests
             holds.arm().unwrap();
             assert!(holds.park(&entry(badge, true, true)));
         }
-        assert_eq!(holds.release(token(2)).map(|r| r.badge), Ok(2));
+        assert_eq!(holds.release(2).map(|r| r.badge), Some(2));
         for badge in [1, 3, 4, 5]
         {
             assert!(holds.holds(badge));

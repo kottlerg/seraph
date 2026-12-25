@@ -203,6 +203,18 @@ service executes as built, since procmgr verified it.
   buffer, so no writer lives at decode, by `sessiond_config::record::decode`, which refuses a
   record unless every byte is its profile's one encoding, under the parser rule (§ Fuzz targets and
   proof harnesses, `sessiond-records`; `services/sessiond/config/src/record.rs`).
+- procmgr checks every request on its service endpoint against one constant table,
+  `procmgr_labels::TABLE`, through the same gate before any handler runs: each label is served on
+  the badge kinds, with the right and the word and capability counts of its rows, and any other
+  request is refused with one reply, and its capabilities deleted, so no handle, token or creator
+  procmgr hands out is served a label of another kind, and no process is served a label of an
+  authority its badge does not carry. The init-reap labels, whose un-badged sender the badge layout
+  does not tell from a client badge with no right, procmgr then refuses to any badge but 0
+  (`services/procmgr/src/init_reap.rs`). While no crash service is registered procmgr receives the
+  faults of its crash endpoint itself and checks each against `procmgr_labels::CRASH_TABLE`; a fault
+  no row admits is answered `FAULT_REPLY_KILL`, as every fault the thread declines is
+  (`services/procmgr/src/crash.rs`;
+  [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Messages).
 - The view service checks every request on its namespace, request and jobs endpoints against one
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
   namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
@@ -505,16 +517,16 @@ service executes as built, since procmgr verified it.
   input event word, the reason a `QUERY_PROCESS` answer gives, the request gate's decision on
   sessiond's four tables, logd's session-minter and session-endpoint tables
   (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each minter request, devmgr's,
-  acpid's and the IOMMU drivers' tables, procmgr's app and handle tables, a filesystem driver's
-  `ENDPOINT_TABLE` and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view
-  service's decode of its `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and
-  `ADD_VOLUME` requests and sessiond's, a resolver's and the leader's of their answers
-  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
-  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
-  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
-  round, its positional slots, its named entries and a child's request
-  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
-  (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
+  acpid's and the IOMMU drivers' tables, procmgr's tables of its service and crash endpoints
+  (`procmgr_labels::TABLE`, `CRASH_TABLE`), a filesystem driver's `ENDPOINT_TABLE` and the view
+  service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its
+  `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and
+  sessiond's, a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's
+  decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`)
+  and vfsd's of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall
+  wrappers: a creator's bootstrap round, its positional slots, its named entries and a child's
+  request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA
+  calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
   request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
   `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.

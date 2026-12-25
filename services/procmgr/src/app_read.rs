@@ -28,6 +28,7 @@
 
 use crate::client_wait::ClientWait;
 use crate::process::CapGuard;
+use crate::request::Request;
 use crate::{ProcmgrCtx, image, release_caps};
 use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
@@ -64,14 +65,14 @@ pub struct FileLine
 /// which is deleted on every path but a `BUSY` refusal, which carries every
 /// cap the request delivered back ([`ClientWait::admit`]).
 pub fn handle_read_app_file(
-    req: &IpcMessage,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     reply: &mut Reply,
 )
 {
     let caps = req.caps();
-    let request = procmgr_labels::ReadAppFileRequest::decode(req)
+    let request = procmgr_labels::ReadAppFileRequest::decode(req.message())
         .filter(|request| objsig::app::ident::is_path(request.path));
     let Some(request) = request
     else
@@ -80,7 +81,7 @@ pub fn handle_read_app_file(
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let (memmgr, reserve) = match crate::sender_account(req.badge, ctx, reads_apps)
+    let (memmgr, reserve) = match crate::sender_account(req.badge(), ctx, reads_apps)
     {
         Ok(account) => account,
         Err(code) =>
@@ -97,10 +98,9 @@ pub fn handle_read_app_file(
     {
         return;
     };
-    let directory = CapGuard::new(caps.first().copied().unwrap_or(0));
-    release_caps(caps.get(1..).unwrap_or(&[]));
+    let directory = CapGuard::new(req.cap(0));
     // The sender's anchor set, held for the read, beside the store.
-    let hold = crate::trust::SetHold::of_process(ctx, req.badge, ipc_buf);
+    let hold = crate::trust::SetHold::of_process(ctx, req.badge(), ipc_buf);
     let result = hold
         .as_ref()
         .map(crate::trust::SetHold::set)

@@ -22,9 +22,10 @@
 
 use crate::client_wait::ClientWait;
 use crate::process::CapGuard;
+use crate::request::Request;
 use crate::{CreateRequest, Loader, Object, ProcmgrCtx, image, process, release_caps};
 use ipc::serve::Reply;
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
+use ipc::{procmgr_errors, procmgr_labels};
 use process_table::app_create::AppIdentity;
 use process_table::app_read::{Deadline, line_is_readable, reads_apps};
 use process_table::image_share::ImageKey;
@@ -49,22 +50,20 @@ pub struct UnsealedObject<'a>
 
 /// Handle `CREATE_UNSEALED` (wire layout:
 /// [`procmgr_labels::CREATE_UNSEALED`]), once procmgr's request gate
-/// admitted it on the creator's own procmgr cap, `sender` the badge as
-/// received. procmgr owns every transferred cap: the file is opened, read
+/// admitted it on the creator's own procmgr cap. procmgr owns every transferred cap: the file is opened, read
 /// and closed and its cap deleted as `CREATE_FROM_FILE`'s, and the rest as
 /// for that create (`crate::handle_create`); every cap of a refused request
 /// is deleted here, but those of a `BUSY` refusal, which carries them back
 /// ([`ClientWait::admit`]).
 #[inline(never)]
 pub fn handle_create_unsealed(
-    req: &IpcMessage,
-    sender: u64,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     reply: &mut Reply,
 )
 {
-    let label = req.label;
+    let label = req.label();
     let all_caps = req.caps();
     let split = if process_table::app_create::unsealed_label_refused(label)
     {
@@ -102,7 +101,6 @@ pub fn handle_create_unsealed(
     release_caps(caps.extra);
     let mut sched = checked.sched;
     sched.budget.charge = caps.charge;
-    sched.on = crate::create_on(sender);
     sched.sign_roles = process_table::sign_policy::create_roles(sched.sign_roles, sched.on);
     let request = CreateRequest {
         label,
@@ -155,12 +153,13 @@ struct CheckedUnsealed<'a>
 /// the app role or that the rule does not admit; `OUT_OF_MEMORY` when the
 /// heap cannot hold the agent's identity.
 fn check<'a>(
-    req: &'a IpcMessage,
+    req: &Request<'a>,
     argv_env_cap: u64,
     ctx: &ProcmgrCtx,
 ) -> Result<CheckedUnsealed<'a>, u64>
 {
-    let path = procmgr_labels::unsealed_path(req).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
+    let path =
+        procmgr_labels::unsealed_path(req.message()).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
     if !line_is_readable(req.word(0), procmgr_labels::READ_VERIFIED_IMAGE_MAX)
     {
         return Err(procmgr_errors::INVALID_ARGUMENT);
@@ -179,17 +178,21 @@ fn check<'a>(
         {
             return Err(procmgr_errors::UNAUTHORIZED);
         }
-        let identity = table.agent_identity(req.badge)?;
+        let identity = table.agent_identity(req.badge())?;
         drop(tables);
         (sched, identity)
     };
-    let argv_env = if req.label & procmgr_labels::CREATE_ARGV_ENV == 0
+    let argv_env = if req.label() & procmgr_labels::CREATE_ARGV_ENV == 0
     {
         None
     }
     else
     {
-        let checked = process::check_argv_env(req, procmgr_labels::CREATE_FIRST_WORD, argv_env_cap);
+        let checked = process::check_argv_env(
+            req.message(),
+            procmgr_labels::CREATE_FIRST_WORD,
+            argv_env_cap,
+        );
         Some(checked.map_err(|refusal| {
             std::os::seraph::log!(warn: "agent create argv/env refused: {refusal:?}");
             procmgr_errors::INVALID_ARGUMENT

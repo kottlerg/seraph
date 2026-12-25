@@ -955,7 +955,7 @@ mod tests
         assert!(log_sink_handover_owed(Some((SUCCESS, 0))));
         // A refused or failed query does not say init-logd is gone.
         assert!(log_sink_handover_owed(Some((
-            ipc::procmgr_errors::UNKNOWN_OPCODE,
+            ipc::gate::REQUEST_REFUSED,
             1
         ))));
         assert!(log_sink_handover_owed(None));

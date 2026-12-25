@@ -21,6 +21,7 @@ use syscall_abi::SyscallError;
 
 use super::job_leader::JobLeader;
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 /// The install path of the program most create requests here name.
@@ -1439,7 +1440,8 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 ///
 /// - each of [`REFUSAL_ROUNDS`] `CREATE_FROM_FILE` and `READ_VERIFIED`
 ///   requests of svctest is refused `BUSY` at once, and the refusal carries
-///   back the two caps it carried, in their order, and keeps no copy of them
+///   back the caps it carried, two for the create and one for the read, in
+///   their order, and keeps no copy of them
 ///   ([`expect_busy_returns`]);
 /// - a child of svctest, another sender of svctest's tree
 ///   ([`busy_sibling_child_main`]), has a `CREATE_FROM_FILE` and a
@@ -1495,6 +1497,7 @@ pub fn procmgr_concurrent_spawn_phase(caps: &Caps)
     {
         expect_busy_returns(
             startup_info().procmgr_endpoint,
+            2,
             |caps| {
                 create_request(
                     ipc::procmgr_labels::CREATE_FROM_FILE,
@@ -1507,6 +1510,7 @@ pub fn procmgr_concurrent_spawn_phase(caps: &Caps)
         );
         expect_busy_returns(
             startup_info().procmgr_endpoint,
+            1,
             |caps| verified_read_request(STALLED_FILE_SIZE, caps),
             "READ_VERIFIED beside the held create",
         );
@@ -1765,27 +1769,41 @@ impl Probe
     }
 }
 
-/// Make the request `build` makes around two probe caps once, through
-/// `target`, and check that procmgr refuses it `BUSY` with no data words, carrying back both caps in
-/// the order the request carried them, and keeps no copy of either: once
+/// The rights of the probe caps [`expect_busy_returns`] sends, in the order
+/// the request carries them: each differs, so the caps can be told apart.
+const PROBE_RIGHTS: [u64; 2] = [
+    syscall::RIGHTS_ALL,
+    syscall::RIGHTS_EP_RECEIVE | syscall::RIGHTS_EP_SEND,
+];
+
+/// Make the request `build` makes around the first `count` probe caps
+/// ([`PROBE_RIGHTS`]), as many as its gate row admits, once, through
+/// `target`, and check that procmgr refuses it `BUSY` with no data words, carrying back the caps in
+/// the order the request carried them, and keeps no copy of any: once
 /// svctest deletes the cap it got back, a call on its kept SEND fails
 /// `NoReceiver`, which it does only when no cap that may receive on the
 /// endpoint is left anywhere.
 pub(super) fn expect_busy_returns(
     target: u64,
+    count: usize,
     build: impl FnOnce(&[u64]) -> ipc::IpcMessage,
     what: &str,
 )
 {
-    let probes = [
-        Probe::new(syscall::RIGHTS_ALL),
-        Probe::new(syscall::RIGHTS_EP_RECEIVE | syscall::RIGHTS_EP_SEND),
-    ];
-    assert_ne!(
-        probes[0].info, probes[1].info,
-        "{what}: the two probe caps' rights do not tell them apart"
-    );
-    let msg = build(&[probes[0].carried, probes[1].carried]);
+    let probes: Vec<Probe> = PROBE_RIGHTS
+        .into_iter()
+        .take(count)
+        .map(Probe::new)
+        .collect();
+    if let [first, second] = probes.as_slice()
+    {
+        assert_ne!(
+            first.info, second.info,
+            "{what}: the two probe caps' rights do not tell them apart"
+        );
+    }
+    let carried: Vec<u64> = probes.iter().map(|probe| probe.carried).collect();
+    let msg = build(&carried);
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(target, &msg, ipc_buf) }
@@ -1938,6 +1956,7 @@ fn busy_sibling_child_main() -> !
     assert_ne!(read, 0, "busy sibling: svctest never started it");
     expect_busy_returns(
         startup_info().procmgr_endpoint,
+        2,
         |caps| {
             create_request(
                 ipc::procmgr_labels::CREATE_FROM_FILE,
@@ -1950,6 +1969,7 @@ fn busy_sibling_child_main() -> !
     );
     expect_busy_returns(
         startup_info().procmgr_endpoint,
+        1,
         |caps| verified_read_request(STALLED_FILE_SIZE, caps),
         "READ_VERIFIED of another sender of svctest's tree beside its held create",
     );
@@ -2267,62 +2287,119 @@ fn phys_access_refused(procmgr: u64)
     );
 }
 
-/// procmgr refuses `ATTACH_PROCESS`, `DETACH_PROCESS`, `LIST_PROCESSES`, and
-/// `REGISTER_CRASH_SERVICE` from svctest, whose procmgr cap carries no
-/// `DEBUG_AUTHORITY`, with `UNAUTHORIZED`, whatever badge the request names:
-/// the authority check precedes the target lookup
-/// (`services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`).
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the 4 request `IpcMessage`s of its refused calls (568 B each) and their replies; on \
-              the 32 KiB main-thread stack of svctest"
-)]
-fn debug_authority_refused(procmgr: u64)
+/// procmgr's request gate, as `send`'s badge meets it.
+fn procmgr_gate(
+    send: u64,
+) -> GateCheck<'static, ipc::procmgr_labels::ProcmgrOp, ipc::gate::BadgeLayout>
 {
-    use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
-
-    for target in [0, u64::MAX >> 4]
-    {
-        expect_reply(
-            procmgr,
-            &IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
-                .word(0, target)
-                .word(1, 0)
-                .cap(spare_cap())
-                .build(),
-            procmgr_errors::UNAUTHORIZED,
-            "ATTACH_PROCESS without DEBUG_AUTHORITY",
-        );
-        expect_reply(
-            procmgr,
-            &IpcMessage::builder(procmgr_labels::DETACH_PROCESS)
-                .word(0, target)
-                .build(),
-            procmgr_errors::UNAUTHORIZED,
-            "DETACH_PROCESS without DEBUG_AUTHORITY",
-        );
+    GateCheck {
+        table: &ipc::procmgr_labels::TABLE,
+        send,
+        server: "procmgr",
+        phase: "procmgr_refusals",
     }
-    expect_reply(
+}
+
+/// procmgr's request gate (`services/procmgr/docs/ipc-interface.md`
+/// § Messages) refuses, on svctest's own procmgr cap (a client badge with no
+/// right) and on the process handle of a child never started: a label it has
+/// no row for, a request with a data word or a capability more or fewer than
+/// its rows admit, a label its rows serve on another kind of badge, and each
+/// label of the death-queue and debug authorities. [`GateCheck`] fails the
+/// phase unless each reply is the gate's for that reason and every
+/// capability of the request is gone.
+fn gate_refusals(procmgr: u64)
+{
+    use ipc::procmgr_labels as pl;
+
+    let client = procmgr_gate(procmgr);
+    client.refuses_unknown_label();
+    // Label 4 is unassigned.
+    client.refuses_other_label(4);
+    client.refuses_too_few_words(pl::CREATE_FROM_FILE);
+    client.refuses_too_few_words(pl::READ_VERIFIED);
+    client.refuses_extra_words(pl::DECLARE_NO_DEBUG);
+    client.refuses_too_few_caps(pl::REGISTER_THREAD);
+    client.refuses_too_few_caps(pl::REGISTER_END_QUEUE);
+    client.refuses_extra_caps(pl::DECLARE_NO_CORE);
+    client.refuses_extra_caps(pl::INIT_TEARDOWN_DONE);
+    for label in [
+        pl::START_PROCESS,
+        pl::DESTROY_PROCESS,
+        pl::QUERY_PROCESS,
+        pl::RELEASE_HOLD,
+        pl::BIND_DEATH_OBSERVER,
+        pl::CHECKPOINT,
+    ]
+    {
+        client.refuses_wrong_kind(label);
+    }
+    for label in [
+        pl::REGISTER_DEATH_EQ,
+        pl::QUERY_LIVE_PROCESSES,
+        pl::REGISTER_CRASH_SERVICE,
+        pl::ATTACH_PROCESS,
+        pl::DETACH_PROCESS,
+        pl::LIST_PROCESSES,
+        pl::MAKE_RESIDENT,
+        pl::MAKE_PRIVATE,
+        pl::QUERY_RESIDENCY,
+        pl::SNAPSHOT,
+    ]
+    {
+        client.refuses_missing_right(label);
+    }
+
+    let (file, size) = spawn_target_file();
+    let reply = create_call(
         procmgr,
-        &IpcMessage::builder(procmgr_labels::LIST_PROCESSES)
-            .word(0, 0)
-            .build(),
-        procmgr_errors::UNAUTHORIZED,
-        "LIST_PROCESSES without DEBUG_AUTHORITY",
-    );
-    let thread = syscall::cap_derive(
-        std::os::seraph::thread::current_thread_cap(),
-        syscall::RIGHTS_THREAD_OBSERVE,
+        pl::CREATE_FROM_FILE,
+        &[size],
+        SPAWN_TARGET_PATH,
+        &[file],
     )
-    .expect("deriving a thread cap to register failed");
-    expect_reply(
-        procmgr,
-        &IpcMessage::builder(procmgr_labels::REGISTER_CRASH_SERVICE)
-            .cap(thread)
-            .build(),
-        procmgr_errors::UNAUTHORIZED,
-        "REGISTER_CRASH_SERVICE without DEBUG_AUTHORITY",
+    .expect("raw CREATE_FROM_FILE call failed");
+    let (ipc::procmgr_errors::SUCCESS, &[process, thread]) = (reply.label, reply.caps())
+    else
+    {
+        panic!(
+            "procmgr_refusals: the gate's child was answered {:#x} with {} caps",
+            reply.label,
+            reply.caps().len()
+        )
+    };
+    let handle = procmgr_gate(process);
+    handle.refuses_unknown_label();
+    handle.refuses_too_few_words(pl::CONFIGURE_PIPE);
+    handle.refuses_extra_words(pl::QUERY_PROCESS);
+    handle.refuses_too_few_caps(pl::CONFIGURE_NAMESPACE);
+    handle.refuses_extra_caps(pl::DESTROY_PROCESS);
+    for label in [
+        pl::RELEASE_HOLD,
+        pl::DECLARE_NO_DEBUG,
+        pl::REGISTER_THREAD,
+        pl::REGISTER_END_QUEUE,
+        pl::QUIESCE,
+        pl::ATTACH_PROCESS,
+        pl::REGISTER_DEATH_EQ,
+    ]
+    {
+        handle.refuses_wrong_kind(label);
+    }
+    // The refused destroy left the child as it was.
+    assert_eq!(
+        process_state_and_reason(process).0,
+        ipc::procmgr_process_state::CREATED,
+        "procmgr_refusals: a request the gate refused ended the child"
     );
+    expect_reply(
+        process,
+        &ipc::IpcMessage::new(pl::DESTROY_PROCESS),
+        ipc::procmgr_errors::SUCCESS,
+        "DESTROY_PROCESS of the gate's child",
+    );
+    let _ = syscall::cap_delete(thread);
+    let _ = syscall::cap_delete(process);
 }
 
 /// Look up `/system/tests/fixtures/programs` and return its directory cap. Each hop's intermediate
@@ -2401,26 +2478,24 @@ pub(crate) fn spawn_target_file() -> (u64, u64)
 
 /// procmgr refuses requests whose sender or shape its wire contract does not
 /// admit, and deletes every cap they carried (see
-/// `services/procmgr/docs/ipc-interface.md` § Capability Transfer):
-/// `REGISTER_DEATH_EQ` and `QUERY_LIVE_PROCESSES` (whose badge list names
-/// process handles) from a sender without the `DEATH_EQ_AUTHORITY` badge,
-/// the init-reap labels (`REGISTER_INIT_TEARDOWN`, `INIT_TEARDOWN_DONE`) from
-/// any badged sender, an unknown opcode, a `CREATE_FROM_FILE` that sets
+/// `services/procmgr/docs/ipc-interface.md` § Capability Transfer): what its
+/// request gate refuses ([`gate_refusals`]), and of what the gate admits, the
+/// init-reap labels (`REGISTER_INIT_TEARDOWN`, `INIT_TEARDOWN_DONE`) from
+/// any badged sender, a `CREATE_FROM_FILE` that sets
 /// `CREATE_DEATH_RELAY` on a message whose only cap is the file cap, a
 /// `CREATE_FROM_FILE` asking `CREATE_PHYS_ACCESS` (a phys-class child) from
-/// svctest, which is not phys-class, `ATTACH_PROCESS` and
-/// `REGISTER_CRASH_SERVICE` from a sender without the `DEBUG_AUTHORITY` badge,
+/// svctest, which is not phys-class,
 /// and a `CONFIGURE_PIPE` with an unknown
 /// direction or for a direction already configured, and the refusals of
-/// `BIND_DEATH_OBSERVER` ([`bind_death_observer_cells`]). Each refused request
-/// carries caps. procmgr's slot count is not observable from a client, so
-/// each cell asserts the refusal reply, and a
+/// `BIND_DEATH_OBSERVER` ([`bind_death_observer_cells`]). procmgr's slot
+/// count is not observable from a client, so
+/// each cell of a request the gate admits asserts the refusal reply, and a
 /// spawn afterwards shows procmgr still serves. The phase then checks that
 /// procmgr destroys a child whose create reply it cannot deliver
 /// ([`undeliverable_reply_child_main`]).
 #[expect(
     clippy::large_stack_frames,
-    reason = "the 7 request `IpcMessage`s of its refused calls (568 B each) and their replies; on \
+    reason = "the 3 request `IpcMessage`s of its refused calls (568 B each) and their replies; on \
               the 32 KiB main-thread stack of svctest"
 )]
 pub fn procmgr_refusals_phase(_: &Caps)
@@ -2430,23 +2505,7 @@ pub fn procmgr_refusals_phase(_: &Caps)
     let procmgr = startup_info().procmgr_endpoint;
     for _ in 0..REFUSAL_ROUNDS
     {
-        expect_reply(
-            procmgr,
-            &IpcMessage::builder(procmgr_labels::REGISTER_DEATH_EQ)
-                .cap(spare_cap())
-                .build(),
-            procmgr_errors::UNAUTHORIZED,
-            "REGISTER_DEATH_EQ without DEATH_EQ_AUTHORITY",
-        );
-        expect_reply(
-            procmgr,
-            &IpcMessage::builder(procmgr_labels::QUERY_LIVE_PROCESSES)
-                .word(0, 0)
-                .cap(spare_cap())
-                .build(),
-            procmgr_errors::UNAUTHORIZED,
-            "QUERY_LIVE_PROCESSES without DEATH_EQ_AUTHORITY",
-        );
+        gate_refusals(procmgr);
         expect_reply(
             procmgr,
             &IpcMessage::builder(procmgr_labels::REGISTER_INIT_TEARDOWN)
@@ -2470,17 +2529,9 @@ pub fn procmgr_refusals_phase(_: &Caps)
         );
         expect_reply(
             procmgr,
-            &IpcMessage::builder(procmgr_labels::INIT_TEARDOWN_DONE)
-                .cap(spare_cap())
-                .build(),
+            &IpcMessage::new(procmgr_labels::INIT_TEARDOWN_DONE),
             procmgr_errors::UNAUTHORIZED,
             "INIT_TEARDOWN_DONE from a badged sender",
-        );
-        expect_reply(
-            procmgr,
-            &IpcMessage::builder(4).cap(spare_cap()).build(),
-            procmgr_errors::UNKNOWN_OPCODE,
-            "unassigned label 4",
         );
         let (file, size) = spawn_target_file();
         expect_create(
@@ -2493,7 +2544,6 @@ pub fn procmgr_refusals_phase(_: &Caps)
             "CREATE_FROM_FILE with the relay flag and only the file cap",
         );
         phys_access_refused(procmgr);
-        debug_authority_refused(procmgr);
     }
 
     configure_pipe_refusals();
@@ -2529,7 +2579,8 @@ pub fn procmgr_refusals_phase(_: &Caps)
 /// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`,
 /// **argv and env**). Before it acquires anything for the child: a header
 /// longer than its cap, a count of strings in an empty blob, an argv/env cap
-/// that is not a Memory cap, the flag without the cap, and a label still
+/// that is not a Memory cap, and the flag without the cap; its request gate
+/// refuses a label still
 /// carrying the former inline argv fields in bits `[32..64]`. During the
 /// copy, after it registers the child with memmgr: a Memory cap the kernel
 /// will not map for it, and, on the child's copy, a blob whose NULs disagree
@@ -2624,7 +2675,7 @@ fn argv_env_refusals()
         &[size],
         SPAWN_TARGET_PATH,
         &[file],
-        procmgr_errors::INVALID_ARGUMENT,
+        ipc::gate::REQUEST_REFUSED,
         "a create label with the former inline argv fields",
     );
 
@@ -2836,7 +2887,7 @@ pub fn procmgr_dma_hold_phase(_: &Caps)
         expect_reply(
             child.token,
             &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
-            procmgr_errors::UNAUTHORIZED,
+            ipc::gate::REQUEST_REFUSED,
             "DESTROY_PROCESS on a held child's release token",
         );
         assert_eq!(
@@ -2874,7 +2925,7 @@ pub fn procmgr_dma_hold_phase(_: &Caps)
         expect_reply(
             child.handle,
             &release,
-            procmgr_errors::UNAUTHORIZED,
+            ipc::gate::REQUEST_REFUSED,
             "RELEASE_HOLD on the held child's process handle",
         );
         let still_held = !pool_returns_to(before);
@@ -3272,10 +3323,10 @@ fn configure_pipe_refusals()
 }
 
 /// procmgr serves `BIND_DEATH_OBSERVER` as
-/// `services/procmgr/docs/ipc-interface.md` § Label 25 specifies: refused
-/// `UNAUTHORIZED` on svctest's own procmgr cap, which is no process handle;
-/// `INVALID_ARGUMENT` on a handle without a queue cap, or with one that lacks
-/// `POST`; bound on a handle with a `POST` cap, which takes the queue's one
+/// `services/procmgr/docs/ipc-interface.md` § Label 25 specifies: refused by
+/// the request gate on svctest's own procmgr cap, which is no process handle,
+/// and on a handle without a queue cap; `INVALID_ARGUMENT` with a cap that
+/// lacks `POST`; bound on a handle with a `POST` cap, which takes the queue's one
 /// observer node, so a second bind is refused `OUT_OF_MEMORY`; and
 /// `INVALID_BADGE` once the child is destroyed. Each refused request carries
 /// a cap, which procmgr deletes. A fault's post through such a binding is
@@ -3305,7 +3356,7 @@ fn bind_death_observer_cells()
     expect_reply(
         procmgr,
         &bind(Some(post())),
-        procmgr_errors::UNAUTHORIZED,
+        ipc::gate::REQUEST_REFUSED,
         "BIND_DEATH_OBSERVER on svctest's own procmgr cap",
     );
 
@@ -3331,7 +3382,7 @@ fn bind_death_observer_cells()
     expect_reply(
         handle,
         &bind(None),
-        procmgr_errors::INVALID_ARGUMENT,
+        ipc::gate::REQUEST_REFUSED,
         "BIND_DEATH_OBSERVER without a queue cap",
     );
     let recv_only = syscall::cap_derive(queue, syscall::RIGHTS_EQ_RECV)

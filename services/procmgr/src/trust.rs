@@ -29,8 +29,10 @@
 use crate::app_read::AppRead;
 use crate::client_wait::ClientWait;
 use crate::process::CapGuard;
+use crate::request::Request;
 use crate::{ProcmgrCtx, image, release_caps};
 use ipc::badge::{Badge, Kind, Rights};
+use ipc::procmgr_labels::ProcmgrOp;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use objsig::store::ANCHOR_LEN;
@@ -375,17 +377,17 @@ fn read_member(
 /// statement's directory, which the handle keeps on success and which is
 /// deleted on every other path but a `BUSY` refusal, which carries every cap
 /// back ([`ClientWait::admit`]).
-fn handle_open_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_open_index(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
-    let Some(request) = procmgr_labels::OpenIndexRequest::decode(req)
+    let Some(request) = procmgr_labels::OpenIndexRequest::decode(req.message())
     else
     {
         release_caps(caps);
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let opener = req.badge;
+    let opener = req.badge();
     let held = ctx.tables.lock().table.trust().handles_of(opener);
     if held >= procmgr_labels::INDEX_HANDLES_PER_PROCESS
     {
@@ -408,8 +410,7 @@ fn handle_open_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
     {
         return;
     };
-    let directory = CapGuard::new(caps.first().copied().unwrap_or(0));
-    release_caps(caps.get(1..).unwrap_or(&[]));
+    let directory = CapGuard::new(req.cap(0));
     let read = AppRead {
         ctx,
         directory: directory.cap(),
@@ -579,10 +580,10 @@ fn verify_index(
 /// Handle `READ_MEMBER` (wire layout: [`procmgr_labels::READ_MEMBER`]),
 /// once procmgr's request gate admitted it on the sender's own cap: one cap,
 /// the handle, deleted on every path but a `BUSY` refusal.
-fn handle_read_member(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_read_member(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
-    let request = procmgr_labels::ReadMemberRequest::decode(req)
+    let request = procmgr_labels::ReadMemberRequest::decode(req.message())
         .filter(|request| objsig::name_is_relative_path(request.name));
     let Some(request) = request
     else
@@ -591,7 +592,7 @@ fn handle_read_member(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let id = match open_index_id(ctx, caps.first().copied().unwrap_or(0))
+    let id = match open_index_id(ctx, req.cap(0))
     {
         Ok(id) => id,
         Err(code) =>
@@ -601,7 +602,7 @@ fn handle_read_member(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
             return;
         }
     };
-    let (memmgr, reserve) = match crate::sender_account(req.badge, ctx, |_| true)
+    let (memmgr, reserve) = match crate::sender_account(req.badge(), ctx, |_| true)
     {
         Ok(account) => account,
         Err(code) =>
@@ -616,8 +617,7 @@ fn handle_read_member(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
     {
         return;
     };
-    let handle = CapGuard::new(caps.first().copied().unwrap_or(0));
-    release_caps(caps.get(1..).unwrap_or(&[]));
+    let handle = CapGuard::new(req.cap(0));
     let account = image::Account {
         memmgr: memmgr.cap(),
         reserve,
@@ -704,10 +704,10 @@ fn index_body(
 /// account and handed over read-only as `READ_MEMBER`'s file is; the index
 /// is at most `procmgr_labels::STATEMENT_INDEX_MAX` bytes, as its open
 /// read it.
-fn handle_read_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_read_index(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
-    let id = open_index_id(ctx, caps.first().copied().unwrap_or(0));
+    let id = open_index_id(ctx, req.cap(0));
     release_caps(caps);
     let id = match id
     {
@@ -718,7 +718,7 @@ fn handle_read_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
             return;
         }
     };
-    let (memmgr, _) = match crate::sender_account(req.badge, ctx, |_| true)
+    let (memmgr, _) = match crate::sender_account(req.badge(), ctx, |_| true)
     {
         Ok(account) => account,
         Err(code) =>
@@ -762,7 +762,7 @@ fn handle_read_index(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
 /// Handle `CLOSE_INDEX` (wire layout: [`procmgr_labels::CLOSE_INDEX`]) on
 /// the handle `id`, the record id its badge names
 /// (`process_table::request_badge`).
-fn handle_close_index(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_close_index(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let code = if close_index(ctx, id, ipc_buf)
     {
@@ -777,26 +777,24 @@ fn handle_close_index(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut 
 
 /// Handle `TRUST_EXTEND` (wire layout: [`procmgr_labels::TRUST_EXTEND`]),
 /// once procmgr's request gate admitted it on a session creator carrying
-/// `SESSION_RIGHT_TRUST_EXTEND`, `sender` the badge as received and
-/// `req.badge` its holder: two caps, the handle, deleted on every path but
+/// `SESSION_RIGHT_TRUST_EXTEND`, `req.badge()` its holder: two caps, the handle, deleted on every path but
 /// a `BUSY` refusal, and the charge-only node handle, which goes to memmgr
 /// with the set's grant or is deleted.
-fn handle_trust_extend(
-    req: &IpcMessage,
-    sender: u64,
+pub fn handle_trust_extend(
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     reply: &mut Reply,
 )
 {
     let caps = req.caps();
-    if procmgr_labels::trust_dirs(req).is_none()
+    if procmgr_labels::trust_dirs(req.message()).is_none()
     {
         release_caps(caps);
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     }
-    let id = match open_index_id(ctx, caps.first().copied().unwrap_or(0))
+    let id = match open_index_id(ctx, req.cap(0))
     {
         Ok(id) => id,
         Err(code) =>
@@ -806,7 +804,7 @@ fn handle_trust_extend(
             return;
         }
     };
-    let minter = req.badge;
+    let minter = req.badge();
     let (memmgr, reserve) = match crate::sender_account(minter, ctx, |_| true)
     {
         Ok(account) => account,
@@ -822,9 +820,8 @@ fn handle_trust_extend(
     {
         return;
     };
-    let handle = CapGuard::new(caps.first().copied().unwrap_or(0));
-    let node = CapGuard::new(caps.get(1).copied().unwrap_or(0));
-    release_caps(caps.get(2..).unwrap_or(&[]));
+    let handle = CapGuard::new(req.cap(0));
+    let node = CapGuard::new(req.cap(1));
     let account = image::Account {
         memmgr: memmgr.cap(),
         reserve,
@@ -861,10 +858,9 @@ fn handle_trust_extend(
     };
     // The tree creator's rights: the session creator's less TRUST_EXTEND,
     // so it never mints or widens a set.
-    let rights = Rights::from_raw(
-        Badge::from_raw(sender).rights().raw() & procmgr_labels::TREE_CREATOR_RIGHTS.raw(),
-    )
-    .unwrap_or(Rights::NONE);
+    let rights =
+        Rights::from_raw(req.sender().rights().raw() & procmgr_labels::TREE_CREATOR_RIGHTS.raw())
+            .unwrap_or(Rights::NONE);
     record_set(ctx, run, roots.len(), (minter, rights), ipc_buf, reply);
 }
 
@@ -1122,7 +1118,7 @@ fn grant_set(
 /// Handle `RELEASE_TREE_CREATOR` (wire layout:
 /// [`procmgr_labels::RELEASE_TREE_CREATOR`]) on the tree creator `id`, the
 /// record id its badge names.
-fn handle_release_tree_creator(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_release_tree_creator(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let released = ctx.tables.lock().table.trust_mut().end_tree_creator(id);
     match released
@@ -1136,108 +1132,32 @@ fn handle_release_tree_creator(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
     }
 }
 
-/// A create on a tree creator, resolved: the badge it is served under, the
-/// session creator the tree creator was minted on, the process that holds
-/// it, and the set each child it creates is recorded with.
-struct TreeCreate
-{
-    /// `Badge(SESSION_CREATOR, rights, minter)`, the badge a create on the
-    /// session creator carries.
-    pub sender: u64,
-    /// The process that holds the session creator.
-    pub minter: u64,
-    /// The set.
-    pub set: u64,
-}
-
-/// Serve one of procmgr's trust labels, `label`, once procmgr's request
-/// gate admitted it (`procmgr_labels::HANDLE_TABLE`), `req.badge` the
-/// badge it is served under and `sender` the badge as received.
-pub fn dispatch(
-    label: u64,
-    req: &IpcMessage,
-    sender: u64,
-    ipc_buf: *mut u64,
-    ctx: &ProcmgrCtx,
-    reply: &mut Reply,
-)
-{
-    match label
-    {
-        procmgr_labels::OPEN_INDEX => handle_open_index(req, ipc_buf, ctx, reply),
-        procmgr_labels::READ_MEMBER => handle_read_member(req, ipc_buf, ctx, reply),
-        procmgr_labels::READ_INDEX => handle_read_index(req, ipc_buf, ctx, reply),
-        // No word and no cap: the badge names the handle's record.
-        procmgr_labels::CLOSE_INDEX => handle_close_index(req.badge, ipc_buf, ctx, reply),
-        procmgr_labels::TRUST_EXTEND => handle_trust_extend(req, sender, ipc_buf, ctx, reply),
-        // No word and no cap: the badge names the tree creator's record.
-        procmgr_labels::RELEASE_TREE_CREATOR =>
-        {
-            handle_release_tree_creator(req.badge, ipc_buf, ctx, reply);
-        }
-        _ =>
-        {
-            release_caps(req.caps());
-            reply.set_status(procmgr_errors::UNKNOWN_OPCODE);
-        }
-    }
-}
-
-/// Serve a request `label` sent on a tree creator as one sent on the
-/// session creator it was minted on, by that creator's holder: set
-/// `sender` and `req.badge` to theirs, and return the tree creator's set,
-/// which the child is recorded with. `None`, and nothing changed, for a
-/// request on any other badge or a `RELEASE_TREE_CREATOR`, which is the
-/// tree creator's own. The request gate served a tree creator its creates
-/// and `RELEASE_TREE_CREATOR` alone.
+/// Serve a create sent on a tree creator as one sent on the session creator
+/// it was minted on, by that creator's holder, its child recorded with the
+/// tree creator's set ([`Request::on_session_creator`]). A request on any
+/// other badge is returned unchanged, and so is a `RELEASE_TREE_CREATOR`,
+/// the one label but the creates the request gate serves a tree creator.
 ///
 /// # Errors
 /// `INVALID_BADGE` for a tree creator that has ended.
-pub fn serve_tree_creator(
-    label: u64,
-    sender: &mut u64,
-    req: &mut IpcMessage,
-    ctx: &ProcmgrCtx,
-) -> Result<Option<u64>, u64>
+pub fn serve_tree_creator<'m>(req: Request<'m>, ctx: &ProcmgrCtx) -> Result<Request<'m>, u64>
 {
-    if label == procmgr_labels::RELEASE_TREE_CREATOR
+    if req.sender().kind() != procmgr_labels::TREE_CREATOR
+        || req.op() == ProcmgrOp::ReleaseTreeCreator
     {
-        return Ok(None);
-    }
-    Ok(tree_create(*sender, ctx)?.map(|tree| {
-        *sender = tree.sender;
-        req.badge = tree.minter;
-        tree.set
-    }))
-}
-
-/// Resolve a create sent on `sender`, a badge as received: `None` for a
-/// badge that is no tree creator.
-///
-/// # Errors
-/// `INVALID_BADGE` for a tree creator that has ended.
-fn tree_create(sender: u64, ctx: &ProcmgrCtx) -> Result<Option<TreeCreate>, u64>
-{
-    let badge = Badge::from_raw(sender);
-    if badge.kind() != procmgr_labels::TREE_CREATOR
-    {
-        return Ok(None);
+        return Ok(req);
     }
     let tables = ctx.tables.lock();
-    let creator = tables.table.trust().tree_creator(badge.identity())?;
+    let creator = tables.table.trust().tree_creator(req.badge())?;
     let served = Badge::new(
         procmgr_labels::SESSION_CREATOR,
         creator.rights,
         creator.minter,
     )
     .ok_or(procmgr_errors::INVALID_BADGE)?;
-    let tree = TreeCreate {
-        sender: served.raw(),
-        minter: creator.minter,
-        set: creator.set,
-    };
+    let req = req.on_session_creator(served, creator.minter, creator.set);
     drop(tables);
-    Ok(Some(tree))
+    Ok(req)
 }
 
 /// A hold of an anchor set for one read, so its run stays mapped until the

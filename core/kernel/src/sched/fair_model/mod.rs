@@ -943,9 +943,18 @@ impl Model
             | Event::Yield(cpu)
             | Event::Receive(cpu)
             | Event::TryReceive(cpu) => runner(cpu).is_some(),
-            Event::Dispatch(cpu) | Event::Deferred(cpu, None) =>
+            Event::Dispatch(cpu) => runner(cpu).is_none() && queued(cpu),
+            // A thread that gave way is never deferred: this CPU linked it as
+            // its outgoing thread, whose registers the switch saves before the
+            // next dispatch.
+            Event::Deferred(cpu, None) =>
             {
-                runner(cpu).is_none() && queued(cpu)
+                let c = &self.cpus[cpu];
+                runner(cpu).is_none()
+                    && (!c.rt.is_empty()
+                        || !c.passes.is_empty()
+                        || self.tail_due(cpu)
+                        || (c.gave_way.is_empty() && !c.tail.is_empty()))
             }
             Event::Deferred(cpu, Some(amid)) =>
             {
@@ -1189,11 +1198,10 @@ impl Model
 
     /// An idle CPU's selection, undone: the thread returns to where it stood,
     /// with its promise and its due point, whatever the reply on `amid` linked
-    /// meanwhile. One that gave way counts as a pass once a pass finds it due.
+    /// meanwhile.
     fn deferred(&mut self, cpu: usize, amid: Option<usize>, place: PlaceTail<'_>)
     {
-        let c = &self.cpus[cpu];
-        let stood = (c.gave_way.front().copied(), c.tail.front().copied());
+        let tail = self.cpus[cpu].tail.front().copied();
         let promises = self.promises.clone();
         let due_turns = (self.due_turns[cpu], self.due_turn.clone());
         self.select(cpu, None);
@@ -1215,13 +1223,9 @@ impl Model
             return;
         }
         let c = &mut self.cpus[cpu];
-        match stood
+        match tail
         {
-            (_, Some((q, due))) if q == t => c.tail.push_front((t, due)),
-            (Some((q, due)), _) if q == t && (c.passes.is_empty() || c.clock <= due) =>
-            {
-                c.gave_way.push_front((t, due));
-            }
+            Some((q, due)) if q == t => c.tail.push_front((t, due)),
             _ => c.passes.push_front(t),
         }
         self.promises[t] = promise;

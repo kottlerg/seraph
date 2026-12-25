@@ -338,15 +338,15 @@ thread's `FairLink`): the threads of the part that no thread behind them there i
 in their order, so that their due points rise from the first to the last, and the first holds the
 least. A link last in the part drops from the end of the chain every thread due no earlier than the
 one it links, which leaves the queue before it, and appends that one. A dispatch from the part takes
-its thread out of the chain when it leads it. A thread taken from the part that a deferred dispatch
-hands back before it runs (§ Wake Preemption) returns to where it stood, first of the part, with its
+its thread out of the chain when it leads it. A thread taken from the tail that a deferred dispatch
+hands back before it runs (§ Wake Preemption) returns to where it stood, first at the tail, with its
 due point (`PerCpuScheduler::enqueue_handed_back`): first in the chain when it is due before the
-chain's first, and outside it otherwise, the first then holding it due as early. One that gave way
-and is due returns ahead of the passes instead, when any linked since, and counts as one: it was due
-when they linked. A removal out of order (a pull, a stop, a change of level or of affinity) of a
-chain thread passes its due point and its place in the chain to the thread of its part right ahead
-of it when that thread is outside the chain, a thread the removed one had dropped: the threads it
-held due stay due as early, and the chain's first stays the least due point of the part.
+chain's first, and outside it otherwise, the first then holding it due as early. A thread that gave
+way is never handed back: its own CPU linked it as it left, and saved its registers before the next
+dispatch. A removal out of order (a pull, a stop, a change of level or of affinity) of a chain
+thread passes its due point and its place in the chain to the thread of its part right ahead of it
+when that thread is outside the chain, a thread the removed one had dropped: the threads it held due
+stay due as early, and the chain's first stays the least due point of the part.
 
 **The bound.** Three waits are bounded, each in fair ticks of the CPU, to which the RT work there
 adds its own time. The bounds are reasoned from the rules above, and the model of § The Fair Class
@@ -1779,9 +1779,9 @@ level a priority change left stale, or to a thread other than the one it names: 
 it under the same lock where it makes another thread current, so a request names the running thread
 or none. A thread that `schedule()` made current and hands back before it runs (a deferred dispatch,
 whose registers another CPU has not yet saved) returns to where it stood, keeping its turn: to the
-head, or, taken from the tail of the fair queue or from the threads that gave way, to the first
-place there with its due point (§ Run Queue Structure). The claim is undone, and a request made
-since that names the thread is dropped with it: the thread has run nothing, so a caller passed home
+head, or, taken from the tail of the fair queue, to the first place there with its due point (§ Run
+Queue Structure). The claim is undone, and a request made since that names the thread is dropped
+with it: the thread has run nothing, so a caller passed home
 meanwhile waits behind it when it was itself passed or is due, and goes ahead of it otherwise, as if
 no claim had been made. A home pass that finds the caller still the thread its CPU runs, the reply
 having come inside the caller's block window, links it at the head and makes no request: the CPU's

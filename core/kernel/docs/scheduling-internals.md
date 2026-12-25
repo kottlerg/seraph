@@ -1219,20 +1219,18 @@ links a still-`current` thread (`context_saved == 0`) on another CPU's queue, so
 hand their outgoing thread to the other and dispatch the one handed over would each wait for a
 publication only the other's `switch()` makes, forever, with interrupts masked (#529). Instead, a
 CPU with a non-idle outgoing thread reads `next.context_saved` under `next.sched_lock` at the
-dispatch flip; on `0` it leaves `next` `Ready`, re-links it at the head of its run queue on its own
-queue (so it keeps the round-robin turn it was dequeued in), or, when it was taken from the tail of
-the fair queue, first at the tail with the due point it had there
-(`PerCpuScheduler::enqueue_handed_back`), or behind the front segment's passes when a displacement
-request names it (§ Wake Protocol Invariants), and switches to idle.
-Idle's next pass of its loop (after its deferred-reclaim drain) finds the link in its masked
-`has_runnable` check and calls `schedule()`, which dispatches the highest queued thread, through the
-wait: `next` when nothing ahead of it has arrived meanwhile (a thread of higher priority, or, for a
-`next` taken from the tail, a pass into the front segment while no tail thread is due), after any
-caller passed home ahead of it when a home pass's request named it. No CPU waits on an idle thread's
-publication (an idle thread runs only on its own CPU), so every wait in step 3.5 is for a CPU whose
-outgoing thread is non-idle, which does not wait, and every wait ends. A `1` read at the flip stays
-`1` until `next` runs again: `next` is dequeued and `current` nowhere, and only the CPU it is
-`current` on clears it.
+dispatch flip; on `0` it leaves `next` `Ready`, re-links it on its own queue where it stood
+(`PerCpuScheduler::enqueue_handed_back`) and switches to idle. That is the head of its run queue, so
+it keeps the round-robin turn it was dequeued in, or, for a `next` taken from the tail of the fair
+queue, the first place there with the due point it had. A displacement request that names it is
+cleared with the claim (§ Wake Protocol Invariants). Idle's next pass of its loop (after its
+deferred-reclaim drain) finds the link in its masked `has_runnable` check and calls `schedule()`,
+which dispatches the highest queued thread, through the wait: `next` when nothing ahead of it has
+arrived meanwhile (a thread of higher priority, or, for a `next` that was not passed and is not due,
+a pass into the front segment). No CPU waits on an idle thread's publication (an idle thread runs
+only on its own CPU), so every wait in step 3.5 is for a CPU whose outgoing thread is non-idle,
+which does not wait, and every wait ends. A `1` read at the flip stays `1` until `next` runs again:
+`next` is dequeued and `current` nowhere, and only the CPU it is `current` on clears it.
 
 The Release in step 5 pairs with the Acquire in step 6 (cross-CPU dequeue), the Acquire in step 3.5
 (outgoing-CPU dispatch barrier), the Acquire in step 9 (TCB free), and the Acquire in step 11

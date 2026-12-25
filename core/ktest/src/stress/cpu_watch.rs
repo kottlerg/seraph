@@ -63,6 +63,11 @@ const HOLD_LIMIT_US: u64 = 60_000_000;
 /// wait needs it, to act for the thread waited for and to see the wait end.
 const CONTROLLER_CPU: u32 = 0;
 
+/// Oldest mark a wait's ticks may count from at a round's start, in
+/// microseconds. The ticks since the mark are charged to the wait as well, a
+/// period and a quarter each, so this stays far under the bounds on the waits.
+const MARK_AGE_US: u64 = 200_000;
+
 /// The timer's period, in microseconds: every CPU's, idle ones included.
 const TICK_US: u64 = 1000;
 
@@ -261,15 +266,27 @@ impl CpuWatch
         {
             return Err("cpu_watch: a watcher never took its marks");
         }
+        watch.mark()?;
         Ok(watch)
     }
 
     /// Begin the count of the ticks a wait is charged by
-    /// ([`settle`](Self::settle)). The timer's own ticks between here and a
-    /// wait are left out of its charge, but not the further idle halts that the
-    /// cell's wakes add ([`charge`]): a cell calls it often enough that these
-    /// stay far fewer than the ticks of the wait's bound.
-    pub fn mark(&self) -> TestResult
+    /// ([`settle`](Self::settle)) again once it began more than [`MARK_AGE_US`]
+    /// ago. A wait is charged the ticks between here and its start as well, so a
+    /// cell calls this at each round's start and after a wait that slept.
+    pub fn refresh(&self) -> TestResult
+    {
+        let age_us = elapsed_us()?.saturating_sub(self.mark_us.load(Ordering::Acquire));
+        if age_us > MARK_AGE_US
+        {
+            self.mark()?;
+        }
+        Ok(())
+    }
+
+    /// Begin the count of the ticks a wait is charged by. A thread is woken on
+    /// each CPU for it.
+    fn mark(&self) -> TestResult
     {
         let mark_us = elapsed_us()?;
         self.mark_us.store(mark_us, Ordering::Release);
@@ -322,7 +339,6 @@ impl CpuWatch
     ) -> Result<bool, &'static str>
     {
         let limit_us = start_us.saturating_add(crate::scaled_bound(HOLD_LIMIT_US));
-        let before_us = start_us.saturating_sub(self.mark_us.load(Ordering::Acquire));
         let mut ended_us = None;
         loop
         {
@@ -353,11 +369,10 @@ impl CpuWatch
                 })
                 .min()
                 .unwrap_or(u64::MAX);
-            let charged_us = charge(lasted_us, before_us, ticks);
+            let charged_us = charge(lasted_us, ticks);
             crate::log_args(format_args!(
-                "{} wait past its bound: lasted_us={lasted_us} before_us={before_us} \
-                 ticks={ticks} charged_us={charged_us} bound_us={bound_us} ended={} \
-                 answered={all_answered}",
+                "{} wait past its bound: lasted_us={lasted_us} ticks={ticks} \
+                 charged_us={charged_us} bound_us={bound_us} ended={} answered={all_answered}",
                 self.cell,
                 ended_us.is_some()
             ));
@@ -464,16 +479,13 @@ fn answered(asked: &AskedAt) -> bool
 }
 
 /// What a wait that lasted `lasted_us` is charged when its CPU took `ticks`
-/// ticks since a mark `before_us` ahead of the wait: a period and a quarter
-/// each, at most the time it lasted. A tick for each period ahead of the wait is
-/// taken off first. The CPU may have taken fewer there, which only makes a wait
-/// that nothing ends run out later, by `before_us` at most. The quarter is for a
-/// CPU that runs throughout and takes its ticks somewhat over a period apart,
-/// each being armed only once the one before it is taken.
-fn charge(lasted_us: u64, before_us: u64, ticks: u64) -> u64
+/// ticks since the mark: a period and a quarter each, at most the time it
+/// lasted. The quarter is for a CPU that runs throughout and takes its ticks
+/// somewhat over a period apart, each being armed only once the one before it is
+/// taken.
+fn charge(lasted_us: u64, ticks: u64) -> u64
 {
-    let own = ticks.saturating_sub(before_us.div_ceil(TICK_US));
-    lasted_us.min(own.saturating_mul(TICK_US.saturating_add(TICK_US / 4)))
+    lasted_us.min(ticks.saturating_mul(TICK_US.saturating_add(TICK_US / 4)))
 }
 
 /// Poll `done` every millisecond until it holds, at most until `until_us` on
@@ -576,12 +588,12 @@ const SELF_BOUND_US: u64 = 50_000;
 pub fn run(ctx: &TestContext) -> TestResult
 {
     // A CPU that ran through 2 s, one that ran a tick in four, one with more
-    // ticks than periods, and one that ran through the 5 s before a wait and was
-    // held but for ten ticks in it.
-    if charge(2_000_000, 0, 1_700) != 2_000_000
-        || charge(2_000_000, 0, 500) != 625_000
-        || charge(1_000, 0, 9) != 1_000
-        || charge(2_000_000, 5_000_000, 5_010) != 12_500
+    // ticks than periods, and one that ran only before the wait, for as long as
+    // a mark may be old.
+    if charge(2_000_000, 1_700) != 2_000_000
+        || charge(2_000_000, 500) != 625_000
+        || charge(1_000, 9) != 1_000
+        || charge(2_000_000, MARK_AGE_US / TICK_US) != 250_000
     {
         return Err("stress::cpu_watch: a wait was charged wrongly");
     }
@@ -600,7 +612,6 @@ fn waits(ctx: &TestContext) -> TestResult
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "stress::cpu_watch: system_info(CpuCount) failed")?;
     let watch = CpuWatch::start(ctx, "stress::cpu_watch", cpus)?;
-    watch.mark()?;
     if !watch.await_within(&[0], SELF_BOUND_US, || true)?
     {
         return Err("stress::cpu_watch: a wait that had ended ran out");

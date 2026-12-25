@@ -74,8 +74,8 @@
 //! ticks that the CPU of the thread waited for and the controller's have taken
 //! ([`CpuWatch::settle`]): the case fails when the kernel loses a wake or leaves
 //! a thread unscheduled for that long, not when the host does not run a CPU.
-//! The ticks count from a mark set every [`MARK_ROUNDS`] rounds
-//! ([`CpuWatch::mark`]).
+//! The ticks count from a mark that each round, and each wait that slept, sets
+//! again once it is old ([`CpuWatch::refresh`]).
 //!
 //! ## A failure's log
 //!
@@ -110,12 +110,6 @@ const UNSTOPPED_EVERY: u32 = 10;
 
 /// The peer's CPU.
 const PEER_CPU: u32 = 1;
-
-/// Rounds between two marks of the CPUs' ticks ([`CpuWatch::mark`]). A round's
-/// wakes add a few idle halts to the timer's ticks, so this many add a few
-/// hundred, far under the bounds on the waits, and a mark wakes a thread on each
-/// CPU, so few rounds see one.
-const MARK_ROUNDS: u32 = 100;
 
 /// Bits the controller's rescue send delivers to a notification peer.
 const RESCUE_BITS: u64 = 0x5A;
@@ -377,10 +371,7 @@ fn rounds(kind: Kind, peer: u64, source: Option<u64>, waits: &Waits) -> Result<S
     let mut cycle = 0u32;
     loop
     {
-        if cycle.is_multiple_of(MARK_ROUNDS)
-        {
-            waits.watch.mark()?;
-        }
+        waits.watch.refresh()?;
         cycle = cycle.saturating_add(1);
         let timing = if cycle > CYCLES
         {
@@ -570,7 +561,7 @@ fn hold(kind: Kind, cycle: u32, waits: &Waits) -> TestResult
             })?;
             if received
             {
-                Ok(())
+                waits.watch.refresh()
             }
             else
             {
@@ -613,13 +604,18 @@ fn await_parking(peer: u64, cycle: u32, watch: &CpuWatch) -> TestResult
         {
             if !exited && watch.settle(&[PEER_CPU], start, bound, announced)?
             {
-                return Ok(());
+                break;
             }
             return Err("stress::stop_park_race: the peer never approached its park");
         }
         let _ = thread_sleep(1);
     }
-    Ok(())
+    if spins < HANDSHAKE_SPINS
+    {
+        // At once into the race, which one more system call would delay.
+        return Ok(());
+    }
+    watch.refresh()
 }
 
 /// Wait for the peer to publish cycle `cycle`'s result: spin [`HANDSHAKE_SPINS`]

@@ -20,7 +20,8 @@ kernel ([#1930](https://github.com/kottlerg/seraph/issues/1930) to
 ([#1935](https://github.com/kottlerg/seraph/issues/1935) to
 [#1939](https://github.com/kottlerg/seraph/issues/1939)), the disk tier
 ([#1940](https://github.com/kottlerg/seraph/issues/1940)), acpid and pwrmgr
-([#1941](https://github.com/kottlerg/seraph/issues/1941)), the test cases
+([#1941](https://github.com/kottlerg/seraph/issues/1941), whose scope names the Issue of the wake
+events of hardware-reduced ACPI), the test cases
 ([#1942](https://github.com/kottlerg/seraph/issues/1942)) and the wall clock
 ([#72](https://github.com/kottlerg/seraph/issues/72)).
 
@@ -107,11 +108,13 @@ where it is reclaimed today.
 - **x86-64.** The capability over the sleep register is the authority, because its holder can
   already end the machine by writing that register. acpid holds it, and pwrmgr holds the derivation
   it calls with, which it has today for its power-off on a core service's death
-  ([services/acpid/README.md](../services/acpid/README.md) § Power requests, `QUERY_SLEEP`). No
-  other process does. The call gives a holder nothing beyond a sleep that ends.
+  ([services/acpid/README.md](../services/acpid/README.md) § Power requests, `QUERY_SLEEP`). devmgr
+  keeps the capability over all ports and memory both are carved from. No other process holds it.
+  The call gives a holder nothing beyond a sleep that ends.
 - **riscv64.** The `Suspend` right takes a reserved bit of the `SbiControl` rights and authorises
   only this call: `SYS_SBI_CALL` forwards no function under it. devmgr's `QUERY_SHUTDOWN_DEVICE`
-  derives it for pwrmgr beside the Reset right.
+  derives it for pwrmgr beside the Reset right, from the `SbiControl` capability devmgr keeps, so
+  those two processes hold it.
 - **The request.** pwrmgr accepts `SUSPEND` from a badge that carries its suspend right, a right
   apart from the shutdown right. A holder can make the machine unavailable until something wakes
   it, and no more. No recipe but the ones that need it seeds it.
@@ -122,14 +125,15 @@ Every CPU but the boot CPU is stopped before the entry and started again after t
 that starts it at boot (HSM on riscv64), so one list of per-CPU state serves both. The kernel
 restores the boot CPU's state from the same list, and:
 
-- the interrupt controllers. The kernel changes no line's mask for the sleep, so a line its holder
-  left acknowledged is enabled through it and can wake the machine; the timer's interrupt is turned
-  off, so nothing in the kernel does. After the wake each wired line is routed as before but
-  masked, with every binding owing an acknowledgement, the state a new binding starts in
-  ([device-management.md](device-management.md) § Interrupt Delivery). A line is unmasked by its
-  holders' `SYS_IRQ_ACK` as after any delivery, so the sleep adds no call for it. On x86-64 a
-  line's entry names an interrupt remapping entry, which means nothing until the IOMMU driver has
-  turned remapping on again; no holder acknowledges a line before that (§ After the wake);
+- the interrupt controllers. The kernel changes no line's mask or CPU for the sleep (§ An event
+  that arrives before the sleep), so a line its holder left acknowledged is enabled through it and
+  can wake the machine; the timer's interrupt is turned off, so nothing in the kernel does. After
+  the wake each wired line is routed as before but masked, with every binding owing an
+  acknowledgement, the state a new binding starts in ([device-management.md](device-management.md)
+  § Interrupt Delivery). A line is unmasked by its holders' `SYS_IRQ_ACK` as after any delivery, so
+  the sleep adds no call for it. On x86-64 a line's entry names an interrupt remapping entry, which
+  means nothing until the IOMMU driver has turned remapping on again; no holder acknowledges a line
+  before that (§ After the wake);
 - each CPU's record of which thread owns its vector registers, which is cleared, since the
   registers are lost; every thread's state is saved to memory before the CPU stops;
 - the serial console. The kernel's framebuffer console is turned off at the first wake and stays
@@ -184,31 +188,38 @@ of driver cannot be restarted so, and are **kept**, by a field of their declarat
 - an `rtc` driver, because the alarm that wakes the machine is its device's, and its interrupt line
   has to be bound and enabled across the sleep.
 
-A kept driver answers two verbs of devmgr's. `SUSPEND` comes on the driver's service endpoint,
-under a badge right that only devmgr holds: the driver finishes what is in flight, leaves the
-device quiet and every interrupt line acknowledged, and replies. From then on it acknowledges no
-line and receives only on a second endpoint, which devmgr alone holds, so its clients' calls wait
-unread on the first. `RESUME` comes on the second: the driver sets the device up from nothing and
-serves on. Every `SUSPEND` is followed by one `RESUME`, a refused one included, so a driver whose
-answer came too late is in no doubt about its state.
+A kept driver answers two verbs of devmgr's, `SUSPEND` and `RESUME`, on a control endpoint of its
+own, to which devmgr alone holds a sender. A thread that does nothing else receives on it at all
+times, so the driver takes `SUSPEND` while its service loop is busy with a request: `virtio-blk`
+serves one at a time, and gives one up only after 50 s.
+
+- **`SUSPEND`** closes a gate that the service loop passes before it touches the device, waits at
+  most 10 s for the request in flight, leaves the device quiet and every interrupt line
+  acknowledged, and replies; past the 10 s it refuses. From then on the driver acknowledges no
+  line. A client's call waits, in the service endpoint's queue or at the gate.
+- **`RESUME`** sets the device up from nothing and opens the gate. After a `SUSPEND` that was
+  refused it only opens the gate, and without a `SUSPEND` before it, it does nothing and succeeds,
+  so devmgr can send it whatever became of the `SUSPEND`.
 
 ### Before the sleep
 
 devmgr works in this order:
 
 1. Every driver that is not kept is withdrawn, its class's watchers signalled as at a death.
-2. The `tpm` driver is sent `SUSPEND`, then the `block` drivers, then the `rtc` driver, whose
-   `SUSPEND` carries the delay after which the machine is to wake, if the request has one, and
-   which sets the alarm from it.
+2. The `tpm` driver is sent `SUSPEND`, then the `rtc` driver, then the `block` drivers. The disks
+   come last because the other two can hold pages that are swapped out. The `rtc` driver's
+   `SUSPEND` carries the delay after which the machine is to wake, if the request has one, and the
+   driver sets the alarm that long from then. An alarm that passes before the entry refuses it (§
+   An event that arrives before the sleep).
 3. devmgr saves each PCI function's configuration and turns bus mastering off on every function and
-   bridge, reading each back.
+   bridge, reading each back. The one exception is a RISC-V IOMMU that is itself a PCI function,
+   with the bridges above it: it reads its tables by DMA.
 
 The IOMMU driver is sent nothing. Its units go on translating until the sleep takes them.
 
-A `block` driver's `SUSPEND` stops taking requests and waits at most 10 s for the ones in flight;
-past that it refuses. devmgr waits at most 15 s for any kept driver's reply. A refusal or a missed
-bound aborts the sleep. No kept driver is ever withdrawn for it, so the root and the swap disk need
-no exception.
+devmgr waits at most 15 s for a kept driver's reply to `SUSPEND`. A refusal or a missed bound
+aborts the sleep. No kept driver is ever withdrawn for it, so the root and the swap disk need no
+exception.
 
 ### After the wake
 
@@ -220,25 +231,31 @@ The order is fixed, and the later steps depend on the earlier ones:
    is gone or new takes the hotplug path.
 2. **The IOMMU.** devmgr starts a new IOMMU driver instance from the image copy it keeps and
    replays its records into it, as [device-management.md](device-management.md) § IOMMU Driver
-   Restart describes, except that the instance adopts no unit. On riscv64 the unit is itself a PCI
-   function, whose own bus mastering devmgr turns on first. The instance turns a unit's translation
-   off if it finds it on, builds, and turns translation and interrupt remapping on. Every other
-   function's bus mastering is off throughout, which is what makes that safe. The old instance is
-   destroyed and its hold released after the commit.
-3. **The kept drivers.** For each `block` driver, then `tpm` and `rtc`, devmgr turns on the bus
-   mastering of the function and of the bridges above it, and sends `RESUME`.
+   Restart describes, except that the instance adopts no unit. Where the unit is itself a PCI
+   function, on riscv64, devmgr first turns on its bus mastering and that of the bridges above it.
+   The instance turns a unit's translation off if it finds it on, builds, and turns translation and
+   interrupt remapping on. Every other function's bus mastering is off throughout, which is what
+   makes that safe. After the commit devmgr turns the bridges' bus mastering back on as it was
+   saved, which a driver's bind never does, and the old instance is destroyed and its hold
+   released. Without an IOMMU, only the bridges are left to do.
+3. **The kept drivers.** For each `block` driver, then `tpm` and `rtc`, devmgr turns on the
+   function's bus mastering and sends `RESUME`.
 4. **The rest.** devmgr starts the withdrawn drivers again, from their files, which the disks now
    serve. Each start turns bus mastering on at the point a bind does.
 
 pwrmgr tells acpid once devmgr has answered, and acpid acknowledges its event line only then; until
-then the line is masked, and an event waits at its source.
+then the line is masked, and an event waits at its source (§ Wake Sources says what becomes of a
+press).
 
 ### DMA until the IOMMU is back
 
 After a wake no unit translates, so a function that masters the bus reaches all of memory. No
-function does so before step 2 has committed, because bus mastering is off on every function and on
-every bridge above it from before the sleep: the reset clears it, step 1 clears it again, and only
-steps 3 and 4 turn it on. This order holds under both values of `dma-confinement`:
+function does so before step 2 has committed, because bus mastering is off on every function from
+before the sleep, and on every bridge: the reset clears it, step 1 clears it again, the bridges get
+it back only after the commit, and a function only in steps 3 and 4. The RISC-V IOMMU's own
+function, and the bridges above it, have it from the start of step 2, since the unit needs it to
+translate; what else sits below those bridges is held by its own bit. This order holds under both
+values of `dma-confinement`:
 
 - A function that was confined before the sleep is confined again before its bus mastering is on,
   or it is refused. It is never given unconfined DMA because its unit failed to come back, under
@@ -272,9 +289,13 @@ time.
 
 The shutdown must not depend on the disk that failed. The processes on this path (procmgr, memmgr,
 svcmgr, vfsd, devmgr, the IOMMU and `block` drivers, pwrmgr) hold no page that can be swapped out,
-and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last resort: it waits at
-most 180 s for devmgr to answer in either direction. Before the sleep it then aborts; after the
-wake it powers the machine off itself, with an abrupt end.
+and acpid's recipe takes `reserve = yes` to join them. pwrmgr is also the last resort. It asks
+devmgr for the device phase one step at a time, a step being one driver withdrawn, suspended,
+resumed or started, the configuration, or the IOMMU, and devmgr answers each with whether another
+follows. pwrmgr waits at most 180 s for one step, three times the longest bound of a step (the 60 s
+of a `RESUME`), so the number of drivers does not enter it and a phase that advances is never cut
+short. When a step is not answered, pwrmgr aborts before the sleep, and after the wake it powers
+the machine off itself, with an abrupt end.
 
 ### Abort
 
@@ -285,9 +306,9 @@ bound of that `RESUME` is treated as in § Failure after the wake.
 
 ### What a client sees
 
-- **A kept driver's client** sees nothing but a delay: its call waits in the endpoint's queue until
-  the driver serves again. swapd is one, so a process that touches a swapped page during the device
-  phase waits, and the page is read after the wake.
+- **A kept driver's client** sees nothing but a delay: its call waits until the driver serves
+  again. swapd is one, so a process that touches a swapped page during the device phase waits, and
+  the page is read after the wake.
 - **Any other driver's client** sees a restart, and recovers by the class watch as it does from a
   crash ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md) §
   Clients). Input that arrives during the sleep's device phases is lost.
@@ -332,14 +353,15 @@ pwrmgr refuses a request that asks for a delay when no alarm was set, and a requ
 when neither a button nor a device event was armed, on both architectures: a machine that nothing
 can wake is not put to sleep. The kernel arms no timer of its own as a substitute.
 
-**A wake press is a wake.** On fixed hardware, a press of the power button that wakes the machine
-leaves the button's status set, which would read as a press to shut down. acpid clears the wake
-status and the button's status on the wake, and returns the hardware to ACPI mode, before it
-enables the button again and before it answers any `WAIT_EVENT`. On hardware-reduced ACPI the event
-is the button's interrupt, and acpid takes one that is pending when the call returns as the wake. A
-press during the device phase before the sleep aborts it, and one during the device phase after it
-is dropped; neither shuts the machine down. A press after pwrmgr has answered the request shuts the
-machine down, as at any other time.
+**A wake press is a wake.** A press that wakes the machine is still there after it, as the button's
+status on fixed hardware and as a pending interrupt on hardware-reduced ACPI, and would read as a
+press to shut down. On the wake acpid clears the wake status and the button's status and returns
+the hardware to ACPI mode before it enables the button again. pwrmgr drops every press that acpid
+reports from the wake until 1 s after acpid has acknowledged its event line, the last step of the
+wake. That covers the wake press on both kinds of hardware, and a press made while the devices were
+coming back, which is delivered at that acknowledgement. A later press shuts the machine down, as
+at any other time; one made in that second is lost, and the person presses again. A press during
+the device phase before the sleep aborts the sleep.
 
 ### An event that arrives before the sleep
 
@@ -349,22 +371,33 @@ already set, but on QEMU the machine sleeps, and stays asleep (§ Evidence). The
 parts:
 
 1. **Before acpid prepares.** A button press that acpid takes before it is asked to prepare is
-   pending in its event queue. acpid refuses to prepare while an event is pending, and pwrmgr
-   treats a press it receives during the device phase as an abort.
-2. **From the arming on.** acpid clears the event status once, enables the wake events,
-   acknowledges its line (the SCI, or the Generic Event Device's), and from then on neither clears
-   a status nor acknowledges the line until pwrmgr tells it that the call has returned. The RTC's
-   driver does the same with the RTC's line from its `SUSPEND` to its `RESUME`. An event from then
-   on raises the line, and the delivery leaves it owing an acknowledgement. An alarm that passes
-   before the entry is covered so too: it raises the RTC's own line, although it leaves no trace in
-   the PM1 status (§ Evidence).
-3. **The kernel checks last.** The kernel routes every line to the one CPU that stays, stops the
-   others once each has taken what was pending on it, saves its state, takes what is pending on the
-   CPU that stays, turns interrupts off, and refuses the entry, with `Interrupted`, while a binding
+   pending in its event queue. acpid refuses to prepare while an event is pending there, or when it
+   finds one latched in the hardware and not yet taken: it disables the events, reads and clears
+   their status as it does before S5, and refuses if an enabled event had fired. pwrmgr treats a
+   press it receives during the device phase as an abort.
+2. **From the arming on.** After that one clear acpid enables the wake events, acknowledges its
+   line (the SCI, or the Generic Event Device's), and from then on neither clears a status nor
+   acknowledges the line until pwrmgr tells it that the call has returned. The RTC's driver does
+   the same with the RTC's line from its `SUSPEND` to its `RESUME`. An event from then on raises
+   the line, and the delivery leaves it owing an acknowledgement. An alarm that passes before the
+   entry is covered so too: it raises the RTC's own line, although it leaves no trace in the PM1
+   status (§ Evidence).
+3. **The kernel checks last.** It stops the other CPUs, saves its state, takes what is pending on
+   the boot CPU, turns interrupts off, and refuses the entry, with `Interrupted`, while a binding
    of any line owes an acknowledgement. It is the state the kernel already keeps for each line, so
    the check adds no argument and no knowledge of ACPI events to the kernel, and it covers every
    wake source that is an interrupt, on both architectures. A masked line could not report a wake
    in any case.
+
+**Every wired line is delivered to the boot CPU**, from the moment it is routed, where today it
+takes the next CPU in turn as a message does. The last check sees only what reaches the CPU that
+stays, and on riscv64 only an interrupt that reaches the sleeping hart wakes it. A line cannot be
+moved at the sleep instead: with interrupt remapping on, its entry names a handle computed from its
+CPU, whose remapping entry only devmgr has written (`core/kernel/src/irq.rs` § Routes), so a moved
+line would be blocked. A line for which the boot CPU has no free slot takes another CPU's, and the
+kernel refuses a sleep, with `NotSupported`, while such a line has a binding. The cost is that the
+boot CPU takes every wired interrupt. Those are the slow ones, since a PCI device uses messages
+where it can, and messages go on being spread.
 
 What remains is the time between that check and the entry, a few instructions with interrupts off.
 ACPI hardware covers it by waking at once, and SUSP by returning at once, since the interrupt is
@@ -437,7 +470,7 @@ is what is wrong.
 | Question | Result |
 |---|---|
 | Is SUSP reachable through EDK2 on OpenSBI? | On 9.0.2, 10.2.1 and 11.1.3, with the device tree node above. Without it SUSP is absent |
-| Does the suspend test power anything down? | No. PCI configuration, framebuffer and memory were unchanged |
+| Does the suspend test power anything down? | No. PCI configuration and memory were unchanged, and so was the framebuffer on 10.2.1 and 11.1.3 (on 9.0.2 the firmware gave the program none) |
 | The `time` CSR | Runs on |
 | Does the RTC's alarm wake the hart? | Yes, on 9.0.2, 10.2.1 and 11.1.3: the goldfish RTC's line (APLIC source 11), delivered as a message to the hart's IMSIC, ended the sleep when the alarm passed, 8.0 s after the entry. An alarm that passed first ended it as soon as OpenSBI's test waited, after its fixed 5 s |
 | Does another device's interrupt? | Yes, in the same runs: a byte received by the serial port (source 10) |

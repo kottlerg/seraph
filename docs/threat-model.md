@@ -1442,14 +1442,15 @@ that outlives it.
 - Only the kernel chooses where it resumes. The sleep call takes no address, no capability is
   minted over the startup page or the FACS, and `SYS_SBI_CALL` goes on rejecting System Suspend
   ([power-management.md](power-management.md) § The Sleep Entry).
-- The authority is held by two processes. On x86-64 it is the capability over the sleep register,
-  which acpid and pwrmgr hold and which already lets its holder power the machine off; on riscv64
-  it is an `SbiControl` right that pwrmgr alone holds. A client asks pwrmgr, under a badge right of
-  its own. What a misuse costs is availability until something wakes the machine.
-- Bus mastering is off on every function and bridge from before the sleep until the IOMMU
-  translates again, and a function that was confined before the sleep is confined again or refused,
-  under either value of `dma-confinement` ([power-management.md](power-management.md) § DMA until
-  the IOMMU is back).
+- The authority is held by three processes. On x86-64 it is the capability over the sleep register,
+  which acpid and pwrmgr hold and which already lets its holder power the machine off; on riscv64 it
+  is an `SbiControl` right that pwrmgr holds. devmgr keeps the wider capability each is derived
+  from, on both. A client asks pwrmgr, under a badge right of its own. What a misuse costs is
+  availability until something wakes the machine.
+- Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
+  again, apart from a RISC-V IOMMU's own function and the bridges above it, and a function that was
+  confined before the sleep is confined again or refused, under either value of `dma-confinement`
+  ([power-management.md](power-management.md) § DMA until the IOMMU is back).
 - A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
   for one last ([power-management.md](power-management.md) § An event that arrives before the
   sleep).

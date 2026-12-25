@@ -63,8 +63,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// Init → procmgr bootstrap plan (one round on procmgr's creator endpoint):
 ///   caps[0]: service endpoint (procmgr receives requests on this)
 ///   caps[1]: un-badged SEND copy of the system log endpoint. Procmgr
-///            `cap_copy`s this into every child's
-///            `ProcessInfo.log_send_cap` at `CREATE_PROCESS` time.
+///            keeps it and derives from it the badged SEND it installs as
+///            a child's `ProcessInfo.log_send_cap`, at the child's create,
+///            or at its start for a child on a session or tree creator
+///            whose log source is this endpoint. No child gets the
+///            un-badged SEND itself, which on this endpoint is the
+///            authority to end init's log service
+///            (`ipc::init_log::HANDOVER`).
 ///            Zero means no log endpoint is available yet; children
 ///            born in that window receive zero and silent-drop
 ///            `std::os::seraph::log!`.

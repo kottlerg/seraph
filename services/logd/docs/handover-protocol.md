@@ -8,9 +8,11 @@ from the reserved log-sink sources init endows (see
 On its **first launch**, real-logd holds a single-use SEND cap on the
 master log endpoint (bootstrap `cap[1]`, unbadged) and calls
 `log_labels::HANDOVER_PULL` repeatedly on it. Init-logd's request gate
-(`ipc::init_log::TABLE`) admits the two handover labels only on that
+(`ipc::init_log::TABLE`) admits the two handover labels only on an
 unbadged SEND and refuses them on a log sender's badged one (§ Answers
 before the release), so no sender can pull the drain or end init-logd.
+procmgr and svcmgr hold an unbadged SEND too, to mint the badged ones
+from, and are trusted not to send the two labels.
 Init-logd's receive loop,
 on seeing the label, replies one chunk at a time until its captured
 state is drained (`DONE`). Real-logd then issues
@@ -133,7 +135,7 @@ clients). A signal never blocks, so logd waits on svcmgr at no step.
   (see [Termination](#termination)).
 * Every handover call, pull and release, is bounded by `HANDOVER_CALL_TIMEOUT_MS` (1000 ms),
   the wait for a receiver and for the reply together.
-* A pull or a release on any other SEND than real-logd's unbadged one, or with a data word or a
+* A pull or a release on a badged SEND, or with a data word or a
   capability, is refused by init-logd's request gate (§ Answers before the release), whose reply is
   neither a chunk's status nor a release's.
 
@@ -152,8 +154,8 @@ power-off. It checks each request through the request gate
 ([IPC Design](../../../docs/ipc-design.md) § Request Contract) against `ipc::init_log::TABLE`
 before it reads it. The table holds logd's rows on the master endpoint (`log_labels::TABLE`,
 [ipc-interface.md](ipc-interface.md) § Request gate) and one for each handover label, which it
-admits on the unbadged SEND alone, with no data word and no capability. It reads badge 0 as a kind
-of its own, so no other label is served on that SEND. A request logd would refuse is so refused
+admits on an unbadged SEND alone, with no data word and no capability. It reads badge 0 as a kind
+of its own, so no other label is served on such a SEND. A request logd would refuse is so refused
 here with the same reply, `REQUEST_REFUSED` with the reason in `data[0]` and its capabilities
 deleted, `GET_LOG_CAP` as an unknown label, and only a sender logd makes a slot for gets one from
 init-logd, which the handover passes on: a stream label on the session minter's badge makes none.

@@ -190,8 +190,10 @@ service executes as built, since procmgr verified it.
   `answer` functions of `services/sessiond/src/view.rs` and `services/sessiond/src/statement.rs`).
 - init-logd, which serves the master log endpoint until real-logd takes it over, checks each request
   through the same gate against `ipc::init_log::TABLE`: real-logd's rows, so a badge real-logd makes
-  no sender slot for gets none that the handover would pass on, and the handover labels on the
-  un-badged SEND real-logd alone holds, so no log sender drains init-logd or ends it
+  no sender slot for gets none that the handover would pass on, and the handover labels on an
+  un-badged SEND alone. A process that logs holds a badged SEND, on which it can neither drain
+  init-logd nor end it; real-logd is given an un-badged one for the handover, and procmgr and
+  svcmgr, which hold one to mint the others from, are trusted not to send the two labels
   (`services/init/src/logging.rs`;
   [handover-protocol.md](../services/logd/docs/handover-protocol.md) § Answers before the release).
 - std's release handler, a thread in each process that has opened a file, checks each request on the

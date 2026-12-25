@@ -30,9 +30,10 @@ use crate::badge::{Kind, Rights};
 use crate::gate::{BadgeLayout, Count, Decoded, Layout, Need, Row, Table, WHOLE_LABEL};
 use crate::log_labels::{self, HANDOVER_PULL, HANDOVER_RELEASE, LogOp};
 
-/// The kind of the un-badged SEND real-logd drives the handover through: badge
-/// 0 alone. Every log sender's SEND carries a nonzero badge
-/// (`crate::log_badges`).
+/// The kind of an un-badged SEND, badge 0 alone, through which real-logd drives
+/// the handover. Every log sender's SEND carries a nonzero badge
+/// (`crate::log_badges`); procmgr and svcmgr, which hold an un-badged SEND to
+/// mint the badged ones from, are trusted not to send the handover labels.
 pub const HANDOVER: Kind = Kind::new::<15>();
 
 /// The kind of a nonzero badge whose kind field holds [`HANDOVER`]'s code,
@@ -79,8 +80,8 @@ pub enum InitLogOp
     HandoverRelease,
 }
 
-/// The row of a handover label: real-logd's un-badged SEND, no data word and
-/// no capability.
+/// The row of a handover label: an un-badged SEND, no data word and no
+/// capability.
 const fn handover(op: InitLogOp, opcode: u64) -> Row<InitLogOp>
 {
     Row {

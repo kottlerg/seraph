@@ -67,23 +67,13 @@ pub(crate) fn open_holds(words: &[u64])
 #[cfg(test)]
 mod tests
 {
-    use super::super::seeds::{input_message, named_seeds};
-    use super::super::word_of;
-    use crate::IpcMessage;
+    use super::super::seeds::reach;
 
     // Defect caught: no seed that reaches the row of sessiond's resolve
     // endpoint, so the search starts from no input its gate admits.
     #[test]
     fn the_seeds_reach_the_resolve_row()
     {
-        assert!(named_seeds().iter().any(|(_, bytes)| {
-            let msg = input_message(bytes);
-            // `ipc_holds` reads an absent `data[0]` as badge 0.
-            let msg = IpcMessage {
-                badge: word_of(&msg, 0),
-                ..msg
-            };
-            crate::gate::gate_with(&crate::sessiond_labels::RESOLVE_TABLE, &msg, |_| {}).is_ok()
-        }));
+        assert!(reach(&crate::sessiond_labels::RESOLVE_TABLE));
     }
 }

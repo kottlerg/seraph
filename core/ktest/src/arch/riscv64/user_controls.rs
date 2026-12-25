@@ -14,7 +14,9 @@
 //! does a U-mode cache-block operation or read of `ssp`. A hart without
 //! Zicbom, Zicboz or Zicfiss raises the same exception whatever `senvcfg`
 //! holds, and there the entry shows the instruction traps, not which control
-//! trapped it. Where the SBI firmware takes the trap first
+//! trapped it. On a hart whose kernel runs on shadow stacks (`shadow stacks:
+//! on`) `ssp` is there, and its read shows that user mode has none
+//! (`senvcfg.SSE` 0). Where the SBI firmware takes the trap first
 //! (to emulate a counter the hart lacks), it hands a read `scounteren` denies
 //! on to the kernel as the same exception.
 //! A firmware that leaves `TM` or `IR` set fails the case where the kernel

@@ -84,6 +84,7 @@ mod regex;
 mod release_note;
 mod rust_src;
 mod secure_boot;
+mod shadow_stack_check;
 mod signing;
 mod socket_dir;
 mod stack_sizes;

@@ -385,6 +385,10 @@ core::arch::global_asm!(
     ".global __csr_grant_fault_start",
     ".global __csr_grant_fault_end",
     ".global __csr_grant_fault_fixup",
+    ".type __sstateen0_write, @function",
+    ".type __senvcfg_write, @function",
+    ".type __imsic_csr_probe, @function",
+    ".type __csr_grant_fault_fixup, @function",
     "__csr_grant_fault_start:",
     // fn __sstateen0_write(value: a0) -> (a0: the read back, a1: 1 if trapped)
     "__sstateen0_write:",
@@ -392,12 +396,14 @@ core::arch::global_asm!(
     "    csrw  0x10C, a0",
     "    csrr  a0, 0x10C",
     "    ret",
+    ".size __sstateen0_write, . - __sstateen0_write",
     // fn __senvcfg_write(value: a0) -> (a0: the read back, a1: 1 if trapped)
     "__senvcfg_write:",
     "    li    a1, 0",
     "    csrw  0x10A, a0",
     "    csrr  a0, 0x10A",
     "    ret",
+    ".size __senvcfg_write, . - __senvcfg_write",
     // fn __imsic_csr_probe() -> (a0: 0, a1: 1 if trapped)
     "__imsic_csr_probe:",
     "    li    a1, 0",
@@ -407,11 +413,13 @@ core::arch::global_asm!(
     "    csrr  a0, 0x15C",
     "    li    a0, 0",
     "    ret",
+    ".size __imsic_csr_probe, . - __imsic_csr_probe",
     "__csr_grant_fault_end:",
     "__csr_grant_fault_fixup:",
     "    li    a0, 0",
     "    li    a1, 1",
     "    ret",
+    ".size __csr_grant_fault_fixup, . - __csr_grant_fault_fixup",
 );
 
 /// What the firmware-granted CSR routines return in `a0` and `a1`: the RISC-V
@@ -770,6 +778,8 @@ core::arch::global_asm!(
     ".global __copy_user_words",
     ".global __copy_user_fault_end",
     ".global __copy_user_fixup",
+    ".type __copy_user, @function",
+    ".type __copy_user_fixup, @function",
     // fn __copy_user(dst: a0, src: a1, len: a2) -> a0 (bytes not copied)
     // Clobbers t0-t6 and a3-a6, all caller-saved.
     "__copy_user:",
@@ -828,11 +838,13 @@ core::arch::global_asm!(
     "    csrrc zero, sstatus, t0", // close the access window
     "    li    a0, 0",
     "    ret",
+    ".size __copy_user, . - __copy_user",
     "__copy_user_fixup:",
     "    li    t0, 0x40000",
     "    csrrc zero, sstatus, t0", // close the access window (recovery path)
     "    mv    a0, a2",            // bytes from the faulting unit's start: at least 1
     "    ret",
+    ".size __copy_user_fixup, . - __copy_user_fixup",
 );
 
 #[cfg(not(test))]

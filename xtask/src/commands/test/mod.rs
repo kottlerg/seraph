@@ -30,6 +30,7 @@ mod tpm;
 mod varstore;
 mod vmgenid;
 mod wedge;
+mod zicfiss;
 
 use crate::error::{Result, bail};
 

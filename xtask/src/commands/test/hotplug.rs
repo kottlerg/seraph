@@ -94,8 +94,8 @@ use crate::guest::{QemuStderr, explain_exit};
 use crate::qemu::{
     EDU_DMA_MASK, Firmware, GdbMode, HOTPLUG_DISK_PORT_ID, HOTPLUG_PORT_ID, HotplugControl,
     HotplugPort, InterruptRemapping, Iommu, PORT_DISK_ID, PORT_DISK_LOCATION, PortDisk,
-    QemuDisplay, QemuLaunchSpec, RiscvMmu, RiscvZkr, SecondDisk, X86Paging, X86ShadowStack,
-    build_qemu_argv, port_disk_properties, validate_sysroot_for_launch,
+    QemuDisplay, QemuLaunchSpec, RiscvMmu, RiscvZicfiss, RiscvZkr, SecondDisk, X86Paging,
+    X86ShadowStack, build_qemu_argv, port_disk_properties, validate_sysroot_for_launch,
 };
 use crate::qmp::{self, Property};
 use crate::socket_dir::SocketDir;
@@ -514,6 +514,7 @@ fn boot(
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,
         riscv_zkr: RiscvZkr::On,
+        riscv_zicfiss: RiscvZicfiss::On,
         idle_wait: crate::qemu::IdleWait::Off,
         x86_paging: X86Paging::Four,
         x86_shadow_stack: X86ShadowStack::Off,

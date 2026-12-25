@@ -349,7 +349,8 @@ mod live
     /// Prepare the BSP for [`enable`]: give the handoff stack a shadow stack
     /// of its own (a page from `allocator`, kept for good, as the handoff
     /// stack is) and arm the BSP's registers with it and with the interrupt
-    /// SSP table of its pages at `cpu_pages`.
+    /// SSP table of its pages at `cpu_pages`. Returns the token's address, which
+    /// [`enable`] is given.
     ///
     /// # Safety
     /// Phase 5, on the BSP alone, with interrupts disabled, after `decide`
@@ -359,6 +360,7 @@ mod live
     /// # Panics
     /// Halts via `crate::fatal` when no page is left or its leaf cannot change.
     pub unsafe fn prepare_boot_cpu(allocator: &mut crate::mm::BuddyAllocator, cpu_pages: u64)
+    -> u64
     {
         let phys = allocator
             .alloc(0)
@@ -377,10 +379,12 @@ mod live
         // SAFETY: Phase 5 on the BSP with interrupts disabled; `CET_SS` present
         // (decide); both pages have the shadow-stack encoding.
         unsafe { arm(token, cpu_pages) };
+        token
     }
 
     /// Prepare an AP for [`enable`] on the idle shadow stack of its pages at
-    /// `cpu_pages`, which the boot CPU wrote and converted in Phase 4.
+    /// `cpu_pages`, which the boot CPU wrote and converted in Phase 4. Returns
+    /// the token's address, which [`enable`] is given.
     ///
     /// # Safety
     /// On the AP, at ring 0 with interrupts disabled, running on its idle
@@ -389,7 +393,7 @@ mod live
     /// # Panics
     /// Halts via `crate::fatal` when the AP lacks `CET_SS`: a thread migrates
     /// between CPUs with a live call chain, so no CPU may run without them.
-    pub unsafe fn prepare_ap(cpu_pages: u64)
+    pub unsafe fn prepare_ap(cpu_pages: u64) -> u64
     {
         if !has_cet_ss()
         {
@@ -399,11 +403,13 @@ mod live
         // SAFETY: on the AP with interrupts disabled; `CET_SS` present; the pages
         // were converted by the boot CPU before any AP started.
         unsafe { arm(idle_token, cpu_pages) };
+        idle_token
     }
 
     /// Turn shadow stacks on for this CPU: set `IA32_S_CET.SH_STK_EN` and run
     /// `setssbsy`, which takes the supervisor token `IA32_PL0_SSP` names and
-    /// starts an empty shadow stack below it.
+    /// starts an empty shadow stack below it. The argument, that token's
+    /// address, goes unread: the MSR holds it (riscv64 takes it from here).
     ///
     /// Returns with a `jmp` to its return address, not a `ret`, since the new
     /// shadow stack holds no copy of it. No frame that was live before the call
@@ -414,7 +420,7 @@ mod live
     /// After `prepare_boot_cpu` or `prepare_ap` on this CPU, with interrupts
     /// disabled, from a function that never returns.
     #[unsafe(naked)]
-    pub unsafe extern "C" fn enable()
+    pub unsafe extern "C" fn enable(_token: u64)
     {
         core::arch::naked_asm!(
             "pop r11",          // the return address, kept off the shadow stack

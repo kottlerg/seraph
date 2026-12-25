@@ -125,7 +125,7 @@ pub fn case(case: TestCase) -> Case
     use super::{
         blk_stall, cet, debug_port, enrolment, hotplug, kaslr, launch_stall, pstore, pstore_logd,
         rollback, secureboot, shutdown, signing, storage_roles, terminal, tpm, varstore, vmgenid,
-        wedge,
+        wedge, zicfiss,
     };
     match case
     {
@@ -300,6 +300,16 @@ pub fn case(case: TestCase) -> Case
             options: &[],
             weight: None,
             run: cet::run,
+        },
+        // The gdbstub changes a kernel return address, then ktest runs on a CPU
+        // without Zicfiss.
+        TestCase::Zicfiss => Case {
+            arches: &[(Arch::Riscv64, 2)],
+            bundle: Harness::Ktest,
+            cell: Cell::Ci(Tester::Ktest),
+            options: &[],
+            weight: Some(105),
+            run: zicfiss::run,
         },
         // `tpm-tis`, then `tpm-crb`.
         TestCase::Tpm => Case {
@@ -806,7 +816,7 @@ mod tests
         );
         assert_eq!(
             cell_cases(Tester::Ktest, Arch::Riscv64),
-            [Kaslr, Pstore, Varstore]
+            [Kaslr, Pstore, Varstore, Zicfiss]
         );
         for arch in [Arch::X86_64, Arch::Riscv64]
         {

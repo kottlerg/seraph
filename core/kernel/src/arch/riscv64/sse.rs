@@ -448,131 +448,151 @@ pub unsafe fn disarm()
     }
 }
 
-/// The SSE entry: switch to the hart's SSE stack, whose top its record in
-/// `a7` holds, save every register and `sepc`/`sstatus`, load the kernel's
-/// `tp` from the record, set the hart's stack floor to the SSE stack's base,
-/// run [`sse_handler`], restore the floor and the rest, and complete the
-/// event, which resumes the interrupted context.
-///
-/// # Safety
-/// Entered only by the firmware's delivery of the event this module
-/// registers, never called.
-#[unsafe(naked)]
-unsafe extern "C" fn sse_entry() -> !
+// A naked function takes no `#[expect]` (E0736), so the `too_many_lines` expectation
+// sits on this module, which holds `sse_entry` alone.
+mod entry
 {
-    core::arch::naked_asm!(
-        // a6 = the frame's base, below the stack top the record holds (a6, the
-        // hart id, and a7 are the firmware's, restored at completion).
-        "ld a6, 8(a7)",
-        "addi a6, a6, -{frame}",
-        "sd x1, 8(a6)",
-        "sd x2, 16(a6)",
-        "sd x3, 24(a6)",
-        "sd x4, 32(a6)",
-        "sd x5, 40(a6)",
-        "sd x6, 48(a6)",
-        "sd x7, 56(a6)",
-        "sd x8, 64(a6)",
-        "sd x9, 72(a6)",
-        "sd x10, 80(a6)",
-        "sd x11, 88(a6)",
-        "sd x12, 96(a6)",
-        "sd x13, 104(a6)",
-        "sd x14, 112(a6)",
-        "sd x15, 120(a6)",
-        "sd x18, 144(a6)",
-        "sd x19, 152(a6)",
-        "sd x20, 160(a6)",
-        "sd x21, 168(a6)",
-        "sd x22, 176(a6)",
-        "sd x23, 184(a6)",
-        "sd x24, 192(a6)",
-        "sd x25, 200(a6)",
-        "sd x26, 208(a6)",
-        "sd x27, 216(a6)",
-        "sd x28, 224(a6)",
-        "sd x29, 232(a6)",
-        "sd x30, 240(a6)",
-        "sd x31, 248(a6)",
-        "mv sp, a6",
-        // a1 = the record; tp = its PerCpuData.
-        "mv a1, a7",
-        "ld tp, 0(a1)",
-        // The interrupted context's floor goes to the frame, the SSE stack's
-        // base to the hart's floor.
-        "ld t0, {floor}(tp)",
-        "sd t0, 272(sp)",
-        "ld t0, 8(a1)",
-        "li t1, {stack_bytes}",
-        "sub t0, t0, t1",
-        "sd t0, {floor}(tp)",
-        "csrr t0, sepc",
-        "sd t0, 256(sp)",
-        "csrr t0, sstatus",
-        "sd t0, 264(sp)",
-        "mv a0, sp",
-        "call {handler}",
-        "ld t0, 272(sp)",
-        "sd t0, {floor}(tp)",
-        "ld t0, 256(sp)",
-        "csrw sepc, t0",
-        "ld t0, 264(sp)",
-        "csrw sstatus, t0",
-        // An event that interrupted U-mode (SPP clear) resumes it at the
-        // saved sepc: store that as this hart's resume PC
-        // (`interrupts::user_resume_store_asm`). One that interrupted S-mode
-        // stores nothing: it may have come between a return's store and its
-        // sret. t1 is restored from the frame below.
-        "andi t1, t0, {spp}",
-        "bnez t1, 1f",
-        "ld t1, 256(sp)",
-        super::interrupts::user_resume_store_asm!("t1"),
-        "1:",
-        "ld x1, 8(sp)",
-        "ld x3, 24(sp)",
-        "ld x4, 32(sp)",
-        "ld x5, 40(sp)",
-        "ld x6, 48(sp)",
-        "ld x7, 56(sp)",
-        "ld x8, 64(sp)",
-        "ld x9, 72(sp)",
-        "ld x10, 80(sp)",
-        "ld x11, 88(sp)",
-        "ld x12, 96(sp)",
-        "ld x13, 104(sp)",
-        "ld x14, 112(sp)",
-        "ld x15, 120(sp)",
-        "ld x18, 144(sp)",
-        "ld x19, 152(sp)",
-        "ld x20, 160(sp)",
-        "ld x21, 168(sp)",
-        "ld x22, 176(sp)",
-        "ld x23, 184(sp)",
-        "ld x24, 192(sp)",
-        "ld x25, 200(sp)",
-        "ld x26, 208(sp)",
-        "ld x27, 216(sp)",
-        "ld x28, 224(sp)",
-        "ld x29, 232(sp)",
-        "ld x30, 240(sp)",
-        "ld x31, 248(sp)",
-        "ld x2, 16(sp)",
-        // sbi_sse_complete restores a6 and a7 and resumes the interrupted
-        // context; it does not return.
-        "li a7, {ext}",
-        "li a6, {complete}",
-        "ecall",
-        "unimp",
-        frame = const FRAME_BYTES,
-        floor = const crate::percpu::PERCPU_KERNEL_STACK_FLOOR_OFFSET,
-        stack_bytes = const STACK_BYTES,
-        handler = sym sse_handler,
-        ext = const EXT_SSE,
-        spp = const SSTATUS_SPP,
-        resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
-        complete = const FID_COMPLETE,
-    );
+    #![expect(
+        clippy::too_many_lines,
+        reason = "sse_entry is a single naked-asm block; the register save/restore sequence \
+                  cannot be meaningfully split"
+    )]
+
+    use super::{EXT_SSE, FID_COMPLETE, FRAME_BYTES, SSTATUS_SPP, STACK_BYTES, sse_handler};
+
+    /// The SSE entry: switch to the hart's SSE stack, whose top its record in
+    /// `a7` holds, save every register and `sepc`/`sstatus`, load the kernel's
+    /// `tp` from the record, set the hart's stack floor to the SSE stack's base,
+    /// run [`sse_handler`], restore the floor and the rest, and complete the
+    /// event, which resumes the interrupted context.
+    ///
+    /// # Safety
+    /// Entered only by the firmware's delivery of the event this module
+    /// registers, never called.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn sse_entry() -> !
+    {
+        core::arch::naked_asm!(
+            // a6 = the frame's base, below the stack top the record holds (a6, the
+            // hart id, and a7 are the firmware's, restored at completion).
+            "ld a6, 8(a7)",
+            "addi a6, a6, -{frame}",
+            "sd x1, 8(a6)",
+            "sd x2, 16(a6)",
+            "sd x3, 24(a6)",
+            "sd x4, 32(a6)",
+            "sd x5, 40(a6)",
+            "sd x6, 48(a6)",
+            "sd x7, 56(a6)",
+            "sd x8, 64(a6)",
+            "sd x9, 72(a6)",
+            "sd x10, 80(a6)",
+            "sd x11, 88(a6)",
+            "sd x12, 96(a6)",
+            "sd x13, 104(a6)",
+            "sd x14, 112(a6)",
+            "sd x15, 120(a6)",
+            "sd x18, 144(a6)",
+            "sd x19, 152(a6)",
+            "sd x20, 160(a6)",
+            "sd x21, 168(a6)",
+            "sd x22, 176(a6)",
+            "sd x23, 184(a6)",
+            "sd x24, 192(a6)",
+            "sd x25, 200(a6)",
+            "sd x26, 208(a6)",
+            "sd x27, 216(a6)",
+            "sd x28, 224(a6)",
+            "sd x29, 232(a6)",
+            "sd x30, 240(a6)",
+            "sd x31, 248(a6)",
+            "mv sp, a6",
+            // a1 = the record; tp = its PerCpuData.
+            "mv a1, a7",
+            "ld tp, 0(a1)",
+            // The interrupted context's floor goes to the frame, the SSE stack's
+            // base to the hart's floor.
+            "ld t0, {floor}(tp)",
+            "sd t0, 272(sp)",
+            "ld t0, 8(a1)",
+            "li t1, {stack_bytes}",
+            "sub t0, t0, t1",
+            "sd t0, {floor}(tp)",
+            "csrr t0, sepc",
+            "sd t0, 256(sp)",
+            // The addresses the event resumes by, copied to the interrupted
+            // context's shadow stack and checked below.
+            super::super::shadow_stack::sspush_t0_asm!(),
+            super::super::shadow_stack::sspush_ra_asm!(),
+            "csrr t0, sstatus",
+            "sd t0, 264(sp)",
+            "mv a0, sp",
+            "call {handler}",
+            "ld t0, 272(sp)",
+            "sd t0, {floor}(tp)",
+            "ld x1, 8(sp)",
+            super::super::shadow_stack::sspopchk_ra_asm!(),
+            "ld t0, 256(sp)",
+            super::super::shadow_stack::sspopchk_t0_asm!(),
+            "csrw sepc, t0",
+            "ld t0, 264(sp)",
+            "csrw sstatus, t0",
+            // An event that interrupted U-mode (SPP clear) resumes it at the
+            // saved sepc: store that as this hart's resume PC
+            // (`interrupts::user_resume_store_asm`). One that interrupted S-mode
+            // stores nothing: it may have come between a return's store and its
+            // sret. t1 is restored from the frame below.
+            "andi t1, t0, {spp}",
+            "bnez t1, 1f",
+            "ld t1, 256(sp)",
+            super::super::interrupts::user_resume_store_asm!("t1"),
+            "1:",
+            "ld x3, 24(sp)",
+            "ld x4, 32(sp)",
+            "ld x5, 40(sp)",
+            "ld x6, 48(sp)",
+            "ld x7, 56(sp)",
+            "ld x8, 64(sp)",
+            "ld x9, 72(sp)",
+            "ld x10, 80(sp)",
+            "ld x11, 88(sp)",
+            "ld x12, 96(sp)",
+            "ld x13, 104(sp)",
+            "ld x14, 112(sp)",
+            "ld x15, 120(sp)",
+            "ld x18, 144(sp)",
+            "ld x19, 152(sp)",
+            "ld x20, 160(sp)",
+            "ld x21, 168(sp)",
+            "ld x22, 176(sp)",
+            "ld x23, 184(sp)",
+            "ld x24, 192(sp)",
+            "ld x25, 200(sp)",
+            "ld x26, 208(sp)",
+            "ld x27, 216(sp)",
+            "ld x28, 224(sp)",
+            "ld x29, 232(sp)",
+            "ld x30, 240(sp)",
+            "ld x31, 248(sp)",
+            "ld x2, 16(sp)",
+            // sbi_sse_complete restores a6 and a7 and resumes the interrupted
+            // context; it does not return.
+            "li a7, {ext}",
+            "li a6, {complete}",
+            "ecall",
+            "unimp",
+            frame = const FRAME_BYTES,
+            floor = const crate::percpu::PERCPU_KERNEL_STACK_FLOOR_OFFSET,
+            stack_bytes = const STACK_BYTES,
+            handler = sym sse_handler,
+            ext = const EXT_SSE,
+            spp = const SSTATUS_SPP,
+            resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
+            complete = const FID_COMPLETE,
+        );
+    }
 }
+use entry::sse_entry;
 
 /// The event's handler, on the hart's SSE stack with interrupts disabled:
 /// when the reserved counter overflowed, run the detector's check on the

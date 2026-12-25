@@ -1915,6 +1915,30 @@ inconclusive: the command boots again, up to four runs of each boot, and the boo
 a run without it; four such runs fail the command as inconclusive. On a host that is not a guest
 the same report fails the command, as does every other fault.
 
+### Zicfiss shadow stacks (`zicfiss` case)
+
+On riscv64 the kernel runs on Zicfiss supervisor shadow stacks when every hart has the extension and
+the firmware grants them, so a corrupted return address faults instead of being followed
+([return-address-integrity.md](../core/kernel/docs/return-address-integrity.md) § riscv64
+Mechanism). TCG implements Zicfiss, and every launcher gives the guest CPU the extension unless the
+run asks otherwise (`--riscv-zicfiss off`), so every riscv64 cell runs the kernel on shadow stacks;
+that covers threads, traps, the context switch and the exit of a thread on them. What no such boot
+shows is that a changed return address is caught, and that the same kernel runs without the
+extension. `cargo xtask test zicfiss` (riscv64) shows both, on a sysroot holding the composed ktest
+bundle:
+
+1. Boot with QEMU's gdbstub on a unix socket. Once ktest has started, stop where
+   `syscall::dispatch` reloads its saved return address, overwrite that address in memory, and
+   resume. The `sspopchk` that follows must raise the software-check exception with the
+   shadow-stack code, inside `dispatch`. The host then reads the kernel's page tables and
+   requires that the reported `ssp` lies in a shadow-stack page, since TCG lets a shadow-stack
+   instruction write an ordinary page (the same document, § Verification Record, check 3).
+2. Boot on a CPU without Zicfiss and run ktest to its pass marker, without shadow stacks.
+
+It runs in the riscv64 ktest cells, after the cell's own boot. The host computes the verdict and
+kills QEMU, as for the `wedge` case. See
+[xtask/README.md § The `zicfiss` case](../xtask/README.md#the-zicfiss-case) for the command.
+
 ### Storage roles (`storage-roles` case)
 
 vfsd gives the root and `/esp` to the boot disk alone, and a role on another disk only to the
@@ -2184,8 +2208,8 @@ two boots, the `rollback` case's three boots, the `enrolment` case's twenty-thre
 the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
 case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, eleven on x86_64 (the
 reboot, the power button, the seven core deaths and the two memmgr wedges) and ten on riscv64.
-The `ktest` cell's cases are the `kaslr` case's three boots, the `pstore` case's three and the
-`varstore` case's, five on x86_64 and one on riscv64; the
+The `ktest` cell's cases are the `kaslr` case's three boots, the `pstore` case's three, the
+`varstore` case's, five on x86_64 and one on riscv64, and on riscv64 the `zicfiss` case's two; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
 `terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
 boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each
@@ -2234,7 +2258,9 @@ too, to reach the stub over it), see Device surfaces, Framebuffer cell, Debug-po
 host runs below), filesystem (FAT), riscv64
 paging mode (sv48 — per-mode runs via `cargo xtask run --riscv-mmu sv39|sv57` are manual, same
 posture as CPU-count variations), riscv64 Zkr entropy source (on — runs without it via `cargo xtask
-run --riscv-zkr off` are manual, same posture), the idle wait (the halting idle, but for the
+run --riscv-zkr off` are manual, same posture), riscv64 Zicfiss shadow stacks (on — the `zicfiss`
+case's second boot runs without them, and other boots without them, via `cargo xtask run
+--riscv-zicfiss off`, are manual, same posture), the idle wait (the halting idle, but for the
 debug ktest cells' boots on the monitored wait, see Idle wait above), x86_64 paging depth
 (4-level — 5-level runs via `cargo xtask run --x86-paging 5`, under TCG (`SERAPH_ACCEL=tcg`) on a
 host whose CPU lacks LA57, are manual, same posture), x86_64 CET shadow stacks (off: the
@@ -2274,7 +2300,7 @@ registry runs it on (its `md-test-cells` rule).
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
-| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
+| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore`, `zicfiss` (riscv64) | the kernel tests, on riscv64 on the kernel's shadow stacks and, in the case, a changed return address and the kernel without them ([Zicfiss shadow stacks](#zicfiss-shadow-stacks-zicfiss-case)), the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
 | userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs on the architectures its cell boots (the TPM cell's on x86_64 alone) | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |
@@ -2830,6 +2856,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it (`xtask/src/commands/test/tpm.rs`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
 | The boot-entropy path of `virtio-rng-pci` | the bootloader's draw (`step5c_fetch_boot_entropy`, `BootEntropy`, and `take_rng_seed`) | none: the canonical cells boot it (Driver coverage above) |
 | The CPU's CET shadow stacks, the kernel's x86_64 shadow-stack path | `core/kernel/src/arch/x86_64/shadow_stack.rs`, the host test that drives it and its gdbstub client (`xtask/src/commands/test/cet.rs` and `xtask/src/qemu_gdb.rs`), and the launchers' pin of the guest CPU's `cet-ss` property (`X86ShadowStack`); every use of the module (`shadow_stack`) and of the Thread slot's shadow-stack page (`shadow_page`, `shadow_offset`, and `set_shadow_stack_pages`); the per-CPU and boot shadow-stack pages (`shadow_on_boot_cpu`, `make_cpu_shadow_pages`, `idle_shadow_pages`, `cpu_shadow_pages`, and `idle_saved_state`); the direct-map encoding and its retry (`shadow_direct_map_page`, `new_shadow_stack_page`, and `kernel_write_fault_is_spurious`); the code that runs on the supervisor shadow stack at every entry from user mode, or decides whether shadow stacks are on (`seraph_enter_from_user`, `__x86_indirect_thunk_r11`, `rewrites_returns`, and `RETURN_REWRITING`); and the paths shadow stacks check or switch (by definition alone: the x86_64 `switch`, `syscall_entry`, and `page_fault_handler`, and `mm::stack_guard`'s `hole` and `close`) | cet |
+| The hart's Zicfiss shadow stacks, the kernel's riscv64 shadow-stack path | `core/kernel/src/arch/riscv64/shadow_stack.rs`, the host test that drives it (`xtask/src/commands/test/zicfiss.rs`), and the launchers' `zicfiss` property (`RiscvZicfiss`) | none: the canonical riscv64 cells boot it, the `zicfiss` case among them |
 
 The 4kn cell runs the virtio-blk and fatfs drivers at 4096-byte blocks; the second-disk,
 shared-line, and oversize-block cells vary the disks virtio-blk serves, and none of them varies what

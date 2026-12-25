@@ -855,9 +855,9 @@ if (lens_has_code) {
                 'the documents that state the contract (`core/kernel/docs/syscalls.md`, the ' +
                 'ABI crates\' READMEs, the services\' IPC interface documents): numbers, ' +
                 'argument order and widths, error codes, rights, and layouts. Check that every ' +
-                'breaking change to a protocol bumped its version constant ' +
-                '(docs/conventions.md § ABI / wire-protocol versions). Report each ' +
-                'disagreement at the side that is wrong.',
+                'breaking change to a handover structure\'s layout or field semantics bumped its ' +
+                'version constant (docs/conventions.md § ABI / wire-protocol versions). Report ' +
+                'each disagreement at the side that is wrong.',
         ],
     })
 }
@@ -1350,7 +1350,7 @@ const NOTES_PROMPT = [
     'Sources: the PRs of the range (`gh pr view <N> --json title,body`), the Issues closed in ' +
         'milestone ' + TAG + ' (`gh issue list --milestone ' + TAG + ' --state closed --limit ' +
         '500 --json number,title,labels`), and the range diff `git diff ' + scope.from_sha +
-        ' ' + scope.head + '` for the ABI and protocol version constants ' +
+        ' ' + scope.head + '` for the handover structures\' version constants ' +
         '(docs/conventions.md § ABI / wire-protocol versions names where they live; list each ' +
         'whose value changed, with its new value). Known Issues lists exactly the entries ' +
         'below, each linking its Issue, or `None` when there are none.',

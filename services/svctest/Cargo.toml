@@ -34,6 +34,9 @@ hwrng-protocol = { path = "../../shared/hwrng-protocol" }
 # directory's names as the crash service does and checks each dump's evictions
 # against the rule.
 core-file = { package = "crashd-core-file", path = "../crashd/core-file" }
+# `service::serve` and `Backend`: the iommu_gate phase runs the IOMMU drivers'
+# request loop on an endpoint of its own.
+iommu-core = { path = "../drivers/iommu/core" }
 ipc = { path = "../../shared/ipc" }
 # The fixture record of svctest's staged recipe, and the fixtures it names:
 # svctest refuses a run whose image does not stage exactly the declared set.

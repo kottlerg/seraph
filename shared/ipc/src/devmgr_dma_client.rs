@@ -11,9 +11,7 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::{
-    DEVMGR_DMA_LABELS_VERSION, IpcMessage, devmgr_dma_errors, devmgr_dma_labels, ipc_call,
-};
+use crate::{IpcMessage, devmgr_dma_errors, devmgr_dma_labels, ipc_call};
 
 /// Why [`dma_map`], [`dma_unmap`] or [`dma_faults`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +65,7 @@ pub unsafe fn dma_map(
 ) -> Result<u64, DmaError>
 {
     let request = IpcMessage::builder(devmgr_dma_labels::DMA_MAP)
-        .word(0, u64::from(DEVMGR_DMA_LABELS_VERSION))
-        .word(1, access)
+        .word(0, access)
         .cap(memory_cap)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
@@ -102,8 +99,8 @@ pub(crate) fn map_reply(reply: &IpcMessage) -> Result<u64, DmaError>
 /// [`DmaError::Call`] when the call fails, and [`DmaError::Refused`] with
 /// devmgr's reply label when devmgr refuses: `NO_MAPPING` when `device_addr`
 /// names no mapping of the device, `UNAUTHORIZED` when the device is
-/// withdrawn or was never given DMA, `IOMMU_FAILED` when the IOMMU driver did
-/// not remove the mapping, which stays standing, or `LABEL_VERSION_MISMATCH`
+/// withdrawn or was never given DMA, or `IOMMU_FAILED` when the IOMMU driver
+/// did not remove the mapping, which stays standing
 /// ([`devmgr_dma_labels::DMA_UNMAP`]).
 #[expect(
     clippy::large_stack_frames,
@@ -113,8 +110,7 @@ pub(crate) fn map_reply(reply: &IpcMessage) -> Result<u64, DmaError>
 pub unsafe fn dma_unmap(dma_ep: u64, device_addr: u64, ipc_buf: *mut u64) -> Result<(), DmaError>
 {
     let request = IpcMessage::builder(devmgr_dma_labels::DMA_UNMAP)
-        .word(0, u64::from(DEVMGR_DMA_LABELS_VERSION))
-        .word(1, device_addr)
+        .word(0, device_addr)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(dma_ep, &request, ipc_buf) }.map_err(DmaError::Call)?;
@@ -156,7 +152,7 @@ pub struct DmaFaults
 /// # Errors
 /// [`DmaError::Call`] when the call fails, and [`DmaError::Refused`] with
 /// devmgr's reply label when devmgr refuses: `UNAUTHORIZED` when the device
-/// is withdrawn or was never given DMA, or `LABEL_VERSION_MISMATCH`.
+/// is withdrawn or was never given DMA.
 #[expect(
     clippy::large_stack_frames,
     reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
@@ -164,9 +160,7 @@ pub struct DmaFaults
 )]
 pub unsafe fn dma_faults(dma_ep: u64, ipc_buf: *mut u64) -> Result<DmaFaults, DmaError>
 {
-    let request = IpcMessage::builder(devmgr_dma_labels::DMA_FAULTS)
-        .word(0, u64::from(DEVMGR_DMA_LABELS_VERSION))
-        .build();
+    let request = IpcMessage::builder(devmgr_dma_labels::DMA_FAULTS).build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(dma_ep, &request, ipc_buf) }.map_err(DmaError::Call)?;
     faults_reply(&reply)

@@ -157,14 +157,14 @@ pub const fn on_control(block: u64) -> bool
     )
 }
 
-/// `QUERY_ACPI_RESOURCES`, past its gate and version check: reply with a
-/// narrow `IoPort` over the FADT's fixed register block `msg` names, its
+/// `QUERY_ACPI_RESOURCES`, admitted by its gate: reply with a narrow
+/// `IoPort` over the FADT's fixed register block `block` names, its
 /// first port, its port count, the value the FADT gives with it and its
 /// space, the I/O space.
-pub fn query_resources(firmware: &Firmware, msg: &IpcMessage, reply: &mut ipc::serve::Reply)
+pub fn query_resources(firmware: &Firmware, block: u64, reply: &mut ipc::serve::Reply)
 {
     use firmware::acpi::FadtBlock;
-    let block = match msg.word(1)
+    let block = match block
     {
         labels::ACPI_PM1A_EVT => FadtBlock::Pm1aEvt,
         labels::ACPI_PM1A_CNT => FadtBlock::Pm1aCnt,

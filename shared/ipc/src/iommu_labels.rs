@@ -15,18 +15,25 @@
 //! IOMMU driver installs and withdraws what devmgr asks and reports faults.
 //! No reply arrives before the hardware does what it states: a mapping
 //! withdrawn, or a device blocked, is unreachable by the device when the reply
-//! is sent. Every request carries the caller's compiled
-//! [`IOMMU_LABELS_VERSION`](crate::IOMMU_LABELS_VERSION) in `data[0]`; the driver replies
-//! [`iommu_errors::LABEL_VERSION_MISMATCH`](crate::iommu_errors::LABEL_VERSION_MISMATCH) when it differs. Specified in
-//! `docs/device-management.md` § IOMMU Discovery and Programming.
+//! is sent. The driver checks every request against [`TABLE`] before it acts
+//! on it. Specified in `docs/device-management.md` § IOMMU Discovery and
+//! Programming.
+
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::badge::Kind;
+use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 
 /// Give a PCI function its own translation domain, in which it reaches
 /// nothing until [`MAP`] or [`MAP_RESERVED`] installs a range.
 ///
-/// Request: `data[1]` = the unit index, in the order the driver's
-/// bootstrap delivered the units; `data[2]` = the function's requester
-/// ID ([`requester_id`]); `data[3]` = the domain handle to give it, or 0
-/// for one the driver chooses; `data[4]` = the domain ID to tag its
+/// Request: `data[0]` = the unit index, in the order the driver's
+/// bootstrap delivered the units; `data[1]` = the function's requester
+/// ID ([`requester_id`]); `data[2]` = the domain handle to give it, or 0
+/// for one the driver chooses; `data[3]` = the domain ID to tag its
 /// translations with on its unit, or 0 for one the driver chooses. A
 /// restarted driver's replay names the handle and domain ID the function
 /// held under the instance before it ([`COMMIT`]); devmgr names every
@@ -41,8 +48,8 @@ pub const ATTACH: u64 = 1;
 /// Make the frames of a Memory cap reachable by a domain's function at an
 /// IOVA devmgr chose.
 ///
-/// Request: `data[1]` = domain, `data[2]` = IOVA of the cap's first byte,
-/// page-aligned, `data[3]` = access (`devmgr_dma_labels::ACCESS_*`);
+/// Request: `data[0]` = domain, `data[1]` = IOVA of the cap's first byte,
+/// page-aligned, `data[2]` = access (`devmgr_dma_labels::ACCESS_*`);
 /// `caps[0]` = a derivation of the Memory cap devmgr keeps for the
 /// mapping, moved to the driver, which keeps it while the range is
 /// installed and deletes it at its [`UNMAP`] or the domain's [`BLOCK`].
@@ -51,7 +58,7 @@ pub const ATTACH: u64 = 1;
 pub const MAP: u64 = 2;
 /// Withdraw the range [`MAP`] installed at an IOVA of a domain.
 ///
-/// Request: `data[1]` = domain, `data[2]` = the IOVA. Reply: empty body,
+/// Request: `data[0]` = domain, `data[1]` = the IOVA. Reply: empty body,
 /// label `SUCCESS` once the range is removed and the invalidation it
 /// needs has completed, or an error code; `INVALID_REQUEST` for a range
 /// [`MAP_RESERVED`] or [`MAP_MSI`] installed.
@@ -59,19 +66,19 @@ pub const UNMAP: u64 = 3;
 /// Block a domain's function: it reaches no frame from the reply on.
 /// Every range of the domain is withdrawn with it.
 ///
-/// Request: `data[1]` = domain. Reply: empty body, label `SUCCESS` once
+/// Request: `data[0]` = domain. Reply: empty body, label `SUCCESS` once
 /// the block and its invalidation have completed, or an error code.
 pub const BLOCK: u64 = 4;
 /// Report a unit's translation limits, which devmgr's IOVA allocator
 /// keeps within.
 ///
-/// Request: `data[1]` = unit index. Reply: label `SUCCESS` with
+/// Request: `data[0]` = unit index. Reply: label `SUCCESS` with
 /// `data[0]` = the widest IOVA the unit translates, in bits; or an error
 /// code.
 pub const QUERY_UNIT: u64 = 5;
 /// Take the faults the driver has recorded since the last call.
 ///
-/// Request: no further words. Reply: label `SUCCESS` with `data[0]` =
+/// Request: no words. Reply: label `SUCCESS` with `data[0]` =
 /// the number of faults that follow, at most [`MAX_FAULTS_PER_REPLY`],
 /// then two words per fault: the requester ID in the low 32 bits and
 /// the unit's fault reason in bits 32..48 (VT-d's 8-bit fault reason,
@@ -85,8 +92,8 @@ pub const TAKE_FAULTS: u64 = 6;
 /// mapping, read-write, that devmgr installs right after [`ATTACH`] and
 /// before the function's DMA grant.
 ///
-/// Request: `data[1]` = domain, `data[2]` = the range's first byte,
-/// page-aligned, `data[3]` = its length, a nonzero multiple of the page
+/// Request: `data[0]` = domain, `data[1]` = the range's first byte,
+/// page-aligned, `data[2]` = its length, a nonzero multiple of the page
 /// size; no cap, since no Memory cap covers firmware-reserved memory.
 /// The range stays for the domain's life: [`UNMAP`] refuses it, and the
 /// domain's [`BLOCK`] withdraws it. Reply: empty body, label `SUCCESS`,
@@ -99,7 +106,7 @@ pub const MAP_RESERVED: u64 = 7;
 /// which the RISC-V IOMMU translates as any other write of the function.
 /// A domain reaches only the files installed in it.
 ///
-/// Request: `data[1]` = domain, `data[2]` = the file's physical address,
+/// Request: `data[0]` = domain, `data[1]` = the file's physical address,
 /// page-aligned; one page, read-write, no cap. The page stands for the
 /// domain's life: [`UNMAP`] refuses it, and the domain's [`BLOCK`]
 /// withdraws it. Reply: empty body, label `SUCCESS`, or an error code;
@@ -117,8 +124,8 @@ pub const MAP_MSI: u64 = 8;
 /// table and adopts it as it stands, interrupts still delivered through
 /// its entries.
 ///
-/// Request: `data[1]` = the table's entries, a power of two from 2 to
-/// [`MAX_REMAP_ENTRIES`], or 0 to turn remapping off; `data[2]` = 1 to
+/// Request: `data[0]` = the table's entries, a power of two from 2 to
+/// [`MAX_REMAP_ENTRIES`], or 0 to turn remapping off; `data[1]` = 1 to
 /// ask for 32-bit destinations, 0 for 8-bit ones; `caps[0]` = a Memory
 /// cap on the table, physically contiguous, zeroed when devmgr allocated
 /// it, and of at least 16 bytes an entry, which the driver keeps; none
@@ -137,10 +144,10 @@ pub const REMAP_SETUP: u64 = 9;
 /// holds exactly this is left as it is, so devmgr may set a live
 /// source's entry again without a gap in its delivery.
 ///
-/// Request: `data[1]` = the entry's handle, below the table's entries;
-/// `data[2]` = the destination CPU's interrupt controller ID, within the
-/// width [`REMAP_SETUP`] replied; `data[3]` = the vector, 16 to 255;
-/// `data[4]` = 1 for level-triggered, 0 for edge; `data[5]` = the
+/// Request: `data[0]` = the entry's handle, below the table's entries;
+/// `data[1]` = the destination CPU's interrupt controller ID, within the
+/// width [`REMAP_SETUP`] replied; `data[2]` = the vector, 16 to 255;
+/// `data[3]` = 1 for level-triggered, 0 for edge; `data[4]` = the
 /// source ID (bus, device, function) of the only requester the entry
 /// accepts. Reply: empty body, label `SUCCESS`, or an error code;
 /// `INVALID_REQUEST` with remapping off or a field outside its bound.
@@ -149,7 +156,7 @@ pub const REMAP_SET: u64 = 10;
 /// naming it is blocked and faulted; the reply follows the invalidation
 /// of every unit's cached copy.
 ///
-/// Request: `data[1]` = the entry's handle. Reply: as [`REMAP_SET`].
+/// Request: `data[0]` = the entry's handle. Reply: as [`REMAP_SET`].
 pub const REMAP_CLEAR: u64 = 11;
 /// Make a restarted driver's tables the ones the units translate through.
 ///
@@ -166,7 +173,7 @@ pub const REMAP_CLEAR: u64 = 11;
 /// entry not set since the restart. From the reply on no unit reaches a
 /// page of the dead instance's.
 ///
-/// Request: no further words. Reply: empty body, label `SUCCESS`, or an
+/// Request: no words. Reply: empty body, label `SUCCESS`, or an
 /// error code: `INVALID_REQUEST` from a driver not started to adopt or
 /// one that has committed already, `HARDWARE_TIMEOUT` when a unit does
 /// not complete an invalidation.
@@ -191,10 +198,189 @@ pub const fn requester_id(segment: u16, bus: u8, device: u8, function: u8) -> u6
         | ((function & 0x7) as u64)
 }
 
+/// The operations of an IOMMU driver's endpoint, one for each label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op
+{
+    /// [`ATTACH`].
+    Attach,
+    /// [`MAP`].
+    Map,
+    /// [`UNMAP`].
+    Unmap,
+    /// [`BLOCK`].
+    Block,
+    /// [`QUERY_UNIT`].
+    QueryUnit,
+    /// [`TAKE_FAULTS`].
+    TakeFaults,
+    /// [`MAP_RESERVED`].
+    MapReserved,
+    /// [`MAP_MSI`].
+    MapMsi,
+    /// [`REMAP_SETUP`].
+    RemapSetup,
+    /// [`REMAP_SET`].
+    RemapSet,
+    /// [`REMAP_CLEAR`].
+    RemapClear,
+    /// [`COMMIT`].
+    Commit,
+}
+
+/// The row of a label: the un-badged SEND devmgr holds, which reads as a
+/// client badge with no right.
+const fn row(op: Op, opcode: u64, words: u8, caps: Count) -> Row<Op>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Nothing,
+        words: Count::exactly(words),
+        caps,
+    }
+}
+
+/// The endpoint's gate rows. [`REMAP_SETUP`] carries its table's cap when it
+/// turns remapping on and none when it turns it off, which its handler
+/// checks.
+const ROWS: [Row<Op>; 12] = [
+    row(Op::Attach, ATTACH, 4, Count::exactly(0)),
+    row(Op::Map, MAP, 3, Count::exactly(1)),
+    row(Op::Unmap, UNMAP, 2, Count::exactly(0)),
+    row(Op::Block, BLOCK, 1, Count::exactly(0)),
+    row(Op::QueryUnit, QUERY_UNIT, 1, Count::exactly(0)),
+    row(Op::TakeFaults, TAKE_FAULTS, 0, Count::exactly(0)),
+    row(Op::MapReserved, MAP_RESERVED, 3, Count::exactly(0)),
+    row(Op::MapMsi, MAP_MSI, 2, Count::exactly(0)),
+    row(Op::RemapSetup, REMAP_SETUP, 2, Count::between(0, 1)),
+    row(Op::RemapSet, REMAP_SET, 5, Count::exactly(0)),
+    row(Op::RemapClear, REMAP_CLEAR, 1, Count::exactly(0)),
+    row(Op::Commit, COMMIT, 0, Count::exactly(0)),
+];
+
+/// The table an IOMMU driver checks every request against.
+pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label the endpoint serves.
+pub const LABELS: [u64; 12] = [
+    ATTACH,
+    MAP,
+    UNMAP,
+    BLOCK,
+    QUERY_UNIT,
+    TAKE_FAULTS,
+    MAP_RESERVED,
+    MAP_MSI,
+    REMAP_SETUP,
+    REMAP_SET,
+    REMAP_CLEAR,
+    COMMIT,
+];
+
+const _: () = core::assert!(
+    TABLE.serves_labels(&LABELS),
+    "an IOMMU label has no row, or a row no label"
+);
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The endpoint's gate table, through `property::request_gate_holds`.
+
+    use crate::property;
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the table's first check that fails, its badge decoded at its
+    /// bits, its capabilities deleted when it is refused, and its reply the
+    /// refusal's. The longest loop is the byte compare of the admitted
+    /// request's 6 data words with the message's, 48 bytes, so an unwind
+    /// bound of 50 covers it, the search of the table's rows and the walks of
+    /// the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
-    use crate::{MSG_DATA_WORDS_MAX, iommu_labels};
+    use crate::badge::{Badge, Rights};
+    use crate::gate::Refusal;
+    use crate::{MSG_DATA_WORDS_MAX, iommu_labels, stop_labels};
+
+    // Defect caught: a row that admits a request short of the words or the
+    // cap its handler reads, or one with words or caps the handler does not
+    // read, whose caps would stay in the driver's CSpace; or a row open to a
+    // badge devmgr's un-badged SEND does not read as.
+    #[test]
+    fn each_label_is_admitted_with_its_words_and_caps_alone()
+    {
+        use iommu_labels::{
+            ATTACH, BLOCK, COMMIT, MAP, MAP_MSI, MAP_RESERVED, QUERY_UNIT, REMAP_CLEAR, REMAP_SET,
+            REMAP_SETUP, TABLE, TAKE_FAULTS, UNMAP,
+        };
+        let shapes = [
+            (ATTACH, 4, 0..=0),
+            (MAP, 3, 1..=1),
+            (UNMAP, 2, 0..=0),
+            (BLOCK, 1, 0..=0),
+            (QUERY_UNIT, 1, 0..=0),
+            (TAKE_FAULTS, 0, 0..=0),
+            (MAP_RESERVED, 3, 0..=0),
+            (MAP_MSI, 2, 0..=0),
+            (REMAP_SETUP, 2, 0..=1),
+            (REMAP_SET, 5, 0..=0),
+            (REMAP_CLEAR, 1, 0..=0),
+            (COMMIT, 0, 0..=0),
+        ];
+        for (label, words, caps) in shapes
+        {
+            for sent_words in 0..=6
+            {
+                for sent_caps in 0..=2
+                {
+                    let refusal = if sent_words != words
+                    {
+                        Some(Refusal::WordCount)
+                    }
+                    else if !caps.contains(&sent_caps)
+                    {
+                        Some(Refusal::CapCount)
+                    }
+                    else
+                    {
+                        None
+                    };
+                    assert_eq!(
+                        TABLE.admit(label, 0, sent_words, sent_caps).err(),
+                        refusal,
+                        "label {label}, {sent_words} words, {sent_caps} caps"
+                    );
+                }
+            }
+            assert_eq!(
+                TABLE.admit(label, stop_labels::STOP_BADGE, words, *caps.start()),
+                Err(Refusal::WrongKind)
+            );
+            // A client badge's rights gate nothing here.
+            let every = Badge::new(crate::badge::Kind::CLIENT, Rights::first::<12>(), 1).unwrap();
+            TABLE
+                .admit(label, every.raw(), words, *caps.start())
+                .unwrap();
+        }
+        assert_eq!(TABLE.admit(99, 0, 0, 0), Err(Refusal::UnknownLabel));
+    }
 
     #[test]
     fn a_requester_id_packs_segment_bus_device_and_function()

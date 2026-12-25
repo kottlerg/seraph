@@ -26,6 +26,7 @@ use svctest_fixtures::Fixture;
 use super::fixtures;
 use super::sessiond::crashme_path;
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 /// oomd's recipe, of the default service set, which svctest requires staged
@@ -216,7 +217,8 @@ fn env_value<'a>(recipe: &'a str, key: &str) -> Option<&'a str>
 ///
 /// In both cases procmgr, which retains an app's body before the fill, has
 /// released it once the level has fallen, and retains it again at the next
-/// create (`super::app_create::RetainedProbe`).
+/// create (`super::app_create::RetainedProbe`), and memhog's gate refuses,
+/// before the fill, a label it does not serve and a word too many.
 ///
 /// Between the fill and the fall of the level the phase allocates nothing and
 /// touches no new stack page: a fault of its own would be declined or held.
@@ -236,6 +238,16 @@ fn oom_policy_phase(caps: &Caps)
         idle, 0,
         "{phase}: memhog holds {idle} pages before the fill"
     );
+    // A name's SEND carries no `GRANT`, and no row of the table asks a word or
+    // a right, so these are the refusals it can draw.
+    let gate = GateCheck {
+        table: &hog::TABLE,
+        send: fixture,
+        server: "memhog",
+        phase,
+    };
+    gate.refuses_unknown_label();
+    gate.refuses_extra_words(hog::PROBE);
     let retained = super::app_create::RetainedProbe::new();
     retained.await_retained();
     let before = Lines::read(caps.logd_query);

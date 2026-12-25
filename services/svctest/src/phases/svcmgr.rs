@@ -249,7 +249,8 @@ const ONE_SHOT_LINES: [&[u8]; 2] = [
 /// `crasher` fixture's `worker-fault` role
 /// (`rootfs/system/config/svcmgr/tests/crasher-once.svc`, `restart = never`) serves
 /// `ipc::restart_probe_labels` on the name it provides: the phase reads the
-/// instance's nonce, has a worker thread fault, and requires, in logd's
+/// instance's nonce, checks that the fixture's gate refuses a label it does
+/// not serve and a word too many, has a worker thread fault, and requires, in logd's
 /// history and stamped after the fault, svcmgr's `service died:` line for the
 /// fixture and, stamped no earlier, its no-restart line. Were the death not
 /// observed, neither line would be written and the phase would fail at its
@@ -271,6 +272,16 @@ fn svcmgr_one_shot_death_phase(caps: &Caps)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let fixture = provided_endpoint(ONE_SHOT_NAME, phase);
     let _ = probe_nonce(fixture, phase, "PROBE_INSTANCE before the fault");
+    // A name's SEND carries no `GRANT`, and no row of the table asks a word or
+    // a right, so these are the refusals it can draw.
+    let gate = GateCheck {
+        table: &probe::TABLE,
+        send: fixture,
+        server: "crasher-once",
+        phase,
+    };
+    gate.refuses_unknown_label();
+    gate.refuses_extra_words(probe::PROBE_INSTANCE);
 
     let faulted_us = super::oom::elapsed_us();
     let msg = ipc::IpcMessage::new(probe::PROBE_FAULT_WORKER);

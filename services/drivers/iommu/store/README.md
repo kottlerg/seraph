@@ -2,7 +2,8 @@
 
 The table-page store every IOMMU driver builds its translation structures in (`iommu-store`): the
 driver's `iommu_core::TableStore`, used by [`iommu-vtd`](../vtd/README.md) and
-[`iommu-riscv`](../riscv/README.md).
+[`iommu-riscv`](../riscv/README.md), with the hold on the driver's `CSpace` that both give the
+service.
 
 - **Pages.** Zeroed 4 KiB pages, taken from memmgr in physically contiguous chunks of
   `CHUNK_PAGES` (`REQUIRE_CONTIGUOUS`), mapped writable into the driver, with each chunk's physical
@@ -33,6 +34,10 @@ driver's `iommu_core::TableStore`, used by [`iommu-vtd`](../vtd/README.md) and
   ([docs/device-management.md](../../../../docs/device-management.md#iommu-driver-restart)
   § IOMMU Driver Restart).
 
+- **`CSpace` headroom.** `headroom::hold` keeps the driver's `CSpace` above a low-water mark of
+  slots from memmgr through `std::os::seraph::CSpaceHeadroom`; the service calls it before it keeps
+  a mapped range's cap (`iommu_core::CapOps::room`) and refuses the `MAP` when a top-up is refused.
+
 The crate calls memmgr and maps pages through the Seraph std runtime, so it builds only for the
 Seraph targets, as a dependency of the driver binaries, and has no host tests; the walks over a
 `TableStore` are host-tested in each family's library against heap stores.
@@ -46,6 +51,7 @@ iommu/store/
 ├── Cargo.toml
 ├── README.md
 └── src/
+    ├── headroom.rs      # The driver's CSpace held above a low-water mark
     └── lib.rs           # The Store: memmgr chunks, mapping, ordering, write-back
 ```
 
@@ -56,7 +62,7 @@ iommu/store/
 | Document | Content |
 |---|---|
 | [docs/device-management.md](../../../../docs/device-management.md) | IOMMU discovery and programming |
-| [docs/limits.md](../../../../docs/limits.md) | The chunk size |
+| [docs/limits.md](../../../../docs/limits.md) | The chunk size and the `CSpace` headroom |
 
 ---
 

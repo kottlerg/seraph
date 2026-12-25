@@ -64,6 +64,10 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   the driver phys-class
   ([docs/device-management.md](../../../../docs/device-management.md#physical-addresses)
   § Physical Addresses).
+- **Slots.** The driver keeps the cap of each mapped range, so its `CSpace` grows with the ranges
+  every device holds. A `MAP` first asks its `CapOps` for room (`CapOps::room`; the driver's is
+  `iommu_store::headroom`), and is refused with `OUT_OF_RESOURCES`, its cap deleted, when there is
+  none, so the driver keeps the slots its next receive needs.
 - **Setup.** The driver programs every unit empty and turns translation on before it reports
   ready; a unit that fails turns every unit's translation off again (VT-d's translation enable
   cleared, a RISC-V IOMMU returned to Bare), so a driver whose setup fails leaves no device

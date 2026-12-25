@@ -12,7 +12,8 @@
 //! domain exists, that the requester ID belongs to the unit,
 //! that a mapped cap is a Memory cap with the rights the access needs, and
 //! that a range is page-aligned, inside the unit's width, and clear of the
-//! domain's other ranges, and only then calls the backend. It keeps each
+//! domain's other ranges, and that the driver's `CSpace` has room to keep the
+//! cap, and only then calls the backend. It keeps each
 //! mapped cap while its range is installed and deletes it at the range's
 //! `UNMAP`, the domain's `BLOCK`, or at once when it refuses the request. A
 //! firmware-reserved range `MAP_RESERVED` installs at its own address, and an
@@ -33,11 +34,13 @@
 //! [`serve`] receives on the service endpoint for the rest of the driver's
 //! life and [`poll_faults`] polls the units' fault records on a thread of the
 //! driver's own; both reach the one [`Service`] through a [`Lock`] the
-//! driver supplies, held for one request or one poll. Three kinds of IPC
+//! driver supplies, held for one request or one poll. Four kinds of IPC
 //! can be made under it: a request that needs table pages the backend's
-//! store lacks takes them from memmgr; any heap allocation under it (a
-//! domain, range, or chunk record, or the run table of the VA arena a new
-//! chunk is reserved from) may grow the heap, which calls memmgr too; and a
+//! store lacks takes them from memmgr; a `MAP` that finds the driver's
+//! `CSpace` short of slots tops it up from memmgr ([`CapOps::room`]); any
+//! heap allocation under it (a domain, range, or chunk record, or the run
+//! table of the VA arena a new chunk is reserved from) may grow the heap,
+//! which calls memmgr too; and a
 //! backend failure path may log (a call to the log service). The one other
 //! thread the lock serializes against is the fault poll, which then waits
 //! those calls out; no call into devmgr is ever made under it.
@@ -110,6 +113,9 @@ pub trait CapOps
     fn memory(&self, cap: u64) -> Option<MemoryCap>;
     /// Delete `cap` from the driver's `CSpace`.
     fn delete(&self, cap: u64);
+    /// Whether the driver's `CSpace` has room to keep one more cap and still
+    /// serve the next request; may ask memmgr for it.
+    fn room(&self) -> bool;
 }
 
 /// [`CapOps`] through the kernel's `SYS_CAP_INFO` and `SYS_CAP_DELETE`.
@@ -123,18 +129,20 @@ pub trait CapOps
 pub struct KernelCaps
 {
     credential: u64,
+    room: fn() -> bool,
 }
 
 impl KernelCaps
 {
     /// Take a one-page grant from memmgr on `memmgr_ep` as the credential,
-    /// held for the driver's life and never mapped. `None` when memmgr
-    /// refuses it; a reply of any other shape is deleted.
+    /// held for the driver's life and never mapped, and `room` as
+    /// [`CapOps::room`]. `None` when memmgr refuses the grant; a reply of any
+    /// other shape is deleted.
     ///
     /// # Safety
     /// `ipc_buf` MUST be the calling thread's registered IPC buffer.
     #[must_use]
-    pub unsafe fn new(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<Self>
+    pub unsafe fn new(memmgr_ep: u64, ipc_buf: *mut u64, room: fn() -> bool) -> Option<Self>
     {
         let req = IpcMessage::builder(ipc::memmgr_labels::REQUEST_MEMORY_CAPS)
             .word(0, 1)
@@ -146,7 +154,7 @@ impl KernelCaps
         if reply.label == ipc::memmgr_errors::SUCCESS
             && let [credential] = *caps
         {
-            return Some(Self { credential });
+            return Some(Self { credential, room });
         }
         for &c in caps
         {
@@ -176,6 +184,11 @@ impl CapOps for KernelCaps
     fn delete(&self, cap: u64)
     {
         let _ = syscall::cap_delete(cap);
+    }
+
+    fn room(&self) -> bool
+    {
+        (self.room)()
     }
 }
 
@@ -574,6 +587,12 @@ impl<B: Backend, C: CapOps> Service<B, C>
         if mem.rights & needed != needed || mem.phys & (PAGE_SIZE - 1) != 0
         {
             return Err(invalid);
+        }
+        // The range keeps the cap: a `CSpace` with no slot left would fail
+        // every later receive.
+        if !self.caps.room()
+        {
+            return Err(iommu_errors::OUT_OF_RESOURCES);
         }
         self.install(index, iova, mem.len, Kind::Mapped(cap), (mem.phys, access))
     }
@@ -1186,6 +1205,7 @@ mod tests
     struct FakeCaps
     {
         deleted: RefCell<Vec<u64>>,
+        full: bool,
     }
 
     impl CapOps for FakeCaps
@@ -1209,6 +1229,11 @@ mod tests
         fn delete(&self, cap: u64)
         {
             self.deleted.borrow_mut().push(cap);
+        }
+
+        fn room(&self) -> bool
+        {
+            !self.full
         }
     }
 
@@ -1567,6 +1592,28 @@ mod tests
         );
         // The other unit is unaffected.
         assert_eq!(attach(&mut s, 1, 0x20).label, iommu_errors::SUCCESS);
+    }
+
+    // Defect caught: a mapped cap kept with no slot left for the next
+    // request's, which wedges the driver's receive and ends every confined
+    // device's DMA.
+    #[test]
+    fn a_map_with_no_room_for_its_cap_is_refused_before_the_backend()
+    {
+        let mut s = service();
+        let d = domain(&mut s);
+        s.caps.full = true;
+        assert_eq!(
+            map(&mut s, d, 0x10_0000, ACCESS_DEVICE_WRITE, 1),
+            iommu_errors::OUT_OF_RESOURCES
+        );
+        assert_eq!(deleted(&s), [1]);
+        s.caps.full = false;
+        assert_eq!(
+            map(&mut s, d, 0x10_0000, ACCESS_DEVICE_WRITE, 2),
+            iommu_errors::SUCCESS
+        );
+        assert_eq!(deleted(&s), [1]);
     }
 
     #[test]

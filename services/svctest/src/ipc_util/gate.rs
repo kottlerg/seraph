@@ -8,11 +8,11 @@
 //!
 //! A [`GateCheck`] names the table, the cap and the server, and each of its
 //! checks sends one request the gate refuses, built from the table's rows of
-//! the label: a label with no row, too few data words, too many capabilities,
-//! a badge of a kind the label has no row for, and a badge without the row's
-//! right. Each check fails the phase unless the reply is the gate's refusal
-//! for that reason and carries no cap. The requests carry the Receive right of
-//! fresh endpoints, and a check also fails unless each of them is gone once the
+//! the label: a label with no row, a data word or a capability more or fewer
+//! than its rows admit, a badge of a kind the label has no row for, and a badge
+//! without the row's right. Each check fails the phase unless the reply is the
+//! gate's refusal for that reason and carries no cap. The requests carry the
+//! Receive right of fresh endpoints, and a check also fails unless each of them is gone once the
 //! refusal is seen: a call on an endpoint no capability may receive on fails at
 //! once with `NoReceiver` (docs/ipc-design.md § Endpoints). On a cap without
 //! `GRANT`, whose calls the kernel lets carry no capability, a request carries
@@ -21,7 +21,7 @@
 
 use ipc::IpcMessage;
 use ipc::gate::{Layout, REQUEST_REFUSED, Refusal, Row, Table, refusal_of};
-use syscall_abi::{MSG_CAP_SLOTS_MAX, SyscallError};
+use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SyscallError};
 
 /// Bound on the call that checks an endpoint has no Receive right left: a
 /// bound for a hang, not a timing. The call fails at once with `NoReceiver`,
@@ -76,6 +76,40 @@ impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
         self.refuses_probed(label, fewer, caps, Refusal::WordCount);
     }
 
+    /// `label` with one data word more than its rows admit, as a client of a
+    /// protocol that began each request with a version word sent it, is
+    /// refused for its word count.
+    pub fn refuses_extra_words(&self, label: u64)
+    {
+        let (_, caps) = self.least(label);
+        let most = self
+            .rows(label)
+            .map(|row| usize::from(row.words.most()))
+            .max();
+        let words = most.unwrap_or(0).saturating_add(1);
+        assert!(
+            words <= MSG_DATA_WORDS_MAX,
+            "{}: {}'s label {label:#x} admits every data word a message carries",
+            self.phase,
+            self.server
+        );
+        self.refuses_probed(label, words, caps, Refusal::WordCount);
+    }
+
+    /// `label` with one capability fewer than its rows ask is refused for its
+    /// capability count.
+    pub fn refuses_too_few_caps(&self, label: u64)
+    {
+        let (words, caps) = self.least(label);
+        let fewer = caps.checked_sub(1).unwrap_or_else(|| {
+            panic!(
+                "{}: {}'s label {label:#x} asks for no capability",
+                self.phase, self.server
+            )
+        });
+        self.refuses_probed(label, words, fewer, Refusal::CapCount);
+    }
+
     /// `label` with one capability more than its rows admit is refused for its
     /// capability count. The cap must carry `GRANT`.
     pub fn refuses_extra_caps(&self, label: u64)
@@ -120,7 +154,7 @@ impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
     /// capabilities `caps` is refused for `reason`, by a reply that carries no
     /// cap. The gate deletes `caps`. Its own frame holds the message.
     #[inline(never)]
-    pub fn refuses(&self, label: u64, words: &[u64], caps: &[u64], reason: Refusal)
+    fn refuses(&self, label: u64, words: &[u64], caps: &[u64], reason: Refusal)
     {
         let mut builder = IpcMessage::builder(label).words(0, words);
         for &held in caps

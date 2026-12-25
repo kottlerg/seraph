@@ -20,7 +20,7 @@ use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use ipc::gate::{BadgeLayout, Refusal};
+use ipc::gate::BadgeLayout;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, sessiond_labels as sl, stop_labels};
 use syscall::EXIT_KILLED;
 
@@ -1397,18 +1397,8 @@ fn cap_checks(operator: u64, phase: &str)
             .unwrap_or_else(|e| panic!("{phase}: derivation of rights {rights:#x} failed: {e}"))
     };
     let service = service_gate(operator, phase);
-    service.refuses(
-        sl::REGISTER_INTERFACE,
-        &[fresh_nonce(phase), 2],
-        &[derive(syscall::RIGHTS_EQ_RECV)],
-        Refusal::WordCount,
-    );
-    service.refuses(
-        sl::REGISTER_INTERFACE,
-        &[fresh_nonce(phase)],
-        &[],
-        Refusal::CapCount,
-    );
+    service.refuses_extra_words(sl::REGISTER_INTERFACE);
+    service.refuses_too_few_caps(sl::REGISTER_INTERFACE);
     service.refuses_extra_caps(sl::OPEN_SESSION);
     service.refuses_too_few_words(sl::OPEN_SESSION);
     let (got, _) = call(

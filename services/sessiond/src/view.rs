@@ -51,7 +51,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
-use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels as vl};
+use ipc::{IpcMessage, bootstrap, bootstrap_errors, viewd_labels as vl};
 use sessiond_config::launch::LeaderCreate;
 use sessiond_config::profile::Preset;
 use sessiond_table::{OwnerStorage, ViewCaps};
@@ -224,12 +224,12 @@ impl ViewRounds
     }
 
     /// Answer one request on the round endpoint: the gate refuses what
-    /// `BOOTSTRAP_TABLE` does not admit, with its caps deleted; an admitted
+    /// `bootstrap::TABLE` does not admit, with its caps deleted; an admitted
     /// request takes the one round owed under its badge's identity, whose
     /// four copies the reply moves, and `NO_CHILD` when none is owed.
     fn answer(&self, msg: &IpcMessage) -> IpcMessage
     {
-        let request = match gate(&sl::BOOTSTRAP_TABLE, msg)
+        let request = match gate(&bootstrap::TABLE, msg)
         {
             Ok(request) => request,
             Err(refused) => return refused.reply(),

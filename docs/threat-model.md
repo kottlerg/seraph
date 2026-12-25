@@ -178,11 +178,29 @@ service executes as built, since procmgr verified it.
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
   through the request gate of `shared/ipc` (`ipc::gate`; `sessiond_labels::SERVICE_TABLE` on its
-  service endpoint, `STOP_TABLE` on its stop endpoint, `RESOLVE_TABLE` on its resolve endpoint,
-  `BOOTSTRAP_TABLE` on the round endpoints of its view services and its configuration reader): a
+  service endpoint, `STOP_TABLE` on its stop endpoint, `RESOLVE_TABLE` on its resolve endpoint): a
   request whose label, badge kind, rights, word count or capability count no row admits is refused
   with one reply, and its capabilities deleted, so a label of one endpoint sent on the other is
   refused as one it does not serve ([ipc-design.md](ipc-design.md) § Request Contract).
+- A creator that serves its child's bootstrap rounds checks each request on the round endpoint
+  through the same gate against `ipc::bootstrap::TABLE`, which admits the one request of the
+  protocol alone, and answers one on any badge but its child's with no round
+  (init, devmgr, svcmgr and std's `Command` through `ipc::bootstrap::serve_round_until`; vfsd and
+  sessiond in their own round code, `bootstrap_loop` in `services/vfsd/src/worker.rs` and the
+  `answer` functions of `services/sessiond/src/view.rs` and `services/sessiond/src/statement.rs`).
+- svcmgr, pwrmgr, timed and crashd check every request through the same gate before any handler
+  runs: svcmgr's service endpoint against `svcmgr_labels::TABLE`, pwrmgr's against
+  `pwrmgr_labels::TABLE`, timed's against `timed_labels::TABLE`, and crashd's live-core endpoint
+  against `crashd_labels::TABLE`. The publish, the handover, a shutdown and a live core are each
+  admitted on a client badge that carries the label's right alone, and the stop labels on a badge of
+  the stop kind alone, so no process's registry SEND reaches one. A name a request carries is
+  decoded by `svcmgr_labels::unpack_named_request` and `unpack_name_block`, which refuse it unless
+  the message holds exactly the words the name needs and zero past it, under the parser rule. crashd
+  takes a fault, on procmgr's forwards and on the endpoint of a hold, only as
+  `crashd_labels::FAULT_TABLE` admits it, and gdbstub a stop only as
+  `procmgr_labels::DEBUGGER_TABLE` does; a fault neither admits is answered `FAULT_REPLY_KILL`. The
+  `stopsrc` test fixture, which svctest's images alone stage, checks its requests against
+  `stopsrc_labels::TABLE` the same way.
 - memmgr checks every message on its one endpoint, the kernel's fault messages included, against
   `memmgr_labels::TABLE` through the same gate, before it takes a lock: the rows name each label's
   badge kind (a client, a node handle, an object handle), its rights, and its word and capability
@@ -540,20 +558,21 @@ service executes as built, since procmgr verified it.
   and a client's decode of their replies, memmgr's grant reply, a stream label, vfsd's boot device
   record, a stop source's candidates, procmgr's process and child list entries, a PCI function word,
   a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's block, an input event word, the
-  reason a `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's four tables,
-  memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and session-endpoint tables
-  (`log_labels::TABLE`, `SESSION_TABLE`) and logd's read of each minter request, devmgr's, acpid's
-  and the IOMMU drivers' tables, procmgr's tables of its service and crash endpoints
-  (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`)
-  and its read of each request (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's
-  (`swapd_labels::TABLE`) and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`),
-  the view service's decode of its `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET`
-  and `ADD_VOLUME` requests and sessiond's, a resolver's and the leader's of their answers
-  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
-  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
-  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
-  round, its positional slots, its named entries and a child's request
-  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
+  reason a `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, a
+  bootstrap round's (`ipc::bootstrap::TABLE`), svcmgr's, pwrmgr's, timed's, crashd's two, the
+  `stopsrc` fixture's and a debugger's (`procmgr_labels::DEBUGGER_TABLE`), memmgr's
+  `memmgr_labels::TABLE`, logd's master-endpoint and session-endpoint tables (`log_labels::TABLE`,
+  `SESSION_TABLE`) and logd's read of each minter request, devmgr's, acpid's and the IOMMU drivers'
+  tables, procmgr's tables of its service and crash endpoints (`procmgr_labels::TABLE`,
+  `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`) and its read of each request
+  (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's (`swapd_labels::TABLE`) and the view
+  service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its
+  `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and
+  sessiond's, a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's
+  decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`)
+  and vfsd's of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall
+  wrappers: a creator's bootstrap round, its positional slots, its named entries and a child's
+  request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
   request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs

@@ -365,7 +365,7 @@ jobs:
         # than the record declares (docs/testing.md § Gating). The svctest
         # staging also composes a services-layer image: it drops the
         # programs layer's recipes and the terminal's, stages
-        # sessiond's and crashd's svctest recipes, and the pack leaves the
+        # sessiond's, crashd's and timed's svctest recipes, and the pack leaves the
         # programs layer (/system/tests/programs/, usertest) out of the
         # image, so svctest's boot runs no program. `cargo xtask mkdisk`
         # re-mirrors rootfs and repacks the FAT image without invoking

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::IpcMessage;
+use ipc::gate::gate;
 use ipc::log_labels::{
     self as ll, Class, MinterRequest, Open, OwnerId, ProfileName, Scope, SessionId, minter_message,
 };
@@ -453,10 +454,11 @@ fn derive_source(parent: u64) -> Result<u64, u64>
 
 /// Answer the `END_SESSION` the log end thread sends on the endpoint whose
 /// original is `endpoint`, in flight when logd ended: receive on the
-/// endpoint, answering and dropping each line the session's processes
-/// queued before its end revoked their capabilities that the logd that
-/// ended had not received, until that `END_SESSION`
-/// (`log_labels::END_BADGE`) arrives and is answered too, or until
+/// endpoint, through the request gate as logd does
+/// (`log_labels::SESSION_TABLE`), answering and dropping each line the
+/// session's processes queued before its end revoked their capabilities that
+/// the logd that ended had not received, until that `END_SESSION` arrives and
+/// is answered too, or until
 /// `end_returned` shows the call returned, as it does when the logd that
 /// ended answered it, or ended holding it. The caller holds the sessions'
 /// lock, so no other end starts meanwhile, and the end thread, past its
@@ -483,10 +485,21 @@ fn answer_end(endpoint: u64, end_returned: &AtomicBool)
                 return;
             }
         };
-        delete_caps(&msg);
+        let (answer, ended) = match gate(&ll::SESSION_TABLE, &msg)
+        {
+            Ok(request) =>
+            {
+                delete_caps(&msg);
+                (
+                    IpcMessage::new(ll::SESSION_OK),
+                    request.op() == ll::SessionOp::End,
+                )
+            }
+            Err(refused) => (refused.reply(), false),
+        };
         // SAFETY: as above; a caller gone before the reply is no error here.
-        let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(ll::SESSION_OK), ipc_buf) };
-        if msg.badge == ll::END_BADGE
+        let _ = unsafe { ipc::ipc_reply(&answer, ipc_buf) };
+        if ended
         {
             return;
         }

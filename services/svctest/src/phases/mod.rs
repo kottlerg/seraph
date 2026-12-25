@@ -137,6 +137,7 @@ mod app_agents;
 pub mod app_create;
 pub mod app_read;
 pub mod blk_regions;
+pub mod bootstrap_rounds;
 pub mod budget;
 pub mod capture_bound;
 pub mod charge_node;
@@ -294,6 +295,14 @@ fn logd_session_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(crash_reports::phases());
 }
 
+/// The phases of the IPC receive, call and bootstrap-serve helpers, in order.
+fn ipc_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(recv_pool::phases());
+    out.extend_from_slice(no_receiver::phases());
+    out.extend_from_slice(bootstrap_rounds::phases());
+}
+
 /// The phases of a child's pipes and of std's use of them, in order.
 fn stdio_phases(out: &mut Vec<Phase>)
 {
@@ -327,8 +336,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(recv_guard::phases());
     out.extend_from_slice(procmgr::concurrent_spawn());
     out.extend_from_slice(log_client::phases());
-    out.extend_from_slice(recv_pool::phases());
-    out.extend_from_slice(no_receiver::phases());
+    ipc_phases(&mut out);
     out.extend_from_slice(devmgr::phases());
     out.extend_from_slice(iommu_gate::phases());
     out.extend_from_slice(pager::phases());
@@ -370,7 +378,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(process_tree::phases());
     out.extend_from_slice(startup::late());
     out.extend_from_slice(fs_ipc::relative_only());
-    out.extend_from_slice(pwrmgr::deny_only());
+    out.extend_from_slice(pwrmgr::gate_only());
     out.extend_from_slice(svcmgr::phases());
     out.extend_from_slice(sessiond::phases());
     out.extend_from_slice(crash_origin::phases());

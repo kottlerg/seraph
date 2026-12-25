@@ -858,12 +858,17 @@ fn is_test_twin(name: &str) -> bool
 /// may seed: the test session minters of vfsd and logd, whose sessions a test
 /// opens, ends and resets beside sessiond's
 /// (`ipc::vfsd_labels::SESSION_MINTER_TEST_BADGE`,
-/// `ipc::published_names::LOGD_SESSIONS_TEST`), and the test twin of
-/// `acpid.power` (`ipc::published_names::ACPID_POWER_TEST`).
+/// `ipc::published_names::LOGD_SESSIONS_TEST`), and the `GRANT` twins of
+/// `acpid.power`, `pwrmgr.shutdown`, `timed` and the `stopsrc` fixture's name,
+/// through which svctest sends requests their servers' gates refuse
+/// (`ipc::published_names::ACPID_POWER_TEST`).
 const TEST_ONLY_SEEDS: &[&[u8]] = &[
     ipc::published_names::ACPID_POWER_TEST,
     ipc::published_names::LOGD_SESSIONS_TEST,
+    ipc::published_names::PWRMGR_SHUTDOWN_TEST,
+    ipc::published_names::TIMED_TEST,
     ipc::published_names::VFSD_SESSIONS_TEST,
+    ipc::stopsrc_labels::GRANT_NAME,
 ];
 
 /// Whether the recipe line `line` is a `seed` line naming one of

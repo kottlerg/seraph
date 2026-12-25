@@ -3,28 +3,28 @@
 
 // shared/ipc/src/property/pwrmgr.rs
 
-//! pwrmgr's gate over its labels (`pwrmgr_labels`).
+//! pwrmgr's request gate (`pwrmgr_labels::TABLE`).
 
-use super::{Input, client_gate_holds};
+use super::Input;
 use crate::pwrmgr_labels;
 
 /// The checks of pwrmgr's protocol on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
-    gate_holds(input.label(), input.badge(), input.more_rights(1));
+    input.gate_holds(&pwrmgr_labels::TABLE);
 }
 
-/// [`pwrmgr_labels::served_on`] serves its labels as [`client_gate_holds`] says.
-pub(crate) fn gate_holds(opcode: u64, raw: u64, more: u16)
+#[cfg(test)]
+mod tests
 {
-    client_gate_holds(
-        pwrmgr_labels::served_on,
-        &[(
-            &[pwrmgr_labels::SHUTDOWN, pwrmgr_labels::REBOOT],
-            pwrmgr_labels::SHUTDOWN_AUTHORITY,
-        )],
-        opcode,
-        raw,
-        more,
-    );
+    use super::super::seeds::reach;
+    use crate::pwrmgr_labels;
+
+    // Defect caught: no seed that reaches a row of the table, so the search
+    // starts from no input its gate admits.
+    #[test]
+    fn a_seed_reaches_a_row_of_the_table()
+    {
+        assert!(reach(&pwrmgr_labels::TABLE));
+    }
 }

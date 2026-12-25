@@ -6,8 +6,8 @@
 //! The stop authority: the shared stop labels svcmgr serves as the service
 //! class's stop source (`stop_labels::STOP_CANDIDATE` and
 //! `stop_labels::LIST_CANDIDATES`), and `svcmgr_labels::LIST_STOP_SOURCES`,
-//! all served only on a badge of the stop kind `stop_labels::STOP_AUTHORITY`
-//! (`svcmgr_labels::served_on`).
+//! which svcmgr's request gate admits only on a badge of the stop kind
+//! `stop_labels::STOP_AUTHORITY` (`svcmgr_labels::TABLE`).
 //!
 //! svcmgr stops a service only when the eligibility rule
 //! (`svcmgr_defs::stop::stop_refusal`) allows it and the instance the key
@@ -71,14 +71,13 @@ fn stoppable(state: &SvcmgrState, idx: usize) -> bool
 }
 
 /// Handle `stop_labels::STOP_CANDIDATE`: stop the service whose key,
-/// `data[0]`, names its table slot and instance (a `DeathTag` correlator),
+/// `key`, names its table slot and instance (a `DeathTag` correlator),
 /// reply, then route its death through its restart policy. Each reply goes
 /// through `reply`, empty here, and one that work follows is sent at once.
 ///
-/// In order: a badge not of the stop kind (`STOP_AUTHORITY`) is `UNAUTHORIZED`; a key
-/// whose slot holds no service, or a service the rule refuses, or whose
-/// instance is not the one running, or that has no running instance, is
-/// `NO_CANDIDATE`, after which a death the kernel shows and svcmgr has not
+/// In order: a key whose slot holds no service, or a service the rule
+/// refuses, or whose instance is not the one running, or that has no running
+/// instance, is `NO_CANDIDATE`, after which a death the kernel shows and svcmgr has not
 /// routed is routed; and, when memmgr or procmgr is down, so that the
 /// destroy would not be answered, or procmgr does not destroy,
 /// `UNAVAILABLE`. Each refusal is logged and changes nothing.
@@ -90,19 +89,13 @@ fn stoppable(state: &SvcmgrState, idx: usize) -> bool
 /// service restarts. A death post of the destroyed instance that arrives
 /// later carries its instance and is dropped.
 pub(crate) fn handle_stop_candidate(
-    msg: &IpcMessage,
+    key: u64,
     state: &mut SvcmgrState,
     ctx: &RestartCtx,
     reply: &mut Reply,
 )
 {
     let ipc_buf = ctx.ipc_buf;
-    if !svcmgr_labels::served_on(stop_labels::STOP_CANDIDATE, msg.badge)
-    {
-        reply.set_status(stop_labels::UNAUTHORIZED);
-        return;
-    }
-    let key = msg.word(0);
     let tag = DeathTag::from_correlator(key);
     let idx = tag.index();
     let Some(svc) = state.table.services.get(idx)
@@ -187,10 +180,10 @@ fn node_usage(node_handle: u64, ipc_buf: *mut u64) -> Option<u64>
     (reply.label == memmgr_errors::SUCCESS).then(|| reply.word(2))
 }
 
-/// The cursor a request carries in `data[0]`, as a table slot.
-fn cursor_of(msg: &IpcMessage) -> usize
+/// The table slot a list request's cursor names.
+fn slot_of(cursor: u64) -> usize
 {
-    usize::try_from(msg.word(0)).unwrap_or(usize::MAX)
+    usize::try_from(cursor).unwrap_or(usize::MAX)
 }
 
 /// The `SUCCESS` (`code`) reply of a page: the page's `count`, the `next`
@@ -220,36 +213,30 @@ fn page(
 }
 
 /// Handle `stop_labels::LIST_CANDIDATES`: one page of the services a stop
-/// would stop now, from the slot cursor in `data[0]`, each with its key,
-/// rank `RANK_SERVICE`, and subtree usage.
+/// would stop now, from the slot cursor `cursor`, each with its key, rank
+/// `RANK_SERVICE`, and subtree usage.
 ///
-/// A badge not of the stop kind (`STOP_AUTHORITY`) is `UNAUTHORIZED`. The usage is read
-/// from memmgr, so when memmgr or procmgr is down the reply is
-/// `UNAVAILABLE`. Slots are examined in table order from the cursor; a
+/// The usage is read from memmgr, so when memmgr or procmgr is down the reply
+/// is `UNAVAILABLE`. Slots are examined in table order from the cursor; a
 /// service is listed when [`stoppable`] and its usage is read, and one whose
 /// usage memmgr does not give is logged and left out. The page ends at
 /// `stop_labels::LIST_CANDIDATES_PAGE` entries, the reply's `data[1]`
 /// naming the slot the next call starts at, or at the table's end. Slots are
 /// never reused, so a cursor names the same place for svcmgr's lifetime.
 pub(crate) fn handle_list_candidates(
-    msg: &IpcMessage,
+    cursor: u64,
     state: &SvcmgrState,
     ctx: &RestartCtx,
     reply: &mut Reply,
 )
 {
     let ipc_buf = ctx.ipc_buf;
-    if !svcmgr_labels::served_on(stop_labels::LIST_CANDIDATES, msg.badge)
-    {
-        reply.set_status(stop_labels::UNAUTHORIZED);
-        return;
-    }
     if !substrate_alive(state)
     {
         reply.set_status(stop_labels::UNAVAILABLE);
         return;
     }
-    let cursor = cursor_of(msg);
+    let cursor = slot_of(cursor);
     let len = state.table.services.len();
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut count = 0usize;
@@ -307,27 +294,21 @@ pub(crate) fn handle_list_candidates(
 }
 
 /// Handle `svcmgr_labels::LIST_STOP_SOURCES`: one page of the running
-/// services whose recipes set `stop_source`, from the slot cursor in
-/// `data[0]`, each with its class and, in the cap slot of its index, a SEND
+/// services whose recipes set `stop_source`, from the slot cursor
+/// `cursor`, each with its class and, in the cap slot of its index, a SEND
 /// badged `stop_labels::STOP_BADGE`, of the stop kind, on its stop endpoint
 /// when its recipe sets `stop_endpoint` and on its service endpoint
 /// otherwise.
 ///
-/// A badge not of the stop kind is `UNAUTHORIZED`. Slots are examined
-/// in table order from the cursor; a source whose SEND svcmgr cannot derive
+/// Slots are examined in table order from the cursor; a source whose SEND svcmgr cannot derive
 /// is logged and left out. The page ends at
 /// `svcmgr_labels::LIST_STOP_SOURCES_PAGE` entries, one per cap a message
 /// carries, the reply's `data[1]` naming the slot the next call starts at,
 /// or at the table's end. The reply moves each SEND out of svcmgr's
 /// `CSpace`; a reply that does not deliver deletes them.
-pub(crate) fn handle_list_stop_sources(msg: &IpcMessage, state: &SvcmgrState, reply: &mut Reply)
+pub(crate) fn handle_list_stop_sources(cursor: u64, state: &SvcmgrState, reply: &mut Reply)
 {
-    if !svcmgr_labels::served_on(svcmgr_labels::LIST_STOP_SOURCES, msg.badge)
-    {
-        reply.set_status(svcmgr_errors::UNAUTHORIZED);
-        return;
-    }
-    let cursor = cursor_of(msg);
+    let cursor = slot_of(cursor);
     let len = state.table.services.len();
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut caps = [0u64; svcmgr_labels::LIST_STOP_SOURCES_PAGE];

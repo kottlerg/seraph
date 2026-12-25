@@ -13,7 +13,9 @@
 # svctest holds it (services/fixtures/service-modes/README.md#stopsrc).
 # `stop_source = program` makes svcmgr list it to a stop-authority holder with a SEND of the stop kind
 # on that endpoint; the name is provided as the client kind (`:client`), a badged SEND, so no holder
-# of it can stop the job. `restart = always`: the fixture's EXIT label starts a new instance.
+# of it can stop the job, and as the seed-only stopsrc.ctl.test, the same badge with GRANT,
+# through which svctest's stopsrc_gate phase sends requests whose caps the fixture's gate deletes.
+# `restart = always`: the fixture's EXIT label starts a new instance.
 # `universal`: it spawns its job from /system/tests/fixtures/service-modes, the path its image is
 # signed under, which a namespace rooted below / cannot name.
 binary      = /system/tests/fixtures/service-modes
@@ -21,5 +23,5 @@ argv        = service-modes stopsrc
 restart     = always
 critical    = no
 namespace   = universal
-provides    = stopsrc.ctl:client
+provides    = stopsrc.ctl:client stopsrc.ctl.test:client:grant
 stop_source = program

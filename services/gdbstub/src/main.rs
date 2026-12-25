@@ -43,6 +43,7 @@ use gdbstub::breakpoints;
 use gdbstub::control::{self, Plan, ResumeSelect};
 use gdbstub::session::{self, Idle, Kernel, Page, RegisterAccess, Resumed, Session, Stop};
 use gdbstub::{regs, signal, stop_signal};
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{
     IpcMessage, procmgr_errors, procmgr_labels, serial_errors, serial_labels, svcmgr_labels,
@@ -300,8 +301,9 @@ impl Port
 
 // ── Fault receivers ──────────────────────────────────────────────────────────
 
-/// Start receiver `id` on `endpoint`: each message it takes goes to the
-/// serve loop on `events`, and it replies with the label the loop sends back
+/// Start receiver `id` on `endpoint`: each message it takes that the request
+/// gate admits (`procmgr_labels::DEBUGGER_TABLE`) goes to the serve loop on
+/// `events`, and it replies with the label the loop sends back
 /// on its own channel before it receives again. One receiver holds one
 /// thread stopped, since a receive cancels the pending reply. Each receiver's
 /// receive outcomes go through its own `RecvGuard`, which backs off a failed
@@ -329,6 +331,11 @@ fn start_receiver(id: usize, endpoint: u64, events: Sender<Stop>) -> Option<Send
                     }
                 };
                 guard.on_success();
+                if let Err(refused) = gate(&procmgr_labels::DEBUGGER_TABLE, &msg)
+                {
+                    slot.set(refused.reply());
+                    continue;
+                }
                 let stop = Stop {
                     receiver: id,
                     badge: msg.badge,

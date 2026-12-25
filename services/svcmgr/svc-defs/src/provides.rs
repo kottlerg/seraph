@@ -128,6 +128,10 @@ pub const PROVIDERS: &[Provider] = &[
         service: "swapd",
         kinds: CLIENT_ONLY,
     },
+    Provider {
+        service: "timed",
+        kinds: CLIENT_ONLY,
+    },
 ];
 
 /// The name of the stop kind, refused in every entry.

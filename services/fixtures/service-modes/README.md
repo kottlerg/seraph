@@ -207,13 +207,14 @@ a normal boot.
 
 The recipe sets `binary = /system/tests/fixtures/service-modes`, `argv = service-modes stopsrc`,
 `restart = always`, `critical = no`, `namespace = universal`,
-`provides = stopsrc.ctl:client` and `stop_source = program`, so svcmgr lists it to oomd, with the
-program class and a stop-kind SEND on its endpoint ([`.svc` Service
+`provides = stopsrc.ctl:client stopsrc.ctl.test:client:grant` and `stop_source = program`, so svcmgr
+lists it to oomd, with the program class and a stop-kind SEND on its endpoint ([`.svc` Service
 Definitions](../../svcmgr/docs/service-definitions.md) § `stop_source`). Its namespace is the
 universal root because it starts its job from `/system/tests/fixtures/service-modes`, the path its
 image is signed under, which procmgr verifies. The fixture takes the provided name's service
-endpoint from bootstrap slot 0, touches its stack, logs `serving`, and serves, on any badge,
-`ipc::stopsrc_labels`:
+endpoint from bootstrap slot 0, touches its stack, logs `serving`, and takes every request through
+the request gate against `ipc::stopsrc_labels::TABLE` ([IPC Design](../../../docs/ipc-design.md) §
+Request Contract). It serves, on a client badge, `ipc::stopsrc_labels`:
 
 | Label | Reply |
 |---|---|
@@ -221,9 +222,8 @@ endpoint from bootstrap slot 0, touches its stack, logs `serving`, and serves, o
 | `START_JOB` (2) | Start a job of `data[0]` pages: `SUCCESS` with word 0 the job's key once the fixture's budget subtree holds that many pages beyond its own node; `JOB_FAILED` when the child is not created or does not hold them within 10 s, and is destroyed; `BUSY` while a job runs |
 | `EXIT` (3) | `SUCCESS`, then the fixture exits with status 0, leaving a running job to procmgr, which destroys it with the fixture since svcmgr creates the fixture contained; `restart = always` restarts it |
 | `GATE` (4) | `SUCCESS` after setting the gate (`data[0]` non-zero) or withdrawing it (0), logging `gate set` or `gate withdrawn`; a new instance starts with no gate |
-| any other | `UNKNOWN_OPCODE` |
 
-and, on a stop-kind badge (`stop_labels::is_stop_badge`), the shared stop labels as well
+and, on a stop-kind badge alone, the shared stop labels
 ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 5, § Label 6):
 
 | Label | Reply |
@@ -231,8 +231,9 @@ and, on a stop-kind badge (`stop_labels::is_stop_badge`), the shared stop labels
 | `STOP_CANDIDATE` (5) | `SUCCESS` once the job the key names is destroyed through the process handle the fixture holds as its creator; `NO_CANDIDATE` for any other key, or with no job running; `UNAVAILABLE` when procmgr does not destroy it, and for the gate's key while the gate is set, logging `stop of the gate refused: svctest holds it` |
 | `LIST_CANDIDATES` (6) | `SUCCESS`, at cursor 0, with an entry while a job runs: its key, `RANK_JOB`, the pages the fixture's subtree holds beyond its own node (memmgr's `QUERY_MEMORY_USAGE`), and the name `stopsrc-job`; and, after it, while the gate is set, the gate's entry: the instance's nonce minus 1 as its key, `RANK_GATE` (`stop_labels::RANK_ABOVE_SESSIONS`, 2^33), 0 pages, and the name `stopsrc-gate`; no entry otherwise |
 
-`STOP_CANDIDATE` and `LIST_CANDIDATES` on any other badge, the `:client` SEND any process can
-query among them, reply `UNAUTHORIZED`. A job's key is new for each job of an instance, counted up
+Any other request is refused `REQUEST_REFUSED`: an unknown label, a word or cap count no row
+states, a stop label on the `:client` SEND any process can query, and a label of the first table on
+the stop-kind SEND. A job's key is new for each job of an instance, counted up
 from the instance's nonce, so a key an earlier instance handed out names a later one's job only by
 chance. The gate ranks after every job and session of the program class and before every service,
 so oomd stops it after them; while it is set oomd's stop of it fails, and oomd stops nothing past
@@ -242,9 +243,10 @@ procmgr lists it under `/system/tests/fixtures/service-modes`: it touches that m
 of heap and sleeps until it is destroyed.
 
 svctest's `svcmgr_stop_service` phase reads that svcmgr lists the fixture as a source of the
-program class, that the stop labels and `PROBE` answer on the SEND svcmgr hands out, that the
-stop labels refuse on the `:client` one, and that a job the fixture started is gone once the fixture
-has exited. Its `oom_policy` phase has the fixture exit, so the instance svcmgr restarts starts
+program class, that the stop labels answer on the SEND svcmgr hands out and the fixture's own labels
+are refused there, and that a job the fixture started is gone once the fixture has exited. Its
+`stopsrc_gate` phase checks the gate's refusals through `stopsrc.ctl.test`, the client badge with
+`GRANT`. Its `oom_policy` phase has the fixture exit, so the instance svcmgr restarts starts
 after oomd, start a job before memhog fills memory, and, while crashd holds a write, set the gate
 and withdraw it to decide when oomd moves on to memhog: oomd stops the job before memhog, and the
 fixture reports it stopped ([services/svctest/README.md](../../svctest/README.md)). Its

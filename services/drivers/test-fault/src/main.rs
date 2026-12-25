@@ -53,9 +53,9 @@ driver_binding::driver_declaration!(Declaration {
     tier: Tier::Auxiliary,
 });
 
-/// A round request whose low 16 label bits are not `bootstrap::REQUEST`
-/// (`1`), so devmgr's `serve_round_watched` rejects it with `INVALID` and
-/// the spawn fails mid-bootstrap.
+/// A round request whose label is not `bootstrap::REQUEST`, so the request
+/// gate of devmgr's `serve_round_watched` refuses it and the spawn fails
+/// mid-bootstrap.
 const BAD_ROUND_LABEL: u64 = 0x7E57_0000;
 
 /// The PCI index of the BAR whose length selects the role.

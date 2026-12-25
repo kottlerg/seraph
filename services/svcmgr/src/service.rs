@@ -374,8 +374,7 @@ pub struct SvcmgrCaps
 /// service's registration (name, main thread cap, address-space observer
 /// cap) is parked in `pending`; the returned
 /// `SvcmgrCaps` carries the endpoint + publish-source caps. Returns `None`
-/// on a missing creator endpoint, a failed round, a version mismatch, or a
-/// malformed CAPS round.
+/// on a missing creator endpoint, a failed round, or a malformed CAPS round.
 pub fn bootstrap_caps(
     info: &StartupInfo,
     ipc_buf: *mut u64,
@@ -425,11 +424,6 @@ pub fn bootstrap_caps(
                             kernel_log_source: 0,
                             pstore_memory_source: 0,
                         });
-                    }
-                    Err(DecodeError::VersionMismatch) =>
-                    {
-                        crate::log!(error: "bootstrap: endowment version mismatch");
-                        return None;
                     }
                     Err(DecodeError::Malformed) =>
                     {

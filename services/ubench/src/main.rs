@@ -139,7 +139,9 @@ fn shutdown(pwrmgr_auth: u64)
         return;
     }
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let msg = ipc::IpcMessage::new(ipc::pwrmgr_labels::SHUTDOWN);
+    let msg = ipc::IpcMessage::builder(ipc::pwrmgr_labels::SHUTDOWN)
+        .word(0, 0)
+        .build();
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
     match unsafe { ipc::ipc_call(pwrmgr_auth, &msg, ipc_buf) }
     {

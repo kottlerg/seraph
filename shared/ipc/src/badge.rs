@@ -596,6 +596,11 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         kind: Kind::CLIENT,
         rights: serial_labels::CLIENT_RIGHTS,
     }],
+    // timed.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: Rights::NONE,
+    }],
 ];
 
 /// Whether every row of `endpoints` holds ([`kinds_hold`]).

@@ -101,6 +101,13 @@
 # client kind, on which swapd serves nothing: the swapd phase checks through it
 # that swapd's request gate refuses a request and a forged fault and deletes
 # their caps. It rides after acpid.power.test, and no other recipe seeds it.
+# pwrmgr.shutdown.test, timed.test and stopsrc.ctl.test are the same for
+# pwrmgr's, timed's and the stopsrc fixture's service endpoints: a SEND|GRANT
+# with the badge of pwrmgr.shutdown, or a client badge of no right, which only
+# the test recipes of the three publish, and through which the pwrmgr_gate,
+# timed_gate and stopsrc_gate phases send malformed requests alone. They ride
+# after swapd.restore; stopsrc.ctl.test stays zero in a boot that stages no
+# stopsrc.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's
@@ -128,7 +135,7 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data/owners
-seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore
+seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore pwrmgr.shutdown.test timed.test stopsrc.ctl.test
 debug_authority = yes
 stop_authority  = yes
 pmu_authority   = yes

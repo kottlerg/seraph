@@ -55,7 +55,7 @@ the panic's non-zero exit is the verdict.
 | Check | On failure |
 |---|---|
 | `pwrmgr.deny` is found by name | Prints `[hello-tester] FAIL pwrmgr.deny not received`; exits `6` |
-| pwrmgr answers `SHUTDOWN` on that cap `UNAUTHORIZED` | Prints `[hello-tester] FAIL pwrmgr.deny's SHUTDOWN answered …` and exits `7` on another answer; prints `[hello-tester] FAIL pwrmgr.deny's SHUTDOWN call failed: …` and exits `8` when the call fails |
+| pwrmgr's request gate refuses `SHUTDOWN` on that cap for its missing right | Prints `[hello-tester] FAIL pwrmgr.deny's SHUTDOWN answered …` and exits `7` on another answer; prints `[hello-tester] FAIL pwrmgr.deny's SHUTDOWN call failed: …` and exits `8` when the call fails |
 | A stdout line contains `hello from seraph userspace` | Prints `[hello-tester] FAIL expected line missing: …` and the captured stdout; exits `1` |
 | The child exited successfully | Prints `[hello-tester] FAIL non-zero exit: …`; exits `2` |
 | `/commands/log -n 1` exits `1` with the stderr line `log: no log authority` | Prints `[hello-tester] FAIL log in this job not refused …`; exits `3` |

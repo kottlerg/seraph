@@ -13,13 +13,13 @@
 //! or, on a hardware-reduced platform, `SLEEP_CONTROL_REG`, either a port it
 //! binds or a page it maps into its address space for its whole life; on
 //! RISC-V it drives SBI SRST through a `SbiControl` derivation it acquires
-//! from devmgr at startup. svcmgr
-//! publishes a `SHUTDOWN_AUTHORITY`-badged SEND (`pwrmgr.shutdown`), and in a
-//! svctest or test image its no-auth twin (`pwrmgr.deny`), on pwrmgr's
-//! service endpoint; the recipes that seed `pwrmgr.shutdown` hold the
-//! authority, and svcmgr calls it as
-//! the shutdown actuator. On x86-64 a second thread waits on acpid for the
-//! power button and powers the platform off when it is pressed.
+//! from devmgr at startup. svcmgr publishes a `SHUTDOWN_AUTHORITY`-badged SEND
+//! (`pwrmgr.shutdown`), and in a svctest or test image its test twins
+//! (`pwrmgr.deny`, no right, and `pwrmgr.shutdown.test`, with `GRANT`), on
+//! pwrmgr's service endpoint; the recipes that seed `pwrmgr.shutdown` hold the
+//! authority, and svcmgr calls it as the shutdown actuator. On x86-64 a second
+//! thread waits on acpid for the power button and powers the platform off when
+//! it is pressed.
 //!
 //! As the shutdown actuator pwrmgr also owns the death of the core set
 //! (docs/supervision.md § Core Set and System Death): svcmgr serves it a
@@ -58,7 +58,9 @@ mod arch;
 mod caps;
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use ipc::gate::gate;
 use ipc::log_flush::Flush;
+use ipc::pwrmgr_labels::Op;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, pwrmgr_errors, pwrmgr_labels, sessiond_labels};
 use pwrmgr::guard::AllocGuard;
@@ -206,11 +208,10 @@ fn main() -> !
     }
 }
 
-/// Serve one request, `msg`: `SHUTDOWN` or `REBOOT` through `actuator` for a
-/// caller whose badge is a client badge carrying `SHUTDOWN_AUTHORITY`
-/// (`pwrmgr_labels::served_on`). Returns only when the
-/// request is refused or the platform keeps running, with its reply, the
-/// turn's last act, left in `reply`.
+/// Serve one request, `msg`, that the request gate admits
+/// (`pwrmgr_labels::TABLE`): `SHUTDOWN` or `REBOOT` through `actuator`.
+/// Returns only when the request is refused or the platform keeps running,
+/// with its reply, the turn's last act, left in `reply`.
 fn serve(
     msg: &IpcMessage,
     actuator: Option<&arch::current::Actuator>,
@@ -218,19 +219,24 @@ fn serve(
     reply: &mut Reply,
 )
 {
-    let authorized = pwrmgr_labels::served_on(msg.label, msg.badge);
-    match msg.label
+    let request = match gate(&pwrmgr_labels::TABLE, msg)
     {
-        pwrmgr_labels::SHUTDOWN | pwrmgr_labels::REBOOT if !authorized =>
+        Ok(request) => request,
+        Err(refused) =>
         {
-            reply.set_status(pwrmgr_errors::UNAUTHORIZED);
+            reply.set(refused.reply());
+            return;
         }
-        pwrmgr_labels::SHUTDOWN =>
+    };
+    match request.op()
+    {
+        Op::Shutdown =>
         {
-            let Some(flush) = pwrmgr_labels::shutdown_flush(msg.word(0))
+            let flags = request.word(0);
+            let Some(flush) = pwrmgr_labels::shutdown_flush(flags)
             else
             {
-                std::os::seraph::log!(warn: "SHUTDOWN refused: unknown flags {:#x}", msg.word(0));
+                std::os::seraph::log!(warn: "SHUTDOWN refused: unknown flags {flags:#x}");
                 reply.set_status(pwrmgr_errors::INVALID_REQUEST);
                 return;
             };
@@ -258,7 +264,7 @@ fn serve(
             // the caller does not hang on its ipc_call.
             reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
-        pwrmgr_labels::REBOOT =>
+        Op::Reboot =>
         {
             std::os::seraph::log!("REBOOT requested");
             if let Some(act) = actuator
@@ -271,7 +277,6 @@ fn serve(
             }
             reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
-        _ => reply.set_status(pwrmgr_errors::UNKNOWN_OPCODE),
     }
 }
 

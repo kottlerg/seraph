@@ -55,7 +55,9 @@ mod sink_bound;
 mod stop;
 
 use definitions::reconcile::{PendingRegistration, ServiceTable};
+use ipc::gate::{Admitted, gate};
 use ipc::serve::Reply;
+use ipc::svcmgr_labels::Op;
 use ipc::{IpcMessage, svcmgr_labels};
 use registry::{Resolver, Visibility};
 use service::bootstrap_caps;
@@ -78,17 +80,6 @@ pub(crate) fn now_ns() -> u64
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// Read a name of `name_len` bytes packed into IPC data words from word 0,
-/// as `svcmgr_labels::pack_name` packs it. `None` when the length is 0 or
-/// past `svcmgr_labels::NAME_MAX`, or the message carries too few words.
-pub(crate) fn read_name_from_msg(
-    msg: &IpcMessage,
-    name_len: usize,
-) -> Option<[u8; svcmgr_labels::NAME_MAX]>
-{
-    svcmgr_labels::unpack_name(msg.words(), name_len)
 }
 
 // ── Halt ───────────────────────────────────────────────────────────────────
@@ -1489,12 +1480,13 @@ fn retry_memory_waits(state: &mut SvcmgrState, ctx: &restart::RestartCtx, wake: 
     }
 }
 
-/// Handle an IPC message on the service endpoint (registration, handover,
-/// discovery-registry publish/query, or a stop-authority holder's stop or
-/// list of stoppable services). `ctx` carries the procmgr /
-/// bootstrap / death-queue state the `HANDOVER_COMPLETE` →
-/// `reconcile_and_launch` path needs to spawn `.svc`-defined services.
-/// The reply is left in `reply`, empty here, for the loop to send, and
+/// Receive a request on the service endpoint, check it at the request gate
+/// (`svcmgr_labels::TABLE`), which answers a refused one and deletes its
+/// capabilities, and serve an admitted one: the handover, a discovery-registry
+/// publish or query, or a stop-authority holder's stop or list. `ctx`
+/// carries the procmgr / bootstrap / death-queue state the
+/// `HANDOVER_COMPLETE` → `reconcile_and_launch` path needs to spawn
+/// `.svc`-defined services. The reply is left in `reply`, empty here, for the loop to send, and
 /// sent at once where work follows it.
 fn dispatch_ipc(
     service_ep: u64,
@@ -1517,22 +1509,21 @@ fn dispatch_ipc(
     };
     guard.on_success();
 
-    let opcode = msg.label & 0xFFFF;
-    // A request delivers caps into svcmgr's `CSpace` before it is served,
-    // whatever its label or badge; a cap left there takes a slot for
-    // svcmgr's lifetime. Delete every cap past those the label takes, here,
-    // so no handler or reply path can keep one: only `PUBLISH_ENDPOINT`
-    // takes a cap (`caps[0]`), which its handler stores or deletes.
-    let taken = usize::from(opcode == svcmgr_labels::PUBLISH_ENDPOINT);
-    for &cap in msg.caps().iter().skip(taken)
+    let request = match gate(&svcmgr_labels::TABLE, &msg)
     {
-        let _ = syscall::cap_delete(cap);
-    }
-    match opcode
-    {
-        svcmgr_labels::HANDOVER_COMPLETE =>
+        Ok(request) => request,
+        Err(refused) =>
         {
-            if !definitions::handover_permitted(msg.badge, state.handover_done)
+            reply.set(refused.reply());
+            return;
+        }
+    };
+    match request.op()
+    {
+        Op::HandoverComplete =>
+        {
+            // Honoured once.
+            if state.handover_done
             {
                 reply.set_status(ipc::svcmgr_errors::UNAUTHORIZED);
                 return;
@@ -1585,46 +1576,24 @@ fn dispatch_ipc(
             // init endowed; route its death now.
             resync_deaths(state, ctx);
         }
-        svcmgr_labels::PUBLISH_ENDPOINT =>
+        Op::PublishEndpoint =>
         {
-            reply.set_status(handle_publish_endpoint(&msg, &mut state.registry));
+            reply.set_status(handle_publish_endpoint(&request, &mut state.registry));
         }
-        svcmgr_labels::QUERY_ENDPOINT =>
-        {
-            // Served on a client badge alone, whatever its rights: a SEND of
-            // the stop kind is for the stop labels.
-            if svcmgr_labels::served_on(opcode, msg.badge)
-            {
-                handle_query_endpoint(&msg, &mut state.registry, reply);
-            }
-            else
-            {
-                reply.set_status(ipc::svcmgr_errors::UNAUTHORIZED);
-            }
-        }
-        ipc::stop_labels::STOP_CANDIDATE =>
-        {
-            stop::handle_stop_candidate(&msg, state, ctx, reply);
-        }
-        ipc::stop_labels::LIST_CANDIDATES =>
-        {
-            stop::handle_list_candidates(&msg, state, ctx, reply);
-        }
-        svcmgr_labels::LIST_STOP_SOURCES =>
-        {
-            stop::handle_list_stop_sources(&msg, state, reply);
-        }
-        _ => reply.set_status(ipc::svcmgr_errors::UNKNOWN_OPCODE),
+        Op::QueryEndpoint => handle_query_endpoint(&request, &mut state.registry, reply),
+        Op::StopCandidate => stop::handle_stop_candidate(request.word(0), state, ctx, reply),
+        Op::ListCandidates => stop::handle_list_candidates(request.word(0), state, ctx, reply),
+        Op::ListStopSources => stop::handle_list_stop_sources(request.word(0), state, reply),
     }
 }
 
 /// Handle `PUBLISH_ENDPOINT`: add a `name → cap` mapping to the discovery
-/// registry. The name is packed into data words 0.. per
-/// [`read_name_from_msg`]; the cap arrives as the first received cap, and
-/// [`dispatch_ipc`] has deleted any past it. Every reject path deletes it.
-fn handle_publish_endpoint(msg: &IpcMessage, registry: &mut registry::Registry) -> u64
+/// registry. The name is the request's
+/// (`svcmgr_labels::unpack_named_request`) and the cap the one it carries,
+/// 0 when a revoke freed it in transfer. Every reject path deletes the cap.
+fn handle_publish_endpoint(request: &Admitted<'_, Op>, registry: &mut registry::Registry) -> u64
 {
-    let delivered_cap = msg.caps().first().copied().unwrap_or(0);
+    let delivered_cap = request.caps().first().copied().unwrap_or(0);
     let reject = |code: u64| -> u64 {
         if delivered_cap != 0
         {
@@ -1633,13 +1602,8 @@ fn handle_publish_endpoint(msg: &IpcMessage, registry: &mut registry::Registry) 
         code
     };
 
-    if !svcmgr_labels::served_on(svcmgr_labels::PUBLISH_ENDPOINT, msg.badge)
-    {
-        return reject(ipc::svcmgr_errors::UNAUTHORIZED);
-    }
-    let name_len = ((msg.label >> 16) & 0xFFFF) as usize;
-    let name_buf = read_name_from_msg(msg, name_len);
-    let Some(name) = name_buf.as_ref().and_then(|buf| buf.get(..name_len))
+    let named = svcmgr_labels::unpack_named_request(request.label(), request.words());
+    let Some(name) = named.as_ref().and_then(|(buf, len)| buf.get(..*len))
     else
     {
         return reject(ipc::svcmgr_errors::INVALID_NAME);
@@ -1702,11 +1666,14 @@ pub(crate) fn registry_lookup_derived(
 /// reply with a derived SEND cap if found. A reply that does not deliver the
 /// cap deletes it from svcmgr's `CSpace` (`Reply::set_or_delete_caps`), so
 /// none accumulates over svcmgr's lifetime.
-fn handle_query_endpoint(msg: &IpcMessage, registry: &mut registry::Registry, reply: &mut Reply)
+fn handle_query_endpoint(
+    request: &Admitted<'_, Op>,
+    registry: &mut registry::Registry,
+    reply: &mut Reply,
+)
 {
-    let name_len = ((msg.label >> 16) & 0xFFFF) as usize;
-    let name_buf = read_name_from_msg(msg, name_len);
-    let Some(name) = name_buf.as_ref().and_then(|buf| buf.get(..name_len))
+    let named = svcmgr_labels::unpack_named_request(request.label(), request.words());
+    let Some(name) = named.as_ref().and_then(|(buf, len)| buf.get(..*len))
     else
     {
         reply.set_status(ipc::svcmgr_errors::INVALID_NAME);

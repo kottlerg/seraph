@@ -147,7 +147,14 @@ has deleted and whose `reply` the loop sends: `REQUEST_REFUSED` with the reason,
 from `stop_labels::rows`. The requests served this way are:
 
 - sessiond's, a table for each kind of its endpoints (`sessiond_labels::SERVICE_TABLE`,
-  `STOP_TABLE`, `RESOLVE_TABLE` and `BOOTSTRAP_TABLE`, the last on its round endpoints);
+  `STOP_TABLE`, `RESOLVE_TABLE`);
+- a creator's on the endpoint it serves its child's bootstrap rounds on (`bootstrap::TABLE`);
+- svcmgr's on its service endpoint (`svcmgr_labels::TABLE`), pwrmgr's (`pwrmgr_labels::TABLE`) and
+  timed's (`timed_labels::TABLE`);
+- crashd's on its live-core endpoint (`crashd_labels::TABLE`), and the faults it receives
+  (`FAULT_TABLE`);
+- a debugger's, the faults of the threads it binds (`procmgr_labels::DEBUGGER_TABLE`);
+- the `stopsrc` test fixture's (`stopsrc_labels::TABLE`);
 - memmgr's, on its one endpoint (`memmgr_labels::TABLE`), a fault message included;
 - the view service's on its request, jobs and namespace endpoints (`viewd_labels::TABLE`), and on
   its tmpfs and apps endpoints (`namespace_protocol::driver::TABLE`);

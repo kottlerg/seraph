@@ -85,14 +85,15 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
 4. It attaches (`ATTACH_PROCESS`), paging the thread list, with a cap of its own main thread as
    procmgr's watch ([Detach](#detach)), and binds each listed thread's exception and upcall classes
    to its fault endpoint under a badge of kind `DEBUGGER_BINDING` with no rights over the index
-   of the stub's table the thread is stored at plus one, by which procmgr tells a debugger's binding
-   ([procmgr IPC Interface](../procmgr/docs/ipc-interface.md) § Label 20: `ATTACH_PROCESS`). A
-   thread whose bind fails keeps its place in the table, so the indices after it stay those of
-   procmgr's list, and is not shown to GDB. A refused or failed page deletes the caps already
-   taken and has procmgr drop the watch again (`DETACH_PROCESS`). A list whose walk a thread's
-   exit can have torn ([Stop Model](#stop-model), Crediting a stop) is taken again,
-   `REFRESH_TRIES` walks in all; the attach keeps a list still torn then and refreshes its table
-   no more.
+   of the stub's table the thread is stored at plus one, by which procmgr tells a debugger's
+   binding, and every message on that endpoint passes the request gate against
+   `procmgr_labels::DEBUGGER_TABLE`, so only a fault of a thread it bound is a stop ([procmgr IPC
+   Interface](../procmgr/docs/ipc-interface.md) § Label 20: `ATTACH_PROCESS`). A thread whose bind
+   fails keeps its place in the table, so the indices after it stay those of procmgr's list, and is
+   not shown to GDB. A refused or failed page deletes the caps already taken and has procmgr drop
+   the watch again (`DETACH_PROCESS`). A list whose walk a thread's exit can have torn ([Stop
+   Model](#stop-model), Crediting a stop) is taken again, `REFRESH_TRIES` walks in all; the attach
+   keeps a list still torn then and refreshes its table no more.
 5. It stops every thread ([Stop Model](#stop-model)) and logs
    `attached to <name>`. A target its creator had not started at that
    all-stop's last read of it, at most `START_POLL` before its end, holds no stop, and once
